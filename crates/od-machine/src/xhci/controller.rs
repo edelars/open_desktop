@@ -17,12 +17,14 @@ use super::ports::Port;
 use super::regs::{self, MAX_PORTS, MAX_SLOTS};
 use super::ring::{EventRing, MAX_SEGMENT_TRBS, MIN_SEGMENT_TRBS};
 use super::slots::{DCI_EP0, DCI_INTERRUPT_IN, Endpoint, EndpointState, Slot, SlotState};
+use super::trace::{self, XhciTrace, XhciTraceEvent};
 use super::transfers::{
     self, Disposition, Execution, PlannedEvent, Position, Scan, ScanStop, TRANSFER_BUDGET, TdKind,
 };
 use super::trb::{
-    TRB_BYTES, TRB_TYPE_LINK, TRB_TYPE_STOP_ENDPOINT, Trb, command_completion_event,
-    event_ring_full_event, port_status_change_event, transfer_event,
+    CC_SUCCESS, TRB_BYTES, TRB_TYPE_ADDRESS_DEVICE, TRB_TYPE_CONFIGURE_ENDPOINT, TRB_TYPE_LINK,
+    TRB_TYPE_RESET_ENDPOINT, TRB_TYPE_SET_TR_DEQUEUE_POINTER, TRB_TYPE_STOP_ENDPOINT, Trb,
+    command_completion_event, event_ring_full_event, port_status_change_event, transfer_event,
 };
 use super::{XHCI_PCI_BAR_BASE, XHCI_PCI_BAR_BYTES, XHCI_USB_PORT_RESET_NS};
 use crate::nvme::{BusDma, DmaError, GuestDma};
@@ -231,6 +233,24 @@ pub(crate) struct XhciState {
     /// handle so that the run loop reads it at every instruction boundary without the state lock.
     host_dirty: Arc<AtomicBool>,
     signals: Arc<Signals>,
+    /// Observed changes for the report of the runner (bounded, diagnostics only; HCRST keeps it).
+    trace: XhciTrace,
+    /// The TRBs on both sides of the first ring the run could not execute are in the trace
+    /// (diagnostics only): a driver that retries would push the first failure out of the log.
+    /// HCRST keeps it, so the earliest evidence of the run stays in the report.
+    ring_window_reported: bool,
+    /// The Input Context of the first Address Device of the run is in the trace (diagnostics
+    /// only, once per run): it says what the driver wrote around the dequeue the model read.
+    input_context_reported: bool,
+
+    /// The first Interrupt IN ring scan of a slot went into [`INTERRUPT_RING`].
+    interrupt_ring_reported: [bool; MAX_SLOTS],
+
+    /// The first Interrupt IN TD a slot executed since its last pipe command went into
+    /// [`INTERRUPT_REPORT`] (diagnostics only): an executed TD is otherwise silent in the log,
+    /// and whether a pipe delivered reports at all decides between "the driver waited for
+    /// nothing" and "the event did not satisfy it".
+    interrupt_report_reported: [bool; MAX_SLOTS],
 }
 
 /// The devices behind the root ports (they outlive HCRST; HCRST resets them).
@@ -284,6 +304,11 @@ impl XhciState {
             endpoint_active: [false; MAX_PORTS],
             host_dirty,
             signals,
+            trace: XhciTrace::default(),
+            ring_window_reported: false,
+            input_context_reported: false,
+            interrupt_ring_reported: [false; MAX_SLOTS],
+            interrupt_report_reported: [false; MAX_SLOTS],
         }
     }
 
@@ -340,6 +365,7 @@ impl XhciState {
     /// Board reset (contract section 12.2): HCRST, the devices reset, the input queue empty, and
     /// the PCI configuration back to the values at board creation. Diagnostics stay.
     fn platform_reset(&mut self) {
+        self.record_controller_reset();
         self.hw = Hw::new();
         self.devices
             .0
@@ -354,8 +380,32 @@ impl XhciState {
         self.publish_port_deadline();
     }
 
+    /// The guest reset the controller (HCRST, or the board did): the slots and the devices are
+    /// back in their power-on state, so nothing reports input any more.
+    fn record_controller_reset(&mut self) {
+        let ns = self.now_ns();
+        self.trace.record(XhciTraceEvent {
+            ns,
+            what: trace::CONTROLLER_RESET,
+            slot: 0,
+            port: 0,
+            code: 0,
+            ready: false,
+            at: 0,
+            words: [0; 2],
+        });
+    }
+
     fn now_ns(&self) -> u64 {
         self.clock.snapshot().now_ns()
+    }
+
+    /// The `code` of an executed-TD trace record: the number of the planned Transfer Events and
+    /// the completion code of each, eight bits apiece (0 — the event is not planned).
+    fn planned_events_code(events: &[PlannedEvent]) -> u32 {
+        events.len() as u32
+            | events.first().map_or(0, |event| event.code) << 8
+            | events.get(1).map_or(0, |event| event.code) << 16
     }
 
     fn memory_decode_enabled(&self) -> bool {
@@ -374,14 +424,26 @@ impl XhciState {
             return;
         }
         let now = self.now_ns();
-        for (port, device) in self.hw.ports.iter_mut().zip(self.devices.0.iter_mut()) {
-            if let Some(newly_changed) = port.poll(now) {
-                // The bus reset returns the device to the Default state.
-                device.reset();
-                self.hw.pcd |= newly_changed;
-                // A completed reset owes a Port Status Change Event.
-                self.signals.work.store(true, Ordering::Release);
-            }
+        for index in 0..MAX_PORTS {
+            let Some(newly_changed) = self.hw.ports[index].poll(now) else {
+                continue;
+            };
+            // The bus reset returns the device to the Default state.
+            self.devices.0[index].reset();
+            self.hw.pcd |= newly_changed;
+            let portsc = self.hw.ports[index].portsc();
+            self.trace.record(XhciTraceEvent {
+                ns: now,
+                what: trace::PORT_RESET,
+                slot: 0,
+                port: (index + 1) as u16,
+                code: portsc,
+                ready: false,
+                at: 0,
+                words: [0; 2],
+            });
+            // A completed reset owes a Port Status Change Event.
+            self.signals.work.store(true, Ordering::Release);
         }
         self.publish_hid_ready();
         self.publish_port_deadline();
@@ -652,6 +714,7 @@ impl XhciState {
         if value & regs::USBCMD_HCRST != 0 {
             // HCRST resets the whole controller state; the rest of the write is moot. The PCI
             // configuration, the configuration of the model and the diagnostics stay.
+            self.record_controller_reset();
             self.hw = Hw::new();
             self.devices
                 .0
@@ -679,19 +742,35 @@ impl XhciState {
     /// cannot act on is ignored and counted.
     fn write_doorbell(&mut self, index: usize, value: u32) {
         let target = value & 0xFF;
-        let hw = &mut self.hw;
-        if !hw.running {
-            self.ignored_doorbells += 1;
+        let accepted = if !self.hw.running {
+            false
         } else if index == 0 {
-            if target == 0 {
-                hw.crr = true;
-                hw.cmd_doorbell = true;
-            } else {
-                self.ignored_doorbells += 1;
-            }
-        } else if !Self::slot_doorbell(&mut hw.slots[index - 1], value) {
+            let command = target == 0;
+            self.hw.crr |= command;
+            self.hw.cmd_doorbell |= command;
+            command
+        } else {
+            Self::slot_doorbell(&mut self.hw.slots[index - 1], value)
+        };
+        if !accepted {
             self.ignored_doorbells += 1;
         }
+        let ns = self.now_ns();
+        let ready = self.signals.hid_ready.load(Ordering::Acquire);
+        self.trace.record(XhciTraceEvent {
+            ns,
+            what: if accepted {
+                trace::DOORBELL
+            } else {
+                trace::DOORBELL_IGNORED
+            },
+            slot: index as u8,
+            port: 0,
+            code: target,
+            ready,
+            at: 0,
+            words: [0; 2],
+        });
     }
 
     /// A doorbell of a slot (contract 9.1 and 9.3): the slot must be Default, Addressed or
@@ -900,6 +979,56 @@ impl XhciState {
                 self.fault(HseCause::ContextDma);
                 return;
             };
+            let ns = self.now_ns();
+            self.trace.record(XhciTraceEvent {
+                ns,
+                what: trace::command_name(trb.trb_type()),
+                slot: result.slot_id as u8,
+                port: 0,
+                code: result.code,
+                ready: self.signals.hid_ready.load(Ordering::Acquire),
+                at: address,
+                words: [trb.0[2], trb.0[3]],
+            });
+            if trb.trb_type() == TRB_TYPE_STOP_ENDPOINT
+                && (trb.0[3] >> 16) & 0x1F == DCI_INTERRUPT_IN
+            {
+                self.record_interrupt_stop(dma, result.slot_id);
+            }
+            if trb.trb_type() == TRB_TYPE_ADDRESS_DEVICE {
+                let slot = trb.slot_id();
+                self.record_input_context(dma, trb.parameter() & !0xF, slot, trace::INPUT_CONTEXT);
+            } else if trb.trb_type() == TRB_TYPE_CONFIGURE_ENDPOINT {
+                let slot = trb.slot_id();
+                self.record_input_context(
+                    dma,
+                    trb.parameter() & !0xF,
+                    slot,
+                    trace::CONFIGURE_CONTEXT,
+                );
+            }
+            // A command that (re)arms the interrupt pipe opens a new report session: the first
+            // delivery after it goes into the log again ([`trace::INTERRUPT_REPORT`]). A Reset
+            // Endpoint opens one too: it leaves the dequeue where the halt stopped it, and the
+            // doorbell after it runs the same TD to a different event. HCRST and the board reset
+            // need no clearing here: they leave no slot, so a delivery can only follow a
+            // Configure Endpoint of this list.
+            if result.code == CC_SUCCESS
+                && matches!(
+                    trb.trb_type(),
+                    TRB_TYPE_CONFIGURE_ENDPOINT
+                        | TRB_TYPE_RESET_ENDPOINT
+                        | TRB_TYPE_STOP_ENDPOINT
+                        | TRB_TYPE_SET_TR_DEQUEUE_POINTER
+                )
+            {
+                // Slot ID 0 is not a slot: it must not fold into slot 1.
+                if let Some(slot_id) = result.slot_id.checked_sub(1)
+                    && (slot_id as usize) < MAX_SLOTS
+                {
+                    self.interrupt_report_reported[slot_id as usize] = false;
+                }
+            }
             self.hw.cmd_ptr = address.wrapping_add(TRB_BYTES);
             if let Some(event) = result.transfer_event {
                 self.post_event(dma, event);
@@ -953,7 +1082,9 @@ impl XhciState {
     }
 
     /// Tells each device whether its Interrupt IN endpoint is in use: a Configured slot on its
-    /// port with the endpoint Running (or Halted: a report waits for the recovery).
+    /// port with the endpoint Running, Halted (a report waits for the recovery) or Stopped (the
+    /// driver paused the pipe to cancel a read it had given up on, and will ring the doorbell
+    /// again or tear the slot down — the reports queued meanwhile are kept).
     fn sync_endpoint_activity(&mut self) {
         for port in 0..MAX_PORTS {
             let active = self.hw.slots.iter().any(|slot| {
@@ -961,7 +1092,7 @@ impl XhciState {
                     && slot.state == SlotState::Configured
                     && matches!(
                         slot.interrupt_in.state,
-                        EndpointState::Running | EndpointState::Halted
+                        EndpointState::Running | EndpointState::Halted | EndpointState::Stopped
                     )
             });
             if active != self.endpoint_active[port] {
@@ -974,8 +1105,27 @@ impl XhciState {
 
     /// Publishes [`XhciHandle::hid_endpoints_configured`]: after everything that can change it
     /// (endpoint sync, port reset, HCRST, board reset).
-    fn publish_hid_ready(&self) {
-        let ready = self.devices.0.iter().any(|device| device.reporting());
+    fn publish_hid_ready(&mut self) {
+        let reporting = self
+            .devices
+            .0
+            .iter()
+            .position(|device| device.reporting())
+            .map_or(0, |port| port as u16 + 1);
+        let ready = reporting != 0;
+        if ready != self.signals.hid_ready.load(Ordering::Acquire) {
+            let ns = self.now_ns();
+            self.trace.record(XhciTraceEvent {
+                ns,
+                what: trace::HID_READY,
+                slot: 0,
+                port: reporting,
+                code: 0,
+                ready,
+                at: 0,
+                words: [0; 2],
+            });
+        }
         self.signals.hid_ready.store(ready, Ordering::Release);
     }
 
@@ -1122,11 +1272,23 @@ impl XhciState {
                         dcs: endpoint.dcs,
                     })
                 }
-                Ok(Scan::Empty | Scan::Incomplete) => {
+                Ok(Scan::Empty) => {
+                    self.record_ring(index, dci, trace::RING_EMPTY, endpoint.dequeue, [0; 2]);
+                    if dci == DCI_INTERRUPT_IN {
+                        self.record_interrupt_ring(dma, &endpoint, index + 1);
+                    }
+                    self.hw.slots[index].pending &= !bit;
+                    return;
+                }
+                Ok(Scan::Incomplete) => {
+                    self.record_ring(index, dci, trace::TD_INCOMPLETE, endpoint.dequeue, [0; 2]);
                     self.hw.slots[index].pending &= !bit;
                     return;
                 }
                 Ok(Scan::Invalid(located)) => {
+                    let words = [located.trb.0[2], located.trb.0[3]];
+                    self.record_ring(index, dci, trace::TRB_INVALID, located.address, words);
+                    self.record_ring_sides(dma, index, dci, located.address);
                     if !self.reserve_events(dma, 1) {
                         return;
                     }
@@ -1157,19 +1319,227 @@ impl XhciState {
                     if !self.reserve_events(dma, td.event_bound()) {
                         return;
                     }
+                    let control = (td.kind() == TdKind::Control).then(|| {
+                        (
+                            transfers::control_name(&td),
+                            self.now_ns(),
+                            self.signals.hid_ready.load(Ordering::Acquire),
+                        )
+                    });
                     let device = &mut *self.devices.0[port];
-                    match td.kind() {
+                    let execution = match td.kind() {
                         TdKind::Control => transfers::execute_control(dma, &td, device, usable),
                         TdKind::InterruptIn => {
                             transfers::execute_interrupt(dma, &td, device, usable)
                         }
+                    };
+                    // A control request says what the driver asked next (and whether it stalled):
+                    // without it a device that stops being ready has no visible cause.
+                    if let Some((what, ns, ready)) = control {
+                        let code = execution.events.first().map_or(0, |event| event.code);
+                        self.trace.record(XhciTraceEvent {
+                            ns,
+                            what,
+                            slot: slot_id as u8,
+                            port: (port + 1) as u16,
+                            code,
+                            ready,
+                            at: execution.events.first().map_or(0, |event| event.address),
+                            words: [0; 2],
+                        });
+                        // The shape of the TD and the events it planned: a driver that waits for
+                        // an event no TRB asks for waits five seconds and resets the port.
+                        self.trace.record(XhciTraceEvent {
+                            ns: self.now_ns(),
+                            what: trace::CONTROL_TRANSFER,
+                            slot: slot_id as u8,
+                            port: (port + 1) as u16,
+                            // The events it planned: how many and the completion code of each,
+                            // eight bits apiece.
+                            code: Self::planned_events_code(&execution.events),
+                            ready,
+                            at: 0,
+                            words: td.shape(),
+                        });
                     }
+                    // The first executed Interrupt IN TD of a slot since its last pipe command
+                    // (Configure Endpoint, Reset Endpoint, Stop Endpoint, Set TR Dequeue
+                    // Pointer): an executed TD is otherwise silent in the log, and whether a
+                    // pipe delivered a report at all — and with which events — decides between
+                    // "the driver waited for nothing" and "the event did not satisfy it".
+                    if td.kind() == TdKind::InterruptIn && !self.interrupt_report_reported[index] {
+                        self.interrupt_report_reported[index] = true;
+                        self.trace.record(XhciTraceEvent {
+                            ns: self.now_ns(),
+                            what: trace::INTERRUPT_REPORT,
+                            slot: slot_id as u8,
+                            port: (port + 1) as u16,
+                            code: Self::planned_events_code(&execution.events),
+                            ready: self.signals.hid_ready.load(Ordering::Acquire),
+                            at: execution.events.first().map_or(0, |event| event.address),
+                            words: td.shape(),
+                        });
+                    }
+                    execution
                 }
             };
             if !self.finish_transfer(dma, index, dci, &execution) {
                 return;
             }
         }
+    }
+
+    /// Records the Input Context of the first Address Device of the run, twelve 16-byte records
+    /// from the pointer: the slot and endpoint contexts a driver filled are what the model read
+    /// its ring from, and a report that shows only the ring cannot tell a wrong ring from a wrong
+    /// pointer into it. `what` tells the command (`usbxhci` configures its Interrupt IN endpoint
+    /// separately, and that Context is the one its ring came from).
+    fn record_input_context(
+        &mut self,
+        dma: &mut dyn GuestDma,
+        input: u64,
+        slot: u32,
+        what: &'static str,
+    ) {
+        // Every Configure Endpoint gets its Context recorded: the first of a slot may be a
+        // "no change" command with an all-zero Context, and the ring the model keeps is the one
+        // of the last one that added the endpoint.
+        if what != trace::CONFIGURE_CONTEXT
+            && std::mem::replace(&mut self.input_context_reported, true)
+        {
+            return;
+        }
+        // The Input Context: Input Control (0), Slot (32), Endpoint Contexts from 64 on, one per
+        // DCI: the Interrupt IN endpoint of DCI 3 is at 128, so eight records never show it.
+        let mut raw = [0u8; 16 * 12];
+        if dma.read(input, &mut raw).is_err() {
+            return;
+        }
+        let ns = self.now_ns();
+        let ready = self.signals.hid_ready.load(Ordering::Acquire);
+        for (chunk, record) in raw.chunks_exact(16).enumerate() {
+            let trb = Trb::from_bytes(record.try_into().expect("16 bytes"));
+            self.trace.record(XhciTraceEvent {
+                ns,
+                what,
+                slot: slot as u8,
+                port: 0,
+                code: 0,
+                ready,
+                at: input + (chunk * 16) as u64,
+                words: [trb.0[2], trb.0[3]],
+            });
+        }
+    }
+
+    /// Records the TRB an Interrupt IN Stop Endpoint stopped at, next to the second Transfer
+    /// Event the command posts: a TD the driver cancelled is in the ring the model never read.
+    fn record_interrupt_stop(&mut self, dma: &mut dyn GuestDma, slot_id: u32) {
+        // Slot ID 0 is not a slot: it must not fold into slot 1. The record keeps the 1-based
+        // Slot ID, like every other record.
+        let Some(index) = slot_id
+            .checked_sub(1)
+            .filter(|index| (*index as usize) < MAX_SLOTS)
+        else {
+            return;
+        };
+        let Some(endpoint) = self.hw.slots[index as usize].endpoint(DCI_INTERRUPT_IN) else {
+            return;
+        };
+        let mut raw = [0u8; 16];
+        let trb = match dma.read(endpoint.dequeue, &mut raw) {
+            Ok(()) => Trb::from_bytes(&raw),
+            Err(_) => Trb([0; 4]),
+        };
+        self.trace.record(XhciTraceEvent {
+            ns: self.now_ns(),
+            what: trace::INTERRUPT_STOP,
+            slot: (index + 1) as u8,
+            port: 0,
+            code: u32::from(endpoint.dcs),
+            ready: self.signals.hid_ready.load(Ordering::Acquire),
+            at: endpoint.dequeue,
+            words: [trb.0[2], trb.0[3]],
+        });
+    }
+
+    /// Records the first Interrupt IN ring scan of the run: the TRB at the endpoint's dequeue
+    /// pointer and its cycle bit next to the DCS the model expects there. A driver that has not
+    /// queued its TD yet leaves zeros; a TD at another pointer or with the other cycle bit looks
+    /// the same in the report without this.
+    fn record_interrupt_ring(&mut self, dma: &mut dyn GuestDma, endpoint: &Endpoint, slot: usize) {
+        let once = &mut self.interrupt_ring_reported[slot - 1];
+        if std::mem::replace(once, true) {
+            return;
+        }
+        let mut raw = [0u8; 16];
+        let trb = match dma.read(endpoint.dequeue, &mut raw) {
+            Ok(()) => Trb::from_bytes(&raw),
+            Err(_) => Trb([0; 4]),
+        };
+        self.trace.record(XhciTraceEvent {
+            ns: self.now_ns(),
+            what: trace::INTERRUPT_RING,
+            slot: slot as u8,
+            port: 0,
+            code: u32::from(endpoint.dcs) | (u32::from(trb.cycle()) << 1),
+            ready: self.signals.hid_ready.load(Ordering::Acquire),
+            at: endpoint.dequeue,
+            words: [trb.0[2], trb.0[3]],
+        });
+    }
+
+    /// Records the TRBs on both sides of a dequeue pointer: a record of the TRB at the pointer
+    /// alone does not say whether the driver queued its TD there or at a neighbouring TRB. Only the
+    /// first rejected TRB of the run gets the window: a driver that leaves its ring empty (the
+    /// firmware after every TD) would otherwise spend the bound of the log on empty rings.
+    fn record_ring_sides(&mut self, dma: &mut dyn GuestDma, index: usize, dci: u32, at: u64) {
+        if std::mem::replace(&mut self.ring_window_reported, true) {
+            return;
+        }
+        let step = TRB_BYTES as i64;
+        let sides = [
+            (-3 * step, trace::TRB_BEFORE_THREE),
+            (-2 * step, trace::TRB_BEFORE_TWO),
+            (-step, trace::TRB_BEFORE),
+            (step, trace::TRB_AFTER),
+            (2 * step, trace::TRB_AFTER_TWO),
+            (3 * step, trace::TRB_AFTER_THREE),
+        ];
+        for (offset, what) in sides {
+            let address = at.wrapping_add_signed(offset);
+            let mut raw = [0u8; 16];
+            let words = match dma.read(address, &mut raw) {
+                Ok(()) => {
+                    let trb = Trb::from_bytes(&raw);
+                    [trb.0[2], trb.0[3]]
+                }
+                Err(_) => [0; 2],
+            };
+            self.record_ring(index, dci, what, address, words);
+        }
+    }
+
+    /// Records what the transfer ring of an endpoint showed to `service` when it ran no TD: a
+    /// driver whose TD the model rejects, or whose ring it does not see, is otherwise silent.
+    fn record_ring(
+        &mut self,
+        index: usize,
+        dci: u32,
+        what: &'static str,
+        at: u64,
+        words: [u32; 2],
+    ) {
+        self.trace.record(XhciTraceEvent {
+            ns: self.now_ns(),
+            what,
+            slot: (index + 1) as u8,
+            port: 0,
+            code: dci,
+            ready: self.signals.hid_ready.load(Ordering::Acquire),
+            at,
+            words,
+        });
     }
 
     /// Posts the events of an executed TD and moves the endpoint. Returns `true` when the next TD
@@ -1187,9 +1557,10 @@ impl XhciState {
             code,
             remaining,
             block_interrupt,
+            event_data,
         } in &execution.events
         {
-            let event = transfer_event(*address, *code, *remaining, slot_id, dci);
+            let event = transfer_event(*address, *code, *remaining, slot_id, dci, *event_data);
             self.post_event_with(dma, event, !block_interrupt);
             if self.hw.hse {
                 return false;
@@ -1548,6 +1919,16 @@ impl XhciHandle {
             bar0: state.pci.memory_bar0_address(),
             ram_accesses: state.ram_accesses,
         }
+    }
+
+    /// The observed changes of the controller, oldest first (at most [`TRACE_CAPACITY`]).
+    pub fn trace(&self) -> Vec<XhciTraceEvent> {
+        lock(&self.state).trace.events()
+    }
+
+    /// Records the log dropped for its bound; a run that needs more says so.
+    pub fn trace_dropped(&self) -> u64 {
+        lock(&self.state).trace.dropped()
     }
 
     /// The cause of the last Host System Error, if any since creation.

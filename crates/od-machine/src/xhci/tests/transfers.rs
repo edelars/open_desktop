@@ -19,6 +19,8 @@ pub(super) const BEI: u32 = 1 << 9;
 pub(super) const IDT: u32 = 1 << 6;
 
 pub(super) const EP0_RING: u64 = 0x7_0000;
+/// The 64-bit value `usbxhci` writes in an Event Data TRB: the event it generates carries it.
+pub(super) const MARKER: u64 = 0xC_0000;
 pub(super) const INTERRUPT_RING: u64 = 0x7_1000;
 pub(super) const BUF: u64 = 0x9_0000;
 pub(super) const BUF2: u64 = 0xA_0000;
@@ -179,6 +181,17 @@ pub(super) fn status_trb(dir_in: bool, flags: u32) -> [u32; 4] {
     [0, 0, 0, (4 << 10) | (u32::from(dir_in) << 16) | flags | 1]
 }
 
+/// An Event Data TRB (a TD marker) with the 64-bit value the driver wrote in it: the event it
+/// generates carries that value, not the address of the marker.
+pub(super) fn event_data_trb(parameter: u64, flags: u32) -> [u32; 4] {
+    [
+        parameter as u32,
+        (parameter >> 32) as u32,
+        0,
+        (7 << 10) | flags | 1,
+    ]
+}
+
 /// GET_DESCRIPTOR(device) of `length` bytes: setup (TRT IN).
 pub(super) fn get_descriptor(length: u16, flags: u32) -> [u32; 4] {
     setup_trb(0x80, 6, 0x0100, 0, length, 3, flags)
@@ -264,15 +277,10 @@ pub(super) fn addressed_with_ring(port: u32, ep0_ring: u64) -> Fixture {
     })
 }
 
-/// Like [`addressed`]; `attach` puts the device behind the port (the scripted one is passed in).
-pub(super) fn addressed_with(
-    port: u32,
-    ep0_ring: u64,
-    attach: impl FnOnce(&XhciHandle, &TestDevice),
-) -> Fixture {
-    let mut rig = running_rig();
-    let device = TestDevice::default();
-    attach(&rig.xhci, &device);
+/// The device on `port` behind the rig: the port reset, Enable Slot, the slot addressed (BSR = 0)
+/// with its EP0 ring at `ep0_ring`. Used by [`addressed_with`] and after a HCRST, when the
+/// driver re-enumerates a controller reset.
+pub(super) fn address_a_device(rig: &mut Rig, port: u32, ep0_ring: u64) -> u32 {
     rig.set_dword(portsc(u64::from(port)), PORTSC_PR);
     rig.advance_ns(XHCI_USB_PORT_RESET_NS);
     rig.set_dword(portsc(u64::from(port)), PORTSC_PRC);
@@ -282,13 +290,26 @@ pub(super) fn addressed_with(
     rig.mem_write(output(slot), &vec![0u8; 0x1000]);
     rig.mem_write(DCBAA + 8 * u64::from(slot), &output(slot).to_le_bytes());
     write_input(
-        &mut rig,
+        rig,
         0b11,
         slot_ctx(port, 1),
         ep_ctx(4, 64, ep0_ring, 0),
         [0; 8],
     );
     rig.command_ok(pointer_command(TRB_TYPE_ADDRESS_DEVICE, INPUT, slot, 0));
+    slot
+}
+
+/// Like [`addressed`]; `attach` puts the device behind the port (the scripted one is passed in).
+pub(super) fn addressed_with(
+    port: u32,
+    ep0_ring: u64,
+    attach: impl FnOnce(&XhciHandle, &TestDevice),
+) -> Fixture {
+    let mut rig = running_rig();
+    let device = TestDevice::default();
+    attach(&rig.xhci, &device);
+    let slot = address_a_device(&mut rig, port, ep0_ring);
     Fixture { rig, device, slot }
 }
 
@@ -770,6 +791,55 @@ fn an_interrupt_in_chain_short_report_reports_the_remainder_of_the_short_trb() {
     );
 }
 
+/// The interrupt TD `usbxhci` queues for a HID device: a chained Normal TRB at the end of the
+/// report, followed by an Event Data TRB with IOC — the way it ends a control TD.
+#[test]
+fn an_interrupt_in_td_ends_at_an_event_data_trb_with_its_report() {
+    let mut f = configured(1);
+    f.device.report(&[0x1F; 8]);
+    f.rig.put_ring(
+        INTERRUPT_RING,
+        &[normal_trb(BUF, 8, CH), event_data_trb(MARKER, IOC)],
+    );
+    f.ring(EP3);
+    let events = f.rig.transfer_events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].parameter, MARKER);
+    assert_eq!(events[0].code, CC_SUCCESS);
+    assert_eq!(events[0].length(), 8, "the bytes the report moved");
+    assert!(events[0].event_data());
+    assert_eq!(f.rig.mem_read(BUF, 8), vec![0x1F; 8]);
+    assert_eq!(f.state(EP3), EndpointState::Running);
+}
+
+/// Two Event Data TRBs behind one interrupt report: the first reports the bytes the TD moved,
+/// the second the bytes moved since it (none), as the control TD's markers do (EDTLA).
+#[test]
+fn interrupt_in_markers_report_the_bytes_moved_since_the_previous_marker() {
+    let mut f = configured(1);
+    f.device.report(&[0x1F; 8]);
+    f.rig.put_ring(
+        INTERRUPT_RING,
+        &[
+            normal_trb(BUF, 8, CH),
+            event_data_trb(MARKER, IOC),
+            event_data_trb(MARKER + 8, IOC),
+        ],
+    );
+    f.ring(EP3);
+    let events = f.rig.transfer_events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].parameter, MARKER);
+    assert_eq!(events[0].length(), 8, "the first marker took the report");
+    assert_eq!(events[1].parameter, MARKER + 8);
+    assert_eq!(
+        events[1].length(),
+        0,
+        "the second moved nothing since the first"
+    );
+    assert_eq!(f.state(EP3), EndpointState::Running);
+}
+
 #[test]
 fn an_interrupt_in_nak_needs_no_room_in_the_event_ring() {
     let mut f = configured(1);
@@ -1136,18 +1206,190 @@ fn a_ring_that_does_not_start_with_a_setup_stage_is_a_trb_error() {
 }
 
 #[test]
-fn event_data_and_transfer_no_op_trbs_are_a_trb_error() {
-    // Types 7 and 8 are v1 deviations (contract section 8).
+fn a_transfer_no_op_trb_is_a_trb_error() {
+    // Type 8 is a v1 deviation (contract section 8); type 7 is an Event Data marker of the TD.
     let trb = |kind: u32| [0, 0, 0, (kind << 10) | 1];
-    expect_control_trb_error(&[trb(7)], 0);
     expect_control_trb_error(&[trb(8)], 0);
-    expect_control_trb_error(&[get_descriptor(18, 0), trb(7)], 1);
     expect_control_trb_error(&[get_descriptor(18, 0), trb(8)], 1);
 }
 
+/// The TD shape the Windows driver `usbxhci` posts: the Data Stage chains into an Event Data TRB,
+/// which reports its own Transfer Event, and the Status Stage follows (the run that measured it:
+/// `docs/KNOWN_ISSUES.md`, ISSUE-808).
 #[test]
-fn a_chained_status_stage_is_a_trb_error() {
-    expect_control_trb_error(&[set_configuration(0), status_trb(true, CH)], 1);
+fn an_event_data_trb_closes_the_data_stage_with_its_own_event() {
+    let mut f = addressed(1);
+    f.device.respond(ControlResponse::Data(device_bytes()));
+    f.rig.put_ring(
+        EP0_RING,
+        &[
+            get_descriptor(18, 0),
+            data_trb(BUF, 18, true, CH),
+            event_data_trb(MARKER, IOC),
+            status_trb(false, CH),
+            event_data_trb(MARKER + 8, IOC),
+        ],
+    );
+    f.ring(EP0);
+    let events = f.rig.transfer_events();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.parameter)
+            .collect::<Vec<u64>>(),
+        vec![MARKER, MARKER + 8],
+        "the value of the marker, not its address: {events:?}"
+    );
+    // The chained Data Stage asks for no event of its own: the driver learns that the data went
+    // out from the marker's event, which carries the bytes the TD moved, and the Status Stage
+    // ends the TD.
+    assert!(events.iter().all(|event| event.event_data()));
+    assert!(events.iter().all(|event| event.code == CC_SUCCESS));
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.length())
+            .collect::<Vec<u32>>(),
+        vec![18, 0],
+        "the bytes of the Data Stage, then the bytes since the previous marker"
+    );
+    assert_eq!(
+        f.rig.mem_read(BUF, 18),
+        device_bytes(),
+        "the data is written"
+    );
+    assert_eq!(f.state(EP0), EndpointState::Running);
+    let context = f.rig.out_ep_context(f.slot, EP0);
+    assert_eq!(
+        context[2],
+        (EP0_RING + 80) as u32 | 1,
+        "the dequeue pointer is behind the TD, past the TD end marker"
+    );
+}
+
+/// The LED report the HID driver sends after `configure_endpoint`: a one-byte OUT Data Stage
+/// whose data is inside the TRB (IDT), chained into the Status Stage.
+#[test]
+fn a_chained_data_stage_with_immediate_data_writes_the_bytes_of_the_trb() {
+    let mut f = addressed(1);
+    f.device.respond(ControlResponse::Ack);
+    let data = [0x02, 0, 1, (3 << 10) | CH | IDT | 1];
+    f.rig.put_ring(
+        EP0_RING,
+        &[
+            setup_trb(0x21, 9, 0x0200, 0, 1, 2, 0),
+            data,
+            status_trb(false, IOC),
+        ],
+    );
+    f.ring(EP0);
+    let requests = f.device.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].0[1], 9, "SET_REPORT");
+    assert_eq!(requests[0].1, vec![0x02], "the LED report of the TRB");
+    assert_eq!(f.rig.transfer_events().len(), 1, "the Status Stage");
+    assert_eq!(f.state(EP0), EndpointState::Running);
+}
+
+/// Immediate data is OUT data only: an IN Data Stage with IDT is a TRB Error.
+#[test]
+fn a_data_stage_with_immediate_data_in_is_a_trb_error() {
+    let data = [0, 0, 1, (3 << 10) | IDT | (1 << 16) | 1];
+    expect_control_trb_error(&[get_descriptor(1, 0), data, status_trb(false, 0)], 1);
+}
+
+/// Immediate data of more than 8 bytes is a TRB Error (xHCI table 6-34).
+#[test]
+fn a_data_stage_with_immediate_data_of_more_than_8_bytes_is_a_trb_error() {
+    let data = [0, 0, 9, (3 << 10) | CH | IDT | 1];
+    expect_control_trb_error(
+        &[
+            setup_trb(0x21, 9, 0x0200, 0, 9, 2, 0),
+            data,
+            status_trb(false, 0),
+        ],
+        1,
+    );
+}
+
+#[test]
+fn an_event_data_trb_before_the_setup_stage_is_a_marker_of_the_td() {
+    let mut f = addressed(1);
+    f.device.respond(ControlResponse::Data(device_bytes()));
+    f.rig.put_ring(
+        EP0_RING,
+        &[
+            event_data_trb(MARKER, IOC),
+            get_descriptor(18, 0),
+            data_trb(BUF, 18, true, IOC),
+            status_trb(false, IOC),
+        ],
+    );
+    f.ring(EP0);
+    let events = f.rig.transfer_events();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.parameter)
+            .collect::<Vec<u64>>(),
+        vec![MARKER, EP0_RING + 32, EP0_RING + 48],
+        "the marker, the data stage and the status: {events:?}"
+    );
+    assert!(events[0].event_data(), "the marker's event: {events:?}");
+    assert_eq!(
+        events[0].length(),
+        0,
+        "nothing has moved before the first stage"
+    );
+    assert_eq!(f.rig.mem_read(BUF, 18), device_bytes());
+}
+
+/// The descriptor read the Windows driver opens a device with: the driver asks for 64 bytes and
+/// the device answers the 18 of the device descriptor. Every marker behind the short Data Stage
+/// reports the short packet, the first one with the bytes received and the marker of the TD end
+/// with the bytes since the previous marker, which is what completes the transfer (PAE = 1).
+#[test]
+fn an_event_data_trb_behind_a_short_data_stage_reports_the_bytes_it_received() {
+    let mut f = addressed(1);
+    f.device.respond(ControlResponse::Data(device_bytes()));
+    f.rig.put_ring(
+        EP0_RING,
+        &[
+            get_descriptor(64, 0),
+            data_trb(BUF, 64, true, CH),
+            event_data_trb(MARKER, IOC),
+            status_trb(false, CH),
+            event_data_trb(MARKER + 8, IOC),
+        ],
+    );
+    f.ring(EP0);
+    let events = f.rig.transfer_events();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.parameter)
+            .collect::<Vec<u64>>(),
+        vec![MARKER, MARKER + 8],
+        "{events:?}"
+    );
+    assert!(events.iter().all(|event| event.code == CC_SHORT_PACKET));
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.length())
+            .collect::<Vec<u32>>(),
+        vec![18, 0],
+        "the bytes the device answered, then the bytes since the previous marker"
+    );
+    assert!(events.iter().all(|event| event.event_data()));
+    assert_eq!(f.rig.mem_read(BUF, 18), device_bytes());
+    assert_eq!(f.state(EP0), EndpointState::Running);
+    let context = f.rig.out_ep_context(f.slot, EP0);
+    assert_eq!(
+        context[2],
+        (EP0_RING + 80) as u32 | 1,
+        "a short packet ends the TD too"
+    );
 }
 
 #[test]
@@ -1155,18 +1397,6 @@ fn a_status_stage_with_an_interrupter_target_is_a_trb_error() {
     let mut status = status_trb(true, 0);
     status[2] |= 1 << 22;
     expect_control_trb_error(&[set_configuration(0), status], 1);
-}
-
-#[test]
-fn a_data_stage_chain_with_a_non_normal_trb_is_a_trb_error() {
-    expect_control_trb_error(
-        &[
-            get_descriptor(18, 0),
-            data_trb(BUF, 8, true, CH),
-            status_trb(false, 0),
-        ],
-        2,
-    );
 }
 
 #[test]
@@ -1463,6 +1693,94 @@ fn interrupt_in_report_of_the_pointer_fits_a_six_byte_trb() {
     );
 }
 
+/// The first Interrupt IN TD of a slot since its last pipe command goes into the log — a report
+/// the pipe delivers, with the events it planned; a stopped pipe and a stalled one open new
+/// sessions, each recorded with its first delivery (`ready` and `words` travel with the record:
+/// the readiness the model published and the shape of the TD). The TD is the shape `usbxhci`
+/// queues: a chained Normal TRB and an Event Data TRB.
+#[test]
+fn the_trace_records_the_first_interrupt_report_since_the_last_pipe_command() {
+    let mut f = configured(1);
+    f.rig.put_ring(
+        INTERRUPT_RING,
+        &[
+            normal_trb(BUF, 8, CH),
+            event_data_trb(MARKER, IOC),
+            normal_trb(BUF + 0x100, 8, CH),
+            event_data_trb(MARKER + 0x10, IOC),
+            normal_trb(BUF + 0x200, 8, CH),
+            event_data_trb(MARKER + 0x20, IOC),
+            normal_trb(BUF + 0x300, 8, CH),
+            event_data_trb(MARKER + 0x30, IOC),
+        ],
+    );
+    f.ring(EP3);
+    let reports = |rig: &mut Rig| -> Vec<XhciTraceEvent> {
+        rig.xhci
+            .trace()
+            .into_iter()
+            .filter(|event| event.what == "interrupt_report")
+            .collect()
+    };
+    assert!(reports(&mut f.rig).is_empty(), "nothing delivered yet");
+    f.device.report(&[1; 8]);
+    f.rig.service();
+    let records = reports(&mut f.rig);
+    assert_eq!(records.len(), 1, "the first delivery is recorded");
+    assert_eq!(records[0].slot, f.slot as u8);
+    assert_eq!(records[0].port, 1);
+    assert_eq!(records[0].code, 1 | CC_SUCCESS << 8, "one event, Success");
+    assert_eq!(records[0].at, MARKER, "the parameter of its Event Data TRB");
+    assert_eq!(records[0].words, [0, (1 << 10) | CH | 1], "no Status Stage");
+    f.device.report(&[2; 8]);
+    f.rig.service();
+    assert_eq!(
+        reports(&mut f.rig).len(),
+        1,
+        "the same pipe is not recorded again"
+    );
+    f.rig.events();
+    // The driver stops the pipe and resumes it: the next report of the new session is recorded,
+    // and the stop is logged with the 1-based Slot ID like every other record.
+    f.rig.stop_endpoint(f.slot, EP3);
+    let stops: Vec<XhciTraceEvent> = f
+        .rig
+        .xhci
+        .trace()
+        .into_iter()
+        .filter(|event| event.what == "interrupt_stop")
+        .collect();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(
+        stops[0].slot, f.slot as u8,
+        "the 1-based Slot ID, not an index"
+    );
+    f.device.report(&[3; 8]);
+    f.ring(EP3);
+    f.rig.service();
+    let records = reports(&mut f.rig);
+    assert_eq!(records.len(), 2, "the resumed session is recorded again");
+    assert_eq!(records[1].at, MARKER + 0x20);
+    assert_eq!(records[1].ready, f.rig.xhci.hid_endpoints_configured());
+    assert_eq!(f.rig.mem_read(BUF + 0x200, 8), vec![3; 8]);
+    f.rig.events();
+    // A stall opens a session of its own (the driver stops and re-arms first, as it does): its
+    // event is a Stall at the TRB, and the log says so.
+    f.device.with(|s| s.halted = true);
+    f.rig.stop_endpoint(f.slot, EP3);
+    f.ring(EP3);
+    f.rig.service();
+    let records = reports(&mut f.rig);
+    assert_eq!(records.len(), 3, "the stalled session is recorded");
+    assert_eq!(records[2].code, 1 | CC_STALL_ERROR << 8, "one event, Stall");
+    assert_eq!(
+        records[2].at,
+        INTERRUPT_RING + 0x60,
+        "the Normal TRB of the stalled TD"
+    );
+    assert_eq!(f.state(EP3), EndpointState::Halted);
+}
+
 #[test]
 fn interrupt_in_report_fills_a_chain_in_order() {
     let mut f = configured(1);
@@ -1683,4 +2001,90 @@ fn a_report_longer_than_announced_is_a_babble_error() {
     f.ring(EP3);
     assert_eq!(f.rig.transfer_events()[0].code, CC_BABBLE_DETECTED_ERROR);
     assert_eq!(f.state(EP3), EndpointState::Halted);
+}
+
+/// A Reset Endpoint alone opens a new report session: after it the doorbell re-runs the TD the
+/// halt left in the ring, and that delivery is in the log again (no Set TR Dequeue Pointer, the
+/// dequeue is where the halt left it).
+#[test]
+fn a_reset_endpoint_opens_the_interrupt_report_session() {
+    let mut f = configured(1);
+    f.rig.put_ring(INTERRUPT_RING, &[normal_trb(BUF, 8, IOC)]);
+    f.ring(EP3);
+    f.device.with(|s| s.halted = true);
+    f.device.report(&[1; 8]);
+    f.rig.service();
+    let reports = |rig: &mut Rig| -> Vec<XhciTraceEvent> {
+        rig.xhci
+            .trace()
+            .into_iter()
+            .filter(|event| event.what == "interrupt_report")
+            .collect()
+    };
+    let records = reports(&mut f.rig);
+    assert_eq!(records.len(), 1, "the stall of the session is recorded");
+    assert_eq!(records[0].code, 1 | CC_STALL_ERROR << 8);
+    f.rig.events();
+    f.rig
+        .command_ok(endpoint_command(TRB_TYPE_RESET_ENDPOINT, f.slot, EP3));
+    // The doorbell re-runs the stalled TD: a new session, and the log has it.
+    f.ring(EP3);
+    f.rig.service();
+    let records = reports(&mut f.rig);
+    assert_eq!(
+        records.len(),
+        2,
+        "the session after Reset Endpoint is a new one"
+    );
+    assert_eq!(records[1].at, INTERRUPT_RING, "the stalled TD again");
+    assert_eq!(records[1].code, 1 | CC_STALL_ERROR << 8);
+}
+
+/// The driver re-enumerates after a HCRST: its Configure Endpoint opens a new report session,
+/// and the first delivery of the re-enumerated pipe is in the log again.
+#[test]
+fn reenumeration_after_hcrst_opens_the_interrupt_report_session() {
+    let mut f = configured(1);
+    f.rig.put_ring(
+        INTERRUPT_RING,
+        &[normal_trb(BUF, 8, CH), event_data_trb(MARKER, IOC)],
+    );
+    f.ring(EP3);
+    f.device.report(&[1; 8]);
+    f.rig.service();
+    let reports = |rig: &mut Rig| -> Vec<XhciTraceEvent> {
+        rig.xhci
+            .trace()
+            .into_iter()
+            .filter(|event| event.what == "interrupt_report")
+            .collect()
+    };
+    assert_eq!(reports(&mut f.rig).len(), 1);
+    f.rig.events();
+    // HCRST itself touches no sessions (no slot, no delivery can follow); the Configure
+    // Endpoint of the re-enumeration reopens the session. The log keeps the record of before
+    // the reset, so the test pins the same controller through the reset.
+    f.rig.set_dword(USBCMD, HCRST);
+    f.rig.service();
+    // The driver re-enumerates as after any controller reset: rings programmed again, then the
+    // port reset, slot addressed, the interrupt endpoint configured, the read TD ringed.
+    f.rig.start_with(8);
+    let slot = address_a_device(&mut f.rig, 1, EP0_RING);
+    let mut f = Fixture {
+        rig: f.rig,
+        device: f.device,
+        slot,
+    };
+    let mut f = add_interrupt_endpoint(f, 1);
+    f.rig.put_ring(
+        INTERRUPT_RING,
+        &[normal_trb(BUF2, 8, CH), event_data_trb(MARKER + 0x40, IOC)],
+    );
+    f.ring(EP3);
+    f.device.report(&[2; 8]);
+    f.rig.service();
+    let records = reports(&mut f.rig);
+    assert_eq!(records.len(), 2, "the session after HCRST is a new one");
+    assert_eq!(records[1].slot, slot as u8);
+    assert_eq!(records[1].at, MARKER + 0x40);
 }

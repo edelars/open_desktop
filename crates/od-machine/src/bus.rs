@@ -2032,6 +2032,19 @@ impl MachineBus {
         }
     }
 
+    /// Consume the dirty mark for framebuffer `screen` (0 or 1). Guest framebuffer stores set it
+    /// after writing pixel memory; the frame channel swaps it before copying so concurrent stores
+    /// remain marked for the next sample.
+    pub fn take_framebuffer_dirty(&self, screen: u32) -> Option<bool> {
+        let slots = self.display_bar_slots?;
+        let slot = match screen {
+            0 => slots.framebuffer_region,
+            1 => slots.secondary_framebuffer_region?,
+            _ => return None,
+        };
+        self.memory.take_framebuffer_dirty_slot(slot)
+    }
+
     /// Rebuilds the display's complete BAR decode at an exclusive instruction boundary. `bar1`
     /// has a 64 MiB aperture, though only its first 36 MiB has framebuffer backing. Invalid or
     /// conflicting addresses are committed as disabled decodes, removing every old GPA alias.
@@ -2421,8 +2434,8 @@ impl MachineBus {
                         source,
                     })
             }
-            // Pixel writes never reach the committed-write callback: nothing
-            // depends on framebuffer bytes (no fetch, no page tables).
+            // Pixel writes never reach the RAM committed-write callback. PhysicalMemory marks
+            // the framebuffer dirty separately so host scanout also sees direct GOP stores.
             MemoryRegionKind::Framebuffer => {
                 write_ram(&mut self.memory, address, width, value, |_| {})
                     .map_err(BusAccessError::Memory)
@@ -3225,6 +3238,24 @@ mod tests {
         )
         .unwrap();
         (bus, handle)
+    }
+
+    #[test]
+    fn guest_framebuffer_store_is_reported_to_host_scanout_without_a_doorbell() {
+        use crate::display_device::DISPLAY_FRAMEBUFFER_BASE;
+        let (mut bus, display) = display_bus();
+        let generation = display.frame_generation();
+        bus.write_physical(
+            GuestPhysicalAddress::new(DISPLAY_FRAMEBUFFER_BASE),
+            AccessWidth::Dword,
+            0x0011_2233,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(display.frame_generation(), generation);
+        assert_eq!(bus.take_framebuffer_dirty(0), Some(true));
+        assert_eq!(bus.take_framebuffer_dirty(0), Some(false));
+        assert_eq!(bus.take_framebuffer_dirty(1), None);
     }
 
     fn display_bus_with_mmio_collision() -> (

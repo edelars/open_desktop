@@ -48,6 +48,7 @@ struct LookInput {
     frame_bytes: u64,
     board_epoch: u64,
     generation: u64,
+    framebuffer_generation: u64,
 }
 
 /// The action a look asks for ([`FrameChannel::classify`]).
@@ -118,6 +119,7 @@ struct Key {
     active: bool,
     epoch: u64,
     generation: u64,
+    framebuffer_generation: u64,
 }
 
 pub struct FrameChannel {
@@ -132,6 +134,7 @@ pub struct FrameChannel {
     skip_every: u32,
     skip_left: u32,
     generation: u64,
+    framebuffer_generation: u64,
     current_slot: usize,
     last_key: Option<Key>,
     board: u64,
@@ -242,6 +245,7 @@ impl FrameChannel {
             skip_every: 0,
             skip_left: 0,
             generation: 0,
+            framebuffer_generation: 0,
             current_slot: 0,
             last_key: None,
             board: 0,
@@ -326,9 +330,13 @@ impl FrameChannel {
         let mode = display.current_mode();
         let board_epoch = display.mode_change_count();
         let generation = display.frame_generation();
+        let has_frame = display.has_current_frame();
+        if mode.is_active() && has_frame && bus.take_framebuffer_dirty(0).unwrap_or(false) {
+            self.framebuffer_generation = self.framebuffer_generation.saturating_add(1);
+        }
         let input = LookInput {
             active: mode.is_active(),
-            has_frame: display.has_current_frame(),
+            has_frame,
             format: mode.format,
             frame_bytes: if mode.is_active() {
                 mode.frame_bytes()
@@ -337,6 +345,7 @@ impl FrameChannel {
             },
             board_epoch,
             generation,
+            framebuffer_generation: self.framebuffer_generation,
         };
         match self.classify(&input) {
             Look::Nothing => {}
@@ -367,6 +376,7 @@ impl FrameChannel {
                         active: true,
                         epoch: meta.mode_change_count,
                         generation: meta.board_generation,
+                        framebuffer_generation: self.framebuffer_generation,
                     });
                 }
             }
@@ -398,6 +408,7 @@ impl FrameChannel {
                 active: true,
                 epoch: input.board_epoch,
                 generation: input.generation,
+                framebuffer_generation: input.framebuffer_generation,
             };
             if self.last_key == Some(key) {
                 return Look::Unchanged;
@@ -420,6 +431,7 @@ impl FrameChannel {
                 active: false,
                 epoch: input.board_epoch,
                 generation: 0,
+                framebuffer_generation: 0,
             };
             if self.last_key == Some(key) {
                 return Look::Unchanged;
@@ -818,6 +830,7 @@ mod tests {
             frame_bytes: width * height * 4,
             board_epoch: 1,
             generation: 1,
+            framebuffer_generation: 0,
         };
         assert_eq!(reader.oversize(), 0);
         // The path `look` takes: the decision, then its effect (the display itself needs a board).
@@ -849,6 +862,41 @@ mod tests {
             channel.classify(&idle),
             Look::Nothing,
             "no frame was ever published"
+        );
+    }
+
+    #[test]
+    fn direct_framebuffer_write_invalidates_an_unchanged_doorbell_key() {
+        let (mut channel, _) = object(PAGE as u64 * 8);
+        let input = LookInput {
+            active: true,
+            has_frame: true,
+            format: DISPLAY_FORMAT_BGRX8888,
+            frame_bytes: 64 * 64 * 4,
+            board_epoch: 1,
+            generation: 1,
+            framebuffer_generation: 0,
+        };
+        assert_eq!(
+            channel.classify(&input),
+            Look::PublishFrame { bytes: 16384 }
+        );
+        channel.last_key = Some(Key {
+            board: channel.board,
+            active: true,
+            epoch: input.board_epoch,
+            generation: input.generation,
+            framebuffer_generation: input.framebuffer_generation,
+        });
+        assert_eq!(channel.classify(&input), Look::Unchanged);
+        let changed = LookInput {
+            framebuffer_generation: 1,
+            ..input
+        };
+        assert_eq!(
+            channel.classify(&changed),
+            Look::PublishFrame { bytes: 16384 },
+            "a direct GOP framebuffer write invalidates an unchanged doorbell key"
         );
     }
 

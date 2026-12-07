@@ -661,9 +661,9 @@ at 10,000 rounds each, passed in the full `od-machine --lib` rerun. The post-inj
 `work/s7-32/smp/m1c-checks/test-machine-post-injections.txt`. The earlier full
 rerun passed 2,953/2,953 in 124.01 seconds (`test-machine-rerun.txt`). Final
 retained-c7 verification passed `cargo test -p od-machine --lib --offline`:
-2,969 passed, 0 failed, 24 ignored in 117.43 seconds ([log](../../work/s7-32/smp/m1c-checks/final-test-machine.txt)).
+2,969 passed, 0 failed, 24 ignored in 117.43 seconds (log in local artifact `work/s7-32/smp/m1c-checks/final-test-machine.txt`, absent from this checkout).
 `cargo check --workspace --all-targets --offline` also exited 0
-([log](../../work/s7-32/smp/m1c-checks/final-cargo-check.txt)); format, layout,
+(log in local artifact `work/s7-32/smp/m1c-checks/final-cargo-check.txt`, absent from this checkout); format, layout,
 and diff checks exited 0. This is the latest full-library result. The earlier 20,000-round
 MP/SB review remains the independently reviewed narrow slice; it does not imply
 that the expanded body received that same test-specific review. These host tests
@@ -1154,9 +1154,7 @@ reviewed instrumentation diff; runner SHA-256 is
 `e013b0c5829ee7e576d295629eb300c65c44bb58fa36c42f17727a38303643dd`. Both
 profiles ran as an ordinary user with verified `nice = -5`. The N=1 workload
 used Windows ROM minor 16; N=2 used the distinct M1b i10 ROM minor 17. Their
-wall times are not comparable. Inputs and raw evidence are under
-[`work/s7-32/jit/j2/base/`](../../work/s7-32/jit/j2/base/), summarized in
-[`profile-summary.md`](../../work/s7-32/jit/j2/base/profile-summary.md).
+wall times are not comparable. Inputs and raw evidence were kept in the local directory `work/s7-32/jit/j2/base/`, which is absent from this checkout. The profile summary (`work/s7-32/jit/j2/base/profile-summary.md`) is also a local artifact absent from the checkout.
 
 N=1 W120 completed in 525.393 s with profiling and samples enabled, exit
 `budget_exhausted`: 119,996,596,710 retired instructions plus 3,403,290 HLT
@@ -1177,9 +1175,7 @@ N=2 TurboStats. An earlier N=2 loader rejection (`handoff_minor_max=16`) ended
 in 0.007 s before guest execution and is not profiling evidence. Interleaved
 SlowProfile wall gaps include peer-vCPU work, so they do not establish
 exclusive per-vCPU costs. Neither profile establishes a J2 speedup or that
-J2-0's full W120 gate passed. The exact evidence and limits are in
-[`profile-summary.md`](../../work/s7-32/jit/j2/base/profile-summary.md) and
-[`diagnostics.md`](../../work/s7-32/jit/j2/base/diagnostics.md).
+J2-0's full W120 gate passed. The exact evidence and limits are recorded in local artifacts `work/s7-32/jit/j2/base/profile-summary.md` and `work/s7-32/jit/j2/base/diagnostics.md`; both are absent from this checkout.
 
 ## 6. Evidence and failure handling
 

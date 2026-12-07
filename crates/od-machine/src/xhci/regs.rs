@@ -10,8 +10,9 @@ pub(super) const CAPLENGTH: u32 = 0x20;
 pub(super) const HCIVERSION: u32 = 0x0100;
 /// MaxSlots 8, MaxIntrs 1, MaxPorts 2.
 pub(super) const HCSPARAMS1: u32 = 0x0200_0108;
-/// AC64, CSZ = 0, xECP = 0x800 dwords (offset 0x2000).
-pub(super) const HCCPARAMS1: u32 = 0x0800_0001;
+/// AC64, PAE = 1 (every Event Data TRB behind a Short Packet reports, xHCI 4.10.1.1.1),
+/// CSZ = 0, xECP = 0x800 dwords (offset 0x2000).
+pub(super) const HCCPARAMS1: u32 = 0x0800_0101;
 pub(super) const DBOFF: u32 = 0x800;
 pub(super) const RTSOFF: u32 = 0x1000;
 /// Capability registers occupy `0x00..0x20` and are the only ones readable in bytes and words.

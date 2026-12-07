@@ -5901,7 +5901,7 @@ J2-0 W120 gate не пройден. ROM N=1 и N=2 различаются (minor
 эксклюзивной стоимости. Доли host samples являются профилем, не production
 timing и не доказательством ускорения. Счётчики и результаты приведены в
 [SMP testing](../testing/SMP.md#j2-0-m1c-diagnostic-profile), полный контекст
-и ограничения — в [`profile-summary.md`](../../work/s7-32/jit/j2/base/profile-summary.md).
+и ограничения собраны в локальной сводке `work/s7-32/jit/j2/base/profile-summary.md`, отсутствующей в этом checkout.
 Выбор J2a lookup позднее подтверждён локальными A/B измерениями; прямой
 M1b gate остаётся открытым (ISSUE-687). Подробности — [отчёт](../reports/S7-32-J2A-LOOKUP.md).
 

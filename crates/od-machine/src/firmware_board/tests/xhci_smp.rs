@@ -1061,10 +1061,11 @@ fn a_quantum_presents_a_level_a_peer_already_served() {
     }
 }
 
-/// Stop Endpoint ends the driver's readiness, and the doorbell that restarts the endpoint
-/// restores it (the endpoint is Running again, the device configured).
+/// Stop Endpoint pauses the pipe without ending the driver's readiness (it cancels a read it
+/// gave up on and resumes the pipe with the doorbell), and the doorbell that restarts the
+/// endpoint keeps it (the endpoint is Running again, the device configured).
 #[test]
-fn hid_endpoints_configured_comes_back_after_stop_endpoint_and_a_doorbell() {
+fn hid_endpoints_configured_survives_stop_endpoint_and_the_doorbell() {
     let (mut board, mut driver) = started();
     let slot = driver.address_device(&mut board, 1);
     driver.enable_interrupt_in(
@@ -1079,8 +1080,8 @@ fn hid_endpoints_configured_comes_back_after_stop_endpoint_and_a_doorbell() {
     // Stop Endpoint, DCI 3 (command type 15).
     driver.command(&mut board, [0, 0, 0, (15 << 10) | (3 << 16) | (slot << 24)]);
     assert!(
-        !xhci.hid_endpoints_configured(),
-        "a stopped endpoint is not ready"
+        xhci.hid_endpoints_configured(),
+        "a stopped pipe is paused, not gone"
     );
     // The driver rings the endpoint again.
     write(&mut board, bar(0x800 + 4 * u64::from(slot)), 3);

@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use crate::AccessWidth;
 use crate::ram_storage::RamStorage;
@@ -333,6 +333,10 @@ struct Region {
     /// translated through). A committed write to a page with any bit is logged
     /// (`PhysicalMemory::take_code_watch_hits`).
     code_watch: Vec<std::sync::atomic::AtomicU8>,
+    /// Guest writes to a device framebuffer can come from firmware such as GOP, which does not
+    /// ring our display device's frame doorbell. A Turbo TLB/JIT pointer must not bypass this bit;
+    /// the frame channel consumes it between guest quanta.
+    framebuffer_dirty: AtomicBool,
 }
 
 /// The granule of `PhysicalMemory::decode_hint`.
@@ -627,6 +631,7 @@ impl PhysicalMemory {
                 backing,
                 page_generations,
                 code_watch,
+                framebuffer_dirty: AtomicBool::new(false),
             });
         }
         let mut decode_order = regions
@@ -741,7 +746,8 @@ impl PhysicalMemory {
     /// page generation would overflow, run `write` on the storage, raise the generation of every
     /// touched page (S6-30b: one `fetch_add(1, Release)` per page, after the data), and only then
     /// call `committed_write` once with the written range. A rejected write changes nothing and
-    /// notifies nothing; a `Framebuffer` write has no generations and no callback. The RAM
+    /// notifies nothing; a `Framebuffer` write has no RAM code generations or callback but marks
+    /// its display-dirty flag. The RAM
     /// bytes are reached only through `&self` and atomic accesses (S6-30c: there is no `&mut`
     /// path to them any more).
     ///
@@ -785,12 +791,17 @@ impl PhysicalMemory {
             return Err(MemoryAccessError::ReadOnlyRegion(region.spec.kind));
         }
         if region.spec.kind == MemoryRegionKind::Framebuffer {
-            // Device-owned pixel memory: no page generations, no callback.
+            // Device-owned pixel memory has no code-page generations or RAM callback. Record
+            // committed writes separately so the host can notice direct GOP framebuffer updates.
             let backing = region
                 .backing
                 .as_ref()
                 .ok_or(MemoryAccessError::ReadOnlyRegion(region.spec.kind))?;
-            return Ok(op(backing, offset).0);
+            let (result, wrote) = op(backing, offset);
+            if wrote {
+                region.framebuffer_dirty.store(true, Ordering::Release);
+            }
+            return Ok(result);
         }
         let first_page = address.get() >> 12;
         let last_page = ((u128::from(address.get()) + u128::from(len) - 1) >> 12) as u64;
@@ -913,6 +924,12 @@ impl PhysicalMemory {
             .ok_or(MemoryAccessError::UnreadableRegion(region.spec.kind))?;
         by_mode!(self.mode, order => backing.copy_out(0, output, order));
         Ok(())
+    }
+
+    pub(crate) fn take_framebuffer_dirty_slot(&self, slot: usize) -> Option<bool> {
+        let region = self.regions.get(slot)?;
+        (region.spec.kind == MemoryRegionKind::Framebuffer)
+            .then(|| region.framebuffer_dirty.swap(false, Ordering::AcqRel))
     }
 
     /// S6-25, S6-31: compare-and-replace of one 8-byte value, the single backend operation under
@@ -1316,7 +1333,7 @@ impl PhysicalMemory {
         )
     }
 
-    /// The turbo engine: the host address of the plain-RAM 4 KiB page holding `address`.
+    /// The turbo engine: the host address of a RAM or framebuffer 4 KiB page holding `address`.
     pub(crate) fn ram_page_host_ptr(&self, address: GuestPhysicalAddress) -> Option<*mut u8> {
         let base = GuestPhysicalAddress(address.0 & !0xfff);
         let (index, offset) = self.locate_index(base, 0x1000).ok()?;
@@ -2681,6 +2698,11 @@ mod tests {
             )
             .unwrap();
         assert!(commits.is_empty());
+        let fb_slot = memory
+            .region_slot(range(FB_START, 0x4000), MemoryRegionKind::Framebuffer)
+            .unwrap();
+        assert_eq!(memory.take_framebuffer_dirty_slot(fb_slot), Some(true));
+        assert_eq!(memory.take_framebuffer_dirty_slot(fb_slot), Some(false));
         assert_eq!(
             memory.load_u32(GuestPhysicalAddress::new(FB_START + 0x3ffc)),
             Ok(0x0403_0201)
@@ -2714,6 +2736,23 @@ mod tests {
         assert_eq!(
             memory.read_framebuffer_bytes(GuestPhysicalAddress::new(0x1000), &mut out),
             Err(MemoryAccessError::UnreadableRegion(MemoryRegionKind::Ram))
+        );
+    }
+
+    #[test]
+    fn framebuffer_reads_may_use_turbo_pointer_but_writes_must_be_observed() {
+        const FB_START: u64 = 0x10_0000;
+        let memory = memory(&[
+            (0x1000, 0x1000, MemoryRegionKind::Ram),
+            (FB_START, 0x1000, MemoryRegionKind::Framebuffer),
+        ]);
+        let framebuffer = GuestPhysicalAddress::new(FB_START);
+        assert!(memory.ram_page_host_ptr(framebuffer).is_some());
+        assert!(memory.ram_only_page_host_ptr(framebuffer).is_none());
+        assert!(
+            memory
+                .ram_only_page_host_ptr(GuestPhysicalAddress::new(0x1000))
+                .is_some()
         );
     }
 

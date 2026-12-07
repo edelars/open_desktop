@@ -2453,7 +2453,16 @@ impl<'a> XhciWatch<'a> {
         }
     }
 
-    fn report(&self, last: &od_machine::XhciSnapshot) -> Value {
+    /// The report of the controller: its final registers, the diagnostic of the scheduled input, and
+    /// the observed changes of the run ([`od_machine::XhciTraceEvent`]) — the command ring, the port
+    /// resets, the controller resets and every transition of `hid_endpoints_configured`, which is what
+    /// a run that drops every key press has to be explained from.
+    fn report(
+        &self,
+        last: &od_machine::XhciSnapshot,
+        trace: &[od_machine::XhciTraceEvent],
+        trace_dropped: u64,
+    ) -> Value {
         let mut report = json!({
             "keys_total": if self.scheduled.is_empty() { self.keys.len() } else { self.scheduled.len() },
             "keys_injected": self.injected,
@@ -2471,6 +2480,18 @@ impl<'a> XhciWatch<'a> {
                 "bar0": format!("0x{:016x}", last.bar0),
                 "ram_accesses": last.ram_accesses,
             },
+            "events": trace.iter().map(|event| json!({
+                "ns": event.ns,
+                "what": event.what,
+                "slot": event.slot,
+                "port": event.port,
+                "code": format!("0x{:08x}", event.code),
+                "ready": event.ready,
+                "at": format!("0x{:016x}", event.at),
+                "words": event.words.map(|word| format!("0x{:08x}", word)),
+            })).collect::<Vec<_>>(),
+            "events_dropped": trace_dropped,
+            "events_capacity": od_machine::TRACE_CAPACITY,
         });
         if !self.scheduled.is_empty() {
             // The diagnostic samples only at input edges, so it cannot establish
@@ -3113,7 +3134,8 @@ fn boot(
             if !diagnostics.scheduled_xhci.is_empty()
                 && let Some(handle) = &xhci
             {
-                value["xhci"] = watch.report(&handle.snapshot());
+                value["xhci"] =
+                    watch.report(&handle.snapshot(), &handle.trace(), handle.trace_dropped());
             }
             // The machine stays as the failed run left it; the diagnostics only read it.
             if let Some(journal) = &mut diagnostics.journal {
@@ -3310,7 +3332,7 @@ fn boot(
         }
     }
     if let Some(handle) = &xhci {
-        result["xhci"] = watch.report(&handle.snapshot());
+        result["xhci"] = watch.report(&handle.snapshot(), &handle.trace(), handle.trace_dropped());
     }
     if let Some(unified_run) = unified_run {
         result["cpu_loop"] = json!("unified");
@@ -4697,9 +4719,31 @@ mod tests {
         assert!(!handle.wakeup_pending());
         assert_eq!(watch.refused, 0);
         assert_eq!(
-            watch.report(&handle.snapshot())["scheduled_input"]["guest_delivery"],
+            watch.report(&handle.snapshot(), &handle.trace(), handle.trace_dropped())["scheduled_input"]
+                ["guest_delivery"],
             "not_observed"
         );
+    }
+
+    #[test]
+    fn the_xhci_report_carries_the_observed_changes_of_the_controller() {
+        let watch = XhciWatch::new(&[]);
+        let snapshot = od_machine::XhciSnapshot {
+            usbcmd: 4,
+            usbsts: 9,
+            crcr: 0,
+            dcbaap: 0x1037d6000,
+            iman: 2,
+            erstba: 0,
+            pci_command: 0x400,
+            bar0: 0,
+            ram_accesses: 379,
+        };
+        let report = watch.report(&snapshot, &[], 0);
+        assert_eq!(report["events"], json!([]));
+        assert_eq!(report["events_dropped"], 0);
+        assert_eq!(report["events_capacity"], od_machine::TRACE_CAPACITY);
+        assert_eq!(report["final"]["usbcmd"], "0x00000004");
     }
 
     #[cfg(feature = "s8-20-nvme-fixture")]
