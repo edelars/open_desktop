@@ -44,6 +44,8 @@ docker rm "$id"
 python3 tools/build/make_debian_bench.py
 ```
 
+`--manifest-only` пересобирает `manifest.json` из уже готовых артефактов, не запуская контейнер.
+
 Что делает скрипт:
 
 1. Один раз распаковывает ISO в `work/debian-bench/iso-tree/` (`bsdtar`).

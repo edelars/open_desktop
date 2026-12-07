@@ -201,12 +201,52 @@ def extract_iso(iso: Path) -> None:
     marker.write_text(digest + "\n")
 
 
+def write_manifest(out: Path, iso: Path, geekbench_dir: Path, builder: str) -> dict:
+    """The provenance of one build: inputs, package versions and artifact hashes."""
+    packages = dict(
+        line.split(" ", 1)
+        for line in (out / "packages.txt").read_text().splitlines()
+        if " " in line
+    )
+    artifacts = {
+        name: sha256_file(out / name) for name in ("vmlinuz", "initrd.img", "rootfs.raw")
+    }
+    manifest = {
+        "source_iso": {"path": str(iso), "sha256": sha256_file(iso)},
+        "builder": {
+            "image": builder,
+            "mke2fs": (out / "builder.txt").read_text().strip(),
+        },
+        "geekbench": {
+            "source_image": GEEKBENCH_SOURCE,
+            "version": "6.3.0",
+            "geekbench6_sha256": sha256_file(geekbench_dir / "geekbench6"),
+            "x86_64_sha256": sha256_file(geekbench_dir / "geekbench_x86_64"),
+            "avx2_sha256": sha256_file(geekbench_dir / "geekbench_avx2"),
+            "plar_sha256": sha256_file(geekbench_dir / "geekbench.plar"),
+            "workload_sha256": sha256_file(geekbench_dir / "geekbench-workload.plar"),
+        },
+        "packages": {
+            name: packages.get(name)
+            for name in ("linux-image-amd64", "fio", "initramfs-tools", "libc6")
+        },
+        "artifacts": artifacts,
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--iso", type=Path, default=DEFAULT_ISO)
     parser.add_argument("--geekbench-dir", type=Path, default=GEEKBENCH)
     parser.add_argument("--out", type=Path, default=OUT)
     parser.add_argument("--builder", default=BUILDER_IMAGE)
+    parser.add_argument(
+        "--manifest-only",
+        action="store_true",
+        help="rewrite manifest.json from the existing artifacts (no build)",
+    )
     args = parser.parse_args(argv)
 
     if not args.iso.is_file():
@@ -225,9 +265,17 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if shutil.which("docker") is None:
+    if shutil.which("docker") is None and not args.manifest_only:
         print("docker is not on PATH", file=sys.stderr)
         return 2
+    if args.manifest_only:
+        print(
+            json.dumps(
+                write_manifest(args.out, args.iso, args.geekbench_dir, args.builder),
+                indent=2,
+            )
+        )
+        return 0
 
     extract_iso(args.iso)
     BUILD.mkdir(parents=True, exist_ok=True)
@@ -245,37 +293,7 @@ def main(argv: list[str] | None = None) -> int:
         ]
     )
 
-    packages = dict(
-        line.split(" ", 1)
-        for line in (args.out / "packages.txt").read_text().splitlines()
-        if " " in line
-    )
-    artifacts = {}
-    for line in (args.out / "sha256.txt").read_text().splitlines():
-        digest, _, path = line.partition("  ")
-        artifacts[Path(path).name] = digest
-    manifest = {
-        "source_iso": {"path": str(args.iso), "sha256": sha256_file(args.iso)},
-        "builder": {
-            "image": args.builder,
-            "mke2fs": (args.out / "builder.txt").read_text().strip(),
-        },
-        "geekbench": {
-            "source_image": GEEKBENCH_SOURCE,
-            "version": "6.3.0",
-            "geekbench6_sha256": sha256_file(args.geekbench_dir / "geekbench6"),
-            "x86_64_sha256": sha256_file(args.geekbench_dir / "geekbench_x86_64"),
-            "avx2_sha256": sha256_file(args.geekbench_dir / "geekbench_avx2"),
-            "plar_sha256": sha256_file(args.geekbench_dir / "geekbench.plar"),
-            "workload_sha256": sha256_file(args.geekbench_dir / "geekbench-workload.plar"),
-        },
-        "packages": {
-            name: packages.get(name)
-            for name in ("linux-image-amd64", "fio", "initramfs-tools", "libc6")
-        },
-        "artifacts": artifacts,
-    }
-    (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    manifest = write_manifest(args.out, args.iso, args.geekbench_dir, args.builder)
     print(json.dumps(manifest, indent=2))
     return 0
 
