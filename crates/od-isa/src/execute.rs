@@ -50221,7 +50221,17 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::Jump { .. } => {
             instruction.opcode.map == OpcodeMap::Primary
                 && (instruction.prefixes == Prefixes::default()
-                    || is_neutral_rex_direct_jump(&instruction))
+                    || is_neutral_rex_direct_jump(&instruction)
+                    // S4-38L7af for the direct near JMP: a lone CS/DS/ES/SS override selects
+                    // no operand and is a no-op in 64-bit mode. Only the observed E9 form is
+                    // admitted; the short JMP and Jcc keep their refusal until a guest needs them.
+                    || (instruction.opcode.byte == 0xe9
+                        && matches!(instruction.prefixes.segment, Some(0x26 | 0x2e | 0x36 | 0x3e))
+                        && instruction.prefixes
+                            == (Prefixes {
+                                segment: instruction.prefixes.segment,
+                                ..Prefixes::default()
+                            })))
         }
         // BSF/BSR. S4-38L4g: the decoder also yields BSF for `F3 0F BC` (REP ignored, no
         // BMI1 in the profile); that REP form executes only inside the CPL0 profile set.
@@ -88819,6 +88829,66 @@ mod tests {
             );
             assert_eq!(state.rip, target);
             assert_eq!(state.gpr[Register::Rsp as usize], 0x1008);
+        }
+    }
+
+    #[test]
+    fn cs_ds_es_ss_jmp_rel32_executes_like_the_unprefixed_jump() {
+        // S4-38L7af's rule for the direct near JMP: `[26|2E|36|3E] E9 cd` is `E9 cd` - the
+        // override selects no operand and is a no-op in 64-bit mode.
+        for prefix in [0x2eu8, 0x3e, 0x26, 0x36] {
+            let code = [prefix, 0xe9, 0x46, 0x84, 0x7a, 0xfe];
+            let target = 0x1006u64
+                .wrapping_add_signed(i64::from(i32::from_le_bytes([0x46, 0x84, 0x7a, 0xfe])));
+            let mut start = LongModeState::default();
+            start.rip = 0x1000;
+            start.rflags = crate::CF | crate::ZF | 2;
+
+            let mut state = start.clone();
+            let mut memory = Memory::at(&code, 0x1000);
+            assert_eq!(
+                step(&mut state, &mut memory, AccessContext::default()),
+                Ok(StepOutcome::Branched),
+                "{prefix:#x}"
+            );
+            assert_eq!(state.rip, target);
+            assert_eq!(state.rflags, start.rflags);
+
+            // Another prefix, or a REX after it, keeps the refusal.
+            for code in [
+                &[prefix, 0x40, 0xe9, 0x00, 0x00, 0x00, 0x00][..],
+                &[0x66, prefix, 0xe9, 0x00, 0x00, 0x00, 0x00][..],
+            ] {
+                let mut state = start.clone();
+                let mut memory = Memory::at(code, 0x1000);
+                assert_eq!(
+                    step(&mut state, &mut memory, AccessContext::default()),
+                    Ok(StepOutcome::Unsupported { opcode: 0xe9 }),
+                    "{code:02x?}"
+                );
+            }
+        }
+
+        // A non-canonical target is #GP(0) before RIP changes, as for the unprefixed form.
+        let base = 0x0000_7fff_ffff_f000u64;
+        for code in [
+            &[0x2e, 0xe9, 0x00, 0x10, 0x00, 0x00][..],
+            &[0xe9, 0x00, 0x10, 0x00, 0x00][..],
+        ] {
+            let mut state = LongModeState::default();
+            state.rip = base;
+            let before = state.clone();
+            let mut memory = Memory::at(code, base);
+            assert_eq!(
+                step(&mut state, &mut memory, AccessContext::default()),
+                Ok(StepOutcome::Fault(ArchitecturalFault {
+                    vector: 13,
+                    error_code: Some(0),
+                    linear_address: None,
+                })),
+                "{code:02x?}"
+            );
+            assert_eq!(state, before, "{code:02x?}");
         }
     }
 
