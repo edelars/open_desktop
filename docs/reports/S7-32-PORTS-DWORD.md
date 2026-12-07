@@ -66,9 +66,13 @@ dword-порты `IN EAX, DX` (`ED`) и `OUT DX, EAX` (`EF`); прототип �
 скорости не подтверждён: профиль W20 даёт этим формам до 1,4 % времени хоста (0,12 с
 из 9,86 с), стенд не разрешает меньше ±3 %, а на K3200 этих форм нет. По правилу
 «предпочитать более простое без подтверждённой пользы» код возвращён к `190a96b`
-(коммит о снятии), коммиты прототипа остаются в истории. Вместе с этапом остаётся
-исправление [ISSUE-833](../KNOWN_ISSUES.md#issue-833): `--turbo-profile` падал на
-первом же портовом выходе (`runs_by_exit: [u64; 7]` при индексах 7 и 8); массив
+(`git checkout 190a96b -- crates/`). Прототип не коммитился: в отличие от IRETQ
+(`33ed662`, `fef9bf1`), дифф этапа 12 снят вместе с незакоммиченной работой и в
+истории его нет; дифф сохранён вне Git — `work/ports-dword/prototype.patch`
+(374 строки, `git apply` на `190a96b` проходит), чтобы повторить сценарий по новому
+профилю. Вместе с этапом остаётся исправление
+[ISSUE-833](../KNOWN_ISSUES.md#issue-833): `--turbo-profile` падал на первом же
+портовом выходе (`runs_by_exit: [u64; 7]` при индексах 7 и 8); массив
 расширен до 9, в отчёт добавлены `port-io` и `port-boundary`, тест
 `turbo::profile::tests::port_exits_are_counted_by_the_profile`.
 
@@ -83,7 +87,8 @@ target/release/od-runner boot-firmware --image work/cpu-core-perf/inputs/firmwar
 ```
 
 Сырые записи — `work/cpu-core-perf/{profile-base,profile-dword}.*`,
-`ab-w20-times.json` и `{dword-base-k3200,dword-k3200}-*`, в Git не входят.
+`ab-w20-times.json` и `{dword-base-k3200,dword-k3200}-*`; дифф прототипа —
+`work/ports-dword/prototype.patch`; всё это в Git не входит.
 
 ## Ограничения и открытые вопросы
 
