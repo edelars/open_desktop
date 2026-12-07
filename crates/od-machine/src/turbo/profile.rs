@@ -269,7 +269,6 @@ impl SlowProfile {
             TurboExit::RevocationTimeout => 6,
             TurboExit::PortIo => 7,
             TurboExit::PortBoundary => 8,
-            TurboExit::IretqBoundary => 9,
         }] += 1;
         match slow {
             Some((rip, cpl, reason, instruction)) => {

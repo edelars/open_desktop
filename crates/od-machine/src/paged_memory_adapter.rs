@@ -3591,32 +3591,6 @@ fn run_cpl0_set_loop_impl<
                         ),
                     >(&mut port_access)
                 };
-                // REG-PIN stage 11: `IRETQ` of the CPL0 set through
-                // `od_isa::execute::iretq_cpl0_set` (`iretq_helper`).
-                let mut iretq = |state: *mut od_isa::LongModeState| -> i64 {
-                    // SAFETY: generated code passes the state of the run (its x19), which lives
-                    // for its whole duration.
-                    let state = unsafe { &mut *state };
-                    let mut memory = crate::turbo::SetStepRamMemory {
-                        ram,
-                        paging: &paging,
-                        context,
-                        instruction_rip: state.rip,
-                    };
-                    match od_isa::execute::iretq_cpl0_set(state, &mut memory, context) {
-                        Ok(true) => 0,
-                        Ok(false) | Err(_) => 1,
-                    }
-                };
-                // SAFETY (the transmute): lifetime only; the signature is the same `*mut`
-                // `LongModeState`, and `run` alone uses the closure, which lives until after
-                // it.
-                let iretq_ptr = unsafe {
-                    std::mem::transmute::<
-                        &mut dyn FnMut(*mut od_isa::LongModeState) -> i64,
-                        *mut (dyn FnMut(*mut od_isa::LongModeState) -> i64 + 'static),
-                    >(&mut iretq)
-                };
                 // SAFETY (the transmute): lifetime only; `run` alone uses the view, which lives
                 // until after it.
                 let mmio_ptr = unsafe {
@@ -3667,8 +3641,6 @@ fn run_cpl0_set_loop_impl<
                     fp_sse_declared: set.fp_sse_declared(),
                     mmio: Some(mmio_ptr),
                     port: Some(port_ptr),
-                    // REG-PIN stage 11: the IRETQ of the CPL0 set in Rust.
-                    iretq: Some(iretq_ptr),
                     // S7-32 J1c: the CR8 member's cell (the set loop always has a control policy,
                     // so the general step admits `MOV CR8` exactly when the cell is there).
                     cr8: set.cr8_tpr().map(|cell| cell as *const std::cell::Cell<u8>),
@@ -3820,14 +3792,6 @@ fn run_cpl0_set_loop_impl<
                     // instruction, and the delivery of a pending IRQ at this boundary is the
                     // loop's at the top of its next turn.
                     crate::turbo::TurboExit::PortBoundary => {
-                        if stop() || parallel_boundary.get() {
-                            break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
-                        }
-                        continue;
-                    }
-                    // REG-PIN stage 11: an IRETQ of the CPL0 set retired and generated code
-                    // left at the boundary after it: the loop polls its stop conditions there.
-                    crate::turbo::TurboExit::IretqBoundary => {
                         if stop() || parallel_boundary.get() {
                             break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
                         }

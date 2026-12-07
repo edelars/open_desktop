@@ -111,8 +111,6 @@ pub(crate) const EXIT_KICK: u64 = 8;
 /// boundary after the instruction belongs to the loop (as after an access to a device that is not
 /// quiet): the loop polls its stop conditions and the interrupt source there.
 pub(crate) const EXIT_PORT_BOUNDARY: u64 = 9;
-/// REG-PIN stage 11: an `IRETQ` retired and generated code left at the boundary after it.
-pub(crate) const EXIT_IRETQ_BOUNDARY: u64 = 10;
 
 /// Memory helper op bits.
 pub(crate) const OP_WRITE: u64 = 0x10;
@@ -456,8 +454,6 @@ pub(crate) struct TurboCtx {
     /// REG-PIN stage 10: the byte port forms (`IN AL, DX`, `OUT DX, AL`, `IN AL, imm8`,
     /// `OUT imm8, AL`) through the set loop's port view ([`port_helper`]).
     pub port_helper: usize, // 320
-    /// REG-PIN stage 11: `IRETQ` (`48 CF`) of the CPL0 set ([`iretq_helper`]).
-    pub iretq_helper: usize, // 328
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -493,7 +489,6 @@ pub(crate) const CTX_PCMPISTRI_HELPER: u32 = 296;
 pub(crate) const CTX_CROSS128_HELPER: u32 = 304;
 pub(crate) const CTX_PCMPISTRI_MEMORY_HELPER: u32 = 312;
 pub(crate) const CTX_PORT_HELPER: u32 = 320;
-pub(crate) const CTX_IRETQ_HELPER: u32 = 328;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -512,7 +507,6 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, scas_helper) == CTX_SCAS_HE
 const _: () =
     assert!(std::mem::offset_of!(TurboCtx, pcmpistri_helper) == CTX_PCMPISTRI_HELPER as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, port_helper) == CTX_PORT_HELPER as usize);
-const _: () = assert!(std::mem::offset_of!(TurboCtx, iretq_helper) == CTX_IRETQ_HELPER as usize);
 const _: () =
     assert!(std::mem::offset_of!(TurboCtx, cross128_helper) == CTX_CROSS128_HELPER as usize);
 const _: () = assert!(
@@ -651,10 +645,6 @@ pub(crate) struct RunEnv<'a> {
     /// is the low 16 bits.
     pub port:
         Option<*mut (dyn FnMut(u16, Option<u8>) -> Result<u8, crate::BusAccessError> + 'static)>,
-    /// REG-PIN stage 11: the `IRETQ` of the CPL0 set in Rust ([`iretq_helper`],
-    /// `od_isa::execute::iretq_cpl0_set`). `None`, or a status that is not 0: the run ends
-    /// before the instruction and the general step reports it.
-    pub iretq: Option<*mut (dyn FnMut(*mut LongModeState) -> i64 + 'static)>,
     /// S7-32: the MMIO dispatch of the set loop's step view (the windows and devices the general
     /// step reaches), for the `OP_MMIO` accesses.
     pub mmio: Option<*const (dyn crate::bus::SetStepMmio + 'static)>,
@@ -969,9 +959,6 @@ pub(crate) enum TurboExit {
     /// of the general step (a port view that keeps the byte of the board's UART holds the
     /// register, so the next byte waits for the loop's pump).
     PortBoundary,
-    /// REG-PIN stage 11: an `IRETQ` of the CPL0 set retired and generated code left at the
-    /// boundary after it (`EXIT_IRETQ_BOUNDARY`).
-    IretqBoundary,
     /// The scheduler stop byte was observed at a generated lookup boundary.
     Kick,
     /// A watch registration could not obtain peer revocation acknowledgements in time.
@@ -1492,7 +1479,6 @@ impl TurboEngine {
             cross128_helper: cross128_helper as *const () as usize,
             pcmpistri_memory_helper: pcmpistri_memory_helper as *const () as usize,
             port_helper: port_helper as *const () as usize,
-            iretq_helper: iretq_helper as *const () as usize,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -3477,10 +3463,6 @@ impl TurboEngine {
                                     exit = TurboExit::PortBoundary;
                                     break;
                                 }
-                                EXIT_IRETQ_BOUNDARY => {
-                                    exit = TurboExit::IretqBoundary;
-                                    break;
-                                }
                                 EXIT_KICK => {
                                     exit = TurboExit::Kick;
                                     break;
@@ -3517,10 +3499,6 @@ impl TurboEngine {
                 }
                 EXIT_PORT_BOUNDARY => {
                     exit = TurboExit::PortBoundary;
-                    break;
-                }
-                EXIT_IRETQ_BOUNDARY => {
-                    exit = TurboExit::IretqBoundary;
                     break;
                 }
                 EXIT_KICK => {
@@ -6502,145 +6480,6 @@ unsafe extern "C" fn port_helper(
     }
 }
 
-/// The RAM view of [`iretq_helper`]: the `GuestMemory` of `od_isa::execute::iretq_cpl0_set`
-/// over the run's RAM and the walker (`page_walk::access_long64_2m_ram`).
-pub(crate) struct SetStepRamMemory<'a> {
-    pub(crate) ram: &'a PhysicalMemory,
-    pub(crate) paging: &'a Long64ProbeConfig,
-    pub(crate) context: AccessContext,
-    pub(crate) instruction_rip: u64,
-}
-
-impl SetStepRamMemory<'_> {
-    fn access(
-        &mut self,
-        address: u64,
-        context: AccessContext,
-        operation: RamAccessOperation,
-    ) -> Result<u64, od_isa::MemoryError> {
-        let report = crate::page_walk::access_long64_2m_ram(
-            self.ram,
-            self.paging,
-            crate::page_walk::TrackedAccessRequest {
-                instruction_rip: self.instruction_rip,
-                address: GuestLinearAddress::new(address),
-                context,
-                operation,
-            },
-            |_| {},
-        );
-        match report.outcome {
-            Ok(crate::page_walk::TrackedAccessOutcome::Fetched(byte)) => Ok(u64::from(byte)),
-            Ok(crate::page_walk::TrackedAccessOutcome::Read(value)) => Ok(value),
-            Ok(crate::page_walk::TrackedAccessOutcome::Written) => Ok(0),
-            Err(error) => Err(od_isa::MemoryError::Backend(format!(
-                "the IRETQ RAM walk failed: {error:?}"
-            ))),
-            Ok(outcome) => Err(od_isa::MemoryError::Backend(format!(
-                "the IRETQ RAM walk returned {outcome:?}"
-            ))),
-        }
-    }
-}
-
-fn ram_width(length: usize) -> Option<crate::AccessWidth> {
-    match length {
-        1 => Some(crate::AccessWidth::Byte),
-        2 => Some(crate::AccessWidth::Word),
-        4 => Some(crate::AccessWidth::Dword),
-        8 => Some(crate::AccessWidth::Qword),
-        _ => None,
-    }
-}
-
-impl od_isa::GuestMemory for SetStepRamMemory<'_> {
-    fn fetch(&mut self, address: u64, context: AccessContext) -> Result<u8, od_isa::MemoryError> {
-        self.access(address, context, RamAccessOperation::Fetch)
-            .map(|value| value as u8)
-    }
-
-    fn read(
-        &mut self,
-        address: u64,
-        context: AccessContext,
-        destination: &mut [u8],
-    ) -> Result<(), od_isa::MemoryError> {
-        let mut at = 0;
-        while at < destination.len() {
-            let length = (destination.len() - at).min(8);
-            let width = ram_width(length).ok_or_else(|| {
-                od_isa::MemoryError::Backend("an IRETQ RAM read of 3 bytes".to_owned())
-            })?;
-            let value = self.access(
-                address.wrapping_add(at as u64),
-                context,
-                RamAccessOperation::Read { width },
-            )?;
-            destination[at..at + length].copy_from_slice(&value.to_le_bytes()[..length]);
-            at += length;
-        }
-        Ok(())
-    }
-
-    fn write(
-        &mut self,
-        address: u64,
-        context: AccessContext,
-        source: &[u8],
-    ) -> Result<(), od_isa::MemoryError> {
-        let mut at = 0;
-        while at < source.len() {
-            let length = (source.len() - at).min(8);
-            let width = ram_width(length).ok_or_else(|| {
-                od_isa::MemoryError::Backend("an IRETQ RAM write of 3 bytes".to_owned())
-            })?;
-            let mut bytes = [0u8; 8];
-            bytes[..length].copy_from_slice(&source[at..at + length]);
-            self.access(
-                address.wrapping_add(at as u64),
-                context,
-                RamAccessOperation::Write {
-                    width,
-                    value: u64::from_le_bytes(bytes),
-                },
-            )?;
-            at += length;
-        }
-        Ok(())
-    }
-
-    fn mfence(&mut self, _context: AccessContext) -> Result<(), od_isa::MemoryError> {
-        Ok(())
-    }
-}
-
-/// REG-PIN stage 11 (ADR-0023 C1): `IRETQ` (`48 CF`) of the CPL0 set in generated code, in
-/// Rust (`od_isa::execute::iretq_cpl0_set`). Status 0: a same-level return retired; the new
-/// RIP and RSP are in the state and the flags (NZCV, PF, AF) in the ctx. Status 1: nothing
-/// changed, so the run ends before the instruction and the general step reports it.
-unsafe extern "C" fn iretq_helper(ctx: *mut TurboCtx, state: *mut LongModeState) -> i64 {
-    // SAFETY: called only from generated code during `TurboEngine::run`.
-    let ctx = unsafe { &mut *ctx };
-    // SAFETY: the env of the run (`run_with_boundary` set it for its duration).
-    let env = unsafe { &mut *ctx.env };
-    // SAFETY: the state of the run (generated code passes its own x19).
-    let state = unsafe { &mut *state };
-    let Some(set) = env.iretq else { return 1 };
-    // SAFETY: the closure of the run, alive for its whole duration.
-    let status = unsafe { (*set)(state) };
-    if status != 0 {
-        return 1;
-    }
-    let rflags = state.rflags;
-    ctx.nzcv = ((rflags & SF != 0) as u64) << 31
-        | ((rflags & ZF != 0) as u64) << 30
-        | ((rflags & CF == 0) as u64) << 29
-        | ((rflags & OF != 0) as u64) << 28;
-    ctx.pf = if rflags & PF != 0 { 0 } else { 1 };
-    ctx.af = if rflags & AF != 0 { 0x10 } else { 0 };
-    0
-}
-
 /// The default of [`TurboEngine::poll_segment`]: `OD_TURBO_POLL_SEGMENT` (1: a poll after every instruction), 4096 by
 /// default; never below a block unless it is 1.
 fn poll_segment() -> i64 {
@@ -7343,7 +7182,6 @@ mod rep_helper_tests {
             fp_sse_declared: false,
             mmio: None,
             port: None,
-            iretq: None,
             cr8: None,
             native_stop,
             kick_peer: None,
@@ -7460,7 +7298,6 @@ mod rep_helper_tests {
             fp_sse_declared: false,
             mmio: None,
             port: None,
-            iretq: None,
             cr8: None,
             native_stop: None,
             kick_peer: None,
