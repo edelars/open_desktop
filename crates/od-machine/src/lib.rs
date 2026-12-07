@@ -622,9 +622,9 @@ pub use virtual_clock::{VirtualClock, VirtualClockError, VirtualClockHandle};
 
 pub use xhci::{
     ControlResponse, HidDevices, HidHandle, HseCause, InputEvent, InputQueueFull, InterruptStatus,
-    InvalidPort, UsbDevice, XHCI_INTX_GSI, XHCI_PCI_BAR_BASE, XHCI_PCI_BAR_BYTES, XHCI_PCI_SLOT,
-    XHCI_USB_PORT_RESET_NS, XhciConfig, XhciDevice, XhciHandle, XhciPciFunction, XhciServiceReport,
-    XhciSnapshot,
+    InvalidPort, TRACE_CAPACITY, UsbDevice, XHCI_INTX_GSI, XHCI_PCI_BAR_BASE, XHCI_PCI_BAR_BYTES,
+    XHCI_PCI_SLOT, XHCI_USB_PORT_RESET_NS, XhciConfig, XhciDevice, XhciHandle, XhciPciFunction,
+    XhciServiceReport, XhciSnapshot, XhciTraceEvent,
 };
 
 pub use agent_channel::{

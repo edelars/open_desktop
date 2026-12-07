@@ -486,12 +486,15 @@ fn stop_endpoint(env: &mut CommandEnv<'_>, trb: &Trb) -> Reply {
     Ok(CommandResult {
         code: CC_SUCCESS,
         slot_id,
+        // The transfer event of a stopped TD points to a TRB, not to the value of an Event Data
+        // TRB (the model does not keep the EDTLA of a TD that was not executed to its end).
         transfer_event: Some(transfer_event(
             endpoint.dequeue,
             code,
             remaining,
             slot_id,
             dci,
+            false,
         )),
     })
 }

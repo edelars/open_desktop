@@ -15,6 +15,7 @@ mod ring;
 mod slots;
 #[cfg(test)]
 mod tests;
+mod trace;
 mod transfers;
 mod trb;
 
@@ -24,6 +25,7 @@ pub use controller::{
 };
 pub use device::{ControlResponse, InputEvent, InputQueueFull, InterruptStatus, UsbDevice};
 pub use hid::HidHandle;
+pub use trace::{TRACE_CAPACITY, XhciTraceEvent};
 
 /// BAR0 of PCI function 00:05.0: 64-bit non-prefetchable memory, 16 KiB, programmed at board
 /// creation (contract section 2).

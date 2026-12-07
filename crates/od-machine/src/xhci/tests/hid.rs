@@ -3,9 +3,9 @@
 //! and every refusal of contract section 10 has its test.
 
 use super::transfers::{
-    BUF, BUF2, CH, EP0, EP0_RING, EP3, INTERRUPT_RING, IOC, TestDevice, add_interrupt_endpoint,
-    addressed_with, data_trb, endpoint_command, get_descriptor, normal_trb, set_configuration,
-    set_dequeue_command, setup_trb, status_trb,
+    BUF, BUF2, CH, EP0, EP0_RING, EP3, INPUT, INTERRUPT_RING, IOC, TestDevice,
+    add_interrupt_endpoint, addressed_with, data_trb, endpoint_command, get_descriptor, normal_trb,
+    set_configuration, set_dequeue_command, setup_trb, status_trb,
 };
 use super::*;
 use crate::xhci::hid::{HidDevice, HidHandle};
@@ -1077,6 +1077,157 @@ fn hid_fixture(port: u32) -> (Fixture, HidDevices) {
 }
 
 use super::transfers::Fixture;
+
+// ---------------------------------------------------------------- trace
+
+/// The trace of the controller answers what it was asked and why the driver stopped being ready:
+/// the Configure Endpoint command, the readiness it turned on, and the port reset that turned it off
+/// again. Without it a run that drops every key press (`dropped_not_ready`) says nothing about the
+/// cause.
+#[test]
+fn the_trace_records_the_configure_endpoint_and_both_transitions_of_the_hid_readiness() {
+    let (mut f, _devices) = hid_fixture(1);
+    let mut control = Control::new();
+    control.run(&mut f, &[set_configuration(0), status_trb(true, IOC)]);
+    let mut f = add_interrupt_endpoint(f, 1);
+    assert!(f.rig.xhci.hid_endpoints_configured());
+    let trace = f.rig.xhci.trace();
+    let names: Vec<&str> = trace.iter().map(|event| event.what).collect();
+    assert!(
+        names.contains(&"configure_endpoint"),
+        "the command is in the trace: {names:?}"
+    );
+    // The requests of the driver are in the trace too: a device that stops being ready after a
+    // request shows its name, not only the commands of the ring around it.
+    assert!(
+        names.contains(&"set_configuration"),
+        "the SET_CONFIGURATION of the driver is in the trace: {names:?}"
+    );
+    let ready: Vec<XhciTraceEvent> = trace
+        .iter()
+        .copied()
+        .filter(|event| event.what == "hid_ready")
+        .collect();
+    assert_eq!(ready.len(), 1, "one transition on: {trace:?}");
+    assert!(ready[0].ready);
+    assert_eq!(ready[0].port, 1, "the keyboard behind port 1");
+
+    // A port reset returns the device to the Default state: the driver is not ready any more.
+    f.rig.set_dword(portsc(1), PORTSC_PR);
+    f.rig.advance_ns(XHCI_USB_PORT_RESET_NS);
+    f.rig.set_dword(portsc(1), PORTSC_PRC);
+    f.rig.service();
+    assert!(!f.rig.xhci.hid_endpoints_configured());
+    let trace = f.rig.xhci.trace();
+    let reset = trace
+        .iter()
+        .find(|event| event.what == "port_reset")
+        .expect("the port reset is in the trace");
+    assert_eq!(reset.port, 1);
+    let last = trace.last().copied().expect("a record");
+    assert_eq!(last.what, "hid_ready", "{trace:?}");
+    assert!(!last.ready, "the transition off is the last record");
+    assert_eq!(f.rig.xhci.trace_dropped(), 0, "the run fits the bound");
+}
+
+/// The Input Context of the first Address Device is in the trace: the slot and endpoint contexts
+/// the driver filled are what the slot got its ring from, and a report that shows only the ring
+/// cannot tell a wrong ring from a wrong pointer into it.
+#[test]
+fn the_trace_records_the_input_context_of_the_first_address_device() {
+    let (f, _devices) = hid_fixture(1);
+    let trace = f.rig.xhci.trace();
+    let records: Vec<XhciTraceEvent> = trace
+        .iter()
+        .copied()
+        .filter(|event| event.what == "input_context")
+        .collect();
+    assert_eq!(
+        records.len(),
+        12,
+        "the Input Context fits the log: {trace:?}"
+    );
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(record.at, INPUT + 16 * index as u64);
+    }
+    // The fifth record of twelve is the EP0 context (Input Control Context, Slot Context, then
+    // the endpoint contexts): its DW2:DW3 are the dequeue the slot was given its ring from.
+    assert_eq!(
+        records[4].words,
+        [EP0_RING as u32 | 1, (EP0_RING >> 32) as u32],
+        "the dequeue with its DCS in bit 0"
+    );
+    // One Address Device gets the record of the context: the log does not repeat it per retry.
+    assert_eq!(
+        trace
+            .iter()
+            .filter(|event| event.what == "address_device")
+            .count(),
+        1
+    );
+}
+
+/// A transfer ring the controller could not run is in the trace too: a driver whose TD is rejected
+/// (`TRB Error`, the endpoint goes to Error) and a ring the model does not see at the dequeue
+/// pointer are otherwise silent, and a guest that never enumerates looks the same from the report.
+#[test]
+fn the_trace_records_a_ring_the_controller_could_not_run() {
+    let (mut f, _devices) = hid_fixture(1);
+    // Nothing is queued at the dequeue pointer of EP0: the doorbell finds no TD.
+    f.ring(EP0);
+    let trace = f.rig.xhci.trace();
+    let empty = find(&trace, "ring_empty");
+    assert_eq!(empty.slot, 1);
+    assert_eq!(empty.code, EP0, "the DCI of the doorbell");
+    assert_eq!(empty.at, EP0_RING, "the dequeue pointer");
+    assert_eq!(f.state(EP0), EndpointState::Running, "nothing was run");
+    assert!(
+        !trace.iter().any(|event| event.what == "trb_after"),
+        "an empty ring gets no window: the firmware leaves its ring empty after every TD"
+    );
+
+    // A Setup Stage whose Transfer Length is not 8 is a TRB Error: the endpoint goes to Error, and
+    // the record keeps the TRB that was rejected.
+    let mut rejected = setup_trb(0x80, 6, 0x0100, 0, 8, 3, 0);
+    rejected[2] = 0;
+    f.rig.put_ring(EP0_RING, &[rejected]);
+    f.ring(EP0);
+    assert_eq!(f.state(EP0), EndpointState::Error);
+    let trace = f.rig.xhci.trace();
+    let invalid = find(&trace, "trb_invalid");
+    assert_eq!(invalid.at, EP0_RING);
+    assert_eq!(invalid.words, [rejected[2], rejected[3]]);
+    assert_eq!(invalid.code, EP0);
+    // The rejected TRB gets the TRBs on both sides: the record at it alone does not say whether
+    // the driver queued its TD there or one TRB further.
+    for (what, offset) in [
+        ("trb_before_three", -48),
+        ("trb_before_two", -32),
+        ("trb_before", -16),
+        ("trb_after", 16),
+        ("trb_after_two", 32),
+        ("trb_after_three", 48),
+    ] {
+        assert_eq!(find(&trace, what).at, EP0_RING.wrapping_add_signed(offset));
+    }
+    // The window is recorded once per run: the first rejection is the one the report keeps, even
+    // when the driver retries and the log fills up.
+    let windows = trace
+        .iter()
+        .filter(|event| event.what == "trb_after")
+        .count();
+    assert_eq!(windows, 1, "the window is recorded once: {trace:?}");
+}
+
+/// The record of a kind of change, as the last one of that kind.
+fn find(trace: &[XhciTraceEvent], what: &str) -> XhciTraceEvent {
+    trace
+        .iter()
+        .rev()
+        .find(|event| event.what == what)
+        .copied()
+        .unwrap_or_else(|| panic!("no {what} record in {trace:?}"))
+}
 
 /// Runs one control TD at the next free place of the EP0 ring.
 struct Control {
