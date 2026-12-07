@@ -58,8 +58,9 @@ pub trait UsbDevice: Send {
         self.reset();
     }
 
-    /// The Interrupt IN endpoint of the device is Running or not (the controller tells before it
-    /// hands over input). A device keeps no reports for an endpoint that is not running.
+    /// The Interrupt IN endpoint of the device is in use or not: Running, Halted or Stopped (the
+    /// controller tells before it hands over input). A device keeps no reports for an endpoint
+    /// that is Disabled or in Error.
     fn set_interrupt_endpoint_active(&mut self, _active: bool) {}
 
     /// The guest configured the device and its Interrupt IN endpoint is in use: the device takes

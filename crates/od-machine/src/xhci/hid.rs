@@ -85,7 +85,8 @@ struct HidState {
     configured: bool,
     /// ENDPOINT_HALT of the interrupt endpoint 0x81.
     halted: bool,
-    /// The host's Interrupt IN endpoint is Running (reported by the controller).
+    /// The host's Interrupt IN endpoint is in use: Running, Halted or Stopped (reported by the
+    /// controller; Stopped is the driver's pause to cancel a read, its reports are kept).
     active: bool,
     idle: u8,
     protocol: u8,
@@ -147,7 +148,8 @@ impl HidState {
         self.buttons = 0;
     }
 
-    /// Reports exist only while the device is configured and its endpoint is running.
+    /// Reports exist only while the device is configured and its endpoint is in use (Running,
+    /// Halted or Stopped).
     fn reporting(&self) -> bool {
         self.configured && self.active
     }

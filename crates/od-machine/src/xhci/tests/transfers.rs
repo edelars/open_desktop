@@ -277,15 +277,10 @@ pub(super) fn addressed_with_ring(port: u32, ep0_ring: u64) -> Fixture {
     })
 }
 
-/// Like [`addressed`]; `attach` puts the device behind the port (the scripted one is passed in).
-pub(super) fn addressed_with(
-    port: u32,
-    ep0_ring: u64,
-    attach: impl FnOnce(&XhciHandle, &TestDevice),
-) -> Fixture {
-    let mut rig = running_rig();
-    let device = TestDevice::default();
-    attach(&rig.xhci, &device);
+/// The device on `port` behind the rig: the port reset, Enable Slot, the slot addressed (BSR = 0)
+/// with its EP0 ring at `ep0_ring`. Used by [`addressed_with`] and after a HCRST, when the
+/// driver re-enumerates a controller reset.
+pub(super) fn address_a_device(rig: &mut Rig, port: u32, ep0_ring: u64) -> u32 {
     rig.set_dword(portsc(u64::from(port)), PORTSC_PR);
     rig.advance_ns(XHCI_USB_PORT_RESET_NS);
     rig.set_dword(portsc(u64::from(port)), PORTSC_PRC);
@@ -295,13 +290,26 @@ pub(super) fn addressed_with(
     rig.mem_write(output(slot), &vec![0u8; 0x1000]);
     rig.mem_write(DCBAA + 8 * u64::from(slot), &output(slot).to_le_bytes());
     write_input(
-        &mut rig,
+        rig,
         0b11,
         slot_ctx(port, 1),
         ep_ctx(4, 64, ep0_ring, 0),
         [0; 8],
     );
     rig.command_ok(pointer_command(TRB_TYPE_ADDRESS_DEVICE, INPUT, slot, 0));
+    slot
+}
+
+/// Like [`addressed`]; `attach` puts the device behind the port (the scripted one is passed in).
+pub(super) fn addressed_with(
+    port: u32,
+    ep0_ring: u64,
+    attach: impl FnOnce(&XhciHandle, &TestDevice),
+) -> Fixture {
+    let mut rig = running_rig();
+    let device = TestDevice::default();
+    attach(&rig.xhci, &device);
+    let slot = address_a_device(&mut rig, port, ep0_ring);
     Fixture { rig, device, slot }
 }
 
@@ -1685,6 +1693,94 @@ fn interrupt_in_report_of_the_pointer_fits_a_six_byte_trb() {
     );
 }
 
+/// The first Interrupt IN TD of a slot since its last pipe command goes into the log — a report
+/// the pipe delivers, with the events it planned; a stopped pipe and a stalled one open new
+/// sessions, each recorded with its first delivery (`ready` and `words` travel with the record:
+/// the readiness the model published and the shape of the TD). The TD is the shape `usbxhci`
+/// queues: a chained Normal TRB and an Event Data TRB.
+#[test]
+fn the_trace_records_the_first_interrupt_report_since_the_last_pipe_command() {
+    let mut f = configured(1);
+    f.rig.put_ring(
+        INTERRUPT_RING,
+        &[
+            normal_trb(BUF, 8, CH),
+            event_data_trb(MARKER, IOC),
+            normal_trb(BUF + 0x100, 8, CH),
+            event_data_trb(MARKER + 0x10, IOC),
+            normal_trb(BUF + 0x200, 8, CH),
+            event_data_trb(MARKER + 0x20, IOC),
+            normal_trb(BUF + 0x300, 8, CH),
+            event_data_trb(MARKER + 0x30, IOC),
+        ],
+    );
+    f.ring(EP3);
+    let reports = |rig: &mut Rig| -> Vec<XhciTraceEvent> {
+        rig.xhci
+            .trace()
+            .into_iter()
+            .filter(|event| event.what == "interrupt_report")
+            .collect()
+    };
+    assert!(reports(&mut f.rig).is_empty(), "nothing delivered yet");
+    f.device.report(&[1; 8]);
+    f.rig.service();
+    let records = reports(&mut f.rig);
+    assert_eq!(records.len(), 1, "the first delivery is recorded");
+    assert_eq!(records[0].slot, f.slot as u8);
+    assert_eq!(records[0].port, 1);
+    assert_eq!(records[0].code, 1 | CC_SUCCESS << 8, "one event, Success");
+    assert_eq!(records[0].at, MARKER, "the parameter of its Event Data TRB");
+    assert_eq!(records[0].words, [0, (1 << 10) | CH | 1], "no Status Stage");
+    f.device.report(&[2; 8]);
+    f.rig.service();
+    assert_eq!(
+        reports(&mut f.rig).len(),
+        1,
+        "the same pipe is not recorded again"
+    );
+    f.rig.events();
+    // The driver stops the pipe and resumes it: the next report of the new session is recorded,
+    // and the stop is logged with the 1-based Slot ID like every other record.
+    f.rig.stop_endpoint(f.slot, EP3);
+    let stops: Vec<XhciTraceEvent> = f
+        .rig
+        .xhci
+        .trace()
+        .into_iter()
+        .filter(|event| event.what == "interrupt_stop")
+        .collect();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(
+        stops[0].slot, f.slot as u8,
+        "the 1-based Slot ID, not an index"
+    );
+    f.device.report(&[3; 8]);
+    f.ring(EP3);
+    f.rig.service();
+    let records = reports(&mut f.rig);
+    assert_eq!(records.len(), 2, "the resumed session is recorded again");
+    assert_eq!(records[1].at, MARKER + 0x20);
+    assert_eq!(records[1].ready, f.rig.xhci.hid_endpoints_configured());
+    assert_eq!(f.rig.mem_read(BUF + 0x200, 8), vec![3; 8]);
+    f.rig.events();
+    // A stall opens a session of its own (the driver stops and re-arms first, as it does): its
+    // event is a Stall at the TRB, and the log says so.
+    f.device.with(|s| s.halted = true);
+    f.rig.stop_endpoint(f.slot, EP3);
+    f.ring(EP3);
+    f.rig.service();
+    let records = reports(&mut f.rig);
+    assert_eq!(records.len(), 3, "the stalled session is recorded");
+    assert_eq!(records[2].code, 1 | CC_STALL_ERROR << 8, "one event, Stall");
+    assert_eq!(
+        records[2].at,
+        INTERRUPT_RING + 0x60,
+        "the Normal TRB of the stalled TD"
+    );
+    assert_eq!(f.state(EP3), EndpointState::Halted);
+}
+
 #[test]
 fn interrupt_in_report_fills_a_chain_in_order() {
     let mut f = configured(1);
@@ -1905,4 +2001,90 @@ fn a_report_longer_than_announced_is_a_babble_error() {
     f.ring(EP3);
     assert_eq!(f.rig.transfer_events()[0].code, CC_BABBLE_DETECTED_ERROR);
     assert_eq!(f.state(EP3), EndpointState::Halted);
+}
+
+/// A Reset Endpoint alone opens a new report session: after it the doorbell re-runs the TD the
+/// halt left in the ring, and that delivery is in the log again (no Set TR Dequeue Pointer, the
+/// dequeue is where the halt left it).
+#[test]
+fn a_reset_endpoint_opens_the_interrupt_report_session() {
+    let mut f = configured(1);
+    f.rig.put_ring(INTERRUPT_RING, &[normal_trb(BUF, 8, IOC)]);
+    f.ring(EP3);
+    f.device.with(|s| s.halted = true);
+    f.device.report(&[1; 8]);
+    f.rig.service();
+    let reports = |rig: &mut Rig| -> Vec<XhciTraceEvent> {
+        rig.xhci
+            .trace()
+            .into_iter()
+            .filter(|event| event.what == "interrupt_report")
+            .collect()
+    };
+    let records = reports(&mut f.rig);
+    assert_eq!(records.len(), 1, "the stall of the session is recorded");
+    assert_eq!(records[0].code, 1 | CC_STALL_ERROR << 8);
+    f.rig.events();
+    f.rig
+        .command_ok(endpoint_command(TRB_TYPE_RESET_ENDPOINT, f.slot, EP3));
+    // The doorbell re-runs the stalled TD: a new session, and the log has it.
+    f.ring(EP3);
+    f.rig.service();
+    let records = reports(&mut f.rig);
+    assert_eq!(
+        records.len(),
+        2,
+        "the session after Reset Endpoint is a new one"
+    );
+    assert_eq!(records[1].at, INTERRUPT_RING, "the stalled TD again");
+    assert_eq!(records[1].code, 1 | CC_STALL_ERROR << 8);
+}
+
+/// The driver re-enumerates after a HCRST: its Configure Endpoint opens a new report session,
+/// and the first delivery of the re-enumerated pipe is in the log again.
+#[test]
+fn reenumeration_after_hcrst_opens_the_interrupt_report_session() {
+    let mut f = configured(1);
+    f.rig.put_ring(
+        INTERRUPT_RING,
+        &[normal_trb(BUF, 8, CH), event_data_trb(MARKER, IOC)],
+    );
+    f.ring(EP3);
+    f.device.report(&[1; 8]);
+    f.rig.service();
+    let reports = |rig: &mut Rig| -> Vec<XhciTraceEvent> {
+        rig.xhci
+            .trace()
+            .into_iter()
+            .filter(|event| event.what == "interrupt_report")
+            .collect()
+    };
+    assert_eq!(reports(&mut f.rig).len(), 1);
+    f.rig.events();
+    // HCRST itself touches no sessions (no slot, no delivery can follow); the Configure
+    // Endpoint of the re-enumeration reopens the session. The log keeps the record of before
+    // the reset, so the test pins the same controller through the reset.
+    f.rig.set_dword(USBCMD, HCRST);
+    f.rig.service();
+    // The driver re-enumerates as after any controller reset: rings programmed again, then the
+    // port reset, slot addressed, the interrupt endpoint configured, the read TD ringed.
+    f.rig.start_with(8);
+    let slot = address_a_device(&mut f.rig, 1, EP0_RING);
+    let mut f = Fixture {
+        rig: f.rig,
+        device: f.device,
+        slot,
+    };
+    let mut f = add_interrupt_endpoint(f, 1);
+    f.rig.put_ring(
+        INTERRUPT_RING,
+        &[normal_trb(BUF2, 8, CH), event_data_trb(MARKER + 0x40, IOC)],
+    );
+    f.ring(EP3);
+    f.device.report(&[2; 8]);
+    f.rig.service();
+    let records = reports(&mut f.rig);
+    assert_eq!(records.len(), 2, "the session after HCRST is a new one");
+    assert_eq!(records[1].slot, slot as u8);
+    assert_eq!(records[1].at, MARKER + 0x40);
 }

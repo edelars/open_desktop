@@ -1078,6 +1078,50 @@ fn hid_fixture(port: u32) -> (Fixture, HidDevices) {
 
 use super::transfers::Fixture;
 
+/// The driver's Stop Endpoint pauses the pipe to cancel a read it gave up on (run 22 of
+/// ISSUE-808: 5.8 s after the arming, with the TD untouched); it resumes the pipe with the
+/// doorbell or tears the slot down. Until then the queued reports are kept and the device
+/// keeps reporting (`hid_endpoints_configured` stays true).
+#[test]
+fn a_stopped_interrupt_pipe_keeps_its_reports_and_the_readiness() {
+    let (mut f, devices) = hid_fixture(1);
+    let mut control = Control::new();
+    control.run(&mut f, &[set_configuration(0), status_trb(true, 0)]);
+    let mut f = add_interrupt_endpoint(f, 1);
+    f.rig.put_ring(INTERRUPT_RING, &[normal_trb(BUF, 8, IOC)]);
+    f.ring(EP3);
+    assert!(f.rig.xhci.hid_endpoints_configured());
+    // The driver stops the pipe to cancel a read it gave up on.
+    f.rig.stop_endpoint(f.slot, EP3);
+    assert_eq!(f.state(EP3), EndpointState::Stopped);
+    assert!(
+        f.rig.xhci.hid_endpoints_configured(),
+        "the pipe is paused, not gone"
+    );
+    // Input that arrives while the pipe is paused waits: the report is kept, not lost.
+    f.rig
+        .xhci
+        .push_input(InputEvent::Key {
+            usage: 0x04,
+            pressed: true,
+        })
+        .unwrap();
+    f.rig.service();
+    assert_eq!(
+        devices.keyboard.queued_reports(),
+        1,
+        "the report waits for the resumed pipe"
+    );
+    // The driver resumes the pipe with the doorbell; the queued report is delivered.
+    f.ring(EP3);
+    assert_eq!(
+        f.rig.mem_read(BUF, 8),
+        [0, 0, 4, 0, 0, 0, 0, 0],
+        "the queued report is delivered"
+    );
+    assert!(f.rig.xhci.hid_endpoints_configured());
+}
+
 // ---------------------------------------------------------------- trace
 
 /// The trace of the controller answers what it was asked and why the driver stopped being ready:
@@ -1488,7 +1532,7 @@ fn input_before_configuration_updates_the_state_but_sends_no_report() {
 }
 
 #[test]
-fn stop_endpoint_drops_the_queued_reports_of_the_device() {
+fn stop_endpoint_keeps_the_queued_reports_of_the_device() {
     let (mut f, devices) = hid_fixture(1);
     let mut control = Control::new();
     control.run(&mut f, &[set_configuration(0), status_trb(true, 0)]);
@@ -1513,8 +1557,8 @@ fn stop_endpoint_drops_the_queued_reports_of_the_device() {
     f.rig.service();
     assert_eq!(
         devices.keyboard.queued_reports(),
-        0,
-        "dropped by the service call that stopped the endpoint"
+        1,
+        "kept by the service call that stopped the endpoint: the pipe is paused, not gone"
     );
 }
 
@@ -1737,7 +1781,7 @@ fn a_burst_of_input_waits_in_the_machine_queue_instead_of_being_merged() {
 }
 
 #[test]
-fn a_halted_endpoint_keeps_its_reports_until_the_reset_endpoint_command() {
+fn a_halted_endpoint_keeps_its_reports_through_the_reset_endpoint_command() {
     let (mut f, devices) = hid_fixture(1);
     let mut control = Control::new();
     control.run(&mut f, &[set_configuration(0), status_trb(true, 0)]);
@@ -1764,8 +1808,22 @@ fn a_halted_endpoint_keeps_its_reports_until_the_reset_endpoint_command() {
         .command_ok(endpoint_command(TRB_TYPE_RESET_ENDPOINT, f.slot, EP3));
     assert_eq!(
         devices.keyboard.queued_reports(),
-        0,
-        "a Stopped endpoint holds no reports: the next change sends the full state"
+        1,
+        "a Stopped endpoint keeps its reports: the host paused the pipe, it did not lose one"
+    );
+    // The driver resumes the pipe with Set TR Dequeue Pointer and the doorbell; the queued
+    // report goes first, the next change sends the full state behind it.
+    f.rig
+        .command_ok(set_dequeue_command(f.slot, EP3, INTERRUPT_RING + 0x100));
+    f.rig.put_ring(
+        INTERRUPT_RING + 0x100,
+        &[normal_trb(BUF2, 8, IOC), normal_trb(BUF2 + 0x100, 8, IOC)],
+    );
+    f.ring(EP3);
+    assert_eq!(
+        f.rig.mem_read(BUF2, 8),
+        [0, 0, 4, 0, 0, 0, 0, 0],
+        "the report queued before the halt"
     );
     f.rig
         .xhci
@@ -1774,22 +1832,10 @@ fn a_halted_endpoint_keeps_its_reports_until_the_reset_endpoint_command() {
             pressed: true,
         })
         .unwrap();
-    f.rig
-        .command_ok(set_dequeue_command(f.slot, EP3, INTERRUPT_RING + 0x100));
-    f.rig
-        .put_ring(INTERRUPT_RING + 0x100, &[normal_trb(BUF2, 8, IOC)]);
-    f.ring(EP3);
-    f.rig
-        .xhci
-        .push_input(InputEvent::Key {
-            usage: 0x06,
-            pressed: true,
-        })
-        .unwrap();
     f.rig.service();
     assert_eq!(
-        f.rig.mem_read(BUF2, 8),
-        [0, 0, 4, 5, 6, 0, 0, 0],
+        f.rig.mem_read(BUF2 + 0x100, 8),
+        [0, 0, 4, 5, 0, 0, 0, 0],
         "the full state"
     );
 }

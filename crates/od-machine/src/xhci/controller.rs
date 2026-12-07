@@ -22,9 +22,9 @@ use super::transfers::{
     self, Disposition, Execution, PlannedEvent, Position, Scan, ScanStop, TRANSFER_BUDGET, TdKind,
 };
 use super::trb::{
-    TRB_BYTES, TRB_TYPE_ADDRESS_DEVICE, TRB_TYPE_CONFIGURE_ENDPOINT, TRB_TYPE_LINK,
-    TRB_TYPE_STOP_ENDPOINT, Trb, command_completion_event, event_ring_full_event,
-    port_status_change_event, transfer_event,
+    CC_SUCCESS, TRB_BYTES, TRB_TYPE_ADDRESS_DEVICE, TRB_TYPE_CONFIGURE_ENDPOINT, TRB_TYPE_LINK,
+    TRB_TYPE_RESET_ENDPOINT, TRB_TYPE_SET_TR_DEQUEUE_POINTER, TRB_TYPE_STOP_ENDPOINT, Trb,
+    command_completion_event, event_ring_full_event, port_status_change_event, transfer_event,
 };
 use super::{XHCI_PCI_BAR_BASE, XHCI_PCI_BAR_BYTES, XHCI_USB_PORT_RESET_NS};
 use crate::nvme::{BusDma, DmaError, GuestDma};
@@ -245,6 +245,12 @@ pub(crate) struct XhciState {
 
     /// The first Interrupt IN ring scan of a slot went into [`INTERRUPT_RING`].
     interrupt_ring_reported: [bool; MAX_SLOTS],
+
+    /// The first Interrupt IN TD a slot executed since its last pipe command went into
+    /// [`INTERRUPT_REPORT`] (diagnostics only): an executed TD is otherwise silent in the log,
+    /// and whether a pipe delivered reports at all decides between "the driver waited for
+    /// nothing" and "the event did not satisfy it".
+    interrupt_report_reported: [bool; MAX_SLOTS],
 }
 
 /// The devices behind the root ports (they outlive HCRST; HCRST resets them).
@@ -302,6 +308,7 @@ impl XhciState {
             ring_window_reported: false,
             input_context_reported: false,
             interrupt_ring_reported: [false; MAX_SLOTS],
+            interrupt_report_reported: [false; MAX_SLOTS],
         }
     }
 
@@ -391,6 +398,14 @@ impl XhciState {
 
     fn now_ns(&self) -> u64 {
         self.clock.snapshot().now_ns()
+    }
+
+    /// The `code` of an executed-TD trace record: the number of the planned Transfer Events and
+    /// the completion code of each, eight bits apiece (0 — the event is not planned).
+    fn planned_events_code(events: &[PlannedEvent]) -> u32 {
+        events.len() as u32
+            | events.first().map_or(0, |event| event.code) << 8
+            | events.get(1).map_or(0, |event| event.code) << 16
     }
 
     fn memory_decode_enabled(&self) -> bool {
@@ -992,6 +1007,28 @@ impl XhciState {
                     trace::CONFIGURE_CONTEXT,
                 );
             }
+            // A command that (re)arms the interrupt pipe opens a new report session: the first
+            // delivery after it goes into the log again ([`trace::INTERRUPT_REPORT`]). A Reset
+            // Endpoint opens one too: it leaves the dequeue where the halt stopped it, and the
+            // doorbell after it runs the same TD to a different event. HCRST and the board reset
+            // need no clearing here: they leave no slot, so a delivery can only follow a
+            // Configure Endpoint of this list.
+            if result.code == CC_SUCCESS
+                && matches!(
+                    trb.trb_type(),
+                    TRB_TYPE_CONFIGURE_ENDPOINT
+                        | TRB_TYPE_RESET_ENDPOINT
+                        | TRB_TYPE_STOP_ENDPOINT
+                        | TRB_TYPE_SET_TR_DEQUEUE_POINTER
+                )
+            {
+                // Slot ID 0 is not a slot: it must not fold into slot 1.
+                if let Some(slot_id) = result.slot_id.checked_sub(1)
+                    && (slot_id as usize) < MAX_SLOTS
+                {
+                    self.interrupt_report_reported[slot_id as usize] = false;
+                }
+            }
             self.hw.cmd_ptr = address.wrapping_add(TRB_BYTES);
             if let Some(event) = result.transfer_event {
                 self.post_event(dma, event);
@@ -1045,7 +1082,9 @@ impl XhciState {
     }
 
     /// Tells each device whether its Interrupt IN endpoint is in use: a Configured slot on its
-    /// port with the endpoint Running (or Halted: a report waits for the recovery).
+    /// port with the endpoint Running, Halted (a report waits for the recovery) or Stopped (the
+    /// driver paused the pipe to cancel a read it had given up on, and will ring the doorbell
+    /// again or tear the slot down — the reports queued meanwhile are kept).
     fn sync_endpoint_activity(&mut self) {
         for port in 0..MAX_PORTS {
             let active = self.hw.slots.iter().any(|slot| {
@@ -1053,7 +1092,7 @@ impl XhciState {
                     && slot.state == SlotState::Configured
                     && matches!(
                         slot.interrupt_in.state,
-                        EndpointState::Running | EndpointState::Halted
+                        EndpointState::Running | EndpointState::Halted | EndpointState::Stopped
                     )
             });
             if active != self.endpoint_active[port] {
@@ -1317,11 +1356,27 @@ impl XhciState {
                             port: (port + 1) as u16,
                             // The events it planned: how many and the completion code of each,
                             // eight bits apiece.
-                            code: execution.events.len() as u32
-                                | execution.events.first().map_or(0, |event| event.code) << 8
-                                | execution.events.get(1).map_or(0, |event| event.code) << 16,
+                            code: Self::planned_events_code(&execution.events),
                             ready,
                             at: 0,
+                            words: td.shape(),
+                        });
+                    }
+                    // The first executed Interrupt IN TD of a slot since its last pipe command
+                    // (Configure Endpoint, Reset Endpoint, Stop Endpoint, Set TR Dequeue
+                    // Pointer): an executed TD is otherwise silent in the log, and whether a
+                    // pipe delivered a report at all — and with which events — decides between
+                    // "the driver waited for nothing" and "the event did not satisfy it".
+                    if td.kind() == TdKind::InterruptIn && !self.interrupt_report_reported[index] {
+                        self.interrupt_report_reported[index] = true;
+                        self.trace.record(XhciTraceEvent {
+                            ns: self.now_ns(),
+                            what: trace::INTERRUPT_REPORT,
+                            slot: slot_id as u8,
+                            port: (port + 1) as u16,
+                            code: Self::planned_events_code(&execution.events),
+                            ready: self.signals.hid_ready.load(Ordering::Acquire),
+                            at: execution.events.first().map_or(0, |event| event.address),
                             words: td.shape(),
                         });
                     }
@@ -1380,10 +1435,15 @@ impl XhciState {
     /// Records the TRB an Interrupt IN Stop Endpoint stopped at, next to the second Transfer
     /// Event the command posts: a TD the driver cancelled is in the ring the model never read.
     fn record_interrupt_stop(&mut self, dma: &mut dyn GuestDma, slot_id: u32) {
-        let Some(slot) = self.hw.slots.get(slot_id.saturating_sub(1) as usize) else {
+        // Slot ID 0 is not a slot: it must not fold into slot 1. The record keeps the 1-based
+        // Slot ID, like every other record.
+        let Some(index) = slot_id
+            .checked_sub(1)
+            .filter(|index| (*index as usize) < MAX_SLOTS)
+        else {
             return;
         };
-        let Some(endpoint) = slot.endpoint(DCI_INTERRUPT_IN) else {
+        let Some(endpoint) = self.hw.slots[index as usize].endpoint(DCI_INTERRUPT_IN) else {
             return;
         };
         let mut raw = [0u8; 16];
@@ -1394,7 +1454,7 @@ impl XhciState {
         self.trace.record(XhciTraceEvent {
             ns: self.now_ns(),
             what: trace::INTERRUPT_STOP,
-            slot: slot_id as u8,
+            slot: (index + 1) as u8,
             port: 0,
             code: u32::from(endpoint.dcs),
             ready: self.signals.hid_ready.load(Ordering::Acquire),

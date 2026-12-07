@@ -10,8 +10,11 @@ use super::trb::{
 };
 use std::collections::VecDeque;
 
-/// Records the log keeps; older ones are dropped (and counted).
-pub const TRACE_CAPACITY: usize = 1024;
+/// Records the log keeps; older ones are dropped (and counted). A run with active input makes
+/// 90–100 records a second (a doorbell and an empty ring scan per report), so the bound must
+/// cover the whole run: at 1024 the enumeration and the idle window before the input were
+/// pushed out of run 23 of ISSUE-808 (2026-12-07).
+pub const TRACE_CAPACITY: usize = 8192;
 
 /// What kind of change a record reports: the command TRB type of the ring, or one of the
 /// transitions the controller makes on its own.
@@ -60,6 +63,13 @@ pub const INTERRUPT_STOP: &str = "interrupt_stop";
 /// `words` the DW3 of its Status Stage and of its last Data Stage TRB (IOC, CH, IDT, type). A
 /// driver that waits for an event no TRB asks for shows here, and so does the shape of the TD.
 pub const CONTROL_TRANSFER: &str = "control_transfer";
+/// An Interrupt IN TD that the controller executed (the first of a slot since its last pipe
+/// command — Configure Endpoint, Reset Endpoint, Stop Endpoint, Set TR Dequeue Pointer — so a
+/// reporting pipe does not flood the log): `code` is the number of Transfer Events it planned and
+/// the completion code of each (eight bits apiece, like [`CONTROL_TRANSFER`]), `at` the parameter
+/// of the first event and `words` the DW3 of its last Data TRB. A pipe that delivered a report
+/// right before the driver stopped it, and one that delivered nothing, read apart here.
+pub const INTERRUPT_REPORT: &str = "interrupt_report";
 
 /// One observed change of the controller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
