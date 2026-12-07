@@ -94,8 +94,8 @@ pub(crate) mod series;
 const USAGE: &str = "linux-direct --vmlinuz <file> --initramfs <file> --acpi-blob <file> \
 --nonce <token> [--nonce-bootconfig] --expected-vmlinuz-sha256 <hex> --expected-acpi-manifest-hash <hex> \
  [--vcpus 1|2] [--seed <u64> (stage4a or stage4a-apic user mode)] \
- [--parallel --vcpus 2|4 [--quantum <steps>] [--timeout-s <seconds>]] \
- [--rootfs-raw <working-copy.raw> (--vcpus 2|4, stage4a-apic user mode, new report path)] \
+ [--parallel --vcpus 1|2|4 [--quantum <steps>] [--timeout-s <seconds>]] \
+ [--rootfs-raw <working-copy.raw> [--rootfs-write-cache] (--vcpus 1|2|4 with --seed or --parallel, stage4a-apic user mode, new report path)] \
  [--s6-compute <workers,blocks,checksum> [--s6-timing] (needs RAW; also supports --vcpus 1)] \
 --ram-mib <n> --out <json> --expected-initramfs-sha256 <hex> [--run --budget <n> [--set-cpl0 [--stop-on-sigterm] [--diagnostic-past-c7] [--cpuid-profile diagnostic|stage4a|stage4a-apic] [--user-mode [--linux-norandmaps] [--linux-no-randomize-kstack-offset]] [--checkpoint-table <oracle.json>] [--stack-context-out <json>] [--execution-observations-out <json> [--execution-observations-delay-call-summary] [--execution-observations-elf-stack-copy] [--execution-observations-rdtsc-prefix] [--execution-observations-quantum-trace] [--execution-observations-post-iret-index <n>] [--execution-observations-rdtsc-rip <hex> [--execution-observations-rdtsc-stride <n>] [--execution-observations-rdtsc-entry-rip <hex>] [--execution-observations-rdtsc-window <start:end>]]]]]";
 
@@ -119,6 +119,8 @@ struct Options {
     initramfs: String,
     acpi_blob: String,
     rootfs_raw: Option<String>,
+    /// `--rootfs-write-cache`: attach the rootfs disk with the NVMe write cache (benchmarks).
+    rootfs_write_cache: bool,
     s6_compute: Option<String>,
     s6_timing: bool,
     nonce: String,
@@ -214,7 +216,7 @@ pub fn run(args: &[String]) -> ExitCode {
         return ExitCode::from(3);
     }
     let (rootfs, mut report_file) = if let Some(path) = &options.rootfs_raw {
-        let backend = match open_rootfs(path) {
+        let backend = match open_rootfs(path, options.rootfs_write_cache) {
             Ok(backend) => backend,
             Err(detail) => {
                 let value = refusal(
@@ -294,15 +296,20 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn open_rootfs(path: &str) -> Result<Box<dyn NvmeBackend + Send>, String> {
+fn open_rootfs(path: &str, write_cache: bool) -> Result<Box<dyn NvmeBackend + Send>, String> {
     use od_host::persistent_nvme::PersistentNvmeBackend;
-    PersistentNvmeBackend::open(std::path::Path::new(path))
+    let backend = if write_cache {
+        PersistentNvmeBackend::open_with_write_cache(std::path::Path::new(path))
+    } else {
+        PersistentNvmeBackend::open(std::path::Path::new(path))
+    };
+    backend
         .map(|backend| Box::new(backend) as Box<dyn NvmeBackend + Send>)
         .map_err(|error| format!("{path}: {error}"))
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-fn open_rootfs(_path: &str) -> Result<Box<dyn NvmeBackend + Send>, String> {
+fn open_rootfs(_path: &str, _write_cache: bool) -> Result<Box<dyn NvmeBackend + Send>, String> {
     Err("--rootfs-raw requires the macOS arm64 persistent storage backend".into())
 }
 
@@ -543,6 +550,7 @@ fn evaluate_with_rootfs(
         evidence["inputs"]["rootfs_raw"] = json!({
             "path": options.rootfs_raw,
             "namespace_sectors": namespace_sectors,
+            "write_cache": options.rootfs_write_cache,
         });
         load_linux_direct_board_with_nvme_and_vcpus(
             &machine_input,
@@ -1549,6 +1557,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut initramfs = None;
     let mut acpi_blob = None;
     let mut rootfs_raw = None;
+    let mut rootfs_write_cache = false;
     let mut s6_compute = None;
     let mut s6_timing = false;
     let mut nonce = None;
@@ -1612,6 +1621,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
         if name == "--s6-timing" {
             if std::mem::replace(&mut s6_timing, true) {
                 return Err("duplicate option --s6-timing".into());
+            }
+            index += 1;
+            continue;
+        }
+        if name == "--rootfs-write-cache" {
+            if std::mem::replace(&mut rootfs_write_cache, true) {
+                return Err("duplicate option --rootfs-write-cache".into());
             }
             index += 1;
             continue;
@@ -1879,26 +1895,29 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if s6_timing && s6_compute.is_none() {
         return Err("--s6-timing requires --s6-compute".into());
     }
+    if rootfs_write_cache && rootfs_raw.is_none() {
+        return Err("--rootfs-write-cache requires --rootfs-raw".into());
+    }
     if rootfs_raw.is_some()
         && !(run
-            && (vcpu_count > 1 || s6_compute.is_some())
             && (seed.is_some() || parallel)
             && cpuid_profile == CpuidProfile::X8664V1Stage4AApic
             && user_mode)
     {
-        return Err("--rootfs-raw requires stage4a-apic user mode and either --seed or --parallel, with 2/4 vCPUs or --s6-compute".into());
+        return Err(
+            "--rootfs-raw requires stage4a-apic user mode and either --seed or --parallel".into(),
+        );
     }
     let parallel = if parallel {
         if seed.is_some() {
             return Err("--parallel conflicts with --seed".into());
         }
-        if (vcpu_count < 2 && s6_compute.is_none())
-            || !budget.is_some_and(|n| n > 0)
+        if !budget.is_some_and(|n| n > 0)
             || cpuid_profile != CpuidProfile::X8664V1Stage4AApic
             || !user_mode
         {
             return Err(
-                "--parallel needs --vcpus 2 or 4 (1 with --s6-compute), --run with a positive --budget, --set-cpl0, --cpuid-profile stage4a-apic and --user-mode"
+                "--parallel needs --run with a positive --budget, --cpuid-profile stage4a-apic and --user-mode"
                     .into(),
             );
         }
@@ -2134,6 +2153,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         initramfs: required(initramfs, "--initramfs")?,
         acpi_blob: required(acpi_blob, "--acpi-blob")?,
         rootfs_raw,
+        rootfs_write_cache,
         s6_compute,
         s6_timing,
         nonce,
@@ -3572,6 +3592,7 @@ mod tests {
                 vcpu_count: 1,
                 interleaved_seed: None,
                 rootfs_raw: None,
+                rootfs_write_cache: false,
                 s6_compute: None,
                 s6_timing: false,
                 parallel: None,
@@ -5337,6 +5358,45 @@ mod tests {
     }
 
     #[test]
+    fn raw_rootfs_runs_one_vcpu_in_both_schedulers() {
+        let img = bzimage_with_entry(&[0xf4]); // HLT
+        let blob =
+            include_bytes!("../../../tests/fixtures/guest/stage6/smp-init/acpi-nvme-1-vcpu.bin");
+        let mut case = Case::new("raw-one", &img, &[], blob);
+        let options = &mut case.options;
+        options.expected_acpi_manifest_hash =
+            parse_hash("94ddada367e48ff19c2b79879797829214b533fa97e4ba20a8128c222e6c615a").unwrap();
+        options.rootfs_raw = Some("working.raw".into());
+        options.cpuid_profile = CpuidProfile::X8664V1Stage4AApic;
+        options.set_cpl0 = true;
+        options.user_mode = true;
+        options.budget = Some(64);
+        for parallel in [false, true] {
+            options.interleaved_seed = (!parallel).then_some(24301);
+            options.parallel = parallel.then_some(ParallelOptions {
+                quantum: 16,
+                timeout: Duration::from_secs(5),
+            });
+            let backend = Box::new(od_machine::InMemoryBackend::new(16).unwrap());
+            let (report, code) =
+                evaluate_with_rootfs(options, &DiagnosticEnv::default(), Some(backend));
+            assert_eq!(code, 0, "{report:#}");
+            assert!(
+                report["cmdline_in_memory"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(" rdinit=/s6-smp-init")
+            );
+            if parallel {
+                assert_eq!(report["parallel_scheduler"]["threads_started"], 1);
+                assert_eq!(report["parallel_scheduler"]["threads_exited"], 1);
+            } else {
+                assert_eq!(report["interleaved_scheduler"]["seed"], 24301);
+            }
+        }
+    }
+
+    #[test]
     fn raw_compute_runs_one_vcpu_through_both_schedulers() {
         let markers =
             b"OD_S6_38_BEGIN nonce=N0nce-1 workers=1 blocks=4097\nOD_S6_38_END nonce=N0nce-1\n";
@@ -5430,7 +5490,13 @@ mod tests {
         ] {
             assert!(parse_base(&[&base[..], tail].concat()).is_err(), "{tail:?}");
         }
-        assert!(parse_base(&[&apic_run[..], &["--parallel"]].concat()).is_err());
+        // One vCPU in the parallel loop is allowed (a separate worker thread).
+        assert_eq!(
+            parse_base(&[&apic_run[..], &["--parallel"]].concat())
+                .unwrap()
+                .vcpu_count,
+            1
+        );
         assert!(parse_base(&["--parallel", "--vcpus", "2"]).is_err());
         assert!(parse_base(&["--timeout-s", "1"]).is_err());
     }
@@ -5511,7 +5577,7 @@ mod tests {
         assert!(parse_base(&["--vcpus", "2"]).is_ok());
         assert!(parse_base(&["--vcpus", "4"]).is_err());
         assert!(parse_base(&["--vcpus", "2", "--rootfs-raw", "working.raw"]).is_err());
-        for count in ["2", "4"] {
+        for count in ["1", "2", "4"] {
             let disk = [
                 &apic_profile[..],
                 &[
@@ -5528,6 +5594,27 @@ mod tests {
             assert_eq!(options.rootfs_raw.as_deref(), Some("working.raw"));
             assert_eq!(options.vcpu_count.to_string(), count);
         }
+        let disk_parallel_one = [
+            &apic_profile[..],
+            &["--vcpus", "1", "--parallel", "--rootfs-raw", "working.raw"],
+        ]
+        .concat();
+        assert!(parse_base(&disk_parallel_one).is_ok());
+        assert!(parse_base(&["--rootfs-write-cache"]).is_err());
+        let cached = [
+            &apic_profile[..],
+            &[
+                "--vcpus",
+                "2",
+                "--seed",
+                "24301",
+                "--rootfs-raw",
+                "working.raw",
+                "--rootfs-write-cache",
+            ],
+        ]
+        .concat();
+        assert!(parse_base(&cached).unwrap().rootfs_write_cache);
         assert!(parse_base(&[&smp[..], &["--stack-context-out", "trace.json"]].concat()).is_err());
         let mut wrong_profile = profile;
         wrong_profile[5] = "diagnostic";
@@ -7550,6 +7637,7 @@ mod tests {
             vcpu_count: 1,
             interleaved_seed: None,
             rootfs_raw: None,
+            rootfs_write_cache: false,
             s6_compute: None,
             s6_timing: false,
             parallel: None,
@@ -7615,6 +7703,7 @@ mod tests {
             vcpu_count: 1,
             interleaved_seed: None,
             rootfs_raw: None,
+            rootfs_write_cache: false,
             s6_compute: None,
             s6_timing: false,
             parallel: None,
@@ -7684,6 +7773,7 @@ mod tests {
             vcpu_count: 1,
             interleaved_seed: None,
             rootfs_raw: None,
+            rootfs_write_cache: false,
             s6_compute: None,
             s6_timing: false,
             parallel: None,
@@ -7774,6 +7864,7 @@ mod tests {
             vcpu_count: 1,
             interleaved_seed: None,
             rootfs_raw: None,
+            rootfs_write_cache: false,
             s6_compute: None,
             s6_timing: false,
             parallel: None,

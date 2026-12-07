@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Build the Debian bench disk: a Debian userland with Geekbench 6 and fio.
+
+The base system comes from the Debian netinst ISO in the project tree (`iso/`), the
+kernel, fio and initramfs-tools from the Debian mirror. A Docker builder (Debian 13,
+linux/amd64) makes the ext4 disk, the kernel and an initramfs that mounts the disk and
+runs `bench/run.sh`; the mode comes from the kernel command line (`od.nonce=bench-...`),
+so one image serves every test. The payload and versions are recorded in
+`work/debian-bench/out/manifest.json`; the procedure and the run commands are in
+`docs/testing/DEBIAN_BENCH.md`.
+
+    python3 tools/build/make_debian_bench.py
+    python3 tools/bench/debian_bench.py --vcpus 1 --mode disk
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+WORK = ROOT / "work" / "debian-bench"
+DEFAULT_ISO = ROOT / "iso" / "debian-13.7.0-amd64-netinst.iso"
+ISO_TREE = WORK / "iso-tree"
+GEEKBENCH = WORK / "geekbench"
+BUILD = WORK / "build"
+OUT = WORK / "out"
+# debian:13; docker selects the linux/amd64 variant for the build. The multi-arch manifest
+# observed on 2026-12-07 was sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2.
+BUILDER_IMAGE = "debian:13"
+# The Geekbench 6.3.0 payload was extracted from this image (docker create/export, /opt/geekbench);
+# its files are kept in work/ and never in Git.
+GEEKBENCH_SOURCE = "davidsarkany/geekbench@sha256:7b7688c7bc6676212d0a6102ff88d188b7c3669afaf78a9b2d67f41f0a433ff7"
+
+# Runs inside debian:13 linux/amd64. Mounts: /iso (the extracted netinst tree),
+# /geekbench (the Geekbench payload), /out (the artifacts).
+CONTAINER_BUILD = r"""
+set -euxo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update
+apt-get install -y --no-install-recommends debootstrap e2fsprogs cpio kmod gzip zstd
+
+rm -rf /rootfs
+# The base system comes from the netinst ISO in the project tree.
+debootstrap --variant=minbase --no-check-gpg trixie /rootfs file:///iso
+
+# The netinst pool carries the installer, not the kernel, fio or initramfs-tools:
+# those come from the Debian mirror, and their exact versions are recorded.
+echo 'deb http://deb.debian.org/debian trixie main' > /rootfs/etc/apt/sources.list
+cp /etc/resolv.conf /rootfs/etc/resolv.conf
+mkdir -p /rootfs/usr/share/keyrings
+cp /usr/share/keyrings/debian-archive-keyring.gpg /rootfs/usr/share/keyrings/
+
+chroot /rootfs apt-get update
+chroot /rootfs apt-get install -y --no-install-recommends \
+    linux-image-amd64 initramfs-tools fio libstdc++6 libgcc-s1
+
+# Geekbench 6 payload (provenance and hashes are in the documentation).
+mkdir -p /rootfs/opt/geekbench
+cp -a /geekbench/. /rootfs/opt/geekbench/
+
+mkdir -p /rootfs/bench
+cat > /rootfs/bench/s6-smp-init <<'INIT'
+#!/bin/sh
+# The initramfs init: linux-direct appends rdinit=/s6-smp-init when --rootfs-raw is given.
+# Mount the root filesystem from the first NVMe namespace and run the bench script in it.
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+modprobe nvme
+modprobe ext4
+i=0
+while [ ! -b /dev/nvme0n1 ] && [ "$i" -lt 50 ]; do
+    sleep 1
+    i=$((i + 1))
+done
+mkdir -p /root
+mount -t ext4 -o rw /dev/nvme0n1 /root
+mount -t proc proc /root/proc
+mount -t sysfs sysfs /root/sys
+mount -t devtmpfs devtmpfs /root/dev
+exec chroot /root /bench/run.sh
+INIT
+
+cat > /rootfs/bench/run.sh <<'RUN'
+#!/bin/sh
+# PID 1 of the bench guest. The mode comes from the kernel command line that linux-direct
+# builds: od.nonce=bench-geekbench or od.nonce=bench-disk. Results go to COM1, which the
+# runner report keeps (stop.com1_text).
+exec >/dev/console 2>&1 </dev/console
+mkdir -p /var/bench
+MODE=none
+for word in $(cat /proc/cmdline); do
+    case "$word" in
+        od.nonce=bench-*) MODE=${word#od.nonce=bench-} ;;
+    esac
+done
+echo "ODBENCH-BEGIN mode=$MODE cpus=$(nproc) kernel=$(uname -r) date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+START=$(date +%s)
+STATUS=0
+case "$MODE" in
+    geekbench)
+        cd /opt/geekbench
+        ./geekbench6 --cpu || STATUS=$?
+        ;;
+    disk)
+        cd /var/bench
+        for spec in \
+            "seqwrite --rw=write --bs=1M --iodepth=8" \
+            "seqread --rw=read --bs=1M --iodepth=8" \
+            "randwrite --rw=randwrite --bs=4k --iodepth=16" \
+            "randread --rw=randread --bs=4k --iodepth=16"; do
+            set -- $spec
+            name=$1
+            shift
+            echo "ODBENCH-FIO-BEGIN $name"
+            fio --name="$name" --filename=/var/bench/fio.dat --size=256M --direct=1 \
+                --ioengine=libaio --time_based --runtime=10 --group_reporting "$@" \
+                --output-format=terse || STATUS=$?
+            echo "ODBENCH-FIO-END $name status=$STATUS"
+        done
+        ;;
+    *)
+        echo "no mode: boot with od.nonce=bench-geekbench or od.nonce=bench-disk"
+        ;;
+esac
+echo "ODBENCH-END mode=$MODE seconds=$(( $(date +%s) - START )) status=$STATUS"
+sync
+poweroff -f
+RUN
+chmod 755 /rootfs/bench/s6-smp-init /rootfs/bench/run.sh
+
+# initramfs: only the modules the bench init needs, plus the init itself.
+echo nvme >> /rootfs/etc/initramfs-tools/modules
+echo ext4 >> /rootfs/etc/initramfs-tools/modules
+sed -i 's/^MODULES=.*/MODULES=list/' /rootfs/etc/initramfs-tools/initramfs.conf
+mkdir -p /rootfs/etc/initramfs-tools/hooks
+cat > /rootfs/etc/initramfs-tools/hooks/bench <<'HOOK'
+#!/bin/sh
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+    prereqs) prereqs; exit 0 ;;
+esac
+. /usr/share/initramfs-tools/hook-functions
+copy_exec /bench/s6-smp-init /s6-smp-init
+HOOK
+chmod 755 /rootfs/etc/initramfs-tools/hooks/bench
+chroot /rootfs update-initramfs -c -k all
+
+truncate -s 8G /out/rootfs.raw
+mkfs.ext4 -q -F -L OD-BENCH -d /rootfs /out/rootfs.raw
+
+cp /rootfs/boot/vmlinuz-* /out/vmlinuz
+cp /rootfs/boot/initrd.img-* /out/initrd.img
+
+chroot /rootfs dpkg-query -W -f='${Package} ${Version}\n' > /out/packages.txt
+mke2fs -V 2>&1 | head -1 > /out/builder.txt
+sha256sum /out/vmlinuz /out/initrd.img /out/rootfs.raw > /out/sha256.txt
+du -sh /rootfs /out/rootfs.raw /out/initrd.img
+"""
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def run(command: list[str], **kwargs) -> subprocess.CompletedProcess:
+    print("+", " ".join(command), flush=True)
+    return subprocess.run(command, check=True, **kwargs)
+
+
+def remove_tree(path: Path) -> None:
+    """Remove a tree extracted from the ISO: its directories are read-only (0555)."""
+    for root, directories, _ in os.walk(path):
+        for directory in directories:
+            os.chmod(Path(root) / directory, 0o700)
+    shutil.rmtree(path)
+
+
+def extract_iso(iso: Path) -> None:
+    marker = ISO_TREE / ".iso-sha256"
+    digest = sha256_file(iso)
+    if marker.is_file() and marker.read_text().strip() == digest:
+        return
+    if ISO_TREE.exists():
+        remove_tree(ISO_TREE)
+    ISO_TREE.mkdir(parents=True, exist_ok=True)
+    run(["bsdtar", "-xf", str(iso), "-C", str(ISO_TREE)])
+    marker.write_text(digest + "\n")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--iso", type=Path, default=DEFAULT_ISO)
+    parser.add_argument("--geekbench-dir", type=Path, default=GEEKBENCH)
+    parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument("--builder", default=BUILDER_IMAGE)
+    args = parser.parse_args(argv)
+
+    if not args.iso.is_file():
+        print(f"missing Debian ISO: {args.iso}", file=sys.stderr)
+        return 2
+    if not (args.geekbench_dir / "geekbench6").is_file():
+        print(
+            f"missing the Geekbench payload in {args.geekbench_dir}\n"
+            "extract it once from the pinned image (kept in work/, never in Git):\n"
+            f"  docker pull --platform linux/amd64 {GEEKBENCH_SOURCE}\n"
+            f"  id=$(docker create --platform linux/amd64 {GEEKBENCH_SOURCE})\n"
+            "  docker export \"$id\" -o /tmp/geekbench.tar\n"
+            "  bsdtar -xf /tmp/geekbench.tar -C /tmp opt/geekbench\n"
+            f"  mv /tmp/opt/geekbench {args.geekbench_dir}\n"
+            "  docker rm \"$id\"",
+            file=sys.stderr,
+        )
+        return 2
+    if shutil.which("docker") is None:
+        print("docker is not on PATH", file=sys.stderr)
+        return 2
+
+    extract_iso(args.iso)
+    BUILD.mkdir(parents=True, exist_ok=True)
+    args.out.mkdir(parents=True, exist_ok=True)
+    recipe = BUILD / "build.sh"
+    recipe.write_text(CONTAINER_BUILD)
+    run(
+        [
+            "docker", "run", "--rm", "--platform", "linux/amd64",
+            "-v", f"{ISO_TREE}:/iso:ro",
+            "-v", f"{args.geekbench_dir.resolve()}:/geekbench:ro",
+            "-v", f"{args.out.resolve()}:/out",
+            "-v", f"{recipe.resolve()}:/build.sh:ro",
+            args.builder, "bash", "/build.sh",
+        ]
+    )
+
+    packages = dict(
+        line.split(" ", 1)
+        for line in (args.out / "packages.txt").read_text().splitlines()
+        if " " in line
+    )
+    artifacts = {}
+    for line in (args.out / "sha256.txt").read_text().splitlines():
+        digest, _, path = line.partition("  ")
+        artifacts[Path(path).name] = digest
+    manifest = {
+        "source_iso": {"path": str(args.iso), "sha256": sha256_file(args.iso)},
+        "builder": {
+            "image": args.builder,
+            "mke2fs": (args.out / "builder.txt").read_text().strip(),
+        },
+        "geekbench": {
+            "source_image": GEEKBENCH_SOURCE,
+            "version": "6.3.0",
+            "geekbench6_sha256": sha256_file(args.geekbench_dir / "geekbench6"),
+            "x86_64_sha256": sha256_file(args.geekbench_dir / "geekbench_x86_64"),
+            "avx2_sha256": sha256_file(args.geekbench_dir / "geekbench_avx2"),
+            "plar_sha256": sha256_file(args.geekbench_dir / "geekbench.plar"),
+            "workload_sha256": sha256_file(args.geekbench_dir / "geekbench-workload.plar"),
+        },
+        "packages": {
+            name: packages.get(name)
+            for name in ("linux-image-amd64", "fio", "initramfs-tools", "libc6")
+        },
+        "artifacts": artifacts,
+    }
+    (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(json.dumps(manifest, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
