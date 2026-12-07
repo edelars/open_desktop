@@ -148,7 +148,10 @@ pub(crate) struct SlowProfile {
     in_runs: u64,
     after_slow: u64,
     after_other: u64,
-    runs_by_exit: [u64; 7],
+    /// Runs by `TurboExit` (Budget, Slow, Rdtsc, RepPartial, DeviceError, Kick,
+    /// RevocationTimeout, PortIo, PortBoundary); the array is `9` long for the two exits of
+    /// REG-PIN stage 10.
+    runs_by_exit: [u64; 9],
     /// Refusals of the memory helper, by `Refusal`.
     mem_refusals: [u64; REFUSALS],
     /// The linear addresses of the not-RAM refusals (the device registers generated code reaches).
@@ -186,7 +189,7 @@ impl SlowProfile {
             in_runs: 0,
             after_slow: 0,
             after_other: 0,
-            runs_by_exit: [0; 7],
+            runs_by_exit: [0; 9],
             mem_refusals: [0; REFUSALS],
             not_ram: HashMap::default(),
             rdtsc: HashMap::default(),
@@ -382,7 +385,8 @@ impl SlowProfile {
             out,
             "turbo profile: host {:.2} s = in runs {:.2} s ({:.1} %) + after slow exits {:.2} s \
              ({:.1} %) + after other exits {:.2} s ({:.1} %); runs by exit: budget {} slow {} \
-             rdtsc {} rep-partial {} device-error {} kick {} revocation-timeout {}; general steps {}",
+             rdtsc {} rep-partial {} device-error {} kick {} revocation-timeout {} port-io {} \
+             port-boundary {}; general steps {}",
             seconds(measured),
             seconds(self.in_runs),
             share(self.in_runs, measured),
@@ -397,6 +401,8 @@ impl SlowProfile {
             self.runs_by_exit[4],
             self.runs_by_exit[5],
             self.runs_by_exit[6],
+            self.runs_by_exit[7],
+            self.runs_by_exit[8],
             total,
         );
         let _ = writeln!(
@@ -536,5 +542,20 @@ mod tests {
         assert!(!single_vcpu.report(1).contains(
             "interleaved wall intervals include peer CPU execution; per-site times are not exclusive"
         ));
+    }
+
+    /// REG-PIN stages 10 and 12: the two port exits have their counters (a `[u64; 7]` array of
+    /// `runs_by_exit` made every `--turbo-profile` run of a real guest panic at the first port
+    /// exit, ISSUE-833).
+    #[test]
+    fn port_exits_are_counted_by_the_profile() {
+        let mut profile = SlowProfile::new(false);
+        profile.enter();
+        profile.leave(TurboExit::PortIo, None);
+        profile.enter();
+        profile.leave(TurboExit::PortBoundary, None);
+
+        let report = profile.report(1);
+        assert!(report.contains("port-io 1 port-boundary 1"), "{report}");
     }
 }
