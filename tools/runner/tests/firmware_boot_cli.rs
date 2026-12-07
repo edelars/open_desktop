@@ -222,6 +222,34 @@ fn invoke_with_args_env(image: &[u8], budget: &str, extra: &[&str], quantum: Opt
 }
 
 #[test]
+fn lock_memory_wires_the_board_without_changing_the_run() {
+    #[rustfmt::skip]
+    let code = [
+        0xB9, 0x32, 0x00, 0x00, 0x00, // mov ecx, 50
+        0x48, 0x01, 0xCA,             // L: add rdx, rcx
+        0x48, 0x89, 0xD0,             // mov rax, rdx
+        0xFF, 0xC9,                   // dec ecx
+        0x75, 0xF6,                   // jnz L
+        0xF4,                         // hlt
+    ];
+    let mut rom = image(&code);
+    rom[0x2A..0x2C].copy_from_slice(&u16::MAX.to_le_bytes());
+    rom[0x30..0x34].fill(0);
+    let crc = crc32(&rom);
+    rom[0x30..0x34].copy_from_slice(&crc.to_le_bytes());
+    // The turbo engine is on by default; only the guest RAM is wired (the JIT arena is not).
+    let plain = invoke_with_args(&rom, "10000", &["--cpu-loop", "unified"]);
+    let locked = invoke_with_args(&rom, "10000", &["--cpu-loop", "unified", "--lock-memory"]);
+    assert_eq!(locked.output.status.code(), plain.output.status.code());
+    assert_eq!(report(&locked)["status"], report(&plain)["status"]);
+    let stderr = String::from_utf8_lossy(&locked.output.stderr);
+    assert!(
+        !stderr.contains("memory lock"),
+        "every RAM range was wired: {stderr}"
+    );
+}
+
+#[test]
 fn fv_app_rejects_invalid_selection_before_launch() {
     let legacy = image(&[0xf4]);
     for (extra, error) in [

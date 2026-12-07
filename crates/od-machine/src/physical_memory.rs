@@ -673,6 +673,19 @@ impl PhysicalMemory {
         })
     }
 
+    /// The host base address and byte length of every RAM backing range (the host store of each
+    /// RAM region). The ranges are valid while `self` lives. They are for host memory
+    /// management only (wiring pages with `mlock`); the caller must not read or write guest
+    /// bytes through them.
+    pub fn ram_backings(&self) -> impl Iterator<Item = (*mut u8, usize)> + '_ {
+        self.regions.iter().filter_map(|region| {
+            (region.spec.kind == MemoryRegionKind::Ram)
+                .then_some(region.backing.as_ref())
+                .flatten()
+                .map(RamStorage::host_range)
+        })
+    }
+
     /// S6-32: the execution mode of this memory (see [`ExecutionMode`]).
     pub fn execution_mode(&self) -> ExecutionMode {
         self.mode
@@ -2090,6 +2103,20 @@ mod tests {
             RamLimits::new(1 << 20),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ram_backings_name_only_the_ram_regions() {
+        let memory = memory(&[
+            (0x1000, 0x2000, MemoryRegionKind::Ram),
+            (0x9000, 0x1000, MemoryRegionKind::Rom),
+            (0xA000, 0x1000, MemoryRegionKind::Framebuffer),
+        ]);
+        let ranges: Vec<(*mut u8, usize)> = memory.ram_backings().collect();
+        assert_eq!(ranges.len(), 1, "only the RAM region: {ranges:?}");
+        let (address, len) = ranges[0];
+        assert!(!address.is_null());
+        assert_eq!(len, 0x2000);
     }
 
     #[test]

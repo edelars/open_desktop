@@ -239,6 +239,10 @@ pub struct LaunchOptions {
     pub turbo_compat32: bool,
     /// The experimental NVMe write cache on the target (installation only).
     pub target_write_cache: bool,
+    /// Wire the guest RAM into physical memory (`--lock-memory`): the host then neither swaps nor
+    /// compresses it. On by default for the Windows machine; a host that cannot wire a range
+    /// warns and runs unwired.
+    pub lock_memory: bool,
     /// Let an installation write its bundle-private prepared medium (installation only).
     /// Defaults to read-only; the caller must establish that the path is private before enabling it.
     pub install_media_write: bool,
@@ -269,6 +273,7 @@ impl LaunchOptions {
             ram_mib: DEFAULT_RAM_MIB,
             turbo_compat32: false,
             target_write_cache: false,
+            lock_memory: true,
             install_media_write: false,
             framebuffer_max_files: DEFAULT_FRAMEBUFFER_MAX_FILES,
             xhci: false,
@@ -594,6 +599,9 @@ fn common_argv(
         options.ram_mib.to_string(),
         "--nvme-pci".to_owned(),
     ];
+    if options.lock_memory {
+        argv.push("--lock-memory".to_owned());
+    }
     for disk in disks {
         if disk.path.to_string_lossy().contains(',') {
             return Err(PlanError::PathHasComma(disk.path.clone()));
