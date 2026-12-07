@@ -987,6 +987,13 @@ fn no_template_exists_for_forms_whose_cpl3_rule_differs() {
         let instruction = decode_all(CODE, bytes).unwrap()[0];
         let operation = format!("{:?}", instruction.operation);
         assert!(operation.starts_with(name), "{}: {operation}", hex(bytes));
+        if name == "IretQ" {
+            // REG-PIN stage 11: the CPL0 set has its own IRETQ template
+            // (`od_isa::execute::iretq_cpl0_set`); the CPL3 set has none.
+            assert!(jit::admitted(&instruction, CodeMode::Supervisor), "{name}");
+            assert!(!jit::admitted(&instruction, CodeMode::User), "{name}");
+            continue;
+        }
         for mode in CodeMode::ALL {
             assert!(!jit::admitted(&instruction, mode), "{name} {mode:?}");
         }

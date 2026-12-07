@@ -68629,6 +68629,21 @@ fn iretq_cpl0(
     Ok(IretqCpl0::Retired)
 }
 
+/// S4-38L5b: `IRETQ` (`48 CF`) inside the CPL0 profile set, through [`iretq_cpl0`] with the
+/// set's cells (`commit_user` and `allow_compatibility32` are both false): `true` when a
+/// same-level return retired. `false` when the set does not model the form; `Err` for a guest
+/// fault or a memory error. Nothing is changed in either of the last two cases.
+pub fn iretq_cpl0_set(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+) -> Result<bool, MemoryError> {
+    Ok(matches!(
+        iretq_cpl0(state, memory, context, false, false)?,
+        IretqCpl0::Retired
+    ))
+}
+
 /// Result of [`iretq_same_level_cpl3`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IretqCpl3 {

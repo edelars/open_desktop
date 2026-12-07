@@ -1054,6 +1054,7 @@ fn scalar_helper_env<'a>(
         fp_sse_declared: false,
         mmio: None,
         port: None,
+        iretq: None,
         cr8: None,
         native_stop: None,
         kick_peer: None,
@@ -2391,6 +2392,30 @@ impl<'a> Case<'a> {
             self.with_order(super::MemoryOrder::Tso).check(),
         )
     }
+}
+
+/// REG-PIN stage 11: `IRETQ` (`48 CF`) of the CPL0 set through `iretq_helper` retires like the
+/// general step: a same-level frame (the set's code and data segments, 8 and 16, over the GDT)
+/// returns to the `HLT` after the `IRETQ`, and both runs halt there in the same state.
+#[test]
+fn iretq_same_level_matches_the_general_step() {
+    let program = [0x48, 0xCF, 0xF4];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        let bus = &machine.bus;
+        let rsp = DATA + 0x1000;
+        let frame = [CODE + 2, 0x08, 2, DATA + 0x2000, 0x10];
+        for (index, value) in frame.into_iter().enumerate() {
+            put_qword(bus, rsp + 8 * index as u64, value);
+        }
+        machine.state.gpr[Register::Rsp as usize] = rsp;
+    };
+    let outcome = Case::new("iretq same level", 78, &prepare)
+        .program(&program)
+        .calls(1)
+        .check();
+    assert_eq!(outcome.state.rip, CODE + 3, "the return went to the HLT");
+    assert_eq!(outcome.state.gpr[Register::Rsp as usize], DATA + 0x2000);
 }
 
 // ---- the encoder ---------------------------------------------------------------------------------
@@ -8275,6 +8300,7 @@ fn rdtsc_helper_does_not_extend_a_stopped_run() {
         fp_sse_declared: false,
         mmio: None,
         port: None,
+        iretq: None,
         cr8: None,
         native_stop: Some(&stop),
         kick_peer: None,

@@ -947,6 +947,10 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         Operation::Sti if insn.prefixes == Prefixes::default() && insn.length == 1 => {
             p(Role::Terminator, 0, 0, true)
         }
+        // REG-PIN stage 11 (ADR-0023 C1): `IRETQ` of the CPL0 set through `iretq_helper`.
+        // The RFLAGS of the frame defines every arithmetic flag; a form the set does not model
+        // ends the run before the instruction and the general step reports it.
+        Operation::IretQ => p(Role::Straight, 0, F_ALL, true),
         // REG-PIN stage 10: the byte port forms of the profile (`IN AL, DX`, `OUT DX, AL`,
         // `IN AL, imm8`, `OUT imm8, AL`) through `port_helper`: one access of the set loop's
         // port view, then AL only for a read; no flag changes. A refusal ends the run before the
@@ -6183,6 +6187,41 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::ldr_imm(8, T0, 19, rflags));
                 asm.emit(a64::and_imm(true, T0, T0, !(1u64 << 9)).unwrap());
                 asm.emit(a64::str_imm(8, T0, 19, rflags));
+                true
+            }
+            Operation::IretQ => {
+                // REG-PIN stage 11: the whole `IRETQ` of the CPL0 set in Rust.
+                let rest = (self.len - self.k - 1) as u32;
+                let here = (self.len - self.k) as u32;
+                let rip = self.rip;
+                let defined = self.defined.then(effects_of(insn));
+                let exit_common = self.engine.exit_common;
+                self.emit_defined(defined);
+                let asm = &mut self.asm;
+                asm.emit(a64::mrs_nzcv(16));
+                asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                emit_pins(asm, self.gpr, false);
+                asm.emit(a64::mov_reg(true, 0, 21));
+                asm.emit(a64::mov_reg(true, 1, 19));
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_IRETQ_HELPER));
+                asm.emit(a64::blr(16));
+                emit_pins(asm, self.gpr, true);
+                let ok = asm.label();
+                asm.cbz_to(true, 0, ok);
+                asm.emit(a64::add_imm(true, 20, 20, here, false));
+                asm.mov_imm64(EXIT_RIP, rip);
+                asm.emit(a64::movz(true, 0, super::EXIT_SLOW as u32, 0));
+                asm.b_abs(exit_common);
+                asm.bind(ok);
+                // The flags the helper wrote from the new RFLAGS (x16 carries `EXIT_RIP`).
+                asm.emit(a64::ldp(26, 27, 21, super::CTX_PF as i32));
+                asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(T0));
+                // The new RIP the helper committed in the state.
+                asm.emit(a64::ldr_imm(8, EXIT_RIP, 19, self.engine.offsets.rip));
+                asm.emit(a64::add_imm(true, 20, 20, rest, false));
+                asm.emit(a64::movz(true, 0, super::EXIT_IRETQ_BOUNDARY as u32, 0));
+                asm.b_abs(exit_common);
                 true
             }
             Operation::InAlDx

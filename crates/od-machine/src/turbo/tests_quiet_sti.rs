@@ -439,6 +439,7 @@ fn sti_helper_whose_own_question_finds_a_vector_leaves_at_the_boundary() {
                 fp_sse_declared: false,
                 mmio: None,
                 port: None,
+                iretq: None,
                 cr8: None,
                 native_stop: None,
                 kick_peer: None,
