@@ -6,7 +6,7 @@ the whole chain without the Rust runner, which does not exist yet:
 
   prepare --bundle DIR --iso-fd 3 [--mode manual|unattended] [--user NAME --password-fd 5] [--lock-fd 4]
   run     --bundle DIR [--memory-mib M] [--completion-source payload|com1] [--stop-on-sigterm] [--stop-on-parent-exit]
-          [--parallel] [--reset-restarts N] [--lock-fd 4] [--input-fd 6] [--frame-shm-fd 7]
+          [--parallel] [--fast-storage] [--reset-restarts N] [--lock-fd 4] [--input-fd 6] [--frame-shm-fd 7]
   finish  --bundle DIR [--lock-fd 4]
   status  --bundle DIR [--boot-media 0|1]
 
@@ -90,7 +90,7 @@ def parse(argv: list[str]) -> tuple[str, dict]:
         sys.exit(3)
     verb = argv[1]
     options: dict = {}
-    flags = {"--stop-on-sigterm", "--parallel", "--discard-target", "--stop-on-parent-exit"}
+    flags = {"--stop-on-sigterm", "--parallel", "--discard-target", "--stop-on-parent-exit", "--fast-storage"}
     index = 2
     while index < len(argv):
         name = argv[index]

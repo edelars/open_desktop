@@ -788,6 +788,7 @@ def scenario_unattended(env: Env) -> None:
             check(kind == STATE and struct.unpack("<III", body)[0] == 2, "an unattended run still runs after input records")
             if env.stub:
                 check(run_argv[run_argv.index("--reset-restarts") + 1] == "32", "the restart limit is passed to an installation")
+                check("--fast-storage" in run_argv, "an installation run writes its prepared medium and the target")
                 check(("--completion-source" in run_argv) == com1, f"--completion-source only with the test flag: {run_argv}")
                 if com1:
                     check(run_argv[run_argv.index("--completion-source") + 1] == "com1", "completion source com1")
@@ -804,6 +805,8 @@ def scenario_unattended(env: Env) -> None:
             events, ack = expect_ack(conn, v2.START, timeout=60)
             check([k for k, _ in events] == [STATE_CHANGED], "START after completion")
             if env.stub:
+                installed_argv = stub_log(bundle, "stub-run.json")["argv"]
+                check("--fast-storage" not in installed_argv, f"the installed system gets no fast-storage flag: {installed_argv}")
                 expect_ack(conn, v2.STOP, timeout=15)
                 v2_exit(host, 0)
             else:
@@ -1088,6 +1091,7 @@ def scenario_orphans(env: Env) -> None:
         expect_ack(conn, v2.START)
         log = stub_log(bundle, "stub-run.json")
         check("--stop-on-parent-exit" in log["argv"] and "--stop-on-sigterm" in log["argv"], f"run arguments: {log['argv']}")
+        check("--fast-storage" in log["argv"], f"a manual installation gets fast storage: {log['argv']}")
         check(log["argv"][log["argv"].index("--firmware") + 1] == str(env.firmware), f"the firmware image is named explicitly: {log['argv']}")
         pid = log["pid"]
         report = Path(bundle, "logs", "stub-run-report.json")

@@ -28,7 +28,8 @@ const DEFAULT_FRAMEBUFFER_MAX_FILES: u32 = 16;
 pub const INSTALL_DISK_ORDER: [DiskRole; 3] =
     [DiskRole::InstallMedia, DiskRole::Target, DiskRole::Payload];
 
-/// The disks of a manual installation: [medium read-only, target]. There is
+/// The disks of a manual installation: [medium (read-only unless
+/// `install_media_write`), target]. There is
 /// no payload disk and no `od8prep.cmd`, so the three-disk rules of
 /// [`INSTALL_DISK_ORDER`] do not apply; the target is still the second NVMe.
 pub const MANUAL_INSTALL_DISK_ORDER: [DiskRole; 2] = [DiskRole::InstallMedia, DiskRole::Target];
@@ -51,9 +52,9 @@ const fn target_position() -> u32 {
 /// What the board is built for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Topology {
-    /// Three NVMe: [installation medium read-only, target, payload] (S8-24).
+    /// Three NVMe: [installation medium (read-only unless `install_media_write`), target, payload] (S8-24).
     Install,
-    /// Two NVMe: [installation medium read-only, target], the user runs Setup
+    /// Two NVMe: [installation medium (read-only unless `install_media_write`), target], the user runs Setup
     /// in the window (manual mode). xHCI and the input channel are always on.
     ManualInstall,
     /// Two NVMe: [payload, target], as the S8-24 `launch-boot` does.
@@ -372,8 +373,8 @@ pub struct LaunchPlan {
     pub argv: Vec<String>,
 }
 
-/// The automatic (`unattended`) installation: [media (read-only), target,
-/// payload], a fresh TPM. **No xHCI and no input channel** (nobody types into
+/// The automatic (`unattended`) installation: [media (read-only unless
+/// `install_media_write`), target, payload], a fresh TPM. **No xHCI and no input channel** (nobody types into
 /// it); `options.xhci`, `input_fd` and `frame_shm_fd` must be unset ([`PlanError::UnattendedHasNoInput`]) and a restart limit is required.
 pub fn plan_install(
     tools: Tools<'_>,
@@ -424,7 +425,7 @@ pub fn plan_install(
     })
 }
 
-/// The manual installation: [media (read-only), target], xHCI on, no payload
+/// The manual installation: [media (read-only unless `install_media_write`), target], xHCI on, no payload
 /// disk. The TPM state is always exported again (a manual installation is
 /// resumed and ends as the installed system, which needs the state); a resumed
 /// run reads the saved one back ([`ManualInstallPaths::tpm_state_in`]).
