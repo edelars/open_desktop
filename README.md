@@ -69,28 +69,6 @@ flowchart LR
 
 The full design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Status
-
-Development follows the stages in the [roadmap](docs/ROADMAP.md). Each stage has a plan in [docs/plans/](docs/plans/) and acceptance reports in [docs/reports/](docs/reports/).
-
-| Stage | Scope | Status |
-| --- | --- | --- |
-| 0 | Technical contract and feasibility prototype | In progress |
-| 1 | Correctness foundation: fixtures, physical x86 oracle | Accepted (register-only profile) |
-| 2 | Reference x86-64 interpreter | In progress |
-| 3 | First x86-64 → ARM64 JIT | In progress |
-| 4 | System memory, interrupts, single-CPU machine | In progress |
-| 5 | Linux as a system test bench | Planned |
-| 6 | Multiple CPUs and the x86 memory model | Planned |
-| 7 | Own UEFI, ACPI and Windows platform | Planned |
-| 8 | Windows x64 guest support | In progress (boots to desktop) |
-| 9 | Data reliability and VM state management | Early work |
-| 10 | Graphics acceleration through Metal | Planned |
-| 11 | macOS integration and desktop app quality | Partial |
-| 12 | Beta and first commercial release | Planned |
-
-Open problems are tracked in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
-
 ### Windows 11
 
 **Tested guest:** Windows 11 Pro x64, version 26H2 (en-US installation media, build `26300.9457`). This is the build on the installer, not a claim about an updated guest. [Tested media](docs/specs/SUPPORT_MATRIX.md)
@@ -133,9 +111,7 @@ cargo test --workspace
 ### macOS app
 
 ```sh
-cargo build -p od-host            # static engine library used by od-vmhost
-python3 tools/build/build_app_bundle.py
-(cd apps && swift build)
+python3 tools/build/install_app.py
 ```
 
 See [apps/macos/README.md](apps/macos/README.md) and [docs/testing/DESKTOP_APP.md](docs/testing/DESKTOP_APP.md) for app bundles, smoke tests and display tools.
