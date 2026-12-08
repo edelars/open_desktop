@@ -71,6 +71,7 @@ cat > /rootfs/bench/s6-smp-init <<'INIT'
 # The initramfs init: linux-direct appends rdinit=/s6-smp-init when --rootfs-raw is given.
 # Mount the root filesystem from the first NVMe namespace and run the bench script in it.
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+mkdir -p /proc /sys /dev
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
@@ -133,9 +134,16 @@ case "$MODE" in
 esac
 echo "ODBENCH-END mode=$MODE seconds=$(( $(date +%s) - START )) status=$STATUS"
 sync
-poweroff -f
+# The minimal image has no poweroff command: ask the kernel directly (sysrq), then
+# write ACPI S5 (PM1a_CNT 0x604, SLP_TYP 5 | SLP_EN) as a fallback.
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null
+echo o > /proc/sysrq-trigger 2>/dev/null
+printf '\000\064' | dd of=/dev/port bs=1 seek=$((0x604)) conv=notrunc 2>/dev/null
+sleep 30
+echo c > /proc/sysrq-trigger 2>/dev/null
 RUN
 chmod 755 /rootfs/bench/s6-smp-init /rootfs/bench/run.sh
+
 
 # initramfs: only the modules the bench init needs, plus the init itself.
 echo nvme >> /rootfs/etc/initramfs-tools/modules
@@ -157,12 +165,13 @@ chroot /rootfs update-initramfs -c -k all
 
 truncate -s 8G /out/rootfs.raw
 mkfs.ext4 -q -F -L OD-BENCH -d /rootfs /out/rootfs.raw
+tune2fs -l /out/rootfs.raw | awk '/Filesystem UUID/ {print $3}' > /out/rootfs.uuid
 
 cp /rootfs/boot/vmlinuz-* /out/vmlinuz
 cp /rootfs/boot/initrd.img-* /out/initrd.img
 
 chroot /rootfs dpkg-query -W -f='${Package} ${Version}\n' > /out/packages.txt
-mke2fs -V 2>&1 | head -1 > /out/builder.txt
+mke2fs -V 2>&1 | sed -n '1p' > /out/builder.txt
 sha256sum /out/vmlinuz /out/initrd.img /out/rootfs.raw > /out/sha256.txt
 du -sh /rootfs /out/rootfs.raw /out/initrd.img
 """

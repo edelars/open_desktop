@@ -3,9 +3,19 @@ from __future__ import annotations
 
 import unittest
 
-from debian_bench import sample_completed
+from debian_bench import sample_completed, stop_kind
 
 END = "ODBENCH-BEGIN mode=disk\nODBENCH-END mode=disk seconds=42 status=0\n"
+
+
+class StopKindTests(unittest.TestCase):
+    def test_a_clean_acpi_shutdown_is_shutdown(self) -> None:
+        self.assertEqual(stop_kind("stopped", "shutdown"), "shutdown")
+
+    def test_other_stops_keep_their_kind(self) -> None:
+        self.assertEqual(stop_kind("halted", None), "halted")
+        self.assertEqual(stop_kind("unsupported", None), "unsupported")
+        self.assertEqual(stop_kind("stopped", "reset"), "stopped")
 
 
 class SampleCompletedTests(unittest.TestCase):

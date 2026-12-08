@@ -3,11 +3,19 @@
 
 The image is built by `tools/build/make_debian_bench.py` (see docs/testing/DEBIAN_BENCH.md):
 one ext4 disk with a Debian userland, Geekbench 6 and fio. The image is the same for every
-run; the mode is a key on the kernel command line, which this script passes through the
-nonce (`od.nonce=bench-geekbench` or `od.nonce=bench-disk`).
+run; the mode is a key on the kernel command line (`od.nonce=bench-geekbench` or
+`od.nonce=bench-disk`).
 
     python3 tools/bench/debian_bench.py --vcpus 1 --mode disk
     python3 tools/bench/debian_bench.py --vcpus 4 --mode geekbench
+
+Two boot paths:
+
+* `firmware` (default): the Debian kernel and initrd on an ESP, the image as a second NVMe
+  disk, booted by the UEFI firmware in the unified loop with Turbo. This is the accelerated
+  path and the one that runs the full machine CPU profile.
+* `linux-direct`: the kernel loaded directly by the runner, the image attached as
+  `--rootfs-raw`. A diagnostic path of the CPL0 set; its CPU profile is a subset.
 
 Each run gets its own APFS clone of the disk, so the image stays pristine. The result
 directory holds the runner report, the console text and `summary.json` with the host wall
@@ -21,6 +29,7 @@ import json
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -28,9 +37,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ARTIFACTS = ROOT / "work" / "debian-bench" / "out"
+FIRMWARE = ROOT / "work" / "debian-bench" / "firmware.bin"
+MAKE_TEST_DISK = ROOT / "tools" / "build" / "make_test_disk.py"
 ACPI = ROOT / "tests" / "fixtures" / "guest" / "stage6" / "smp-init"
-# The board's ACPI manifest hash: the same for the 1/2/4-vCPU NVMe blobs
-# (docs/testing/SMP.md, S6-21).
+# The board's ACPI manifest hash of the linux-direct path: the same for the 1/2/4-vCPU
+# NVMe blobs (docs/testing/SMP.md, S6-21).
 ACPI_MANIFEST_HASH = "94ddada367e48ff19c2b79879797829214b533fa97e4ba20a8128c222e6c615a"
 MODES = ("geekbench", "disk")
 # A boot to the bench script is ~2.4e9 instructions; the tests below add their own work.
@@ -79,6 +90,13 @@ def working_copy(source: Path, target: Path) -> None:
     shutil.copyfile(source, target)
 
 
+def stop_kind(exit_kind: str | None, machine_stop_reason: str | None) -> str | None:
+    """The stop kind of a report: a clean ACPI shutdown is `shutdown`, not the generic `stopped`."""
+    if exit_kind == "stopped" and machine_stop_reason == "shutdown":
+        return "shutdown"
+    return exit_kind
+
+
 def sample_completed(exit_code: int, exit_kind: str | None, console: str, mode: str) -> bool:
     """Whether a runner exit is a benchmark sample: the guest finished the bench by itself.
 
@@ -92,35 +110,153 @@ def sample_completed(exit_code: int, exit_kind: str | None, console: str, mode: 
     return end is not None and end.group(1) == mode and int(end.group(3)) == 0
 
 
+def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget: int, timeout_s: int) -> tuple[int, str, str | None, str | None, dict]:
+    """Boot through the UEFI firmware (unified loop, Turbo). Returns exit, console, stop kind, detail, report."""
+    uuid = (ARTIFACTS / "rootfs.uuid").read_text().strip()
+    esp = out_dir / "esp.raw"
+    subprocess.run(
+        [sys.executable, str(MAKE_TEST_DISK), "--esp-fat32",
+         "--bootx64", str(ARTIFACTS / "vmlinuz"),
+         "--boot-file", f"INITRD.IMG={ARTIFACTS / 'initrd.img'}",
+         "--out", str(esp)],
+        check=True,
+    )
+    cmdline = (
+        "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 8250.nr_uarts=1 "
+        f"initrd=\\EFI\\BOOT\\INITRD.IMG root=UUID={uuid} rw rootwait init=/bench/run.sh "
+        f"od.nonce=bench-{args.mode} nokaslr"
+    )
+    sys.path.insert(0, str(ROOT / "tests" / "system"))
+    import firmware_linux_uefi_efivars_acpi as efi
+
+    option = efi.esp_smoke.load_option(
+        efi.esp_smoke.hard_drive_node(esp) + efi.esp_smoke.file_node("BOOTX64.EFI"),
+        (cmdline + "\0").encode("utf-16le"),
+    )
+    seed = out_dir / "seed.nv"
+    seed.write_bytes(efi.snapshot([
+        ("Boot0001", efi.esp_smoke.GLOBAL, option),
+        ("BootOrder", efi.esp_smoke.GLOBAL, struct.pack("<H", 1)),
+        ("ODBootCount", efi.OD_VENDOR, struct.pack("<I", efi.ODBOOTCOUNT)),
+    ]))
+    com1 = out_dir / "com1.bin"
+    command = [
+        str(args.runner), "boot-firmware",
+        "--image", str(FIRMWARE),
+        "--disk", str(esp), "--disk", str(working),
+        *(["--disk-write-cache", str(working)] if not args.no_write_cache else []),
+        "--nvme-pci",
+        "--nvram-in", str(seed), "--nvram-out", str(out_dir / "nvram.out"),
+        "--com1-out", str(com1),
+        "--budget", str(budget), "--ram-mib", str(args.ram_mib),
+        "--cpu-loop", "unified", "--guest", "windows",
+        "--turbo-stats",
+    ]
+    # Several disks with the parallel loop need the multi-NVMe board (the runner and the
+    # firmware built with the s8-20-nvme-fixture feature); one vCPU runs interleaved.
+    if args.vcpus > 1:
+        command += ["--parallel", "--vcpus", str(args.vcpus)]
+    print(" ".join(command), flush=True)
+    with (out_dir / "stdout.txt").open("wb") as stdout, (out_dir / "stderr.txt").open("wb") as stderr:
+        result = subprocess.run(command, stdout=stdout, stderr=stderr)
+    report = {}
+    stdout_text = (out_dir / "stdout.txt").read_text(errors="replace")
+    for line in reversed(stdout_text.splitlines()):
+        if line.strip().startswith("{"):
+            try:
+                report = json.loads(line)
+                break
+            except json.JSONDecodeError:
+                continue
+    console = com1.read_bytes().decode("utf-8", "replace") if com1.exists() else ""
+    reason = report.get("stop_reason")
+    exit_kind = "shutdown" if reason == "Shutdown" else (str(reason).lower() if reason else None)
+    return result.returncode, console, exit_kind, (str(reason) if reason else None), report
+
+
+def run_linux_direct(args: argparse.Namespace, out_dir: Path, working: Path, budget: int, timeout_s: int) -> tuple[int, str, str | None, str | None, dict]:
+    """Boot the kernel directly in the runner's CPL0 set (a diagnostic, unaccelerated path)."""
+    report_path = out_dir / "boot.json"
+    command = [
+        str(args.runner), "linux-direct",
+        "--vmlinuz", str(ARTIFACTS / "vmlinuz"), "--initramfs", str(ARTIFACTS / "initrd.img"),
+        "--acpi-blob", str(acpi_blob(args.vcpus)),
+        "--expected-vmlinuz-sha256", sha256_file(ARTIFACTS / "vmlinuz"),
+        "--expected-initramfs-sha256", sha256_file(ARTIFACTS / "initrd.img"),
+        "--expected-acpi-manifest-hash", ACPI_MANIFEST_HASH,
+        "--ram-mib", str(args.ram_mib), "--nonce", f"bench-{args.mode}",
+        "--out", str(report_path),
+        "--rootfs-raw", str(working),
+        *(["--rootfs-write-cache"] if not args.no_write_cache else []),
+        *(["--turbo"] if not args.no_turbo else []),
+        "--run", "--budget", str(budget),
+        "--set-cpl0", "--cpuid-profile", args.cpuid_profile, "--user-mode",
+        "--vcpus", str(args.vcpus), "--parallel",
+        "--quantum", str(args.quantum), "--timeout-s", str(timeout_s),
+    ]
+    print(" ".join(command), flush=True)
+    with (out_dir / "stdout.txt").open("wb") as stdout, (out_dir / "stderr.txt").open("wb") as stderr:
+        result = subprocess.run(command, stdout=stdout, stderr=stderr)
+    report = {}
+    if report_path.exists():
+        try:
+            report = json.loads(report_path.read_text())
+        except json.JSONDecodeError:
+            report = {}
+    stop = report.get("stop") or {}
+    exit_kind = stop_kind(stop.get("exit_kind"), stop.get("machine_stop_reason"))
+    return (
+        result.returncode,
+        stop.get("com1_text") or "",
+        exit_kind,
+        stop.get("exit_detail"),
+        report,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--vcpus", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--mode", choices=MODES, default="disk")
+    parser.add_argument("--path", choices=("firmware", "linux-direct"), default="firmware")
     parser.add_argument("--runner", type=Path, default=ROOT / "target" / "release" / "od-runner")
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--ram-mib", type=int, default=4096)
     parser.add_argument("--budget", type=int, default=None, help=f"default: {DEFAULT_BUDGET}")
     parser.add_argument("--quantum", type=int, default=1024)
-    parser.add_argument("--timeout-s", type=int, default=None)
+    parser.add_argument("--timeout-s", type=int, default=None,
+                        help=f"default: {DEFAULT_TIMEOUT_S} (parallel loop only)")
+    parser.add_argument(
+        "--cpuid-profile",
+        choices=("stage4a-apic-sse2", "od-v2", "stage4a-apic", "stage4a"),
+        default="stage4a-apic-sse2",
+        help="linux-direct only: the CPUID profile of the guest",
+    )
     parser.add_argument(
         "--no-write-cache",
         action="store_true",
         help="attach the rootfs without the NVMe write cache (durable writes, slower)",
     )
+    parser.add_argument(
+        "--no-turbo",
+        action="store_true",
+        help="linux-direct only: run the general interpreter step only (the reference, much slower)",
+    )
     args = parser.parse_args(argv)
     budget = args.budget if args.budget is not None else DEFAULT_BUDGET[args.mode]
     timeout_s = args.timeout_s if args.timeout_s is not None else DEFAULT_TIMEOUT_S[args.mode]
 
-    kernel = ARTIFACTS / "vmlinuz"
-    initrd = ARTIFACTS / "initrd.img"
-    disk = ARTIFACTS / "rootfs.raw"
-    for path in (kernel, initrd, disk, args.runner, acpi_blob(args.vcpus)):
+    kernel, initrd, disk = ARTIFACTS / "vmlinuz", ARTIFACTS / "initrd.img", ARTIFACTS / "rootfs.raw"
+    required = [kernel, initrd, disk, args.runner]
+    if args.path == "firmware":
+        required += [FIRMWARE, ARTIFACTS / "rootfs.uuid"]
+    for path in required:
         if not path.is_file():
             print(f"missing {path}: build the image and the runner first", file=sys.stderr)
             return 2
 
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    out_dir = args.out_dir or ROOT / "work" / "debian-bench" / "runs" / f"{stamp}-{args.mode}-{args.vcpus}vcpu"
+    out_dir = args.out_dir or ROOT / "work" / "debian-bench" / "runs" / f"{stamp}-{args.path}-{args.mode}-{args.vcpus}vcpu"
     out_dir.mkdir(parents=True, exist_ok=True)
     working = out_dir / "working.raw"
     working_copy(disk, working)
@@ -128,44 +264,16 @@ def main(argv: list[str] | None = None) -> int:
     if report_path.exists():
         report_path.unlink()
 
-    nonce = f"bench-{args.mode}"
-    command = [
-        str(args.runner), "linux-direct",
-        "--vmlinuz", str(kernel), "--initramfs", str(initrd),
-        "--acpi-blob", str(acpi_blob(args.vcpus)),
-        "--expected-vmlinuz-sha256", sha256_file(kernel),
-        "--expected-initramfs-sha256", sha256_file(initrd),
-        "--expected-acpi-manifest-hash", ACPI_MANIFEST_HASH,
-        "--ram-mib", str(args.ram_mib), "--nonce", nonce,
-        "--out", str(report_path),
-        "--rootfs-raw", str(working),
-        *(["--rootfs-write-cache"] if not args.no_write_cache else []),
-        "--run", "--budget", str(budget),
-        "--set-cpl0", "--cpuid-profile", "stage4a-apic", "--user-mode",
-        "--vcpus", str(args.vcpus), "--parallel",
-        "--quantum", str(args.quantum), "--timeout-s", str(timeout_s),
-    ]
-    print(" ".join(command), flush=True)
     began = time.monotonic()
-    with (out_dir / "stdout.txt").open("wb") as stdout, (out_dir / "stderr.txt").open("wb") as stderr:
-        result = subprocess.run(command, stdout=stdout, stderr=stderr)
+    run = run_firmware if args.path == "firmware" else run_linux_direct
+    exit_code, console, exit_kind, exit_detail, report = run(args, out_dir, working, budget, timeout_s)
     wall = time.monotonic() - began
-
-    report = {}
-    report_error = None
-    if report_path.exists():
-        try:
-            report = json.loads(report_path.read_text())
-        except json.JSONDecodeError as error:
-            report_error = str(error)
-    stop = report.get("stop") or {}
-    console = stop.get("com1_text") or ""
     (out_dir / "console.txt").write_text(console)
-    exit_kind = stop.get("exit_kind")
-    completed = sample_completed(result.returncode, exit_kind, console, args.mode)
+    completed = sample_completed(exit_code, exit_kind, console, args.mode)
     geekbench = [line for line in console.splitlines() if "Geekbench" in line or "score" in line.lower()]
     fio = [line for line in console.splitlines() if "ODBENCH-FIO" in line or line.count(";") >= 10]
     summary = {
+        "path": args.path,
         "mode": args.mode,
         "vcpus": args.vcpus,
         "runner": {
@@ -176,20 +284,23 @@ def main(argv: list[str] | None = None) -> int:
         "host": host_info(),
         "kernel_sha256": sha256_file(kernel),
         "initrd_sha256": sha256_file(initrd),
-        "nonce": nonce,
+        "nonce": f"bench-{args.mode}",
         "budget": budget,
+        "timeout_s": timeout_s if args.path == "linux-direct" else None,
         "rootfs_write_cache": not args.no_write_cache,
-        "exit": result.returncode,
+        "exit": exit_code,
         "completed": completed,
-        "report_error": report_error,
         "stop_exit_kind": exit_kind,
-        "stop_exit_detail": stop.get("exit_detail"),
+        "stop_exit_detail": exit_detail,
         "host_wall_seconds": round(wall, 3),
         "retired": report.get("retired"),
         "console_sha256": hashlib.sha256(console.encode()).hexdigest(),
         "geekbench_lines": geekbench,
         "fio_lines": fio,
     }
+    if args.path == "linux-direct":
+        summary["turbo"] = not args.no_turbo
+        summary["cpuid_profile"] = args.cpuid_profile
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return 0 if completed else 1

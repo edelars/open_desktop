@@ -9,10 +9,10 @@
 
 | Что | Версия | Откуда |
 |---|---|---|
-| База | Debian 13.7 (trixie) | `iso/debian-13.7.0-amd64-netinst.iso`, пул ISO |
-| Ядро | `linux-image-amd64` из зеркала Debian | версия — в `work/debian-bench/out/manifest.json` |
-| fio | пакет Debian | версия — в `manifest.json` |
-| initramfs-tools | пакет Debian | версия — в `manifest.json` |
+| База | Debian 13.7 (trixie) | `iso/debian-13.7.0-amd64-netinst.iso` (sha256 `a7ef94ac…`), пул ISO |
+| Ядро | 6.12.117-1 (`linux-image-amd64`) | зеркало Debian; хеш и версия — в `manifest.json` |
+| fio | 3.39-1 | пакет Debian |
+| initramfs-tools | 0.148.4 | пакет Debian |
 | Geekbench | 6.3.0 | `/opt/geekbench` из образа `davidsarkany/geekbench@sha256:7b7688…`, sha256 бинарей — в `manifest.json` |
 | Сборщик | `debian:13` (linux/amd64; мультиарх-манифест на 2026-12-07 — `sha256:3cda3c…`) | Docker |
 
@@ -64,10 +64,30 @@ python3 tools/build/make_debian_bench.py
 ## Запуск
 
 ```sh
-cargo build --release -p od-runner --offline
+cargo build --release -p od-runner --features s8-20-nvme-fixture --offline
 python3 tools/bench/debian_bench.py --vcpus 1 --mode disk
-python3 tools/bench/debian_bench.py --vcpus 1 --mode geekbench
+python3 tools/bench/debian_bench.py --vcpus 2 --mode geekbench
+python3 tools/bench/debian_bench.py --vcpus 4 --mode geekbench
 ```
+
+По умолчанию (`--path firmware`) образ грузится через UEFI-прошивку в unified-цикле с
+Turbo: Debian-ядро и initrd лежат на ESP, диск подключён вторым NVMe, CPUID-профиль —
+полный профиль машины (как у Windows-гостя). Нужны multi-NVMe прошивка и раннер с тем
+же feature:
+
+```sh
+python3 tools/build/build_firmware.py --s8-20-nvme-fixture --out work/debian-bench/firmware.bin
+cargo build --release -p od-runner --features s8-20-nvme-fixture --offline
+```
+
+Для 1 vCPU исполнение чередующееся, для 2/4 — параллельное. Замеры делаются с
+приоритетом nice −5: `sudo -n nice -n -5 su senya -c "<команда>"` (сам скрипт
+приоритет не меняет).
+
+`--path linux-direct` грузит ядро напрямую раннером (`--rootfs-raw`) в CPL0-наборе;
+это диагностический путь, его CPUID-профиль (`--cpuid-profile`, по умолчанию
+`stage4a-apic-sse2`) — подмножество полного. `--no-turbo` отключает шаблонный JIT,
+`--no-write-cache` подключает диск без кеша записи.
 
 Скрипт клонирует образ (APFS clone) в каталог прогона, поэтому исходный
 `rootfs.raw` не меняется, и запускает:
@@ -78,14 +98,14 @@ od-runner linux-direct --vmlinuz vmlinuz --initramfs initrd.img \
   --expected-vmlinuz-sha256 <…> --expected-initramfs-sha256 <…> \
   --expected-acpi-manifest-hash 94ddada3… --ram-mib 4096 --nonce bench-<mode> \
   --out <run>/boot.json --rootfs-raw <run>/working.raw [--rootfs-write-cache] --run --budget <N> \
-  --set-cpl0 --cpuid-profile stage4a-apic --user-mode --vcpus <N> --parallel \
+  --turbo --set-cpl0 --cpuid-profile stage4a-apic-sse2 --user-mode --vcpus <N> --parallel \
   --quantum 1024 --timeout-s <14400|172800>
 ```
 
 Имена blob'ов: `acpi-nvme-1-vcpu.bin`, `acpi-nvme-2-vcpus.bin`, `acpi-nvme-4-vcpus.bin`
 (`<N>-{vcpu|vcpus}` в шаблоне означает это). Каталог прогона
-(`work/debian-bench/runs/<время>-<режим>-<N>vcpu/`) содержит
-`boot.json` (полный отчёт раннера), `console.txt` (COM1 гостя), `stdout.txt`,
+(`work/debian-bench/runs/<время>-<путь>-<режим>-<N>vcpu/`) содержит
+`boot.json` (полный отчёт раннера; только путь `linux-direct`), `console.txt` (COM1 гостя), `stdout.txt`,
 `stderr.txt`, клон диска `working.raw` (8 ГиБ видимых, ~1,3 ГиБ занятых; не
 удаляется автоматически) и `summary.json` с временем прогона, хешем бинаря
 раннера, сведениями о хосте и выдержками результатов. Прогон считается
@@ -95,16 +115,25 @@ od-runner linux-direct --vmlinuz vmlinuz --initramfs initrd.img \
 
 ## Результаты
 
-Заполняются после прогонов (время — часы хоста вокруг процесса раннера).
+Завершённого образца пока нет: Debian-гость не доходит до `/bench/run.sh`.
+Время — часы хоста вокруг процесса раннера (nice −5).
 
-| vCPU | Режим | Время хоста | Результат |
-|---|---:|---:|---|
-| — | — | — | — |
+| Прогон | Итог |
+|---|---|
+| Turbo в потоковом Linux-пути (`linux-direct --turbo`), 1 vCPU | **1·10⁹ инструкций за 2,5 с (≈400 млн/с)** — ускорение заработало после проводки движка в `run_shared_set_quantum` |
+| `linux-direct`, профиль `stage4a-apic-sse2`, 1 vCPU | ядро доходит до init (`Run /s6-smp-init`); glibc в корневой системе отказывает: `CPU ISA level is lower than required`. CPUID гостя при этом содержит весь baseline: leaf1 EDX `0x07808311` (FPU, TSC, CX8, APIC, CMOV, MMX, FXSR, SSE, SSE2), leaf 0x80000001 EDX `0x20100800` |
+| firmware/unified, полный профиль CPU, 1 vCPU | остановка на `RDMSR 0x3A` (IA32_FEATURE_CONTROL): 991 300 341 инструкция, 0,188 с гостевого времени |
+
+Причина отказа glibc ещё не установлена: CPUID содержит все семь битов,
+которые проверяет `get_isa_level` glibc 2.41 (CMOV, CX8, FPU, FXSR, MMX, SSE, SSE2).
+Путь firmware упирается в MSR, которых нет в файле Windows-профиля.
 
 ## Ограничения
 
-- Это эмулятор: CPU-профиль `stage4a-apic`, без AVX и без реальных частот
-  Apple Silicon. Оценки Geekbench в эмуляции нельзя сравнивать с нативными.
+- Это эмулятор: на пути `linux-direct` CPU-профиль — подмножество
+  (`stage4a-apic-sse2` по умолчанию), на пути `firmware` — полный профиль машины;
+  реальных частот Apple Silicon и AVX нет. Оценки Geekbench в эмуляции нельзя
+  сравнивать с нативными.
 - Дисковый тест по умолчанию идёт с кешем записи NVMe (`--rootfs-write-cache`):
   цифры fio (`libaio`, `direct=1`) показывают кешированный путь. Кеш не даёт
   durability: при падении хоста до гостевого flush подтверждённые записи могут

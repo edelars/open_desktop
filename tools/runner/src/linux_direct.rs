@@ -94,10 +94,10 @@ pub(crate) mod series;
 const USAGE: &str = "linux-direct --vmlinuz <file> --initramfs <file> --acpi-blob <file> \
 --nonce <token> [--nonce-bootconfig] --expected-vmlinuz-sha256 <hex> --expected-acpi-manifest-hash <hex> \
  [--vcpus 1|2] [--seed <u64> (stage4a or stage4a-apic user mode)] \
- [--parallel --vcpus 1|2|4 [--quantum <steps>] [--timeout-s <seconds>]] \
+ [--parallel --vcpus 1|2|4 [--quantum <steps>] [--timeout-s <seconds>]] [--turbo] \
  [--rootfs-raw <working-copy.raw> [--rootfs-write-cache] (--vcpus 1|2|4 with --seed or --parallel, stage4a-apic user mode, new report path)] \
  [--s6-compute <workers,blocks,checksum> [--s6-timing] (needs RAW; also supports --vcpus 1)] \
---ram-mib <n> --out <json> --expected-initramfs-sha256 <hex> [--run --budget <n> [--set-cpl0 [--stop-on-sigterm] [--diagnostic-past-c7] [--cpuid-profile diagnostic|stage4a|stage4a-apic] [--user-mode [--linux-norandmaps] [--linux-no-randomize-kstack-offset]] [--checkpoint-table <oracle.json>] [--stack-context-out <json>] [--execution-observations-out <json> [--execution-observations-delay-call-summary] [--execution-observations-elf-stack-copy] [--execution-observations-rdtsc-prefix] [--execution-observations-quantum-trace] [--execution-observations-post-iret-index <n>] [--execution-observations-rdtsc-rip <hex> [--execution-observations-rdtsc-stride <n>] [--execution-observations-rdtsc-entry-rip <hex>] [--execution-observations-rdtsc-window <start:end>]]]]]";
+--ram-mib <n> --out <json> --expected-initramfs-sha256 <hex> [--run --budget <n> [--set-cpl0 [--stop-on-sigterm] [--diagnostic-past-c7] [--cpuid-profile diagnostic|stage4a|stage4a-apic|stage4a-apic-sse2|od-v2] [--user-mode [--linux-norandmaps] [--linux-no-randomize-kstack-offset]] [--checkpoint-table <oracle.json>] [--stack-context-out <json>] [--execution-observations-out <json> [--execution-observations-delay-call-summary] [--execution-observations-elf-stack-copy] [--execution-observations-rdtsc-prefix] [--execution-observations-quantum-trace] [--execution-observations-post-iret-index <n>] [--execution-observations-rdtsc-rip <hex> [--execution-observations-rdtsc-stride <n>] [--execution-observations-rdtsc-entry-rip <hex>] [--execution-observations-rdtsc-window <start:end>]]]]]";
 
 /// Kernel command line of the S4-29g audit (`docs/reports/STAGE_4_S4-29G_2026-11-09.md`); the
 /// nonce is appended as `od.nonce=<nonce>` unless sent through bootconfig.
@@ -121,6 +121,8 @@ struct Options {
     rootfs_raw: Option<String>,
     /// `--rootfs-write-cache`: attach the rootfs disk with the NVMe write cache (benchmarks).
     rootfs_write_cache: bool,
+    /// `--turbo`: give the board a template JIT (the turbo engine) where the host has one.
+    turbo: bool,
     s6_compute: Option<String>,
     s6_timing: bool,
     nonce: String,
@@ -293,6 +295,40 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     println!("{value}");
     ExitCode::from(code)
+}
+
+/// Gives the board one turbo engine per vCPU: the process's single MAP_JIT mapping split, as
+/// `boot-firmware` does. A host without an executable region keeps the general step.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn enable_turbo(board: &mut od_machine::LoadedFirmwareBoard, vcpus: usize) {
+    let Some(bytes) = od_machine::TURBO_ARENA_BYTES.checked_mul(vcpus) else {
+        return;
+    };
+    let parts = match od_host::JitArena::new(bytes) {
+        Ok(arena) => arena.split(vcpus),
+        Err(error) => {
+            eprintln!("turbo: no executable region ({error:?}); the general step runs alone");
+            return;
+        }
+    };
+    let arenas = parts
+        .into_iter()
+        .map(|part| Box::new(part) as Box<dyn od_jit::exec_arena::ExecutableArena>)
+        .collect();
+    if !board.enable_turbo_parts_with_order(arenas, od_machine::MemoryOrder::Tso) {
+        eprintln!("turbo: not available on this host; the general step runs alone");
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn enable_turbo(_board: &mut od_machine::LoadedFirmwareBoard, _vcpus: usize) {}
+
+/// The CPUID profiles a Linux-direct set runs with: the Stage 4A family or the full machine
+/// profile of the Windows guest (`od-v2`). The latter is the honest complete CPU of the
+/// machine; the Debian userland needs the x86-64 baseline (CMOV, CX8, MMX, SSE, SSE2) that the
+/// Stage 4A subset does not declare.
+fn supported_profile(profile: CpuidProfile) -> bool {
+    profile.is_stage4a_family() || profile == CpuidProfile::OdX8664V2Windows
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -815,15 +851,15 @@ fn evaluate_with_rootfs(
                     // S4-38L9c: with the TSC-only subset the kernel's `tdx_init` reads
                     // MSR 0x87 (MKTME KeyID partitioning); the member answers 0:0. Off for
                     // the DiagnosticV1 default, whose run does not get there.
-                    msr_tdx_keyid_partitioning_read: options.cpuid_profile.is_stage4a_family(),
+                    msr_tdx_keyid_partitioning_read: supported_profile(options.cpuid_profile),
                     // S4-38L9d: with the subset that declares FPU and FXSR the kernel's
                     // `fpu__init_system` runs `FNINIT` and `FXSAVE`; the FP member
                     // implements them. Off for the DiagnosticV1 default.
-                    fp_state: options.cpuid_profile.is_stage4a_family(),
+                    fp_state: supported_profile(options.cpuid_profile),
                     // S4-38L9e: the kernel's `int3_selftest` executes `INT3` and waits for
                     // `#BP` through the IDT; the INT3 member delivers it. Off for the
                     // DiagnosticV1 default (its member list stays as it was).
-                    int3: options.cpuid_profile.is_stage4a_family(),
+                    int3: supported_profile(options.cpuid_profile),
                     ..LinuxCpl0SetMembers::linux_default()
                 };
                 let timing = options.s6_timing.then(|| {
@@ -840,6 +876,9 @@ fn evaluate_with_rootfs(
                     && let Some(flag) = crate::host_stop::installed()
                 {
                     boot.board.set_host_stop(flag);
+                }
+                if options.turbo {
+                    enable_turbo(&mut boot.board, options.vcpu_count);
                 }
                 let run_started = Instant::now();
                 let result = if let Some(parallel) = &options.parallel {
@@ -1114,7 +1153,7 @@ fn mark_acceptance(
     let diagnostic = diagnostic_past_c7 || linux_norandmaps || linux_no_randomize_kstack_offset;
     // S4-38L8d: the APIC profile is never counted (only the checkpoint L8d is its status; the PASS
     // of S4-39j stays with `stage4a`).
-    let apic = cpuid_profile == CpuidProfile::X8664V1Stage4AApic;
+    let apic = cpuid_profile.declares_apic();
     evidence["acceptance"] = json!(if diagnostic || apic {
         "diagnostic_not_counted"
     } else {
@@ -1135,6 +1174,12 @@ fn mark_acceptance(
         parts.push(
             "CPUID profile X8664V1Stage4A declares a subset of the target (TSC, FPU and FXSR; \
              checkpoint C7 boundary off by the profile)",
+        );
+    }
+    if matches!(cpuid_profile, CpuidProfile::X8664V1Stage4AApicSse2) {
+        parts.push(
+            "CPUID profile X8664V1Stage4AApicSse2 also declares SSE and SSE2 (the FP member \
+             implements their core forms)",
         );
     }
     if diagnostic_past_c7 {
@@ -1558,6 +1603,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut acpi_blob = None;
     let mut rootfs_raw = None;
     let mut rootfs_write_cache = false;
+    let mut turbo = false;
     let mut s6_compute = None;
     let mut s6_timing = false;
     let mut nonce = None;
@@ -1628,6 +1674,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
         if name == "--rootfs-write-cache" {
             if std::mem::replace(&mut rootfs_write_cache, true) {
                 return Err("duplicate option --rootfs-write-cache".into());
+            }
+            index += 1;
+            continue;
+        }
+        if name == "--turbo" {
+            if std::mem::replace(&mut turbo, true) {
+                return Err("duplicate option --turbo".into());
             }
             index += 1;
             continue;
@@ -1868,9 +1921,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
         Some("stage4a") => CpuidProfile::X8664V1Stage4A,
         // S4-38L8d: stage4a plus the APIC bit; the board gets the IOAPIC timer line.
         Some("stage4a-apic") => CpuidProfile::X8664V1Stage4AApic,
+        Some("stage4a-apic-sse2") => CpuidProfile::X8664V1Stage4AApicSse2,
+        Some("od-v2") => CpuidProfile::OdX8664V2Windows,
         Some(other) => {
             return Err(format!(
-                "invalid --cpuid-profile '{other}': diagnostic, stage4a or stage4a-apic; usage: {USAGE}"
+                "invalid --cpuid-profile '{other}': diagnostic, stage4a, stage4a-apic, stage4a-apic-sse2 or od-v2; usage: {USAGE}"
             ));
         }
     };
@@ -1898,26 +1953,23 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if rootfs_write_cache && rootfs_raw.is_none() {
         return Err("--rootfs-write-cache requires --rootfs-raw".into());
     }
+    if turbo && rootfs_raw.is_none() {
+        return Err("--turbo requires --rootfs-raw".into());
+    }
     if rootfs_raw.is_some()
-        && !(run
-            && (seed.is_some() || parallel)
-            && cpuid_profile == CpuidProfile::X8664V1Stage4AApic
-            && user_mode)
+        && !(run && (seed.is_some() || parallel) && cpuid_profile.declares_apic() && user_mode)
     {
         return Err(
-            "--rootfs-raw requires stage4a-apic user mode and either --seed or --parallel".into(),
+            "--rootfs-raw requires a stage4a APIC profile (stage4a-apic or stage4a-apic-sse2) in user mode and either --seed or --parallel".into(),
         );
     }
     let parallel = if parallel {
         if seed.is_some() {
             return Err("--parallel conflicts with --seed".into());
         }
-        if !budget.is_some_and(|n| n > 0)
-            || cpuid_profile != CpuidProfile::X8664V1Stage4AApic
-            || !user_mode
-        {
+        if !budget.is_some_and(|n| n > 0) || !cpuid_profile.declares_apic() || !user_mode {
             return Err(
-                "--parallel needs --run with a positive --budget, --cpuid-profile stage4a-apic and --user-mode"
+                "--parallel needs --run with a positive --budget, a stage4a APIC profile and --user-mode"
                     .into(),
             );
         }
@@ -1947,13 +1999,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if run
         && vcpu_count > 1
         && parallel.is_none()
-        && !(seed.is_some()
-            && set_cpl0
-            && cpuid_profile == CpuidProfile::X8664V1Stage4AApic
-            && user_mode)
+        && !(seed.is_some() && set_cpl0 && cpuid_profile.declares_apic() && user_mode)
     {
         return Err(format!(
-            "--vcpus {vcpu_count} needs --seed, --set-cpl0, --cpuid-profile stage4a-apic and --user-mode"
+            "--vcpus {vcpu_count} needs --seed, --set-cpl0, a stage4a APIC profile and --user-mode"
         ));
     }
     if (vcpu_count > 1 || rootfs_raw.is_some())
@@ -1970,7 +2019,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if interleaved_seed.is_some()
         && !(budget.is_some_and(|n| n > 0)
             && set_cpl0
-            && cpuid_profile.is_stage4a_family()
+            && supported_profile(cpuid_profile)
             && user_mode)
     {
         return Err(
@@ -1987,7 +2036,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     // S4-39c: the user mode needs the CPUID subset the kernel boots with; `linux_default` (the
     // `diagnostic` profile) never turns it on.
-    if user_mode && !cpuid_profile.is_stage4a_family() {
+    if user_mode && !supported_profile(cpuid_profile) {
         // S4-38L9-um: `stage4a-apic` has the user mode too (ISSUE-090 for the APIC profile: the
         // CPL3 interrupt goes through the Local APIC IRR and the IDT); its result stays
         // `diagnostic_not_counted`. The diagnostic profile has none.
@@ -2154,6 +2203,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         acpi_blob: required(acpi_blob, "--acpi-blob")?,
         rootfs_raw,
         rootfs_write_cache,
+        turbo,
         s6_compute,
         s6_timing,
         nonce,
@@ -3593,6 +3643,7 @@ mod tests {
                 interleaved_seed: None,
                 rootfs_raw: None,
                 rootfs_write_cache: false,
+                turbo: false,
                 s6_compute: None,
                 s6_timing: false,
                 parallel: None,
@@ -5575,6 +5626,8 @@ mod tests {
         assert_eq!(smp_options.vcpu_count, 2);
         assert_eq!(smp_options.interleaved_seed, Some(24301));
         assert!(parse_base(&["--vcpus", "2"]).is_ok());
+        // Turbo is wired only on the rootfs path.
+        assert!(parse_base(&["--turbo"]).is_err());
         assert!(parse_base(&["--vcpus", "4"]).is_err());
         assert!(parse_base(&["--vcpus", "2", "--rootfs-raw", "working.raw"]).is_err());
         for count in ["1", "2", "4"] {
@@ -5615,6 +5668,8 @@ mod tests {
         ]
         .concat();
         assert!(parse_base(&cached).unwrap().rootfs_write_cache);
+        let turbo = [&cached[..], &["--turbo"]].concat();
+        assert!(parse_base(&turbo).unwrap().turbo);
         assert!(parse_base(&[&smp[..], &["--stack-context-out", "trace.json"]].concat()).is_err());
         let mut wrong_profile = profile;
         wrong_profile[5] = "diagnostic";
@@ -7638,6 +7693,7 @@ mod tests {
             interleaved_seed: None,
             rootfs_raw: None,
             rootfs_write_cache: false,
+            turbo: false,
             s6_compute: None,
             s6_timing: false,
             parallel: None,
@@ -7704,6 +7760,7 @@ mod tests {
             interleaved_seed: None,
             rootfs_raw: None,
             rootfs_write_cache: false,
+            turbo: false,
             s6_compute: None,
             s6_timing: false,
             parallel: None,
@@ -7774,6 +7831,7 @@ mod tests {
             interleaved_seed: None,
             rootfs_raw: None,
             rootfs_write_cache: false,
+            turbo: false,
             s6_compute: None,
             s6_timing: false,
             parallel: None,
@@ -7865,6 +7923,7 @@ mod tests {
             interleaved_seed: None,
             rootfs_raw: None,
             rootfs_write_cache: false,
+            turbo: false,
             s6_compute: None,
             s6_timing: false,
             parallel: None,
