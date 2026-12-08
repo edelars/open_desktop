@@ -150,6 +150,10 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
         "--com1-out", str(com1),
         "--budget", str(budget), "--ram-mib", str(args.ram_mib),
         "--cpu-loop", "unified", "--guest", "windows",
+        # The Debian kernel reads MSRs the virtual CPU does not model and handles the
+        # architectural #GP(0) with rdmsr_safe; the ADR-0013 stop stays the Windows default
+        # (ISSUE-836).
+        "--msr-unknown", "gp",
         "--turbo-stats",
     ]
     # Several disks with the parallel loop need the multi-NVMe board (the runner and the

@@ -123,17 +123,36 @@ od-runner linux-direct --vmlinuz vmlinuz --initramfs initrd.img \
 | Turbo в потоковом Linux-пути (`linux-direct --turbo`), 1 vCPU | **1·10⁹ инструкций за 2,5 с (≈400 млн/с)** — ускорение заработало после проводки движка в `run_shared_set_quantum` |
 | `linux-direct`, профиль `stage4a-apic-sse2`, 1 vCPU | ядро доходит до init (`Run /s6-smp-init`); glibc в корневой системе отказывает: `CPU ISA level is lower than required`. CPUID гостя при этом содержит весь baseline: leaf1 EDX `0x07808371` (FPU, TSC, MSR, PAE, CX8, APIC, CMOV, MMX, FXSR, SSE, SSE2), leaf 0x80000001 EDX `0x20100800` |
 | firmware/unified, полный профиль CPU, 1 vCPU | остановка на `RDMSR 0x3A` (IA32_FEATURE_CONTROL): 991 300 341 инструкция, 0,188 с гостевого времени |
+| firmware/unified, `--msr-unknown gp`, 1 vCPU | ядро проходит `0x3A`, `0x140`, `0xCE` и доходит до `/init` initramfs; 20·10⁹ инструкций за 60 с хоста. Дальше initramfs не видит NVMe корня и уходит в аварийную оболочку (ISSUE-837) |
 | `linux-direct --turbo --quantum 1024`, 20·10⁹ инструкций, 1 vCPU | 522,8 с — **38,26 млн инструкций/с** |
 | `linux-direct --turbo --quantum 1024`, 20·10⁹ инструкций, 2 vCPU | 10 344,4 с → **497,3 с** (1,93 → 40,2 млн/с) |
 | `linux-direct --turbo --quantum 1024`, 20·10⁹ инструкций, 4 vCPU | 9 283,5 с → **552,6 с** (2,15 → 36,2 млн/с) |
 
 Последние три строки: один образ, один бюджет, путь `linux-direct`; после `→` — после исправления ниже.
 
+### Почему Debian-пользователь не идёт под `linux-direct` (2026-12-08)
+
+`ld.so --list-diagnostics` в госте под `stage4a-apic-sse2` показывает
+`x86.cpu_features.basic.kind=0x5` (`arch_kind_other`), `x86.cpu_features.isa_1=0x0`
+и нулевые `features[...]` при верном CPUID. glibc 2.41 для неизвестного vendor
+(`OpenDesktop `) вызывает `get_common_indices(cpu_features, NULL, …)`, а та при
+`family == NULL` не читает leaf 1; `get_isa_level` видит нули, и проверка baseline
+у `libc.so.6` падает. Это не недостающие биты CPUID. Подробности и варианты
+решения — ISSUE-836; та же причина у ISSUE-577.
+
+В firmware-пути CPU-идентичность — Windows-профиль, поэтому glibc там работает.
+Блокер был в MSR: `IA32_FEATURE_CONTROL` (`0x3A`) по ADR-0013 намеренно
+останавливает прогон. Скрипт теперь передаёт `--msr-unknown gp`: незнакомый MSR
+получает архитектурный `#GP(0)`, который ядро обрабатывает через `rdmsr_safe`;
+умолчание (остановка) не изменено. Следующий блокер — PCI/NVMe (ISSUE-837).
+
 Квант планировщика (2·10⁹ инструкций, один образ): 1024 → 65536 сокращает время 1 vCPU с 4,08 до 2,95 с, 2 vCPU с 4,77 до 3,20 с, 4 vCPU с ~6,0 до 3,64 с (4096/16384/262144 на 4 vCPU: 4,21/3,80/3,65 с). Поэтому `debian_bench.py` по умолчанию использует квант 65536. Причина 20-кратного замедления подтверждена `--turbo-stats`: при нескольких vCPU в кванте был включён наблюдатель syscall (`on_syscall`), а условие точного опроса источника прерываний его исключало. Поэтому Turbo получал бюджет в одну инструкцию на вход: `irq_observation_unknown_budget_one` 1 512 162 251 и `singles` 1 288 505 479 (`work/debian-bench/runs/20261208-094737-linux-direct-disk-4vcpu/stderr.txt`). После снятия этого исключения (`crates/od-machine/src/paged_memory_adapter.rs`) счётчики стали 0 и 32 (`.../20261208-095733-linux-direct-disk-4vcpu/stderr.txt`), а 2/4 vCPU догнали 1 vCPU по скорости. Положительного масштабирования сверх 1 vCPU на этой нагрузке нет: ранняя загрузка ядра почти последовательна, а простаивающие AP уходят в HLT.
 
-Причина отказа glibc ещё не установлена: CPUID содержит все семь битов,
-которые проверяет `get_isa_level` glibc 2.41 (CMOV, CX8, FPU, FXSR, MMX, SSE, SSE2).
-Путь firmware упирается в MSR, которых нет в файле Windows-профиля.
+Причина отказа glibc установлена (2026-12-08): CPUID содержит все семь битов,
+которые проверяет `get_isa_level` glibc 2.41 (CMOV, CX8, FPU, FXSR, MMX, SSE, SSE2),
+но неизвестный vendor `OpenDesktop ` оставляет `cpu_features` нулевыми и
+`isa_1 = 0` (раздел выше). Путь firmware больше не упирается в MSR-файл
+Windows-профиля: `--msr-unknown gp` даёт архитектурный `#GP(0)`.
 
 ## Ограничения
 

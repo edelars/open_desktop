@@ -48,7 +48,7 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
                     [--reboot-cycles <n> [--reboot-kind cold|warm]] [--reset-restarts <n>|unlimited] \
                     [--nvram-in <file>] [--nvram-out <file>] \
                     [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci] [--disk-write-cache <path>] [--nvme-mdts <1..8>]] \
-                    [--cpu-loop firmware|unified [--guest linux|windows]] [--vcpus <1..4>] [--parallel] [--lock-memory] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] [--turbo-compat32] \
+                    [--cpu-loop firmware|unified [--guest linux|windows] [--msr-unknown gp|stop]] [--vcpus <1..4>] [--parallel] [--lock-memory] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] [--turbo-compat32] \
                     [--device-errors stop|log[:<n>]] [--cr0-log <n>] \
                     [--stop-snapshot <file> [--peek (<hex>|rip_module+<hex>)[:<bytes>] ...]] [--phase-log <file>] \
                     [--framebuffer-every <virtual seconds> --framebuffer-dir <dir> \
@@ -187,6 +187,10 @@ struct Options {
     turbo_order: od_machine::MemoryOrder,
     /// S7-32: `--guest linux|windows` (unified loop only): the CPUID profile of the run.
     guest: od_machine::UnifiedGuest,
+    /// ISSUE-836: `--msr-unknown gp|stop` (unified loop, `--guest windows`): whether an MSR
+    /// outside the Windows MSR file stops the run (`stop`, the ADR-0013 default) or is the
+    /// architectural `#GP(0)` the guest kernel handles (`gp`).
+    msr_windows_unknown_gp: bool,
     /// S7-32: `--ram-mib <n>`: the guest RAM (a multiple of 2 MiB, 128 MiB by default).
     ram_mib: Option<u64>,
     /// S7-32: `--nvme-pci` (unified loop with an NVMe source): the controller is a PCI function
@@ -711,6 +715,7 @@ pub fn run(args: &[String]) -> ExitCode {
         no_turbo: options.no_turbo,
         turbo_compat32: options.turbo_compat32,
         parallel: options.parallel,
+        msr_windows_unknown_gp: options.msr_windows_unknown_gp,
         lock_memory: options.lock_memory,
         turbo_order: options.turbo_order,
         turbo_stats: options.turbo_stats || options.turbo_profile,
@@ -1954,6 +1959,10 @@ struct Diagnostics {
     no_turbo: bool,
     turbo_compat32: bool,
     parallel: bool,
+    /// ISSUE-836: `--msr-unknown gp`: an MSR outside the Windows MSR file is the architectural
+    /// `#GP(0)` instead of a stop. Applies only to the plain unified run (no hook or frame
+    /// observer); `false` is the ADR-0013 default.
+    msr_windows_unknown_gp: bool,
     /// `--lock-memory`: wire the board RAM into physical memory.
     lock_memory: bool,
     /// M1c-2 diagnostic: generated-code order, fixed when turbo engines are created.
@@ -2899,10 +2908,16 @@ fn boot(
                 .journal
                 .as_ref()
                 .is_some_and(|journal| journal.frame_interval().is_some());
-        let run = if diagnostics.parallel
+        let frame_observer_path = diagnostics.parallel
             && !frame_journal
-            && (stop_flag.is_some() || input.is_some() || frame.is_some())
-        {
+            && (stop_flag.is_some() || input.is_some() || frame.is_some());
+        let quantum_hook_path = !diagnostics.parallel
+            && (diagnostics.journal.is_some()
+                || !diagnostics.scheduled_xhci.is_empty()
+                || stop_flag.is_some()
+                || input.is_some()
+                || frame.is_some());
+        let run = if frame_observer_path {
             let callback = |_now,
                             _retired,
                             bus: &od_machine::MachineBus,
@@ -2952,13 +2967,7 @@ fn boot(
                 guest,
                 &observer,
             )
-        } else if !diagnostics.parallel
-            && (diagnostics.journal.is_some()
-                || !diagnostics.scheduled_xhci.is_empty()
-                || stop_flag.is_some()
-                || input.is_some()
-                || frame.is_some())
-        {
+        } else if quantum_hook_path {
             let journal = &mut diagnostics.journal;
             // In `--idle-pacing realtime` the hook is also called from the idle wait, once per chunk,
             // with the progress of the last quantum again: the stop flag, the input channel and the
@@ -2996,6 +3005,17 @@ fn boot(
                         watch.step(handle, progress.retired, progress.quanta);
                     }
                 },
+            )
+        } else if diagnostics.msr_windows_unknown_gp {
+            od_machine::run_firmware_unified_guest_with_msr_unknown_as_stop(
+                &mut board,
+                budget,
+                mark_rip,
+                trace_calls.to_vec(),
+                trace_system_table,
+                op_histogram_path.is_some(),
+                guest,
+                false,
             )
         } else {
             od_machine::run_firmware_unified_guest(
@@ -3583,6 +3603,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut turbo_stats = false;
     let mut turbo_profile = false;
     let mut guest: Option<od_machine::UnifiedGuest> = None;
+    let mut msr_windows_unknown_gp: Option<bool> = None;
     let mut ram_mib: Option<u64> = None;
     let mut nvme_pci = false;
     let mut nvme_mdts: Option<u8> = None;
@@ -3793,6 +3814,17 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     _ => {
                         return Err(format!(
                             "invalid --guest '{value}'; expected linux or windows"
+                        ));
+                    }
+                });
+            }
+            "--msr-unknown" if msr_windows_unknown_gp.is_none() => {
+                msr_windows_unknown_gp = Some(match value.as_str() {
+                    "gp" => true,
+                    "stop" => false,
+                    _ => {
+                        return Err(format!(
+                            "invalid --msr-unknown '{value}'; expected gp or stop"
                         ));
                     }
                 });
@@ -4159,6 +4191,17 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if guest.is_some() && !unified {
         return Err("--guest requires --cpu-loop unified".to_owned());
     }
+    if msr_windows_unknown_gp.is_some() {
+        if !unified {
+            return Err("--msr-unknown requires --cpu-loop unified".to_owned());
+        }
+        if guest != Some(od_machine::UnifiedGuest::Windows) {
+            return Err(
+                "--msr-unknown requires --guest windows: the MSR file belongs to the Windows CPU profile"
+                    .to_owned(),
+            );
+        }
+    }
     let vcpus = vcpus.unwrap_or(1);
     if !scheduled_xhci.is_empty()
         && (!cfg!(feature = "s8-20-nvme-fixture")
@@ -4261,13 +4304,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if vcpus > 1 && (!unified || guest != Some(od_machine::UnifiedGuest::Windows)) {
         return Err("--vcpus > 1 requires --cpu-loop unified --guest windows".to_owned());
     }
-    Ok(Options {
+    let options = Options {
         image,
         vcpus,
         parallel,
         lock_memory,
         turbo_order,
         guest: guest.unwrap_or_default(),
+        msr_windows_unknown_gp: msr_windows_unknown_gp.unwrap_or(false),
         ram_mib,
         nvme_pci,
         nvme_mdts,
@@ -4320,7 +4364,29 @@ fn parse(args: &[String]) -> Result<Options, String> {
         turbo_profile,
         device_error_limit,
         cr0_log,
-    })
+    };
+    // `--msr-unknown gp` reaches only the plain unified run: the hook and the frame observer
+    // entry points keep the Windows default. Refuse the combination here, before `run` creates
+    // the journal or any other output file.
+    if options.msr_windows_unknown_gp {
+        let journal = journal_config(&options);
+        let frame_journal = journal
+            .as_ref()
+            .is_some_and(|config| config.frames.is_some());
+        let channels =
+            options.stop_on_sigterm || options.input_fd.is_some() || options.frame_shm_fd.is_some();
+        let hook_or_observer = (options.parallel && channels)
+            || frame_journal
+            || (!options.parallel
+                && (journal.is_some() || !options.scheduled_xhci.is_empty() || channels));
+        if hook_or_observer {
+            return Err(
+                "--msr-unknown gp is not supported with the diagnostic hook or frame observer of this run"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(options)
 }
 
 /// `--device-errors stop|log|log:<n>`: `None` for stop, the limit for log.
@@ -5174,6 +5240,69 @@ mod tests {
             args.extend(extra);
             assert!(parse(&unified_with(&args)).is_err());
         }
+    }
+
+    #[test]
+    fn msr_unknown_is_unified_windows_only_and_defaults_to_stop() {
+        assert!(
+            !parse(&unified_with(&["--guest", "windows"]))
+                .unwrap()
+                .msr_windows_unknown_gp
+        );
+        assert!(
+            parse(&unified_with(&[
+                "--guest",
+                "windows",
+                "--msr-unknown",
+                "gp"
+            ]))
+            .unwrap()
+            .msr_windows_unknown_gp
+        );
+        assert!(
+            !parse(&unified_with(&[
+                "--guest",
+                "windows",
+                "--msr-unknown",
+                "stop"
+            ]))
+            .unwrap()
+            .msr_windows_unknown_gp
+        );
+        assert!(
+            parse(&unified_with(&[
+                "--guest",
+                "windows",
+                "--msr-unknown",
+                "fast"
+            ]))
+            .is_err()
+        );
+        assert!(parse(&unified_with(&["--guest", "linux", "--msr-unknown", "gp"])).is_err());
+        // The hook and frame observer entry points keep the Windows default: refused in parse,
+        // before any journal file exists.
+        assert!(
+            parse(&unified_with(&[
+                "--guest",
+                "windows",
+                "--msr-unknown",
+                "gp",
+                "--phase-log",
+                "phase.jsonl"
+            ]))
+            .is_err()
+        );
+        let firmware = args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "com1",
+            "--budget",
+            "10",
+            "--msr-unknown",
+            "gp",
+        ]);
+        assert!(parse(&firmware).is_err());
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

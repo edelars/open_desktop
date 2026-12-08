@@ -65,6 +65,23 @@ pub(crate) fn run_windows_parallel(
     ),
     FirmwareBoardError,
 > {
+    run_windows_parallel_with_msr_unknown_as_stop(board, budget, frame_observer, true)
+}
+
+/// [`run_windows_parallel`] with the unknown-MSR policy of the Windows MSR file (`false`: the
+/// architectural `#GP(0)`, the unified loop's `--msr-unknown gp`, ISSUE-836).
+pub(crate) fn run_windows_parallel_with_msr_unknown_as_stop(
+    board: &mut crate::LoadedFirmwareBoard,
+    budget: u64,
+    frame_observer: Option<&crate::ParallelFrameObserver<'_>>,
+    msr_windows_unknown_as_stop: bool,
+) -> Result<
+    (
+        crate::parallel_run::ParallelReport,
+        Vec<WindowsParallelObservation>,
+    ),
+    FirmwareBoardError,
+> {
     use crate::parallel_run::{
         NmiPaging, ParallelConfig, QuantumCall, ThreadRunOptions, run_threads_rooted,
     };
@@ -77,7 +94,11 @@ pub(crate) fn run_windows_parallel(
         windows_parallel_spin_duration(std::env::var_os("OD_WINDOWS_2P_SPIN_US").as_deref())?;
     let quantum_size =
         windows_parallel_quantum(std::env::var_os("OD_WINDOWS_2P_QUANTUM").as_deref())?;
-    let shared = WindowsShared::interleaved(board.efer(), board.vcpu_count());
+    let shared = WindowsShared::interleaved_with_msr_unknown_as_stop(
+        board.efer(),
+        board.vcpu_count(),
+        msr_windows_unknown_as_stop,
+    );
     let observed: Vec<_> = (0..board.vcpu_count())
         .map(|_| Mutex::new(WindowsParallelObservation::default()))
         .collect();
@@ -145,9 +166,23 @@ impl WindowsShared {
     }
 
     pub(crate) fn interleaved(board_efer: u64, vcpu_count: usize) -> Self {
-        let profile =
-            LinuxCpl0Profile::new(UnifiedGuest::Windows.cpl0_set_members(), true, board_efer)
-                .with_compatibility32(UnifiedGuest::Windows.compatibility32());
+        Self::interleaved_with_msr_unknown_as_stop(board_efer, vcpu_count, true)
+    }
+
+    /// [`Self::interleaved`] with the unknown-MSR policy of the Windows MSR file (`false`: the
+    /// architectural `#GP(0)`, the unified loop's `--msr-unknown gp`, ISSUE-836).
+    pub(crate) fn interleaved_with_msr_unknown_as_stop(
+        board_efer: u64,
+        vcpu_count: usize,
+        msr_windows_unknown_as_stop: bool,
+    ) -> Self {
+        let profile = LinuxCpl0Profile::new(
+            UnifiedGuest::Windows
+                .cpl0_set_members_with_msr_unknown_as_stop(msr_windows_unknown_as_stop),
+            true,
+            board_efer,
+        )
+        .with_compatibility32(UnifiedGuest::Windows.compatibility32());
         Self {
             profile: if vcpu_count > 1 {
                 profile.with_windows_interleaved_tsc_write()
@@ -311,6 +346,27 @@ pub(crate) fn run_windows_interleaved_with_hook(
     ),
     FirmwareBoardError,
 > {
+    run_windows_interleaved_with_hook_and_msr_unknown_as_stop(board, budget, hook, true)
+}
+
+/// [`run_windows_interleaved_with_hook`] with the unknown-MSR policy of the Windows MSR file
+/// (`false`: the architectural `#GP(0)`, the unified loop's `--msr-unknown gp`, ISSUE-836).
+pub(crate) fn run_windows_interleaved_with_hook_and_msr_unknown_as_stop(
+    board: &mut crate::LoadedFirmwareBoard,
+    budget: u64,
+    hook: Option<&mut dyn FnMut(&crate::LoadedFirmwareBoard, crate::QuantumProgress)>,
+    msr_windows_unknown_as_stop: bool,
+) -> Result<
+    (
+        Finished,
+        Vec<VcpuCounters>,
+        u64,
+        Vec<u64>,
+        Vec<Option<u64>>,
+        WindowsSmpObservations,
+    ),
+    FirmwareBoardError,
+> {
     const Q_INT: u64 = 4096;
     struct InterleavedGate;
     impl crate::bus::SplitLockGate for InterleavedGate {
@@ -322,7 +378,11 @@ pub(crate) fn run_windows_interleaved_with_hook(
     }
 
     let count = board.vcpu_count();
-    let shared = WindowsShared::interleaved(board.efer(), count);
+    let shared = WindowsShared::interleaved_with_msr_unknown_as_stop(
+        board.efer(),
+        count,
+        msr_windows_unknown_as_stop,
+    );
     let stop_request = StopRequest::with_wake(board.host_wake());
     if board.acpi_pm().and_then(|pm| pm.stop_request()).is_some() {
         stop_request.request();
@@ -478,6 +538,30 @@ mod tests {
         }
         for value in ["", "0", "4097", "04096", " 4096", "-1"] {
             assert!(windows_parallel_quantum(Some(OsStr::new(value))).is_err());
+        }
+    }
+
+    #[test]
+    fn the_shared_windows_profile_takes_the_msr_unknown_policy() {
+        for (unknown_as_stop, expected_member) in [(true, false), (false, true)] {
+            let shared = WindowsShared::interleaved_with_msr_unknown_as_stop(
+                FIRMWARE_EFER,
+                2,
+                unknown_as_stop,
+            );
+            let mut board = board(1);
+            let cells =
+                crate::linux_direct::profile::LinuxVcpuCells::from_vcpu(board.vcpu(0).unwrap());
+            let pci = std::cell::Cell::new(0);
+            let mut names = Vec::new();
+            let _set = shared
+                .profile
+                .bind(&cells, &pci, |member| names.push(member.to_string()));
+            assert_eq!(
+                names.iter().any(|name| name == "msr:windows_unknown_gp"),
+                expected_member,
+                "unknown_as_stop {unknown_as_stop}"
+            );
         }
     }
 

@@ -231,11 +231,16 @@ impl LinuxCpl0Profile {
         if members.msr_windows {
             set = set
                 .with_msr_windows(&cpu.pat, &cpu.misc_enable)
-                .with_msr_windows_unknown_as_stop()
                 .with_msr_bios_sign_id(&cpu.bios_sign_id)
                 .with_msr_mtrr(&cpu.mtrr)
                 .with_msr_mca(&cpu.mca);
+            if members.msr_windows_unknown_as_stop {
+                set = set.with_msr_windows_unknown_as_stop();
+            }
             record_member(format_args!("msr:windows"));
+            if !members.msr_windows_unknown_as_stop {
+                record_member(format_args!("msr:windows_unknown_gp"));
+            }
             if self.windows_tsc_write {
                 set = set.with_msr_windows_tsc_write(&cpu.tsc_write);
                 record_member(format_args!("msr:windows_tsc_write"));
@@ -296,8 +301,8 @@ mod tests {
     use crate::firmware_board::FirmwareBoardError;
     use crate::firmware_board::vcpu_quantum::{
         fixture::{
-            CODE_0, CODE_1, FLAG, STACK_0, STACK_1, TABLES_0, TABLES_1, board, board_with_pci,
-            install, long_state, patch, tables,
+            CODE_0, CODE_1, FLAG, IDT_AT, STACK_0, STACK_1, TABLES_0, TABLES_1, board,
+            board_with_pci, install, long_state, patch, system, tables,
         },
         run_vcpu_set_quantum_shared,
     };
@@ -344,6 +349,74 @@ mod tests {
         );
         cells.commit(call.vcpu);
         outcome
+    }
+
+    /// ISSUE-836: the Windows MSR file either stops on an unknown MSR (decision M1, ADR-0013) or,
+    /// when the member clears the stop, delivers the architectural `#GP(0)` that the guest's
+    /// handler takes.
+    #[test]
+    fn the_windows_msr_file_stops_or_delivers_the_gp_by_member() {
+        const EFER: u64 = 0xD00;
+        const GP_HANDLER: u64 = CODE_0 + 0x100;
+        // mov ecx, 0x1234 (an MSR outside the Windows file); rdmsr; hlt
+        let program = [0xB9, 0x34, 0x12, 0x00, 0x00, 0x0F, 0x32, 0xF4];
+        // #GP handler: drop the error code, skip the two bytes of RDMSR, return.
+        let handler = [
+            0x48, 0x83, 0xC4, 0x08, // add rsp, 8
+            0x48, 0x83, 0x04, 0x24, 0x02, // add qword ptr [rsp], 2
+            0x48, 0xCF, // iretq
+            0xF4, // hlt
+        ];
+        for (unknown_as_stop, expect_halt) in [(true, false), (false, true)] {
+            let mut board = board(1);
+            system(&mut board, false);
+            let cr3 = tables(&mut board, TABLES_0, 0x60_0000, 0);
+            patch(&mut board, CODE_0, &program);
+            patch(&mut board, GP_HANDLER, &handler);
+            let mut gate = [0u8; 16];
+            gate[0..2].copy_from_slice(&(GP_HANDLER as u16).to_le_bytes());
+            gate[2..4].copy_from_slice(&0x08u16.to_le_bytes());
+            gate[5] = 0x8E; // present, DPL 0, 64-bit interrupt gate
+            gate[6..8].copy_from_slice(&((GP_HANDLER >> 16) as u16).to_le_bytes());
+            patch(&mut board, IDT_AT + 13 * 16, &gate);
+            install(
+                &mut board,
+                BOOT_VCPU_INDEX,
+                long_state(CODE_0, STACK_0, cr3, true),
+                EFER,
+            );
+            let cells = LinuxVcpuCells::from_vcpu(board.vcpu(BOOT_VCPU_INDEX).unwrap());
+            let profile = LinuxCpl0Profile::new(
+                LinuxCpl0SetMembers {
+                    msr_windows: true,
+                    msr_windows_unknown_as_stop: unknown_as_stop,
+                    msr_apic_base: true,
+                    halt: true,
+                    ..LinuxCpl0SetMembers::linux_default()
+                },
+                false,
+                EFER,
+            );
+            let pci = Cell::new(0);
+            let set = profile.bind(&cells, &pci, |_| {});
+            let result = board.run_vcpu_set_quantum(BOOT_VCPU_INDEX, 10, &mut || false, &set);
+            cells.commit(board.vcpu_mut(BOOT_VCPU_INDEX).unwrap());
+            if expect_halt {
+                assert!(result.is_ok(), "the #GP handler returns to HLT: {result:?}");
+                assert_eq!(
+                    board.vcpu(BOOT_VCPU_INDEX).unwrap().state.activity,
+                    Some(CpuActivity::Halted)
+                );
+            } else {
+                let (_, error) = result
+                    .expect_err("the unknown MSR stops the run")
+                    .into_parts();
+                assert!(
+                    format!("{error:?}").contains("Unsupported"),
+                    "the stop of the MSR, not a delivered fault: {error:?}"
+                );
+            }
+        }
     }
 
     #[test]

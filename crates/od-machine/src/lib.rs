@@ -278,6 +278,7 @@ pub use linux_direct::{
     UnsupportedMsr, load_linux_direct_board, load_linux_direct_board_with_nvme,
     load_linux_direct_board_with_nvme_and_vcpus, load_linux_direct_board_with_vcpus,
     run_firmware_unified, run_firmware_unified_guest,
+    run_firmware_unified_guest_with_msr_unknown_as_stop,
     run_firmware_unified_guest_with_parallel_frames, run_firmware_unified_guest_with_quantum_hook,
     run_firmware_unified_marked, run_firmware_unified_profiled, run_firmware_unified_traced,
     run_linux_direct_board, run_linux_direct_board_set, run_linux_direct_board_set_observed,

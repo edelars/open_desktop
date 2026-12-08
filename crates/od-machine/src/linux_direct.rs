@@ -1178,6 +1178,12 @@ pub struct LinuxCpl0SetMembers {
     pub msr_apic_base: bool,
     /// S7-32 slice F: the Windows MSR file of the CPL0 set (`with_msr_windows`).
     pub msr_windows: bool,
+    /// S7-32 slice F decision M1 (ADR-0013): an MSR outside the modelled Windows list stops the
+    /// run (`with_msr_windows_unknown_as_stop`) instead of the architectural `#GP(0)` that a
+    /// kernel's `rdmsr_safe` handles. `true` is the Windows run's decision; the unified loop's
+    /// `--msr-unknown gp` clears it for a Linux guest booted under the Windows machine profile
+    /// (the Debian bench, ISSUE-836). Has no effect without [`Self::msr_windows`].
+    pub msr_windows_unknown_as_stop: bool,
     /// `with_fp_state` (S4-38L9d): the FP member of the set: `FNINIT`, the plain RIP-relative
     /// `FXSAVE` and `MOV CR0, RDI` (the `fpu__init_system` path of the kernel), with the guest FP
     /// state kept in the board between runs (`guest_fp`). It needs a CPUID profile that declares
@@ -1271,6 +1277,7 @@ impl LinuxCpl0SetMembers {
             msr_tdx_keyid_partitioning_read: false,
             msr_apic_base: false,
             msr_windows: false,
+            msr_windows_unknown_as_stop: true,
             fp_state: false,
             int3: false,
             halt: false,
@@ -2089,6 +2096,16 @@ impl UnifiedGuest {
     /// (ADR-0013). S7-32: the Windows guest also reads IA32_APIC_BASE (the BSP and xAPIC enable
     /// bits) and runs with the clock owner (the LAPIC timer); the Linux guest keeps its members.
     pub(crate) const fn cpl0_set_members(self) -> LinuxCpl0SetMembers {
+        self.cpl0_set_members_with_msr_unknown_as_stop(true)
+    }
+
+    /// [`Self::cpl0_set_members`] with the unknown-MSR policy of the Windows MSR file:
+    /// `false` answers an MSR outside the modelled list with the architectural `#GP(0)`
+    /// instead of stopping the run (the unified loop's `--msr-unknown gp`, ISSUE-836).
+    pub(crate) const fn cpl0_set_members_with_msr_unknown_as_stop(
+        self,
+        msr_windows_unknown_as_stop: bool,
+    ) -> LinuxCpl0SetMembers {
         let windows = matches!(self, Self::Windows);
         LinuxCpl0SetMembers {
             cpuid_profile: self.cpuid_profile(),
@@ -2098,6 +2115,7 @@ impl UnifiedGuest {
             halt: true,
             msr_apic_base: windows,
             msr_windows: windows,
+            msr_windows_unknown_as_stop,
             clock_owner: windows,
             ..LinuxCpl0SetMembers::linux_default()
         }
@@ -2320,6 +2338,34 @@ pub fn run_firmware_unified_guest(
     op_histogram: bool,
     guest: UnifiedGuest,
 ) -> Result<FirmwareUnifiedRun, crate::FirmwareBoardError> {
+    run_firmware_unified_guest_with_msr_unknown_as_stop(
+        board,
+        instruction_budget,
+        marker_rip,
+        trace,
+        system_table,
+        op_histogram,
+        guest,
+        true,
+    )
+}
+
+/// [`run_firmware_unified_guest`] with the unknown-MSR policy of the Windows MSR file:
+/// `false` answers an MSR outside the modelled list with the architectural `#GP(0)` instead of
+/// stopping the run. The unified loop's `--msr-unknown gp` selects it for a Linux guest booted
+/// under the Windows machine profile (the Debian bench, ISSUE-836); the Windows run keeps
+/// `true` (decision M1, ADR-0013).
+#[allow(clippy::too_many_arguments)]
+pub fn run_firmware_unified_guest_with_msr_unknown_as_stop(
+    board: &mut LoadedFirmwareBoard,
+    instruction_budget: u64,
+    marker_rip: Option<u64>,
+    trace: Vec<CallTraceTarget>,
+    system_table: Option<u64>,
+    op_histogram: bool,
+    guest: UnifiedGuest,
+    msr_windows_unknown_as_stop: bool,
+) -> Result<FirmwareUnifiedRun, crate::FirmwareBoardError> {
     run_firmware_unified_guest_inner(
         board,
         instruction_budget,
@@ -2328,6 +2374,7 @@ pub fn run_firmware_unified_guest(
         system_table,
         op_histogram,
         guest,
+        msr_windows_unknown_as_stop,
         None,
         None,
     )
@@ -2358,6 +2405,7 @@ pub fn run_firmware_unified_guest_with_quantum_hook(
         system_table,
         op_histogram,
         guest,
+        true,
         Some(&mut hook),
         None,
     )
@@ -2391,6 +2439,7 @@ pub fn run_firmware_unified_guest_with_parallel_frames(
         system_table,
         op_histogram,
         guest,
+        true,
         None,
         Some(frames),
     )
@@ -2405,6 +2454,7 @@ fn run_firmware_unified_guest_inner(
     system_table: Option<u64>,
     op_histogram: bool,
     guest: UnifiedGuest,
+    msr_windows_unknown_as_stop: bool,
     hook: Option<&mut dyn FnMut(&LoadedFirmwareBoard, crate::QuantumProgress)>,
     frames: Option<&crate::ParallelFrameObserver<'_>>,
 ) -> Result<FirmwareUnifiedRun, crate::FirmwareBoardError> {
@@ -2454,7 +2504,7 @@ fn run_firmware_unified_guest_inner(
     crate::firmware_board::model_unified_entry_descriptors(board.state_mut());
 
     // The members come from the guest (`UnifiedGuest::cpl0_set_members`, the one list).
-    let members = guest.cpl0_set_members();
+    let members = guest.cpl0_set_members_with_msr_unknown_as_stop(msr_windows_unknown_as_stop);
     let profile = LinuxCpl0Profile::new(members, true, board.efer())
         .with_compatibility32(guest.compatibility32());
     let cpu_cells = LinuxVcpuCells::from_vcpu(
@@ -2546,11 +2596,13 @@ fn run_firmware_unified_guest_inner(
         let mut parallel_quantum = None;
         let smp_result = (|| {
             if parallel {
-                let (report, local) = crate::firmware_board::windows_quantum::run_windows_parallel(
-                    board,
-                    instruction_budget,
-                    frames,
-                )?;
+                let (report, local) =
+                    crate::firmware_board::windows_quantum::run_windows_parallel_with_msr_unknown_as_stop(
+                        board,
+                        instruction_budget,
+                        frames,
+                        msr_windows_unknown_as_stop,
+                    )?;
                 parallel_quantum = Some(report.quantum);
                 if frames.is_some() {
                     board.set_unified_progress(Some(crate::QuantumProgress {
@@ -2633,10 +2685,11 @@ fn run_firmware_unified_guest_inner(
                     observations,
                 ))
             } else {
-                crate::firmware_board::windows_quantum::run_windows_interleaved_with_hook(
+                crate::firmware_board::windows_quantum::run_windows_interleaved_with_hook_and_msr_unknown_as_stop(
                     board,
                     instruction_budget,
                     hook,
+                    msr_windows_unknown_as_stop,
                 )
             }
         })();
