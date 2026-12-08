@@ -548,10 +548,9 @@ fn unknown_indexes_are_gp0_for_rdmsr_and_wrmsr() {
     // exist stay unknown: IA32_MCG_CTL (0x17B, MCG_CTL_P = 0), the ninth variable pair (0x210,
     // VCNT = 8), IA32_MC0_CTL2 (0x280, MCG_CMCI_P = 0), the fifth bank (0x410, Count = 4) and the
     // index between the fixed-range MTRRs (0x251).
-    let unknown: [u32; 21] = [
+    let unknown: [u32; 20] = [
         0x0,
         0x1c,
-        0x3a,
         0x87,
         0x173,
         0x177,
@@ -825,7 +824,7 @@ fn bios_sign_id_reads_and_writes_its_cell_and_without_it_is_a_stop() {
 fn unknown_indexes_stop_with_the_stop_option() {
     let cells = Cells::new();
     let set = cells.windows().with_msr_windows_unknown_as_stop();
-    for index in [0x0u32, 0x3a, 0x79, 0xce, 0x1d9, 0xdead_beef] {
+    for index in [0x0u32, 0x1c, 0x79, 0xce, 0x1d9, 0xdead_beef] {
         for code in [RDMSR, WRMSR] {
             let (result, before, after) = access(&set, code, index, 0);
             assert!(
@@ -1531,7 +1530,7 @@ fn slice_t_undecided_neighbours_stay_a_stop() {
         0x62f,
         0x633,
         0x1,
-        0x3a,
+        0x1c,
         0x79,
         0x199,
         0x1d9,
@@ -1553,7 +1552,7 @@ fn slice_t_undecided_neighbours_stay_a_stop() {
 /// value into EDX:EAX (upper halves cleared, RCX and the rest unchanged); a WRMSR is #GP(0) (R/O).
 #[test]
 fn slice_t_read_only_msrs_read_their_value_and_a_write_is_gp0() {
-    let expected: [(u32, u64); 9] = [
+    let expected: [(u32, u64); 11] = [
         (0x60d, 0),
         (0x3f8, 0),
         (0x3f9, 0),
@@ -1563,6 +1562,9 @@ fn slice_t_read_only_msrs_read_their_value_and_a_write_is_gp0() {
         (0x639, 0),
         (0x641, 0),
         (0x606, 0x000a_0e08),
+        // IA32_FEATURE_CONTROL: locked, no VMX; IA32_MISC_PACKAGE_CTLS: no package controls.
+        (0x3a, 1),
+        (0x140, 0),
     ];
     let cells = Cells::new();
     for set in [

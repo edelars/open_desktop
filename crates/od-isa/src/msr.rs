@@ -325,6 +325,11 @@ pub const MSR_RAPL_POWER_UNIT_VALUE: u64 = 0x000a_0e08;
 pub const fn windows_msr_read_only_value(index: u32) -> Option<u64> {
     match index {
         0x60d | 0x3f8 | 0x3f9 | 0x632 | 0x611 | 0x619 | 0x639 | 0x641 => Some(0),
+        // IA32_FEATURE_CONTROL: locked, VMX disabled (the model has no VMX), as a firmware
+        // that locks the register without enabling virtualization leaves it.
+        0x3a => Some(1),
+        // IA32_MISC_PACKAGE_CTLS: no package-level power controls.
+        0x140 => Some(0),
         0x606 => Some(MSR_RAPL_POWER_UNIT_VALUE),
         _ => None,
     }
