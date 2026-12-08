@@ -63,7 +63,7 @@ pub fn run_linux_direct_board_set_user_mode_parallel(
     members: LinuxCpl0SetMembers,
     options: LinuxThreadedOptions,
 ) -> Result<LinuxParallelRunReport, LinuxDirectError> {
-    if boot.board.vcpu_count() < 2 || members.cpuid_profile != CpuidProfile::X8664V1Stage4AApic {
+    if boot.board.vcpu_count() < 2 || !members.cpuid_profile.declares_apic() {
         return Err(run_error(
             "parallel LinuxDirect requires a Stage4AApic SMP board",
             0,
@@ -91,7 +91,10 @@ fn run_threaded(
     if boot.board.linux_interleaved()
         || !matches!(
             members.cpuid_profile,
-            CpuidProfile::X8664V1Stage4A | CpuidProfile::X8664V1Stage4AApic
+            CpuidProfile::X8664V1Stage4A
+                | CpuidProfile::X8664V1Stage4AApic
+                | CpuidProfile::X8664V1Stage4AApicSse2
+                | CpuidProfile::OdX8664V2Windows
         )
         || members.diagnostic_past_c7
     {
@@ -100,7 +103,7 @@ fn run_threaded(
             0,
         ));
     }
-    let apic = members.cpuid_profile == CpuidProfile::X8664V1Stage4AApic;
+    let apic = members.cpuid_profile.declares_apic();
     check_nvme_interrupt_profile(boot, apic)?;
     if boot
         .board
@@ -152,7 +155,7 @@ fn run_threaded(
     } else {
         ObservedRun::default()
     });
-    let quantum = |call: QuantumCall<'_, '_>| {
+    let quantum = |mut call: QuantumCall<'_, '_>| {
         let cells = LinuxVcpuCells::from_vcpu(call.vcpu);
         let pci_config = Cell::new(0);
         let set = profile.bind(&cells, &pci_config, |_| {});
@@ -178,7 +181,21 @@ fn run_threaded(
             call.fetch_cache,
             smp.then_some(&mut publish_syscall as &mut dyn FnMut(SyscallEvent)),
             None,
-            None,
+            call.engine
+                .as_deref_mut()
+                .map(|engine| crate::turbo::TurboHook {
+                    exact_irq_poll: call.cpu == 0
+                        && call.env.bus.physical_memory().execution_mode()
+                            == crate::ExecutionMode::Parallel
+                        && engine.memory_order() == crate::turbo::MemoryOrder::Tso,
+                    short_quantum: call.env.bus.physical_memory().execution_mode()
+                        == crate::ExecutionMode::Parallel,
+                    engine,
+                    native_stop: call.native_stop,
+                    kick_peer: call.kick_peer,
+                    tick: None,
+                    fast_quantum: None,
+                }),
             None,
             call.irq_epoch,
             false,

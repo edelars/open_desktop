@@ -23,7 +23,7 @@ pub fn run_linux_direct_board_set_user_mode_interleaved(
     mut members: LinuxCpl0SetMembers,
     seed: u64,
 ) -> Result<LinuxInterleavedRunReport, LinuxDirectError> {
-    if members.cpuid_profile != CpuidProfile::X8664V1Stage4AApic || members.diagnostic_past_c7 {
+    if !members.cpuid_profile.declares_apic() || members.diagnostic_past_c7 {
         return Err(run_error(
             "interleaved SMP LinuxDirect requires the Stage4AApic profile",
             0,

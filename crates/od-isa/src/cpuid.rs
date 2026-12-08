@@ -61,6 +61,11 @@ pub enum CpuidProfile {
     /// the same profile). x2APIC (ECX[21]), TSC-deadline (ECX[24]) and the hypervisor bit (ECX[31])
     /// stay clear; leaves 6, 0xB, 0x15 and 0x16 stay zero.
     X8664V1Stage4AApic,
+    /// S7-32 + S7-31i: `X8664V1Stage4AApic` plus SSE (CPUID.01H:EDX bit 25), SSE2 (bit 26) and
+    /// the extended leaf 0x80000001 EDX of `X8664V1Stage4AExt2` (SYSCALL, NX, LM). The Linux
+    /// guest of a `linux-direct` run needs both the APIC bits and SSE/SSE2: x86-64 glibc
+    /// requires SSE2, and the FP member of the CPL0 set implements it. Nothing else is added.
+    X8664V1Stage4AApicSse2,
     /// S7-31h: `X8664V1Stage4A` plus CPUID.80000001H:EDX of the target table (SYSCALL bit 11, NX bit
     /// 20, LM bit 29: `0x20100800`) and nothing else. Selected only by the unified UEFI+Linux loop:
     /// the kernel of that run reads NX from leaf 0x80000001 and, without it, prints "NX (Execute
@@ -105,10 +110,16 @@ const LEAF1_EDX_FPU: u32 = 1 << 0;
 /// `X8664V1Stage4AExt2` declares them (S7-31i, the `LDMXCSR` of the FP member). From the Intel SDM,
 /// from memory.
 const LEAF1_EDX_FXSR: u32 = 1 << 24;
-/// CPUID.01H:EDX bit 25 (SSE) and bit 26 (SSE2), declared by `X8664V1Stage4AExt2` (S7-31i); the
-/// positions are those of the target table's `0x0781A379`. From the Intel SDM, from memory.
+/// CPUID.01H:EDX bit 25 (SSE) and bit 26 (SSE2), declared by `X8664V1Stage4AExt2` (S7-31i) and by
+/// `X8664V1Stage4AApicSse2`; the positions are those of the target table's `0x0781A379`. From the
+/// Intel SDM, from memory.
 const LEAF1_EDX_SSE: u32 = 1 << 25;
 const LEAF1_EDX_SSE2: u32 = 1 << 26;
+/// CPUID.01H:EDX bits 8 (CX8), 15 (CMOV) and 23 (MMX): the rest of the x86-64 baseline
+/// (psABI) that glibc checks before it runs. From the Intel SDM, from memory.
+const LEAF1_EDX_CX8: u32 = 1 << 8;
+const LEAF1_EDX_CMOV: u32 = 1 << 15;
+const LEAF1_EDX_MMX: u32 = 1 << 23;
 /// CPUID.01H:EDX of the full target table (S6-14h), the contract's `0x0781A379`: bits 0 FPU, 3 PSE,
 /// 4 TSC, 5 MSR, 6 PAE, 8 CX8, 9 APIC, 13 PGE, 15 CMOV, 16 PAT, 23 MMX, 24 FXSR, 25 SSE, 26 SSE2.
 const NEUTRAL_LEAF1_EDX: u32 = 0x0781_A379;
@@ -348,7 +359,21 @@ impl CpuidProfile {
     /// Whether the profile is `X8664V1Stage4A` or a variant of it (`X8664V1Stage4AApic`): the family
     /// the Linux board's stage 4 members (MSR 0x87, FP state, `INT3`) are turned on for.
     pub const fn is_stage4a_family(self) -> bool {
-        matches!(self, Self::X8664V1Stage4A | Self::X8664V1Stage4AApic)
+        matches!(
+            self,
+            Self::X8664V1Stage4A | Self::X8664V1Stage4AApic | Self::X8664V1Stage4AApicSse2
+        )
+    }
+
+    /// Whether this profile declares the APIC (CPUID.01H:EDX[9]): the Stage 4 APIC variants.
+    pub const fn declares_apic(self) -> bool {
+        matches!(
+            self,
+            Self::X8664V1Stage4AApic
+                | Self::X8664V1Stage4AApicSse2
+                | Self::OdX8664V1Neutral
+                | Self::OdX8664V2Windows
+        )
     }
 
     /// CPUID of one vCPU of a board with `cpu_count` vCPUs (S6-18a, `SMP_CONTRACT.md` section 2).
@@ -419,6 +444,20 @@ impl CpuidProfile {
             Self::X8664V1Stage4AApic => {
                 LEAF1_EDX_FPU | LEAF1_EDX_TSC | LEAF1_EDX_APIC | LEAF1_EDX_FXSR
             }
+            Self::X8664V1Stage4AApicSse2 => {
+                LEAF1_EDX_FPU
+                    | LEAF1_EDX_TSC
+                    | LEAF1_EDX_APIC
+                    | LEAF1_EDX_FXSR
+                    | LEAF1_EDX_SSE
+                    | LEAF1_EDX_SSE2
+                    | LEAF1_EDX_CX8
+                    | LEAF1_EDX_CMOV
+                    | LEAF1_EDX_MMX
+                    // Long mode requires PAE, and the kernel uses RDMSR/WRMSR.
+                    | (1 << 5)
+                    | (1 << 6)
+            }
             Self::OdX8664V1Neutral => NEUTRAL_LEAF1_EDX,
             Self::OdX8664V2Windows => WINDOWS_LEAF1_EDX,
         };
@@ -444,7 +483,10 @@ impl CpuidProfile {
             0x8000_0001
                 if matches!(
                     self,
-                    Self::OdX8664V1Neutral | Self::X8664V1Stage4AExt1 | Self::X8664V1Stage4AExt2
+                    Self::OdX8664V1Neutral
+                        | Self::X8664V1Stage4AExt1
+                        | Self::X8664V1Stage4AExt2
+                        | Self::X8664V1Stage4AApicSse2
                 ) =>
             {
                 CpuidResult {
@@ -543,6 +585,31 @@ mod tests {
         assert_eq!(ext1.query(1, 0).edx, 0x0100_0011);
         assert_eq!(ext1.query(0x8000_0001, 0).edx, 0x2010_0800);
         assert!(!ext2.is_stage4a_family());
+    }
+
+    /// The Linux `linux-direct` profile: the APIC bits of `X8664V1Stage4AApic`, the SSE/SSE2 of
+    /// `X8664V1Stage4AExt2` and its extended leaf, and nothing else.
+    #[test]
+    fn stage4a_apic_sse2_is_the_apic_profile_with_sse_and_the_extended_leaf() {
+        let apic = CpuidProfile::X8664V1Stage4AApic;
+        let ext2 = CpuidProfile::X8664V1Stage4AExt2;
+        let both = CpuidProfile::X8664V1Stage4AApicSse2;
+        for leaf in [0, 2, 4, 6, 7, 0xb, 0x15, 0x16, 0x8000_0000, 0x8000_0008] {
+            assert_eq!(both.query(leaf, 0), apic.query(leaf, 0), "leaf {leaf:#x}");
+        }
+        assert_eq!(
+            both.query(1, 0).edx,
+            apic.query(1, 0).edx
+                | (1 << 25)
+                | (1 << 26)
+                | (1 << 8)
+                | (1 << 15)
+                | (1 << 23)
+                | (1 << 5)
+                | (1 << 6)
+        );
+        assert_eq!(both.query(0x8000_0001, 0), ext2.query(0x8000_0001, 0));
+        assert!(both.is_stage4a_family());
     }
 
     /// S4-28b: the APIC timer has no TSC-deadline mode, so the profile must
@@ -878,10 +945,11 @@ mod tests {
         assert!(!CpuidProfile::OdX8664V1Neutral.is_stage4a_family());
     }
 
-    const ALL_PROFILES: [CpuidProfile; 5] = [
+    const ALL_PROFILES: [CpuidProfile; 6] = [
         CpuidProfile::DiagnosticV1,
         CpuidProfile::X8664V1Stage4A,
         CpuidProfile::X8664V1Stage4AApic,
+        CpuidProfile::X8664V1Stage4AApicSse2,
         CpuidProfile::OdX8664V1Neutral,
         CpuidProfile::OdX8664V2Windows,
     ];

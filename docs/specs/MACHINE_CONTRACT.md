@@ -1991,10 +1991,12 @@ without requesting an interrupt. The timer vector must be 16–255. An unmasked
 timer LVT cannot match the configured IOAPIC level vector; a masked timer LVT
 may use that vector, but unmasking the conflict is rejected. While the APIC is
 software-disabled, the timer LVT is masked and attempts to unmask it are
-rejected. Software disable while a deadline is active is also rejected without
-changing state. A due timer must be dispatched before writable timer-register
-accesses; they return `Busy` while a due event remains pending. The Current
-Count register remains read-only.
+rejected. Software disable also drops the timer's queued deadline: the LVT keeps
+its vector and mode but is masked, and only a new initial count arms it
+again (a re-enable of SVR alone does not). It is rejected only while an
+interrupt still awaits EOI. A due timer must be
+dispatched before writable timer-register accesses; they return `Busy` while a
+due event remains pending. The Current Count register remains read-only.
 
 This child slice does not connect the timer clock to a vCPU session, advance
 time during guest execution, dispatch from a production scheduler, enter a CPU

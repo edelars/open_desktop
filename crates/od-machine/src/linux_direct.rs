@@ -1624,10 +1624,7 @@ fn run_linux_direct_board_set_with_post_iret_index(
     selected_delay_tsc_call_summary: bool,
 ) -> Result<LinuxStopRecord, LinuxDirectError> {
     check_single_vcpu(boot)?;
-    check_nvme_interrupt_profile(
-        boot,
-        members.cpuid_profile == CpuidProfile::X8664V1Stage4AApic,
-    )?;
+    check_nvme_interrupt_profile(boot, members.cpuid_profile.declares_apic())?;
     let pm_timer_reads_before = boot.board.acpi_pm().map(|pm| pm.timer_reads());
     // S4-39g: only the user-mode run of a board with the Linux-profile PIT and 8259 gets the
     // timer line: the PIT -> 8259 IR0 source becomes the board source, and the set carries `halt`
@@ -1643,7 +1640,7 @@ fn run_linux_direct_board_set_with_post_iret_index(
     // CPL3 interrupt goes through the same boundary hook (the Local APIC IRR vector, the guest IDT,
     // `TSS.RSP0`) as at CPL0, so the source of the vector (IOAPIC or the LAPIC timer) is not
     // looked at by the privilege entry.
-    if members.cpuid_profile == CpuidProfile::X8664V1Stage4AApic {
+    if members.cpuid_profile.declares_apic() {
         // Only a check here: the board is changed after the last refusal below (the clock owner,
         // the checkpoint table), see `install_linux_ioapic_sources` further down.
         prepare_apic_profile(&boot.board, &mut members)?;
@@ -1683,7 +1680,7 @@ fn run_linux_direct_board_set_with_post_iret_index(
         })?;
     }
     // Install the APIC sources only after clock and checkpoint validation.
-    if members.cpuid_profile == CpuidProfile::X8664V1Stage4AApic {
+    if members.cpuid_profile.declares_apic() {
         install_linux_ioapic_sources(&mut boot.board)?;
     }
     // The C7 boundary exists for the made-up DiagnosticV1 identity only (S4-38L9a): a subset

@@ -1063,20 +1063,22 @@ impl BusDevice for LocalApic {
                 // message it changes nothing. Bit 12 (EOI broadcast suppression) stays refused:
                 // VERSION does not advertise it.
                 0xf0 if value & !0x3ff == 0 => {
-                    if value & 0x100 == 0
-                        && (pair.awaits_eoi(cpu)
-                            || pair.cpus[cpu]
-                                .timer
-                                .as_ref()
-                                .is_some_and(|t| !t.queue.is_empty()))
-                    {
-                        return Err(DeviceError::UnsupportedConfiguration);
-                    }
                     if value & 0x100 == 0 {
+                        if pair.awaits_eoi(cpu) {
+                            return Err(DeviceError::UnsupportedConfiguration);
+                        }
+                        // Software disable masks every LVT entry (SDM 13.4.7.2): the
+                        // timer cannot deliver, so its queued deadline is dropped too.
+                        // The LVT keeps its vector and mode but is masked; only a new
+                        // initial count arms it again.
                         if let Some(timer) = pair.cpus[cpu].timer.as_mut() {
                             timer.lvt |= MASK;
+                            let generation = timer.queue.generation();
+                            timer
+                                .queue
+                                .replace_single(generation, None)
+                                .map_err(|_| DeviceError::UnsupportedConfiguration)?;
                         }
-                        // Software disable masks every LVT entry (SDM 13.4.7.2).
                         pair.cpus[cpu].local.lint0 |= MASK;
                         pair.cpus[cpu].local.lint1 |= MASK;
                         pair.cpus[cpu].local.error_lvt |= MASK;
@@ -1582,6 +1584,25 @@ mod tests {
     }
 
     #[test]
+    fn software_disable_drops_the_queued_timer() {
+        let (mut bus, apic) = timer_setup(1_000_000_000);
+        write(&mut bus, 0x320, 0x100d1).unwrap();
+        write(&mut bus, 0x380, 100).unwrap();
+        assert_eq!(apic.diagnostic_timer_state().queued, Some(true));
+        write(&mut bus, 0xf0, 0xff).unwrap();
+        let disabled = apic.diagnostic_timer_state();
+        assert!(disabled.global_enabled); // the MSR-level enable is not the SVR bit
+        assert_eq!(disabled.lvt, Some(0x100d1));
+        assert_eq!(disabled.queued, Some(false));
+        assert!(!apic.dispatch_timer().unwrap());
+        // A new initial count after the disable is armed again.
+        write(&mut bus, 0x380, 100).unwrap();
+        apic.advance_timer_ns(200).unwrap();
+        assert!(apic.dispatch_timer().unwrap());
+        assert_eq!(apic.pending(), None);
+    }
+
+    #[test]
     fn diagnostic_distinguishes_masked_queued_one_shot_from_global_disable() {
         let (mut bus, apic) = timer_setup(1_000_000_000);
         write(&mut bus, 0x320, 0x100d1).unwrap();
@@ -2053,7 +2074,7 @@ mod tests {
         write(&mut bus, 0x320, 0x40).unwrap();
         write(&mut bus, 0x380, 10).unwrap();
         apic.advance_timer_ns(1).unwrap();
-        assert!(write(&mut bus, 0xf0, 0xff).is_err());
+        write(&mut bus, 0xf0, 0xff).unwrap();
         apic.reset().unwrap();
         assert_eq!(read(&mut bus, 0x320), Ok(u64::from(MASK)));
         assert!(!apic.dispatch_timer().unwrap());
@@ -3280,7 +3301,8 @@ mod tests {
         let next = |profile: &P| match profile {
             P::DiagnosticV1 => Some(P::X8664V1Stage4A),
             P::X8664V1Stage4A => Some(P::X8664V1Stage4AApic),
-            P::X8664V1Stage4AApic => Some(P::X8664V1Stage4AExt1),
+            P::X8664V1Stage4AApic => Some(P::X8664V1Stage4AApicSse2),
+            P::X8664V1Stage4AApicSse2 => Some(P::X8664V1Stage4AExt1),
             P::X8664V1Stage4AExt1 => Some(P::X8664V1Stage4AExt2),
             P::X8664V1Stage4AExt2 => Some(P::OdX8664V1Neutral),
             P::OdX8664V1Neutral => Some(P::OdX8664V2Windows),
