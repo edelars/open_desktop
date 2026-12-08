@@ -224,7 +224,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--ram-mib", type=int, default=4096)
     parser.add_argument("--budget", type=int, default=None, help=f"default: {DEFAULT_BUDGET}")
-    parser.add_argument("--quantum", type=int, default=1024)
+    # Measured on the Debian image: 65536 is 1.4-1.7x faster than 1024 (1/2/4 vCPU).
+    parser.add_argument("--quantum", type=int, default=65_536)
     parser.add_argument("--timeout-s", type=int, default=None,
                         help=f"default: {DEFAULT_TIMEOUT_S} (parallel loop only)")
     parser.add_argument(
