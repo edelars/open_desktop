@@ -376,15 +376,25 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
 
     // MARK: spawn
 
+    // Windows Setup A/B settings (docs/reports/STAGE_8_REPORT.md). Both supported vCPU counts use the parallel loop.
+    private static let runEnvironmentDefaults = [
+        "OD_WINDOWS_2P_QUANTUM": "65536",
+        "OD_WINDOWS_2P_SPIN_US": "0",
+        "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+        "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+        "OD_TURBO_POLL_SEGMENT": "4096",
+    ]
+
     private func baseArguments(_ verb: String) -> [String] { ["windows-install", verb, "--bundle", configuration.bundlePath] }
 
-    private func spawn(arguments: [String], inherit: [HelperProcess.Inherit]) throws -> HelperProcess {
+    private func spawn(arguments: [String], inherit: [HelperProcess.Inherit],
+                       environmentDefaults: [String: String] = [:]) throws -> HelperProcess {
         guard Self.isExecutableFile(configuration.helperPath) else {
             throw WindowsHelperError.spawnFailed("od-runner is not an executable regular file", ENOENT)
         }
         do {
             return try HelperProcess.spawn(executable: configuration.helperPath, arguments: arguments, inherit: inherit,
-                                           watchdog: configuration.useWatchdog)
+                                           watchdog: configuration.useWatchdog, environmentDefaults: environmentDefaults)
         } catch let error as HelperProcess.SpawnError {
             throw WindowsHelperError.spawnFailed("\(error)", error.errnoValue)
         }
@@ -527,7 +537,7 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         var inherit = lockInherit
         if let input { inherit.append(HelperProcess.Inherit(source: input.readFD, target: 6)) }
         if let frames { inherit.append(HelperProcess.Inherit(source: frames.executorFD, target: 7)) }
-        let process = try spawn(arguments: arguments, inherit: inherit)
+        let process = try spawn(arguments: arguments, inherit: inherit, environmentDefaults: Self.runEnvironmentDefaults)
         // The child holds its own copies now.
         input?.closeReadEnd()
         if !configuration.keepExecutorDescriptor { frames?.closeExecutorDescriptor() }

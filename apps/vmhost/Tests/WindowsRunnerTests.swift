@@ -89,6 +89,33 @@ final class WindowsRunnerXCTests: XCTestCase {
         _ = runner.stopRun()
     }
 
+    func testRunPassesWindowsSetupEnvironmentForBothVcpuCounts() throws {
+        let defaults = [
+            ("OD_WINDOWS_2P_QUANTUM", "65536"),
+            ("OD_WINDOWS_2P_SPIN_US", "0"),
+            ("OD_TURBO_RETAIN_UPPER_WATCHES", "1"),
+            ("OD_TURBO_WATCH_TABLES_ALL_HIT", "1"),
+            ("OD_TURBO_POLL_SEGMENT", "4096"),
+        ]
+        let inherited = ProcessInfo.processInfo.environment
+        let expected = defaults.map { key, value in inherited[key] ?? value }.joined(separator: "\n") + "\n"
+        let variables = defaults.map { key, _ in "\"${\(key)-}\"" }.joined(separator: " ")
+        for (count, mode) in [(2, .manual), (4, nil)] as [(UInt16, InstallMode?)] {
+            let output = directory.appendingPathComponent("environment-\(count)").path
+            let helper = try script("""
+            printf '%s\\n' \(variables) > "\(output).tmp"
+            /bin/mv "\(output).tmp" "\(output)"
+            """)
+            let runner = makeRunner(helper)
+            defer { runner.teardown() }
+            try runner.startRun(WindowsRunOptions(memoryMiB: 4096, vcpuCount: count, installMode: mode))
+            waitFor("the helper recorded its environment for \(count) vCPUs") {
+                FileManager.default.fileExists(atPath: output)
+            }
+            XCTAssertEqual(try String(contentsOfFile: output, encoding: .utf8), expected)
+        }
+    }
+
     /// No firmware image (none configured, or the file is gone): `START` cannot start the helper; the error is ENOENT, nothing is spawned.
     func testRunWithoutAFirmwareImageIsRefusedBeforeTheSpawn() throws {
         let out = directory.path

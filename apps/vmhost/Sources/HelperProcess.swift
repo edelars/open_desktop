@@ -60,7 +60,8 @@ final class HelperProcess {
     }
 
     /// `executable` must be an absolute path. `inherit` lists (descriptor of VMHost, number in the child); numbers below 3 are not allowed.
-    static func spawn(executable: String, arguments: [String], inherit: [Inherit], watchdog: Bool = true) throws -> HelperProcess {
+    static func spawn(executable: String, arguments: [String], inherit: [Inherit], watchdog: Bool = true,
+                      environmentDefaults: [String: String] = [:]) throws -> HelperProcess {
         precondition(inherit.allSatisfy { $0.target >= 3 && $0.target < 64 }, "child descriptors are 3...63")
         var outPipe: [Int32] = [-1, -1]
         var errPipe: [Int32] = [-1, -1]
@@ -103,7 +104,8 @@ final class HelperProcess {
                 if spawnResult == 0 {
                     let argv: [UnsafeMutablePointer<CChar>?] = ([executable] + arguments).map { strdup($0) } + [nil]
                     defer { argv.forEach { free($0) } }
-                    spawnResult = posix_spawn(&pid, executable, &actions, &attributes, argv, environ)
+                    spawnResult = spawnChild(pid: &pid, executable: executable, actions: &actions, attributes: &attributes,
+                                             argv: argv, environmentDefaults: environmentDefaults)
                 }
             }
         }
@@ -120,6 +122,27 @@ final class HelperProcess {
         thread.name = "od-vmhost-helper-reader"
         thread.start()
         return process
+    }
+
+    private static func spawnChild(pid: inout pid_t, executable: String, actions: inout posix_spawn_file_actions_t?,
+                                   attributes: inout posix_spawnattr_t?, argv: [UnsafeMutablePointer<CChar>?],
+                                   environmentDefaults: [String: String]) -> Int32 {
+        let missing = environmentDefaults.filter { getenv($0.key) == nil }
+        guard !missing.isEmpty else { return posix_spawn(&pid, executable, &actions, &attributes, argv, environ) }
+
+        let added = missing.map { strdup("\($0.key)=\($0.value)") }
+        defer { added.forEach { free($0) } }
+        guard added.allSatisfy({ $0 != nil }) else { return ENOMEM }
+
+        // Reuse the original C strings so the child inherits all entries byte for byte.
+        var envp: [UnsafeMutablePointer<CChar>?] = added
+        var inherited: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>? = environ
+        while let entry = inherited, let value = entry.pointee {
+            envp.append(value)
+            inherited = entry.advanced(by: 1)
+        }
+        envp.append(nil)
+        return posix_spawn(&pid, executable, &actions, &attributes, argv, envp)
     }
 
     private static func fill(_ actions: inout posix_spawn_file_actions_t?, _ attributes: inout posix_spawnattr_t?,
