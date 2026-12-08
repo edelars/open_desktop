@@ -123,6 +123,8 @@ struct Options {
     rootfs_write_cache: bool,
     /// `--turbo`: give the board a template JIT (the turbo engine) where the host has one.
     turbo: bool,
+    /// `--turbo-stats`: print the turbo statistics of every vCPU to stderr after the run.
+    turbo_stats: bool,
     s6_compute: Option<String>,
     s6_timing: bool,
     nonce: String,
@@ -315,7 +317,14 @@ fn enable_turbo(board: &mut od_machine::LoadedFirmwareBoard, vcpus: usize) {
         .into_iter()
         .map(|part| Box::new(part) as Box<dyn od_jit::exec_arena::ExecutableArena>)
         .collect();
-    if !board.enable_turbo_parts_with_order(arenas, od_machine::MemoryOrder::Tso) {
+    // TSO generated code is accepted only while the board is in the parallel mode
+    // (`enable_turbo_parts_with_order`); the run sets that mode itself, so set it for the
+    // duration of the engine creation and put the previous one back.
+    let previous = board.execution_mode();
+    board.set_execution_mode(od_machine::ExecutionMode::Parallel);
+    let enabled = board.enable_turbo_parts_with_order(arenas, od_machine::MemoryOrder::Tso);
+    board.set_execution_mode(previous);
+    if !enabled {
         eprintln!("turbo: not available on this host; the general step runs alone");
     }
 }
@@ -966,6 +975,11 @@ fn evaluate_with_rootfs(
                     run_linux_direct_board(&mut boot, &machine_input, budget)
                 };
                 let run_wall_seconds = run_started.elapsed().as_secs_f64();
+                if options.turbo_stats
+                    && let Some(report) = boot.board.turbo_smp_report()
+                {
+                    eprintln!("turbo: {report}");
+                }
                 if let Some(timing) = timing {
                     evidence["compute_timing"] = timing.report();
                 }
@@ -1604,6 +1618,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut rootfs_raw = None;
     let mut rootfs_write_cache = false;
     let mut turbo = false;
+    let mut turbo_stats = false;
     let mut s6_compute = None;
     let mut s6_timing = false;
     let mut nonce = None;
@@ -1681,6 +1696,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
         if name == "--turbo" {
             if std::mem::replace(&mut turbo, true) {
                 return Err("duplicate option --turbo".into());
+            }
+            index += 1;
+            continue;
+        }
+        if name == "--turbo-stats" {
+            if std::mem::replace(&mut turbo_stats, true) {
+                return Err("duplicate option --turbo-stats".into());
             }
             index += 1;
             continue;
@@ -1956,6 +1978,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if turbo && rootfs_raw.is_none() {
         return Err("--turbo requires --rootfs-raw".into());
     }
+    if turbo_stats && !turbo {
+        return Err("--turbo-stats requires --turbo".into());
+    }
     if rootfs_raw.is_some()
         && !(run && (seed.is_some() || parallel) && cpuid_profile.declares_apic() && user_mode)
     {
@@ -2204,6 +2229,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         rootfs_raw,
         rootfs_write_cache,
         turbo,
+        turbo_stats,
         s6_compute,
         s6_timing,
         nonce,
@@ -3644,6 +3670,7 @@ mod tests {
                 rootfs_raw: None,
                 rootfs_write_cache: false,
                 turbo: false,
+                turbo_stats: false,
                 s6_compute: None,
                 s6_timing: false,
                 parallel: None,
@@ -5626,8 +5653,9 @@ mod tests {
         assert_eq!(smp_options.vcpu_count, 2);
         assert_eq!(smp_options.interleaved_seed, Some(24301));
         assert!(parse_base(&["--vcpus", "2"]).is_ok());
-        // Turbo is wired only on the rootfs path.
+        // Turbo is wired only on the rootfs path; its statistics need Turbo.
         assert!(parse_base(&["--turbo"]).is_err());
+        assert!(parse_base(&["--turbo-stats"]).is_err());
         assert!(parse_base(&["--vcpus", "4"]).is_err());
         assert!(parse_base(&["--vcpus", "2", "--rootfs-raw", "working.raw"]).is_err());
         for count in ["1", "2", "4"] {
@@ -7694,6 +7722,7 @@ mod tests {
             rootfs_raw: None,
             rootfs_write_cache: false,
             turbo: false,
+            turbo_stats: false,
             s6_compute: None,
             s6_timing: false,
             parallel: None,
@@ -7761,6 +7790,7 @@ mod tests {
             rootfs_raw: None,
             rootfs_write_cache: false,
             turbo: false,
+            turbo_stats: false,
             s6_compute: None,
             s6_timing: false,
             parallel: None,
@@ -7832,6 +7862,7 @@ mod tests {
             rootfs_raw: None,
             rootfs_write_cache: false,
             turbo: false,
+            turbo_stats: false,
             s6_compute: None,
             s6_timing: false,
             parallel: None,
@@ -7924,6 +7955,7 @@ mod tests {
             rootfs_raw: None,
             rootfs_write_cache: false,
             turbo: false,
+            turbo_stats: false,
             s6_compute: None,
             s6_timing: false,
             parallel: None,

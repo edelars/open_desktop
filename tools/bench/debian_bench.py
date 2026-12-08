@@ -189,6 +189,7 @@ def run_linux_direct(args: argparse.Namespace, out_dir: Path, working: Path, bud
         "--rootfs-raw", str(working),
         *(["--rootfs-write-cache"] if not args.no_write_cache else []),
         *(["--turbo"] if not args.no_turbo else []),
+        *(["--turbo-stats"] if args.turbo_stats else []),
         "--run", "--budget", str(budget),
         "--set-cpl0", "--cpuid-profile", args.cpuid_profile, "--user-mode",
         "--vcpus", str(args.vcpus), "--parallel",
@@ -236,6 +237,11 @@ def main(argv: list[str] | None = None) -> int:
         "--no-write-cache",
         action="store_true",
         help="attach the rootfs without the NVMe write cache (durable writes, slower)",
+    )
+    parser.add_argument(
+        "--turbo-stats",
+        action="store_true",
+        help="linux-direct only: print the Turbo statistics of every vCPU to stderr",
     )
     parser.add_argument(
         "--no-turbo",

@@ -3522,7 +3522,8 @@ fn run_cpl0_set_loop_impl<
                     && !wants_boundary
                     && checkpoints.is_none()
                     && execution_observations.is_none()
-                    && on_syscall.is_none()
+                    // A syscall observer runs in the general step, which Turbo exits to; it
+                    // does not conflict with polling the source between native entries.
                     && irq.is_some();
                 // SAFETY (the transmutes): lifetimes only; every pointer is used by `run` alone,
                 // while the loop does nothing else with what it points at.
