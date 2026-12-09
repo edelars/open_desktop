@@ -4380,6 +4380,99 @@ fn sse_cvt(asm: &mut Asm, rng: &mut Rng, v: u64) {
     asm.enc(prefix, false, false, &[0x0F, opcode], dst, rm, &[]);
 }
 
+/// TURBO_SSE S2b: COMISS/UCOMISS/COMISD/UCOMISD (`0F 2F/2E`, `66 0F 2F/2E`): kind `v / 2`
+/// (COMISS, UCOMISS, COMISD, UCOMISD), a memory source of the element width with odd `v`.
+/// The flags it defines are read by the consumers after it.
+fn sse_comi(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, rng.below(16) as u8);
+    let (prefix, opcode): (&[u8], u8) = match v / 2 {
+        0 => (&[], 0x2F),
+        1 => (&[], 0x2E),
+        2 => (&[0x66], 0x2F),
+        _ => (&[0x66], 0x2E),
+    };
+    let rm = if v % 2 == 1 {
+        mem(rng, if v / 2 >= 2 { 8 } else { 4 })
+    } else {
+        Rm::R(src)
+    };
+    asm.enc(prefix, false, false, &[0x0F, opcode], dst, rm, &[]);
+}
+
+/// TURBO_SSE S2b: RCPPS/RCPSS/RSQRTPS/RSQRTSS: kind `v / 2`, a memory source with odd `v`
+/// (16-byte aligned packed, the element scalar).
+fn sse_rcp(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, rng.below(16) as u8);
+    let (prefix, opcode): (&[u8], u8) = match v / 2 {
+        0 => (&[], 0x53),
+        1 => (&[0xF3], 0x53),
+        2 => (&[], 0x52),
+        _ => (&[0xF3], 0x52),
+    };
+    let rm = if v % 2 == 1 {
+        if v / 2 % 2 == 0 {
+            mem128(rng, true)
+        } else {
+            mem(rng, 4)
+        }
+    } else {
+        Rm::R(src)
+    };
+    asm.enc(prefix, false, false, &[0x0F, opcode], dst, rm, &[]);
+}
+
+/// TURBO_SSE S2b: CVTDQ2PD (`F3 0F E6`, m64 source), CVTPD2DQ (`F2 0F E6`) and CVTTPD2DQ
+/// (`66 0F E6`): kind `v / 2`, a memory source with odd `v`.
+fn sse_mixed_cvt(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, rng.below(16) as u8);
+    let prefix: &[u8] = match v / 2 {
+        0 => &[0xF3],
+        1 => &[0xF2],
+        _ => &[0x66],
+    };
+    let rm = if v % 2 == 1 {
+        if v / 2 == 0 {
+            mem(rng, 8)
+        } else {
+            mem128(rng, true)
+        }
+    } else {
+        Rm::R(src)
+    };
+    asm.enc(prefix, false, false, &[0x0F, 0xE6], dst, rm, &[]);
+}
+
+/// TURBO_SSE S2b: CVTSS2SI/CVTTSS2SI/CVTSD2SI/CVTTSD2SI into a general register: kind
+/// `v / 4`, REX.W with `v % 4 >= 2`, a memory source of the element width with odd `v`.
+fn sse_cvt_to_si(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (free(rng), rng.below(16) as u8);
+    let (prefix, opcode): (&[u8], u8) = match v / 4 {
+        0 => (&[0xF3], 0x2D),
+        1 => (&[0xF3], 0x2C),
+        2 => (&[0xF2], 0x2D),
+        _ => (&[0xF2], 0x2C),
+    };
+    let rm = if v % 2 == 1 {
+        mem(rng, if v / 4 >= 2 { 8 } else { 4 })
+    } else {
+        Rm::R(src)
+    };
+    asm.enc(prefix, v % 4 >= 2, false, &[0x0F, opcode], dst, rm, &[]);
+}
+
+/// TURBO_SSE S2b: CVTSI2SS/CVTSI2SD from a general register: kind `v / 4` (SS, SD),
+/// REX.W with `v % 4 >= 2`, a memory source of the integer width with odd `v`.
+fn sse_cvt_from_si(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, free(rng));
+    let prefix: &[u8] = if v / 4 == 0 { &[0xF3] } else { &[0xF2] };
+    let rm = if v % 2 == 1 {
+        mem(rng, if v % 4 >= 2 { 8 } else { 4 })
+    } else {
+        Rm::R(src)
+    };
+    asm.enc(prefix, v % 4 >= 2, false, &[0x0F, 0x2A], dst, rm, &[]);
+}
+
 /// CRC32 (`F2 [REX.W] 0F 38 F0/F1 /r`): source width by `v % 4` (1, 2, 4, 8 bytes; the word
 /// form carries the `66` prefix, the qword form REX.W), a register source for `v < 4`, a memory
 /// source of that width otherwise.
@@ -6097,6 +6190,37 @@ const TEMPLATES: &[Template] = &[
         jit: yes,
         emit: sse_cvt,
     },
+    // TURBO_SSE S2b: COMI/UCOMI, the mixed conversions, RCP/RSQRT and the GP conversions.
+    Template {
+        name: "sse_comi",
+        variants: 8,
+        jit: yes,
+        emit: sse_comi,
+    },
+    Template {
+        name: "sse_rcp",
+        variants: 8,
+        jit: yes,
+        emit: sse_rcp,
+    },
+    Template {
+        name: "sse_mixed_cvt",
+        variants: 6,
+        jit: yes,
+        emit: sse_mixed_cvt,
+    },
+    Template {
+        name: "sse_cvt_to_si",
+        variants: 16,
+        jit: yes,
+        emit: sse_cvt_to_si,
+    },
+    Template {
+        name: "sse_cvt_from_si",
+        variants: 8,
+        jit: yes,
+        emit: sse_cvt_from_si,
+    },
     Template {
         name: "sse_pshufb",
         variants: 2,
@@ -7810,6 +7934,289 @@ fn sse_cvt_directed_cases_match_the_general_step() {
 #[test]
 fn sse_cvt_conversions_match_the_general_step() {
     check_templates_except(&["sse_cvt"], 24, &["sse_cvt 2"]);
+}
+
+/// TURBO_SSE S2b directed cases: COMISS/UCOMISS relations and MXCSR flags (a quiet NaN is
+/// unordered and, for COMISS, invalid; a signaling NaN is invalid for both; a denormal
+/// operand is DE), the mixed conversions (CVTPD2DQ nearest ties-even, a NaN and a
+/// round-down RC bail), RCP/RSQRT class fixups and the exact reciprocal, and the GP
+/// conversions (an out-of-range CVTTSS2SI and a round-down CVTSS2SI bail).
+#[test]
+fn sse_s2b_directed_cases_match_the_general_step() {
+    let words = |words: [u32; 4]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let quads = |words: [u64; 2]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[8 * lane..8 * lane + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let mxcsr = 0x1f80;
+    // comiss xmm0, xmm1: 1.0 < 2.0 (CF), equal (ZF), 2.0 > 1.0 (none), -0.0 == +0.0 (ZF).
+    directed_fp_case(
+        "comiss less",
+        101,
+        &[0x0f, 0x2f, 0xc1],
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        words([2.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "comiss equal",
+        103,
+        &[0x0f, 0x2f, 0xc1],
+        words([1.5f32.to_bits(), 9, 9, 9]),
+        words([1.5f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "comiss greater",
+        105,
+        &[0x0f, 0x2f, 0xc1],
+        words([2.0f32.to_bits(), 9, 9, 9]),
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "comiss negzero equal",
+        107,
+        &[0x0f, 0x2f, 0xc1],
+        words([0x8000_0000, 9, 9, 9]),
+        words([0, 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    // A quiet NaN: unordered (ZF|PF|CF) and IE for COMISS, no IE for UCOMISS; a signaling
+    // NaN is IE for both. All masked here, so every case commits in generated code.
+    directed_fp_case(
+        "comiss qnan",
+        109,
+        &[0x0f, 0x2f, 0xc1],
+        words([0x7fc0_0001, 9, 9, 9]),
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "ucomiss qnan",
+        111,
+        &[0x0f, 0x2e, 0xc1],
+        words([0x7fc0_0001, 9, 9, 9]),
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "ucomiss snan",
+        113,
+        &[0x0f, 0x2e, 0xc1],
+        words([0x7f80_0001, 9, 9, 9]),
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "comiss snan",
+        114,
+        &[0x0f, 0x2f, 0xc1],
+        words([0x7f80_0001, 9, 9, 9]),
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "comisd qnan",
+        116,
+        &[0x66, 0x0f, 0x2f, 0xc1],
+        quads([0x7ff8_0000_0000_0001, 9]),
+        quads([1.0f64.to_bits(), 9]),
+        mxcsr,
+        true,
+    );
+    // A denormal operand: DE set, still less.
+    directed_fp_case(
+        "comiss denormal",
+        115,
+        &[0x0f, 0x2f, 0xc1],
+        words([1, 9, 9, 9]),
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    // comisd on doubles.
+    directed_fp_case(
+        "comisd less",
+        117,
+        &[0x66, 0x0f, 0x2f, 0xc1],
+        quads([(-1.5f64).to_bits(), 9]),
+        quads([1.5f64.to_bits(), 9]),
+        mxcsr,
+        true,
+    );
+    // cvtdq2pd xmm0, xmm1: exact, the high half of the source ignored.
+    directed_fp_case(
+        "cvtdq2pd",
+        119,
+        &[0xf3, 0x0f, 0xe6, 0xc1],
+        words([9; 4]),
+        words([0x8000_0000, 0x7fff_ffff, 9, 9]),
+        mxcsr,
+        true,
+    );
+    // cvtpd2dq xmm0, xmm1: nearest ties even (2.5 -> 2, 3.5 -> 4), high half zeroed.
+    directed_fp_case(
+        "cvtpd2dq ties even",
+        121,
+        &[0xf2, 0x0f, 0xe6, 0xc1],
+        words([9; 4]),
+        quads([2.5f64.to_bits(), 3.5f64.to_bits()]),
+        mxcsr,
+        true,
+    );
+    // cvttpd2dq xmm0, xmm1: truncating.
+    directed_fp_case(
+        "cvttpd2dq truncates",
+        123,
+        &[0x66, 0x0f, 0xe6, 0xc1],
+        words([9; 4]),
+        quads([(-2.9f64).to_bits(), 2.9f64.to_bits()]),
+        mxcsr,
+        true,
+    );
+    // cvtpd2dq of a NaN bails (the host saturates differently); a round-down RC bails too.
+    directed_fp_case(
+        "cvtpd2dq nan bails",
+        125,
+        &[0xf2, 0x0f, 0xe6, 0xc1],
+        words([9; 4]),
+        quads([0x7ff8_0000_0000_0001, 1.0f64.to_bits()]),
+        mxcsr,
+        false,
+    );
+    directed_fp_case(
+        "cvtpd2dq round down bails",
+        127,
+        &[0xf2, 0x0f, 0xe6, 0xc1],
+        words([9; 4]),
+        quads([1.5f64.to_bits(), 1.0f64.to_bits()]),
+        0x3f80,
+        false,
+    );
+    // rcpps xmm0, xmm1: reciprocal lanes; an infinity lane to zero, a zero lane to
+    // infinity, and a 2^126 lane to zero (the reference threshold).
+    directed_fp_case(
+        "rcpps",
+        129,
+        &[0x0f, 0x53, 0xc1],
+        words([9; 4]),
+        words([2.0f32.to_bits(), 0x7f80_0000, 0, 0x7e80_0000]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "rcpss keeps destination",
+        131,
+        &[0xf3, 0x0f, 0x53, 0xc1],
+        words([9, 9, 9, 9]),
+        words([4.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    // rsqrtps xmm0, xmm1: a negative lane to the indefinite QNaN, a subnormal lane to
+    // infinity, a signaling NaN lane quieted.
+    directed_fp_case(
+        "rsqrtps",
+        133,
+        &[0x0f, 0x52, 0xc1],
+        words([9; 4]),
+        words([4.0f32.to_bits(), (-4.0f32).to_bits(), 1, 0x7f80_0001]),
+        mxcsr,
+        true,
+    );
+    // cvtss2si eax, xmm1 (nearest) and cvttss2si eax, xmm1 (truncating).
+    directed_fp_case(
+        "cvtss2si",
+        135,
+        &[0xf3, 0x0f, 0x2d, 0xc1],
+        words([9; 4]),
+        words([(-2.5f32).to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "cvttss2si truncates",
+        137,
+        &[0xf3, 0x0f, 0x2c, 0xc1],
+        words([9; 4]),
+        words([(-2.9f32).to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    // An out-of-range value bails to the indefinite value of the general step.
+    directed_fp_case(
+        "cvttss2si overflow bails",
+        139,
+        &[0xf3, 0x0f, 0x2c, 0xc1],
+        words([9; 4]),
+        words([1e30f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        false,
+    );
+    // cvtsd2si rax, xmm1 (REX.W): the 64-bit destination.
+    directed_fp_case(
+        "cvtsd2si rax",
+        141,
+        &[0xf2, 0x48, 0x0f, 0x2d, 0xc1],
+        words([9; 4]),
+        quads([(1e15f64).to_bits(), 9]),
+        mxcsr,
+        true,
+    );
+    // cvtsi2ss xmm0, eax and cvtsi2sd xmm0, rax: the general-register source is the
+    // seeded random value (identical on both paths); the destination lanes above
+    // element 0 are kept.
+    directed_fp_case(
+        "cvtsi2ss",
+        143,
+        &[0xf3, 0x0f, 0x2a, 0xc0],
+        words([9; 4]),
+        words([9; 4]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "cvtsi2sd rax",
+        145,
+        &[0xf2, 0x48, 0x0f, 0x2a, 0xc0],
+        words([9; 4]),
+        words([9; 4]),
+        mxcsr,
+        true,
+    );
+}
+
+/// TURBO_SSE S2b: COMI/UCOMI, CVTDQ2PD/CVTPD2DQ/CVTTPD2DQ, RCP/RSQRT and the GP
+/// conversions, register and memory, in both memory orders.
+#[test]
+fn sse_s2b_forms_match_the_general_step() {
+    let names = [
+        "sse_comi",
+        "sse_rcp",
+        "sse_mixed_cvt",
+        "sse_cvt_to_si",
+        "sse_cvt_from_si",
+    ];
+    check_templates(&names, 24);
+    check_templates_at_order(&names, 8, &[], false, super::MemoryOrder::Tso);
 }
 
 /// SSSE3 PSHUFB against the general step: the index transform (high bit zeroes the byte,

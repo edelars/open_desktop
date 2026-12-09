@@ -261,6 +261,16 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             can_exit: true,
         });
     }
+    // TURBO_SSE S2b: COMISS/UCOMISS write ZF, PF and CF and clear OF, SF and AF, so the plan
+    // is PTEST's (every arithmetic flag written).
+    if matches!(sse_form(insn), Some(SseForm::FpComi { .. })) {
+        return Some(Plan {
+            role: Role::Straight,
+            reads: 0,
+            writes: F_ALL,
+            can_exit: true,
+        });
+    }
     // TURBO_SSE S5: PTEST writes ZF and CF and clears AF, OF, PF and SF (SDM Vol. 2B "PTEST"),
     // so its plan writes every arithmetic flag, unlike the other SSE forms below.
     if matches!(sse_form(insn), Some(SseForm::Ptest { .. })) {
@@ -1312,6 +1322,40 @@ enum SseForm {
         dst: u8,
         src: Sse3Source,
     },
+    /// TURBO_SSE S2b: COMISS/COMISD (`ordered`) and UCOMISS/UCOMISD on the low element of
+    /// XMM `dst` and the source: ZF/PF/CF from the relation, OF/SF/AF cleared, and the
+    /// MXCSR IE/DE flags of the general step committed (the MXCSR gate admits only the
+    /// all-masked configuration, so no exception can fault).
+    FpComi {
+        ordered: bool,
+        double: bool,
+        dst: u8,
+        src: Sse3Source,
+    },
+    /// TURBO_SSE S2b: CVTSI2SS (`double` false) / CVTSI2SD: element 0 of XMM `dst` becomes
+    /// the source integer converted under MXCSR.RC; the bits above the element are kept.
+    /// Only MXCSR.PE can arise.
+    CvtFromInt { double: bool, dst: u8, src: Operand },
+    /// TURBO_SSE S2b: CVTSS2SI/CVTSD2SI (`truncate` false, MXCSR.RC = nearest only) and
+    /// CVTTSS2SI/CVTTSD2SI into the general register `dst` (a 32-bit destination is
+    /// zero-extended). An invalid conversion (NaN, out of range) bails through the host
+    /// status: the host saturates, x86 delivers the indefinite value.
+    CvtToInt {
+        double: bool,
+        truncate: bool,
+        dst: RegisterView,
+        src: Sse3Source,
+    },
+    /// TURBO_SSE S2b: RCPPS/RCPSS (`rsqrt` false) and RSQRTPS/RSQRTSS: the deterministic
+    /// reference of `Binary32::reciprocal_sse_raw` / `reciprocal_sqrt_sse_raw`, lane by
+    /// lane in scalar registers (the class fixups are not one NEON instruction). No MXCSR
+    /// flag exists; the scalar shape keeps the destination above element 0.
+    FpApprox {
+        rsqrt: bool,
+        scalar: bool,
+        dst: u8,
+        src: Sse3Source,
+    },
     /// TURBO_SSE S5: PTEST xmm, xmm/m128 (SDM Vol. 2B "PTEST"): ZF = (dst AND src) is all zero,
     /// CF = (src AND NOT dst) is all zero, the other arithmetic flags cleared; `dst` unchanged.
     /// The only SSE4.1 template that writes flags (its plan writes `F_ALL`).
@@ -1908,6 +1952,250 @@ fn narrow_sse_cvt(operation: &Operation) -> Option<(SseFpMiscKind, u8, u8)> {
             destination,
             source,
         } => (Cvttps2dq, *destination, *source),
+        // TURBO_SSE S2b: the rest of the mixed conversions (`Cvtpd2ps` above is S2).
+        Operation::Cvtdq2pdRegister {
+            destination,
+            source,
+        } => (Cvtdq2pd, *destination, *source),
+        Operation::Cvtpd2dqRegister {
+            destination,
+            source,
+        } => (Cvtpd2dq, *destination, *source),
+        Operation::Cvttpd2dqRegister {
+            destination,
+            source,
+        } => (Cvttpd2dq, *destination, *source),
+        _ => return None,
+    })
+}
+
+/// TURBO_SSE S2b: the RCP/RSQRT register forms of the narrow profile decoder
+/// (`RcppsRegister` and the like, rewritten by the executor into [`Operation::SseFpMisc`]
+/// with kind Rcp/Rsqrt): (`rsqrt`, `scalar`, destination, source).
+fn narrow_sse_approx(operation: &Operation) -> Option<(bool, bool, u8, u8)> {
+    Some(match operation {
+        Operation::RcppsRegister {
+            destination,
+            source,
+        } => (false, false, *destination, *source),
+        Operation::RcpssRegister {
+            destination,
+            source,
+        } => (false, true, *destination, *source),
+        Operation::RsqrtpsRegister {
+            destination,
+            source,
+        } => (true, false, *destination, *source),
+        Operation::RsqrtssRegister {
+            destination,
+            source,
+        } => (true, true, *destination, *source),
+        _ => return None,
+    })
+}
+
+/// TURBO_SSE S2b: the implicit `[rax]` memory operand of the narrow profile forms, as
+/// `sse_fp_misc_from_narrow` builds it in the executor (a flat Qword-addressed operand of
+/// the element `size`).
+fn rax_memory(size: OperandSize) -> MemoryOperand {
+    MemoryOperand {
+        segment: long_decode::MemorySegment::Flat,
+        base: AddressBase::Register(Register::Rax),
+        index: None,
+        scale: 1,
+        displacement: 0,
+        address_size: OperandSize::Qword,
+        size,
+    }
+}
+
+/// TURBO_SSE S2b: the general-register view of a GP-conversion operand, as the executor's
+/// `gpr` helper builds it.
+fn gpr_view(index: u8, size: OperandSize) -> RegisterView {
+    RegisterView::low(
+        Register::from_encoding(index).expect("the decoder gives a general register"),
+        size,
+    )
+}
+
+/// TURBO_SSE S2b: the narrow GP conversions (`Cvtsi2ssR32Register` and the like, rewritten
+/// by the executor into [`Operation::SseCvtFromInt`]/[`Operation::SseCvtToInt`]) as a
+/// template form. A memory operand is admitted exactly as the general forms are.
+fn narrow_sse_int_cvt(operation: &Operation) -> Option<SseForm> {
+    use OperandSize::{Dword, Qword};
+    Some(match operation {
+        Operation::Cvtsi2ssR32Register {
+            destination,
+            source,
+        } => SseForm::CvtFromInt {
+            double: false,
+            dst: *destination,
+            src: Operand::Register(gpr_view(*source, Dword)),
+        },
+        Operation::Cvtsi2ssR64Register {
+            destination,
+            source,
+        } => SseForm::CvtFromInt {
+            double: false,
+            dst: *destination,
+            src: Operand::Register(gpr_view(*source, Qword)),
+        },
+        Operation::Cvtsi2sdR32Register {
+            destination,
+            source,
+        } => SseForm::CvtFromInt {
+            double: true,
+            dst: *destination,
+            src: Operand::Register(gpr_view(*source, Dword)),
+        },
+        Operation::Cvtsi2sdR64Register {
+            destination,
+            source,
+        } => SseForm::CvtFromInt {
+            double: true,
+            dst: *destination,
+            src: Operand::Register(gpr_view(*source, Qword)),
+        },
+        Operation::Cvtsi2ssR32MemoryRax => SseForm::CvtFromInt {
+            double: false,
+            dst: 0,
+            src: Operand::Memory(rax_memory(Dword)),
+        },
+        Operation::Cvtsi2ssR64MemoryRax => SseForm::CvtFromInt {
+            double: false,
+            dst: 0,
+            src: Operand::Memory(rax_memory(Qword)),
+        },
+        Operation::Cvtsi2sdR32MemoryRax => SseForm::CvtFromInt {
+            double: true,
+            dst: 0,
+            src: Operand::Memory(rax_memory(Dword)),
+        },
+        Operation::Cvtsi2sdR64MemoryRax => SseForm::CvtFromInt {
+            double: true,
+            dst: 0,
+            src: Operand::Memory(rax_memory(Qword)),
+        },
+        Operation::Cvtss2siR32Register {
+            destination,
+            source,
+        } => SseForm::CvtToInt {
+            double: false,
+            truncate: false,
+            dst: gpr_view(*destination, Dword),
+            src: Sse3Source::Register(*source),
+        },
+        Operation::Cvtss2siR64Register {
+            destination,
+            source,
+        } => SseForm::CvtToInt {
+            double: false,
+            truncate: false,
+            dst: gpr_view(*destination, Qword),
+            src: Sse3Source::Register(*source),
+        },
+        Operation::Cvttss2siR32Register {
+            destination,
+            source,
+        } => SseForm::CvtToInt {
+            double: false,
+            truncate: true,
+            dst: gpr_view(*destination, Dword),
+            src: Sse3Source::Register(*source),
+        },
+        Operation::Cvttss2siR64Register {
+            destination,
+            source,
+        } => SseForm::CvtToInt {
+            double: false,
+            truncate: true,
+            dst: gpr_view(*destination, Qword),
+            src: Sse3Source::Register(*source),
+        },
+        Operation::Cvtsd2siR32Register {
+            destination,
+            source,
+        } => SseForm::CvtToInt {
+            double: true,
+            truncate: false,
+            dst: gpr_view(*destination, Dword),
+            src: Sse3Source::Register(*source),
+        },
+        Operation::Cvtsd2siR64Register {
+            destination,
+            source,
+        } => SseForm::CvtToInt {
+            double: true,
+            truncate: false,
+            dst: gpr_view(*destination, Qword),
+            src: Sse3Source::Register(*source),
+        },
+        Operation::Cvttsd2siR32Register {
+            destination,
+            source,
+        } => SseForm::CvtToInt {
+            double: true,
+            truncate: true,
+            dst: gpr_view(*destination, Dword),
+            src: Sse3Source::Register(*source),
+        },
+        Operation::Cvttsd2siR64Register {
+            destination,
+            source,
+        } => SseForm::CvtToInt {
+            double: true,
+            truncate: true,
+            dst: gpr_view(*destination, Qword),
+            src: Sse3Source::Register(*source),
+        },
+        Operation::Cvtss2siR32MemoryRax => SseForm::CvtToInt {
+            double: false,
+            truncate: false,
+            dst: gpr_view(0, Dword),
+            src: Sse3Source::Memory(rax_memory(Dword)),
+        },
+        Operation::Cvtss2siR64MemoryRax => SseForm::CvtToInt {
+            double: false,
+            truncate: false,
+            dst: gpr_view(0, Qword),
+            src: Sse3Source::Memory(rax_memory(Dword)),
+        },
+        Operation::Cvttss2siR32MemoryRax => SseForm::CvtToInt {
+            double: false,
+            truncate: true,
+            dst: gpr_view(0, Dword),
+            src: Sse3Source::Memory(rax_memory(Dword)),
+        },
+        Operation::Cvttss2siR64MemoryRax => SseForm::CvtToInt {
+            double: false,
+            truncate: true,
+            dst: gpr_view(0, Qword),
+            src: Sse3Source::Memory(rax_memory(Dword)),
+        },
+        Operation::Cvtsd2siR32MemoryRax => SseForm::CvtToInt {
+            double: true,
+            truncate: false,
+            dst: gpr_view(0, Dword),
+            src: Sse3Source::Memory(rax_memory(Qword)),
+        },
+        Operation::Cvtsd2siR64MemoryRax => SseForm::CvtToInt {
+            double: true,
+            truncate: false,
+            dst: gpr_view(0, Qword),
+            src: Sse3Source::Memory(rax_memory(Qword)),
+        },
+        Operation::Cvttsd2siR32MemoryRax => SseForm::CvtToInt {
+            double: true,
+            truncate: true,
+            dst: gpr_view(0, Dword),
+            src: Sse3Source::Memory(rax_memory(Qword)),
+        },
+        Operation::Cvttsd2siR64MemoryRax => SseForm::CvtToInt {
+            double: true,
+            truncate: true,
+            dst: gpr_view(0, Qword),
+            src: Sse3Source::Memory(rax_memory(Qword)),
+        },
         _ => return None,
     })
 }
@@ -1973,6 +2261,33 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             kind,
             dst,
             src: Sse3Source::Register(src),
+        });
+    }
+    // TURBO_SSE S2b: the narrow RCP/RSQRT register forms, the narrow GP conversions, and
+    // the narrow COMISS/UCOMISS register form (the `66` prefix its decoder does not record
+    // selects the double shape, as in the executor's rewrite).
+    if let Some((rsqrt, scalar, dst, src)) = narrow_sse_approx(&insn.operation) {
+        return Some(SseForm::FpApprox {
+            rsqrt,
+            scalar,
+            dst,
+            src: Sse3Source::Register(src),
+        });
+    }
+    if let Some(form) = narrow_sse_int_cvt(&insn.operation) {
+        return Some(form);
+    }
+    if let Operation::ComissUcomissRegister {
+        unordered_quiet,
+        destination,
+        source,
+    } = insn.operation
+    {
+        return Some(SseForm::FpComi {
+            ordered: !unordered_quiet,
+            double: insn.prefixes.operand_override,
+            dst: destination,
+            src: Sse3Source::Register(source),
         });
     }
     match insn.operation {
@@ -2452,6 +2767,10 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 | SseFpMiscKind::Cvtdq2ps
                 | SseFpMiscKind::Cvtps2dq
                 | SseFpMiscKind::Cvttps2dq
+                // TURBO_SSE S2b: the mixed conversions.
+                | SseFpMiscKind::Cvtdq2pd
+                | SseFpMiscKind::Cvtpd2dq
+                | SseFpMiscKind::Cvttpd2dq
         ) =>
         {
             if let Sse3Source::Memory(mem) = source
@@ -2462,6 +2781,171 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             Some(SseForm::FpCvt {
                 kind,
                 dst: destination,
+                src: source,
+            })
+        }
+        // TURBO_SSE S2b: COMISS/COMISD/UCOMISS/UCOMISD (the general decoder's forms; the
+        // narrow register form is admitted above, the narrow `[rax]` forms here).
+        Operation::SseFpMisc {
+            kind: SseFpMiscKind::Comi,
+            shape,
+            destination,
+            source,
+            ..
+        }
+        | Operation::SseFpMisc {
+            kind: SseFpMiscKind::Ucomi,
+            shape,
+            destination,
+            source,
+            ..
+        } => {
+            let double = match shape {
+                SseFpShape::Scalar32 => false,
+                SseFpShape::Scalar64 => true,
+                _ => return None,
+            };
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::FpComi {
+                ordered: matches!(
+                    insn.operation,
+                    Operation::SseFpMisc {
+                        kind: SseFpMiscKind::Comi,
+                        ..
+                    }
+                ),
+                double,
+                dst: destination,
+                src: source,
+            })
+        }
+        Operation::ComissMemoryRax => Some(SseForm::FpComi {
+            ordered: true,
+            double: false,
+            dst: 0,
+            src: Sse3Source::Memory(rax_memory(OperandSize::Dword)),
+        }),
+        Operation::UcomissMemoryRax => Some(SseForm::FpComi {
+            ordered: false,
+            double: false,
+            dst: 0,
+            src: Sse3Source::Memory(rax_memory(OperandSize::Dword)),
+        }),
+        Operation::ComisdMemoryRax => Some(SseForm::FpComi {
+            ordered: true,
+            double: true,
+            dst: 0,
+            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+        }),
+        Operation::UcomisdMemoryRax => Some(SseForm::FpComi {
+            ordered: false,
+            double: true,
+            dst: 0,
+            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+        }),
+        // TURBO_SSE S2b: RCPPS/RCPSS/RSQRTPS/RSQRTSS (general forms and the narrow `[rax]`).
+        Operation::SseFpMisc {
+            kind,
+            shape,
+            destination,
+            source,
+            ..
+        } if matches!(kind, SseFpMiscKind::Rcp | SseFpMiscKind::Rsqrt) => {
+            let scalar = match shape {
+                SseFpShape::Packed32 => false,
+                SseFpShape::Scalar32 => true,
+                _ => return None,
+            };
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::FpApprox {
+                rsqrt: kind == SseFpMiscKind::Rsqrt,
+                scalar,
+                dst: destination,
+                src: source,
+            })
+        }
+        Operation::RcppsMemoryRax => Some(SseForm::FpApprox {
+            rsqrt: false,
+            scalar: false,
+            dst: 0,
+            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+        }),
+        Operation::RcpssMemoryRax => Some(SseForm::FpApprox {
+            rsqrt: false,
+            scalar: true,
+            dst: 0,
+            src: Sse3Source::Memory(rax_memory(OperandSize::Dword)),
+        }),
+        Operation::RsqrtpsMemoryRax => Some(SseForm::FpApprox {
+            rsqrt: true,
+            scalar: false,
+            dst: 0,
+            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+        }),
+        Operation::RsqrtssMemoryRax => Some(SseForm::FpApprox {
+            rsqrt: true,
+            scalar: true,
+            dst: 0,
+            src: Sse3Source::Memory(rax_memory(OperandSize::Dword)),
+        }),
+        // TURBO_SSE S2b: the narrow mixed conversions with an `[rax]` source (the register
+        // forms ride `narrow_sse_cvt`, the general ones the `FpCvt` arm above).
+        Operation::Cvtdq2pdMemoryRax => Some(SseForm::FpCvt {
+            kind: SseFpMiscKind::Cvtdq2pd,
+            dst: 0,
+            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+        }),
+        Operation::Cvtpd2dqMemoryRax => Some(SseForm::FpCvt {
+            kind: SseFpMiscKind::Cvtpd2dq,
+            dst: 0,
+            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+        }),
+        Operation::Cvttpd2dqMemoryRax => Some(SseForm::FpCvt {
+            kind: SseFpMiscKind::Cvttpd2dq,
+            dst: 0,
+            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+        }),
+        // TURBO_SSE S2b: the general GP conversions (the narrow ones ride
+        // `narrow_sse_int_cvt` above).
+        Operation::SseCvtFromInt {
+            double,
+            destination,
+            source,
+        } => {
+            if let Operand::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::CvtFromInt {
+                double,
+                dst: destination,
+                src: source,
+            })
+        }
+        Operation::SseCvtToInt {
+            double,
+            truncate,
+            dst,
+            source,
+        } => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::CvtToInt {
+                double,
+                truncate,
+                dst,
                 src: source,
             })
         }
@@ -3608,6 +4092,17 @@ fn effects_of(insn: &Instruction) -> long_decode::FlagEffects {
         | Operation::ReadCr2Into(_) => long_decode::FlagEffects {
             defined: 0,
             undefined: od_isa::ARITHMETIC_FLAGS,
+        },
+        // TURBO_SSE S2b: the narrow COMISS/UCOMISS forms are rewritten by the executor into
+        // `SseFpMisc` Comi/Ucomi, whose static effects define all six arithmetic flags; the
+        // narrow operations carry no effects of their own, so name the general step's here.
+        Operation::ComissUcomissRegister { .. }
+        | Operation::ComissMemoryRax
+        | Operation::UcomissMemoryRax
+        | Operation::ComisdMemoryRax
+        | Operation::UcomisdMemoryRax => long_decode::FlagEffects {
+            defined: od_isa::ARITHMETIC_FLAGS,
+            undefined: 0,
         },
         _ => insn.flag_effects(),
     }
@@ -5754,6 +6249,33 @@ impl<'e> Ctx<'e> {
             SseForm::FpCvt { kind, dst, src } => {
                 self.fp_cvt(kind, dst, src);
             }
+            SseForm::FpComi {
+                ordered,
+                double,
+                dst,
+                src,
+            } => {
+                self.fp_comi(ordered, double, dst, src);
+            }
+            SseForm::CvtFromInt { double, dst, src } => {
+                self.cvt_from_int(double, dst, src);
+            }
+            SseForm::CvtToInt {
+                double,
+                truncate,
+                dst,
+                src,
+            } => {
+                self.cvt_to_int(double, truncate, dst, src);
+            }
+            SseForm::FpApprox {
+                rsqrt,
+                scalar,
+                dst,
+                src,
+            } => {
+                self.fp_approx(rsqrt, scalar, dst, src);
+            }
             SseForm::FpRound {
                 shape,
                 dst,
@@ -7523,8 +8045,9 @@ impl<'e> Ctx<'e> {
         self.xmm_gate();
         let exit = self.exit_before();
         self.fp_mxcsr_gate(exit);
-        if kind == Cvtps2dq {
-            // MXCSR.RC must be nearest (00) for the ties-to-even FCVTNS to mirror CVTPS2DQ.
+        if matches!(kind, Cvtps2dq | Cvtpd2dq) {
+            // MXCSR.RC must be nearest (00) for the ties-to-even FCVTNS to mirror CVTPS2DQ
+            // (TURBO_SSE S2b: and CVTPD2DQ, whose scalar FCVTNS lanes round the same way).
             let asm = &mut self.asm;
             asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
             asm.emit(a64::ldr_imm(4, 9, 9, 0));
@@ -7534,7 +8057,8 @@ impl<'e> Ctx<'e> {
         // The memory operand width of the general step (`source_access`): CVTPS2PD reads 8
         // unaligned bytes, the scalar forms their element, the packed ones a 16-byte operand.
         let mem_bytes: u32 = match kind {
-            Cvtps2pd => 8,
+            // TURBO_SSE S2b: CVTDQ2PD reads the two low doublewords (m64).
+            Cvtps2pd | Cvtdq2pd => 8,
             Cvtss2sd => 4,
             Cvtsd2ss => 8,
             _ => 16,
@@ -7599,9 +8123,385 @@ impl<'e> Ctx<'e> {
             Cvttps2dq => {
                 self.asm.emit(a64::fcvtzs4s(0, 1));
             }
+            // TURBO_SSE S2b: CVTDQ2PD is exact (a 32-bit integer in a binary64), so the
+            // scalar SCVTF lanes set no flag; the two low doublewords leave v1.
+            Cvtdq2pd => {
+                let asm = &mut self.asm;
+                asm.emit(a64::fmov_w_s(9, 1));
+                asm.emit(a64::dup_s(2, 1, 1));
+                asm.emit(a64::fmov_w_s(10, 2));
+                asm.emit(a64::scvtf_d_w(2, 9));
+                asm.emit(a64::ins_d0(0, 2));
+                asm.emit(a64::scvtf_d_w(2, 10));
+                asm.emit(a64::ins_d(0, 2, 1));
+            }
+            // TURBO_SSE S2b: CVTPD2DQ/CVTTPD2DQ through the scalar converters (an invalid
+            // lane sets the host status and `fp_finish` bails: the host saturates, x86
+            // delivers the indefinite value). The high half zeroes in the finish.
+            Cvtpd2dq | Cvttpd2dq => {
+                let asm = &mut self.asm;
+                let convert = |asm: &mut Asm, rd: u32, rn: u32| {
+                    asm.emit(if kind == Cvtpd2dq {
+                        a64::fcvtns_w_d(rd, rn)
+                    } else {
+                        a64::fcvtzs_w_d(rd, rn)
+                    });
+                };
+                convert(asm, 9, 1);
+                asm.emit(a64::dup_d(2, 1, 1));
+                convert(asm, 10, 2);
+                asm.emit(a64::fmov_s_w(0, 9));
+                asm.emit(a64::fmov_s_w(2, 10));
+                asm.emit(a64::ins_s(0, 2, 1));
+            }
             _ => unreachable!("sse_form admits only the XMM conversions of the slice"),
         }
-        self.fp_finish(exit, at(dst), nan_bail, kind == Cvtpd2ps);
+        self.fp_finish(
+            exit,
+            at(dst),
+            nan_bail,
+            matches!(kind, Cvtpd2ps | Cvtpd2dq | Cvttpd2dq),
+        );
+    }
+
+    /// The shared tail of the GP-conversion templates ([`Self::cvt_from_int`] /
+    /// [`Self::cvt_to_int`]): the conversion ran in a cleared FPSR with the saved pair in
+    /// x14/x15. Only the inexact bit (bit 4) commits, as MXCSR.PE; any other host status
+    /// (an invalid conversion: the host saturates where x86 delivers the indefinite
+    /// value) exits before the instruction with MXCSR and the destination untouched, and
+    /// the general step decides it. The result is in T0.
+    fn fp_finish_cvt(&mut self, exit: Label) {
+        let asm = &mut self.asm;
+        asm.emit(a64::mrs_fpsr(13));
+        asm.emit(a64::msr_fpcr(14));
+        asm.emit(a64::msr_fpsr(15));
+        asm.emit(a64::movz(false, 12, 0x10, 0));
+        asm.emit(a64::and_reg(false, 11, 13, 12)); // IXC
+        asm.emit(a64::bic_reg(false, 13, 13, 12));
+        asm.cbnz_to(false, 13, exit);
+        let skip = asm.label();
+        asm.cbz_to(false, 11, skip);
+        asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+        asm.emit(a64::ldr_imm(4, 13, 14, 0));
+        asm.emit(a64::movz(false, 12, 0x20, 0));
+        asm.emit(a64::orr_reg(false, 13, 13, 12));
+        asm.emit(a64::str_imm(4, 13, 14, 0));
+        asm.bind(skip);
+    }
+
+    /// TURBO_SSE S2b: `[`SseForm::FpComi`]` COMISS/UCOMISS/COMISD/UCOMISD. The MXCSR gate
+    /// admits only the all-masked configuration, so the IE/DE the general step would
+    /// commit cannot fault it: DE comes from [`Self::fp_operand_flags`] (a denormal
+    /// operand with no NaN, as `compare_lane` reports), IE is a signaling NaN in either
+    /// operand and, for the ordered COMI, any NaN. The relation is the host FCMP's NZCV
+    /// (less: N; equal: Z; unordered: V; greater: none of them), remapped into the guest
+    /// flags (SF/OF/AF cleared, PF set exactly when unordered).
+    fn fp_comi(&mut self, ordered: bool, double: bool, dst: u8, src: Sse3Source) {
+        let shape = if double {
+            SseFpShape::Scalar64
+        } else {
+            SseFpShape::Scalar32
+        };
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        self.fp_load_binary(shape, dst, src);
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_operand_flags(shape, 0, true);
+        self.fp_operand_flags(shape, 1, false);
+        self.fp_reduce_flags(shape);
+        self.asm.emit(a64::msr_fpsr(31));
+        {
+            let asm = &mut self.asm;
+            // x16 := the NaN mask (the XMM base is dead: both operands are in v0/v1 and
+            // no helper call follows until the commit), x17 the DE bit. (x18 is the macOS
+            // platform register and is never touched.)
+            asm.emit(a64::mov_reg(true, 16, 10));
+            if double {
+                asm.emit(a64::fmov_x_d(9, 0));
+                asm.emit(a64::fmov_x_d(10, 1));
+            } else {
+                asm.emit(a64::fmov_w_s(9, 0));
+                asm.emit(a64::fmov_w_s(10, 1));
+            }
+            // x13 := any signaling NaN (magnitude past the infinity encoding, quiet bit clear).
+            asm.emit(a64::movz(true, 13, 0, 0));
+            let (mag_mask, inf, quiet): (u64, u64, u64) = if double {
+                (
+                    0x7fff_ffff_ffff_ffff,
+                    0x7ff0_0000_0000_0000,
+                    0x0008_0000_0000_0000,
+                )
+            } else {
+                (0x7fff_ffff, 0x7f80_0000, 0x0040_0000)
+            };
+            for bits in [9u32, 10] {
+                asm.mov_imm64(11, mag_mask);
+                asm.emit(a64::and_reg(true, 11, bits, 11));
+                asm.mov_imm64(12, inf);
+                asm.emit(a64::subs_reg(true, XZR, 11, 12));
+                asm.emit(a64::cset(true, 11, Cond::Gt));
+                asm.mov_imm64(12, quiet);
+                asm.emit(a64::tst_reg(true, bits, 12));
+                asm.emit(a64::cset(true, 12, Cond::Eq));
+                asm.emit(a64::and_reg(true, 11, 11, 12));
+                asm.emit(a64::orr_reg(true, 13, 13, 11));
+            }
+            // x11 := the IE bit: any NaN for COMI, a signaling one for UCOMI.
+            if ordered {
+                asm.emit(a64::tst_reg(true, 16, 16));
+            } else {
+                asm.emit(a64::tst_reg(true, 13, 13));
+            }
+            asm.emit(a64::cset(true, 11, Cond::Ne));
+            // x17 := MXCSR flags (DE | IE); the saved FPCR/FPSR go back.
+            asm.emit(a64::orr_reg(false, 17, 17, 11));
+            asm.emit(a64::msr_fpcr(14));
+            asm.emit(a64::msr_fpsr(15));
+            // The compare runs under a zeroed FPCR, not the restored one: FZ would flush
+            // denormal inputs and corrupt the relation (verified on the host), and
+            // FCMP ignores rounding, so zero is exact here. The restore above is
+            // repeated after the compare for its FPSR side effects.
+            asm.emit(a64::movz(true, 13, 0, 0));
+            asm.emit(a64::msr_fpcr(13));
+            asm.emit(if double {
+                a64::fcmp_d(0, 1)
+            } else {
+                a64::fcmp_s(0, 1)
+            });
+            asm.emit(a64::mrs_nzcv(13));
+            // x11 := unordered (V), x12 := ZF, x9 := CF, from the FCMP NZCV.
+            asm.emit(a64::ubfx(false, 11, 13, 28, 1));
+            asm.emit(a64::ubfx(false, 12, 13, 30, 1));
+            asm.emit(a64::orr_reg(false, 12, 12, 11));
+            asm.emit(a64::ubfx(false, 9, 13, 31, 1));
+            asm.emit(a64::ubfx(false, 10, 13, 30, 1));
+            asm.emit(a64::bic_reg(false, 9, 9, 10));
+            asm.emit(a64::bic_reg(false, 9, 9, 11));
+            asm.emit(a64::orr_reg(false, 9, 9, 11));
+            // The FCMP's own host status (a signaling NaN sets IDC) does not leak.
+            asm.emit(a64::msr_fpcr(14));
+            asm.emit(a64::msr_fpsr(15));
+            // Commit the MXCSR flags when there are any.
+            let skip = asm.label();
+            asm.cbz_to(false, 17, skip);
+            asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+            asm.emit(a64::ldr_imm(4, 13, 14, 0));
+            asm.emit(a64::orr_reg(false, 13, 13, 17));
+            asm.emit(a64::str_imm(4, 13, 14, 0));
+            asm.bind(skip);
+            // The guest NZCV: ZF in Z, !CF in C, SF and OF clear.
+            asm.emit(a64::movz(true, 13, 0, 0));
+            asm.emit(a64::orr_reg_shift(true, 13, 13, 12, LSL, 30));
+            asm.emit(a64::eor_imm(false, 10, 9, 1).unwrap());
+            asm.emit(a64::orr_reg_shift(true, 13, 13, 10, LSL, 29));
+            asm.emit(a64::msr_nzcv(13));
+            // PF set exactly when unordered (even parity of x26's low byte), AF clear.
+            asm.emit(a64::eor_imm(false, 26, 11, 1).unwrap());
+            asm.emit(a64::movz(true, 27, 0, 0));
+        }
+        self.emit_defined(Defined {
+            keep: 0,
+            set: od_isa::ARITHMETIC_FLAGS,
+        });
+    }
+
+    /// TURBO_SSE S2b: [`SseForm::CvtFromInt`] CVTSI2SS/CVTSI2SD: the operand (sign-extended
+    /// from 32 bits) converted by SCVTF under the guest rounding (`fp_set_rounding`); only
+    /// MXCSR.PE can arise, through [`Self::fp_finish_cvt`]. Element 0 of the destination
+    /// is replaced, the bits above it kept.
+    fn cvt_from_int(&mut self, double: bool, dst: u8, src: Operand) {
+        let at = |xmm: u8| 16 * i32::from(xmm);
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        let size = match src {
+            Operand::Register(view) => view.size(),
+            Operand::Memory(mem) => mem.size,
+            Operand::Immediate(_) => unreachable!("the decoder gives a register or memory source"),
+        };
+        self.source_value(src, T0, size, &[]);
+        if size == OperandSize::Dword {
+            self.asm.emit(a64::sbfx(true, T0, T0, 0, 32));
+        }
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_set_rounding();
+        self.asm.emit(if double {
+            a64::scvtf_d_x(2, T0)
+        } else {
+            a64::scvtf_s_x(2, T0)
+        });
+        self.fp_finish_cvt(exit);
+        self.xmm_reload();
+        self.asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+        if double {
+            self.asm.emit(a64::ins_d0(0, 2));
+        } else {
+            self.asm.emit(a64::ins_s0(0, 2));
+        }
+        self.asm.emit(a64::str_q(0, 16, at(dst) as u32));
+    }
+
+    /// TURBO_SSE S2b: [`SseForm::CvtToInt`] CVTSS2SI/CVTTSS2SI/CVTSD2SI/CVTTSD2SI. The
+    /// rounded forms admit only MXCSR.RC = nearest (their FCVTNS lanes round ties to even
+    /// whatever FPCR says); an invalid conversion bails in [`Self::fp_finish_cvt`] to the
+    /// indefinite value of the general step. A 32-bit destination is zero-extended.
+    fn cvt_to_int(&mut self, double: bool, truncate: bool, dst: RegisterView, src: Sse3Source) {
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        if !truncate {
+            let asm = &mut self.asm;
+            asm.emit(a64::ldr_imm(8, 15, 21, super::CTX_MXCSR));
+            asm.emit(a64::ldr_imm(4, 15, 15, 0));
+            asm.emit(a64::ubfx(false, 15, 15, 13, 2));
+            asm.cbnz_to(false, 15, exit);
+        }
+        self.fp_load_source(src, if double { 8 } else { 4 });
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        // A zeroed FPCR (FCVTNS/ZS ignore rounding; this only clears FZ, whose flush
+        // would set FPSR bit 7 and bail in the tail — correct either way, but the
+        // conversion then commits in generated code).
+        self.asm.emit(a64::movz(true, 13, 0, 0));
+        self.asm.emit(a64::msr_fpcr(13));
+        let wide = dst.size() == OperandSize::Qword;
+        self.asm.emit(match (double, wide, truncate) {
+            (false, false, false) => a64::fcvtns_w_s(T0, 1),
+            (false, false, true) => a64::fcvtzs_w_s(T0, 1),
+            (false, true, false) => a64::fcvtns_x_s(T0, 1),
+            (false, true, true) => a64::fcvtzs_x_s(T0, 1),
+            (true, false, false) => a64::fcvtns_w_d(T0, 1),
+            (true, false, true) => a64::fcvtzs_w_d(T0, 1),
+            (true, true, false) => a64::fcvtns_x_d(T0, 1),
+            (true, true, true) => a64::fcvtzs_x_d(T0, 1),
+        });
+        self.fp_finish_cvt(exit);
+        self.store_reg(T0, dst, true);
+    }
+
+    /// TURBO_SSE S2b: [`SseForm::FpApprox`] RCP/RSQRT, lane by lane in scalar registers:
+    /// the class fixups of `reciprocal_sse_raw` / `reciprocal_sqrt_sse_raw` (zero and
+    /// subnormal to same-sign infinity, infinity to same-sign zero resp. the indefinite
+    /// QNaN resp. zero, a NaN preserved resp. quieted, a magnitude at or above 2^126 to
+    /// same-sign zero for RCP, a negative normal to the indefinite QNaN for RSQRT), and
+    /// the exact IEEE `1/x` (resp. `1/sqrt(x)`, the reference composition) for a normal
+    /// operand, under a nearest FPCR. No FDIV/FSQRT here can raise: each runs only on a
+    /// positive normal (RSQRT) or a nonzero normal below the threshold (RCP) whose
+    /// reciprocal is a normal. No MXCSR flag exists for these forms.
+    fn fp_approx(&mut self, rsqrt: bool, scalar: bool, dst: u8, src: Sse3Source) {
+        let at = |xmm: u8| 16 * i32::from(xmm);
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        self.fp_load_source(src, if scalar { 4 } else { 16 });
+        if scalar {
+            self.xmm_reload();
+            self.asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+        }
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        self.asm.emit(a64::movz(true, 13, 0, 0));
+        self.asm.emit(a64::msr_fpcr(13));
+        // s3 := 1.0f, the FDIV numerator of every lane.
+        self.asm.mov_imm32(13, 0x3f80_0000);
+        self.asm.emit(a64::fmov_s_w(3, 13));
+        // The lane classification compares with flag-setting instructions: the guest
+        // NZCV (in the host register) is saved in x16 and restored at the end (the XMM
+        // base in x16 is dead by then and reloaded for the store).
+        self.asm.emit(a64::mrs_nzcv(16));
+        let count = if scalar { 1 } else { 4 };
+        for lane in 0..count {
+            let done = self.asm.label();
+            let inf_nan = self.asm.label();
+            let inf_case = self.asm.label();
+            let pos_inf_zero = self.asm.label();
+            let zero_sub = self.asm.label();
+            let normal = self.asm.label();
+            let sqrt_fdiv = self.asm.label();
+            let sign_zero = self.asm.label();
+            let asm = &mut self.asm;
+            asm.emit(a64::dup_s(2, 1, lane));
+            asm.emit(a64::fmov_w_s(9, 2));
+            asm.emit(a64::lsr_imm(false, 10, 9, 23));
+            asm.emit(a64::and_imm(false, 10, 10, 0xff).unwrap());
+            asm.emit(a64::subs_imm(false, XZR, 10, 255, false));
+            asm.b_cond_to(Cond::Eq, inf_nan);
+            asm.emit(a64::subs_imm(false, XZR, 10, 0, false));
+            asm.b_cond_to(Cond::Eq, zero_sub);
+            asm.b_to(normal);
+            // Infinity (fraction zero) or NaN.
+            asm.bind(inf_nan);
+            asm.mov_imm32(11, 0x007f_ffff);
+            asm.emit(a64::tst_reg(false, 9, 11));
+            asm.b_cond_to(Cond::Eq, inf_case);
+            // NaN: a quiet one is itself, a signaling one is quieted (payload kept).
+            asm.tbnz_to(9, 22, done);
+            asm.emit(a64::orr_imm(false, 9, 9, 0x0040_0000).unwrap());
+            asm.b_to(done);
+            // Infinity: RCP gives same-sign zero; RSQRT positive zero resp. the
+            // indefinite QNaN.
+            asm.bind(inf_case);
+            if rsqrt {
+                asm.tbz_to(9, 31, pos_inf_zero);
+                asm.mov_imm32(9, 0xffc0_0000);
+                asm.b_to(done);
+                asm.bind(pos_inf_zero);
+                asm.emit(a64::movz(true, 9, 0, 0));
+                asm.b_to(done);
+            } else {
+                asm.emit(a64::lsr_imm(false, 9, 9, 31));
+                asm.emit(a64::lsl_imm(false, 9, 9, 31));
+                asm.b_to(done);
+            }
+            // Zero or subnormal: same-sign infinity.
+            asm.bind(zero_sub);
+            asm.emit(a64::lsr_imm(false, 11, 9, 31));
+            asm.emit(a64::lsl_imm(false, 11, 11, 31));
+            asm.mov_imm32(12, 0x7f80_0000);
+            asm.emit(a64::orr_reg(false, 9, 11, 12));
+            asm.b_to(done);
+            // Normal:
+            asm.bind(normal);
+            if rsqrt {
+                // A negative normal is the indefinite QNaN; a positive one composes
+                // FSQRT then the exact reciprocal.
+                asm.tbz_to(9, 31, sqrt_fdiv);
+                asm.mov_imm32(9, 0xffc0_0000);
+                asm.b_to(done);
+                asm.bind(sqrt_fdiv);
+            } else {
+                // |x| >= 2^126: same-sign zero (the reference's measured threshold).
+                asm.mov_imm32(11, 0x7fff_ffff);
+                asm.emit(a64::and_reg(false, 11, 9, 11));
+                asm.mov_imm32(12, 0x7e80_0000);
+                asm.emit(a64::subs_reg(false, XZR, 11, 12));
+                asm.b_cond_to(Cond::Hs, sign_zero);
+            }
+            if rsqrt {
+                asm.emit(a64::fsqrt_s(2, 2));
+            }
+            asm.emit(a64::fdiv_s(2, 3, 2));
+            asm.emit(a64::fmov_w_s(9, 2));
+            asm.b_to(done);
+            asm.bind(sign_zero);
+            asm.emit(a64::lsr_imm(false, 9, 9, 31));
+            asm.emit(a64::lsl_imm(false, 9, 9, 31));
+            asm.bind(done);
+            asm.emit(a64::fmov_s_w(2, 9));
+            asm.emit(a64::ins_s(0, 2, lane));
+        }
+        self.asm.emit(a64::msr_fpcr(14));
+        self.asm.emit(a64::msr_fpsr(15));
+        self.asm.emit(a64::msr_nzcv(16));
+        self.xmm_reload();
+        self.asm.emit(a64::str_q(0, 16, at(dst) as u32));
     }
 
     /// REG-PIN stage 4: the host address of a 16-byte aligned source operand into x13 (`#GP(0)`

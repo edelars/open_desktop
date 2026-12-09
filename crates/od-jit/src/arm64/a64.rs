@@ -1062,8 +1062,75 @@ pub fn crc32cx(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9AC0_5C00 | (rm << 16) | (rn << 5) | rd
 }
 
-/// `FCMP Sd, Sn, Sm` (scalar compare into the FPSR NZCV bits). No template emits it yet: the
-/// words are pinned here for the COMI/UCOMI slice (S2b of the Turbo SSE plan).
+/// `SCVTF Sd, Xn`: the signed 64-bit integer in a general register into a scalar float
+/// (the CVTSI2SS shape; the S2b GP conversions sign-extend a 32-bit source first).
+pub fn scvtf_s_x(rd: u32, rn: u32) -> u32 {
+    0x9E22_0000 | (rn << 5) | rd
+}
+
+/// `SCVTF Dd, Xn`: the signed 64-bit integer into a scalar double (CVTSI2SD).
+pub fn scvtf_d_x(rd: u32, rn: u32) -> u32 {
+    0x9E62_0000 | (rn << 5) | rd
+}
+
+/// `SCVTF Dd, Wn`: the signed 32-bit integer into a scalar double (one CVTDQ2PD lane).
+pub fn scvtf_d_w(rd: u32, rn: u32) -> u32 {
+    0x1E62_0000 | (rn << 5) | rd
+}
+
+/// `FCVTZS Wd, Sn`: the scalar float into a signed 32-bit integer, truncated (CVTTSS2SI).
+pub fn fcvtzs_w_s(rd: u32, rn: u32) -> u32 {
+    0x1E38_0000 | (rn << 5) | rd
+}
+
+/// `FCVTZS Xd, Sn`: the scalar float into a signed 64-bit integer, truncated.
+pub fn fcvtzs_x_s(rd: u32, rn: u32) -> u32 {
+    0x9E38_0000 | (rn << 5) | rd
+}
+
+/// `FCVTZS Wd, Dn`: the scalar double into a signed 32-bit integer, truncated (CVTTSD2SI,
+/// and one CVTTPD2DQ lane through a scalar).
+pub fn fcvtzs_w_d(rd: u32, rn: u32) -> u32 {
+    0x1E78_0000 | (rn << 5) | rd
+}
+
+/// `FCVTZS Xd, Dn`: the scalar double into a signed 64-bit integer, truncated.
+pub fn fcvtzs_x_d(rd: u32, rn: u32) -> u32 {
+    0x9E78_0000 | (rn << 5) | rd
+}
+
+/// `FCVTNS Wd, Sn`: the scalar float into a signed 32-bit integer, nearest ties to even
+/// (FPCR-independent; CVTSS2SI at MXCSR.RC = nearest).
+pub fn fcvtns_w_s(rd: u32, rn: u32) -> u32 {
+    0x1E20_0000 | (rn << 5) | rd
+}
+
+/// `FCVTNS Xd, Sn`: the scalar float into a signed 64-bit integer, nearest ties to even
+/// (FPCR-independent).
+pub fn fcvtns_x_s(rd: u32, rn: u32) -> u32 {
+    0x9E20_0000 | (rn << 5) | rd
+}
+
+/// `FCVTNS Wd, Dn`: the scalar double into a signed 32-bit integer, nearest ties to even
+/// (FPCR-independent; CVTSD2SI at MXCSR.RC = nearest, and one CVTPD2DQ lane).
+pub fn fcvtns_w_d(rd: u32, rn: u32) -> u32 {
+    0x1E60_0000 | (rn << 5) | rd
+}
+
+/// `FCVTNS Xd, Dn`: the scalar double into a signed 64-bit integer, nearest ties to even
+/// (FPCR-independent).
+pub fn fcvtns_x_d(rd: u32, rn: u32) -> u32 {
+    0x9E60_0000 | (rn << 5) | rd
+}
+
+/// `FDIV Sd, Sn, Sm`: the scalar IEEE divide (one RCPSS/RSQRTSS lane's exact reciprocal;
+/// RSQRTSS composes FSQRT-S then this, the interpreter's reference composition).
+pub fn fdiv_s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E22_1800 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FCMP Sd, Sn, Sm` (scalar compare into the FPSR NZCV bits): the COMISS/UCOMISS compare
+/// (S2b), whose NZCV the template remaps into the guest EFLAGS.
 pub fn fcmp_s(rn: u32, rm: u32) -> u32 {
     0x1E20_2000 | (rm << 16) | (rn << 5)
 }
@@ -4072,6 +4139,18 @@ mod tests {
                     frint_d(2, 0, 1),
                     frint_d(4, 0, 1),
                     movi07_16b(3),
+                    scvtf_s_x(0, 1),
+                    scvtf_d_x(0, 1),
+                    scvtf_d_w(0, 1),
+                    fcvtzs_w_s(0, 1),
+                    fcvtzs_x_s(0, 1),
+                    fcvtzs_w_d(0, 1),
+                    fcvtzs_x_d(0, 1),
+                    fcvtns_w_s(0, 1),
+                    fcvtns_x_s(0, 1),
+                    fcvtns_w_d(0, 1),
+                    fcvtns_x_d(0, 1),
+                    fdiv_s(0, 1, 2),
                 ],
                 ..Asm::new()
             },
@@ -4178,6 +4257,18 @@ mod tests {
                 (0x1e65_4020, "frintm d0, d1"),
                 (0x1e67_c020, "frinti d0, d1"),
                 (0x4f00_e4e3, "movi v3.16b, #0x7"),
+                (0x9e22_0020, "scvtf s0, x1"),
+                (0x9e62_0020, "scvtf d0, x1"),
+                (0x1e62_0020, "scvtf d0, w1"),
+                (0x1e38_0020, "fcvtzs w0, s1"),
+                (0x9e38_0020, "fcvtzs x0, s1"),
+                (0x1e78_0020, "fcvtzs w0, d1"),
+                (0x9e78_0020, "fcvtzs x0, d1"),
+                (0x1e20_0020, "fcvtns w0, s1"),
+                (0x9e20_0020, "fcvtns x0, s1"),
+                (0x1e60_0020, "fcvtns w0, d1"),
+                (0x9e60_0020, "fcvtns x0, d1"),
+                (0x1e22_1820, "fdiv s0, s1, s2"),
             ],
         );
     }

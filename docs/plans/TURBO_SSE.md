@@ -70,7 +70,7 @@ CVTTPS2DQ — регистр и память, включая narrow-регист
 |---|---|---|
 | S1 | ADD/SUB/MUL PS/PD/SS/SD, регистр и память, MXCSR-допуск, FPCR-округление, FPSR→MXCSR.PE/DE, точные отказы | выполнен 2026-12-09 |
 | S2 | MIN/MAX, SQRT, CMP, XMM-конверсии (CVTPS2PD/CVTPD2PS/CVTSS2SD/CVTSD2SS/CVTDQ2PS/CVTPS2DQ/CVTTPS2DQ); DIV остаётся общим шагом (в NEON нет FDIV) | выполнен 2026-12-09 |
-| S2b | Остаток S2: COMISS/UCOMISS/COMISD/UCOMISD (шаблон с записью EFLAGS), GP-конверсии CVTSI2SS/SD и CVTSS2SI/CVTTSS2SI/CVTSD2SI/CVTTSD2SI, смешанные CVTDQ2PD/CVTPD2DQ/CVTTPD2DQ, приближения RCPPS/RCPSS/RSQRTPS/RSQRTSS | открыт |
+| S2b | Остаток S2: COMISS/UCOMISS/COMISD/UCOMISD (шаблон с записью EFLAGS), GP-конверсии CVTSI2SS/SD и CVTSS2SI/CVTTSS2SI/CVTSD2SI/CVTTSD2SI, смешанные CVTDQ2PD/CVTPD2DQ/CVTTPD2DQ, приближения RCPPS/RCPSS/RSQRTPS/RSQRTSS | выполнен 2026-12-09 |
 | S3 | Регистровый файл XMM v0–v15 на блок с ленивой загрузкой, сбросом на каждом выходе и синхронизацией вокруг помощников; обязательные замеры до/после | открыт |
 | S4 | Остаток MMX/SSE2-int: SSE2-формы PMULHW/PMULHUW/PMADDWD/PMULUDQ/PSADBW и сдвиги по XMM-счётчику, MASKMOVDQU через хелпер, MMX-формы (бинарные через 64-битный NEON, сдвиги по счётчику и по imm, PMOVMSKB, PINSRW, MOVD/MOVQ, MOVDQ2Q/MOVQ2DQ, EMMS, SSSE3 на MM-регистрах) с состоянием x87 (`ctx.x87`, гейт с pending-исключением, `enter_mmx_state`) | выполнен 2026-12-09 |
 | S5 | Остаток SSE4.1/SSE4.2: целочисленные формы (PMOVSX/ZX, PMIN/MAX, PCMPEQQ, PCMPGTQ, PMULLD, PMULDQ, PACKUSDW, PBLENDVB/W, PEXTR*/PINSR*, PHMINPOSUW, MPSADBW, PTEST), FP-формы битовых пересылок (BLENDP*/BLENDVP*, INSERTPS, EXTRACTPS), ROUND* и DPPS/DPPD; строковые PCMPESTRM/PCMPESTRI/PCMPISTRM — через хелперы `pcmpstrx*` (PCMPISTRI был раньше) | выполнен 2026-12-09 |
@@ -122,6 +122,57 @@ CVTTPS2DQ — регистр и память, включая narrow-регист
 - Скалярный путь `fp_reduce_flags` не ставит host NZCV (`tst` заменён копированием
   аккумулятора NaN): блок на выходе синхронизирует NZCV в гостевые флаги, и `tst x12,x12`
   давал в RFLAGS CF/ZF из аккумулятора (поймано направленным тестом SQRTSS/CVTSS2SD).
+
+## Проверка S2b
+
+- Дифференциальные семейства (`tests.rs`, CPL0 Relaxed по 24 seed и TSO по 8; CPL3 в обоих
+  порядках по 4 seed): `sse_comi` (8 вариантов: COMISS/UCOMISS/COMISD/UCOMISD ×
+  регистр/память), `sse_rcp` (8: RCPPS/RCPSS/RSQRTPS/RSQRTSS × регистр/память),
+  `sse_mixed_cvt` (6: CVTDQ2PD/CVTPD2DQ/CVTTPD2DQ × регистр/память), `sse_cvt_to_si`
+  (16: CVTSS2SI/CVTTSS2SI/CVTSD2SI/CVTTSD2SI × REX.W × регистр/память), `sse_cvt_from_si`
+  (8: CVTSI2SS/CVTSI2SD × REX.W × регистр/память). Все варианты `jit: yes` — каждый обязан
+  исполниться в сгенерированном коде хотя бы на одном seed.
+- Направленные случаи (`sse_s2b_directed_cases_match_the_general_step`): отношения COMISS
+  (less/equal/greater/−0=+0), QNaN (IE только у COMISS), SNaN (IE у обеих форм), денормальный
+  операнд (DE), COMISD и его QNaN; CVTDQ2PD на INT_MIN/INT_MAX; CVTPD2DQ с ties-even (2.5→2,
+  3.5→4), CVTTPD2DQ с усечением, bail при NaN и при RC=down; RCPPS по классам (Inf→0, ноль→Inf,
+  2^126→0), RSQRTPS (отрицательный→indefinite, субнормаль→Inf, SNaN→тихий), RCPSS с сохранением
+  назначения; CVTSS2SI (−2.5→−2), CVTTSS2SI (−2.9→−2), bail при переполнении, CVTSD2SI в RAX,
+  CVTSI2SS/CVTSI2SD из регистра (значение — seeded random, одинаково на обоих путях).
+- COMI (`FpComi`, план пишет все флаги как PTEST): MXCSR-допуск тот же (маски все подняты,
+  FTZ/DAZ/reserved чисты — иначе общий шаг, который сам доставит немаскированное
+  исключение без записи EFLAGS); DE — из `fp_operand_flags`/`fp_reduce_flags`, IE —
+  подсчёт SNaN/QNaN по битам операндов (у COMISS любой NaN, у UCOMISS только SNaN);
+  отношение — host FCMP (unordered = V, less = N без Z, equal = Z) под занулённым FPCR
+  (сохранённый FZ хоста смывал бы денормальные входы и портил отношение — проверено нативно),
+  PF ставится ровно при unordered, OF/SF/AF чистятся. Для narrow-форм COMISS/UCOMISS статические эффекты в
+  turbo дополнены до «все флаги определены» (`effects_of`): исполнитель переписывает их в
+  `SseFpMisc` Comi/Ucomi, а декодер для narrow-операций эффектов не несёт — без этого
+  definedness расходилась в случайных последовательностях (поймано random sequences).
+- GP-конверсии: CVTSI2SS/SD — `SCVTF` скалярный под округлением гостя, только PE (через
+  общий хвост `fp_finish_cvt`: любой статус хоста кроме IXC — bail, хотя SCVTF ничего
+  другого не ставит); CVT*2SI — скалярные `FCVTNS`/`FCVTZS`, округлённые формы только при
+  RC = nearest (FCVTNS округляет к чётному независимо от FPCR, как CVTPS2DQ), невалидная
+  конверсия — bail по статусу хоста (хост насыщает, x86 — indefinite), PE — по IXC;
+  назначение r32 записывается с zero-extension.
+- Смешанные конверсии (`FpCvt`): CVTDQ2PD — две скалярные дорожки `SCVTF D,W` (точно,
+  флагов нет); CVTPD2DQ/CVTTPD2DQ — скалярные `FCVTNS`/`FCVTZS W,D` по дорожкам, high
+  half зануляется в хвосте, RC-гейт только у округлённый формы, NaN/переполнение — bail.
+- RCP/RSQRT (`FpApprox`): буквальная композиция референса `reciprocal_sse_raw` /
+  `reciprocal_sqrt_sse_raw` по дорожкам в скалярных регистрах — классы ноль/субнормаль →
+  ±Inf, ±Inf → ±0 (RCP) / +0 и indefinite QNaN (RSQRT), QNaN без изменений, SNaN
+  закрывается в тихий с сохранением payload, отрицательная нормаль RSQRT → indefinite
+  QNaN, |x| ≥ 2^126 у RCP → ±0; нормальные операнды — точный IEEE `1/x` (RSQRT:
+  `FSQRT` затем `FDIV`, обе стадии nearest, как референс) в FPCR = nearest. Классификация
+  ставит host NZCV, поэтому гостевой NZCV сохраняется в x16 и восстанавливается (поймано
+  направленным RCPPS по `rflags` в сравнении состояния). MXCSR не читается референсом, но
+  шаблон идёт под тем же MXCSR-допуском: закрытые FTZ/DAZ/маски уходят в общий шаг.
+- Слова новых инструкций (`SCVTF S/D, X/W`, `FCVTZS/FCVTNS W/X, S/D`, `FDIV S`, packed
+  FDIV не понадобился) сверены с clang и закреплены в том же unit-тесте `od-jit`;
+  поведение FPSR (IXC = бит 4, невалидная конверсия ставит бит 0) и насыщение
+  `FCVTZS W` (INT_MAX на +переполнении) перепроверены нативной программой на arm64.
+- Полный набор `turbo::` (`od-machine --lib`): 372 passed, 6 ignored, 0 failed.
+  `od-jit --lib`: 603 passed.
 
 ## Проверка S5
 
