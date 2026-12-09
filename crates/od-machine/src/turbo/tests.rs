@@ -4068,6 +4068,47 @@ fn gs(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+fn fs(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let wide64 = rng.chance(50);
+    let size = if wide64 { 8 } else { 4 };
+    // `gs:[disp32]` (per-CPU style) or `gs:[rbx + disp]`: inside the data or ALT pages.
+    let operand = if rng.chance(60) {
+        Rm::Abs(rng.below(0x2FF0) as i32 & !(i32::from(size) - 1))
+    } else {
+        Rm::M(RBX, (rng.below(0x7F0)) as i32 & !(i32::from(size) - 1))
+    };
+    let reg = free(rng);
+    let value = rng.value();
+    let g: &[u8] = &[0x64];
+    match v {
+        0 => asm.op(g, 8, &[0x89], reg, operand, &[]),
+        1 => asm.op(g, 4, &[0x89], reg, operand, &[]),
+        2 => asm.op(g, 2, &[0x89], reg, operand, &[]),
+        3 => asm.op(g, 8, &[0x8B], reg, operand, &[]),
+        4 => asm.op(g, 4, &[0x8B], reg, operand, &[]),
+        5 => asm.enc(g, wide64, false, &[0x0F, 0xB7], reg, operand, &[]),
+        6 => asm.enc(g, wide64, false, &[0x0F, 0xB6], reg, operand, &[]),
+        7 => asm.enc(g, wide64, false, &[0x0F, 0xBE], reg, operand, &[]),
+        8 => asm.op(g, 8, &[0x63], reg, operand, &[]),
+        9 => asm.enc(g, false, false, &[0xC6], 0, operand, &[value as u8]),
+        10 => asm.op(g, size, &[0xC7], 0, operand, &imm(4, value)),
+        11 => asm.enc(g, false, false, &[0xF6], 0, operand, &[value as u8]),
+        12 => asm.op(g, 2, &[0xF7], 0, operand, &imm(2, value)),
+        13 => asm.op(g, size, &[0xF7], 0, operand, &imm(4, value)),
+        14 => asm.op(g, size, &[0xFF], rng.below(2) as u8, operand, &[]),
+        15 => asm.op(g, 8, &[0x2B], reg, operand, &[]),
+        16 => asm.op(g, size, &[0x03], reg, operand, &[]),
+        17 => asm.op(g, size, &[0x3B], reg, operand, &[]),
+        18 => asm.op(g, size, &[rng.pick(&[0x0B, 0x23, 0x33])], reg, operand, &[]),
+        19 => asm.op(g, size, &[0x39], reg, operand, &[]),
+        20 => asm.op(g, size, &[0x01], reg, operand, &[]),
+        21 => asm.op(g, size, &[0x83], 7, operand, &[value as u8]),
+        22 => asm.op(g, size, &[0x81], 0, operand, &imm(4, value)),
+        23 => asm.op(g, size, &[0x81], rng.pick(&[4, 6]), operand, &imm(4, value)),
+        _ => asm.op(g, size, &[0x81], 5, operand, &imm(4, value)),
+    }
+}
+
 /// The LOCK forms `jit::plan` admits (all but `LOCK SUB m32, imm8`, a form the general CPL0 step
 /// refuses, see `lock_sub_dword_imm8_is_refused_by_the_general_step`).
 fn lock(asm: &mut Asm, rng: &mut Rng, v: u64) {
@@ -5079,6 +5120,12 @@ const TEMPLATES: &[Template] = &[
         emit: gs,
     },
     Template {
+        name: "fs",
+        variants: 25,
+        jit: yes,
+        emit: fs,
+    },
+    Template {
         name: "lock",
         variants: 17,
         jit: yes,
@@ -5962,6 +6009,58 @@ fn rep_string_forms_match_the_general_step() {
 #[test]
 fn gs_relative_forms_match_the_general_step() {
     check_templates(&["gs"], 6);
+}
+
+/// The FS twins of the GS templates (TURBO_GEEKBENCH T3: userland TLS `fs:` accesses are the
+/// hot general-step forms, the kernel's GS forms were already templated), plus the segmented
+/// CMPXCHG16B forms (GS and FS) through the same template as the flat form.
+#[test]
+fn fs_relative_forms_match_the_general_step() {
+    check_templates(&["fs"], 6);
+    // The pair lives at DATA_PTR under a zero GS base and at SEGMENTED_BASE + DATA_PTR under
+    // a nonzero FS base, so both cases take the equal-operand success path segmentally.
+    const SEGMENTED_BASE: u64 = 0x0002_5000;
+    for (name, code, seed, is_gs, ea) in [
+        (
+            "cmpxchg16b gs",
+            [0x65, 0xf0, 0x48, 0x0f, 0xc7, 0x0bu8],
+            103u64,
+            true,
+            DATA_PTR,
+        ),
+        (
+            "cmpxchg16b fs",
+            [0x64, 0xf0, 0x48, 0x0f, 0xc7, 0x0b],
+            105,
+            false,
+            SEGMENTED_BASE + DATA_PTR,
+        ),
+    ] {
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.sse(37);
+            machine.fp_sse_declared = true;
+            if is_gs {
+                machine.state.gs_base = 0;
+            } else {
+                machine.state.fs_base = SEGMENTED_BASE;
+            }
+            machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
+            machine.state.gpr[Register::Rax as usize] = 0x1111_2222_3333_4444;
+            machine.state.gpr[Register::Rdx as usize] = 0x5555_6666_7777_8888;
+            machine.state.gpr[Register::Rcx as usize] = 0x9999_aaaa_bbbb_cccc;
+            put_qword(&machine.bus, ea, 0x1111_2222_3333_4444);
+            put_qword(&machine.bus, ea + 8, 0x5555_6666_7777_8888);
+        };
+        let out = Case::new(name, seed, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1, "{name}: {:?}", out.report);
+        assert_eq!(out.stats.retired, 1, "{name}: {:?}", out.stats);
+    }
 }
 
 #[test]

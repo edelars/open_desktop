@@ -146,6 +146,14 @@ fn canonical(address: u64) -> bool {
     ((address as i64) >> 47) == 0 || ((address as i64) >> 47) == -1
 }
 
+/// [`mem_ok`] for the dedicated GS/FS variant arms: their templates add the segment base
+/// (`address` with `gs`). The dedicated variants arrive with Flat-stamped operands (the
+/// segment lives in the variant); the FS emit arms stamp their copy, and this admits the
+/// stamped copy beside the Flat form.
+fn mem_ok_seg(mem: &MemoryOperand) -> bool {
+    mem.address_size == OperandSize::Qword
+}
+
 fn mem_ok(mem: &MemoryOperand) -> bool {
     // S7-32 W3: an FS/GS-relative operand needs the segment base the templates do not add: the
     // general step owns it. A null override (zero base) stays with the templates.
@@ -197,6 +205,34 @@ fn plan(insn: &Instruction) -> Option<Plan> {
     // S7-32 W3: an operand stamped with the FS/GS segment needs a base the templates do not add.
     // Only an FS/GS prefix can stamp one, so the walk of the operation runs for those alone.
     if !matches!(insn.operation, Operation::Mov { dst: Operand::Register(_), src: Operand::Memory(m) } if m.size == OperandSize::Byte)
+        // CMPXCHG16B admits the segment form: its template routes through `segmented_address`.
+        && !matches!(insn.operation, Operation::Cmpxchg16b { .. })
+        // The dedicated FS variants: their templates add the FS base exactly like the GS twins
+        // (their operands arrive Flat-stamped, so the exemption is belt-and-braces).
+        && !matches!(
+            insn.operation,
+            Operation::AddFsLoad { .. }
+                | Operation::CmpFsLoad { .. }
+                | Operation::LogicFsLoad { .. }
+                | Operation::SubFsMem { .. }
+                | Operation::CmpFsMem { .. }
+                | Operation::AddFsMem { .. }
+                | Operation::CmpFsMemImm { .. }
+                | Operation::AddFsMemImm { .. }
+                | Operation::SubFsMemImm { .. }
+                | Operation::LogicFsMemImm { .. }
+                | Operation::TestFsMemByte { .. }
+                | Operation::TestFsMemWord { .. }
+                | Operation::TestFsMemWide { .. }
+                | Operation::MovFsStore { .. }
+                | Operation::MovFsMemByteImm { .. }
+                | Operation::MovFsMemImm { .. }
+                | Operation::MovzxFsLoadB { .. }
+                | Operation::MovzxFsLoadW { .. }
+                | Operation::MovsxFsLoadB { .. }
+                | Operation::MovsxdFsLoad { .. }
+                | Operation::IncDecFsMem { .. }
+        )
         && matches!(insn.prefixes.segment, Some(0x64 | 0x65))
         && matches!(
             insn.operation.memory_segment(),
@@ -634,16 +670,19 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         // state but RIP. The general step admits it in the set at CPL0 and CPL3 (the `0F 0D`
         // decode) and runs it as a no-op.
         Operation::Prefetchw => p(Role::Straight, 0, 0, false),
-        Operation::AddGsLoad { dst, src } | Operation::CmpGsLoad { dst, src }
+        Operation::AddGsLoad { dst, src }
+        | Operation::CmpGsLoad { dst, src }
+        | Operation::AddFsLoad { dst, src }
+        | Operation::CmpFsLoad { dst, src }
             if insn.prefixes.group1.is_none()
-                && mem_ok(&src)
+                && mem_ok_seg(&src)
                 && matches!(dst.size(), OperandSize::Dword | OperandSize::Qword) =>
         {
             p(Role::Straight, 0, F_ALL, true)
         }
-        Operation::LogicGsLoad { dst, src, .. }
+        Operation::LogicGsLoad { dst, src, .. } | Operation::LogicFsLoad { dst, src, .. }
             if insn.prefixes.group1.is_none()
-                && mem_ok(&src)
+                && mem_ok_seg(&src)
                 && matches!(dst.size(), OperandSize::Dword | OperandSize::Qword) =>
         {
             p(Role::Straight, 0, F_ALL & !F_AF, true)
@@ -651,29 +690,40 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         Operation::CmpGsMemImm { dst, .. }
         | Operation::AddGsMemImm { dst, .. }
         | Operation::SubGsMemImm { dst, .. }
-            if insn.prefixes.group1.is_none() && mem_ok(&dst) =>
+        | Operation::CmpFsMemImm { dst, .. }
+        | Operation::AddFsMemImm { dst, .. }
+        | Operation::SubFsMemImm { dst, .. }
+            if insn.prefixes.group1.is_none() && mem_ok_seg(&dst) =>
         {
             p(Role::Straight, 0, F_ALL, true)
         }
-        Operation::AddGsMem { destination, .. }
-            if insn.prefixes.group1.is_none() && mem_ok(&destination) =>
+        Operation::AddGsMem { destination, .. } | Operation::AddFsMem { destination, .. }
+            if insn.prefixes.group1.is_none() && mem_ok_seg(&destination) =>
         {
             p(Role::Straight, 0, F_ALL, true)
         }
-        Operation::LogicGsMemImm { dst, .. } if insn.prefixes.group1.is_none() && mem_ok(&dst) => {
+        Operation::LogicGsMemImm { dst, .. } | Operation::LogicFsMemImm { dst, .. }
+            if insn.prefixes.group1.is_none() && mem_ok_seg(&dst) =>
+        {
             p(Role::Straight, 0, F_ALL & !F_AF, true)
         }
         Operation::TestGsMemByte { src, .. }
         | Operation::TestGsMemWord { src, .. }
         | Operation::TestGsMemWide { src, .. }
-            if insn.prefixes.group1.is_none() && mem_ok(&src) =>
+        | Operation::TestFsMemByte { src, .. }
+        | Operation::TestFsMemWord { src, .. }
+        | Operation::TestFsMemWide { src, .. }
+            if insn.prefixes.group1.is_none() && mem_ok_seg(&src) =>
         {
             p(Role::Straight, 0, F_ALL & !F_AF, true)
         }
         Operation::MovGsStore { dst, .. }
         | Operation::MovGsMemByteImm { dst, .. }
         | Operation::MovGsMemImm { dst, .. }
-            if insn.prefixes.group1.is_none() && mem_ok(&dst) =>
+        | Operation::MovFsStore { dst, .. }
+        | Operation::MovFsMemByteImm { dst, .. }
+        | Operation::MovFsMemImm { dst, .. }
+            if insn.prefixes.group1.is_none() && mem_ok_seg(&dst) =>
         {
             p(Role::Straight, 0, 0, true)
         }
@@ -681,7 +731,11 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         | Operation::MovzxGsLoadW { src, .. }
         | Operation::MovsxGsLoadB { src, .. }
         | Operation::MovsxdGsLoad { src, .. }
-            if insn.prefixes.group1.is_none() && mem_ok(&src) =>
+        | Operation::MovzxFsLoadB { src, .. }
+        | Operation::MovzxFsLoadW { src, .. }
+        | Operation::MovsxFsLoadB { src, .. }
+        | Operation::MovsxdFsLoad { src, .. }
+            if insn.prefixes.group1.is_none() && mem_ok_seg(&src) =>
         {
             p(Role::Straight, 0, 0, true)
         }
@@ -781,8 +835,8 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             if insn.opcode.map == OpcodeMap::Escape0f
                 && insn.opcode.byte == 0xc7
                 && size == OperandSize::Qword
-                && insn.prefixes.segment.is_none()
-                && mem_ok(&destination) =>
+                && matches!(insn.prefixes.segment, None | Some(0x64 | 0x65))
+                && destination.address_size == OperandSize::Qword =>
         {
             p(Role::Straight, 0, F_ZF, true)
         }
@@ -839,16 +893,16 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 _ => None,
             }
         }
-        Operation::SubGsMem { dst, src }
+        Operation::SubGsMem { dst, src } | Operation::SubFsMem { dst, src }
             if insn.prefixes.group1.is_none()
-                && mem_ok(&src)
+                && mem_ok_seg(&src)
                 && dst.size() == OperandSize::Qword =>
         {
             p(Role::Straight, 0, F_ALL, true)
         }
-        Operation::CmpGsMem { dst, src }
+        Operation::CmpGsMem { dst, src } | Operation::CmpFsMem { dst, src }
             if insn.prefixes.group1.is_none()
-                && mem_ok(&dst)
+                && mem_ok_seg(&dst)
                 && matches!(dst.size, OperandSize::Dword | OperandSize::Qword)
                 && src.size() == dst.size =>
         {
@@ -1027,8 +1081,9 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             p(Role::Straight, 0, F_ALL, true)
         }
         Operation::IncDecGsMem { destination, kind }
+        | Operation::IncDecFsMem { destination, kind }
             if insn.prefixes.group1.is_none()
-                && mem_ok(&destination)
+                && mem_ok_seg(&destination)
                 && matches!(destination.size, OperandSize::Dword | OperandSize::Qword)
                 && matches!(kind, ArithmeticKind::Inc | ArithmeticKind::Dec) =>
         {
@@ -3106,7 +3161,13 @@ impl<'e> Ctx<'e> {
             }
         }
         if gs {
-            self.asm.emit(a64::ldr_imm(8, 13, 19, self.gs_base));
+            // The dedicated GS/FS variants stamp the segment in the operand; the base follows
+            // it (a Flat stamp keeps the GS base of the original GS-only templates).
+            let base = match mem.segment {
+                od_isa::long_decode::MemorySegment::Fs => self.fs_base,
+                _ => self.gs_base,
+            };
+            self.asm.emit(a64::ldr_imm(8, 13, 19, base));
             self.asm.emit(a64::add_reg(true, rd, rd, 13, LSL, 0));
         }
     }
@@ -3973,7 +4034,7 @@ impl<'e> Ctx<'e> {
                             self.mov_imm(T1, value);
                         }
                         Operand::Memory(mem) => {
-                            if !mem_ok(&mem) {
+                            if !mem_ok(&mem) && !(gs && mem.address_size == OperandSize::Qword) {
                                 return false;
                             }
                             self.address(&mem, gs);
@@ -3991,7 +4052,7 @@ impl<'e> Ctx<'e> {
                 true
             }
             Operand::Memory(mem) => {
-                if !mem_ok(&mem) {
+                if !mem_ok(&mem) && !(gs && mem.address_size == OperandSize::Qword) {
                     return false;
                 }
                 let bytes = size_bytes(size);
@@ -4112,7 +4173,7 @@ impl<'e> Ctx<'e> {
 
     /// A load of `mem` (through the GS base with `gs`) into `dst`, zero- or sign-extended.
     fn load_into(&mut self, dst: RegisterView, mem: MemoryOperand, gs: bool, signed: bool) -> bool {
-        if !mem_ok(&mem) {
+        if !mem_ok(&mem) && !(gs && mem.address_size == OperandSize::Qword) {
             return false;
         }
         self.address(&mem, gs);
@@ -4142,7 +4203,7 @@ impl<'e> Ctx<'e> {
 
     /// A store of `value` (register or immediate) of `mem.size` bytes (GS base with `gs`).
     fn store_into(&mut self, mem: MemoryOperand, value: Operand, gs: bool) -> bool {
-        if !mem_ok(&mem) {
+        if !mem_ok(&mem) && !(gs && mem.address_size == OperandSize::Qword) {
             return false;
         }
         let value = match value {
@@ -6719,6 +6780,20 @@ impl<'e> Ctx<'e> {
                 false,
                 live_after,
             ),
+            Operation::AddFsLoad { dst, src } => {
+                let mut src = src;
+                src.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.alu(
+                    AluKind::Arith(ArithmeticKind::Add),
+                    Operand::Register(dst),
+                    Operand::Memory(src),
+                    dst.size(),
+                    true,
+                    false,
+                    live_after,
+                )
+            }
+
             Operation::CmpGsLoad { dst, src } => self.alu(
                 AluKind::Arith(ArithmeticKind::Cmp),
                 Operand::Register(dst),
@@ -6728,6 +6803,20 @@ impl<'e> Ctx<'e> {
                 false,
                 live_after,
             ),
+            Operation::CmpFsLoad { dst, src } => {
+                let mut src = src;
+                src.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.alu(
+                    AluKind::Arith(ArithmeticKind::Cmp),
+                    Operand::Register(dst),
+                    Operand::Memory(src),
+                    dst.size(),
+                    true,
+                    false,
+                    live_after,
+                )
+            }
+
             Operation::LogicGsLoad { kind, dst, src } => self.alu(
                 AluKind::Logic(kind),
                 Operand::Register(dst),
@@ -6737,6 +6826,20 @@ impl<'e> Ctx<'e> {
                 false,
                 live_after,
             ),
+            Operation::LogicFsLoad { kind, dst, src } => {
+                let mut src = src;
+                src.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.alu(
+                    AluKind::Logic(kind),
+                    Operand::Register(dst),
+                    Operand::Memory(src),
+                    dst.size(),
+                    true,
+                    false,
+                    live_after,
+                )
+            }
+
             Operation::CmpGsMemImm { dst, immediate } => self.alu(
                 AluKind::Arith(ArithmeticKind::Cmp),
                 Operand::Memory(dst),
@@ -6746,6 +6849,20 @@ impl<'e> Ctx<'e> {
                 false,
                 live_after,
             ),
+            Operation::CmpFsMemImm { dst, immediate } => {
+                let mut dst = dst;
+                dst.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.alu(
+                    AluKind::Arith(ArithmeticKind::Cmp),
+                    Operand::Memory(dst),
+                    Operand::Immediate(immediate),
+                    dst.size,
+                    true,
+                    false,
+                    live_after,
+                )
+            }
+
             Operation::AddGsMemImm { dst, immediate } => self.alu(
                 AluKind::Arith(ArithmeticKind::Add),
                 Operand::Memory(dst),
@@ -6755,6 +6872,20 @@ impl<'e> Ctx<'e> {
                 false,
                 live_after,
             ),
+            Operation::AddFsMemImm { dst, immediate } => {
+                let mut dst = dst;
+                dst.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.alu(
+                    AluKind::Arith(ArithmeticKind::Add),
+                    Operand::Memory(dst),
+                    Operand::Immediate(immediate),
+                    dst.size,
+                    true,
+                    false,
+                    live_after,
+                )
+            }
+
             Operation::SubGsMemImm { dst, immediate } => self.alu(
                 AluKind::Arith(ArithmeticKind::Sub),
                 Operand::Memory(dst),
@@ -6764,6 +6895,20 @@ impl<'e> Ctx<'e> {
                 false,
                 live_after,
             ),
+            Operation::SubFsMemImm { dst, immediate } => {
+                let mut dst = dst;
+                dst.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.alu(
+                    AluKind::Arith(ArithmeticKind::Sub),
+                    Operand::Memory(dst),
+                    Operand::Immediate(immediate),
+                    dst.size,
+                    true,
+                    false,
+                    live_after,
+                )
+            }
+
             Operation::LogicGsMemImm {
                 kind,
                 dst,
@@ -6777,6 +6922,24 @@ impl<'e> Ctx<'e> {
                 false,
                 live_after,
             ),
+            Operation::LogicFsMemImm {
+                kind,
+                dst,
+                immediate,
+            } => {
+                let mut dst = dst;
+                dst.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.alu(
+                    AluKind::Logic(kind),
+                    Operand::Memory(dst),
+                    Operand::Immediate(immediate),
+                    dst.size,
+                    true,
+                    false,
+                    live_after,
+                )
+            }
+
             Operation::AddGsMem {
                 destination,
                 source,
@@ -6789,6 +6952,23 @@ impl<'e> Ctx<'e> {
                 false,
                 live_after,
             ),
+            Operation::AddFsMem {
+                destination,
+                source,
+            } => {
+                let mut destination = destination;
+                destination.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.alu(
+                    AluKind::Arith(ArithmeticKind::Add),
+                    Operand::Memory(destination),
+                    Operand::Register(source),
+                    destination.size,
+                    true,
+                    false,
+                    live_after,
+                )
+            }
+
             Operation::TestGsMemByte { src, immediate } => self.alu(
                 AluKind::Logic(LogicKind::Test),
                 Operand::Memory(src),
@@ -6798,6 +6978,20 @@ impl<'e> Ctx<'e> {
                 false,
                 live_after,
             ),
+            Operation::TestFsMemByte { src, immediate } => {
+                let mut src = src;
+                src.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.alu(
+                    AluKind::Logic(LogicKind::Test),
+                    Operand::Memory(src),
+                    Operand::Immediate(u64::from(immediate)),
+                    OperandSize::Byte,
+                    true,
+                    false,
+                    live_after,
+                )
+            }
+
             Operation::TestGsMemWord { src, immediate } => self.alu(
                 AluKind::Logic(LogicKind::Test),
                 Operand::Memory(src),
@@ -6807,6 +7001,20 @@ impl<'e> Ctx<'e> {
                 false,
                 live_after,
             ),
+            Operation::TestFsMemWord { src, immediate } => {
+                let mut src = src;
+                src.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.alu(
+                    AluKind::Logic(LogicKind::Test),
+                    Operand::Memory(src),
+                    Operand::Immediate(u64::from(immediate)),
+                    OperandSize::Word,
+                    true,
+                    false,
+                    live_after,
+                )
+            }
+
             Operation::TestGsMemWide { src, immediate } => self.alu(
                 AluKind::Logic(LogicKind::Test),
                 Operand::Memory(src),
@@ -6816,21 +7024,65 @@ impl<'e> Ctx<'e> {
                 false,
                 live_after,
             ),
+            Operation::TestFsMemWide { src, immediate } => {
+                let mut src = src;
+                src.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.alu(
+                    AluKind::Logic(LogicKind::Test),
+                    Operand::Memory(src),
+                    Operand::Immediate(immediate),
+                    src.size,
+                    true,
+                    false,
+                    live_after,
+                )
+            }
+
             Operation::MovGsStore { dst, src } => {
                 self.store_into(dst, Operand::Register(src), true)
             }
+            Operation::MovFsStore { dst, src } => {
+                let mut dst = dst;
+                dst.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.store_into(dst, Operand::Register(src), true)
+            }
+
             Operation::MovGsMemByteImm { dst, immediate } => {
                 self.store_into(dst, Operand::Immediate(u64::from(immediate)), true)
             }
+            Operation::MovFsMemByteImm { dst, immediate } => {
+                let mut dst = dst;
+                dst.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.store_into(dst, Operand::Immediate(u64::from(immediate)), true)
+            }
+
             Operation::MovGsMemImm { dst, immediate } => {
                 self.store_into(dst, Operand::Immediate(immediate), true)
             }
+            Operation::MovFsMemImm { dst, immediate } => {
+                let mut dst = dst;
+                dst.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.store_into(dst, Operand::Immediate(immediate), true)
+            }
+
             Operation::MovzxGsLoadB { dst, src } | Operation::MovzxGsLoadW { dst, src } => {
                 self.load_into(dst, src, true, false)
             }
+            Operation::MovzxFsLoadB { dst, src } | Operation::MovzxFsLoadW { dst, src } => {
+                let mut src = src;
+                src.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.load_into(dst, src, true, false)
+            }
+
             Operation::MovsxGsLoadB { dst, src } | Operation::MovsxdGsLoad { dst, src } => {
                 self.load_into(dst, src, true, true)
             }
+            Operation::MovsxFsLoadB { dst, src } | Operation::MovsxdFsLoad { dst, src } => {
+                let mut src = src;
+                src.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.load_into(dst, src, true, true)
+            }
+
             Operation::LockIncMem { destination } => self.alu(
                 AluKind::Arith(ArithmeticKind::Inc),
                 Operand::Memory(destination),
@@ -7056,6 +7308,24 @@ impl<'e> Ctx<'e> {
                 self.store_reg(T2, dst, false);
                 true
             }
+            Operation::SubFsMem { dst, src } => {
+                let mut src = src;
+                src.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.address(&src, true);
+                self.load_mem(8, T1, &[]);
+                self.load_reg(T0, dst);
+                self.arith_flags(
+                    ArithmeticKind::Sub,
+                    OperandSize::Qword,
+                    T0,
+                    T1,
+                    live_after != 0,
+                    Some(T2),
+                );
+                self.store_reg(T2, dst, false);
+                true
+            }
+
             Operation::CmpGsMem { dst, src } => {
                 self.address(&dst, true);
                 self.load_mem(size_bytes(dst.size), T0, &[]);
@@ -7065,6 +7335,18 @@ impl<'e> Ctx<'e> {
                 }
                 true
             }
+            Operation::CmpFsMem { dst, src } => {
+                let mut dst = dst;
+                dst.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.address(&dst, true);
+                self.load_mem(size_bytes(dst.size), T0, &[]);
+                self.load_reg(T1, src);
+                if live_after != 0 {
+                    self.arith_flags(ArithmeticKind::Cmp, dst.size, T0, T1, true, Some(T2));
+                }
+                true
+            }
+
             // REG-PIN stage 4: POPCNT (SDM Vol. 2B "POPCNT"): the count of the source's set bits
             // by the NEON CNT/ADDV of its eight bytes (the source zero-extended to 64 bits); ZF =
             // (source = 0), CF, OF, SF, AF and PF cleared, as the general step's
@@ -7439,6 +7721,21 @@ impl<'e> Ctx<'e> {
                 }
                 true
             }
+            Operation::IncDecFsMem { destination, kind } => {
+                let mut destination = destination;
+                destination.segment = od_isa::long_decode::MemorySegment::Fs;
+                let live = live_after & (F_ALL & !F_CF) != 0;
+                let bytes = size_bytes(destination.size);
+                self.address(&destination, true);
+                self.load_mem(bytes, T0, &[]);
+                self.arith_flags(kind, destination.size, T0, T1, false, Some(T2));
+                self.store_mem(bytes, T2, &[T0]);
+                if live {
+                    self.arith_flags(kind, destination.size, T0, T1, true, Some(T2));
+                }
+                true
+            }
+
             Operation::MovFsLoad { dst, src }
             | Operation::MovFsLoadD { dst, src }
             | Operation::MovFsLoadQ { dst, src }
@@ -7646,10 +7943,10 @@ impl<'e> Ctx<'e> {
     /// changes (Z alone is inserted into NZCV). The pair of `ldp`/`stp` is atomic for the guest
     /// because one vCPU runs turbo (contract 4.7, as [`Self::rmw_check`]).
     fn cmpxchg16b(&mut self, destination: MemoryOperand) -> bool {
-        if !mem_ok(&destination) {
+        if destination.address_size != OperandSize::Qword {
             return false;
         }
-        self.address(&destination, false);
+        self.segmented_address(&destination, destination.segment);
         self.aligned128();
         self.host128(true);
         if self.memory_order == super::MemoryOrder::Tso {
