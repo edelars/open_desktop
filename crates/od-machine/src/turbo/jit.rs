@@ -885,6 +885,19 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 _ => None,
             }
         }
+        // CRC32 r32/r64, r/m8/16/32/64 (`F2 [REX.W] 0F 38 F0/F1`, no segment prefix): one scalar
+        // CRC32C instruction by the source width; no flag changes (unlike POPCNT above).
+        Operation::Crc32 { dst, src }
+            if insn.prefixes.group1 == Some(0xf2)
+                && insn.prefixes.segment.is_none()
+                && matches!(dst.size(), OperandSize::Dword | OperandSize::Qword) =>
+        {
+            match src {
+                Operand::Register(_) => p(Role::Straight, 0, 0, false),
+                Operand::Memory(m) if mem_ok(&m) => p(Role::Straight, 0, 0, true),
+                _ => None,
+            }
+        }
         Operation::PushFlags
             if size == OperandSize::Qword
                 && insn.prefixes.segment.is_none()
@@ -6927,6 +6940,29 @@ impl<'e> Ctx<'e> {
                 // PF = 0 (the low byte of x26 has odd parity), AF = 0.
                 asm.emit(a64::movz(true, 26, 1, 0));
                 asm.emit(a64::movz(true, 27, 0, 0));
+                self.store_reg(T0, dst, true);
+                true
+            }
+            // CRC32 (SDM Vol. 2B "CRC32"): the accumulator (low 32 bits of `dst`) extended by
+            // the source chunk through the scalar CRC32C of the chunk width; the result is
+            // zero-extended into `dst` by the W-register write and the store. No flags change.
+            Operation::Crc32 { dst, src } => {
+                let size = match src {
+                    Operand::Register(view) => view.size(),
+                    Operand::Memory(m) => m.size,
+                    Operand::Immediate(_) => {
+                        unreachable!("the decoder gives no immediate CRC32 source")
+                    }
+                };
+                self.source_value(src, T1, size, &[]);
+                self.load_gpr64(T0, dst.register());
+                let asm = &mut self.asm;
+                asm.emit(match size {
+                    OperandSize::Byte => a64::crc32cb(T0, T0, T1),
+                    OperandSize::Word => a64::crc32ch(T0, T0, T1),
+                    OperandSize::Dword => a64::crc32cw(T0, T0, T1),
+                    _ => a64::crc32cx(T0, T0, T1),
+                });
                 self.store_reg(T0, dst, true);
                 true
             }

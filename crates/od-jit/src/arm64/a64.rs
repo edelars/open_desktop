@@ -894,6 +894,27 @@ pub fn shl16b(rd: u32, rn: u32, shift: u32) -> u32 {
     0x4F00_5400 | ((8 + shift) << 16) | (rn << 5) | rd
 }
 
+/// `CRC32CB Wd, Wn, Wm`: CRC32C (Castagnoli) of `Wn` extended by the low byte of `Wm` (the
+/// `CRC32B` family without the `C` is the IEEE polynomial — a different instruction).
+pub fn crc32cb(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1AC0_5000 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `CRC32CH Wd, Wn, Wm`: as [`crc32cb`] for the low halfword.
+pub fn crc32ch(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1AC0_5400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `CRC32CW Wd, Wn, Wm`: as [`crc32cb`] for the whole word.
+pub fn crc32cw(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1AC0_5800 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `CRC32CX Wd, Wn, Xm`: as [`crc32cb`] for the whole doubleword (the result in `Wd`, zero-extended).
+pub fn crc32cx(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9AC0_5C00 | (rm << 16) | (rn << 5) | rd
+}
+
 /// `FCMP Sd, Sn, Sm` (scalar compare into the FPSR NZCV bits). No template emits it yet: the
 /// words are pinned here for the COMI/UCOMI slice (S2b of the Turbo SSE plan).
 pub fn fcmp_s(rn: u32, rm: u32) -> u32 {
@@ -3796,6 +3817,10 @@ mod tests {
                     movi0f16b(3),
                     ushr16b(3, 1, 7),
                     shl16b(3, 3, 4),
+                    crc32cb(0, 0, 1),
+                    crc32ch(0, 0, 1),
+                    crc32cw(0, 0, 1),
+                    crc32cx(0, 0, 1),
                 ],
                 ..Asm::new()
             },
@@ -3865,6 +3890,10 @@ mod tests {
                 (0x4f00_e5e3, "movi v3.16b, #0xf"),
                 (0x6f09_0423, "ushr v3.16b, v1.16b, #7"),
                 (0x4f0c_5463, "shl v3.16b, v3.16b, #4"),
+                (0x1ac1_5000, "crc32cb w0, w0, w1"),
+                (0x1ac1_5400, "crc32ch w0, w0, w1"),
+                (0x1ac1_5800, "crc32cw w0, w0, w1"),
+                (0x9ac1_5c00, "crc32cx w0, w0, x1"),
             ],
         );
     }

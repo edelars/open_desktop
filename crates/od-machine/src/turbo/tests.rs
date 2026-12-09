@@ -4341,6 +4341,26 @@ fn sse_cvt(asm: &mut Asm, rng: &mut Rng, v: u64) {
     asm.enc(prefix, false, false, &[0x0F, opcode], dst, rm, &[]);
 }
 
+/// CRC32 (`F2 [REX.W] 0F 38 F0/F1 /r`): source width by `v % 4` (1, 2, 4, 8 bytes; the word
+/// form carries the `66` prefix, the qword form REX.W), a register source for `v < 4`, a memory
+/// source of that width otherwise.
+fn crc32(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let size = [1u8, 2, 4, 8][(v % 4) as usize];
+    let dst = free(rng);
+    let src = if v < 4 {
+        Rm::R(free(rng))
+    } else {
+        mem(rng, size)
+    };
+    let (prefix, rex_w, last): (&[u8], bool, u8) = match size {
+        1 => (&[0xF2], false, 0xF0),
+        2 => (&[0xF2, 0x66], false, 0xF1),
+        4 => (&[0xF2], false, 0xF1),
+        _ => (&[0xF2], true, 0xF1),
+    };
+    asm.enc(prefix, rex_w, false, &[0x0F, 0x38, last], dst, src, &[]);
+}
+
 /// SSSE3 PSHUFB (`66 0F 38 00 /r`) with an XMM register source (even `v`) or a 16-byte aligned
 /// memory source (odd `v`).
 fn sse_pshufb(asm: &mut Asm, rng: &mut Rng, v: u64) {
@@ -5114,6 +5134,12 @@ const TEMPLATES: &[Template] = &[
         variants: 2,
         jit: yes,
         emit: sse_pshufb,
+    },
+    Template {
+        name: "crc32",
+        variants: 8,
+        jit: yes,
+        emit: crc32,
     },
     // S7-32 J1a: the SSE moves of halves, scalars and general registers, the shifts by an
     // immediate, MOVNTDQA and PREFETCHW.
@@ -6717,6 +6743,37 @@ fn sse_pshufb_matches_the_general_step() {
         0x1f80,
         true,
     );
+}
+
+/// CRC32 in every source width, register and memory: one NEON CRC32C instruction per chunk
+/// (TURBO_GEEKBENCH T4), against the general step by every run; the directed cases pin the
+/// zero-extension of the accumulator and a memory source.
+#[test]
+fn crc32_matches_the_general_step() {
+    check_templates(&["crc32"], 24);
+    let cases: [(&str, &[u8], u64); 3] = [
+        ("crc32 eax, ebx", &[0xf2, 0x0f, 0x38, 0xf1, 0xc3], 87),
+        ("crc32 rbx, bl", &[0xf2, 0x48, 0x0f, 0x38, 0xf0, 0xdb], 89),
+        ("crc32 eax, [rdx]", &[0xf2, 0x0f, 0x38, 0xf1, 0x02], 91),
+    ];
+    for (name, code, seed) in cases {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, code);
+            machine.sse(37);
+            machine.state.gpr[Register::Rax as usize] = 0xdead_beef;
+            machine.state.gpr[Register::Rbx as usize] = 0x1234_5678_9abc_def0;
+            machine.state.gpr[Register::Rdx as usize] = DATA_PTR;
+            put_qword(&machine.bus, DATA_PTR, 0x0123_4567_89ab_cdef);
+        };
+        let out = Case::new(name, seed, &prepare)
+            .program(code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1, "{name}: {:?}", out.report);
+        assert_eq!(out.stats.retired, 1, "{name}: {:?}", out.stats);
+    }
 }
 
 /// REG-PIN stage 4: the packed integer forms with a NEON template (register and aligned memory
