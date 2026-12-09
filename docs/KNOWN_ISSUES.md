@@ -9900,8 +9900,8 @@ Host-only эксперимент с count 1025 вернул machine error вме
 - **Дата и компонент.** 2026-12-08, `crates/od-machine`, `turbo/tests.rs`.
 - **Воспроизведение.** `cargo test --offline -p od-machine --lib turbo::tests::j2d_d2_reserved_mxcsr_bits_fault_without_fp_commit -- --exact` падает: `turbo/tests.rs:11184`, «bit 6», `left: 1`, `right: 0`; `ReportView { exit: "Run(InstructionBudgetExhausted)", instructions_executed: 1, … }`. Ожидалось, что инструкция не зафиксирует состояние.
 - **Основание.** Повторено на чистом дереве (изменения ISSUE-836 отложены через `git stash`) — падение то же, к этим изменениям отношения не имеет.
-- **Статус.** Открыта. Не установлено, неверно поведение Turbo при исчерпании бюджета или ожидание теста.
-- **Следующий шаг.** Разобрать выход `InstructionBudgetExhausted` после одной инструкции; не ослаблять тест без доказательства, что ожидание ошибочно.
+- **Статус.** Решена. Ошибка была в ожидании теста, не в Turbo: бит 6 MXCSR — DAZ, определённый бит (`TARGET_FXSAVE_MXCSR_MASK = 0x0000_ffff`; зарезервированы только биты 31:16), поэтому LDMXCSR со значением `0x1f80 | (1 << 6)` корректно загружается и завершается (retired = 1; выход `InstructionBudgetExhausted` — бюджет теста равен одной инструкции; сравнение состояний Turbo и общего шага для бита 6 совпадало). Тест исправлен: бит 6 — успешная загрузка (mxcsr = `0x1fc0`, RIP += 3), биты 16..31 — по-прежнему fault без фиксации; строгие проверки для зарезервированных битов сохранены.
+- **Проверка.** `cargo test -p od-machine --lib --offline turbo::tests::j2d_d2_reserved_mxcsr_bits_fault_without_fp_commit -- --exact` — passed; семейство `j2d_d2`: 13 passed; полный набор `turbo::`: 359 passed, 0 failed.
 
 <a id="issue-839"></a>
 ### ISSUE-839 — Решена: Debian 2 vCPU: AP legacy trampoline отказывает формы `verify_cpu`

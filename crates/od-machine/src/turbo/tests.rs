@@ -11711,7 +11711,13 @@ fn j2d_d2_cpuid_sse_gate_differs_for_load_and_store() {
 #[test]
 fn j2d_d2_reserved_mxcsr_bits_fault_without_fp_commit() {
     let code = [0x0f, 0xae, 0x12];
+    // Bit 6 is DAZ, a defined MXCSR bit: `TARGET_FXSAVE_MXCSR_MASK` (0x0000_ffff) covers it,
+    // so LDMXCSR with DAZ set loads and retires (ISSUE-838: the loop used to expect a fault
+    // for it, but both paths retire it and the state comparison agreed). Only bits 31:16 are
+    // reserved: those fault #GP(0) without a commit (the template exits before the store and
+    // the general step faults).
     for bit in std::iter::once(6).chain(16..32) {
+        let daz = bit == 6;
         let prepare = |machine: &mut Machine| {
             machine.code(CODE, &code);
             machine.sse(37);
@@ -11720,19 +11726,23 @@ fn j2d_d2_reserved_mxcsr_bits_fault_without_fp_commit() {
             machine.state.rflags |= CF | PF | AF | ZF | SF | OF;
             put_qword(&machine.bus, DATA_PTR, u64::from(0x1f80u32 | (1u32 << bit)));
         };
-        let out = Case::new(format!("reserved MXCSR bit {bit}"), 7, &prepare)
+        let out = Case::new(format!("MXCSR bit {bit}"), 7, &prepare)
             .program(&code)
             .budget(1)
             .calls(1)
             .fresh()
             .check();
-        assert_eq!(out.retired, 0, "bit {bit}: {:?}", out.report);
+        assert_eq!(out.retired, u64::from(daz), "bit {bit}: {:?}", out.report);
         assert_eq!(
             out.turbo.fp.as_ref().unwrap().sse.mxcsr,
-            0x1f80,
+            if daz { 0x1fc0 } else { 0x1f80 },
             "bit {bit}"
         );
-        assert_eq!(out.state.rip, CODE, "bit {bit}");
+        assert_eq!(
+            out.state.rip,
+            if daz { CODE + 3 } else { CODE },
+            "bit {bit}"
+        );
         assert!(
             out.stats.compiled_instructions > 0,
             "bit {bit}: {:?}",
