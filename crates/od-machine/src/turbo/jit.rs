@@ -1180,6 +1180,16 @@ enum SseForm {
     /// PSHUFB XMM `dst`, source: byte `i` of `dst` becomes byte `src[i] & 0x0F` of the old
     /// `dst`, or zero where `src[i]` has its high bit set (one `TBL` after the index transform).
     Pshufb { dst: u8, src: Sse3Source },
+    /// PACKSSWB/PACKUSWB/PACKSSDW XMM `dst`, source: the elements of `dst` then of the source,
+    /// saturating-narrowed (signed to signed/unsigned) into the low half of `dst`.
+    Pack {
+        kind: PackKind,
+        dst: u8,
+        src: Sse3Source,
+    },
+    /// PINSRW XMM `dst`, r/m16, imm8: word `lane` (imm8 & 7) of `dst` becomes the low word of
+    /// the source operand, the rest kept.
+    Pinsrw { dst: u8, src: Operand, lane: u8 },
     /// The SSE floating-point ADD/SUB/MUL/MIN/MAX/SQRT in `shape`: XMM `dst` := XMM `dst`
     /// `kind` source (SQRT: the square root of the source alone). One NEON instruction (MIN/MAX
     /// with the equal-operand select) when MXCSR is a configuration the host FP unit mirrors
@@ -1207,6 +1217,17 @@ enum SseForm {
         dst: u8,
         src: Sse3Source,
     },
+}
+
+/// The saturating narrow of [`SseForm::Pack`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackKind {
+    /// PACKSSWB: signed words to signed bytes.
+    Sswb,
+    /// PACKUSWB: signed words to unsigned bytes.
+    Uswb,
+    /// PACKSSDW: signed dwords to signed words.
+    Ssdw,
 }
 
 /// REG-PIN stage 4: the operation of [`SseForm::Vector`].
@@ -1998,6 +2019,41 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 src: source,
             })
         }
+        // The register forms of the saturating narrows and the memory form of PINSRW come from
+        // the narrow profile decoder; the general forms are in `sse2_int_form`.
+        Operation::PacksswbRegister {
+            destination,
+            source,
+        } => Some(SseForm::Pack {
+            kind: PackKind::Sswb,
+            dst: destination,
+            src: Sse3Source::Register(source),
+        }),
+        Operation::PackuswbRegister {
+            destination,
+            source,
+        } => Some(SseForm::Pack {
+            kind: PackKind::Uswb,
+            dst: destination,
+            src: Sse3Source::Register(source),
+        }),
+        Operation::PackssdwRegister {
+            destination,
+            source,
+        } => Some(SseForm::Pack {
+            kind: PackKind::Ssdw,
+            dst: destination,
+            src: Sse3Source::Register(source),
+        }),
+        Operation::PinsrwMemory {
+            destination,
+            source,
+            control,
+        } if mem_ok(&source) => Some(SseForm::Pinsrw {
+            dst: destination,
+            src: Operand::Memory(source),
+            lane: control & 7,
+        }),
         Operation::Sse2Int {
             kind,
             xmm,
@@ -2217,6 +2273,43 @@ fn sse2_int_form(
             src: xmm,
             lane: immediate & 7,
         }),
+        // TURBO_GEEKBENCH T5: the saturating narrows (packed aligned forms) and PINSRW.
+        (Sse2IntKind::Packsswb | Sse2IntKind::Packuswb | Sse2IntKind::Packssdw, operand) => {
+            let kind = match kind {
+                Sse2IntKind::Packsswb => PackKind::Sswb,
+                Sse2IntKind::Packuswb => PackKind::Uswb,
+                _ => PackKind::Ssdw,
+            };
+            match operand {
+                Sse41Operand::Xmm(src) => Some(SseForm::Pack {
+                    kind,
+                    dst: xmm,
+                    src: Sse3Source::Register(src),
+                }),
+                Sse41Operand::Memory(mem) if mem_ok(&mem) => Some(SseForm::Pack {
+                    kind,
+                    dst: xmm,
+                    src: Sse3Source::Memory(mem),
+                }),
+                _ => None,
+            }
+        }
+        (Sse2IntKind::Pinsrw, Sse41Operand::Gpr(encoding)) => Some(SseForm::Pinsrw {
+            dst: xmm,
+            src: Operand::Register(RegisterView::low(gpr(encoding)?, OperandSize::Word)),
+            lane: immediate & 7,
+        }),
+        (Sse2IntKind::Pinsrw, Sse41Operand::Memory(mem)) if mem_ok(&mem) => {
+            // The fallback decoder stamps this operand Qword; PINSRW reads m16, so the template
+            // loads exactly the word (the profile form `PinsrwMemory` already stamps Word).
+            let mut mem = mem;
+            mem.size = OperandSize::Word;
+            Some(SseForm::Pinsrw {
+                dst: xmm,
+                src: Operand::Memory(mem),
+                lane: immediate & 7,
+            })
+        }
         (Sse2IntKind::Movlhps, Sse41Operand::Xmm(src)) => Some(SseForm::Half {
             dst: xmm,
             dst_high: true,
@@ -4574,6 +4667,54 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::vorr(3, 0, 0));
                 asm.emit(a64::tbl16b(0, 3, 2));
                 asm.emit(a64::str_q(0, 16, at(dst) as u32));
+            }
+            SseForm::Pack { kind, dst, src } => {
+                // v1 the source, v0 the destination; v2/v3 the narrowed halves (low quadword
+                // each), stored back as the two quadwords of `dst`.
+                match src {
+                    Sse3Source::Register(src) => self.asm.emit(a64::ldr_q(1, 16, at(src) as u32)),
+                    Sse3Source::Memory(mem) => {
+                        self.m128_source(&mem);
+                        self.asm.emit(a64::ldr_q(1, 13, 0));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                    }
+                }
+                let asm = &mut self.asm;
+                asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+                match kind {
+                    PackKind::Sswb => {
+                        asm.emit(a64::sqxtn8b(2, 0));
+                        asm.emit(a64::sqxtn8b(3, 1));
+                    }
+                    PackKind::Uswb => {
+                        asm.emit(a64::sqxtun8b(2, 0));
+                        asm.emit(a64::sqxtun8b(3, 1));
+                    }
+                    PackKind::Ssdw => {
+                        asm.emit(a64::sqxtn4h(2, 0));
+                        asm.emit(a64::sqxtn4h(3, 1));
+                    }
+                }
+                asm.emit(a64::fmov_x_d(14, 2));
+                asm.emit(a64::fmov_x_d(15, 3));
+                asm.emit(a64::stp(14, 15, 16, at(dst)));
+            }
+            SseForm::Pinsrw { dst, src, lane } => {
+                // The source word first (a memory helper may clobber the SIMD registers and
+                // x16), then the destination quadwords in x14/x15 with the lane inserted.
+                self.source_value(src, T0, OperandSize::Word, &[]);
+                self.xmm_reload();
+                let asm = &mut self.asm;
+                asm.emit(a64::ldp(14, 15, 16, at(dst)));
+                let (quad, lsb) = if lane < 4 {
+                    (14, 16 * u32::from(lane))
+                } else {
+                    (15, 16 * u32::from(lane - 4))
+                };
+                asm.emit(a64::bfi(true, quad, T0, lsb, 16));
+                asm.emit(a64::stp(14, 15, 16, at(dst)));
             }
             SseForm::FpArith {
                 kind,

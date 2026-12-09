@@ -4373,6 +4373,41 @@ fn sse_pshufb(asm: &mut Asm, rng: &mut Rng, v: u64) {
     asm.enc(&[0x66], false, false, &[0x0F, 0x38, 0x00], dst, rm, &[]);
 }
 
+/// The saturating narrows PACKSSWB/PACKUSWB/PACKSSDW (`66 0F 63/67/6B /r`): kind `v / 2`, a
+/// memory source with odd `v`.
+fn sse_pack(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, rng.below(16) as u8);
+    let rm = if v % 2 == 1 {
+        mem128(rng, true)
+    } else {
+        Rm::R(src)
+    };
+    let opcode = [0x63u8, 0x67, 0x6B][(v / 2) as usize];
+    asm.enc(&[0x66], false, false, &[0x0F, opcode], dst, rm, &[]);
+}
+
+/// PINSRW (`66 0F C4 /r ib`): lane `v % 8`, a memory source for `v >= 8` (12 bits of immediate
+/// are the lane; the generator uses the bare lane).
+fn sse_pinsrw(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let dst = rng.below(16) as u8;
+    let rm = if v >= 8 {
+        mem(rng, 2)
+    } else {
+        Rm::R(free(rng))
+    };
+    // Variants 12..16 carry REX.W, which the profile decoder refuses: they decode through the
+    // fallback `Sse2Int` form (whose memory operand is stamped Qword, not the m16 width).
+    asm.enc(
+        &[0x66],
+        v >= 12,
+        false,
+        &[0x0F, 0xC4],
+        dst,
+        rm,
+        &[(v % 8) as u8],
+    );
+}
+
 /// S7-32 J1a: an 8- or 4-byte operand of the scalar and half moves: `[rax]` (RAX loaded before
 /// it), `[rbp - 24]`, RIP-relative (the forms the profile decoder of MOVSD/MOVSS returns) or the
 /// operands of [`mem`] (around RBX and RBP, sometimes crossing a page).
@@ -5140,6 +5175,18 @@ const TEMPLATES: &[Template] = &[
         variants: 8,
         jit: yes,
         emit: crc32,
+    },
+    Template {
+        name: "sse_pack",
+        variants: 6,
+        jit: yes,
+        emit: sse_pack,
+    },
+    Template {
+        name: "sse_pinsrw",
+        variants: 16,
+        jit: yes,
+        emit: sse_pinsrw,
     },
     // S7-32 J1a: the SSE moves of halves, scalars and general registers, the shifts by an
     // immediate, MOVNTDQA and PREFETCHW.
@@ -6774,6 +6821,87 @@ fn crc32_matches_the_general_step() {
         assert_eq!(out.retired, 1, "{name}: {:?}", out.report);
         assert_eq!(out.stats.retired, 1, "{name}: {:?}", out.stats);
     }
+}
+
+/// PACKSSWB/PACKUSWB/PACKSSDW and PINSRW against the general step (TURBO_GEEKBENCH T5): the
+/// random register/memory forms, plus directed saturation edges (values past both byte/half
+/// ranges in both operands) and a PINSRW whose immediate carries reserved high bits (lane 7).
+#[test]
+fn sse_pack_pinsrw_matches_the_general_step() {
+    check_templates(&["sse_pack", "sse_pinsrw"], 24);
+    let words = |words: [u16; 8]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[2 * lane..2 * lane + 2].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    // packsswb xmm0, xmm1 with saturation at both ends of both operands.
+    directed_fp_case(
+        "packsswb saturation",
+        93,
+        &[0x66, 0x0f, 0x63, 0xc1],
+        words([
+            300,
+            (-300i16) as u16,
+            127,
+            (-128i16) as u16,
+            1000,
+            (-1000i16) as u16,
+            0,
+            1,
+        ]),
+        words([
+            32767,
+            (-32768i16) as u16,
+            128,
+            (-129i16) as u16,
+            42,
+            (-42i16) as u16,
+            200,
+            (-200i16) as u16,
+        ]),
+        0x1f80,
+        true,
+    );
+    // packuswb xmm0, xmm1 (negative values clamp to 0, large to 255).
+    directed_fp_case(
+        "packuswb saturation",
+        95,
+        &[0x66, 0x0f, 0x67, 0xc1],
+        words([
+            300,
+            (-300i16) as u16,
+            127,
+            (-128i16) as u16,
+            1000,
+            (-1000i16) as u16,
+            0,
+            1,
+        ]),
+        words([
+            32767,
+            (-32768i16) as u16,
+            128,
+            (-129i16) as u16,
+            42,
+            (-42i16) as u16,
+            200,
+            (-200i16) as u16,
+        ]),
+        0x1f80,
+        true,
+    );
+    // pinsrw xmm0, ebx, 0xff: the lane is imm8 & 7 = 7; ebx is the seeded register value.
+    directed_fp_case(
+        "pinsrw lane from reserved imm bits",
+        97,
+        &[0x66, 0x0f, 0xc4, 0xc3, 0xff],
+        words([1, 2, 3, 4, 5, 6, 7, 8]),
+        [0; 16],
+        0x1f80,
+        true,
+    );
 }
 
 /// REG-PIN stage 4: the packed integer forms with a NEON template (register and aligned memory

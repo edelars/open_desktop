@@ -894,6 +894,23 @@ pub fn shl16b(rd: u32, rn: u32, shift: u32) -> u32 {
     0x4F00_5400 | ((8 + shift) << 16) | (rn << 5) | rd
 }
 
+/// `SQXTN Vd.8B, Vn.8H`: signed saturating narrow of the eight halves to signed bytes
+/// (the rest of the destination register cleared).
+pub fn sqxtn8b(rd: u32, rn: u32) -> u32 {
+    0x0E21_4800 | (rn << 5) | rd
+}
+
+/// `SQXTUN Vd.8B, Vn.8H`: signed saturating narrow of the eight halves to unsigned bytes
+/// (clamped to 0..=255).
+pub fn sqxtun8b(rd: u32, rn: u32) -> u32 {
+    0x2E21_2800 | (rn << 5) | rd
+}
+
+/// `SQXTN Vd.4H, Vn.4S`: signed saturating narrow of the four words to signed halves.
+pub fn sqxtn4h(rd: u32, rn: u32) -> u32 {
+    0x0E61_4800 | (rn << 5) | rd
+}
+
 /// `CRC32CB Wd, Wn, Wm`: CRC32C (Castagnoli) of `Wn` extended by the low byte of `Wm` (the
 /// `CRC32B` family without the `C` is the IEEE polynomial — a different instruction).
 pub fn crc32cb(rd: u32, rn: u32, rm: u32) -> u32 {
@@ -3821,6 +3838,9 @@ mod tests {
                     crc32ch(0, 0, 1),
                     crc32cw(0, 0, 1),
                     crc32cx(0, 0, 1),
+                    sqxtn8b(2, 0),
+                    sqxtun8b(2, 0),
+                    sqxtn4h(2, 0),
                 ],
                 ..Asm::new()
             },
@@ -3894,6 +3914,9 @@ mod tests {
                 (0x1ac1_5400, "crc32ch w0, w0, w1"),
                 (0x1ac1_5800, "crc32cw w0, w0, w1"),
                 (0x9ac1_5c00, "crc32cx w0, w0, x1"),
+                (0x0e21_4802, "sqxtn v2.8b, v0.8h"),
+                (0x2e21_2802, "sqxtun v2.8b, v0.8h"),
+                (0x0e61_4802, "sqxtn v2.4h, v0.4s"),
             ],
         );
     }
