@@ -4770,6 +4770,613 @@ fn prefetchw(asm: &mut Asm, rng: &mut Rng, _: u64) {
     asm.enc(&[], false, false, &[0x0F, 0x0D], 1, operand, &[]);
 }
 
+/// TURBO_SSE S5: the register forms of the SSE4.1/SSE4.2 instructions with a template: PTEST
+/// (0), PMOVSX* (1..6), PMOVZX* (7..12), PMULDQ/PCMPEQQ/PCMPGTQ/PACKUSDW (13..16), PMIN*/
+/// PMAX* (17..24), PMULLD (25), PBLENDVB/PBLENDW/BLENDPS/BLENDPD/BLENDVPS/BLENDVPD/INSERTPS
+/// (26..32), PEXTRB/W/D/Q and EXTRACTPS to a general register (33..37), PINSRB/D/Q
+/// (38..40), PHMINPOSUW/PCMPISTRM/PCMPESTRI/PCMPESTRM (41..44) and their REX.W explicit
+/// forms (45, 46), ROUNDPS/PD/SS/SD (47..50), DPPS/DPPD (51, 52) and MPSADBW (53).
+fn sse4_reg(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = sse_int_operands(asm, rng);
+    let imm = rng.next() as u8;
+    match v {
+        0 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x17],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        1..=12 => {
+            let opcode = if v <= 6 {
+                0x1F + v as u8
+            } else {
+                0x29 + v as u8
+            };
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0F, 0x38, opcode],
+                dst,
+                Rm::R(src),
+                &[],
+            );
+        }
+        13 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x28],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        14 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x29],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        15 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x37],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        16 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x2B],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        17..=24 => {
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0F, 0x38, 0x27 + v as u8],
+                dst,
+                Rm::R(src),
+                &[],
+            );
+        }
+        25 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x40],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        26 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x10],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        27 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0E],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        28 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0C],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        29 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0D],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        30 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x14],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        31 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x15],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        32 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x21],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        33..=37 => {
+            let (opcode, w) = [
+                (0x14, false),
+                (0x15, false),
+                (0x16, false),
+                (0x16, true),
+                (0x17, false),
+            ][(v - 33) as usize];
+            asm.enc(
+                &[0x66],
+                w,
+                false,
+                &[0x0F, 0x3A, opcode],
+                free(rng),
+                Rm::R(src),
+                &[imm],
+            );
+        }
+        38..=40 => {
+            let (opcode, w) = [(0x20, false), (0x22, false), (0x22, true)][(v - 38) as usize];
+            asm.enc(
+                &[0x66],
+                w,
+                false,
+                &[0x0F, 0x3A, opcode],
+                dst,
+                Rm::R(free(rng)),
+                &[imm],
+            );
+        }
+        41 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x41],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        42 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x62],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        43 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x61],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        44 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x60],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        45 => asm.enc(
+            &[0x66],
+            true,
+            false,
+            &[0x0F, 0x3A, 0x61],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        46 => asm.enc(
+            &[0x66],
+            true,
+            false,
+            &[0x0F, 0x3A, 0x60],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        47 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x08],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        48 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x09],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        49 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0A],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        50 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0B],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        51 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x40],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        52 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x41],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        _ => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x42],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+    }
+}
+
+/// TURBO_SSE S5: the memory forms of [`sse4_reg`] (same variant numbering): aligned m128 for
+/// the Type 4 forms, the narrow m64/m32/m16/m8 of the Type 5 forms (PMOVSX*/PMOVZX*, PEXTR*,
+/// EXTRACTPS, PINSR*, INSERTPS).
+fn sse4_mem(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, _) = sse_int_operands(asm, rng);
+    let imm = rng.next() as u8;
+    match v {
+        0 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x17],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        1..=12 => {
+            let opcode = if v <= 6 {
+                0x1F + v as u8
+            } else {
+                0x29 + v as u8
+            };
+            let size = [8u8, 4, 2, 8, 4, 8][((v - 1) % 6) as usize];
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0F, 0x38, opcode],
+                dst,
+                mem(rng, size),
+                &[],
+            );
+        }
+        13 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x28],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        14 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x29],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        15 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x37],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        16 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x2B],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        17..=24 => {
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0F, 0x38, 0x27 + v as u8],
+                dst,
+                mem128(rng, true),
+                &[],
+            );
+        }
+        25 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x40],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        26 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x10],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        27 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0E],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        28 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0C],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        29 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0D],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        30 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x14],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        31 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x15],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        32 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x21],
+            dst,
+            mem(rng, 4),
+            &[imm],
+        ),
+        33..=37 => {
+            let (opcode, w, size) = [
+                (0x14, false, 1u8),
+                (0x15, false, 2),
+                (0x16, false, 4),
+                (0x16, true, 8),
+                (0x17, false, 4),
+            ][(v - 33) as usize];
+            asm.enc(
+                &[0x66],
+                w,
+                false,
+                &[0x0F, 0x3A, opcode],
+                dst,
+                mem(rng, size),
+                &[imm],
+            );
+        }
+        38..=40 => {
+            let (opcode, w, size) =
+                [(0x20, false, 1u8), (0x22, false, 4), (0x22, true, 8)][(v - 38) as usize];
+            asm.enc(
+                &[0x66],
+                w,
+                false,
+                &[0x0F, 0x3A, opcode],
+                dst,
+                mem(rng, size),
+                &[imm],
+            );
+        }
+        41 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x41],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        42 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x62],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        43 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x61],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        44 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x60],
+            dst,
+            mem128(rng, false),
+            &[imm],
+        ),
+        45 => asm.enc(
+            &[0x66],
+            true,
+            false,
+            &[0x0F, 0x3A, 0x61],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        46 => asm.enc(
+            &[0x66],
+            true,
+            false,
+            &[0x0F, 0x3A, 0x60],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        47 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x08],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        48 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x09],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        49 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0A],
+            dst,
+            mem(rng, 4),
+            &[imm],
+        ),
+        50 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0B],
+            dst,
+            mem(rng, 8),
+            &[imm],
+        ),
+        51 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x40],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        52 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x41],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        _ => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x42],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+    }
+}
+
 /// S7-32 J1b: a destination of the LOCK families: around RBX or RBP, aligned to `size` (most of
 /// the time), misaligned inside the page, or crossing into the next page (RBX is page-aligned).
 fn lock_mem(rng: &mut Rng, size: u8) -> Rm {
@@ -5297,6 +5904,19 @@ const TEMPLATES: &[Template] = &[
         variants: 1,
         jit: yes,
         emit: movntdqa,
+    },
+    // TURBO_SSE S5: the SSE4.1/SSE4.2 forms with a template (register and memory).
+    Template {
+        name: "sse4_reg",
+        variants: 54,
+        jit: yes,
+        emit: sse4_reg,
+    },
+    Template {
+        name: "sse4_mem",
+        variants: 54,
+        jit: yes,
+        emit: sse4_mem,
     },
     Template {
         name: "prefetchw",
@@ -7063,6 +7683,53 @@ fn sse_integer_forms_match_the_general_step() {
         false,
         super::MemoryOrder::Tso,
     );
+}
+
+/// TURBO_SSE S5: the SSE4.1/SSE4.2 forms with a template (PTEST, the widenings, PMULDQ,
+/// PCMPEQQ/PCMPGTQ, PACKUSDW, PMIN*/PMAX*, PMULLD, the blends, INSERTPS, PEXTR*/EXTRACTPS and
+/// PINSR*), register and memory, in both memory orders.
+#[test]
+fn sse4_forms_match_the_general_step() {
+    check_templates(&["sse4_reg", "sse4_mem"], 6);
+    check_templates_at_order(
+        &["sse4_reg", "sse4_mem"],
+        3,
+        &[],
+        false,
+        super::MemoryOrder::Tso,
+    );
+}
+
+/// TURBO_SSE S5: PTEST with the AND intersecting only in the high quadword (ZF must be 0;
+/// the low-only computation once set it wrongly), and the disjoint case (ZF = 1, CF = 0).
+#[test]
+fn ptest_high_quadword_zf_matches_the_general_step() {
+    let code = [0x66, 0x0F, 0x38, 0x17, 0xC1, 0xF4];
+    let lane = |dst: [u8; 16], src: [u8; 16]| {
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.sse(29);
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.xmm[0] = dst;
+            fp.sse.xmm[1] = src;
+        };
+        Case::new("ptest high", 29, &prepare)
+            .program(&code)
+            .budget(10)
+            .calls(1)
+            .fresh()
+            .check()
+    };
+    let mut high = [0u8; 16];
+    high[8] = 1;
+    let mut low = [0u8; 16];
+    low[0] = 1;
+    // (dst & src) nonzero only in bits 127:64: ZF = 0, CF = 1 (src subset of dst).
+    lane(high, high);
+    // Disjoint: ZF = 1, CF = 0 (src has a bit outside dst).
+    lane(high, low);
+    // Intersecting only in the low quadword: ZF = 0, CF = 1.
+    lane(low, low);
 }
 
 /// S7-32 J1a: the moves of halves (MOVLHPS, MOVHLPS, MOVLPS/MOVLPD/MOVHPS/MOVHPD), scalars

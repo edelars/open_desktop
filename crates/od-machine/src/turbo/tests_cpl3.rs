@@ -1140,6 +1140,13 @@ fn gs_relative_forms_match_the_general_step_at_cpl3() {
     check_templates_user_both_orders(&["gs"], 6, &[]);
 }
 
+/// TURBO_SSE S5: the SSE4.1/SSE4.2 template families at CPL3 (the forms are of class `Neutral`;
+/// the FP member's gate is the same at CPL3).
+#[test]
+fn sse4_forms_match_the_general_step_at_cpl3() {
+    check_templates_user_both_orders(&["sse4_reg", "sse4_mem"], 4, &[]);
+}
+
 /// `misc` and `rdtsc`: `INVLPG` is `#GP(0)` at CPL3, `CLI`/`STI` `#GP(0)` with IOPL 0 and run with
 /// IOPL 3, `RDTSC` runs: all of them general steps ([`CPL3_EXCLUDED`]).
 #[test]

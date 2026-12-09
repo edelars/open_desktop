@@ -5,7 +5,7 @@
 - **Основание:** задача владельца «перенести весь SSE-семейственный хвост в Turbo»;
   текущее состояние и ограничения Turbo — [ADR-0022](../decisions/ADR-0022-turbo-jit.md),
   [JIT_CONTRACT.md](../specs/JIT_CONTRACT.md).
-- **Статус:** выполнены срезы S1 и S2; остальные срезы открыты (см. ниже).
+- **Статус:** выполнены срезы S1, S2 и S5; остальные срезы открыты (см. ниже).
 
 ## Что уже есть
 
@@ -73,7 +73,7 @@ CVTTPS2DQ — регистр и память, включая narrow-регист
 | S2b | Остаток S2: COMISS/UCOMISS/COMISD/UCOMISD (шаблон с записью EFLAGS), GP-конверсии CVTSI2SS/SD и CVTSS2SI/CVTTSS2SI/CVTSD2SI/CVTTSD2SI, смешанные CVTDQ2PD/CVTPD2DQ/CVTTPD2DQ, приближения RCPPS/RCPSS/RSQRTPS/RSQRTSS | открыт |
 | S3 | Регистровый файл XMM v0–v15 на блок с ленивой загрузкой, сбросом на каждом выходе и синхронизацией вокруг помощников; обязательные замеры до/после | открыт |
 | S4 | Остаток MMX/SSE2-int | открыт |
-| S5 | Остаток SSE4.1 | открыт |
+| S5 | Остаток SSE4.1/SSE4.2: целочисленные формы (PMOVSX/ZX, PMIN/MAX, PCMPEQQ, PCMPGTQ, PMULLD, PMULDQ, PACKUSDW, PBLENDVB/W, PEXTR*/PINSR*, PHMINPOSUW, MPSADBW, PTEST), FP-формы битовых пересылок (BLENDP*/BLENDVP*, INSERTPS, EXTRACTPS), ROUND* и DPPS/DPPD; строковые PCMPESTRM/PCMPESTRI/PCMPISTRM — через хелперы `pcmpstrx*` (PCMPISTRI был раньше) | выполнен 2026-12-09 |
 | S6 | Фиксированная цена интерпретаторного шага (маршалинг состояния, проход по страницам) — после S3–S5, по профилю | открыт |
 
 ## Проверка S1
@@ -122,3 +122,32 @@ CVTTPS2DQ — регистр и память, включая narrow-регист
 - Скалярный путь `fp_reduce_flags` не ставит host NZCV (`tst` заменён копированием
   аккумулятора NaN): блок на выходе синхронизирует NZCV в гостевые флаги, и `tst x12,x12`
   давал в RFLAGS CF/ZF из аккумулятора (поймано направленным тестом SQRTSS/CVTSS2SD).
+
+## Проверка S5
+
+- Дифференциальные семейства `sse4_reg`/`sse4_mem` (54 варианта: PTEST, PMOVSX*/PMOVZX*,
+  PMULDQ/PCMPEQQ/PCMPGTQ/PACKUSDW, PMIN*/PMAX*, PMULLD, PBLENDVB/PBLENDW, BLENDPS/PD,
+  BLENDVPS/PD, INSERTPS, PEXTRB/W/D/Q и EXTRACTPS в регистр и память, PINSRB/D/Q,
+  PHMINPOSUW, PCMPISTRM/PCMPESTRI/PCMPESTRM с явными длинами и без, их REX.W-формы,
+  ROUNDPS/PD/SS/SD, DPPS/DPPD, MPSADBW; регистр и память) против общего шага: по 6 seed
+  в Relaxed и 3 в TSO на CPL0 (`sse4_forms_match_the_general_step`) и по 4 seed в обоих
+  порядках на CPL3 (`sse4_forms_match_the_general_step_at_cpl3`, класс `Neutral`).
+  Случайные последовательности (`random_sequences_without_an_interrupt_hook_*`, пул
+  шаблонов теперь включает `sse4_reg`/`sse4_mem`) проходят.
+- Слова новых NEON-инструкций (SSHR по размеру элемента, BIT, SQXTUN 4H, FRINTN/P/M/Z/I
+  векторов и скаляров, DUP/INS элементов, новые размеры `vec3`) сверены с локальным
+  ассемблером (clang, arm64) и закреплены в unit-тестах `od-jit`; семантика BIT и SSHR
+  проверена исполнением на хосте.
+- Найденные при отладке несоответствия хоста семантике x86, учтённые в шаблонах:
+  `FRINT*` не ставит FPSR.IXC (проверено на хосте: 0.5→0 с чистым FPSR, FCVTZS ставит),
+  поэтому ROUND вычисляет MXCSR.PE сравнением битов результата с источником;
+  невыбранные дорожки DPPS/DPPD зануляются до умножения (иначе ложные IXC/IDC/DE от
+  недовыбранных умножений); DE/NaN копятся по всем стадиям DP (входы, произведения,
+  суммы пар — операнды каждой стадии), FPSR стадий сворачивается в аккумулятор.
+- Полный набор `turbo::` (`od-machine --lib`): 367 passed, 6 ignored, 0 failed —
+  предсуществующий ISSUE-838 из проверок S1/S2 в этом прогоне не воспроизвёлся
+  (поднабор другой). `od-jit` целиком: 605 passed. `cargo check --workspace
+  --all-targets --offline` чистый.
+- Замеры скорости не проводились: срез только добавляет формы в существующий допуск
+  (общий шаг остаётся фолбэком), решения по производительности не принимаются;
+  регистровый файл XMM (S3) по-прежнему требует замеров до реализации.

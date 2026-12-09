@@ -460,6 +460,11 @@ pub(crate) struct TurboCtx {
     pub cr3_value: u64, // 336
     pub cr2_reads: u64, // 344
     pub cr2_value: u64, // 352
+    /// TURBO_SSE S5: PCMPISTRM/PCMPESTRI/PCMPESTRM of generated code (`pcmpstrx_helper`), both
+    /// operands in XMM; `kind` selects the form (0/1/2), `rex_w` the explicit-length width.
+    pub pcmpstrx_helper: usize, // 360
+    /// TURBO_SSE S5: the same three forms with a 16-byte memory operand (`pcmpstrx_memory_helper`).
+    pub pcmpstrx_memory_helper: usize, // 368
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -499,6 +504,8 @@ pub(crate) const CTX_CR3_READS: u32 = 328;
 pub(crate) const CTX_CR3_VALUE: u32 = 336;
 pub(crate) const CTX_CR2_READS: u32 = 344;
 pub(crate) const CTX_CR2_VALUE: u32 = 352;
+pub(crate) const CTX_PCMPSTRX_HELPER: u32 = 360;
+pub(crate) const CTX_PCMPSTRX_MEMORY_HELPER: u32 = 368;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -525,6 +532,11 @@ const _: () =
     assert!(std::mem::offset_of!(TurboCtx, cross128_helper) == CTX_CROSS128_HELPER as usize);
 const _: () = assert!(
     std::mem::offset_of!(TurboCtx, pcmpistri_memory_helper) == CTX_PCMPISTRI_MEMORY_HELPER as usize
+);
+const _: () =
+    assert!(std::mem::offset_of!(TurboCtx, pcmpstrx_helper) == CTX_PCMPSTRX_HELPER as usize);
+const _: () = assert!(
+    std::mem::offset_of!(TurboCtx, pcmpstrx_memory_helper) == CTX_PCMPSTRX_MEMORY_HELPER as usize
 );
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
@@ -1497,6 +1509,8 @@ impl TurboEngine {
             cr3_value: 0,
             cr2_reads: 0,
             cr2_value: 0,
+            pcmpstrx_helper: pcmpstrx_helper as *const () as usize,
+            pcmpstrx_memory_helper: pcmpstrx_memory_helper as *const () as usize,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -6061,6 +6075,115 @@ fn pcmpistri_result(
     state.gpr[od_isa::Register::Rcx as usize] = u64::from(index);
     // The host NZCV: C is inverted, as everywhere in the engine. The entry NZCV is in
     // `ctx.nzcv` (saved by the template): status 1 keeps it, so the new one goes to `cmp_a`.
+    ctx.cmp_a = (u64::from(flags & SF != 0) << 31)
+        | (u64::from(flags & ZF != 0) << 30)
+        | (u64::from(flags & CF == 0) << 29)
+        | (u64::from(flags & OF != 0) << 28);
+    ctx.pf = 1;
+    ctx.af = 0;
+    ctx.defined = od_isa::ARITHMETIC_FLAGS;
+}
+
+/// TURBO_SSE S5: PCMPISTRM (kind 0), PCMPESTRI (kind 1) and PCMPESTRM (kind 2) of generated
+/// code with both operands in XMM registers, through [`pcmpstrx_result`]. Status 1: no XMM
+/// state, so the general step runs the instruction.
+unsafe extern "C" fn pcmpstrx_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    xmm: u64,
+    src: u64,
+    immediate: u64,
+    kind: u64,
+    rex_w: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    let state = unsafe { &mut *state };
+    if ctx.xmm == 0 {
+        return 1;
+    }
+    // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+    let registers = ctx.xmm as *const [u8; 16];
+    let first = unsafe { *registers.add(xmm as usize) };
+    let second = unsafe { *registers.add(src as usize) };
+    pcmpstrx_result(ctx, state, first, second, immediate as u8, kind, rex_w != 0);
+    0
+}
+
+/// TURBO_SSE S5: the same three forms with the second operand in memory (16 bytes at the linear
+/// `address`, no alignment requirement, as [`pcmpistri_memory_helper`]). Status 1: the general
+/// step runs the instruction.
+unsafe extern "C" fn pcmpstrx_memory_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    xmm: u64,
+    address: u64,
+    immediate: u64,
+    kind: u64,
+    rex_w: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    if ctx.xmm == 0 {
+        return 1;
+    }
+    // SAFETY: the run's environment, as in `mem_helper`.
+    let env = unsafe { &mut *ctx.env };
+    let engine = unsafe { &mut *env.engine };
+    let Some(operand) = read128(engine, env, address) else {
+        return 1;
+    };
+    let state = unsafe { &mut *state };
+    // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+    let registers = ctx.xmm as *const [u8; 16];
+    let first = unsafe { *registers.add(xmm as usize) };
+    pcmpstrx_result(
+        ctx,
+        state,
+        first,
+        operand,
+        immediate as u8,
+        kind,
+        rex_w != 0,
+    );
+    0
+}
+
+/// The computation of PCMPISTRM/PCMPESTRI/PCMPESTRM (`kind` 0/1/2) on `first` and `second` and
+/// its effect on the state: the index to ECX (kind 1) or the mask to XMM0 (kinds 0 and 2), and
+/// the flags exactly as [`pcmpistri_result`]. The explicit lengths come from EAX/EDX, signed
+/// 32-bit without REX.W and 64-bit with it (the general step's reading in `step_sse41`).
+fn pcmpstrx_result(
+    ctx: &mut TurboCtx,
+    state: &mut LongModeState,
+    first: [u8; 16],
+    second: [u8; 16],
+    immediate: u8,
+    kind: u64,
+    rex_w: bool,
+) {
+    let lengths = if kind == 0 {
+        None
+    } else {
+        let length = |register: od_isa::Register| {
+            let value = state.gpr[register as usize];
+            if rex_w {
+                value as i64
+            } else {
+                i64::from(value as u32 as i32)
+            }
+        };
+        Some((length(od_isa::Register::Rax), length(od_isa::Register::Rdx)))
+    };
+    let (index, mask, flags) =
+        od_isa::execute::pcmp_string_result(first, second, immediate, lengths);
+    if kind == 1 {
+        state.gpr[od_isa::Register::Rcx as usize] = u64::from(index);
+    } else {
+        // SAFETY: `ctx.xmm` is the XMM array of the run's FP member; XMM0 is within it.
+        let registers = ctx.xmm as *mut [u8; 16];
+        unsafe { *registers = mask };
+    }
     ctx.cmp_a = (u64::from(flags & SF != 0) << 31)
         | (u64::from(flags & ZF != 0) << 30)
         | (u64::from(flags & CF == 0) << 29)
