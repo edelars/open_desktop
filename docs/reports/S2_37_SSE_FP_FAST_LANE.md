@@ -55,7 +55,8 @@ supported by the two snapshots above, not a recorded sample.
 ## Known unrelated failure
 
 `c1_cpl0_baseline` (`cpl0_outcomes_match_the_recorded_baseline`) fails
-identically with the fast lane disabled (`OD_NO_FAST_FP=1`): the recorded
-baseline is from `d3da9c5` (2026-12-05) and the committed MMX/SSE/IRETQ helper
-work since then changed the CPL0 set. Regenerating the baseline is a separate
-slice.
+identically when the fast lane is bypassed (checked by temporarily routing
+`arith_lane32` to the model path: the differing groups and the encodings counts
+do not change): the recorded baseline is from `d3da9c5` (2026-12-05) and the
+committed MMX/SSE/IRETQ helper work since then changed the CPL0 set.
+Regenerating the baseline is a separate slice.
