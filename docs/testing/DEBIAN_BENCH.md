@@ -143,6 +143,9 @@ vCPU остаётся следующим шагом (приоритет nice −
 загрузке ядра. Топ общих форм: PSHUFB в ядре, REP STOSB, FS-сегментные операции с памятью,
 CRC32. Сырой профиль — [reports/data/geekbench-turbo-profile-20261209](../reports/data/geekbench-turbo-profile-20261209/budget150e9-stderr.txt),
 план внесения в Turbo по этому профилю — [TURBO_GEEKBENCH](../plans/TURBO_GEEKBENCH.md).
+После выполнения срезов T2–T5/T7/T8 того плана тот же прогон дал 6 196 117 общих шагов
+против 11 924 356 (−48 %), время после slow exits 2.4 % против 5.2 %
+(`after-t2t5t7t8-*` в том же каталоге доказательств).
 
 | Прогон | Итог |
 |---|---|
