@@ -871,6 +871,29 @@ pub fn fcvtns4s(rd: u32, rn: u32) -> u32 {
     0x4E21_A800 | (rn << 5) | rd
 }
 
+/// `TBL Vd.16B, {Vn.16B}, Vm.16B`: byte `i` of the result is byte `Vm[i]` of `Vn`, or zero
+/// when that index is 16 or more.
+pub fn tbl16b(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E00_0000 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `MOVI Vd.16B, #0x0F`: every byte is 15 (the low-nibble mask of the PSHUFB index transform).
+pub fn movi0f16b(rd: u32) -> u32 {
+    0x4F00_E5E0 | rd
+}
+
+/// `USHR Vd.16B, Vn.16B, #shift` (1..=8).
+pub fn ushr16b(rd: u32, rn: u32, shift: u32) -> u32 {
+    debug_assert!((1..=8).contains(&shift));
+    0x6F00_0400 | ((16 - shift) << 16) | (rn << 5) | rd
+}
+
+/// `SHL Vd.16B, Vn.16B, #shift` (0..=7).
+pub fn shl16b(rd: u32, rn: u32, shift: u32) -> u32 {
+    debug_assert!(shift < 8);
+    0x4F00_5400 | ((8 + shift) << 16) | (rn << 5) | rd
+}
+
 /// `FCMP Sd, Sn, Sm` (scalar compare into the FPSR NZCV bits). No template emits it yet: the
 /// words are pinned here for the COMI/UCOMI slice (S2b of the Turbo SSE plan).
 pub fn fcmp_s(rn: u32, rm: u32) -> u32 {
@@ -3769,6 +3792,10 @@ mod tests {
                     fcvtns4s(0, 1),
                     fcmp_s(0, 1),
                     fcmp_d(0, 1),
+                    tbl16b(0, 3, 2),
+                    movi0f16b(3),
+                    ushr16b(3, 1, 7),
+                    shl16b(3, 3, 4),
                 ],
                 ..Asm::new()
             },
@@ -3834,6 +3861,10 @@ mod tests {
                 (0x4e21_a820, "fcvtns v0.4s, v1.4s"),
                 (0x1e21_2000, "fcmp s0, s1"),
                 (0x1e61_2000, "fcmp d0, d1"),
+                (0x4e02_0060, "tbl v0.16b, { v3.16b }, v2.16b"),
+                (0x4f00_e5e3, "movi v3.16b, #0xf"),
+                (0x6f09_0423, "ushr v3.16b, v1.16b, #7"),
+                (0x4f0c_5463, "shl v3.16b, v3.16b, #4"),
             ],
         );
     }

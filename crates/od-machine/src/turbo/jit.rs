@@ -9,7 +9,7 @@ use od_isa::Register;
 use od_isa::long_decode::{
     self, AddressBase, ArithmeticKind, ConditionCode, Instruction, LogicKind, MemoryOperand,
     OpcodeMap, Operand, Operation, Prefixes, ShiftKind, Sse3Source, Sse41Kind, Sse41Operand,
-    SseFpArithKind, SseFpMiscKind, SseFpShape, SseLogicPermuteKind,
+    SseFpArithKind, SseFpMiscKind, SseFpShape, SseLogicPermuteKind, Ssse3IntKind,
 };
 use od_isa::memory::{AccessContext, GuestMemory, MemoryError};
 use od_isa::sse2_int::Sse2IntKind;
@@ -1164,6 +1164,9 @@ enum SseForm {
     /// REG-PIN stage 4: PEXTRW r32, xmm, imm8 (SDM Vol. 2B "PEXTRW"): word `lane` of XMM `src`
     /// zero-extended into the 64-bit register.
     ExtractWord { dst: Register, src: u8, lane: u8 },
+    /// PSHUFB XMM `dst`, source: byte `i` of `dst` becomes byte `src[i] & 0x0F` of the old
+    /// `dst`, or zero where `src[i]` has its high bit set (one `TBL` after the index transform).
+    Pshufb { dst: u8, src: Sse3Source },
     /// The SSE floating-point ADD/SUB/MUL/MIN/MAX/SQRT in `shape`: XMM `dst` := XMM `dst`
     /// `kind` source (SQRT: the square root of the source alone). One NEON instruction (MIN/MAX
     /// with the equal-operand select) when MXCSR is a configuration the host FP unit mirrors
@@ -1960,6 +1963,24 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             }
             Some(SseForm::FpCvt {
                 kind,
+                dst: destination,
+                src: source,
+            })
+        }
+        // SSSE3 PSHUFB (the kernel's hottest general-step form in the Geekbench profile): one
+        // TBL after masking the index bytes (see the emitter). The other SSSE3 forms stay general.
+        Operation::Ssse3Int {
+            kind: Ssse3IntKind::Pshufb,
+            destination,
+            source,
+            ..
+        } => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::Pshufb {
                 dst: destination,
                 src: source,
             })
@@ -4514,6 +4535,32 @@ impl<'e> Ctx<'e> {
                 let offset = at(src) as u32 + 2 * u32::from(lane);
                 self.asm.emit(a64::ldr_imm(2, T0, 16, offset));
                 self.store_gpr64(T0, dst);
+            }
+            SseForm::Pshufb { dst, src } => {
+                // v1 the index source, v0 the table (the destination), v2 the transformed
+                // index: `(src & 0x0F) | ((src >> 7) << 4)` per byte, so a set high bit makes
+                // the index 16..31 and TBL yields zero, exactly PSHUFB's rule (indices
+                // 16..127 wrap by & 0x0F instead of zeroing, which TBL alone would not do).
+                match src {
+                    Sse3Source::Register(src) => self.asm.emit(a64::ldr_q(1, 16, at(src) as u32)),
+                    Sse3Source::Memory(mem) => {
+                        self.m128_source(&mem);
+                        self.asm.emit(a64::ldr_q(1, 13, 0));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                    }
+                }
+                let asm = &mut self.asm;
+                asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+                asm.emit(a64::movi0f16b(4));
+                asm.emit(a64::vand(2, 1, 4));
+                asm.emit(a64::ushr16b(3, 1, 7));
+                asm.emit(a64::shl16b(3, 3, 4));
+                asm.emit(a64::vorr(2, 2, 3));
+                asm.emit(a64::vorr(3, 0, 0));
+                asm.emit(a64::tbl16b(0, 3, 2));
+                asm.emit(a64::str_q(0, 16, at(dst) as u32));
             }
             SseForm::FpArith {
                 kind,

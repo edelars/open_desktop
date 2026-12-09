@@ -4341,6 +4341,18 @@ fn sse_cvt(asm: &mut Asm, rng: &mut Rng, v: u64) {
     asm.enc(prefix, false, false, &[0x0F, opcode], dst, rm, &[]);
 }
 
+/// SSSE3 PSHUFB (`66 0F 38 00 /r`) with an XMM register source (even `v`) or a 16-byte aligned
+/// memory source (odd `v`).
+fn sse_pshufb(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, rng.below(16) as u8);
+    let rm = if v % 2 == 1 {
+        mem128(rng, true)
+    } else {
+        Rm::R(src)
+    };
+    asm.enc(&[0x66], false, false, &[0x0F, 0x38, 0x00], dst, rm, &[]);
+}
+
 /// S7-32 J1a: an 8- or 4-byte operand of the scalar and half moves: `[rax]` (RAX loaded before
 /// it), `[rbp - 24]`, RIP-relative (the forms the profile decoder of MOVSD/MOVSS returns) or the
 /// operands of [`mem`] (around RBX and RBP, sometimes crossing a page).
@@ -5096,6 +5108,12 @@ const TEMPLATES: &[Template] = &[
         variants: 14,
         jit: yes,
         emit: sse_cvt,
+    },
+    Template {
+        name: "sse_pshufb",
+        variants: 2,
+        jit: yes,
+        emit: sse_pshufb,
     },
     // S7-32 J1a: the SSE moves of halves, scalars and general registers, the shifts by an
     // immediate, MOVNTDQA and PREFETCHW.
@@ -6666,6 +6684,39 @@ fn sse_cvt_directed_cases_match_the_general_step() {
 #[test]
 fn sse_cvt_conversions_match_the_general_step() {
     check_templates_except(&["sse_cvt"], 24, &["sse_cvt 2"]);
+}
+
+/// SSSE3 PSHUFB against the general step: the index transform (high bit zeroes the byte,
+/// values 16..127 wrap by the low nibble) on directed indices, and the random register/memory
+/// forms. (TURBO_GEEKBENCH T2: the kernel's hottest general-step form.)
+#[test]
+fn sse_pshufb_matches_the_general_step() {
+    check_templates(&["sse_pshufb"], 24);
+    check_templates_at_order(&["sse_pshufb"], 8, &[], false, super::MemoryOrder::Tso);
+    // pshufb xmm0, xmm1: table 0x10..0x1f, indices covering wrap and zero.
+    let table: [u8; 16] = core::array::from_fn(|i| 0x10 + i as u8);
+    let indices: [u8; 16] = [
+        0x80, 0xff, 16, 127, 0, 1, 0x8f, 0x70, 0x1f, 0x20, 0x0f, 0x81, 15, 31, 32, 200,
+    ];
+    directed_fp_case(
+        "pshufb indices",
+        83,
+        &[0x66, 0x0f, 0x38, 0x00, 0xc1],
+        table,
+        indices,
+        0x1f80,
+        true,
+    );
+    // pshufb xmm0, xmm0 (destination is its own index source).
+    directed_fp_case(
+        "pshufb self",
+        85,
+        &[0x66, 0x0f, 0x38, 0x00, 0xc0],
+        indices,
+        [0; 16],
+        0x1f80,
+        true,
+    );
 }
 
 /// REG-PIN stage 4: the packed integer forms with a NEON template (register and aligned memory
