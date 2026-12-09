@@ -58,7 +58,7 @@ pub(crate) struct FpOutcome {
 }
 
 /// One element's exact outcome before the MXCSR policy is applied.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Lane {
     bits: u64,
     /// IE, DE and ZE bits detected before the computation.
@@ -80,9 +80,386 @@ pub(crate) const fn rounding_mode(mxcsr: u32) -> RationalRoundingMode {
     }
 }
 
+/// Decoded finite binary32 operand of the fast lane: a 24-bit significand `A` with the value
+/// `A · 2^(e − 23)`, `A ∈ [2^23, 2^24)` for a normal and `A ∈ (0, 2^23)` for a subnormal.
+#[derive(Clone, Copy)]
+struct FastFinite {
+    sign: bool,
+    /// The 24-bit significand: the implicit bit included for a normal, the raw fraction of a subnormal.
+    significand: u32,
+    /// The binary exponent of the value `significand · 2^(e − 23)`: `raw_exp − 127` for a normal
+    /// (the raw biased exponent minus the bias), `−126` for a subnormal.
+    e: i32,
+}
+
+impl FastFinite {
+    fn decode(raw: u32) -> Option<Self> {
+        let sign = raw >> 31 != 0;
+        let biased = (raw >> 23) & 0xff;
+        let fraction = raw & 0x007f_ffff;
+        match biased {
+            0xff => None, // Infinity or NaN: the model path handles the class rules.
+            0 => {
+                if fraction == 0 {
+                    Some(Self {
+                        sign,
+                        significand: 0,
+                        e: -126,
+                    })
+                } else {
+                    Some(Self {
+                        sign,
+                        significand: fraction,
+                        e: -126,
+                    })
+                }
+            }
+            biased => Some(Self {
+                sign,
+                significand: fraction | 0x0080_0000,
+                e: i32::try_from(biased).expect("biased exponent fits i32") - 127,
+            }),
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.significand == 0
+    }
+}
+
+/// The exact fast lane of binary32 `Add`, `Sub` and `Mul` under the default MXCSR policy: rounding to
+/// nearest ties even, DAZ clear and finite operands. It reproduces [`Binary32`]`::add_raw_result` and
+/// siblings bit for bit with integer arithmetic alone; the motivation is the interpreter samples of
+/// the Debian Geekbench run (2026-12-09, see docs/reports/S2_37_SSE_FP_FAST_LANE.md): the generic
+/// model pipeline dominated the retired time of FP-heavy guests. Everything else (`Div`, `Sqrt`,
+/// `Min`, `Max`, other rounding modes, DAZ, non-finite operands) returns `None` and the model path
+/// runs.
+///
+/// The exact result of two binary32 values is representable in u64 arithmetic: an aligned sum has at
+/// most 25 significant bits and a product at most 48. The flags follow `round_pack_quotient_bits`:
+/// `unbounded_inexact` is the 24-bit precision rounding, the bounded `inexact` of a tiny result comes
+/// from the denormal re-round of the exact value (tracked here as the exact numerator `m_num` of
+/// `value · 2^149 = m_num / 2^m_den`), and the tie cases round to even.
+fn arith_lane32_fast(kind: SseFpArithKind, lhs: u32, rhs: u32, mxcsr: u32) -> Option<Lane> {
+    if !matches!(
+        kind,
+        SseFpArithKind::Add | SseFpArithKind::Sub | SseFpArithKind::Mul
+    ) {
+        return None;
+    }
+    if rounding_mode(mxcsr) != RationalRoundingMode::NearestTiesEven || mxcsr & MXCSR_DAZ != 0 {
+        return None;
+    }
+    let left = FastFinite::decode(lhs)?;
+    let right = FastFinite::decode(rhs)?;
+    // Finite operands cannot be invalid or divide by zero; the denormal-operand flag is the one
+    // pre-computation condition of these forms.
+    let denormal_operand = left.significand != 0 && left.significand < 0x0080_0000
+        || right.significand != 0 && right.significand < 0x0080_0000;
+    let pre = if denormal_operand { MXCSR_DE } else { 0 };
+
+    // The exact magnitude as `magnitude · 2^(e − 23)` with the sign of the result, plus the exact
+    // numerator of `value · 2^149 = m_num / 2^m_den` for the denormal re-round of a tiny result.
+    let (sign, e, magnitude, exact, m) = match kind {
+        SseFpArithKind::Mul => {
+            if left.is_zero() || right.is_zero() {
+                // A product zero: the signed zero of the XOR sign.
+                return Some(Lane {
+                    bits: u64::from(u32::from(left.sign ^ right.sign) << 31),
+                    pre,
+                    overflow: false,
+                    inexact: false,
+                    unbounded_inexact: false,
+                    tiny: false,
+                });
+            }
+            let magnitude = u64::from(left.significand) * u64::from(right.significand);
+            // `value · 2^149 = magnitude · 2^(ea + eb + 103)`.
+            let m = (u128::from(magnitude), -(left.e + right.e + 103));
+            (
+                left.sign ^ right.sign,
+                left.e + right.e - 23,
+                magnitude,
+                true,
+                m,
+            )
+        }
+        _ => {
+            if left.is_zero() && right.is_zero() {
+                // A zero result: Add keeps the common sign, Sub negates the right operand first.
+                let sign = if kind == SseFpArithKind::Sub {
+                    left.sign & !right.sign
+                } else {
+                    left.sign & right.sign
+                };
+                return Some(Lane {
+                    bits: u64::from(u32::from(sign) << 31),
+                    pre,
+                    overflow: false,
+                    inexact: false,
+                    unbounded_inexact: false,
+                    tiny: false,
+                });
+            }
+            if left.is_zero() {
+                // 0 ± x: the right operand with its sign (Sub negates it).
+                let sign = if kind == SseFpArithKind::Sub {
+                    !right.sign
+                } else {
+                    right.sign
+                };
+                return Some(finish_fast_lane_single(
+                    sign,
+                    right.significand,
+                    right.e,
+                    pre,
+                ));
+            }
+            if right.is_zero() {
+                // x ± 0 is x.
+                return Some(finish_fast_lane_single(
+                    left.sign,
+                    left.significand,
+                    left.e,
+                    pre,
+                ));
+            }
+            // Both operands are nonzero; `right` carries the Sub negation in its effective sign.
+            let right_sign = right.sign ^ (kind == SseFpArithKind::Sub);
+            let (large, small, large_sign, small_sign) = if left.e >= right.e {
+                (left, right, left.sign, right_sign)
+            } else {
+                (right, left, right_sign, left.sign)
+            };
+            let gap = large.e - small.e;
+            if gap >= 25 {
+                // The small operand is below half an ulp of the large one (`B · 2^−gap < 2^24·2^−25`),
+                // so the RN result is the large significand itself, inexact unless the small one is
+                // zero; the tie and the carry are impossible. A large operand with a 24-bit
+                // significand is a normal, so the result is never tiny and the denormal re-round of
+                // this path never runs.
+                let exact = small.is_zero();
+                // `value · 2^149 = large.significand · 2^(large.e + 126)`; the result is never tiny
+                // here (a normal large operand keeps the value at or above the minimum normal), so
+                // the numerator is not read.
+                let m = (u128::from(large.significand), -(large.e + 126));
+                return Some(finish_fast_lane_magnitude(
+                    large_sign,
+                    large.e,
+                    u64::from(large.significand),
+                    exact,
+                    pre,
+                    m,
+                ));
+            }
+            // The aligned sum is exact in one i64 (`A << gap ≤ 2^48`): the large operand shifts up
+            // to the small exponent.
+            let sum = (i64::from(large.significand) << gap) * if large_sign { -1 } else { 1 }
+                + i64::from(small.significand) * if small_sign { -1 } else { 1 };
+            if sum == 0 {
+                // Exact cancellation: +0 in RN (the model: `mode == TowardNegative`).
+                return Some(Lane {
+                    bits: 0,
+                    pre,
+                    overflow: false,
+                    inexact: false,
+                    unbounded_inexact: false,
+                    tiny: false,
+                });
+            }
+            let sign = sum < 0;
+            let magnitude = sum.unsigned_abs();
+            // `value · 2^149 = magnitude · 2^(small.e + 126)`.
+            let m = (u128::from(magnitude), -(small.e + 126));
+            (sign, small.e, magnitude, true, m)
+        }
+    };
+    debug_assert!(magnitude != 0);
+    Some(finish_fast_lane_magnitude(
+        sign, e, magnitude, exact, pre, m,
+    ))
+}
+
+/// The [`Lane`] of a result whose exact value is one decoded operand (`x ± 0`, `0 ± x`): the
+/// significand and the exponent of `significand · 2^(e − 23)` directly.
+fn finish_fast_lane_single(sign: bool, significand: u32, e: i32, pre: u32) -> Lane {
+    debug_assert!(significand != 0);
+    // `value · 2^149 = significand · 2^(e + 126)`, the shift in `[0, 253]`; only a tiny result
+    // (shift ≤ 22, the value below the minimum normal) reads the numerator.
+    let shift = e + 126;
+    debug_assert!(shift >= 0, "e {e}");
+    let m = (u128::from(significand), -shift);
+    let (r, e_result) = if significand < 1 << 23 {
+        // Normalize the u32 significand to `[2^23, 2^24)`: the shift is its leading zeros minus 8.
+        let shift = u32::from(significand.leading_zeros()) - 8;
+        (
+            u64::from(significand) << shift,
+            e - i32::try_from(shift).expect("shift fits i32"),
+        )
+    } else {
+        (u64::from(significand), e)
+    };
+    finish_fast_lane_at(sign, e_result, r, false, pre, m)
+}
+
+/// The [`Lane`] of a result with the exact magnitude `magnitude · 2^(e − 23)` (an add/sub of two
+/// nonzero operands or a product). `exact` says the magnitude is the whole exact value; the
+/// large-gap add/sub (a tiny operand below half an ulp) passes `false` — the magnitude is then the
+/// large operand, the true value is `magnitude ± tiny` below half an ulp of it, the 24-bit rounding
+/// lands on the magnitude and is inexact, and the result is never tiny (a normal large operand
+/// keeps the value at or above the minimum normal), so `m_num`/`m_den` stay unused.
+fn finish_fast_lane_magnitude(
+    sign: bool,
+    e: i32,
+    magnitude: u64,
+    exact: bool,
+    pre: u32,
+    m: (u128, i32),
+) -> Lane {
+    debug_assert!(magnitude != 0);
+    // Round to 24 significant bits. Only an exact magnitude can drop bits: the dropped-operand
+    // magnitude of the large-gap add/sub has at most 24.
+    let significant_bits = 64 - u32::from(magnitude.leading_zeros());
+    let (r, e_result, inexact_precision) = if significant_bits > 24 {
+        debug_assert!(exact, "a dropped-operand magnitude has at most 24 bits");
+        let drop = significant_bits - 24;
+        let dropped = magnitude & ((1 << drop) - 1);
+        let mut r = magnitude >> drop;
+        if dropped > (1 << (drop - 1)) || (dropped == (1 << (drop - 1)) && r & 1 == 1) {
+            r += 1;
+        }
+        let inexact = dropped != 0;
+        if r == 1 << 24 {
+            r >>= 1;
+            return finish_fast_lane_at(
+                sign,
+                e + i32::try_from(drop).expect("drop fits i32") + 1,
+                r,
+                inexact,
+                pre,
+                m,
+            );
+        }
+        (r, e + i32::try_from(drop).expect("drop fits i32"), inexact)
+    } else {
+        (magnitude, e, !exact)
+    };
+    finish_fast_lane_at(sign, e_result, r, inexact_precision, pre, m)
+}
+
+/// The [`Lane`] from the rounded significand `r` and the exact numerator `m_num / 2^m_den` of
+/// `value · 2^149` (`r · 2^(e_result − 23)` equals the rounded value; the normalization of a
+/// subnormal operand's magnitude is exact).
+fn finish_fast_lane_at(
+    sign: bool,
+    e_result: i32,
+    r: u64,
+    inexact_precision: bool,
+    pre: u32,
+    m: (u128, i32),
+) -> Lane {
+    let sign_bits = u64::from(u32::from(sign)) << 31;
+    debug_assert!(r != 0, "r = {r}");
+    // Normalize to `[2^23, 2^24)` so `e_result` is the binary exponent of the value. The shift is
+    // exact and keeps `r · 2^(e_result − 23)`; a magnitude below `2^23` is a subnormal operand's.
+    let (r, e_result) = if r < 1 << 23 {
+        let shift = 23 - (63 - u32::from(r.leading_zeros()));
+        (
+            r << shift,
+            e_result - i32::try_from(shift).expect("shift fits i32"),
+        )
+    } else {
+        (r, e_result)
+    };
+    if e_result > 127 {
+        // Overflow (round-to-nearest delivers infinity); the bounded result is always inexact.
+        // Only an exact magnitude reaches here: the dropped-operand magnitude of a large-gap
+        // add/sub belongs to the large operand, whose exponent is in range.
+        return Lane {
+            bits: sign_bits | 0x7f80_0000,
+            pre,
+            overflow: true,
+            inexact: true,
+            unbounded_inexact: inexact_precision,
+            tiny: false,
+        };
+    }
+    if e_result < -126 {
+        // Tiny: the delivered result is the denormal re-round of the exact value, `m_num / 2^m_den`
+        // on the grid `m · 2^−149`, rounded to nearest ties even. A tiny result never comes from
+        // the large-gap path, so the numerator is the whole exact value.
+        let (m_num, m_den) = m;
+        debug_assert!(m_num != 0, "a tiny result has a nonzero exact value");
+        // The exact value on the denormal grid is `m_num · 2^(−m_den)`; `m_den ≥ 1` for a tiny
+        // result (the exact value is below the minimum normal), so the integer part is a right
+        // shift. A denominator of 49 or more drops the whole numerator below the first half-ulp.
+        let (m, inexact) = if m_den >= 49 {
+            (0u64, m_num != 0)
+        } else if m_den <= 0 {
+            // The exact value is a whole grid point (an operand passed through, or a product on
+            // the grid): no rounding. The invariant: only the single-operand path reaches here,
+            // with `m_den = −(e + 126) ≥ −22` for a tiny result (the value below the minimum
+            // normal), so the shift is bounded well below the numerator width.
+            let shift = u32::try_from(-m_den).expect("the shift fits u32");
+            debug_assert!(
+                shift <= 64,
+                "the numerator shift of a tiny result is {shift}"
+            );
+            let value = m_num << shift;
+            (
+                u64::try_from(value).expect("a tiny result is below 2^23"),
+                false,
+            )
+        } else {
+            let dropped = m_num & ((1u128 << m_den) - 1);
+            let mut m = (m_num >> m_den) as u64;
+            let halfway = 1u128 << (m_den - 1);
+            if dropped > halfway || (dropped == halfway && m & 1 == 1) {
+                m += 1;
+            }
+            (m, dropped != 0)
+        };
+        let bits = if m >= 1 << 23 {
+            // The re-round reaches the minimum normal.
+            sign_bits | (1 << 23)
+        } else {
+            sign_bits | m
+        };
+        return Lane {
+            bits,
+            pre,
+            overflow: false,
+            inexact,
+            unbounded_inexact: inexact_precision,
+            tiny: true,
+        };
+    }
+    let biased = u64::try_from(i64::from(e_result) + 127).expect("e_result in the biased range");
+    debug_assert!((1 << 23..1 << 24).contains(&r), "r = {r}");
+    Lane {
+        bits: sign_bits | (biased << 23) | (r & 0x007f_ffff),
+        pre,
+        overflow: false,
+        inexact: inexact_precision,
+        unbounded_inexact: inexact_precision,
+        tiny: false,
+    }
+}
+
+/// The 64-bit lanes have no fast path: an aligned sum needs 54 bits and a product 106, past one `u64`.
+fn no_fast_lane64(_kind: SseFpArithKind, _lhs: u64, _rhs: u64, _mxcsr: u32) -> Option<Lane> {
+    None
+}
+
 macro_rules! arith_lane {
-    ($name:ident, $float:ident, $bits:ty, $sign:expr) => {
+    ($name:ident, $slow:ident, $float:ident, $bits:ty, $sign:expr, $fast:ident) => {
         fn $name(kind: SseFpArithKind, lhs: $bits, rhs: $bits, mxcsr: u32) -> Lane {
+            if let Some(lane) = $fast(kind, lhs, rhs, mxcsr) {
+                return lane;
+            }
+            $slow(kind, lhs, rhs, mxcsr)
+        }
+        fn $slow(kind: SseFpArithKind, lhs: $bits, rhs: $bits, mxcsr: u32) -> Lane {
             let mode = rounding_mode(mxcsr);
             // DAZ: a denormal source is a zero of the same sign before anything else happens.
             let source = |bits: $bits| {
@@ -234,8 +611,22 @@ fn settle(lane: &Lane, masks: u32, mxcsr: u32, sign: u64) -> Settled {
     }
 }
 
-arith_lane!(arith_lane32, Binary32, u32, 1 << 31);
-arith_lane!(arith_lane64, Binary64, u64, 1 << 63);
+arith_lane!(
+    arith_lane32,
+    arith_lane32_slow,
+    Binary32,
+    u32,
+    1 << 31,
+    arith_lane32_fast
+);
+arith_lane!(
+    arith_lane64,
+    arith_lane64_slow,
+    Binary64,
+    u64,
+    1 << 63,
+    no_fast_lane64
+);
 
 /// Executes `kind` on `destination` (first source) and `source` (second source) under `mxcsr`.
 ///
@@ -1207,5 +1598,238 @@ pub(crate) fn dot_product(
         result: if fault { destination } else { result },
         flags,
         fault,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary_float::{Binary32, BinaryClass, RationalRoundingMode};
+
+    /// Rebuilds the lane the model path produces (the body of `arith_lane32_slow` without the
+    /// fast shortcut) for the differential comparison.
+    /// The differential oracle is the generated model path itself (`arith_lane32_slow`): the fast
+    /// shortcut must reproduce it bit for bit, and the S2-37/S2-38 suites pin the model path against
+    /// the recorded reference data. The fast shortcut refuses `Div`, `Sqrt`, `Min`, `Max`, other
+    /// rounding modes, DAZ and non-finite operands, so for them the comparison is the model path
+    /// against itself by construction.
+    fn assert_lane(kind: SseFpArithKind, lhs: u32, rhs: u32, mxcsr: u32) {
+        let fast = arith_lane32(kind, lhs, rhs, mxcsr);
+        let model = arith_lane32_slow(kind, lhs, rhs, mxcsr);
+        assert_eq!(
+            fast, model,
+            "{kind:?} {lhs:#010x} {rhs:#010x} mxcsr {mxcsr:#010x}"
+        );
+    }
+
+    #[test]
+    fn fast_lane32_matches_the_model_on_boundary_operands() {
+        let boundaries: &[u32] = &[
+            0x0000_0000,
+            0x8000_0000,
+            0x0000_0001,
+            0x8000_0001,
+            0x0000_0002,
+            0x0000_0003,
+            0x007f_ffff,
+            0x807f_ffff,
+            0x0080_0000,
+            0x8080_0000,
+            0x0080_0001,
+            0x00ff_ffff,
+            0x3f00_0000,
+            0x3f80_0000,
+            0xbf80_0000,
+            0x4000_0000,
+            0x0040_0000,
+            0x7f00_0000,
+            0xff00_0000,
+            0x7f7f_fffe,
+            0x7f7f_ffff,
+            0xff7f_ffff,
+            0x7e80_0000,
+            0x7f80_0000,
+        ];
+        for kind in [
+            SseFpArithKind::Add,
+            SseFpArithKind::Sub,
+            SseFpArithKind::Mul,
+        ] {
+            for &a in boundaries {
+                for &b in boundaries {
+                    assert_lane(kind, a, b, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_lane32_matches_the_model_on_random_finite_operands() {
+        // A deterministic LCG over the whole bit space, finite operands only.
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut next = |mask: u32| -> u32 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32 & mask
+        };
+        let mut checked = 0;
+        while checked < 60_000 {
+            let a = next(!0);
+            let b = next(!0);
+            let fa = f32::from_bits(a);
+            let fb = f32::from_bits(b);
+            if !fa.is_finite() || !fb.is_finite() {
+                continue;
+            }
+            for kind in [
+                SseFpArithKind::Add,
+                SseFpArithKind::Sub,
+                SseFpArithKind::Mul,
+            ] {
+                assert_lane(kind, a, b, 0);
+            }
+            checked += 1;
+        }
+    }
+
+    #[test]
+    fn fast_lane32_bails_on_other_policies_and_keeps_the_model_result() {
+        // Rounding modes other than RN and DAZ route to the model path; the lane is the model's.
+        for mxcsr in [1 << 13, 2 << 13, 3 << 13, MXCSR_DAZ, MXCSR_DAZ | (3 << 13)] {
+            for kind in [
+                SseFpArithKind::Add,
+                SseFpArithKind::Sub,
+                SseFpArithKind::Mul,
+            ] {
+                assert!(arith_lane32_fast(kind, 0x3f80_0000, 0x7f7f_ffff, mxcsr).is_none());
+                assert_lane(kind, 0x3f80_0000, 0x7f7f_ffff, mxcsr);
+            }
+        }
+        // Non-finite operands route to the model path.
+        for pair in [
+            (0x7f80_0000u32, 0x3f80_0000u32),
+            (0x7fc0_0000u32, 0x0000_0000u32),
+        ] {
+            for kind in [
+                SseFpArithKind::Add,
+                SseFpArithKind::Sub,
+                SseFpArithKind::Mul,
+            ] {
+                assert!(arith_lane32_fast(kind, pair.0, pair.1, 0).is_none());
+            }
+        }
+        // Div, Sqrt, Min and Max always take the model path.
+        for kind in [
+            SseFpArithKind::Div,
+            SseFpArithKind::Sqrt,
+            SseFpArithKind::Min,
+            SseFpArithKind::Max,
+        ] {
+            assert!(arith_lane32_fast(kind, 0x3f80_0000, 0x4000_0000, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn fast_lane32_matches_the_model_on_random_non_default_policies() {
+        let mut state = 0x4528_21e6_38d0_1377u64;
+        let mut next = |mask: u32| -> u32 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as u32 & mask
+        };
+        for _ in 0..8_000 {
+            let a = next(!0);
+            let b = next(!0);
+            let (fa, fb) = (f32::from_bits(a), f32::from_bits(b));
+            if !fa.is_finite() || !fb.is_finite() {
+                continue;
+            }
+            let mxcsr = next(0x3ff); // flags 0..5, DAZ and the rounding modes, masks clear.
+            for kind in [
+                SseFpArithKind::Add,
+                SseFpArithKind::Sub,
+                SseFpArithKind::Mul,
+            ] {
+                assert_lane(kind, a, b, mxcsr);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_lane32_rn_policy_and_daz_gate_the_shortcut() {
+        // The shortcut runs only under RN with DAZ clear and finite operands.
+        assert!(arith_lane32_fast(SseFpArithKind::Add, 0x3f80_0000, 0x4000_0000, 0).is_some());
+        assert!(
+            arith_lane32_fast(SseFpArithKind::Add, 0x3f80_0000, 0x4000_0000, 1 << 13).is_none(),
+            "RC = toward negative"
+        );
+        assert!(
+            arith_lane32_fast(SseFpArithKind::Add, 0x3f80_0000, 0x4000_0000, MXCSR_DAZ).is_none(),
+            "DAZ set"
+        );
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// The lane-level measurement of the fast shortcut against the model path (ignored by default;
+    /// run with `cargo test --release -p od-isa --lib bench -- --ignored --nocapture`). Rotates a
+    /// fixed operand set through `Add`/`Sub`/`Mul` and prints the nanoseconds per call of each path.
+    #[test]
+    #[ignore]
+    fn bench_fast_lane32_against_the_model_path() {
+        let operands: [u32; 16] = [
+            0x3f80_0000,
+            0xbf80_0000,
+            0x4000_0000,
+            0x0080_0001,
+            0x7f7f_ffff,
+            0x0057_4ca4,
+            0x0039_2e0e,
+            0x7f00_0000,
+            0x0000_0003,
+            0x3f00_0000,
+            0x4049_0fdb,
+            0x3e80_0000,
+            0x4b00_0000,
+            0x3583_7d00,
+            0x3fc0_0000,
+            0x3727_6aa8,
+        ];
+        let kinds = [
+            SseFpArithKind::Add,
+            SseFpArithKind::Sub,
+            SseFpArithKind::Mul,
+        ];
+        let mut sink = 0u64;
+        for (name, run) in [("fast", 0u8), ("slow", 1u8)] {
+            let began = std::time::Instant::now();
+            let mut iterations = 0u64;
+            while began.elapsed() < std::time::Duration::from_secs(2) {
+                for &a in &operands {
+                    for &b in &operands {
+                        for &kind in &kinds {
+                            let lane = if run == 0 {
+                                arith_lane32_fast(kind, a, b, 0)
+                                    .map_or_else(|| arith_lane32_slow(kind, a, b, 0), |lane| lane)
+                            } else {
+                                arith_lane32_slow(kind, a, b, 0)
+                            };
+                            sink = sink.wrapping_add(lane.bits);
+                            iterations += 1;
+                        }
+                    }
+                }
+            }
+            let elapsed = began.elapsed();
+            eprintln!(
+                "BENCH {name}: {iterations} lanes in {elapsed:.3?} = {:.1} ns/lane (sink {sink})",
+                elapsed.as_nanos() as f64 / f64::from(iterations as u32)
+            );
+        }
     }
 }

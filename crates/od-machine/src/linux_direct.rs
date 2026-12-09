@@ -2296,7 +2296,10 @@ impl FirmwareUnifiedExecutor {
         let set = self
             .profile
             .bind(&self.cpu, &self.pci, |_| {})
-            .with_cr8_tpr(&self.cr8);
+            .with_cr8_tpr(&self.cr8)
+            // ISSUE-837: the persistent executor runs on the firmware board; the conf1 ports
+            // are the board's device (see `run_firmware_unified_guest_inner`), not the cell.
+            .route_pci_config_through_port_io();
         let result =
             self.board
                 .run_linux_boot_cpl0_set(budget, &set, false, self.fetch_cache, true);
@@ -2766,9 +2769,16 @@ fn run_firmware_unified_guest_inner(
             irq: observations.irq,
         })
     } else {
+        // ISSUE-837: the unified guest runs on the firmware board, whose bus binds the PCI
+        // configuration device (ECAM MMIO + conf1 PIO, one function table). Route the
+        // `pci_config` member through the port view so conf1 (`OUT DX, EAX` / `IN EAX, DX`) and
+        // the CFC data reads reach the device: a guest that enumerates through conf1 (the
+        // Debian kernel of the bench, `raw_pci_read` prefers type 1 for `reg < 256`) otherwise
+        // reads the fresh address cell and finds every function absent. The address cell stays
+        // the seed/write-back of the run (the routed member ignores it).
         board.run_linux_boot_cpl0_set_with_quantum_hook(
             instruction_budget,
-            &set,
+            &set.route_pci_config_through_port_io(),
             false,
             members.fetch_cache,
             true,

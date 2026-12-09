@@ -12840,7 +12840,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     size = OperandSize::Qword;
                     let notrack_register = matches!(
                         (&prefix_bytes[..prefix_count], modrm),
-                        ([0x3e], 0xe0 | 0xe2) | ([0x3e, 0x41], 0xe2)
+                        // ISSUE-839 follow-up: the Debian kernel's indirect thunks also use
+                        // `3E FF E1` (`NOTRACK JMP rcx`), beside the Ubuntu stub's `E0`/`E2`.
+                        ([0x3e], 0xe0 | 0xe1 | 0xe2) | ([0x3e, 0x41], 0xe2)
                     );
                     if prefixes.group1.is_some()
                         || matches!(prefixes.segment, Some(0x64 | 0x65))

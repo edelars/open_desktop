@@ -148,6 +148,7 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
         "--nvme-pci",
         "--nvram-in", str(seed), "--nvram-out", str(out_dir / "nvram.out"),
         "--com1-out", str(com1),
+        *(["--com1-live", str(out_dir / "com1-live.txt")] if args.com1_live else []),
         "--budget", str(budget), "--ram-mib", str(args.ram_mib),
         "--cpu-loop", "unified", "--guest", "windows",
         # The Debian kernel reads MSRs the virtual CPU does not model and handles the
@@ -247,6 +248,11 @@ def main(argv: list[str] | None = None) -> int:
         "--turbo-stats",
         action="store_true",
         help="linux-direct only: print the Turbo statistics of every vCPU to stderr",
+    )
+    parser.add_argument(
+        "--com1-live",
+        action="store_true",
+        help="firmware path: stream COM1 into com1-live.txt while the guest runs (watch progress)",
     )
     parser.add_argument(
         "--no-turbo",

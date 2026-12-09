@@ -43,7 +43,16 @@
 //! | `66 35` / `66 3d imm32`  | `XOR` / `CMP EAX, imm32`     | S6-14g |
 //! | `66 83 f8 ib`            | `CMP EAX, imm8` (sign-extended) | S6-14g |
 //! | `66 81 fb` / `fa imm32`  | `CMP EBX` / `EDX, imm32`     | S6-14g |
+//! | `66 81 f9` / `e1 imm32`  | `CMP` / `AND ECX, imm32`     | ISSUE-839 |
 //! | `66 81 e2` / `f2 imm32`  | `AND` / `XOR EDX, imm32`     | S6-14g |
+//! | `66 25 imm32`            | `AND EAX, imm32`             | ISSUE-839 |
+//! | `66 83 f9 ib`            | `CMP ECX, imm8` (sign-extended) | ISSUE-839 |
+//! | `66 89 c1`               | `MOV ECX, EAX`               | ISSUE-839 |
+//! | `66 c1 e8` / `e9 ib`     | `SHR EAX` / `ECX, imm8` (register) | ISSUE-839 |
+//! | `77 cb`                  | `JA rel8`                    | ISSUE-839 |
+//! | `66 0f ba /6 ib`         | `BTR r32, imm8` (register)   | ISSUE-839 |
+//! | `0f 32`                  | `RDMSR IA32_MISC_ENABLE` (the only index `verify_cpu` reads) | ISSUE-839 |
+//! | `66 b9 i i i i`          | `MOV ECX, imm32` (the MSR index) | ISSUE-839 |
 //! | `31 ff`                  | `XOR DI, DI`                 | S6-14g |
 //! | `0f a2`                  | `CPUID` (leaves 0, 1, `0x80000000`, `0x80000001`) | S6-14g |
 //! | `66 0f 01 16 d d`        | `LGDT m16&32` (DS:d16, 32-bit base) | S6-14i |
@@ -52,12 +61,18 @@
 //! | `0f 22 c0`               | `MOV CR0, EAX`               | S6-14i |
 //! | `66 ea o o o o s s`      | `JMP ptr16:32` (far, `CR0.PE = 1` only) | S6-14j |
 //!
-//! Everything else (`HLT`, the padding `NOP`, `RDMSR`/`WRMSR`, `BTR`, `TEST DI, DI`, any
-//! other prefix byte or prefix order, any other ModRM form, `BT`/`BTR`/`BTC`, unlocked or
-//! 16-bit `BTS`) is an explicit [`RealModeRefusal::Unsupported`] with the address and the
-//! bytes, and the state is not changed. The Intel/AMD branches of `verify_cpu`
-//! (`0x10bb..0x1126`, `0x1184..0x1199`) belong to later slices. S6-14i adds block 4 of the
-//! trampoline (`0x102c..0x1044`: `LIDT`, `LGDT`, `MOV DX`, `MOV CR0, EAX`).
+//! Everything else (`HLT`, the padding `NOP`, `WRMSR`, `TEST DI, DI`, any other prefix byte
+//! or prefix order, any other ModRM form, unlocked or 16-bit `BTS`, an `RDMSR` of any index
+//! other than `IA32_MISC_ENABLE` and the whole AMD vendor branch (`MOV DI, 1`)) is an explicit
+//! [`RealModeRefusal::Unsupported`] with the address and the bytes, and the state is not
+//! changed. The Intel/AMD branches of `verify_cpu` (`0x10bb..0x1126`, `0x1184..0x1199`)
+//! belonged to later slices; ISSUE-839 adds the Intel-vendor path that the Debian 6.12
+//! trampoline runs under the Windows CPU profile (vendor `GenuineIntel`): the three vendor
+//! compares (`0x10d2..0x10e9`), the family/model check (`0x10ed..0x119f`) and the
+//! `IA32_MISC_ENABLE` read (`0x111b..0x1129`), whose `BTR` bit is clear in the model's reset
+//! value, so the following `WRMSR` is not executed and stays refused.
+//! S6-14i adds block 4 of the trampoline (`0x102c..0x1044`: `LIDT`, `LGDT`, `MOV DX`,
+//! `MOV CR0, EAX`).
 //!
 //! S6-14j (block 5, `0x1044`): with `CR0.PE = 1` and the real-mode CS still in place, [`RealModeCpu::step`]
 //! executes exactly one form, `66 EA o32 s16` (`JMP ptr16:32`, the bytes of the linked blob; the
@@ -189,6 +204,8 @@ pub enum Cond {
     E,
     /// `JB`: `CF = 1`.
     B,
+    /// `JA`: `CF = 0` and `ZF = 0` (ISSUE-839: the family check of `verify_cpu`).
+    A,
 }
 
 impl Cond {
@@ -197,6 +214,7 @@ impl Cond {
             Self::Ne => eflags & EFLAGS_ZF == 0,
             Self::E => eflags & EFLAGS_ZF != 0,
             Self::B => eflags & EFLAGS_CF != 0,
+            Self::A => eflags & (EFLAGS_CF | EFLAGS_ZF) == 0,
         }
     }
 }
@@ -213,6 +231,22 @@ pub enum Alu32Op {
     /// `CMP`: subtraction flags, no destination write.
     Cmp,
 }
+
+/// Where `RDMSR` takes its values from (ISSUE-839). The Debian 6.12 trampoline
+/// (`verify_cpu`) reads only `IA32_MISC_ENABLE` (`0x1A0`); its value is a snapshot of the
+/// vCPU's cell taken when the legacy run starts. Nothing writes the cell while the AP runs
+/// real-mode steps (a `WRMSR` of the index is refused), so the snapshot stays current for
+/// the whole real-mode phase; the caller replaces it when the cell can have changed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MsrSource {
+    /// No MSR is modelled: every `RDMSR` is refused (the default).
+    None,
+    /// `RDMSR IA32_MISC_ENABLE` (`0x1A0`) returns the snapshot; any other index is refused.
+    MiscEnable { value: u64 },
+}
+
+/// Index of `IA32_MISC_ENABLE` (SDM Vol. 4 Table 2-2, 1A0H), the one MSR `verify_cpu` reads.
+pub const IA32_MISC_ENABLE_MSR: u32 = 0x1a0;
 
 /// Where `CPUID` takes its values from: a profile of `cpuid.rs`, or an explicit table of
 /// leaves (every leaf not in the table reads as four zero registers). The KVM oracle is never
@@ -330,6 +364,14 @@ pub enum RealInstruction {
     SubR32R32 { dst: usize, src: usize },
     /// `66 C1 /4 ib` with register ModRM: `SHL r32, imm8`.
     ShlR32Imm { dst: usize, count: u8 },
+    /// `66 C1 /5 ib` with register ModRM (ISSUE-839): `SHR r32, imm8`.
+    ShrR32Imm { dst: usize, count: u8 },
+    /// `66 0F BA /6 ib` with register ModRM (ISSUE-839): `BTR r32, imm8`. The bit index is
+    /// `imm8 & 31`; `CF` is the old bit, the other flags are undefined by the SDM and stay.
+    BtrR32Imm { dst: usize, imm8: u8 },
+    /// `0F 32` (ISSUE-839): `RDMSR`. Only [`MsrSource::MiscEnable`] with `ECX = IA32_MISC_ENABLE`
+    /// (`0x1A0`) executes; everything else is [`RealModeRefusal::MsrUnmodelled`].
+    Rdmsr,
     /// `66 8B /r` with register ModRM: `MOV r32, r32`.
     MovR32R32 { dst: usize, src: usize },
     /// `66 35`, `66 3D`, `66 81 /4 /6 /7`, `66 83 /7` (S6-14g): `XOR`/`AND`/`CMP reg32, imm`
@@ -622,6 +664,9 @@ pub enum RealModeRefusal {
     PopfdUnmodelledFlags { cs: u16, ip: u32, flags: u32 },
     /// `CPUID` with an EAX outside {0, 1, `0x80000000`, `0x80000001`}.
     CpuidLeafUnmodelled { cs: u16, ip: u32, leaf: u32 },
+    /// `RDMSR` (ISSUE-839) without a modelled source, or with an `ECX` other than
+    /// `IA32_MISC_ENABLE` (`0x1A0`).
+    MsrUnmodelled { cs: u16, ip: u32, index: u32 },
     /// `MOV CR0, EAX` with `PG` or another reserved bit set, or `NW = 1` with `CD = 0`
     /// (`value` is EAX). A conservative model refusal, not a hardware effect: per the SDM
     /// `#GP(0)` is only for `PG = 1` with `PE = 0` and for `NW = 1` with `CD = 0`, `PG = 1`
@@ -699,6 +744,9 @@ pub struct RealModeCpu {
     /// replaces it. The profiles of `cpuid.rs` do not implement the full target table of
     /// `CPU_CONTRACT.md` (see the S6-14g contract section).
     pub cpuid: CpuidSource,
+    /// Source of the `RDMSR` values (ISSUE-839); [`MsrSource::None`] unless the caller replaces
+    /// it. The Debian 6.12 trampoline (`verify_cpu`) reads only `IA32_MISC_ENABLE` (`0x1A0`).
+    pub msr: MsrSource,
     /// GDTR (S6-14i): base 0 and limit `0xFFFF` after INIT; loaded by `LGDT`.
     pub gdtr: TableRegister,
     /// IDTR (S6-14i): base 0 and limit `0xFFFF` after INIT; loaded by `LIDT`.
@@ -723,6 +771,7 @@ impl RealModeCpu {
             gpr,
             mov_ss_shadow: false,
             cpuid: CpuidSource::Profile(CpuidProfile::DiagnosticV1),
+            msr: MsrSource::None,
             gdtr: TableRegister::after_init(),
             idtr: TableRegister::after_init(),
             cs_protected: None,
@@ -834,6 +883,8 @@ impl RealModeCpu {
                     0xC0 => Ok((RealInstruction::MovEaxCr0, 3)),
                     _ => Err(self.unsupported(mem)),
                 },
+                // `0F 32`: RDMSR (ISSUE-839); the source decides at execution.
+                0x32 => Ok((RealInstruction::Rdmsr, 2)),
                 // `0F 22 C0`: MOV CR0, EAX (ModRM C0 = mod 11, reg CR0, rm EAX); no prefix.
                 0x22 => match self.fetch(mem, 2)? {
                     0xC0 => Ok((RealInstruction::MovCr0Eax, 3)),
@@ -858,11 +909,12 @@ impl RealModeCpu {
                 0xFF => Ok((RealInstruction::XorDiDi, 2)),
                 _ => Err(self.unsupported(mem)),
             },
-            op @ (0x72 | 0x74 | 0x75) => {
+            op @ (0x72 | 0x74 | 0x75 | 0x77) => {
                 let cond = match op {
                     0x72 => Cond::B,
                     0x74 => Cond::E,
-                    _ => Cond::Ne,
+                    0x75 => Cond::Ne,
+                    _ => Cond::A,
                 };
                 Ok((
                     RealInstruction::JccShort {
@@ -920,16 +972,22 @@ impl RealModeCpu {
                 }
                 0xC1 => {
                     let modrm = self.fetch(mem, 2)?;
-                    if modrm >> 6 != 0b11 || (modrm >> 3) & 7 != 4 {
+                    if modrm >> 6 != 0b11 || !matches!((modrm >> 3) & 7, 4 | 5) {
                         return Err(self.unsupported(mem));
                     }
-                    Ok((
+                    let kind = (modrm >> 3) & 7;
+                    let insn = if kind == 4 {
                         RealInstruction::ShlR32Imm {
                             dst: usize::from(modrm & 7),
                             count: self.fetch(mem, 3)?,
-                        },
-                        4,
-                    ))
+                        }
+                    } else {
+                        RealInstruction::ShrR32Imm {
+                            dst: usize::from(modrm & 7),
+                            count: self.fetch(mem, 3)?,
+                        }
+                    };
+                    Ok((insn, 4))
                 }
                 0x8B => {
                     let modrm = self.fetch(mem, 2)?;
@@ -978,15 +1036,22 @@ impl RealModeCpu {
                     ))
                 }
                 // `66 B8 imm32` (EAX) and `66 BC imm32` (ESP): the only register targets in
-                // the profile.
-                op @ (0xB8 | 0xBC) => {
+                // the profile; ISSUE-839 adds `66 B9 imm32` (ECX, the MSR index of the
+                // `IA32_MISC_ENABLE` read of `verify_cpu`).
+                op @ (0xB8 | 0xB9 | 0xBC) => {
                     let imm = u32::from_le_bytes([
                         self.fetch(mem, 2)?,
                         self.fetch(mem, 3)?,
                         self.fetch(mem, 4)?,
                         self.fetch(mem, 5)?,
                     ]);
-                    let reg = if op == 0xB8 { EAX } else { ESP };
+                    let reg = if op == 0xB8 {
+                        EAX
+                    } else if op == 0xB9 {
+                        ECX
+                    } else {
+                        ESP
+                    };
                     Ok((RealInstruction::MovR32Imm32 { reg, imm }, 6))
                 }
                 // `66 31 C0`: XOR EAX, EAX (ModRM C0 = mod 11, reg EAX, rm EAX).
@@ -1004,10 +1069,21 @@ impl RealModeCpu {
                     _ => Err(self.unsupported(mem)),
                 },
                 // `66 89 C3`: MOV EBX, EAX (89 /r: r/m32 = EBX, reg = EAX).
+                // `66 89 C1` (ISSUE-839): MOV ECX, EAX (the same form with r/m = ECX).
                 0x89 => match self.fetch(mem, 2)? {
                     0xC3 => Ok((RealInstruction::MovEbxEax, 3)),
+                    0xC1 => Ok((RealInstruction::MovR32R32 { dst: ECX, src: EAX }, 3)),
                     _ => Err(self.unsupported(mem)),
                 },
+                // `66 25 imm32` (ISSUE-839): AND EAX, imm32 (the family check of verify_cpu).
+                0x25 => Ok((
+                    RealInstruction::Alu32Imm {
+                        op: Alu32Op::And,
+                        reg: EAX,
+                        imm: self.fetch_u32(mem, 2)?,
+                    },
+                    6,
+                )),
                 // `66 39 C3`: CMP EBX, EAX (39 /r: r/m32 = EBX, reg = EAX).
                 0x39 => match self.fetch(mem, 2)? {
                     0xC3 => Ok((RealInstruction::CmpEbxEax, 3)),
@@ -1024,6 +1100,7 @@ impl RealModeCpu {
                     Ok((RealInstruction::Alu32Imm { op, reg: EAX, imm }, 6))
                 }
                 // `66 83 F8 ib`: CMP EAX, imm8 (83 /7, sign-extended).
+                // `66 83 F9 ib` (ISSUE-839): CMP ECX, imm8 (the model check of verify_cpu).
                 0x83 => match self.fetch(mem, 2)? {
                     0xC8 => Ok((
                         RealInstruction::Alu32Imm {
@@ -1044,13 +1121,27 @@ impl RealModeCpu {
                             4,
                         ))
                     }
+                    0xF9 => {
+                        let imm = self.fetch(mem, 3)? as i8;
+                        Ok((
+                            RealInstruction::Alu32Imm {
+                                op: Alu32Op::Cmp,
+                                reg: ECX,
+                                imm: i32::from(imm) as u32,
+                            },
+                            4,
+                        ))
+                    }
                     _ => Err(self.unsupported(mem)),
                 },
-                // `66 81 /r imm32`: only CMP EBX (FB), CMP EDX (FA), AND EDX (E2), XOR EDX (F2).
+                // `66 81 /r imm32`: only CMP EBX (FB), CMP EDX (FA), AND EDX (E2), XOR EDX (F2),
+                // and ISSUE-839: CMP ECX (F9) and AND ECX (E1) of the Intel vendor path.
                 0x81 => {
                     let (op, reg) = match self.fetch(mem, 2)? {
                         0xFB => (Alu32Op::Cmp, EBX),
                         0xFA => (Alu32Op::Cmp, EDX),
+                        0xF9 => (Alu32Op::Cmp, ECX),
+                        0xE1 => (Alu32Op::And, ECX),
                         0xE2 => (Alu32Op::And, EDX),
                         0xF2 => (Alu32Op::Xor, EDX),
                         _ => return Err(self.unsupported(mem)),
@@ -1061,24 +1152,41 @@ impl RealModeCpu {
                 // `66 0F 01 /2` (LGDT, ModRM 16) and `66 0F 01 /3` (LIDT, ModRM 1E): mod 00,
                 // rm 110 (disp16 only). The `66` prefix selects the 32-bit base; the unprefixed
                 // 24-bit-base form is not in the profile.
-                0x0F => {
-                    if self.fetch(mem, 2)? != 0x01 {
-                        return Err(self.unsupported(mem));
+                0x0F => match self.fetch(mem, 2)? {
+                    // `66 0F BA /6 ib` (ISSUE-839): BTR r32, imm8 with a register ModRM.
+                    0xBA => {
+                        let modrm = self.fetch(mem, 3)?;
+                        if modrm >> 6 != 0b11 || (modrm >> 3) & 7 != 6 {
+                            return Err(self.unsupported(mem));
+                        }
+                        Ok((
+                            RealInstruction::BtrR32Imm {
+                                dst: usize::from(modrm & 7),
+                                imm8: self.fetch(mem, 4)?,
+                            },
+                            5,
+                        ))
                     }
-                    let modrm = self.fetch(mem, 3)?;
-                    if modrm != 0x16 && modrm != 0x1E {
-                        return Err(self.unsupported(mem));
+                    // `66 0F 01 /2` (LGDT, ModRM 16) and `66 0F 01 /3` (LIDT, ModRM 1E): mod 00,
+                    // rm 110 (disp16 only). The `66` prefix selects the 32-bit base; the unprefixed
+                    // 24-bit-base form is not in the profile.
+                    0x01 => {
+                        let modrm = self.fetch(mem, 3)?;
+                        if modrm != 0x16 && modrm != 0x1E {
+                            return Err(self.unsupported(mem));
+                        }
+                        let lo = self.fetch(mem, 4)?;
+                        let hi = self.fetch(mem, 5)?;
+                        let disp = u16::from_le_bytes([lo, hi]);
+                        let insn = if modrm == 0x16 {
+                            RealInstruction::Lgdt { disp }
+                        } else {
+                            RealInstruction::Lidt { disp }
+                        };
+                        Ok((insn, 6))
                     }
-                    let lo = self.fetch(mem, 4)?;
-                    let hi = self.fetch(mem, 5)?;
-                    let disp = u16::from_le_bytes([lo, hi]);
-                    let insn = if modrm == 0x16 {
-                        RealInstruction::Lgdt { disp }
-                    } else {
-                        RealInstruction::Lidt { disp }
-                    };
-                    Ok((insn, 6))
-                }
+                    _ => Err(self.unsupported(mem)),
+                },
                 _ => Err(self.unsupported(mem)),
             },
             0x73 => Ok((
@@ -1122,6 +1230,31 @@ impl RealModeCpu {
     /// Same for a 16-bit relative displacement (`CALL rel16`).
     fn near_target(next_eip: u32, rel: i32) -> u32 {
         next_eip.wrapping_add_signed(rel) & 0xFFFF
+    }
+
+    /// The shared body of `SHL r32, imm8` and `SHR r32, imm8` (ISSUE-839): the dword shift
+    /// machinery of the general executor on the real-mode register.
+    fn exec_shift_r32_imm(
+        &mut self,
+        kind: crate::long_decode::ShiftKind,
+        dst: usize,
+        count: u8,
+        next_eip: u32,
+    ) {
+        let size = crate::OperandSize::Dword;
+        let effective = crate::execute::shift_count(kind, size, count);
+        let (result, flags) = crate::execute::shift_result(
+            size,
+            kind,
+            u64::from(self.gpr[dst]),
+            0,
+            effective,
+            count & 0x1f,
+            u64::from(self.mode.eflags),
+        );
+        self.gpr[dst] = result as u32;
+        self.mode.eflags = flags as u32;
+        self.mode.eip = next_eip;
     }
 
     /// Decodes and executes one instruction. On refusal the state and the memory are not
@@ -1211,6 +1344,18 @@ impl RealModeCpu {
                 ip: self.mode.eip,
                 leaf: self.gpr[EAX],
             });
+        }
+        if matches!(insn, RealInstruction::Rdmsr) {
+            // ISSUE-839: the only modelled MSR is IA32_MISC_ENABLE, and only with a source.
+            let ok = matches!(self.msr, MsrSource::MiscEnable { .. })
+                && self.gpr[ECX] == IA32_MISC_ENABLE_MSR;
+            if !ok {
+                return Err(RealModeRefusal::MsrUnmodelled {
+                    cs: self.mode.cs.selector,
+                    ip: self.mode.eip,
+                    index: self.gpr[ECX],
+                });
+            }
         }
         if matches!(insn, RealInstruction::MovCr0Eax) {
             let value = self.gpr[EAX];
@@ -1385,6 +1530,44 @@ impl RealModeCpu {
                 );
                 self.gpr[dst] = result as u32;
                 self.mode.eflags = flags as u32;
+                self.mode.eip = next_eip;
+            }
+            RealInstruction::ShrR32Imm { dst, count } => {
+                // The same shift machinery as SHL, with `Shr` (ISSUE-839).
+                let kind = crate::long_decode::ShiftKind::Shr;
+                let size = crate::OperandSize::Dword;
+                let effective = crate::execute::shift_count(kind, size, count);
+                let (result, flags) = crate::execute::shift_result(
+                    size,
+                    kind,
+                    u64::from(self.gpr[dst]),
+                    0,
+                    effective,
+                    count & 0x1f,
+                    u64::from(self.mode.eflags),
+                );
+                self.gpr[dst] = result as u32;
+                self.mode.eflags = flags as u32;
+                self.mode.eip = next_eip;
+            }
+            RealInstruction::BtrR32Imm { dst, imm8 } => {
+                // `CF` = the old bit, the bit is cleared; `OF`, `SF`, `AF`, `PF` are undefined
+                // by the SDM and stay (the model of `LOCK BTS` above does the same).
+                let mask = 1u32 << (imm8 & 31);
+                let cf = u32::from(self.gpr[dst] & mask != 0);
+                self.gpr[dst] &= !mask;
+                self.mode.eflags = (self.mode.eflags & !EFLAGS_CF) | cf;
+                self.mode.eip = next_eip;
+            }
+            RealInstruction::Rdmsr => {
+                // The precheck above guarantees the source and the index; `EDX:EAX` is the
+                // 64-bit value, `ECX` and `EDX` keep their encoded meaning otherwise.
+                let value = match self.msr {
+                    MsrSource::MiscEnable { value } => value,
+                    MsrSource::None => unreachable!("the RDMSR precheck refused"),
+                };
+                self.gpr[EAX] = value as u32;
+                self.gpr[EDX] = (value >> 32) as u32;
                 self.mode.eip = next_eip;
             }
             RealInstruction::MovR32R32 { dst, src } => {
@@ -3593,8 +3776,9 @@ mod tests {
 
     #[test]
     fn s6_14f_near_misses_are_refused() {
+        // ISSUE-839 admits `66 B9` (MOV ECX, imm32); it has its own coverage in the S6-14g
+        // tests. `66 BD` (EBP) stays refused.
         let cases: &[(&[u8], &str)] = &[
-            (&[0x66, 0xB9, 0, 0, 0, 0], "MOV ECX,imm32"),
             (&[0x66, 0xBD, 0, 0, 0, 0], "MOV EBP,imm32"),
             (&[0xB8, 0x01, 0x00], "MOV AX,imm16"),
             (&[0xBC, 0x20, 0x60], "MOV SP,imm16"),
@@ -4478,9 +4662,9 @@ mod tests {
 
     #[test]
     fn m1b2_shl_and_mov_refuse_unhandled_forms_without_state_changes() {
+        // `66 C1 E8` became `SHR` (ISSUE-839) and is covered by its own test below.
         for code in [
             &[0x66, 0xc1, 0x20, 4][..],
-            &[0x66, 0xc1, 0xe8, 4],
             &[0x66, 0xc1, 0xf0, 4],
             &[0x66, 0x8b, 0x00],
         ] {
@@ -4752,33 +4936,28 @@ mod tests {
             (&[0x66, 0xA9, 0, 0, 0, 0], "TEST EAX,imm32"),
             (&[0x89, 0xC3], "MOV BX,AX"),
             (&[0x66, 0x89, 0xD8], "MOV EAX,EBX"),
-            (&[0x66, 0x89, 0xC1], "MOV ECX,EAX (Intel branch)"),
             (&[0x66, 0x39, 0xD8], "CMP EAX,EBX"),
             (&[0x66, 0x3B, 0xC3], "CMP EAX,EBX (3b)"),
             (&[0x39, 0xC3], "CMP BX,AX"),
-            (&[0x66, 0x83, 0xF9, 0x06], "CMP ECX,imm8"),
             (&[0x66, 0x83, 0xFB, 0x01], "CMP EBX,imm8"),
             (&[0x66, 0x83, 0xC0, 0x01], "ADD EAX,imm8"),
             (&[0x83, 0xF8, 0x01], "CMP AX,imm8"),
-            (
-                &[0x66, 0x81, 0xF9, 0, 0, 0, 0],
-                "CMP ECX,imm32 (Intel/AMD branch)",
-            ),
-            (&[0x66, 0x81, 0xE1, 0, 0, 0, 0], "AND ECX,imm32"),
             (&[0x66, 0x81, 0xC2, 0, 0, 0, 0], "ADD EDX,imm32"),
             (&[0x66, 0x81, 0xFC, 0, 0, 0, 0], "CMP ESP,imm32"),
             (&[0x81, 0xFB, 0, 0], "CMP BX,imm16"),
-            (&[0x66, 0x25, 0, 0, 0, 0], "AND EAX,imm32 (Intel branch)"),
             (&[0x66, 0x05, 0, 0, 0, 0], "ADD EAX,imm32"),
-            (&[0x66, 0xC1, 0xE8, 0x08], "SHR EAX,8 (Intel branch)"),
-            (&[0x66, 0x0F, 0xBA, 0xF2, 0x02], "BTR EDX,2 (Intel branch)"),
-            (&[0x0F, 0x32], "RDMSR"),
+            (&[0x66, 0xC1, 0xC8, 0x08], "ROR EAX,8 (reg 1)"),
+            (&[0x67, 0x66, 0xC1, 0xE8, 0x08], "67 SHR EAX,8"),
+            (&[0x66, 0x0F, 0xBA, 0xF8, 0x02], "BT? EAX,2 (reg 7)"),
+            (&[0x66, 0x0F, 0xBA, 0x12, 0x02], "BTR EDX,2 (memory)"),
+            (&[0x66, 0x0F, 0xBA, 0xE8, 0x02], "BTS EAX,2 (reg 5)"),
             (&[0x0F, 0x30], "WRMSR"),
             (&[0x0F, 0x83, 0, 0], "JAE rel16"),
             (&[0x0F, 0x85, 0, 0], "JNE rel16"),
             (&[0x66, 0x0F, 0x84, 0, 0], "66 JE rel16"),
             (&[0x66, 0x74, 0x00], "66 JE rel8"),
-            (&[0x77, 0x13], "JA (Intel branch)"),
+            (&[0x78, 0x13], "JS (Intel branch)"),
+            (&[0x79, 0x13], "JNS (Intel branch)"),
             (&[0x66, 0x0F, 0xA2], "66 CPUID"),
             (&[0xF3, 0x0F, 0xA2], "F3 CPUID"),
             (&[0x31, 0xC0], "XOR AX,AX"),
@@ -4795,10 +4974,6 @@ mod tests {
             (&[0xF0, 0x66, 0x9C], "LOCK PUSHFD"),
             (&[0x2E, 0x66, 0x9D], "CS POPFD"),
             (&[0xBF, 0x01, 0x00], "MOV DI,1 (AMD branch)"),
-            (
-                &[0x66, 0xB9, 0x15, 0x00, 0x01, 0xC0],
-                "MOV ECX,imm32 (MSR branch)",
-            ),
         ];
         for (bytes, name) in cases {
             let (before, cpu, ram, r) = g_step(bytes, |_, _| {});
@@ -4905,6 +5080,33 @@ mod tests {
         let mut ram = blob_from_objdump();
         let mut cpu = RealModeCpu::at_cs_ip(0, 0x1000, 0x6000_0010, 0x306A9);
         cpu.cpuid = cpuid;
+        let mut trace = Vec::new();
+        let mut m = ImageMemoryMut {
+            base: 0,
+            bytes: &mut ram,
+        };
+        for _ in 0..1000 {
+            let ip = cpu.mode.eip;
+            match cpu.step(&mut m) {
+                Ok(_) => trace.push(ip),
+                Err(stop) => {
+                    let ram = ram.clone();
+                    return (trace, cpu, ram, stop);
+                }
+            }
+        }
+        panic!("the trampoline did not stop");
+    }
+
+    /// [`run_blob`] with a modelled `RDMSR` source (ISSUE-839).
+    fn run_blob_with_msr(
+        cpuid: CpuidSource,
+        msr: MsrSource,
+    ) -> (Vec<u32>, RealModeCpu, Vec<u8>, RealModeRefusal) {
+        let mut ram = blob_from_objdump();
+        let mut cpu = RealModeCpu::at_cs_ip(0, 0x1000, 0x6000_0010, 0x306A9);
+        cpu.cpuid = cpuid;
+        cpu.msr = msr;
         let mut trace = Vec::new();
         let mut m = ImageMemoryMut {
             base: 0,
@@ -5134,26 +5336,192 @@ mod tests {
     }
 
     #[test]
-    fn s6_14g_vendor_branches_stop_at_the_first_unsupported_form() {
+    fn s6_14g_vendor_branches_reach_the_intel_path_and_stop_at_the_amd_form() {
         let good_edx = 0x0781_A379;
-        // "GenuineIntel": 0x10d9 falls through, 0x10db and 0x10e2 pass, and 0x10e4 `cmp ecx,imm32`
-        // (66 81 f9) is not in this slice. "AuthenticAMD" stops at the same form at 0x10c4.
+        // ISSUE-839: `cmp ecx,imm32` is admitted, so "GenuineIntel" takes the Intel path: the
+        // fixture's leaf-1 EAX 0x600 gives model pack 0 < 13, so the final `JB` skips the
+        // `RDMSR` block and `verify_cpu` succeeds to the protected far jump (as in the success
+        // path on the `OpenDesktop` vendor). "AuthenticAMD" passes its three compares and stops
+        // at `MOV DI, 1` (0x10cd), still not in this slice.
         let word = |s: &[u8; 4]| u32::from_le_bytes(*s);
-        for (vendor, stop_ip) in [
-            ([word(b"Genu"), word(b"ntel"), word(b"ineI")], 0x10E4u32),
-            ([word(b"Auth"), word(b"cAMD"), word(b"enti")], 0x10C4),
-        ] {
-            let mut leaves = contract_leaves(good_edx, 0x8000_0008, 0x2010_0800, 1);
-            leaves[0].1.ebx = vendor[0];
-            leaves[0].1.ecx = vendor[1];
-            leaves[0].1.edx = vendor[2];
-            let leaves: &'static [(u32, CpuidResult)] = Vec::leak(leaves);
-            let (_, _, _, stop) = run_blob(CpuidSource::Leaves(leaves));
-            assert!(
-                matches!(stop, RealModeRefusal::Unsupported { ip, .. } if ip == stop_ip),
-                "{stop:?}"
-            );
+        let mut intel_leaves = contract_leaves(good_edx, 0x8000_0008, 0x2010_0800, 1);
+        intel_leaves[0].1.ebx = word(b"Genu");
+        intel_leaves[0].1.ecx = word(b"ntel");
+        intel_leaves[0].1.edx = word(b"ineI");
+        let intel_leaves: &'static [(u32, CpuidResult)] = Vec::leak(intel_leaves);
+        let (trace, _, _, stop) = run_blob(CpuidSource::Leaves(intel_leaves));
+        assert!(
+            !trace.contains(&0x1121),
+            "the fixture's leaf-1 model skips the RDMSR block"
+        );
+        assert!(
+            matches!(
+                stop,
+                RealModeRefusal::ProtectedJumpRefused { ip: 0x1044, .. }
+            ),
+            "{stop:?}"
+        );
+        let mut amd_leaves = contract_leaves(good_edx, 0x8000_0008, 0x2010_0800, 1);
+        amd_leaves[0].1.ebx = word(b"Auth");
+        amd_leaves[0].1.ecx = word(b"cAMD");
+        amd_leaves[0].1.edx = word(b"enti");
+        let amd_leaves: &'static [(u32, CpuidResult)] = Vec::leak(amd_leaves);
+        let (_, _, _, stop) = run_blob(CpuidSource::Leaves(amd_leaves));
+        assert!(
+            matches!(stop, RealModeRefusal::Unsupported { ip, .. } if ip == 0x10CD),
+            "{stop:?}"
+        );
+    }
+
+    /// ISSUE-839: with the MSR source, the Intel path of `verify_cpu` runs through the
+    /// `IA32_MISC_ENABLE` read (the reset value 0x1801 has the `BTR` bit clear, so the
+    /// `WRMSR` is skipped) to the end of `verify_cpu` and into block 4.
+    #[test]
+    fn issue_839_verify_cpu_intel_path_with_the_misc_enable_source() {
+        let word = |s: &[u8; 4]| u32::from_le_bytes(*s);
+        let mut leaves = contract_leaves(0x0781_A379, 0x8000_0008, 0x2010_0800, 1);
+        leaves[0].1.ebx = word(b"Genu");
+        leaves[0].1.ecx = word(b"ntel");
+        leaves[0].1.edx = word(b"ineI");
+        // Leaf-1 EAX with an extended-model nibble: family > 6 after the mask, so the JA at
+        // 0x1106 goes straight to the IA32_MISC_ENABLE block.
+        leaves[1].1.eax = 0x0001_0600;
+        let leaves: &'static [(u32, CpuidResult)] = Vec::leak(leaves);
+        let (trace, cpu, _, stop) = run_blob_with_msr(
+            CpuidSource::Leaves(leaves),
+            MsrSource::MiscEnable {
+                value: crate::msr::IA32_MISC_ENABLE_RESET,
+            },
+        );
+        assert!(!trace.contains(&0x119B), "verify_cpu returns 0");
+        assert!(trace.contains(&0x1121), "the RDMSR at 0x1121 executed");
+        assert_eq!(
+            stop,
+            RealModeRefusal::ProtectedJumpRefused {
+                cs: 0,
+                ip: 0x1044,
+                selector: 8,
+                reason: ProtectedJumpReason::BeyondGdtLimit { limit: 0 }
+            }
+        );
+        // The end state matches the OpenDesktop success path (the same tests pass): by hand,
+        // the leaf-1 mask is 0x6000000 (SSE|SSE2), so the JE at 0x1182 is taken; verify_cpu
+        // returns 0 and block 4 sets CR0 = 0x50033 before the far jump.
+        assert_eq!(cpu.gpr[EAX], 0x0005_0033);
+        assert_eq!(cpu.gpr[ECX], 0);
+        assert_eq!(cpu.gpr[EDX], 0x0600_0018);
+        assert_eq!(cpu.mode.eflags, 0x0020_0046);
+        assert_eq!(cpu.mode.eip, 0x1044);
+        assert_eq!(cpu.mode.cr0, 0x0005_0033);
+    }
+
+    /// ISSUE-839: `RDMSR` without a source, or with an index other than `IA32_MISC_ENABLE`,
+    /// is refused before anything changes.
+    #[test]
+    fn issue_839_rdmsr_without_a_source_or_index_is_refused() {
+        let (before, cpu, _, result) = g_step(&[0x0F, 0x32], |c, _| {
+            c.gpr[ECX] = 0x1A0;
+        });
+        assert_eq!(
+            result,
+            Err(RealModeRefusal::MsrUnmodelled {
+                cs: 0,
+                ip: 0x1000,
+                index: 0x1A0
+            })
+        );
+        assert_eq!(cpu, before);
+        let (before, cpu, _, result) = g_step(&[0x0F, 0x32], |c, _| {
+            c.msr = MsrSource::MiscEnable { value: 0x1801 };
+            c.gpr[ECX] = 0x277;
+        });
+        assert_eq!(
+            result,
+            Err(RealModeRefusal::MsrUnmodelled {
+                cs: 0,
+                ip: 0x1000,
+                index: 0x277
+            })
+        );
+        assert_eq!(cpu, before);
+    }
+
+    /// ISSUE-839: `RDMSR IA32_MISC_ENABLE` returns the snapshot in `EDX:EAX` and changes
+    /// nothing else but `EIP`.
+    #[test]
+    fn issue_839_rdmsr_misc_enable_returns_the_snapshot() {
+        let (before, cpu, _, result) = g_step(&[0x0F, 0x32], |c, _| {
+            c.msr = MsrSource::MiscEnable {
+                value: 0x0000_0003_0000_1801,
+            };
+            c.gpr[ECX] = 0x1A0;
+            c.gpr[EAX] = 0xFFFF_FFFF;
+            c.gpr[EDX] = 0x1234_5678;
+        });
+        assert_eq!(result, Ok(RealInstruction::Rdmsr));
+        assert_eq!(cpu.gpr[EAX], 0x0000_1801);
+        assert_eq!(cpu.gpr[EDX], 0x0000_0003);
+        assert_eq!(cpu.gpr[ECX], 0x1A0);
+        assert_eq!(cpu.mode.eflags, before.mode.eflags, "no flag is touched");
+        assert_eq!(cpu.mode.eip, 0x1002);
+    }
+
+    /// ISSUE-839: the family/model check of `verify_cpu` byte for byte: `MOV ECX, EAX`,
+    /// `AND EAX, 0x0ff00f00`, `SHR EAX, 8`, `CMP EAX, 6`, `JA`/`JB`, `AND ECX, 0x000ff0f0`,
+    /// `SHR ECX, 4`, `CMP ECX, 13`, `JB`.
+    #[test]
+    fn issue_839_family_and_model_forms_follow_the_sdm() {
+        // leaf-1 EAX = 0x000906c0 (the Windows profile): family 6 falls through both jumps,
+        // the model pack 0x900c is >= 13, so the final JB is not taken.
+        let code: &[u8] = &[
+            0x66, 0x89, 0xC1, // mov ecx,eax (the original leaf-1 EAX)
+            0x66, 0x25, 0x00, 0x0F, 0xF0, 0x0F, // and eax,0x0ff00f00
+            0x66, 0xC1, 0xE8, 0x08, // shr eax,8
+            0x66, 0x83, 0xF8, 0x06, // cmp eax,6
+            0x77, 0x13, // ja
+            0x72, 0x22, // jb
+            0x66, 0x81, 0xE1, 0xF0, 0x00, 0x0F, 0x00, // and ecx,0x000ff0f0
+            0x66, 0xC1, 0xE9, 0x04, // shr ecx,4
+            0x66, 0x83, 0xF9, 0x0D, // cmp ecx,13
+            0x72, 0x11, // jb
+        ];
+        let (mut cpu, mut ram) = stack_setup(0x1000, code, 0x6020);
+        cpu.gpr[EAX] = 0x0009_06C0;
+        cpu.mode.eflags = ALL_ARITH;
+        let mut m = ImageMemoryMut {
+            base: 0,
+            bytes: &mut ram,
+        };
+        for _ in 0..10 {
+            cpu.step(&mut m).expect("every step executes");
         }
+        assert_eq!(cpu.gpr[EAX], 6, "family field after the shift");
+        // 0x000906c0 & 0x000ff0f0 = 0x000900c0; shr 4 = 0x900c (model 0x9c, >= 13).
+        assert_eq!(cpu.gpr[ECX], 0x0009_00C);
+        // The final CMP has no borrow (0x900c > 13) and no equality, so the JB is not taken.
+        assert_eq!(cpu.mode.eflags & EFLAGS_CF, 0);
+        assert_eq!(cpu.mode.eip, 0x1000 + code.len() as u32);
+    }
+
+    /// ISSUE-839: `BTR r32, imm8` sets `CF` from the old bit, clears the bit and leaves the
+    /// undefined flags as they were.
+    #[test]
+    fn issue_839_btr_sets_cf_from_the_old_bit_and_clears_it() {
+        let (before, cpu, _, r) = g_step(&[0x66, 0x0F, 0xBA, 0xF2, 0x02], |c, _| {
+            c.gpr[EDX] = 0x4;
+            c.mode.eflags = ALL_ARITH;
+        });
+        assert_eq!(r, Ok(RealInstruction::BtrR32Imm { dst: EDX, imm8: 2 }));
+        assert_eq!(cpu.gpr[EDX], 0);
+        assert_eq!(cpu.mode.eflags & EFLAGS_CF, EFLAGS_CF, "CF = the old bit");
+        assert_eq!(cpu.mode.eflags, before.mode.eflags, "other flags stay");
+        assert_eq!(cpu.mode.eip, 0x1005);
+        let (_, cpu, _, _) = g_step(&[0x66, 0x0F, 0xBA, 0xF2, 0x02], |c, _| {
+            c.gpr[EDX] = 0;
+            c.mode.eflags = ALL_ARITH;
+        });
+        assert_eq!(cpu.gpr[EDX], 0);
+        assert_eq!(cpu.mode.eflags & EFLAGS_CF, 0, "CF = the old bit");
     }
 
     // ---- Comparison with the KVM oracle (S6-14g) ---------------------------------------
@@ -5717,7 +6085,6 @@ mod tests {
             (&[0xB8, 0x18, 0x00], "MOV AX,imm16"),
             (&[0xBC, 0x18, 0x00], "MOV SP,imm16"),
             (&[0x66, 0xBA, 0x18, 0x00, 0x00, 0x00], "MOV EDX,imm32"),
-            (&[0x66, 0xB9, 0x18, 0x00, 0x00, 0x00], "MOV ECX,imm32"),
             (&[0x2E, 0xBA, 0x18, 0x00], "CS-prefixed MOV DX"),
             (&[0xB2, 0x18], "MOV DL,imm8"),
         ];

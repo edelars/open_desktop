@@ -253,6 +253,13 @@ pub(crate) fn run_legacy_on(
     const NO_LEGACY: FirmwareBoardError =
         FirmwareBoardError::Config("ap legacy: the vCPU is not in a legacy mode");
     let mut model = vcpu.legacy.take().ok_or(NO_LEGACY)?;
+    // ISSUE-839: the real-mode steps read only IA32_MISC_ENABLE; the snapshot of the vCPU cell
+    // is current because nothing writes the cell while this AP runs real-mode steps.
+    if let LegacyCpu::Real(real) = &mut model {
+        real.msr = od_isa::real_mode_exec::MsrSource::MiscEnable {
+            value: vcpu.guest_misc_enable,
+        };
+    }
     let preserved = vcpu.state.clone();
     let mut retired = 0u64;
     let (mut handed_over, mut refusal) = (None, None);
@@ -2057,10 +2064,14 @@ mod tests {
         ));
         let cpuid = host.board().vcpu(1).unwrap().cpuid;
         assert_eq!(cpuid, VcpuCpuid::new(LINUX_AP_CPUID_PROFILE, 1, 2));
+        // ISSUE-839: the refused run leaves the model with the MISC_ENABLE snapshot of the cell.
         assert_eq!(
             host.board().vcpu(1).unwrap().legacy,
             Some(LegacyCpu::Real(RealModeCpu {
                 mode: RealModeState::after_init(POWER_ON_CR0).after_sipi(SIPI_VECTOR),
+                msr: od_isa::real_mode_exec::MsrSource::MiscEnable {
+                    value: od_isa::msr::IA32_MISC_ENABLE_RESET,
+                },
                 ..init_cpu_for(POWER_ON_CR0, cpuid)
             }))
         );
@@ -2760,6 +2771,60 @@ mod tests {
             steps
         );
         std::mem::replace(board.vcpu_mut(1).unwrap(), crate::vcpu::Vcpu::new_ap(1))
+    }
+
+    /// ISSUE-839: `run_legacy_on` gives the real-mode model the `IA32_MISC_ENABLE` snapshot of
+    /// the vCPU cell, so the `RDMSR` of the Debian `verify_cpu` executes and the `BTR` of its
+    /// `WRMSR`-guard bit reads the cell's value.
+    #[test]
+    fn the_real_model_reads_misc_enable_from_the_vcpu_cell_snapshot() {
+        let mut board = board();
+        board.vcpu_mut(1).unwrap().guest_misc_enable = 0x0000_0003_0000_1801;
+        // 12 steps: the trampoline is still real mode (step 13 is the `MOV CR0`).
+        let mut ap = take_ap_after_steps(&mut board, 12);
+        // A small real-mode program in a free RAM area (the trampoline CS base is 0x8000, so
+        // the code is stored at the linear address 0x8000 + 0x9500): `mov ecx,0x1a0; rdmsr;
+        // btr edx,2; jae +2; hlt; hlt` — the last two are skipped when the bit is clear.
+        const CODE_AT: u64 = 0x9500;
+        const CODE_LINEAR: u64 = 0x8000 + CODE_AT;
+        let program: [u8; 17] = [
+            0x66, 0xB9, 0xA0, 0x01, 0x00, 0x00, // mov ecx,0x1a0
+            0x0F, 0x32, // rdmsr
+            0x66, 0x0F, 0xBA, 0xF2, 0x02, // btr edx,2
+            0x73, 0x02, // jae +2 (skip the hlt pair)
+            0xF4, 0xF4, // hlt; hlt (skipped when the bit was clear)
+        ];
+        {
+            let (memory, _) = board.bus_mut().split_for_pio_step();
+            memory
+                .store_bytes(GuestPhysicalAddress::new(CODE_LINEAR), &program, |_| {})
+                .unwrap();
+        }
+        let Some(LegacyCpu::Real(model)) = ap.legacy.take() else {
+            panic!("the AP stopped inside the real-mode trampoline");
+        };
+        ap.legacy = Some(LegacyCpu::Real(RealModeCpu {
+            mode: od_isa::legacy_mode::RealModeState {
+                eip: CODE_AT as u32,
+                ..model.mode
+            },
+            ..model
+        }));
+        let (memory, _) = board.bus_mut().split_for_pio_step();
+        let run = run_legacy_on(&mut ap, memory, 1, 4, &mut || false, None).unwrap();
+        assert_eq!(run.executed.retired, 4);
+        let Some(LegacyCpu::Real(real)) = ap.legacy else {
+            panic!("expected the real-mode model");
+        };
+        assert_eq!(real.gpr[0], 0x0000_1801, "RDMSR: EAX (gpr 0)");
+        assert_eq!(real.gpr[1], 0x1A0, "RDMSR: ECX (gpr 1) keeps the index");
+        assert_eq!(real.gpr[2], 0x0000_0003, "RDMSR: EDX (gpr 2)");
+        assert_eq!(real.mode.eflags & 1, 0, "BTR: the old bit 2 was clear");
+        assert_eq!(
+            real.mode.eip,
+            CODE_AT as u32 + 15 + 2,
+            "jae skips the hlt pair"
+        );
     }
 
     #[test]

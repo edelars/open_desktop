@@ -7833,6 +7833,8 @@ fn cpl3_busybox_notrack_jump_uses_the_full_register_target() {
     for (code, register) in [
         (&[0x3e, 0xff, 0xe0][..], Register::Rax),
         (&[0x3e, 0xff, 0xe2][..], Register::Rdx),
+        // ISSUE-839 follow-up: the Debian kernel's thunks add the `rcx` form.
+        (&[0x3e, 0xff, 0xe1][..], Register::Rcx),
         (&[0x3e, 0x41, 0xff, 0xe2][..], Register::R10),
     ] {
         for target in [0x6000_0000_0010, 0x8000_0000_0010] {
@@ -7878,7 +7880,7 @@ fn cpl3_busybox_notrack_jump_uses_the_full_register_target() {
         &[0x3e, 0x3e, 0xff, 0xe0][..],
         &[0x41, 0x3e, 0xff, 0xe2][..],
         &[0x3e, 0x67, 0xff, 0xe0][..],
-        &[0x3e, 0xff, 0xe1][..],
+        &[0x3e, 0xff, 0xe3][..],
     ] {
         let mut state = user_state();
         let mut memory = DataMemory::new(code);

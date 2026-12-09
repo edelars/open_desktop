@@ -13857,6 +13857,63 @@ mod tests {
         assert_eq!(counted.state(), plain.state());
     }
 
+    /// ISSUE-837: the unified single-vCPU guest runs the `pci_config` member of its set through
+    /// the port view, so conf1 (`OUT DX, EAX` at `0xCF8`, `IN EAX, DX` at `0xCFC`) reaches the
+    /// board's PCI configuration device — the latch is observable through the conf1 port of the
+    /// bus, and without the route it would stay in the fresh address cell of the run.
+    #[test]
+    fn the_unified_guest_routes_the_pci_config_ports_through_the_board_device() {
+        // mov eax, 0x80001000; mov edx, 0xcf8; out dx, eax (`EF`, the dword form the member
+        // admits); mov edx, 0xcfc; in eax, dx; hlt
+        let mut image = minor2_image(&vec![0x90u8; 0x80]);
+        let program = [
+            0xB8, 0x00, 0x10, 0x00, 0x80, 0xBA, 0xF8, 0x0C, 0x00, 0x00, 0xEF, 0xBA, 0xFC, 0x0C,
+            0x00, 0x00, 0xED, 0xF4,
+        ];
+        image[0x40..0x40 + program.len()].copy_from_slice(&program);
+        seal(&mut image);
+        let mut board = load_firmware_image(&image, &linux_config()).unwrap();
+        // The conf1 front end of the bus latches the address (the sanity check of the assertion
+        // below): a direct write through the port view and the read back.
+        board
+            .bus_mut()
+            .write_port(
+                PortAddress::new(PCI_CONF1_BASE_PORT),
+                AccessWidth::Dword,
+                0x8000_1000,
+            )
+            .unwrap();
+        let sanity = board
+            .bus_mut()
+            .read_port(PortAddress::new(PCI_CONF1_BASE_PORT), AccessWidth::Dword)
+            .unwrap();
+        assert_eq!(sanity, 0x8000_1000);
+        board
+            .bus_mut()
+            .write_port(PortAddress::new(PCI_CONF1_BASE_PORT), AccessWidth::Dword, 0)
+            .unwrap();
+        let run = crate::run_firmware_unified_guest(
+            &mut board,
+            100_000,
+            None,
+            Vec::new(),
+            None,
+            false,
+            crate::UnifiedGuest::Windows,
+        )
+        .unwrap();
+        assert!(
+            matches!(run.run.exit, crate::PagedProbeExit::Halted),
+            "{run:?}",
+        );
+        // The latched CONFIG_ADDRESS is on the device: the dword read of `0xCF8` returns it.
+        let latch = board
+            .bus_mut()
+            .read_port(PortAddress::new(PCI_CONF1_BASE_PORT), AccessWidth::Dword)
+            .unwrap();
+        assert_eq!(latch, 0x8000_1000, "{run:?}");
+    }
+
     /// The unified run goes through the turbo engine by default (on a host that has one) and
     /// retires the same instructions, ends in the same state and writes the same COM1 transcript
     /// as the run of the general step alone (`disable_turbo`, the runner's `--no-turbo`). The
