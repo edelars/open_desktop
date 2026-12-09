@@ -1,0 +1,37 @@
+{
+  "path": "firmware",
+  "mode": "geekbench",
+  "vcpus": 1,
+  "runner": {
+    "path": "/Users/senya/projects/open_desktop/target/release/od-runner",
+    "sha256": "72b8b42f7287d683e6ccc86c18ec4827afd422f58091a1f1cd678366f9c4797a",
+    "profile": "release"
+  },
+  "host": {
+    "model": "Apple M3 Max",
+    "os": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "hw_memsize": "38654705664"
+  },
+  "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+  "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+  "nonce": "bench-geekbench",
+  "budget": 150000000000,
+  "timeout_s": null,
+  "rootfs_write_cache": true,
+  "exit": 5,
+  "completed": false,
+  "stop_exit_kind": null,
+  "stop_exit_detail": null,
+  "host_wall_seconds": 92.458,
+  "retired": 149999999869,
+  "console_sha256": "2861bcdd82a0ce069857c9e31adf45b37c7e8b098ee89171319a27c40cbb13a3",
+  "geekbench_lines": [
+    "Geekbench 6.3.0 : https://www.geekbench.com/",
+    "Geekbench 6 requires an active internet connection and automatically uploads ",
+    "benchmark results to the Geekbench Browser.",
+    "Upgrade to Geekbench 6 Pro to enable offline use and unlock other features:",
+    "Enter your Geekbench 6 Pro license using the following command line:"
+  ],
+  "fio_lines": []
+}

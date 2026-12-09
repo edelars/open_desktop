@@ -156,6 +156,7 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
         # (ISSUE-836).
         "--msr-unknown", "gp",
         "--turbo-stats",
+        *(["--turbo-profile"] if args.turbo_profile else []),
     ]
     # Several disks with the parallel loop need the multi-NVMe board (the runner and the
     # firmware built with the s8-20-nvme-fixture feature); one vCPU runs interleaved.
@@ -248,6 +249,12 @@ def main(argv: list[str] | None = None) -> int:
         "--turbo-stats",
         action="store_true",
         help="linux-direct only: print the Turbo statistics of every vCPU to stderr",
+    )
+    parser.add_argument(
+        "--turbo-profile",
+        action="store_true",
+        help="firmware path: also collect the Turbo slow-exits profile (per-instruction "
+             "reasons and host-time shares) into the run's stderr.txt",
     )
     parser.add_argument(
         "--com1-live",
