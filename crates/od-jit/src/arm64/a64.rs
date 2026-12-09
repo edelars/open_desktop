@@ -580,6 +580,308 @@ pub fn fmov_w_s(rd: u32, rn: u32) -> u32 {
     0x1E26_0000 | (rn << 5) | rd
 }
 
+// ---- Advanced SIMD floating point and the FP control registers --------------------------------
+//
+// The instruction words below were checked against the host assembler (clang on arm64) and its
+// disassembly; the unit tests at the bottom of the file carry the checked words.
+
+/// `FADD Vd.4S, Vn.4S, Vm.4S`.
+pub fn fadd4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E20_D400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FADD Vd.2D, Vn.2D, Vm.2D`.
+pub fn fadd2d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E60_D400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FADD Sd, Sn, Sm` (the rest of the destination register is cleared).
+pub fn fadd_s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E20_2800 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FADD Dd, Dn, Dm` (the rest of the destination register is cleared).
+pub fn fadd_d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E60_2800 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FSUB Vd.4S, Vn.4S, Vm.4S`.
+pub fn fsub4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4EA0_D400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FSUB Vd.2D, Vn.2D, Vm.2D`.
+pub fn fsub2d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4EE0_D400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FSUB Sd, Sn, Sm` (the rest of the destination register is cleared).
+pub fn fsub_s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E20_3800 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FSUB Dd, Dn, Dm` (the rest of the destination register is cleared).
+pub fn fsub_d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E60_3800 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FMUL Vd.4S, Vn.4S, Vm.4S`.
+pub fn fmul4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x6E20_DC00 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FMUL Vd.2D, Vn.2D, Vm.2D`.
+pub fn fmul2d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x6E60_DC00 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FMUL Sd, Sn, Sm` (the rest of the destination register is cleared).
+pub fn fmul_s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E20_0800 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FMUL Dd, Dn, Dm` (the rest of the destination register is cleared).
+pub fn fmul_d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E60_0800 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `SHL Vd.4S, Vn.4S, #shift` (0..=31).
+pub fn shl4s(rd: u32, rn: u32, shift: u32) -> u32 {
+    debug_assert!(shift < 32);
+    0x4F20_5400 | (shift << 16) | (rn << 5) | rd
+}
+
+/// `SHL Vd.2D, Vn.2D, #shift` (0..=63).
+pub fn shl2d(rd: u32, rn: u32, shift: u32) -> u32 {
+    debug_assert!(shift < 64);
+    0x4F40_5400 | (shift << 16) | (rn << 5) | rd
+}
+
+/// `USHR Vd.4S, Vn.4S, #shift` (1..=32).
+pub fn ushr4s(rd: u32, rn: u32, shift: u32) -> u32 {
+    debug_assert!((1..=32).contains(&shift));
+    0x6F00_0400 | ((64 - shift) << 16) | (rn << 5) | rd
+}
+
+/// `USHR Vd.2D, Vn.2D, #shift` (1..=64).
+pub fn ushr2d(rd: u32, rn: u32, shift: u32) -> u32 {
+    debug_assert!((1..=64).contains(&shift));
+    0x6F00_0400 | ((128 - shift) << 16) | (rn << 5) | rd
+}
+
+/// `CMEQ Vd.4S, Vn.4S, #0`: all ones in the zero words.
+pub fn cmeq_zero4s(rd: u32, rn: u32) -> u32 {
+    0x4EA0_9800 | (rn << 5) | rd
+}
+
+/// `CMEQ Vd.2D, Vn.2D, #0`: all ones in the zero doublewords.
+pub fn cmeq_zero2d(rd: u32, rn: u32) -> u32 {
+    0x4EE0_9800 | (rn << 5) | rd
+}
+
+/// `FCMEQ Vd.4S, Vn.4S, Vm.4S`: all ones where equal; a lane is zero for a NaN (no exception for
+/// a quiet NaN, invalid for a signaling one).
+pub fn fcmeq4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E20_E400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FCMEQ Vd.2D, Vn.2D, Vm.2D`.
+pub fn fcmeq2d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E60_E400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `MVN Vd.16B, Vn.16B`.
+pub fn mvn16b(rd: u32, rn: u32) -> u32 {
+    0x6E20_5800 | (rn << 5) | rd
+}
+
+/// `UMAXV Sd, Vn.4S`: the maximum of the four words (the rest cleared).
+pub fn umaxv4s(rd: u32, rn: u32) -> u32 {
+    0x6EB0_A800 | (rn << 5) | rd
+}
+
+/// `ADDP Dd, Vn.2D`: the sum of the two doublewords (the rest cleared).
+pub fn addp2d(rd: u32, rn: u32) -> u32 {
+    0x5EF1_B800 | (rn << 5) | rd
+}
+
+/// `FMOV Xd, Dn`: the low doubleword of the vector into a general register.
+pub fn fmov_x_d(rd: u32, rn: u32) -> u32 {
+    0x9E66_0000 | (rn << 5) | rd
+}
+
+/// `FMOV Sd, Wn`: the general register into the low word (the rest of the register cleared).
+pub fn fmov_s_w(rd: u32, rn: u32) -> u32 {
+    0x1E27_0000 | (rn << 5) | rd
+}
+
+/// `MOV Vd.S[0], Vn.S[0]` (INS (element)): the low word of `rn` into the low word of `rd`, the rest
+/// of `rd` kept.
+pub fn ins_s0(rd: u32, rn: u32) -> u32 {
+    0x6E04_0400 | (rn << 5) | rd
+}
+
+/// `MOV Vd.D[0], Vn.D[0]` (INS (element)).
+pub fn ins_d0(rd: u32, rn: u32) -> u32 {
+    0x6E08_0400 | (rn << 5) | rd
+}
+
+/// `MRS Xt, FPCR`.
+pub fn mrs_fpcr(rt: u32) -> u32 {
+    0xD53B_4400 | rt
+}
+
+/// `MSR FPCR, Xt`.
+pub fn msr_fpcr(rt: u32) -> u32 {
+    0xD51B_4400 | rt
+}
+
+/// `MRS Xt, FPSR`.
+pub fn mrs_fpsr(rt: u32) -> u32 {
+    0xD53B_4420 | rt
+}
+
+/// `MSR FPSR, Xt`.
+pub fn msr_fpsr(rt: u32) -> u32 {
+    0xD51B_4420 | rt
+}
+
+/// `FMIN Vd.4S, Vn.4S, Vm.4S`.
+pub fn fmin4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4EA0_F400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FMIN Vd.2D, Vn.2D, Vm.2D`.
+pub fn fmin2d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4EE0_F400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FMAX Vd.4S, Vn.4S, Vm.4S`.
+pub fn fmax4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E20_F400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FMAX Vd.2D, Vn.2D, Vm.2D`.
+pub fn fmax2d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E60_F400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FMIN Sd, Sn, Sm` (the rest of the destination register is cleared).
+pub fn fmin_s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E20_5800 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FMIN Dd, Dn, Dm` (the rest cleared).
+pub fn fmin_d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E60_5800 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FMAX Sd, Sn, Sm` (the rest cleared).
+pub fn fmax_s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E20_4800 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FMAX Dd, Dn, Dm` (the rest cleared).
+pub fn fmax_d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x1E60_4800 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FSQRT Vd.4S, Vn.4S`.
+pub fn fsqrt4s(rd: u32, rn: u32) -> u32 {
+    0x6EA1_F800 | (rn << 5) | rd
+}
+
+/// `FSQRT Vd.2D, Vn.2D`.
+pub fn fsqrt2d(rd: u32, rn: u32) -> u32 {
+    0x6EE1_F800 | (rn << 5) | rd
+}
+
+/// `FSQRT Sd, Sn` (the rest cleared).
+pub fn fsqrt_s(rd: u32, rn: u32) -> u32 {
+    0x1E21_C000 | (rn << 5) | rd
+}
+
+/// `FSQRT Dd, Dn` (the rest cleared).
+pub fn fsqrt_d(rd: u32, rn: u32) -> u32 {
+    0x1E61_C000 | (rn << 5) | rd
+}
+
+/// `FCMGT Vd.4S, Vn.4S, Vm.4S`: all ones where `Vn > Vm`.
+pub fn fcmgt4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x6EA0_E400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FCMGT Vd.2D, Vn.2D, Vm.2D`.
+pub fn fcmgt2d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x6EE0_E400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FCMEQ Sd, Sn, Sm` (scalar; the rest cleared).
+pub fn fcmeq_s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x5E20_E400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FCMEQ Dd, Dn, Dm` (scalar; the rest cleared).
+pub fn fcmeq_d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x5E60_E400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FCMGT Sd, Sn, Sm` (scalar; the rest cleared).
+pub fn fcmgt_s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x7EA0_E400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FCMGT Dd, Dn, Dm` (scalar; the rest cleared).
+pub fn fcmgt_d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x7EE0_E400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FCVTL Vd.2D, Vn.2S`: the low two words of `Vn` widened to doubles.
+pub fn fcvtl2d(rd: u32, rn: u32) -> u32 {
+    0x0E61_7800 | (rn << 5) | rd
+}
+
+/// `FCVTN Vd.2S, Vn.2D`: the two doubles of `Vn` narrowed to the low two words (rounded by FPCR).
+pub fn fcvtn2s(rd: u32, rn: u32) -> u32 {
+    0x0E61_6800 | (rn << 5) | rd
+}
+
+/// `FCVT Sd, Dn` (scalar, rounded by FPCR; the rest cleared).
+pub fn fcvt_s_d(rd: u32, rn: u32) -> u32 {
+    0x1E62_4000 | (rn << 5) | rd
+}
+
+/// `FCVT Dd, Sn` (scalar, exact; the rest cleared).
+pub fn fcvt_d_s(rd: u32, rn: u32) -> u32 {
+    0x1E22_C000 | (rn << 5) | rd
+}
+
+/// `SCVTF Vd.4S, Vn.4S` (rounded by FPCR).
+pub fn scvtf4s(rd: u32, rn: u32) -> u32 {
+    0x4E21_D800 | (rn << 5) | rd
+}
+
+/// `FCVTZS Vd.4S, Vn.4S` (truncation, ignoring FPCR.RMode).
+pub fn fcvtzs4s(rd: u32, rn: u32) -> u32 {
+    0x4EA1_B800 | (rn << 5) | rd
+}
+
+/// `FCVTNS Vd.4S, Vn.4S` (round to nearest, ties to even, ignoring FPCR.RMode).
+pub fn fcvtns4s(rd: u32, rn: u32) -> u32 {
+    0x4E21_A800 | (rn << 5) | rd
+}
+
+/// `FCMP Sd, Sn, Sm` (scalar compare into the FPSR NZCV bits). No template emits it yet: the
+/// words are pinned here for the COMI/UCOMI slice (S2b of the Turbo SSE plan).
+pub fn fcmp_s(rn: u32, rm: u32) -> u32 {
+    0x1E20_2000 | (rm << 16) | (rn << 5)
+}
+
+/// `FCMP Dd, Dn, Dm` (scalar compare into the FPSR NZCV bits).
+pub fn fcmp_d(rn: u32, rm: u32) -> u32 {
+    0x1E60_2000 | (rm << 16) | (rn << 5)
+}
+
 /// `CNT Vd.8B, Vn.8B`: the number of set bits of each byte of the low doubleword.
 pub fn cnt8b(rd: u32, rn: u32) -> u32 {
     0x0E20_5800 | (rn << 5) | rd
@@ -3396,6 +3698,144 @@ mod tests {
         assert_eq!(a.pos(), 2);
         assert_eq!(a.words, vec![nop(), ret()]);
         assert_ne!(a.label(), a.label());
+    }
+
+    /// The floating-point words, checked against the host assembler (`clang` on arm64) and its
+    /// disassembly: `fadd`, `fsub` and `fmul` in every shape, the shifts and compares of the SSE
+    /// floating-point templates, the reductions and the FP control registers.
+    #[test]
+    fn fp_words_match_the_assembler() {
+        check_words(
+            &Asm {
+                words: vec![
+                    fadd4s(0, 0, 1),
+                    fadd2d(0, 0, 1),
+                    fadd_s(0, 0, 1),
+                    fadd_d(0, 0, 1),
+                    fsub4s(0, 0, 1),
+                    fsub2d(0, 0, 1),
+                    fsub_s(0, 0, 1),
+                    fsub_d(0, 0, 1),
+                    fmul4s(0, 0, 1),
+                    fmul2d(0, 0, 1),
+                    fmul_s(0, 0, 1),
+                    fmul_d(0, 0, 1),
+                    shl4s(2, 0, 1),
+                    shl2d(2, 0, 1),
+                    ushr4s(2, 2, 24),
+                    ushr2d(2, 2, 53),
+                    cmeq_zero4s(3, 0),
+                    cmeq_zero2d(3, 0),
+                    fcmeq4s(3, 0, 0),
+                    fcmeq2d(3, 0, 0),
+                    mvn16b(3, 3),
+                    umaxv4s(2, 2),
+                    addp2d(2, 2),
+                    fmov_w_s(14, 2),
+                    fmov_x_d(14, 2),
+                    fmov_s_w(1, 9),
+                    fmov_d_x(1, 9),
+                    ins_s0(0, 2),
+                    ins_d0(0, 2),
+                    mrs_fpcr(14),
+                    msr_fpcr(14),
+                    mrs_fpsr(15),
+                    msr_fpsr(15),
+                    msr_fpsr(31),
+                    fmin4s(0, 0, 1),
+                    fmin2d(0, 0, 1),
+                    fmax4s(0, 0, 1),
+                    fmax2d(0, 0, 1),
+                    fmin_s(0, 0, 1),
+                    fmin_d(0, 0, 1),
+                    fmax_s(0, 0, 1),
+                    fmax_d(0, 0, 1),
+                    fsqrt4s(0, 1),
+                    fsqrt2d(0, 1),
+                    fsqrt_s(0, 1),
+                    fsqrt_d(0, 1),
+                    fcmgt4s(3, 0, 1),
+                    fcmgt2d(3, 0, 1),
+                    fcmeq_s(3, 0, 1),
+                    fcmeq_d(3, 0, 1),
+                    fcmgt_s(3, 0, 1),
+                    fcmgt_d(3, 0, 1),
+                    fcvtl2d(0, 1),
+                    fcvtn2s(0, 1),
+                    fcvt_s_d(0, 1),
+                    fcvt_d_s(0, 1),
+                    scvtf4s(0, 1),
+                    fcvtzs4s(0, 1),
+                    fcvtns4s(0, 1),
+                    fcmp_s(0, 1),
+                    fcmp_d(0, 1),
+                ],
+                ..Asm::new()
+            },
+            &[
+                (0x4e21_d400, "fadd v0.4s, v0.4s, v1.4s"),
+                (0x4e61_d400, "fadd v0.2d, v0.2d, v1.2d"),
+                (0x1e21_2800, "fadd s0, s0, s1"),
+                (0x1e61_2800, "fadd d0, d0, d1"),
+                (0x4ea1_d400, "fsub v0.4s, v0.4s, v1.4s"),
+                (0x4ee1_d400, "fsub v0.2d, v0.2d, v1.2d"),
+                (0x1e21_3800, "fsub s0, s0, s1"),
+                (0x1e61_3800, "fsub d0, d0, d1"),
+                (0x6e21_dc00, "fmul v0.4s, v0.4s, v1.4s"),
+                (0x6e61_dc00, "fmul v0.2d, v0.2d, v1.2d"),
+                (0x1e21_0800, "fmul s0, s0, s1"),
+                (0x1e61_0800, "fmul d0, d0, d1"),
+                (0x4f21_5402, "shl v2.4s, v0.4s, #1"),
+                (0x4f41_5402, "shl v2.2d, v0.2d, #1"),
+                (0x6f28_0442, "ushr v2.4s, v2.4s, #24"),
+                (0x6f4b_0442, "ushr v2.2d, v2.2d, #53"),
+                (0x4ea0_9803, "cmeq v3.4s, v0.4s, #0"),
+                (0x4ee0_9803, "cmeq v3.2d, v0.2d, #0"),
+                (0x4e20_e403, "fcmeq v3.4s, v0.4s, v0.4s"),
+                (0x4e60_e403, "fcmeq v3.2d, v0.2d, v0.2d"),
+                (0x6e20_5863, "mvn v3.16b, v3.16b"),
+                (0x6eb0_a842, "umaxv s2, v2.4s"),
+                (0x5ef1_b842, "addp d2, v2.2d"),
+                (0x1e26_004e, "fmov w14, s2"),
+                (0x9e66_004e, "fmov x14, d2"),
+                (0x1e27_0121, "fmov s1, w9"),
+                (0x9e67_0121, "fmov d1, x9"),
+                (0x6e04_0440, "mov v0.s[0], v2.s[0]"),
+                (0x6e08_0440, "mov v0.d[0], v2.d[0]"),
+                (0xd53b_440e, "mrs x14, fpcr"),
+                (0xd51b_440e, "msr fpcr, x14"),
+                (0xd53b_442f, "mrs x15, fpsr"),
+                (0xd51b_442f, "msr fpsr, x15"),
+                (0xd51b_443f, "msr fpsr, xzr"),
+                (0x4ea1_f400, "fmin v0.4s, v0.4s, v1.4s"),
+                (0x4ee1_f400, "fmin v0.2d, v0.2d, v1.2d"),
+                (0x4e21_f400, "fmax v0.4s, v0.4s, v1.4s"),
+                (0x4e61_f400, "fmax v0.2d, v0.2d, v1.2d"),
+                (0x1e21_5800, "fmin s0, s0, s1"),
+                (0x1e61_5800, "fmin d0, d0, d1"),
+                (0x1e21_4800, "fmax s0, s0, s1"),
+                (0x1e61_4800, "fmax d0, d0, d1"),
+                (0x6ea1_f820, "fsqrt v0.4s, v1.4s"),
+                (0x6ee1_f820, "fsqrt v0.2d, v1.2d"),
+                (0x1e21_c020, "fsqrt s0, s1"),
+                (0x1e61_c020, "fsqrt d0, d1"),
+                (0x6ea1_e403, "fcmgt v3.4s, v0.4s, v1.4s"),
+                (0x6ee1_e403, "fcmgt v3.2d, v0.2d, v1.2d"),
+                (0x5e21_e403, "fcmeq s3, s0, s1"),
+                (0x5e61_e403, "fcmeq d3, d0, d1"),
+                (0x7ea1_e403, "fcmgt s3, s0, s1"),
+                (0x7ee1_e403, "fcmgt d3, d0, d1"),
+                (0x0e61_7820, "fcvtl v0.2d, v1.2s"),
+                (0x0e61_6820, "fcvtn v0.2s, v1.2d"),
+                (0x1e62_4020, "fcvt s0, d1"),
+                (0x1e22_c020, "fcvt d0, s1"),
+                (0x4e21_d820, "scvtf v0.4s, v1.4s"),
+                (0x4ea1_b820, "fcvtzs v0.4s, v1.4s"),
+                (0x4e21_a820, "fcvtns v0.4s, v1.4s"),
+                (0x1e21_2000, "fcmp s0, s1"),
+                (0x1e61_2000, "fcmp d0, d1"),
+            ],
+        );
     }
 
     #[test]

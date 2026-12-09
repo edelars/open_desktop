@@ -4254,6 +4254,93 @@ fn sse_reg(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// The SSE floating-point ADD/MUL/SUB in the four shapes (PS, PD, SS, SD) with an XMM or a
+/// memory source (packed operands 16-byte aligned, scalar ones 4 or 8 bytes, unaligned).
+fn sse_fp(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, rng.below(16) as u8);
+    let kind = v / 4 % 3;
+    let shape = v % 4;
+    let memory = v >= 12;
+    let prefix: &[u8] = match shape {
+        0 => &[],
+        1 => &[0x66],
+        2 => &[0xF3],
+        _ => &[0xF2],
+    };
+    let opcode = [0x58u8, 0x59, 0x5C][kind as usize];
+    let rm = if memory {
+        match shape {
+            0 | 1 => mem128(rng, true),
+            2 => mem(rng, 4),
+            _ => mem(rng, 8),
+        }
+    } else {
+        Rm::R(src)
+    };
+    asm.enc(prefix, false, false, &[0x0F, opcode], dst, rm, &[]);
+}
+
+/// The SSE floating-point MIN/MAX/SQRT/CMP of S2 in the four shapes, register or memory
+/// source (packed operands 16-byte aligned, scalar ones 4 or 8 bytes): group `v / 8` selects
+/// MIN (0F 5D), MAX (0F 5F), SQRT (0F 51, of the source alone) or CMP (0F C2, imm8 from the
+/// run's rng in 0..8), `v % 4` the shape like [`sse_fp`], `v / 4 % 2` the memory source.
+fn sse_fp2(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, rng.below(16) as u8);
+    let shape = v % 4;
+    let memory = v / 4 % 2 == 1;
+    let prefix: &[u8] = match shape {
+        0 => &[],
+        1 => &[0x66],
+        2 => &[0xF3],
+        _ => &[0xF2],
+    };
+    let rm = if memory {
+        match shape {
+            0 | 1 => mem128(rng, true),
+            2 => mem(rng, 4),
+            _ => mem(rng, 8),
+        }
+    } else {
+        Rm::R(src)
+    };
+    match v / 8 {
+        0 => asm.enc(prefix, false, false, &[0x0F, 0x5D], dst, rm, &[]),
+        1 => asm.enc(prefix, false, false, &[0x0F, 0x5F], dst, rm, &[]),
+        2 => asm.enc(prefix, false, false, &[0x0F, 0x51], dst, rm, &[]),
+        _ => {
+            let predicate = rng.below(8) as u8;
+            asm.enc(prefix, false, false, &[0x0F, 0xC2], dst, rm, &[predicate]);
+        }
+    }
+}
+
+/// The XMM conversions of S2 (CVTPS2PD, CVTPD2PS, CVTSS2SD, CVTSD2SS, CVTDQ2PS, CVTPS2DQ,
+/// CVTTPS2DQ): kind `v / 2`, a memory source with odd `v` (8 bytes for CVTPS2PD, the element
+/// for the scalar forms, a 16-byte aligned operand for the packed ones).
+fn sse_cvt(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, rng.below(16) as u8);
+    let (prefix, opcode): (&[u8], u8) = match v / 2 {
+        0 => (&[], 0x5A),
+        1 => (&[0x66], 0x5A),
+        2 => (&[0xF3], 0x5A),
+        3 => (&[0xF2], 0x5A),
+        4 => (&[], 0x5B),
+        5 => (&[0x66], 0x5B),
+        _ => (&[0xF3], 0x5B),
+    };
+    let rm = if v % 2 == 1 {
+        match v / 2 {
+            0 => mem(rng, 8),
+            2 => mem(rng, 4),
+            3 => mem(rng, 8),
+            _ => mem128(rng, true),
+        }
+    } else {
+        Rm::R(src)
+    };
+    asm.enc(prefix, false, false, &[0x0F, opcode], dst, rm, &[]);
+}
+
 /// S7-32 J1a: an 8- or 4-byte operand of the scalar and half moves: `[rax]` (RAX loaded before
 /// it), `[rbp - 24]`, RIP-relative (the forms the profile decoder of MOVSD/MOVSS returns) or the
 /// operands of [`mem`] (around RBX and RBP, sometimes crossing a page).
@@ -4991,6 +5078,24 @@ const TEMPLATES: &[Template] = &[
         variants: 28,
         jit: yes,
         emit: sse_reg,
+    },
+    Template {
+        name: "sse_fp",
+        variants: 24,
+        jit: yes,
+        emit: sse_fp,
+    },
+    Template {
+        name: "sse_fp2",
+        variants: 32,
+        jit: yes,
+        emit: sse_fp2,
+    },
+    Template {
+        name: "sse_cvt",
+        variants: 14,
+        jit: yes,
+        emit: sse_cvt,
     },
     // S7-32 J1a: the SSE moves of halves, scalars and general registers, the shifts by an
     // immediate, MOVNTDQA and PREFETCHW.
@@ -6121,6 +6226,446 @@ fn s7_32_slice_s_a_quantum_split_inside_a_loop_changes_nothing() {
 #[test]
 fn sse_forms_match_the_general_step() {
     check_templates(&["sse_mem", "sse_reg"], 6);
+}
+
+/// The SSE floating-point ADD/MUL/SUB in every shape, register and memory source: the NEON path
+/// when MXCSR is admitted, the general step otherwise, both compared by every run.
+#[test]
+fn sse_fp_arithmetic_matches_the_general_step() {
+    // MULSD with the random XMM state (many tiny and denormal values) underflows in every run:
+    // its underflow goes to the general step by design.
+    check_templates_except(&["sse_fp"], 24, &["sse_fp 7"]);
+    check_templates_at_order(
+        &["sse_fp"],
+        8,
+        &["sse_fp 7"],
+        false,
+        super::MemoryOrder::Tso,
+    );
+}
+
+/// NaN and denormal operands of the SSE floating-point arithmetic on fixed operands: NaN
+/// propagation (payload, quieting, priority), the denormal-operand flag and its per-lane
+/// suppression by a NaN. Every case compares the whole FP state of both paths; `in_code` says
+/// whether the NEON path is expected to commit it.
+#[test]
+fn sse_fp_nan_and_denormal_operands_match_the_general_step() {
+    // addps xmm0, xmm1
+    let code = [0x0f, 0x58, 0xc1];
+    let qnan1 = 0x7fc0_0001u32;
+    let qnan2 = 0x7fc0_0002;
+    let snan1 = 0x7f80_0001;
+    let snan2 = 0x7f80_0002;
+    let one = 0x3f80_0000;
+    let denorm = 0x0000_0001;
+    let inf = 0x7f80_0000;
+    let neg_inf = 0xff80_0000;
+    let zero = 0;
+    let cases: &[(&str, [u32; 4], [u32; 4], bool)] = &[
+        ("qnan + qnan", [qnan1; 4], [qnan2; 4], true),
+        ("qnan + one", [qnan1; 4], [one; 4], true),
+        ("one + qnan", [one; 4], [qnan1; 4], true),
+        ("snan + qnan", [snan1; 4], [qnan2; 4], false),
+        ("qnan + snan", [qnan1; 4], [snan2; 4], false),
+        ("snan + snan", [snan1; 4], [snan2; 4], false),
+        ("denormal + one", [denorm; 4], [one; 4], true),
+        ("one + denormal", [one; 4], [denorm; 4], true),
+        ("denormal + denormal", [denorm; 4], [denorm; 4], true),
+        ("denormal + qnan", [denorm; 4], [qnan1; 4], true),
+        // Lane 3 alone has a denormal operand that is not suppressed by a NaN of its lane.
+        (
+            "mixed lanes",
+            [qnan1, denorm, one, denorm],
+            [denorm, qnan2, one, one],
+            true,
+        ),
+        ("inf + -inf", [inf; 4], [neg_inf; 4], false),
+        ("zero + inf", [zero; 4], [inf; 4], true),
+    ];
+    for &(name, dest, src, in_code) in cases {
+        let words = |words: [u32; 4]| {
+            let mut bytes = [0u8; 16];
+            for (lane, word) in words.iter().enumerate() {
+                bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            bytes
+        };
+        let (dest, src) = (words(dest), words(src));
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.sse(29);
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.xmm[0] = dest;
+            fp.sse.xmm[1] = src;
+        };
+        let out = Case::new(name, 11, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1, "{name}");
+        assert_eq!(
+            out.stats.retired,
+            u64::from(in_code),
+            "{name}: {:?}",
+            out.stats
+        );
+    }
+}
+
+/// The MXCSR admission of the SSE floating-point arithmetic (`addps xmm0, xmm1`): every rounding
+/// mode runs in generated code, while FTZ, DAZ and an unmasked exception leave to the general
+/// step; both paths agree on the FP state (the case compares them).
+#[test]
+fn sse_fp_mxcsr_gate_matches_the_general_step() {
+    // addps xmm0, xmm1: 1.0 + 1/3, inexact, no other exception.
+    let code = [0x0f, 0x58, 0xc1];
+    let cases: &[(&str, u32, bool)] = &[
+        ("default", 0x1f80, true),
+        ("round down", 0x3f80, true),
+        ("round up", 0x5f80, true),
+        ("round zero", 0x7f80, true),
+        ("ftz", 0x9f80, false),
+        ("daz", 0x1fc0, false),
+        ("unmasked pe", 0x1f00, false),
+        ("unmasked ie", 0x1e80, false),
+    ];
+    for &(name, mxcsr, in_code) in cases {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            let fp = machine.fp.get_or_insert_with(GuestFpState::initial);
+            fp.sse.mxcsr = mxcsr;
+            fp.sse.xmm[0] = [0; 16];
+            fp.sse.xmm[0][..8].copy_from_slice(&[0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x00]);
+            fp.sse.xmm[1] = [0; 16];
+            fp.sse.xmm[1][..8].copy_from_slice(&[0xab, 0xaa, 0xaa, 0x3e, 0x00, 0x00, 0x00, 0x00]);
+            machine.state.cr4 = machine.state.cr4.map(|cr4| cr4 | CR4_OSFXSR);
+        };
+        let out = Case::new(name, 9, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1, "{name}");
+        assert_eq!(
+            out.stats.retired,
+            u64::from(in_code),
+            "{name}: {:?}",
+            out.stats
+        );
+    }
+}
+
+/// One directed case of the S2 templates: `code` (a single instruction on xmm0/xmm1 with the
+/// given XMM contents and MXCSR) against the general step; `in_code` says whether the NEON
+/// path is expected to commit it. The whole FP state of both paths is compared by the case.
+fn directed_fp_case(
+    name: &str,
+    seed: u64,
+    code: &[u8],
+    xmm0: [u8; 16],
+    xmm1: [u8; 16],
+    mxcsr: u32,
+    in_code: bool,
+) {
+    let code = code.to_vec();
+    let placed = code.clone();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = mxcsr;
+        fp.sse.xmm[0] = xmm0;
+        fp.sse.xmm[1] = xmm1;
+    };
+    let out = Case::new(name, seed, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 1, "{name}");
+    assert_eq!(
+        out.stats.retired,
+        u64::from(in_code),
+        "{name}: {:?}",
+        out.stats
+    );
+}
+
+/// The SSE floating-point MIN/MAX/SQRT/CMP of S2 in every shape, register and memory source:
+/// the NEON path when admitted, the general step otherwise, both compared by every run.
+#[test]
+fn sse_fp2_min_max_sqrt_cmp_matches_the_general_step() {
+    check_templates(&["sse_fp2"], 24);
+    check_templates_at_order(&["sse_fp2"], 8, &[], false, super::MemoryOrder::Tso);
+}
+
+/// Directed MIN/MAX/SQRT/CMP operands: the equal-operand select of MIN/MAX (signed zeros both
+/// ways), a NaN operand bailing, SQRT of a denormal and of a negative, SQRTSS keeping the
+/// destination lanes above element 0, and every CMP predicate on ordered, denormal and QNaN
+/// lanes (the signaling predicates bail on the QNaN, the quiet ones commit the mask).
+#[test]
+fn sse_fp2_directed_cases_match_the_general_step() {
+    let words = |words: [u32; 4]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let (pzero, mzero) = (0u32, 0x8000_0000);
+    let (one, two) = (1.0f32.to_bits(), 2.0f32.to_bits());
+    let qnan = 0x7fc0_0001u32;
+    let snan = 0x7f80_0001u32;
+    let denorm = 1u32;
+    let mxcsr = 0x1f80;
+    // minps/maxps xmm0, xmm1: equal operands take the second source, signed zeros included.
+    for (name, code) in [
+        ("minps zeros", [0x0f, 0x5d, 0xc1]),
+        ("maxps zeros", [0x0f, 0x5f, 0xc1]),
+    ] {
+        directed_fp_case(
+            name,
+            31,
+            &code,
+            words([pzero, mzero, one, two]),
+            words([mzero, pzero, two, one]),
+            mxcsr,
+            true,
+        );
+    }
+    directed_fp_case(
+        "minps qnan",
+        33,
+        &[0x0f, 0x5d, 0xc1],
+        words([qnan, one, one, one]),
+        words([one; 4]),
+        mxcsr,
+        false,
+    );
+    directed_fp_case(
+        "sqrtps",
+        35,
+        &[0x0f, 0x51, 0xc1],
+        words([9; 4]),
+        words([4.0f32.to_bits(), 0.25f32.to_bits(), two, denorm]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "sqrtss keeps destination lanes",
+        37,
+        &[0xf3, 0x0f, 0x51, 0xc1],
+        words([16.0f32.to_bits(), 9, 9, 9]),
+        words([0.25f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "sqrtps negative",
+        39,
+        &[0x0f, 0x51, 0xc1],
+        words([9; 4]),
+        words([
+            (-1.0f32).to_bits(),
+            4.0f32.to_bits(),
+            4.0f32.to_bits(),
+            4.0f32.to_bits(),
+        ]),
+        mxcsr,
+        false,
+    );
+    for predicate in 0..8u8 {
+        let signaling = matches!(predicate, 1 | 2 | 5 | 6);
+        directed_fp_case(
+            &format!("cmpps predicate {predicate}"),
+            41 + u64::from(predicate),
+            &[0x0f, 0xc2, 0xc1, predicate],
+            words([one, two, qnan, denorm]),
+            words([two, two, one, one]),
+            mxcsr,
+            !signaling,
+        );
+    }
+    directed_fp_case(
+        "cmpps eq snan",
+        51,
+        &[0x0f, 0xc2, 0xc1, 0],
+        words([one; 4]),
+        words([snan, one, one, one]),
+        mxcsr,
+        false,
+    );
+    // A greater lane under a signaling predicate commits in generated code when no operand is
+    // a NaN (the FCMGT direction of CMPPS LT, pinned the other way above by the QNaN lane).
+    directed_fp_case(
+        "cmpps lt greater lanes",
+        53,
+        &[0x0f, 0xc2, 0xc1, 1],
+        words([two, one, pzero, mzero]),
+        words([one, two, one, pzero]),
+        mxcsr,
+        true,
+    );
+    // The equal-operand select of MINSD (packed binary64, signed zeros both ways).
+    let quads = |words: [u64; 2]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[8 * lane..8 * lane + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    directed_fp_case(
+        "minsd zeros",
+        55,
+        &[0xf2, 0x0f, 0x5d, 0xc1],
+        quads([0x8000_0000_0000_0000, 2.0f64.to_bits()]),
+        quads([0, 1.0f64.to_bits()]),
+        mxcsr,
+        true,
+    );
+}
+
+/// The XMM conversions of S2 against the general step: the widening/narrowing forms (with the
+/// CVTPD2PS overflow bail), the packed integer conversions (CVTPS2DQ ties-to-even committing
+/// only under MXCSR.RC = nearest, CVTTPS2DQ truncating), and the scalar forms keeping the
+/// destination bits outside element 0.
+#[test]
+fn sse_cvt_directed_cases_match_the_general_step() {
+    let words = |words: [u32; 4]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let quads = |words: [u64; 2]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[8 * lane..8 * lane + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let mxcsr = 0x1f80;
+    // cvtps2pd xmm0, xmm1: only the two low words participate (the denormal in lane 2 must not
+    // raise DE); the destination is overwritten whole.
+    directed_fp_case(
+        "cvtps2pd",
+        61,
+        &[0x0f, 0x5a, 0xc1],
+        words([9; 4]),
+        words([1.5f32.to_bits(), (-2.5f32).to_bits(), 1, 7]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "cvtpd2ps",
+        63,
+        &[0x66, 0x0f, 0x5a, 0xc1],
+        words([9; 4]),
+        quads([1.5f64.to_bits(), 2.5f64.to_bits()]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "cvtpd2ps overflow",
+        65,
+        &[0x66, 0x0f, 0x5a, 0xc1],
+        words([9; 4]),
+        quads([1e300f64.to_bits(), 1.0f64.to_bits()]),
+        mxcsr,
+        false,
+    );
+    directed_fp_case(
+        "cvtss2sd keeps destination",
+        67,
+        &[0xf3, 0x0f, 0x5a, 0xc1],
+        words([9; 4]),
+        words([1.5f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "cvtsd2ss keeps destination",
+        69,
+        &[0xf2, 0x0f, 0x5a, 0xc1],
+        words([9; 4]),
+        quads([1.5f64.to_bits(), 7]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "cvtdq2ps",
+        71,
+        &[0x0f, 0x5b, 0xc1],
+        words([9; 4]),
+        words([0xffff_ffff, 0x0100_0001, 0, 0x8000_0000]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "cvtps2dq nearest ties even",
+        73,
+        &[0x66, 0x0f, 0x5b, 0xc1],
+        words([9; 4]),
+        words([
+            1.5f32.to_bits(),
+            2.5f32.to_bits(),
+            (-1.5f32).to_bits(),
+            3.5f32.to_bits(),
+        ]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "cvtps2dq round down bails",
+        75,
+        &[0x66, 0x0f, 0x5b, 0xc1],
+        words([9; 4]),
+        words([1.5f32.to_bits(); 4]),
+        0x3f80,
+        false,
+    );
+    directed_fp_case(
+        "cvtps2dq nan bails",
+        77,
+        &[0x66, 0x0f, 0x5b, 0xc1],
+        words([9; 4]),
+        words([
+            0x7fc0_0001,
+            1.0f32.to_bits(),
+            1.0f32.to_bits(),
+            1.0f32.to_bits(),
+        ]),
+        mxcsr,
+        false,
+    );
+    directed_fp_case(
+        "cvttps2dq truncates",
+        79,
+        &[0xf3, 0x0f, 0x5b, 0xc1],
+        words([9; 4]),
+        words([
+            1.9f32.to_bits(),
+            (-1.9f32).to_bits(),
+            0.9f32.to_bits(),
+            (-0.9f32).to_bits(),
+        ]),
+        mxcsr,
+        true,
+    );
+}
+
+/// The XMM conversions of S2 in every kind, register and memory source, against the general
+/// step by every run. Variant 2 (CVTPD2PS register) is listed slow: with the random XMM state
+/// a double lane overflows binary32 in (nearly) every run and the overflow bails to the general
+/// step by design; the directed case above commits it in generated code.
+#[test]
+fn sse_cvt_conversions_match_the_general_step() {
+    check_templates_except(&["sse_cvt"], 24, &["sse_cvt 2"]);
 }
 
 /// REG-PIN stage 4: the packed integer forms with a NEON template (register and aligned memory

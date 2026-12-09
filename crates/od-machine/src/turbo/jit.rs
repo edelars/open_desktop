@@ -9,7 +9,7 @@ use od_isa::Register;
 use od_isa::long_decode::{
     self, AddressBase, ArithmeticKind, ConditionCode, Instruction, LogicKind, MemoryOperand,
     OpcodeMap, Operand, Operation, Prefixes, ShiftKind, Sse3Source, Sse41Kind, Sse41Operand,
-    SseLogicPermuteKind,
+    SseFpArithKind, SseFpMiscKind, SseFpShape, SseLogicPermuteKind,
 };
 use od_isa::memory::{AccessContext, GuestMemory, MemoryError};
 use od_isa::sse2_int::Sse2IntKind;
@@ -1164,6 +1164,33 @@ enum SseForm {
     /// REG-PIN stage 4: PEXTRW r32, xmm, imm8 (SDM Vol. 2B "PEXTRW"): word `lane` of XMM `src`
     /// zero-extended into the 64-bit register.
     ExtractWord { dst: Register, src: u8, lane: u8 },
+    /// The SSE floating-point ADD/SUB/MUL/MIN/MAX/SQRT in `shape`: XMM `dst` := XMM `dst`
+    /// `kind` source (SQRT: the square root of the source alone). One NEON instruction (MIN/MAX
+    /// with the equal-operand select) when MXCSR is a configuration the host FP unit mirrors
+    /// exactly; the MXCSR gate and the operand checks of the emitter leave everything else to
+    /// the general step before the instruction changes anything.
+    FpArith {
+        kind: SseFpArithKind,
+        shape: SseFpShape,
+        dst: u8,
+        src: Sse3Source,
+    },
+    /// CMPPS/CMPPD/CMPSS/CMPSD: XMM `dst` := the all-ones/zero mask of `predicate` (imm8 bits
+    /// 2:0) on XMM `dst` and the source, under the same MXCSR admission as [`Self::FpArith`].
+    FpCmp {
+        shape: SseFpShape,
+        predicate: u8,
+        dst: u8,
+        src: Sse3Source,
+    },
+    /// The XMM-to-XMM conversions CVTPS2PD, CVTPD2PS, CVTSS2SD, CVTSD2SS, CVTDQ2PS, CVTPS2DQ
+    /// and CVTTPS2DQ (`kind`), under the same MXCSR admission as [`Self::FpArith`] (CVTPS2DQ
+    /// additionally only with MXCSR.RC = nearest: its NEON form is the ties-even conversion).
+    FpCvt {
+        kind: SseFpMiscKind,
+        dst: u8,
+        src: Sse3Source,
+    },
 }
 
 /// REG-PIN stage 4: the operation of [`SseForm::Vector`].
@@ -1244,6 +1271,180 @@ enum XmmShift {
     RightBytes,
 }
 
+/// S7-32: the SSE floating-point register forms of the narrow profile decoder
+/// (`AddpsRegister` and the like): the same arithmetic as [`Operation::SseFpArith`], which the
+/// profile decoder's fallback produces for the other operand forms.
+fn narrow_sse_fp(operation: &Operation) -> Option<(SseFpArithKind, SseFpShape, u8, u8)> {
+    use SseFpArithKind::{Add, Max, Min, Mul, Sqrt, Sub};
+    use SseFpShape::{Packed32, Packed64, Scalar32, Scalar64};
+    Some(match operation {
+        Operation::AddpsRegister {
+            destination,
+            source,
+        } => (Add, Packed32, *destination, *source),
+        Operation::AddpdRegister {
+            destination,
+            source,
+        } => (Add, Packed64, *destination, *source),
+        Operation::AddssRegister {
+            destination,
+            source,
+        } => (Add, Scalar32, *destination, *source),
+        Operation::AddsdRegister {
+            destination,
+            source,
+        } => (Add, Scalar64, *destination, *source),
+        Operation::MulpsRegister {
+            destination,
+            source,
+        } => (Mul, Packed32, *destination, *source),
+        Operation::MulpdRegister {
+            destination,
+            source,
+        } => (Mul, Packed64, *destination, *source),
+        Operation::MulssRegister {
+            destination,
+            source,
+        } => (Mul, Scalar32, *destination, *source),
+        Operation::MulsdRegister {
+            destination,
+            source,
+        } => (Mul, Scalar64, *destination, *source),
+        Operation::SubpsRegister {
+            destination,
+            source,
+        } => (Sub, Packed32, *destination, *source),
+        Operation::SubpdRegister {
+            destination,
+            source,
+        } => (Sub, Packed64, *destination, *source),
+        Operation::SubssRegister {
+            destination,
+            source,
+        } => (Sub, Scalar32, *destination, *source),
+        Operation::SubsdRegister {
+            destination,
+            source,
+        } => (Sub, Scalar64, *destination, *source),
+        Operation::MinpsRegisterMasked {
+            destination,
+            source,
+        } => (Min, Packed32, *destination, *source),
+        Operation::MinpdRegisterMasked {
+            destination,
+            source,
+        } => (Min, Packed64, *destination, *source),
+        Operation::MinssRegisterMasked {
+            destination,
+            source,
+        } => (Min, Scalar32, *destination, *source),
+        Operation::MinsdRegisterMasked {
+            destination,
+            source,
+        } => (Min, Scalar64, *destination, *source),
+        Operation::MaxpsRegisterMasked {
+            destination,
+            source,
+        } => (Max, Packed32, *destination, *source),
+        Operation::MaxpdRegisterMasked {
+            destination,
+            source,
+        } => (Max, Packed64, *destination, *source),
+        Operation::MaxssRegisterMasked {
+            destination,
+            source,
+        } => (Max, Scalar32, *destination, *source),
+        Operation::MaxsdRegisterMasked {
+            destination,
+            source,
+        } => (Max, Scalar64, *destination, *source),
+        Operation::SqrtpsRegister {
+            destination,
+            source,
+        } => (Sqrt, Packed32, *destination, *source),
+        Operation::SqrtpdRegister {
+            destination,
+            source,
+        } => (Sqrt, Packed64, *destination, *source),
+        Operation::SqrtssRegister {
+            destination,
+            source,
+        } => (Sqrt, Scalar32, *destination, *source),
+        Operation::SqrtsdRegister {
+            destination,
+            source,
+        } => (Sqrt, Scalar64, *destination, *source),
+        _ => return None,
+    })
+}
+
+/// S2: the compares of the narrow profile decoder (`CmppsRegister` and the like, rewritten by
+/// the executor into [`Operation::SseFpMisc`] with kind Cmp): the shape, the predicate byte
+/// and the register pair.
+fn narrow_sse_cmp(operation: &Operation) -> Option<(SseFpShape, u8, u8, u8)> {
+    use SseFpShape::{Packed32, Packed64, Scalar32, Scalar64};
+    Some(match operation {
+        Operation::CmppsRegister {
+            predicate,
+            destination,
+            source,
+        } => (Packed32, *predicate, *destination, *source),
+        Operation::CmppdRegister {
+            predicate,
+            destination,
+            source,
+        } => (Packed64, *predicate, *destination, *source),
+        Operation::CmpssRegister {
+            predicate,
+            destination,
+            source,
+        } => (Scalar32, *predicate, *destination, *source),
+        Operation::CmpsdRegister {
+            predicate,
+            destination,
+            source,
+        } => (Scalar64, *predicate, *destination, *source),
+        _ => return None,
+    })
+}
+
+/// S2: the XMM conversions of the narrow profile decoder (`Cvtps2pdRegister` and the like,
+/// rewritten by the executor into [`Operation::SseFpMisc`]): the kind and the register pair.
+fn narrow_sse_cvt(operation: &Operation) -> Option<(SseFpMiscKind, u8, u8)> {
+    use SseFpMiscKind::*;
+    Some(match operation {
+        Operation::Cvtps2pdRegister {
+            destination,
+            source,
+        } => (Cvtps2pd, *destination, *source),
+        Operation::Cvtpd2psRegister {
+            destination,
+            source,
+        } => (Cvtpd2ps, *destination, *source),
+        Operation::Cvtss2sdRegister {
+            destination,
+            source,
+        } => (Cvtss2sd, *destination, *source),
+        Operation::Cvtsd2ssRegister {
+            destination,
+            source,
+        } => (Cvtsd2ss, *destination, *source),
+        Operation::Cvtdq2psRegister {
+            destination,
+            source,
+        } => (Cvtdq2ps, *destination, *source),
+        Operation::Cvtps2dqRegister {
+            destination,
+            source,
+        } => (Cvtps2dq, *destination, *source),
+        Operation::Cvttps2dqRegister {
+            destination,
+            source,
+        } => (Cvttps2dq, *destination, *source),
+        _ => return None,
+    })
+}
+
 /// The SSE template of `insn`, if it has one.
 fn sse_form(insn: &Instruction) -> Option<SseForm> {
     if insn.prefixes.segment.is_some() {
@@ -1282,6 +1483,31 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             src: Sse3Source::Memory(mem),
         })
     };
+    if let Some((kind, shape, dst, src)) = narrow_sse_fp(&insn.operation) {
+        return Some(SseForm::FpArith {
+            kind,
+            shape,
+            dst,
+            src: Sse3Source::Register(src),
+        });
+    }
+    if let Some((shape, predicate, dst, src)) = narrow_sse_cmp(&insn.operation)
+        && predicate < 8
+    {
+        return Some(SseForm::FpCmp {
+            shape,
+            predicate,
+            dst,
+            src: Sse3Source::Register(src),
+        });
+    }
+    if let Some((kind, dst, src)) = narrow_sse_cvt(&insn.operation) {
+        return Some(SseForm::FpCvt {
+            kind,
+            dst,
+            src: Sse3Source::Register(src),
+        });
+    }
     match insn.operation {
         Operation::Sse128MemoryMove {
             kind,
@@ -1660,6 +1886,84 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
         // (`sse2_gate_fault`), `MovlpdLoadMemory`/`MovhpdLoadMemory`/`MovhpsLoadMemory`/
         // `MovqFromXmm` by `step_xmm_handler_form`, the MOVSS/MOVSD forms and the immediate shifts
         // through `sse_cpl0_form` (`sse_cpl0_gate`), MOVNTDQA by `step_sse41`.
+        // The SSE floating-point ADD/SUB/MUL/MIN/MAX/SQRT: one NEON instruction when MXCSR is
+        // admitted and the operands and result cannot raise an exception whose x86 response
+        // differs from the host's (the emitter's checks). DIV and the SSE3 forms stay general.
+        Operation::SseFpArith {
+            kind,
+            shape,
+            destination,
+            source,
+        } if matches!(
+            kind,
+            SseFpArithKind::Add
+                | SseFpArithKind::Sub
+                | SseFpArithKind::Mul
+                | SseFpArithKind::Min
+                | SseFpArithKind::Max
+                | SseFpArithKind::Sqrt
+        ) =>
+        {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::FpArith {
+                kind,
+                shape,
+                dst: destination,
+                src: source,
+            })
+        }
+        // CMPPS/CMPPD/CMPSS/CMPSD (the reserved imm8 bits 7:3 stay general: the executor
+        // refuses them) and the XMM conversions of S2: the same NEON admission as FpArith.
+        Operation::SseFpMisc {
+            kind: SseFpMiscKind::Cmp,
+            shape,
+            destination,
+            source,
+            immediate,
+        } if immediate < 8 => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::FpCmp {
+                shape,
+                predicate: immediate,
+                dst: destination,
+                src: source,
+            })
+        }
+        Operation::SseFpMisc {
+            kind,
+            destination,
+            source,
+            ..
+        } if matches!(
+            kind,
+            SseFpMiscKind::Cvtps2pd
+                | SseFpMiscKind::Cvtpd2ps
+                | SseFpMiscKind::Cvtss2sd
+                | SseFpMiscKind::Cvtsd2ss
+                | SseFpMiscKind::Cvtdq2ps
+                | SseFpMiscKind::Cvtps2dq
+                | SseFpMiscKind::Cvttps2dq
+        ) =>
+        {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::FpCvt {
+                kind,
+                dst: destination,
+                src: source,
+            })
+        }
         Operation::Sse2Int {
             kind,
             xmm,
@@ -4211,8 +4515,589 @@ impl<'e> Ctx<'e> {
                 self.asm.emit(a64::ldr_imm(2, T0, 16, offset));
                 self.store_gpr64(T0, dst);
             }
+            SseForm::FpArith {
+                kind,
+                shape,
+                dst,
+                src,
+            } => {
+                if kind == SseFpArithKind::Sqrt {
+                    self.fp_sqrt(shape, dst, src);
+                } else {
+                    self.fp_arith(kind, shape, dst, src);
+                }
+            }
+            SseForm::FpCmp {
+                shape,
+                predicate,
+                dst,
+                src,
+            } => {
+                self.fp_cmp(shape, predicate, dst, src);
+            }
+            SseForm::FpCvt { kind, dst, src } => {
+                self.fp_cvt(kind, dst, src);
+            }
         }
         true
+    }
+
+    /// The MXCSR admission of [`SseForm::FpArith`]: `exit` unless every exception is masked and
+    /// neither FTZ nor DAZ is set (the rounding control is free: it maps to FPCR.RMode). An
+    /// unmasked exception, FTZ and DAZ have x86 responses the host FP unit does not reproduce, so
+    /// the general step runs the instruction.
+    fn fp_mxcsr_gate(&mut self, exit: Label) {
+        let asm = &mut self.asm;
+        asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+        asm.emit(a64::ldr_imm(4, 14, 14, 0));
+        // Bits 31:16 are reserved (an architectural MXCSR has them clear).
+        asm.emit(a64::lsr_imm(false, 15, 14, 16));
+        asm.cbnz_to(false, 15, exit);
+        // FTZ (15) and DAZ (6).
+        asm.tbnz_to(14, 15, exit);
+        asm.tbnz_to(14, 6, exit);
+        // The six exception masks all set.
+        asm.emit(a64::and_imm(false, 15, 14, 0x1f80).unwrap());
+        asm.emit(a64::eor_imm(false, 15, 15, 0x1f80).unwrap());
+        asm.cbnz_to(false, 15, exit);
+    }
+
+    /// The guest rounding mode of MXCSR into FPCR.RMode: x86 00 nearest, 01 down, 10 up, 11 zero;
+    /// AArch64 00 nearest, 01 +inf, 10 -inf, 11 zero (the two middle ones swap).
+    fn fp_set_rounding(&mut self) {
+        let asm = &mut self.asm;
+        asm.emit(a64::ldr_imm(8, 13, 21, super::CTX_MXCSR));
+        asm.emit(a64::ldr_imm(4, 13, 13, 0));
+        asm.emit(a64::ubfx(false, 13, 13, 13, 2));
+        asm.emit(a64::rbit(false, 13, 13));
+        asm.emit(a64::lsr_imm(false, 13, 13, 30));
+        asm.emit(a64::lsl_imm(false, 13, 13, 22));
+        asm.emit(a64::msr_fpcr(13));
+    }
+
+    /// Collects, for a `vector` operand (v0 or v1), the x86 pre-computation conditions the host
+    /// does not raise itself: v4 gets the denormal elements (the denormal-operand exception, with
+    /// DAZ clear as the MXCSR gate requires), v5 the NaN elements (a NaN operand element
+    /// suppresses the denormal one of its lane, SDM Vol. 1 §4.9.2). `first` starts the
+    /// accumulators, otherwise the masks are ORed into them. For a scalar shape only element 0
+    /// takes part in the operation, so only it is kept. The caller clears FPSR after the last call
+    /// (FCMEQ on a signaling NaN).
+    fn fp_operand_flags(&mut self, shape: SseFpShape, vector: u32, first: bool) {
+        let asm = &mut self.asm;
+        if shape.is_double() {
+            asm.emit(a64::shl2d(2, vector, 1));
+            // A zero of either sign has the zero bit pattern once the sign is shifted out.
+            asm.emit(a64::cmeq_zero2d(3, 2));
+            asm.emit(a64::ushr2d(2, 2, 53));
+            asm.emit(a64::cmeq_zero2d(2, 2));
+            // Denormal: exponent zero, not a zero.
+            asm.emit(a64::vbic(2, 2, 3));
+            // NaN: the lane is not equal to itself.
+            asm.emit(a64::fcmeq2d(3, vector, vector));
+            asm.emit(a64::mvn16b(3, 3));
+        } else {
+            asm.emit(a64::shl4s(2, vector, 1));
+            asm.emit(a64::cmeq_zero4s(3, 2));
+            asm.emit(a64::ushr4s(2, 2, 24));
+            asm.emit(a64::cmeq_zero4s(2, 2));
+            asm.emit(a64::vbic(2, 2, 3));
+            asm.emit(a64::fcmeq4s(3, vector, vector));
+            asm.emit(a64::mvn16b(3, 3));
+        }
+        if matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64) {
+            // Element 0 alone (the other elements are neither computed nor checked): the masks
+            // into x11 (denormal) and x12 (NaN) as 64-bit accumulators.
+            if shape.is_double() {
+                asm.emit(a64::fmov_x_d(9, 2));
+                asm.emit(a64::fmov_x_d(10, 3));
+            } else {
+                asm.emit(a64::fmov_w_s(9, 2));
+                asm.emit(a64::fmov_w_s(10, 3));
+            }
+            if first {
+                asm.emit(a64::mov_reg(true, 11, 9));
+                asm.emit(a64::mov_reg(true, 12, 10));
+            } else {
+                asm.emit(a64::orr_reg(true, 11, 11, 9));
+                asm.emit(a64::orr_reg(true, 12, 12, 10));
+            }
+        } else if first {
+            asm.emit(a64::vorr(4, 2, 2));
+            asm.emit(a64::vorr(5, 3, 3));
+        } else {
+            asm.emit(a64::vorr(4, 4, 2));
+            asm.emit(a64::vorr(5, 5, 3));
+        }
+    }
+
+    /// The NEON word of one [`SseForm::FpArith`]: `v0 := v0 op v1` for a packed shape, `v2 := v0 op
+    /// v1` for a scalar one (a scalar operation clears the rest of its destination register, while
+    /// the x86 scalar forms keep it: the caller inserts the element back into v0).
+    fn fp_arith_word(kind: SseFpArithKind, shape: SseFpShape) -> u32 {
+        use SseFpArithKind::{Add, Mul, Sub};
+        match (kind, shape) {
+            (Add, SseFpShape::Packed32) => a64::fadd4s(0, 0, 1),
+            (Sub, SseFpShape::Packed32) => a64::fsub4s(0, 0, 1),
+            (Mul, SseFpShape::Packed32) => a64::fmul4s(0, 0, 1),
+            (Add, SseFpShape::Packed64) => a64::fadd2d(0, 0, 1),
+            (Sub, SseFpShape::Packed64) => a64::fsub2d(0, 0, 1),
+            (Mul, SseFpShape::Packed64) => a64::fmul2d(0, 0, 1),
+            (Add, SseFpShape::Scalar32) => a64::fadd_s(2, 0, 1),
+            (Sub, SseFpShape::Scalar32) => a64::fsub_s(2, 0, 1),
+            (Mul, SseFpShape::Scalar32) => a64::fmul_s(2, 0, 1),
+            (Add, SseFpShape::Scalar64) => a64::fadd_d(2, 0, 1),
+            (Sub, SseFpShape::Scalar64) => a64::fsub_d(2, 0, 1),
+            (Mul, SseFpShape::Scalar64) => a64::fmul_d(2, 0, 1),
+            _ => unreachable!("sse_form admits only ADD/SUB/MUL"),
+        }
+    }
+
+    /// The two operands of a binary SSE FP template into v0 (XMM `dst`) and v1 (the source):
+    /// a register source whole, a packed memory source through the aligned 16-byte path, a
+    /// scalar one in element 0. The destination is read after any memory helper call.
+    fn fp_load_binary(&mut self, shape: SseFpShape, dst: u8, src: Sse3Source) {
+        let at = |xmm: u8| 16 * i32::from(xmm);
+        match src {
+            Sse3Source::Register(src) => {
+                self.asm.emit(a64::ldr_q(1, 16, at(src) as u32));
+                self.asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+            }
+            Sse3Source::Memory(mem) => {
+                if shape.is_packed() {
+                    self.m128_source(&mem);
+                    self.asm.emit(a64::ldr_q(1, 13, 0));
+                    if self.memory_order == super::MemoryOrder::Tso {
+                        self.asm.emit(0xD503_39BF); // DMB ISHLD
+                    }
+                } else {
+                    self.address(&mem, false);
+                    self.load_mem(shape.memory_bytes() as u32, T0, &[]);
+                    let asm = &mut self.asm;
+                    if shape.is_double() {
+                        asm.emit(a64::fmov_d_x(1, T0));
+                    } else {
+                        asm.emit(a64::fmov_s_w(1, T0));
+                    }
+                }
+                // The memory access may have called a helper, which clobbers the SIMD registers
+                // (caller-saved): the destination is read after it, from the XMM array.
+                self.xmm_reload();
+                self.asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+            }
+        }
+    }
+
+    /// One source operand into v1: a register whole, or `mem_bytes` (4, 8 or a 16-byte aligned
+    /// operand) from memory into the low bytes.
+    fn fp_load_source(&mut self, src: Sse3Source, mem_bytes: u32) {
+        match src {
+            Sse3Source::Register(src) => {
+                self.asm.emit(a64::ldr_q(1, 16, 16 * u32::from(src)));
+            }
+            Sse3Source::Memory(mem) => {
+                if mem_bytes == 16 {
+                    self.m128_source(&mem);
+                    self.asm.emit(a64::ldr_q(1, 13, 0));
+                    if self.memory_order == super::MemoryOrder::Tso {
+                        self.asm.emit(0xD503_39BF); // DMB ISHLD
+                    }
+                } else {
+                    self.address(&mem, false);
+                    self.load_mem(mem_bytes, T0, &[]);
+                    let asm = &mut self.asm;
+                    if mem_bytes == 8 {
+                        asm.emit(a64::fmov_d_x(1, T0));
+                    } else {
+                        asm.emit(a64::fmov_s_w(1, T0));
+                    }
+                }
+            }
+        }
+    }
+
+    /// After [`Self::fp_operand_flags`]: x17 := the denormal-operand flag bit (value 2) the
+    /// general step would set into MXCSR, x10 := 1 when any participating operand element is a
+    /// NaN (the templates that cannot mirror the host NaN rules bail on it).
+    fn fp_reduce_flags(&mut self, shape: SseFpShape) {
+        let asm = &mut self.asm;
+        match shape {
+            SseFpShape::Packed32 => {
+                asm.emit(a64::vbic(4, 4, 5));
+                asm.emit(a64::umaxv4s(4, 4));
+                asm.emit(a64::fmov_w_s(17, 4));
+                asm.emit(a64::umaxv4s(5, 5));
+                asm.emit(a64::fmov_w_s(10, 5));
+            }
+            SseFpShape::Packed64 => {
+                asm.emit(a64::vbic(4, 4, 5));
+                asm.emit(a64::addp2d(4, 4));
+                asm.emit(a64::fmov_x_d(17, 4));
+                asm.emit(a64::addp2d(5, 5));
+                asm.emit(a64::fmov_x_d(10, 5));
+            }
+            SseFpShape::Scalar32 | SseFpShape::Scalar64 => {
+                asm.emit(a64::bic_reg(true, 17, 11, 12));
+                // No flag-setting test here: the host NZCV pair survives the template (the
+                // block exit would sync it into the guest flags), so x10 keeps the raw NaN
+                // accumulator and the bail tests it for zero.
+                asm.emit(a64::mov_reg(true, 10, 12));
+            }
+        }
+        asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
+    }
+
+    /// The shared tail of the SSE FP templates: the result is in v0; the saved FPCR/FPSR (x14,
+    /// x15) go back first, then the host exceptions are judged. Only an inexact result commits
+    /// (as MXCSR.PE, plus the DE of x17); any other host exception — or, with `nan_bail`, a NaN
+    /// operand the host propagates differently — exits before the instruction with the XMM
+    /// register and MXCSR untouched. `zero_high` stores the low quadword and zeroes the high
+    /// one (CVTPD2PS) instead of the whole register at byte offset `at` of the XMM array.
+    fn fp_finish(&mut self, exit: Label, at: i32, nan_bail: bool, zero_high: bool) {
+        let asm = &mut self.asm;
+        asm.emit(a64::mrs_fpsr(13));
+        asm.emit(a64::msr_fpcr(14));
+        asm.emit(a64::msr_fpsr(15));
+        // The exceptions the host detected: only inexact is committed (as MXCSR.PE). Any other
+        // one has an x86 response the host does not reproduce (unmasked delivery, underflow
+        // tininess, invalid): the general step decides it. IDC here is the host's signaling-NaN
+        // (or invalid conversion) signal.
+        asm.emit(a64::and_imm(false, 12, 13, 0xf).unwrap());
+        asm.cbnz_to(false, 12, exit);
+        asm.tbnz_to(13, 7, exit); // IDC
+        if nan_bail {
+            asm.cbnz_to(true, 10, exit);
+        }
+        // MXCSR gets the flags the general step would set: PE for an inexact result and DE for a
+        // denormal operand (x17; the host raised no exception for it).
+        asm.emit(a64::and_imm(false, 13, 13, 0x10).unwrap());
+        asm.emit(a64::lsl_imm(false, 13, 13, 1));
+        asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
+        asm.emit(a64::orr_reg(false, 13, 13, 17));
+        let no_pe = asm.label();
+        asm.cbz_to(false, 13, no_pe);
+        asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+        asm.emit(a64::ldr_imm(4, 17, 14, 0));
+        asm.emit(a64::orr_reg(false, 17, 17, 13));
+        asm.emit(a64::str_imm(4, 17, 14, 0));
+        asm.bind(no_pe);
+        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XMM));
+        if zero_high {
+            asm.emit(a64::fmov_x_d(9, 0));
+            asm.emit(a64::str_imm(8, 9, 16, at as u32));
+            asm.emit(a64::str_imm(8, XZR, 16, (at + 8) as u32));
+        } else {
+            asm.emit(a64::str_q(0, 16, at as u32));
+        }
+    }
+
+    /// [`SseForm::FpArith`] of ADD/SUB/MUL/MIN/MAX (SQRT goes through [`Self::fp_sqrt`]): the
+    /// operands, the MXCSR gate and the exact host FP unit mirror of the general step.
+    ///
+    /// Committed are only operations where the host's IEEE result and exception flags are the
+    /// x86 ones and the flags map exactly: MXCSR admitted by the gate, no exception but inexact
+    /// (the host status is read and anything else exits), inexact mapped to MXCSR.PE and the
+    /// denormal-operand flag (computed here, bit for bit) mapped to MXCSR.DE. MIN/MAX
+    /// additionally bail on any NaN operand (the host propagates its own operand, x86 the
+    /// second source) and select the second source where the operands compare equal (the host
+    /// keeps the sign of its own zero, x86 always the second source). Everything else leaves
+    /// before the instruction with the XMM register and MXCSR untouched; the general step
+    /// then runs it with its exact semantics.
+    fn fp_arith(&mut self, kind: SseFpArithKind, shape: SseFpShape, dst: u8, src: Sse3Source) {
+        let at = |xmm: u8| 16 * i32::from(xmm);
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        self.fp_load_binary(shape, dst, src);
+        // FPCR and FPSR are the thread's: saved for the one operation, which runs with the guest
+        // rounding and a cleared status, and restored before any exit or the commit.
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        // The pre-computation flags: v4 the denormal elements of the two operands, v5 the NaN
+        // ones (which suppress the denormal flag of their lane). FCMEQ may have raised invalid on
+        // a signaling NaN: that case exits on the operation's own flags, and the status starts
+        // clean here.
+        self.fp_operand_flags(shape, 0, true);
+        self.fp_operand_flags(shape, 1, false);
+        self.fp_reduce_flags(shape);
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_set_rounding();
+        let scalar = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64);
+        if matches!(kind, SseFpArithKind::Min | SseFpArithKind::Max) {
+            // The equal-operand select (x86 MIN/MAX take the second source where the operands
+            // compare equal, the host its own signed zero): v3 the equality mask, v2 the host
+            // result, then `(v3 & src) | (~v3 & v2)`.
+            let asm = &mut self.asm;
+            let (eq, op) = match (kind, shape) {
+                (SseFpArithKind::Min, SseFpShape::Packed32) => {
+                    (a64::fcmeq4s(3, 0, 1), a64::fmin4s(2, 0, 1))
+                }
+                (SseFpArithKind::Min, SseFpShape::Packed64) => {
+                    (a64::fcmeq2d(3, 0, 1), a64::fmin2d(2, 0, 1))
+                }
+                (SseFpArithKind::Min, SseFpShape::Scalar32) => {
+                    (a64::fcmeq_s(3, 0, 1), a64::fmin_s(2, 0, 1))
+                }
+                (SseFpArithKind::Min, SseFpShape::Scalar64) => {
+                    (a64::fcmeq_d(3, 0, 1), a64::fmin_d(2, 0, 1))
+                }
+                (SseFpArithKind::Max, SseFpShape::Packed32) => {
+                    (a64::fcmeq4s(3, 0, 1), a64::fmax4s(2, 0, 1))
+                }
+                (SseFpArithKind::Max, SseFpShape::Packed64) => {
+                    (a64::fcmeq2d(3, 0, 1), a64::fmax2d(2, 0, 1))
+                }
+                (SseFpArithKind::Max, SseFpShape::Scalar32) => {
+                    (a64::fcmeq_s(3, 0, 1), a64::fmax_s(2, 0, 1))
+                }
+                _ => (a64::fcmeq_d(3, 0, 1), a64::fmax_d(2, 0, 1)),
+            };
+            asm.emit(eq);
+            asm.emit(op);
+            asm.emit(a64::vand(4, 3, 1));
+            if scalar {
+                asm.emit(a64::vbic(2, 2, 3));
+                asm.emit(a64::vorr(2, 2, 4));
+                if matches!(shape, SseFpShape::Scalar32) {
+                    asm.emit(a64::ins_s0(0, 2));
+                } else {
+                    asm.emit(a64::ins_d0(0, 2));
+                }
+            } else {
+                asm.emit(a64::vbic(0, 2, 3));
+                asm.emit(a64::vorr(0, 0, 4));
+            }
+        } else {
+            self.asm.emit(Self::fp_arith_word(kind, shape));
+            if matches!(shape, SseFpShape::Scalar32) {
+                self.asm.emit(a64::ins_s0(0, 2));
+            } else if matches!(shape, SseFpShape::Scalar64) {
+                self.asm.emit(a64::ins_d0(0, 2));
+            }
+        }
+        let nan_bail = matches!(kind, SseFpArithKind::Min | SseFpArithKind::Max);
+        self.fp_finish(exit, at(dst), nan_bail, false);
+    }
+
+    /// [`SseForm::FpArith`] of SQRT: the square root of the source alone (the destination takes
+    /// no part in any exception, so only the source's denormal flag counts), under the same
+    /// admission as [`Self::fp_arith`]. A NaN source bails (the host's propagation is not
+    /// trusted bit for bit); a negative one sets IDC on the host and bails on that.
+    fn fp_sqrt(&mut self, shape: SseFpShape, dst: u8, src: Sse3Source) {
+        let at = |xmm: u8| 16 * i32::from(xmm);
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        self.fp_load_source(src, shape.memory_bytes() as u32);
+        // A scalar SQRT keeps the destination above element 0: read it into v0 after the source
+        // load (a memory helper may have clobbered the SIMD registers).
+        if matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64) {
+            self.xmm_reload();
+            self.asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+        }
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_operand_flags(shape, 1, true);
+        self.fp_reduce_flags(shape);
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_set_rounding();
+        match shape {
+            SseFpShape::Packed32 => {
+                self.asm.emit(a64::fsqrt4s(0, 1));
+            }
+            SseFpShape::Packed64 => {
+                self.asm.emit(a64::fsqrt2d(0, 1));
+            }
+            SseFpShape::Scalar32 => {
+                self.asm.emit(a64::fsqrt_s(2, 1));
+                self.asm.emit(a64::ins_s0(0, 2));
+            }
+            SseFpShape::Scalar64 => {
+                self.asm.emit(a64::fsqrt_d(2, 1));
+                self.asm.emit(a64::ins_d0(0, 2));
+            }
+        }
+        self.fp_finish(exit, at(dst), true, false);
+    }
+
+    /// [`SseForm::FpCmp`]: the mask of `predicate` (imm8 bits 2:0) on the two operands, either
+    /// FCMEQ or FCMGT (`v0` against `v1`, and swapped) combined with ORR/MVN — every predicate
+    /// of the x86 table, NaN lanes included. A signaling predicate (LT/LE/NLT/NLE) bails on a
+    /// NaN operand: x86 raises IE for a quiet NaN there, the host compares do not. A signaling
+    /// NaN sets IDC on the host and bails in [`Self::fp_finish`].
+    fn fp_cmp(&mut self, shape: SseFpShape, predicate: u8, dst: u8, src: Sse3Source) {
+        let at = |xmm: u8| 16 * i32::from(xmm);
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        self.fp_load_binary(shape, dst, src);
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_operand_flags(shape, 0, true);
+        self.fp_operand_flags(shape, 1, false);
+        self.fp_reduce_flags(shape);
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_set_rounding();
+        // The result register: v0 packed, v2 scalar (inserted into v0 below, which still holds
+        // the destination for the lanes above element 0).
+        let r = if shape.is_packed() { 0 } else { 2 };
+        let eq = |rd: u32, rn: u32, rm: u32| match shape {
+            SseFpShape::Packed32 => a64::fcmeq4s(rd, rn, rm),
+            SseFpShape::Packed64 => a64::fcmeq2d(rd, rn, rm),
+            SseFpShape::Scalar32 => a64::fcmeq_s(rd, rn, rm),
+            SseFpShape::Scalar64 => a64::fcmeq_d(rd, rn, rm),
+        };
+        let gt = |rd: u32, rn: u32, rm: u32| match shape {
+            SseFpShape::Packed32 => a64::fcmgt4s(rd, rn, rm),
+            SseFpShape::Packed64 => a64::fcmgt2d(rd, rn, rm),
+            SseFpShape::Scalar32 => a64::fcmgt_s(rd, rn, rm),
+            SseFpShape::Scalar64 => a64::fcmgt_d(rd, rn, rm),
+        };
+        let asm = &mut self.asm;
+        // v3/v4 are the second compare results; the masks of a scalar compare sit in element 0
+        // with the rest cleared, so the vector ORR/MVN below stays exact in that element.
+        match predicate & 7 {
+            0 => asm.emit(eq(r, 0, 1)),
+            1 => asm.emit(gt(r, 1, 0)),
+            2 => {
+                asm.emit(gt(4, 1, 0));
+                asm.emit(eq(3, 0, 1));
+                asm.emit(a64::vorr(r, 3, 4));
+            }
+            3 => {
+                // UNORD without FCMGT (a signaling compare on the host: it raises IDC on a
+                // quiet NaN): a lane is unordered when it differs from itself.
+                asm.emit(eq(3, 0, 0));
+                asm.emit(a64::mvn16b(3, 3));
+                asm.emit(eq(4, 1, 1));
+                asm.emit(a64::mvn16b(4, 4));
+                asm.emit(a64::vorr(r, 3, 4));
+            }
+            4 => {
+                asm.emit(eq(r, 0, 1));
+                asm.emit(a64::mvn16b(r, r));
+            }
+            5 => {
+                asm.emit(gt(r, 1, 0));
+                asm.emit(a64::mvn16b(r, r));
+            }
+            6 => {
+                asm.emit(gt(4, 1, 0));
+                asm.emit(eq(3, 0, 1));
+                asm.emit(a64::vorr(r, 3, 4));
+                asm.emit(a64::mvn16b(r, r));
+            }
+            _ => {
+                // ORD: both operands equal themselves (see UNORD above).
+                asm.emit(eq(3, 0, 0));
+                asm.emit(eq(4, 1, 1));
+                asm.emit(a64::vand(r, 3, 4));
+            }
+        }
+        if r == 2 {
+            if matches!(shape, SseFpShape::Scalar32) {
+                asm.emit(a64::ins_s0(0, 2));
+            } else {
+                asm.emit(a64::ins_d0(0, 2));
+            }
+        }
+        let signaling = matches!(predicate & 7, 1 | 2 | 5 | 6);
+        self.fp_finish(exit, at(dst), signaling, false);
+    }
+
+    /// [`SseForm::FpCvt`]: one NEON conversion of the source (v1), the destination in v0 for
+    /// the scalar forms CVTSS2SD/CVTSD2SS whose upper bits are kept. The widening CVTPS2PD reads
+    /// only the low two words, so its register source is zero-extended there first (the other
+    /// lanes must not raise the denormal flag). CVTPS2DQ admits only MXCSR.RC = nearest (its
+    /// NEON form rounds ties to even whatever FPCR says) and bails on a NaN or out-of-range
+    /// source through the host's IDC (the host saturates, x86 delivers the indefinite value).
+    fn fp_cvt(&mut self, kind: SseFpMiscKind, dst: u8, src: Sse3Source) {
+        use SseFpMiscKind::*;
+        let at = |xmm: u8| 16 * i32::from(xmm);
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        if kind == Cvtps2dq {
+            // MXCSR.RC must be nearest (00) for the ties-to-even FCVTNS to mirror CVTPS2DQ.
+            let asm = &mut self.asm;
+            asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
+            asm.emit(a64::ldr_imm(4, 9, 9, 0));
+            asm.emit(a64::ubfx(false, 9, 9, 13, 2));
+            asm.cbnz_to(false, 9, exit);
+        }
+        // The memory operand width of the general step (`source_access`): CVTPS2PD reads 8
+        // unaligned bytes, the scalar forms their element, the packed ones a 16-byte operand.
+        let mem_bytes: u32 = match kind {
+            Cvtps2pd => 8,
+            Cvtss2sd => 4,
+            Cvtsd2ss => 8,
+            _ => 16,
+        };
+        self.fp_load_source(src, mem_bytes);
+        if kind == Cvtps2pd && matches!(src, Sse3Source::Register(_)) {
+            // Only the low two words participate: clear the rest of v1.
+            self.asm.emit(a64::fmov_x_d(9, 1));
+            self.asm.emit(a64::fmov_d_x(1, 9));
+        }
+        let scalar = matches!(kind, Cvtss2sd | Cvtsd2ss);
+        if scalar {
+            // The kept upper bits of the destination, read after any memory helper call.
+            self.xmm_reload();
+            self.asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+        }
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        // The denormal-operand flag exists only on the widening/narrowing forms (the packed
+        // integer conversions report Invalid and Precision only).
+        let (flags_shape, nan_bail) = match kind {
+            Cvtps2pd => (Some(SseFpShape::Packed32), true),
+            Cvtpd2ps => (Some(SseFpShape::Packed64), true),
+            Cvtss2sd => (Some(SseFpShape::Scalar32), true),
+            Cvtsd2ss => (Some(SseFpShape::Scalar64), true),
+            _ => (None, false),
+        };
+        match flags_shape {
+            Some(shape) => {
+                self.fp_operand_flags(shape, 1, true);
+                self.fp_reduce_flags(shape);
+            }
+            None => {
+                self.asm.emit(a64::mov_reg(false, 17, XZR));
+                self.asm.emit(a64::mov_reg(false, 10, XZR));
+            }
+        }
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_set_rounding();
+        match kind {
+            Cvtps2pd => {
+                self.asm.emit(a64::fcvtl2d(0, 1));
+            }
+            Cvtpd2ps => {
+                self.asm.emit(a64::fcvtn2s(0, 1));
+            }
+            Cvtss2sd => {
+                self.asm.emit(a64::fcvt_d_s(2, 1));
+                self.asm.emit(a64::ins_d0(0, 2));
+            }
+            Cvtsd2ss => {
+                self.asm.emit(a64::fcvt_s_d(2, 1));
+                self.asm.emit(a64::ins_s0(0, 2));
+            }
+            Cvtdq2ps => {
+                self.asm.emit(a64::scvtf4s(0, 1));
+            }
+            Cvtps2dq => {
+                self.asm.emit(a64::fcvtns4s(0, 1));
+            }
+            Cvttps2dq => {
+                self.asm.emit(a64::fcvtzs4s(0, 1));
+            }
+            _ => unreachable!("sse_form admits only the XMM conversions of the slice"),
+        }
+        self.fp_finish(exit, at(dst), nan_bail, kind == Cvtpd2ps);
     }
 
     /// REG-PIN stage 4: the host address of a 16-byte aligned source operand into x13 (`#GP(0)`
