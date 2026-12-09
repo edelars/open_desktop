@@ -3705,10 +3705,8 @@ fn xchg(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
-/// S7-32 J1b: the memory forms of [`xchg`] have a template.
-fn xchg_jit(v: u64) -> bool {
-    v % 2 == 1
-}
+/// S7-32 J1b: both forms of [`xchg`] now have a template (the memory form since J1b, the
+/// register form since TURBO_GEEKBENCH T8).
 
 /// CMPXCHG m32/m64 with LOCK, without a prefix and with a DS prefix, the accumulator equal to the
 /// memory (loaded first) or not.
@@ -5074,7 +5072,7 @@ const TEMPLATES: &[Template] = &[
     Template {
         name: "xchg",
         variants: 4,
-        jit: xchg_jit,
+        jit: yes,
         emit: xchg,
     },
     Template {
@@ -9384,6 +9382,9 @@ fn random_sequences_without_an_interrupt_hook_match_the_general_step() {
             machine.code(CODE, &program);
             randomize(machine, &mut Rng::new(seed));
             machine.sse(seed);
+            // The FS forms add fs_base: with the default zero base their absolute operands
+            // fault before anything retires in generated code (the GS base is nonzero here).
+            machine.state.fs_base = GS_BASE;
             machine.irq = None;
         };
         let outcome = Case::new(format!("no hook {seed}"), seed, &prepare)
