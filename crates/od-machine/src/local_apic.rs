@@ -237,6 +237,55 @@ impl Default for LocalApic {
     }
 }
 
+/// Dispatch one due timer event of `cpu` while the pair is locked: consume (or re-arm the
+/// periodic) queue entry and publish the vector to the IRR. `now_ns` and `dispatch_allowed`
+/// come from the caller's clock guard, so the clock is never locked twice.
+fn dispatch_due_locked(
+    pair: &mut crate::apic_pair::PairState,
+    cpu: usize,
+    now_ns: u64,
+    dispatch_allowed: bool,
+) -> Result<bool, DeviceError> {
+    let timer = pair.cpus[cpu]
+        .timer
+        .as_ref()
+        .ok_or(DeviceError::UnsupportedConfiguration)?;
+    let gated = !timer.can_advance_clock;
+    let generation = timer.queue.generation();
+    let lvt = timer.lvt;
+    let mut queue = timer.queue.clone();
+    if queue
+        .peek_due(generation, now_ns)
+        .map_err(|_| DeviceError::UnsupportedConfiguration)?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    if gated && !dispatch_allowed {
+        return Err(DeviceError::Busy);
+    }
+    if lvt & PERIODIC != 0 {
+        let deadline = pair.cpus[cpu]
+            .timer
+            .as_ref()
+            .unwrap()
+            .next_periodic_deadline(now_ns)?;
+        queue
+            .replace_single(generation, Some(deadline))
+            .map_err(|_| DeviceError::UnsupportedConfiguration)?;
+    } else {
+        queue
+            .remove_due(generation, now_ns)
+            .map_err(|_| DeviceError::UnsupportedConfiguration)?;
+    }
+    if lvt & MASK == 0 {
+        pair.edge(cpu, lvt as u8)?;
+    }
+    // Queue consumption and IRR publication share both locks.
+    pair.cpus[cpu].timer.as_mut().unwrap().queue = queue;
+    Ok(true)
+}
+
 impl LocalApicHandle {
     /// Handle of the LAPIC of vCPU `cpu` of the same board, or `None` when there is no such vCPU.
     pub fn for_cpu(&self, cpu: usize) -> Option<LocalApicHandle> {
@@ -435,49 +484,17 @@ impl LocalApicHandle {
     /// Dispatch at most one due timer event without entering the CPU.
     pub fn dispatch_timer(&self) -> Result<bool, DeviceError> {
         let mut pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let timer = pair.cpus[self.1]
+        let clock = pair.cpus[self.1]
             .timer
             .as_ref()
-            .ok_or(DeviceError::UnsupportedConfiguration)?;
-        let clock = timer.clock.clone();
-        let gated = !timer.can_advance_clock;
-        let generation = timer.queue.generation();
-        let lvt = timer.lvt;
-        let mut queue = timer.queue.clone();
+            .ok_or(DeviceError::UnsupportedConfiguration)?
+            .clock
+            .clone();
         clock.with_dispatch_guard(|clock, dispatch_allowed| {
-            let now = clock.now_ns();
-            if queue
-                .peek_due(generation, now)
-                .map_err(|_| DeviceError::UnsupportedConfiguration)?
-                .is_none()
-            {
-                return Ok(false);
-            }
-            if gated && !dispatch_allowed {
-                return Err(DeviceError::Busy);
-            }
-            if lvt & PERIODIC != 0 {
-                let deadline = pair.cpus[self.1]
-                    .timer
-                    .as_ref()
-                    .unwrap()
-                    .next_periodic_deadline(now)?;
-                queue
-                    .replace_single(generation, Some(deadline))
-                    .map_err(|_| DeviceError::UnsupportedConfiguration)?;
-            } else {
-                queue
-                    .remove_due(generation, now)
-                    .map_err(|_| DeviceError::UnsupportedConfiguration)?;
-            }
-            if lvt & MASK == 0 {
-                pair.edge(self.1, lvt as u8)?;
-            }
-            // Queue consumption and IRR publication share both locks.
-            pair.cpus[self.1].timer.as_mut().unwrap().queue = queue;
-            Ok(true)
+            dispatch_due_locked(&mut pair, self.1, clock.now_ns(), dispatch_allowed)
         })
     }
+
     /// S7-32: the TPR (offset 0x80), read without any other effect.
     pub(crate) fn tpr(&self) -> u8 {
         self.with_state(|state| state.tpr)
@@ -982,16 +999,30 @@ impl BusDevice for LocalApic {
                 return Err(DeviceError::UnsupportedConfiguration);
             }
             if matches!(offset, 0x320 | 0x380 | 0x390 | 0x3e0) {
-                let timer = pair.cpus[cpu]
-                    .timer
-                    .as_ref()
-                    .ok_or(DeviceError::UnknownOffset)?;
+                let (mut now_ns, due, clock) = {
+                    let timer = pair.cpus[cpu]
+                        .timer
+                        .as_ref()
+                        .ok_or(DeviceError::UnknownOffset)?;
+                    let now_ns = timer.clock.snapshot().now_ns();
+                    (now_ns, timer.due_at(now_ns), timer.clock.clone())
+                };
                 if offset == 0x390 {
                     return Err(DeviceError::ReadOnly);
                 }
-                let now_ns = timer.clock.snapshot().now_ns();
-                if timer.due_at(now_ns) {
-                    return Err(DeviceError::Busy);
+                // A due event is dispatched before the write, not refused: the guest's write is
+                // architectural and the pending interrupt must not be lost (ISSUE-840). The
+                // refusal stays only if the dispatch cannot consume the event; a periodic
+                // re-arm that falls due again is the next event, which the guest write may
+                // legitimately replace.
+                if due {
+                    let dispatched = clock.with_dispatch_guard(|clock, dispatch_allowed| {
+                        dispatch_due_locked(&mut pair, cpu, clock.now_ns(), dispatch_allowed)
+                    })?;
+                    if !dispatched {
+                        return Err(DeviceError::Busy);
+                    }
+                    now_ns = clock.snapshot().now_ns();
                 }
                 match offset {
                     0x320 => {
@@ -1709,10 +1740,48 @@ mod tests {
         write(&mut bus, 0x380, 2).unwrap();
         apic.advance_timer_ns(2).unwrap();
         assert_eq!(read(&mut bus, 0x390), Ok(0));
-        assert_eq!(write(&mut bus, 0x320, 0x41), Err(error(DeviceError::Busy)));
+        // The due event is dispatched by the next boundary, not by a write (ISSUE-840 changed
+        // the write; this test keeps the dispatch path).
         assert!(apic.dispatch_timer().unwrap());
         assert_eq!(apic.pending(), Some(0x40));
         assert!(!apic.dispatch_timer().unwrap());
+    }
+
+    /// ISSUE-840: a guest write to a timer register while the timer is due used to fail with
+    /// `Busy`, which the bus turned into a fatal memory error. The write publishes the due event
+    /// first and then applies.
+    #[test]
+    fn a_timer_register_write_when_due_dispatches_the_event_instead_of_failing() {
+        let (mut bus, apic) = timer_setup(1_000_000_000);
+        write(&mut bus, 0x320, 0x40).unwrap();
+        write(&mut bus, 0x3e0, 0xb).unwrap();
+        write(&mut bus, 0x380, 4).unwrap();
+        apic.advance_timer_ns(4).unwrap();
+        write(&mut bus, 0x380, 7).unwrap();
+        assert_eq!(apic.pending(), Some(0x40));
+        assert_eq!(apic.acknowledge(), Some(0x40));
+        assert_eq!(read(&mut bus, 0x390), Ok(7));
+        apic.advance_timer_ns(7).unwrap();
+        assert!(apic.dispatch_timer().unwrap());
+    }
+
+    #[test]
+    fn a_periodic_timer_write_when_due_publishes_then_arms_the_new_count() {
+        let (mut bus, apic) = timer_setup(1_000_000_000);
+        write(&mut bus, 0x3e0, 0xb).unwrap(); // divide by one
+        write(&mut bus, 0x320, u64::from(PERIODIC | 0x40)).unwrap();
+        write(&mut bus, 0x380, 4).unwrap();
+        apic.advance_timer_ns(5).unwrap(); // one period late
+        write(&mut bus, 0x380, 6).unwrap();
+        // The due periodic event is published before the write...
+        assert_eq!(apic.pending(), Some(0x40));
+        assert_eq!(apic.acknowledge(), Some(0x40));
+        write(&mut bus, 0xb0, 0).unwrap();
+        // ...and the new count counts from the write: due at 5 + 6.
+        apic.advance_timer_ns(5).unwrap();
+        assert!(!apic.dispatch_timer().unwrap());
+        apic.advance_timer_ns(1).unwrap();
+        assert!(apic.dispatch_timer().unwrap());
     }
 
     #[test]
@@ -1727,7 +1796,6 @@ mod tests {
         assert!(!apic.dispatch_timer().unwrap());
         apic.advance_timer_ns(1).unwrap();
         assert_eq!(read(&mut bus, 0x390), Ok(2));
-        assert_eq!(write(&mut bus, 0x380, 0), Err(error(DeviceError::Busy)));
         assert!(apic.dispatch_timer().unwrap());
         assert_eq!(apic.acknowledge(), Some(0x40));
         write(&mut bus, 0xb0, 0).unwrap();
@@ -1914,24 +1982,25 @@ mod tests {
         assert_eq!(apic.acknowledge(), Some(0xd8));
     }
 
+    /// ISSUE-840: a divider change while the timer is due dispatches the event first instead of
+    /// failing with `Busy`; a change that cannot be armed still preserves the timer and its event.
     #[test]
-    fn active_timer_divider_change_failure_preserves_timer_and_due_event() {
+    fn a_due_divider_change_dispatches_first_and_an_overflowing_one_preserves_the_timer() {
         let (mut bus, apic) = timer_setup(1_000_000_000);
+        write(&mut bus, 0x320, 0x40).unwrap();
         write(&mut bus, 0x3e0, 0xb).unwrap();
         write(&mut bus, 0x380, 10).unwrap();
-        apic.0.lock().unwrap().cpus[0]
-            .timer
-            .as_mut()
-            .unwrap()
-            .queue
-            .exhaust_generation_for_test();
-        let before = apic.0.lock().unwrap().clone();
-        assert!(write(&mut bus, 0x3e0, 0xa).is_err());
-        assert_eq!(*apic.0.lock().unwrap(), before);
         apic.advance_timer_ns(10).unwrap();
-        let due = apic.0.lock().unwrap().clone();
-        assert_eq!(write(&mut bus, 0x3e0, 0xa), Err(error(DeviceError::Busy)));
-        assert_eq!(*apic.0.lock().unwrap(), due);
+        write(&mut bus, 0x3e0, 0xa).unwrap();
+        assert_eq!(apic.pending(), Some(0x40));
+        assert_eq!(
+            apic.0.lock().unwrap().cpus[0]
+                .timer
+                .as_ref()
+                .unwrap()
+                .divide,
+            0xa
+        );
 
         let (mut bus, apic) = timer_setup(1_000_000_000);
         apic.advance_timer_ns(u64::MAX - 10).unwrap();

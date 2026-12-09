@@ -50216,7 +50216,18 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             matches!(
                 instruction.opcode.map,
                 OpcodeMap::Primary | OpcodeMap::Escape0f
-            ) && instruction.prefixes == Prefixes::default()
+            ) && (instruction.prefixes == Prefixes::default()
+                // Intel SDM Vol. 2A, Jcc: REP/REPNE are branch hints and are ignored. Only
+                // the observed lone F2/F3 form is admitted; LOCK, 66 and segment overrides
+                // keep their refusal (ISSUE-841).
+                || (instruction.opcode.map == OpcodeMap::Primary
+                    && matches!(instruction.opcode.byte, 0x70..=0x7f)
+                    && matches!(instruction.prefixes.group1, Some(0xf2 | 0xf3))
+                    && instruction.prefixes
+                        == (Prefixes {
+                            group1: instruction.prefixes.group1,
+                            ..Prefixes::default()
+                        })))
         }
         Operation::Jump { .. } => {
             instruction.opcode.map == OpcodeMap::Primary
@@ -81310,7 +81321,7 @@ mod tests {
     fn direct_control_flow_rejects_unsupported_prefixes_and_preserves_state_on_fetch_fault() {
         for code in [
             &[0x66, 0x74, 0][..],
-            &[0xf2, 0x75, 0][..],
+            &[0xf0, 0x75, 0][..],
             &[0xf3, 0xeb, 0][..],
         ] {
             let mut state = LongModeState {
@@ -88903,6 +88914,51 @@ mod tests {
                 "{code:02x?}"
             );
             assert_eq!(state, before, "{code:02x?}");
+        }
+    }
+
+    #[test]
+    fn repne_and_rep_prefixes_on_jcc_are_ignored() {
+        // Intel SDM Vol. 2A, Jcc: REP/REPNE are branch hints and are ignored.
+        for prefix in [0xf2u8, 0xf3] {
+            for (rflags, taken) in [(2, true), (crate::ZF | 2, false)] {
+                let code = [prefix, 0x75, 0x10]; // JNZ +0x10
+                let mut start = LongModeState::default();
+                start.rip = 0x1000;
+                start.rflags = rflags;
+                let mut state = start.clone();
+                let mut memory = Memory::at(&code, 0x1000);
+                assert_eq!(
+                    step(&mut state, &mut memory, AccessContext::default()),
+                    Ok(if taken {
+                        StepOutcome::Branched
+                    } else {
+                        StepOutcome::Advanced
+                    }),
+                    "{prefix:#x}"
+                );
+                assert_eq!(state.rip, if taken { 0x1013 } else { 0x1003 });
+                assert_eq!(state.rflags, start.rflags);
+            }
+        }
+
+        // LOCK, an operand-size override or a segment override together with REP keeps the
+        // refusal.
+        for code in [
+            &[0xf0, 0x75, 0x00][..],
+            &[0x66, 0xf2, 0x75, 0x00][..],
+            &[0xf2, 0x2e, 0x75, 0x00][..],
+            &[0xf2, 0x0f, 0x85, 0x00, 0x00, 0x00, 0x00][..],
+        ] {
+            let expected = if code[1] == 0x0f { 0x85 } else { 0x75 };
+            let mut state = LongModeState::default();
+            state.rip = 0x1000;
+            let mut memory = Memory::at(code, 0x1000);
+            assert_eq!(
+                step(&mut state, &mut memory, AccessContext::default()),
+                Ok(StepOutcome::Unsupported { opcode: expected }),
+                "{code:02x?}"
+            );
         }
     }
 

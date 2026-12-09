@@ -1978,9 +1978,12 @@ one-shot or periodic countdown. The timer preserves the visible Current Count,
 Initial Count and LVT, applies the new rate at the write boundary, and moves its
 deadline. This board starts a fresh prescaler phase at that boundary. A rewrite
 of the same divider preserves the existing phase. Periodic reloads use the
-original Initial Count with the newly selected divider. A due event remains
-queued when the write returns `Busy`. Scheduling failures preserve the timer
-and any pending interrupt. [Intel SDM 325462-090, Vol. 3A, §13.5.4](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=3567), [ISSUE-787](../KNOWN_ISSUES.md#issue-787).
+original Initial Count with the newly selected divider. A writable timer-register
+write with a due event first dispatches it (publishing its vector and re-arming a
+periodic timer) and then applies; if the dispatch cannot run, the event remains
+queued and the write returns `Busy`, while any other dispatch error is
+propagated ([ISSUE-840](../KNOWN_ISSUES.md#issue-840)).
+Scheduling failures preserve the timer and any pending interrupt. [Intel SDM 325462-090, Vol. 3A, §13.5.4](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=3567), [ISSUE-787](../KNOWN_ISSUES.md#issue-787).
 
 The opt-in timer owns a caller-driven clock and one-entry event queue inside the
 same APIC-pair mutex. Reprogram, cancellation and reset advance the queue
@@ -1994,9 +1997,11 @@ software-disabled, the timer LVT is masked and attempts to unmask it are
 rejected. Software disable also drops the timer's queued deadline: the LVT keeps
 its vector and mode but is masked, and only a new initial count arms it
 again (a re-enable of SVR alone does not). It is rejected only while an
-interrupt still awaits EOI. A due timer must be
-dispatched before writable timer-register accesses; they return `Busy` while a
-due event remains pending. The Current Count register remains read-only.
+interrupt still awaits EOI. A writable timer-register access with a due event
+dispatches it first and then applies ([ISSUE-840](../KNOWN_ISSUES.md#issue-840));
+it returns `Busy` only while a due event remains pending after that dispatch
+attempt (any other dispatch error is propagated). The Current Count register
+remains read-only.
 
 This child slice does not connect the timer clock to a vCPU session, advance
 time during guest execution, dispatch from a production scheduler, enter a CPU
@@ -2085,9 +2090,11 @@ acknowledge and EOI behavior applies to each subsequently dispatched edge.
 The capacity-one event queue, generation checks, APIC-pair→clock lock order and
 shared-clock dispatch gate remain in force. Overflow while computing a next
 deadline or queue-generation failure leaves timer and IRR state unchanged.
-Writable timer registers still return `Busy` when a due event has not yet been
-dispatched, including a zero-count write; dispatch remains an explicit caller
-operation. Reset invalidates the queued event and clears periodic state while
+Writable timer registers dispatch a due event before applying the write,
+including a zero-count write, and return `Busy` only if that event cannot be
+dispatched or remains pending after the attempt, while any other dispatch error
+is propagated ([ISSUE-840](../KNOWN_ISSUES.md#issue-840)); dispatch is still also
+an explicit caller operation. Reset invalidates the queued event and clears periodic state while
 preserving the associated clock. This is a bounded caller-driven profile, not
 automatic scheduling or Linux timer-profile evidence. Register semantics are
 based on Intel [SDM release 090, Volume 3A §13.5.4](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
@@ -3916,7 +3923,7 @@ block, отдаёт `LongModeState`. Это не reset vector и не real mode.
 
 **Не делается.** Сериализаторы FADT, FACS, MADT, RSDP, XSDT и blob (S4-31d–g); E820 и loader (S4-37); изменения MCFG и DSDT; запись SCI в MADT (S4-31f); доставка SCI гостю и события PM1; разбор всего handoff-блока в прошивке (S7-04). `docs/plans/STAGE_4.md` не меняется.
 
-**Linux-профиль платы (S4-37a1).** `FirmwareBoardConfig::linux_profile: bool`, по умолчанию `false`; требует `acpi_pm`, `acpi_tables` и `pci_ecam` (иначе `FirmwareBoardError::Config`). С флагом PIT `0x40..=0x43` и `0x61` работают на часах платы; кроме того привязываются пара 8259 `0x20..=0x21`/`0xA0..=0xA1` и «отсутствующие» порты (чтение `0xFF`, запись игнорируется) CMOS `0x70..=0x71`, `0xED` и `0x80` (sink-устройства часов не используют); `0x60/0x64` остаются ловушкой `UnmappedPort`. Handoff и manifest hash флаг не меняет. RDTSC — подсрез S4-37a6 (a6a/a6b), доставка IRQ — S4-38. **LAPIC timer (S4-37a4):** под флагом LAPIC платы строится `LocalApic::with_shared_timer` на тех же часах платы, что у PM_TMR и PIT (`FIRMWARE_APIC_TIMER_HZ` = 100 МГц; `has_timer() == true`, `LoadedFirmwareBoard::local_apic()`; частота — выбор платы (как в S4-27i2), не заявлена в handoff, ACPI или CPUID; Linux калибрует LAPIC-таймер сам (по PM_TMR, `lapic_timer_period = 0` без CPUID 0x15)), поэтому TMCCT идёт за `advance_time_ns` и порт-тиками `run_boot`, устройство часы не двигает; при masked LVT счёт идёт, masked expiry только снимает deadline. Без флага LAPIC прежний (`LocalApic::new()`, регистры `0x320/0x380/0x390/0x3e0` — `UnknownOffset`). Платой timer не диспетчеризуется (следствие: до диспетчеризации в S4-38 после истечения срока запись в `0x320`, `0x380`, `0x3e0` возвращает `DeviceError::Busy`, а TMCCT = 0): `dispatch_timer`, доставка IRQ и paged APIC timer — S4-38; гостевое MMIO-чтение TMCCT в paged-профиле пока невозможно (память paged-пробы — только RAM, qword `MOV RAX,[RBX]`), проверено чтением хоста. **Порт-тик PIT (S4-37a3, ISSUE-067):** под флагом PIT строится конструктором `Pit8254Devices::new_with_counter_tick`: чтение порта B `0x61` и чтение счётчика канала 2 `0x42` (живой или защёлкнутый байт) ставят по 1 мкс в общую очередь PIT; значение берётся до тика, устройство часы не двигает, отказанные чтения и чтения канала 0 не тикают. `LoadedFirmwareBoard::run_boot` сбрасывает очередь PIT на старте (чтения хоста через `bus_mut()` часы не двигают), заканчивает квант после гостевого чтения `0x61`/`0x42` и применяет накопленную сумму к часам вместе с retired-инструкциями (как для `PM_TMR`); публичный `run()` тики не применяет. Без флага порты не привязаны и поведение не меняется. Отклонение: цикл ожидания MSB по `0x42` (`quick_pit_calibrate`, `pit_calibrate_tsc`) требует CMP/Jcc/JMP, которых в paged-профиле платы нет, поэтому на плате проверены прямолинейные образцы (N чтений `0x42` двигают часы на N мкс; инъекция «без тика на `0x42`» оставляет счётчик на месте), а не зависание цикла до бюджета; полная калибровка — a6/S4-38.
+**Linux-профиль платы (S4-37a1).** `FirmwareBoardConfig::linux_profile: bool`, по умолчанию `false`; требует `acpi_pm`, `acpi_tables` и `pci_ecam` (иначе `FirmwareBoardError::Config`). С флагом PIT `0x40..=0x43` и `0x61` работают на часах платы; кроме того привязываются пара 8259 `0x20..=0x21`/`0xA0..=0xA1` и «отсутствующие» порты (чтение `0xFF`, запись игнорируется) CMOS `0x70..=0x71`, `0xED` и `0x80` (sink-устройства часов не используют); `0x60/0x64` остаются ловушкой `UnmappedPort`. Handoff и manifest hash флаг не меняет. RDTSC — подсрез S4-37a6 (a6a/a6b), доставка IRQ — S4-38. **LAPIC timer (S4-37a4):** под флагом LAPIC платы строится `LocalApic::with_shared_timer` на тех же часах платы, что у PM_TMR и PIT (`FIRMWARE_APIC_TIMER_HZ` = 100 МГц; `has_timer() == true`, `LoadedFirmwareBoard::local_apic()`; частота — выбор платы (как в S4-27i2), не заявлена в handoff, ACPI или CPUID; Linux калибрует LAPIC-таймер сам (по PM_TMR, `lapic_timer_period = 0` без CPUID 0x15)), поэтому TMCCT идёт за `advance_time_ns` и порт-тиками `run_boot`, устройство часы не двигает; при masked LVT счёт идёт, masked expiry только снимает deadline. Без флага LAPIC прежний (`LocalApic::new()`, регистры `0x320/0x380/0x390/0x3e0` — `UnknownOffset`). Платой timer не диспетчеризуется автоматически; запись в `0x320`, `0x380`, `0x3e0` при наступившем сроке сначала доставляет событие ([ISSUE-840](../KNOWN_ISSUES.md#issue-840)), `Busy` остаётся только при невозможности доставки: `dispatch_timer`, доставка IRQ и paged APIC timer — S4-38; гостевое MMIO-чтение TMCCT в paged-профиле пока невозможно (память paged-пробы — только RAM, qword `MOV RAX,[RBX]`), проверено чтением хоста. **Порт-тик PIT (S4-37a3, ISSUE-067):** под флагом PIT строится конструктором `Pit8254Devices::new_with_counter_tick`: чтение порта B `0x61` и чтение счётчика канала 2 `0x42` (живой или защёлкнутый байт) ставят по 1 мкс в общую очередь PIT; значение берётся до тика, устройство часы не двигает, отказанные чтения и чтения канала 0 не тикают. `LoadedFirmwareBoard::run_boot` сбрасывает очередь PIT на старте (чтения хоста через `bus_mut()` часы не двигают), заканчивает квант после гостевого чтения `0x61`/`0x42` и применяет накопленную сумму к часам вместе с retired-инструкциями (как для `PM_TMR`); публичный `run()` тики не применяет. Без флага порты не привязаны и поведение не меняется. Отклонение: цикл ожидания MSB по `0x42` (`quick_pit_calibrate`, `pit_calibrate_tsc`) требует CMP/Jcc/JMP, которых в paged-профиле платы нет, поэтому на плате проверены прямолинейные образцы (N чтений `0x42` двигают часы на N мкс; инъекция «без тика на `0x42`» оставляет счётчик на месте), а не зависание цикла до бюджета; полная калибровка — a6/S4-38.
 
 **RDTSC на плате (S4-37a6b).** Под `linux_profile` `LoadedFirmwareBoard::run` исполняет голый `RDTSC` (`0F 31`) через `run_paged_probe_with_rdtsc`: временной порт, как `PM_TMR` и PIT. Значение — `clock.tsc()` (`floor(now_ns × tsc_hz / 10^9)`) на границе кванта: внутри кванта часы не движутся (отклонение). `RDTSC` завершает квант; `run_boot` применяет 1 мкс после PIT-тика (порядок: retired нс, PM, PIT, RDTSC), флаг ожидающего тика сбрасывается на старте; публичный `run()` тик не применяет. Без `linux_profile` `RDTSC` — `Unsupported{0x31}`.
 

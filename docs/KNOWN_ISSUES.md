@@ -9908,3 +9908,23 @@ Host-only эксперимент с count 1025 вернул machine error вме
 - **Последствия.** 2/4-vCPU Debian-bench не запускает AP. Это отдельный блокер от MSR-политики (ISSUE-836) и PCI/NVMe (ISSUE-837).
 - **Статус.** Открыта.
 - **Следующий шаг.** Добавить эту и следующие формы в допуск реального режима AP по S6-14a с тестами; проверить, что гость доходит до SIPI и параллельного цикла.
+
+<a id="issue-840"></a>
+### ISSUE-840 — Решена: запись в регистр таймера LAPIC при наступившем событии завершала VM
+
+- **Дата и компонент.** 2026-12-08, `crates/od-machine/src/local_apic.rs`, `bus.rs`, `paged_memory_adapter.rs`.
+- **Наблюдение.** Windows 11 VM (через UI, 4 vCPU, 8 ГиБ) упала сама: `run_error`, `VcpuQuantum { cpu: 0, detail: "Run(MemoryError(Backend(\"tracked Long64 MMIO access failed: MmioBackend { address: GuestPhysicalAddress(4276093824), message: \\\"MMIO device 1 write failed: Busy\\\" }\")))" }`. `4276093824 = 0xFEE00380` — окно LAPIC, Initial Count. До падения 143,36 млрд инструкций.
+- **Причина.** `write_from_cpu` отказывал записям `0x320/0x380/0x3E0` с `DeviceError::Busy`, если срок таймера уже наступил, но событие ещё не разобрано. Шина и адаптер памяти превращали `Busy` в фатальную `MemoryError`, завершавшую весь прогон.
+- **Исправление.** Логика диспетчеризации вынесена в `dispatch_due_locked`: запись в регистр таймера сначала доставляет просроченное событие (вектор в IRR, periodic переармируется), затем применяется. Если событие не удалось разобрать, запись по-прежнему отказывается.
+- **Проверка.** `local_apic` 101 passed; `firmware_board::tests::linux_profile_tmcct_runs_with_a_masked_lvt_and_a_masked_expiry_raises_no_irq`; полный `od-machine --lib`: 3430 passed, 1 failed (предсуществующий ISSUE-838).
+- **Ограничение.** Реальный гость с исправлением не перезапускался: падение было редкой гонкой, воспроизведение зависит от срока таймера.
+- **Документация реализации.** [MACHINE_CONTRACT](specs/MACHINE_CONTRACT.md) (разделы LAPIC timer) и комментарии `local_apic.rs`.
+
+<a id="issue-841"></a>
+### ISSUE-841 — Решена: `REPNE JNZ` (`F2 75`) останавливал прогон
+
+- **Дата и компонент.** 2026-12-08, `crates/od-isa/src/long_decode.rs`, `execute.rs`.
+- **Наблюдение.** Предыдущее падение той же Windows VM (18:30): `VcpuQuantum { cpu: 0, detail: "Run(Unsupported { opcode: 117 })" }`, CPL3, RIP `0x7ffc4c4d0e67`, байты `f2 75 12` (`REPNE JNZ rel8`).
+- **Причина.** Общий префиксный фильтр декодера и допуск шага отвергали одиночный `F2`/`F3` на `Jcc`, хотя на x86 `REP`/`REPNE` у `Jcc` — подсказки ветвления и игнорируются.
+- **Исправление.** Для короткого `Jcc` (`0x70..=0x7f`) одиночный `F2`/`F3` игнорируется. `LOCK`, `66`, `67`, сегментный префикс и `0F 8x` остаются отказом до нужды гостя.
+- **Проверка.** `long_decode::tests::f2_jnz_decodes_as_a_branch_with_a_rep_prefix`, `execute::tests::repne_and_rep_prefixes_on_jcc_are_ignored`; полный `od-isa --lib`: 2792 passed.

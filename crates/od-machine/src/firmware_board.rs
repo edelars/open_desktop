@@ -16073,21 +16073,11 @@ mod tests {
         // Past the deadline (10 ms) the count is 0; nothing dispatched it yet.
         board.advance_time_ns(20_000_000).unwrap();
         assert_eq!(apic_read(&mut board, TMCCT), Ok(0));
-        // Until the owner dispatches (S4-38) a due timer rejects register writes.
-        for offset in [TM_LVT, TMICT, TM_DIVIDE] {
-            assert!(
-                matches!(
-                    apic_write(&mut board, offset, 0xb),
-                    Err(BusAccessError::Device {
-                        source: DeviceError::Busy,
-                        ..
-                    })
-                ),
-                "write {offset:#x}"
-            );
-        }
-        // The owner (S4-38) will dispatch; a masked expiry only consumes the deadline.
-        assert_eq!(board.local_apic().dispatch_timer(), Ok(true));
+        // A register write on a due timer dispatches the expiry first (ISSUE-840) instead of
+        // rejecting the write. The masked LVT raises no interrupt.
+        apic_write(&mut board, TM_LVT, 0x1_0040).unwrap();
+        apic_write(&mut board, TMICT, 0xb).unwrap();
+        apic_write(&mut board, TM_DIVIDE, 0xb).unwrap();
         for bank in 0..8 {
             assert_eq!(
                 apic_read(&mut board, 0x200 + 0x10 * bank),
@@ -16095,7 +16085,6 @@ mod tests {
                 "IRR {bank}"
             );
         }
-        assert_eq!(apic_read(&mut board, TMCCT), Ok(0));
         assert_eq!(board.local_apic().dispatch_timer(), Ok(false));
     }
 

@@ -116,6 +116,13 @@ const INTENTIONAL_ENCODINGS: &[(&str, &str, fn(&[u8]) -> bool)] = &[
             })
         },
     ),
+    (
+        "P 70..7F [F2]/[F3] (REP/REPNE Jcc)",
+        "ISSUE-841: a lone REP/REPNE on a short Jcc is a branch hint and is ignored (Intel SDM \
+         Vol. 2A, Jcc); these encodings were not decoded on G0 and are excluded from the \
+         historical baseline",
+        |bytes| matches!(bytes, [0xf2 | 0xf3, 0x70..=0x7f, ..]),
+    ),
 ];
 
 /// The groups C1 changes on purpose as a whole (plan C1-0 item 6): a group name starts with one of

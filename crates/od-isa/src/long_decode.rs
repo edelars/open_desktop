@@ -8172,6 +8172,17 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && prefix_count == 1
             && prefix_bytes[0] == 0xf3
             && self.length == 2;
+        // Intel SDM Vol. 2A, Jcc: REP/REPNE are branch hints and are ignored. Only the lone
+        // prefix on the short Jcc is admitted; `0F 8x`, LOCK, 0x66, 0x67 and a segment override
+        // keep their refusal until a guest needs them (ISSUE-841).
+        let rep_jcc = opcode.map == OpcodeMap::Primary
+            && matches!(opcode.byte, 0x70..=0x7f)
+            && matches!(prefixes.group1, Some(0xf2 | 0xf3))
+            && prefixes
+                == (Prefixes {
+                    group1: prefixes.group1,
+                    ..Prefixes::default()
+                });
         let f3_xmm_load = opcode.map == OpcodeMap::Escape0f
             && matches!(opcode.byte, 0x6f | 0x7e)
             && prefixes.group1 == Some(0xf3)
@@ -8187,6 +8198,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             || (prefixes.group1.is_some()
                 && !pause
                 && !rep_ret
+                && !rep_jcc
                 && !rep_bsf
                 && !rep_stosb
                 && !rep_stos
@@ -18255,6 +18267,31 @@ mod tests {
 
         fn mfence(&mut self, _: AccessContext) -> Result<(), MemoryError> {
             panic!("decoder performed a memory fence")
+        }
+    }
+
+    #[test]
+    fn f2_jnz_decodes_as_a_branch_with_a_rep_prefix() {
+        // Intel SDM Vol. 2A, Jcc: REP/REPNE are branch hints; the decoder keeps the prefix and
+        // the step decides. The guest hit `F2 75 12` (ISSUE-841).
+        for prefix in [0xf2u8, 0xf3] {
+            let bytes = [prefix, 0x75, 0x10];
+            let instruction = Memory::new(&bytes).decode_general().unwrap();
+            assert_eq!(
+                instruction.operation,
+                Operation::Branch {
+                    condition: ConditionCode::NotEqual,
+                    displacement: 0x10,
+                }
+            );
+            assert_eq!(instruction.prefixes.group1, Some(prefix));
+            assert_eq!(
+                instruction.prefixes,
+                Prefixes {
+                    group1: Some(prefix),
+                    ..Prefixes::default()
+                }
+            );
         }
     }
 

@@ -271,9 +271,12 @@ fn the_static_rule_admits_the_pinned_set_of_every_generated_decode() {
     // the same as before). The immediate shifts of XMM registers (`66 [REX] 0F 71/72/73 /digit
     // ib`) under every REX, not only `0x41`: 20 more decodes and none admitted for the same
     // reason.
+    // ISSUE-841: 512 more decodes (`F2`/`F3` short Jcc, 256 rel8 displacements each) and none
+    // admitted (`fast_handler` gives a prefixed branch no class); the admitted set and its hash
+    // are unchanged.
     assert_eq!(
         (decodes, straight, transfers, admitted.len()),
-        (153_194, 32_208, 978, 33_186)
+        (153_706, 32_208, 978, 33_186)
     );
     assert_eq!(hash, 0x2f46_080a_9189_62f2, "the admitted set changed");
 }
