@@ -637,12 +637,21 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         }
         // REG-PIN stage 4: MOV RAX, CR0 and MOV RAX, CR4 (`ReadCr0`, `ReadCr4`: the decoder gives
         // them for `0F 20 C0` and `0F 20 E0` without a prefix) and MOV r64, CR4 (`ReadCr4Into`)
-        // in the exact form the general step runs (`read_cr4_into_exact`); class `Privileged`, so
+        // in the exact form the general step runs (`read_cr_into_exact`); class `Privileged`, so
         // none at CPL3 (`plan_for`). They leave before themselves where the general step would
         // not read the register (`ctx.control_reads`); the six arithmetic flags become undefined
         // with their values kept (`effects_of`).
         Operation::ReadCr0 | Operation::ReadCr4 => p(Role::Straight, 0, 0, true),
-        Operation::ReadCr4Into(_) if read_cr4_into_exact(insn) => p(Role::Straight, 0, 0, true),
+        Operation::ReadCr4Into(_) if read_cr_into_exact(insn) => p(Role::Straight, 0, 0, true),
+        // TURBO_GEEKBENCH T7: MOV r64, CR3/CR2 (RAX and into-register forms) in the exact
+        // shapes the general step runs; the cell gates (`cr3_reads`/`cr2_reads`) leave before
+        // the instruction where the state does not model the register.
+        Operation::ReadCr3 | Operation::ReadCr2 if read_cr_rax_exact(insn) => {
+            p(Role::Straight, 0, 0, true)
+        }
+        Operation::ReadCr3Into(_) | Operation::ReadCr2Into(_) if read_cr_into_exact(insn) => {
+            p(Role::Straight, 0, 0, true)
+        }
         Operation::RepMovs { size: _ } | Operation::RepStos { size: _ }
             if insn.opcode.map == OpcodeMap::Primary
                 && insn.prefixes.group1 == Some(0xf3)
@@ -805,6 +814,11 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 LockedRmwOp::Xchg { .. } => p(Role::Straight, 0, 0, true),
                 LockedRmwOp::Bit { .. } => p(Role::Straight, 0, F_CF, true),
             }
+        }
+        // TURBO_GEEKBENCH T8: XCHG reg, reg (`87 /r` register form and `90+rd`): no flags, no
+        // memory; the sizes are equal by construction in the decoder.
+        Operation::Xchg { left, right } if left.size() == right.size() => {
+            p(Role::Straight, 0, 0, false)
         }
         // S7-32 J1b: XCHG r/m, r with memory (`87`, dword or qword, always locked) exactly where
         // the general step admits it (no 66/67, a REX.W qword or a dword without it).
@@ -2494,7 +2508,7 @@ pub(super) fn admitted(insn: &Instruction, mode: CodeMode) -> bool {
 /// REG-PIN stage 4: the shape of `MOV r64, CR4` the general step runs (`ReadCr4Into` in
 /// `step_configured_with_profile_mode`): `0F 20 /4` with mod = 11, no prefix but a lone REX
 /// without REX.R, a qword operand and address.
-fn read_cr4_into_exact(insn: &Instruction) -> bool {
+fn read_cr_into_exact(insn: &Instruction) -> bool {
     let rex_only = match insn.prefixes.rex {
         Some(rex) => {
             (0x40..=0x4f).contains(&rex)
@@ -2511,6 +2525,21 @@ fn read_cr4_into_exact(insn: &Instruction) -> bool {
     insn.opcode.map == OpcodeMap::Escape0f
         && insn.opcode.byte == 0x20
         && rex_only
+        && insn.operand_size == OperandSize::Qword
+        && insn.address_size == OperandSize::Qword
+}
+
+/// The RAX shapes of `MOV r64, CR2/CR3` the general step runs (`ReadCr2`/`ReadCr3`):
+/// `0F 20 D0/D8` bare or with a lone REX.W, qword operand and address.
+fn read_cr_rax_exact(insn: &Instruction) -> bool {
+    let rex_w = Prefixes {
+        rex: Some(0x48),
+        ..Prefixes::default()
+    };
+    insn.opcode.map == OpcodeMap::Escape0f
+        && insn.opcode.byte == 0x20
+        && ((insn.length == 3 && insn.prefixes == Prefixes::default())
+            || (insn.length == 4 && insn.prefixes == rex_w))
         && insn.operand_size == OperandSize::Qword
         && insn.address_size == OperandSize::Qword
 }
@@ -2744,7 +2773,11 @@ fn effects_of(insn: &Instruction) -> long_decode::FlagEffects {
         | Operation::WriteControl { .. }
         | Operation::ReadCr0
         | Operation::ReadCr4
-        | Operation::ReadCr4Into(_) => long_decode::FlagEffects {
+        | Operation::ReadCr4Into(_)
+        | Operation::ReadCr3
+        | Operation::ReadCr3Into(_)
+        | Operation::ReadCr2
+        | Operation::ReadCr2Into(_) => long_decode::FlagEffects {
             defined: 0,
             undefined: od_isa::ARITHMETIC_FLAGS,
         },
@@ -6576,16 +6609,44 @@ impl<'e> Ctx<'e> {
             // cell stands for TPR[3:0] != 0 after a TPR write through the device, `Cr8TprLink`),
             // zero-extended, as the general step reads `cell & 0xf`.
             // REG-PIN stage 4: MOV r64, CR0 / CR4 (`plan`): the value of the run.
-            Operation::ReadCr0 | Operation::ReadCr4 | Operation::ReadCr4Into(_) => {
-                let (dst, value) = match insn.operation {
-                    Operation::ReadCr0 => (Register::Rax, super::CTX_CR0_VALUE),
-                    Operation::ReadCr4 => (Register::Rax, super::CTX_CR4_VALUE),
-                    Operation::ReadCr4Into(dst) => (dst, super::CTX_CR4_VALUE),
+            Operation::ReadCr0
+            | Operation::ReadCr4
+            | Operation::ReadCr4Into(_)
+            | Operation::ReadCr3
+            | Operation::ReadCr3Into(_)
+            | Operation::ReadCr2
+            | Operation::ReadCr2Into(_) => {
+                let (dst, value, gate) = match insn.operation {
+                    Operation::ReadCr0 => (
+                        Register::Rax,
+                        super::CTX_CR0_VALUE,
+                        super::CTX_CONTROL_READS,
+                    ),
+                    Operation::ReadCr4 => (
+                        Register::Rax,
+                        super::CTX_CR4_VALUE,
+                        super::CTX_CONTROL_READS,
+                    ),
+                    Operation::ReadCr4Into(dst) => {
+                        (dst, super::CTX_CR4_VALUE, super::CTX_CONTROL_READS)
+                    }
+                    Operation::ReadCr3 => {
+                        (Register::Rax, super::CTX_CR3_VALUE, super::CTX_CR3_READS)
+                    }
+                    Operation::ReadCr3Into(dst) => {
+                        (dst, super::CTX_CR3_VALUE, super::CTX_CR3_READS)
+                    }
+                    Operation::ReadCr2 => {
+                        (Register::Rax, super::CTX_CR2_VALUE, super::CTX_CR2_READS)
+                    }
+                    Operation::ReadCr2Into(dst) => {
+                        (dst, super::CTX_CR2_VALUE, super::CTX_CR2_READS)
+                    }
                     _ => unreachable!(),
                 };
                 let exit = self.exit_before();
                 let asm = &mut self.asm;
-                asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_CONTROL_READS));
+                asm.emit(a64::ldr_imm(8, T0, 21, gate));
                 asm.cbz_to(true, T0, exit);
                 asm.emit(a64::ldr_imm(8, T0, 21, value));
                 self.store_gpr64(T0, dst);
@@ -7270,6 +7331,15 @@ impl<'e> Ctx<'e> {
                 self.locked_rmw(op, destination, live_after)
             }
             Operation::XchgMemory { register, memory } => self.xchg_mem(memory, register),
+            // TURBO_GEEKBENCH T8: register XCHG — both operands snapshotted first (the same
+            // register twice is a no-op), then stored back swapped; no flags change.
+            Operation::Xchg { left, right } => {
+                self.load_reg(T0, left);
+                self.load_reg(T1, right);
+                self.store_reg(T0, right, true);
+                self.store_reg(T1, left, true);
+                true
+            }
             Operation::Cmpxchg16b { destination } => self.cmpxchg16b(destination),
             Operation::Divide { signed, divisor } => {
                 // The source first (an exit happens before anything changes), then the helper.

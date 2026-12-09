@@ -454,6 +454,12 @@ pub(crate) struct TurboCtx {
     /// REG-PIN stage 10: the byte port forms (`IN AL, DX`, `OUT DX, AL`, `IN AL, imm8`,
     /// `OUT imm8, AL`) through the set loop's port view ([`port_helper`]).
     pub port_helper: usize, // 320
+    /// TURBO_GEEKBENCH T7: 1 when the run's state carries CR3/CR2 the general step would read
+    /// (`MOV r64, CR3/CR2` of generated code), 0 otherwise; set by each run with the values.
+    pub cr3_reads: u64, // 328
+    pub cr3_value: u64, // 336
+    pub cr2_reads: u64, // 344
+    pub cr2_value: u64, // 352
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -489,6 +495,10 @@ pub(crate) const CTX_PCMPISTRI_HELPER: u32 = 296;
 pub(crate) const CTX_CROSS128_HELPER: u32 = 304;
 pub(crate) const CTX_PCMPISTRI_MEMORY_HELPER: u32 = 312;
 pub(crate) const CTX_PORT_HELPER: u32 = 320;
+pub(crate) const CTX_CR3_READS: u32 = 328;
+pub(crate) const CTX_CR3_VALUE: u32 = 336;
+pub(crate) const CTX_CR2_READS: u32 = 344;
+pub(crate) const CTX_CR2_VALUE: u32 = 352;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -507,6 +517,10 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, scas_helper) == CTX_SCAS_HE
 const _: () =
     assert!(std::mem::offset_of!(TurboCtx, pcmpistri_helper) == CTX_PCMPISTRI_HELPER as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, port_helper) == CTX_PORT_HELPER as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, cr3_reads) == CTX_CR3_READS as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, cr3_value) == CTX_CR3_VALUE as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, cr2_reads) == CTX_CR2_READS as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, cr2_value) == CTX_CR2_VALUE as usize);
 const _: () =
     assert!(std::mem::offset_of!(TurboCtx, cross128_helper) == CTX_CROSS128_HELPER as usize);
 const _: () = assert!(
@@ -1479,6 +1493,10 @@ impl TurboEngine {
             cross128_helper: cross128_helper as *const () as usize,
             pcmpistri_memory_helper: pcmpistri_memory_helper as *const () as usize,
             port_helper: port_helper as *const () as usize,
+            cr3_reads: 0,
+            cr3_value: 0,
+            cr2_reads: 0,
+            cr2_value: 0,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -3233,6 +3251,12 @@ impl TurboEngine {
         self.ctx.control_reads = u64::from(cr0.is_some() && cr4.is_some());
         self.ctx.cr0_value = cr0.unwrap_or(0);
         self.ctx.cr4_value = cr4.unwrap_or(0);
+        // TURBO_GEEKBENCH T7: the CR3/CR2 reads of generated code read the same snapshot
+        // (neither register changes inside a run: their writes are general steps).
+        self.ctx.cr3_reads = u64::from(state.cr3.is_some());
+        self.ctx.cr3_value = state.cr3.unwrap_or(0);
+        self.ctx.cr2_reads = u64::from(state.cr2.is_some());
+        self.ctx.cr2_value = state.cr2.unwrap_or(0);
         let mut exit = TurboExit::Budget;
         // The engine had no code for the RIP (profile only).
         let mut no_code = false;

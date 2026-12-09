@@ -4449,6 +4449,12 @@ fn sse_pinsrw(asm: &mut Asm, rng: &mut Rng, v: u64) {
     );
 }
 
+/// XCHG reg, reg (`87 /r` register form): operand size by `v % 3` (2, 4, 8 bytes).
+fn xchg_reg(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let size = [2u8, 4, 8][(v % 3) as usize];
+    asm.op(&[], size, &[0x87], free(rng), Rm::R(free(rng)), &[]);
+}
+
 /// S7-32 J1a: an 8- or 4-byte operand of the scalar and half moves: `[rax]` (RAX loaded before
 /// it), `[rbp - 24]`, RIP-relative (the forms the profile decoder of MOVSD/MOVSS returns) or the
 /// operands of [`mem`] (around RBX and RBP, sometimes crossing a page).
@@ -5234,6 +5240,12 @@ const TEMPLATES: &[Template] = &[
         variants: 16,
         jit: yes,
         emit: sse_pinsrw,
+    },
+    Template {
+        name: "xchg_reg",
+        variants: 3,
+        jit: yes,
+        emit: xchg_reg,
     },
     // S7-32 J1a: the SSE moves of halves, scalars and general registers, the shifts by an
     // immediate, MOVNTDQA and PREFETCHW.
@@ -7001,6 +7013,44 @@ fn sse_pack_pinsrw_matches_the_general_step() {
         0x1f80,
         true,
     );
+}
+
+/// MOV r64, CR3/CR2 reads (TURBO_GEEKBENCH T7) and XCHG reg, reg (T8) against the general
+/// step: the CR reads pin the in-code path on the exact RAX and into-register forms; the
+/// `90+rd` XCHG spelling is directed (the `87` forms are the random template).
+#[test]
+fn cr23_reads_and_xchg_reg_match_the_general_step() {
+    check_templates(&["xchg_reg"], 24);
+    for (name, code, seed) in [
+        (
+            "mov rax, cr3",
+            [0x48, 0x0f, 0x20, 0xd8][..].to_vec(),
+            107u64,
+        ),
+        ("mov rcx, cr3", [0x48, 0x0f, 0x20, 0xd9][..].to_vec(), 109),
+        ("mov rax, cr2", [0x0f, 0x20, 0xd0][..].to_vec(), 111),
+        ("mov rcx, cr2", [0x48, 0x0f, 0x20, 0xd1][..].to_vec(), 113),
+        ("xchg rax, rbx", [0x48, 0x93][..].to_vec(), 115),
+    ] {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.sse(37);
+            machine.fp_sse_declared = true;
+            machine.state.cr3 = Some(0x1000);
+            machine.state.cr2 = Some(0x0000_7f00_0000_1000);
+            machine.state.gpr[Register::Rax as usize] = 0x1111_2222_3333_4444;
+            machine.state.gpr[Register::Rbx as usize] = 0x5555_6666_7777_8888;
+            machine.state.gpr[Register::Rcx as usize] = 0x9999_aaaa_bbbb_cccc;
+        };
+        let out = Case::new(name, seed, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1, "{name}: {:?}", out.report);
+        assert_eq!(out.stats.retired, 1, "{name}: {:?}", out.stats);
+    }
 }
 
 /// REG-PIN stage 4: the packed integer forms with a NEON template (register and aligned memory
