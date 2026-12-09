@@ -5,7 +5,7 @@
 - **Основание:** задача владельца «перенести весь SSE-семейственный хвост в Turbo»;
   текущее состояние и ограничения Turbo — [ADR-0022](../decisions/ADR-0022-turbo-jit.md),
   [JIT_CONTRACT.md](../specs/JIT_CONTRACT.md).
-- **Статус:** выполнены срезы S1, S2 и S5; остальные срезы открыты (см. ниже).
+- **Статус:** выполнены срезы S1, S2, S4 и S5; остальные срезы открыты (см. ниже).
 
 ## Что уже есть
 
@@ -72,7 +72,7 @@ CVTTPS2DQ — регистр и память, включая narrow-регист
 | S2 | MIN/MAX, SQRT, CMP, XMM-конверсии (CVTPS2PD/CVTPD2PS/CVTSS2SD/CVTSD2SS/CVTDQ2PS/CVTPS2DQ/CVTTPS2DQ); DIV остаётся общим шагом (в NEON нет FDIV) | выполнен 2026-12-09 |
 | S2b | Остаток S2: COMISS/UCOMISS/COMISD/UCOMISD (шаблон с записью EFLAGS), GP-конверсии CVTSI2SS/SD и CVTSS2SI/CVTTSS2SI/CVTSD2SI/CVTTSD2SI, смешанные CVTDQ2PD/CVTPD2DQ/CVTTPD2DQ, приближения RCPPS/RCPSS/RSQRTPS/RSQRTSS | открыт |
 | S3 | Регистровый файл XMM v0–v15 на блок с ленивой загрузкой, сбросом на каждом выходе и синхронизацией вокруг помощников; обязательные замеры до/после | открыт |
-| S4 | Остаток MMX/SSE2-int | открыт |
+| S4 | Остаток MMX/SSE2-int: SSE2-формы PMULHW/PMULHUW/PMADDWD/PMULUDQ/PSADBW и сдвиги по XMM-счётчику, MASKMOVDQU через хелпер, MMX-формы (бинарные через 64-битный NEON, сдвиги по счётчику и по imm, PMOVMSKB, PINSRW, MOVD/MOVQ, MOVDQ2Q/MOVQ2DQ, EMMS, SSSE3 на MM-регистрах) с состоянием x87 (`ctx.x87`, гейт с pending-исключением, `enter_mmx_state`) | выполнен 2026-12-09 |
 | S5 | Остаток SSE4.1/SSE4.2: целочисленные формы (PMOVSX/ZX, PMIN/MAX, PCMPEQQ, PCMPGTQ, PMULLD, PMULDQ, PACKUSDW, PBLENDVB/W, PEXTR*/PINSR*, PHMINPOSUW, MPSADBW, PTEST), FP-формы битовых пересылок (BLENDP*/BLENDVP*, INSERTPS, EXTRACTPS), ROUND* и DPPS/DPPD; строковые PCMPESTRM/PCMPESTRI/PCMPISTRM — через хелперы `pcmpstrx*` (PCMPISTRI был раньше) | выполнен 2026-12-09 |
 | S6 | Фиксированная цена интерпретаторного шага (маршалинг состояния, проход по страницам) — после S3–S5, по профилю | открыт |
 
@@ -151,3 +151,36 @@ CVTTPS2DQ — регистр и память, включая narrow-регист
 - Замеры скорости не проводились: срез только добавляет формы в существующий допуск
   (общий шаг остаётся фолбэком), решения по производительности не принимаются;
   регистровый файл XMM (S3) по-прежнему требует замеров до реализации.
+
+## Проверка S4
+
+- Дифференциальные семейства против общего шага: `sse2_mul_reg`/`sse2_mul_mem`
+  (PMULHW/PMULHUW/PMADDWD/PMULUDQ/PSADBW, 5 вариантов), `sse2_shift_reg`/`sse2_shift_mem`
+  (сдвиги по XMM-счётчику, 8 вариантов), `maskmovdqu` (2 варианта: внутри страницы и
+  пересечение страницы), `mmx_reg`/`mmx_mem` (75 вариантов: бинарные MmxInt, сдвиги по
+  счётчику, PMULHW/PMADDWD/PSHUFW, MMX PMINUB/PMAXUB/PAVGB, SSSE3 на MM, PALIGNR,
+  PMOVMSKB, PINSRW, MOVD/MOVQ в обе стороны, MOVDQ2Q/MOVQ2DQ, EMMS) и `mmx_shift_imm`
+  (8 селекторов × 11 счётчиков из `XMM_SHIFT_COUNTS`): по 6 seed в Relaxed и 3 в TSO на
+  CPL0 (`sse2_mmx_remainder_matches_the_general_step`) и по 4 seed в обоих порядках на
+  CPL3. Состояние x87 (регистры, TOP, теги) сравнивается полностью; случайные
+  последовательности (`random_sequences_without_an_interrupt_hook_*`) проходят с новыми
+  семействами в пуле.
+- Слова новых NEON-инструкций (Q=0 формы `vec3`, сдвиги гонятся скалярно: векторных
+  SMULH/UMULH в AArch64 нет) сверены с локальным ассемблером (clang, arm64) и
+  закреплены в unit-тестах `od-jit`; семантика `vec3q` Q=0 и сдвигового клэмпа
+  (count восстанавливается из исключённого 6-битного поля: логические сдвиги на ширину
+  элемента и больше дают ноль) проверена дифференциальными тестами.
+- Найденные при отладке несоответствия, учтённые в шаблонах: SMULH/UMULH возвращают
+  биты [127:64] произведения (первый операнд сдвигается на 48); сдвиговый клэмп обязан
+  быть unsigned (счётчик — полный квадворд, знаковые трюки переполняются) и не портить
+  гостевой NZCV (сравнение через csel с сохранением NZCV в контекст); `mmx_enter` не
+  затирает результат (маска в x12); slow-stub после `store_mem` затирает x16 (нужен
+  `mmx_reload`); маска PSHUFB на MM — три бита индекса (MOVI #7).
+- Полный набор `turbo::` (`od-machine --lib`): 369 passed, 6 ignored, 0 failed.
+- Пробел покрытия (F4a ревью): путь pending-x87-исключения в `mmx_gate` тестами не
+  закрыт — направленный тест упирается в A-биты таблиц страниц при доставке #MF
+  (артефакт harness, не гейта); логика сверена с `mmx_entry_fault` чтением. Случайные
+  последовательности его также не покрывают (status/control в harness не рандомизируются).
+  `od-jit` целиком: 605 passed. `cargo check --workspace --all-targets --offline`
+  чистый, `cargo fmt --all -- --check` чистый.
+- Замеры скорости не проводились (как в S5).

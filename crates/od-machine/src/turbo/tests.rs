@@ -5377,6 +5377,281 @@ fn sse4_mem(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// TURBO_SSE S4: the SSE2 integer multiplies and PSADBW with a scalar template (register
+/// forms): PMULHW (0), PMULHUW (1), PMADDWD (2), PMULUDQ (3), PSADBW (4).
+fn sse2_mul_reg(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = sse_int_operands(asm, rng);
+    let opcode = [0xE5u8, 0xE4, 0xF5, 0xF4, 0xF6][v as usize];
+    asm.enc(&[0x66], false, false, &[0x0F, opcode], dst, Rm::R(src), &[]);
+}
+
+/// TURBO_SSE S4: the memory forms of [`sse2_mul_reg`] (aligned m128).
+fn sse2_mul_mem(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, _) = sse_int_operands(asm, rng);
+    let opcode = [0xE5u8, 0xE4, 0xF5, 0xF4, 0xF6][v as usize];
+    asm.enc(
+        &[0x66],
+        false,
+        false,
+        &[0x0F, opcode],
+        dst,
+        mem128(rng, true),
+        &[],
+    );
+}
+
+/// TURBO_SSE S4: the SSE2 shifts by an XMM count (register forms): PSRLW/D/Q (0..2),
+/// PSRAW/D (3, 4), PSLLW/D/Q (5..7); the count is the whole low quadword of the source.
+fn sse2_shift_reg(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = sse_int_operands(asm, rng);
+    let opcode = [0xD1u8, 0xD2, 0xD3, 0xE1, 0xE2, 0xF1, 0xF2, 0xF3][v as usize];
+    asm.enc(&[0x66], false, false, &[0x0F, opcode], dst, Rm::R(src), &[]);
+}
+
+/// TURBO_SSE S4: the memory forms of [`sse2_shift_reg`] (aligned m128).
+fn sse2_shift_mem(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, _) = sse_int_operands(asm, rng);
+    let opcode = [0xD1u8, 0xD2, 0xD3, 0xE1, 0xE2, 0xF1, 0xF2, 0xF3][v as usize];
+    asm.enc(
+        &[0x66],
+        false,
+        false,
+        &[0x0F, opcode],
+        dst,
+        mem128(rng, true),
+        &[],
+    );
+}
+
+/// TURBO_SSE S4: MASKMOVDQU xmm (data), xmm (mask) to `[rdi]`: variant 0 inside the data
+/// page, variant 1 crossing into the next one.
+fn maskmovdqu(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (data, mask) = sse_int_operands(asm, rng);
+    let at = if v == 0 {
+        DATA_PTR + 0x100
+    } else {
+        DATA_PTR + 0xff8
+    };
+    asm.mov_imm(RDI, at);
+    asm.enc(&[0x66], false, false, &[0x0F, 0xF7], data, Rm::R(mask), &[]);
+}
+
+/// TURBO_SSE S4: two MM registers seeded from memory through MOVQ (the x87 cell starts
+/// zeroed in the template machines, so the tested forms need real operands).
+fn mmx_operands(asm: &mut Asm, rng: &mut Rng) -> (u8, u8) {
+    let (dst, src) = (rng.below(8) as u8, rng.below(8) as u8);
+    asm.enc(&[], false, false, &[0x0F, 0x6F], dst, mem(rng, 8), &[]);
+    asm.enc(&[], false, false, &[0x0F, 0x6F], src, mem(rng, 8), &[]);
+    (dst, src)
+}
+
+/// TURBO_SSE S4: the binary MMX opcodes without an immediate (the MmxInt subset the
+/// decoder gives; the shifts, packs, PMULHW/PMADDWD and PSHUFW are separate variants).
+const MMX_OPCODES: [u8; 34] = [
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x74, 0x75, 0x76, 0xD5,
+    0xD8, 0xD9, 0xDB, 0xDC, 0xDD, 0xDF, 0xE8, 0xE9, 0xEB, 0xEC, 0xED, 0xEF, 0xF8, 0xF9, 0xFA, 0xFC,
+    0xFD, 0xFE,
+];
+
+/// TURBO_SSE S4: the MMX SSSE3 opcodes (`0F 38 xx`).
+const MMX_SSSE3_OPCODES: [u8; 15] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x1C, 0x1D, 0x1E,
+];
+
+/// TURBO_SSE S4: the register forms of the MMX instructions: the binary MmxInt ops
+/// (0..33), the shifts by a count (34..41), PMULHW/PMADDWD/PSHUFW (42..44), the MMX
+/// PMINUB/PMAXUB/PAVGB (45..47), the SSSE3 forms (48..62), PALIGNR (63), PMOVMSKB (64),
+/// PINSRW (65), MOVD to/from MM (66..69), MOVQ to/from MM (70, 71), MOVDQ2Q (72),
+/// MOVQ2DQ (73) and EMMS (74).
+fn mmx_reg(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = mmx_operands(asm, rng);
+    let imm = rng.next() as u8;
+    match v {
+        0..34 => asm.enc(
+            &[],
+            false,
+            false,
+            &[0x0F, MMX_OPCODES[v as usize]],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        34..42 => {
+            let opcode = [0xD1u8, 0xD2, 0xD3, 0xE1, 0xE2, 0xF1, 0xF2, 0xF3][(v - 34) as usize];
+            asm.enc(&[], false, false, &[0x0F, opcode], dst, Rm::R(src), &[]);
+        }
+        42 => asm.enc(&[], false, false, &[0x0F, 0xE5], dst, Rm::R(src), &[]),
+        43 => asm.enc(&[], false, false, &[0x0F, 0xF5], dst, Rm::R(src), &[]),
+        44 => asm.enc(&[], false, false, &[0x0F, 0x70], dst, Rm::R(src), &[imm]),
+        45..48 => {
+            let opcode = [0xDAu8, 0xDE, 0xE0][(v - 45) as usize];
+            asm.enc(&[], false, false, &[0x0F, opcode], dst, Rm::R(src), &[]);
+        }
+        48..63 => {
+            asm.enc(
+                &[],
+                false,
+                false,
+                &[0x0F, 0x38, MMX_SSSE3_OPCODES[(v - 48) as usize]],
+                dst,
+                Rm::R(src),
+                &[],
+            );
+        }
+        63 => asm.enc(
+            &[],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0F],
+            dst,
+            Rm::R(src),
+            &[XMM_SHIFT_COUNTS[rng.below(11) as usize]],
+        ),
+        64 => asm.enc(&[], false, false, &[0x0F, 0xD7], free(rng), Rm::R(src), &[]),
+        65 => asm.enc(
+            &[],
+            false,
+            false,
+            &[0x0F, 0xC4],
+            dst,
+            Rm::R(free(rng)),
+            &[imm],
+        ),
+        66 => asm.enc(&[], false, false, &[0x0F, 0x6E], dst, Rm::R(free(rng)), &[]),
+        67 => asm.enc(&[], true, false, &[0x0F, 0x6E], dst, Rm::R(free(rng)), &[]),
+        68 => asm.enc(&[], false, false, &[0x0F, 0x7E], free(rng), Rm::R(dst), &[]),
+        69 => asm.enc(&[], true, false, &[0x0F, 0x7E], free(rng), Rm::R(dst), &[]),
+        70 => asm.enc(&[], false, false, &[0x0F, 0x6F], dst, Rm::R(src), &[]),
+        71 => asm.enc(&[], false, false, &[0x0F, 0x7F], src, Rm::R(dst), &[]),
+        72 => asm.enc(
+            &[0xF2],
+            false,
+            false,
+            &[0x0F, 0xD6],
+            dst,
+            Rm::R(rng.below(16) as u8),
+            &[],
+        ),
+        73 => asm.enc(
+            &[0xF3],
+            false,
+            false,
+            &[0x0F, 0xD6],
+            rng.below(16) as u8,
+            Rm::R(src),
+            &[],
+        ),
+        _ => asm.raw(&[0x0F, 0x77]),
+    }
+}
+
+/// TURBO_SSE S4: the memory forms of [`mmx_reg`] (same numbering minus the register-only
+/// PMOVMSKB, MOVDQ2Q, MOVQ2DQ and EMMS slots, which keep their register forms here too):
+/// binary ops (0..33), shifts (34..41), PMULHW/PMADDWD/PSHUFW (42..44), the SSE2 MMX
+/// forms (45..47), SSSE3 (48..62), PALIGNR (63), PMOVMSKB register (64), PINSRW m16 (65),
+/// MOVD to/from m32/m64 (66..69), MOVQ to/from m64 (70, 71), MOVDQ2Q (72), MOVQ2DQ (73),
+/// EMMS (74).
+fn mmx_mem(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = mmx_operands(asm, rng);
+    let imm = rng.next() as u8;
+    match v {
+        0..34 => asm.enc(
+            &[],
+            false,
+            false,
+            &[0x0F, MMX_OPCODES[v as usize]],
+            dst,
+            mem(rng, 8),
+            &[],
+        ),
+        34..42 => {
+            let opcode = [0xD1u8, 0xD2, 0xD3, 0xE1, 0xE2, 0xF1, 0xF2, 0xF3][(v - 34) as usize];
+            asm.enc(&[], false, false, &[0x0F, opcode], dst, mem(rng, 8), &[]);
+        }
+        42 => asm.enc(&[], false, false, &[0x0F, 0xE5], dst, mem(rng, 8), &[]),
+        43 => asm.enc(&[], false, false, &[0x0F, 0xF5], dst, mem(rng, 8), &[]),
+        44 => asm.enc(&[], false, false, &[0x0F, 0x70], dst, mem(rng, 8), &[imm]),
+        45..48 => {
+            let opcode = [0xDAu8, 0xDE, 0xE0][(v - 45) as usize];
+            asm.enc(&[], false, false, &[0x0F, opcode], dst, mem(rng, 8), &[]);
+        }
+        48..63 => {
+            asm.enc(
+                &[],
+                false,
+                false,
+                &[0x0F, 0x38, MMX_SSSE3_OPCODES[(v - 48) as usize]],
+                dst,
+                mem(rng, 8),
+                &[],
+            );
+        }
+        63 => asm.enc(
+            &[],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0F],
+            dst,
+            mem(rng, 8),
+            &[XMM_SHIFT_COUNTS[rng.below(11) as usize]],
+        ),
+        64 => asm.enc(&[], false, false, &[0x0F, 0xD7], free(rng), Rm::R(src), &[]),
+        65 => asm.enc(&[], false, false, &[0x0F, 0xC4], dst, mem(rng, 2), &[imm]),
+        66 => asm.enc(&[], false, false, &[0x0F, 0x6E], dst, mem(rng, 4), &[]),
+        67 => asm.enc(&[], true, false, &[0x0F, 0x6E], dst, mem(rng, 8), &[]),
+        68 => asm.enc(&[], false, false, &[0x0F, 0x7E], dst, mem(rng, 4), &[]),
+        69 => asm.enc(&[], true, false, &[0x0F, 0x7E], dst, mem(rng, 8), &[]),
+        70 => asm.enc(&[], false, false, &[0x0F, 0x6F], dst, mem(rng, 8), &[]),
+        71 => asm.enc(&[], false, false, &[0x0F, 0x7F], dst, mem(rng, 8), &[]),
+        72 => asm.enc(
+            &[0xF2],
+            false,
+            false,
+            &[0x0F, 0xD6],
+            dst,
+            Rm::R(rng.below(16) as u8),
+            &[],
+        ),
+        73 => asm.enc(
+            &[0xF3],
+            false,
+            false,
+            &[0x0F, 0xD6],
+            rng.below(16) as u8,
+            Rm::R(src),
+            &[],
+        ),
+        _ => asm.raw(&[0x0F, 0x77]),
+    }
+}
+
+/// TURBO_SSE S4: the MMX shifts by an immediate (`0F 71/72/73 /r ib`, eight selector forms
+/// times the eleven counts of [`XMM_SHIFT_COUNTS`]).
+fn mmx_shift_imm(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (opcode, selector) = [
+        (0x71u8, 2u8),
+        (0x71, 4),
+        (0x71, 6),
+        (0x72, 2),
+        (0x72, 4),
+        (0x72, 6),
+        (0x73, 2),
+        (0x73, 6),
+    ][(v % 8) as usize];
+    let count = XMM_SHIFT_COUNTS[(v / 8) as usize];
+    let mm = rng.below(8) as u8;
+    asm.enc(&[], false, false, &[0x0F, 0x6F], mm, mem(rng, 8), &[]);
+    asm.enc(
+        &[],
+        false,
+        false,
+        &[0x0F, opcode],
+        selector,
+        Rm::R(mm),
+        &[count],
+    );
+}
+
 /// S7-32 J1b: a destination of the LOCK families: around RBX or RBP, aligned to `size` (most of
 /// the time), misaligned inside the page, or crossing into the next page (RBX is page-aligned).
 fn lock_mem(rng: &mut Rng, size: u8) -> Rm {
@@ -5917,6 +6192,55 @@ const TEMPLATES: &[Template] = &[
         variants: 54,
         jit: yes,
         emit: sse4_mem,
+    },
+    // TURBO_SSE S4: the SSE2 integer remainder, MASKMOVDQU and the MMX forms.
+    Template {
+        name: "sse2_mul_reg",
+        variants: 5,
+        jit: yes,
+        emit: sse2_mul_reg,
+    },
+    Template {
+        name: "sse2_mul_mem",
+        variants: 5,
+        jit: yes,
+        emit: sse2_mul_mem,
+    },
+    Template {
+        name: "sse2_shift_reg",
+        variants: 8,
+        jit: yes,
+        emit: sse2_shift_reg,
+    },
+    Template {
+        name: "sse2_shift_mem",
+        variants: 8,
+        jit: yes,
+        emit: sse2_shift_mem,
+    },
+    Template {
+        name: "maskmovdqu",
+        variants: 2,
+        jit: yes,
+        emit: maskmovdqu,
+    },
+    Template {
+        name: "mmx_reg",
+        variants: 75,
+        jit: yes,
+        emit: mmx_reg,
+    },
+    Template {
+        name: "mmx_mem",
+        variants: 75,
+        jit: yes,
+        emit: mmx_mem,
+    },
+    Template {
+        name: "mmx_shift_imm",
+        variants: 88,
+        jit: yes,
+        emit: mmx_shift_imm,
     },
     Template {
         name: "prefetchw",
@@ -7730,6 +8054,26 @@ fn ptest_high_quadword_zf_matches_the_general_step() {
     lane(high, low);
     // Intersecting only in the low quadword: ZF = 0, CF = 1.
     lane(low, low);
+}
+
+/// TURBO_SSE S4: the SSE2 integer remainder (PMULHW/HUW, PMADDWD, PMULUDQ, PSADBW, the
+/// shifts by an XMM count), MASKMOVDQU and the MMX forms (binary, shifts, shuffles, SSSE3,
+/// moves, MOVDQ2Q/MOVQ2DQ, EMMS), register and memory, in both memory orders. The MMX
+/// register-file effect (TOP/tag) compares through the x87 state.
+#[test]
+fn sse2_mmx_remainder_matches_the_general_step() {
+    let names = [
+        "sse2_mul_reg",
+        "sse2_mul_mem",
+        "sse2_shift_reg",
+        "sse2_shift_mem",
+        "maskmovdqu",
+        "mmx_reg",
+        "mmx_mem",
+        "mmx_shift_imm",
+    ];
+    check_templates(&names, 6);
+    check_templates_at_order(&names, 3, &[], false, super::MemoryOrder::Tso);
 }
 
 /// S7-32 J1a: the moves of halves (MOVLHPS, MOVHLPS, MOVLPS/MOVLPD/MOVHPS/MOVHPD), scalars

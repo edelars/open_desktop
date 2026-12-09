@@ -12,8 +12,9 @@ use od_isa::long_decode::{
     Sse41Operand, SseFpArithKind, SseFpMiscKind, SseFpShape, SseLogicPermuteKind, Ssse3IntKind,
 };
 use od_isa::memory::{AccessContext, GuestMemory, MemoryError};
+use od_isa::mmx_int::MmxIntKind;
 use od_isa::sse2_int::Sse2IntKind;
-use od_isa::state::{OperandSize, RegisterView};
+use od_isa::state::{OperandSize, RegisterView, X87State};
 use od_jit::arm64::a64::{self, Asm, Cond, LSL, Label, XZR};
 
 pub(crate) enum Compiled {
@@ -1391,7 +1392,136 @@ enum SseForm {
         immediate: u8,
         rex_w: bool,
     },
+    /// TURBO_SSE S4: the SSE2 integer forms without a one-instruction NEON form (PMULHW,
+    /// PMULHUW, PMADDWD, PMULUDQ, PSADBW), computed lane by lane in general registers from
+    /// the two loaded quadword pairs (the destination lanes are read before being
+    /// overwritten, lane by lane).
+    Sse2Scalar {
+        kind: Sse2ScalarKind,
+        dst: u8,
+        src: Sse3Source,
+    },
+    /// TURBO_SSE S4: the SSE2 shifts by an XMM count (PSLLW/D/Q, PSRLW/D/Q, PSRAW/D): the
+    /// count is the low quadword of the source, clamped per element in generated code.
+    ShiftCount {
+        dir: ShiftDir,
+        elem: u32,
+        dst: u8,
+        src: Sse3Source,
+    },
+    /// TURBO_SSE S4: MASKMOVDQU xmm (data), xmm (mask) through `maskmov_helper`: the merged
+    /// bytes stored at the implicit `[rdi]` operand. No flag or register change.
+    Maskmovdqu {
+        data: u8,
+        mask: u8,
+        mem: MemoryOperand,
+    },
+    /// TURBO_SSE S4: a binary MMX operation with a 64-bit NEON form (`op` of the 64-bit
+    /// arrangement, or a general-register logic op): MM `dst` := MM `dst` op source, then
+    /// the MMX register-file effect (see `mmx_enter`).
+    MmxVec {
+        op: VecKind,
+        dst: u8,
+        src: MmxSource,
+    },
+    /// TURBO_SSE S4: PACKSSWB/PACKUSWB/PACKSSDW on MM registers (the saturating narrow of
+    /// the 64-bit destination then source into the low 64 bits).
+    MmxPack {
+        kind: PackKind,
+        dst: u8,
+        src: MmxSource,
+    },
+    /// TURBO_SSE S4: PMADDWD on MM registers (two signed word products summed per dword).
+    MmxMaddwd { dst: u8, src: MmxSource },
+    /// TURBO_SSE S4: PMULHW on MM registers (the high halves of the signed word products).
+    MmxMulHw { dst: u8, src: MmxSource },
+    /// TURBO_SSE S4: the MMX shifts by a count operand (the source quadword), lane by lane
+    /// in a general register.
+    MmxShiftCount {
+        dir: ShiftDir,
+        elem: u32,
+        dst: u8,
+        src: MmxSource,
+    },
+    /// TURBO_SSE S4: the MMX shifts by an immediate (`0F 71/72/73 /r ib`).
+    MmxShiftImm {
+        dir: ShiftDir,
+        elem: u32,
+        dst: u8,
+        count: u8,
+    },
+    /// TURBO_SSE S4: PSHUFW mm, mm/m64, imm8 (word shuffle of the 64-bit source).
+    MmxPshufw {
+        dst: u8,
+        src: MmxSource,
+        control: u8,
+    },
+    /// TURBO_SSE S4: the MMX forms of the SSSE3 integer instructions (PSHUFB through
+    /// PALIGNR), computed lane by lane in general registers (PSHUFB through the 128-bit
+    /// TBL sequence on the zero-extended operands).
+    MmxSsScalar {
+        kind: Ssse3IntKind,
+        dst: u8,
+        src: MmxSource,
+        immediate: u8,
+    },
+    /// TURBO_SSE S4: PMOVMSKB r32, mm (the sign bits of the eight bytes).
+    MmxPmovmskb { dst: Register, src: u8 },
+    /// TURBO_SSE S4: PINSRW mm, r/m16, imm8 (word `lane` of the MM register).
+    MmxPinsrw { dst: u8, src: Operand, lane: u8 },
+    /// TURBO_SSE S4: MOVD/MOVQ between an MM register and a general register or memory
+    /// (`bytes` 4 or 8; to the MM register the value is zero-extended).
+    MmxMove {
+        to_mmx: bool,
+        mmx: u8,
+        operand: Operand,
+        bytes: u32,
+    },
+    /// TURBO_SSE S4: MOVQ between an MM register and an MM register or m64.
+    MmxCopy {
+        to_mmx: bool,
+        mmx: u8,
+        other: MmxSource,
+    },
+    /// TURBO_SSE S4: MOVQ2DQ (mm to XMM, zero-extended) and MOVDQ2Q (XMM low quadword to
+    /// MM), each with the MMX register-file effect.
+    MmxMoveXmm { to_xmm: bool, xmm: u8, mm: u8 },
+    /// TURBO_SSE S4: EMMS (TOP becomes 0, every tag empty).
+    Emms,
 }
+
+/// TURBO_SSE S4: the SSE2 integer forms of [`SseForm::Sse2Scalar`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sse2ScalarKind {
+    MulHw,
+    MulHuw,
+    Maddwd,
+    MulUdq,
+    Psadbw,
+}
+
+/// TURBO_SSE S4: the direction of the by-count and immediate shifts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShiftDir {
+    Left,
+    LogRight,
+    ArithRight,
+}
+
+/// TURBO_SSE S4: the source of an MMX form: an MM register (the low quadword of the x87
+/// register file) or a 64-bit memory operand.
+#[derive(Clone, Copy, Debug)]
+enum MmxSource {
+    Reg(u8),
+    Mem(MemoryOperand),
+}
+
+/// TURBO_SSE S4: byte offsets of the x87 fields the MMX templates touch, from the register
+/// file base (`TurboCtx::x87` points at the whole `X87State`).
+const X87_REGISTERS: u32 = std::mem::offset_of!(X87State, registers) as u32;
+const X87_STATUS: u32 = std::mem::offset_of!(X87State, status_word) as u32;
+const X87_CONTROL: u32 = std::mem::offset_of!(X87State, control_word) as u32;
+const X87_TAG: u32 = std::mem::offset_of!(X87State, tag_word) as u32;
 
 /// The destination of [`SseForm::ExtractLane`].
 #[derive(Clone, Copy, Debug)]
@@ -1498,7 +1628,81 @@ fn vec_kind41(kind: Sse41Kind) -> Option<VecKind> {
     }
 }
 
-/// TURBO_SSE S5: the widening (source lane bytes, destination lane bytes, sign-extend) of a
+/// TURBO_SSE S4: the [`VecKind`] of a binary MMX form (the 64-bit arrangement of the same
+/// NEON operation; the shifts, shuffles, packs and multiplies are classified separately).
+fn vec_kind_mm(kind: MmxIntKind) -> Option<VecKind> {
+    use MmxIntKind as K;
+    use a64::VecOp::*;
+    let op = |op, size| Some(VecKind::Op(op, size));
+    match kind {
+        K::Paddb => op(Add, 0),
+        K::Paddw => op(Add, 1),
+        K::Paddd => op(Add, 2),
+        K::Psubb => op(Sub, 0),
+        K::Psubw => op(Sub, 1),
+        K::Psubd => op(Sub, 2),
+        K::Paddsb => op(Sqadd, 0),
+        K::Paddsw => op(Sqadd, 1),
+        K::Paddusb => op(Uqadd, 0),
+        K::Paddusw => op(Uqadd, 1),
+        K::Psubsb => op(Sqsub, 0),
+        K::Psubsw => op(Sqsub, 1),
+        K::Psubusb => op(Uqsub, 0),
+        K::Psubusw => op(Uqsub, 1),
+        K::Pand => Some(VecKind::And),
+        K::Pandn => Some(VecKind::Andn),
+        K::Por => Some(VecKind::Or),
+        K::Pxor => Some(VecKind::Xor),
+        K::Pcmpeqb => op(Cmeq, 0),
+        K::Pcmpeqw => op(Cmeq, 1),
+        K::Pcmpeqd => op(Cmeq, 2),
+        K::Pcmpgtb => op(Cmgt, 0),
+        K::Pcmpgtw => op(Cmgt, 1),
+        K::Pcmpgtd => op(Cmgt, 2),
+        K::Pmullw => op(Mul, 1),
+        K::Punpcklbw => op(Zip1, 0),
+        K::Punpcklwd => op(Zip1, 1),
+        K::Punpckldq => op(Zip1, 2),
+        K::Punpckhbw => op(Zip2, 0),
+        K::Punpckhwd => op(Zip2, 1),
+        K::Punpckhdq => op(Zip2, 2),
+        _ => None,
+    }
+}
+
+/// TURBO_SSE S4: the direction and element width of an MMX shift kind (by count or immediate).
+fn mmx_shift_dir_elem(kind: MmxIntKind) -> Option<(ShiftDir, u32)> {
+    use MmxIntKind as K;
+    Some(match kind {
+        K::Psllw => (ShiftDir::Left, 2),
+        K::Pslld => (ShiftDir::Left, 4),
+        K::Psllq => (ShiftDir::Left, 8),
+        K::Psrlw => (ShiftDir::LogRight, 2),
+        K::Psrld => (ShiftDir::LogRight, 4),
+        K::Psrlq => (ShiftDir::LogRight, 8),
+        K::Psraw => (ShiftDir::ArithRight, 2),
+        K::Psrad => (ShiftDir::ArithRight, 4),
+        _ => return None,
+    })
+}
+
+/// TURBO_SSE S4: the direction and element width of an SSE2 shift-by-count kind.
+fn sse2_shift_dir_elem(kind: Sse2IntKind) -> Option<(ShiftDir, u32)> {
+    use Sse2IntKind as K;
+    Some(match kind {
+        K::Psllw => (ShiftDir::Left, 2),
+        K::Pslld => (ShiftDir::Left, 4),
+        K::Psllq => (ShiftDir::Left, 8),
+        K::Psrlw => (ShiftDir::LogRight, 2),
+        K::Psrld => (ShiftDir::LogRight, 4),
+        K::Psrlq => (ShiftDir::LogRight, 8),
+        K::Psraw => (ShiftDir::ArithRight, 2),
+        K::Psrad => (ShiftDir::ArithRight, 4),
+        _ => return None,
+    })
+}
+
+/// TURBO_SSE S4: the widening (source lane bytes, destination lane bytes, sign-extend) of a
 /// PMOVSX*/PMOVZX* form.
 fn widen41(kind: Sse41Kind) -> Option<(u32, u32, bool)> {
     use Sse41Kind as K;
@@ -1952,6 +2156,40 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
         } => Some(SseForm::Paddd {
             dst: destination,
             src: source,
+        }),
+        // TURBO_SSE S4: the narrow register forms of the scalar SSE2 forms (the fallback
+        // Sse2Int forms are classified in `sse2_int_form`).
+        Operation::PmulhuwRegister {
+            destination,
+            source,
+        } => Some(SseForm::Sse2Scalar {
+            kind: Sse2ScalarKind::MulHuw,
+            dst: destination,
+            src: Sse3Source::Register(source),
+        }),
+        Operation::PsadbwRegister {
+            destination,
+            source,
+        } => Some(SseForm::Sse2Scalar {
+            kind: Sse2ScalarKind::Psadbw,
+            dst: destination,
+            src: Sse3Source::Register(source),
+        }),
+        Operation::PmuludqRegister {
+            destination,
+            source,
+        } => Some(SseForm::Sse2Scalar {
+            kind: Sse2ScalarKind::MulUdq,
+            dst: destination,
+            src: Sse3Source::Register(source),
+        }),
+        Operation::PmaddwdRegister {
+            destination,
+            source,
+        } => Some(SseForm::Sse2Scalar {
+            kind: Sse2ScalarKind::Maddwd,
+            dst: destination,
+            src: Sse3Source::Register(source),
         }),
         // REG-PIN stage 4: the register forms of the integer operations the CPL0 set runs through
         // `sse_cpl0_register_form` (`sse_cpl0_gate`) or `step_xmm_handler_form` (the same gate),
@@ -2423,8 +2661,160 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             operand,
             immediate,
         } => sse41fp_form(kind, xmm, operand, immediate),
+        // TURBO_SSE S4: MASKMOVDQU (implicit [rdi] store through the helper) and the MMX
+        // forms (MM registers are the x87 register file's low quadwords).
+        Operation::Sse2Maskmov { data, mask, memory } if mem_ok(&memory) => {
+            Some(SseForm::Maskmovdqu {
+                data,
+                mask,
+                mem: memory,
+            })
+        }
+        Operation::Sse2MmxMove { to_xmm, xmm, mm } => Some(SseForm::MmxMoveXmm { to_xmm, xmm, mm }),
+        Operation::Emms => Some(SseForm::Emms),
+        Operation::MmxInt {
+            kind,
+            destination,
+            source,
+            immediate,
+        } => mmx_int_form(kind, destination, source, immediate),
+        Operation::MmxSse2Int {
+            kind,
+            destination,
+            source,
+        } => Some(SseForm::MmxVec {
+            op: vec_kind(kind)?,
+            dst: destination,
+            src: mmx_source41(source)?,
+        }),
+        Operation::MmxSsse3 {
+            kind,
+            destination,
+            source,
+            immediate,
+        } => Some(SseForm::MmxSsScalar {
+            kind,
+            dst: destination,
+            src: mmx_source41(source)?,
+            immediate,
+        }),
+        Operation::MmxShiftImmediate {
+            kind,
+            destination,
+            immediate,
+        } => {
+            let (dir, elem) = mmx_shift_dir_elem(kind)?;
+            Some(SseForm::MmxShiftImm {
+                dir,
+                elem,
+                dst: destination,
+                count: immediate,
+            })
+        }
+        Operation::MmxPinsrw {
+            destination,
+            source,
+            immediate,
+        } => {
+            let src = match source {
+                Operand::Memory(mut mem) if mem_ok(&mem) => {
+                    mem.size = OperandSize::Word;
+                    Operand::Memory(mem)
+                }
+                Operand::Register(view) => Operand::Register(view),
+                _ => return None,
+            };
+            Some(SseForm::MmxPinsrw {
+                dst: destination,
+                src,
+                lane: immediate & 3,
+            })
+        }
+        Operation::MmxPmovmskb {
+            destination,
+            source,
+        } => Some(SseForm::MmxPmovmskb {
+            dst: Register::from_encoding(destination)?,
+            src: source,
+        }),
+        Operation::MmxMovd {
+            to_mmx,
+            mmx,
+            operand,
+        } => {
+            let bytes = match operand {
+                Operand::Register(view) => size_bytes(view.size()),
+                Operand::Memory(mem) if mem_ok(&mem) => size_bytes(mem.size),
+                _ => return None,
+            };
+            Some(SseForm::MmxMove {
+                to_mmx,
+                mmx,
+                operand,
+                bytes,
+            })
+        }
+        Operation::MmxMovq { to_mmx, mmx, other } => Some(SseForm::MmxCopy {
+            to_mmx,
+            mmx,
+            other: mmx_source41(other)?,
+        }),
         _ => None,
     }
+}
+
+/// TURBO_SSE S4: the MMX source of a form, as the templates load it (an MM register's low
+/// quadword from the x87 cell, or a 64-bit memory operand).
+fn mmx_source41(source: Sse3Source) -> Option<MmxSource> {
+    match source {
+        Sse3Source::Register(reg) => Some(MmxSource::Reg(reg)),
+        Sse3Source::Memory(mem) if mem_ok(&mem) => Some(MmxSource::Mem(mem)),
+        _ => None,
+    }
+}
+
+/// TURBO_SSE S4: the template of a binary MMX form (`Operation::MmxInt`).
+fn mmx_int_form(kind: MmxIntKind, dst: u8, source: Sse3Source, immediate: u8) -> Option<SseForm> {
+    use MmxIntKind as K;
+    let src = mmx_source41(source)?;
+    Some(match kind {
+        K::Psllw | K::Pslld | K::Psllq | K::Psrlw | K::Psrld | K::Psrlq | K::Psraw | K::Psrad => {
+            let (dir, elem) = mmx_shift_dir_elem(kind)?;
+            SseForm::MmxShiftCount {
+                dir,
+                elem,
+                dst,
+                src,
+            }
+        }
+        K::Pshufw => SseForm::MmxPshufw {
+            dst,
+            src,
+            control: immediate,
+        },
+        K::Packsswb => SseForm::MmxPack {
+            kind: PackKind::Sswb,
+            dst,
+            src,
+        },
+        K::Packuswb => SseForm::MmxPack {
+            kind: PackKind::Uswb,
+            dst,
+            src,
+        },
+        K::Packssdw => SseForm::MmxPack {
+            kind: PackKind::Ssdw,
+            dst,
+            src,
+        },
+        K::Pmaddwd => SseForm::MmxMaddwd { dst, src },
+        K::Pmulhw => SseForm::MmxMulHw { dst, src },
+        _ => SseForm::MmxVec {
+            op: vec_kind_mm(kind)?,
+            dst,
+            src,
+        },
+    })
 }
 
 /// TURBO_SSE S5: the operand size of a lane of `bytes` bytes (1, 2, 4 or 8).
@@ -2824,6 +3214,48 @@ fn sse2_int_form(
         }
         (Sse2IntKind::MovdqRegisterStore, Sse41Operand::Xmm(dst)) => {
             Some(SseForm::Copy { dst, src: xmm })
+        }
+        // TURBO_SSE S4: the packed forms without a one-instruction NEON form (scalar lane
+        // templates) and the shifts by an XMM count (also packed, 16-byte aligned).
+        (
+            Sse2IntKind::Pmulhw
+            | Sse2IntKind::Pmulhuw
+            | Sse2IntKind::Pmaddwd
+            | Sse2IntKind::Pmuludq
+            | Sse2IntKind::Psadbw,
+            operand,
+        ) => {
+            let kind = match kind {
+                Sse2IntKind::Pmulhw => Sse2ScalarKind::MulHw,
+                Sse2IntKind::Pmulhuw => Sse2ScalarKind::MulHuw,
+                Sse2IntKind::Pmaddwd => Sse2ScalarKind::Maddwd,
+                Sse2IntKind::Pmuludq => Sse2ScalarKind::MulUdq,
+                _ => Sse2ScalarKind::Psadbw,
+            };
+            Some(SseForm::Sse2Scalar {
+                kind,
+                dst: xmm,
+                src: source41(operand)?,
+            })
+        }
+        (
+            Sse2IntKind::Psllw
+            | Sse2IntKind::Pslld
+            | Sse2IntKind::Psllq
+            | Sse2IntKind::Psrlw
+            | Sse2IntKind::Psrld
+            | Sse2IntKind::Psrlq
+            | Sse2IntKind::Psraw
+            | Sse2IntKind::Psrad,
+            operand,
+        ) => {
+            let (dir, elem) = sse2_shift_dir_elem(kind)?;
+            Some(SseForm::ShiftCount {
+                dir,
+                elem,
+                dst: xmm,
+                src: source41(operand)?,
+            })
         }
         _ => None,
     }
@@ -4692,6 +5124,78 @@ impl<'e> Ctx<'e> {
         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XMM));
     }
 
+    /// TURBO_SSE S4: the MMX gate: exit before the instruction unless the x87 cell is there
+    /// (x16 := its base, valid for the rest of the template) and no x87 exception is pending
+    /// (the `mmx_entry_fault` predicate: ES set with an unmasked flag in the status word;
+    /// the general step then delivers #MF or refuses it). The #UD/#NM part of that fault is
+    /// already covered by the run's gate (`ctx.x87` is 0 unless it is open).
+    fn mmx_gate(&mut self) {
+        let exit = self.exit_before();
+        let done = self.asm.label();
+        let asm = &mut self.asm;
+        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_X87));
+        asm.cbz_to(true, 16, exit);
+        asm.emit(a64::ldr_imm(2, 13, 16, X87_STATUS));
+        asm.emit(a64::ldr_imm(2, 14, 16, X87_CONTROL));
+        asm.tbz_to(13, 7, done);
+        asm.emit(a64::and_imm(false, 13, 13, 0x3f).unwrap());
+        asm.emit(a64::bic_reg(false, 13, 13, 14));
+        asm.cbnz_to(false, 13, exit);
+        asm.bind(done);
+    }
+
+    /// TURBO_SSE S4: the x87 base into x16 again (a memory helper call clobbers it).
+    fn mmx_reload(&mut self) {
+        self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_X87));
+    }
+
+    /// TURBO_SSE S4: the register-file effect of an MMX instruction other than EMMS
+    /// (`enter_mmx_state`): TOP becomes 0 and the whole tag word valid. x16 is the x87 base.
+    fn mmx_enter(&mut self) {
+        let asm = &mut self.asm;
+        asm.emit(a64::ldr_imm(2, 13, 16, X87_STATUS));
+        // The mask goes in x12: several templates carry their result in x14.
+        asm.emit(a64::movz(false, 12, 0x3800, 0));
+        asm.emit(a64::bic_reg(false, 13, 13, 12));
+        asm.emit(a64::str_imm(2, 13, 16, X87_STATUS));
+        asm.emit(a64::movz(false, 13, 0, 0));
+        asm.emit(a64::str_imm(2, 13, 16, X87_TAG));
+    }
+
+    /// TURBO_SSE S4: write `value` to MM register `mm` with the 0xFFFF exponent/sign field
+    /// (`write_mmx_register`). x16 is the x87 base.
+    fn mmx_write(&mut self, mm: u8, value: u32) {
+        // The 10-byte register stride is not 8-aligned: the quadword goes through a
+        // register offset (x12, dead at every call site), the FFFF halfword at off+8 is
+        // even and scaled.
+        let off = X87_REGISTERS + 10 * u32::from(mm);
+        let asm = &mut self.asm;
+        asm.mov_imm64(12, u64::from(off));
+        asm.emit(a64::str_reg(8, value, 16, 12));
+        asm.emit(a64::movz(false, 13, 0xffff, 0));
+        asm.emit(a64::str_imm(2, 13, 16, off + 8));
+    }
+
+    /// TURBO_SSE S4: load MM register `mm`'s low quadword into `reg`. x16 is the x87 base.
+    fn mmx_load(&mut self, mm: u8, reg: u32) {
+        let asm = &mut self.asm;
+        asm.mov_imm64(12, u64::from(X87_REGISTERS + 10 * u32::from(mm)));
+        asm.emit(a64::ldr_reg(8, reg, 16, 12));
+    }
+
+    /// TURBO_SSE S4: an MMX source quadword into general register `reg` (a register source
+    /// from the x87 cell, a memory source through the load helper; the caller gates first
+    /// and reloads the x87 base afterwards).
+    fn mmx_load_src(&mut self, src: MmxSource, reg: u32) {
+        match src {
+            MmxSource::Reg(s) => self.mmx_load(s, reg),
+            MmxSource::Mem(mem) => {
+                self.address(&mem, false);
+                self.load_mem(8, reg, &[]);
+            }
+        }
+    }
+
     /// The host address of a 16-byte access at ADDR into x13: the TLB entry of its page, which
     /// the memory helper fills on a miss (with the accessed/dirty bits of the general path's walk)
     /// before the check runs again; an access the helper does not take (a crossing, not RAM, a
@@ -5630,8 +6134,662 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::movz(true, 26, 1, 0));
                 asm.emit(a64::movz(true, 27, 0, 0));
             }
+            SseForm::Sse2Scalar { kind, dst, src } => {
+                // TURBO_SSE S4: the source quadwords in x14/x15, the destination in T0/T1;
+                // every lane is read before it is overwritten.
+                match src {
+                    Sse3Source::Register(src) => self.asm.emit(a64::ldp(14, 15, 16, at(src))),
+                    Sse3Source::Memory(mem) => {
+                        self.m128_source(&mem);
+                        self.asm.emit(a64::ldp(14, 15, 13, 0));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                    }
+                }
+                let asm = &mut self.asm;
+                asm.emit(a64::ldp(T0, T1, 16, at(dst)));
+                match kind {
+                    Sse2ScalarKind::MulHw | Sse2ScalarKind::MulHuw => {
+                        // SMULH/UMULH return bits 127:64 of the 64x64 product: the first
+                        // operand shifted left 48 makes that the 16x16 product's bits 31:16.
+                        for i in 0..8u32 {
+                            let (dq, sq) = if i < 4 { (T0, 14) } else { (T1, 15) };
+                            let pos = (i % 4) * 16;
+                            if kind == Sse2ScalarKind::MulHw {
+                                asm.emit(a64::sbfx(true, 12, dq, pos, 16));
+                                asm.emit(a64::sbfx(true, 11, sq, pos, 16));
+                                asm.emit(a64::lsl_imm(true, 12, 12, 48));
+                                asm.emit(a64::smulh(12, 12, 11));
+                            } else {
+                                asm.emit(a64::ubfx(true, 12, dq, pos, 16));
+                                asm.emit(a64::ubfx(true, 11, sq, pos, 16));
+                                asm.emit(a64::lsl_imm(true, 12, 12, 48));
+                                asm.emit(a64::umulh(12, 12, 11));
+                            }
+                            asm.emit(a64::bfi(true, dq, 12, pos, 16));
+                        }
+                    }
+                    Sse2ScalarKind::Maddwd => {
+                        for i in 0..4u32 {
+                            let (dq, sq) = if i < 2 { (T0, 14) } else { (T1, 15) };
+                            let pos = (i % 2) * 32;
+                            asm.emit(a64::sbfx(true, 12, dq, pos, 16));
+                            asm.emit(a64::sbfx(true, 11, sq, pos, 16));
+                            asm.emit(a64::mul(true, 12, 12, 11));
+                            asm.emit(a64::sbfx(true, 11, dq, pos + 16, 16));
+                            asm.emit(a64::sbfx(true, 13, sq, pos + 16, 16));
+                            asm.emit(a64::mul(true, 11, 11, 13));
+                            asm.emit(a64::add_reg(true, 12, 12, 11, LSL, 0));
+                            asm.emit(a64::bfi(true, dq, 12, pos, 32));
+                        }
+                    }
+                    Sse2ScalarKind::MulUdq => {
+                        for i in 0..2u32 {
+                            let (dq, sq) = if i == 0 { (T0, 14) } else { (T1, 15) };
+                            asm.emit(a64::ubfx(true, 12, dq, 0, 32));
+                            asm.emit(a64::ubfx(true, 11, sq, 0, 32));
+                            asm.emit(a64::mul(true, 12, 12, 11));
+                            asm.emit(a64::mov_reg(true, dq, 12));
+                        }
+                    }
+                    Sse2ScalarKind::Psadbw => {
+                        // Both halves from the loaded quadwords (x11 the running sum; the
+                        // destination half is overwritten only after its sum is complete).
+                        for (dq, sq) in [(T0, 14u32), (T1, 15u32)] {
+                            asm.emit(a64::movz(true, 11, 0, 0));
+                            for j in 0..8u32 {
+                                asm.emit(a64::ubfx(true, 13, dq, j * 8, 8));
+                                asm.emit(a64::ubfx(true, 12, sq, j * 8, 8));
+                                asm.emit(a64::sub_reg(true, 13, 13, 12, LSL, 0));
+                                asm.emit(a64::asr_imm(true, 12, 13, 63));
+                                asm.emit(a64::eor_reg_shift(true, 13, 13, 12, LSL, 0));
+                                asm.emit(a64::sub_reg(true, 13, 13, 12, LSL, 0));
+                                asm.emit(a64::add_reg(true, 11, 11, 13, LSL, 0));
+                            }
+                            asm.emit(a64::mov_reg(true, dq, 11));
+                        }
+                    }
+                }
+                asm.emit(a64::stp(T0, T1, 16, at(dst)));
+            }
+            SseForm::ShiftCount {
+                dir,
+                elem,
+                dst,
+                src,
+            } => {
+                // TURBO_SSE S4: the count (low quadword of the source) in x13, clamped to
+                // the element width (logical) or width-1 (arithmetic), then each element
+                // shifted by the register count and inserted back.
+                match src {
+                    Sse3Source::Register(s) => self.asm.emit(a64::ldr_imm(8, 13, 16, at(s) as u32)),
+                    Sse3Source::Memory(mem) => {
+                        self.m128_source(&mem);
+                        self.asm.emit(a64::ldr_imm(8, 13, 13, 0));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                    }
+                }
+                let bits = elem * 8;
+                let limit = bits - 1;
+                let asm = &mut self.asm;
+                // Unsigned clamp of the count (the count is a full quadword, so signed
+                // tricks overflow): subs+csel, with the guest NZCV saved through the
+                // context and restored after the loop (the compares set host flags).
+                // Shift-by-register masks the count to 6 bits, so for logical shifts a
+                // count of `bits` must never reach it: x11 becomes the all-ones zeroing
+                // mask for count >= bits (applied by the logical arms below; unused for
+                // arithmetic shifts, whose clamp to bits-1 already sign-fills).
+                asm.emit(a64::mrs_nzcv(11));
+                asm.emit(a64::str_imm(8, 11, 21, super::CTX_NZCV));
+                asm.emit(a64::movz(false, 12, bits, 0));
+                asm.emit(a64::subs_reg(true, XZR, 13, 12));
+                asm.emit(a64::movn(true, 14, 0, 0));
+                asm.emit(a64::csel(true, 11, 14, XZR, Cond::Hs));
+                asm.emit(a64::movz(false, 12, limit, 0));
+                asm.emit(a64::subs_reg(true, XZR, 13, 12));
+                asm.emit(a64::csel(true, 13, 12, 13, Cond::Hs));
+                asm.emit(a64::ldp(T0, T1, 16, at(dst)));
+                for i in 0..16 / elem {
+                    let dq = if i * elem < 8 { T0 } else { T1 };
+                    let pos = (i % (8 / elem)) * bits;
+                    match dir {
+                        ShiftDir::Left => {
+                            asm.emit(a64::ubfx(true, 12, dq, pos, bits));
+                            asm.emit(a64::lslv(true, 12, 12, 13));
+                            asm.emit(a64::bic_reg(true, 12, 12, 11));
+                        }
+                        ShiftDir::LogRight => {
+                            asm.emit(a64::ubfx(true, 12, dq, pos, bits));
+                            asm.emit(a64::lsrv(true, 12, 12, 13));
+                            asm.emit(a64::bic_reg(true, 12, 12, 11));
+                        }
+                        ShiftDir::ArithRight => {
+                            asm.emit(a64::sbfx(true, 12, dq, pos, bits));
+                            asm.emit(a64::asrv(true, 12, 12, 13));
+                        }
+                    }
+                    asm.emit(a64::bfi(true, dq, 12, pos, bits));
+                }
+                asm.emit(a64::ldr_imm(8, 11, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(11));
+                asm.emit(a64::stp(T0, T1, 16, at(dst)));
+            }
+            SseForm::Maskmovdqu { data, mask, mem } => {
+                // TURBO_SSE S4: the PCMPISTRI shape (entry NZCV through the context, status 1
+                // leaves to the general step with it restored); the helper stores the merged
+                // bytes and touches no flag, so no definedness change follows.
+                self.address(&mem, false);
+                let exit = self.exit_before();
+                {
+                    let asm = &mut self.asm;
+                    asm.emit(a64::mrs_nzcv(16));
+                    asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                    emit_pins(asm, self.gpr, false);
+                    asm.emit(a64::mov_reg(true, 0, 21));
+                    asm.emit(a64::mov_reg(true, 1, 19));
+                    asm.mov_imm64(2, u64::from(data));
+                    asm.mov_imm64(3, u64::from(mask));
+                    asm.emit(a64::mov_reg(true, 4, ADDR));
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_MASKMOV_HELPER));
+                    asm.emit(a64::blr(16));
+                    emit_pins(asm, self.gpr, true);
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                    asm.emit(a64::msr_nzcv(16));
+                    asm.cbnz_to(true, 0, exit);
+                }
+            }
+            SseForm::MmxVec { op, dst, src } => {
+                self.mmx_gate();
+                self.mmx_load_src(src, 15);
+                self.mmx_reload();
+                self.mmx_load(dst, 14);
+                match op {
+                    VecKind::Op(op, size) => {
+                        let asm = &mut self.asm;
+                        asm.emit(a64::fmov_d_x(1, 15));
+                        asm.emit(a64::fmov_d_x(0, 14));
+                        asm.emit(a64::vec3q(op, false, size, 0, 0, 1));
+                        asm.emit(a64::fmov_x_d(14, 0));
+                    }
+                    VecKind::And => self.asm.emit(a64::and_reg(true, 14, 14, 15)),
+                    VecKind::Andn => self.asm.emit(a64::bic_reg(true, 14, 15, 14)),
+                    VecKind::Or => self.asm.emit(a64::orr_reg(true, 14, 14, 15)),
+                    VecKind::Xor => self.asm.emit(a64::eor_reg(true, 14, 14, 15)),
+                }
+                self.mmx_enter();
+                self.mmx_write(dst, 14);
+            }
+            SseForm::MmxPack { kind, dst, src } => {
+                self.mmx_gate();
+                self.mmx_load_src(src, 15);
+                self.mmx_reload();
+                self.mmx_load(dst, 14);
+                {
+                    let asm = &mut self.asm;
+                    asm.emit(a64::fmov_d_x(0, 14));
+                    asm.emit(a64::fmov_d_x(1, 15));
+                    match kind {
+                        PackKind::Sswb => {
+                            asm.emit(a64::sqxtn8b(2, 0));
+                            asm.emit(a64::sqxtn8b(3, 1));
+                        }
+                        PackKind::Uswb => {
+                            asm.emit(a64::sqxtun8b(2, 0));
+                            asm.emit(a64::sqxtun8b(3, 1));
+                        }
+                        PackKind::Ssdw => {
+                            asm.emit(a64::sqxtn4h(2, 0));
+                            asm.emit(a64::sqxtn4h(3, 1));
+                        }
+                        PackKind::Usdw => unreachable!("PACKUSDW has no MMX form"),
+                    }
+                    asm.emit(a64::fmov_x_d(14, 2));
+                    asm.emit(a64::fmov_x_d(15, 3));
+                    asm.emit(a64::ubfx(true, 15, 15, 0, 32));
+                    asm.emit(a64::orr_reg_shift(true, 14, 14, 15, LSL, 32));
+                }
+                self.mmx_enter();
+                self.mmx_write(dst, 14);
+            }
+            SseForm::MmxMaddwd { dst, src } => {
+                self.mmx_gate();
+                self.mmx_load_src(src, 15);
+                self.mmx_reload();
+                self.mmx_load(dst, 14);
+                let asm = &mut self.asm;
+                asm.emit(a64::movz(true, T0, 0, 0));
+                for i in 0..2u32 {
+                    let pos = i * 32;
+                    asm.emit(a64::sbfx(true, 12, 14, pos, 16));
+                    asm.emit(a64::sbfx(true, 11, 15, pos, 16));
+                    asm.emit(a64::mul(true, 12, 12, 11));
+                    asm.emit(a64::sbfx(true, 11, 14, pos + 16, 16));
+                    asm.emit(a64::sbfx(true, 13, 15, pos + 16, 16));
+                    asm.emit(a64::mul(true, 11, 11, 13));
+                    asm.emit(a64::add_reg(true, 12, 12, 11, LSL, 0));
+                    asm.emit(a64::bfi(true, T0, 12, pos, 32));
+                }
+                self.mmx_enter();
+                self.mmx_write(dst, T0);
+            }
+            SseForm::MmxMulHw { dst, src } => {
+                self.mmx_gate();
+                self.mmx_load_src(src, 15);
+                self.mmx_reload();
+                self.mmx_load(dst, 14);
+                let asm = &mut self.asm;
+                asm.emit(a64::movz(true, T0, 0, 0));
+                for i in 0..4u32 {
+                    // SMULH with the first operand shifted left 48 (as in the SSE2 form).
+                    asm.emit(a64::sbfx(true, 12, 14, i * 16, 16));
+                    asm.emit(a64::sbfx(true, 11, 15, i * 16, 16));
+                    asm.emit(a64::lsl_imm(true, 12, 12, 48));
+                    asm.emit(a64::smulh(12, 12, 11));
+                    asm.emit(a64::bfi(true, T0, 12, i * 16, 16));
+                }
+                self.mmx_enter();
+                self.mmx_write(dst, T0);
+            }
+            SseForm::MmxShiftCount {
+                dir,
+                elem,
+                dst,
+                src,
+            } => {
+                self.mmx_gate();
+                self.mmx_load_src(src, 13);
+                self.mmx_reload();
+                let bits = elem * 8;
+                let limit = bits - 1;
+                // Unsigned clamp of the count (subs+csel) with the guest NZCV saved
+                // through the context and restored after the loop; x11 becomes the
+                // all-ones zeroing mask for count >= bits (see the XMM shift form).
+                {
+                    let asm = &mut self.asm;
+                    asm.emit(a64::mrs_nzcv(11));
+                    asm.emit(a64::str_imm(8, 11, 21, super::CTX_NZCV));
+                    asm.emit(a64::movz(false, 12, bits, 0));
+                    asm.emit(a64::subs_reg(true, XZR, 13, 12));
+                    asm.emit(a64::movn(true, 14, 0, 0));
+                    asm.emit(a64::csel(true, 11, 14, XZR, Cond::Hs));
+                    asm.emit(a64::movz(false, 12, limit, 0));
+                    asm.emit(a64::subs_reg(true, XZR, 13, 12));
+                    asm.emit(a64::csel(true, 13, 12, 13, Cond::Hs));
+                }
+                self.mmx_load(dst, 14);
+                let asm = &mut self.asm;
+                for i in 0..8 / elem {
+                    let pos = i * bits;
+                    match dir {
+                        ShiftDir::Left => {
+                            asm.emit(a64::ubfx(true, 12, 14, pos, bits));
+                            asm.emit(a64::lslv(true, 12, 12, 13));
+                            asm.emit(a64::bic_reg(true, 12, 12, 11));
+                        }
+                        ShiftDir::LogRight => {
+                            asm.emit(a64::ubfx(true, 12, 14, pos, bits));
+                            asm.emit(a64::lsrv(true, 12, 12, 13));
+                            asm.emit(a64::bic_reg(true, 12, 12, 11));
+                        }
+                        ShiftDir::ArithRight => {
+                            asm.emit(a64::sbfx(true, 12, 14, pos, bits));
+                            asm.emit(a64::asrv(true, 12, 12, 13));
+                        }
+                    }
+                    asm.emit(a64::bfi(true, 14, 12, pos, bits));
+                }
+                asm.emit(a64::ldr_imm(8, 11, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(11));
+                self.mmx_enter();
+                self.mmx_write(dst, 14);
+            }
+            SseForm::MmxShiftImm {
+                dir,
+                elem,
+                dst,
+                count,
+            } => {
+                self.mmx_gate();
+                self.mmx_load(dst, 14);
+                let bits = elem * 8;
+                // The count is compile-time here: a logical shift at or past the width
+                // inserts zeros (a shift amount of `bits` has no encoding), an arithmetic
+                // one clamps to bits-1 (sign fill).
+                let count = u32::from(count);
+                let asm = &mut self.asm;
+                for i in 0..8 / elem {
+                    let pos = i * bits;
+                    match dir {
+                        ShiftDir::Left if count >= bits => {
+                            asm.emit(a64::bfi(true, 14, XZR, pos, bits));
+                        }
+                        ShiftDir::LogRight if count >= bits => {
+                            asm.emit(a64::bfi(true, 14, XZR, pos, bits));
+                        }
+                        ShiftDir::Left => {
+                            asm.emit(a64::ubfx(true, 12, 14, pos, bits));
+                            asm.emit(a64::lsl_imm(true, 12, 12, count));
+                            asm.emit(a64::bfi(true, 14, 12, pos, bits));
+                        }
+                        ShiftDir::LogRight => {
+                            asm.emit(a64::ubfx(true, 12, 14, pos, bits));
+                            asm.emit(a64::lsr_imm(true, 12, 12, count));
+                            asm.emit(a64::bfi(true, 14, 12, pos, bits));
+                        }
+                        ShiftDir::ArithRight => {
+                            asm.emit(a64::sbfx(true, 12, 14, pos, bits));
+                            asm.emit(a64::asr_imm(true, 12, 12, count.min(bits - 1)));
+                            asm.emit(a64::bfi(true, 14, 12, pos, bits));
+                        }
+                    }
+                }
+                self.mmx_enter();
+                self.mmx_write(dst, 14);
+            }
+            SseForm::MmxPshufw { dst, src, control } => {
+                self.mmx_gate();
+                self.mmx_load_src(src, 15);
+                self.mmx_reload();
+                let asm = &mut self.asm;
+                asm.emit(a64::movz(true, T0, 0, 0));
+                for i in 0..4u32 {
+                    let select = u32::from(control >> (2 * i)) & 3;
+                    asm.emit(a64::ubfx(true, 12, 15, select * 16, 16));
+                    asm.emit(a64::bfi(true, T0, 12, i * 16, 16));
+                }
+                self.mmx_enter();
+                self.mmx_write(dst, T0);
+            }
+            SseForm::MmxSsScalar {
+                kind,
+                dst,
+                src,
+                immediate,
+            } => {
+                self.mmx_gate();
+                self.mmx_load_src(src, 15);
+                self.mmx_reload();
+                self.mmx_load(dst, 14);
+                self.emit_mmx_ssse3(kind, dst, immediate);
+            }
+            SseForm::MmxPmovmskb { dst, src } => {
+                self.mmx_gate();
+                self.mmx_load(src, 14);
+                {
+                    let asm = &mut self.asm;
+                    asm.emit(a64::and_imm(true, 14, 14, 0x8080_8080_8080_8080).unwrap());
+                    asm.mov_imm64(T1, 0x0002_0408_1020_4081);
+                    asm.emit(a64::mul(true, 14, 14, T1));
+                    asm.emit(a64::lsr_imm(true, 14, 14, 56));
+                }
+                self.mmx_enter();
+                self.store_gpr64(14, dst);
+            }
+            SseForm::MmxPinsrw { dst, src, lane } => {
+                self.mmx_gate();
+                self.source_value(src, T0, OperandSize::Word, &[]);
+                self.mmx_reload();
+                self.mmx_load(dst, 14);
+                let asm = &mut self.asm;
+                asm.emit(a64::bfi(true, 14, T0, u32::from(lane) * 16, 16));
+                self.mmx_enter();
+                self.mmx_write(dst, 14);
+            }
+            SseForm::MmxMove {
+                to_mmx,
+                mmx,
+                operand,
+                bytes,
+            } => {
+                if to_mmx {
+                    // Gate first (the MmxCopy pattern): the pending-exception exit must
+                    // precede any memory walk (its accessed-bit side effect would diverge
+                    // from the general step's fault-before-touch order).
+                    self.mmx_gate();
+                    match operand {
+                        Operand::Register(view) => self.load_reg(T0, view),
+                        Operand::Memory(mem) => {
+                            self.address(&mem, false);
+                            self.load_mem(bytes, T0, &[]);
+                            self.mmx_reload();
+                        }
+                        Operand::Immediate(_) => return false,
+                    }
+                    self.mmx_enter();
+                    self.mmx_write(mmx, T0);
+                } else {
+                    self.mmx_gate();
+                    self.mmx_load(mmx, T0);
+                    match operand {
+                        // T0 holds the whole quadword: a dword destination zero-extends
+                        // (zext32 = false: the store itself extracts the low half).
+                        Operand::Register(view) => self.store_reg(T0, view, false),
+                        Operand::Memory(mem) => {
+                            self.address(&mem, false);
+                            self.store_mem(bytes, T0, &[]);
+                            // The store's slow stub clobbers x16 (the x87 base).
+                            self.mmx_reload();
+                        }
+                        Operand::Immediate(_) => return false,
+                    }
+                    self.mmx_enter();
+                }
+            }
+            SseForm::MmxCopy { to_mmx, mmx, other } => {
+                if to_mmx {
+                    self.mmx_gate();
+                    self.mmx_load_src(other, T0);
+                    self.mmx_reload();
+                    self.mmx_enter();
+                    self.mmx_write(mmx, T0);
+                } else {
+                    self.mmx_gate();
+                    self.mmx_load(mmx, T0);
+                    match other {
+                        MmxSource::Reg(s) => {
+                            self.mmx_enter();
+                            self.mmx_write(s, T0);
+                        }
+                        MmxSource::Mem(mem) => {
+                            self.address(&mem, false);
+                            self.store_mem(8, T0, &[]);
+                            self.mmx_reload();
+                            self.mmx_enter();
+                        }
+                    }
+                }
+            }
+            SseForm::MmxMoveXmm { to_xmm, xmm, mm } => {
+                if to_xmm {
+                    self.mmx_gate();
+                    self.mmx_load(mm, T0);
+                    self.mmx_enter();
+                    self.xmm_reload();
+                    let asm = &mut self.asm;
+                    asm.emit(a64::stp(T0, XZR, 16, at(xmm)));
+                } else {
+                    // The XMM value first (x16 is the XMM base from the entry gate), then
+                    // the MMX gate takes x16 over for the cell stores.
+                    self.asm.emit(a64::ldr_imm(8, T0, 16, at(xmm) as u32));
+                    self.mmx_gate();
+                    self.mmx_enter();
+                    self.mmx_write(mm, T0);
+                }
+            }
+            SseForm::Emms => {
+                self.mmx_gate();
+                let asm = &mut self.asm;
+                asm.emit(a64::ldr_imm(2, 13, 16, X87_STATUS));
+                asm.emit(a64::movz(false, 14, 0x3800, 0));
+                asm.emit(a64::bic_reg(false, 13, 13, 14));
+                asm.emit(a64::str_imm(2, 13, 16, X87_STATUS));
+                asm.emit(a64::movz(false, 13, 0xffff, 0));
+                asm.emit(a64::str_imm(2, 13, 16, X87_TAG));
+            }
         }
         true
+    }
+
+    /// TURBO_SSE S4: the MMX SSSE3 forms on the quadwords in x14 (destination) and x15
+    /// (source), x16 the x87 base: the result in T0, then the register-file effect and the
+    /// destination write. Lane arithmetic follows `ssse3_int_result` (the saturated forms
+    /// clamp to i16, PABSW/D and PMULHRSW truncate as there).
+    fn emit_mmx_ssse3(&mut self, kind: Ssse3IntKind, dst: u8, immediate: u8) {
+        use Ssse3IntKind as K;
+        let asm = &mut self.asm;
+        // Clamp the i16 in x12 to [-32768, 32767], branchless (no flag-setting
+        // instruction: the guest NZCV must survive the template).
+        macro_rules! clamp16 {
+            () => {{
+                // High side: keep val where val <= 32767 (mask from val - 32767), else 32767.
+                asm.emit(a64::movz(true, 13, 32767, 0));
+                asm.emit(a64::sub_reg(true, 11, 12, 13, LSL, 0));
+                asm.emit(a64::asr_imm(true, 11, 11, 63));
+                asm.emit(a64::and_reg(true, 12, 12, 11));
+                asm.emit(a64::bic_reg(true, 13, 13, 11));
+                asm.emit(a64::orr_reg(true, 12, 12, 13));
+                // Low side: keep val where val >= -32768 (mask from val + 32768), else -32768.
+                asm.emit(a64::movn(true, 13, 32767, 0));
+                asm.emit(a64::sub_reg(true, 11, 12, 13, LSL, 0));
+                asm.emit(a64::asr_imm(true, 11, 11, 63));
+                asm.emit(a64::bic_reg(true, 12, 12, 11));
+                asm.emit(a64::and_reg(true, 13, 13, 11));
+                asm.emit(a64::orr_reg(true, 12, 12, 13));
+            }};
+        }
+        match kind {
+            K::Pshufb => {
+                // The 128-bit TBL sequence on the zero-extended operands: the low eight
+                // lanes are exactly the 64-bit shuffle (upper lanes never reach the result).
+                asm.emit(a64::fmov_d_x(0, 14));
+                asm.emit(a64::fmov_d_x(1, 15));
+                // The MMX shuffle indexes three bits (the 64-bit table), not four.
+                asm.emit(a64::movi07_16b(4));
+                asm.emit(a64::vand(2, 1, 4));
+                asm.emit(a64::ushr16b(3, 1, 7));
+                asm.emit(a64::shl16b(3, 3, 4));
+                asm.emit(a64::vorr(2, 2, 3));
+                asm.emit(a64::vorr(3, 0, 0));
+                asm.emit(a64::tbl16b(0, 3, 2));
+                asm.emit(a64::fmov_x_d(T0, 0));
+            }
+            K::Palignr => {
+                let shift = u32::from(immediate);
+                if shift == 0 {
+                    asm.emit(a64::mov_reg(true, T0, 15));
+                } else if shift < 8 {
+                    asm.emit(a64::lsr_imm(true, T0, 15, shift * 8));
+                    asm.emit(a64::lsl_imm(true, 12, 14, 64 - shift * 8));
+                    asm.emit(a64::orr_reg(true, T0, T0, 12));
+                } else if shift < 16 {
+                    asm.emit(a64::lsr_imm(true, T0, 14, (shift - 8) * 8));
+                } else {
+                    asm.emit(a64::movz(true, T0, 0, 0));
+                }
+            }
+            K::Pmaddubsw => {
+                asm.emit(a64::movz(true, T0, 0, 0));
+                for i in 0..4u32 {
+                    asm.emit(a64::ubfx(true, 12, 14, i * 16, 8));
+                    asm.emit(a64::sbfx(true, 11, 15, i * 16, 8));
+                    asm.emit(a64::mul(true, 12, 12, 11));
+                    asm.emit(a64::ubfx(true, 11, 14, i * 16 + 8, 8));
+                    asm.emit(a64::sbfx(true, 13, 15, i * 16 + 8, 8));
+                    asm.emit(a64::mul(true, 11, 11, 13));
+                    asm.emit(a64::add_reg(true, 12, 12, 11, LSL, 0));
+                    clamp16!();
+                    asm.emit(a64::bfi(true, T0, 12, i * 16, 16));
+                }
+            }
+            K::Pmulhrsw => {
+                asm.emit(a64::movz(true, T0, 0, 0));
+                for i in 0..4u32 {
+                    asm.emit(a64::sbfx(true, 12, 14, i * 16, 16));
+                    asm.emit(a64::sbfx(true, 11, 15, i * 16, 16));
+                    asm.emit(a64::mul(true, 12, 12, 11));
+                    asm.emit(a64::add_imm(true, 12, 12, 4, true));
+                    asm.emit(a64::asr_imm(true, 12, 12, 15));
+                    asm.emit(a64::bfi(true, T0, 12, i * 16, 16));
+                }
+            }
+            K::Phaddw | K::Phsubw | K::Phaddsw | K::Phsubsw => {
+                asm.emit(a64::movz(true, T0, 0, 0));
+                for lane in 0..4u32 {
+                    let reg = if lane < 2 { 14 } else { 15 };
+                    let pos = (lane % 2) * 32;
+                    asm.emit(a64::sbfx(true, 12, reg, pos, 16));
+                    asm.emit(a64::sbfx(true, 11, reg, pos + 16, 16));
+                    if matches!(kind, K::Phaddw | K::Phaddsw) {
+                        asm.emit(a64::add_reg(true, 12, 12, 11, LSL, 0));
+                    } else {
+                        asm.emit(a64::sub_reg(true, 12, 12, 11, LSL, 0));
+                    }
+                    if matches!(kind, K::Phaddsw | K::Phsubsw) {
+                        clamp16!();
+                    }
+                    asm.emit(a64::bfi(true, T0, 12, lane * 16, 16));
+                }
+            }
+            K::Phaddd | K::Phsubd => {
+                asm.emit(a64::movz(true, T0, 0, 0));
+                for lane in 0..2u32 {
+                    let reg = if lane == 0 { 14 } else { 15 };
+                    asm.emit(a64::sbfx(true, 12, reg, 0, 32));
+                    asm.emit(a64::sbfx(true, 11, reg, 32, 32));
+                    if kind == K::Phaddd {
+                        asm.emit(a64::add_reg(true, 12, 12, 11, LSL, 0));
+                    } else {
+                        asm.emit(a64::sub_reg(true, 12, 12, 11, LSL, 0));
+                    }
+                    asm.emit(a64::bfi(true, T0, 12, lane * 32, 32));
+                }
+            }
+            K::Pabsb | K::Pabsw | K::Pabsd => {
+                let elem = match kind {
+                    K::Pabsb => 1,
+                    K::Pabsw => 2,
+                    _ => 4,
+                };
+                asm.emit(a64::movz(true, T0, 0, 0));
+                for i in 0..8 / elem {
+                    let pos = i * elem * 8;
+                    asm.emit(a64::sbfx(true, 12, 15, pos, elem * 8));
+                    asm.emit(a64::asr_imm(true, 13, 12, 63));
+                    asm.emit(a64::eor_reg_shift(true, 12, 12, 13, LSL, 0));
+                    asm.emit(a64::sub_reg(true, 12, 12, 13, LSL, 0));
+                    asm.emit(a64::bfi(true, T0, 12, pos, elem * 8));
+                }
+            }
+            K::Psignb | K::Psignw | K::Psignd => {
+                let elem = match kind {
+                    K::Psignb => 1,
+                    K::Psignw => 2,
+                    _ => 4,
+                };
+                // The sign compares set flags; the guest NZCV survives through the context
+                // (the PHMINPOSUW pattern).
+                asm.emit(a64::mrs_nzcv(13));
+                asm.emit(a64::str_imm(8, 13, 21, super::CTX_NZCV));
+                asm.emit(a64::movz(true, T0, 0, 0));
+                for i in 0..8 / elem {
+                    let pos = i * elem * 8;
+                    asm.emit(a64::sbfx(true, 12, 14, pos, elem * 8));
+                    asm.emit(a64::sbfx(true, 13, 15, pos, elem * 8));
+                    asm.emit(a64::sub_reg(true, 11, XZR, 12, LSL, 0));
+                    asm.emit(a64::subs_reg(true, XZR, 13, XZR));
+                    asm.emit(a64::csel(true, 12, 12, XZR, Cond::Gt));
+                    asm.emit(a64::csel(true, 12, 11, 12, Cond::Lt));
+                    asm.emit(a64::bfi(true, T0, 12, pos, elem * 8));
+                }
+                asm.emit(a64::ldr_imm(8, 13, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(13));
+            }
+        }
+        self.mmx_enter();
+        self.mmx_write(dst, T0);
     }
 
     /// The MXCSR admission of [`SseForm::FpArith`]: `exit` unless every exception is masked and

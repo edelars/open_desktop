@@ -528,26 +528,32 @@ pub enum VecOp {
 /// `<op> Vd.T, Vn.T, Vm.T` with Q = 1; `size` is the element size: 0 bytes (`16B`), 1 halfwords
 /// (`8H`), 2 words (`4S`), 3 doublewords (`2D`; not every operation has it).
 pub fn vec3(op: VecOp, size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    vec3q(op, true, size, rd, rn, rm)
+}
+
+/// `<op> Vd.T, Vn.T, Vm.T` with the arrangement by `q`/`size` (Q = 0 is the 64-bit form:
+/// `8B`/`4H`/`2S`): the same three-same bases with the Q bit (bit 30) driven by `q`.
+pub fn vec3q(op: VecOp, q: bool, size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
     debug_assert!(size < 4);
     let base = match op {
-        VecOp::Add => 0x4E20_8400,
-        VecOp::Sub => 0x6E20_8400,
-        VecOp::Cmeq => 0x6E20_8C00,
-        VecOp::Cmgt => 0x4E20_3400,
-        VecOp::Sqadd => 0x4E20_0C00,
-        VecOp::Uqadd => 0x6E20_0C00,
-        VecOp::Sqsub => 0x4E20_2C00,
-        VecOp::Uqsub => 0x6E20_2C00,
-        VecOp::Umax => 0x6E20_6400,
-        VecOp::Umin => 0x6E20_6C00,
-        VecOp::Smax => 0x4E20_6400,
-        VecOp::Smin => 0x4E20_6C00,
-        VecOp::Urhadd => 0x6E20_1400,
-        VecOp::Mul => 0x4E20_9C00,
-        VecOp::Zip1 => 0x4E00_3800,
-        VecOp::Zip2 => 0x4E00_7800,
+        VecOp::Add => 0x0E20_8400,
+        VecOp::Sub => 0x2E20_8400,
+        VecOp::Cmeq => 0x2E20_8C00,
+        VecOp::Cmgt => 0x0E20_3400,
+        VecOp::Sqadd => 0x0E20_0C00,
+        VecOp::Uqadd => 0x2E20_0C00,
+        VecOp::Sqsub => 0x0E20_2C00,
+        VecOp::Uqsub => 0x2E20_2C00,
+        VecOp::Umax => 0x2E20_6400,
+        VecOp::Umin => 0x2E20_6C00,
+        VecOp::Smax => 0x0E20_6400,
+        VecOp::Smin => 0x0E20_6C00,
+        VecOp::Urhadd => 0x2E20_1400,
+        VecOp::Mul => 0x0E20_9C00,
+        VecOp::Zip1 => 0x0E00_3800,
+        VecOp::Zip2 => 0x0E00_7800,
     };
-    base | (size << 22) | (rm << 16) | (rn << 5) | rd
+    base | (u32::from(q) << 30) | (size << 22) | (rm << 16) | (rn << 5) | rd
 }
 
 /// `AND Vd.16B, Vn.16B, Vm.16B`.
@@ -880,6 +886,11 @@ pub fn tbl16b(rd: u32, rn: u32, rm: u32) -> u32 {
 /// `MOVI Vd.16B, #0x0F`: every byte is 15 (the low-nibble mask of the PSHUFB index transform).
 pub fn movi0f16b(rd: u32) -> u32 {
     0x4F00_E5E0 | rd
+}
+
+/// `MOVI Vd.16B, #0x07`: every byte is 7 (the MMX PSHUFB index mask: three index bits).
+pub fn movi07_16b(rd: u32) -> u32 {
+    0x4F00_E4E0 | rd
 }
 
 /// `USHR Vd.16B, Vn.16B, #shift` (1..=8).
@@ -1394,6 +1405,31 @@ mod tests {
                 vec3(Smax, 2, 0, 0, 1),
                 0x4ea16400,
                 "smax v0.4s, v0.4s, v1.4s",
+            ),
+            (
+                vec3q(Add, false, 0, 0, 1, 2),
+                0x0e228420,
+                "add v0.8b, v1.8b, v2.8b",
+            ),
+            (
+                vec3q(Sub, false, 2, 0, 1, 2),
+                0x2ea28420,
+                "sub v0.2s, v1.2s, v2.2s",
+            ),
+            (
+                vec3q(Cmgt, false, 1, 0, 1, 2),
+                0x0e623420,
+                "cmgt v0.4h, v1.4h, v2.4h",
+            ),
+            (
+                vec3q(Mul, false, 1, 0, 1, 2),
+                0x0e629c20,
+                "mul v0.4h, v1.4h, v2.4h",
+            ),
+            (
+                vec3q(Zip1, false, 0, 0, 1, 2),
+                0x0e023820,
+                "zip1 v0.8b, v1.8b, v2.8b",
             ),
             (
                 vec3(Sqadd, 0, 0, 0, 1),
@@ -4035,6 +4071,7 @@ mod tests {
                     frint_d(1, 0, 1),
                     frint_d(2, 0, 1),
                     frint_d(4, 0, 1),
+                    movi07_16b(3),
                 ],
                 ..Asm::new()
             },
@@ -4140,6 +4177,7 @@ mod tests {
                 (0x1e64_c020, "frintp d0, d1"),
                 (0x1e65_4020, "frintm d0, d1"),
                 (0x1e67_c020, "frinti d0, d1"),
+                (0x4f00_e4e3, "movi v3.16b, #0x7"),
             ],
         );
     }

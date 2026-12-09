@@ -1147,6 +1147,26 @@ fn sse4_forms_match_the_general_step_at_cpl3() {
     check_templates_user_both_orders(&["sse4_reg", "sse4_mem"], 4, &[]);
 }
 
+/// TURBO_SSE S4: the SSE2-int remainder, MASKMOVDQU and MMX template families at CPL3
+/// (all of class `Neutral`).
+#[test]
+fn sse2_mmx_remainder_matches_the_general_step_at_cpl3() {
+    check_templates_user_both_orders(
+        &[
+            "sse2_mul_reg",
+            "sse2_mul_mem",
+            "sse2_shift_reg",
+            "sse2_shift_mem",
+            "maskmovdqu",
+            "mmx_reg",
+            "mmx_mem",
+            "mmx_shift_imm",
+        ],
+        4,
+        &[],
+    );
+}
+
 /// `misc` and `rdtsc`: `INVLPG` is `#GP(0)` at CPL3, `CLI`/`STI` `#GP(0)` with IOPL 0 and run with
 /// IOPL 3, `RDTSC` runs: all of them general steps ([`CPL3_EXCLUDED`]).
 #[test]
