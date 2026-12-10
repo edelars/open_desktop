@@ -113,3 +113,35 @@ PSHUFB, всё FS-семейство, CRC32, PINSRW, GS-CMPXCHG16B и чтени
 REP STOSB/STOSQ на CPL3 (T1, отложен выше) и системные переходы (IRETQ/SWAPGS/WriteCr3/VERW —
 осознанный общий шаг, T7). Плоский CMPXCHG16B в остатке (36 919, счёт не изменился) — отдельное
 расследование приёма шаблона для этих RIP; в следующих секциях не профилировано.
+
+## Расширение допуска (2026-12-10, ветка main)
+
+Группы A/B аудита форм вне turbo (`jit.rs::plan`/`fast_handler` как ворота, `Compiled::Slow` —
+блок кончается до инструкции) закрыты шестью срезами, каждый с дифференциальными тестами
+(шаблон vs общий шаг, оба порядка памяти, `general_steps`):
+
+- 32-битная адресация (`67`) плоских операндов: `mem_ok` допускает Dword (`address_to` уже
+  маскировал сумму); тест — base+disp, SIB с грязным индексом, absolute disp32, RIP-relative.
+- Generic FS/GS-формы Arithmetic/Logic/Mov/MovImmediate/Extend/Imul: штамп сегмента добавляется
+  шаблонами (`address` с сегментом / `segmented_address`); `mem_ok_seg` расширен на Dword.
+- Locked: narrow ADC/SBB в `LockedRmw`, `LockSubDwordImm8`; сегментные
+  Cmpxchg/Xadd/Or/Push Fs|GsMem через `segmented_address` (выделенные варианты приходят
+  Flat-штампованными — эмиттеры перештамповывают копию).
+- Narrow MUL/IMUL/DIV (8/16 бит): ветки в `div_helper` (AX/r8, DX:AX/r16, частичные записи)
+  и в эмиттерах Mul/Imul (`imul_into` + inline).
+- RCL/RCR (цикл вращения через перенос в `shift_any`, CF-out в x17 через стор; imm-формы
+  объявляют чтение CF для liveness — регрессия `add→rcl→adc` в тесте) и SHLD/SHRD памяти по CL.
+- SSE: MOVMSKPS/PD, SSE3-permute (MOVSHDUP/MOVSLDUP/MOVDDUP/LDDQU; LDDQU — два скалярных
+  span'а с сохранением первого в save-list второй загрузки), VEX AND/ANDN/OR/XOR через
+  `VexVector`, SHUFPS/SHUFPD/UNPCK* (legacy и VEX 128/256, GP-пики по лейнам).
+- CarryFlag (STC/CLC/CMC через `rmif` C-бита) и семейство LOOP (терминатор по образцу Branch;
+  адрес-32 декремент с wrap в ECX), одиночный LODS (DF из состояния, адресация 32 бита).
+
+Сознательно остались общим шагом (не пробелы шаблонов): REP-строки на CPL3 (T1 — бюджетный
+учёт по итерациям, задокументированный блокер), FXSAVE/XSAVE (T6 — нужен помощник с частичной
+фиксацией), записи CR0/CR3/CR4 и SWAPGS/SYSCALL/SYSRET/IRETQ/VERW (T7 — профильные гейты и
+TLB/сериализация уровня цикла; у IRETQ CPL0-шаблон измерялся и снят без воспроизводимой
+пользы), FP-DIV (нет FDIV в NEON), вся x87 (80-битная арифметика вне NEON), Compat32 сверх
+текущих шести форм, REPNE SCAS/CMPS и REP LODS (нет помощников), порты word/dword
+(прототип снят по замеру). Контрольный профиль Geekbench после этих срезов не снимался —
+выигрыш не заявляется.
