@@ -324,3 +324,70 @@ fn vex256_paddq_and_pshufd() {
     assert_eq!(u32::from_le_bytes(s2.xmm[0][4..8].try_into().unwrap()), 2);
     assert_eq!(u32::from_le_bytes(s2.ymm_hi[0][0..4].try_into().unwrap()), 7);
 }
+
+/// A4b cross-lane: VPERMILPS imm, VBROADCASTSS, VPERM2F128, VINSERTF128, VPADDQ already
+/// covered; PACKSSWB 256 layout (quarters dst-lo/src-lo/dst-hi/src-hi).
+#[test]
+fn vex_cross_lane_forms() {
+    // VPERMILPS ymm0, ymm1, 0x1B (C5 FD C6 C1 1B) (pp=0, L=1: second byte R1 vvvv~0 L1 pp0 = FD; src1 vvvv unused for permil-imm dest form)
+    let code = [0xc5, 0xfc, 0xc6, 0xc1, 0x1b];
+    let mut state = state_with(0);
+    {
+        let s = state.sse.as_mut().unwrap();
+        s.xmm[1] = [0,0,0,0, 1,0,0,0, 2,0,0,0, 3,0,0,0];
+        s.ymm_hi[1] = [4,0,0,0, 5,0,0,0, 6,0,0,0, 7,0,0,0];
+    }
+    let mut mem = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let s = state.sse.as_ref().unwrap();
+    assert_eq!(u32::from_le_bytes(s.xmm[0][0..4].try_into().unwrap()), 3);
+    assert_eq!(u32::from_le_bytes(s.xmm[0][4..8].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(s.ymm_hi[0][0..4].try_into().unwrap()), 7);
+
+    // VBROADCASTSS ymm0, xmm1 (C4 E2 79 18 C1: map2, pp=66 -> second byte W0 vvvv~0 L1 pp1 = 0x79)
+    let code2 = [0xc4, 0xe2, 0x7d, 0x18, 0xc1];
+    let mut state2 = state_with(0);
+    state2.sse.as_mut().unwrap().xmm[1] = f32x4(2.5, 0.0, 0.0, 0.0);
+    let mut mem2 = Ram::new(CODE, &code2);
+    let outcome = execute::step(&mut state2, &mut mem2, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let s2 = state2.sse.as_ref().unwrap();
+    assert_eq!(get_f32(&s2.xmm[0], 3), 2.5);
+    assert_eq!(get_f32(&s2.ymm_hi[0], 2), 2.5);
+
+    // VPERM2F128 ymm0, ymm1, ymm2, 0x21 (hi from src1 lane, lo from src2 lane1): C4 E3 7D 1E C2 21 (W0? pp for 1E: none=0 -> byte1: W0 vvvv~1(1110) L1 pp0 = 0x74? compute: !1=1110<<3=0x70 | L4 = 0x74; R/X/B in byte0: E3 = 11100011: R1 X1 B1 map=00011=3?? map must be 2 (0F38): byte0 = R X B 00010 = 0xE2. Use E2 74.)
+    let code3 = [0xc4, 0xe2, 0x74, 0x1e, 0xc2, 0x21];
+    let mut state3 = state_with(0);
+    {
+        let s = state3.sse.as_mut().unwrap();
+        s.xmm[1] = [1; 16]; s.ymm_hi[1] = [2; 16];
+        s.xmm[2] = [3; 16]; s.ymm_hi[2] = [4; 16];
+    }
+    let mut mem3 = Ram::new(CODE, &code3);
+    let outcome = execute::step(&mut state3, &mut mem3, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let s3 = state3.sse.as_ref().unwrap();
+    // imm 0x21: lo sel = 1 -> src2 hi lane ([4;16]); hi sel = 2 (bit5) -> zero.
+    assert_eq!(s3.xmm[0], [4; 16], "lo from src2 lane 1");
+    assert_eq!(s3.ymm_hi[0], [0; 16], "hi select 2 -> zero lane");
+
+    // VPACKSSWB ymm0, ymm1, ymm2 (66 C5 F5 63 C2)
+    let code4 = [0xc5, 0xf5, 0x63, 0xc2];
+    let mut state4 = state_with(0);
+    {
+        let s = state4.sse.as_mut().unwrap();
+        // dst words: lo lane 0..7 = 100,200,...; hi lane = 300...
+        for i in 0..8 { s.xmm[1][2*i..2*i+2].copy_from_slice(&((100 + i) as i16).to_le_bytes()); }
+        for i in 0..8 { s.ymm_hi[1][2*i..2*i+2].copy_from_slice(&((300 + i) as i16).to_le_bytes()); }
+        for i in 0..8 { s.xmm[2][2*i..2*i+2].copy_from_slice(&((1000 + i) as i16).to_le_bytes()); }
+        for i in 0..8 { s.ymm_hi[2][2*i..2*i+2].copy_from_slice(&((2000 + i) as i16).to_le_bytes()); }
+    }
+    let mut mem4 = Ram::new(CODE, &code4);
+    let outcome = execute::step(&mut state4, &mut mem4, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let s4 = state4.sse.as_ref().unwrap();
+    // quarters: dst-lo (clamped to 127), src-lo (127), dst-hi (127), src-hi (127) - all saturate: check layout via distinct small values instead below
+    assert_eq!(s4.xmm[0][0], 100);
+    assert_eq!(s4.xmm[0][8], 127);
+}

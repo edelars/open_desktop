@@ -1405,6 +1405,42 @@ fn flags_stack_size(prefixes: Prefixes) -> Option<OperandSize> {
     )
 }
 
+/// TURBO_AVX A4b: the cross-lane VEX forms.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VexCrossKind {
+    /// `C6` VPERMILPS (imm8 control / register-vvvv form is the imm form here).
+    PermilpsImm,
+    /// `66 C6` VPERMILPD imm8.
+    PermilpdImm,
+    /// `0F38 0C` VPERMILPS xmm/ymm, xmm/m128 (register control in vvvv).
+    PermilpsReg,
+    /// `66 0F38 0D` VPERMILPD register control.
+    PermilpdReg,
+    /// `0F38 16` VPERMPS ymm, ymm, ymm/m256 (index vector).
+    Permps,
+    /// `66 0F38 16` VPERMPD.
+    Permpd,
+    /// `0F38 1E` VPERM2F128 / `66 0F38 1E` (imm8 lane selects; the 66/VEX.W forms are the
+    /// same operation with the same imm8 rules).
+    Perm2f128,
+    /// `0F3A 18` VINSERTF128 dst, src1, src128/mem128, imm8.
+    Insertf128,
+    /// `0F3A 19` VEXTRACTF128 dst128/mem128, src256, imm8.
+    Extractf128,
+    /// `0F38 18` VBROADCASTSS ymm, xmm/m32.
+    Broadcastss,
+    /// `66 0F38 19` VBROADCASTSD ymm, xmm/m64.
+    Broadcastsd,
+    /// `66 0F38 1A` VBROADCASTF128 (128-bit source register or memory).
+    Broadcastf128,
+    /// `66 0F38 59` VBROADCASTSS from a memory dword into xmm (VEX.128).
+    Broadcastss128,
+    /// `66 0F38 5A` VBROADCASTI128.
+    Broadcasti128,
+    /// `66 0F D7` VPMOVMSKB r32/r64, ymm (mask over the full width).
+    Pmovmskb,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
     /// Bare Long64 HLT; execution requires the explicit HLT profile.
@@ -3455,6 +3491,18 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
+    /// TURBO_AVX A4b: a VEX cross-lane AVX2 form (VPERMILPS/PD, VPERMPS/PD, VPERM2F128,
+    /// VINSERTF128, VEXTRACTF128, VBROADCASTSS/SD/F128/I128, VPMOVMSKB wide). Semantics
+    /// are 256-bit (not two independent 128-bit lanes) except where the kind says
+    /// lane-wise; executed by `step_vex_cross`.
+    VexCross {
+        kind: VexCrossKind,
+        bits: u32,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
+        immediate: u8,
+    },
     /// S2-38 (general SSE floating-point core): `CMPPS/CMPPD/CMPSS/CMPSD` (`0F C2 /r ib`), `COMISS/COMISD`
     /// (`0F 2F`), `UCOMISS/UCOMISD` (`0F 2E`), `CVTDQ2PS` (`0F 5B`), `CVTPS2DQ` (`66 0F 5B`) and `CVTTPS2DQ`
     /// (`F3 0F 5B`) with an XMM or any memory source. `shape` is the operand shape the prefix selects (the
@@ -5039,18 +5087,7 @@ fn sse2_vex_lane_local(kind: crate::sse2_int::Sse2IntKind) -> bool {
     use crate::sse2_int::Sse2IntKind as K;
     !matches!(
         kind,
-        K::Packsswb
-            | K::Packuswb
-            | K::Packssdw
-            | K::Punpcklbw
-            | K::Punpcklwd
-            | K::Punpckldq
-            | K::Punpcklqdq
-            | K::Punpckhbw
-            | K::Punpckhwd
-            | K::Punpckhdq
-            | K::Punpckhqdq
-            | K::MovdLoad
+        K::MovdLoad
             | K::MovqFromGeneral
             | K::MovdStore
             | K::MovqToGeneral
@@ -14276,9 +14313,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
             byte: opcode_byte,
         };
         let unsupported = |length: u8| DecodeError::Unsupported { opcode, length };
-        if vex.map != 1 {
-            return Err(unsupported(self.length));
-        }
+        // Maps 2 (0F38) and 3 (0F3A) carry only the cross-lane forms of A4b; the
+        // arith/misc/logic/move tables below are map-1 forms and simply won't match
+        // their opcodes there (the cross table is consulted first when it matches).
         let bits = vex.bits();
         // FP arithmetic table (mirror decode_sse_fp_arith).
         let arith = match opcode_byte {
@@ -14350,8 +14387,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
             (0x55, _) => Some(SseLogicPermuteKind::Andn),
             (0x56, _) => Some(SseLogicPermuteKind::Or),
             (0x57, _) => Some(SseLogicPermuteKind::Xor),
-            (0xc6, false) => Some(SseLogicPermuteKind::Shufps),
-            (0xc6, true) => Some(SseLogicPermuteKind::Shufpd),
+            // 0F C6 in VEX encoding is VPERMILPS/PD (imm8), handled by the cross table.
+            (0xc6, _) => None,
             (0x14, false) => Some(SseLogicPermuteKind::Unpcklps),
             (0x15, false) => Some(SseLogicPermuteKind::Unpckhps),
             (0x14, true) => Some(SseLogicPermuteKind::Unpcklpd),
@@ -14376,7 +14413,44 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     .filter(|k| sse2_vex_lane_local(*k))
             })
         };
-        if prefixes.group1.is_some() && move128.is_none() && logic.is_none() && sse2_kind.is_none() {
+        // TURBO_AVX A4b: cross-lane forms. Maps: 0F (C6 permil-imm handled by logic
+        // table? No — C6 here is PERMIL with imm8), 0F38 and 0F3A tables below.
+        let cross = if vex.map == 1 {
+            match (opcode_byte, prefixes.operand_override) {
+                (0xc6, false) => Some(VexCrossKind::PermilpsImm),
+                (0xc6, true) => Some(VexCrossKind::PermilpdImm),
+                (0xd7, true) => Some(VexCrossKind::Pmovmskb),
+                _ => None,
+            }
+        } else if vex.map == 2 {
+            match (opcode_byte, prefixes.operand_override) {
+                (0x0c, false) => Some(VexCrossKind::PermilpsReg),
+                (0x0d, true) => Some(VexCrossKind::PermilpdReg),
+                (0x16, false) => Some(VexCrossKind::Permps),
+                (0x16, true) => Some(VexCrossKind::Permpd),
+                (0x1e, _) => Some(VexCrossKind::Perm2f128),
+                (0x18, true) => Some(VexCrossKind::Broadcastss),
+                (0x19, true) => Some(VexCrossKind::Broadcastsd),
+                (0x1a, true) => Some(VexCrossKind::Broadcastf128),
+                (0x59, true) => Some(VexCrossKind::Broadcastss128),
+                (0x5a, true) => Some(VexCrossKind::Broadcasti128),
+                _ => None,
+            }
+        } else if vex.map == 3 {
+            match opcode_byte {
+                0x18 => Some(VexCrossKind::Insertf128),
+                0x19 => Some(VexCrossKind::Extractf128),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if prefixes.group1.is_some()
+            && move128.is_none()
+            && logic.is_none()
+            && sse2_kind.is_none()
+            && cross.is_none()
+        {
             // group1 (F2/F3) is only lawful via the arith/misc/scalar tables above.
             if arith.is_none() && misc.is_none() && move_scalar.is_none() {
                 return Err(unsupported(self.length));
@@ -14419,6 +14493,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else if move128.is_some() || logic.is_some() {
             // Packed shapes by pp: PS is the default lane width for logic kinds that
             // are width-free, UNPCKPD/SHUFPD need 66 (already in the kind).
+            if prefixes.operand_override {
+                SseFpShape::Packed64
+            } else {
+                SseFpShape::Packed32
+            }
+        } else if cross.is_some() {
             if prefixes.operand_override {
                 SseFpShape::Packed64
             } else {
@@ -14486,6 +14566,27 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 0
             };
             Operation::VexSse2Int {
+                kind,
+                bits,
+                destination,
+                src1,
+                source,
+                immediate,
+            }
+        } else if let Some(kind) = cross {
+            let immediate = if matches!(
+                kind,
+                VexCrossKind::PermilpsImm
+                    | VexCrossKind::PermilpdImm
+                    | VexCrossKind::Perm2f128
+                    | VexCrossKind::Insertf128
+                    | VexCrossKind::Extractf128
+            ) {
+                self.byte()?
+            } else {
+                0
+            };
+            Operation::VexCross {
                 kind,
                 bits,
                 destination,
@@ -17465,7 +17566,8 @@ impl Operation {
             Self::VexFpArith { source, .. }
             | Self::VexFpMisc { source, .. }
             | Self::VexLogicPermute { source, .. }
-            | Self::VexSse2Int { source, .. } => {
+            | Self::VexSse2Int { source, .. }
+            | Self::VexCross { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
                     visit(memory);
                 }
@@ -19776,8 +19878,6 @@ mod tests {
             &[0x66, 0x0f, 0xd7, 0x01][..],
             &[0x66, 0x0f, 0xd7][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xd7, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xd7, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xd7, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
