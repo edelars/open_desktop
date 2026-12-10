@@ -8109,6 +8109,71 @@ fn carryflag_and_loop_forms_match_the_general_step() {
     }
 }
 
+/// LODS at every width, both directions and with a dirty 32-bit-truncated RSI, retires in
+/// generated code (the accumulator and RSI commit after the read).
+#[test]
+fn lods_forms_match_the_general_step() {
+    let forms: [&[u8]; 5] = [
+        &[0xAC],       // lodsb
+        &[0x66, 0xAD], // lodsw
+        &[0xAD],       // lodsd
+        &[0x48, 0xAD], // lodsq
+        &[0x67, 0xAC], // lodsb with ECX-style truncated RSI
+    ];
+    for bytes in forms {
+        let instructions = decode_all(CODE, bytes).expect("the lods form decodes");
+        assert!(
+            super::jit::admitted(&instructions[0], super::CodeMode::Supervisor),
+            "{bytes:x?} admitted"
+        );
+    }
+    let mut program = vec![0x48, 0xBB];
+    program.extend_from_slice(&DATA.to_le_bytes());
+    program.extend_from_slice(&[0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+    program.extend_from_slice(&[0x48, 0x89, 0x03]); // mov [rbx], rax
+    program.extend_from_slice(&[0x48, 0x89, 0x43, 0x08]); // mov [rbx+8], rax
+    program.extend_from_slice(&[0x48, 0x89, 0xDE]); // mov rsi, rbx
+    // Snapshot RAX (and RSI where the step matters) to memory after each width, so a
+    // partial-write or direction bug is observable in the final compare.
+    let snap = |program: &mut Vec<u8>, disp: u8| {
+        program.extend_from_slice(&[0x48, 0x89, 0x43, disp]); // mov [rbx+disp], rax
+    };
+    program.extend_from_slice(&[0xB0, 0x00]); // mov al, 0
+    program.extend_from_slice(forms[0]); // lodsb: AL=0x88, RSI+1
+    snap(&mut program, 0x20);
+    program.extend_from_slice(forms[1]); // lodsw: AX=word [DATA+1], RSI+2
+    snap(&mut program, 0x28);
+    program.extend_from_slice(forms[2]); // lodsd: EAX=dword [DATA+3], RSI+4
+    snap(&mut program, 0x30);
+    program.extend_from_slice(forms[3]); // lodsq: RAX=qword [DATA+7], RSI+8
+    snap(&mut program, 0x38);
+    program.extend_from_slice(&[0xFD]); // std
+    program.extend_from_slice(forms[0]); // lodsb backwards: AL=byte [DATA+15], RSI-1
+    snap(&mut program, 0x40);
+    program.extend_from_slice(&[0x48, 0x89, 0x73, 0x48]); // mov [rbx+0x48], rsi
+    program.extend_from_slice(&[0xFC]); // cld
+    program.extend_from_slice(&[0x48, 0xBE, 0x0D, 0x00, 0x02, 0x00, 0x00, 0x00, 0xAD, 0xDE]);
+    program.extend_from_slice(forms[4]); // 67 lodsb at truncated RSI
+    snap(&mut program, 0x50);
+    program.extend_from_slice(&[0x48, 0x89, 0x73, 0x58]); // mov [rbx+0x58], rsi
+    program.push(0xF4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        randomize(machine, &mut Rng::new(0x10d5));
+    };
+    let (relaxed, tso) = Case::new("lods forms", 0x10d5, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        // Exactly the final HLT steps; every LODS retired in generated code.
+        assert_eq!(
+            outcome.stats.general_steps, 1,
+            "general steps: {:?}",
+            outcome.stats
+        );
+    }
+}
+
 /// REG-PIN stage 10: the plan admits exactly the byte port forms of the general step
 /// (`EC`, `EE`, `E4 ib`, `E6 ib`) at CPL0 and refuses them at CPL3, where the class is
 /// `Privileged` (the general step keeps the IOPL and the CPL3 #GP of every port form).

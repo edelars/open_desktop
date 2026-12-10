@@ -734,6 +734,9 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         {
             p(Role::Straight, 0, 0, true)
         }
+        // LODS: one read, then the accumulator and RSI commit (the general step is atomic
+        // the same way). The direction comes from the state's DF at run time.
+        Operation::Lods { .. } => p(Role::Straight, 0, 0, true),
         // S7-32: REPE CMPS (forward, 64-bit addresses) through `cmps_helper`; a zero count keeps
         // the value of every flag, so all of them stay needed before it (the general step counts
         // the six as defined after it whatever the count: the static effects of the decode).
@@ -12361,6 +12364,38 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::msr_nzcv(16));
                 asm.cbnz_to(true, 0, boundary);
                 asm.bind(done);
+                true
+            }
+            Operation::Lods { size } => {
+                // The read first (a fault leaves accumulator and RSI atomic, as the
+                // general step's), then the accumulator and the index commit; the
+                // direction is the state's DF, read after the load.
+                self.load_gpr64(ADDR, Register::Rsi);
+                if insn.address_size == OperandSize::Dword {
+                    self.asm.emit(a64::uxtw(ADDR, ADDR));
+                }
+                self.load_mem(size_bytes(size), T0, &[]);
+                self.store_reg(
+                    T0,
+                    RegisterView::low(Register::Rax, size),
+                    size == OperandSize::Dword,
+                );
+                let rflags = self.engine.offsets.rflags;
+                self.asm.emit(a64::ldr_imm(8, T1, 19, rflags));
+                let forward = self.asm.label();
+                let done = self.asm.label();
+                self.asm.tbz_to(T1, 10, forward);
+                self.asm
+                    .emit(a64::sub_imm(true, T2, ADDR, size_bytes(size), false));
+                self.asm.b_to(done);
+                self.asm.bind(forward);
+                self.asm
+                    .emit(a64::add_imm(true, T2, ADDR, size_bytes(size), false));
+                self.asm.bind(done);
+                if insn.address_size == OperandSize::Dword {
+                    self.asm.emit(a64::uxtw(T2, T2));
+                }
+                self.store_gpr64(T2, Register::Rsi);
                 true
             }
             Operation::RepMovs { size } | Operation::RepStos { size } => {
