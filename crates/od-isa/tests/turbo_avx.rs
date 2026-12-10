@@ -1418,7 +1418,7 @@ fn vex_permute_oracle_cases() {
     assert_eq!(qwords(&s, 0, true), [13, 13]);
 
     // VPERMPS ymm0, ymm1(idx), ymm2(data): reversed dword indices.
-    let s = run(&[0xc4, 0xe2, 0xf5, 0x16, 0xc2], |st| {
+    let s = run(&[0xc4, 0xe2, 0x75, 0x16, 0xc2], |st| {
         set_dwords(st, 2, false, [100, 101, 102, 103]);
         set_dwords(st, 2, true, [104, 105, 106, 107]);
         set_dwords(st, 1, false, [7, 6, 5, 4]);
@@ -1427,15 +1427,15 @@ fn vex_permute_oracle_cases() {
     assert_eq!(dwords(&s, 0, false), [107, 106, 105, 104]);
     assert_eq!(dwords(&s, 0, true), [103, 102, 101, 100]);
 
-    // VPERMD ymm0, ymm1(idx), ymm2(data): qword indices &3.
-    let s = run(&[0xc4, 0xe2, 0x75, 0x16, 0xc2], |st| {
-        set_qwords(st, 2, false, [100, 101]);
-        set_qwords(st, 2, true, [102, 103]);
-        set_qwords(st, 1, false, [7, 6]);
-        set_qwords(st, 1, true, [5, 4]);
+    // VPERMD ymm0, ymm1(idx), ymm2(data): dword indices &7 (integer twin of VPERMPS).
+    let s = run(&[0xc4, 0xe2, 0x75, 0x36, 0xc2], |st| {
+        set_dwords(st, 2, false, [100, 101, 102, 103]);
+        set_dwords(st, 2, true, [104, 105, 106, 107]);
+        set_dwords(st, 1, false, [7, 6, 5, 4]);
+        set_dwords(st, 1, true, [3, 2, 1, 0]);
     });
-    assert_eq!(qwords(&s, 0, false), [103, 102]);
-    assert_eq!(qwords(&s, 0, true), [101, 100]);
+    assert_eq!(dwords(&s, 0, false), [107, 106, 105, 104]);
+    assert_eq!(dwords(&s, 0, true), [103, 102, 101, 100]);
 
     // VPERMPD ymm0, ymm2, 0x93: imm8 fields [3,0,1,2] select the four destination qwords.
     let s = run(&[0xc4, 0xe3, 0xfd, 0x01, 0xc2, 0x93], |st| {
@@ -1453,6 +1453,52 @@ fn vex_permute_oracle_cases() {
     });
     assert_eq!(qwords(&s, 0, false), [1, 1]);
     assert_eq!(qwords(&s, 0, true), [9, 9]);
+
+    // VPERM2F128 selector 3 selects src2.hi for both halves (imm 0x33); bits 3/7 zero
+    // the respective half instead (imm 0x08 / 0x80). Sources are [1]/[2] and [3]/[4]
+    // byte fills per half, so every outcome is distinct.
+    let perm2 = |imm: u8| -> LongModeState {
+        run(&[0xc4, 0xe3, 0x75, 0x06, 0xc2, imm], |st| {
+            let sse = st.sse.as_mut().unwrap();
+            sse.xmm[1] = [1; 16];
+            sse.ymm_hi[1] = [2; 16];
+            sse.xmm[2] = [3; 16];
+            sse.ymm_hi[2] = [4; 16];
+        })
+    };
+    let s = perm2(0x33);
+    assert_eq!(
+        s.sse.as_ref().unwrap().xmm[0],
+        [4; 16],
+        "imm 0x33 lo = src2.hi"
+    );
+    assert_eq!(
+        s.sse.as_ref().unwrap().ymm_hi[0],
+        [4; 16],
+        "imm 0x33 hi = src2.hi"
+    );
+    let s = perm2(0x08);
+    assert_eq!(
+        s.sse.as_ref().unwrap().xmm[0],
+        [0; 16],
+        "imm 0x08 lo zeroed by bit 3"
+    );
+    assert_eq!(
+        s.sse.as_ref().unwrap().ymm_hi[0],
+        [1; 16],
+        "imm 0x08 hi = src1.lo"
+    );
+    let s = perm2(0x80);
+    assert_eq!(
+        s.sse.as_ref().unwrap().xmm[0],
+        [1; 16],
+        "imm 0x80 lo = src1.lo"
+    );
+    assert_eq!(
+        s.sse.as_ref().unwrap().ymm_hi[0],
+        [0; 16],
+        "imm 0x80 hi zeroed by bit 7"
+    );
 
     // VPMOVMSKB: bit per BYTE (0x80 everywhere -> all ones).
     let s = run(&[0xc5, 0xfd, 0xd7, 0xc2], |st| {
@@ -1546,5 +1592,24 @@ fn vex_scalar_merge_xcr0_gate() {
             );
             assert_eq!(get_f32(&state.sse.as_ref().unwrap().xmm[0], 0), -1.0);
         }
+    }
+}
+
+/// Negative decoder cases for the VEX cross forms (Intel SDM Vol. 2B/2C): VPERMPD with
+/// VEX.vvvv != 1111b, VPERM2F128 at L=0 or W=1, and VPMOVMSKB with a memory source are
+/// all #UD and must not decode to an executable operation.
+#[test]
+fn vex_cross_invalid_encodings_refused() {
+    let refused: [&[u8]; 4] = [
+        &[0xc4, 0xe3, 0xf5, 0x01, 0xc2, 0x93], // vpermpd with vvvv != 1111b
+        &[0xc4, 0xe3, 0x71, 0x06, 0xc2, 0x00], // vperm2f128 at L=0
+        &[0xc4, 0xe3, 0xf5, 0x06, 0xc2, 0x00], // vperm2f128 at W=1 (byte3: W=1, L=1 below is fd; f5 has W=1)
+        &[0xc5, 0xfd, 0xd7, 0x00],             // vpmovmskb eax, [rax] (memory source)
+    ];
+    for code in refused {
+        assert!(
+            long_decode::decode(&mut Ram::new(CODE, code), CODE, AccessContext::default()).is_err(),
+            "{code:02x?} must not decode"
+        );
     }
 }

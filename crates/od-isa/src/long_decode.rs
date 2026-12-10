@@ -1418,14 +1418,15 @@ pub enum VexCrossKind {
     PermilpsReg,
     /// `66 0F38 0D` VPERMILPD register control.
     PermilpdReg,
-    /// `66 0F38.W1 16` VPERMPS ymm, ymm, ymm/m256 (dword indices in vvvv).
+    /// `66 0F38.W0 16` VPERMPS ymm, ymm, ymm/m256 (dword indices in vvvv).
     Permps,
-    /// `66 0F38.W0 16` VPERMD ymm, ymm, ymm/m256 (qword indices in vvvv).
+    /// `66 0F38.W0 36` VPERMD ymm, ymm, ymm/m256 (dword indices in vvvv; the integer
+    /// twin of VPERMPS under its own opcode).
     Permd,
     /// `66 0F3A.W1 01` VPERMPD ymm, ymm/m256, imm8 (qword selects in imm8).
     Permpd,
-    /// `0F38 1E` VPERM2F128 / `66 0F38 1E` (imm8 lane selects; the 66/VEX.W forms are the
-    /// same operation with the same imm8 rules).
+    /// `66 0F3A.W0 06` VPERM2F128 (256-bit only; imm8 lane selects, bits 3/7 zero
+    /// the respective destination half).
     Perm2f128,
     /// `0F3A 18` VINSERTF128 dst, src1, src128/mem128, imm8.
     Insertf128,
@@ -14521,8 +14522,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         // TURBO_AVX A4b: cross-lane forms, routings assembler-verified (clang x86_64):
         // VPERMILPS/PD imm8 are 0F3A 04/05 (66); 0F C6 is VSHUFPS/PD (logic table);
-        // VPERMILPS/PD reg are 66 0F38 0C/0D W0; VPERMD is 66 0F38.W0 16 (qword indices
-        // in vvvv), VPERMPS is 66 0F38.W1 16 (dword indices), VPERMPD is 66 0F3A.W1 01
+        // VPERMILPS/PD reg are 66 0F38 0C/0D W0; VPERMPS is 66 0F38.W0 16 and VPERMD
+        // is 66 0F38.W0 36 (both permute eight dwords by the vvvv index vector),
+        // VPERMPD is 66 0F3A.W1 01
         // with imm8 selects; VPERM2F128 is 0F3A 06 (66); VBROADCASTSS is 66 0F38 18 (any L);
         // VBROADCASTSD/I128 0F38 19/5A 66; VBROADCASTF128 0F38 1A 66;
         // VINSERTF128/VEXTRACTF128 are 0F3A 18/19 66.
@@ -14530,8 +14532,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
             match (opcode_byte, prefixes.operand_override, vex.w) {
                 (0x0c, true, false) => Some(VexCrossKind::PermilpsReg),
                 (0x0d, true, false) => Some(VexCrossKind::PermilpdReg),
-                (0x16, true, false) => Some(VexCrossKind::Permd),
-                (0x16, true, true) => Some(VexCrossKind::Permps),
+                (0x16, true, false) => Some(VexCrossKind::Permps),
+                (0x36, true, false) => Some(VexCrossKind::Permd),
                 (0x18, true, _) => Some(VexCrossKind::Broadcastss),
                 (0x19, true, _) => Some(VexCrossKind::Broadcastsd),
                 (0x1a, true, _) => Some(VexCrossKind::Broadcastf128),
@@ -14740,6 +14742,18 @@ impl<M: GuestMemory> Fetch<'_, M> {
             } else {
                 0
             };
+            // VPERMPD has no vvvv operand: VEX.vvvv must be 1111b (src1 == 0 here).
+            if kind == VexCrossKind::Permpd && src1 != 0 {
+                return Err(unsupported(self.length));
+            }
+            // VPERM2F128 exists only as VEX.256.W0 (Intel SDM Vol. 2B).
+            if kind == VexCrossKind::Perm2f128 && (bits == 128 || vex.w) {
+                return Err(unsupported(self.length));
+            }
+            // VPMOVMSKB takes a register source only.
+            if kind == VexCrossKind::Pmovmskb && matches!(source, Sse3Source::Memory(_)) {
+                return Err(unsupported(self.length));
+            }
             // VPERMPS/VPERMD/VPERMPD exist only as 256-bit forms (Intel SDM Vol. 2B);
             // the encoding with L=0 is #UD, never a 128-bit permute.
             if matches!(

@@ -8360,6 +8360,35 @@ fn vex_shift_count_and_unaligned_mem_oracle() {
             }
         }
     }
+
+    // dst == count register: the count is captured before the low-lane store, so the
+    // upper lane still shifts by the original count (1), not by the stored result.
+    let mut asm = Asm::new(CODE);
+    asm.enc_vex(&[0x66], true, 0xF2, 2, 1, Rm::R(2), &[]); // vpslld ymm2, ymm1, xmm2
+    let code = asm.bytes;
+    let placed = code.clone();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.xmm[1] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+        fp.sse.ymm_hi[1] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+        fp.sse.xmm[2][..8].copy_from_slice(&1u64.to_le_bytes());
+        fp.sse.xmm[2][8..].copy_from_slice(&2u64.to_le_bytes());
+    };
+    let out = Case::new("vpslld count alias oracle", 0x5eed, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+    let fp = out.turbo.fp.as_ref().unwrap();
+    let dwords = |lane: &[u8; 16]| -> [u32; 4] {
+        std::array::from_fn(|i| u32::from_le_bytes(lane[i * 4..i * 4 + 4].try_into().unwrap()))
+    };
+    assert_eq!(dwords(&fp.sse.xmm[2]), [2, 2, 2, 2]);
+    assert_eq!(dwords(&fp.sse.ymm_hi[2]), [2, 2, 2, 2]);
 }
 
 /// REG-PIN stage 10: the plan admits exactly the byte port forms of the general step

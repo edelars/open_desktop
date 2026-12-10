@@ -73635,19 +73635,13 @@ fn step_vex_cross(
                 put64(&mut out, lane, get64(&first, sel));
             }
         }
-        K::Permps => {
-            // VPERMPS dst, idx(vvvv=first), src(raw): indices are src1's dwords.
+        K::Permps | K::Permd => {
+            // VPERMPS (FP) and VPERMD (integer) are the same operation under two
+            // encodings: dst dword i = src2 dword[(src1 dword i) & 7], indices from
+            // vvvv (`first`), data from r/m (`perm_data`) — Intel SDM Vol. 2B/2C.
             for lane in 0..if wide { 8 } else { 4 } {
                 let sel = (get32(&first, lane) & if wide { 7 } else { 3 }) as usize;
                 put32(&mut out, lane, get32(&perm_data, sel));
-            }
-        }
-        K::Permd => {
-            // VPERMD dst, idx(vvvv=first), src(raw): qword indices from src1.
-            for lane in 0..if wide { 4 } else { 2 } {
-                let sel = (get64(&first, lane) & if wide { 3 } else { 1 }) as usize
-                    + if wide { 0 } else { lane * 2 };
-                put64(&mut out, lane, get64(&perm_data, sel));
             }
         }
         K::Permpd => {
@@ -73661,18 +73655,26 @@ fn step_vex_cross(
         }
         K::Perm2f128 => {
             // imm8[1:0] / imm8[5:4] select each destination half (Intel SDM Vol. 2B
-            // "VPERM2F128"): 00 = src1.lo, 01 = src1.hi, 10 = src2.lo, 11 = zero;
-            // imm8[3] and imm8[7] are ignored.
-            let lane_of = |first: &[u8; 32], raw: &[u8], sel: u8| -> [u8; 16] {
+            // "VPERM2F128"): 00 = src1.lo, 01 = src1.hi, 10 = src2.lo, 11 = src2.hi;
+            // imm8[3] / imm8[7] zero the respective half instead of the selection.
+            let pick = |sel: u8| -> [u8; 16] {
                 match sel {
                     0 => first[..16].try_into().unwrap(),
                     1 => first[16..32].try_into().unwrap(),
                     2 => raw[..16].try_into().unwrap(),
-                    _ => [0; 16],
+                    _ => raw[16..32].try_into().unwrap(),
                 }
             };
-            out[..16].copy_from_slice(&lane_of(&first, &raw, immediate & 3));
-            out[16..].copy_from_slice(&lane_of(&first, &raw, (immediate >> 4) & 3));
+            out[..16].copy_from_slice(&if immediate & 0x08 != 0 {
+                [0; 16]
+            } else {
+                pick(immediate & 3)
+            });
+            out[16..].copy_from_slice(&if immediate & 0x80 != 0 {
+                [0; 16]
+            } else {
+                pick((immediate >> 4) & 3)
+            });
         }
         K::Insertf128 => {
             out = first;

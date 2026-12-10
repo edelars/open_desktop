@@ -6994,19 +6994,27 @@ impl<'e> Ctx<'e> {
                 if bits == 256 {
                     self.vex256_gate();
                 }
-                let ((flo, slo), (fhi, shi)) = self.vex_bin_lanes(bits, src1, src);
+                // The count is captured ONCE, before any lane store: the low qword of
+                // the count operand (its register home or the first m128 memory lane),
+                // clamped here. Both lanes shift by it (Intel VPSLLD and kin); capturing
+                // it first also keeps a destination aliasing the count register from
+                // feeding the shifted result back as the upper lane's count.
+                match src {
+                    Sse3Source::Register(r) => {
+                        self.xmm_ensure(r);
+                        self.asm.emit(a64::fmov_x_d(13, Self::xmm_home(r)));
+                    }
+                    Sse3Source::Memory(mem) => {
+                        self.address(&mem, false);
+                        self.m128_source(&mem);
+                        self.asm.emit(a64::ldr_q(1, 13, 0));
+                        self.asm.emit(a64::fmov_x_d(13, 1));
+                    }
+                }
                 let bitsz = elem * 8;
                 let limit = bitsz - 1;
-                for (f, s, is_hi) in [(flo, slo, false), (fhi, shi, true)] {
-                    if bits == 128 && is_hi {
-                        break;
-                    }
+                {
                     let asm = &mut self.asm;
-                    // Count first (the pair load below clobbers v2), then the legacy
-                    // clamp + per-element loop on the GP pair T0:T1. Both lanes take the
-                    // count from the low lane's qword (Intel VPSLLD and kin), never the
-                    // upper lane's half of the count operand.
-                    asm.emit(a64::fmov_x_d(13, slo));
                     asm.emit(a64::mrs_nzcv(11));
                     asm.emit(a64::str_imm(8, 11, 21, super::CTX_NZCV));
                     asm.emit(a64::movz(false, 12, bitsz, 0));
@@ -7016,8 +7024,27 @@ impl<'e> Ctx<'e> {
                     asm.emit(a64::movz(false, 12, limit, 0));
                     asm.emit(a64::subs_reg(true, XZR, 13, 12));
                     asm.emit(a64::csel(true, 13, 12, 13, Cond::Hs));
-                    // v3 is the dup temp (v2 may hold the high-lane operands
-                    // loaded up front by vex_bin_lanes).
+                    // NZCV stays saved in the ctx slot until after the lane loop: the
+                    // clamp's x11 mask must survive the element loop, and the subs
+                    // above clobbered NZCV in the meantime. Restored below.
+                }
+                self.xmm_ensure(src1);
+                let flo = Self::xmm_home(src1);
+                let fhi = if bits == 256 {
+                    self.vex_load_hi(1, src1);
+                    1
+                } else {
+                    1
+                };
+                for (f, is_hi) in [(flo, false), (fhi, true)] {
+                    if bits == 128 && is_hi {
+                        break;
+                    }
+                    let asm = &mut self.asm;
+                    // The clamped count sits in x13 from before the loop; the legacy
+                    // per-element loop runs on the GP pair T0:T1.
+                    // v3 is the dup temp (v1 holds the high-lane data operands
+                    // loaded up front).
                     asm.emit(a64::fmov_x_d(T0, f));
                     asm.emit(a64::dup_d(3, f, 1));
                     asm.emit(a64::fmov_x_d(T1, 3));
@@ -7042,8 +7069,6 @@ impl<'e> Ctx<'e> {
                         }
                         asm.emit(a64::bfi(true, dq, 12, pos, bitsz));
                     }
-                    asm.emit(a64::ldr_imm(8, 11, 21, super::CTX_NZCV));
-                    asm.emit(a64::msr_nzcv(11));
                     if is_hi {
                         asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
                         asm.emit(a64::stp(T0, T1, 16, i32::from(dst) * 16));
@@ -7057,6 +7082,8 @@ impl<'e> Ctx<'e> {
                         self.xmm_mark_dirty(dst);
                     }
                 }
+                self.asm.emit(a64::ldr_imm(8, 11, 21, super::CTX_NZCV));
+                self.asm.emit(a64::msr_nzcv(11));
                 if bits == 128 {
                     self.vex_zero_upper(dst);
                 }
