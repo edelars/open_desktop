@@ -16801,6 +16801,210 @@ mod tests {
         }
     }
 
+    /// TURBO_GEEKBENCH T10: the compat stack forms (PUSH/POP r32, PUSHFD/POPFD, PUSH/POP imm)
+    /// retire in generated compat code with ESP zero-extended; the general step and the
+    /// compat-off engine agree on every register and the stack pointer.
+    #[test]
+    fn compat32_stack_forms_run_in_generated_code() {
+        const PROGRAM: &[u8] = &[
+            0xB8, 0x44, 0x33, 0x22, 0x11, // mov eax, 0x11223344
+            0xB9, 0xDD, 0xCC, 0xBB, 0xAA, // mov ecx, 0xAABBCCDD
+            0x50, // push eax
+            0x51, // push ecx
+            0x5A, // pop edx
+            0x5B, // pop ebx
+            0x9C, // pushfd
+            0x58, // pop eax
+            0x68, 0x78, 0x56, 0x34, 0x12, // push 0x12345678
+            0x5E, // pop esi
+            0x6A, 0xFF, // push -1
+            0x5F, // pop edi
+            0x9C, // pushfd
+            0x9D, // popfd
+        ];
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, PROGRAM);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            let stack_top = ENTRY + 0x2800;
+            state.gpr[Register::Rsp as usize] = stack_top;
+            state.rflags = 0x206;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 14, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 14, "{label}: {report:?}");
+            assert_eq!(state.gpr[Register::Rax as usize], 0x206, "{label}");
+            assert_eq!(state.gpr[Register::Rbx as usize], 0x1122_3344, "{label}");
+            assert_eq!(state.gpr[Register::Rcx as usize], 0xAABB_CCDD, "{label}");
+            assert_eq!(state.gpr[Register::Rdx as usize], 0xAABB_CCDD, "{label}");
+            assert_eq!(state.gpr[Register::Rsi as usize], 0x1234_5678, "{label}");
+            assert_eq!(state.gpr[Register::Rdi as usize], 0xFFFF_FFFF, "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], stack_top, "{label}");
+            assert_eq!(state.rflags, 0x206, "{label}: {:#x}", state.rflags);
+            if compat_on {
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 14,
+                    "{label}: stack forms must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
+    /// TURBO_GEEKBENCH T10: PUSHAD/POPAD round-trip and ENTER/LEAVE retire in generated
+    /// compat code, restoring every register and ESP.
+    #[test]
+    fn compat32_pushad_popad_enter_leave_run_in_generated_code() {
+        const PROGRAM: &[u8] = &[
+            0xB8, 0x11, 0x11, 0x11, 0x11, // mov eax, 0x11111111
+            0xB9, 0x22, 0x22, 0x22, 0x22, // mov ecx, 0x22222222
+            0xBA, 0x33, 0x33, 0x33, 0x33, // mov edx, 0x33333333
+            0x60, // pushad
+            0x33, 0xC0, // xor eax, eax
+            0x33, 0xC9, // xor ecx, ecx
+            0x61, // popad
+            0xC8, 0x08, 0x00, 0x00, // enter 8, 0
+            0xC9, // leave
+            0x55, // push ebp
+            0x5D, // pop ebp
+        ];
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, PROGRAM);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            let stack_top = ENTRY + 0x2800;
+            state.gpr[Register::Rsp as usize] = stack_top;
+            state.gpr[Register::Rbp as usize] = 0xCAFE_BABE;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 11, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 11, "{label}: {report:?}");
+            assert_eq!(state.gpr[Register::Rax as usize], 0x1111_1111, "{label}");
+            assert_eq!(state.gpr[Register::Rcx as usize], 0x2222_2222, "{label}");
+            assert_eq!(state.gpr[Register::Rdx as usize], 0x3333_3333, "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], stack_top, "{label}");
+            assert_eq!(state.gpr[Register::Rbp as usize], 0xCAFE_BABE, "{label}");
+            if compat_on {
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 11,
+                    "{label}: pushad/popad/enter/leave must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
+    /// M1: POPAD reads all eight slots before writing any register — a frame crossing into
+    /// an unmapped page faults with every register and ESP untouched, on the general step
+    /// and through the template's preflight reads alike.
+    #[test]
+    fn compat32_popad_fault_leaves_registers_untouched() {
+        // The frame starts in the last page of the 2 MiB window leaf: slots 0-1 are
+        // mapped, slot 2 is past the leaf (not present).
+        const AT: u64 = 0x76E0_0000 + 0x1F_F000;
+        for (mut engine, label) in machine_variants() {
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            let physical = map_wow64_window(&mut boot, AT);
+            write_phys(&mut boot, USER_CODE_AT, &[0x61]); // popad
+            write_phys(&mut boot, physical + 0xFF8, &0xAAAA_AAAAu64.to_le_bytes());
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            state.gpr[Register::Rsp as usize] = AT + 0xFF8;
+            state.gpr[Register::Rdi as usize] = 0x1111_1111;
+            state.gpr[Register::Rsi as usize] = 0x2222_2222;
+            state.gpr[Register::Rbp as usize] = 0x3333_3333;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 1, engine.as_deref_mut());
+            assert_eq!(
+                state.gpr[Register::Rdi as usize],
+                0x1111_1111,
+                "{label}: EDI written before the fault: {report:?}"
+            );
+            assert_eq!(state.gpr[Register::Rsi as usize], 0x2222_2222, "{label}");
+            assert_eq!(state.gpr[Register::Rbp as usize], 0x3333_3333, "{label}");
+            // RSP itself is the handler's after delivery, in both paths alike.
+            assert!(report.delivered_page_faults >= 1, "{label}: {report:?}");
+        }
+    }
+
+    /// M2: with CR0.AM and RFLAGS.AC set, a misaligned compat stack access is #AC(0) from
+    /// the general step — the template's SS gate leaves before the instruction instead of
+    /// committing it. The aligned control case retires in generated code.
+    #[test]
+    fn compat32_misaligned_stack_access_is_ac_fault() {
+        for (rsp, faults) in [(ENTRY + 0x2801u64, true), (ENTRY + 0x2800, false)] {
+            let mut engine = machine_engine(true).expect("arena");
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 17);
+            write_phys(&mut boot, USER_CODE_AT, &[0x50]); // push eax
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            state.gpr[Register::Rsp as usize] = rsp;
+            state.gpr[Register::Rax as usize] = 0x1122_3344;
+            state.rflags = 2 | (1 << 18); // AC
+            state.cr0 = state.cr0.map(|cr0| cr0 | (1 << 18)); // AM
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 1, Some(&mut *engine));
+            if faults {
+                // The #AC delivery re-enters the faulting push through the IRETQ handler
+                // and ends in a delivery failure; the pins are that an exception was
+                // delivered and the template never committed the push.
+                assert!(
+                    report.delivered_exceptions >= 1,
+                    "#AC not delivered: {report:?}"
+                );
+                assert_eq!(
+                    engine.stats.compatibility32_native_retired, 0,
+                    "misaligned push retired in generated code"
+                );
+            } else {
+                assert_eq!(report.instructions_executed, 1, "{report:?}");
+                assert_eq!(
+                    engine.stats.compatibility32_native_retired, 1,
+                    "aligned push must retire in generated code"
+                );
+                assert_eq!(state.gpr[Register::Rsp as usize], rsp - 4);
+            }
+        }
+    }
+
     /// A set without the `iretq_compatibility32` opt-in (a Linux guest) has no machine loop for
     /// compatibility mode: a far JMP to an L = 0 code segment is refused with nothing changed, and
     /// a far JMP to a 64-bit code segment still runs.

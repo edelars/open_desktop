@@ -499,6 +499,12 @@ pub(crate) struct TurboCtx {
     /// (`RunEnv::privileged` of the set loop), 0 otherwise; set by each run. Every
     /// privileged template gates on it.
     pub privileged: u64, // 432
+    /// TURBO_GEEKBENCH T10: the flat SS base of a compatibility run (0 when the SS window is
+    /// modeled with base 0, 1 sentinel otherwise); set by each run. The compat stack
+    /// templates gate on it.
+    pub ss_base: u64, // 440
+    /// The modeled SS limit paired with `ss_base` (0 with the sentinel).
+    pub ss_limit: u64, // 448
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -548,6 +554,8 @@ pub(crate) const CTX_XCR0_YUMM: u32 = 408;
 pub(crate) const CTX_XCR0_SSE: u32 = 416;
 pub(crate) const CTX_PRIV_HELPER: u32 = 424;
 pub(crate) const CTX_PRIVILEGED: u32 = 432;
+pub(crate) const CTX_SS_BASE: u32 = 440;
+pub(crate) const CTX_SS_LIMIT: u32 = 448;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -589,6 +597,8 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, xcr0_yumm) == CTX_XCR0_YUMM
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xcr0_sse) == CTX_XCR0_SSE as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, priv_helper) == CTX_PRIV_HELPER as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, privileged) == CTX_PRIVILEGED as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, ss_base) == CTX_SS_BASE as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, ss_limit) == CTX_SS_LIMIT as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -1639,6 +1649,8 @@ impl TurboEngine {
             xcr0_sse: 1,
             priv_helper: privileged_helper as *const () as usize,
             privileged: 0,
+            ss_base: 1,
+            ss_limit: 0,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -3430,6 +3442,13 @@ impl TurboEngine {
         // cells, modeled registers) mirror the general step's, a refusal leaving before the
         // instruction. CR0/CR4/CR3 do not change inside a run (their writes end it here).
         self.ctx.privileged = u64::from(env.privileged.is_some());
+        // TURBO_GEEKBENCH T10: the flat SS window of the run for the compat stack templates.
+        let (ss_base, ss_limit) = match od_isa::compatibility32::ss_flat_limit(state) {
+            Some(limit) => (0, u64::from(limit)),
+            None => (1, 0),
+        };
+        self.ctx.ss_base = ss_base;
+        self.ctx.ss_limit = ss_limit;
         self.ctx.cr2_reads = u64::from(state.cr2.is_some());
         self.ctx.cr2_value = state.cr2.unwrap_or(0);
         let mut exit = TurboExit::Budget;

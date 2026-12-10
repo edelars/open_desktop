@@ -4476,6 +4476,22 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
         }),
         CodeMode::UserNoCode => None,
         CodeMode::Compatibility32 => match insn.operation {
+            // The straight-line stack forms (T10): the SS window gate (base 0) is the
+            // template's; POPFD/POPFW define the six arithmetic flags and DF.
+            Operation::Compat32(op) if compat_stack_form(&op) => {
+                use od_isa::compatibility32::CompatOperation as C;
+                let writes = if matches!(op, C::Popfd | C::Popfw) {
+                    F_ALL
+                } else {
+                    0
+                };
+                Some(Plan {
+                    role: Role::Straight,
+                    reads: 0,
+                    writes,
+                    can_exit: true,
+                })
+            }
             // Exactly the forms of `CompatInstruction`: INC/DEC, MOV r,r, MOV r,imm32, XOR r,r,
             // SUB r,imm8 and NOP of 32-bit registers.
             _ if od_isa::compatibility32::CompatInstruction::of(insn).is_none() => None,
@@ -4890,6 +4906,28 @@ fn popfq_exact(insn: &Instruction) -> bool {
                     ..Prefixes::default()
                 })
                 && insn.length == 2)
+}
+
+/// TURBO_GEEKBENCH T10: the straight-line stack/register forms of compatibility mode beyond
+/// the six register forms of `CompatInstruction`: PUSH/POP r32, PUSH imm32, PUSHFD/POPFD,
+/// PUSHFW/POPFW, LEAVE, ENTER, PUSHAD, POPAD. Memory-operand forms, control flow, strings,
+/// ports and far transfers stay on the general step for later slices.
+fn compat_stack_form(operation: &od_isa::compatibility32::CompatOperation) -> bool {
+    use od_isa::compatibility32::CompatOperation as C;
+    matches!(
+        operation,
+        C::PushRegister(_)
+            | C::PopRegister(_)
+            | C::PushImmediate(_)
+            | C::Pushfd
+            | C::Popfd
+            | C::Pushfw
+            | C::Popfw
+            | C::Leave
+            | C::Enter { .. }
+            | C::Pushad
+            | C::Popad
+    )
 }
 
 fn is_rdtsc(insn: &Instruction) -> bool {
@@ -5453,6 +5491,98 @@ impl<'e> Ctx<'e> {
     fn addr_below_rsp(&mut self, bytes: u32) {
         let rsp = self.gpr_in(Register::Rsp, ADDR);
         self.asm.emit(a64::sub_imm(true, ADDR, rsp, bytes, false));
+    }
+
+    /// The PUSHF/PUSHFD flags image into `rd`: the bits outside the arithmetic ones from the
+    /// state slot, those from the host NZCV, PF and AF from x26/x27; VM and RF clear in the
+    /// image (the Long64 PushFlags and compat Pushfd/Pushfw templates share it).
+    fn flags_image(&mut self, rd: u32) {
+        // RFLAGS: the bits outside the arithmetic ones from the state, those from the
+        // host flags, PF and AF from x26/x27; VM and RF clear in the image.
+        let rflags = self.engine.offsets.rflags;
+        let asm = &mut self.asm;
+        asm.emit(a64::ldr_imm(8, rd, 19, rflags));
+        asm.mov_imm64(13, 0x00fc_ffff & !od_isa::ARITHMETIC_FLAGS);
+        asm.emit(a64::and_reg(true, rd, rd, 13));
+        asm.emit(a64::mrs_nzcv(15));
+        asm.emit(a64::ubfx(false, 16, 15, 31, 1));
+        asm.emit(a64::orr_reg_shift(true, rd, rd, 16, LSL, 7));
+        asm.emit(a64::ubfx(false, 16, 15, 30, 1));
+        asm.emit(a64::orr_reg_shift(true, rd, rd, 16, LSL, 6));
+        asm.emit(a64::ubfx(false, 16, 15, 29, 1));
+        asm.emit(a64::eor_imm(false, 16, 16, 1).unwrap());
+        asm.emit(a64::orr_reg(true, rd, rd, 16));
+        asm.emit(a64::ubfx(false, 16, 15, 28, 1));
+        asm.emit(a64::orr_reg_shift(true, rd, rd, 16, LSL, 11));
+        asm.emit(a64::eor_reg_shift(false, 16, 26, 26, a64::LSR, 4));
+        asm.emit(a64::eor_reg_shift(false, 16, 16, 16, a64::LSR, 2));
+        asm.emit(a64::eor_reg_shift(false, 16, 16, 16, a64::LSR, 1));
+        asm.emit(a64::and_imm(false, 16, 16, 1).unwrap());
+        asm.emit(a64::eor_imm(false, 16, 16, 1).unwrap());
+        asm.emit(a64::orr_reg_shift(true, rd, rd, 16, LSL, 2));
+        asm.emit(a64::and_imm(false, 16, 27, 0x10).unwrap());
+        asm.emit(a64::orr_reg(true, rd, rd, 16));
+    }
+
+    /// TURBO_GEEKBENCH T10: the compat stack gate — `offset_reg` holds the u32 stack offset
+    /// (zero-extended); leaves before the instruction unless the run's SS window is modeled
+    /// flat (base 0 in `ctx.ss_base`) and the whole `len`-byte access at that offset is
+    /// inside its limit (`offset + len - 1 <= limit`, the interpreter's `operand_range`).
+    /// For `len` above 1 it also leaves on the alignment-check condition (AC set in RFLAGS
+    /// and CR0.AM set or CR0 unmodeled, misaligned offset — the interpreter's
+    /// `alignment_check` after the range check; `operand_start`-only gates pass `len` 1 and
+    /// skip it). Clobbers T0/T1/x13/x15; NZCV is preserved across the compare.
+    fn compat_ss_gate(&mut self, offset_reg: u32, len: u32) {
+        let exit = self.exit_before();
+        let asm = &mut self.asm;
+        asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_SS_BASE));
+        asm.cbnz_to(true, T0, exit);
+        asm.emit(a64::ldr_imm(8, T1, 21, super::CTX_SS_LIMIT));
+        asm.emit(a64::add_imm(true, T0, offset_reg, len - 1, false));
+        asm.emit(a64::mrs_nzcv(15));
+        asm.emit(a64::subs_reg(true, T0, T0, T1));
+        let pass = asm.label();
+        asm.b_cond_to(Cond::Ls, pass);
+        asm.emit(a64::msr_nzcv(15));
+        asm.b_to(exit);
+        asm.bind(pass);
+        asm.emit(a64::msr_nzcv(15));
+        if len > 1 {
+            // #AC: AC from the state slot (the arith bits are not read), AM from the run's
+            // CR0 snapshot (`control_reads` 0 conservatively counts as AM, as an unmodeled
+            // CR0 does in the interpreter); a misaligned offset then leaves before the
+            // instruction so the general step delivers #AC(0) itself.
+            let rflags = self.engine.offsets.rflags;
+            asm.emit(a64::ldr_imm(8, T0, 19, rflags));
+            asm.emit(a64::ubfx(false, T0, T0, 18, 1));
+            let aligned = asm.label();
+            asm.cbz_to(true, T0, aligned);
+            asm.emit(a64::ldr_imm(8, T1, 21, super::CTX_CONTROL_READS));
+            asm.cbz_to(true, T1, exit);
+            asm.emit(a64::ldr_imm(8, T1, 21, super::CTX_CR0_VALUE));
+            asm.emit(a64::ubfx(false, T1, T1, 18, 1));
+            asm.cbz_to(true, T1, aligned);
+            // AM on: misalignment itself (`and` with len-1, 2 or 4) into T0; nonzero leaves.
+            asm.emit(a64::and_imm(true, T0, offset_reg, u64::from(len - 1)).unwrap());
+            asm.cbz_to(true, T0, aligned);
+            asm.b_to(exit);
+            asm.bind(aligned);
+        }
+    }
+
+    /// ESP (the low 32 bits of RSP, zero-extended) into `rd`.
+    fn esp_in(&mut self, rd: u32) {
+        self.load_gpr64(rd, Register::Rsp);
+        self.asm.emit(a64::uxtw(rd, rd));
+    }
+
+    /// RSP = ADDR + `delta`, truncated to 32 bits (the compat stack step of `delta` bytes).
+    fn esp_from_addr(&mut self, delta: u32) {
+        if delta != 0 {
+            self.asm.emit(a64::add_imm(true, ADDR, ADDR, delta, false));
+            self.asm.emit(a64::uxtw(ADDR, ADDR));
+        }
+        self.store_gpr64(ADDR, Register::Rsp);
     }
 
     /// RSP = ADDR + `delta` (x13 is scratch).
@@ -12833,6 +12963,220 @@ impl<'e> Ctx<'e> {
                 }
                 true
             }
+            // TURBO_GEEKBENCH T10: compatibility-mode stack forms (flat SS only, the
+            // `compat_ss_gate`): ESP is the low 32 bits of RSP zero-extended, accesses are
+            // dword/word at SS:[ESP] through the scalar memory path (a fault exits before
+            // the instruction, registers untouched, as the general step's own reads do).
+            Operation::Compat32(op) => {
+                use od_isa::compatibility32::CompatOperation as C;
+                match op {
+                    C::PushRegister(register) => {
+                        self.load_reg(T2, RegisterView::low(register, OperandSize::Dword));
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
+                        self.compat_ss_gate(ADDR, 4);
+                        self.store_mem(4, T2, &[]);
+                        self.store_gpr64(ADDR, Register::Rsp);
+                    }
+                    C::PushImmediate(value) => {
+                        self.mov_imm(T2, u64::from(value));
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
+                        self.compat_ss_gate(ADDR, 4);
+                        self.store_mem(4, T2, &[]);
+                        self.store_gpr64(ADDR, Register::Rsp);
+                    }
+                    C::Pushfd => {
+                        self.flags_image(T2);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
+                        self.compat_ss_gate(ADDR, 4);
+                        self.store_mem(4, T2, &[]);
+                        self.store_gpr64(ADDR, Register::Rsp);
+                    }
+                    C::Pushfw => {
+                        self.flags_image(T2);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 2, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
+                        self.compat_ss_gate(ADDR, 2);
+                        self.store_mem(2, T2, &[]);
+                        self.store_gpr64(ADDR, Register::Rsp);
+                    }
+                    C::PopRegister(register) => {
+                        self.esp_in(ADDR);
+                        self.compat_ss_gate(ADDR, 4);
+                        self.load_mem(4, T0, &[]);
+                        self.esp_from_addr(4);
+                        self.store_reg(T0, RegisterView::low(register, OperandSize::Dword), true);
+                    }
+                    C::Popfd | C::Popfw => {
+                        let word = matches!(op, C::Popfw);
+                        let len = if word { 2u32 } else { 4u32 };
+                        let after = self.defined.then(effects_of(insn));
+                        self.emit_defined(after);
+                        self.esp_in(ADDR);
+                        self.compat_ss_gate(ADDR, len);
+                        self.load_mem(len, T1, &[]);
+                        // The loaded mask by IOPL: POPFQ_INTEGER_FLAGS | TF | NT (and AC/ID
+                        // for the dword form), plus IF only at IOPL = 3.
+                        let rflags = self.engine.offsets.rflags;
+                        let asm = &mut self.asm;
+                        asm.emit(a64::ldr_imm(8, T0, 19, rflags));
+                        asm.emit(a64::ubfx(false, T2, T0, 12, 2));
+                        asm.mov_imm64(13, 3);
+                        asm.emit(a64::subs_reg(true, T2, T2, 13));
+                        asm.mov_imm64(13, 1 << 9);
+                        asm.emit(a64::csel(true, T2, 13, XZR, Cond::Eq));
+                        let loaded_base = od_isa::POPFQ_INTEGER_FLAGS
+                            | (1 << 8)
+                            | (1 << 14)
+                            | if word { 0 } else { (1 << 18) | (1 << 21) };
+                        asm.mov_imm64(13, loaded_base);
+                        asm.emit(a64::orr_reg(true, 13, 13, T2));
+                        // New slot: (old & !loaded) | (image & loaded), RF clear.
+                        asm.emit(a64::mov_reg(true, T2, T1));
+                        asm.emit(a64::and_reg(true, T1, T1, 13));
+                        asm.emit(a64::bic_reg(true, T0, T0, 13));
+                        asm.emit(a64::orr_reg(true, T0, T0, T1));
+                        asm.mov_imm64(13, !(1u64 << 16));
+                        asm.emit(a64::and_reg(true, T0, T0, 13));
+                        asm.emit(a64::str_imm(8, T0, 19, rflags));
+                        // NZCV/PF/AF from the image's arithmetic bits.
+                        asm.emit(a64::ubfx(false, T1, T2, 7, 1));
+                        asm.emit(a64::lsl_imm(false, T1, T1, 31));
+                        asm.emit(a64::ubfx(false, 13, T2, 6, 1));
+                        asm.emit(a64::lsl_imm(false, 13, 13, 30));
+                        asm.emit(a64::orr_reg(true, T1, T1, 13));
+                        asm.emit(a64::ubfx(false, 13, T2, 0, 1));
+                        asm.emit(a64::eor_imm(false, 13, 13, 1).unwrap());
+                        asm.emit(a64::lsl_imm(false, 13, 13, 29));
+                        asm.emit(a64::orr_reg(true, T1, T1, 13));
+                        asm.emit(a64::ubfx(false, 13, T2, 11, 1));
+                        asm.emit(a64::lsl_imm(false, 13, 13, 28));
+                        asm.emit(a64::orr_reg(true, T1, T1, 13));
+                        asm.emit(a64::msr_nzcv(T1));
+                        asm.emit(a64::ubfx(false, T1, T2, 2, 1));
+                        asm.emit(a64::eor_imm(false, T1, T1, 1).unwrap());
+                        asm.emit(a64::mov_reg(true, 26, T1));
+                        asm.emit(a64::ubfx(false, T1, T2, 4, 1));
+                        asm.emit(a64::lsl_imm(false, T1, T1, 4));
+                        asm.emit(a64::mov_reg(true, 27, T1));
+                        self.esp_from_addr(len);
+                    }
+                    C::Leave => {
+                        self.load_gpr64(ADDR, Register::Rbp);
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
+                        self.compat_ss_gate(ADDR, 4);
+                        self.load_mem(4, T0, &[]);
+                        self.esp_from_addr(4);
+                        self.store_reg(
+                            T0,
+                            RegisterView::low(Register::Rbp, OperandSize::Dword),
+                            true,
+                        );
+                    }
+                    C::Enter { size } => {
+                        self.load_gpr64(T2, Register::Rbp);
+                        self.asm.emit(a64::uxtw(T2, T2));
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
+                        // The frame slot (gate 1) and the new ESP inside the limit (gate 2,
+                        // the interpreter's operand_start check) before any store/register.
+                        self.asm.emit(a64::mov_reg(true, T0, ADDR));
+                        self.asm
+                            .emit(a64::sub_imm(true, T0, T0, u32::from(size), false));
+                        self.asm.emit(a64::uxtw(T0, T0));
+                        self.compat_ss_gate(T0, 1);
+                        self.compat_ss_gate(ADDR, 4);
+                        self.store_mem(4, T2, &[]);
+                        self.store_gpr64(ADDR, Register::Rbp);
+                        // The gate clobbered T0: recompute the new ESP from the frame in ADDR.
+                        self.asm
+                            .emit(a64::sub_imm(true, T0, ADDR, u32::from(size), false));
+                        self.asm.emit(a64::uxtw(T0, T0));
+                        self.store_gpr64(T0, Register::Rsp);
+                    }
+                    C::Pushad => {
+                        self.esp_in(T2);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 32, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
+                        self.compat_ss_gate(ADDR, 32);
+                        self.asm.emit(a64::add_imm(true, ADDR, ADDR, 28, false));
+                        for (index, register) in [
+                            Register::Rax,
+                            Register::Rcx,
+                            Register::Rdx,
+                            Register::Rbx,
+                            Register::Rsp,
+                            Register::Rbp,
+                            Register::Rsi,
+                            Register::Rdi,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if register == Register::Rsp {
+                                self.store_mem(4, T2, &[]);
+                            } else {
+                                self.load_reg(T0, RegisterView::low(register, OperandSize::Dword));
+                                self.store_mem(4, T0, &[]);
+                            }
+                            if index < 7 {
+                                self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                            }
+                        }
+                        self.store_gpr64(ADDR, Register::Rsp);
+                    }
+                    C::Popad => {
+                        self.esp_in(ADDR);
+                        self.compat_ss_gate(ADDR, 32);
+                        // Two phases, as the interpreter reads all eight slots before
+                        // writing any register: a fault on a later slot must leave every
+                        // register untouched (the general replay faults identically).
+                        for index in 0..8 {
+                            self.load_mem(4, T0, &[]);
+                            if index < 7 {
+                                self.asm.emit(a64::add_imm(true, ADDR, ADDR, 4, false));
+                            }
+                        }
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 28, false));
+                        for (index, register) in [
+                            Register::Rdi,
+                            Register::Rsi,
+                            Register::Rbp,
+                            Register::Rsp,
+                            Register::Rbx,
+                            Register::Rdx,
+                            Register::Rcx,
+                            Register::Rax,
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            self.load_mem(4, T0, &[]);
+                            if register != Register::Rsp {
+                                self.store_reg(
+                                    T0,
+                                    RegisterView::low(register, OperandSize::Dword),
+                                    true,
+                                );
+                            }
+                            if index < 7 {
+                                self.asm.emit(a64::add_imm(true, ADDR, ADDR, 4, false));
+                            }
+                        }
+                        self.esp_from_addr(4);
+                    }
+                    _ => return false,
+                }
+                true
+            }
             Operation::Nop
             | Operation::NopModrm
             | Operation::Pause
@@ -13966,31 +14310,7 @@ impl<'e> Ctx<'e> {
                 true
             }
             Operation::PushFlags => {
-                // RFLAGS: the bits outside the arithmetic ones from the state, those from the
-                // host flags, PF and AF from x26/x27; VM and RF clear in the image.
-                let rflags = self.engine.offsets.rflags;
-                let asm = &mut self.asm;
-                asm.emit(a64::ldr_imm(8, T0, 19, rflags));
-                asm.mov_imm64(13, 0x00fc_ffff & !od_isa::ARITHMETIC_FLAGS);
-                asm.emit(a64::and_reg(true, T0, T0, 13));
-                asm.emit(a64::mrs_nzcv(15));
-                asm.emit(a64::ubfx(false, 16, 15, 31, 1));
-                asm.emit(a64::orr_reg_shift(true, T0, T0, 16, LSL, 7));
-                asm.emit(a64::ubfx(false, 16, 15, 30, 1));
-                asm.emit(a64::orr_reg_shift(true, T0, T0, 16, LSL, 6));
-                asm.emit(a64::ubfx(false, 16, 15, 29, 1));
-                asm.emit(a64::eor_imm(false, 16, 16, 1).unwrap());
-                asm.emit(a64::orr_reg(true, T0, T0, 16));
-                asm.emit(a64::ubfx(false, 16, 15, 28, 1));
-                asm.emit(a64::orr_reg_shift(true, T0, T0, 16, LSL, 11));
-                asm.emit(a64::eor_reg_shift(false, 16, 26, 26, a64::LSR, 4));
-                asm.emit(a64::eor_reg_shift(false, 16, 16, 16, a64::LSR, 2));
-                asm.emit(a64::eor_reg_shift(false, 16, 16, 16, a64::LSR, 1));
-                asm.emit(a64::and_imm(false, 16, 16, 1).unwrap());
-                asm.emit(a64::eor_imm(false, 16, 16, 1).unwrap());
-                asm.emit(a64::orr_reg_shift(true, T0, T0, 16, LSL, 2));
-                asm.emit(a64::and_imm(false, 16, 27, 0x10).unwrap());
-                asm.emit(a64::orr_reg(true, T0, T0, 16));
+                self.flags_image(T0);
                 self.addr_below_rsp(8);
                 self.store_mem(8, T0, &[]);
                 self.store_gpr64(ADDR, Register::Rsp);
@@ -14919,16 +15239,17 @@ pub(crate) fn compile_limited(
     {
         fetch.outside = false;
         // Compatibility mode decodes with the shared decoder (the context carries the mode); the
-        // engine keeps only the register forms of `CompatInstruction`, and no instruction that
-        // reaches past the 32-bit address space.
+        // engine keeps only the register forms of `CompatInstruction` and the stack forms of
+        // `compat_stack_form`, and no instruction that reaches past the 32-bit address space.
         let decoded = if mode == CodeMode::Compatibility32 {
             let context = AccessContext {
                 mode: od_isa::memory::InstructionMode::Compatibility32,
                 ..context
             };
-            long_decode::decode(&mut fetch, at, context)
-                .ok()
-                .filter(|insn| od_isa::compatibility32::CompatInstruction::of(insn).is_some())
+            long_decode::decode(&mut fetch, at, context).ok().filter(|insn| {
+                od_isa::compatibility32::CompatInstruction::of(insn).is_some()
+                    || matches!(&insn.operation, Operation::Compat32(op) if compat_stack_form(op))
+            })
         } else {
             long_decode::decode(&mut fetch, at, context).ok()
         };

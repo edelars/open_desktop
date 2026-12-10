@@ -17573,10 +17573,26 @@ fn compatibility_mode_translates_only_the_register_forms() {
     ] {
         assert!(admitted(bytes), "{bytes:02x?}");
     }
-    // Stack, memory, branch and string forms stay on the general path.
+    // The compat stack forms (T10) are admitted too.
     for bytes in [
-        &[0x50][..],
-        &[0x8b, 0x00],
+        &[0x50][..],         // push eax
+        &[0x58],             // pop eax
+        &[0x68, 1, 0, 0, 0], // push imm32
+        &[0x6a, 0xff],       // push imm8
+        &[0x9c],             // pushfd
+        &[0x9d],             // popfd
+        &[0x66, 0x9c],       // pushfw
+        &[0x66, 0x9d],       // popfw
+        &[0xc9],             // leave
+        &[0xc8, 8, 0, 0],    // enter 8, 0
+        &[0x60],             // pushad
+        &[0x61],             // popad
+    ] {
+        assert!(admitted(bytes), "{bytes:02x?}");
+    }
+    // Memory-operand, branch and string forms stay on the general path.
+    for bytes in [
+        &[0x8b, 0x00][..],
         &[0xe8, 0, 0, 0, 0],
         &[0xeb, 0x00],
         &[0xa4],

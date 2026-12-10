@@ -195,6 +195,16 @@ fn window(state: &LongModeState, segment: Segment) -> Option<Window> {
     }
 }
 
+/// TURBO_GEEKBENCH T10: the SS limit when the stack segment is modeled with base 0 — the only
+/// shape the compat stack templates address flat (any other window leaves the instruction to
+/// the general step, which applies the segment checks itself).
+pub fn ss_flat_limit(state: &LongModeState) -> Option<u32> {
+    match window(state, Segment::Ss) {
+        Some(Window::Ready { base: 0, limit }) => Some(limit),
+        _ => None,
+    }
+}
+
 /// The base of a modeled segment (0 for a segment the model does not hold).
 pub(crate) fn segment_base(state: &LongModeState, segment: Segment) -> u64 {
     match window(state, segment) {
