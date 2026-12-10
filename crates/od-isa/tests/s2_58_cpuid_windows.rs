@@ -65,7 +65,8 @@ fn pae_apic_and_nx_are_declared_at_their_sdm_positions() {
     assert_eq!(ext1.edx, 0x2010_0800);
     // The rest of both leaves is the S2-57 table.
     assert_eq!(leaf1.eax, 0x0009_06C0);
-    assert_eq!(leaf1.ecx, 0x0098_2201);
+    // Turbo AVX A5 completion (ffb24d5) adds XSAVE/OSXSAVE/AVX (ECX bits 26/27/28 = 0x1C00_0000).
+    assert_eq!(leaf1.ecx, 0x1C98_2201);
     assert_eq!((ext1.eax, ext1.ebx, ext1.ecx), (0, 0, 0x0000_0101));
 }
 
@@ -275,7 +276,7 @@ fn cpuid_in_the_cpl0_set_with_the_windows_member_returns_the_declared_bits() {
         .with_cpuid(&WINDOWS);
     // mov eax, leaf; cpuid
     for (leaf, edx, ecx) in [
-        (1u32, 0x0789_F3FDu64, 0x0098_2201u64),
+        (1u32, 0x0789_F3FDu64, 0x1C98_2201u64),
         (0x8000_0001, 0x2010_0800, 0x101),
     ] {
         let mut code = vec![0xb8];

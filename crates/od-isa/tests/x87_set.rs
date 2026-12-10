@@ -1271,18 +1271,29 @@ fn fldenv_and_frstor_replace_an_unmasked_current_control_word() {
                 "{env:?} {opcode:02x}"
             );
             assert_eq!(out.x87().control_word, 0x027f, "{env:?} {opcode:02x}");
-            // An image with an unmasked control word is still refused, nothing changes.
+            // An unmasked control word in the image: FLDENV loads it (since ae30bf3 the
+            // general x87 step runs these forms in Long64 and Compat32; the load itself
+            // raises nothing), while FRSTOR still refuses the image without a change.
             let mut bad = bytes.clone();
             bad[0] = 0x7e;
             let mut fx = fixture(env);
             fx.memory.put(EBP - 128, &bad);
             let before = fx.cells.fp.borrow().clone();
             let out = run(fx, &[opcode, 0x65, 0x80], 1);
-            assert!(
-                matches!(out.exit, RunExit::Unsupported { .. }),
-                "{env:?} {opcode:02x}"
-            );
-            assert_eq!(*out.cells.fp.borrow(), before);
+            if opcode == 0xd9 {
+                assert_eq!(
+                    (out.exit.clone(), out.retired),
+                    (BUDGET, 1),
+                    "{env:?} {opcode:02x}"
+                );
+                assert_eq!(out.x87().control_word, 0x027e, "{env:?} {opcode:02x}");
+            } else {
+                assert!(
+                    matches!(out.exit, RunExit::Unsupported { .. }),
+                    "{env:?} {opcode:02x}"
+                );
+                assert_eq!(*out.cells.fp.borrow(), before, "{env:?} {opcode:02x}");
+            }
         }
     }
 }

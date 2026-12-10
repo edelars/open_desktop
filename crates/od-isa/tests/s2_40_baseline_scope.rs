@@ -375,22 +375,13 @@ const KNOWN_UNSUPPORTED_BARE: &[&str] = &[
     "PREFETCHT0 (mem)",
     "PREFETCHT1 (mem)",
     "PREFETCHT2 (mem)",
-    "PINSRW-mmx (reg)",
-    "PINSRW-mmx (mem)",
     "PEXTRW-mmx (reg)",
-    "PMOVMSKB-mmx (reg)",
     "MASKMOVQ (reg)",
     "MOVNTQ (mem)",
-    "PAVGB-mmx (reg)",
-    "PAVGB-mmx (mem)",
     "PAVGW-mmx (reg)",
     "PAVGW-mmx (mem)",
     "PMULHUW-mmx (reg)",
     "PMULHUW-mmx (mem)",
-    "PMINUB-mmx (reg)",
-    "PMINUB-mmx (mem)",
-    "PMAXUB-mmx (reg)",
-    "PMAXUB-mmx (mem)",
     "PMINSW-mmx (reg)",
     "PMINSW-mmx (mem)",
     "PMAXSW-mmx (reg)",
@@ -421,8 +412,8 @@ const KNOWN_UNSUPPORTED_BARE: &[&str] = &[
 
 /// Forms that the CPL0 profile set with the FP member refuses. Refused by both lists (no executor runs
 /// them): MOVSS/MOVSD with a base other than [RAX], the SSE integer forms on MMX
-/// registers (PAVGB/PAVGW/PMULHUW/PMINUB/PMAXUB/PMINSW/PMAXSW/PSADBW/PINSRW/PEXTRW/PMOVMSKB),
-/// MOVNTQ, MASKMOVQ and the MMX forms of PADDQ/PSUBQ/PMULUDQ. None of the forms refused by both belongs
+/// registers (PAVGW/PMULHUW/PMINSW/PMAXSW/PSADBW/PEXTRW; PINSRW/PMOVMSKB/PAVGB/PMINUB/PMAXUB execute in
+/// both executors since c84fb0d, S2-39), MOVNTQ, MASKMOVQ and the MMX forms of PADDQ/PSUBQ/PMULUDQ. None of the forms refused by both belongs
 /// to a family whose CPUID bit the Windows profile declares. The forms refused only by the set are the
 /// twelve MMX conversions (SSE/SSE2, bits not declared), LDMXCSR of the survey profile (S7-31i, needs the SSE bit, see the entry) and FISTTP, which belongs to SSE3: the Windows
 /// profile declares that bit (discrepancy 2 of the S2-40 block of the plan).
@@ -436,22 +427,13 @@ const KNOWN_UNSUPPORTED_CPL0_SET: &[&str] = &[
     "CVTTPS2PI (mem)",
     "CVTPS2PI (reg)",
     "CVTPS2PI (mem)",
-    "PINSRW-mmx (reg)",
-    "PINSRW-mmx (mem)",
     "PEXTRW-mmx (reg)",
-    "PMOVMSKB-mmx (reg)",
     "MASKMOVQ (reg)",
     "MOVNTQ (mem)",
-    "PAVGB-mmx (reg)",
-    "PAVGB-mmx (mem)",
     "PAVGW-mmx (reg)",
     "PAVGW-mmx (mem)",
     "PMULHUW-mmx (reg)",
     "PMULHUW-mmx (mem)",
-    "PMINUB-mmx (reg)",
-    "PMINUB-mmx (mem)",
-    "PMAXUB-mmx (reg)",
-    "PMAXUB-mmx (mem)",
     "PMINSW-mmx (reg)",
     "PMINSW-mmx (mem)",
     "PMAXSW-mmx (reg)",
