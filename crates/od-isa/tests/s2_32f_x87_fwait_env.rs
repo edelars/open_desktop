@@ -731,12 +731,16 @@ fn in_the_set_the_fwait_checks_come_first() {
             assert_eq!(accesses, 0, "{name} {label}: no memory access");
             assert_eq!(bytes, vec![0xa5; 0x200], "{name} {label}");
         }
-        // The non-waiting form does not wait, no #MF: FNSTENV is refused by the bounded profile for that state;
-        // FNSAVE (S7-32 W4, `step_cpl0_fnsave`) stores it and initializes the FPU.
+        // The non-waiting form does not wait, no #MF: in the generalized set both plain forms
+        // store regardless of the pending mask (FNSTENV then masks every exception in the cell:
+        // `control_word |= 0x003f` in `step_x87_image_part`); FNSAVE also initializes the FPU.
         let plain: &[u8] = if name == "fstenv" { &FNSTENV } else { &FNSAVE };
         let (exit, _, _, after, bytes, _) = in_set(plain, CR0_BASE, CR4_FP, &pending);
         if name == "fstenv" {
-            assert!(exit.contains("Unsupported"), "{name}: {exit}");
+            assert_eq!(exit, "InstructionBudgetExhausted", "{name}");
+            assert_eq!(bytes[0..2], 0x037eu16.to_le_bytes(), "{name}");
+            assert_eq!(bytes[4..6], 0x0081u16.to_le_bytes(), "{name}");
+            assert_eq!(after.x87.control_word, 0x037f, "{name}");
         } else {
             assert_eq!(exit, "InstructionBudgetExhausted", "{name}");
             assert_eq!(bytes[0..2], 0x037eu16.to_le_bytes(), "{name}");
