@@ -1363,8 +1363,10 @@ impl Vex {
             operand_override: self.pp == 1,
             address_override: false,
             rex: Some(
-                0x40 | (u8::from(self.w) << 3) | (u8::from(!self.re) << 2)
-                    | (u8::from(!self.x) << 1) | u8::from(!self.b),
+                0x40 | (u8::from(self.w) << 3)
+                    | (u8::from(!self.re) << 2)
+                    | (u8::from(!self.x) << 1)
+                    | u8::from(!self.b),
             ),
         }
     }
@@ -14330,23 +14332,19 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         let misc = match opcode_byte {
             0xc2 => Some(SseFpMiscKind::Cmp),
-            0x5b => Some(
-                match (prefixes.group1, prefixes.operand_override) {
-                    (None, false) => SseFpMiscKind::Cvtdq2ps,
-                    (None, true) => SseFpMiscKind::Cvtps2dq,
-                    (Some(0xf3), false) => SseFpMiscKind::Cvttps2dq,
-                    _ => return Err(unsupported(self.length)),
-                },
-            ),
-            0x5a => Some(
-                match (prefixes.group1, prefixes.operand_override) {
-                    (None, false) => SseFpMiscKind::Cvtps2pd,
-                    (None, true) => SseFpMiscKind::Cvtpd2ps,
-                    (Some(0xf3), false) => SseFpMiscKind::Cvtss2sd,
-                    (Some(0xf2), false) => SseFpMiscKind::Cvtsd2ss,
-                    _ => return Err(unsupported(self.length)),
-                },
-            ),
+            0x5b => Some(match (prefixes.group1, prefixes.operand_override) {
+                (None, false) => SseFpMiscKind::Cvtdq2ps,
+                (None, true) => SseFpMiscKind::Cvtps2dq,
+                (Some(0xf3), false) => SseFpMiscKind::Cvttps2dq,
+                _ => return Err(unsupported(self.length)),
+            }),
+            0x5a => Some(match (prefixes.group1, prefixes.operand_override) {
+                (None, false) => SseFpMiscKind::Cvtps2pd,
+                (None, true) => SseFpMiscKind::Cvtpd2ps,
+                (Some(0xf3), false) => SseFpMiscKind::Cvtss2sd,
+                (Some(0xf2), false) => SseFpMiscKind::Cvtsd2ss,
+                _ => return Err(unsupported(self.length)),
+            }),
             _ => None,
         };
         // TURBO_AVX A3: packed moves (0F 10/11/28/29 loads/stores, 66 0F 6F/7F movdqa/qu).
@@ -14387,8 +14385,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
             (0x55, _) => Some(SseLogicPermuteKind::Andn),
             (0x56, _) => Some(SseLogicPermuteKind::Or),
             (0x57, _) => Some(SseLogicPermuteKind::Xor),
-            // 0F C6 in VEX encoding is VPERMILPS/PD (imm8), handled by the cross table.
-            (0xc6, _) => None,
+            (0xc6, false) => Some(SseLogicPermuteKind::Shufps),
+            (0xc6, true) => Some(SseLogicPermuteKind::Shufpd),
             (0x14, false) => Some(SseLogicPermuteKind::Unpcklps),
             (0x15, false) => Some(SseLogicPermuteKind::Unpckhps),
             (0x14, true) => Some(SseLogicPermuteKind::Unpcklpd),
@@ -14413,33 +14411,37 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     .filter(|k| sse2_vex_lane_local(*k))
             })
         };
-        // TURBO_AVX A4b: cross-lane forms. Maps: 0F (C6 permil-imm handled by logic
-        // table? No — C6 here is PERMIL with imm8), 0F38 and 0F3A tables below.
-        let cross = if vex.map == 1 {
-            match (opcode_byte, prefixes.operand_override) {
-                (0xc6, false) => Some(VexCrossKind::PermilpsImm),
-                (0xc6, true) => Some(VexCrossKind::PermilpdImm),
-                (0xd7, true) => Some(VexCrossKind::Pmovmskb),
-                _ => None,
-            }
-        } else if vex.map == 2 {
-            match (opcode_byte, prefixes.operand_override) {
-                (0x0c, false) => Some(VexCrossKind::PermilpsReg),
-                (0x0d, true) => Some(VexCrossKind::PermilpdReg),
-                (0x16, false) => Some(VexCrossKind::Permps),
-                (0x16, true) => Some(VexCrossKind::Permpd),
-                (0x1e, _) => Some(VexCrossKind::Perm2f128),
-                (0x18, true) => Some(VexCrossKind::Broadcastss),
-                (0x19, true) => Some(VexCrossKind::Broadcastsd),
-                (0x1a, true) => Some(VexCrossKind::Broadcastf128),
-                (0x59, true) => Some(VexCrossKind::Broadcastss128),
-                (0x5a, true) => Some(VexCrossKind::Broadcasti128),
+        // TURBO_AVX A4b: cross-lane forms, routings assembler-verified (clang x86_64):
+        // VPERMILPS/PD imm8 are 0F3A 04/05 (66); 0F C6 is VSHUFPS/PD (logic table);
+        // VPERMILPS/PD reg are 66 0F38 0C/0D W0; VPERMPS/PD are 66 0F38 16 W0/W1;
+        // VPERM2F128 is 0F3A 06 (66); VBROADCASTSS is 66 0F38 18 (any L);
+        // VBROADCASTSD/I128 0F38 19/5A 66; VBROADCASTF128 0F38 1A 66;
+        // VINSERTF128/VEXTRACTF128 are 0F3A 18/19 66.
+        let cross = if vex.map == 2 {
+            match (opcode_byte, prefixes.operand_override, vex.w) {
+                (0x0c, true, false) => Some(VexCrossKind::PermilpsReg),
+                (0x0d, true, false) => Some(VexCrossKind::PermilpdReg),
+                (0x16, true, false) => Some(VexCrossKind::Permps),
+                (0x16, true, true) => Some(VexCrossKind::Permpd),
+                (0x18, true, _) => Some(VexCrossKind::Broadcastss),
+                (0x19, true, _) => Some(VexCrossKind::Broadcastsd),
+                (0x1a, true, _) => Some(VexCrossKind::Broadcastf128),
+                (0x59, true, _) => Some(VexCrossKind::Broadcastss128),
+                (0x5a, true, _) => Some(VexCrossKind::Broadcasti128),
                 _ => None,
             }
         } else if vex.map == 3 {
-            match opcode_byte {
-                0x18 => Some(VexCrossKind::Insertf128),
-                0x19 => Some(VexCrossKind::Extractf128),
+            match (opcode_byte, prefixes.operand_override) {
+                (0x04, true) => Some(VexCrossKind::PermilpsImm),
+                (0x05, true) => Some(VexCrossKind::PermilpdImm),
+                (0x06, true) => Some(VexCrossKind::Perm2f128),
+                (0x18, true) => Some(VexCrossKind::Insertf128),
+                (0x19, true) => Some(VexCrossKind::Extractf128),
+                _ => None,
+            }
+        } else if vex.map == 1 {
+            match (opcode_byte, prefixes.operand_override) {
+                (0xd7, true) => Some(VexCrossKind::Pmovmskb),
                 _ => None,
             }
         } else {
@@ -14520,10 +14522,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
         let source = if modrm >> 6 == 3 {
             Sse3Source::Register((modrm & 7) | ((rex & 1) << 3))
         } else {
-            Sse3Source::Memory(self.rm_operand(modrm, prefixes, OperandSize::Qword).and_then(|op| match op {
-                Operand::Memory(memory) => Ok(memory),
-                _ => Err(unsupported(self.length)),
-            })?)
+            Sse3Source::Memory(
+                self.rm_operand(modrm, prefixes, OperandSize::Qword)
+                    .and_then(|op| match op {
+                        Operand::Memory(memory) => Ok(memory),
+                        _ => Err(unsupported(self.length)),
+                    })?,
+            )
         };
         let destination = ((modrm >> 3) & 7) | ((rex & 4) << 1);
         let src1 = vex.src1;
@@ -14560,7 +14565,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 source: source_reg,
             }
         } else if let Some(kind) = sse2_kind {
-            let immediate = if matches!(kind, crate::sse2_int::Sse2IntKind::Pshufd | crate::sse2_int::Sse2IntKind::Pshufhw | crate::sse2_int::Sse2IntKind::Pshuflw) {
+            let immediate = if matches!(
+                kind,
+                crate::sse2_int::Sse2IntKind::Pshufd
+                    | crate::sse2_int::Sse2IntKind::Pshufhw
+                    | crate::sse2_int::Sse2IntKind::Pshuflw
+            ) {
                 self.byte()?
             } else {
                 0
@@ -14595,7 +14605,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 immediate,
             }
         } else if let Some(kind) = logic {
-            let immediate = if kind.has_immediate() { self.byte()? } else { 0 };
+            let immediate = if kind.has_immediate() {
+                self.byte()?
+            } else {
+                0
+            };
             Operation::VexLogicPermute {
                 kind,
                 bits,

@@ -423,4 +423,3 @@ fn int3_at_cpl3_through_an_ist_gate_is_unsupported_ist() {
     assert_eq!(result.instructions_executed, 0);
     assert_eq!(state, before);
 }
-

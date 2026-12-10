@@ -745,7 +745,8 @@ impl Machine {
             }
         }
         self.fp = Some(fp);
-        self.state.cr4 = self.state.cr4.map(|cr4| cr4 | CR4_OSFXSR);
+        // TURBO_AVX A6: OSXSAVE set so VEX forms run in both paths of the harness.
+        self.state.cr4 = self.state.cr4.map(|cr4| cr4 | CR4_OSFXSR | (1 << 18));
     }
 
     fn code(&mut self, address: u64, bytes: &[u8]) {
@@ -2511,6 +2512,67 @@ impl Asm {
             }
             Rm::Sib(base, index, scale, disp) => {
                 assert_ne!(index, RSP, "RSP is no index");
+                let (mode, bytes) = disp_mode(disp, base);
+                out.push(mode << 6 | reg3 | 4);
+                out.push(scale << 6 | (index & 7) << 3 | (base & 7));
+                out.extend(bytes);
+            }
+            Rm::Abs(disp) => {
+                out.push(reg3 | 4);
+                out.push(0x25);
+                out.extend(disp.to_le_bytes());
+            }
+            Rm::Rip(target) => {
+                out.push(reg3 | 5);
+                let end = self.pc() + out.len() as u64 + 4 + imm.len() as u64;
+                out.extend((target.wrapping_sub(end) as i32).to_le_bytes());
+            }
+        }
+        out.extend_from_slice(imm);
+        self.bytes.extend(out);
+    }
+
+    /// TURBO_AVX A1/A6: a 2-byte VEX form (`C5`, map 0F, W=0): `pp` from the legacy
+    /// prefix set (none=0, 66=1, F3=2, F2=3), `src1` the vvvv register, `l` 256-bit.
+    /// Bytes match `enc`'s ModRM/SIB/displacement encoding for `rm`.
+    fn enc_vex(
+        &mut self,
+        pp_prefix: &[u8],
+        l256: bool,
+        opcode: u8,
+        reg: u8,
+        src1: u8,
+        rm: Rm,
+        imm: &[u8],
+    ) {
+        let pp: u8 = match pp_prefix {
+            [] => 0,
+            [0x66] => 1,
+            [0xf3] => 2,
+            [0xf2] => 3,
+            _ => panic!("enc_vex pp"),
+        };
+        let (b, x) = match rm {
+            Rm::R(r) | Rm::M(r, _) => (r >> 3, 0),
+            Rm::Sib(base, index, _, _) => (base >> 3, index >> 3),
+            Rm::Abs(_) | Rm::Rip(_) => (0, 0),
+        };
+        let re = if reg >= 8 { 0 } else { 0x80 };
+        let mut out = vec![0xc5, re | ((!src1 & 0xf) << 3) | (u8::from(l256) << 2) | pp];
+        out.push(opcode);
+        let reg3 = (reg & 7) << 3;
+        match rm {
+            Rm::R(r) => out.push(0xC0 | reg3 | (r & 7)),
+            Rm::M(base, disp) => {
+                let _ = x;
+                let (mode, bytes) = disp_mode(disp, base);
+                out.push(mode << 6 | reg3 | if base & 7 == 4 { 4 } else { base & 7 });
+                if base & 7 == 4 {
+                    out.push(0x24);
+                }
+                out.extend(bytes);
+            }
+            Rm::Sib(base, index, scale, disp) => {
                 let (mode, bytes) = disp_mode(disp, base);
                 out.push(mode << 6 | reg3 | 4);
                 out.push(scale << 6 | (index & 7) << 3 | (base & 7));
@@ -4353,6 +4415,45 @@ fn sse_fp2(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// TURBO_AVX A6: VEX.128 FP forms (ADD/SUB/MUL/MIN/MAX/SQRT/CMP): kind `v / 8`, shape
+/// `v % 4`, memory source with `v / 4 % 2`, L=0 always (256-bit stays general).
+fn sse_vex128(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src1, src) = (
+        rng.below(16) as u8,
+        rng.below(16) as u8,
+        rng.below(16) as u8,
+    );
+    let shape = v % 4;
+    let memory = v / 4 % 2 == 1;
+    let prefix: &[u8] = match shape {
+        0 => &[],
+        1 => &[0x66],
+        2 => &[0xF3],
+        _ => &[0xF2],
+    };
+    let rm = if memory {
+        match shape {
+            0 | 1 => mem128(rng, true),
+            2 => mem(rng, 4),
+            _ => mem(rng, 8),
+        }
+    } else {
+        Rm::R(src)
+    };
+    match v / 8 {
+        0 => asm.enc_vex(prefix, false, 0x58, dst, src1, rm, &[]),
+        1 => asm.enc_vex(prefix, false, 0x59, dst, src1, rm, &[]),
+        2 => asm.enc_vex(prefix, false, 0x5c, dst, src1, rm, &[]),
+        3 => asm.enc_vex(prefix, false, 0x5d, dst, src1, rm, &[]),
+        4 => asm.enc_vex(prefix, false, 0x5f, dst, src1, rm, &[]),
+        5 => asm.enc_vex(prefix, false, 0x51, dst, src1, rm, &[]),
+        _ => {
+            let predicate = rng.below(8) as u8;
+            asm.enc_vex(prefix, false, 0xc2, dst, src1, rm, &[predicate]);
+        }
+    }
+}
+
 /// The XMM conversions of S2 (CVTPS2PD, CVTPD2PS, CVTSS2SD, CVTSD2SS, CVTDQ2PS, CVTPS2DQ,
 /// CVTTPS2DQ): kind `v / 2`, a memory source with odd `v` (8 bytes for CVTPS2PD, the element
 /// for the scalar forms, a 16-byte aligned operand for the packed ones).
@@ -6190,6 +6291,13 @@ const TEMPLATES: &[Template] = &[
         jit: yes,
         emit: sse_cvt,
     },
+    // TURBO_AVX A6: VEX.128 FP forms (56 variants: 7 kinds x 4 shapes x reg/mem).
+    Template {
+        name: "sse_vex128",
+        variants: 56,
+        jit: yes,
+        emit: sse_vex128,
+    },
     // TURBO_SSE S2b: COMI/UCOMI, the mixed conversions, RCP/RSQRT and the GP conversions.
     Template {
         name: "sse_comi",
@@ -7934,6 +8042,50 @@ fn sse_cvt_directed_cases_match_the_general_step() {
 #[test]
 fn sse_cvt_conversions_match_the_general_step() {
     check_templates_except(&["sse_cvt"], 24, &["sse_cvt 2"]);
+}
+
+/// TURBO_AVX A6: without CR4.OSXSAVE the VEX template exits before the instruction
+/// (the general step's #UD), and with it the template commits in generated code.
+/// `Machine::sse` sets OSXSAVE; the prepare clears it for the off case.
+#[test]
+fn vex128_osxsave_gate_matches_the_general_step() {
+    let words = |words: [u32; 4]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let code: &[u8] = &[0xc5, 0xf0, 0x58, 0xc1]; // vaddps xmm0, xmm1, xmm1
+    for osxsave in [true, false] {
+        let placed = code.to_vec();
+        let prog = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            if !osxsave {
+                machine.state.cr4 = machine.state.cr4.map(|v| v & !(1 << 18));
+            }
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[0] = words([1.0f32.to_bits(), 2.0f32.to_bits(), 3.0f32.to_bits(), 4.0f32.to_bits()]);
+            fp.sse.xmm[1] = words([10.0f32.to_bits(), 20.0f32.to_bits(), 30.0f32.to_bits(), 40.0f32.to_bits()]);
+        };
+        let out = Case::new("vex gate", 0xA61, &prepare)
+            .program(&prog)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.stats.retired, u64::from(osxsave), "osxsave={osxsave}: {:?}", out.stats);
+    }
+}
+
+/// TURBO_AVX A6: the VEX.128 FP families in generated code.
+#[test]
+fn vex128_forms_match_the_general_step() {
+    check_templates(&["sse_vex128"], 12);
+    check_templates_at_order(&["sse_vex128"], 6, &[], false, super::MemoryOrder::Tso);
 }
 
 /// TURBO_SSE S2b directed cases: COMISS/UCOMISS relations and MXCSR flags (a quiet NaN is

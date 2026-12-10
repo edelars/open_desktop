@@ -55,7 +55,7 @@ const CR4_OSXMMEXCPT: u64 = 1 << 10;
 // is the CPU's decision (the CPL0 set's policy and CPUID member), not the walker's; the walker is
 // shared by every profile and only states that these bits do not change a walk.
 const CR4_ALLOWED: u64 =
-    CR4_DE | CR4_PAE | CR4_PSE | CR4_MCE | CR4_PGE | CR4_OSFXSR | CR4_OSXMMEXCPT;
+    CR4_DE | CR4_PAE | CR4_PSE | CR4_MCE | CR4_PGE | CR4_OSFXSR | CR4_OSXMMEXCPT | (1 << 18);
 // The RDSSPQ RDX turbo template is a NOP only while CET is disabled.
 const _: () = assert!(CR4_ALLOWED & (1 << 23) == 0);
 const EFER_SCE: u64 = 1;

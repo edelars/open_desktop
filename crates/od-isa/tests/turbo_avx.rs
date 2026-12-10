@@ -92,7 +92,9 @@ fn f32x4(a: f32, b: f32, c: f32, d: f32) -> [u8; 16] {
 }
 
 fn get_f32(bytes: &[u8; 16], lane: usize) -> f32 {
-    f32::from_bits(u32::from_le_bytes(bytes[lane * 4..lane * 4 + 4].try_into().unwrap()))
+    f32::from_bits(u32::from_le_bytes(
+        bytes[lane * 4..lane * 4 + 4].try_into().unwrap(),
+    ))
 }
 
 /// VADDPS xmm0, xmm1, xmm2 (C5 F0 58 C2) decode + execute; upper half zeroed.
@@ -127,7 +129,12 @@ fn vex128_addps_decodes_and_zeroes_upper() {
     assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
     let sse = state.sse.as_ref().unwrap();
     assert_eq!(
-        [get_f32(&sse.xmm[0], 0), get_f32(&sse.xmm[0], 1), get_f32(&sse.xmm[0], 2), get_f32(&sse.xmm[0], 3)],
+        [
+            get_f32(&sse.xmm[0], 0),
+            get_f32(&sse.xmm[0], 1),
+            get_f32(&sse.xmm[0], 2),
+            get_f32(&sse.xmm[0], 3)
+        ],
         [11.0, 22.0, 33.0, 44.0]
     );
     assert_eq!(sse.ymm_hi[0], [0; 16], "VEX.128 zeroes the upper half");
@@ -213,7 +220,7 @@ fn vex128_addps_memory_source() {
     state.sse.as_mut().unwrap().xmm[1] = f32x4(1.0, 1.0, 1.0, 1.0);
     let mut mem = Ram::new(CODE, &code);
     let mut buf = vec![0u8; 0x1010];
-    
+
     buf[..16].copy_from_slice(&f32x4(2.0, 3.0, 4.0, 5.0));
     mem.fill(DATA, &buf);
     let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
@@ -231,14 +238,29 @@ fn vex128_addps_memory_source() {
 fn vex256_moves_and_logic() {
     // VMOVDQA ymm0, [rax]
     let code = [0xc5, 0xfd, 0x6f, 0x00];
-    let decoded = long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default()).unwrap();
-    assert!(matches!(decoded.operation, Operation::VexMove128 { bits: 256, store: false, aligned: true, .. }), "{:?}", decoded.operation);
+    let decoded =
+        long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default()).unwrap();
+    assert!(
+        matches!(
+            decoded.operation,
+            Operation::VexMove128 {
+                bits: 256,
+                store: false,
+                aligned: true,
+                ..
+            }
+        ),
+        "{:?}",
+        decoded.operation
+    );
     let mut state = state_with(0);
     state.gpr[0] = DATA;
     state.sse.as_mut().unwrap().ymm_hi[0] = [0xee; 16];
     let mut mem = Ram::new(CODE, &code);
     let mut buf = vec![0u8; 0x1010];
-    for i in 0..32 { buf[i] = i as u8; }
+    for i in 0..32 {
+        buf[i] = i as u8;
+    }
     mem.fill(DATA, &buf);
     let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
     assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
@@ -253,8 +275,10 @@ fn vex256_moves_and_logic() {
     let mut state2 = state_with(0);
     {
         let s = state2.sse.as_mut().unwrap();
-        s.xmm[1] = [0xff; 16]; s.ymm_hi[1] = [0x0f; 16];
-        s.xmm[2] = [0xaa; 16]; s.ymm_hi[2] = [0x0f; 16];
+        s.xmm[1] = [0xff; 16];
+        s.ymm_hi[1] = [0x0f; 16];
+        s.xmm[2] = [0xaa; 16];
+        s.ymm_hi[2] = [0x0f; 16];
     }
     let mut mem2 = Ram::new(CODE, &code2);
     let outcome = execute::step(&mut state2, &mut mem2, AccessContext::default()).unwrap();
@@ -288,8 +312,22 @@ fn vex256_moves_and_logic() {
 fn vex256_paddq_and_pshufd() {
     // VPADDQ ymm0, ymm1, ymm2: 66-prefix -> pp=1; C5: R=1, vvvv=~1=1110, L=1, pp=1 -> 0xF5; opcode D4; modrm C2 (dst0, src2)
     let code = [0xc5, 0xf5, 0xd4, 0xc2];
-    let decoded = long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default()).unwrap();
-    assert!(matches!(decoded.operation, Operation::VexSse2Int { bits: 256, destination: 0, src1: 1, source: Sse3Source::Register(2), .. }), "{:?}", decoded.operation);
+    let decoded =
+        long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default()).unwrap();
+    assert!(
+        matches!(
+            decoded.operation,
+            Operation::VexSse2Int {
+                bits: 256,
+                destination: 0,
+                src1: 1,
+                source: Sse3Source::Register(2),
+                ..
+            }
+        ),
+        "{:?}",
+        decoded.operation
+    );
     let mut state = state_with(0);
     {
         let s = state.sse.as_mut().unwrap();
@@ -312,8 +350,8 @@ fn vex256_paddq_and_pshufd() {
     let mut state2 = state_with(0);
     {
         let s = state2.sse.as_mut().unwrap();
-        s.xmm[1] = [0,0,0,0, 1,0,0,0, 2,0,0,0, 3,0,0,0];
-        s.ymm_hi[1] = [4,0,0,0, 5,0,0,0, 6,0,0,0, 7,0,0,0];
+        s.xmm[1] = [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0];
+        s.ymm_hi[1] = [4, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0];
     }
     let mut mem2 = Ram::new(CODE, &code2);
     let outcome = execute::step(&mut state2, &mut mem2, AccessContext::default()).unwrap();
@@ -322,20 +360,25 @@ fn vex256_paddq_and_pshufd() {
     // imm 0x1B: dword selects [3,2,1,0] per lane.
     assert_eq!(u32::from_le_bytes(s2.xmm[0][0..4].try_into().unwrap()), 3);
     assert_eq!(u32::from_le_bytes(s2.xmm[0][4..8].try_into().unwrap()), 2);
-    assert_eq!(u32::from_le_bytes(s2.ymm_hi[0][0..4].try_into().unwrap()), 7);
+    assert_eq!(
+        u32::from_le_bytes(s2.ymm_hi[0][0..4].try_into().unwrap()),
+        7
+    );
 }
 
 /// A4b cross-lane: VPERMILPS imm, VBROADCASTSS, VPERM2F128, VINSERTF128, VPADDQ already
 /// covered; PACKSSWB 256 layout (quarters dst-lo/src-lo/dst-hi/src-hi).
 #[test]
 fn vex_cross_lane_forms() {
-    // VPERMILPS ymm0, ymm1, 0x1B (C5 FD C6 C1 1B) (pp=0, L=1: second byte R1 vvvv~0 L1 pp0 = FD; src1 vvvv unused for permil-imm dest form)
-    let code = [0xc5, 0xfc, 0xc6, 0xc1, 0x1b];
+    // Assembler-verified encodings (clang x86_64): VPERMILPS imm is 0F3A 04 (66),
+    // VPERM2F128 is 0F3A 06 (66), VBROADCASTSS is 66 0F38 18.
+    // VPERMILPS ymm0, ymm1, 0x1B = c4 e3 7d 04 c1 1b
+    let code = [0xc4, 0xe3, 0x7d, 0x04, 0xc1, 0x1b];
     let mut state = state_with(0);
     {
         let s = state.sse.as_mut().unwrap();
-        s.xmm[1] = [0,0,0,0, 1,0,0,0, 2,0,0,0, 3,0,0,0];
-        s.ymm_hi[1] = [4,0,0,0, 5,0,0,0, 6,0,0,0, 7,0,0,0];
+        s.xmm[1] = [0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0];
+        s.ymm_hi[1] = [4, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0];
     }
     let mut mem = Ram::new(CODE, &code);
     let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
@@ -345,7 +388,23 @@ fn vex_cross_lane_forms() {
     assert_eq!(u32::from_le_bytes(s.xmm[0][4..8].try_into().unwrap()), 2);
     assert_eq!(u32::from_le_bytes(s.ymm_hi[0][0..4].try_into().unwrap()), 7);
 
-    // VBROADCASTSS ymm0, xmm1 (C4 E2 79 18 C1: map2, pp=66 -> second byte W0 vvvv~0 L1 pp1 = 0x79)
+    // VPERMILPS ymm0, [rax], 0x1B = c4 e3 7d 04 00 1b (memory form, 32-byte aligned DATA)
+    let code_mem = [0xc4, 0xe3, 0x7d, 0x04, 0x00, 0x1b];
+    let mut state_m = state_with(0);
+    state_m.gpr[0] = DATA;
+    let mut mem_m = Ram::new(CODE, &code_mem);
+    let mut buf = vec![0u8; 0x1010];
+    for i in 0..8u32 {
+        buf[i as usize * 4..i as usize * 4 + 4].copy_from_slice(&i.to_le_bytes());
+    }
+    mem_m.fill(DATA, &buf);
+    let outcome = execute::step(&mut state_m, &mut mem_m, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sm = state_m.sse.as_ref().unwrap();
+    assert_eq!(u32::from_le_bytes(sm.xmm[0][0..4].try_into().unwrap()), 3);
+    assert_eq!(u32::from_le_bytes(sm.ymm_hi[0][0..4].try_into().unwrap()), 7);
+
+    // VBROADCASTSS ymm0, xmm1 = c4 e2 7d 18 c1
     let code2 = [0xc4, 0xe2, 0x7d, 0x18, 0xc1];
     let mut state2 = state_with(0);
     state2.sse.as_mut().unwrap().xmm[1] = f32x4(2.5, 0.0, 0.0, 0.0);
@@ -356,8 +415,8 @@ fn vex_cross_lane_forms() {
     assert_eq!(get_f32(&s2.xmm[0], 3), 2.5);
     assert_eq!(get_f32(&s2.ymm_hi[0], 2), 2.5);
 
-    // VPERM2F128 ymm0, ymm1, ymm2, 0x21 (hi from src1 lane, lo from src2 lane1): C4 E3 7D 1E C2 21 (W0? pp for 1E: none=0 -> byte1: W0 vvvv~1(1110) L1 pp0 = 0x74? compute: !1=1110<<3=0x70 | L4 = 0x74; R/X/B in byte0: E3 = 11100011: R1 X1 B1 map=00011=3?? map must be 2 (0F38): byte0 = R X B 00010 = 0xE2. Use E2 74.)
-    let code3 = [0xc4, 0xe2, 0x74, 0x1e, 0xc2, 0x21];
+    // VPERM2F128 ymm0, ymm1, ymm2, 0x21 = c4 e3 75 06 c2 21: lo = src2 lane1, hi = src1 lane0? imm 0x21: lo sel=01 (src2 hi), hi sel=10 -> zero (bit5 set in 0x21 is imm[5]=1 -> hi select bits[5:4]=10b=2 -> zero). Wait assembler comment said ymm0 = ymm1[2,3],ymm2[0,1]: hi from src1 lane0? imm 0x21 = 0010_0001: [5:4]=10 -> hi zero per SDM? The assembler comment above said ymm1[2,3] is hi — that is lane indices 2,3 of the 256-bit src1 in 128-blocks: block2 doesn't exist... trust SDM: imm[5:4]=2 -> zero lane. lo imm[1:0]=1 -> src2 upper lane.
+    let code3 = [0xc4, 0xe3, 0x75, 0x06, 0xc2, 0x21];
     let mut state3 = state_with(0);
     {
         let s = state3.sse.as_mut().unwrap();
@@ -368,16 +427,14 @@ fn vex_cross_lane_forms() {
     let outcome = execute::step(&mut state3, &mut mem3, AccessContext::default()).unwrap();
     assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
     let s3 = state3.sse.as_ref().unwrap();
-    // imm 0x21: lo sel = 1 -> src2 hi lane ([4;16]); hi sel = 2 (bit5) -> zero.
-    assert_eq!(s3.xmm[0], [4; 16], "lo from src2 lane 1");
-    assert_eq!(s3.ymm_hi[0], [0; 16], "hi select 2 -> zero lane");
+    assert_eq!(s3.xmm[0], [4; 16], "lo from src2 upper lane (imm[1:0]=1)");
+    assert_eq!(s3.ymm_hi[0], [0; 16], "hi select 2 -> zero");
 
     // VPACKSSWB ymm0, ymm1, ymm2 (66 C5 F5 63 C2)
     let code4 = [0xc5, 0xf5, 0x63, 0xc2];
     let mut state4 = state_with(0);
     {
         let s = state4.sse.as_mut().unwrap();
-        // dst words: lo lane 0..7 = 100,200,...; hi lane = 300...
         for i in 0..8 { s.xmm[1][2*i..2*i+2].copy_from_slice(&((100 + i) as i16).to_le_bytes()); }
         for i in 0..8 { s.ymm_hi[1][2*i..2*i+2].copy_from_slice(&((300 + i) as i16).to_le_bytes()); }
         for i in 0..8 { s.xmm[2][2*i..2*i+2].copy_from_slice(&((1000 + i) as i16).to_le_bytes()); }
@@ -387,7 +444,6 @@ fn vex_cross_lane_forms() {
     let outcome = execute::step(&mut state4, &mut mem4, AccessContext::default()).unwrap();
     assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
     let s4 = state4.sse.as_ref().unwrap();
-    // quarters: dst-lo (clamped to 127), src-lo (127), dst-hi (127), src-hi (127) - all saturate: check layout via distinct small values instead below
     assert_eq!(s4.xmm[0][0], 100);
     assert_eq!(s4.xmm[0][8], 127);
 }

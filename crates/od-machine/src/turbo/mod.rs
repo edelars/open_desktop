@@ -472,6 +472,12 @@ pub(crate) struct TurboCtx {
     /// TURBO_SSE S4: MASKMOVDQU of generated code (`maskmov_helper`): the merged bytes stored
     /// at the implicit `[rdi]` operand.
     pub maskmov_helper: usize, // 384
+    /// TURBO_AVX A6: the upper halves (`GuestFpState::sse.ymm_hi`) when the SSE gate
+    /// is open, 0 otherwise; set by each run beside `xmm`.
+    pub ymm_hi: usize, // 392
+    /// TURBO_AVX A6: 1 when CR4.OSXSAVE is set in the run's state (the VEX templates'
+    /// gate; without it the general step raises #UD and Turbo must exit before).
+    pub osxsave: u64, // 400
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -515,6 +521,8 @@ pub(crate) const CTX_PCMPSTRX_HELPER: u32 = 360;
 pub(crate) const CTX_PCMPSTRX_MEMORY_HELPER: u32 = 368;
 pub(crate) const CTX_X87: u32 = 376;
 pub(crate) const CTX_MASKMOV_HELPER: u32 = 384;
+pub(crate) const CTX_YMM_HI: u32 = 392;
+pub(crate) const CTX_OSXSAVE: u32 = 400;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -550,6 +558,8 @@ const _: () = assert!(
 const _: () = assert!(std::mem::offset_of!(TurboCtx, x87) == CTX_X87 as usize);
 const _: () =
     assert!(std::mem::offset_of!(TurboCtx, maskmov_helper) == CTX_MASKMOV_HELPER as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, ymm_hi) == CTX_YMM_HI as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, osxsave) == CTX_OSXSAVE as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -1525,6 +1535,8 @@ impl TurboEngine {
             pcmpstrx_memory_helper: pcmpstrx_memory_helper as *const () as usize,
             x87: 0,
             maskmov_helper: maskmov_helper as *const () as usize,
+            ymm_hi: 0,
+            osxsave: 0,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -3255,6 +3267,12 @@ impl TurboEngine {
         // TURBO_SSE S4: the x87 register file beside it, under the same gate (the MMX
         // templates exit to the general step when it is closed; the general step decides
         // the #UD/#NM/#MF outcomes, including the pending-exception check of the template).
+        self.ctx.ymm_hi = match env.fp {
+            // SAFETY: as for XMM above.
+            Some(fp) if sse_gate_open(state) => unsafe { (*fp).sse.ymm_hi.as_mut_ptr() as usize },
+            _ => 0,
+        };
+        self.ctx.osxsave = u64::from(state.cr4.is_some_and(|cr4| cr4 & (1 << 18) != 0));
         self.ctx.x87 = match env.fp {
             // SAFETY: as for XMM above.
             Some(fp) if sse_gate_open(state) => unsafe {

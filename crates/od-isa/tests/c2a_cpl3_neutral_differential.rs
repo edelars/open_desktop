@@ -714,10 +714,7 @@ fn every_neutral_variant_is_covered() {
             "VexFpArith",
             "TURBO_AVX A2: the sweep machine has no CR4.OSXSAVE (the set's CR4 keeps it clear), so VEX forms are #UD there; covered by `turbo_avx` tests",
         ),
-        (
-            "VexFpMisc",
-            "TURBO_AVX A2: same OSXSAVE gate as VexFpArith",
-        ),
+        ("VexFpMisc", "TURBO_AVX A2: same OSXSAVE gate as VexFpArith"),
         (
             "VexLogicPermute",
             "TURBO_AVX A3: same OSXSAVE gate; covered by `turbo_avx` tests",

@@ -5,7 +5,7 @@
   `od-machine` (turbo), `od-jit` (NEON 256-битные формы при необходимости)
 - **База:** SSE4.1/SSE4.2 + Turbo SSE S1–S5, S2b, S3 (регистровый файл XMM на блок),
   S4 (MMX/SSE2-int остаток) — см. [TURBO_SSE](TURBO_SSE.md).
-- **Статус:** A0–A4 выполнены (2026-12-09); остались A5 (профили/CPUID/XSAVE) и A6 (Turbo).
+- **Статус:** A0–A4b и ядро A5 выполнены (2026-12-09); A6 (Turbo VEX.128) выполнен; остаток A5 (CPUID/XCR0/XSAVE) — ISSUE-842.
 
 ## Что есть сейчас
 
