@@ -1600,11 +1600,17 @@ fn vex_scalar_merge_xcr0_gate() {
 /// all #UD and must not decode to an executable operation.
 #[test]
 fn vex_cross_invalid_encodings_refused() {
-    let refused: [&[u8]; 4] = [
+    let refused: [&[u8]; 10] = [
         &[0xc4, 0xe3, 0xf5, 0x01, 0xc2, 0x93], // vpermpd with vvvv != 1111b
         &[0xc4, 0xe3, 0x71, 0x06, 0xc2, 0x00], // vperm2f128 at L=0
         &[0xc4, 0xe3, 0xf5, 0x06, 0xc2, 0x00], // vperm2f128 at W=1 (byte3: W=1, L=1 below is fd; f5 has W=1)
         &[0xc5, 0xfd, 0xd7, 0x00],             // vpmovmskb eax, [rax] (memory source)
+        &[0xc5, 0xf5, 0xd7, 0xc2],             // vpmovmskb eax, ymm2 with vvvv != 1111b
+        &[0xc4, 0xe3, 0x75, 0x04, 0xc2, 0x00], // vpermilps imm with vvvv != 1111b
+        &[0xc4, 0xe3, 0x75, 0x05, 0xc2, 0x00], // vpermilpd imm with vvvv != 1111b
+        &[0xc4, 0xe3, 0x75, 0x19, 0xc2, 0x00], // vextractf128 with vvvv != 1111b
+        &[0xc5, 0xfd, 0x18, 0xc2],             // vbroadcastss ymm0, xmm2 with vvvv != 1111b
+        &[0xc4, 0xe2, 0x75, 0x1c, 0xc2],       // vpabsb ymm0, ymm2 with vvvv != 1111b
     ];
     for code in refused {
         assert!(

@@ -14742,8 +14742,26 @@ impl<M: GuestMemory> Fetch<'_, M> {
             } else {
                 0
             };
-            // VPERMPD has no vvvv operand: VEX.vvvv must be 1111b (src1 == 0 here).
-            if kind == VexCrossKind::Permpd && src1 != 0 {
+            // Forms without a vvvv operand (permute-immediates, extract, broadcasts,
+            // unary abs, PMOVMSKB) require the reserved VEX.vvvv = 1111b (src1 == 0
+            // here); anything else is #UD.
+            if matches!(
+                kind,
+                VexCrossKind::PermilpsImm
+                    | VexCrossKind::PermilpdImm
+                    | VexCrossKind::Permpd
+                    | VexCrossKind::Extractf128
+                    | VexCrossKind::Broadcastss
+                    | VexCrossKind::Broadcastsd
+                    | VexCrossKind::Broadcastf128
+                    | VexCrossKind::Broadcastss128
+                    | VexCrossKind::Broadcasti128
+                    | VexCrossKind::Pabsb
+                    | VexCrossKind::Pabsw
+                    | VexCrossKind::Pabsd
+                    | VexCrossKind::Pmovmskb
+            ) && src1 != 0
+            {
                 return Err(unsupported(self.length));
             }
             // VPERM2F128 exists only as VEX.256.W0 (Intel SDM Vol. 2B).
