@@ -3698,5 +3698,3 @@ fn the_code_segment_decision_agrees_with_the_accesses_every_decodable_form_makes
     // The size of the checked set is pinned: a decoder that stops decoding a form must be noticed.
     assert_eq!((reads, writes), (468, 299));
 }
-
-
