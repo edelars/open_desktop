@@ -3696,5 +3696,7 @@ fn the_code_segment_decision_agrees_with_the_accesses_every_decodable_form_makes
         "forms that reached no memory: reads {inconclusive_reads:?}, writes {inconclusive_writes:?}"
     );
     // The size of the checked set is pinned: a decoder that stops decoding a form must be noticed.
-    assert_eq!((reads, writes), (468, 299));
+    // 469 reads since ffb24d5 (Turbo AVX A5 completion added the XRSTOR decode; ISSUE-857 audit
+    // against f4fa05b named exactly that one new read form and no other drift).
+    assert_eq!((reads, writes), (469, 299));
 }
