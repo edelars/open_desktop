@@ -163,6 +163,7 @@ fn user_state() -> LongModeState {
         rip: RIP,
         rflags: 2 | (1 << 9),
         cr0: Some(CR0_BASE),
+        xcr0: None,
         cr4: Some(CR4_BASE),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),

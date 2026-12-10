@@ -251,6 +251,7 @@ fn long_boot_state() -> LongModeState {
         rip: BSP_ENTRY,
         rflags: 2,
         cr0: Some(FIRMWARE_CR0),
+        xcr0: None,
         cr4: Some(FIRMWARE_CR4),
         cr3: Some(STAGE6_SMP_PROBE_PML4_GPA),
         cs_selector: Some(0x10),

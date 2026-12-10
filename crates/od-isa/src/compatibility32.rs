@@ -852,6 +852,7 @@ fn decode_view(
         .unwrap_or(MemorySegment::Compat32Default);
     let compat = |operation: CompatOperation, length: u8| Instruction {
         length,
+        vex: None,
         opcode,
         prefixes,
         operand_size: OperandSize::Dword,
@@ -876,6 +877,7 @@ fn decode_view(
             };
             let register = Register::from_encoding(byte & 7).expect("three-bit register");
             Ok(Instruction {
+                vex: None,
                 length: after_opcode,
                 opcode,
                 prefixes,
@@ -999,6 +1001,7 @@ fn decode_view(
                 register => register,
             };
             Ok(Instruction {
+                vex: None,
                 length: fetch.length,
                 opcode,
                 prefixes,
@@ -1015,6 +1018,7 @@ fn decode_view(
         // spellings of FSTENV and FSAVE at `[RAX]`, a narrow 64-bit form that has no 32-bit meaning here.
         // The instruction after the `9B` is decoded by its own (general) decode.
         0x9b if plain => Ok(Instruction {
+            vex: None,
             length: after_opcode,
             opcode,
             prefixes,
@@ -1128,6 +1132,7 @@ fn decode_view(
             let offset = fetch.immediate(OperandSize::Dword)? as u32;
             let selector = fetch.immediate(OperandSize::Word)? as u16;
             Ok(Instruction {
+                vex: None,
                 length: fetch.length,
                 opcode,
                 prefixes,

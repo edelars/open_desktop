@@ -157,6 +157,7 @@ fn initial_state(setup: &Setup) -> LongModeState {
         rip: CODE,
         rflags: setup.rflags,
         cr0: Some(setup.cr0),
+        xcr0: None,
         cr4: Some(setup.cr4),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),
@@ -198,6 +199,7 @@ fn run_set(code: &[u8], setup: &Setup, member: bool) -> Out {
         x87: setup.x87.clone(),
         sse: SseState {
             xmm: setup.xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         },
     });
@@ -246,6 +248,7 @@ fn run_bare(code: &[u8], setup: &Setup, ring3: bool) -> Out {
     state.cr4 = None;
     state.sse = Some(SseState {
         xmm: setup.xmm,
+        ymm_hi: [[0; 16]; 16],
         mxcsr: 0x1f80,
     });
     state.x87 = Some(setup.x87.clone());
@@ -1005,6 +1008,7 @@ fn one_program_of_the_six_forms_runs_in_the_set() {
         x87: s.x87.clone(),
         sse: SseState {
             xmm: s.xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         },
     });
@@ -1090,6 +1094,7 @@ fn maskmovdqu_over_failing_read(error: MemoryError, mask: [u8; 16]) -> (Res, usi
     state.cr4 = None;
     state.sse = Some(SseState {
         xmm: s.xmm,
+        ymm_hi: [[0; 16]; 16],
         mxcsr: 0x1f80,
     });
     state.x87 = Some(s.x87.clone());

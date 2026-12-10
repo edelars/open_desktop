@@ -710,6 +710,7 @@ mod tests {
                 state: LongModeState {
                     gpr,
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     rip,
                     rflags: 0x2 | 1 << 10 | 1 << 0 | if if_set { IF_BIT } else { 0 },

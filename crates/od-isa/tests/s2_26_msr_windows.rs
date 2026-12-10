@@ -146,6 +146,7 @@ fn board_state() -> LongModeState {
         rip: RIP,
         rflags: 2 | (1 << 9),
         cr0: Some(CR0_BASE),
+        xcr0: None,
         cr4: Some(CR4_BASE),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),
@@ -1608,7 +1609,7 @@ fn slice_t_every_r1_condition_is_undeclared_by_the_windows_cpuid() {
     let profile = CpuidProfile::OdX8664V2Windows;
     let max_basic = profile.query(0, 0).eax;
     let max_extended = profile.query(0x8000_0000, 0).eax;
-    assert_eq!(max_basic, 6);
+    assert_eq!(max_basic, 0xd); // TURBO_AVX A5: leaf 0Dh (XSAVE) is the maximum basic leaf
     let mut alternatives = 0;
     for (index, condition) in WINDOWS_MSR_ABSENT_BY_CPUID {
         assert!(!condition.is_empty(), "{index:#x}: an empty condition");

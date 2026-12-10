@@ -117774,6 +117774,7 @@ pub(crate) mod tests {
             rip: STORE_RIP,
             cr0: Some(CR0),
             cr3: Some(CR3),
+            xcr0: None,
             cr4: Some(CR4),
             ..Default::default()
         };
@@ -117830,6 +117831,7 @@ pub(crate) mod tests {
             rip: STORE_RIP,
             cr0: Some(CR0),
             cr3: Some(CR3),
+            xcr0: None,
             cr4: Some(CR4),
             ..Default::default()
         };
@@ -118598,6 +118600,7 @@ pub(crate) mod tests {
             rip: 0x0040_3100,
             cr0: Some(S4_16G_CR0),
             cr3: Some(S4_16G_CR3),
+            xcr0: None,
             cr4: Some(S4_16G_CR4),
             ..Default::default()
         };
@@ -118961,6 +118964,7 @@ pub(crate) mod tests {
             rip: INVLPG_RIP,
             cr0: Some(CR0),
             cr3: Some(CR3),
+            xcr0: None,
             cr4: Some(CR4),
             activity: Some(od_isa::state::CpuActivity::Running),
             sti_shadow: Some(od_isa::state::StiShadow::Clear),
@@ -119013,6 +119017,7 @@ pub(crate) mod tests {
             rip: INVLPG_RIP,
             cr0: Some(CR0),
             cr3: Some(CR3),
+            xcr0: None,
             cr4: Some(CR4),
             activity: Some(od_isa::state::CpuActivity::Running),
             sti_shadow: Some(od_isa::state::StiShadow::Clear),
@@ -119226,6 +119231,7 @@ pub(crate) mod tests {
                 rip,
                 cr0: Some(cr0),
                 cr3: Some(cr3),
+                xcr0: None,
                 cr4: Some(CR4),
                 activity: Some(od_isa::state::CpuActivity::Running),
                 sti_shadow: Some(od_isa::state::StiShadow::Clear),
@@ -119238,6 +119244,7 @@ pub(crate) mod tests {
                 rip,
                 cr0: Some(cr0),
                 cr3,
+                xcr0: None,
                 cr4: Some(CR4),
                 ..Default::default()
             }
@@ -119842,6 +119849,7 @@ pub(crate) mod tests {
             rip: STORE_RIP,
             cr0: Some(CR0),
             cr3: Some(CR3),
+            xcr0: None,
             cr4: Some(CR4),
             ..Default::default()
         };
@@ -120520,6 +120528,7 @@ pub(crate) mod tests {
             rflags: 0x202,
             cr0: Some(S4_16G_CR0),
             cr3: Some(S4_16G_CR3),
+            xcr0: None,
             cr4: Some(S4_16G_CR4),
             cs_selector: Some(0x08),
             cs_cache: Some(od_isa::state::CodeSegmentDescriptorCache {
@@ -120675,6 +120684,7 @@ pub(crate) mod tests {
         let mut state = od_isa::LongModeState {
             rip,
             cr0: Some(S4_16G_CR0),
+            xcr0: None,
             cr4: Some(S4_16G_CR4),
             ..Default::default()
         };

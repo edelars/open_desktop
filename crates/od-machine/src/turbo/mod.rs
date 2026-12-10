@@ -460,6 +460,27 @@ pub(crate) struct TurboCtx {
     pub cr3_value: u64, // 336
     pub cr2_reads: u64, // 344
     pub cr2_value: u64, // 352
+    /// TURBO_SSE S5: PCMPISTRM/PCMPESTRI/PCMPESTRM of generated code (`pcmpstrx_helper`), both
+    /// operands in XMM; `kind` selects the form (0/1/2), `rex_w` the explicit-length width.
+    pub pcmpstrx_helper: usize, // 360
+    /// TURBO_SSE S5: the same three forms with a 16-byte memory operand (`pcmpstrx_memory_helper`).
+    pub pcmpstrx_memory_helper: usize, // 368
+    /// TURBO_SSE S4: the x87 register file of the FP member (`GuestFpState::x87`) when the MMX
+    /// templates may run (the member is there and the SSE gate is open), 0 otherwise; set by
+    /// each run. MMX registers are its low quadwords (see `X87State::mmx_register`).
+    pub x87: usize, // 376
+    /// TURBO_SSE S4: MASKMOVDQU of generated code (`maskmov_helper`): the merged bytes stored
+    /// at the implicit `[rdi]` operand.
+    pub maskmov_helper: usize, // 384
+    /// TURBO_AVX A6: the upper halves (`GuestFpState::sse.ymm_hi`) when the SSE gate
+    /// is open, 0 otherwise; set by each run beside `xmm`.
+    pub ymm_hi: usize, // 392
+    /// TURBO_AVX A6: 1 when CR4.OSXSAVE is set in the run's state (the VEX templates'
+    /// gate; without it the general step raises #UD and Turbo must exit before).
+    pub osxsave: u64, // 400
+    /// TURBO_AVX A5 completion: bit 2 (YMM) of the modelled XCR0, permissive
+    /// (1) when XCR0 is unmodelled — mirrors the interpreter's 256-bit gate.
+    pub xcr0_yumm: u64, // 408
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -499,6 +520,13 @@ pub(crate) const CTX_CR3_READS: u32 = 328;
 pub(crate) const CTX_CR3_VALUE: u32 = 336;
 pub(crate) const CTX_CR2_READS: u32 = 344;
 pub(crate) const CTX_CR2_VALUE: u32 = 352;
+pub(crate) const CTX_PCMPSTRX_HELPER: u32 = 360;
+pub(crate) const CTX_PCMPSTRX_MEMORY_HELPER: u32 = 368;
+pub(crate) const CTX_X87: u32 = 376;
+pub(crate) const CTX_MASKMOV_HELPER: u32 = 384;
+pub(crate) const CTX_YMM_HI: u32 = 392;
+pub(crate) const CTX_OSXSAVE: u32 = 400;
+pub(crate) const CTX_XCR0_YUMM: u32 = 408;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -526,6 +554,17 @@ const _: () =
 const _: () = assert!(
     std::mem::offset_of!(TurboCtx, pcmpistri_memory_helper) == CTX_PCMPISTRI_MEMORY_HELPER as usize
 );
+const _: () =
+    assert!(std::mem::offset_of!(TurboCtx, pcmpstrx_helper) == CTX_PCMPSTRX_HELPER as usize);
+const _: () = assert!(
+    std::mem::offset_of!(TurboCtx, pcmpstrx_memory_helper) == CTX_PCMPSTRX_MEMORY_HELPER as usize
+);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, x87) == CTX_X87 as usize);
+const _: () =
+    assert!(std::mem::offset_of!(TurboCtx, maskmov_helper) == CTX_MASKMOV_HELPER as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, ymm_hi) == CTX_YMM_HI as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, osxsave) == CTX_OSXSAVE as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, xcr0_yumm) == CTX_XCR0_YUMM as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -1497,6 +1536,13 @@ impl TurboEngine {
             cr3_value: 0,
             cr2_reads: 0,
             cr2_value: 0,
+            pcmpstrx_helper: pcmpstrx_helper as *const () as usize,
+            pcmpstrx_memory_helper: pcmpstrx_memory_helper as *const () as usize,
+            x87: 0,
+            maskmov_helper: maskmov_helper as *const () as usize,
+            ymm_hi: 0,
+            osxsave: 0,
+            xcr0_yumm: 1,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -3222,6 +3268,23 @@ impl TurboEngine {
         self.ctx.xmm = match env.fp {
             // SAFETY: the cell of the set's FP member, alive and not borrowed for the run.
             Some(fp) if sse_gate_open(state) => unsafe { (*fp).sse.xmm.as_mut_ptr() as usize },
+            _ => 0,
+        };
+        // TURBO_SSE S4: the x87 register file beside it, under the same gate (the MMX
+        // templates exit to the general step when it is closed; the general step decides
+        // the #UD/#NM/#MF outcomes, including the pending-exception check of the template).
+        self.ctx.ymm_hi = match env.fp {
+            // SAFETY: as for XMM above.
+            Some(fp) if sse_gate_open(state) => unsafe { (*fp).sse.ymm_hi.as_mut_ptr() as usize },
+            _ => 0,
+        };
+        self.ctx.osxsave = u64::from(state.cr4.is_some_and(|cr4| cr4 & (1 << 18) != 0));
+        self.ctx.xcr0_yumm = u64::from(state.xcr0.is_none_or(|xcr0| xcr0 & 0b100 != 0));
+        self.ctx.x87 = match env.fp {
+            // SAFETY: as for XMM above.
+            Some(fp) if sse_gate_open(state) => unsafe {
+                std::ptr::addr_of_mut!((*fp).x87) as usize
+            },
             _ => 0,
         };
         // SAFETY: the FP cell is alive and exclusively available to this run, as for XMM above.
@@ -6068,6 +6131,229 @@ fn pcmpistri_result(
     ctx.pf = 1;
     ctx.af = 0;
     ctx.defined = od_isa::ARITHMETIC_FLAGS;
+}
+
+/// TURBO_SSE S5: PCMPISTRM (kind 0), PCMPESTRI (kind 1) and PCMPESTRM (kind 2) of generated
+/// code with both operands in XMM registers, through [`pcmpstrx_result`]. Status 1: no XMM
+/// state, so the general step runs the instruction.
+unsafe extern "C" fn pcmpstrx_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    xmm: u64,
+    src: u64,
+    immediate: u64,
+    kind: u64,
+    rex_w: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    let state = unsafe { &mut *state };
+    if ctx.xmm == 0 {
+        return 1;
+    }
+    // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+    let registers = ctx.xmm as *const [u8; 16];
+    let first = unsafe { *registers.add(xmm as usize) };
+    let second = unsafe { *registers.add(src as usize) };
+    pcmpstrx_result(ctx, state, first, second, immediate as u8, kind, rex_w != 0);
+    0
+}
+
+/// TURBO_SSE S5: the same three forms with the second operand in memory (16 bytes at the linear
+/// `address`, no alignment requirement, as [`pcmpistri_memory_helper`]). Status 1: the general
+/// step runs the instruction.
+unsafe extern "C" fn pcmpstrx_memory_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    xmm: u64,
+    address: u64,
+    immediate: u64,
+    kind: u64,
+    rex_w: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    if ctx.xmm == 0 {
+        return 1;
+    }
+    // SAFETY: the run's environment, as in `mem_helper`.
+    let env = unsafe { &mut *ctx.env };
+    let engine = unsafe { &mut *env.engine };
+    let Some(operand) = read128(engine, env, address) else {
+        return 1;
+    };
+    let state = unsafe { &mut *state };
+    // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+    let registers = ctx.xmm as *const [u8; 16];
+    let first = unsafe { *registers.add(xmm as usize) };
+    pcmpstrx_result(
+        ctx,
+        state,
+        first,
+        operand,
+        immediate as u8,
+        kind,
+        rex_w != 0,
+    );
+    0
+}
+
+/// The computation of PCMPISTRM/PCMPESTRI/PCMPESTRM (`kind` 0/1/2) on `first` and `second` and
+/// its effect on the state: the index to ECX (kind 1) or the mask to XMM0 (kinds 0 and 2), and
+/// the flags exactly as [`pcmpistri_result`]. The explicit lengths come from EAX/EDX, signed
+/// 32-bit without REX.W and 64-bit with it (the general step's reading in `step_sse41`).
+fn pcmpstrx_result(
+    ctx: &mut TurboCtx,
+    state: &mut LongModeState,
+    first: [u8; 16],
+    second: [u8; 16],
+    immediate: u8,
+    kind: u64,
+    rex_w: bool,
+) {
+    let lengths = if kind == 0 {
+        None
+    } else {
+        let length = |register: od_isa::Register| {
+            let value = state.gpr[register as usize];
+            if rex_w {
+                value as i64
+            } else {
+                i64::from(value as u32 as i32)
+            }
+        };
+        Some((length(od_isa::Register::Rax), length(od_isa::Register::Rdx)))
+    };
+    let (index, mask, flags) =
+        od_isa::execute::pcmp_string_result(first, second, immediate, lengths);
+    if kind == 1 {
+        state.gpr[od_isa::Register::Rcx as usize] = u64::from(index);
+    } else {
+        // SAFETY: `ctx.xmm` is the XMM array of the run's FP member; XMM0 is within it.
+        let registers = ctx.xmm as *mut [u8; 16];
+        unsafe { *registers = mask };
+    }
+    ctx.cmp_a = (u64::from(flags & SF != 0) << 31)
+        | (u64::from(flags & ZF != 0) << 30)
+        | (u64::from(flags & CF == 0) << 29)
+        | (u64::from(flags & OF != 0) << 28);
+    ctx.pf = 1;
+    ctx.af = 0;
+    ctx.defined = od_isa::ARITHMETIC_FLAGS;
+}
+
+/// TURBO_SSE S4: one 16-byte store at `address` that does not cross a page: the write walk
+/// and region validated by [`lanes`], the watched/code checks of [`cross128`]'s write path,
+/// then the bytes. `false`: the general step runs the instruction (nothing written yet, or
+/// the idempotent store failed after the preflight and is repeated whole there).
+fn write16(engine: &mut TurboEngine, env: &mut RunEnv<'_>, address: u64, bytes: &[u8; 16]) -> bool {
+    if env
+        .native_stop
+        .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+    {
+        return false;
+    }
+    let Some((walks, lengths)) = lanes(engine, env, address, true) else {
+        return false;
+    };
+    let [Some(walk), _] = walks else {
+        return false;
+    };
+    let physical = walk.physical;
+    let page = physical >> 12;
+    if engine.pt_frames.contains_key(&page)
+        || engine.overlaps_code(page, physical & 0xfff, lengths[0] as u64)
+        || env
+            .ram
+            .code_watch_any(GuestPhysicalAddress::new(page << 12))
+        || walk
+            .tables
+            .iter()
+            .flatten()
+            .any(|table| table.get() >> 12 == page)
+    {
+        engine.stats.tlb_fallbacks += 1;
+        engine.refuse(Refusal::Watched, address);
+        return false;
+    }
+    let Ok(generation) = env
+        .ram
+        .code_page_generation(GuestPhysicalAddress::new(physical))
+    else {
+        engine.stats.tlb_fallbacks += 1;
+        engine.refuse(Refusal::NotRam, physical);
+        return false;
+    };
+    if generation.checked_add(16).is_none() {
+        engine.stats.tlb_fallbacks += 1;
+        engine.refuse(Refusal::Walk, address);
+        return false;
+    }
+    if !apply_ad(&walk, true) {
+        engine.stats.tlb_fallbacks += 1;
+        engine.refuse(Refusal::Walk, address);
+        return false;
+    }
+    #[cfg(not(feature = "turbo-weak-order"))]
+    if engine.memory_order == MemoryOrder::Tso {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    }
+    if env
+        .ram
+        .store_bytes(GuestPhysicalAddress::new(physical), bytes, &mut |_| {})
+        .is_err()
+    {
+        engine.stats.tlb_fallbacks += 1;
+        engine.refuse(Refusal::Walk, physical);
+        return false;
+    }
+    engine.fill_fast(env, address, &walk, true);
+    true
+}
+
+/// TURBO_SSE S4: MASKMOVDQU of generated code: the bytes of XMM `data` whose byte of XMM
+/// `mask` has its most significant bit set, stored at the linear `address` (the implicit
+/// DS:DI operand; no alignment rule) through [`cross128`]'s write path (both spans checked
+/// before any store). Status 0: retired; 1: the general step runs the instruction.
+unsafe extern "C" fn maskmov_helper(
+    ctx: *mut TurboCtx,
+    _state: *mut LongModeState,
+    data: u64,
+    mask: u64,
+    address: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    if ctx.xmm == 0 {
+        return 1;
+    }
+    // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+    let registers = ctx.xmm as *const [u8; 16];
+    let bytes = unsafe { *registers.add(data as usize) };
+    let signs = unsafe { *registers.add(mask as usize) };
+    // SAFETY: the run's environment, as in `mem_helper`.
+    let env = unsafe { &mut *ctx.env };
+    let engine = unsafe { &mut *env.engine };
+    // The general step's shape (`step_sse2_maskmov`): the current bytes are read first
+    // (any byte faulting refuses here and the general step reports it as the write), the
+    // selected lanes overwritten, then the merged sixteen written once — unselected
+    // positions keep the memory contents, they are not zeroed.
+    let Some(mut merged) = read128(engine, env, address) else {
+        return 1;
+    };
+    for i in 0..16 {
+        if signs[i] & 0x80 != 0 {
+            merged[i] = bytes[i];
+        }
+    }
+    // A crossing store goes through `cross128` (its two-span write path); a same-page one
+    // through `write16` (`cross128`'s write path needs both spans walked).
+    let ok = if (address & 0xfff) + 16 > 0x1000 {
+        cross128(engine, env, address, true, &mut merged)
+    } else {
+        write16(engine, env, address, &merged)
+    };
+    if ok { 0 } else { 1 }
 }
 
 fn width_mask(size: u64) -> u64 {

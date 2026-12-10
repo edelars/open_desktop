@@ -707,6 +707,7 @@ fn state_of(model: &ProtectedCpu) -> od_isa::LongModeState {
         rflags: u64::from(model.eflags),
         cr0: Some(u64::from(model.cr0)),
         cr3: None,
+        xcr0: None,
         cr4: Some(u64::from(model.cr4)),
         ..Default::default()
     };

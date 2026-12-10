@@ -670,6 +670,7 @@ mod tests {
             rip: CODE,
             cr0: Some(CR0),
             cr3: Some(ROOT),
+            xcr0: None,
             cr4: Some(CR4),
             gpr: {
                 let mut gpr = [0; 16];

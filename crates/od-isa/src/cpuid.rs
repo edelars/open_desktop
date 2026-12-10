@@ -132,11 +132,21 @@ const NEUTRAL_EXT1_EDX: u32 = 0x2010_0800;
 /// 0). Layout from the Intel SDM (Vol. 1, "Leaf 01H Version and Features Returned in EAX").
 const WINDOWS_LEAF1_EAX: u32 = 0x0009_06C0;
 /// CPUID.01H:ECX of the Windows profile: SSE3 [0] (S2-54), SSSE3 [9] (S2-54), CMPXCHG16B [13]
-/// (S2-51), SSE4_1 [19] (S2-55), SSE4_2 [20] (S2-56) and POPCNT [23] (S2-56); bit numbers from the
-/// Intel SDM (Vol. 1, "Leaf 01H Version and Features Returned in ECX"). Not declared: MONITOR [3],
-/// VMX [5], AES [25], XSAVE [26], OSXSAVE [27], AVX [28], the hypervisor bit [31] and every other
-/// bit (ADR-0013, decisions 3 and 4).
-const WINDOWS_LEAF1_ECX: u32 = (1 << 0) | (1 << 9) | (1 << 13) | (1 << 19) | (1 << 20) | (1 << 23);
+/// (S2-51), SSE4_1 [19] (S2-55), SSE4_2 [20] (S2-56), POPCNT [23] (S2-56) and, since TURBO_AVX
+/// A5, XSAVE [26], OSXSAVE [27] and AVX [28] (the interpreter executes the VEX forms and
+/// XSAVE/XRSTOR/XGETBV; XCR0 itself is not writable by guests in this model). Bit numbers
+/// from the Intel SDM (Vol. 1, "Leaf 01H Version and Features Returned in ECX"). Not declared:
+/// MONITOR [3], VMX [5], AES [25], the hypervisor bit [31] and every other bit (ADR-0013,
+/// decisions 3 and 4).
+const WINDOWS_LEAF1_ECX: u32 = (1 << 0)
+    | (1 << 9)
+    | (1 << 13)
+    | (1 << 19)
+    | (1 << 20)
+    | (1 << 23)
+    | (1 << 26)
+    | (1 << 27)
+    | (1 << 28);
 /// CPUID.01H:EDX of the Windows profile: the bits of the full target table `0x0781A379` (FPU [0],
 /// PSE [3], TSC [4], MSR [5], PAE [6], CX8 [8], APIC [9], PGE [13], CMOV [15], PAT [16], MMX [23],
 /// FXSR [24], SSE [25], SSE2 [26]; bit numbers from the Intel SDM rev. 093, Vol. 1, Table 21-10).
@@ -219,7 +229,13 @@ const fn windows_brand_leaf(part: usize) -> CpuidResult {
 /// it was 1. Leaves 2..=5 become valid with it and are defined below. The leaves above it (7,
 /// 0xB, 0xD, 0x15, ...) stay four zeros, which is not the SDM's "data for the highest basic
 /// information leaf" (Vol. 1, 21.1.3): see [`windows_query`].
-const WINDOWS_MAX_BASIC_LEAF: u32 = 6;
+/// TURBO_AVX A5: raised to 0xD for leaf 0xD (XSAVE state features): subleaf 0 reports
+/// XCR0[0..2] support (x87|SSE|YMM = 7), the 832-byte save area (512 FXSAVE + 64 header
+/// + 256 YMM-upper) and the 576-byte area for XCR0=0; subleaf 1 declares no XSAVEOPT/
+/// XSAVEC/XGETBV-ECX1/XSS features (EAX=0, none implemented) with EBX the full area size;
+/// subleaf 2 describes the YMM-upper component (size 256 at offset 576, matching the
+/// executor layout); higher subleaves zero.
+const WINDOWS_MAX_BASIC_LEAF: u32 = 0xd;
 /// CPUID.02H of the Windows profile (S7-32 slice O; SDM Vol. 1 Table 21-11 and Table 21-12):
 /// EAX[7:0] is the reserved value 01H, EAX[15:8] is descriptor FFH ("CPUID leaf 2 does not report
 /// cache descriptor information, use CPUID leaf 4 to query cache parameters"); every other byte
@@ -336,6 +352,32 @@ const fn windows_query(leaf: u32, subleaf: u32) -> CpuidResult {
             ebx: 0,
             ecx: WINDOWS_EXT1_ECX,
             edx: WINDOWS_EXT1_EDX,
+        },
+        0xd => match subleaf {
+            0 => CpuidResult {
+                eax: 7,
+                ebx: 832,
+                ecx: 576,
+                edx: 0,
+            },
+            1 => CpuidResult {
+                eax: 0,
+                ebx: 832,
+                ecx: 0,
+                edx: 0,
+            },
+            2 => CpuidResult {
+                eax: 256,
+                ebx: 576,
+                ecx: 0,
+                edx: 0,
+            },
+            _ => CpuidResult {
+                eax: 0,
+                ebx: 0,
+                ecx: 0,
+                edx: 0,
+            },
         },
         0x8000_0002 => windows_brand_leaf(0),
         0x8000_0003 => windows_brand_leaf(1),
@@ -1126,8 +1168,8 @@ mod tests {
         let p = CpuidProfile::OdX8664V2Windows;
         let leaf0 = p.query(0, 0);
         assert_eq!(
-            leaf0.eax, 6,
-            "maximum basic leaf (S7-32 slice O; 1 before it)"
+            leaf0.eax, 0xd,
+            "maximum basic leaf (S7-32 slice O: 6; TURBO_AVX A5: 0xd for leaf 0xD)"
         );
         assert_eq!(leaf0.ebx, 0x756E_6547, "ASCII Genu");
         assert_eq!(leaf0.edx, 0x4965_6E69, "ASCII ineI");
@@ -1138,9 +1180,16 @@ mod tests {
         assert_eq!(leaf1.ebx, 0x0000_0800);
         assert_eq!(
             leaf1.ecx,
-            0x1 + 0x200 + 0x2000 + 0x8_0000 + 0x10_0000 + 0x80_0000
+            0x1 + 0x200
+                + 0x2000
+                + 0x8_0000
+                + 0x10_0000
+                + 0x80_0000
+                + 0x400_0000
+                + 0x800_0000
+                + 0x1000_0000
         );
-        assert_eq!(leaf1.ecx, 0x0098_2201);
+        assert_eq!(leaf1.ecx, 0x1c98_2201);
         // FPU 0, DE 2, PSE 3, TSC 4, MSR 5, PAE 6, MCE 7, CX8 8, APIC 9, MTRR 12, PGE 13, MCA 14,
         // CMOV 15, PAT 16, CLFSH 19, MMX 23, FXSR 24, SSE 25, SSE2 26, by hand from the Intel SDM.
         assert_eq!(
@@ -1229,9 +1278,7 @@ mod tests {
             (21, "x2APIC"),
             (24, "TSC-deadline"),
             (25, "AES"),
-            (26, "XSAVE"),
-            (27, "OSXSAVE"),
-            (28, "AVX"),
+            // TURBO_AVX A5 deliberately declares 26/27/28 below (removed from the forbidden set).
             (31, "hypervisor"),
         ] {
             assert_eq!(ecx & (1 << bit), 0, "{name}");
@@ -1253,7 +1300,6 @@ mod tests {
             5,
             7,
             0xB,
-            0x0D,
             0x1F,
             0x8000_0005,
             0x8000_0006,

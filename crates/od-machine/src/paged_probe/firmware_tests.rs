@@ -91,6 +91,7 @@ fn fixture(code: &[u8]) -> (LongModeState, MachineBus) {
         rflags: 2,
         cr0: Some(0x8001_0033),
         cr3: Some(ROOT),
+        xcr0: None,
         cr4: Some(0x620),
         cs_selector: Some(8),
         cs_cache: Some(CodeSegmentDescriptorCache {

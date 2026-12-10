@@ -168,6 +168,7 @@ fn initial_state(case: &Case) -> LongModeState {
         rip: CODE,
         rflags: 2 | (1 << 9) | 0x85,
         cr0: Some(case.cr0),
+        xcr0: None,
         cr4: Some(case.cr4),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),
@@ -202,6 +203,7 @@ fn bare_program(code: &[u8], case: &Case, controls: bool, count: u64) -> Observe
     let mut state = initial_state(case);
     state.sse = Some(SseState {
         xmm: case.xmm,
+        ymm_hi: [[0; 16]; 16],
         mxcsr: case.mxcsr,
     });
     state.x87 = Some(X87State::fixture_seed());
@@ -268,6 +270,7 @@ fn cell_for(case: &Case) -> RefCell<GuestFpState> {
         x87,
         sse: SseState {
             xmm: case.xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: case.mxcsr,
         },
     })

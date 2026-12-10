@@ -118,6 +118,7 @@ fn cpu(rip: u64) -> LongModeState {
     LongModeState {
         rip,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         ..LongModeState::default()
     }

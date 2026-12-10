@@ -302,6 +302,7 @@ pub fn load_stage4_cpl3_syscall_probe(
         rflags: 0x202,
         cr0: Some(CR0),
         cr3: Some(STAGE4_FLAT_PROBE_CR3),
+        xcr0: None,
         cr4: Some(CR4),
         cs_selector: Some(0x23),
         cs_cache: Some(CodeSegmentDescriptorCache {

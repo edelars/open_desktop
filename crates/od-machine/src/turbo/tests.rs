@@ -568,6 +568,7 @@ impl Machine {
             rip: CODE,
             rflags: 2,
             cr0: Some(CR0),
+            xcr0: None,
             cr4: Some(CR4),
             cr3: Some(PML4_A),
             cs_selector: Some(0x08),
@@ -745,7 +746,8 @@ impl Machine {
             }
         }
         self.fp = Some(fp);
-        self.state.cr4 = self.state.cr4.map(|cr4| cr4 | CR4_OSFXSR);
+        // TURBO_AVX A6: OSXSAVE set so VEX forms run in both paths of the harness.
+        self.state.cr4 = self.state.cr4.map(|cr4| cr4 | CR4_OSFXSR | (1 << 18));
     }
 
     fn code(&mut self, address: u64, bytes: &[u8]) {
@@ -1239,8 +1241,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            (224, 0xad5e_f145_5739_2596),
-            (220, 0xfdf7_e99e_e94c_4ac1),
+            (224, 0xe8f7_6744_b279_c16d),
+            (220, 0xb5ed_9b88_f643_72fa),
         ),
         (
             "sse",
@@ -1251,8 +1253,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             true,
-            (284, 0x22d7_0f50_6a87_2989),
-            (276, 0x9e44_88ad_f2db_8416),
+            (284, 0xd3e0_fb71_1552_900e),
+            (276, 0xce1f_4046_8ca6_1339),
         ),
         (
             "locked",
@@ -1264,15 +1266,15 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            (228, 0xa72d_53b7_f387_bf52),
-            (224, 0xbc73_0051_9969_2885),
+            (228, 0x5aff_660a_dcbf_1211),
+            (224, 0x2264_e42c_4317_5eda),
         ),
         (
             "branch",
             &[0xb9, 0x02, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xf4],
             false,
-            (132, 0x0611_d020_93d7_8492),
-            (132, 0xed16_4a3f_8212_eccf),
+            (132, 0xe7cf_8720_90c5_ff49),
+            (132, 0x14d2_3dff_a5c7_d6e8),
         ),
     ];
     let mut actual = Vec::new();
@@ -2511,6 +2513,133 @@ impl Asm {
             }
             Rm::Sib(base, index, scale, disp) => {
                 assert_ne!(index, RSP, "RSP is no index");
+                let (mode, bytes) = disp_mode(disp, base);
+                out.push(mode << 6 | reg3 | 4);
+                out.push(scale << 6 | (index & 7) << 3 | (base & 7));
+                out.extend(bytes);
+            }
+            Rm::Abs(disp) => {
+                out.push(reg3 | 4);
+                out.push(0x25);
+                out.extend(disp.to_le_bytes());
+            }
+            Rm::Rip(target) => {
+                out.push(reg3 | 5);
+                let end = self.pc() + out.len() as u64 + 4 + imm.len() as u64;
+                out.extend((target.wrapping_sub(end) as i32).to_le_bytes());
+            }
+        }
+        out.extend_from_slice(imm);
+        self.bytes.extend(out);
+    }
+
+    /// TURBO_AVX A1/A6: a 2-byte VEX form (`C5`, map 0F, W=0): `pp` from the legacy
+    /// prefix set (none=0, 66=1, F3=2, F2=3), `src1` the vvvv register, `l` 256-bit.
+    /// Bytes match `enc`'s ModRM/SIB/displacement encoding for `rm`.
+    fn enc_vex(
+        &mut self,
+        pp_prefix: &[u8],
+        l256: bool,
+        opcode: u8,
+        reg: u8,
+        src1: u8,
+        rm: Rm,
+        imm: &[u8],
+    ) {
+        let pp: u8 = match pp_prefix {
+            [] => 0,
+            [0x66] => 1,
+            [0xf3] => 2,
+            [0xf2] => 3,
+            _ => panic!("enc_vex pp"),
+        };
+        let (b, x) = match rm {
+            Rm::R(r) | Rm::M(r, _) => (r >> 3, 0),
+            Rm::Sib(base, index, _, _) => (base >> 3, index >> 3),
+            Rm::Abs(_) | Rm::Rip(_) => (0, 0),
+        };
+        let re = if reg >= 8 { 0 } else { 0x80 };
+        let mut out = vec![0xc5, re | ((!src1 & 0xf) << 3) | (u8::from(l256) << 2) | pp];
+        out.push(opcode);
+        let reg3 = (reg & 7) << 3;
+        match rm {
+            Rm::R(r) => out.push(0xC0 | reg3 | (r & 7)),
+            Rm::M(base, disp) => {
+                let _ = x;
+                let (mode, bytes) = disp_mode(disp, base);
+                out.push(mode << 6 | reg3 | if base & 7 == 4 { 4 } else { base & 7 });
+                if base & 7 == 4 {
+                    out.push(0x24);
+                }
+                out.extend(bytes);
+            }
+            Rm::Sib(base, index, scale, disp) => {
+                let (mode, bytes) = disp_mode(disp, base);
+                out.push(mode << 6 | reg3 | 4);
+                out.push(scale << 6 | (index & 7) << 3 | (base & 7));
+                out.extend(bytes);
+            }
+            Rm::Abs(disp) => {
+                out.push(reg3 | 4);
+                out.push(0x25);
+                out.extend(disp.to_le_bytes());
+            }
+            Rm::Rip(target) => {
+                out.push(reg3 | 5);
+                let end = self.pc() + out.len() as u64 + 4 + imm.len() as u64;
+                out.extend((target.wrapping_sub(end) as i32).to_le_bytes());
+            }
+        }
+        out.extend_from_slice(imm);
+        self.bytes.extend(out);
+    }
+
+    /// Like [`Self::enc_vex`] but the three-byte C4 form (map 2, 0F38; W=0):
+    /// VPABS* and the other 0F38 VEX forms have no two-byte encoding.
+    #[allow(clippy::too_many_arguments)]
+    fn enc_vex38(
+        &mut self,
+        pp_prefix: &[u8],
+        l256: bool,
+        opcode: u8,
+        reg: u8,
+        src1: u8,
+        rm: Rm,
+        imm: &[u8],
+    ) {
+        let pp: u8 = match pp_prefix {
+            [] => 0,
+            [0x66] => 1,
+            [0xf3] => 2,
+            [0xf2] => 3,
+            _ => panic!("enc_vex38 pp"),
+        };
+        let (b, x) = match rm {
+            Rm::R(r) | Rm::M(r, _) => (r >> 3, 0),
+            Rm::Sib(base, index, _, _) => (base >> 3, index >> 3),
+            Rm::Abs(_) | Rm::Rip(_) => (0, 0),
+        };
+        let re = if reg >= 8 { 0 } else { 0x80 };
+        let xe = if x == 0 { 0x40 } else { 0 };
+        let be = if b == 0 { 0x20 } else { 0 };
+        let mut out = vec![
+            0xc4,
+            re | xe | be | 2,
+            ((!src1 & 0xf) << 3) | (u8::from(l256) << 2) | pp,
+        ];
+        out.push(opcode);
+        let reg3 = (reg & 7) << 3;
+        match rm {
+            Rm::R(r) => out.push(0xC0 | reg3 | (r & 7)),
+            Rm::M(base, disp) => {
+                let (mode, bytes) = disp_mode(disp, base);
+                out.push(mode << 6 | reg3 | if base & 7 == 4 { 4 } else { base & 7 });
+                if base & 7 == 4 {
+                    out.push(0x24);
+                }
+                out.extend(bytes);
+            }
+            Rm::Sib(base, index, scale, disp) => {
                 let (mode, bytes) = disp_mode(disp, base);
                 out.push(mode << 6 | reg3 | 4);
                 out.push(scale << 6 | (index & 7) << 3 | (base & 7));
@@ -4353,6 +4482,198 @@ fn sse_fp2(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// TURBO_AVX A6: VEX.128 FP forms (ADD/SUB/MUL/MIN/MAX/SQRT/CMP): kind `v / 8`, shape
+/// `v % 4`, memory source with `v / 4 % 2`, L=0 always (256-bit stays general).
+fn sse_vex128(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src1, src) = (
+        rng.below(16) as u8,
+        rng.below(16) as u8,
+        rng.below(16) as u8,
+    );
+    let shape = v % 4;
+    let memory = v / 4 % 2 == 1;
+    let prefix: &[u8] = match shape {
+        0 => &[],
+        1 => &[0x66],
+        2 => &[0xF3],
+        _ => &[0xF2],
+    };
+    let rm = if memory {
+        match shape {
+            0 | 1 => mem128(rng, true),
+            2 => mem(rng, 4),
+            _ => mem(rng, 8),
+        }
+    } else {
+        Rm::R(src)
+    };
+    match v / 8 {
+        0 => asm.enc_vex(prefix, false, 0x58, dst, src1, rm, &[]),
+        1 => asm.enc_vex(prefix, false, 0x59, dst, src1, rm, &[]),
+        2 => asm.enc_vex(prefix, false, 0x5c, dst, src1, rm, &[]),
+        3 => asm.enc_vex(prefix, false, 0x5d, dst, src1, rm, &[]),
+        4 => asm.enc_vex(prefix, false, 0x5f, dst, src1, rm, &[]),
+        5 => asm.enc_vex(prefix, false, 0x51, dst, src1, rm, &[]),
+        _ => {
+            let predicate = rng.below(8) as u8;
+            asm.enc_vex(prefix, false, 0xc2, dst, src1, rm, &[predicate]);
+        }
+    }
+}
+
+/// A 32-byte-aligned memory operand for the VEX.256 forms (the interpreter
+/// requires 32-byte alignment for packed 256-bit memory operands).
+fn mem256(rng: &mut Rng) -> Rm {
+    let disp = (rng.below(0x300) as i32 - 0x100) * 32;
+    match rng.below(3) {
+        0 => Rm::M(RBP, disp),
+        1 => Rm::Abs((DATA_PTR as i32).wrapping_add(disp)),
+        _ => Rm::M(RBX, disp),
+    }
+}
+
+/// TURBO_AVX A6 (256-bit): packed VEX FP forms (ADD/SUB/MUL/MIN/MAX/SQRT/CMP) at
+/// L=1: kind `v / 4`, shape PS/PD by `v % 2`, memory source with `v / 2 % 2`
+/// (32-byte aligned). 28 variants.
+fn sse_vex256(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src1, src) = (
+        rng.below(16) as u8,
+        rng.below(16) as u8,
+        rng.below(16) as u8,
+    );
+    let prefix: &[u8] = if v % 2 == 0 { &[] } else { &[0x66] };
+    let rm = if v / 2 % 2 == 1 {
+        mem256(rng)
+    } else {
+        Rm::R(src)
+    };
+    match v / 4 {
+        0 => asm.enc_vex(prefix, true, 0x58, dst, src1, rm, &[]),
+        1 => asm.enc_vex(prefix, true, 0x59, dst, src1, rm, &[]),
+        2 => asm.enc_vex(prefix, true, 0x5c, dst, src1, rm, &[]),
+        3 => asm.enc_vex(prefix, true, 0x5d, dst, src1, rm, &[]),
+        4 => asm.enc_vex(prefix, true, 0x5f, dst, src1, rm, &[]),
+        5 => asm.enc_vex(prefix, true, 0x51, dst, src1, rm, &[]),
+        _ => {
+            let predicate = rng.below(8) as u8;
+            asm.enc_vex(prefix, true, 0xc2, dst, src1, rm, &[predicate]);
+        }
+    }
+}
+
+/// TURBO_AVX (moves): VEX packed moves and the scalar merge. Kind `v / 2`:
+/// 0 load128 DQA, 1 load128 DQU, 2 store128 DQU, 3 load256 DQA, 4 load256 DQU,
+/// 5 store256 DQA, 6 store256 DQU, 7 VMOVSS/SD register merge (`v % 2` = SD).
+/// 16 variants.
+fn sse_vexmove(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let xmm = rng.below(16) as u8;
+    match v / 2 {
+        0 => asm.enc_vex(&[0x66], false, 0x6f, xmm, 0, mem128(rng, true), &[]),
+        1 => asm.enc_vex(&[0xf3], false, 0x6f, xmm, 0, mem128(rng, false), &[]),
+        2 => asm.enc_vex(&[0xf3], false, 0x7f, xmm, 0, mem128(rng, false), &[]),
+        3 => asm.enc_vex(&[0x66], true, 0x6f, xmm, 0, mem256(rng), &[]),
+        4 => asm.enc_vex(&[0xf3], true, 0x6f, xmm, 0, mem128(rng, false), &[]),
+        5 => asm.enc_vex(&[0x66], true, 0x7f, xmm, 0, mem256(rng), &[]),
+        6 => asm.enc_vex(&[0xf3], true, 0x7f, xmm, 0, mem128(rng, false), &[]),
+        _ => {
+            let (dst, src1, src) = (
+                rng.below(16) as u8,
+                rng.below(16) as u8,
+                rng.below(16) as u8,
+            );
+            let pfx: &[u8] = if v % 2 == 0 { &[0xf3] } else { &[0xf2] };
+            asm.enc_vex(pfx, false, 0x10, dst, src1, Rm::R(src), &[]);
+        }
+    }
+}
+
+/// TURBO_AVX (shift-imm): VEX shifts by imm8. Kind `v % 10` (opcode, ModRM.reg
+/// digit): PSRLW/PSRAW/PSLLW, PSRLD/PSRAD/PSLLD, PSRLQ/PSRLDQ/PSLLQ/PSLLDQ; form
+/// `v / 10`: 0 = 128 register, 1 = 256 register, 2 = 128 memory, 3 = 256 memory.
+/// Counts include the saturation edges (0, widths, 255). 40 variants.
+fn sse_vexshift(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    const KINDS: [(u8, u8); 10] = [
+        (0x71, 2),
+        (0x71, 4),
+        (0x71, 6),
+        (0x72, 2),
+        (0x72, 4),
+        (0x72, 6),
+        (0x73, 2),
+        (0x73, 3),
+        (0x73, 6),
+        (0x73, 7),
+    ];
+    let (opcode, digit) = KINDS[(v % 10) as usize];
+    let dst = rng.below(16) as u8;
+    let count = [0u8, 1, 3, 15, 16, 31, 32, 63, 64, 255][rng.below(10) as usize];
+    let (l256, rm) = match v / 10 {
+        0 => (false, Rm::R(rng.below(16) as u8)),
+        1 => (true, Rm::R(rng.below(16) as u8)),
+        2 => (false, mem128(rng, true)),
+        _ => (true, mem256(rng)),
+    };
+    asm.enc_vex(&[0x66], l256, opcode, digit, dst, rm, &[count]);
+}
+
+/// TURBO_AVX (VPABS): VPABSB/W/D lane-wise. Kind `v % 3`; form `v / 3` as in
+/// `sse_vexshift`. 12 variants.
+fn sse_vexpabs(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let opcode = [0x1c, 0x1d, 0x1e][(v % 3) as usize];
+    let dst = rng.below(16) as u8;
+    let (l256, rm) = match v / 3 {
+        0 => (false, Rm::R(rng.below(16) as u8)),
+        1 => (true, Rm::R(rng.below(16) as u8)),
+        2 => (false, mem128(rng, true)),
+        _ => (true, mem256(rng)),
+    };
+    asm.enc_vex38(&[0x66], l256, opcode, dst, 0, rm, &[]);
+}
+
+/// TURBO_AVX (SSE2-int): lane-local VEX integer forms by category `v % 12`
+/// (NEON binary, the GP scalar multiplies/sums, PSHUFD, PACKSSWB at 128 bits
+/// only — at 256 bits the variant substitutes VPADDQ because PACK-256 is
+/// cross-lane and stays general — and shifts by an XMM count); form `v / 12`:
+/// 128 register, 256 register, 128 memory, 256 memory. 48 variants.
+fn sse_vexint(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src1) = (rng.below(16) as u8, rng.below(16) as u8);
+    let l256 = v / 12 % 2 == 1;
+    let rm = if v / 24 == 0 {
+        Rm::R(rng.below(16) as u8)
+    } else if l256 {
+        mem256(rng)
+    } else {
+        mem128(rng, true)
+    };
+    let (opcode, imm): (u8, &[u8]) = match v % 12 {
+        0 => (0xfe, &[]),                         // VPADDD
+        1 => (0xd4, &[]),                         // VPADDQ
+        2 => (0xdc, &[]),                         // VPADDUSB
+        3 => (0xdb, &[]),                         // VPAND
+        4 => (0x66, &[]),                         // VPCMPGTD
+        5 => (0xe5, &[]),                         // VPMULHW
+        6 => (0xf5, &[]),                         // VPMADDWD
+        7 => (0xf4, &[]),                         // VPMULUDQ
+        8 => (0xf6, &[]),                         // VPSADBW
+        9 => (0x70, &[rng.below(256) as u8][..]), // VPSHUFD imm8 (leak-free: boxed below)
+        10 => {
+            if l256 {
+                (0xfe, &[]) // VPADDQ substitute (PACK-256 stays general)
+            } else {
+                (0x63, &[]) // VPACKSSWB (128 only)
+            }
+        }
+        _ => ([0xd1, 0xf2, 0xe2][rng.below(3) as usize], &[]), // VPSRLW/VPSLLD/VPSRAD by count
+    };
+    let _ = imm;
+    if v % 12 == 9 {
+        let control = rng.below(256) as u8;
+        asm.enc_vex(&[0x66], l256, opcode, dst, src1, rm, &[control]);
+    } else {
+        asm.enc_vex(&[0x66], l256, opcode, dst, src1, rm, &[]);
+    }
+}
+
 /// The XMM conversions of S2 (CVTPS2PD, CVTPD2PS, CVTSS2SD, CVTSD2SS, CVTDQ2PS, CVTPS2DQ,
 /// CVTTPS2DQ): kind `v / 2`, a memory source with odd `v` (8 bytes for CVTPS2PD, the element
 /// for the scalar forms, a 16-byte aligned operand for the packed ones).
@@ -4378,6 +4699,99 @@ fn sse_cvt(asm: &mut Asm, rng: &mut Rng, v: u64) {
         Rm::R(src)
     };
     asm.enc(prefix, false, false, &[0x0F, opcode], dst, rm, &[]);
+}
+
+/// TURBO_SSE S2b: COMISS/UCOMISS/COMISD/UCOMISD (`0F 2F/2E`, `66 0F 2F/2E`): kind `v / 2`
+/// (COMISS, UCOMISS, COMISD, UCOMISD), a memory source of the element width with odd `v`.
+/// The flags it defines are read by the consumers after it.
+fn sse_comi(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, rng.below(16) as u8);
+    let (prefix, opcode): (&[u8], u8) = match v / 2 {
+        0 => (&[], 0x2F),
+        1 => (&[], 0x2E),
+        2 => (&[0x66], 0x2F),
+        _ => (&[0x66], 0x2E),
+    };
+    let rm = if v % 2 == 1 {
+        mem(rng, if v / 2 >= 2 { 8 } else { 4 })
+    } else {
+        Rm::R(src)
+    };
+    asm.enc(prefix, false, false, &[0x0F, opcode], dst, rm, &[]);
+}
+
+/// TURBO_SSE S2b: RCPPS/RCPSS/RSQRTPS/RSQRTSS: kind `v / 2`, a memory source with odd `v`
+/// (16-byte aligned packed, the element scalar).
+fn sse_rcp(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, rng.below(16) as u8);
+    let (prefix, opcode): (&[u8], u8) = match v / 2 {
+        0 => (&[], 0x53),
+        1 => (&[0xF3], 0x53),
+        2 => (&[], 0x52),
+        _ => (&[0xF3], 0x52),
+    };
+    let rm = if v % 2 == 1 {
+        if v / 2 % 2 == 0 {
+            mem128(rng, true)
+        } else {
+            mem(rng, 4)
+        }
+    } else {
+        Rm::R(src)
+    };
+    asm.enc(prefix, false, false, &[0x0F, opcode], dst, rm, &[]);
+}
+
+/// TURBO_SSE S2b: CVTDQ2PD (`F3 0F E6`, m64 source), CVTPD2DQ (`F2 0F E6`) and CVTTPD2DQ
+/// (`66 0F E6`): kind `v / 2`, a memory source with odd `v`.
+fn sse_mixed_cvt(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, rng.below(16) as u8);
+    let prefix: &[u8] = match v / 2 {
+        0 => &[0xF3],
+        1 => &[0xF2],
+        _ => &[0x66],
+    };
+    let rm = if v % 2 == 1 {
+        if v / 2 == 0 {
+            mem(rng, 8)
+        } else {
+            mem128(rng, true)
+        }
+    } else {
+        Rm::R(src)
+    };
+    asm.enc(prefix, false, false, &[0x0F, 0xE6], dst, rm, &[]);
+}
+
+/// TURBO_SSE S2b: CVTSS2SI/CVTTSS2SI/CVTSD2SI/CVTTSD2SI into a general register: kind
+/// `v / 4`, REX.W with `v % 4 >= 2`, a memory source of the element width with odd `v`.
+fn sse_cvt_to_si(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (free(rng), rng.below(16) as u8);
+    let (prefix, opcode): (&[u8], u8) = match v / 4 {
+        0 => (&[0xF3], 0x2D),
+        1 => (&[0xF3], 0x2C),
+        2 => (&[0xF2], 0x2D),
+        _ => (&[0xF2], 0x2C),
+    };
+    let rm = if v % 2 == 1 {
+        mem(rng, if v / 4 >= 2 { 8 } else { 4 })
+    } else {
+        Rm::R(src)
+    };
+    asm.enc(prefix, v % 4 >= 2, false, &[0x0F, opcode], dst, rm, &[]);
+}
+
+/// TURBO_SSE S2b: CVTSI2SS/CVTSI2SD from a general register: kind `v / 4` (SS, SD),
+/// REX.W with `v % 4 >= 2`, a memory source of the integer width with odd `v`.
+fn sse_cvt_from_si(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, free(rng));
+    let prefix: &[u8] = if v / 4 == 0 { &[0xF3] } else { &[0xF2] };
+    let rm = if v % 2 == 1 {
+        mem(rng, if v % 4 >= 2 { 8 } else { 4 })
+    } else {
+        Rm::R(src)
+    };
+    asm.enc(prefix, v % 4 >= 2, false, &[0x0F, 0x2A], dst, rm, &[]);
 }
 
 /// CRC32 (`F2 [REX.W] 0F 38 F0/F1 /r`): source width by `v % 4` (1, 2, 4, 8 bytes; the word
@@ -4768,6 +5182,888 @@ fn prefetchw(asm: &mut Asm, rng: &mut Rng, _: u64) {
         }
     };
     asm.enc(&[], false, false, &[0x0F, 0x0D], 1, operand, &[]);
+}
+
+/// TURBO_SSE S5: the register forms of the SSE4.1/SSE4.2 instructions with a template: PTEST
+/// (0), PMOVSX* (1..6), PMOVZX* (7..12), PMULDQ/PCMPEQQ/PCMPGTQ/PACKUSDW (13..16), PMIN*/
+/// PMAX* (17..24), PMULLD (25), PBLENDVB/PBLENDW/BLENDPS/BLENDPD/BLENDVPS/BLENDVPD/INSERTPS
+/// (26..32), PEXTRB/W/D/Q and EXTRACTPS to a general register (33..37), PINSRB/D/Q
+/// (38..40), PHMINPOSUW/PCMPISTRM/PCMPESTRI/PCMPESTRM (41..44) and their REX.W explicit
+/// forms (45, 46), ROUNDPS/PD/SS/SD (47..50), DPPS/DPPD (51, 52) and MPSADBW (53).
+fn sse4_reg(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = sse_int_operands(asm, rng);
+    let imm = rng.next() as u8;
+    match v {
+        0 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x17],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        1..=12 => {
+            let opcode = if v <= 6 {
+                0x1F + v as u8
+            } else {
+                0x29 + v as u8
+            };
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0F, 0x38, opcode],
+                dst,
+                Rm::R(src),
+                &[],
+            );
+        }
+        13 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x28],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        14 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x29],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        15 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x37],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        16 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x2B],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        17..=24 => {
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0F, 0x38, 0x27 + v as u8],
+                dst,
+                Rm::R(src),
+                &[],
+            );
+        }
+        25 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x40],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        26 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x10],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        27 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0E],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        28 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0C],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        29 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0D],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        30 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x14],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        31 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x15],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        32 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x21],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        33..=37 => {
+            let (opcode, w) = [
+                (0x14, false),
+                (0x15, false),
+                (0x16, false),
+                (0x16, true),
+                (0x17, false),
+            ][(v - 33) as usize];
+            asm.enc(
+                &[0x66],
+                w,
+                false,
+                &[0x0F, 0x3A, opcode],
+                free(rng),
+                Rm::R(src),
+                &[imm],
+            );
+        }
+        38..=40 => {
+            let (opcode, w) = [(0x20, false), (0x22, false), (0x22, true)][(v - 38) as usize];
+            asm.enc(
+                &[0x66],
+                w,
+                false,
+                &[0x0F, 0x3A, opcode],
+                dst,
+                Rm::R(free(rng)),
+                &[imm],
+            );
+        }
+        41 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x41],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        42 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x62],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        43 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x61],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        44 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x60],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        45 => asm.enc(
+            &[0x66],
+            true,
+            false,
+            &[0x0F, 0x3A, 0x61],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        46 => asm.enc(
+            &[0x66],
+            true,
+            false,
+            &[0x0F, 0x3A, 0x60],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        47 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x08],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        48 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x09],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        49 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0A],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        50 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0B],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        51 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x40],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        52 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x41],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+        _ => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x42],
+            dst,
+            Rm::R(src),
+            &[imm],
+        ),
+    }
+}
+
+/// TURBO_SSE S5: the memory forms of [`sse4_reg`] (same variant numbering): aligned m128 for
+/// the Type 4 forms, the narrow m64/m32/m16/m8 of the Type 5 forms (PMOVSX*/PMOVZX*, PEXTR*,
+/// EXTRACTPS, PINSR*, INSERTPS).
+fn sse4_mem(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, _) = sse_int_operands(asm, rng);
+    let imm = rng.next() as u8;
+    match v {
+        0 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x17],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        1..=12 => {
+            let opcode = if v <= 6 {
+                0x1F + v as u8
+            } else {
+                0x29 + v as u8
+            };
+            let size = [8u8, 4, 2, 8, 4, 8][((v - 1) % 6) as usize];
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0F, 0x38, opcode],
+                dst,
+                mem(rng, size),
+                &[],
+            );
+        }
+        13 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x28],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        14 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x29],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        15 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x37],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        16 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x2B],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        17..=24 => {
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0F, 0x38, 0x27 + v as u8],
+                dst,
+                mem128(rng, true),
+                &[],
+            );
+        }
+        25 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x40],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        26 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x10],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        27 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0E],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        28 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0C],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        29 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0D],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        30 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x14],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        31 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x15],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        32 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x21],
+            dst,
+            mem(rng, 4),
+            &[imm],
+        ),
+        33..=37 => {
+            let (opcode, w, size) = [
+                (0x14, false, 1u8),
+                (0x15, false, 2),
+                (0x16, false, 4),
+                (0x16, true, 8),
+                (0x17, false, 4),
+            ][(v - 33) as usize];
+            asm.enc(
+                &[0x66],
+                w,
+                false,
+                &[0x0F, 0x3A, opcode],
+                dst,
+                mem(rng, size),
+                &[imm],
+            );
+        }
+        38..=40 => {
+            let (opcode, w, size) =
+                [(0x20, false, 1u8), (0x22, false, 4), (0x22, true, 8)][(v - 38) as usize];
+            asm.enc(
+                &[0x66],
+                w,
+                false,
+                &[0x0F, 0x3A, opcode],
+                dst,
+                mem(rng, size),
+                &[imm],
+            );
+        }
+        41 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x41],
+            dst,
+            mem128(rng, true),
+            &[],
+        ),
+        42 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x62],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        43 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x61],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        44 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x60],
+            dst,
+            mem128(rng, false),
+            &[imm],
+        ),
+        45 => asm.enc(
+            &[0x66],
+            true,
+            false,
+            &[0x0F, 0x3A, 0x61],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        46 => asm.enc(
+            &[0x66],
+            true,
+            false,
+            &[0x0F, 0x3A, 0x60],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        47 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x08],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        48 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x09],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        49 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0A],
+            dst,
+            mem(rng, 4),
+            &[imm],
+        ),
+        50 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0B],
+            dst,
+            mem(rng, 8),
+            &[imm],
+        ),
+        51 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x40],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        52 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x41],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+        _ => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x42],
+            dst,
+            mem128(rng, true),
+            &[imm],
+        ),
+    }
+}
+
+/// TURBO_SSE S4: the SSE2 integer multiplies and PSADBW with a scalar template (register
+/// forms): PMULHW (0), PMULHUW (1), PMADDWD (2), PMULUDQ (3), PSADBW (4).
+fn sse2_mul_reg(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = sse_int_operands(asm, rng);
+    let opcode = [0xE5u8, 0xE4, 0xF5, 0xF4, 0xF6][v as usize];
+    asm.enc(&[0x66], false, false, &[0x0F, opcode], dst, Rm::R(src), &[]);
+}
+
+/// TURBO_SSE S4: the memory forms of [`sse2_mul_reg`] (aligned m128).
+fn sse2_mul_mem(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, _) = sse_int_operands(asm, rng);
+    let opcode = [0xE5u8, 0xE4, 0xF5, 0xF4, 0xF6][v as usize];
+    asm.enc(
+        &[0x66],
+        false,
+        false,
+        &[0x0F, opcode],
+        dst,
+        mem128(rng, true),
+        &[],
+    );
+}
+
+/// TURBO_SSE S4: the SSE2 shifts by an XMM count (register forms): PSRLW/D/Q (0..2),
+/// PSRAW/D (3, 4), PSLLW/D/Q (5..7); the count is the whole low quadword of the source.
+fn sse2_shift_reg(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = sse_int_operands(asm, rng);
+    let opcode = [0xD1u8, 0xD2, 0xD3, 0xE1, 0xE2, 0xF1, 0xF2, 0xF3][v as usize];
+    asm.enc(&[0x66], false, false, &[0x0F, opcode], dst, Rm::R(src), &[]);
+}
+
+/// TURBO_SSE S4: the memory forms of [`sse2_shift_reg`] (aligned m128).
+fn sse2_shift_mem(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, _) = sse_int_operands(asm, rng);
+    let opcode = [0xD1u8, 0xD2, 0xD3, 0xE1, 0xE2, 0xF1, 0xF2, 0xF3][v as usize];
+    asm.enc(
+        &[0x66],
+        false,
+        false,
+        &[0x0F, opcode],
+        dst,
+        mem128(rng, true),
+        &[],
+    );
+}
+
+/// TURBO_SSE S4: MASKMOVDQU xmm (data), xmm (mask) to `[rdi]`: variant 0 inside the data
+/// page, variant 1 crossing into the next one.
+fn maskmovdqu(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (data, mask) = sse_int_operands(asm, rng);
+    let at = if v == 0 {
+        DATA_PTR + 0x100
+    } else {
+        DATA_PTR + 0xff8
+    };
+    asm.mov_imm(RDI, at);
+    asm.enc(&[0x66], false, false, &[0x0F, 0xF7], data, Rm::R(mask), &[]);
+}
+
+/// TURBO_SSE S4: two MM registers seeded from memory through MOVQ (the x87 cell starts
+/// zeroed in the template machines, so the tested forms need real operands).
+fn mmx_operands(asm: &mut Asm, rng: &mut Rng) -> (u8, u8) {
+    let (dst, src) = (rng.below(8) as u8, rng.below(8) as u8);
+    asm.enc(&[], false, false, &[0x0F, 0x6F], dst, mem(rng, 8), &[]);
+    asm.enc(&[], false, false, &[0x0F, 0x6F], src, mem(rng, 8), &[]);
+    (dst, src)
+}
+
+/// TURBO_SSE S4: the binary MMX opcodes without an immediate (the MmxInt subset the
+/// decoder gives; the shifts, packs, PMULHW/PMADDWD and PSHUFW are separate variants).
+const MMX_OPCODES: [u8; 34] = [
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x74, 0x75, 0x76, 0xD5,
+    0xD8, 0xD9, 0xDB, 0xDC, 0xDD, 0xDF, 0xE8, 0xE9, 0xEB, 0xEC, 0xED, 0xEF, 0xF8, 0xF9, 0xFA, 0xFC,
+    0xFD, 0xFE,
+];
+
+/// TURBO_SSE S4: the MMX SSSE3 opcodes (`0F 38 xx`).
+const MMX_SSSE3_OPCODES: [u8; 15] = [
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x1C, 0x1D, 0x1E,
+];
+
+/// TURBO_SSE S4: the register forms of the MMX instructions: the binary MmxInt ops
+/// (0..33), the shifts by a count (34..41), PMULHW/PMADDWD/PSHUFW (42..44), the MMX
+/// PMINUB/PMAXUB/PAVGB (45..47), the SSSE3 forms (48..62), PALIGNR (63), PMOVMSKB (64),
+/// PINSRW (65), MOVD to/from MM (66..69), MOVQ to/from MM (70, 71), MOVDQ2Q (72),
+/// MOVQ2DQ (73) and EMMS (74).
+fn mmx_reg(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = mmx_operands(asm, rng);
+    let imm = rng.next() as u8;
+    match v {
+        0..34 => asm.enc(
+            &[],
+            false,
+            false,
+            &[0x0F, MMX_OPCODES[v as usize]],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        34..42 => {
+            let opcode = [0xD1u8, 0xD2, 0xD3, 0xE1, 0xE2, 0xF1, 0xF2, 0xF3][(v - 34) as usize];
+            asm.enc(&[], false, false, &[0x0F, opcode], dst, Rm::R(src), &[]);
+        }
+        42 => asm.enc(&[], false, false, &[0x0F, 0xE5], dst, Rm::R(src), &[]),
+        43 => asm.enc(&[], false, false, &[0x0F, 0xF5], dst, Rm::R(src), &[]),
+        44 => asm.enc(&[], false, false, &[0x0F, 0x70], dst, Rm::R(src), &[imm]),
+        45..48 => {
+            let opcode = [0xDAu8, 0xDE, 0xE0][(v - 45) as usize];
+            asm.enc(&[], false, false, &[0x0F, opcode], dst, Rm::R(src), &[]);
+        }
+        48..63 => {
+            asm.enc(
+                &[],
+                false,
+                false,
+                &[0x0F, 0x38, MMX_SSSE3_OPCODES[(v - 48) as usize]],
+                dst,
+                Rm::R(src),
+                &[],
+            );
+        }
+        63 => asm.enc(
+            &[],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0F],
+            dst,
+            Rm::R(src),
+            &[XMM_SHIFT_COUNTS[rng.below(11) as usize]],
+        ),
+        64 => asm.enc(&[], false, false, &[0x0F, 0xD7], free(rng), Rm::R(src), &[]),
+        65 => asm.enc(
+            &[],
+            false,
+            false,
+            &[0x0F, 0xC4],
+            dst,
+            Rm::R(free(rng)),
+            &[imm],
+        ),
+        66 => asm.enc(&[], false, false, &[0x0F, 0x6E], dst, Rm::R(free(rng)), &[]),
+        67 => asm.enc(&[], true, false, &[0x0F, 0x6E], dst, Rm::R(free(rng)), &[]),
+        68 => asm.enc(&[], false, false, &[0x0F, 0x7E], free(rng), Rm::R(dst), &[]),
+        69 => asm.enc(&[], true, false, &[0x0F, 0x7E], free(rng), Rm::R(dst), &[]),
+        70 => asm.enc(&[], false, false, &[0x0F, 0x6F], dst, Rm::R(src), &[]),
+        71 => asm.enc(&[], false, false, &[0x0F, 0x7F], src, Rm::R(dst), &[]),
+        72 => asm.enc(
+            &[0xF2],
+            false,
+            false,
+            &[0x0F, 0xD6],
+            dst,
+            Rm::R(rng.below(16) as u8),
+            &[],
+        ),
+        73 => asm.enc(
+            &[0xF3],
+            false,
+            false,
+            &[0x0F, 0xD6],
+            rng.below(16) as u8,
+            Rm::R(src),
+            &[],
+        ),
+        _ => asm.raw(&[0x0F, 0x77]),
+    }
+}
+
+/// TURBO_SSE S4: the memory forms of [`mmx_reg`] (same numbering minus the register-only
+/// PMOVMSKB, MOVDQ2Q, MOVQ2DQ and EMMS slots, which keep their register forms here too):
+/// binary ops (0..33), shifts (34..41), PMULHW/PMADDWD/PSHUFW (42..44), the SSE2 MMX
+/// forms (45..47), SSSE3 (48..62), PALIGNR (63), PMOVMSKB register (64), PINSRW m16 (65),
+/// MOVD to/from m32/m64 (66..69), MOVQ to/from m64 (70, 71), MOVDQ2Q (72), MOVQ2DQ (73),
+/// EMMS (74).
+fn mmx_mem(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = mmx_operands(asm, rng);
+    let imm = rng.next() as u8;
+    match v {
+        0..34 => asm.enc(
+            &[],
+            false,
+            false,
+            &[0x0F, MMX_OPCODES[v as usize]],
+            dst,
+            mem(rng, 8),
+            &[],
+        ),
+        34..42 => {
+            let opcode = [0xD1u8, 0xD2, 0xD3, 0xE1, 0xE2, 0xF1, 0xF2, 0xF3][(v - 34) as usize];
+            asm.enc(&[], false, false, &[0x0F, opcode], dst, mem(rng, 8), &[]);
+        }
+        42 => asm.enc(&[], false, false, &[0x0F, 0xE5], dst, mem(rng, 8), &[]),
+        43 => asm.enc(&[], false, false, &[0x0F, 0xF5], dst, mem(rng, 8), &[]),
+        44 => asm.enc(&[], false, false, &[0x0F, 0x70], dst, mem(rng, 8), &[imm]),
+        45..48 => {
+            let opcode = [0xDAu8, 0xDE, 0xE0][(v - 45) as usize];
+            asm.enc(&[], false, false, &[0x0F, opcode], dst, mem(rng, 8), &[]);
+        }
+        48..63 => {
+            asm.enc(
+                &[],
+                false,
+                false,
+                &[0x0F, 0x38, MMX_SSSE3_OPCODES[(v - 48) as usize]],
+                dst,
+                mem(rng, 8),
+                &[],
+            );
+        }
+        63 => asm.enc(
+            &[],
+            false,
+            false,
+            &[0x0F, 0x3A, 0x0F],
+            dst,
+            mem(rng, 8),
+            &[XMM_SHIFT_COUNTS[rng.below(11) as usize]],
+        ),
+        64 => asm.enc(&[], false, false, &[0x0F, 0xD7], free(rng), Rm::R(src), &[]),
+        65 => asm.enc(&[], false, false, &[0x0F, 0xC4], dst, mem(rng, 2), &[imm]),
+        66 => asm.enc(&[], false, false, &[0x0F, 0x6E], dst, mem(rng, 4), &[]),
+        67 => asm.enc(&[], true, false, &[0x0F, 0x6E], dst, mem(rng, 8), &[]),
+        68 => asm.enc(&[], false, false, &[0x0F, 0x7E], dst, mem(rng, 4), &[]),
+        69 => asm.enc(&[], true, false, &[0x0F, 0x7E], dst, mem(rng, 8), &[]),
+        70 => asm.enc(&[], false, false, &[0x0F, 0x6F], dst, mem(rng, 8), &[]),
+        71 => asm.enc(&[], false, false, &[0x0F, 0x7F], dst, mem(rng, 8), &[]),
+        72 => asm.enc(
+            &[0xF2],
+            false,
+            false,
+            &[0x0F, 0xD6],
+            dst,
+            Rm::R(rng.below(16) as u8),
+            &[],
+        ),
+        73 => asm.enc(
+            &[0xF3],
+            false,
+            false,
+            &[0x0F, 0xD6],
+            rng.below(16) as u8,
+            Rm::R(src),
+            &[],
+        ),
+        _ => asm.raw(&[0x0F, 0x77]),
+    }
+}
+
+/// TURBO_SSE S4: the MMX shifts by an immediate (`0F 71/72/73 /r ib`, eight selector forms
+/// times the eleven counts of [`XMM_SHIFT_COUNTS`]).
+fn mmx_shift_imm(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (opcode, selector) = [
+        (0x71u8, 2u8),
+        (0x71, 4),
+        (0x71, 6),
+        (0x72, 2),
+        (0x72, 4),
+        (0x72, 6),
+        (0x73, 2),
+        (0x73, 6),
+    ][(v % 8) as usize];
+    let count = XMM_SHIFT_COUNTS[(v / 8) as usize];
+    let mm = rng.below(8) as u8;
+    asm.enc(&[], false, false, &[0x0F, 0x6F], mm, mem(rng, 8), &[]);
+    asm.enc(
+        &[],
+        false,
+        false,
+        &[0x0F, opcode],
+        selector,
+        Rm::R(mm),
+        &[count],
+    );
 }
 
 /// S7-32 J1b: a destination of the LOCK families: around RBX or RBP, aligned to `size` (most of
@@ -5215,6 +6511,79 @@ const TEMPLATES: &[Template] = &[
         jit: yes,
         emit: sse_cvt,
     },
+    // TURBO_AVX A6: VEX.128 FP forms (56 variants: 7 kinds x 4 shapes x reg/mem).
+    Template {
+        name: "sse_vex128",
+        variants: 56,
+        jit: yes,
+        emit: sse_vex128,
+    },
+    // TURBO_AVX A6: VEX.256 packed FP forms (28 variants).
+    Template {
+        name: "sse_vex256",
+        variants: 28,
+        jit: yes,
+        emit: sse_vex256,
+    },
+    // TURBO_AVX (moves): VEX packed moves + scalar merge (16 variants).
+    Template {
+        name: "sse_vexmove",
+        variants: 16,
+        jit: yes,
+        emit: sse_vexmove,
+    },
+    // TURBO_AVX (shift-imm): VEX imm8 shifts, 10 kinds x 4 operand forms (40 variants).
+    Template {
+        name: "sse_vexshift",
+        variants: 40,
+        jit: yes,
+        emit: sse_vexshift,
+    },
+    // TURBO_AVX (VPABS): lane-wise magnitudes, 3 kinds x 4 operand forms (12 variants).
+    Template {
+        name: "sse_vexpabs",
+        variants: 12,
+        jit: yes,
+        emit: sse_vexpabs,
+    },
+    // TURBO_AVX (SSE2-int): lane-local VEX integer forms, 12 categories x 4 forms.
+    Template {
+        name: "sse_vexint",
+        variants: 48,
+        jit: yes,
+        emit: sse_vexint,
+    },
+    // TURBO_SSE S2b: COMI/UCOMI, the mixed conversions, RCP/RSQRT and the GP conversions.
+    Template {
+        name: "sse_comi",
+        variants: 8,
+        jit: yes,
+        emit: sse_comi,
+    },
+    Template {
+        name: "sse_rcp",
+        variants: 8,
+        jit: yes,
+        emit: sse_rcp,
+    },
+    Template {
+        name: "sse_mixed_cvt",
+        variants: 6,
+        jit: yes,
+        emit: sse_mixed_cvt,
+    },
+    Template {
+        name: "sse_cvt_to_si",
+        variants: 16,
+        jit: yes,
+        emit: sse_cvt_to_si,
+    },
+    Template {
+        name: "sse_cvt_from_si",
+        variants: 8,
+        jit: yes,
+        emit: sse_cvt_from_si,
+    },
     Template {
         name: "sse_pshufb",
         variants: 2,
@@ -5297,6 +6666,68 @@ const TEMPLATES: &[Template] = &[
         variants: 1,
         jit: yes,
         emit: movntdqa,
+    },
+    // TURBO_SSE S5: the SSE4.1/SSE4.2 forms with a template (register and memory).
+    Template {
+        name: "sse4_reg",
+        variants: 54,
+        jit: yes,
+        emit: sse4_reg,
+    },
+    Template {
+        name: "sse4_mem",
+        variants: 54,
+        jit: yes,
+        emit: sse4_mem,
+    },
+    // TURBO_SSE S4: the SSE2 integer remainder, MASKMOVDQU and the MMX forms.
+    Template {
+        name: "sse2_mul_reg",
+        variants: 5,
+        jit: yes,
+        emit: sse2_mul_reg,
+    },
+    Template {
+        name: "sse2_mul_mem",
+        variants: 5,
+        jit: yes,
+        emit: sse2_mul_mem,
+    },
+    Template {
+        name: "sse2_shift_reg",
+        variants: 8,
+        jit: yes,
+        emit: sse2_shift_reg,
+    },
+    Template {
+        name: "sse2_shift_mem",
+        variants: 8,
+        jit: yes,
+        emit: sse2_shift_mem,
+    },
+    Template {
+        name: "maskmovdqu",
+        variants: 2,
+        jit: yes,
+        emit: maskmovdqu,
+    },
+    Template {
+        name: "mmx_reg",
+        variants: 75,
+        jit: yes,
+        emit: mmx_reg,
+    },
+    Template {
+        name: "mmx_mem",
+        variants: 75,
+        jit: yes,
+        emit: mmx_mem,
+    },
+    Template {
+        name: "mmx_shift_imm",
+        variants: 88,
+        jit: yes,
+        emit: mmx_shift_imm,
     },
     Template {
         name: "prefetchw",
@@ -6868,6 +8299,896 @@ fn sse_cvt_conversions_match_the_general_step() {
     check_templates_except(&["sse_cvt"], 24, &["sse_cvt 2"]);
 }
 
+/// TURBO_AVX A6: without CR4.OSXSAVE the VEX template exits before the instruction
+/// (the general step's #UD), and with it the template commits in generated code.
+/// `Machine::sse` sets OSXSAVE; the prepare clears it for the off case.
+#[test]
+fn vex128_osxsave_gate_matches_the_general_step() {
+    let words = |words: [u32; 4]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let code: &[u8] = &[0xc5, 0xf0, 0x58, 0xc1]; // vaddps xmm0, xmm1, xmm1
+    for osxsave in [true, false] {
+        let placed = code.to_vec();
+        let prog = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            if !osxsave {
+                machine.state.cr4 = machine.state.cr4.map(|v| v & !(1 << 18));
+            }
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[0] = words([
+                1.0f32.to_bits(),
+                2.0f32.to_bits(),
+                3.0f32.to_bits(),
+                4.0f32.to_bits(),
+            ]);
+            fp.sse.xmm[1] = words([
+                10.0f32.to_bits(),
+                20.0f32.to_bits(),
+                30.0f32.to_bits(),
+                40.0f32.to_bits(),
+            ]);
+        };
+        let out = Case::new("vex gate", 0xA61, &prepare)
+            .program(&prog)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(
+            out.stats.retired,
+            u64::from(osxsave),
+            "osxsave={osxsave}: {:?}",
+            out.stats
+        );
+    }
+}
+
+/// TURBO_AVX (SSE2-int): the lane-local integer families in generated code,
+/// plus a directed 128-bit upper-zeroing case.
+#[test]
+fn vex_sse2int_match_the_general_step() {
+    check_templates(&["sse_vexint"], 8);
+    let mut asm = Asm::new(CODE);
+    asm.enc_vex(&[0x66], false, 0xd4, 0, 1, Rm::R(2), &[]); // vpaddq xmm0, xmm1, xmm2
+    let code = asm.bytes.clone();
+    let placed = code.clone();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.ymm_hi[0] = [0xee; 16];
+        fp.sse.xmm[1] = [1; 16];
+        fp.sse.xmm[2] = [2; 16];
+    };
+    let out = Case::new("vpaddq128 zeroing", 0xB06, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+    assert_eq!(out.turbo.fp.as_ref().unwrap().sse.ymm_hi[0], [0; 16]);
+
+    // VPSHUFLW xmm0, xmm1, 0x1b (C5 FB 70 C1 1B) and VPSHUFHW ymm2, [rbx], 0x24
+    // (C5 FE 70 13 24), assembler-verified: the word-shuffle templates.
+    for (name, code, seed) in [
+        ("vpshuflw xmm0,xmm1,0x1b", &[0xc5u8, 0xfb, 0x70, 0xc1, 0x1b] as &[u8], 0xB07u64),
+        ("vpshufhw ymm2,[rbx],0x24", &[0xc5u8, 0xfe, 0x70, 0x13, 0x24] as &[u8], 0xB08),
+    ] {
+        let placed = code.to_vec();
+        let prog = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            machine.state.gpr[Register::Rbx as usize] = DATA;
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[1] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+            fp.sse.ymm_hi[1] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
+            for (i, q) in [0x0706_0504_0302_0100u64, 0x0f0e_0d0c_0b0a_0908, 0x1716_1514_1312_1110, 0x1f1e_1d1c_1b1a_1918].iter().enumerate() {
+                put_qword(&machine.bus, DATA + 8 * i as u64, *q);
+            }
+        };
+        let out = Case::new(name, seed, &prepare)
+            .program(&prog)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.stats.retired, 1, "{name}: {:?}", out.stats);
+    }
+}
+
+/// TURBO_AVX (shift-imm/VPABS): the unary VEX families in generated code, plus
+/// directed upper-zeroing cases for the 128-bit forms.
+#[test]
+fn vex_shift_pabs_match_the_general_step() {
+    check_templates(&["sse_vexshift", "sse_vexpabs"], 8);
+    // VPSLLW xmm0, xmm1, 3 (sentinel upper half must be zeroed) and
+    // VPABSD xmm2, xmm3 (INT_MIN magnitude, upper zeroed).
+    for (name, code, seed, setup) in [
+        (
+            "vpsllw zeroing",
+            &[0xc5u8, 0xf9, 0x71, 0xf1, 3],
+            0xB04u64,
+            0u8,
+        ),
+        (
+            "vpabsd zeroing",
+            &[0xc4u8, 0xe2, 0x7d, 0x1e, 0xdb],
+            0xB05,
+            1,
+        ),
+    ] {
+        let placed = code.to_vec();
+        let prog = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.ymm_hi[0] = [0xee; 16];
+            fp.sse.ymm_hi[3] = [0xdd; 16];
+            fp.sse.xmm[1] = [0x01, 0x00, 0xff, 0x7f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            fp.sse.xmm[3] = [
+                0x00, 0x00, 0x00, 0x80, 0xfb, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            let _ = setup;
+        };
+        let out = Case::new(name, seed, &prepare)
+            .program(&prog)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.stats.retired, 1, "{name}: {:?}", out.stats);
+    }
+}
+
+/// TURBO_AVX (moves): the VEX move families in generated code, plus directed
+/// upper-zeroing and scalar-merge alias cases.
+#[test]
+fn vex_moves_match_the_general_step() {
+    check_templates(&["sse_vexmove"], 12);
+    let words = |words: [u32; 4]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    // VMOVDQU xmm3, [rbx+1] (unaligned load): upper half zeroed on commit.
+    let mut asm = Asm::new(CODE);
+    asm.enc_vex(&[0xf3], false, 0x6f, 3, 0, Rm::M(RBX, 1), &[]);
+    let code = asm.bytes.clone();
+    let placed = code.clone();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        machine.state.gpr[Register::Rbx as usize] = DATA;
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.ymm_hi[3] = [0xee; 16];
+        for (i, q) in [0x1122_3344_5566_7788u64, 0x99aa_bbcc_ddee_ff00]
+            .iter()
+            .enumerate()
+        {
+            put_qword(&machine.bus, DATA + 8 * i as u64, *q);
+        }
+    };
+    let out = Case::new("vmovdqu128 zeroing", 0xB01, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+    assert_eq!(out.turbo.fp.as_ref().unwrap().sse.ymm_hi[3], [0; 16]);
+
+    // VMOVSS xmm0, xmm0, xmm1 (dst == src1) and VMOVSD xmm2, xmm3, xmm2 (dst == src):
+    // the merge reads both operands before writing the destination.
+    for (name, dst, src1, src, double, seed) in [
+        ("vmovss alias dst=src1", 0u8, 0u8, 1u8, false, 0xB02u64),
+        ("vmovsd alias dst=src", 2, 3, 2, true, 0xB03),
+    ] {
+        let mut asm = Asm::new(CODE);
+        let pfx: &[u8] = if double { &[0xf2] } else { &[0xf3] };
+        asm.enc_vex(pfx, false, 0x10, dst, src1, Rm::R(src), &[]);
+        let code = asm.bytes.clone();
+        let placed = code.clone();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[0] = words([1, 2, 3, 4]);
+            fp.sse.xmm[1] = words([9, 8, 7, 6]);
+            fp.sse.xmm[2] = words([5, 5, 5, 5]);
+            fp.sse.xmm[3] = words([10, 20, 30, 40]);
+            for r in [0usize, 2] {
+                fp.sse.ymm_hi[r] = [0xdd; 16];
+            }
+        };
+        let out = Case::new(name, seed, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.stats.retired, 1, "{name}: {:?}", out.stats);
+    }
+}
+
+/// TURBO_AVX A5 completion: with a modelled XCR0 lacking YMM the 256-bit
+/// template exits before the instruction (the general step's #UD), and with
+/// YMM enabled it commits in generated code (mirrors the OSXSAVE gate test).
+#[test]
+fn vex256_xcr0_yumm_gate_matches_the_general_step() {
+    let code: &[u8] = &[0xc5, 0xf4, 0x58, 0xc1]; // vaddps ymm0, ymm1, ymm1
+    for (xcr0, commits) in [(0b111u64, true), (0b011, false)] {
+        let placed = code.to_vec();
+        let prog = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            machine.state.xcr0 = Some(xcr0);
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[1] = [0x3f800000u32.to_le_bytes().as_slice(), &[0; 12]]
+                .concat()
+                .try_into()
+                .unwrap();
+        };
+        let out = Case::new("vex xcr0 gate", 0xA62, &prepare)
+            .program(&prog)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(
+            out.stats.retired,
+            u64::from(commits),
+            "xcr0={xcr0:#b}: {:?}",
+            out.stats
+        );
+    }
+}
+
+/// TURBO_AVX A6 synthetic measurement (ignored; run explicitly with
+/// `--ignored --nocapture`): a dense VEX.256 FP loop (ADD/MUL/SUB/CMP per
+/// iteration, values stable at 1.0 so every form commits in template code)
+/// under Turbo vs the general step, alternating rounds after a warmup,
+/// medians reported. Preliminary on this host: no passwordless sudo, so
+/// `nice -5` is unavailable (the same caveat as the S3 measurements in
+/// `TURBO_SSE.md`); each round re-takes a pooled engine (block compile of
+/// this small loop is negligible next to the iteration count).
+#[test]
+#[ignore = "synthetic benchmark: run explicitly with --ignored --nocapture"]
+fn vex256_synthetic_bench() {
+    use std::time::Instant;
+    const ITERS: u64 = 300_000;
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RCX, ITERS);
+    let loop_start = asm.bytes.len();
+    asm.enc_vex(&[], true, 0x58, 0, 1, Rm::R(2), &[]); // vaddps ymm0, ymm1, ymm2
+    asm.enc_vex(&[], true, 0x59, 0, 0, Rm::R(1), &[]); // vmulps ymm0, ymm0, ymm1
+    asm.enc_vex(&[], true, 0x5c, 0, 0, Rm::R(2), &[]); // vsubps ymm0, ymm0, ymm2
+    asm.enc_vex(&[], true, 0xc2, 5, 0, Rm::R(2), &[1]); // vcmpps ymm5, ymm0, ymm2, 1
+    asm.raw(&[0x48, 0xff, 0xc9]); // dec rcx
+    let disp = loop_start as i32 - (asm.bytes.len() as i32 + 2);
+    asm.raw(&[0x75, disp as i8 as u8]); // jnz loop
+    asm.hlt();
+    let program = asm.bytes.clone();
+    let budget = ITERS * 6 + 10;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        machine.sse(29);
+        machine.state.xcr0 = Some(0b111);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        let one = 1.0f32.to_bits().to_le_bytes();
+        let step = 0.001f32.to_bits().to_le_bytes();
+        for lane in 0..4 {
+            fp.sse.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(&one);
+            fp.sse.ymm_hi[1][lane * 4..lane * 4 + 4].copy_from_slice(&one);
+            fp.sse.xmm[2][lane * 4..lane * 4 + 4].copy_from_slice(&step);
+            fp.sse.ymm_hi[2][lane * 4..lane * 4 + 4].copy_from_slice(&step);
+        }
+    };
+    let run_turbo_round = |machine: &mut Machine, engine: &mut Engine| {
+        let started = Instant::now();
+        let report = run_turbo(machine, engine.get(), budget);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            report.exit,
+            PagedCpl0SetExit::Run(RunExit::Halted),
+            "{report:?}"
+        );
+        (elapsed, engine.get().stats.general_steps)
+    };
+    let run_general_round = |machine: &mut Machine| {
+        let started = Instant::now();
+        let report = run_reference(machine, budget);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            report.exit,
+            PagedCpl0SetExit::Run(RunExit::Halted),
+            "{report:?}"
+        );
+        elapsed
+    };
+    let check_final = |machine: &Machine| {
+        let fp = machine.fp.as_ref().unwrap();
+        for lane in 0..4 {
+            assert_eq!(
+                fp.sse.xmm[0][lane * 4..lane * 4 + 4],
+                1.0f32.to_bits().to_le_bytes(),
+                "low {lane}"
+            );
+            assert_eq!(
+                fp.sse.ymm_hi[0][lane * 4..lane * 4 + 4],
+                1.0f32.to_bits().to_le_bytes(),
+                "high {lane}"
+            );
+        }
+    };
+    // Warmup (untimed): compile/translate once on each path.
+    {
+        let mut m = Machine::new(0xA63);
+        prepare(&mut m);
+        let mut e = Engine::take_order(&m, super::MemoryOrder::Relaxed);
+        let (_, general_steps) = run_turbo_round(&mut m, &mut e);
+        assert!(
+            general_steps <= 2,
+            "warmup turbo general_steps {general_steps}"
+        );
+        check_final(&m);
+        let mut m = Machine::new(0xA63);
+        prepare(&mut m);
+        run_general_round(&mut m);
+        check_final(&m);
+    }
+    let mut turbo_ms: Vec<f64> = Vec::new();
+    let mut general_ms: Vec<f64> = Vec::new();
+    for round in 0..5u32 {
+        // Alternate the order to cancel drift (S3 methodology).
+        let turbo_first = round % 2 == 0;
+        let do_turbo = |turbo_ms: &mut Vec<f64>| {
+            let mut m = Machine::new(0xA63);
+            prepare(&mut m);
+            let mut e = Engine::take_order(&m, super::MemoryOrder::Relaxed);
+            let (elapsed, general_steps) = run_turbo_round(&mut m, &mut e);
+            assert!(general_steps <= 2, "turbo general_steps {general_steps}");
+            check_final(&m);
+            turbo_ms.push(elapsed.as_secs_f64() * 1e3);
+        };
+        let do_general = |general_ms: &mut Vec<f64>| {
+            let mut m = Machine::new(0xA63);
+            prepare(&mut m);
+            let elapsed = run_general_round(&mut m);
+            check_final(&m);
+            general_ms.push(elapsed.as_secs_f64() * 1e3);
+        };
+        if turbo_first {
+            do_turbo(&mut turbo_ms);
+            do_general(&mut general_ms);
+        } else {
+            do_general(&mut general_ms);
+            do_turbo(&mut turbo_ms);
+        }
+    }
+    let median = |values: &mut Vec<f64>| {
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        values[values.len() / 2]
+    };
+    let (t_med, g_med) = (median(&mut turbo_ms), median(&mut general_ms));
+    println!(
+        "vex256 synthetic ({ITERS} iterations x 6 guest instr): turbo median {t_med:.1} ms {:?}, general median {g_med:.1} ms {:?}, ratio {:.2}x",
+        turbo_ms,
+        general_ms,
+        g_med / t_med
+    );
+}
+
+/// TURBO_AVX A6: the VEX.128 FP families in generated code.
+#[test]
+fn vex128_forms_match_the_general_step() {
+    // sse_vex256 22/23 (VSQRTPS/PD memory): the random memory floats include a
+    // negative element in every run, so the host invalid exception bails to the
+    // general step by design (as for sse_fp 7); the directed cases below pin the
+    // committing path with non-negative data.
+    check_templates_except(
+        &["sse_vex128", "sse_vex256"],
+        12,
+        &["sse_vex256 22", "sse_vex256 23"],
+    );
+    check_templates_at_order(&["sse_vex128"], 6, &[], false, super::MemoryOrder::Tso);
+}
+
+/// TURBO_AVX A6 (256-bit): directed VEX.256 FP cases commit in generated code
+/// (register and 32-byte-aligned memory sources, both lanes live), including
+/// VSQRTPS/PD from memory with non-negative operands.
+#[test]
+fn vex256_directed_cases_match_the_general_step() {
+    let words = |words: [u32; 4]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let dwords = |words: [u64; 2]| {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&words[0].to_le_bytes());
+        bytes[8..].copy_from_slice(&words[1].to_le_bytes());
+        bytes
+    };
+    let xmm1 = words([
+        1.5f32.to_bits(),
+        (-2.5f32).to_bits(),
+        3.0f32.to_bits(),
+        4.0f32.to_bits(),
+    ]);
+    let hi1 = words([
+        0.5f32.to_bits(),
+        2.5f32.to_bits(),
+        (-3.0f32).to_bits(),
+        1.0f32.to_bits(),
+    ]);
+    let xmm2 = words([
+        10.0f32.to_bits(),
+        20.0f32.to_bits(),
+        30.0f32.to_bits(),
+        40.0f32.to_bits(),
+    ]);
+    let hi2 = words([
+        (-1.0f32).to_bits(),
+        0.25f32.to_bits(),
+        8.0f32.to_bits(),
+        (-0.5f32).to_bits(),
+    ]);
+    let pd1 = dwords([1.5f64.to_bits(), (-2.5f64).to_bits()]);
+    let pd1_hi = dwords([3.0f64.to_bits(), 4.0f64.to_bits()]);
+    let pd2 = dwords([10.0f64.to_bits(), 20.0f64.to_bits()]);
+    let pd2_hi = dwords([30.0f64.to_bits(), 40.0f64.to_bits()]);
+    // Memory images: three 32-byte blocks at DATA_PTR, +0x20, +0x40.
+    let block = |lo: [u32; 4], hi: [u32; 4]| -> [u64; 4] {
+        let b = [words(lo), words(hi)];
+        [
+            u64::from_le_bytes(b[0][..8].try_into().unwrap()),
+            u64::from_le_bytes(b[0][8..].try_into().unwrap()),
+            u64::from_le_bytes(b[1][..8].try_into().unwrap()),
+            u64::from_le_bytes(b[1][8..].try_into().unwrap()),
+        ]
+    };
+    let sqrt_mem = block(
+        [
+            4.0f32.to_bits(),
+            9.0f32.to_bits(),
+            16.0f32.to_bits(),
+            25.0f32.to_bits(),
+        ],
+        [
+            0.25f32.to_bits(),
+            1.0f32.to_bits(),
+            100.0f32.to_bits(),
+            2.0f32.to_bits(),
+        ],
+    );
+    let cmp_mem = block(
+        [
+            1.0f32.to_bits(),
+            5.0f32.to_bits(),
+            (-1.0f32).to_bits(),
+            3.0f32.to_bits(),
+        ],
+        [
+            7.0f32.to_bits(),
+            (-2.0f32).to_bits(),
+            0.0f32.to_bits(),
+            3.0f32.to_bits(),
+        ],
+    );
+    let mem40: [u64; 4] = [
+        u64::from_le_bytes(pd2[..8].try_into().unwrap()),
+        u64::from_le_bytes(pd2[8..].try_into().unwrap()),
+        u64::from_le_bytes(pd2_hi[..8].try_into().unwrap()),
+        u64::from_le_bytes(pd2_hi[8..].try_into().unwrap()),
+    ];
+    let cases: Vec<(&str, Vec<u8>, u64, [u8; 16], [u8; 16], [u8; 16], [u8; 16])> = {
+        let mut mk = |prefix: &[u8], op: u8, dst: u8, src1: u8, rm: Rm, imm: &[u8]| {
+            let mut asm = Asm::new(CODE);
+            asm.enc_vex(prefix, true, op, dst, src1, rm, imm);
+            asm.bytes
+        };
+        vec![
+            (
+                "vaddps ymm0,ymm1,ymm2",
+                mk(&[], 0x58, 0, 1, Rm::R(2), &[]),
+                0xA600,
+                xmm1,
+                hi1,
+                xmm2,
+                hi2,
+            ),
+            (
+                "vaddps ymm3,ymm1,[rbx]",
+                mk(&[], 0x58, 3, 1, Rm::M(RBX, 0), &[]),
+                0xA601,
+                xmm1,
+                hi1,
+                xmm2,
+                hi2,
+            ),
+            (
+                "vsqrtps ymm6,[rbx]",
+                mk(&[], 0x51, 6, 0, Rm::M(RBX, 0), &[]),
+                0xA602,
+                xmm1,
+                hi1,
+                xmm2,
+                hi2,
+            ),
+            (
+                "vsqrtpd ymm7,ymm2",
+                mk(&[0x66], 0x51, 7, 0, Rm::R(2), &[]),
+                0xA603,
+                pd2,
+                pd2_hi,
+                pd2,
+                pd2_hi,
+            ),
+            (
+                "vcmpps ymm8,ymm1,[rbx+0x20],6",
+                mk(&[], 0xc2, 8, 1, Rm::M(RBX, 0x20), &[6]),
+                0xA604,
+                xmm1,
+                hi1,
+                xmm2,
+                hi2,
+            ),
+            (
+                "vmulpd ymm9,ymm1,[rbx+0x40]",
+                mk(&[0x66], 0x59, 9, 1, Rm::M(RBX, 0x40), &[]),
+                0xA605,
+                pd1,
+                pd1_hi,
+                pd2,
+                pd2_hi,
+            ),
+        ]
+    };
+    for (name, code, seed, src1_lo, src1_hi, src2_lo, src2_hi) in cases {
+        let placed = code.clone();
+        let sqrt_mem = sqrt_mem;
+        let cmp_mem = cmp_mem;
+        let mem40 = mem40;
+        let (xmm2c, hi2c) = (src2_lo, src2_hi);
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[0] = [0xAA; 16];
+            fp.sse.xmm[1] = src1_lo;
+            fp.sse.xmm[2] = xmm2c;
+            fp.sse.ymm_hi[0] = [0xBB; 16];
+            fp.sse.ymm_hi[1] = src1_hi;
+            fp.sse.ymm_hi[2] = hi2c;
+            for (i, q) in sqrt_mem.iter().enumerate() {
+                put_qword(&machine.bus, DATA_PTR + 8 * i as u64, *q);
+            }
+            for (i, q) in cmp_mem.iter().enumerate() {
+                put_qword(&machine.bus, DATA_PTR + 0x20 + 8 * i as u64, *q);
+            }
+            for (i, q) in mem40.iter().enumerate() {
+                put_qword(&machine.bus, DATA_PTR + 0x40 + 8 * i as u64, *q);
+            }
+        };
+        let out = Case::new(name, seed, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1, "{name}: {:?}", out.report);
+        assert_eq!(out.stats.retired, 1, "{name}: {:?}", out.stats);
+    }
+}
+
+/// TURBO_SSE S2b directed cases: COMISS/UCOMISS relations and MXCSR flags (a quiet NaN is
+/// unordered and, for COMISS, invalid; a signaling NaN is invalid for both; a denormal
+/// operand is DE), the mixed conversions (CVTPD2DQ nearest ties-even, a NaN and a
+/// round-down RC bail), RCP/RSQRT class fixups and the exact reciprocal, and the GP
+/// conversions (an out-of-range CVTTSS2SI and a round-down CVTSS2SI bail).
+#[test]
+fn sse_s2b_directed_cases_match_the_general_step() {
+    let words = |words: [u32; 4]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let quads = |words: [u64; 2]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[8 * lane..8 * lane + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let mxcsr = 0x1f80;
+    // comiss xmm0, xmm1: 1.0 < 2.0 (CF), equal (ZF), 2.0 > 1.0 (none), -0.0 == +0.0 (ZF).
+    directed_fp_case(
+        "comiss less",
+        101,
+        &[0x0f, 0x2f, 0xc1],
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        words([2.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "comiss equal",
+        103,
+        &[0x0f, 0x2f, 0xc1],
+        words([1.5f32.to_bits(), 9, 9, 9]),
+        words([1.5f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "comiss greater",
+        105,
+        &[0x0f, 0x2f, 0xc1],
+        words([2.0f32.to_bits(), 9, 9, 9]),
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "comiss negzero equal",
+        107,
+        &[0x0f, 0x2f, 0xc1],
+        words([0x8000_0000, 9, 9, 9]),
+        words([0, 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    // A quiet NaN: unordered (ZF|PF|CF) and IE for COMISS, no IE for UCOMISS; a signaling
+    // NaN is IE for both. All masked here, so every case commits in generated code.
+    directed_fp_case(
+        "comiss qnan",
+        109,
+        &[0x0f, 0x2f, 0xc1],
+        words([0x7fc0_0001, 9, 9, 9]),
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "ucomiss qnan",
+        111,
+        &[0x0f, 0x2e, 0xc1],
+        words([0x7fc0_0001, 9, 9, 9]),
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "ucomiss snan",
+        113,
+        &[0x0f, 0x2e, 0xc1],
+        words([0x7f80_0001, 9, 9, 9]),
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "comiss snan",
+        114,
+        &[0x0f, 0x2f, 0xc1],
+        words([0x7f80_0001, 9, 9, 9]),
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "comisd qnan",
+        116,
+        &[0x66, 0x0f, 0x2f, 0xc1],
+        quads([0x7ff8_0000_0000_0001, 9]),
+        quads([1.0f64.to_bits(), 9]),
+        mxcsr,
+        true,
+    );
+    // A denormal operand: DE set, still less.
+    directed_fp_case(
+        "comiss denormal",
+        115,
+        &[0x0f, 0x2f, 0xc1],
+        words([1, 9, 9, 9]),
+        words([1.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    // comisd on doubles.
+    directed_fp_case(
+        "comisd less",
+        117,
+        &[0x66, 0x0f, 0x2f, 0xc1],
+        quads([(-1.5f64).to_bits(), 9]),
+        quads([1.5f64.to_bits(), 9]),
+        mxcsr,
+        true,
+    );
+    // cvtdq2pd xmm0, xmm1: exact, the high half of the source ignored.
+    directed_fp_case(
+        "cvtdq2pd",
+        119,
+        &[0xf3, 0x0f, 0xe6, 0xc1],
+        words([9; 4]),
+        words([0x8000_0000, 0x7fff_ffff, 9, 9]),
+        mxcsr,
+        true,
+    );
+    // cvtpd2dq xmm0, xmm1: nearest ties even (2.5 -> 2, 3.5 -> 4), high half zeroed.
+    directed_fp_case(
+        "cvtpd2dq ties even",
+        121,
+        &[0xf2, 0x0f, 0xe6, 0xc1],
+        words([9; 4]),
+        quads([2.5f64.to_bits(), 3.5f64.to_bits()]),
+        mxcsr,
+        true,
+    );
+    // cvttpd2dq xmm0, xmm1: truncating.
+    directed_fp_case(
+        "cvttpd2dq truncates",
+        123,
+        &[0x66, 0x0f, 0xe6, 0xc1],
+        words([9; 4]),
+        quads([(-2.9f64).to_bits(), 2.9f64.to_bits()]),
+        mxcsr,
+        true,
+    );
+    // cvtpd2dq of a NaN bails (the host saturates differently); a round-down RC bails too.
+    directed_fp_case(
+        "cvtpd2dq nan bails",
+        125,
+        &[0xf2, 0x0f, 0xe6, 0xc1],
+        words([9; 4]),
+        quads([0x7ff8_0000_0000_0001, 1.0f64.to_bits()]),
+        mxcsr,
+        false,
+    );
+    directed_fp_case(
+        "cvtpd2dq round down bails",
+        127,
+        &[0xf2, 0x0f, 0xe6, 0xc1],
+        words([9; 4]),
+        quads([1.5f64.to_bits(), 1.0f64.to_bits()]),
+        0x3f80,
+        false,
+    );
+    // rcpps xmm0, xmm1: reciprocal lanes; an infinity lane to zero, a zero lane to
+    // infinity, and a 2^126 lane to zero (the reference threshold).
+    directed_fp_case(
+        "rcpps",
+        129,
+        &[0x0f, 0x53, 0xc1],
+        words([9; 4]),
+        words([2.0f32.to_bits(), 0x7f80_0000, 0, 0x7e80_0000]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "rcpss keeps destination",
+        131,
+        &[0xf3, 0x0f, 0x53, 0xc1],
+        words([9, 9, 9, 9]),
+        words([4.0f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    // rsqrtps xmm0, xmm1: a negative lane to the indefinite QNaN, a subnormal lane to
+    // infinity, a signaling NaN lane quieted.
+    directed_fp_case(
+        "rsqrtps",
+        133,
+        &[0x0f, 0x52, 0xc1],
+        words([9; 4]),
+        words([4.0f32.to_bits(), (-4.0f32).to_bits(), 1, 0x7f80_0001]),
+        mxcsr,
+        true,
+    );
+    // cvtss2si eax, xmm1 (nearest) and cvttss2si eax, xmm1 (truncating).
+    directed_fp_case(
+        "cvtss2si",
+        135,
+        &[0xf3, 0x0f, 0x2d, 0xc1],
+        words([9; 4]),
+        words([(-2.5f32).to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "cvttss2si truncates",
+        137,
+        &[0xf3, 0x0f, 0x2c, 0xc1],
+        words([9; 4]),
+        words([(-2.9f32).to_bits(), 9, 9, 9]),
+        mxcsr,
+        true,
+    );
+    // An out-of-range value bails to the indefinite value of the general step.
+    directed_fp_case(
+        "cvttss2si overflow bails",
+        139,
+        &[0xf3, 0x0f, 0x2c, 0xc1],
+        words([9; 4]),
+        words([1e30f32.to_bits(), 9, 9, 9]),
+        mxcsr,
+        false,
+    );
+    // cvtsd2si rax, xmm1 (REX.W): the 64-bit destination.
+    directed_fp_case(
+        "cvtsd2si rax",
+        141,
+        &[0xf2, 0x48, 0x0f, 0x2d, 0xc1],
+        words([9; 4]),
+        quads([(1e15f64).to_bits(), 9]),
+        mxcsr,
+        true,
+    );
+    // cvtsi2ss xmm0, eax and cvtsi2sd xmm0, rax: the general-register source is the
+    // seeded random value (identical on both paths); the destination lanes above
+    // element 0 are kept.
+    directed_fp_case(
+        "cvtsi2ss",
+        143,
+        &[0xf3, 0x0f, 0x2a, 0xc0],
+        words([9; 4]),
+        words([9; 4]),
+        mxcsr,
+        true,
+    );
+    directed_fp_case(
+        "cvtsi2sd rax",
+        145,
+        &[0xf2, 0x48, 0x0f, 0x2a, 0xc0],
+        words([9; 4]),
+        words([9; 4]),
+        mxcsr,
+        true,
+    );
+}
+
+/// TURBO_SSE S2b: COMI/UCOMI, CVTDQ2PD/CVTPD2DQ/CVTTPD2DQ, RCP/RSQRT and the GP
+/// conversions, register and memory, in both memory orders.
+#[test]
+fn sse_s2b_forms_match_the_general_step() {
+    let names = [
+        "sse_comi",
+        "sse_rcp",
+        "sse_mixed_cvt",
+        "sse_cvt_to_si",
+        "sse_cvt_from_si",
+    ];
+    check_templates(&names, 24);
+    check_templates_at_order(&names, 8, &[], false, super::MemoryOrder::Tso);
+}
+
 /// SSSE3 PSHUFB against the general step: the index transform (high bit zeroes the byte,
 /// values 16..127 wrap by the low nibble) on directed indices, and the random register/memory
 /// forms. (TURBO_GEEKBENCH T2: the kernel's hottest general-step form.)
@@ -6899,6 +9220,62 @@ fn sse_pshufb_matches_the_general_step() {
         0x1f80,
         true,
     );
+}
+
+/// TURBO_SSE S3 (review P1): a homed SSE instruction dirties a home, then a locked RMW to
+/// an untouched page takes the memory-helper path (which clobbers the homes in the host
+/// registers), then a store of the dirtied xmm to memory must still see the SSE result:
+/// `addps xmm0, xmm1; mov rax, COLD; lock add [rax], eax; movdqu [rsi], xmm0; hlt`
+/// (`66 0F 58 C1` is ADDPS — `0F 58` addps; `F0 01 00` lock add [rax], eax;
+/// `F3 0F 7F 06` movdqu [rsi], xmm0). Both paths and the final RAM compare cover it.
+#[test]
+fn sse_dirty_home_survives_a_cold_locked_rmw() {
+    let words = |words: [u32; 4]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let xmm0 = words([
+        1.5f32.to_bits(),
+        (-2.5f32).to_bits(),
+        3.0f32.to_bits(),
+        4.0f32.to_bits(),
+    ]);
+    let xmm1 = words([
+        0.5f32.to_bits(),
+        2.5f32.to_bits(),
+        (-3.0f32).to_bits(),
+        1.0f32.to_bits(),
+    ]);
+    let cold = DATA + 0x6000;
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSI, DATA_PTR);
+    asm.mov_imm(RAX, cold);
+    asm.raw(&[0x0f, 0x58, 0xc1]); // addps xmm0, xmm1
+    asm.raw(&[0xf0, 0x01, 0x00]); // lock add [rax], eax
+    asm.raw(&[0x48, 0xb8]);
+    asm.raw(&(DATA + 0x7000).to_le_bytes()); // mov rax, cold2
+    asm.raw(&[0xf0, 0x01, 0x00]); // lock add [rax], eax (cold again)
+    asm.raw(&[0xf3, 0x0f, 0x7f, 0x06]); // movdqu [rsi], xmm0
+    asm.hlt();
+    let placed = asm.bytes.clone();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[0] = xmm0;
+        fp.sse.xmm[1] = xmm1;
+    };
+    let out = Case::new("sse dirty home cold lock", 0x531, &prepare)
+        .program(&asm.bytes)
+        .budget(10)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 8, "retired {}", out.retired);
 }
 
 /// CRC32 in every source width, register and memory: one NEON CRC32C instruction per chunk
@@ -7063,6 +9440,73 @@ fn sse_integer_forms_match_the_general_step() {
         false,
         super::MemoryOrder::Tso,
     );
+}
+
+/// TURBO_SSE S5: the SSE4.1/SSE4.2 forms with a template (PTEST, the widenings, PMULDQ,
+/// PCMPEQQ/PCMPGTQ, PACKUSDW, PMIN*/PMAX*, PMULLD, the blends, INSERTPS, PEXTR*/EXTRACTPS and
+/// PINSR*), register and memory, in both memory orders.
+#[test]
+fn sse4_forms_match_the_general_step() {
+    check_templates(&["sse4_reg", "sse4_mem"], 6);
+    check_templates_at_order(
+        &["sse4_reg", "sse4_mem"],
+        3,
+        &[],
+        false,
+        super::MemoryOrder::Tso,
+    );
+}
+
+/// TURBO_SSE S5: PTEST with the AND intersecting only in the high quadword (ZF must be 0;
+/// the low-only computation once set it wrongly), and the disjoint case (ZF = 1, CF = 0).
+#[test]
+fn ptest_high_quadword_zf_matches_the_general_step() {
+    let code = [0x66, 0x0F, 0x38, 0x17, 0xC1, 0xF4];
+    let lane = |dst: [u8; 16], src: [u8; 16]| {
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.sse(29);
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.xmm[0] = dst;
+            fp.sse.xmm[1] = src;
+        };
+        Case::new("ptest high", 29, &prepare)
+            .program(&code)
+            .budget(10)
+            .calls(1)
+            .fresh()
+            .check()
+    };
+    let mut high = [0u8; 16];
+    high[8] = 1;
+    let mut low = [0u8; 16];
+    low[0] = 1;
+    // (dst & src) nonzero only in bits 127:64: ZF = 0, CF = 1 (src subset of dst).
+    lane(high, high);
+    // Disjoint: ZF = 1, CF = 0 (src has a bit outside dst).
+    lane(high, low);
+    // Intersecting only in the low quadword: ZF = 0, CF = 1.
+    lane(low, low);
+}
+
+/// TURBO_SSE S4: the SSE2 integer remainder (PMULHW/HUW, PMADDWD, PMULUDQ, PSADBW, the
+/// shifts by an XMM count), MASKMOVDQU and the MMX forms (binary, shifts, shuffles, SSSE3,
+/// moves, MOVDQ2Q/MOVQ2DQ, EMMS), register and memory, in both memory orders. The MMX
+/// register-file effect (TOP/tag) compares through the x87 state.
+#[test]
+fn sse2_mmx_remainder_matches_the_general_step() {
+    let names = [
+        "sse2_mul_reg",
+        "sse2_mul_mem",
+        "sse2_shift_reg",
+        "sse2_shift_mem",
+        "maskmovdqu",
+        "mmx_reg",
+        "mmx_mem",
+        "mmx_shift_imm",
+    ];
+    check_templates(&names, 6);
+    check_templates_at_order(&names, 3, &[], false, super::MemoryOrder::Tso);
 }
 
 /// S7-32 J1a: the moves of halves (MOVLHPS, MOVHLPS, MOVLPS/MOVLPD/MOVHPS/MOVHPD), scalars

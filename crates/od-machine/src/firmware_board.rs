@@ -6678,6 +6678,7 @@ impl AssembledBoard {
             rip: FIRMWARE_LINK_BASE + entry_offset,
             rflags: 2,
             cr0: Some(FIRMWARE_CR0),
+            xcr0: None,
             cr4: Some(FIRMWARE_CR4),
             sti_shadow: Some(StiShadow::Clear),
             activity: Some(CpuActivity::Running),

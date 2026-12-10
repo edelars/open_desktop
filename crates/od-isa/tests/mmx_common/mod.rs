@@ -141,6 +141,7 @@ pub fn cpu() -> LongModeState {
         x87: Some(x87_seed()),
         sse: Some(SseState {
             xmm: core::array::from_fn(xmm_pattern),
+            ymm_hi: [[0; 16]; 16],
             mxcsr: MXCSR,
         }),
         ..LongModeState::default()

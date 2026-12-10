@@ -1279,6 +1279,7 @@ mod tests {
             rip: CODE_RIP,
             cr0: Some(CR0),
             cr3: None,
+            xcr0: None,
             cr4: Some(CR4),
             rflags: 0x202,
             activity: Some(od_isa::state::CpuActivity::Running),

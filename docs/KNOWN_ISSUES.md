@@ -9933,3 +9933,26 @@ Host-only эксперимент с count 1025 вернул machine error вме
 - **Причина.** Общий префиксный фильтр декодера и допуск шага отвергали одиночный `F2`/`F3` на `Jcc`, хотя на x86 `REP`/`REPNE` у `Jcc` — подсказки ветвления и игнорируются.
 - **Исправление.** Для короткого `Jcc` (`0x70..=0x7f`) одиночный `F2`/`F3` игнорируется. `LOCK`, `66`, `67`, сегментный префикс и `0F 8x` остаются отказом до нужды гостя.
 - **Проверка.** `long_decode::tests::f2_jnz_decodes_as_a_branch_with_a_rep_prefix`, `execute::tests::repne_and_rep_prefixes_on_jcc_are_ignored`; полный `od-isa --lib`: 2792 passed.
+
+<a id="issue-842"></a>
+### ISSUE-842 — AVX: CPUID не объявляет AVX/XSAVE/OSXSAVE, XCR0 не моделируется, XSAVE нет
+
+- **Дата и компонент.** 2026-12-09, `crates/od-isa/src/cpuid.rs`, `execute.rs` (Turbo AVX A5).
+- **Суть.** VEX-инструкции исполняются интерпретатором и Turbo только по гейту CR4.OSXSAVE,
+  но ни один CPUID-профиль не объявляет AVX [28]/XSAVE [26]/OSXSAVE [27], XCR0 нигде не
+  проверяется (256-битные формы работают без OS YMM-enable), XSAVE/XRSTOR/XGETBV не
+  реализованы. Гость, который следует правилам (проверяет CPUID), AVX не увидит; гость,
+  который ставит OSXSAVE вслепую, получит работающие VEX-формы.
+- **Следующий шаг.** Срез A5 плана [TURBO_AVX](plans/TURBO_AVX.md): XCR0 в состоянии/профиле,
+  XSAVE/XRSTOR/XGETBV (минимум области SSE+YMM), объявление в CPUID только после исполнителя.
+- **Статус.** Закрыта (2026-12-10, завершение A5): Windows-профиль объявляет XSAVE/OSXSAVE/AVX
+  (CPUID.01H:ECX[26..28], максимальный базовый лист 0xD; лист 0xD subleaf 0: EAX=7 маски XCR0,
+  EBX=832 размер области, ECX=576 размер для XCR0=0; subleaf 1: EAX=0 — XSAVEOPT/XSAVEC/
+  XGETBV-ECX1/XSS не реализованы и не объявляются, EBX=832; subleaf 2: YMM-компонент
+  (размер 256, смещение 576)), XCR0 моделируется (`LongModeState.xcr0`, XSETBV пишет его под гейтами CPL0/OSXSAVE/
+  маски поддерживаемых битов, XGETBV читает), XSAVE/XRSTOR/XGETBV исполняются (FXSAVE-образ +
+  заголовок 64 Б + YMM-области по XCR0.YMM), 256-битные VEX-формы требуют XCR0.YMM при
+  моделируемом XCR0 (#UD, интерпретатор и Turbo-гейт согласованы); при немоделируемом XCR0
+  (`None`, bare-профиль) гейты permissive в стиле существующего OSXSAVE-гейта. Проверено:
+  `od-isa` полностью (кроме пресуществующего `s2_32f_x87_fwait_env`), `turbo::` 377/377,
+  C1/C2a baseline и privilege-model обновлены под XSETBV.

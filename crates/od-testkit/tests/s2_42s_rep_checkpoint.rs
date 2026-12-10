@@ -244,6 +244,7 @@ fn restore_state(snapshot: &MachineSnapshot) -> LongModeState {
         rip: snapshot.rip,
         rflags: snapshot.rflags,
         cr0: None,
+        xcr0: None,
         cr4: None,
         fs_base: None,
         gs_base: None,

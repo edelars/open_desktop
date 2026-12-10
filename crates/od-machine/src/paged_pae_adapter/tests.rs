@@ -1172,6 +1172,7 @@ fn pae_long_state() -> LongModeState {
         rip: u64::from(CODE),
         cr0: Some(u64::from(CR0_WP_SET)),
         cr3: None,
+        xcr0: None,
         cr4: Some(0x20),
         rflags: 0x202,
         activity: Some(od_isa::state::CpuActivity::Running),

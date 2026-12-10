@@ -117,6 +117,7 @@ fn board_state() -> LongModeState {
         rip: RIP,
         rflags: 2 | IF,
         cr0: Some(CR0_BASE),
+        xcr0: None,
         cr4: Some(CR4_BASE),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),
@@ -310,6 +311,7 @@ fn admission_rejects_before_any_fetch_and_without_mutation() {
             |s| {
                 s.sse = Some(od_isa::state::SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 })
             },
@@ -586,14 +588,13 @@ fn cr_reads_return_current_values_and_clear_arithmetic_definedness() {
 #[test]
 fn cr4_write_outside_policy_is_unsupported_without_mutation() {
     let set = cr_set();
-    // 0x1020 adds LA57 (bit 12); bit 17 is PCIDE, bit 18 OSXSAVE, bit 2 TSD and
+    // 0x1020 adds LA57 (bit 12); bit 17 is PCIDE, bit 2 TSD and
     // bit 40 is reserved: all outside the CR4 policy (only PSE/PGE/OSFXSR/
-    // OSXMMEXCPT may vary). PAE cleared is not here: it is #GP(0), see
+    // OSXMMEXCPT/OSXSAVE may vary; OSXSAVE joined in TURBO_AVX A5). PAE cleared is not here: it is #GP(0), see
     // `cr4_write_clearing_pae_is_gp_without_mutation`.
     for value in [
         0x1020u64,
         CR4_BASE | (1 << 17),
-        CR4_BASE | (1 << 18),
         CR4_BASE | (1 << 2),
         CR4_BASE | (1 << 40),
     ] {
@@ -756,6 +757,7 @@ fn em_ts_set_through_mov_cr0_keeps_fninit_closed() {
 fn legacy_state() -> LongModeState {
     LongModeState {
         cr0: None,
+        xcr0: None,
         cr4: None,
         activity: None,
         sti_shadow: None,
@@ -2654,6 +2656,7 @@ fn mov_r64_cr4_stays_unsupported_outside_the_set() {
         let mut state = LongModeState {
             rip: RIP,
             rflags: 2 | IF,
+            xcr0: None,
             cr4: None,
             ..LongModeState::default()
         };
@@ -2798,7 +2801,7 @@ fn mov_cr4_r64_without_pae_is_gp0_without_mutation() {
 #[test]
 fn mov_cr4_r64_with_bits_outside_the_policy_is_unsupported_without_mutation() {
     // DE (3) and MCE (6) joined the policy in S7-32 slice I (`s7_32_slice_i_...`).
-    for bit in [2u32, 8, 11, 12, 14, 16, 17, 18, 20, 21, 22, 40, 63] {
+    for bit in [2u32, 8, 11, 12, 14, 16, 17, 20, 21, 22, 40, 63] {
         let value = CR4_PSE_PAE | (1u64 << bit);
         let mut state = mov_cr4_state(Register::Rcx as usize, value);
         let before = state.clone();
@@ -2917,6 +2920,7 @@ fn mov_cr4_r64_stays_unsupported_outside_the_set() {
         let mut state = LongModeState {
             rip: RIP,
             rflags: 2 | IF,
+            xcr0: None,
             cr4: None,
             ..LongModeState::default()
         };
@@ -3823,6 +3827,7 @@ fn legacy_entries_do_not_gain_null_loads_over_loaded_caches() {
     for modrm in [0xd8u8, 0xc0, 0xd0] {
         let mut state = LongModeState {
             cr0: None,
+            xcr0: None,
             cr4: None,
             activity: None,
             sti_shadow: None,
@@ -3964,6 +3969,7 @@ fn lgdt_state(rax: u64) -> LongModeState {
 fn lgdt_legacy_state(rax: u64) -> LongModeState {
     LongModeState {
         cr0: None,
+        xcr0: None,
         cr4: None,
         activity: None,
         sti_shadow: None,
@@ -12714,6 +12720,7 @@ fn mov_cr4_pge_stays_unsupported_outside_the_set_and_gp_at_cpl3() {
     let mut state = LongModeState {
         rip: RIP,
         rflags: 2 | IF,
+        xcr0: None,
         cr4: None,
         ..LongModeState::default()
     };
@@ -43412,6 +43419,7 @@ fn dirty_fp_state() -> GuestFpState {
         x87,
         sse: SseState {
             xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0000_1fa0,
         },
     }
@@ -54057,6 +54065,7 @@ fn mov_sreg_register_form_outside_the_set_is_unsupported() {
     // The plain entry has no control-register policy: the form is not admitted.
     let mut state = LongModeState {
         cr0: None,
+        xcr0: None,
         cr4: None,
         activity: None,
         sti_shadow: None,
@@ -54812,6 +54821,7 @@ fn mov_fs_gs_register_form_with_a_lone_rex_b_loads_from_r8w_to_r15w() {
 fn mov_es_ss_ds_register_form_outside_the_set_is_unsupported() {
     let mut state = LongModeState {
         cr0: None,
+        xcr0: None,
         cr4: None,
         activity: None,
         sti_shadow: None,
@@ -59221,7 +59231,11 @@ fn w4_restore_image() -> ([u8; 512], GuestFpState, GuestFpState) {
     long64.x87.data_pointer = 0x8877_6655_4433_2211;
     long64.x87.instruction_selector = Some(0);
     long64.x87.data_selector = Some(0);
-    long64.sse = SseState { xmm, mxcsr: 0x9fa0 };
+    long64.sse = SseState {
+        xmm,
+        ymm_hi: [[0; 16]; 16],
+        mxcsr: 0x9fa0,
+    };
     let mut plain = long64.clone();
     plain.x87.instruction_pointer = 0x5566_7788;
     plain.x87.instruction_selector = Some(0x3344);

@@ -101,6 +101,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::ReadCr4Into(..)
         | Operation::WriteCr4From(..)
         | Operation::WriteCr3From(..)
+        | Operation::Xsetbv
         | Operation::Invlpg => Cpl3Class::Privileged,
         // Vol. 2B "RDTSC": #GP(0) if CR4.TSD = 1 and CPL > 0.
         Operation::Rdtsc => Cpl3Class::Cr4Gated(Cr4Gate::Tsd),
@@ -345,6 +346,11 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::Fxrstor64Rdi(..)
         | Operation::Fxsave { .. }
         | Operation::Fxrstor { .. }
+        // TURBO_AVX A5: XSAVE/XRSTOR are FP-member forms like FXSAVE; XGETBV is privileged-ish
+        // (CPL0 in this model).
+        | Operation::Xsave { .. }
+        | Operation::Xrstor { .. }
+        | Operation::Xgetbv
         | Operation::LdmxcsrMemory { .. } => Cpl3Class::Neutral,
         // Neutral (Vol. 3A §5.6.1: explicit accesses with the privilege of the context, implicit
         // descriptor-table accesses as supervisor) — SSE..SSE4.2, POPCNT, CRC32.
@@ -579,6 +585,15 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::Sse2MmxMove { .. }
         | Operation::SseFpArith { .. }
         | Operation::SseFpMisc { .. }
+        // TURBO_AVX A2: VEX FP forms take SSE's class (the executor owns their CPL rules).
+        | Operation::VexFpArith { .. }
+        | Operation::VexFpMisc { .. }
+        | Operation::VexMove128 { .. }
+        | Operation::VexMoveScalar { .. }
+        | Operation::VexLogicPermute { .. }
+        | Operation::VexSse2Int { .. }
+        | Operation::VexCross { .. }
+        | Operation::VexShiftImm { .. }
         | Operation::SseCvtFromInt { .. }
         | Operation::SseCvtToInt { .. }
         | Operation::Sse41Fp { .. }

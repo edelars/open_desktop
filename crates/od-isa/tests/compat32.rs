@@ -20,7 +20,9 @@ const RIP: u64 = cpl3_sweep::RIP;
 const ESP: u64 = STACK_PAGE + 0x800;
 
 fn compat_machine() -> (LongModeState, SweepMemory) {
-    let (mut state, memory) = machine(3, 0, cpl3_sweep::CR4);
+    // TURBO_AVX A5: OSXSAVE set so XSAVE-family forms reach their memory operand
+    // (the VEX/XSAVE #UD gate otherwise stops them before any access).
+    let (mut state, memory) = machine(3, 0, cpl3_sweep::CR4 | (1 << 18));
     state.cs_selector = Some(0x23);
     state.cs_cache = Some(CodeSegmentDescriptorCache {
         base: 0,
@@ -3694,5 +3696,7 @@ fn the_code_segment_decision_agrees_with_the_accesses_every_decodable_form_makes
         "forms that reached no memory: reads {inconclusive_reads:?}, writes {inconclusive_writes:?}"
     );
     // The size of the checked set is pinned: a decoder that stops decoding a form must be noticed.
-    assert_eq!((reads, writes), (464, 298));
+    assert_eq!((reads, writes), (468, 299));
 }
+
+

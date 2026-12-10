@@ -192,6 +192,7 @@ fn state_for(rip: u64, flags_in: u64) -> LongModeState {
         rip,
         rflags: 2 | (1 << 9) | flags_in,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),

@@ -611,6 +611,7 @@ pub(crate) fn long_state(rip: u64) -> LongModeState {
         rip,
         rflags: 0x2,
         cr0: Some(FIRMWARE_CR0),
+        xcr0: None,
         cr4: Some(FIRMWARE_CR4),
         cr3: Some(TABLES),
         cs_selector: Some(0x08),

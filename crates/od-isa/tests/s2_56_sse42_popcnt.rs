@@ -174,6 +174,7 @@ fn cpu() -> LongModeState {
         x87: Some(X87State::fixture_seed()),
         sse: Some(SseState {
             xmm: core::array::from_fn(xmm_pattern),
+            ymm_hi: [[0; 16]; 16],
             mxcsr: MXCSR,
         }),
         ..LongModeState::default()
@@ -2081,6 +2082,7 @@ fn flag_definedness_popcnt_defines_all_six_arithmetic_flags_and_crc32_changes_no
 fn cpl0_state() -> LongModeState {
     LongModeState {
         cr0: Some(Cr0Profile::BASE),
+        xcr0: None,
         cr4: Some(Cr4Profile::BASE),
         sti_shadow: Some(StiShadow::Clear),
         activity: Some(CpuActivity::Running),

@@ -290,6 +290,7 @@ mod tests {
             rflags: 0x202,
             cr0: Some(0x8001_0033),
             cr3: Some(0x1000),
+            xcr0: None,
             cr4: Some(0x20),
             activity: Some(CpuActivity::Running),
             sti_shadow: Some(StiShadow::Clear),

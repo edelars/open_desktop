@@ -389,6 +389,7 @@ fn sahf_defines_the_five_status_flags_and_lahf_changes_no_definedness() {
 fn cpl0_state(rflags: u64, rax: u64) -> LongModeState {
     LongModeState {
         cr0: Some(Cr0Profile::BASE),
+        xcr0: None,
         cr4: Some(Cr4Profile::BASE),
         sti_shadow: Some(StiShadow::Clear),
         activity: Some(CpuActivity::Running),

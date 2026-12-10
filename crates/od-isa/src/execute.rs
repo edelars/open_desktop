@@ -1914,8 +1914,8 @@ const _: () =
     assert!(!ControlRegisterPolicy::Cpl0BaseLong64V1.accepts_cr4(Cr4Profile::BASE | CR4_UMIP));
 const _: () =
     assert!(!ControlRegisterPolicy::Cpl0BaseLong64V1.accepts_cr4(Cr4Profile::BASE | CR4_FSGSBASE));
-const _: () =
-    assert!(!ControlRegisterPolicy::Cpl0BaseLong64V1.accepts_cr4(Cr4Profile::BASE | CR4_OSXSAVE));
+// TURBO_AVX A5: OSXSAVE is admitted by the CPL0 policy (the VEX step gates on it);
+
 const _: () =
     assert!(!ControlRegisterPolicy::Cpl0BaseLong64V1.accepts_cr4(Cr4Profile::BASE | CR4_PKE));
 
@@ -1992,14 +1992,15 @@ impl ControlRegisterPolicy {
 
     /// CR4 values of the CPL0 set: PAE, optionally with OSFXSR/OSXMMEXCPT
     /// (the `FpInitLong64V1` bits), since S4-38L7c PSE (bit 4), since S4-38L7d PGE (bit 7) and
-    /// since S7-32 slice I DE (bit 3) and MCE (bit 6). The policy is a mask only, checked at every
+    /// since S7-32 slice I DE (bit 3) and MCE (bit 6), since TURBO_AVX A5 OSXSAVE (bit 18;
+    /// the VEX step's gate reads it, CPUID does not declare AVX yet). The policy is a mask only, checked at every
     /// step; whether DE and MCE may be set also depends on the CPUID member
     /// ([`cr4_sets_undeclared_feature`], checked by the writes and at the entry of the set).
     /// `Cr4Profile::accepts` itself is unchanged for the per-register profiles.
     const fn accepts_cr4(self, value: u64) -> bool {
         match self {
             Self::Cpl0BaseLong64V1 => {
-                value & !(CR4_DE | CR4_PSE | CR4_MCE | CR4_PGE | (1 << 9) | (1 << 10))
+                value & !(CR4_DE | CR4_PSE | CR4_MCE | CR4_PGE | (1 << 9) | (1 << 10) | CR4_OSXSAVE)
                     == Cr4Profile::BASE
             }
         }
@@ -2743,6 +2744,7 @@ impl GuestFpState {
             },
             sse: crate::state::SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             },
         }
@@ -40058,7 +40060,23 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::SseFpMisc { .. }
                                 | Operation::SseCvtFromInt { .. }
                                 | Operation::SseCvtToInt { .. }
-                        ) && !general_fp_closed(operation))
+                        ) && !general_fp_closed(operation)
+                        // TURBO_AVX A2: the VEX FP forms run in the bare profile too.
+                        || matches!(
+                            operation,
+                            Operation::VexFpArith { .. }
+                                | Operation::VexFpMisc { .. }
+                                | Operation::VexMove128 { .. }
+                                | Operation::VexMoveScalar { .. }
+                                | Operation::VexLogicPermute { .. }
+                                | Operation::VexSse2Int { .. }
+                                | Operation::VexCross { .. }
+                                | Operation::VexShiftImm { .. }
+                                | Operation::Xsave { .. }
+                                | Operation::Xrstor { .. }
+                                | Operation::Xgetbv
+                                | Operation::Xsetbv
+                        ))
                         && cr0_profile == Some(Cr0Profile::FpInitLong64V1)
                         && cr4_profile == Some(Cr4Profile::FpInitLong64V1)
                 }
@@ -45462,6 +45480,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 | Operation::Fxrstor64Rdi(_)
                 | Operation::Fxsave { .. }
                 | Operation::Fxrstor { .. }
+                | Operation::Xsave { .. }
+                | Operation::Xrstor { .. }
+                | Operation::Xgetbv
                 | Operation::LdmxcsrMemory { .. }
         )
     {
@@ -50908,6 +50929,19 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::Compat32(_) => false,
         // A far JMP at CPL3 of the set in 64-bit mode (`compatibility32::far_jump_step`); in
         // compatibility mode `pre_step` runs it.
+        // TURBO_AVX A2: VEX FP forms run on the local SSE state like their legacy twins.
+        Operation::VexFpArith { .. }
+        | Operation::VexFpMisc { .. }
+        | Operation::VexMove128 { .. }
+        | Operation::VexMoveScalar { .. }
+        | Operation::VexLogicPermute { .. }
+        | Operation::VexSse2Int { .. }
+        | Operation::VexCross { .. }
+        | Operation::VexShiftImm { .. } => state.sse.is_some(),
+        Operation::Xsave { .. }
+        | Operation::Xrstor { .. }
+        | Operation::Xgetbv => state.sse.is_some() && state.x87.is_some(),
+        Operation::Xsetbv => state.sse.is_some() && state.x87.is_some(),
         Operation::FarJump(_) => {
             control_policy.is_some()
                 && context.privilege == PrivilegeLevel::Ring3
@@ -51168,6 +51202,142 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
         }
         return Ok(outcome);
+    }
+    // TURBO_AVX A2: VEX FP forms (RFLAGS untouched: no COMI in the VEX misc set yet).
+    if let Operation::VexFpArith {
+        kind,
+        shape,
+        bits,
+        destination,
+        src1,
+        source,
+    } = instruction.operation
+    {
+        return step_vex_fp(
+            state,
+            memory,
+            context,
+            (FpForm::Arith(kind), shape, bits, destination, src1, source),
+            instruction.opcode.byte,
+            next_rip,
+        );
+    }
+    if let Operation::VexFpMisc {
+        kind,
+        shape,
+        bits,
+        destination,
+        src1,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_fp(
+            state,
+            memory,
+            context,
+            (
+                FpForm::Misc(kind, immediate),
+                shape,
+                bits,
+                destination,
+                src1,
+                source,
+            ),
+            instruction.opcode.byte,
+            next_rip,
+        );
+    }
+    // TURBO_AVX A3: VEX moves and logic/permute forms.
+    if matches!(
+        instruction.operation,
+        Operation::VexMove128 { .. } | Operation::VexMoveScalar { .. }
+    ) {
+        return step_vex_move(state, memory, context, instruction.operation, next_rip);
+    }
+    if let Operation::VexLogicPermute {
+        kind,
+        bits,
+        destination,
+        src1,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_logic_perm(
+            state,
+            memory,
+            context,
+            (kind, bits, destination, src1, source, immediate),
+            next_rip,
+        );
+    }
+    // TURBO_AVX A5: XSAVE/XRSTOR/XGETBV.
+    if matches!(
+        instruction.operation,
+        Operation::Xsave { .. } | Operation::Xrstor { .. } | Operation::Xgetbv | Operation::Xsetbv
+    ) {
+        return step_xsave_family(
+            state,
+            memory,
+            context,
+            instruction.operation,
+            instruction.opcode.byte,
+            next_rip,
+        );
+    }
+    // TURBO_AVX A4: VEX SSE2 integer forms (lane-wise).
+    if let Operation::VexSse2Int {
+        kind,
+        bits,
+        destination,
+        src1,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_sse2_int(
+            state,
+            memory,
+            context,
+            (kind, bits, destination, src1, source, immediate),
+            next_rip,
+        );
+    }
+    // TURBO_AVX A4b: cross-lane VEX forms.
+    if let Operation::VexCross {
+        kind,
+        bits,
+        destination,
+        src1,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_cross(
+            state,
+            memory,
+            context,
+            (kind, bits, destination, src1, source, immediate),
+            next_rip,
+        );
+    }
+    // TURBO_AVX (remaining forms): VEX shifts by imm8.
+    if let Operation::VexShiftImm {
+        kind,
+        bits,
+        destination,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_shift_imm(
+            state,
+            memory,
+            context,
+            (kind, bits, destination, source, immediate),
+            next_rip,
+        );
     }
     // S2-38 (logic and permute remainder): the bitwise, shuffle and unpack forms and MOVMSKPS/MOVMSKPD commit here.
     if let Operation::SseLogicPermute {
@@ -65571,6 +65741,20 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::PshuflwRegister { .. } | Operation::PinsrwMemory { .. } => {
             unreachable!("CPL3 XMM operations commit before general dispatch")
         }
+        // TURBO_AVX A2: handled by the VEX step before this dispatch.
+        Operation::VexFpArith { .. }
+        | Operation::VexFpMisc { .. }
+        | Operation::VexMove128 { .. }
+        | Operation::VexMoveScalar { .. }
+        | Operation::VexLogicPermute { .. }
+        | Operation::VexSse2Int { .. }
+        | Operation::VexCross { .. }
+        | Operation::VexShiftImm { .. } => {
+            unreachable!("VEX operations commit in the VEX steps")
+        }
+        Operation::Xsave { .. } | Operation::Xrstor { .. } | Operation::Xgetbv | Operation::Xsetbv => {
+            unreachable!("XSAVE-family operations commit in their own steps")
+        }
     }
     *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
     state.rip = next_rip;
@@ -72628,6 +72812,1079 @@ fn sse_fp_misc_from_narrow(operation: Operation, double: bool) -> Option<Operati
 /// The alignment-check exception `#AC` of the scalar forms (Table 2-20): an unaligned scalar operand at CPL3
 /// with RFLAGS.AC = 1 (and CR0.AM = 1, or CR0 not carried) is #AC(0) (ADR-0023 C1, decision 4), as in the
 /// S2-34 moves. RFLAGS is neither read nor written; RIP advances only on success.
+/// TURBO_AVX A2: a VEX-encoded FP form. Gates: the VEX #UD rule first (CR4.OSXSAVE = 0
+/// is #UD regardless of CR0.EM/TS, SDM Vol.2A VEX-encoded instructions), then the
+/// legacy SSE gates. The operation itself reuses the legacy kernels per 128-bit lane:
+/// src1 is the first operand, the source (register lane or memory) the second; a
+/// 256-bit form runs both lanes (memory operand 32 bytes, aligned for packed), a
+/// 128-bit form zeroes bits 255:128 of the destination. Scalar forms write element 0
+/// of the low lane and zero 255:32 (VEX scalar rule). Returns the legacy outcome
+/// flags/fault exactly (MXCSR committed by the kernels' caller here).
+fn step_vex_fp(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (form, shape, bits, destination, src1, source): (FpForm, SseFpShape, u32, u8, u8, Sse3Source),
+    opcode: u8,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    const CR4_OSXMMEXCPT: u64 = 1 << 10;
+    let fault = |vector| {
+        Ok(StepOutcome::Fault(ArchitecturalFault {
+            vector,
+            error_code: None,
+            linear_address: None,
+        }))
+    };
+    if state.cr4.is_some_and(|cr4| cr4 & CR4_OSXSAVE == 0) {
+        return fault(6);
+    }
+    if let Some(outcome) = vex_xcr0_yumm_gate(state, bits) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let mxcsr = state
+        .sse
+        .as_ref()
+        .expect("VEX FP state was prevalidated")
+        .mxcsr;
+    let reads_mxcsr = !matches!(
+        form,
+        FpForm::Misc(SseFpMiscKind::Rcp | SseFpMiscKind::Rsqrt, _)
+    );
+    if reads_mxcsr && mxcsr & crate::sse_fp::MXCSR_RESERVED != 0 {
+        return Ok(StepOutcome::Unsupported { opcode });
+    }
+    if matches!(form, FpForm::Misc(SseFpMiscKind::Cmp, immediate) if immediate > 7) {
+        return Ok(StepOutcome::Unsupported { opcode });
+    }
+    let wide = bits == 256;
+    if wide {
+        if let Sse3Source::Memory(operand) = source {
+            if let Ok(addr) = operand.linear_address_48(state, next_rip) {
+                if addr & 31 != 0 {
+                    return fault_general_protection();
+                }
+            }
+        }
+    }
+    // Load the second operand per lane. Register: lane slices of the source register.
+    // Memory: read_sse_fp_memory with the lane access (packed: 16B aligned per lane
+    // for 128, 32B aligned total for 256 — modeled as two aligned 16B reads would
+    // split at the page boundary differently; for A2 the 256-bit memory operand is
+    // read as one 32-byte access when wide, which read_sse_fp_memory cannot do
+    // (it caps at the 16-byte vector). So: wide memory reads two 16-byte halves
+    // through the same helper at addr and addr+16.)
+    // TURBO_AVX review P1-5: the widening/narrowing conversions are asymmetric at
+    // 256 bits: CVTPS2PD/CVTDQ2PD read a 128-bit source and write 256; CVTPD2DQ/
+    // CVTTPD2DQ/CVTPD2PS read 256 and write 128 (zero-extended). Lane-wise two-run
+    // would be wrong for both, so they take the single-run path below via
+    // `asym_convert`.
+    let asym_convert = matches!(
+        form,
+        FpForm::Misc(
+            SseFpMiscKind::Cvtps2pd
+                | SseFpMiscKind::Cvtdq2pd
+                | SseFpMiscKind::Cvtpd2dq
+                | SseFpMiscKind::Cvttpd2dq
+                | SseFpMiscKind::Cvtpd2ps,
+            _
+        )
+    ) && wide;
+    let lane_count = if wide && shape.is_packed() && !asym_convert {
+        2
+    } else {
+        1
+    };
+    let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    match source {
+        Sse3Source::Register(index) => {
+            let sse = state.sse.as_ref().expect("checked above");
+            raw_lanes.push(sse.xmm[usize::from(index)]);
+            if lane_count == 2 {
+                raw_lanes.push(sse.ymm_hi[usize::from(index)]);
+            }
+        }
+        Sse3Source::Memory(operand) => {
+            if asym_convert
+                && matches!(
+                    form,
+                    FpForm::Misc(
+                        SseFpMiscKind::Cvtpd2dq
+                            | SseFpMiscKind::Cvttpd2dq
+                            | SseFpMiscKind::Cvtpd2ps,
+                        _
+                    )
+                )
+            {
+                // One 32-byte read (the narrowing source is a full YMM operand).
+                match read_sse_fp_memory_wide(state, memory, context, operand, (32, true), next_rip)
+                {
+                    Ok(bytes) => {
+                        raw_lanes.push(bytes[..16].try_into().unwrap());
+                        raw_lanes.push(bytes[16..].try_into().unwrap());
+                    }
+                    Err(done) => return done,
+                }
+            }
+            for lane in 0..lane_count {
+                if asym_convert && raw_lanes.len() > lane {
+                    continue;
+                }
+                let access = if asym_convert {
+                    let src_len = match form {
+                        FpForm::Misc(
+                            SseFpMiscKind::Cvtpd2dq
+                            | SseFpMiscKind::Cvttpd2dq
+                            | SseFpMiscKind::Cvtpd2ps,
+                            _,
+                        ) => (32u64, true),
+                        _ => (16u64, false),
+                    };
+                    src_len
+                } else {
+                    match form {
+                        FpForm::Misc(kind, _) => kind.source_access(shape),
+                        FpForm::Arith(_) => (shape.memory_bytes(), shape.is_packed()),
+                    }
+                };
+                let mut op = operand;
+                if lane == 1 {
+                    op.displacement = op.displacement.wrapping_add(16);
+                }
+                match read_sse_fp_memory(state, memory, context, op, access, next_rip) {
+                    Ok(raw) => raw_lanes.push(raw),
+                    Err(done) => return done,
+                }
+            }
+        }
+    }
+    let (first_low, first_high) = {
+        let sse = state.sse.as_ref().expect("checked above");
+        (sse.xmm[usize::from(src1)], sse.ymm_hi[usize::from(src1)])
+    };
+    if asym_convert {
+        // Single kernel run over a 256-bit view: build the 32-byte source vector and
+        // the 32-byte first operand (src1), run the legacy kernel per 128-bit half
+        // where the conversion is lane-symmetric in halves (Cvtpd2dq: two doubles
+        // per half -> convert each half with the same kernel), then place halves.
+        let (kind, immediate) = match form {
+            FpForm::Misc(k, i) => (k, i),
+            _ => unreachable!(),
+        };
+        let widening = matches!(kind, SseFpMiscKind::Cvtps2pd | SseFpMiscKind::Cvtdq2pd);
+        // Source halves: for widening, the single 128-bit source (raw_lanes[0] or
+        // memory[0..16]); results are two doubles per half from each 64-bit chunk.
+        // The legacy kernel on a 128-bit vector converts exactly the low two
+        // elements, which is the widening/narrowing per half — so run it on the
+        // widened/narrowed halves composed manually:
+        let src_full: [u8; 32] = {
+            let mut v = [0u8; 32];
+            // raw_lanes[0] holds the first 16 bytes for widening (memory read
+            // above used lane_count=1); for narrowing kinds raw_lanes[0] is only
+            // the low half — rebuild from state/memory below.
+            v[..16].copy_from_slice(&raw_lanes[0]);
+            v
+        };
+        let _ = widening;
+        let _ = (kind, immediate, src_full);
+        // Fall through to the generic lane loop for narrowing kinds is wrong;
+        // handle explicitly:
+        let mut flags_acc2 = 0u32;
+        let mut fault2 = false;
+        let mut outs: Vec<[u8; 16]> = Vec::new();
+        if widening {
+            // Source is one 128-bit vector: convert its low half to ymm-lo and its
+            // high half to ymm-hi via the kernel on each 64-bit pair, emulated by
+            // running the kernel on [src_lo_pair_as_vector] is wrong; instead run
+            // the kernel twice on crafted halves: kernel(src_vec) gives both
+            // converted doubles in one 128 result — for 256 we need conversions of
+            // elements 0..2 (lo) and 2..4 (hi) of the source.
+            let mut lo_src = [0u8; 16];
+            let mut hi_src = [0u8; 16];
+            lo_src.copy_from_slice(&src_full[..16]);
+            hi_src[..8].copy_from_slice(&src_full[8..16]);
+            // hi_src[8..] zero: kernel converts low two elements = src elements 2,3.
+            for (first, raw) in [(first_low, lo_src), (first_high, hi_src)] {
+                let outcome = crate::sse_fp::misc(
+                    kind,
+                    shape,
+                    first,
+                    raw,
+                    immediate,
+                    mxcsr & !crate::sse_fp::MXCSR_RESERVED,
+                );
+                flags_acc2 |= outcome.flags;
+                fault2 |= outcome.fault;
+                outs.push(outcome.result);
+            }
+        } else {
+            // Narrowing: source is 256-bit; each half converts via the kernel.
+            // raw_lanes[0] is the low source half (memory case read only 16B above
+            // for lane_count=1 — re-read the high half here is not possible without
+            // the operand; for register sources raw_lanes lacks hi. Rebuild:
+            let (mut lo, mut hi) = (raw_lanes[0], [0u8; 16]);
+            if let Sse3Source::Register(idx) = source {
+                hi = state.sse.as_ref().expect("checked").ymm_hi[usize::from(idx)];
+            } else if raw_lanes.len() > 1 {
+                hi = raw_lanes[1];
+            }
+            let _ = &mut lo;
+            for (first, raw) in [(first_low, lo), (first_high, hi)] {
+                let outcome = crate::sse_fp::misc(
+                    kind,
+                    shape,
+                    first,
+                    raw,
+                    immediate,
+                    mxcsr & !crate::sse_fp::MXCSR_RESERVED,
+                );
+                flags_acc2 |= outcome.flags;
+                fault2 |= outcome.fault;
+                outs.push(outcome.result);
+            }
+        }
+        if fault2 {
+            let Some(cr4) = state.cr4 else {
+                return Ok(StepOutcome::Unsupported { opcode });
+            };
+            state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags_acc2;
+            return fault(if cr4 & CR4_OSXMMEXCPT != 0 { 19 } else { 6 });
+        }
+        let sse = state.sse.as_mut().expect("checked above");
+        sse.mxcsr = mxcsr | flags_acc2;
+        let d = usize::from(destination);
+        if widening {
+            sse.xmm[d] = outs[0];
+            sse.ymm_hi[d] = outs[1];
+        } else {
+            // Narrowing: destination low 128 = outs[0][0..8] ++ outs[1][0..8]
+            // (each kernel run zeroes its own high half), ymm_hi zeroed.
+            sse.xmm[d][..8].copy_from_slice(&outs[0][..8]);
+            sse.xmm[d][8..].copy_from_slice(&outs[1][..8]);
+            sse.ymm_hi[d] = [0; 16];
+        }
+        state.rip = next_rip;
+        return Ok(StepOutcome::Advanced);
+    }
+    let mut flags_acc = 0u32;
+    let mut fault_acc = false;
+    let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    for lane in 0..lane_count {
+        let first = if lane == 0 { first_low } else { first_high };
+        let raw = raw_lanes[lane];
+        let outcome = match form {
+            FpForm::Arith(kind) => crate::sse_fp::arith(kind, shape, first, raw, mxcsr),
+            FpForm::Misc(kind, immediate) => crate::sse_fp::misc(
+                kind,
+                shape,
+                first,
+                raw,
+                immediate,
+                mxcsr & !crate::sse_fp::MXCSR_RESERVED,
+            ),
+        };
+        flags_acc |= outcome.flags;
+        fault_acc |= outcome.fault;
+        results.push(outcome.result);
+    }
+    if fault_acc {
+        let Some(cr4) = state.cr4 else {
+            return Ok(StepOutcome::Unsupported { opcode });
+        };
+        state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags_acc;
+        return fault(if cr4 & CR4_OSXMMEXCPT != 0 { 19 } else { 6 });
+    }
+    let sse = state.sse.as_mut().expect("checked above");
+    sse.mxcsr = mxcsr | flags_acc;
+    let d = usize::from(destination);
+    if lane_count == 2 {
+        sse.xmm[d] = results[0];
+        sse.ymm_hi[d] = results[1];
+    } else {
+        sse.xmm[d] = results[0];
+        // VEX.128 zeroing; for scalar forms results[0] already carries the kept
+        // upper bits of the low lane from the legacy kernel (first operand = src1),
+        // and bits 255:128 are zeroed by the VEX rule.
+        sse.ymm_hi[d] = [0; 16];
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// TURBO_AVX A3: the VEX OSXSAVE gate (shared by the VEX steps): CR4.OSXSAVE = 0 is
+/// #UD before the legacy SSE gates. Returns `Some(fault)` to stop.
+/// TURBO_AVX A5 completion: a 256-bit VEX form requires XCR0.YMM (bit 2) set
+/// when XCR0 is modelled (`Some`); an unmodelled XCR0 (`None`, bare profile)
+/// stays permissive like the OSXSAVE gate below. Hardware raises #UD.
+fn vex_xcr0_yumm_gate(state: &LongModeState, bits: u32) -> Option<StepOutcome> {
+    if bits == 256 && state.xcr0.is_some_and(|xcr0| xcr0 & 0b100 == 0) {
+        return Some(StepOutcome::Fault(ArchitecturalFault {
+            vector: 6,
+            error_code: None,
+            linear_address: None,
+        }));
+    }
+    None
+}
+
+fn vex_osxsave_gate(state: &LongModeState) -> Option<StepOutcome> {
+    if state.cr4.is_some_and(|cr4| cr4 & (1 << 18) == 0) {
+        return Some(StepOutcome::Fault(ArchitecturalFault {
+            vector: 6,
+            error_code: None,
+            linear_address: None,
+        }));
+    }
+    None
+}
+
+/// TURBO_AVX A3: a VEX logic/permute form, per 128-bit lane through
+/// `logic_permute_result` (the legacy kernel): 256-bit forms run both lanes
+/// independently (UNPCK/SHUF semantics are lane-local in AVX), 128-bit forms zero
+/// bits 255:128 of the destination.
+fn step_vex_logic_perm(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, bits, destination, src1, source, immediate): (
+        SseLogicPermuteKind,
+        u32,
+        u8,
+        u8,
+        Sse3Source,
+        u8,
+    ),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_yumm_gate(state, bits) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let wide = bits == 256;
+    if wide {
+        if let Sse3Source::Memory(operand) = source {
+            if let Ok(addr) = operand.linear_address_48(state, next_rip) {
+                if addr & 31 != 0 {
+                    return fault_general_protection();
+                }
+            }
+        }
+    }
+    if wide {
+        if let Sse3Source::Memory(operand) = source {
+            if let Ok(addr) = operand.linear_address_48(state, next_rip) {
+                if addr & 31 != 0 {
+                    return fault_general_protection();
+                }
+            }
+        }
+    }
+    let lane_count = if wide { 2 } else { 1 };
+    let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    match source {
+        Sse3Source::Register(index) => {
+            let sse = state
+                .sse
+                .as_ref()
+                .expect("VEX logic state was prevalidated");
+            raw_lanes.push(sse.xmm[usize::from(index)]);
+            if lane_count == 2 {
+                raw_lanes.push(sse.ymm_hi[usize::from(index)]);
+            }
+        }
+        Sse3Source::Memory(operand) => {
+            for lane in 0..lane_count {
+                let mut op = operand;
+                if lane == 1 {
+                    op.displacement = op.displacement.wrapping_add(16);
+                }
+                match read_sse_fp_memory(state, memory, context, op, (16, true), next_rip) {
+                    Ok(raw) => raw_lanes.push(raw),
+                    Err(done) => return done,
+                }
+            }
+        }
+    }
+    let (low1, high1) = {
+        let sse = state.sse.as_ref().expect("checked above");
+        (sse.xmm[usize::from(src1)], sse.ymm_hi[usize::from(src1)])
+    };
+    let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    for lane in 0..lane_count {
+        let first = if lane == 0 { low1 } else { high1 };
+        results.push(logic_permute_result(
+            kind,
+            first,
+            raw_lanes[lane],
+            immediate,
+        ));
+    }
+    let sse = state.sse.as_mut().expect("checked above");
+    let d = usize::from(destination);
+    sse.xmm[d] = results[0];
+    if lane_count == 2 {
+        sse.ymm_hi[d] = results[1];
+    } else {
+        sse.ymm_hi[d] = [0; 16];
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// TURBO_AVX A3: VEX packed moves and the scalar merge move.
+/// Loads read `bits` from memory (aligned forms fault #GP(0) when misaligned to
+/// 16/32); stores write `bits`. The scalar merge takes element 0 from `source`,
+/// the rest of the low lane from `src1`, and zeroes bits 255:32... precisely:
+/// bits 255:128 zeroed, low lane = src1 with element 0 replaced.
+fn step_vex_move(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    operation: Operation,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use long_decode::Operation as Op;
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Op::VexMove128 { bits, .. } = operation {
+        if let Some(outcome) = vex_xcr0_yumm_gate(state, bits) {
+            return Ok(outcome);
+        }
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    match operation {
+        Op::VexMoveScalar {
+            double,
+            destination,
+            src1,
+            source,
+        } => {
+            let mut merged = {
+                let sse = state.sse.as_ref().expect("VEX move state was prevalidated");
+                let mut m = sse.xmm[usize::from(src1)];
+                let n = if double { 8 } else { 4 };
+                m[..n].copy_from_slice(&sse.xmm[usize::from(source)][..n]);
+                m
+            };
+            let sse = state.sse.as_mut().expect("checked above");
+            let d = usize::from(destination);
+            sse.xmm[d] = merged;
+            let _ = &mut merged;
+            sse.ymm_hi[d] = [0; 16];
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        Op::VexMove128 {
+            bits,
+            store,
+            aligned,
+            xmm,
+            mem,
+        } => {
+            let bytes = (bits / 8) as u64;
+            let align = if bits == 256 { 32 } else { 16 };
+            let address = match mem.linear_address_48(state, next_rip) {
+                Ok(a) => a,
+                Err(fault) => return Ok(StepOutcome::Fault(fault)),
+            };
+            if aligned && address % align != 0 {
+                return fault_general_protection();
+            }
+            if let Err(error) = mem.access_range_address_48(state, next_rip, bytes as usize) {
+                return report_memory_error(error);
+            }
+            let sse = state.sse.as_mut().expect("checked above");
+            let d = usize::from(xmm);
+            // Lane-wise accesses in 16-byte pieces: the paged adapters cap a
+            // single access width below 32 bytes (the full-range check above
+            // already walked both pages, so the split stays atomic here).
+            if store {
+                if let Err(error) = memory.write(address, context, &sse.xmm[d]) {
+                    return report_memory_error(error);
+                }
+                if bits == 256 {
+                    if let Err(error) = memory.write(address + 16, context, &sse.ymm_hi[d]) {
+                        return report_memory_error(error);
+                    }
+                }
+            } else {
+                // Both lanes are staged before either commits, so a fault on
+                // the second read leaves the destination untouched (as the
+                // single-buffer read did).
+                let mut lo = [0u8; 16];
+                if let Err(error) = memory.read(address, context, &mut lo) {
+                    return report_memory_error(error);
+                }
+                let mut hi = [0u8; 16];
+                if bits == 256 {
+                    if let Err(error) = memory.read(address + 16, context, &mut hi) {
+                        return report_memory_error(error);
+                    }
+                }
+                sse.xmm[d].copy_from_slice(&lo);
+                if bits == 256 {
+                    sse.ymm_hi[d].copy_from_slice(&hi);
+                } else {
+                    sse.ymm_hi[d] = [0; 16];
+                }
+            }
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        _ => unreachable!("step_vex_move takes VexMove128/VexMoveScalar"),
+    }
+}
+
+/// TURBO_AVX A4: a VEX SSE2 integer form, per 128-bit lane through
+/// `sse2_int::apply` (lane-local kinds only, enforced by the decoder). Memory
+/// operands are 16 bytes per lane (32 total at 256 bits, read as two aligned
+/// halves at addr and addr+16 — the alignment rule of the legacy forms).
+fn step_vex_sse2_int(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, bits, destination, src1, source, immediate): (
+        crate::sse2_int::Sse2IntKind,
+        u32,
+        u8,
+        u8,
+        Sse3Source,
+        u8,
+    ),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_yumm_gate(state, bits) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse2_gate_fault(state) {
+        return Ok(outcome);
+    }
+    let wide = bits == 256;
+    if wide {
+        if let Sse3Source::Memory(operand) = source {
+            if let Ok(addr) = operand.linear_address_48(state, next_rip) {
+                if addr & 31 != 0 {
+                    return fault_general_protection();
+                }
+            }
+        }
+    }
+    let lane_count = if wide { 2 } else { 1 };
+    let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    match source {
+        Sse3Source::Register(index) => {
+            let sse = state.sse.as_ref().expect("VEX int state was prevalidated");
+            raw_lanes.push(sse.xmm[usize::from(index)]);
+            if lane_count == 2 {
+                raw_lanes.push(sse.ymm_hi[usize::from(index)]);
+            }
+        }
+        Sse3Source::Memory(operand) => {
+            for lane in 0..lane_count {
+                let mut op = operand;
+                if lane == 1 {
+                    op.displacement = op.displacement.wrapping_add(16);
+                }
+                match read_sse_fp_memory(state, memory, context, op, (16, true), next_rip) {
+                    Ok(raw) => raw_lanes.push(raw),
+                    Err(done) => return done,
+                }
+            }
+        }
+    }
+    let (low1, high1) = {
+        let sse = state.sse.as_ref().expect("checked above");
+        (sse.xmm[usize::from(src1)], sse.ymm_hi[usize::from(src1)])
+    };
+    let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    // TURBO_AVX A4b: PACK* and UNPCK* have true 256-bit semantics (not two
+    // independent 128-bit runs): PACK puts dst-lo, src-lo, dst-hi, src-hi in
+    // quarters; UNPCK interleaves within each lane is actually lane-local for
+    // UNPCK* (AVX UNPCK operates per 128-bit lane) — only PACK differs.
+    use crate::sse2_int::Sse2IntKind as K;
+    let is_pack = matches!(kind, K::Packsswb | K::Packuswb | K::Packssdw);
+    if is_pack && lane_count == 2 {
+        // PACK 256 layout: dst-lo narrow ++ src-lo narrow ++ dst-hi narrow ++ src-hi narrow.
+        let dst256: Vec<u8> = [low1, high1].concat();
+        let src256: Vec<u8> = raw_lanes.concat();
+        let mut out = [0u8; 32];
+        let word = |b: &[u8], i: usize| i16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
+        let dword = |b: &[u8], i: usize| {
+            i32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
+        };
+        match kind {
+            K::Packsswb | K::Packuswb => {
+                let clamp = |v: i16| -> u8 {
+                    if kind == K::Packsswb {
+                        v.clamp(i16::from(i8::MIN), i16::from(i8::MAX)) as u8
+                    } else {
+                        v.clamp(0, 255) as u8
+                    }
+                };
+                let words_of =
+                    |b: &[u8]| -> Vec<i16> { (0..b.len() / 2).map(|i| word(b, i)).collect() };
+                let dw = words_of(&dst256[..16]);
+                let sw = words_of(&src256[..16]);
+                let hw = words_of(&dst256[16..]);
+                let xw = words_of(&src256[16..]);
+                for (i, v) in dw
+                    .iter()
+                    .chain(sw.iter())
+                    .chain(hw.iter())
+                    .chain(xw.iter())
+                    .enumerate()
+                {
+                    out[i] = clamp(*v);
+                }
+            }
+            K::Packssdw => {
+                let ds = |b: &[u8]| -> Vec<i32> { (0..b.len() / 4).map(|i| dword(b, i)).collect() };
+                let d = ds(&dst256[..16]);
+                let s = ds(&src256[..16]);
+                let h = ds(&dst256[16..]);
+                let x = ds(&src256[16..]);
+                for (i, v) in d
+                    .iter()
+                    .chain(s.iter())
+                    .chain(h.iter())
+                    .chain(x.iter())
+                    .enumerate()
+                {
+                    let c = (*v).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as u16;
+                    out[2 * i..2 * i + 2].copy_from_slice(&c.to_le_bytes());
+                }
+            }
+            _ => unreachable!(),
+        }
+        results.push(out[..16].try_into().unwrap());
+        results.push(out[16..].try_into().unwrap());
+    } else {
+        for lane in 0..lane_count {
+            let first = if lane == 0 { low1 } else { high1 };
+            results.push(crate::sse2_int::apply(
+                kind,
+                first,
+                raw_lanes[lane],
+                immediate,
+            ));
+        }
+    }
+    let sse = state.sse.as_mut().expect("checked above");
+    let d = usize::from(destination);
+    sse.xmm[d] = results[0];
+    if lane_count == 2 {
+        sse.ymm_hi[d] = results[1];
+    } else {
+        sse.ymm_hi[d] = [0; 16];
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// TURBO_AVX A4b: a VEX cross-lane form. Memory operands: the full source width
+/// (32 bytes at 256 bits for permute-index/source forms, the element for
+/// broadcasts, 16 bytes for INSERT/EXTRACT's 128-bit operand), read/written with
+/// the legacy alignment rules lifted to the operand width.
+fn step_vex_cross(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, bits, destination, src1, source, immediate): (
+        crate::long_decode::VexCrossKind,
+        u32,
+        u8,
+        u8,
+        Sse3Source,
+        u8,
+    ),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use crate::long_decode::VexCrossKind as K;
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_yumm_gate(state, bits) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let wide = bits == 256;
+    // Source bytes: register form lanes, or memory of the operand width.
+    let src_bytes_len = match kind {
+        K::Broadcastss | K::Broadcastss128 => 4,
+        K::Broadcastsd => 8,
+        K::Broadcastf128 | K::Broadcasti128 | K::Insertf128 | K::Extractf128 => 16,
+        _ => {
+            if wide {
+                32
+            } else {
+                16
+            }
+        }
+    };
+    let mut raw = vec![0u8; src_bytes_len];
+    let src_is_mem = matches!(source, Sse3Source::Memory(_));
+    match source {
+        Sse3Source::Register(index) => {
+            let sse = state
+                .sse
+                .as_ref()
+                .expect("VEX cross state was prevalidated");
+            let i = usize::from(index);
+            let n = src_bytes_len.min(16);
+            raw[..n].copy_from_slice(&sse.xmm[i][..n]);
+            if src_bytes_len == 32 {
+                raw[16..].copy_from_slice(&sse.ymm_hi[i]);
+            }
+        }
+        Sse3Source::Memory(operand) => {
+            match read_sse_fp_memory_wide(
+                state,
+                memory,
+                context,
+                operand,
+                (
+                    src_bytes_len as u64,
+                    src_bytes_len == 32 || matches!(kind, K::Pabsb | K::Pabsw | K::Pabsd),
+                ),
+                next_rip,
+            ) {
+                Ok(bytes) => raw.copy_from_slice(&bytes[..src_bytes_len]),
+                Err(done) => return done,
+            }
+        }
+    }
+    let sse = state.sse.as_ref().expect("checked above");
+    let (low1, high1) = (sse.xmm[usize::from(src1)], sse.ymm_hi[usize::from(src1)]);
+    // `first` is the vvvv operand (src1); `raw` is the r/m operand. PERMIL/PERM*
+    // permute `raw` (the r/m source) by index vectors in vvvv (Perm*Reg) or imm8,
+    // while INSERTF128/EXTRACTF128/PERM2F128 take their data operand from src1/r-m
+    // as marked per-kind below. The permute kinds use `raw` as the data vector.
+    let first = {
+        let mut v = [0u8; 32];
+        v[..16].copy_from_slice(&low1);
+        v[16..].copy_from_slice(&high1);
+        v
+    };
+    let perm_data: [u8; 32] = {
+        let mut v = [0u8; 32];
+        v[..raw.len()].copy_from_slice(&raw);
+        v
+    };
+    let d = usize::from(destination);
+    let get32 = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+    let get64 = |b: &[u8], i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+    let put32 =
+        |b: &mut [u8], i: usize, v: u32| b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 =
+        |b: &mut [u8], i: usize, v: u64| b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    let mut out = [0u8; 32];
+    match kind {
+        K::PermilpsImm => {
+            for lane in 0..8 {
+                let sel = usize::from((immediate >> (lane % 4 * 2)) & 3) + (lane / 4) * 4;
+                put32(&mut out, lane, get32(&perm_data, sel));
+            }
+        }
+        K::PermilpdImm => {
+            for lane in 0..4 {
+                let sel = usize::from((immediate >> lane) & 1) + (lane / 2) * 2;
+                put64(&mut out, lane, get64(&perm_data, sel));
+            }
+        }
+        K::PermilpsReg => {
+            // VPERMILPS dst, src(vvvv=first), idx(raw): data is src1, indices raw.
+            for lane in 0..8 {
+                let sel = ((get32(&raw, lane)) & 3) as usize + (lane / 4) * 4;
+                put32(&mut out, lane, get32(&first, sel));
+            }
+        }
+        K::PermilpdReg => {
+            for lane in 0..4 {
+                let sel = (get64(&raw, lane) & 1) as usize + (lane / 2) * 2;
+                put64(&mut out, lane, get64(&first, sel));
+            }
+        }
+        K::Permps => {
+            for lane in 0..8 {
+                let sel = (get32(&raw, lane) & 7) as usize;
+                put32(&mut out, lane, get32(&first, sel));
+            }
+        }
+        K::Permpd => {
+            for lane in 0..4 {
+                let sel = (get64(&raw, lane) & 3) as usize;
+                put64(&mut out, lane, get64(&first, sel));
+            }
+        }
+        K::Perm2f128 => {
+            let lo_sel = if immediate & 0x08 != 0 {
+                2u8
+            } else {
+                immediate & 3
+            };
+            let hi_sel = if immediate & 0x80 != 0 {
+                2u8
+            } else {
+                (immediate >> 4) & 3
+            };
+            let lane_of = |vec: &[u8], sel: u8| -> [u8; 16] {
+                match sel {
+                    0 => vec[..16].try_into().unwrap(),
+                    1 => vec[16..32].try_into().unwrap(),
+                    _ => [0; 16],
+                }
+            };
+            out[..16].copy_from_slice(&lane_of(&raw, lo_sel));
+            out[16..].copy_from_slice(&lane_of(&first, hi_sel));
+        }
+        K::Insertf128 => {
+            out = first;
+            if immediate & 0x10 != 0 {
+                out[16..32].copy_from_slice(&raw[..16]);
+            } else {
+                out[..16].copy_from_slice(&raw[..16]);
+            }
+        }
+        K::Extractf128 => {
+            // SDM: reg field = source YMM, r/m = destination (register or memory).
+            // `destination` here is the reg-field register (the source); the lane is
+            // taken from it, not from vvvv.
+            let srcvec = {
+                let sse = state.sse.as_ref().expect("checked above");
+                let mut v = [0u8; 32];
+                v[..16].copy_from_slice(&sse.xmm[d]);
+                v[16..].copy_from_slice(&sse.ymm_hi[d]);
+                v
+            };
+            let lane = if immediate & 1 != 0 {
+                &srcvec[16..]
+            } else {
+                &srcvec[..16]
+            };
+            if src_is_mem {
+                let operand = match source {
+                    Sse3Source::Memory(op) => op,
+                    _ => unreachable!(),
+                };
+                if let Err(error) = operand.access_range_address_48(state, next_rip, 16) {
+                    return report_memory_error(error);
+                }
+                let address = match operand.linear_address_48(state, next_rip) {
+                    Ok(a) => a,
+                    Err(fault) => return Ok(StepOutcome::Fault(fault)),
+                };
+                if let Err(error) = memory.write(address, context, lane) {
+                    return report_memory_error(error);
+                }
+                state.rip = next_rip;
+                return Ok(StepOutcome::Advanced);
+            }
+            // Register destination: the r/m register is `source`.
+            let dst_reg = match source {
+                Sse3Source::Register(r) => r,
+                _ => unreachable!(),
+            };
+            let sse = state.sse.as_mut().expect("checked above");
+            sse.xmm[usize::from(dst_reg)].copy_from_slice(lane);
+            sse.ymm_hi[usize::from(dst_reg)] = [0; 16];
+            state.rip = next_rip;
+            return Ok(StepOutcome::Advanced);
+        }
+        K::Broadcastss => {
+            let v = if src_is_mem {
+                get32(&raw, 0)
+            } else {
+                get32(&raw, 0)
+            };
+            for lane in 0..8 {
+                put32(&mut out, lane, v);
+            }
+        }
+        K::Broadcastsd => {
+            let v = get64(&raw, 0);
+            for lane in 0..4 {
+                put64(&mut out, lane, v);
+            }
+        }
+        K::Broadcastf128 | K::Broadcasti128 => {
+            out[..16].copy_from_slice(&raw[..16]);
+            out[16..].copy_from_slice(&raw[..16]);
+        }
+        K::Broadcastss128 => {
+            let v = get32(&raw, 0);
+            for lane in 0..4 {
+                put32(&mut out, lane, v);
+            }
+        }
+        K::Pabsb | K::Pabsw | K::Pabsd => {
+            // Unary lane-wise magnitude of the source (SSSE3 kernel per lane).
+            let kind = match kind {
+                K::Pabsb => crate::long_decode::Ssse3IntKind::Pabsb,
+                K::Pabsw => crate::long_decode::Ssse3IntKind::Pabsw,
+                _ => crate::long_decode::Ssse3IntKind::Pabsd,
+            };
+            let lane = |src: &[u8; 16]| ssse3_int_result(kind, [0; 16], *src, 0);
+            out[..16].copy_from_slice(&lane(&perm_data[..16].try_into().unwrap()));
+            if wide {
+                out[16..].copy_from_slice(&lane(&perm_data[16..].try_into().unwrap()));
+            }
+        }
+        K::Pmovmskb => {
+            // The mask is over the r/m source register (`raw`), not vvvv.
+            let mask: u64 = if wide {
+                (0..8).fold(0u64, |m, lane| {
+                    m | ((u64::from(raw[lane * 4 + 3] >> 7)) << lane)
+                })
+            } else {
+                (0..4).fold(0u64, |m, lane| {
+                    m | ((u64::from(raw[lane * 4 + 3] >> 7)) << lane)
+                })
+            };
+            state.gpr[Register::from_encoding(destination).expect("a REX-extended register number")
+                as usize] = mask;
+            state.rip = next_rip;
+            return Ok(StepOutcome::Advanced);
+        }
+    }
+    let sse = state.sse.as_mut().expect("checked above");
+    sse.xmm[d].copy_from_slice(&out[..16]);
+    if wide {
+        sse.ymm_hi[d].copy_from_slice(&out[16..]);
+    } else {
+        sse.ymm_hi[d] = [0; 16];
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// TURBO_AVX (remaining forms): a VEX shift by imm8, lane-wise through the SSE2
+/// integer kernels (element shifts run `sse2_int::apply` with the count in the
+/// low quadword, which the kernels threshold exactly like the immediate forms;
+/// byte shifts move bytes within each lane).
+fn step_vex_shift_imm(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, bits, destination, source, immediate): (
+        crate::long_decode::VexShiftImmKind,
+        u32,
+        u8,
+        Sse3Source,
+        u8,
+    ),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use crate::long_decode::VexShiftImmKind as SK;
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_yumm_gate(state, bits) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse2_gate_fault(state) {
+        return Ok(outcome);
+    }
+    let wide = bits == 256;
+    if wide {
+        if let Sse3Source::Memory(operand) = source {
+            if let Ok(addr) = operand.linear_address_48(state, next_rip) {
+                if addr & 31 != 0 {
+                    return fault_general_protection();
+                }
+            }
+        }
+    }
+    let lane_count = if wide { 2 } else { 1 };
+    let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    match source {
+        Sse3Source::Register(index) => {
+            let sse = state
+                .sse
+                .as_ref()
+                .expect("VEX shift state was prevalidated");
+            raw_lanes.push(sse.xmm[usize::from(index)]);
+            if lane_count == 2 {
+                raw_lanes.push(sse.ymm_hi[usize::from(index)]);
+            }
+        }
+        Sse3Source::Memory(operand) => {
+            for lane in 0..lane_count {
+                let mut op = operand;
+                if lane == 1 {
+                    op.displacement = op.displacement.wrapping_add(16);
+                }
+                match read_sse_fp_memory(state, memory, context, op, (16, true), next_rip) {
+                    Ok(raw) => raw_lanes.push(raw),
+                    Err(done) => return done,
+                }
+            }
+        }
+    }
+    let mut count_lane = [0u8; 16];
+    count_lane[..8].copy_from_slice(&u64::from(immediate).to_le_bytes());
+    let element_kind = match kind {
+        SK::Psrlw => Some(crate::sse2_int::Sse2IntKind::Psrlw),
+        SK::Psraw => Some(crate::sse2_int::Sse2IntKind::Psraw),
+        SK::Psllw => Some(crate::sse2_int::Sse2IntKind::Psllw),
+        SK::Psrld => Some(crate::sse2_int::Sse2IntKind::Psrld),
+        SK::Psrad => Some(crate::sse2_int::Sse2IntKind::Psrad),
+        SK::Pslld => Some(crate::sse2_int::Sse2IntKind::Pslld),
+        SK::Psrlq => Some(crate::sse2_int::Sse2IntKind::Psrlq),
+        SK::Psllq => Some(crate::sse2_int::Sse2IntKind::Psllq),
+        SK::Psrldq | SK::Pslldq => None,
+    };
+    let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    for lane in &raw_lanes {
+        let result = if let Some(ek) = element_kind {
+            crate::sse2_int::apply(ek, *lane, count_lane, 0)
+        } else {
+            // Byte shifts within the lane (count >= 16 zeroes the lane).
+            let mut shifted = [0u8; 16];
+            let count = usize::from(immediate);
+            if count < 16 {
+                if kind == SK::Pslldq {
+                    for i in count..16 {
+                        shifted[i] = lane[i - count];
+                    }
+                } else {
+                    for i in 0..(16 - count) {
+                        shifted[i] = lane[i + count];
+                    }
+                }
+            }
+            shifted
+        };
+        results.push(result);
+    }
+    let sse = state.sse.as_mut().expect("checked above");
+    let d = usize::from(destination);
+    sse.xmm[d] = results[0];
+    if wide {
+        sse.ymm_hi[d] = results[1];
+    } else {
+        sse.ymm_hi[d] = [0; 16];
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
 fn step_sse_fp_arith(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
@@ -72766,6 +74023,43 @@ fn sse_fp_gate(state: &LongModeState) -> Option<StepOutcome> {
 /// the operand width follows. The alignment-check exception of the Type 3 and Type 5 forms: an operand of 4 or
 /// 8 bytes that is not aligned to its size at CPL3 with RFLAGS.AC = 1 (and CR0.AM = 1, or CR0 not carried) is
 /// #AC(0) (ADR-0023 C1, decision 4). `Err` carries the step result to return.
+/// TURBO_AVX A4b: the 32-byte analogue of `read_sse_fp_memory` for VEX.256 memory
+/// operands (one access of the full width; `aligned` requires 32-byte alignment).
+fn read_sse_fp_memory_wide(
+    state: &LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    operand: MemoryOperand,
+    (bytes, aligned): (u64, bool),
+    next_rip: u64,
+) -> Result<Vec<u8>, Result<StepOutcome, MemoryError>> {
+    let address = match operand.linear_address_48(state, next_rip) {
+        Ok(address) => address,
+        Err(fault) => return Err(Ok(StepOutcome::Fault(fault))),
+    };
+    // The alignment requirement is the operand size (16 bytes at VEX.128,
+    // 32 at VEX.256); `bytes` is a power of two at every call site.
+    if aligned && bytes > 0 && address & (bytes - 1) != 0 {
+        return Err(fault_general_protection());
+    }
+    let length = bytes as usize;
+    if let Err(error) = operand.access_range_address_48(state, next_rip, length) {
+        return Err(report_memory_error(error));
+    }
+    // 16-byte pieces (paged adapters cap single-access width below 32); the
+    // range check above already walked the whole operand.
+    let mut raw = vec![0u8; length];
+    let mut offset = 0usize;
+    while offset < length {
+        let end = (offset + 16).min(length);
+        if let Err(error) = memory.read(address + offset as u64, context, &mut raw[offset..end]) {
+            return Err(report_memory_error(error));
+        }
+        offset = end;
+    }
+    Ok(raw)
+}
+
 fn read_sse_fp_memory(
     state: &LongModeState,
     memory: &mut impl GuestMemory,
@@ -73536,6 +74830,24 @@ fn step_sse_logic_permute(
         .as_ref()
         .expect("SSE logic and permute state was prevalidated")
         .xmm[usize::from(destination)];
+    let result = logic_permute_result(kind, first, raw, immediate);
+    state
+        .sse
+        .as_mut()
+        .expect("SSE logic and permute state was prevalidated")
+        .xmm[usize::from(destination)] = result;
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// TURBO_AVX A3: the lane kernel of `step_sse_logic_permute`, pure (shared with the
+/// VEX step, which runs it per lane).
+fn logic_permute_result(
+    kind: SseLogicPermuteKind,
+    first: [u8; 16],
+    raw: [u8; 16],
+    immediate: u8,
+) -> [u8; 16] {
     let dword = |bytes: &[u8; 16], lane: usize| -> [u8; 4] {
         bytes[lane * 4..lane * 4 + 4]
             .try_into()
@@ -73584,13 +74896,7 @@ fn step_sse_logic_permute(
             result[8..].copy_from_slice(&qword(&raw, lane));
         }
     }
-    state
-        .sse
-        .as_mut()
-        .expect("SSE logic and permute state was prevalidated")
-        .xmm[usize::from(destination)] = result;
-    state.rip = next_rip;
-    Ok(StepOutcome::Advanced)
+    result
 }
 
 /// S2-38 (logic and permute remainder): MOVMSKPS and MOVMSKPD (register form) on the local SSE state (Intel SDM
@@ -74806,6 +76112,28 @@ fn step_cpl0_fp(
             state.rip = next_rip;
             Ok(StepOutcome::Advanced)
         }
+        // TURBO_AVX A5: XSAVE/XRSTOR/XGETBV on the member's cell state (x87 moved into
+        // `state.x87` for the step, as the MMX conversions do).
+        Operation::Xsave { .. }
+        | Operation::Xrstor { .. }
+        | Operation::Xgetbv
+        | Operation::Xsetbv => {
+            let saved_x87 = cell.borrow().x87.clone();
+            let had = state.x87.replace(saved_x87);
+            let result = step_xsave_family(
+                state,
+                memory,
+                context,
+                instruction.operation,
+                instruction.opcode.byte,
+                next_rip,
+            );
+            if let Some(back) = state.x87.take() {
+                cell.borrow_mut().x87 = back;
+            }
+            state.x87 = had;
+            result
+        }
         // S7-32 W4: every FXSAVE/FXRSTOR of the member, the exact S2-39/S4-38L9 kernel forms and
         // the general forms of the W4 decoder, has one executor.
         Operation::FxsaveRipRelative(_)
@@ -75356,6 +76684,158 @@ fn step_cpl0_fnsave(
 /// S7-32 W4: the operands of an FXSAVE/FXRSTOR operation of the FP member: the memory operand of
 /// the 512-byte area, its layout and whether it restores (`None` for any other operation). The
 /// exact kernel forms of the profile decoder have the layout of their REX.W.
+/// TURBO_AVX A5: XSAVE/XRSTOR/XGETBV. Image layout (this model): the 512-byte FXSAVE
+/// image at the area base, then a 64-byte XSAVE header (XSTATE_BV at +512, XCOMP_BV at
+/// +520 — written on XSAVE, read-but-ignored on XRSTOR except the MXCSR check in the
+/// FXSAVE part), then 16 YMM-upper areas of 16 bytes at +576 + i*16 when XCR0.YMM (bit 2)
+/// is set in the *current* XCR0 (state.xcr0, reset value 1 = x87 only). Gates in order:
+/// CR4.OSXSAVE=0 → #UD; CR0.EM/TS via `sse_fp_gate` (#UD/#NM); address canonical +
+/// 16-aligned (#GP(0)); XCR0 reserved bits (only bits 0,1,2 modeled) → #UD on XGETBV
+/// index != 0 or CR4.OSXSAVE=0. XGETBV: ECX must be 0 (XCR0), result EDX:EAX = XCR0.
+fn xsave_area_bytes(state: &LongModeState) -> u64 {
+    // 512 (fxsave) + 64 (header) + (XCR0.YMM ? 16*16 : 0).
+    let xcr0 = state.xcr0.unwrap_or(1);
+    512 + 64 + if xcr0 & 0b100 != 0 { 256 } else { 0 }
+}
+
+fn step_xsave_family(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    operation: Operation,
+    opcode: u8,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use long_decode::Operation as Op;
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    let fault = |vector| {
+        Ok(StepOutcome::Fault(ArchitecturalFault {
+            vector,
+            error_code: None,
+            linear_address: None,
+        }))
+    };
+    // XSETBV: ECX selects the XCR (only 0 modeled); EDX:EAX is the new XCR0.
+    // CPL0 only (#GP(0) below CPL0), CR4.OSXSAVE required (#UD), bits outside
+    // the supported mask 0b111 #GP(0) (CPUID.D.0:EAX of every profile here).
+    if matches!(operation, Op::Xsetbv) {
+        if state.cr4.is_some_and(|cr4| cr4 & CR4_OSXSAVE == 0) {
+            return fault(6);
+        }
+        if context.privilege != PrivilegeLevel::Ring0 {
+            return fault(13);
+        }
+        if state.gpr[Register::Rcx as usize] as u32 != 0 {
+            return fault(13);
+        }
+        let value = (state.gpr[Register::Rdx as usize] << 32)
+            | (state.gpr[Register::Rax as usize] & 0xffff_ffff);
+        // Unsupported bits, a cleared x87 bit 0, and YMM without SSE (10b in
+        // bits [2:1]) are all #GP(0) (SDM XSETBV): the allowed set is {001, 011, 111}.
+        if value & !0b111u64 != 0 || value & 1 == 0 || value & 0b110 == 0b100 {
+            return fault(13);
+        }
+        state.xcr0 = Some(value);
+        state.rip = next_rip;
+        return Ok(StepOutcome::Advanced);
+    }
+    // XGETBV: ECX selects the XCR; only XCR0 (index 0) is modeled.
+    if matches!(operation, Op::Xgetbv) {
+        if state.cr4.is_some_and(|cr4| cr4 & CR4_OSXSAVE == 0) {
+            return fault(6);
+        }
+        if state.gpr[Register::Rcx as usize] as u32 != 0 {
+            return fault(13);
+        }
+        let xcr0 = state.xcr0.unwrap_or(1);
+        state.gpr[Register::Rax as usize] = xcr0 & 0xffff_ffff;
+        state.gpr[Register::Rdx as usize] = (xcr0 >> 32) & 0xffff_ffff;
+        state.rip = next_rip;
+        return Ok(StepOutcome::Advanced);
+    }
+    if state.cr4.is_some_and(|cr4| cr4 & CR4_OSXSAVE == 0) {
+        return fault(6);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let (area, layout, restore) = match operation {
+        Op::Xsave { area, layout } => (area, layout, false),
+        Op::Xrstor { area, layout } => (area, layout, true),
+        _ => unreachable!("step_xsave_family takes Xsave/Xrstor/Xgetbv/Xsetbv"),
+    };
+    let _ = opcode;
+    let bytes_total = xsave_area_bytes(state);
+    let address = match area.access_range_address_48(state, next_rip, bytes_total as usize) {
+        Ok(a) => a,
+        Err(MemoryError::Architectural(f)) => return Ok(StepOutcome::Fault(f)),
+        Err(MemoryError::AddressOverflow { .. }) => return fault_general_protection(),
+        Err(e) => return Err(e),
+    };
+    if address & 0xf != 0 {
+        return fault_general_protection();
+    }
+    let xcr0 = state.xcr0.unwrap_or(1);
+    if restore {
+        // Read the FXSAVE image (512B) + header (64B) + YMM areas, stage everything,
+        // then restore via the FXSAVE machinery and overlay the YMM halves.
+        let mut image = vec![0u8; bytes_total as usize];
+        if let Err(e) = memory.read(address, context, &mut image) {
+            return report_memory_error(e);
+        }
+        let fx_image: [u8; 512] = image[..512].try_into().unwrap();
+        let (x87, sse) = (
+            state
+                .x87
+                .as_mut()
+                .expect("XSAVE x87 state was prevalidated"),
+            state
+                .sse
+                .as_mut()
+                .expect("XSAVE SSE state was prevalidated"),
+        );
+        restore_fxsave_image(x87, sse, &fx_image, layout)?;
+        if xcr0 & 0b100 != 0 {
+            for i in 0..16 {
+                sse.ymm_hi[i].copy_from_slice(&image[576 + i * 16..576 + i * 16 + 16]);
+            }
+        }
+    } else {
+        // XSAVE: FXSAVE image via the shared store, then header, then YMM halves.
+        let (x87, sse_ref) = (
+            state
+                .x87
+                .as_ref()
+                .expect("XSAVE x87 state was prevalidated"),
+            state
+                .sse
+                .as_ref()
+                .expect("XSAVE SSE state was prevalidated"),
+        );
+        fxsave(x87, sse_ref, memory, context, address, layout, true)?;
+        let mut header = [0u8; 64];
+        header[..8].copy_from_slice(&xcr0.to_le_bytes());
+        // 8-byte pieces: the paged adapters accept at most 16-byte accesses and
+        // the sweep harness 1/2/4/8/16 (a single 64-byte write would be refused).
+        for chunk in header.chunks(8) {
+            memory.write(address + 512, context, chunk)?;
+            // NOTE: address advance handled below via offset tracking.
+            break;
+        }
+        for (i, chunk) in header.chunks(8).enumerate().skip(1) {
+            memory.write(address + 512 + (i * 8) as u64, context, chunk)?;
+        }
+        if xcr0 & 0b100 != 0 {
+            let sse2 = state.sse.as_ref().expect("checked above");
+            for i in 0..16u64 {
+                memory.write(address + 576 + i * 16, context, &sse2.ymm_hi[i as usize])?;
+            }
+        }
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
 fn fx_state_form(operation: Operation) -> Option<(MemoryOperand, FxsaveLayout, bool)> {
     Some(match operation {
         Operation::FxsaveRipRelative(area) => (area, FxsaveLayout::Plain, false),
@@ -80063,6 +81543,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -80158,6 +81639,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -80220,6 +81702,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -80287,6 +81770,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -80340,6 +81824,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -80417,6 +81902,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -80503,6 +81989,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -80559,6 +82046,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -80620,6 +82108,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -80690,6 +82179,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -80816,6 +82306,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -80877,6 +82368,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -80941,6 +82433,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -80999,6 +82492,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81064,6 +82558,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -81122,6 +82617,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81212,6 +82708,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81262,6 +82759,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81331,6 +82829,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -81382,6 +82881,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81474,6 +82974,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -81542,6 +83043,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81651,6 +83153,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81705,6 +83208,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -81761,6 +83265,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81823,6 +83328,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81881,6 +83387,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81970,6 +83477,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82028,6 +83536,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -82109,6 +83618,7 @@ mod tests {
                         ldtr_null_selector: None,
                         debug_registers: [None; 8],
                         cr3: None,
+                        xcr0: None,
                         cr4: None,
                         cr0: None,
                         sti_shadow: None,
@@ -82204,6 +83714,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82287,6 +83798,7 @@ mod tests {
                     ldtr_null_selector: None,
                     debug_registers: [None; 8],
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     cr0: None,
                     sti_shadow: None,
@@ -82374,6 +83886,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82526,6 +84039,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -82681,6 +84195,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82737,6 +84252,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82792,6 +84308,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82857,6 +84374,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82912,6 +84430,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82996,6 +84515,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -83103,6 +84623,7 @@ mod tests {
                     ldtr_null_selector: None,
                     debug_registers: [None; 8],
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     cr0: None,
                     sti_shadow: None,
@@ -83260,6 +84781,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -83364,6 +84886,7 @@ mod tests {
                         ldtr_null_selector: None,
                         debug_registers: [None; 8],
                         cr3: None,
+                        xcr0: None,
                         cr4: None,
                         cr0: None,
                         sti_shadow: None,
@@ -83466,6 +84989,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -83553,6 +85077,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -83614,6 +85139,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -83686,6 +85212,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -83744,6 +85271,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -83822,6 +85350,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -83896,6 +85425,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -83971,6 +85501,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -84046,6 +85577,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -84121,6 +85653,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -84196,6 +85729,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -84271,6 +85805,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -84346,6 +85881,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -84413,6 +85949,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -84479,6 +86016,7 @@ mod tests {
                         ldtr_null_selector: None,
                         debug_registers: [None; 8],
                         cr3: None,
+                        xcr0: None,
                         cr4: None,
                         cr0: None,
                         sti_shadow: None,
@@ -84561,6 +86099,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -84803,6 +86342,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -84906,6 +86446,7 @@ mod tests {
                         ldtr_null_selector: None,
                         debug_registers: [None; 8],
                         cr3: None,
+                        xcr0: None,
                         cr4: None,
                         cr0: None,
                         sti_shadow: None,
@@ -84988,6 +86529,7 @@ mod tests {
                         ldtr_null_selector: None,
                         debug_registers: [None; 8],
                         cr3: None,
+                        xcr0: None,
                         cr4: None,
                         cr0: None,
                         sti_shadow: None,
@@ -85173,6 +86715,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -85226,6 +86769,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -85290,6 +86834,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -85359,6 +86904,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -85428,6 +86974,7 @@ mod tests {
                     ldtr_null_selector: None,
                     debug_registers: [None; 8],
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     cr0: None,
                     sti_shadow: None,
@@ -85490,6 +87037,7 @@ mod tests {
                     ldtr_null_selector: None,
                     debug_registers: [None; 8],
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     cr0: None,
                     sti_shadow: None,
@@ -85574,6 +87122,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -85660,6 +87209,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -85725,6 +87275,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -85786,6 +87337,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -85847,6 +87399,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -85908,6 +87461,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -85960,6 +87514,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -86021,6 +87576,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -86076,6 +87632,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -86138,6 +87695,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -86200,6 +87758,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -86260,6 +87819,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -86357,6 +87917,7 @@ mod tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -86401,6 +87962,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -86568,6 +88130,7 @@ mod tests {
             ));
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -86628,6 +88191,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -86689,6 +88253,7 @@ mod tests {
         let code = [0x0f, 0xba, 0x20, 0xff]; // BT dword [RAX],255 => bit 31 at [RAX]
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -86737,6 +88302,7 @@ mod tests {
         let code = [0x0f, 0xba, 0x28, 0]; // BTS dword [RAX],0
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -86797,6 +88363,7 @@ mod tests {
         let code = [0x0f, 0xba, 0x28, 0xff]; // BTS dword [RAX],255
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -86848,6 +88415,7 @@ mod tests {
         let code = [0x0f, 0xba, 0x3d, 0xf8, 0x0f, 0, 0, 0];
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -86922,6 +88490,7 @@ mod tests {
                 code.extend([0x0f, opcode, 0x08]); // [RAX], CX
                 let mut state = LongModeState {
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     sti_shadow: None,
                     rip: 0,
@@ -86979,6 +88548,7 @@ mod tests {
         let code = [0x0f, 0xab, 0x08]; // BTS dword [RAX], ECX
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -87006,6 +88576,7 @@ mod tests {
         for fault_kind in [Some(AccessKind::Read), Some(AccessKind::Write)] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -87071,6 +88642,7 @@ mod tests {
         let code = [0x0f, 0xab, 0x08];
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -87120,6 +88692,7 @@ mod tests {
         let code = [0x67, 0x0f, 0xa3, 0x08]; // BT dword [EAX], ECX
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -87169,6 +88742,7 @@ mod tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -87222,6 +88796,7 @@ mod tests {
         let code = [0x48, 0x0f, 0xa3, 0x08];
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -87278,6 +88853,7 @@ mod tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -87324,6 +88900,7 @@ mod tests {
         let code = [0x4d, 0x0f, 0xbb, 0xd1]; // BTC R9,R10
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -87466,6 +89043,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -87545,6 +89123,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -87601,6 +89180,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -87653,6 +89233,7 @@ mod tests {
     fn verw_state(selector: u16, limit: u16) -> LongModeState {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             gdtr: Some(crate::state::Gdtr {
@@ -87881,6 +89462,7 @@ mod tests {
     fn fs_load_state(selector: u16, limit: u16) -> LongModeState {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             gdtr: Some(crate::state::Gdtr {
@@ -88348,6 +89930,7 @@ mod tests {
         let code = [0x64, 0x48, 0x8b, 0x00];
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -88369,6 +89952,7 @@ mod tests {
 
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -88391,6 +89975,7 @@ mod tests {
 
         let mut edge_state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -88412,6 +89997,7 @@ mod tests {
 
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -88432,6 +90018,7 @@ mod tests {
 
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -88456,6 +90043,7 @@ mod tests {
         // (bits 63:32 of RAX are not part of the 32-bit address).
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -88479,6 +90067,7 @@ mod tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -89344,6 +90933,7 @@ mod tests {
         for code in [&[0x0f, 0x31][..]] {
             let mut state = LongModeState {
                 cr0: Some(Cr0Profile::BASE),
+                xcr0: None,
                 cr4: Some(Cr4Profile::BASE),
                 sti_shadow: Some(crate::StiShadow::Clear),
                 activity: Some(crate::CpuActivity::Running),
@@ -89389,6 +90979,7 @@ mod tests {
         let bytes = [0xf0, 0x81, 0x6b, 4, 1, 0, 0, 0x80];
         let mut initial = LongModeState {
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             sti_shadow: Some(crate::StiShadow::Clear),
             activity: Some(crate::CpuActivity::Running),
@@ -89485,6 +91076,7 @@ mod tests {
         let bytes = [0xf0, 0x44, 0x29, 0x6b, 0x34];
         let mut state = LongModeState {
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             sti_shadow: Some(crate::StiShadow::Clear),
             activity: Some(crate::CpuActivity::Running),
@@ -89532,6 +91124,7 @@ mod tests {
         let bytes = [0xf0, 0x48, 0x29, 0x42, 0x28];
         let mut initial = LongModeState {
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             sti_shadow: Some(crate::StiShadow::Clear),
             activity: Some(crate::CpuActivity::Running),
@@ -89619,6 +91212,7 @@ mod tests {
         let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1);
         let mut initial = LongModeState {
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             sti_shadow: Some(crate::StiShadow::Clear),
             activity: Some(crate::CpuActivity::Running),
@@ -89739,6 +91333,7 @@ mod tests {
         ] {
             let mut initial = LongModeState {
                 cr0: Some(Cr0Profile::BASE),
+                xcr0: None,
                 cr4: Some(Cr4Profile::BASE),
                 sti_shadow: Some(crate::StiShadow::Clear),
                 activity: Some(crate::CpuActivity::Running),
@@ -89800,6 +91395,7 @@ mod tests {
         };
         let mut initial = LongModeState {
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             sti_shadow: Some(crate::StiShadow::Clear),
             activity: Some(crate::CpuActivity::Running),
@@ -90226,6 +91822,7 @@ mod tests {
         let code = [0x65, 0x48, 0x8b, 0x00];
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -90265,6 +91862,7 @@ mod tests {
 
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -90305,6 +91903,7 @@ mod tests {
 
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -90344,6 +91943,7 @@ mod tests {
     fn gs_load_state(selector: u16, limit: u16) -> LongModeState {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             gdtr: Some(crate::state::Gdtr {
@@ -143524,7 +145124,11 @@ mod tests {
             xmm[0][8..].copy_from_slice(&3u64.to_le_bytes());
             xmm[1][..8].copy_from_slice(&2u64.to_le_bytes());
             xmm[1][8..].copy_from_slice(&2u64.to_le_bytes());
-            state.sse = Some(SseState { xmm, mxcsr: 0x9f80 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x9f80,
+            });
             let mut memory = Memory::at(&code, state.rip);
             let result = run_with_cmppd_register_controls(
                 &mut state,
@@ -143559,6 +145163,7 @@ mod tests {
         state.rip = 0xb100;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -143637,6 +145242,7 @@ mod tests {
             state.rip = 0xb200;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -143670,6 +145276,7 @@ mod tests {
         state.rip = 0xb400;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -143727,7 +145334,11 @@ mod tests {
                     let mut xmm = [[0x5a; 16]; 16];
                     xmm[0][..8].copy_from_slice(&2.0f64.to_bits().to_le_bytes());
                     xmm[0][8..].copy_from_slice(&1.0f64.to_bits().to_le_bytes());
-                    state.sse = Some(SseState { xmm, mxcsr: 0x0180 });
+                    state.sse = Some(SseState {
+                        xmm,
+                        ymm_hi: [[0; 16]; 16],
+                        mxcsr: 0x0180,
+                    });
                     let mut source = [0u8; 16];
                     source[..8].copy_from_slice(&1.0f64.to_bits().to_le_bytes());
                     source[8..].copy_from_slice(&2.0f64.to_bits().to_le_bytes());
@@ -143797,7 +145408,11 @@ mod tests {
             };
             xmm[0][..8].copy_from_slice(&lhs0.to_le_bytes());
             xmm[0][8..].copy_from_slice(&lhs1.to_le_bytes());
-            state.sse = Some(SseState { xmm, mxcsr: 0x0180 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x0180,
+            });
             let mut source = [0u8; 16];
             source[..8].copy_from_slice(&rhs0.to_le_bytes());
             source[8..].copy_from_slice(&rhs1.to_le_bytes());
@@ -143846,6 +145461,7 @@ mod tests {
                     }
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x0180,
                     });
                     let before = state.clone();
@@ -143885,6 +145501,7 @@ mod tests {
         state.gpr[Register::Rax as usize] = 0x0000_8000_0000_0000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0180,
         });
         let before = state.clone();
@@ -143916,7 +145533,11 @@ mod tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         let mut xmm = [[0x5a; 16]; 16];
         xmm[0][..8].copy_from_slice(&0x7ff0_0000_0000_0001u64.to_le_bytes());
-        state.sse = Some(SseState { xmm, mxcsr: 0x0180 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x0180,
+        });
         let before = state.clone();
         let mut memory = Memory::at(&code, state.rip);
         memory.data_base = 0x2000;
@@ -143990,6 +145611,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0180,
             });
             let before = state.clone();
@@ -144026,6 +145648,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -144054,6 +145677,7 @@ mod tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0180,
         });
         let before = state.clone();
@@ -144190,7 +145814,11 @@ mod tests {
                     for (lane, bits) in lhs.iter().enumerate() {
                         xmm[0][lane * 4..lane * 4 + 4].copy_from_slice(&bits.to_le_bytes());
                     }
-                    state.sse = Some(SseState { xmm, mxcsr: 0x0180 });
+                    state.sse = Some(SseState {
+                        xmm,
+                        ymm_hi: [[0; 16]; 16],
+                        mxcsr: 0x0180,
+                    });
                     let rhs = [1.0f32.to_bits(), 0, 1.0f32.to_bits(), 0];
                     let mut source = Vec::with_capacity(16);
                     for bits in rhs {
@@ -144263,7 +145891,11 @@ mod tests {
                         xmm[0][lane * 4..lane * 4 + 4].copy_from_slice(&left.to_le_bytes());
                         source[lane * 4..lane * 4 + 4].copy_from_slice(&right.to_le_bytes());
                     }
-                    state.sse = Some(SseState { xmm, mxcsr: 0x0180 });
+                    state.sse = Some(SseState {
+                        xmm,
+                        ymm_hi: [[0; 16]; 16],
+                        mxcsr: 0x0180,
+                    });
                     let mut memory = Memory::at(&code, state.rip);
                     memory.data_base = 0x3000;
                     memory.bytes = source.to_vec();
@@ -144298,7 +145930,11 @@ mod tests {
             state.gpr[Register::Rax as usize] = 0x3000;
             let mut xmm = [[0x5a; 16]; 16];
             xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
-            state.sse = Some(SseState { xmm, mxcsr: 0x0180 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x0180,
+            });
             let mut source = vec![0u8; 16];
             source[..4].copy_from_slice(&rhs.to_le_bytes());
             let mut memory = Memory::at(&code, state.rip);
@@ -144345,6 +145981,7 @@ mod tests {
                     }
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x0180,
                     });
                     let before = state.clone();
@@ -144421,6 +146058,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = 0x3000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0180,
             });
             let before = state.clone();
@@ -144454,6 +146092,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = 0x3000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -144501,6 +146140,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = 0x3000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0180,
             });
             let before = state.clone();
@@ -144532,7 +146172,11 @@ mod tests {
         failed.gpr[Register::Rax as usize] = 0x3000;
         let mut xmm = [[0x5a; 16]; 16];
         xmm[0][..4].copy_from_slice(&0x7f81_2345u32.to_le_bytes());
-        failed.sse = Some(SseState { xmm, mxcsr: 0x0181 });
+        failed.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x0181,
+        });
         let before = failed.clone();
         let mut memory = Memory::at(&code, failed.rip);
         memory.data_base = 0x3000;
@@ -144583,7 +146227,11 @@ mod tests {
                 xmm[0][lane * 4..lane * 4 + 4].copy_from_slice(&left.to_bits().to_le_bytes());
                 xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(&right.to_bits().to_le_bytes());
             }
-            state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x1f80,
+            });
             let mut memory = Memory::at(&code, state.rip);
             let result = run_with_cmpps_register_controls(
                 &mut state,
@@ -144617,6 +146265,7 @@ mod tests {
         state.rip = 0xb100;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -144691,6 +146340,7 @@ mod tests {
             state.rip = 0xb200;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -144723,6 +146373,7 @@ mod tests {
         state.rip = 0xb400;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -144765,6 +146416,7 @@ mod tests {
             state.rip = 0xb000;
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -144797,6 +146449,7 @@ mod tests {
         state.rip = 0xb100;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -144875,6 +146528,7 @@ mod tests {
             state.rip = 0xb200;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -144911,6 +146565,7 @@ mod tests {
         state.rip = 0xb400;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -154725,6 +156380,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(crate::state::SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.rip = 0x1000;
@@ -154771,6 +156427,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(crate::state::SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.rip = 0x1000;
@@ -154834,6 +156491,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0x6d; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[destination as usize] = lhs;
@@ -154871,6 +156529,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let byte = bit / 8;
@@ -154918,6 +156577,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0x6d; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[destination as usize] = lhs;
@@ -154949,6 +156609,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[1] = [0xf0; 16];
@@ -154974,6 +156635,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let byte = bit / 8;
@@ -155021,6 +156683,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0x6d; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[destination as usize] = lhs;
@@ -155051,6 +156714,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[1] = [0xf0; 16];
@@ -155076,6 +156740,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let byte = bit / 8;
@@ -155115,6 +156780,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -155133,6 +156799,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -155174,6 +156841,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -155192,6 +156860,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -155233,6 +156902,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -155251,6 +156921,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -155307,6 +156978,7 @@ mod tests {
                                     .wrapping_add((lane as u8).wrapping_mul(7))
                             })
                         }),
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[destination as usize] = lhs;
@@ -155364,6 +157036,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     let to_bytes = |words: [u16; 8]| -> [u8; 16] {
@@ -155429,6 +157102,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[destination as usize] = lhs;
@@ -155485,6 +157159,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[destination as usize] = lhs;
@@ -155542,6 +157217,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[destination as usize] = to_bytes(lhs);
@@ -155599,6 +157275,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[destination as usize] = to_bytes(lhs);
@@ -155642,6 +157319,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -155657,6 +157335,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -155709,6 +157388,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[destination as usize] = to_bytes(lhs);
@@ -155777,6 +157457,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[destination as usize] = to_bytes(lhs);
@@ -155836,6 +157517,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[destination as usize] = lhs;
@@ -155897,6 +157579,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[source as usize] = *xmm;
@@ -155960,6 +157643,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[destination as usize] = to_bytes(left);
@@ -156026,6 +157710,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xe1a5_5a7e,
                     });
                     state.sse.as_mut().unwrap().xmm[destination as usize] = to_bytes(lhs);
@@ -156092,6 +157777,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -156107,6 +157793,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -156145,6 +157832,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -156160,6 +157848,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -156208,6 +157897,7 @@ mod tests {
                         state.x87 = Some(X87State::fixture_seed());
                         state.sse = Some(SseState {
                             xmm: [[0xa5; 16]; 16],
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: 0xe1a5_5a7e,
                         });
                         state.sse.as_mut().unwrap().xmm[usize::from(source)] = *xmm;
@@ -156281,6 +157971,7 @@ mod tests {
                                         (register as u8).wrapping_mul(16) + i as u8
                                     })
                                 }),
+                                ymm_hi: [[0; 16]; 16],
                                 mxcsr: 0x1f80,
                             });
                             state.gpr = std::array::from_fn(|i| 0xdead_beef_0000_0000 | i as u64);
@@ -156373,6 +158064,7 @@ mod tests {
                                         .wrapping_add(0x81)
                                 })
                             }),
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: 0x1f80,
                         });
                         let before = state.clone();
@@ -156428,6 +158120,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -156443,6 +158136,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -156481,6 +158175,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -156496,6 +158191,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -156534,6 +158230,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -156549,6 +158246,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -156587,6 +158285,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -156602,6 +158301,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -156640,6 +158340,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -156655,6 +158356,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -156693,6 +158395,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -156708,6 +158411,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -156746,6 +158450,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -156761,6 +158466,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -156799,6 +158505,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -156814,6 +158521,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -156853,6 +158561,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -156869,6 +158578,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -156905,6 +158615,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(crate::state::SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.rip = 0x1000;
@@ -156953,6 +158664,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(crate::state::SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.rip = 0x1000;
@@ -157004,6 +158716,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80,
                     });
                     for reg in 0..16usize {
@@ -157063,6 +158776,7 @@ mod tests {
                 xmm_state[usize::from(destination)] = xmm;
                 state.sse = Some(SseState {
                     xmm: xmm_state,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -157098,6 +158812,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             for word in 0..=u16::MAX {
@@ -157133,6 +158848,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -157191,6 +158907,7 @@ mod tests {
                 xmm_state[usize::from(destination)] = xmm;
                 state.sse = Some(SseState {
                     xmm: xmm_state,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -157240,6 +158957,7 @@ mod tests {
                 xmm_state[usize::from(destination)] = xmm;
                 state.sse = Some(SseState {
                     xmm: xmm_state,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -157289,6 +159007,7 @@ mod tests {
                 xmm_state[usize::from(destination)] = xmm;
                 state.sse = Some(SseState {
                     xmm: xmm_state,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -157321,6 +159040,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let vectors = [
@@ -157376,6 +159096,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let vectors = [
@@ -157445,6 +159166,7 @@ mod tests {
                 xmm_state[usize::from(destination)] = input;
                 state.sse = Some(SseState {
                     xmm: xmm_state,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -157480,6 +159202,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[0] = input;
@@ -157521,6 +159244,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.sse.as_mut().unwrap().xmm[0] = input;
@@ -157559,6 +159283,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -157602,7 +159327,11 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 let mut xmm = [[0x5a; 16]; 16];
                 xmm[usize::from(destination)] = input;
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let before = state.clone();
                 let mut memory = Memory::at(&code, 0x1000);
                 assert_eq!(
@@ -157628,6 +159357,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0] = input;
@@ -157646,6 +159376,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0] = input;
@@ -157669,6 +159400,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[0] = input;
@@ -157712,6 +159444,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -157756,6 +159489,7 @@ mod tests {
                 xmm_state[usize::from(destination)] = xmm;
                 state.sse = Some(SseState {
                     xmm: xmm_state,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -157788,6 +159522,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let vectors = [0x0000_8000u32, 0x8000_0000, 1, 0x1234_5678, 0xffff_ffff];
@@ -157834,6 +159569,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let vectors = [0x0000_8000u32, 0x8000_0000, 1, 0x1234_5678, 0xffff_ffff];
@@ -157887,6 +159623,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         for (lane, value) in [0x8000_0000u32, 0xffff_ffff, 0x0001_0000, 1]
@@ -157960,6 +159697,7 @@ mod tests {
                 xmm_state[usize::from(destination)] = xmm;
                 state.sse = Some(SseState {
                     xmm: xmm_state,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -158016,6 +159754,7 @@ mod tests {
                         state.x87 = Some(X87State::fixture_seed());
                         state.sse = Some(SseState {
                             xmm: [[0xa5; 16]; 16],
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: 0x1f80,
                         });
                         let mut values = [0x8000_0000u32, 0x7fff_ffff, 0xffff_ffff, 0x0000_8000];
@@ -158062,6 +159801,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -158099,6 +159839,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -158136,6 +159877,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -158173,6 +159915,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -158210,6 +159953,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -158253,6 +159997,7 @@ mod tests {
                 xmm_state[usize::from(destination)] = xmm;
                 state.sse = Some(SseState {
                     xmm: xmm_state,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -158287,6 +160032,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             for word in 0..=u16::MAX {
@@ -158321,6 +160067,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -158378,6 +160125,7 @@ mod tests {
                 xmm_state[usize::from(destination)] = original;
                 state.sse = Some(SseState {
                     xmm: xmm_state,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -158418,6 +160166,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             for word in 0..=u16::MAX {
@@ -158452,6 +160201,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -158495,6 +160245,7 @@ mod tests {
             if with_sse {
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
             }
@@ -158512,6 +160263,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -158535,6 +160287,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -158570,6 +160323,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(crate::state::SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.rip = 0x1000;
@@ -158625,6 +160379,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(crate::state::SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -158641,6 +160396,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -158679,6 +160435,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -158706,6 +160463,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -158734,6 +160492,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -158761,6 +160520,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -158789,6 +160549,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(crate::state::SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -158805,6 +160566,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -158843,6 +160605,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -158871,6 +160634,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(crate::state::SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -158887,6 +160651,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -158925,6 +160690,7 @@ mod tests {
         state.rip = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -158953,6 +160719,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(crate::state::SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -158969,6 +160736,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -159000,6 +160768,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.rip = 0x1000;
@@ -159050,6 +160819,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -159066,6 +160836,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -159090,6 +160861,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -159121,6 +160893,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0xa5a5_5a5a,
                 });
                 state.rip = 0x1000;
@@ -159167,6 +160940,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0xa5a5_5a5a,
                 });
                 state.rip = 0x1000;
@@ -159220,6 +160994,7 @@ mod tests {
                 None,
                 Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 }),
             ),
@@ -159244,6 +161019,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -159260,6 +161036,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -159284,6 +161061,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -159322,6 +161100,7 @@ mod tests {
                 None,
                 Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 }),
             ),
@@ -159346,6 +161125,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -159362,6 +161142,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -159386,6 +161167,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -159446,7 +161228,11 @@ mod tests {
                     0x80 | destination.wrapping_add(source),
                 ];
                 xmm[usize::from(destination)][8..].copy_from_slice(&destination_high);
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let before = state.clone();
                 assert_eq!(
                     step(&mut state, &mut memory, AccessContext::default()).unwrap(),
@@ -159503,7 +161289,11 @@ mod tests {
                     0x80,
                 ];
                 xmm[usize::from(destination)][8..].copy_from_slice(&destination_high);
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let before = state.clone();
                 assert_eq!(
                     step(&mut state, &mut memory, AccessContext::default()).unwrap(),
@@ -159540,6 +161330,7 @@ mod tests {
                 None,
                 Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 }),
             ),
@@ -159570,6 +161361,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -159593,6 +161385,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -159622,6 +161415,7 @@ mod tests {
                 None,
                 Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 }),
             ),
@@ -159652,6 +161446,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -159674,6 +161469,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -159699,6 +161495,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -159743,7 +161540,11 @@ mod tests {
                             *byte = (register as u8).wrapping_mul(16).wrapping_add(index as u8);
                         }
                     }
-                    state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                    state.sse = Some(SseState {
+                        xmm,
+                        ymm_hi: [[0; 16]; 16],
+                        mxcsr: 0x1f80,
+                    });
                     let before = state.clone();
                     assert_eq!(
                         step(&mut state, &mut memory, AccessContext::default()).unwrap(),
@@ -159781,6 +161582,7 @@ mod tests {
                     None,
                     Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80,
                     }),
                 ),
@@ -159812,6 +161614,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -159834,6 +161637,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let result = run(
@@ -159892,6 +161696,7 @@ mod tests {
                 }
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_ffff,
                 });
                 let before = state.clone();
@@ -159971,6 +161776,7 @@ mod tests {
                 }
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_ffff,
                 });
                 let before = state.clone();
@@ -160026,7 +161832,11 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             let mut xmm = [[0x5a; 16]; 16];
             xmm[9][..4].copy_from_slice(&0x4000_0000u32.to_le_bytes());
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let before = state.clone();
             assert_eq!(
                 step(&mut state, &mut memory, AccessContext::default()).unwrap(),
@@ -160079,6 +161889,7 @@ mod tests {
                 }
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_ffff,
                 });
                 let before = state.clone();
@@ -160140,7 +161951,11 @@ mod tests {
                     xmm[9][lane * 4..lane * 4 + 4]
                         .copy_from_slice(&source_lanes[lane].to_le_bytes());
                 }
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 let before = state.clone();
                 assert_eq!(
                     step(&mut state, &mut memory, AccessContext::default()).unwrap(),
@@ -160175,6 +161990,7 @@ mod tests {
         state.rip = 0x3000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0000_1f80,
         });
         let before = state.clone();
@@ -160219,6 +162035,7 @@ mod tests {
                 }
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_ffff,
                 });
                 let before = state.clone();
@@ -160281,7 +162098,11 @@ mod tests {
                     xmm[9][lane * 4..lane * 4 + 4]
                         .copy_from_slice(&source_lanes[lane].to_le_bytes());
                 }
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 let before = state.clone();
                 assert_eq!(
                     step(&mut state, &mut memory, AccessContext::default()).unwrap(),
@@ -160316,6 +162137,7 @@ mod tests {
         state.rip = 0x3000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0000_1f80,
         });
         let before = state.clone();
@@ -160365,7 +162187,11 @@ mod tests {
                     xmm[register][..4].copy_from_slice(&bits.to_le_bytes());
                 }
                 let mxcsr = 0x0000_1fa0; // all masks; sticky PE already set
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 let before = state.clone();
 
                 let lhs = Binary32::from_bits(values[usize::from(destination)]);
@@ -160424,7 +162250,11 @@ mod tests {
             xmm[0][..4].copy_from_slice(&lhs_bits.to_le_bytes());
             xmm[1][..4].copy_from_slice(&rhs_bits.to_le_bytes());
             let mxcsr = 0x0000_1fa0; // masks set, old PE sticky
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let before = state.clone();
 
             assert_eq!(
@@ -160449,7 +162279,11 @@ mod tests {
             let mut xmm = [[0x33; 16]; 16];
             xmm[0][..4].copy_from_slice(&0x7fc1_2345u32.to_le_bytes());
             xmm[1][..4].copy_from_slice(&0x0000_0001u32.to_le_bytes());
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             assert!(min_max_mxcsr_supported(mxcsr), "mxcsr={mxcsr:08x}");
             assert_eq!(
                 step(&mut state, &mut memory, AccessContext::default()).unwrap(),
@@ -160474,6 +162308,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -160545,7 +162380,11 @@ mod tests {
                 let mut xmm = [[0x5a; 16]; 16];
                 xmm[0][..width].copy_from_slice(&lhs_bits.to_le_bytes()[..width]);
                 xmm[1][..width].copy_from_slice(&rhs_bits.to_le_bytes()[..width]);
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
 
                 assert_eq!(
                     step(&mut state, &mut memory, AccessContext::default()).unwrap(),
@@ -160636,6 +162475,7 @@ mod tests {
                     xmm[0][..8].copy_from_slice(&lhs.to_le_bytes());
                     state.sse = Some(SseState {
                         xmm,
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80 | (rc << 13) | old,
                     });
                     let before = state.clone();
@@ -160695,6 +162535,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if gate_controls.sse2_available
@@ -160781,6 +162622,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -160811,7 +162653,11 @@ mod tests {
         failed_state.x87 = Some(X87State::fixture_seed());
         let mut xmm = [[0xa5; 16]; 16];
         xmm[0][..8].copy_from_slice(&0x7ff0_1234_5678_9abcu64.to_le_bytes());
-        failed_state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        failed_state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         let before = failed_state.clone();
         let result = run_with_maxsd_memory_rax_controls(
             &mut failed_state,
@@ -160858,6 +162704,7 @@ mod tests {
                 let old_flags = 0x1f80 | (rc << 13) | 0x0b;
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: old_flags,
                 });
                 let before = state.clone();
@@ -160915,6 +162762,7 @@ mod tests {
         state.gpr[Register::Rax as usize] = 0x0000_8000_0000_0000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -160939,6 +162787,7 @@ mod tests {
         state.gpr[Register::Rax as usize] = 0x0000_8000_0000_0000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -161000,6 +162849,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = memory.data_base + 1;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -161036,6 +162886,7 @@ mod tests {
         state.gpr[Register::Rax as usize] = memory.data_base + 1;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -161070,6 +162921,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = memory.data_base + 1;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let result = run_with_sqrtss_memory_rax_unmasked_controls(
@@ -161133,6 +162985,7 @@ mod tests {
             state.rflags = (1 << 18) | 2;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -161184,6 +163037,7 @@ mod tests {
                     xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
                     state.sse = Some(SseState {
                         xmm,
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80 | (rc << 13) | old,
                     });
                     let before = state.clone();
@@ -161228,6 +163082,7 @@ mod tests {
         state.rflags = (1 << 18) | 2;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -161258,6 +163113,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -161342,6 +163198,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -161380,6 +163237,7 @@ mod tests {
         failed_state.gpr[Register::Rax as usize] = failed_memory.data_base;
         failed_state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = failed_state.clone();
@@ -161436,6 +163294,7 @@ mod tests {
                     xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
                     state.sse = Some(SseState {
                         xmm,
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80 | (rc << 13) | old,
                     });
                     let before = state.clone();
@@ -161480,6 +163339,7 @@ mod tests {
         state.rflags = (1 << 18) | 2;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -161553,6 +163413,7 @@ mod tests {
             state.rflags = 2 | if ac { 1 << 18 } else { 0 };
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -161586,6 +163447,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -161670,6 +163532,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -161708,6 +163571,7 @@ mod tests {
         failed_state.gpr[Register::Rax as usize] = failed_memory.data_base;
         failed_state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = failed_state.clone();
@@ -161798,7 +163662,11 @@ mod tests {
                         if !dm_masked {
                             mxcsr &= !(1 << 8);
                         }
-                        state.sse = Some(SseState { xmm, mxcsr });
+                        state.sse = Some(SseState {
+                            xmm,
+                            ymm_hi: [[0; 16]; 16],
+                            mxcsr,
+                        });
                         let before = state.clone();
                         let result = run_with_minss_memory_unmasked_rax_controls(
                             &mut state,
@@ -161865,6 +163733,7 @@ mod tests {
                 xmm[0][..4].copy_from_slice(&0x3f80_0000u32.to_le_bytes());
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 | (rc << 13) | old,
                 });
                 let result = run_with_minss_memory_unmasked_rax_controls(
@@ -161893,6 +163762,7 @@ mod tests {
         prior_only_state.gpr[Register::Rax as usize] = prior_only_memory.data_base + 1;
         prior_only_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f03,
         });
         let prior_only = run_with_minss_memory_unmasked_rax_controls(
@@ -161984,7 +163854,11 @@ mod tests {
                         if !dm_masked {
                             mxcsr &= !(1 << 8);
                         }
-                        state.sse = Some(SseState { xmm, mxcsr });
+                        state.sse = Some(SseState {
+                            xmm,
+                            ymm_hi: [[0; 16]; 16],
+                            mxcsr,
+                        });
                         let before = state.clone();
                         let result = run_with_maxss_memory_unmasked_rax_controls(
                             &mut state,
@@ -162051,6 +163925,7 @@ mod tests {
                 xmm[0][..4].copy_from_slice(&0x3f80_0000u32.to_le_bytes());
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 | (rc << 13) | old,
                 });
                 let result = run_with_maxss_memory_unmasked_rax_controls(
@@ -162079,6 +163954,7 @@ mod tests {
         prior_only_state.gpr[Register::Rax as usize] = prior_only_memory.data_base + 1;
         prior_only_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f03,
         });
         let prior_only = run_with_maxss_memory_unmasked_rax_controls(
@@ -162116,6 +163992,7 @@ mod tests {
         state.rflags = (1 << 18) | 2;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -162141,6 +164018,7 @@ mod tests {
         wrong_form_state.gpr[Register::Rax as usize] = wrong_form_memory.data_base;
         wrong_form_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let wrong_form_before = wrong_form_state.clone();
@@ -162171,6 +164049,7 @@ mod tests {
             invalid_span_state.gpr[Register::Rax as usize] = bad_address;
             invalid_span_state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f00,
             });
             invalid_span_state.sse.as_mut().unwrap().xmm[0][..4]
@@ -162205,6 +164084,7 @@ mod tests {
         priority.gpr[Register::Rax as usize] = priority_memory.data_base;
         priority.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let no_sse = MinssMemoryUnmaskedRaxControls {
@@ -162243,6 +164123,7 @@ mod tests {
         failed_state.gpr[Register::Rax as usize] = failed.data_base;
         failed_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         failed_state.sse.as_mut().unwrap().xmm[0][..4]
@@ -162272,6 +164153,7 @@ mod tests {
         truncated_state.rip = 0x4300;
         truncated_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = truncated_state.clone();
@@ -162319,6 +164201,7 @@ mod tests {
         state.rflags = (1 << 18) | 2;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -162344,6 +164227,7 @@ mod tests {
         wrong_form_state.gpr[Register::Rax as usize] = wrong_form_memory.data_base;
         wrong_form_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let wrong_form_before = wrong_form_state.clone();
@@ -162374,6 +164258,7 @@ mod tests {
             invalid_span_state.gpr[Register::Rax as usize] = bad_address;
             invalid_span_state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f00,
             });
             invalid_span_state.sse.as_mut().unwrap().xmm[0][..4]
@@ -162408,6 +164293,7 @@ mod tests {
         priority.gpr[Register::Rax as usize] = priority_memory.data_base;
         priority.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let no_sse = MaxssMemoryUnmaskedRaxControls {
@@ -162442,6 +164328,7 @@ mod tests {
         bad_mp_state.gpr[Register::Rax as usize] = bad_mp_memory.data_base;
         bad_mp_state.sse = Some(SseState {
             xmm: [[0xa7; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = bad_mp_state.clone();
@@ -162497,6 +164384,7 @@ mod tests {
             gate_state.gpr[Register::Rax as usize] = gate_memory.data_base;
             gate_state.sse = Some(SseState {
                 xmm: [[0xa7; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f00,
             });
             let before = gate_state.clone();
@@ -162533,6 +164421,7 @@ mod tests {
         failed_state.gpr[Register::Rax as usize] = failed.data_base;
         failed_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         failed_state.sse.as_mut().unwrap().xmm[0][..4]
@@ -162562,6 +164451,7 @@ mod tests {
         truncated_state.rip = 0x4300;
         truncated_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = truncated_state.clone();
@@ -162664,6 +164554,7 @@ mod tests {
                     xmm[0][..8].copy_from_slice(&lhs.to_le_bytes());
                     state.sse = Some(SseState {
                         xmm,
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80 | (rc << 13) | old,
                     });
                     let before = state.clone();
@@ -162723,6 +164614,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if gate_controls.sse2_available
@@ -162809,6 +164701,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -162839,7 +164732,11 @@ mod tests {
         failed_state.x87 = Some(X87State::fixture_seed());
         let mut xmm = [[0xa5; 16]; 16];
         xmm[0][..8].copy_from_slice(&0x7ff0_1234_5678_9abcu64.to_le_bytes());
-        failed_state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        failed_state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         let before = failed_state.clone();
         let result = run_with_minsd_memory_rax_controls(
             &mut failed_state,
@@ -162907,6 +164804,7 @@ mod tests {
                             }
                             state.sse = Some(SseState {
                                 xmm,
+                                ymm_hi: [[0; 16]; 16],
                                 mxcsr: old_mxcsr,
                             });
                             let before = state.clone();
@@ -163009,7 +164907,11 @@ mod tests {
                             if !dm {
                                 mxcsr &= !(1 << 8);
                             }
-                            state.sse = Some(SseState { xmm, mxcsr });
+                            state.sse = Some(SseState {
+                                xmm,
+                                ymm_hi: [[0; 16]; 16],
+                                mxcsr,
+                            });
                             let before = state.clone();
                             let lhs_class = Binary64::from_bits(lhs).class();
                             let rhs_class = Binary64::from_bits(rhs).class();
@@ -163118,6 +165020,7 @@ mod tests {
             state.rflags = flags | 2;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f00,
             });
             let before = state.clone();
@@ -163146,7 +165049,11 @@ mod tests {
         unaligned_state.gpr[Register::Rax as usize] = unaligned_address;
         let mut xmm = [[0x5a; 16]; 16];
         xmm[0][..8].copy_from_slice(&0x3ff0_0000_0000_0000u64.to_le_bytes());
-        unaligned_state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        unaligned_state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         let unaligned_result = run_with_minsd_memory_unmasked_rax_controls(
             &mut unaligned_state,
             &mut unaligned_memory,
@@ -163174,7 +165081,11 @@ mod tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         let mut xmm = [[0xa5; 16]; 16];
         xmm[0][..8].copy_from_slice(&0x7ff0_1234_5678_9abcu64.to_le_bytes());
-        state.sse = Some(SseState { xmm, mxcsr: 0x1f00 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f00,
+        });
         let before = state.clone();
         let result = run_with_minsd_memory_unmasked_rax_controls(
             &mut state,
@@ -163210,7 +165121,11 @@ mod tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             let mut xmm = [[0x5a; 16]; 16];
             xmm[0][..8].copy_from_slice(&0x3ff0_0000_0000_0000u64.to_le_bytes());
-            state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x1f80,
+            });
             let before = state.clone();
             let result = run_with_minsd_memory_unmasked_rax_controls(
                 &mut state,
@@ -163278,6 +165193,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -163319,6 +165235,7 @@ mod tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -163388,6 +165305,7 @@ mod tests {
                             }
                             state.sse = Some(SseState {
                                 xmm,
+                                ymm_hi: [[0; 16]; 16],
                                 mxcsr: old_mxcsr,
                             });
                             let before = state.clone();
@@ -163521,7 +165439,11 @@ mod tests {
                             if !dm {
                                 mxcsr &= !(1 << 8);
                             }
-                            state.sse = Some(SseState { xmm, mxcsr });
+                            state.sse = Some(SseState {
+                                xmm,
+                                ymm_hi: [[0; 16]; 16],
+                                mxcsr,
+                            });
                             let before = state.clone();
                             let lhs_class = Binary64::from_bits(lhs).class();
                             let rhs_class = Binary64::from_bits(rhs).class();
@@ -163637,6 +165559,7 @@ mod tests {
             state.rflags = flags | 2;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f00,
             });
             let before = state.clone();
@@ -163665,7 +165588,11 @@ mod tests {
         unaligned_state.gpr[Register::Rax as usize] = unaligned_address;
         let mut xmm = [[0x5a; 16]; 16];
         xmm[0][..8].copy_from_slice(&0x3ff0_0000_0000_0000u64.to_le_bytes());
-        unaligned_state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        unaligned_state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         let unaligned_result = run_with_maxsd_memory_unmasked_rax_controls(
             &mut unaligned_state,
             &mut unaligned_memory,
@@ -163693,7 +165620,11 @@ mod tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         let mut xmm = [[0xa5; 16]; 16];
         xmm[0][..8].copy_from_slice(&0x7ff0_1234_5678_9abcu64.to_le_bytes());
-        state.sse = Some(SseState { xmm, mxcsr: 0x1f00 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f00,
+        });
         let before = state.clone();
         let result = run_with_maxsd_memory_unmasked_rax_controls(
             &mut state,
@@ -163729,7 +165660,11 @@ mod tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             let mut xmm = [[0x5a; 16]; 16];
             xmm[0][..8].copy_from_slice(&0x3ff0_0000_0000_0000u64.to_le_bytes());
-            state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x1f80,
+            });
             let before = state.clone();
             let result = run_with_maxsd_memory_unmasked_rax_controls(
                 &mut state,
@@ -163797,6 +165732,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -163838,6 +165774,7 @@ mod tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -163905,7 +165842,11 @@ mod tests {
                 }
                 xmm[usize::from(source)][8..].copy_from_slice(&upper_source);
                 let mxcsr = 0x0000_1fa0; // masks set; old PE sticky
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 let before = state.clone();
 
                 let lhs = Binary64::from_bits(values[usize::from(destination)]);
@@ -163987,7 +165928,11 @@ mod tests {
                 }
                 xmm[usize::from(source)][8..].copy_from_slice(&upper_source);
                 let mxcsr = 0x0000_1fa0; // masks set; old PE sticky
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 let before = state.clone();
 
                 let lhs = Binary64::from_bits(values[usize::from(destination)]);
@@ -164072,7 +166017,11 @@ mod tests {
                 xmm[0][..8].copy_from_slice(&lhs_bits.to_le_bytes());
                 xmm[1][..8].copy_from_slice(&rhs_bits.to_le_bytes());
                 let mxcsr = 0x0000_1fa0 | (rc << 13);
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 let before = state.clone();
 
                 assert_eq!(
@@ -164143,7 +166092,11 @@ mod tests {
                 xmm[0][..8].copy_from_slice(&lhs_bits.to_le_bytes());
                 xmm[1][..8].copy_from_slice(&rhs_bits.to_le_bytes());
                 let mxcsr = 0x0000_1fa0 | (rc << 13);
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 let before = state.clone();
 
                 assert_eq!(
@@ -164179,6 +166132,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -164232,7 +166186,11 @@ mod tests {
             xmm[0][..8].copy_from_slice(&lhs_bits.to_le_bytes());
             xmm[1][..8].copy_from_slice(&rhs_bits.to_le_bytes());
             let mxcsr = 0x1f80 | prior;
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             assert_eq!(
                 step(&mut state, &mut memory, AccessContext::default()).unwrap(),
                 StepOutcome::Advanced,
@@ -164314,6 +166272,7 @@ mod tests {
                     let mut lane_state = state.clone();
                     lane_state.sse = Some(SseState {
                         xmm,
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80 | (rounding_control << 13) | 0x12,
                     });
                     let before = lane_state.clone();
@@ -164352,7 +166311,11 @@ mod tests {
         let mut state = LongModeState::default();
         state.rip = 0x3800;
         state.x87 = Some(X87State::fixture_seed());
-        state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         assert_eq!(
             step(&mut state, &mut memory, AccessContext::default()).unwrap(),
             StepOutcome::Advanced
@@ -164376,6 +166339,7 @@ mod tests {
             same_lane.x87 = Some(X87State::fixture_seed());
             same_lane.sse = Some(SseState {
                 xmm: same_lane_xmm,
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: initial_mxcsr,
             });
             assert_eq!(
@@ -164397,7 +166361,11 @@ mod tests {
             let mut state = LongModeState::default();
             state.rip = 0x3800;
             state.x87 = Some(X87State::fixture_seed());
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             assert_eq!(
                 step(&mut state, &mut memory, AccessContext::default()).unwrap(),
                 StepOutcome::Advanced,
@@ -164413,7 +166381,11 @@ mod tests {
             let mut refused = LongModeState::default();
             refused.rip = 0x3800;
             refused.x87 = Some(X87State::fixture_seed());
-            refused.sse = Some(SseState { xmm, mxcsr });
+            refused.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let before = refused.clone();
             assert_eq!(
                 step(&mut refused, &mut refused_memory, AccessContext::default()).unwrap(),
@@ -164456,6 +166428,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -164538,7 +166511,11 @@ mod tests {
                 let rc = u32::from((destination + source) & 3) << 13;
                 let old_sticky = u32::from(destination * 16 + source) & 0x3f;
                 let mxcsr = 0x0000_1f80 | rc | old_sticky;
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 let before = state.clone();
                 let destination_xmm = before.sse.as_ref().unwrap().xmm[usize::from(destination)];
                 let source_xmm = before.sse.as_ref().unwrap().xmm[usize::from(source)];
@@ -164598,7 +166575,11 @@ mod tests {
             // Lane 1 subnormal contributes DE, so cross-lane flags aggregate IE|DE.
             xmm[0][8..].copy_from_slice(&1u64.to_le_bytes());
             let mxcsr = 0x1f80 | (rc << 13) | 0x20; // preserve old PE
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let before = state.clone();
             assert_eq!(
                 step(&mut state, &mut memory, AccessContext::default()).unwrap(),
@@ -164620,6 +166601,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -164706,7 +166688,11 @@ mod tests {
                 let rc = u32::from((destination + source) & 3) << 13;
                 let old_sticky = u32::from(destination * 16 + source) & 0x3f;
                 let mxcsr = 0x0000_1f80 | rc | old_sticky;
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 let before = state.clone();
 
                 let destination_xmm = before.sse.as_ref().unwrap().xmm[usize::from(destination)];
@@ -164797,7 +166783,11 @@ mod tests {
                 xmm[1][offset..offset + 4].copy_from_slice(&rhs_lanes[lane].to_le_bytes());
             }
             let mxcsr = 0x0000_1f80;
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let before = state.clone();
 
             assert_eq!(
@@ -164826,7 +166816,11 @@ mod tests {
                 let mut xmm = [[0x33; 16]; 16];
                 xmm[0][..4].copy_from_slice(&0x7fc1_2345u32.to_le_bytes());
                 xmm[1][..4].copy_from_slice(&0x0000_0001u32.to_le_bytes());
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 assert_eq!(
                     step(&mut state, &mut memory, AccessContext::default()).unwrap(),
                     StepOutcome::Advanced
@@ -164855,6 +166849,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -164940,7 +166935,11 @@ mod tests {
                 let rc = u32::from((destination + source) & 3) << 13;
                 let old_sticky = u32::from(destination * 16 + source) & 0x3f;
                 let mxcsr = 0x0000_1f80 | rc | old_sticky;
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 let before = state.clone();
                 let destination_xmm = before.sse.as_ref().unwrap().xmm[usize::from(destination)];
                 let source_xmm = before.sse.as_ref().unwrap().xmm[usize::from(source)];
@@ -165005,6 +167004,7 @@ mod tests {
         }
         state.sse = Some(SseState {
             xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0000_1f80,
         });
         let before = state.clone();
@@ -165031,7 +167031,11 @@ mod tests {
             xmm[0][..4].copy_from_slice(&0x7fc1_2345u32.to_le_bytes());
             xmm[1][..4].copy_from_slice(&0x0000_0001u32.to_le_bytes());
             let mxcsr = 0x0000_1f80 | old_sticky;
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
 
             assert_eq!(
                 step(&mut state, &mut memory, AccessContext::default()).unwrap(),
@@ -165060,6 +167064,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -165132,7 +167137,11 @@ mod tests {
                     xmm[register][..4].copy_from_slice(&bits.to_le_bytes());
                 }
                 let mxcsr = 0x0000_1fa0; // all masks; sticky PE already set
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 let before = state.clone();
 
                 let lhs = Binary32::from_bits(values[usize::from(destination)]);
@@ -165193,7 +167202,11 @@ mod tests {
             xmm[0][..4].copy_from_slice(&lhs_bits.to_le_bytes());
             xmm[1][..4].copy_from_slice(&rhs_bits.to_le_bytes());
             let mxcsr = 0x0000_1fa0; // masks set, old PE sticky
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let before = state.clone();
 
             assert_eq!(
@@ -165218,7 +167231,11 @@ mod tests {
             let mut xmm = [[0x33; 16]; 16];
             xmm[0][..4].copy_from_slice(&0x7fc1_2345u32.to_le_bytes());
             xmm[1][..4].copy_from_slice(&0x8000_0001u32.to_le_bytes());
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             assert_eq!(
                 step(&mut state, &mut memory, AccessContext::default()).unwrap(),
                 StepOutcome::Advanced
@@ -165242,6 +167259,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -165285,6 +167303,7 @@ mod tests {
             xmm: std::array::from_fn(|register| {
                 std::array::from_fn(|byte| (register * 16 + byte) as u8)
             }),
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0000_1f80,
         });
         state.rip = 0;
@@ -165364,6 +167383,7 @@ mod tests {
                 xmm[11] = std::array::from_fn(|byte| 0xf0 + byte as u8);
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_1f80,
                 });
                 let before = state.clone();
@@ -165412,6 +167432,7 @@ mod tests {
             if has_sse {
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
             }
@@ -165454,6 +167475,7 @@ mod tests {
                 });
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_1f80,
                 });
                 let before = state.clone();
@@ -165491,6 +167513,7 @@ mod tests {
             if has_sse {
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
             }
@@ -165561,6 +167584,7 @@ mod tests {
                 ];
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_1f80,
                 });
                 let before = state.clone();
@@ -165601,6 +167625,7 @@ mod tests {
             if has_sse {
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
             }
@@ -165655,6 +167680,7 @@ mod tests {
                 ];
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_1f80,
                 });
                 let before = state.clone();
@@ -165695,6 +167721,7 @@ mod tests {
             if has_sse {
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
             }
@@ -165737,6 +167764,7 @@ mod tests {
                 });
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_1f80,
                 });
                 let before = state.clone();
@@ -165792,6 +167820,7 @@ mod tests {
                     xmm: std::array::from_fn(|register| {
                         std::array::from_fn(|byte| (register * 31 + byte * 7) as u8)
                     }),
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0xa5a5_1f80,
                 });
                 let before = state.clone();
@@ -165872,6 +167901,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -165944,7 +167974,11 @@ mod tests {
                             xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
                             xmm[1][..4].copy_from_slice(&rhs.to_le_bytes());
                             let mxcsr = 0x1f00 | (rc << 13) | prior_sticky;
-                            state.sse = Some(SseState { xmm, mxcsr });
+                            state.sse = Some(SseState {
+                                xmm,
+                                ymm_hi: [[0; 16]; 16],
+                                mxcsr,
+                            });
                             let before = state.clone();
                             let controls = MinssInvalidControls {
                                 sse_available: true,
@@ -165999,6 +168033,7 @@ mod tests {
             xmm[1][..4].copy_from_slice(&2.0f32.to_bits().to_le_bytes());
             state.sse = Some(SseState {
                 xmm,
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f81 | (rc << 13),
             });
             let controls = MinssInvalidControls {
@@ -166074,6 +168109,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f00,
             });
             let before = state.clone();
@@ -166114,7 +168150,11 @@ mod tests {
                 xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
                 xmm[1][..4].copy_from_slice(&rhs.to_le_bytes());
                 let mxcsr = 0x1f00 | (rc << 13);
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 let expected = Binary32::min_sse_raw_result(
                     Binary32::from_bits(lhs),
                     Binary32::from_bits(rhs),
@@ -166184,7 +168224,11 @@ mod tests {
                             xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
                             xmm[1][..4].copy_from_slice(&rhs.to_le_bytes());
                             let mxcsr = 0x1e05 | (u32::from(im) << 7) | (3 << 13);
-                            state.sse = Some(SseState { xmm, mxcsr });
+                            state.sse = Some(SseState {
+                                xmm,
+                                ymm_hi: [[0; 16]; 16],
+                                mxcsr,
+                            });
                             let before = state.clone();
                             let controls = MinssInvalidControls {
                                 sse_available: true,
@@ -166239,7 +168283,11 @@ mod tests {
                 xmm[0][..4].copy_from_slice(&0x0000_0001u32.to_le_bytes());
                 xmm[1][..4].copy_from_slice(&1.0f32.to_bits().to_le_bytes());
                 let mxcsr = 0x1f05 | (u32::from(im) << 7);
-                state.sse = Some(SseState { xmm, mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 let result = run_with_minss_unmasked_denormal_controls(
                     &mut state,
                     &mut memory,
@@ -166272,7 +168320,11 @@ mod tests {
         let mut xmm = [[0x5a; 16]; 16];
         xmm[0][..4].copy_from_slice(&1.0f32.to_bits().to_le_bytes());
         xmm[1][..4].copy_from_slice(&2.0f32.to_bits().to_le_bytes());
-        state.sse = Some(SseState { xmm, mxcsr: 0x1e82 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1e82,
+        });
         let result = run_with_minss_unmasked_denormal_controls(
             &mut state,
             &mut memory,
@@ -166315,7 +168367,11 @@ mod tests {
                                 | (u32::from(dm) << 8)
                                 | (2 << 13)
                                 | 0x10;
-                            state.sse = Some(SseState { xmm, mxcsr });
+                            state.sse = Some(SseState {
+                                xmm,
+                                ymm_hi: [[0; 16]; 16],
+                                mxcsr,
+                            });
                             let before = state.clone();
                             let result = run_with_minss_unmasked_denormal_controls(
                                 &mut state,
@@ -166396,7 +168452,11 @@ mod tests {
                                     | (u32::from(dm) << 8)
                                     | (2 << 13)
                                     | 0x10;
-                                state.sse = Some(SseState { xmm, mxcsr });
+                                state.sse = Some(SseState {
+                                    xmm,
+                                    ymm_hi: [[0; 16]; 16],
+                                    mxcsr,
+                                });
                                 let before = state.clone();
                                 let result = run_with_maxss_unmasked_controls(
                                     &mut state,
@@ -166467,7 +168527,11 @@ mod tests {
                         xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
                         xmm[1][..4].copy_from_slice(&rhs.to_le_bytes());
                         let mxcsr = 0x1e00 | (u32::from(im) << 7) | (u32::from(dm) << 8);
-                        state.sse = Some(SseState { xmm, mxcsr });
+                        state.sse = Some(SseState {
+                            xmm,
+                            ymm_hi: [[0; 16]; 16],
+                            mxcsr,
+                        });
                         let before = state.clone();
                         let result = run_with_maxss_unmasked_controls(
                             &mut state,
@@ -166544,7 +168608,11 @@ mod tests {
             xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
             xmm[1][..4].copy_from_slice(&rhs.to_le_bytes());
             let before = state.clone();
-            state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x1f80,
+            });
             let original = state.sse.as_ref().unwrap().xmm;
             let result = run_with_maxss_unmasked_controls(
                 &mut state,
@@ -166588,7 +168656,11 @@ mod tests {
         let mut xmm = [[0x5a; 16]; 16];
         xmm[0][..4].copy_from_slice(&1.0f32.to_bits().to_le_bytes());
         xmm[1][..4].copy_from_slice(&2.0f32.to_bits().to_le_bytes());
-        state.sse = Some(SseState { xmm, mxcsr: 0x1e83 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1e83,
+        });
         let result = run_with_maxss_unmasked_controls(
             &mut state,
             &mut memory,
@@ -166632,7 +168704,11 @@ mod tests {
                             xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
                             xmm[1][..4].copy_from_slice(&rhs.to_le_bytes());
                             let mxcsr = 0x1e10 | (u32::from(im) << 7) | (u32::from(dm) << 8);
-                            state.sse = Some(SseState { xmm, mxcsr });
+                            state.sse = Some(SseState {
+                                xmm,
+                                ymm_hi: [[0; 16]; 16],
+                                mxcsr,
+                            });
                             let before = state.clone();
                             let result = run_with_maxss_unmasked_controls(
                                 &mut state,
@@ -166703,7 +168779,11 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             let mut xmm = [[0x5a; 16]; 16];
             xmm[1][..4].copy_from_slice(&0x0000_0001u32.to_le_bytes());
-            state.sse = Some(SseState { xmm, mxcsr: 0x1e00 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x1e00,
+            });
             let before = state.clone();
             let result = run_with_minss_unmasked_denormal_controls(
                 &mut state,
@@ -166779,6 +168859,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -166829,7 +168910,11 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 let mut xmm = [[0x5a; 16]; 16];
                 xmm[1][..4].copy_from_slice(&0x0000_0001u32.to_le_bytes());
-                state.sse = Some(SseState { xmm, mxcsr: 0x1e00 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1e00,
+                });
                 let before = state.clone();
                 let result = run_with_maxss_unmasked_controls(
                     &mut state,
@@ -166909,6 +168994,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -166942,6 +169028,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -166986,6 +169073,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -167074,6 +169162,7 @@ mod tests {
             state.rip = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -167101,6 +169190,7 @@ mod tests {
         let mut memory = Memory::at(&[0x66, 0x0f, 0x57, 0xc1], 0x2000);
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x2000,
@@ -167146,6 +169236,7 @@ mod tests {
                 });
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_1f80,
                 });
                 let before = state.clone();
@@ -167197,6 +169288,7 @@ mod tests {
                 });
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_1f80,
                 });
                 let before = state.clone();
@@ -167246,7 +169338,11 @@ mod tests {
                 let xmm = std::array::from_fn(|register| {
                     std::array::from_fn(|byte| (register * 16 + byte) as u8)
                 });
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let before = state.clone();
                 let result = run(
                     &mut state,
@@ -167283,6 +169379,7 @@ mod tests {
         let mut state = LongModeState::default();
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.x87 = Some(X87State::fixture_seed());
@@ -167333,6 +169430,7 @@ mod tests {
             truncated_state.x87 = Some(X87State::fixture_seed());
             truncated_state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = truncated_state.clone();
@@ -167368,7 +169466,11 @@ mod tests {
                 let xmm = std::array::from_fn(|register| {
                     std::array::from_fn(|byte| (register * 16 + byte) as u8)
                 });
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let before = state.clone();
                 let result = run(
                     &mut state,
@@ -167462,6 +169564,7 @@ mod tests {
                 ];
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_1f80,
                 });
                 let before = state.clone();
@@ -167502,6 +169605,7 @@ mod tests {
             if has_sse {
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
             }
@@ -167535,6 +169639,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -167579,6 +169684,7 @@ mod tests {
                 xmm: std::array::from_fn(|register| {
                     std::array::from_fn(|byte| (register * 16 + byte) as u8)
                 }),
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0xdead_beef,
             });
             let before = state.clone();
@@ -167635,6 +169741,7 @@ mod tests {
                 xmm: std::array::from_fn(|register| {
                     std::array::from_fn(|byte| (register * 16 + byte) as u8)
                 }),
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0xdead_beef,
             });
             let before = state.clone();
@@ -167685,6 +169792,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xaa; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             assert_eq!(
@@ -167709,6 +169817,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xaa; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -167734,6 +169843,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -167828,6 +169938,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xaa; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let result = step(&mut state, &mut memory, AccessContext::default()).unwrap();
@@ -167868,6 +169979,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xaa; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -167895,6 +170007,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = 0x2001;
             state.sse = Some(SseState {
                 xmm: [[0xaa; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.x87 = Some(X87State::fixture_seed());
@@ -167931,6 +170044,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = 0x2001;
             state.sse = Some(SseState {
                 xmm: [[0xaa; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.x87 = Some(X87State::fixture_seed());
@@ -167975,6 +170089,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -168008,6 +170123,7 @@ mod tests {
         state.gpr[Register::Rax as usize] = 0x2001;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -168033,6 +170149,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = 0x2001;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -168077,6 +170194,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -168122,6 +170240,7 @@ mod tests {
                 state.gpr[Register::Rax as usize] = address;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -168150,6 +170269,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -168175,6 +170295,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0x33; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -168216,6 +170337,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -168251,6 +170373,7 @@ mod tests {
         state.gpr[Register::Rax as usize] = 0x2001;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -168273,6 +170396,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -168296,6 +170420,7 @@ mod tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -168336,6 +170461,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -168366,6 +170492,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -168432,6 +170559,7 @@ mod tests {
                             xmm: std::array::from_fn(|register| {
                                 std::array::from_fn(|byte| (register * 13 + byte) as u8)
                             }),
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: 0xdead_beef,
                         });
                         if opcode == 0x11 {
@@ -168520,6 +170648,7 @@ mod tests {
                         xmm: std::array::from_fn(|register| {
                             std::array::from_fn(|byte| (register * 13 + byte) as u8)
                         }),
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xdead_beef,
                     });
                     if opcode == 0x11 {
@@ -168599,6 +170728,7 @@ mod tests {
                         xmm: std::array::from_fn(|register| {
                             std::array::from_fn(|byte| (register * 13 + byte) as u8)
                         }),
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0xdead_beef,
                     });
                     if opcode == 0x11 {
@@ -168655,6 +170785,7 @@ mod tests {
             state.rip = 0x0000_7fff_ffff_fff8;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -168672,6 +170803,7 @@ mod tests {
         state.rip = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -168689,6 +170821,7 @@ mod tests {
             state.rip = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -168781,6 +170914,7 @@ mod tests {
                                     xmm: std::array::from_fn(|register| {
                                         std::array::from_fn(|byte| (register * 11 + byte) as u8)
                                     }),
+                                    ymm_hi: [[0; 16]; 16],
                                     mxcsr: 0xdead_beef,
                                 });
                                 if opcode == 0x11 {
@@ -168851,6 +170985,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x9b; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -168876,6 +171011,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0x66; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -168919,6 +171055,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x66; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -168950,6 +171087,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x71; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -168975,6 +171113,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0x38; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -169004,6 +171143,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0x38; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -169045,6 +171185,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x38; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -169065,6 +171206,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x38; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -169088,6 +171230,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x38; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -169114,6 +171257,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x71; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&code, 0x2000);
@@ -169195,6 +171339,7 @@ mod tests {
             all_registers.x87 = Some(X87State::fixture_seed());
             all_registers.sse = Some(SseState {
                 xmm: [[0x71; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut all_memory = Memory::at(&code, 0x2000);
@@ -169220,6 +171365,7 @@ mod tests {
         failed_state.x87 = Some(X87State::fixture_seed());
         failed_state.sse = Some(SseState {
             xmm: [[0x71; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = failed_state.clone();
@@ -169317,6 +171463,7 @@ mod tests {
                 xmm: std::array::from_fn(|register| {
                     std::array::from_fn(|byte| (register * 16 + byte) as u8)
                 }),
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0xdead_beef,
             });
             let before = state.clone();
@@ -169363,6 +171510,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -169384,6 +171532,7 @@ mod tests {
         edge_state.x87 = Some(X87State::fixture_seed());
         edge_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         assert_eq!(
@@ -169400,6 +171549,7 @@ mod tests {
         short_state.x87 = Some(X87State::fixture_seed());
         short_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let short_before = short_state.clone();
@@ -169423,6 +171573,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -169595,6 +171746,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x38; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -169623,6 +171775,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x9b; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -169679,6 +171832,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x66; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -169702,6 +171856,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x66; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -169723,6 +171878,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x66; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -169756,6 +171912,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x66; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -169793,6 +171950,7 @@ mod tests {
                 xmm: std::array::from_fn(|register| {
                     std::array::from_fn(|byte| (register * 16 + byte) as u8)
                 }),
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0xdead_beef,
             });
             let before = state.clone();
@@ -169859,6 +172017,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -169905,6 +172064,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -169938,6 +172098,7 @@ mod tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -169977,6 +172138,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -170009,6 +172171,7 @@ mod tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 ds_selector: 0x2b,
@@ -170154,6 +172317,7 @@ mod tests {
     fn ds_load_state(selector: u64) -> LongModeState {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             ds_selector: 0x23,
@@ -170643,6 +172807,7 @@ mod tests {
 
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             ds_cache: Some(crate::state::DsDescriptorCache {
@@ -170702,6 +172867,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.rip = 0x1000;
@@ -170756,6 +172922,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -170772,6 +172939,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[8] = [
@@ -170805,6 +172973,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[8] = [
@@ -170836,6 +173005,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[8] = [
@@ -170876,6 +173046,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.rip = 0x1000;
@@ -170927,6 +173098,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_sse {
@@ -170948,6 +173120,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -170966,6 +173139,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         for destination in 0..16u8 {
@@ -171051,6 +173225,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -171072,6 +173247,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -171108,6 +173284,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let code = [0x66, 0x0f, 0xed, 0xc1];
@@ -171219,6 +173396,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut seed = 0x6a09_e667_f3bc_c909u64;
@@ -171373,6 +173551,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for register in 0..16usize {
@@ -171418,6 +173597,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         for bit in 0..32 {
@@ -171463,6 +173643,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -171484,6 +173665,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -171552,6 +173734,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for register in 0..16usize {
@@ -171597,6 +173780,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&code, 0x1000);
@@ -171657,6 +173841,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for register in 0..16usize {
@@ -171702,6 +173887,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&code, 0x1000);
@@ -171764,6 +173950,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0xa55a_1234,
                 });
                 state.sse.as_mut().unwrap().xmm[0].fill(lhs as u8);
@@ -171805,6 +173992,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[lhs; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.sse.as_mut().unwrap().xmm[1].fill(rhs);
@@ -171820,6 +174008,7 @@ mod tests {
         mixed.x87 = Some(X87State::fixture_seed());
         mixed.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0xa55a_1234,
         });
         let lhs = [
@@ -171868,6 +174057,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for register in 0..16 {
@@ -171917,6 +174107,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0xa55a_1234,
                 });
                 for lane in 0..8 {
@@ -171965,6 +174156,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.sse.as_mut().unwrap().xmm[0][..2].copy_from_slice(&lhs.to_le_bytes());
@@ -172007,6 +174199,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[0]
@@ -172041,6 +174234,7 @@ mod tests {
         mixed.x87 = Some(X87State::fixture_seed());
         mixed.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0xa55a_1234,
         });
         for lane in 0..8 {
@@ -172080,6 +174274,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for register in 0..16 {
@@ -172130,6 +174325,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -172151,6 +174347,7 @@ mod tests {
         before.x87 = Some(X87State::fixture_seed());
         before.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut candidate = before.clone();
@@ -172221,6 +174418,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0xa55a_1234,
                 });
                 for lane in 0..4 {
@@ -172266,6 +174464,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.sse.as_mut().unwrap().xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
@@ -172289,6 +174488,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0xa55a_1234,
         });
         for lane in 0..4 {
@@ -172326,6 +174526,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for register in 0..16 {
@@ -172375,6 +174576,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0] = [
@@ -172440,6 +174642,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[0].fill(0x5a);
@@ -172473,6 +174676,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.sse.as_mut().unwrap().xmm[0].fill(0xff);
@@ -172506,6 +174710,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for register in 0..16 {
@@ -172539,6 +174744,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0] = [
@@ -172601,6 +174807,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[0].fill(0x5a);
@@ -172641,6 +174848,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.sse.as_mut().unwrap().xmm[0].fill(0xff);
@@ -172680,6 +174888,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for register in 0..16 {
@@ -172717,6 +174926,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0] = [
@@ -172769,6 +174979,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[0][..8].copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7]);
@@ -172799,6 +175010,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[value; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.sse.as_mut().unwrap().xmm[0][..8].copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7]);
@@ -172816,6 +175028,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[operand][bit / 8] = 1 << (bit % 8);
@@ -172849,6 +175062,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for register in 0..16 {
@@ -172879,6 +175093,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -172901,6 +175116,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -172918,6 +175134,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -172946,6 +175163,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -172992,6 +175210,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80,
                     });
                     state.sse.as_mut().unwrap().xmm[0][8..]
@@ -173025,6 +175244,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[value; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.sse.as_mut().unwrap().xmm[0][8..]
@@ -173043,6 +175263,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[operand][bit / 8] = 1 << (bit % 8);
@@ -173079,6 +175300,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for register in 0..16 {
@@ -173109,6 +175331,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -173131,6 +175354,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -173148,6 +175372,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -173176,6 +175401,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0] = [
@@ -173223,6 +175449,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[1].fill(0xa5);
@@ -173265,6 +175492,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.sse.as_mut().unwrap().xmm[0] = [value; 16];
@@ -173285,6 +175513,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[operand][8 + bit / 8] = 1 << (bit % 8);
@@ -173317,6 +175546,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for r in 0..16 {
@@ -173354,6 +175584,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -173376,6 +175607,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -173393,6 +175625,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -173422,6 +175655,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -173444,6 +175678,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -173461,6 +175696,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -173489,6 +175725,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -173556,6 +175793,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[0].fill(0x5a);
@@ -173589,6 +175827,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.sse.as_mut().unwrap().xmm[0].fill(0xff);
@@ -173623,6 +175862,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for register in 0..16 {
@@ -173657,6 +175897,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -173679,6 +175920,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -173696,6 +175938,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -173725,6 +175968,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -173747,6 +175991,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -173764,6 +176009,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -173793,6 +176039,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -173814,6 +176061,7 @@ mod tests {
         before.x87 = Some(X87State::fixture_seed());
         before.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut candidate = before.clone();
@@ -173867,6 +176115,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -173888,6 +176137,7 @@ mod tests {
         before.x87 = Some(X87State::fixture_seed());
         before.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut candidate = before.clone();
@@ -173944,6 +176194,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0xa55a_1234,
                 });
                 for lane in 0..4 {
@@ -173975,6 +176226,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let lanes = [0x0000_0000u32, 0x0000_0001, 0x7fff_ffff, 0x8000_0000];
@@ -174009,6 +176261,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for lane in 0..4 {
@@ -174045,6 +176298,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for r in 0..16 {
@@ -174102,6 +176356,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0xa55a_1234,
                 });
                 for lane in 0..8 {
@@ -174140,6 +176395,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for r in 0..16 {
@@ -174186,6 +176442,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             for lane in 0..8 {
@@ -174221,6 +176478,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0xa55a_1234,
                 });
                 state.sse.as_mut().unwrap().xmm[0].fill(lhs as u8);
@@ -174254,6 +176512,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for register in 0..16usize {
@@ -174288,6 +176547,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let values = [
@@ -174347,6 +176607,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -174368,6 +176629,7 @@ mod tests {
         before.x87 = Some(X87State::fixture_seed());
         before.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut candidate = before.clone();
@@ -174421,6 +176683,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -174442,6 +176705,7 @@ mod tests {
         before.x87 = Some(X87State::fixture_seed());
         before.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut candidate = before.clone();
@@ -174495,6 +176759,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -174516,6 +176781,7 @@ mod tests {
         before.x87 = Some(X87State::fixture_seed());
         before.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut candidate = before.clone();
@@ -174569,6 +176835,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -174590,6 +176857,7 @@ mod tests {
         before.x87 = Some(X87State::fixture_seed());
         before.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut candidate = before.clone();
@@ -174643,6 +176911,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -174664,6 +176933,7 @@ mod tests {
         before.x87 = Some(X87State::fixture_seed());
         before.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut candidate = before.clone();
@@ -174717,6 +176987,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -174738,6 +177009,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -174775,6 +177047,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let code = [0x66, 0x0f, 0xe9, 0xc1];
@@ -174887,6 +177160,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -174908,6 +177182,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -174945,6 +177220,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -174966,6 +177242,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -175004,6 +177281,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         for destination in 0..16u8 {
@@ -175089,6 +177367,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -175110,6 +177389,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -175146,6 +177426,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0] = [
@@ -175199,6 +177480,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[0][..8].copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7]);
@@ -175228,6 +177510,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[0][..8].copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7]);
@@ -175247,6 +177530,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[operand][bit / 8] = 1 << (bit % 8);
@@ -175276,6 +177560,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for register in 0..16 {
@@ -175306,6 +177591,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing_x87 {
@@ -175328,6 +177614,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -175345,6 +177632,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -175373,6 +177661,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0] =
@@ -175426,6 +177715,7 @@ mod tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80,
                     });
                     state.sse.as_mut().unwrap().xmm[0][8..]
@@ -175460,6 +177750,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[operand][8 + bit / 8] = 1 << (bit % 8);
@@ -175481,6 +177772,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.sse.as_mut().unwrap().xmm[0][..8].fill(0xa5);
@@ -175512,6 +177804,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for reg in 0..16 {
@@ -175539,6 +177832,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             if missing {
@@ -175560,6 +177854,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -175597,6 +177892,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0] = [
@@ -175663,6 +177959,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&code, 0x1000);
@@ -175725,6 +178022,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for reg in 0..16 {
@@ -175758,6 +178056,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -175786,6 +178085,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -175814,6 +178114,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0] = [
@@ -175880,6 +178181,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&code, 0x1000);
@@ -175956,6 +178258,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for reg in 0..16 {
@@ -175989,6 +178292,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -176017,6 +178321,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -176045,6 +178350,7 @@ mod tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&code, 0x1000);
@@ -176132,6 +178438,7 @@ mod tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 for reg in 0..16 {
@@ -176166,6 +178473,7 @@ mod tests {
             state.rip = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -176194,6 +178502,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -176683,6 +178992,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             for (register, value) in state.gpr.iter_mut().enumerate() {
@@ -177492,6 +179802,7 @@ mod tests {
         };
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -177591,6 +179902,7 @@ mod tests {
             state.x87 = Some(X87State::fixture_seed());
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             for (register, value) in state.gpr.iter_mut().enumerate() {
@@ -177859,6 +180171,7 @@ mod tests {
     fn lgdt_state(rbp: u64) -> LongModeState {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             gdtr: Some(crate::state::Gdtr {
@@ -177900,6 +180213,7 @@ mod tests {
         let code = [0x0f, 0x00, 0x18]; // LTR word ptr [RAX]
         let mut state = LongModeState {
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             activity: Some(crate::CpuActivity::Running),
             sti_shadow: Some(crate::StiShadow::Clear),
@@ -177948,6 +180262,7 @@ mod tests {
         let mut state = LongModeState {
             cr0: Some(Cr0Profile::BASE),
             cr3: Some(0x1000),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             activity: Some(crate::CpuActivity::Running),
             sti_shadow: Some(crate::StiShadow::Clear),
@@ -178864,6 +181179,7 @@ mod tests {
     fn lidt_state(rsp: u64) -> LongModeState {
         LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             gpr: {
@@ -179442,6 +181758,7 @@ mod tests {
     fn maskable_request_notification_is_pre_fetch_preserving_and_idempotent() {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -179491,6 +181808,7 @@ mod tests {
         };
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -179570,6 +181888,7 @@ mod tests {
         for (request, flags) in [(None, 2 | (1 << 9)), (Some(0x30), 2)] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0x1000,
@@ -179612,6 +181931,7 @@ mod tests {
     fn maskable_request_definedness_and_incompatible_flag_gates_fail_closed() {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -179660,6 +181980,7 @@ mod tests {
     fn maskable_request_never_relabels_fetch_or_data_faults_on_event_free_path() {
         let mut fetch_state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -179692,6 +182013,7 @@ mod tests {
 
         let mut data_state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -180120,6 +182442,7 @@ mod mov_cr3_profile_tests {
         let mut state = LongModeState {
             cr0: Some(Cr0Profile::BASE),
             cr3: Some(old_cr3),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             rip: 0,
             ..LongModeState::default()
@@ -181542,6 +183865,7 @@ mod paged_cr3_probe_tests {
         LongModeState {
             cr0: Some(Cr0Profile::BASE),
             cr3: Some(0x1000),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             activity: Some(crate::CpuActivity::Running),
             sti_shadow: Some(crate::StiShadow::Clear),
@@ -182300,6 +184624,7 @@ mod paged_cr0_wp_probe_tests {
         LongModeState {
             cr0: Some(cr0),
             cr3: Some(0x1000),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             activity: Some(crate::CpuActivity::Running),
             sti_shadow: Some(crate::StiShadow::Clear),
@@ -183643,6 +185968,7 @@ mod paged_mov_profile_tests {
             cr3: None,
             rip: 0,
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             ..LongModeState::default()
         }
@@ -184806,6 +187132,7 @@ mod paged_mov_profile_tests {
             cr3: None,
             rip: 0x1000,
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: None,
             rflags: 1 << 18,
             ..LongModeState::default()
@@ -184830,6 +187157,7 @@ mod paged_mov_profile_tests {
             cr3: None,
             rip: 0x1000,
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: None,
             rflags: 1 << 18,
             ..LongModeState::default()
@@ -185182,6 +187510,7 @@ mod fxsave_rip_tests {
         state.x87 = Some(x87);
         let mut sse = SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0xa5a5_1234,
         };
         for register in 0..16 {
@@ -186423,6 +188752,7 @@ mod fxsave_rip_tests {
         state.x87 = Some(crate::state::X87State::fixture_seed());
         state.sse = Some(crate::state::SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.rip = RIP;
@@ -186490,6 +188820,7 @@ mod fxsave_rip_tests {
     fn fallible_tsc_check_preserves_tsd_fault_priority() {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -186546,6 +188877,7 @@ mod fxsave_rip_tests {
             for cr4_tsd in [false, true] {
                 let mut state = LongModeState {
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     sti_shadow: None,
                     rip: 0x1000,
@@ -186609,6 +188941,7 @@ mod fxsave_rip_tests {
     fn rdtsc_legacy_prefix_and_boundary_paths_do_not_read_the_source() {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -186671,6 +189004,7 @@ mod fxsave_rip_tests {
         for code in [&[0x48, 0x0f, 0x31][..], &[0xf3, 0x0f, 0x31][..]] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0x1000,
@@ -186702,6 +189036,7 @@ mod fxsave_rip_tests {
 
         let mut truncated_state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -187536,6 +189871,7 @@ mod swapgs_profile_tests {
         let profile = SwapgsProfile::SwapgsV1;
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -187568,6 +189904,7 @@ mod swapgs_profile_tests {
 
         let mut user = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -187628,6 +189965,7 @@ mod swapgs_profile_tests {
         for (gs, kernel) in [(0x2000, 0x3000), (0, 0x3000), (0x2000, 0x2000), (0, 0)] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -187698,6 +190036,7 @@ mod swapgs_profile_tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -187735,6 +190074,7 @@ mod swapgs_profile_tests {
         }
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -187763,6 +190103,7 @@ mod swapgs_profile_tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -187842,6 +190183,7 @@ mod swapgs_profile_tests {
         for length in 0..3 {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 kernel_gs_base: Some(0),
@@ -187874,6 +190216,7 @@ mod swapgs_profile_tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 kernel_gs_base: Some(0),
@@ -187897,6 +190240,7 @@ mod swapgs_profile_tests {
         }
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             kernel_gs_base: Some(0x2000),
@@ -187927,6 +190271,7 @@ mod swapgs_profile_tests {
     fn cr0_fp_init_state(cr0: u64) -> LongModeState {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: Some(cr0),
             activity: Some(crate::CpuActivity::Running),
@@ -187934,6 +190279,7 @@ mod swapgs_profile_tests {
             x87: Some(X87State::fixture_seed()),
             sse: Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f85,
             }),
             ..LongModeState::default()
@@ -188322,6 +190668,7 @@ mod swapgs_profile_tests {
         let mut state = LongModeState {
             rip: RIP,
             cr0: Some(0),
+            xcr0: None,
             cr4: Some(0),
             rflags: 0x8d7,
             ..LongModeState::default()
@@ -188358,6 +190705,7 @@ mod swapgs_profile_tests {
             state = LongModeState {
                 rip: RIP,
                 cr0: Some(cr0 | (1 << 5)),
+                xcr0: None,
                 cr4: Some(0),
                 rflags: 0x8d7,
                 ..LongModeState::default()
@@ -188467,6 +190815,7 @@ mod swapgs_profile_tests {
         let mut state = LongModeState {
             rip: RIP,
             cr0: Some((1 << 1) | (1 << 3)),
+            xcr0: None,
             cr4: Some(0),
             ..LongModeState::default()
         };
@@ -188768,7 +191117,11 @@ mod swapgs_profile_tests {
                                 | (u32::from(dm) << 8)
                                 | (3 << 13)
                                 | 0x10;
-                            state.sse = Some(SseState { xmm, mxcsr });
+                            state.sse = Some(SseState {
+                                xmm,
+                                ymm_hi: [[0; 16]; 16],
+                                mxcsr,
+                            });
                             let before = state.clone();
                             let should_fault = invalid && !im || denormal && !dm;
                             let result = run_with_minsd_unmasked_controls(
@@ -188865,7 +191218,11 @@ mod swapgs_profile_tests {
                 state.x87 = Some(X87State::fixture_seed());
                 let mut xmm = [[0x5a; 16]; 16];
                 xmm[1][..8].copy_from_slice(&0x0000_0000_0000_0001u64.to_le_bytes());
-                state.sse = Some(SseState { xmm, mxcsr: 0x1e00 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1e00,
+                });
                 let before = state.clone();
                 let result = run_with_minsd_unmasked_controls(
                     &mut state,
@@ -188943,6 +191300,7 @@ mod swapgs_profile_tests {
             state.rip = 0x7200;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -188974,6 +191332,7 @@ mod swapgs_profile_tests {
             state.rip = 0x7250;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -189014,6 +191373,7 @@ mod swapgs_profile_tests {
             state.rip = 0x7300;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -189081,7 +191441,11 @@ mod swapgs_profile_tests {
                                 | (u32::from(dm) << 8)
                                 | (3 << 13)
                                 | 0x10;
-                            state.sse = Some(SseState { xmm, mxcsr });
+                            state.sse = Some(SseState {
+                                xmm,
+                                ymm_hi: [[0; 16]; 16],
+                                mxcsr,
+                            });
                             let before = state.clone();
                             let should_fault = invalid && !im || denormal && !dm;
                             let result = run_with_maxsd_unmasked_controls(
@@ -189178,7 +191542,11 @@ mod swapgs_profile_tests {
                 state.x87 = Some(X87State::fixture_seed());
                 let mut xmm = [[0x5a; 16]; 16];
                 xmm[1][..8].copy_from_slice(&0x0000_0000_0000_0001u64.to_le_bytes());
-                state.sse = Some(SseState { xmm, mxcsr: 0x1e00 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1e00,
+                });
                 let before = state.clone();
                 let result = run_with_maxsd_unmasked_controls(
                     &mut state,
@@ -189256,6 +191624,7 @@ mod swapgs_profile_tests {
             state.rip = 0x7200;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -189287,6 +191656,7 @@ mod swapgs_profile_tests {
             state.rip = 0x7250;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -189327,6 +191697,7 @@ mod swapgs_profile_tests {
             state.rip = 0x7300;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -189378,6 +191749,7 @@ mod swapgs_profile_tests {
                 state.rip = 0x7680;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1e00,
                 });
                 let before = state.clone();
@@ -189413,6 +191785,7 @@ mod swapgs_profile_tests {
             state.rip = 0x7690;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -189449,6 +191822,7 @@ mod swapgs_profile_tests {
             state.rip = 0x76a0;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -189497,6 +191871,7 @@ mod swapgs_profile_tests {
                                 state.rip = 0x7680;
                                 state.sse = Some(SseState {
                                     xmm: [[0x5a; 16]; 16],
+                                    ymm_hi: [[0; 16]; 16],
                                     mxcsr: 0x1e00,
                                 });
                                 let before = state.clone();
@@ -189550,6 +191925,7 @@ mod swapgs_profile_tests {
             state.rip = 0x7690;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -189578,6 +191954,7 @@ mod swapgs_profile_tests {
         state.rip = 0x7698;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1e00,
         });
         let result = run_with_maxps_unmasked_controls(
@@ -189606,6 +191983,7 @@ mod swapgs_profile_tests {
             state.rip = 0x7698;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -189638,6 +192016,7 @@ mod swapgs_profile_tests {
             state.rip = 0x76a0;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -189690,7 +192069,11 @@ mod swapgs_profile_tests {
                                     }
                                     let mxcsr =
                                         0x1e00 | (u32::from(im) << 7) | (u32::from(dm) << 8) | 0x12;
-                                    state.sse = Some(SseState { xmm, mxcsr });
+                                    state.sse = Some(SseState {
+                                        xmm,
+                                        ymm_hi: [[0; 16]; 16],
+                                        mxcsr,
+                                    });
                                     let before = state.clone();
                                     let raw_ie = lanes.iter().any(|item| item.2);
                                     let raw_de = lanes.iter().any(|item| item.3);
@@ -189801,7 +192184,11 @@ mod swapgs_profile_tests {
                                     }
                                     let mxcsr =
                                         0x1e00 | (u32::from(im) << 7) | (u32::from(dm) << 8) | 0x12;
-                                    state.sse = Some(SseState { xmm, mxcsr });
+                                    state.sse = Some(SseState {
+                                        xmm,
+                                        ymm_hi: [[0; 16]; 16],
+                                        mxcsr,
+                                    });
                                     let before = state.clone();
                                     let raw_ie = lanes.iter().any(|item| item.2);
                                     let raw_de = lanes.iter().any(|item| item.3);
@@ -189902,7 +192289,11 @@ mod swapgs_profile_tests {
                                 xmm[1][8..].copy_from_slice(&right.1.to_le_bytes());
                                 let mxcsr =
                                     0x1e00 | (u32::from(im) << 7) | (u32::from(dm) << 8) | 0x12;
-                                state.sse = Some(SseState { xmm, mxcsr });
+                                state.sse = Some(SseState {
+                                    xmm,
+                                    ymm_hi: [[0; 16]; 16],
+                                    mxcsr,
+                                });
                                 let before = state.clone();
                                 let raw_ie = left.2 || right.2;
                                 let raw_de = left.3 || right.3;
@@ -189999,7 +192390,11 @@ mod swapgs_profile_tests {
                 xmm[0][8..].copy_from_slice(&0x4000_0000_0000_0000u64.to_le_bytes());
                 xmm[1][..8].copy_from_slice(&0x4000_0000_0000_0000u64.to_le_bytes());
                 xmm[1][8..].copy_from_slice(&0x3ff0_0000_0000_0000u64.to_le_bytes());
-                state.sse = Some(SseState { xmm, mxcsr: 0x1e00 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1e00,
+                });
                 let before = state.clone();
                 let result = run_with_minpd_unmasked_controls(
                     &mut state,
@@ -190053,6 +192448,7 @@ mod swapgs_profile_tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1e00,
         });
         let before = state.clone();
@@ -190178,7 +192574,11 @@ mod swapgs_profile_tests {
                                 xmm[1][8..].copy_from_slice(&right.1.to_le_bytes());
                                 let mxcsr =
                                     0x1e00 | (u32::from(im) << 7) | (u32::from(dm) << 8) | 0x12;
-                                state.sse = Some(SseState { xmm, mxcsr });
+                                state.sse = Some(SseState {
+                                    xmm,
+                                    ymm_hi: [[0; 16]; 16],
+                                    mxcsr,
+                                });
                                 let before = state.clone();
                                 let raw_ie = left.2 || right.2;
                                 let raw_de = left.3 || right.3;
@@ -190290,7 +192690,11 @@ mod swapgs_profile_tests {
                 xmm[0][8..].copy_from_slice(&0x4000_0000_0000_0000u64.to_le_bytes());
                 xmm[1][..8].copy_from_slice(&0x4000_0000_0000_0000u64.to_le_bytes());
                 xmm[1][8..].copy_from_slice(&0x3ff0_0000_0000_0000u64.to_le_bytes());
-                state.sse = Some(SseState { xmm, mxcsr: 0x1e00 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1e00,
+                });
                 let before = state.clone();
                 let result = run_with_maxpd_unmasked_controls(
                     &mut state,
@@ -190344,6 +192748,7 @@ mod swapgs_profile_tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1e00,
         });
         let before = state.clone();
@@ -190462,6 +192867,7 @@ mod swapgs_profile_tests {
                     .copy_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x12, 0x34, 0x56, 0x78]);
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_ffbf,
                 });
                 let before = state.clone();
@@ -190531,7 +192937,11 @@ mod swapgs_profile_tests {
             state.rip = 0x79_080;
             let mut xmm = [[0x65; 16]; 16];
             xmm[9][..8].copy_from_slice(&[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let before = state.clone();
             let mut memory = Memory::at(&[0xf3, 0x41, 0x0f, 0xe6, 0xc1], 0x79_080);
             let result = run_with_cvtdq2pd_register_controls(
@@ -190585,6 +192995,7 @@ mod swapgs_profile_tests {
                     state.rip = 0x79_100;
                     state.sse = Some(SseState {
                         xmm: [[0x77; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80,
                     });
                     let before = state.clone();
@@ -190674,7 +193085,11 @@ mod swapgs_profile_tests {
                     0x00, 0x00, 0x00, 0x01, 0xff, 0xff, 0xff, 0xff, 0x34, 0x12, 0x78, 0x56, 0xbc,
                     0x9a, 0xf0, 0xde,
                 ];
-                state.sse = Some(SseState { xmm, mxcsr: 0xa5a5 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0xa5a5,
+                });
                 let before = state.clone();
                 let result = run_with_cvtdq2pd_controls(
                     &mut state,
@@ -190748,6 +193163,7 @@ mod swapgs_profile_tests {
                         state.rip = 0x7b00;
                         state.sse = Some(SseState {
                             xmm: [[0x33; 16]; 16],
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr,
                         });
                         state.sse.as_mut().unwrap().xmm[1][..8]
@@ -190786,6 +193202,7 @@ mod swapgs_profile_tests {
         state.rip = 0x7b00;
         state.sse = Some(SseState {
             xmm: [[0x71; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0000_0040, // DAZ is outside this profile's supported mask.
         });
         let before = state.clone();
@@ -190818,6 +193235,7 @@ mod swapgs_profile_tests {
             state.rip = 0x7c00;
             state.sse = Some(SseState {
                 xmm: [[0x44; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -190844,6 +193262,7 @@ mod swapgs_profile_tests {
             state.rip = 0x7d00;
             state.sse = Some(SseState {
                 xmm: [[0x62; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0xa5a5,
             });
             let before = state.clone();
@@ -190867,6 +193286,7 @@ mod swapgs_profile_tests {
         state.rip = 0x7e00;
         state.sse = Some(SseState {
             xmm: [[0x71; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -190914,6 +193334,7 @@ mod swapgs_profile_tests {
         entry_stop_state.rip = 0x7eff;
         entry_stop_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let entry_stop_before = entry_stop_state.clone();
@@ -190944,6 +193365,7 @@ mod swapgs_profile_tests {
         truncated_state.rip = 0x7efe;
         truncated_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let truncated_before = truncated_state.clone();
@@ -191012,6 +193434,7 @@ mod swapgs_profile_tests {
                 state.rflags = 0x0ad7;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0000_ffbf,
                 });
                 let before = state.clone();
@@ -191081,6 +193504,7 @@ mod swapgs_profile_tests {
                         state.gpr[0] = 0xdead_beef_00ff_ffff;
                         state.sse = Some(SseState {
                             xmm: [[0x33; 16]; 16],
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr,
                         });
                         let mut memory = Memory::at(&code, 0x8000);
@@ -191112,6 +193536,7 @@ mod swapgs_profile_tests {
             state.rip = 0x8100;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: invalid_mxcsr,
             });
             let before = state.clone();
@@ -191135,6 +193560,7 @@ mod swapgs_profile_tests {
         state.rip = 0x8100;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -191170,6 +193596,7 @@ mod swapgs_profile_tests {
             state.rip = 0x8200;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -191278,6 +193705,7 @@ mod swapgs_profile_tests {
                     let mxcsr = 0x1f80 | (rc << 13);
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr,
                     });
                     let before = state.clone();
@@ -191337,6 +193765,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x66; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -191389,6 +193818,7 @@ mod swapgs_profile_tests {
         ac_state.rflags |= 1 << 18;
         ac_state.sse = Some(SseState {
             xmm: [[0x77; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = ac_state.clone();
@@ -191415,6 +193845,7 @@ mod swapgs_profile_tests {
         failed_state.gpr[Register::Rax as usize] = 0x1000;
         failed_state.sse = Some(SseState {
             xmm: [[0x88; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         failed_state.x87 = Some(X87State::fixture_seed());
@@ -191447,6 +193878,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x99; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -191480,6 +193912,7 @@ mod swapgs_profile_tests {
         boundary_state.gpr[Register::Rax as usize] = last_low_canonical;
         boundary_state.sse = Some(SseState {
             xmm: [[0x11; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut boundary_memory = Memory::at(&code, 0x8a00);
@@ -191571,6 +194004,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x33; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -191595,6 +194029,7 @@ mod swapgs_profile_tests {
         truncated_state.rip = 0x8a00;
         truncated_state.sse = Some(SseState {
             xmm: [[0x55; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = truncated_state.clone();
@@ -191690,6 +194125,7 @@ mod swapgs_profile_tests {
                             state.rflags = 0xa5a5;
                             state.sse = Some(SseState {
                                 xmm: [[0x6d; 16]; 16],
+                                ymm_hi: [[0; 16]; 16],
                                 mxcsr,
                             });
                             let before = state.clone();
@@ -191756,6 +194192,7 @@ mod swapgs_profile_tests {
                 state.gpr[0] = i64::MAX as u64;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -191807,6 +194244,7 @@ mod swapgs_profile_tests {
             state.rip = 0x8500;
             state.sse = Some(SseState {
                 xmm: [[0x44; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -191837,6 +194275,7 @@ mod swapgs_profile_tests {
             state.rip = 0x8600;
             state.sse = Some(SseState {
                 xmm: [[0x72; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -191867,6 +194306,7 @@ mod swapgs_profile_tests {
         state.rip = 0x8700;
         state.sse = Some(SseState {
             xmm: [[0x31; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -191940,6 +194380,7 @@ mod swapgs_profile_tests {
                         state.rflags = 0x0ad7;
                         state.sse = Some(SseState {
                             xmm: [[0x6b; 16]; 16],
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: 0x1f80,
                         });
                         let before = state.clone();
@@ -192012,6 +194453,7 @@ mod swapgs_profile_tests {
                     state.gpr[usize::from(source)] = (1u64 << 24) + 1;
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80,
                     });
                     let mut memory = Memory::at(&code, state.rip);
@@ -192091,6 +194533,7 @@ mod swapgs_profile_tests {
                         state.rflags = 0x0ad7;
                         state.sse = Some(SseState {
                             xmm: [[0x6b; 16]; 16],
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: 0x1f80,
                         });
                         let before = state.clone();
@@ -192184,6 +194627,7 @@ mod swapgs_profile_tests {
                         state.rflags = 0x0ad7;
                         state.sse = Some(SseState {
                             xmm: [[0x6b; 16]; 16],
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: 0x1f80,
                         });
                         let before = state.clone();
@@ -192276,6 +194720,7 @@ mod swapgs_profile_tests {
                         state.rflags = 0x0ad7;
                         state.sse = Some(SseState {
                             xmm: [[0x6b; 16]; 16],
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: 0x1f80,
                         });
                         let before = state.clone();
@@ -192329,6 +194774,7 @@ mod swapgs_profile_tests {
         state.rip = 0x9b00;
         state.sse = Some(SseState {
             xmm: [[0x11; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&code, state.rip);
@@ -192372,6 +194818,7 @@ mod swapgs_profile_tests {
             state.rip = 0x9c00;
             state.sse = Some(SseState {
                 xmm: [[0x22; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -192399,6 +194846,7 @@ mod swapgs_profile_tests {
         state.rip = 0x9d00;
         state.sse = Some(SseState {
             xmm: [[0x33; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -192437,6 +194885,7 @@ mod swapgs_profile_tests {
             state.rip = 0x9c00;
             state.sse = Some(SseState {
                 xmm: [[0x22; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -192464,6 +194913,7 @@ mod swapgs_profile_tests {
         state.rip = 0x9d00;
         state.sse = Some(SseState {
             xmm: [[0x33; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -192503,6 +194953,7 @@ mod swapgs_profile_tests {
                 rip: 0x8d00,
                 sse: Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 }),
                 ..LongModeState::default()
@@ -192533,6 +194984,7 @@ mod swapgs_profile_tests {
             rip: 0x8d00,
             sse: Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             }),
             ..LongModeState::default()
@@ -192563,6 +195015,7 @@ mod swapgs_profile_tests {
             gpr: [0x9000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             sse: Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             }),
             ..LongModeState::default()
@@ -192592,6 +195045,7 @@ mod swapgs_profile_tests {
             rip: 0x8d00,
             sse: Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             }),
             ..LongModeState::default()
@@ -192629,6 +195083,7 @@ mod swapgs_profile_tests {
             rip: 0x8d00,
             sse: Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             }),
             ..LongModeState::default()
@@ -192658,6 +195113,7 @@ mod swapgs_profile_tests {
             rip: 0x8d00,
             sse: Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             }),
             ..LongModeState::default()
@@ -192696,6 +195152,7 @@ mod swapgs_profile_tests {
             state.rip = 0x9e00;
             state.sse = Some(SseState {
                 xmm: [[0x44; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -192727,6 +195184,7 @@ mod swapgs_profile_tests {
         state.rip = 0x9f00;
         state.sse = Some(SseState {
             xmm: [[0x55; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&code, state.rip);
@@ -192753,6 +195211,7 @@ mod swapgs_profile_tests {
         state.rip = 0x9f80;
         state.sse = Some(SseState {
             xmm: [[0x55; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&code, state.rip);
@@ -192783,6 +195242,7 @@ mod swapgs_profile_tests {
         state.rip = 0x9f90;
         state.sse = Some(SseState {
             xmm: [[0x66; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&cvtsi_code, state.rip);
@@ -192842,6 +195302,7 @@ mod swapgs_profile_tests {
                 };
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 | (u32::from(rc) << 13),
                 });
                 let entry = state.rip;
@@ -192886,6 +195347,7 @@ mod swapgs_profile_tests {
                     state.gpr[4] = integer as u64;
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80 | (u32::from(rc) << 13),
                     });
                     let entry = state.rip;
@@ -192922,6 +195384,7 @@ mod swapgs_profile_tests {
             state.gpr[4] = 1 << 24;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0fa0,
             });
             let entry = state.rip;
@@ -192972,6 +195435,7 @@ mod swapgs_profile_tests {
             let initial_mxcsr = 0x1f80 | (rc << 13);
             state.sse = Some(SseState {
                 xmm,
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: initial_mxcsr,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -193014,7 +195478,11 @@ mod swapgs_profile_tests {
             let rip = state.rip;
             let mut xmm = [[0x6d; 16]; 16];
             xmm[1][..8].copy_from_slice(&1u64.to_le_bytes()); // binary64 subnormal
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let before = state.clone();
             let mut memory = Memory::at(&code, rip);
             let result = run_with_cvtpd2dq_register_controls(
@@ -193051,7 +195519,11 @@ mod swapgs_profile_tests {
             let rip = state.rip;
             let mut xmm = [[0x6d; 16]; 16];
             xmm[1][..8].copy_from_slice(&1u64.to_le_bytes()); // binary64 subnormal
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let before = state.clone();
             let mut memory = Memory::at(&code, rip);
             let result = run_with_cvttpd2dq_register_controls(
@@ -193093,7 +195565,11 @@ mod swapgs_profile_tests {
                 .collect::<Vec<_>>()
                 .try_into()
                 .unwrap();
-            state.sse = Some(SseState { xmm, mxcsr: 0x0f80 }); // PM clear.
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x0f80,
+            }); // PM clear.
             let before = state.clone();
             let mut memory = Memory::at(&code, 0x8100);
             let result = run_with_cvtdq2ps_register_controls(
@@ -193137,7 +195613,11 @@ mod swapgs_profile_tests {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
-        state.sse = Some(SseState { xmm, mxcsr: 0x1f80 }); // PM set.
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        }); // PM set.
         let mut memory = Memory::at(&code, 0x8200);
         let result = run_with_cvtdq2ps_register_controls(
             &mut state,
@@ -193224,6 +195704,7 @@ mod swapgs_profile_tests {
                 state.rip = 0x9000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -193259,6 +195740,7 @@ mod swapgs_profile_tests {
         truncated_state.rip = 0x9200;
         truncated_state.sse = Some(SseState {
             xmm: [[0x77; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut truncated = Memory::at(&code[..2], 0x9200);
@@ -193302,6 +195784,7 @@ mod swapgs_profile_tests {
         xmm[1][4..8].copy_from_slice(&1u32.to_le_bytes());
         state.sse = Some(SseState {
             xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80 & !(1 << 7) & !(1 << 8),
         });
         let destination_before = state.sse.as_ref().unwrap().xmm[0];
@@ -193384,6 +195867,7 @@ mod swapgs_profile_tests {
                 state.rip = 0x9000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -193420,6 +195904,7 @@ mod swapgs_profile_tests {
         truncated_state.rip = 0x9200;
         truncated_state.sse = Some(SseState {
             xmm: [[0x77; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut truncated = Memory::at(&code[..2], 0x9200);
@@ -193465,6 +195950,7 @@ mod swapgs_profile_tests {
                 xmm[1][..4].copy_from_slice(&raw.to_le_bytes());
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 & !(1 << mask_bit),
                 });
                 let destination_before = state.sse.as_ref().unwrap().xmm[0];
@@ -193505,7 +195991,11 @@ mod swapgs_profile_tests {
         state.rip = 0x9300;
         let mut xmm = [[0x6d; 16]; 16];
         xmm[1][..4].copy_from_slice(&1u32.to_le_bytes());
-        state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         let mut memory = Memory::at(&code, 0x9300);
         let result = run_with_cvtss2sd_register_controls(
             &mut state,
@@ -193581,6 +196071,7 @@ mod swapgs_profile_tests {
                 state.rip = 0x9900;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -193617,6 +196108,7 @@ mod swapgs_profile_tests {
         state.rip = 0x9a00;
         state.sse = Some(SseState {
             xmm: [[0x77; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&code[..2], 0x9a00);
@@ -193658,6 +196150,7 @@ mod swapgs_profile_tests {
         generic_state.rip = 0x9b00;
         generic_state.sse = Some(SseState {
             xmm: [[0x6c; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let generic_before = generic_state.clone();
@@ -193712,6 +196205,7 @@ mod swapgs_profile_tests {
             let mxcsr = 0x0000_ffbf;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let mut expected = state.clone();
@@ -193796,6 +196290,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x6b; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0xffbf,
             });
             let before = state.clone();
@@ -193829,6 +196324,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x7c; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0xffbf,
         });
         let before = state.clone();
@@ -193898,6 +196394,7 @@ mod swapgs_profile_tests {
             state.rflags = rflags;
             state.sse = Some(SseState {
                 xmm: [[0x6d; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0xffbf,
             });
             let before = state.clone();
@@ -193925,6 +196422,7 @@ mod swapgs_profile_tests {
         state.rflags = 2;
         state.sse = Some(SseState {
             xmm: [[0x6d; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0xffbf,
         });
         let before = state.clone();
@@ -193962,6 +196460,7 @@ mod swapgs_profile_tests {
         state.rip = 0xa200;
         state.sse = Some(SseState {
             xmm: [[0x6d; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0xffbf,
         });
         let before = state.clone();
@@ -194022,6 +196521,7 @@ mod swapgs_profile_tests {
             state.rip = 0x9800;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let context = AccessContext {
@@ -194049,6 +196549,7 @@ mod swapgs_profile_tests {
         truncated_state.rip = 0x9900;
         truncated_state.sse = Some(SseState {
             xmm: [[0x77; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut truncated = Memory::at(&code[..3], 0x9900);
@@ -194121,6 +196622,7 @@ mod swapgs_profile_tests {
                 xmm0[..8].copy_from_slice(&left.to_le_bytes());
                 state.sse = Some(SseState {
                     xmm: [xmm0; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0180,
                 });
                 state.x87 = Some(X87State::fixture_seed());
@@ -194164,6 +196666,7 @@ mod swapgs_profile_tests {
         xmm0[..8].copy_from_slice(&0x7ff8_1234_5678_9abcu64.to_le_bytes());
         state.sse = Some(SseState {
             xmm: [xmm0; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0180,
         });
         let before = state.clone();
@@ -194241,6 +196744,7 @@ mod swapgs_profile_tests {
             state.rflags = 0x0ad7;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0180,
             });
             let before = state.clone();
@@ -194292,6 +196796,7 @@ mod swapgs_profile_tests {
             if !no_sse {
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr,
                 });
             }
@@ -194356,6 +196861,7 @@ mod swapgs_profile_tests {
                 xmm0[..8].copy_from_slice(&left.to_le_bytes());
                 state.sse = Some(SseState {
                     xmm: [xmm0; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 state.x87 = Some(X87State::fixture_seed());
@@ -194400,6 +196906,7 @@ mod swapgs_profile_tests {
         unaligned_xmm0[..8].copy_from_slice(&0x4000_0000_0000_0000u64.to_le_bytes());
         unaligned_state.sse = Some(SseState {
             xmm: [unaligned_xmm0; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut unaligned = Memory::at(&code, unaligned_state.rip);
@@ -194429,6 +196936,7 @@ mod swapgs_profile_tests {
             xmm0[..8].copy_from_slice(&lhs.to_le_bytes());
             state.sse = Some(SseState {
                 xmm: [xmm0; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -194461,6 +196969,7 @@ mod swapgs_profile_tests {
             xmm0[..8].copy_from_slice(&nan.to_le_bytes());
             state.sse = Some(SseState {
                 xmm: [xmm0; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f00,
             });
             let before_flags = state.rflags;
@@ -194540,6 +197049,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x44; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -194576,6 +197086,7 @@ mod swapgs_profile_tests {
         ac_state.rflags = 1 << 18;
         ac_state.sse = Some(SseState {
             xmm: [[0x55; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before_ac = ac_state.clone();
@@ -194605,6 +197116,7 @@ mod swapgs_profile_tests {
         malformed_state.gpr[Register::Rax as usize] = 0x2000;
         malformed_state.sse = Some(SseState {
             xmm: [[0x77; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut malformed = Memory::at(&[0x66, 0x0f, 0x2f, 0x08], malformed_state.rip);
@@ -194634,6 +197146,7 @@ mod swapgs_profile_tests {
         truncated_state.rip = 0x9f28;
         truncated_state.sse = Some(SseState {
             xmm: [[0x88; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut truncated = Memory::at(&code[..3], truncated_state.rip);
@@ -194674,6 +197187,7 @@ mod swapgs_profile_tests {
         span_state.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fffc;
         span_state.sse = Some(SseState {
             xmm: [[0x99; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut span = Memory::at(&code, span_state.rip);
@@ -194705,6 +197219,7 @@ mod swapgs_profile_tests {
         read_failure_state.gpr[Register::Rax as usize] = 0x2000;
         read_failure_state.sse = Some(SseState {
             xmm: [[0x66; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before_read_failure = read_failure_state.clone();
@@ -194771,6 +197286,7 @@ mod swapgs_profile_tests {
                 xmm0[8..].copy_from_slice(&0x7ff0_0000_0000_0001u64.to_le_bytes());
                 state.sse = Some(SseState {
                     xmm: [xmm0; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0180,
                 });
                 state.x87 = Some(X87State::fixture_seed());
@@ -194813,6 +197329,7 @@ mod swapgs_profile_tests {
         xmm0[..8].copy_from_slice(&0x7ff0_1234_5678_9abcu64.to_le_bytes());
         state.sse = Some(SseState {
             xmm: [xmm0; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0180,
         });
         let before = state.clone();
@@ -194866,6 +197383,7 @@ mod swapgs_profile_tests {
                 xmm0[..8].copy_from_slice(&left.to_le_bytes());
                 state.sse = Some(SseState {
                     xmm: [xmm0; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before_xmm = state.sse.as_ref().unwrap().xmm;
@@ -194903,6 +197421,7 @@ mod swapgs_profile_tests {
             xmm0[..8].copy_from_slice(&0x7ff0_1234_5678_9abcu64.to_le_bytes());
             state.sse = Some(SseState {
                 xmm: [xmm0; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f00,
             });
             let before_flags = state.rflags;
@@ -194944,6 +197463,7 @@ mod swapgs_profile_tests {
         state.rflags = 1 << 18;
         state.sse = Some(SseState {
             xmm: [[0x44; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -194998,6 +197518,7 @@ mod swapgs_profile_tests {
             xmm0[..8].copy_from_slice(&left.to_le_bytes());
             state.sse = Some(SseState {
                 xmm: [xmm0; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -195068,6 +197589,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0180,
             });
             let before = state.clone();
@@ -195111,6 +197633,7 @@ mod swapgs_profile_tests {
             if !no_sse {
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0180,
                 });
             }
@@ -195179,6 +197702,7 @@ mod swapgs_profile_tests {
                 xmm[..4].copy_from_slice(&left.to_le_bytes());
                 state.sse = Some(SseState {
                     xmm: [xmm; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -195205,6 +197729,7 @@ mod swapgs_profile_tests {
         xmm[..4].copy_from_slice(&0x3f80_0000u32.to_le_bytes());
         state.sse = Some(SseState {
             xmm: [xmm; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -195232,6 +197757,7 @@ mod swapgs_profile_tests {
             xmm[..4].copy_from_slice(&0x7fc1_2345u32.to_le_bytes());
             state.sse = Some(SseState {
                 xmm: [xmm; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f20,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -195268,6 +197794,7 @@ mod swapgs_profile_tests {
         state.rflags = 0x0ad7;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -195361,6 +197888,7 @@ mod swapgs_profile_tests {
                 xmm[..4].copy_from_slice(&left.to_le_bytes());
                 state.sse = Some(SseState {
                     xmm: [xmm; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let mut memory = Memory::at(&code, state.rip);
@@ -195396,6 +197924,7 @@ mod swapgs_profile_tests {
                 xmm[..4].copy_from_slice(&left.to_le_bytes());
                 state.sse = Some(SseState {
                     xmm: [xmm; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f00,
                 });
                 let before = state.clone();
@@ -195422,6 +197951,7 @@ mod swapgs_profile_tests {
             xmm[..4].copy_from_slice(&0x7fc1_2345u32.to_le_bytes());
             state.sse = Some(SseState {
                 xmm: [xmm; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f01,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -195448,6 +197978,7 @@ mod swapgs_profile_tests {
             xmm[..4].copy_from_slice(&0x7f81_2345u32.to_le_bytes());
             state.sse = Some(SseState {
                 xmm: [xmm; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f00,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -195484,6 +198015,7 @@ mod swapgs_profile_tests {
         state.rflags = 0x0ad7;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -195565,6 +198097,7 @@ mod swapgs_profile_tests {
         seed.rflags = 0x0ad7;
         seed.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
 
@@ -195759,6 +198292,7 @@ mod swapgs_profile_tests {
                 xmm0[8..].copy_from_slice(&0x7ff0_0000_0000_0001u64.to_le_bytes());
                 state.sse = Some(SseState {
                     xmm: [xmm0; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0180,
                 });
                 state.x87 = Some(X87State::fixture_seed());
@@ -195805,6 +198339,7 @@ mod swapgs_profile_tests {
             xmm0[..4].copy_from_slice(&0x7fc1_2345u32.to_le_bytes());
             state.sse = Some(SseState {
                 xmm: [xmm0; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0180 | old_status,
             });
             let mut memory = Memory::at(&code, 0xa300);
@@ -195834,6 +198369,7 @@ mod swapgs_profile_tests {
         xmm0[..4].copy_from_slice(&0x7f81_2345u32.to_le_bytes());
         state.sse = Some(SseState {
             xmm: [xmm0; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0180,
         });
         let before = state.clone();
@@ -195893,6 +198429,7 @@ mod swapgs_profile_tests {
                 xmm0[8..].copy_from_slice(&0x7ff0_0000_0000_0001u64.to_le_bytes());
                 state.sse = Some(SseState {
                     xmm: [xmm0; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0180,
                 });
                 state.x87 = Some(X87State::fixture_seed());
@@ -195939,6 +198476,7 @@ mod swapgs_profile_tests {
             xmm0[..4].copy_from_slice(&0x7fc1_2345u32.to_le_bytes());
             state.sse = Some(SseState {
                 xmm: [xmm0; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0180 | old_status,
             });
             let mut memory = Memory::at(&code, 0xa300);
@@ -195968,6 +198506,7 @@ mod swapgs_profile_tests {
         xmm0[..4].copy_from_slice(&0x7f81_2345u32.to_le_bytes());
         state.sse = Some(SseState {
             xmm: [xmm0; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0180,
         });
         let before = state.clone();
@@ -196037,6 +198576,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0180,
             });
             let before = state.clone();
@@ -196082,6 +198622,7 @@ mod swapgs_profile_tests {
             if !no_sse {
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr,
                 });
             }
@@ -196165,6 +198706,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0180,
             });
             let before = state.clone();
@@ -196210,6 +198752,7 @@ mod swapgs_profile_tests {
             if !no_sse {
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr,
                 });
             }
@@ -196271,6 +198814,7 @@ mod swapgs_profile_tests {
             state.rflags = 0x8d7;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -196302,6 +198846,7 @@ mod swapgs_profile_tests {
         state.rflags = 0x8d7;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -196336,6 +198881,7 @@ mod swapgs_profile_tests {
         state.rflags = 0x8d7;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -196375,6 +198921,7 @@ mod swapgs_profile_tests {
         state.rflags = 0x8d7;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -196452,7 +198999,11 @@ mod swapgs_profile_tests {
                     let mut xmm = [[0x5a; 16]; 16];
                     xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
                     xmm[0][4..8].copy_from_slice(&0x7f81_2345u32.to_le_bytes());
-                    state.sse = Some(SseState { xmm, mxcsr: 0x0180 });
+                    state.sse = Some(SseState {
+                        xmm,
+                        ymm_hi: [[0; 16]; 16],
+                        mxcsr: 0x0180,
+                    });
                     let before = state.clone();
                     let mut memory = Memory::at(&code, state.rip);
                     memory.data_base = address;
@@ -196531,6 +199082,7 @@ mod swapgs_profile_tests {
                     xmm[0][4..8].copy_from_slice(&0x7f81_2345u32.to_le_bytes());
                     state.sse = Some(SseState {
                         xmm,
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x0180 | old_status,
                     });
                     state.x87 = Some(X87State::fixture_seed());
@@ -196584,6 +199136,7 @@ mod swapgs_profile_tests {
             state.rflags = 0x0ad7;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0180,
             });
             state.x87 = Some(X87State::fixture_seed());
@@ -196881,6 +199434,7 @@ mod swapgs_profile_tests {
             state.rip = 0xb000;
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -196913,6 +199467,7 @@ mod swapgs_profile_tests {
         state.rip = 0xb100;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -196991,6 +199546,7 @@ mod swapgs_profile_tests {
             state.rip = 0xb200;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -197026,6 +199582,7 @@ mod swapgs_profile_tests {
         state.rip = 0xb400;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -197093,6 +199650,7 @@ mod swapgs_profile_tests {
                     state.rflags = 0x0ad7;
                     state.sse = Some(SseState {
                         xmm: std::array::from_fn(|i| [0x40 + i as u8; 16]),
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80 | (rc << 13) | old_flags,
                     });
                     state.x87 = Some(X87State {
@@ -197190,6 +199748,7 @@ mod swapgs_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x53; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1080,
                 });
                 let before = state.clone();
@@ -197286,6 +199845,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x62; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -197312,6 +199872,7 @@ mod swapgs_profile_tests {
         ac.gpr[Register::Rax as usize] = 0x1000;
         ac.sse = Some(SseState {
             xmm: [[0x71; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = ac.clone();
@@ -197357,6 +199918,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x34; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let before = state.clone();
@@ -197390,6 +199952,7 @@ mod swapgs_profile_tests {
         failed_read.gpr[Register::Rax as usize] = 0x1000;
         failed_read.sse = Some(SseState {
             xmm: [[0x45; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = failed_read.clone();
@@ -197437,6 +200000,7 @@ mod swapgs_profile_tests {
                 state.rflags = 0x2 | crate::CF | (1 << 9);
                 state.sse = Some(SseState {
                     xmm: std::array::from_fn(|i| [0x70 + i as u8; 16]),
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr,
                 });
                 let before = state.clone();
@@ -197524,6 +200088,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1001;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state
@@ -197727,6 +200292,7 @@ mod swapgs_profile_tests {
                     state.rflags = 0x0ad7;
                     state.sse = Some(SseState {
                         xmm: std::array::from_fn(|i| [0x40 + i as u8; 16]),
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80 | (rc << 13) | old_flags,
                     });
                     state.x87 = Some(X87State {
@@ -197814,6 +200380,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x61; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let before = state.clone();
@@ -197846,6 +200413,7 @@ mod swapgs_profile_tests {
         truncated_state.gpr[Register::Rax as usize] = 0x1000;
         truncated_state.sse = Some(SseState {
             xmm: [[0x63; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = truncated_state.clone();
@@ -197957,6 +200525,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x52; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -197982,6 +200551,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x34; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let before = state.clone();
@@ -198014,6 +200584,7 @@ mod swapgs_profile_tests {
         ac.gpr[Register::Rax as usize] = 0x0000_8000_0000_0000;
         ac.sse = Some(SseState {
             xmm: [[0x72; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = ac.clone();
@@ -198038,6 +200609,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x45; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = state.clone();
@@ -198110,6 +200682,7 @@ mod swapgs_profile_tests {
                         state.rflags = 0x2ad7;
                         state.sse = Some(SseState {
                             xmm: std::array::from_fn(|i| [0x40 + i as u8; 16]),
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: 0x1080 | (rc << 13) | old_flags,
                         });
                         state.x87 = Some(X87State {
@@ -198209,6 +200782,7 @@ mod swapgs_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x52; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1080,
                 });
                 let before = state.clone();
@@ -198298,6 +200872,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x62; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -198325,6 +200900,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x34; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let before = state.clone();
@@ -198359,6 +200935,7 @@ mod swapgs_profile_tests {
         ac_span.rflags |= 1 << 18;
         ac_span.sse = Some(SseState {
             xmm: [[0x71; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = ac_span.clone();
@@ -198384,6 +200961,7 @@ mod swapgs_profile_tests {
         failed_read.gpr[Register::Rax as usize] = 0x1000;
         failed_read.sse = Some(SseState {
             xmm: [[0x45; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = failed_read.clone();
@@ -198416,6 +200994,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x6d; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -198457,6 +201036,7 @@ mod swapgs_profile_tests {
         state.rflags = 2;
         state.sse = Some(SseState {
             xmm: [[0x6d; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.gpr[Register::Rax as usize] = 0x1000;
@@ -198498,6 +201078,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x6d; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -198546,6 +201127,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x6d; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -198583,6 +201165,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x6d; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -198651,6 +201234,7 @@ mod swapgs_profile_tests {
                         state.rflags = 0x2ad7;
                         state.sse = Some(SseState {
                             xmm: std::array::from_fn(|i| [0x40 + i as u8; 16]),
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: 0x1080 | (rc << 13) | old_flags,
                         });
                         state.x87 = Some(X87State {
@@ -198750,6 +201334,7 @@ mod swapgs_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x52; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1080,
                 });
                 let before = state.clone();
@@ -198839,6 +201424,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x62; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -198866,6 +201452,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x34; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let before = state.clone();
@@ -198900,6 +201487,7 @@ mod swapgs_profile_tests {
         ac_span.rflags |= 1 << 18;
         ac_span.sse = Some(SseState {
             xmm: [[0x71; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = ac_span.clone();
@@ -198925,6 +201513,7 @@ mod swapgs_profile_tests {
         failed_read.gpr[Register::Rax as usize] = 0x1000;
         failed_read.sse = Some(SseState {
             xmm: [[0x45; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = failed_read.clone();
@@ -199004,6 +201593,7 @@ mod swapgs_profile_tests {
                         state.rflags = 0x0ad7;
                         state.sse = Some(SseState {
                             xmm: std::array::from_fn(|i| [0x30 + i as u8; 16]),
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: 0x1080 | (rc << 13) | old_flags,
                         });
                         state.x87 = Some(X87State {
@@ -199110,6 +201700,7 @@ mod swapgs_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1080,
                 });
                 let before = state.clone();
@@ -199169,6 +201760,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -199195,6 +201787,7 @@ mod swapgs_profile_tests {
         ac.gpr[Register::Rax as usize] = 0x1000;
         ac.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = ac.clone();
@@ -199220,6 +201813,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let before = state.clone();
@@ -199252,6 +201846,7 @@ mod swapgs_profile_tests {
         failed_read.gpr[Register::Rax as usize] = 0x1000;
         failed_read.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = failed_read.clone();
@@ -199308,6 +201903,7 @@ mod swapgs_profile_tests {
                 state.rflags = 0x0ad7;
                 state.sse = Some(SseState {
                     xmm: std::array::from_fn(|index| [0x80 + index as u8; 16]),
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: (masks & !0x6000) | (rc << 13) | prior,
                 });
                 let before = state.clone();
@@ -199384,6 +201980,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1001;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -199409,6 +202006,7 @@ mod swapgs_profile_tests {
             invalid_control.gpr[Register::Rax as usize] = 0x1001;
             invalid_control.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = invalid_control.clone();
@@ -199504,6 +202102,7 @@ mod swapgs_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x73; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -199541,6 +202140,7 @@ mod swapgs_profile_tests {
         fetch_fault.gpr[Register::Rax as usize] = 0x1000;
         fetch_fault.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = fetch_fault.clone();
@@ -199578,6 +202178,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -199610,6 +202211,7 @@ mod swapgs_profile_tests {
         failed_read.gpr[Register::Rax as usize] = 0x1000;
         failed_read.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = failed_read.clone();
@@ -199642,6 +202244,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -199718,6 +202321,7 @@ mod swapgs_profile_tests {
                     state.rflags = 0x0ad7;
                     state.sse = Some(SseState {
                         xmm: std::array::from_fn(|i| [0x40 + i as u8; 16]),
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1080 | (rc << 13) | old_flags,
                     });
                     state.x87 = Some(X87State {
@@ -199805,6 +202409,7 @@ mod swapgs_profile_tests {
                     state.rflags = 0x0ad7;
                     state.sse = Some(SseState {
                         xmm: std::array::from_fn(|i| [0x40 + i as u8; 16]),
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1080 | (rc << 13) | old_flags,
                     });
                     state.x87 = Some(X87State {
@@ -199897,6 +202502,7 @@ mod swapgs_profile_tests {
             state.gpr[0] = 0x1001;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let before = state.clone();
@@ -199952,6 +202558,7 @@ mod swapgs_profile_tests {
             state.gpr[0] = 0x1001;
             state.sse = Some(SseState {
                 xmm: [[0x67; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -199979,6 +202586,7 @@ mod swapgs_profile_tests {
             state.gpr[0] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let before = state.clone();
@@ -200013,6 +202621,7 @@ mod swapgs_profile_tests {
         ac.rflags |= 1 << 18;
         ac.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = ac.clone();
@@ -200038,6 +202647,7 @@ mod swapgs_profile_tests {
         failed_read.gpr[0] = 0x1001;
         failed_read.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = failed_read.clone();
@@ -200110,6 +202720,7 @@ mod swapgs_profile_tests {
             state.gpr[0] = 0x1001;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let before = state.clone();
@@ -200165,6 +202776,7 @@ mod swapgs_profile_tests {
             state.gpr[0] = 0x1001;
             state.sse = Some(SseState {
                 xmm: [[0x67; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -200192,6 +202804,7 @@ mod swapgs_profile_tests {
             state.gpr[0] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let before = state.clone();
@@ -200226,6 +202839,7 @@ mod swapgs_profile_tests {
         ac.rflags |= 1 << 18;
         ac.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = ac.clone();
@@ -200251,6 +202865,7 @@ mod swapgs_profile_tests {
         failed_read.gpr[0] = 0x1001;
         failed_read.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = failed_read.clone();
@@ -200324,6 +202939,7 @@ mod swapgs_profile_tests {
                         state.rflags = 0x0ad7;
                         state.sse = Some(SseState {
                             xmm: std::array::from_fn(|i| [0x30 + i as u8; 16]),
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: 0x1080 | (rc << 13) | old_flags,
                         });
                         state.x87 = Some(X87State {
@@ -200420,6 +203036,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let before = state.clone();
@@ -200454,6 +203071,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -200484,6 +203102,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let before = state.clone();
@@ -200584,6 +203203,7 @@ mod swapgs_profile_tests {
         ac.rflags |= 1 << 18;
         ac.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = ac.clone();
@@ -200608,6 +203228,7 @@ mod swapgs_profile_tests {
         failed_read.gpr[Register::Rax as usize] = 0x1000;
         failed_read.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         let before = failed_read.clone();
@@ -200679,6 +203300,7 @@ mod swapgs_profile_tests {
                         state.rflags = 0x0ad7;
                         state.sse = Some(SseState {
                             xmm: [[0x6b; 16]; 16],
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: 0x1f80,
                         });
                         let before = state.clone();
@@ -200744,6 +203366,7 @@ mod swapgs_profile_tests {
             state.rip = 0x9c00;
             state.sse = Some(SseState {
                 xmm: [[0x22; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -200771,6 +203394,7 @@ mod swapgs_profile_tests {
         state.rip = 0x9d00;
         state.sse = Some(SseState {
             xmm: [[0x33; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -200806,6 +203430,7 @@ mod swapgs_profile_tests {
             state.rip = 0x9e00;
             state.sse = Some(SseState {
                 xmm: [[0x44; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -200836,6 +203461,7 @@ mod swapgs_profile_tests {
             state.rip = 0x9e80;
             state.sse = Some(SseState {
                 xmm: [[0x55; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut memory = Memory::at(code, state.rip);
@@ -200885,6 +203511,7 @@ mod swapgs_profile_tests {
                 let rip = state.rip;
                 state.sse = Some(SseState {
                     xmm: [[0x55; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -200924,6 +203551,7 @@ mod swapgs_profile_tests {
         let rip = state.rip;
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -200956,6 +203584,7 @@ mod swapgs_profile_tests {
             let rip = state.rip;
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -201004,6 +203633,7 @@ mod swapgs_profile_tests {
         let rip = state.rip;
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -201033,6 +203663,7 @@ mod swapgs_profile_tests {
         let rip = state.rip;
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&cvttsd, rip);
@@ -201057,6 +203688,7 @@ mod swapgs_profile_tests {
         let rip = state.rip;
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -201091,6 +203723,7 @@ mod swapgs_profile_tests {
             state.cs_selector = Some(cpl);
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let rip = state.rip;
@@ -201196,6 +203829,7 @@ mod swapgs_profile_tests {
             state.rip = 0xb100;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let rip = state.rip;
@@ -201247,6 +203881,7 @@ mod swapgs_profile_tests {
             let before_xmm = [0x5a; 16];
             state.sse = Some(SseState {
                 xmm: [before_xmm; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             for (lane, raw) in inputs.into_iter().enumerate() {
@@ -201285,6 +203920,7 @@ mod swapgs_profile_tests {
         state.rip = 0xb240;
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0] = [0x6b; 16];
@@ -201327,6 +203963,7 @@ mod swapgs_profile_tests {
             state.rip = 0xb300;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let rip = state.rip;
@@ -201359,6 +203996,7 @@ mod swapgs_profile_tests {
             state.cs_selector = Some(cpl);
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let rip = state.rip;
@@ -201477,7 +204115,11 @@ mod swapgs_profile_tests {
                 let mut xmm = [[0x5a; 16]; 16];
                 xmm[usize::from(source)] =
                     [0, 0, 0, 0, 0, 0, 0x10, 0x40, 0, 0, 0, 0, 0, 0, 0x10, 0x40];
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let rip = state.rip;
                 let mut memory = Memory::at(&code, rip);
                 let decoded =
@@ -201525,7 +204167,11 @@ mod swapgs_profile_tests {
             let original = [[0x5a; 16]; 16];
             let mut xmm = original;
             xmm[1] = [1, 0, 0, 0, 0, 0, 0xf0, 0x7f, 2, 0, 0, 0, 0, 0, 0, 0];
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let before = state.clone();
             let rip = state.rip;
             let mut memory = Memory::at(&code, rip);
@@ -201566,6 +204212,7 @@ mod swapgs_profile_tests {
         xmm[1] = [1, 0, 0, 0, 0, 0, 0xf0, 0x7f, 2, 0, 0, 0, 0, 0, 0, 0];
         state.sse = Some(SseState {
             xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80 & !(1 << 12),
         });
         let before = state.clone();
@@ -201610,6 +204257,7 @@ mod swapgs_profile_tests {
             state.rip = 0x26000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -201636,6 +204284,7 @@ mod swapgs_profile_tests {
             state.cs_selector = Some(cpl);
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let rip = state.rip;
@@ -201757,6 +204406,7 @@ mod swapgs_profile_tests {
             state.rip = rip;
             state.sse = Some(SseState {
                 xmm,
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | (rc << 13),
             });
             let mut memory = Memory::at(&code, rip);
@@ -201788,7 +204438,11 @@ mod swapgs_profile_tests {
         xmm[0][..8].copy_from_slice(&0x3ff0_0000_0000_0000u64.to_le_bytes());
         xmm[1][..8].copy_from_slice(&0x3c90_0000_0000_0000u64.to_le_bytes());
         let original = xmm[0];
-        state.sse = Some(SseState { xmm, mxcsr: 0x0f80 }); // PM=0; OM=UM=1.
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x0f80,
+        }); // PM=0; OM=UM=1.
         let mut memory = Memory::at(&code, rip);
         let result = run_with_subsd_register_controls(
             &mut state,
@@ -201821,6 +204475,7 @@ mod swapgs_profile_tests {
         no_xm_xmm[1][..8].copy_from_slice(&0x3c90_0000_0000_0000u64.to_le_bytes());
         no_xm_state.sse = Some(SseState {
             xmm: no_xm_xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0f80,
         });
         let mut no_xm_memory = Memory::at(&code, rip);
@@ -201853,6 +204508,7 @@ mod swapgs_profile_tests {
         short_state.rip = rip;
         short_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before_short = short_state.clone();
@@ -201884,6 +204540,7 @@ mod swapgs_profile_tests {
             refused.rip = rip;
             refused.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = refused.clone();
@@ -201939,6 +204596,7 @@ mod swapgs_profile_tests {
                 gated.cs_selector = Some(cpl);
                 gated.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1fc0,
                 });
                 let before = gated.clone();
@@ -201999,6 +204657,7 @@ mod swapgs_profile_tests {
             xmm[1][..4].copy_from_slice(&0x3300_0000u32.to_le_bytes());
             state.sse = Some(SseState {
                 xmm,
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | (rc << 13),
             });
             let rip = state.rip;
@@ -202028,7 +204687,11 @@ mod swapgs_profile_tests {
         let mut xmm = [[0x5a; 16]; 16];
         xmm[0][..4].copy_from_slice(&0x3f80_0000u32.to_le_bytes());
         xmm[1][..4].copy_from_slice(&0x3300_0000u32.to_le_bytes());
-        state.sse = Some(SseState { xmm, mxcsr: 0x0f80 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x0f80,
+        });
         let before = state.clone();
         let rip = state.rip;
         let mut memory = Memory::at(&code, rip);
@@ -202101,6 +204764,7 @@ mod swapgs_profile_tests {
                 gated.rip = 0x26200;
                 gated.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let rip = gated.rip;
@@ -202138,6 +204802,7 @@ mod swapgs_profile_tests {
         state.rip = 0x26300;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&code[..3], state.rip);
@@ -202191,6 +204856,7 @@ mod swapgs_profile_tests {
                 xmm[1][..4].copy_from_slice(&0x3300_0000u32.to_le_bytes());
                 xmm
             },
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x8f80, // FTZ, OM=UM=1, PM=0.
         });
         let rip = state.rip;
@@ -202274,6 +204940,7 @@ mod swapgs_profile_tests {
                 gated.cs_selector = Some(cpl);
                 gated.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = gated.clone();
@@ -202305,6 +204972,7 @@ mod swapgs_profile_tests {
         short_state.rip = rip;
         short_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let short_before = short_state.clone();
@@ -202372,6 +205040,7 @@ mod swapgs_profile_tests {
             state.rip = 0x27000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -202398,6 +205067,7 @@ mod swapgs_profile_tests {
             state.cs_selector = Some(cpl);
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let rip = state.rip;
@@ -202500,6 +205170,7 @@ mod swapgs_profile_tests {
         let before_xmm = [0x5a; 16];
         state.sse = Some(SseState {
             xmm: [before_xmm; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         state.sse.as_mut().unwrap().xmm[0][..8]
@@ -202562,7 +205233,11 @@ mod swapgs_profile_tests {
                     register[..8].copy_from_slice(&0x4000_0000_0000_0000u64.to_le_bytes());
                     register[8..].copy_from_slice(&0xc008_0000_0000_0000u64.to_le_bytes());
                 }
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let rip = state.rip;
                 let mut memory = Memory::at(&code, rip);
                 let result = run_with_mulpd_register_controls(
@@ -202645,6 +205320,7 @@ mod swapgs_profile_tests {
                 state.rip = 0x2b000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -202682,6 +205358,7 @@ mod swapgs_profile_tests {
             state.rip = 0x2b100;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -202709,6 +205386,7 @@ mod swapgs_profile_tests {
         state.rip = 0x2b200;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&short, state.rip);
@@ -202778,7 +205456,11 @@ mod swapgs_profile_tests {
         xmm[0][8..].copy_from_slice(&0x3ff0_0000_0000_0000u64.to_le_bytes());
         xmm[1][..8].copy_from_slice(&0x3ca0_0000_0000_0000u64.to_le_bytes()); // 2^-53
         xmm[1][8..].copy_from_slice(&0x8000_0000_0000_0000u64.to_le_bytes()); // -0
-        state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         let mut memory = Memory::at(&code, state.rip);
         let result = run(&mut state, &mut memory);
         assert_eq!(result.exit, RunExit::StopAddress);
@@ -202799,7 +205481,11 @@ mod swapgs_profile_tests {
         let mut xmm = [[0x5a; 16]; 16];
         xmm[0][..8].copy_from_slice(&0x3ff0_0000_0000_0000u64.to_le_bytes());
         xmm[1][..8].copy_from_slice(&0x3ca0_0000_0000_0000u64.to_le_bytes());
-        faulting.sse = Some(SseState { xmm, mxcsr: 0x0f80 });
+        faulting.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x0f80,
+        });
         let old_destination = faulting.sse.as_ref().unwrap().xmm[0];
         let mut memory = Memory::at(&code, faulting.rip);
         let result = run(&mut faulting, &mut memory);
@@ -202821,6 +205507,7 @@ mod swapgs_profile_tests {
             cpl_state.cs_selector = Some(cpl);
             cpl_state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut cpl_memory = Memory::at(&code, cpl_state.rip);
@@ -202851,6 +205538,7 @@ mod swapgs_profile_tests {
             gated.rip = 0x27100;
             gated.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = gated.clone();
@@ -202884,6 +205572,7 @@ mod swapgs_profile_tests {
         short_state.rip = 0x27100;
         short_state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = short_state.clone();
@@ -202915,6 +205604,7 @@ mod swapgs_profile_tests {
             invalid.rip = 0x27180;
             invalid.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = invalid.clone();
@@ -202951,7 +205641,11 @@ mod swapgs_profile_tests {
                     .copy_from_slice(&0x3ff0_0000_1000_0000u64.to_le_bytes());
                 xmm[usize::from(source)][8..]
                     .copy_from_slice(&0x3ff8_0000_0000_0000u64.to_le_bytes());
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let length = code.len() as u64;
                 let stop_rip = state.rip + length;
                 let mut memory = Memory::at(&code, state.rip);
@@ -203008,7 +205702,11 @@ mod swapgs_profile_tests {
                         .copy_from_slice(&0x3ca0_0000_0000_0000u64.to_le_bytes());
                 }
                 let expected_upper = xmm[usize::from(destination)][8..].to_vec();
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let rip = state.rip;
                 let mut memory = Memory::at(&code, rip);
                 let result = run_with_addsd_register_controls(
@@ -203055,6 +205753,7 @@ mod swapgs_profile_tests {
         state.rip = 0x2e000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         state.sse.as_mut().unwrap().xmm[0][..8]
@@ -203093,6 +205792,7 @@ mod swapgs_profile_tests {
         fallback.rip = 0x2e080;
         fallback.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         fallback.sse.as_mut().unwrap().xmm[0][..8]
@@ -203129,6 +205829,7 @@ mod swapgs_profile_tests {
         unmasked_pm.rip = 0x2e0c0;
         unmasked_pm.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0f80,
         });
         unmasked_pm.sse.as_mut().unwrap().xmm[0][..8]
@@ -203168,6 +205869,7 @@ mod swapgs_profile_tests {
         truncated.rip = 0x2e100;
         truncated.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&short, truncated.rip);
@@ -203338,6 +206040,7 @@ mod swapgs_profile_tests {
             state.rip = 0x2e200;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             state.sse.as_mut().unwrap().xmm[0][..8].copy_from_slice(&lhs.to_le_bytes());
@@ -203378,6 +206081,7 @@ mod swapgs_profile_tests {
             state.rip = 0x2e300;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let rip = state.rip;
@@ -203403,6 +206107,7 @@ mod swapgs_profile_tests {
             gated.rip = rip;
             gated.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = gated.clone();
@@ -203463,6 +206168,7 @@ mod swapgs_profile_tests {
                 gated.rip = rip;
                 gated.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = gated.clone();
@@ -203501,6 +206207,7 @@ mod swapgs_profile_tests {
         high_poison.rip = 0x2e400;
         high_poison.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0c00,
         });
         high_poison.sse.as_mut().unwrap().xmm[0][..8]
@@ -203540,6 +206247,7 @@ mod swapgs_profile_tests {
         sticky.rip = 0x2e500;
         sticky.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0fa0,
         });
         sticky.sse.as_mut().unwrap().xmm[0][..8]
@@ -203569,6 +206277,7 @@ mod swapgs_profile_tests {
             invalid.rip = 0x2e600;
             invalid.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = invalid.clone();
@@ -203613,6 +206322,7 @@ mod swapgs_profile_tests {
                 state.rip = 0x2f000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0c00,
                 });
                 state.sse.as_mut().unwrap().xmm[usize::from(destination)][..4]
@@ -203676,6 +206386,7 @@ mod swapgs_profile_tests {
             state.rip = 0x2f100;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             state.sse.as_mut().unwrap().xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
@@ -203885,7 +206596,11 @@ mod swapgs_profile_tests {
         let mut xmm = [[0x5a; 16]; 16];
         xmm[0] = pack([0x3f80_0000, 0xbf80_0000, 0x0080_0001, 0x7f7f_ffff]);
         xmm[1] = pack([0x3380_0000, 0xb380_0000, 0x8080_0000, 0x7300_0000]);
-        state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         let mut memory = Memory::at(&code, state.rip);
         assert_eq!(execute(&mut state, &mut memory).exit, RunExit::StopAddress);
         assert_eq!(
@@ -203901,7 +206616,11 @@ mod swapgs_profile_tests {
         let mut xmm = [[0x5a; 16]; 16];
         xmm[0] = pack([0x7f80_0001, 0x0000_0001, 0x7f7f_ffff, 0x0080_0001]);
         xmm[1] = pack([0x3f80_0000, 0x3f80_0000, 0x7f7f_ffff, 0x8080_0000]);
-        faulting.sse = Some(SseState { xmm, mxcsr: 0x1c00 }); // IM=DM=0, PM=1
+        faulting.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1c00,
+        }); // IM=DM=0, PM=1
         let old_destination = faulting.sse.as_ref().unwrap().xmm[0];
         let mut memory = Memory::at(&code, faulting.rip);
         assert_eq!(
@@ -203922,7 +206641,11 @@ mod swapgs_profile_tests {
         let mut xmm = [[0; 16]; 16];
         xmm[0] = pack([0x3f80_0000, 0, 0, 0]);
         xmm[1] = pack([0x3380_0000, 0, 0, 0]);
-        precision.sse = Some(SseState { xmm, mxcsr: 0x0f80 });
+        precision.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x0f80,
+        });
         let old_destination = precision.sse.as_ref().unwrap().xmm[0];
         let mut memory = Memory::at(&code, precision.rip);
         assert_eq!(
@@ -203941,7 +206664,11 @@ mod swapgs_profile_tests {
         let mut xmm = [[0; 16]; 16];
         xmm[0] = pack([0x3f80_0000, 0, 0, 0]);
         xmm[1] = pack([0x3380_0000, 0, 0, 0]);
-        fallback.sse = Some(SseState { xmm, mxcsr: 0x0f80 });
+        fallback.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x0f80,
+        });
         let before_xmm = fallback.sse.as_ref().unwrap().xmm[0];
         let mut memory = Memory::at(&code, fallback.rip);
         let stop_rip = fallback.rip + 3;
@@ -203983,6 +206710,7 @@ mod swapgs_profile_tests {
             xmm[1] = pack([0x3380_0000, 0, 0, 0]);
             rounded.sse = Some(SseState {
                 xmm,
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | rc,
             });
             let mut memory = Memory::at(&code, rounded.rip);
@@ -204006,6 +206734,7 @@ mod swapgs_profile_tests {
             xmm[1] = pack([0x7300_0000, 0, 0, 0]);
             overflow.sse = Some(SseState {
                 xmm,
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | rc,
             });
             let mut memory = Memory::at(&code, overflow.rip);
@@ -204024,6 +206753,7 @@ mod swapgs_profile_tests {
             xmm[1] = pack([0x7f7f_ffff, 0, 0, 0]);
             overflow.sse = Some(SseState {
                 xmm,
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | rc,
             });
             let mut memory = Memory::at(&code, overflow.rip);
@@ -204041,6 +206771,7 @@ mod swapgs_profile_tests {
             xmm[1] = pack([0x8080_0000, 0, 0, 0]);
             tiny.sse = Some(SseState {
                 xmm,
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | if ftz { 1 << 15 } else { 0 },
             });
             let mut memory = Memory::at(&code, tiny.rip);
@@ -204056,6 +206787,7 @@ mod swapgs_profile_tests {
             xmm[1] = pack([0x8000_0000, 0x8000_0000, 0xbf80_0000, 0x3f80_0000]);
             zeros.sse = Some(SseState {
                 xmm,
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | rc,
             });
             let mut memory = Memory::at(&code, zeros.rip);
@@ -204073,7 +206805,11 @@ mod swapgs_profile_tests {
         special_expected[4..8].copy_from_slice(&0x7fc0_0042u32.to_le_bytes());
         special_expected[8..12].copy_from_slice(&0x7f80_0000u32.to_le_bytes());
         special_expected[12..16].copy_from_slice(&0xffc0_0000u32.to_le_bytes());
-        special.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        special.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         let mut memory = Memory::at(&code, special.rip);
         assert_eq!(
             execute(&mut special, &mut memory).exit,
@@ -204103,7 +206839,11 @@ mod swapgs_profile_tests {
             let mut xmm = [[0; 16]; 16];
             xmm[0] = pack(dst);
             xmm[1] = pack(src);
-            masked.sse = Some(SseState { xmm, mxcsr: 0x9f80 });
+            masked.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x9f80,
+            });
             let mut memory = Memory::at(&code, masked.rip);
             assert_eq!(execute(&mut masked, &mut memory).exit, RunExit::StopAddress);
             assert_eq!(unpack(masked.sse.as_ref().unwrap().xmm[0]), expected);
@@ -204129,6 +206869,7 @@ mod swapgs_profile_tests {
         xmm[1] = pack(matrix_src);
         pre_fault.sse = Some(SseState {
             xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x9f80 & !((1 << 7) | (1 << 8)),
         });
         let old_destination = pre_fault.sse.as_ref().unwrap().xmm[0];
@@ -204152,6 +206893,7 @@ mod swapgs_profile_tests {
         xmm[1] = pack(matrix_src);
         precision_fault.sse = Some(SseState {
             xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x9f80 & !(1 << 12),
         });
         let old_destination = precision_fault.sse.as_ref().unwrap().xmm[0];
@@ -204176,7 +206918,11 @@ mod swapgs_profile_tests {
         alias.rip = 0x2a000;
         let mut xmm = [[0; 16]; 16];
         xmm[1] = pack([0x3f80_0000, 0x4000_0000, 0x4040_0000, 0x4080_0000]);
-        alias.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        alias.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         let alias_code = [0x0f, 0x58, 0xc9];
         let mut memory = Memory::at(&alias_code, alias.rip);
         assert_eq!(execute(&mut alias, &mut memory).exit, RunExit::StopAddress);
@@ -204244,6 +206990,7 @@ mod swapgs_profile_tests {
                 state.cs_selector = Some(cpl);
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -204277,6 +207024,7 @@ mod swapgs_profile_tests {
         state.rip = 0x2b100;
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&short, state.rip);
@@ -204322,6 +207070,7 @@ mod swapgs_profile_tests {
             invalid_mxcsr.rip = 0x2b200;
             invalid_mxcsr.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr, // DAZ or a reserved bit is outside this profile.
             });
             let before = invalid_mxcsr.clone();
@@ -204351,6 +207100,7 @@ mod swapgs_profile_tests {
         generic.rip = 0x2b300;
         generic.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut expected = generic.clone();
@@ -204380,7 +207130,11 @@ mod swapgs_profile_tests {
         let mut xmm = [[0; 16]; 16];
         xmm[0][..4].copy_from_slice(&0u32.to_le_bytes());
         xmm[1][..4].copy_from_slice(&0u32.to_le_bytes());
-        sticky.sse = Some(SseState { xmm, mxcsr: 0x0e23 });
+        sticky.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x0e23,
+        });
         let mut memory = Memory::at(&code, sticky.rip);
         assert_eq!(
             run_with_addps_register_controls(
@@ -204459,6 +207213,7 @@ mod swapgs_profile_tests {
                 state.cs_selector = Some(cpl);
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -204492,6 +207247,7 @@ mod swapgs_profile_tests {
         state.rip = 0x2b100;
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&short, state.rip);
@@ -204537,6 +207293,7 @@ mod swapgs_profile_tests {
             invalid_mxcsr.rip = 0x2b200;
             invalid_mxcsr.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr, // DAZ or a reserved bit is outside this profile.
             });
             let before = invalid_mxcsr.clone();
@@ -204566,6 +207323,7 @@ mod swapgs_profile_tests {
         generic.rip = 0x2b300;
         generic.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut expected = generic.clone();
@@ -204595,7 +207353,11 @@ mod swapgs_profile_tests {
         let mut xmm = [[0; 16]; 16];
         xmm[0][..4].copy_from_slice(&0u32.to_le_bytes());
         xmm[1][..4].copy_from_slice(&0u32.to_le_bytes());
-        sticky.sse = Some(SseState { xmm, mxcsr: 0x0e23 });
+        sticky.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x0e23,
+        });
         let mut memory = Memory::at(&code, sticky.rip);
         assert_eq!(
             run_with_addss_register_controls(
@@ -204656,7 +207418,11 @@ mod swapgs_profile_tests {
                     ])
                 });
                 let before_xmm = xmm;
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let expected = [
                     0x4000_0000 + u32::from(destination) + u32::from(source),
                     0xc000_0000 + u32::from(destination) + u32::from(source),
@@ -204723,6 +207489,7 @@ mod swapgs_profile_tests {
             state.write(RegisterView::low(Register::Rax, OperandSize::Qword), rax);
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state
@@ -204935,6 +207702,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -204969,6 +207737,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -205013,6 +207782,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80 & !(1 << 7),
         });
         state.sse.as_mut().unwrap().xmm[0][..8].copy_from_slice(&0u64.to_le_bytes());
@@ -205075,6 +207845,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -205125,6 +207896,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut memory = Memory::at(&CODE, state.rip);
@@ -205152,6 +207924,7 @@ mod swapgs_profile_tests {
             state.rflags = 2 | (u64::from(ac) << 18);
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -205176,6 +207949,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -205213,7 +207987,11 @@ mod swapgs_profile_tests {
                     register[..8].copy_from_slice(&0x4000_0000_0000_0000u64.to_le_bytes());
                     register[8..].copy_from_slice(&0x4000_0000_0000_0000u64.to_le_bytes());
                 }
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let rip = state.rip;
                 let mut memory = Memory::at(&code, rip);
                 let result = run_with_divpd_register_controls(
@@ -205269,7 +208047,11 @@ mod swapgs_profile_tests {
                     register[..8].copy_from_slice(&0x4000_0000_0000_0000u64.to_le_bytes());
                     register[8..].copy_from_slice(&0x4000_0000_0000_0000u64.to_le_bytes());
                 }
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let rip = state.rip;
                 let mut memory = Memory::at(&code, rip);
                 let result = run_with_divsd_register_controls(
@@ -205352,6 +208134,7 @@ mod swapgs_profile_tests {
                 state.rip = 0x2b000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -205389,6 +208172,7 @@ mod swapgs_profile_tests {
             state.rip = 0x2b100;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -205416,6 +208200,7 @@ mod swapgs_profile_tests {
         state.rip = 0x2b200;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&short, state.rip);
@@ -205504,6 +208289,7 @@ mod swapgs_profile_tests {
                 state.rip = 0x2b000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -205541,6 +208327,7 @@ mod swapgs_profile_tests {
             state.rip = 0x2b100;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -205568,6 +208355,7 @@ mod swapgs_profile_tests {
         state.rip = 0x2b200;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&short, state.rip);
@@ -205615,7 +208403,11 @@ mod swapgs_profile_tests {
         xmm[0][..8].copy_from_slice(&0x8010_0000_0000_0000u64.to_le_bytes());
         xmm[0][8..].copy_from_slice(&0x1234_5678_9abc_def0u64.to_le_bytes());
         xmm[1][..8].copy_from_slice(&0x4000_0000_0000_0000u64.to_le_bytes());
-        state.sse = Some(SseState { xmm, mxcsr: 0x9f80 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x9f80,
+        });
         let mut memory = Memory::at(&code, state.rip);
         let stop_rip = state.rip + code.len() as u64;
         let result = run_with_divsd_register_controls(
@@ -205673,6 +208465,7 @@ mod swapgs_profile_tests {
             state.rip = 0x2b400;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -205709,7 +208502,11 @@ mod swapgs_profile_tests {
         let mut xmm = [[0x5a; 16]; 16];
         xmm[0][..8].copy_from_slice(&0u64.to_le_bytes());
         xmm[1][..8].copy_from_slice(&0u64.to_le_bytes());
-        state.sse = Some(SseState { xmm, mxcsr: 0x1f00 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f00,
+        });
         let before_xmm = state.sse.as_ref().unwrap().xmm;
         let mut controls = divsd_controls;
         controls.cr4_osxmmexcpt = false;
@@ -205789,6 +208586,7 @@ mod swapgs_profile_tests {
                 state.rip = 0x2b000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -205826,6 +208624,7 @@ mod swapgs_profile_tests {
             state.rip = 0x2b100;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -205853,6 +208652,7 @@ mod swapgs_profile_tests {
         state.rip = 0x2b200;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&short, state.rip);
@@ -205895,7 +208695,11 @@ mod swapgs_profile_tests {
         let mut xmm = [[0; 16]; 16];
         xmm[0][..4].copy_from_slice(&0u32.to_le_bytes());
         xmm[1][..4].copy_from_slice(&0u32.to_le_bytes());
-        state.sse = Some(SseState { xmm, mxcsr: 0x1c00 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1c00,
+        });
         let stop_rip = state.rip + 3;
         let mut memory = Memory::at(&code, state.rip);
         let result = run_with_divps_register_controls(
@@ -205941,6 +208745,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         for (lane, value) in [1.0f32, 0.0, 0.0, 1.0].into_iter().enumerate() {
@@ -205981,6 +208786,7 @@ mod swapgs_profile_tests {
         rollback.gpr[Register::Rax as usize] = 0x2000;
         rollback.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = rollback.clone();
@@ -206059,6 +208865,7 @@ mod swapgs_profile_tests {
                 state.rip = 0x2b000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -206096,6 +208903,7 @@ mod swapgs_profile_tests {
             state.rip = 0x2b100;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -206127,6 +208935,7 @@ mod swapgs_profile_tests {
         state.rip = 0x2b200;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&short, state.rip);
@@ -206169,7 +208978,11 @@ mod swapgs_profile_tests {
         let mut xmm = [[0; 16]; 16];
         xmm[0][..4].copy_from_slice(&0u32.to_le_bytes());
         xmm[1][..4].copy_from_slice(&0u32.to_le_bytes());
-        state.sse = Some(SseState { xmm, mxcsr: 0x1c00 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1c00,
+        });
         let stop_rip = state.rip + 4;
         let mut memory = Memory::at(&code, state.rip);
         let result = run_with_divss_register_controls(
@@ -206221,7 +209034,11 @@ mod swapgs_profile_tests {
                     register[..8].copy_from_slice(&0x4000_0000_0000_0000u64.to_le_bytes());
                     register[8..].copy_from_slice(&0xc008_0000_0000_0000u64.to_le_bytes());
                 }
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let rip = state.rip;
                 let mut memory = Memory::at(&code, rip);
                 let result = run_with_mulsd_register_controls(
@@ -206304,6 +209121,7 @@ mod swapgs_profile_tests {
                 state.rip = 0x2b000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -206341,6 +209159,7 @@ mod swapgs_profile_tests {
             state.rip = 0x2b100;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -206368,6 +209187,7 @@ mod swapgs_profile_tests {
         state.rip = 0x2b200;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&short, state.rip);
@@ -206429,7 +209249,11 @@ mod swapgs_profile_tests {
                     register[..4].copy_from_slice(&0x4000_0000u32.to_le_bytes());
                     register[4..].fill(0xc0);
                 }
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let rip = state.rip;
                 let mut memory = Memory::at(&code, rip);
                 let result = run_with_mulss_register_controls(
@@ -206512,6 +209336,7 @@ mod swapgs_profile_tests {
                 state.rip = 0x2b000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -206549,6 +209374,7 @@ mod swapgs_profile_tests {
             state.rip = 0x2b100;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -206576,6 +209402,7 @@ mod swapgs_profile_tests {
         state.rip = 0x2b200;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&short, state.rip);
@@ -206664,6 +209491,7 @@ mod swapgs_profile_tests {
                 state.rip = 0x2b000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -206701,6 +209529,7 @@ mod swapgs_profile_tests {
             state.rip = 0x2b100;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -206728,6 +209557,7 @@ mod swapgs_profile_tests {
         state.rip = 0x2b200;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&short, state.rip);
@@ -206794,7 +209624,11 @@ mod swapgs_profile_tests {
                 }
                 let old_destination_high = xmm[usize::from(destination)][8..].to_vec();
                 let original_source = xmm[usize::from(source)];
-                state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                });
                 let rip = state.rip;
                 let mut memory = Memory::at(&code, rip);
                 let result = run_with_sqrtsd_register_controls(
@@ -206851,7 +209685,11 @@ mod swapgs_profile_tests {
             state.rip = 0x32000;
             let mut xmm = [[0x5a; 16]; 16];
             xmm[1][..8].copy_from_slice(&raw.to_le_bytes());
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let rip = state.rip;
             let before = state.clone();
             let mut memory = Memory::at(&code, rip);
@@ -206956,6 +209794,7 @@ mod swapgs_profile_tests {
             state.rip = 0x33000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -206982,6 +209821,7 @@ mod swapgs_profile_tests {
             state.cs_selector = Some(cpl);
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let rip = state.rip;
@@ -207095,6 +209935,7 @@ mod swapgs_profile_tests {
                     state.gpr[Register::Rax as usize] = 0x1001;
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80 | (rc << 13),
                     });
                     let mut x87 = X87State::fixture_seed();
@@ -207181,6 +210022,7 @@ mod swapgs_profile_tests {
             state.rflags = rflags;
             state.sse = Some(SseState {
                 xmm: [[0x6b; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let mut x87 = X87State::fixture_seed();
@@ -207211,6 +210053,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = address;
         state.sse = Some(SseState {
             xmm: [[0x6b; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0xffbf,
         });
         let mut x87 = X87State::fixture_seed();
@@ -207245,6 +210088,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x6b; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0xffbf,
         });
         let mut x87 = X87State::fixture_seed();
@@ -207275,6 +210119,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x6b; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0xffbf,
         });
         let mut x87 = X87State::fixture_seed();
@@ -207317,6 +210162,7 @@ mod swapgs_profile_tests {
             state.rip = 0xa200;
             state.sse = Some(SseState {
                 xmm: [[0x3c; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let mut x87 = X87State::fixture_seed();
@@ -207356,6 +210202,7 @@ mod swapgs_profile_tests {
             state.cs_selector = Some(cpl);
             state.sse = Some(SseState {
                 xmm: [[0x3c; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0xffbf,
             });
             let mut x87 = X87State::fixture_seed();
@@ -207386,6 +210233,7 @@ mod swapgs_profile_tests {
         state.rip = 0xa380;
         state.sse = Some(SseState {
             xmm: [[0x3c; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0xffbf,
         });
         let mut x87 = X87State::fixture_seed();
@@ -207441,6 +210289,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1003;
             state.sse = Some(SseState {
                 xmm: [[0x6b; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut x87 = X87State::fixture_seed();
@@ -207503,6 +210352,7 @@ mod swapgs_profile_tests {
             state.rflags = rflags;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let mut x87 = X87State::fixture_seed();
@@ -207570,6 +210420,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut x87 = X87State::fixture_seed();
@@ -207648,6 +210499,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut x87 = X87State::fixture_seed();
@@ -207691,6 +210543,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1003;
             state.sse = Some(SseState {
                 xmm: [[0x6b; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut x87 = X87State::fixture_seed();
@@ -207753,6 +210606,7 @@ mod swapgs_profile_tests {
             state.rflags = rflags;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let mut x87 = X87State::fixture_seed();
@@ -207820,6 +210674,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut x87 = X87State::fixture_seed();
@@ -207898,6 +210753,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut x87 = X87State::fixture_seed();
@@ -207940,6 +210796,7 @@ mod swapgs_profile_tests {
             state.cs_selector = Some(cpl);
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut x87 = X87State::fixture_seed();
@@ -207974,6 +210831,7 @@ mod swapgs_profile_tests {
         state.rip = 0xa400;
         state.sse = Some(SseState {
             xmm: [[0x3c; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut x87 = X87State::fixture_seed();
@@ -208027,6 +210885,7 @@ mod swapgs_profile_tests {
             state.cs_selector = Some(cpl);
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let mut x87 = X87State::fixture_seed();
@@ -208061,6 +210920,7 @@ mod swapgs_profile_tests {
         state.rip = 0xb400;
         state.sse = Some(SseState {
             xmm: [[0x3c; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         state.x87 = Some(X87State::fixture_seed());
@@ -208111,6 +210971,7 @@ mod swapgs_profile_tests {
             state.cs_selector = Some(cpl);
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0000_5f80,
             });
             let mut x87 = X87State::fixture_seed();
@@ -208195,6 +211056,7 @@ mod swapgs_profile_tests {
             state.cs_selector = Some(cpl);
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0000_5fa1,
             });
             let mut x87 = X87State::fixture_seed();
@@ -208235,6 +211097,7 @@ mod swapgs_profile_tests {
         state.rip = 0xb400;
         state.sse = Some(SseState {
             xmm: [[0x3c; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.x87 = Some(X87State::fixture_seed());
@@ -208300,6 +211163,7 @@ mod swapgs_profile_tests {
             gated.rip = 0xb500;
             gated.sse = Some(SseState {
                 xmm: [[0x7d; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             gated.x87 = Some(X87State::fixture_seed());
@@ -208338,6 +211202,7 @@ mod swapgs_profile_tests {
             state.cs_selector = Some(cpl);
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080,
             });
             let mut x87 = X87State::fixture_seed();
@@ -208372,6 +211237,7 @@ mod swapgs_profile_tests {
         state.rip = 0xb400;
         state.sse = Some(SseState {
             xmm: [[0x3c; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         state.x87 = Some(X87State::fixture_seed());
@@ -208433,6 +211299,7 @@ mod swapgs_profile_tests {
         short_state.gpr[Register::Rax as usize] = 0x1000;
         short_state.sse = Some(SseState {
             xmm: [[0x3c; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         short_state.x87 = Some(X87State::fixture_seed());
@@ -208483,6 +211350,7 @@ mod swapgs_profile_tests {
                 state.rflags = 2 | (u64::from(ac) << 18);
                 state.sse = Some(SseState {
                     xmm: [[0x6b; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let mut x87 = X87State::fixture_seed();
@@ -208550,6 +211418,7 @@ mod swapgs_profile_tests {
                     state.rflags = 2 | (u64::from(ac) << 18);
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80,
                     });
                     let mut x87 = X87State::fixture_seed();
@@ -208603,6 +211472,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut x87 = X87State::fixture_seed();
@@ -208680,6 +211550,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let mut x87 = X87State::fixture_seed();
@@ -208720,6 +211591,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut x87 = X87State::fixture_seed();
@@ -208749,6 +211621,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut x87 = X87State::fixture_seed();
@@ -208803,6 +211676,7 @@ mod swapgs_profile_tests {
         short_state.gpr[Register::Rax as usize] = 0x1000;
         short_state.sse = Some(SseState {
             xmm: [[0x3c; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1080,
         });
         short_state.x87 = Some(X87State::fixture_seed());
@@ -208853,6 +211727,7 @@ mod swapgs_profile_tests {
                 state.rflags = 2 | (u64::from(ac) << 18);
                 state.sse = Some(SseState {
                     xmm: [[0x6b; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let mut x87 = X87State::fixture_seed();
@@ -208920,6 +211795,7 @@ mod swapgs_profile_tests {
                     state.rflags = 2 | (u64::from(ac) << 18);
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80,
                     });
                     let mut x87 = X87State::fixture_seed();
@@ -208973,6 +211849,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut x87 = X87State::fixture_seed();
@@ -209050,6 +211927,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let mut x87 = X87State::fixture_seed();
@@ -209090,6 +211968,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut x87 = X87State::fixture_seed();
@@ -209119,6 +211998,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut x87 = X87State::fixture_seed();
@@ -209173,6 +212053,7 @@ mod swapgs_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1000 | (rc << 13), // PM only; IM and other masks are clear.
                 });
                 let mut x87 = X87State::fixture_seed();
@@ -209242,6 +212123,7 @@ mod swapgs_profile_tests {
                 state.rflags = 2 | (u64::from(ac) << 18);
                 state.sse = Some(SseState {
                     xmm: [[0x6b; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1000,
                 });
                 let mut x87 = X87State::fixture_seed();
@@ -209289,6 +212171,7 @@ mod swapgs_profile_tests {
                     state.rflags = 2 | (u64::from(ac) << 18);
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1000,
                     });
                     let mut x87 = X87State::fixture_seed();
@@ -209339,6 +212222,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -209397,6 +212281,7 @@ mod swapgs_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1000,
                 });
                 let before = state.clone();
@@ -209439,6 +212324,7 @@ mod swapgs_profile_tests {
         fetch_state.gpr[Register::Rax as usize] = 0x1000;
         fetch_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1000,
         });
         let fetch_before = fetch_state.clone();
@@ -209485,6 +212371,7 @@ mod swapgs_profile_tests {
         pending_state.gpr[Register::Rax as usize] = 0x1000;
         pending_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1000,
         });
         let mut pending_x87 = X87State::fixture_seed();
@@ -209514,6 +212401,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1000,
             });
             let before = state.clone();
@@ -209546,6 +212434,7 @@ mod swapgs_profile_tests {
         failed_state.gpr[Register::Rax as usize] = 0x1000;
         failed_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1000,
         });
         let failed_before = failed_state.clone();
@@ -209594,6 +212483,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | (rc << 13),
             });
             let mut x87 = X87State::fixture_seed();
@@ -209644,6 +212534,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -209685,6 +212576,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | flags,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -209715,6 +212607,7 @@ mod swapgs_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x6b; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -209752,6 +212645,7 @@ mod swapgs_profile_tests {
                     state.gpr[Register::Rax as usize] = 0x1000 + offset;
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80,
                     });
                     let before = state.clone();
@@ -209794,6 +212688,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -209828,6 +212723,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -209856,6 +212752,7 @@ mod swapgs_profile_tests {
         fetch_state.gpr[Register::Rax as usize] = 0x1000;
         fetch_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let fetch_before = fetch_state.clone();
@@ -209897,6 +212794,7 @@ mod swapgs_profile_tests {
         failed_state.gpr[Register::Rax as usize] = 0x1000;
         failed_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut failed_x87 = X87State::fixture_seed();
@@ -209962,6 +212860,7 @@ mod swapgs_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -210030,6 +212929,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | (rc << 13),
             });
             let mut x87 = X87State::fixture_seed();
@@ -210072,6 +212972,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | (rc << 13),
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -210100,6 +213001,7 @@ mod swapgs_profile_tests {
         mixed.gpr[Register::Rax as usize] = 0x1000;
         mixed.sse = Some(SseState {
             xmm: [[0x6b; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut mixed_memory = Memory::at(&code, mixed.rip);
@@ -210118,6 +213020,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | flags,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -210140,6 +213043,7 @@ mod swapgs_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -210205,6 +213109,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -210226,6 +213131,7 @@ mod swapgs_profile_tests {
         short_state.gpr[Register::Rax as usize] = 0x1000;
         short_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let short_before = short_state.clone();
@@ -210296,6 +213202,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -210314,6 +213221,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -210335,6 +213243,7 @@ mod swapgs_profile_tests {
         failed.gpr[Register::Rax as usize] = 0x1000;
         failed.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = failed.clone();
@@ -210363,6 +213272,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | (rc << 13),
             });
             let mut x87 = X87State::fixture_seed();
@@ -210431,6 +213341,7 @@ mod swapgs_profile_tests {
             xmm[1][8..].copy_from_slice(&0x7ff8_0000_0000_0001u64.to_le_bytes());
             state.sse = Some(SseState {
                 xmm,
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1080 | (rc << 13),
             });
             let mut x87 = X87State::fixture_seed();
@@ -210540,7 +213451,11 @@ mod swapgs_profile_tests {
             state.x87.as_mut().unwrap().tag_word = 0x5555;
             let mut xmm = [[0x6d; 16]; 16];
             xmm[0] = [0xa5; 16];
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let before = state.clone();
             let result = run_with_cvtdq2pd_memory_controls(
                 &mut state,
@@ -210641,6 +213556,7 @@ mod swapgs_profile_tests {
                             state.gpr[Register::Rax as usize] = 0x1000;
                             state.sse = Some(SseState {
                                 xmm: [[0xa5; 16]; 16],
+                                ymm_hi: [[0; 16]; 16],
                                 mxcsr: 0x0f80 | sticky | (rc << 13) | (u32::from(pm) << 12),
                             });
                             state.x87 = Some(X87State::fixture_seed());
@@ -210749,6 +213665,7 @@ mod swapgs_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x6d; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 | (rc << 13),
                 });
                 let before = state.clone();
@@ -210805,6 +213722,7 @@ mod swapgs_profile_tests {
                     & !(0x0f80 & !irrelevant_mask_bits);
                 state.sse = Some(SseState {
                     xmm: [[0x7e; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr,
                 });
                 let before = state.clone();
@@ -210869,6 +213787,7 @@ mod swapgs_profile_tests {
                     state.rflags = 2 | (u64::from(ac) << 18);
                     state.sse = Some(SseState {
                         xmm: [[0x73; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x0f80,
                     });
                     let before = state.clone();
@@ -210915,6 +213834,7 @@ mod swapgs_profile_tests {
                 state.rflags = 2 | (u64::from(ac) << 18);
                 state.sse = Some(SseState {
                     xmm: [[0x9c; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0f80,
                 });
                 let before = state.clone();
@@ -210963,6 +213883,7 @@ mod swapgs_profile_tests {
                 state.rflags = 2 | (u64::from(ac) << 18);
                 state.sse = Some(SseState {
                     xmm: [[0x3c; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -211004,6 +213925,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x4d; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0f80,
         });
         let before = state.clone();
@@ -211034,6 +213956,7 @@ mod swapgs_profile_tests {
         generic_state.gpr[Register::Rax as usize] = 0x1000;
         generic_state.sse = Some(SseState {
             xmm: [[0x22; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let generic_before = generic_state.clone();
@@ -211101,6 +214024,7 @@ mod swapgs_profile_tests {
                 gate_state.gpr[Register::Rax as usize] = 0xffff_ffff_ffff_ffff;
                 gate_state.sse = Some(SseState {
                     xmm: [[0x11; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0f80,
                 });
                 let before = gate_state.clone();
@@ -211142,6 +214066,7 @@ mod swapgs_profile_tests {
         stopped.gpr[Register::Rax as usize] = 0x1000;
         stopped.sse = Some(SseState {
             xmm: [[0x33; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0f80,
         });
         let stop = stopped.rip;
@@ -211185,6 +214110,7 @@ mod swapgs_profile_tests {
             edge_state.gpr[Register::Rax as usize] = 0x1000;
             edge_state.sse = Some(SseState {
                 xmm: [[0x44; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0f80,
             });
             let before = edge_state.clone();
@@ -211223,6 +214149,7 @@ mod swapgs_profile_tests {
         truncated_state.gpr[Register::Rax as usize] = u64::MAX;
         truncated_state.sse = Some(SseState {
             xmm: [[0x77; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0f80,
         });
         let truncated_before = truncated_state.clone();
@@ -211276,6 +214203,7 @@ mod swapgs_profile_tests {
             edge_state.gpr[Register::Rax as usize] = address;
             edge_state.sse = Some(SseState {
                 xmm: [[0x55; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut edge_memory = Memory::at(&code, edge_state.rip);
@@ -211302,6 +214230,7 @@ mod swapgs_profile_tests {
             edge_state.gpr[Register::Rax as usize] = address;
             edge_state.sse = Some(SseState {
                 xmm: [[0x66; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = edge_state.clone();
@@ -211354,6 +214283,7 @@ mod swapgs_profile_tests {
                 state.x87.as_mut().unwrap().status_word = 0x80ff;
                 state.sse = Some(SseState {
                     xmm: [[0x77; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0,
                 });
                 let before = state.clone();
@@ -211411,6 +214341,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x55; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0xffbf,
             });
             state.x87 = Some(X87State::fixture_seed());
@@ -211445,6 +214376,7 @@ mod swapgs_profile_tests {
         state.rflags = 2 | (1 << 18);
         state.sse = Some(SseState {
             xmm: [[0x55; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -211469,6 +214401,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x55; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -211502,6 +214435,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = address;
         state.sse = Some(SseState {
             xmm: [[0x55; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0xffbf,
         });
         let result = run_with_cvtdq2pd_memory_controls(
@@ -211523,6 +214457,7 @@ mod swapgs_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x55; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0xffbf,
         });
         state.x87 = Some(X87State::fixture_seed());
@@ -211571,6 +214506,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut x87 = X87State::fixture_seed();
@@ -211826,6 +214762,7 @@ mod swapgs_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 | (rc << 13),
                 });
                 let mut x87 = X87State::fixture_seed();
@@ -211885,6 +214822,7 @@ mod swapgs_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 | (rc << 13),
                 });
                 let result = run_with_cvtpd2dq_memory_controls(
@@ -211938,6 +214876,7 @@ mod swapgs_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut x87 = X87State::fixture_seed();
@@ -212126,7 +215065,11 @@ mod cvtps2pd_memory_profile_tests {
                     let x87_before = state.x87.clone();
                     let mxcsr =
                         0x0f80 | (rc << 13) | if ftz { 1 << 15 } else { 0 } | incoming_flags;
-                    state.sse = Some(SseState { xmm, mxcsr });
+                    state.sse = Some(SseState {
+                        xmm,
+                        ymm_hi: [[0; 16]; 16],
+                        mxcsr,
+                    });
                     let other_xmm: Vec<[u8; 16]> = state.sse.as_ref().unwrap().xmm[1..].to_vec();
                     let mut memory = Memory::at(&code, 0x8000);
                     memory.bytes[offset as usize..offset as usize + 8]
@@ -212217,6 +215160,7 @@ mod cvtps2pd_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0x77; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0f80,
                 });
                 let before = state.clone();
@@ -212303,6 +215247,7 @@ mod cvtps2pd_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x55; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0f80,
             });
             let before = state.clone();
@@ -212337,6 +215282,7 @@ mod cvtps2pd_memory_profile_tests {
             state.rflags = rflags;
             state.sse = Some(SseState {
                 xmm: [[0x33; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -212362,6 +215308,7 @@ mod cvtps2pd_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x44; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0f80,
         });
         let before = state.clone();
@@ -212435,7 +215382,11 @@ mod cvtsi2sd_r32_memory_profile_tests {
                     let mut xmm = [[0x5a; 16]; 16];
                     xmm[0] = [0xa5; 16];
                     let mxcsr = [0, 0x1f80, 0x0000_003f, 0x0000_5f80][sample_index % 4];
-                    state.sse = Some(SseState { xmm, mxcsr });
+                    state.sse = Some(SseState {
+                        xmm,
+                        ymm_hi: [[0; 16]; 16],
+                        mxcsr,
+                    });
                     state.x87 = Some(X87State {
                         status_word: 0x80ff,
                         tag_word: 0xa55a,
@@ -212510,6 +215461,7 @@ mod cvtsi2sd_r32_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x44; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0,
             });
             let before = state.clone();
@@ -212591,6 +215543,7 @@ mod cvtsi2sd_r32_memory_profile_tests {
         ac.gpr[Register::Rax as usize] = 0x1000;
         ac.sse = Some(SseState {
             xmm: [[0x44; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0,
         });
         let before = ac.clone();
@@ -212616,6 +215569,7 @@ mod cvtsi2sd_r32_memory_profile_tests {
             invalid.gpr[Register::Rax as usize] = address;
             invalid.sse = Some(SseState {
                 xmm: [[0x77; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0,
             });
             let before = invalid.clone();
@@ -212648,6 +215602,7 @@ mod cvtsi2sd_r32_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x44; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0,
         });
         let before = state.clone();
@@ -212713,7 +215668,11 @@ mod cvtss2sd_memory_profile_tests {
                     state.rflags = 2;
                     let mut xmm = [[0x5a; 16]; 16];
                     xmm[0] = [0xa5; 16];
-                    state.sse = Some(SseState { xmm, mxcsr: 0x180 });
+                    state.sse = Some(SseState {
+                        xmm,
+                        ymm_hi: [[0; 16]; 16],
+                        mxcsr: 0x180,
+                    });
                     state.x87 = Some(X87State {
                         status_word: 0x80ff,
                         tag_word: 0xa55a,
@@ -212794,6 +215753,7 @@ mod cvtss2sd_memory_profile_tests {
             state.rip = 0x9000;
             state.sse = Some(SseState {
                 xmm: [[0x77; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x180,
             });
             let before = state.clone();
@@ -212848,6 +215808,7 @@ mod cvtss2sd_memory_profile_tests {
         ac_state.rflags = (1 << 18) | 2;
         ac_state.sse = Some(SseState {
             xmm: [[0x66; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x180,
         });
         let ac_before = ac_state.clone();
@@ -212877,6 +215838,7 @@ mod cvtss2sd_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x44; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x180,
             });
             let before = state.clone();
@@ -212937,6 +215899,7 @@ mod cvtss2sd_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x44; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x180,
         });
         let before = state.clone();
@@ -212997,6 +215960,7 @@ mod cvtsd2ss_memory_profile_tests {
         xmm[0] = [0xa5; 16];
         state.sse = Some(SseState {
             xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1d80 | (rc << 13) | if ftz { 1 << 15 } else { 0 },
         });
         state.x87 = Some(X87State {
@@ -213122,6 +216086,7 @@ mod cvtsd2ss_memory_profile_tests {
             blocked.rflags = (1 << 18) | 2;
             blocked.sse = Some(SseState {
                 xmm: [[0x44; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1d80,
             });
             let before = blocked.clone();
@@ -213237,6 +216202,7 @@ mod cvtsd2ss_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x39; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1d80,
             });
             let before = state.clone();
@@ -213269,6 +216235,7 @@ mod cvtsd2ss_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x77; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1d80,
         });
         let before = state.clone();
@@ -213322,6 +216289,7 @@ mod cvtpd2ps_m128_memory_profile_tests {
         s.rflags = 2 | if ac { 1 << 18 } else { 0 };
         s.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         s.x87 = Some(X87State {
@@ -213597,6 +216565,7 @@ mod cvtsi2ss_r32_memory_profile_tests {
                         let old_mxcsr = 0x1000 | (rc << 13) | (u32::from(old_pe) << 5);
                         state.sse = Some(SseState {
                             xmm,
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: old_mxcsr,
                         });
                         state.x87 = Some(X87State {
@@ -213683,6 +216652,7 @@ mod cvtsi2ss_r32_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x44; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1000,
             });
             let before = state.clone();
@@ -213737,6 +216707,7 @@ mod cvtsi2ss_r32_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x44; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -213762,6 +216733,7 @@ mod cvtsi2ss_r32_memory_profile_tests {
         ac.gpr[Register::Rax as usize] = 0x1000;
         ac.sse = Some(SseState {
             xmm: [[0x44; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1000,
         });
         let before = ac.clone();
@@ -213787,6 +216759,7 @@ mod cvtsi2ss_r32_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x33; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1000,
             });
             let before = state.clone();
@@ -213819,6 +216792,7 @@ mod cvtsi2ss_r32_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x44; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1000,
         });
         let before = state.clone();
@@ -213914,6 +216888,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                         let old_mxcsr = 0x1000 | (rc << 13) | (u32::from(old_pe) << 5);
                         state.sse = Some(SseState {
                             xmm,
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: old_mxcsr,
                         });
                         state.x87 = Some(X87State {
@@ -214000,6 +216975,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x44; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1000,
             });
             let before = state.clone();
@@ -214098,6 +217074,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             invalid_controls.gpr[Register::Rax as usize] = 0x1000;
             invalid_controls.sse = Some(SseState {
                 xmm: [[0x44; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = invalid_controls.clone();
@@ -214124,6 +217101,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         ac.gpr[Register::Rax as usize] = 0x1000;
         ac.sse = Some(SseState {
             xmm: [[0x44; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1000,
         });
         let before = ac.clone();
@@ -214149,6 +217127,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x33; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1000,
             });
             let before = state.clone();
@@ -214181,6 +217160,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         read_failure.gpr[Register::Rax as usize] = 0x1000;
         read_failure.sse = Some(SseState {
             xmm: [[0x44; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1000,
         });
         let before = read_failure.clone();
@@ -214253,6 +217233,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                                 let original_xmm = [xmm0; 16];
                                 state.sse = Some(SseState {
                                     xmm: original_xmm,
+                                    ymm_hi: [[0; 16]; 16],
                                     mxcsr: 0x0180 | old | (rc << 13) | (u32::from(ftz) << 15),
                                 });
                                 state.x87 = Some(X87State::fixture_seed());
@@ -214335,6 +217316,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 xmm0[..8].copy_from_slice(&lhs.to_le_bytes());
                 state.sse = Some(SseState {
                     xmm: [xmm0; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x0180,
                 });
                 let mut memory = Memory::at(&code, 0xb100);
@@ -214391,6 +217373,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x77; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0180,
             });
             let before = state.clone();
@@ -214458,6 +217441,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x77; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0180,
             });
             let before = state.clone();
@@ -214505,6 +217489,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             if !omit_sse {
                 state.sse = Some(SseState {
                     xmm: [[0x77; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr,
                 });
             }
@@ -214533,6 +217518,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         truncated.gpr[Register::Rax as usize] = 0x2000;
         truncated.sse = Some(SseState {
             xmm: [[0x77; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0180,
         });
         let before = truncated.clone();
@@ -214569,6 +217555,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         xmm0[..8].copy_from_slice(&0x7ff0_1234_5678_9abcu64.to_le_bytes());
         state.sse = Some(SseState {
             xmm: [xmm0; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0180,
         });
         let before = state.clone();
@@ -214597,6 +217584,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x55; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0180,
             });
             let before = state.clone();
@@ -214699,6 +217687,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: lhs,
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80 | (rc << 13) | old,
                     });
                     let before = state.clone();
@@ -214766,6 +217755,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -214818,6 +217808,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = if ac { 1 << 18 } else { 0 };
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -214852,6 +217843,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -214900,6 +217892,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         truncated_state.rip = 0x3000;
         truncated_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let truncated_before = truncated_state.clone();
@@ -214937,6 +217930,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         failed_state.gpr[Register::Rax as usize] = failed_memory.data_base;
         failed_state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = failed_state.clone();
@@ -214981,6 +217975,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.x87 = Some(X87State::fixture_seed());
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1e00,
         });
         state.sse.as_mut().unwrap().xmm[0][..8]
@@ -215029,6 +218024,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             bad_state.rflags = if ac { 1 << 18 } else { 0 };
             bad_state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             bad_state.sse.as_mut().unwrap().xmm[0][..8]
@@ -215078,6 +218074,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             gated_state.gpr[Register::Rax as usize] = gated_memory.data_base;
             gated_state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = gated_state.clone();
@@ -215119,6 +218116,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         wrong_form_state.rip = 0x5080;
         wrong_form_state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1e00,
         });
         let wrong_form_result = run_with_maxpd_memory_unmasked_rax_controls(
@@ -215155,6 +218153,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             invalid_state.gpr[Register::Rax as usize] = invalid_memory.data_base;
             invalid_state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = invalid_state.clone();
@@ -215200,6 +218199,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         truncated_state.rip = 0x50b0;
         truncated_state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1e00,
         });
         let truncated_before = truncated_state.clone();
@@ -215258,6 +218258,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         misaligned_state.gpr[Register::Rax as usize] = misaligned.data_base + 8;
         misaligned_state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1e00,
         });
         let misaligned_result = run_with_maxpd_memory_unmasked_rax_controls(
@@ -215356,6 +218357,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm: lhs,
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80 | (rc << 13) | old,
                     });
                     let before = state.clone();
@@ -215465,6 +218467,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                         state.rflags = crate::DF | 2;
                         state.sse = Some(SseState {
                             xmm: initial,
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr: old_mxcsr,
                         });
                         let before = state.clone();
@@ -215557,7 +218560,11 @@ mod cvtsi2ss_r64_memory_profile_tests {
                     state.rip = 0x3000;
                     state.gpr[Register::Rax as usize] = memory.data_base;
                     state.rflags = if ac { 1 << 18 } else { 0 };
-                    state.sse = Some(SseState { xmm, mxcsr });
+                    state.sse = Some(SseState {
+                        xmm,
+                        ymm_hi: [[0; 16]; 16],
+                        mxcsr,
+                    });
                     let before = state.clone();
                     let result = run_with_minpd_memory_unmasked_rax_controls(
                         &mut state,
@@ -215616,6 +218623,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f00,
             });
             let before = state.clone();
@@ -215655,6 +218663,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -215696,6 +218705,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = if ac { 1 << 18 } else { 0 };
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f00,
             });
             let before = state.clone();
@@ -215732,6 +218742,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -215781,6 +218792,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -215834,6 +218846,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = if ac { 1 << 18 } else { 0 };
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -215868,6 +218881,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -215916,6 +218930,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         truncated_state.rip = 0x3000;
         truncated_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let truncated_before = truncated_state.clone();
@@ -215953,6 +218968,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         failed_state.gpr[Register::Rax as usize] = failed_memory.data_base;
         failed_state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = failed_state.clone();
@@ -216030,6 +219046,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.x87 = Some(X87State::fixture_seed());
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 | (rc << 13) | old,
                 });
                 let before = state.clone();
@@ -216106,7 +219123,11 @@ mod cvtsi2ss_r64_memory_profile_tests {
                                     state.gpr[Register::Rax as usize] = memory.data_base;
                                     state.rflags = crate::DF | 2 | (1 << 18);
                                     state.x87 = Some(X87State::fixture_seed());
-                                    state.sse = Some(SseState { xmm, mxcsr });
+                                    state.sse = Some(SseState {
+                                        xmm,
+                                        ymm_hi: [[0; 16]; 16],
+                                        mxcsr,
+                                    });
                                     let before = state.clone();
                                     let result = run_with_minps_memory_unmasked_rax_controls(
                                         &mut state,
@@ -216235,6 +219256,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.rflags = if sticky & 1 == 0 { 0 } else { 1 << 18 };
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1e00 | (rc << 13) | sticky,
                 });
                 let before = state.clone();
@@ -216305,6 +219327,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -216344,6 +219367,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.rflags = if ac { 1 << 18 } else { 0 };
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1e00,
                 });
                 let before = state.clone();
@@ -216381,6 +219405,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1e00,
         });
         let before = state.clone();
@@ -216423,6 +219448,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = 1 << 18;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 | (rc << 13),
             });
             let result = run_with_sqrtps_memory_rax_controls(
@@ -216497,6 +219523,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                     state.gpr[Register::Rax as usize] = memory.data_base + 1;
                     state.sse = Some(SseState {
                         xmm,
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80 | (rc << 13) | sticky,
                     });
                     let old_mxcsr = state.sse.as_ref().unwrap().mxcsr;
@@ -216574,6 +219601,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -216608,6 +219636,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = u64::MAX;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -216637,6 +219666,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         failed_state.gpr[Register::Rax as usize] = failed_memory.data_base + 1;
         failed_state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = failed_state.clone();
@@ -216703,6 +219733,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = memory.data_base;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 | (rc << 13) | sticky as u32,
                 });
                 let old_mxcsr = state.sse.as_ref().unwrap().mxcsr;
@@ -216793,6 +219824,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -216830,6 +219862,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             };
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -216863,6 +219896,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -216888,6 +219922,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base + 32;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -216953,6 +219988,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = memory.data_base;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 | (rc << 13) | sticky as u32,
                 });
                 let old_mxcsr = state.sse.as_ref().unwrap().mxcsr;
@@ -217069,6 +220105,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -217162,6 +220199,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -217200,6 +220238,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             };
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -217233,6 +220272,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -217258,6 +220298,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base + 32;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -217289,6 +220330,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -217337,7 +220379,11 @@ mod cvtsi2ss_r64_memory_profile_tests {
         let mut state = LongModeState::default();
         state.rip = 0x2700;
         state.gpr[Register::Rax as usize] = memory.data_base;
-        state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         let result = run_with_mulps_register_controls(
             &mut state,
             &mut memory,
@@ -217428,6 +220474,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             gated_state.gpr[Register::Rax as usize] = gated_memory.data_base;
             gated_state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = gated_state.clone();
@@ -217461,6 +220508,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         failed_state.gpr[Register::Rax as usize] = failed_memory.data_base;
         failed_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = failed_state.clone();
@@ -217513,7 +220561,11 @@ mod cvtsi2ss_r64_memory_profile_tests {
         let mut state = LongModeState::default();
         state.rip = 0x2700;
         state.gpr[Register::Rax as usize] = memory.data_base;
-        state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         let result = run_with_subps_register_controls(
             &mut state,
             &mut memory,
@@ -217564,6 +220616,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         gate_state.gpr[Register::Rax as usize] = gate_memory.data_base;
         gate_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let gate_result = run_with_subps_register_controls(
@@ -217593,6 +220646,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         truncated_state.gpr[Register::Rax as usize] = truncated_memory.data_base;
         truncated_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let truncated_result = run_with_subps_register_controls(
@@ -217623,6 +220677,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -217653,6 +220708,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -217685,6 +220741,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         upper_state.gpr[Register::Rax as usize] = upper_address;
         upper_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let upper_before = upper_state.clone();
@@ -217713,6 +220770,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -217761,6 +220819,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.rflags = 1 << 18;
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 | (rc << 13) | old_sticky,
                 });
                 let result = run_with_addpd_memory_rax_controls(
@@ -217812,7 +220871,11 @@ mod cvtsi2ss_r64_memory_profile_tests {
         let mut state = LongModeState::default();
         state.rip = 0x27f8;
         state.gpr[Register::Rax as usize] = memory.data_base;
-        state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         let result = run_with_addpd_memory_rax_controls(
             &mut state,
             &mut memory,
@@ -217882,6 +220945,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -217912,6 +220976,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = truncated.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let result = run_with_addpd_memory_rax_controls(
@@ -217943,6 +221008,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -217971,6 +221037,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = 1 << 18;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -218005,6 +221072,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -218059,6 +221127,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = rax;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.sse.as_mut().unwrap().xmm[0][..8]
@@ -218303,7 +221372,11 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.rip = 0x2ef0;
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.rflags = 1 << 18;
-        state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
         let result = run_with_subpd_memory_rax_controls(
             &mut state,
             &mut memory,
@@ -218334,6 +221407,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         generic_state.gpr[Register::Rax as usize] = generic.data_base;
         generic_state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let generic_result = run(
@@ -218396,6 +221470,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -218425,6 +221500,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = truncated.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let result = run_with_subpd_memory_rax_controls(
@@ -218456,6 +221532,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -218483,6 +221560,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = 1 << 18;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -218517,6 +221595,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -218565,6 +221644,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.rflags = 1 << 18;
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 | (rc << 13) | old_sticky,
                 });
                 let result = run_with_addps_register_controls(
@@ -218616,6 +221696,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -218676,6 +221757,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -218702,6 +221784,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = truncated.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let result = run_with_addps_register_controls(
@@ -218733,6 +221816,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = u64::from(ac) << 18;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -218767,6 +221851,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -218816,6 +221901,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base + 1;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             state.sse.as_mut().unwrap().xmm[0][8..]
@@ -218881,6 +221967,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         ac_state.rflags |= 1 << 18;
         ac_state.sse = Some(SseState {
             xmm: [[0x33; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let ac_before = ac_state.clone();
@@ -218909,6 +221996,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = failed.data_base + 1;
         state.sse = Some(SseState {
             xmm: [[0x6c; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -218988,6 +222076,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base + 1;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -219024,6 +222113,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base + 1;
             state.sse = Some(SseState {
                 xmm: [[0x3c; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -219068,6 +222158,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base + 1;
             state.sse = Some(SseState {
                 xmm: [[0x96; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let result = run_with_sqrtsd_memory_rax_unmasked_controls(
@@ -219111,6 +222202,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base + 1;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80 | (1 << 13) | 0x15,
         });
         state.sse.as_mut().unwrap().xmm[0][8..]
@@ -219210,6 +222302,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 s.gpr[Register::Rax as usize] = m.data_base + 1;
                 s.sse = Some(SseState {
                     xmm: [[0x44; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = s.clone();
@@ -219256,6 +222349,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         ac_state.rflags |= 1 << 18;
         ac_state.sse = Some(SseState {
             xmm: [[0x33; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = ac_state.clone();
@@ -219281,6 +222375,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             s.gpr[Register::Rax as usize] = address;
             s.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = s.clone();
@@ -219312,6 +222407,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         high_edge_state.gpr[Register::Rax as usize] = u64::MAX - 7;
         high_edge_state.sse = Some(SseState {
             xmm: [[0x72; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let high_edge_result = run_with_sqrtsd_memory_rax_controls(
@@ -219338,6 +222434,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         s.gpr[Register::Rax as usize] = failed.data_base + 1;
         s.sse = Some(SseState {
             xmm: [[0x6c; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = s.clone();
@@ -219386,6 +222483,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -219435,6 +222533,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = if ac { 1 << 18 } else { 0 };
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -219469,6 +222568,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let result = run_with_sqrtpd_memory_rax_controls(
@@ -219511,6 +222611,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = u64::MAX - 15;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -219569,6 +222670,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -219614,6 +222716,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = truncated.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -219648,6 +222751,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80 & !(1 << 7) & !(1 << 8),
         });
         let before = state.clone();
@@ -219688,6 +222792,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80 & !(1 << 12),
         });
         let before = state.clone();
@@ -219722,6 +222827,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = if ac { 1 << 18 } else { 0 };
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -219755,6 +222861,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = source;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -219791,6 +222898,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -219826,6 +222934,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let result = run_with_sqrtpd_memory_rax_unmasked_controls(
@@ -219896,6 +223005,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -219935,6 +223045,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.rflags = if ac { 1 << 18 } else { 0 };
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -219971,6 +223082,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -219996,6 +223108,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.rip = 0x4000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -220048,6 +223161,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -220115,6 +223229,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -220154,6 +223269,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.rflags = if ac { 1 << 18 } else { 0 };
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -220190,6 +223306,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -220215,6 +223332,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.rip = 0x4000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -220266,6 +223384,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -220302,6 +223421,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0,
             });
             let before = state.clone();
@@ -220350,6 +223470,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let result = run_with_sqrtps_memory_rax_unmasked_controls(
@@ -220427,6 +223548,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                     state.gpr[Register::Rax as usize] = memory.data_base;
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: (0x1f80 & !(1 << 7) & !(1 << 8) & !(1 << 12))
                             | (u32::from(im) << 7)
                             | (u32::from(dm) << 8)
@@ -220491,6 +223613,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = memory.data_base;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 | (rc << 13) | sticky,
                 });
                 let result = run_with_sqrtps_memory_rax_unmasked_controls(
@@ -220553,6 +223676,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                         state.gpr[Register::Rax as usize] = memory.data_base;
                         state.sse = Some(SseState {
                             xmm: [[0xa5; 16]; 16],
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr,
                         });
                         let before = state.clone();
@@ -220659,6 +223783,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = memory.data_base;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -220697,6 +223822,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.rflags = u64::from(ac) << 18;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -220739,6 +223865,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.rip = 0xd000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -220774,6 +223901,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -220885,6 +224013,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                     state.x87 = Some(X87State::fixture_seed());
                     state.sse = Some(SseState {
                         xmm,
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80 | (rc << 13) | old,
                     });
                     let before = state.clone();
@@ -220936,6 +224065,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rip = 0x6000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -220991,6 +224121,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = u64::from(ac) << 18;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -221024,6 +224155,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -221049,6 +224181,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         truncated_state.rip = 0x6000;
         truncated_state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let truncated_before = truncated_state.clone();
@@ -221107,6 +224240,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         ac_state.rflags = 2 | (1 << 18);
         ac_state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let ac_result = run_with_maxps_memory_rax_controls(
@@ -221136,6 +224270,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -221163,7 +224298,11 @@ mod cvtsi2ss_r64_memory_profile_tests {
         let mut xmm = [[0xa5; 16]; 16];
         xmm[0][8..12].copy_from_slice(&1u32.to_le_bytes());
         xmm[0][12..16].copy_from_slice(&0x7fc0_0001u32.to_le_bytes());
-        state.sse = Some(SseState { xmm, mxcsr: 0x1e00 });
+        state.sse = Some(SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1e00,
+        });
         let before = state.clone();
         let result = run_with_maxps_memory_unmasked_rax_controls(
             &mut state,
@@ -221223,6 +224362,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -221251,6 +224391,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1e00,
         });
         let before = state.clone();
@@ -221284,6 +224425,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = if ac { 2 | (1 << 18) } else { 2 };
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1e00,
             });
             let before = state.clone();
@@ -221326,6 +224468,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1e00,
         });
         let before = state.clone();
@@ -221385,6 +224528,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                     state.gpr[Register::Rax as usize] = 0x2000;
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr,
                     });
                     let high = [
@@ -221518,6 +224662,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rip = 0x5300;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -221551,6 +224696,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         ac.gpr[Register::Rax as usize] = u64::MAX;
         ac.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = ac.clone();
@@ -221567,6 +224713,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         unaligned.gpr[Register::Rax as usize] = 0x2001;
         unaligned.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut unaligned_memory = Memory::at(&code, 0x5300);
@@ -221583,6 +224730,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         unconfigured.gpr[Register::Rax as usize] = 0x2000;
         unconfigured.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut unconfigured_memory = Memory::at(&code, 0x5300);
@@ -221612,6 +224760,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -221633,6 +224782,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -221668,6 +224818,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2400;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             state.sse.as_mut().unwrap().xmm[0][..4].copy_from_slice(&lhs.to_le_bytes());
@@ -221820,6 +224971,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x2400;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -221842,6 +224994,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2400;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -221874,6 +225027,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         truncated_state.gpr[Register::Rax as usize] = u64::MAX;
         truncated_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = truncated_state.clone();
@@ -221920,6 +225074,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = u64::MAX;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -221938,6 +225093,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         ac_state.gpr[Register::Rax as usize] = u64::MAX;
         ac_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = ac_state.clone();
@@ -221954,6 +225110,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         span_state.gpr[Register::Rax as usize] = u64::MAX;
         span_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut span_memory = Memory::at(&code, 0x5500);
@@ -221972,6 +225129,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         unaligned_state.gpr[Register::Rax as usize] = 0x2401;
         unaligned_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut unaligned_memory = Memory::at(&code, 0x5500);
@@ -221993,6 +225151,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         failed_state.gpr[Register::Rax as usize] = 0x2400;
         failed_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = failed_state.clone();
@@ -222070,6 +225229,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rip = 0x5300;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -222103,6 +225263,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -222122,6 +225283,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         ac.gpr[Register::Rax as usize] = u64::MAX;
         ac.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = ac.clone();
@@ -222138,6 +225300,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         unaligned.gpr[Register::Rax as usize] = 0x2001;
         unaligned.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut unaligned_memory = Memory::at(&code, 0x5300);
@@ -222154,6 +225317,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         unconfigured.gpr[Register::Rax as usize] = 0x2000;
         unconfigured.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut unconfigured_memory = Memory::at(&code, 0x5300);
@@ -222183,6 +225347,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -222204,6 +225369,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -222282,6 +225448,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x2000;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -222321,6 +225488,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         pe.gpr[Register::Rax as usize] = 0x2000;
         pe.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0f80,
         });
         pe.sse.as_mut().unwrap().xmm[0][..4].copy_from_slice(&0x3f80_0000u32.to_le_bytes());
@@ -222347,6 +225515,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         success.gpr[Register::Rax as usize] = 0x2001;
         success.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         success.sse.as_mut().unwrap().xmm[0][..4].copy_from_slice(&2.0f32.to_bits().to_le_bytes());
@@ -222372,6 +225541,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         failed.gpr[Register::Rax as usize] = 0x2000;
         failed.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = failed.clone();
@@ -222393,6 +225563,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         noncanonical.gpr[Register::Rax as usize] = u64::MAX - 1;
         noncanonical.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = noncanonical.clone();
@@ -222440,6 +225611,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2001;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0][..4].copy_from_slice(&2.0f32.to_bits().to_le_bytes());
@@ -222469,6 +225641,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         rollback.gpr[Register::Rax as usize] = 0x2000;
         rollback.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = rollback.clone();
@@ -222520,6 +225693,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             gated.gpr[Register::Rax as usize] = 0x2000;
             gated.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = gated.clone();
@@ -222543,6 +225717,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             invalid_mxcsr.gpr[Register::Rax as usize] = 0x2000;
             invalid_mxcsr.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = invalid_mxcsr.clone();
@@ -222564,6 +225739,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         truncated_state.gpr[Register::Rax as usize] = 0x2000;
         truncated_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = truncated_state.clone();
@@ -222593,6 +225769,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         ac.gpr[Register::Rax as usize] = 0x0000_8000_0000_0000;
         ac.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = ac.clone();
@@ -222610,6 +225787,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             invalid.gpr[Register::Rax as usize] = address;
             invalid.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = invalid.clone();
@@ -222630,6 +225808,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         unconfigured.rip = 0x5300;
         unconfigured.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&code, 0x5300);
@@ -222680,6 +225859,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         base.gpr[Register::Rax as usize] = 0x2001;
         base.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         base.sse.as_mut().unwrap().xmm[0][..4].copy_from_slice(&2.0f32.to_bits().to_le_bytes());
@@ -223007,6 +226187,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2001;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0][..8].copy_from_slice(&2.0f64.to_bits().to_le_bytes());
@@ -223035,6 +226216,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         rollback.gpr[Register::Rax as usize] = 0x2000;
         rollback.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = rollback.clone();
@@ -223086,6 +226268,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             gated.gpr[Register::Rax as usize] = 0x2000;
             gated.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = gated.clone();
@@ -223109,6 +226292,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             invalid_mxcsr.gpr[Register::Rax as usize] = 0x2000;
             invalid_mxcsr.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = invalid_mxcsr.clone();
@@ -223130,6 +226314,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         truncated_state.gpr[Register::Rax as usize] = 0x2000;
         truncated_state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = truncated_state.clone();
@@ -223159,6 +226344,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         ac.gpr[Register::Rax as usize] = 0x0000_8000_0000_0000;
         ac.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = ac.clone();
@@ -223176,6 +226362,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             invalid.gpr[Register::Rax as usize] = address;
             invalid.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = invalid.clone();
@@ -223196,6 +226383,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         unconfigured.rip = 0x5300;
         unconfigured.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let mut memory = Memory::at(&code, 0x5300);
@@ -223244,6 +226432,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2001;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0][..8].copy_from_slice(&2.0f64.to_bits().to_le_bytes());
@@ -223272,6 +226461,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         rollback.gpr[Register::Rax as usize] = 0x2000;
         rollback.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = rollback.clone();
@@ -223294,6 +226484,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         ac.gpr[Register::Rax as usize] = u64::MAX;
         ac.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = ac.clone();
@@ -223344,6 +226535,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             cpl_state.gpr[Register::Rax as usize] = 0x2000;
             cpl_state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             cpl_state.sse.as_mut().unwrap().xmm[0][..8]
@@ -223375,6 +226567,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2001;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80 & !(1 << 9), // ZM=0
         });
         state.sse.as_mut().unwrap().xmm[0][..8].copy_from_slice(&1.0f64.to_bits().to_le_bytes());
@@ -223530,6 +226723,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = u64::MAX;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -223552,6 +226746,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = u64::MAX;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -223569,6 +226764,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         span.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fffd;
         span.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = span.clone();
@@ -223620,6 +226816,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                     state.gpr[Register::Rax as usize] = 0x2001;
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr,
                     });
                     let high = [0xde, 0xad, 0xbe, 0xef, 0x78, 0x56, 0x34, 0x12];
@@ -223775,6 +226972,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rip = 0x5300;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -223797,6 +226995,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -223821,6 +227020,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = u64::from(ac) << 18;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -223852,6 +227052,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -223879,6 +227080,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -223940,6 +227142,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                     state.gpr[Register::Rax as usize] = 0x2000;
                     state.sse = Some(SseState {
                         xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr,
                     });
                     let high = [0xde, 0xad, 0xbe, 0xef, 0x78, 0x56, 0x34, 0x12];
@@ -224031,6 +227234,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -224115,6 +227319,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rip = 0x5300;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -224144,6 +227349,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = u64::from(ac) << 18;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -224179,6 +227385,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -224207,6 +227414,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2001;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             state.sse.as_mut().unwrap().xmm[0][..8].copy_from_slice(&lhs.to_le_bytes());
@@ -224378,6 +227586,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rip = 0x5700;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -224407,6 +227616,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -224425,6 +227635,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.rflags = 1 << 18;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -224451,6 +227662,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2001;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -224478,6 +227690,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -224500,6 +227713,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2001;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -224582,6 +227796,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -224623,6 +227838,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = memory.data_base;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -224660,6 +227876,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = noncanonical_fetch.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -224690,6 +227907,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = truncated.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -224715,6 +227933,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = fetch_error.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -224736,6 +227955,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = wrong_form.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -224757,6 +227977,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = register_form.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -224771,6 +227992,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -224787,6 +228009,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = u64::from(ac) << 18;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -224809,6 +228032,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -224838,6 +228062,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -224910,6 +228135,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -224951,6 +228177,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = memory.data_base;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -224988,6 +228215,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = noncanonical_fetch.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -225018,6 +228246,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = truncated.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -225043,6 +228272,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = fetch_error.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -225064,6 +228294,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = wrong_form.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -225085,6 +228316,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = register_form.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -225099,6 +228331,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -225119,6 +228352,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = u64::from(ac) << 18;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -225141,6 +228375,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -225170,6 +228405,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -225242,6 +228478,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -225283,6 +228520,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = memory.data_base;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -225320,6 +228558,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = noncanonical_fetch.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -225350,6 +228589,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = truncated.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -225375,6 +228615,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = fetch_error.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -225396,6 +228637,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = wrong_form.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -225417,6 +228659,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = register_form.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -225431,6 +228674,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -225451,6 +228695,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = u64::from(ac) << 18;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -225473,6 +228718,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -225502,6 +228748,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -225537,7 +228784,11 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 xmm[0][lane * 4..lane * 4 + 4].copy_from_slice(&raw.to_le_bytes());
             }
             let original_xmm = xmm[0];
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let result = run_with_divps_memory_rax_unmasked_controls(
                 &mut state,
                 &mut memory,
@@ -225777,6 +229028,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             for (lane, raw) in lhs.into_iter().enumerate() {
@@ -226094,6 +229346,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2001;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0c00,
             });
             state.sse.as_mut().unwrap().xmm[0][..4]
@@ -226337,6 +229590,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2001;
         state.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0][..4].copy_from_slice(&1.0f32.to_bits().to_le_bytes());
@@ -226363,6 +229617,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2001;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -226439,6 +229694,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -226461,6 +229717,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         truncated.gpr[Register::Rax as usize] = 0x2000;
         truncated.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = truncated.clone();
@@ -226497,6 +229754,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = if ac { 1 << 18 } else { 0 };
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -226524,6 +229782,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -226565,6 +229824,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = memory.data_base;
                 state.sse = Some(SseState {
                     xmm,
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80 | (rc << 13) | old_sticky,
                 });
                 let result = run_with_mulpd_memory_rax_controls(
@@ -226611,7 +229871,11 @@ mod cvtsi2ss_r64_memory_profile_tests {
             let mut state = LongModeState::default();
             state.rip = 0x2c10;
             state.gpr[Register::Rax as usize] = memory.data_base;
-            state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x1f80,
+            });
             let result = run_with_mulpd_memory_rax_controls(
                 &mut state,
                 &mut memory,
@@ -226678,6 +229942,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -226706,6 +229971,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -226733,6 +229999,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -226766,6 +230033,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -226860,7 +230128,11 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rip = 0x2e00 + (index as u64) * 8;
             let rip = state.rip;
             state.gpr[Register::Rax as usize] = memory.data_base;
-            state.sse = Some(SseState { xmm, mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let before = state.clone();
             let result = run_with_mulpd_memory_rax_unmasked_controls(
                 &mut state,
@@ -226966,6 +230238,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0c00,
             });
             let before = state.clone();
@@ -226996,6 +230269,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -227031,6 +230305,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0c00,
             });
             let result = run_with_mulpd_memory_rax_unmasked_controls(
@@ -227058,6 +230333,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         truncated.gpr[Register::Rax as usize] = 0x2000;
         truncated.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0c00,
         });
         let before = truncated.clone();
@@ -227099,6 +230375,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             }
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x0c00,
             });
             let before = state.clone();
@@ -227136,6 +230413,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0c00,
         });
         let before = state.clone();
@@ -227176,6 +230454,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x4a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f00,
             });
             let before = state.clone();
@@ -227231,6 +230510,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0xa5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -227258,6 +230538,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.rflags |= 1 << 18;
         state.sse = Some(SseState {
             xmm: [[0x6b; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -227282,6 +230563,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fff9;
         state.sse = Some(SseState {
             xmm: [[0x3c; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -227313,6 +230595,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x2000;
         state.sse = Some(SseState {
             xmm: [[0x7d; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -227346,6 +230629,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x2000;
             state.sse = Some(SseState {
                 xmm: [[0x91; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80 & !(1 << 7),
             });
             state.sse.as_mut().unwrap().xmm[0][..8]
@@ -227409,6 +230693,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1001;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.sse.as_mut().unwrap().xmm[0][..8]
@@ -227462,6 +230747,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = u64::MAX;
             state.sse = Some(SseState {
                 xmm: [[0x33; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -227480,6 +230766,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.rflags |= 1 << 18;
         state.sse = Some(SseState {
             xmm: [[0x44; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -227497,6 +230784,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fff9;
         state.sse = Some(SseState {
             xmm: [[0x55; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -227521,6 +230809,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x66; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -227546,6 +230835,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -227585,6 +230875,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1001;
             state.sse = Some(SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             state.sse.as_mut().unwrap().xmm[0][..8].copy_from_slice(&lhs.to_le_bytes());
@@ -227728,6 +231019,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -227769,6 +231061,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = memory.data_base;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let before = state.clone();
@@ -227806,6 +231099,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = noncanonical_fetch.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -227836,6 +231130,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = truncated.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -227861,6 +231156,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = fetch_error.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -227882,6 +231178,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = wrong_form.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = state.clone();
@@ -227904,6 +231201,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = memory.data_base;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr,
             });
             let before = state.clone();
@@ -227920,6 +231218,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.rflags = u64::from(ac) << 18;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -227942,6 +231241,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -227971,6 +231271,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = memory.data_base;
         state.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -228011,6 +231312,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1001;
                 state.sse = Some(SseState {
                     xmm: [[0x5a; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr,
                 });
                 let before = state.clone();
@@ -228125,6 +231427,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = u64::MAX;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -228162,6 +231465,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         span_fault.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fffe;
         span_fault.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = span_fault.clone();
@@ -228193,6 +231497,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         failed_read.gpr[Register::Rax as usize] = 0x1000;
         failed_read.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = failed_read.clone();
@@ -228251,6 +231556,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                                 state.gpr[Register::Rax as usize] = 0x1000;
                                 state.sse = Some(SseState {
                                     xmm: [[0x5a; 16]; 16],
+                                    ymm_hi: [[0; 16]; 16],
                                     mxcsr: old_mxcsr,
                                 });
                                 let before = state.clone();
@@ -228378,6 +231684,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let mut memory = Memory::at(&code, state.rip);
@@ -228407,6 +231714,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f00,
                 });
                 let before = state.clone();
@@ -228452,6 +231760,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                     state.gpr[Register::Rax as usize] = 0x1000 + offset;
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80,
                     });
                     let before = state.clone();
@@ -228496,6 +231805,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         gated.gpr[Register::Rax as usize] = 0x1001;
         gated.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = gated.clone();
@@ -228608,6 +231918,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = rax;
             state.sse = Some(SseState {
                 xmm: [[0x6c; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state
@@ -228692,6 +232003,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x4d; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -228749,6 +232061,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                                 state.gpr[Register::Rax as usize] = 0x1000;
                                 state.sse = Some(SseState {
                                     xmm: [[0x5a; 16]; 16],
+                                    ymm_hi: [[0; 16]; 16],
                                     mxcsr: old_mxcsr,
                                 });
                                 let before = state.clone();
@@ -228856,6 +232169,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let mut memory = Memory::at(&code, state.rip);
@@ -228885,6 +232199,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.gpr[Register::Rax as usize] = 0x1000;
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f00,
                 });
                 let before = state.clone();
@@ -228930,6 +232245,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                     state.gpr[Register::Rax as usize] = 0x1000 + offset;
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80,
                     });
                     let before = state.clone();
@@ -228974,6 +232290,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         gated.gpr[Register::Rax as usize] = 0x1001;
         gated.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         let before = gated.clone();
@@ -229086,6 +232403,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = rax;
             state.sse = Some(SseState {
                 xmm: [[0x6c; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state
@@ -229170,6 +232488,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x4d; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -229219,6 +232538,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.rflags = 2 | (u64::from(ac) << 18);
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let mut memory = Memory::at(&code, state.rip);
@@ -229247,6 +232567,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 event.rflags = 2 | (u64::from(ac) << 18);
                 event.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f00,
                 });
                 let event_before = event.clone();
@@ -229289,6 +232610,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                     state.rflags = 2 | (u64::from(ac) << 18);
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80,
                     });
                     let before = state.clone();
@@ -229329,6 +232651,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         pe_event.gpr[Register::Rax as usize] = 0x1000;
         pe_event.sse = Some(SseState {
             xmm: [[0x6b; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0f80, // IM set, PM clear
         });
         let pe_before = pe_event.clone();
@@ -229363,6 +232686,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         gated.gpr[Register::Rax as usize] = 0x1001;
         gated.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let gate_before = gated.clone();
@@ -229449,6 +232773,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -229492,6 +232817,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -229520,6 +232846,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -229556,6 +232883,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -229582,6 +232910,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         failed.gpr[Register::Rax as usize] = 0x1000;
         failed.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = failed.clone();
@@ -229632,6 +232961,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 state.rflags = 2 | (u64::from(ac) << 18);
                 state.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 });
                 let mut memory = Memory::at(&code, state.rip);
@@ -229660,6 +232990,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                 event.rflags = 2 | (u64::from(ac) << 18);
                 event.sse = Some(SseState {
                     xmm: [[0xa5; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f00,
                 });
                 let event_before = event.clone();
@@ -229702,6 +233033,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
                     state.rflags = 2 | (u64::from(ac) << 18);
                     state.sse = Some(SseState {
                         xmm: [[0xa5; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
                         mxcsr: 0x1f80,
                     });
                     let before = state.clone();
@@ -229742,6 +233074,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         pe_event.gpr[Register::Rax as usize] = 0x1000;
         pe_event.sse = Some(SseState {
             xmm: [[0x6b; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0f80, // IM set, PM clear
         });
         let pe_before = pe_event.clone();
@@ -229776,6 +233109,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         gated.gpr[Register::Rax as usize] = 0x1001;
         gated.sse = Some(SseState {
             xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let gate_before = gated.clone();
@@ -229862,6 +233196,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -229905,6 +233240,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let mut memory = Memory::at(&code, state.rip);
@@ -229933,6 +233269,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = address;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -229969,6 +233306,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
             state.gpr[Register::Rax as usize] = 0x1000;
             state.sse = Some(SseState {
                 xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             let before = state.clone();
@@ -229995,6 +233333,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         failed.gpr[Register::Rax as usize] = 0x1000;
         failed.sse = Some(SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = failed.clone();
@@ -230028,6 +233367,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x4d; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();
@@ -230059,6 +233399,7 @@ mod cvtsi2ss_r64_memory_profile_tests {
         state.gpr[Register::Rax as usize] = 0x1000;
         state.sse = Some(SseState {
             xmm: [[0x4d; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f00,
         });
         let before = state.clone();

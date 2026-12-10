@@ -88,6 +88,7 @@ fn state(cr0: u64) -> LongModeState {
         rip: CODE,
         rflags: 2 | 1 | (1 << 6),
         cr0: Some(cr0),
+        xcr0: None,
         cr4: Some(CR4_BASE),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),

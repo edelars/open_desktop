@@ -2661,6 +2661,7 @@ mod tests {
     fn ready_state(rsp: u64) -> LongModeState {
         LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             gpr: {
@@ -2858,6 +2859,7 @@ mod tests {
         LongModeState {
             cr0: Some(crate::execute::Cr0Profile::BASE),
             cr3: Some(0x1000),
+            xcr0: None,
             cr4: Some(crate::execute::Cr4Profile::BASE),
             ..ready_state(rsp)
         }

@@ -9003,6 +9003,7 @@ mod tests {
             rip: DATA_LINEAR,
             cr0: Some(CR0),
             cr3: Some(ROOT),
+            xcr0: None,
             cr4: Some(CR4),
             activity: Some(CpuActivity::Running),
             sti_shadow: Some(StiShadow::Clear),
@@ -9880,6 +9881,7 @@ mod tests {
         LongModeState {
             cr0: Some(CR0),
             cr3: Some(cr3),
+            xcr0: None,
             cr4: Some(CR4),
             ..LongModeState::default()
         }
@@ -12440,6 +12442,7 @@ mod tests {
                 rip: LAST_BYTE,
                 rflags: 0x2,
                 cr0: Some(CR0),
+                xcr0: None,
                 cr4: Some(CR4),
                 activity: Some(CpuActivity::Running),
                 sti_shadow: Some(StiShadow::Clear),
@@ -12549,6 +12552,7 @@ mod tests {
                 rip: CODE,
                 rflags: 0x2,
                 cr0: Some(CR0),
+                xcr0: None,
                 cr4: Some(CR4),
                 activity: Some(CpuActivity::Running),
                 sti_shadow: Some(StiShadow::Clear),

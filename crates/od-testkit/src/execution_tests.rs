@@ -10993,6 +10993,7 @@ fn movsb_rejects_prefixes_and_other_string_widths_without_commit() {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -12348,6 +12349,7 @@ fn on_demand_execution_skips_invalid_tail_and_accepts_arbitrary_reached_entry() 
     let mut mem = memory(&code, base);
     let mut state = LongModeState {
         cr3: None,
+        xcr0: None,
         cr4: None,
         sti_shadow: None,
         rip: base,
@@ -12894,6 +12896,7 @@ fn failed_fetch_and_unsupported_encoding_never_commit_cpu_or_ram() {
         let mut mem = memory(&code[..length], 0);
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             gpr: [u64::MAX; 16],
@@ -13001,6 +13004,7 @@ fn ud2_fetch_boundary_is_exact_across_complete_and_adjacent_executable_regions()
     ] {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip,
@@ -13084,6 +13088,7 @@ fn ud2_second_fetch_errors_preserve_backend_class_payload_and_state() {
     for error in errors {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip,
@@ -13162,6 +13167,7 @@ fn ud2_missing_second_byte_and_first_fetch_failure_do_not_become_ud_or_commit() 
     for (mut inner, injected, expected_exit, fetch_count) in cases {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip,
@@ -14311,6 +14317,7 @@ fn paddw_interpreter_covers_all_register_pairs_and_preserves_other_state() {
             state.x87 = Some(od_isa::state::X87State::fixture_seed());
             state.sse = Some(od_isa::state::SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             for r in 0..16 {
@@ -14545,6 +14552,7 @@ fn psubw_interpreter_covers_all_register_pairs_and_preserves_other_state() {
             state.x87 = Some(od_isa::state::X87State::fixture_seed());
             state.sse = Some(od_isa::state::SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             for r in 0..16 {
@@ -14741,6 +14749,7 @@ fn paddusw_saturates_unsigned_words_independently_and_keeps_raw_little_endian_la
     state.x87 = Some(od_isa::state::X87State::fixture_seed());
     state.sse = Some(od_isa::state::SseState {
         xmm: [[0; 16]; 16],
+        ymm_hi: [[0; 16]; 16],
         mxcsr: 0x1f80,
     });
     let code = [0x66, 0x0f, 0xdd, 0xc1];
@@ -14781,6 +14790,7 @@ fn paddusw_saturates_unsigned_words_independently_and_keeps_raw_little_endian_la
     alias_state.x87 = Some(od_isa::state::X87State::fixture_seed());
     alias_state.sse = Some(od_isa::state::SseState {
         xmm: [[0; 16]; 16],
+        ymm_hi: [[0; 16]; 16],
         mxcsr: 0x1f80,
     });
     let alias_code = [0x66, 0x0f, 0xdd, 0xc0];
@@ -14848,6 +14858,7 @@ fn paddusw_interpreter_covers_all_register_pairs_and_preserves_other_state() {
             state.x87 = Some(od_isa::state::X87State::fixture_seed());
             state.sse = Some(od_isa::state::SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             for r in 0..16 {
@@ -15179,6 +15190,7 @@ fn andps_bytewise_truth_table_covers_every_input_pair() {
             state.x87 = Some(od_isa::state::X87State::fixture_seed());
             state.sse = Some(od_isa::state::SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.sse.as_mut().unwrap().xmm[0].fill(left);
@@ -15209,6 +15221,7 @@ fn andnps_bytewise_truth_table_covers_every_input_pair() {
             state.x87 = Some(od_isa::state::X87State::fixture_seed());
             state.sse = Some(od_isa::state::SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             state.sse.as_mut().unwrap().xmm[0].fill(left);
@@ -15542,6 +15555,7 @@ fn psubusw_saturates_unsigned_words_independently_and_keeps_little_endian_lanes(
     state.x87 = Some(od_isa::state::X87State::fixture_seed());
     state.sse = Some(od_isa::state::SseState {
         xmm: [[0; 16]; 16],
+        ymm_hi: [[0; 16]; 16],
         mxcsr: 0x1f80,
     });
     let code = [0x66, 0x0f, 0xd9, 0xc1];
@@ -15630,6 +15644,7 @@ fn psubusw_interpreter_covers_all_register_pairs_and_preserves_other_state() {
             state.x87 = Some(od_isa::state::X87State::fixture_seed());
             state.sse = Some(od_isa::state::SseState {
                 xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1f80,
             });
             for register in 0..16 {
@@ -15938,7 +15953,11 @@ fn cvtdq2ps_prerequisites_fetch_order_and_cpl_matrix_make_no_data_callbacks() {
             xmm[1] = [
                 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x80,
             ];
-            state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x1f80,
+            });
             let before = state.clone();
             let mut trace = AccessTraceMemory {
                 inner: memory(&code, address),
@@ -16012,6 +16031,7 @@ fn cvtdq2ps_prerequisites_fetch_order_and_cpl_matrix_make_no_data_callbacks() {
     state.rip = address;
     state.sse = Some(SseState {
         xmm: [[0x3c; 16]; 16],
+        ymm_hi: [[0; 16]; 16],
         mxcsr: 0x1f80,
     });
     let before = state.clone();
@@ -16081,7 +16101,11 @@ fn cvtps2dq_prerequisites_fetch_order_cpl_stop_and_budget_make_no_data_callbacks
                 0x00, 0x00, 0x00, 0xcf, // exact -2^31
                 0x01, 0x00, 0x00, 0x00, // subnormal, no DE
             ];
-            state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x1f80,
+            });
             let before = state.clone();
             let mut trace = AccessTraceMemory {
                 inner: memory(&code, address),
@@ -16155,6 +16179,7 @@ fn cvtps2dq_prerequisites_fetch_order_cpl_stop_and_budget_make_no_data_callbacks
     state.rip = address;
     state.sse = Some(SseState {
         xmm: [[0x3c; 16]; 16],
+        ymm_hi: [[0; 16]; 16],
         mxcsr: 0x1f80,
     });
     let before = state.clone();
@@ -16247,7 +16272,11 @@ fn cvttps2dq_prerequisites_fetch_order_cpl_stop_and_budget_make_no_data_callback
                 0x00, 0x00, 0x00, 0xcf, // exact -2^31
                 0x01, 0x00, 0x00, 0x00, // subnormal, no DE
             ];
-            state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x1f80,
+            });
             let before = state.clone();
             let mut trace = AccessTraceMemory {
                 inner: memory(&code, address),
@@ -16321,6 +16350,7 @@ fn cvttps2dq_prerequisites_fetch_order_cpl_stop_and_budget_make_no_data_callback
     state.rip = address;
     state.sse = Some(SseState {
         xmm: [[0x3c; 16]; 16],
+        ymm_hi: [[0; 16]; 16],
         mxcsr: 0x1f80,
     });
     let before = state.clone();
@@ -16418,7 +16448,11 @@ fn cvtpd2dq_prerequisites_fetch_order_cpl_stop_and_budget_make_no_data_callbacks
                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x3f, // 1.5
                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x41, // +2^31
             ];
-            state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x1f80,
+            });
             let before = state.clone();
             let mut trace = AccessTraceMemory {
                 inner: memory(&code, address),
@@ -16482,6 +16516,7 @@ fn cvtpd2dq_prerequisites_fetch_order_cpl_stop_and_budget_make_no_data_callbacks
     state.rip = address;
     state.sse = Some(SseState {
         xmm: [[0x3c; 16]; 16],
+        ymm_hi: [[0; 16]; 16],
         mxcsr: 0x1f80,
     });
     let before = state.clone();
@@ -16582,7 +16617,11 @@ fn cvttpd2dq_prerequisites_fetch_order_cpl_stop_and_budget_make_no_data_callback
                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x3f, // 1.5
                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x41, // +2^31
             ];
-            state.sse = Some(SseState { xmm, mxcsr: 0x1f80 });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr: 0x1f80,
+            });
             let before = state.clone();
             let mut trace = AccessTraceMemory {
                 inner: memory(&code, address),
@@ -16646,6 +16685,7 @@ fn cvttpd2dq_prerequisites_fetch_order_cpl_stop_and_budget_make_no_data_callback
     state.rip = address;
     state.sse = Some(SseState {
         xmm: [[0x3c; 16]; 16],
+        ymm_hi: [[0; 16]; 16],
         mxcsr: 0x1f80,
     });
     let before = state.clone();

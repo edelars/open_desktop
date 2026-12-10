@@ -631,6 +631,7 @@ fn neighbouring_forms_stay_unsupported_without_change() {
 fn cpl0_state() -> LongModeState {
     let mut cpu = LongModeState {
         cr0: Some(Cr0Profile::BASE),
+        xcr0: None,
         cr4: Some(Cr4Profile::BASE),
         sti_shadow: Some(StiShadow::Clear),
         activity: Some(CpuActivity::Running),

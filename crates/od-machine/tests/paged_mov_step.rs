@@ -146,6 +146,7 @@ fn state(rip: u64, instruction: &[u8], bus: &mut MachineBus) -> LongModeState {
     LongModeState {
         rip,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         ..LongModeState::default()
     }
@@ -900,6 +901,7 @@ fn s4_11d_exact_dword_instruction_fetch_crosses_to_noncontiguous_ram() {
     let mut cpu = LongModeState {
         rip,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         ..LongModeState::default()
     };
@@ -951,6 +953,7 @@ fn s4_11d_second_fetch_fault_is_precise_and_prevents_operand_walk() {
         let mut cpu = LongModeState {
             rip,
             cr0: Some(CR0),
+            xcr0: None,
             cr4: Some(CR4),
             ..LongModeState::default()
         };
@@ -1002,6 +1005,7 @@ fn s4_11d_second_fetch_hole_and_mmio_keep_backend_classification() {
     let mut cpu = LongModeState {
         rip,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         ..LongModeState::default()
     };
@@ -1024,6 +1028,7 @@ fn s4_11d_second_fetch_hole_and_mmio_keep_backend_classification() {
     let mut cpu = LongModeState {
         rip,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         ..LongModeState::default()
     };
@@ -1249,6 +1254,7 @@ fn s4_11e_ram_hole_mmio_alias_and_profile_boundaries() {
         cr3: None,
         rip: CODE_LINEAR + 0xffe,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         ..LongModeState::default()
     };
@@ -1454,6 +1460,7 @@ fn s4_11f_word_read_fetch_crosses_both_code_page_offsets() {
         let mut cpu = LongModeState {
             rip,
             cr0: Some(CR0),
+            xcr0: None,
             cr4: Some(CR4),
             rflags: 0x8d7,
             ..LongModeState::default()
@@ -1502,6 +1509,7 @@ fn s4_11f_same_page_offset_ffd_needs_no_next_code_page() {
     let mut cpu = LongModeState {
         rip,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         ..LongModeState::default()
     };
@@ -1567,6 +1575,7 @@ fn s4_11f_second_code_page_fault_precedes_operand_walk() {
         let mut cpu = LongModeState {
             rip,
             cr0: Some(CR0),
+            xcr0: None,
             cr4: Some(CR4),
             ..LongModeState::default()
         };
@@ -1615,6 +1624,7 @@ fn s4_11f_code_page_hole_and_mmio_never_dispatch_devices() {
         let mut cpu = LongModeState {
             rip,
             cr0: Some(CR0),
+            xcr0: None,
             cr4: Some(CR4),
             ..LongModeState::default()
         };
@@ -1661,6 +1671,7 @@ fn s4_11f_negative_admission_and_s4_11e_fetch_boundary() {
             cr3: None,
             rip: CODE_LINEAR + offset,
             cr0: Some(CR0),
+            xcr0: None,
             cr4: Some(CR4),
             rflags: u64::from(ac) << 18,
             ..LongModeState::default()
@@ -1683,6 +1694,7 @@ fn s4_11f_negative_admission_and_s4_11e_fetch_boundary() {
             cr3: None,
             rip: CODE_LINEAR + offset,
             cr0: Some(CR0),
+            xcr0: None,
             cr4: Some(CR4),
             ..LongModeState::default()
         };
@@ -1714,6 +1726,7 @@ fn s4_11f_negative_admission_and_s4_11e_fetch_boundary() {
             cr3: None,
             rip: CODE_LINEAR + offset,
             cr0: Some(CR0),
+            xcr0: None,
             cr4: Some(CR4),
             ..LongModeState::default()
         };
@@ -1738,6 +1751,7 @@ fn s4_11f_rejects_nxe_disabled_before_any_code_fetch() {
         cr3: None,
         rip: CODE_LINEAR + 0xffe,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         ..LongModeState::default()
     };
@@ -1779,6 +1793,7 @@ fn s4_11f_cross_page_operand_is_rejected_after_fetch_before_data_walk() {
         cr3: None,
         rip: CODE_LINEAR + offset,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         ..LongModeState::default()
     };

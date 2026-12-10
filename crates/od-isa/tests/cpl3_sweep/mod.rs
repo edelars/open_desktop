@@ -856,6 +856,7 @@ pub fn machine(cpl: u8, iopl: u8, cr4: u64) -> (LongModeState, SweepMemory) {
         rip: RIP,
         rflags: 2 | (1 << 9) | (u64::from(iopl & 3) << 12),
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(cr4),
         cr3: Some(CR3),
         cs_selector: Some(cs),
@@ -928,7 +929,11 @@ pub fn fp_seed() -> GuestFpState {
     }
     GuestFpState {
         x87,
-        sse: SseState { xmm, mxcsr: 0x1f80 },
+        sse: SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        },
     }
 }
 
@@ -1151,6 +1156,7 @@ pub fn outcome_fields(run: &Run) -> Vec<(&'static str, String)> {
         rflags,
         cr0,
         cr4,
+        xcr0,
         cr2,
         cr3,
         syscall,

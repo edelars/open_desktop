@@ -24,10 +24,35 @@ pub struct X87State {
 
 /// Raw Long64 SSE state for local snapshot profiles. XMM lanes are stored as
 /// sixteen bytes in architectural memory order; MXCSR is kept verbatim.
+/// TURBO_AVX A0: `ymm_hi` holds bits 255:128 of each YMM register (the upper half
+/// of the 256-bit register file), zero until a VEX.256 form writes it; legacy
+/// SSE and VEX.128 forms never touch it (VEX.128 zeroes it at its destination).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SseState {
     pub xmm: [[u8; 16]; 16],
+    pub ymm_hi: [[u8; 16]; 16],
     pub mxcsr: u32,
+}
+
+impl SseState {
+    /// The 256-bit register `index` as `[low128, high128]`.
+    pub fn ymm(&self, index: usize) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[..16].copy_from_slice(&self.xmm[index]);
+        out[16..].copy_from_slice(&self.ymm_hi[index]);
+        out
+    }
+
+    /// Write the 256-bit register `index`.
+    pub fn set_ymm(&mut self, index: usize, value: [u8; 32]) {
+        self.xmm[index].copy_from_slice(&value[..16]);
+        self.ymm_hi[index].copy_from_slice(&value[16..]);
+    }
+
+    /// Zero bits 255:128 of register `index` (the VEX.128 destination rule).
+    pub fn zero_upper(&mut self, index: usize) {
+        self.ymm_hi[index] = [0; 16];
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -257,6 +282,10 @@ pub struct LongModeState {
     pub cr0: Option<u64>,
     /// Optional CR4 value carried only by the bounded S2-25b FP-init profile.
     pub cr4: Option<u64>,
+    /// TURBO_AVX A5: XCR0 (architectural register, XCR0[0]=x87, [1]=SSE, [2]=YMM/opmask
+    /// state for AVX). `None` in profiles that do not model it (treated as the reset
+    /// value 1 = x87 only by the VEX/XSAVE gates).
+    pub xcr0: Option<u64>,
     /// Architectural CR2 value carried by profiles that model page-fault state.
     pub cr2: Option<u64>,
     /// Optional authoritative CR3 value carried only by explicit paging profiles.
@@ -476,6 +505,7 @@ impl Default for LongModeState {
             rflags: 2,
             cr0: None,
             cr4: None,
+            xcr0: None,
             cr2: None,
             cr3: None,
             syscall: None,
@@ -795,6 +825,7 @@ mod tests {
     fn fragment_adapter_rejects_cr4_state_instead_of_dropping_it() {
         let state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: Some(0x20),
             ..LongModeState::default()
         };
@@ -844,6 +875,7 @@ mod tests {
         let mut state = LongModeState::default();
         state.sse = Some(SseState {
             xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0,
         });
         assert!(matches!(
@@ -857,6 +889,7 @@ mod tests {
         for shadow in [StiShadow::Clear, StiShadow::Blocking] {
             let state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: Some(shadow),
                 ..LongModeState::default()
@@ -877,6 +910,7 @@ mod tests {
         ] {
             let state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 activity: Some(activity),
                 ..LongModeState::default()
@@ -944,6 +978,7 @@ mod tests {
                         ldtr_null_selector: None,
                         debug_registers: [None; 8],
                         cr3: None,
+                        xcr0: None,
                         cr4: None,
                         cr0: None,
                         sti_shadow: None,
@@ -1006,6 +1041,7 @@ mod tests {
             assert_eq!(rex.register() as u8, encoding);
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 gpr: [u64::MAX; 16],
@@ -1284,6 +1320,28 @@ mod task_register_tests {
             FragmentState::try_from(&state),
             Err(FragmentAdapterError::UnsupportedLdtr(0))
         );
+    }
+
+    /// TURBO_AVX A0: the 256-bit register view composes low/high halves, and the
+    /// VEX.128 zeroing rule clears only the upper half.
+    #[test]
+    fn sse_state_ymm_view_and_zero_upper() {
+        let mut state = crate::state::SseState {
+            xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        };
+        let mut value = [0u8; 32];
+        for (i, b) in value.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        state.set_ymm(3, value);
+        assert_eq!(state.ymm(3), value);
+        assert_eq!(state.xmm[3], value[..16]);
+        state.zero_upper(3);
+        assert_eq!(state.ymm_hi[3], [0; 16]);
+        assert_eq!(state.xmm[3], value[..16]);
+        assert_eq!(state.ymm(4), [0; 32]);
     }
 
     #[test]

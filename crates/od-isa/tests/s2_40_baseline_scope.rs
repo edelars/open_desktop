@@ -542,6 +542,7 @@ fn cpu() -> LongModeState {
                     (index as u8).wrapping_mul(0x11) ^ (lane as u8).wrapping_mul(7) ^ 0x35
                 })
             }),
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         }),
         ..LongModeState::default()
@@ -626,6 +627,7 @@ fn run_cpl0_set(bytes: &[u8]) -> RunExit {
         rip: CODE,
         rflags: 2 | (1 << 9) | 0x85,
         cr0: Some(CR0_BASE),
+        xcr0: None,
         cr4: Some(CR4_FP),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),

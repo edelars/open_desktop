@@ -140,6 +140,7 @@ pub fn load_stage4_cr3_mixed_probe(
         rflags: 2,
         cr0: Some(0x8001_0033),
         cr3: Some(STAGE4_CR3_MIXED_PROBE_ROOT_A),
+        xcr0: None,
         cr4: Some(0x20),
         sti_shadow: Some(StiShadow::Clear),
         activity: Some(CpuActivity::Running),

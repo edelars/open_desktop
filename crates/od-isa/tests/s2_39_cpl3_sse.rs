@@ -230,6 +230,7 @@ fn initial_state(case: &Case, level: Level) -> LongModeState {
         rip: CODE,
         rflags: case.rflags,
         cr0: Some(case.cr0),
+        xcr0: None,
         cr4: Some(case.cr4),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),
@@ -291,6 +292,7 @@ fn bare(code: &[u8], case: &Case, level: Level, count: u64) -> Observed {
     state.ss_cache = None;
     state.sse = Some(SseState {
         xmm: case.xmm,
+        ymm_hi: [[0; 16]; 16],
         mxcsr: case.mxcsr,
     });
     state.x87 = Some(X87State::fixture_seed());
@@ -339,6 +341,7 @@ fn cell_for(case: &Case) -> RefCell<GuestFpState> {
         x87,
         sse: SseState {
             xmm: case.xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: case.mxcsr,
         },
     })
