@@ -1266,6 +1266,52 @@ fn runs_to_the_final_hlt_at_cpl3(name: &str) {
     }
 }
 
+/// REPNE CMPS at 32-bit addresses (`67` spellings) at CPL3: class `Neutral` since the
+/// set runs them at CPL0 and CPL3, through the same `cmps_helper` address32 form.
+#[test]
+fn repne_cmps_addr32_matches_the_general_step_at_cpl3() {
+    let (src, dst) = (DATA + 0x100, DATA + 0x200);
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSI, src);
+    asm.mov_imm(RDI, dst);
+    asm.mov_imm(RCX, 5);
+    asm.raw(&[0xF2, 0x67, 0xA6]); // repne cmpsb (addr32)
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        put(&machine.bus, src, b"abca!");
+        put(&machine.bus, dst, b"xyza?");
+    };
+    Case::new("repne cmpsb addr32 cpl3", 83, &prepare)
+        .user()
+        .program(&program)
+        .calls(1)
+        .fresh()
+        .check_cpl3_both_orders_with(|outcome| {
+            assert_eq!(
+                outcome.report.exit, "Run(Halted)",
+                "{}",
+                outcome.report.exit
+            );
+            assert_eq!(outcome.state.gpr[usize::from(RCX)], 1);
+            assert_eq!(outcome.state.gpr[usize::from(RSI)], src + 4);
+            assert_ne!(
+                outcome.state.rflags & ZF,
+                0,
+                "ZF set: {:#x}",
+                outcome.state.rflags
+            );
+            // Three MOVs and the REPNE CMPSB itself retire in generated code (the HLT
+            // is the general step's): a general-step CMPS would leave this at 3.
+            assert_eq!(
+                outcome.stats.cpl3_retired, 4,
+                "the Addr32 CMPS retired in generated code: {:?}",
+                outcome.stats
+            );
+        });
+}
+
 #[test]
 fn repne_scas_matches_the_general_step_at_cpl3() {
     check_templates_user_both_orders(&["repne_scas"], 6, &[]);

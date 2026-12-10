@@ -477,6 +477,8 @@ const NEUTRAL_VARIANTS: &[&str] = &[
     "RepScas",
     "RepStos",
     "RepneCmps",
+    "RepneCmpsWdqAddr32",
+    "RepneCmpsbAddr32",
     "RepneScas",
     "RepneScasWdqAddr32",
     "RepneScasbAddr32",
@@ -559,7 +561,9 @@ const NEUTRAL_VARIANTS: &[&str] = &[
 ];
 
 /// (Phase 2b: the x87 variants left this list: the FP member of the set executes every x87 form at CPL0
-/// and CPL3 now and `cpl3_class` puts them back into `Neutral`.)
+/// and CPL3 now and `cpl3_class` puts them back into `Neutral`. The `67 F2 A6/A7` REPNE CMPS spellings
+/// left it the same way (2026-12-10): `repne_cmps_addr32_admitted` runs them in the set at CPL0 and
+/// CPL3, so they are `Neutral` again.)
 /// The `Neutral` variants of slice C1 that the set does not execute at CPL0 in any encoding of the
 /// corpus, the reduced sweep and the supplement on any input (the result of
 /// [`every_neutral_variant_is_covered`] on the code of slice C2a before the reclassification) and
@@ -578,8 +582,6 @@ const MOVED_TO_NOT_AT_CPL3: &[&str] = &[
     "Cvttpd2piMm0Xmm1",
     "Cvttps2piMm0MemoryRax",
     "Cvttps2piMm0Xmm1",
-    "RepneCmpsWdqAddr32",
-    "RepneCmpsbAddr32",
 ];
 
 /// The corpus and the reduced sweep, the `Neutral` encodings only, unique and sorted.

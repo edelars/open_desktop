@@ -75,15 +75,13 @@ const NEUTRAL_BY_SDM_NOT_EXECUTED_BY_THE_SET: &[(&str, &str)] = &[
     ("Cvttpd2piMm0Xmm1", MMX),
     ("Cvttps2piMm0MemoryRax", MMX),
     ("Cvttps2piMm0Xmm1", MMX),
-    ("RepneCmpsWdqAddr32", REPNE_CMPS),
-    ("RepneCmpsbAddr32", REPNE_CMPS),
 ];
 
 /// The reasons of [`NEUTRAL_BY_SDM_NOT_EXECUTED_BY_THE_SET`]. (The x87 forms were listed until phase 2b: the
-/// FP member of the set runs every one of them at CPL0 and CPL3 now.)
+/// FP member of the set runs every one of them at CPL0 and CPL3 now. The `67 F2 A6/A7` REPNE CMPS
+/// spellings were listed until 2026-12-10: the set executes them at CPL0 and CPL3 now.)
 const MMX: &str = "the MMX conversions CVT(T)PS2PI/PD2PI/PI2PS/PI2PD refuse in the set: their executor \
                    (`step_sse_mmx_convert`) needs `state.x87`, which the set keeps in the FP cell (`None`)";
-const REPNE_CMPS: &str = "the `67 F2 A6/A7` REPNE CMPS spellings run only outside the set";
 
 /// The legacy prefix, REX, map, opcode and ModRM of an encoding.
 struct Parsed {
