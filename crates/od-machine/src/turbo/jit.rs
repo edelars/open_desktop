@@ -6312,9 +6312,12 @@ impl<'e> Ctx<'e> {
         let exit = self.exit_before();
         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_OSXSAVE));
         self.asm.cbz_to(true, 16, exit);
-        // Every VEX form also needs XCR0.SSE when XCR0 is modelled (the
-        // general step raises #UD otherwise).
+        // Every VEX form also needs XCR0.SSE and XCR0.YMM when XCR0 is modelled
+        // (the general step raises #UD otherwise; VEX.128 forms zero bits
+        // 255:128, so they state-access YMM like the 256-bit forms).
         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XCR0_SSE));
+        self.asm.cbz_to(true, 16, exit);
+        self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XCR0_YUMM));
         self.asm.cbz_to(true, 16, exit);
     }
 
@@ -7000,8 +7003,10 @@ impl<'e> Ctx<'e> {
                     }
                     let asm = &mut self.asm;
                     // Count first (the pair load below clobbers v2), then the legacy
-                    // clamp + per-element loop on the GP pair T0:T1.
-                    asm.emit(a64::fmov_x_d(13, s));
+                    // clamp + per-element loop on the GP pair T0:T1. Both lanes take the
+                    // count from the low lane's qword (Intel VPSLLD and kin), never the
+                    // upper lane's half of the count operand.
+                    asm.emit(a64::fmov_x_d(13, slo));
                     asm.emit(a64::mrs_nzcv(11));
                     asm.emit(a64::str_imm(8, 11, 21, super::CTX_NZCV));
                     asm.emit(a64::movz(false, 12, bitsz, 0));

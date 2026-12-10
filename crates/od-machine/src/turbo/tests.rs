@@ -8275,6 +8275,93 @@ fn vshufpd_256_lane_immediates_match_intel_oracle() {
     }
 }
 
+/// Oracle for the VEX shift-by-register count and unaligned VEX memory operands:
+/// VPSLLD takes ONE count vector (the low XMM) for both lanes, and VADDPS reads its
+/// memory operand unaligned (the turbo template exits before it and the general step
+/// executes it — the values must still be exact).
+#[test]
+fn vex_shift_count_and_unaligned_mem_oracle() {
+    // VPSLLD ymm0, ymm1, xmm2 with count qwords [1, 2]: every dword doubles once.
+    let mut asm = Asm::new(CODE);
+    asm.enc_vex(&[0x66], true, 0xF2, 0, 1, Rm::R(2), &[]);
+    let code = asm.bytes;
+    let placed = code.clone();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.xmm[1] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+        fp.sse.ymm_hi[1] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+        fp.sse.xmm[2][..8].copy_from_slice(&1u64.to_le_bytes());
+        fp.sse.xmm[2][8..].copy_from_slice(&2u64.to_le_bytes());
+    };
+    let out = Case::new("vpslld count oracle", 0x5eed, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+    let fp = out.turbo.fp.as_ref().unwrap();
+    let dwords = |lane: &[u8; 16]| -> [u32; 4] {
+        std::array::from_fn(|i| u32::from_le_bytes(lane[i * 4..i * 4 + 4].try_into().unwrap()))
+    };
+    assert_eq!(dwords(&fp.sse.xmm[0]), [2, 2, 2, 2]);
+    assert_eq!(dwords(&fp.sse.ymm_hi[0]), [2, 2, 2, 2]);
+
+    // VADDPS ymm0, ymm1, [rax] at rax = DATA+1 (unaligned): sums are exact.
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RAX, DATA + 1);
+    asm.enc_vex(&[], true, 0x58, 0, 1, Rm::M(RAX, 0), &[]);
+    asm.hlt();
+    let program = asm.bytes;
+    let mut mem = [0u8; 32];
+    for (i, v) in [10.0f32, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]
+        .iter()
+        .enumerate()
+    {
+        mem[i * 4..i * 4 + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+    }
+    let placed = program.clone();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.code(DATA + 1, &mem);
+        randomize(machine, &mut Rng::new(0x5e));
+        machine.sse(0x5e);
+        let fp = machine.fp.as_mut().unwrap();
+        let f32x4 = |vals: [f32; 4]| -> [u8; 16] {
+            let mut out = [0u8; 16];
+            for (i, v) in vals.iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+            }
+            out
+        };
+        fp.sse.xmm[1] = f32x4([1.0, 2.0, 3.0, 4.0]);
+        fp.sse.ymm_hi[1] = f32x4([5.0, 6.0, 7.0, 8.0]);
+    };
+    let (relaxed, tso) = Case::new("vaddps unaligned oracle", 0x5e, &prepare)
+        .program(&program)
+        .check_both_orders();
+    let expected_lo = [11.0f32, 22.0, 33.0, 44.0];
+    let expected_hi = [55.0f32, 66.0, 77.0, 88.0];
+    for out in [&relaxed, &tso] {
+        let fp = out.turbo.fp.as_ref().unwrap();
+        for (lane, expected) in [
+            (&fp.sse.xmm[0], expected_lo),
+            (&fp.sse.ymm_hi[0], expected_hi),
+        ] {
+            for i in 0..4 {
+                assert_eq!(
+                    f32::from_bits(u32::from_le_bytes(
+                        lane[i * 4..i * 4 + 4].try_into().unwrap()
+                    )),
+                    expected[i]
+                );
+            }
+        }
+    }
+}
+
 /// REG-PIN stage 10: the plan admits exactly the byte port forms of the general step
 /// (`EC`, `EE`, `E4 ib`, `E6 ib`) at CPL0 and refuses them at CPL3, where the class is
 /// `Privileged` (the general step keeps the IOPL and the CPL3 #GP of every port form).
@@ -9369,12 +9456,18 @@ fn vex256_synthetic_bench() {
 }
 
 /// TURBO_AVX A5 completion: a VEX.128 template also exits before the
-/// instruction when a modelled XCR0 lacks SSE (the general step's #UD),
-/// and commits with SSE enabled (YMM state irrelevant at 128 bits).
+/// instruction when a modelled XCR0 lacks SSE or YMM (the general step's #UD;
+/// VEX.128 forms zero bits 255:128, so YMM is required at 128 bits too), and
+/// commits with both enabled.
 #[test]
 fn vex128_xcr0_sse_gate_matches_the_general_step() {
     let code: &[u8] = &[0xc5, 0xf0, 0x58, 0xc1]; // vaddps xmm0, xmm1, xmm1
-    for (xcr0, commits) in [(0b011u64, true), (0b001, false), (0b101, false)] {
+    for (xcr0, commits) in [
+        (0b111u64, true),
+        (0b011, false),
+        (0b001, false),
+        (0b101, false),
+    ] {
         let placed = code.to_vec();
         let prog = code.to_vec();
         let prepare = move |machine: &mut Machine| {

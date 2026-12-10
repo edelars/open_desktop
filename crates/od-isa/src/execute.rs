@@ -72865,15 +72865,6 @@ fn step_vex_fp(
         return Ok(StepOutcome::Unsupported { opcode });
     }
     let wide = bits == 256;
-    if wide {
-        if let Sse3Source::Memory(operand) = source {
-            if let Ok(addr) = operand.linear_address_48(state, next_rip) {
-                if addr & 31 != 0 {
-                    return fault_general_protection();
-                }
-            }
-        }
-    }
     // Load the second operand per lane. Register: lane slices of the source register.
     // Memory: read_sse_fp_memory with the lane access (packed: 16B aligned per lane
     // for 128, 32B aligned total for 256 — modeled as two aligned 16B reads would
@@ -72924,8 +72915,14 @@ fn step_vex_fp(
                 )
             {
                 // One 32-byte read (the narrowing source is a full YMM operand).
-                match read_sse_fp_memory_wide(state, memory, context, operand, (32, true), next_rip)
-                {
+                match read_sse_fp_memory_wide(
+                    state,
+                    memory,
+                    context,
+                    operand,
+                    (32, false),
+                    next_rip,
+                ) {
                     Ok(bytes) => {
                         raw_lanes.push(bytes[..16].try_into().unwrap());
                         raw_lanes.push(bytes[16..].try_into().unwrap());
@@ -72944,14 +72941,19 @@ fn step_vex_fp(
                             | SseFpMiscKind::Cvttpd2dq
                             | SseFpMiscKind::Cvtpd2ps,
                             _,
-                        ) => (32u64, true),
+                        ) => (32u64, false),
                         _ => (16u64, false),
                     };
                     src_len
                 } else {
                     match form {
-                        FpForm::Misc(kind, _) => kind.source_access(shape),
-                        FpForm::Arith(_) => (shape.memory_bytes(), shape.is_packed()),
+                        // VEX packed operands are unaligned-tolerant (AVX dropped the
+                        // legacy alignment requirement), whatever the shape says.
+                        FpForm::Misc(kind, _) => {
+                            let (n, _) = kind.source_access(shape);
+                            (n, false)
+                        }
+                        FpForm::Arith(_) => (shape.memory_bytes(), false),
                     }
                 };
                 let mut op = operand;
@@ -73120,17 +73122,17 @@ fn step_vex_fp(
 
 /// TURBO_AVX A3: the VEX OSXSAVE gate (shared by the VEX steps): CR4.OSXSAVE = 0 is
 /// #UD before the legacy SSE gates. Returns `Some(fault)` to stop.
-/// TURBO_AVX A5 completion: every VEX form requires XCR0.SSE (bit 1) enabled
-/// when XCR0 is modelled (`Some`), and a 256-bit form additionally requires
-/// XCR0.YMM (bit 2); an unmodelled XCR0 (`None`, bare profile) stays
-/// permissive like the OSXSAVE gate below. Hardware raises #UD.
-fn vex_xcr0_gate(state: &LongModeState, bits: u32) -> Option<StepOutcome> {
-    // Every VEX form needs XCR0.SSE (bit 1) enabled, and a 256-bit form also
-    // needs XCR0.YMM (bit 2); a modelled XCR0 missing either raises #UD.
-    if state
-        .xcr0
-        .is_some_and(|xcr0| xcr0 & 0b010 == 0 || (bits == 256 && xcr0 & 0b100 == 0))
-    {
+/// TURBO_AVX A5 completion: every VEX form requires XCR0.SSE and XCR0.YMM
+/// (bits 2:1) enabled when XCR0 is modelled (`Some`) — VEX.128 forms zero
+/// bits 255:128, so they state-access YMM like the 256-bit forms; an unmodelled
+/// XCR0 (`None`, bare profile) stays permissive like the OSXSAVE gate below.
+/// Hardware raises #UD.
+fn vex_xcr0_gate(state: &LongModeState, _bits: u32) -> Option<StepOutcome> {
+    // Every VEX SIMD form needs XCR0.SSE and XCR0.YMM (bits 2:1) enabled when
+    // XCR0 is modelled: VEX.128 forms zero bits 255:128 of their destination, so
+    // they state-access YMM exactly like the 256-bit forms (Intel SDM Vol. 2A,
+    // OSXSAVE enabling table); a modelled XCR0 missing either raises #UD.
+    if state.xcr0.is_some_and(|xcr0| xcr0 & 0b110 != 0b110) {
         return Some(StepOutcome::Fault(ArchitecturalFault {
             vector: 6,
             error_code: None,
@@ -73179,24 +73181,6 @@ fn step_vex_logic_perm(
         return Ok(outcome);
     }
     let wide = bits == 256;
-    if wide {
-        if let Sse3Source::Memory(operand) = source {
-            if let Ok(addr) = operand.linear_address_48(state, next_rip) {
-                if addr & 31 != 0 {
-                    return fault_general_protection();
-                }
-            }
-        }
-    }
-    if wide {
-        if let Sse3Source::Memory(operand) = source {
-            if let Ok(addr) = operand.linear_address_48(state, next_rip) {
-                if addr & 31 != 0 {
-                    return fault_general_protection();
-                }
-            }
-        }
-    }
     let lane_count = if wide { 2 } else { 1 };
     let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
     match source {
@@ -73216,7 +73200,7 @@ fn step_vex_logic_perm(
                 if lane == 1 {
                     op.displacement = op.displacement.wrapping_add(16);
                 }
-                match read_sse_fp_memory(state, memory, context, op, (16, true), next_rip) {
+                match read_sse_fp_memory(state, memory, context, op, (16, false), next_rip) {
                     Ok(raw) => raw_lanes.push(raw),
                     Err(done) => return done,
                 }
@@ -73273,10 +73257,10 @@ fn step_vex_move(
     if let Some(outcome) = vex_osxsave_gate(state) {
         return Ok(outcome);
     }
-    if let Op::VexMove128 { bits, .. } = operation {
-        if let Some(outcome) = vex_xcr0_gate(state, bits) {
-            return Ok(outcome);
-        }
+    // Every VEX move form runs the XCR0 gate, the scalar merge included: it
+    // writes XMM and zeroes the upper YMM half like the packed moves.
+    if let Some(outcome) = vex_xcr0_gate(state, 128) {
+        return Ok(outcome);
     }
     if let Some(outcome) = sse_fp_gate(state) {
         return Ok(outcome);
@@ -73392,32 +73376,37 @@ fn step_vex_sse2_int(
         return Ok(outcome);
     }
     let wide = bits == 256;
-    if wide {
-        if let Sse3Source::Memory(operand) = source {
-            if let Ok(addr) = operand.linear_address_48(state, next_rip) {
-                if addr & 31 != 0 {
-                    return fault_general_protection();
-                }
-            }
-        }
-    }
     let lane_count = if wide { 2 } else { 1 };
-    let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    // Shift-by-count forms take ONE count vector (the low XMM/m128) for both lanes;
+    // the upper half of a YMM count operand is never read (Intel VPSLLD and kin).
+    let is_shift = matches!(
+        kind,
+        crate::sse2_int::Sse2IntKind::Psllw
+            | crate::sse2_int::Sse2IntKind::Pslld
+            | crate::sse2_int::Sse2IntKind::Psllq
+            | crate::sse2_int::Sse2IntKind::Psrlw
+            | crate::sse2_int::Sse2IntKind::Psrld
+            | crate::sse2_int::Sse2IntKind::Psrlq
+            | crate::sse2_int::Sse2IntKind::Psraw
+            | crate::sse2_int::Sse2IntKind::Psrad
+    );
+    let src_lanes = if is_shift { 1 } else { lane_count };
+    let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(src_lanes);
     match source {
         Sse3Source::Register(index) => {
             let sse = state.sse.as_ref().expect("VEX int state was prevalidated");
             raw_lanes.push(sse.xmm[usize::from(index)]);
-            if lane_count == 2 {
+            if src_lanes == 2 {
                 raw_lanes.push(sse.ymm_hi[usize::from(index)]);
             }
         }
         Sse3Source::Memory(operand) => {
-            for lane in 0..lane_count {
+            for lane in 0..src_lanes {
                 let mut op = operand;
                 if lane == 1 {
                     op.displacement = op.displacement.wrapping_add(16);
                 }
-                match read_sse_fp_memory(state, memory, context, op, (16, true), next_rip) {
+                match read_sse_fp_memory(state, memory, context, op, (16, false), next_rip) {
                     Ok(raw) => raw_lanes.push(raw),
                     Err(done) => return done,
                 }
@@ -73496,7 +73485,11 @@ fn step_vex_sse2_int(
             results.push(crate::sse2_int::apply(
                 kind,
                 first,
-                raw_lanes[lane],
+                if is_shift {
+                    raw_lanes[0]
+                } else {
+                    raw_lanes[lane]
+                },
                 immediate,
             ));
         }
@@ -73571,19 +73564,22 @@ fn step_vex_cross(
             }
         }
         Sse3Source::Memory(operand) => {
-            match read_sse_fp_memory_wide(
-                state,
-                memory,
-                context,
-                operand,
-                (
-                    src_bytes_len as u64,
-                    src_bytes_len == 32 || matches!(kind, K::Pabsb | K::Pabsw | K::Pabsd),
-                ),
-                next_rip,
-            ) {
-                Ok(bytes) => raw.copy_from_slice(&bytes[..src_bytes_len]),
-                Err(done) => return done,
+            // VEXTRACTF128's memory operand is a destination: never read it (a write-only
+            // backend must not see a read, and the general step writes without reading).
+            // Every other cross operand is a source read at its full width, unaligned
+            // (AVX permute/broadcast operands carry no alignment requirement).
+            if kind != K::Extractf128 {
+                match read_sse_fp_memory_wide(
+                    state,
+                    memory,
+                    context,
+                    operand,
+                    (src_bytes_len as u64, false),
+                    next_rip,
+                ) {
+                    Ok(bytes) => raw.copy_from_slice(&bytes[..src_bytes_len]),
+                    Err(done) => return done,
+                }
             }
         }
     }
@@ -73614,66 +73610,73 @@ fn step_vex_cross(
     let mut out = [0u8; 32];
     match kind {
         K::PermilpsImm => {
-            for lane in 0..8 {
+            for lane in 0..if wide { 8 } else { 4 } {
                 let sel = usize::from((immediate >> (lane % 4 * 2)) & 3) + (lane / 4) * 4;
                 put32(&mut out, lane, get32(&perm_data, sel));
             }
         }
         K::PermilpdImm => {
-            for lane in 0..4 {
+            for lane in 0..if wide { 4 } else { 2 } {
                 let sel = usize::from((immediate >> lane) & 1) + (lane / 2) * 2;
                 put64(&mut out, lane, get64(&perm_data, sel));
             }
         }
         K::PermilpsReg => {
             // VPERMILPS dst, src(vvvv=first), idx(raw): data is src1, indices raw.
-            for lane in 0..8 {
+            for lane in 0..if wide { 8 } else { 4 } {
                 let sel = ((get32(&raw, lane)) & 3) as usize + (lane / 4) * 4;
                 put32(&mut out, lane, get32(&first, sel));
             }
         }
         K::PermilpdReg => {
-            for lane in 0..4 {
-                let sel = (get64(&raw, lane) & 1) as usize + (lane / 2) * 2;
+            // The index qword's bit 1 selects (bit 0 is ignored, Intel SDM).
+            for lane in 0..if wide { 4 } else { 2 } {
+                let sel = (((get64(&raw, lane) >> 1) & 1) as usize) + (lane / 2) * 2;
                 put64(&mut out, lane, get64(&first, sel));
             }
         }
         K::Permps => {
-            for lane in 0..8 {
-                let sel = (get32(&raw, lane) & 7) as usize;
-                put32(&mut out, lane, get32(&first, sel));
+            // VPERMPS dst, idx(vvvv=first), src(raw): indices are src1's dwords.
+            for lane in 0..if wide { 8 } else { 4 } {
+                let sel = (get32(&first, lane) & if wide { 7 } else { 3 }) as usize;
+                put32(&mut out, lane, get32(&perm_data, sel));
+            }
+        }
+        K::Permd => {
+            // VPERMD dst, idx(vvvv=first), src(raw): qword indices from src1.
+            for lane in 0..if wide { 4 } else { 2 } {
+                let sel = (get64(&first, lane) & if wide { 3 } else { 1 }) as usize
+                    + if wide { 0 } else { lane * 2 };
+                put64(&mut out, lane, get64(&perm_data, sel));
             }
         }
         K::Permpd => {
-            for lane in 0..4 {
-                let sel = (get64(&raw, lane) & 3) as usize;
-                put64(&mut out, lane, get64(&first, sel));
+            // VPERMPD dst, src(raw), imm8: imm8[2*lane+1:2*lane] selects each
+            // destination qword (little-endian field order, Intel SDM Vol. 2B).
+            for lane in 0..if wide { 4 } else { 2 } {
+                let field = usize::from((immediate >> (2 * lane)) & 3);
+                let sel = if wide { field } else { (field & 1) + lane * 2 };
+                put64(&mut out, lane, get64(&perm_data, sel));
             }
         }
         K::Perm2f128 => {
-            let lo_sel = if immediate & 0x08 != 0 {
-                2u8
-            } else {
-                immediate & 3
-            };
-            let hi_sel = if immediate & 0x80 != 0 {
-                2u8
-            } else {
-                (immediate >> 4) & 3
-            };
-            let lane_of = |vec: &[u8], sel: u8| -> [u8; 16] {
+            // imm8[1:0] / imm8[5:4] select each destination half (Intel SDM Vol. 2B
+            // "VPERM2F128"): 00 = src1.lo, 01 = src1.hi, 10 = src2.lo, 11 = zero;
+            // imm8[3] and imm8[7] are ignored.
+            let lane_of = |first: &[u8; 32], raw: &[u8], sel: u8| -> [u8; 16] {
                 match sel {
-                    0 => vec[..16].try_into().unwrap(),
-                    1 => vec[16..32].try_into().unwrap(),
+                    0 => first[..16].try_into().unwrap(),
+                    1 => first[16..32].try_into().unwrap(),
+                    2 => raw[..16].try_into().unwrap(),
                     _ => [0; 16],
                 }
             };
-            out[..16].copy_from_slice(&lane_of(&raw, lo_sel));
-            out[16..].copy_from_slice(&lane_of(&first, hi_sel));
+            out[..16].copy_from_slice(&lane_of(&first, &raw, immediate & 3));
+            out[16..].copy_from_slice(&lane_of(&first, &raw, (immediate >> 4) & 3));
         }
         K::Insertf128 => {
             out = first;
-            if immediate & 0x10 != 0 {
+            if immediate & 1 != 0 {
                 out[16..32].copy_from_slice(&raw[..16]);
             } else {
                 out[..16].copy_from_slice(&raw[..16]);
@@ -73764,16 +73767,9 @@ fn step_vex_cross(
             }
         }
         K::Pmovmskb => {
-            // The mask is over the r/m source register (`raw`), not vvvv.
-            let mask: u64 = if wide {
-                (0..8).fold(0u64, |m, lane| {
-                    m | ((u64::from(raw[lane * 4 + 3] >> 7)) << lane)
-                })
-            } else {
-                (0..4).fold(0u64, |m, lane| {
-                    m | ((u64::from(raw[lane * 4 + 3] >> 7)) << lane)
-                })
-            };
+            // The mask is over the r/m source register (`raw`), not vvvv: bit i is the
+            // sign bit of byte i (32 bits at 256 bits, 16 at 128).
+            let mask: u64 = (0..raw.len()).fold(0u64, |m, i| m | ((u64::from(raw[i] >> 7)) << i));
             state.gpr[Register::from_encoding(destination).expect("a REX-extended register number")
                 as usize] = mask;
             state.rip = next_rip;
@@ -73819,15 +73815,6 @@ fn step_vex_shift_imm(
         return Ok(outcome);
     }
     let wide = bits == 256;
-    if wide {
-        if let Sse3Source::Memory(operand) = source {
-            if let Ok(addr) = operand.linear_address_48(state, next_rip) {
-                if addr & 31 != 0 {
-                    return fault_general_protection();
-                }
-            }
-        }
-    }
     let lane_count = if wide { 2 } else { 1 };
     let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
     match source {
@@ -73847,7 +73834,7 @@ fn step_vex_shift_imm(
                 if lane == 1 {
                     op.displacement = op.displacement.wrapping_add(16);
                 }
-                match read_sse_fp_memory(state, memory, context, op, (16, true), next_rip) {
+                match read_sse_fp_memory(state, memory, context, op, (16, false), next_rip) {
                     Ok(raw) => raw_lanes.push(raw),
                     Err(done) => return done,
                 }

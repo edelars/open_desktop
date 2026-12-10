@@ -419,7 +419,9 @@ fn vex_cross_lane_forms() {
     assert_eq!(get_f32(&s2.xmm[0], 3), 2.5);
     assert_eq!(get_f32(&s2.ymm_hi[0], 2), 2.5);
 
-    // VPERM2F128 ymm0, ymm1, ymm2, 0x21 = c4 e3 75 06 c2 21: lo = src2 lane1, hi = src1 lane0? imm 0x21: lo sel=01 (src2 hi), hi sel=10 -> zero (bit5 set in 0x21 is imm[5]=1 -> hi select bits[5:4]=10b=2 -> zero). Wait assembler comment said ymm0 = ymm1[2,3],ymm2[0,1]: hi from src1 lane0? imm 0x21 = 0010_0001: [5:4]=10 -> hi zero per SDM? The assembler comment above said ymm1[2,3] is hi — that is lane indices 2,3 of the 256-bit src1 in 128-blocks: block2 doesn't exist... trust SDM: imm[5:4]=2 -> zero lane. lo imm[1:0]=1 -> src2 upper lane.
+    // VPERM2F128 ymm0, ymm1, ymm2, 0x21 = c4 e3 75 06 c2 21 (Intel SDM Vol. 2B
+    // "VPERM2F128"): imm8[1:0]=01 selects src1[255:128] for dst[127:0];
+    // imm8[5:4]=10 selects src2[127:0] for dst[255:128].
     let code3 = [0xc4, 0xe3, 0x75, 0x06, 0xc2, 0x21];
     let mut state3 = state_with(0);
     {
@@ -433,8 +435,8 @@ fn vex_cross_lane_forms() {
     let outcome = execute::step(&mut state3, &mut mem3, AccessContext::default()).unwrap();
     assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
     let s3 = state3.sse.as_ref().unwrap();
-    assert_eq!(s3.xmm[0], [4; 16], "lo from src2 upper lane (imm[1:0]=1)");
-    assert_eq!(s3.ymm_hi[0], [0; 16], "hi select 2 -> zero");
+    assert_eq!(s3.xmm[0], [2; 16], "lo = src1 hi lane (imm[1:0]=01)");
+    assert_eq!(s3.ymm_hi[0], [3; 16], "hi = src2 lo lane (imm[5:4]=10)");
 
     // VPACKSSWB ymm0, ymm1, ymm2 (66 C5 F5 63 C2)
     let code4 = [0xc5, 0xf5, 0x63, 0xc2];
@@ -1160,8 +1162,8 @@ fn vex_shift_imm_saturation_and_invalid_digit() {
     );
 }
 
-/// VPABSD from memory (C4 E2 79 1E 00 = `vpabsd xmm0, [rax]`): 16-byte alignment
-/// is required at 128 bits (#GP(0) misaligned), magnitudes at aligned addresses.
+/// VPABSD from memory (C4 E2 79 1E 00 = `vpabsd xmm0, [rax]`): AVX memory operands
+/// are unaligned-tolerant; magnitudes execute at misaligned and aligned addresses alike.
 #[test]
 fn vex_pabsd_memory_alignment() {
     let code = [0xc4, 0xe2, 0x79, 0x1e, 0x00];
@@ -1176,11 +1178,15 @@ fn vex_pabsd_memory_alignment() {
     state.gpr[Register::Rax as usize] = DATA + 1;
     let mut mem = Ram::new(CODE, &code);
     mem.fill(DATA, &vec![0u8; 0x1010]);
+    mem.fill(DATA + 1, &dword([i32::MIN, -3, 9, 0]));
     let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
     assert!(
-        matches!(outcome, StepOutcome::Fault(ref f) if f.vector == 13),
+        matches!(outcome, StepOutcome::Advanced),
         "misaligned: {outcome:?}"
     );
+    let got = state.sse.as_ref().unwrap().xmm[0];
+    let getu = |lane: usize| u32::from_le_bytes(got[lane * 4..lane * 4 + 4].try_into().unwrap());
+    assert_eq!([getu(0), getu(1)], [0x8000_0000, 3]);
 
     // 16-byte aligned but not 32-byte aligned executes at VEX.128.
     state.gpr[Register::Rax as usize] = DATA + 16;
@@ -1261,8 +1267,9 @@ fn vex_broadcastss_unaligned_memory_executes() {
     }
 }
 
-/// A VEX.128 form with a modelled XCR0 lacking SSE is #UD(6) as well; with
-/// SSE enabled (YMM irrelevant at 128 bits) it retires.
+/// A VEX.128 form with a modelled XCR0 lacking SSE or YMM is #UD(6): the form
+/// zeroes bits 255:128, so it state-accesses YMM like the 256-bit forms (Intel
+/// SDM Vol. 2A OSXSAVE table). With both enabled it retires.
 #[test]
 fn vex128_requires_xcr0_sse_when_modelled() {
     let code = [0xc5, 0xf0, 0x58, 0xc2]; // vaddps xmm0, xmm1, xmm2
@@ -1291,7 +1298,25 @@ fn vex128_requires_xcr0_sse_when_modelled() {
     );
     assert_eq!(get_f32(&state.sse.as_ref().unwrap().xmm[0], 0), -1.0);
 
+    // SSE without YMM is still #UD at 128 bits (the upper zeroing accesses YMM state).
     state.xcr0 = Some(0b011);
+    state.rip = CODE;
+    let outcome = execute::step(
+        &mut state,
+        &mut mem,
+        AccessContext {
+            privilege: od_isa::PrivilegeLevel::Ring0,
+            ..AccessContext::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, StepOutcome::Fault(ref f) if f.vector == 6),
+        "{outcome:?}"
+    );
+    assert_eq!(get_f32(&state.sse.as_ref().unwrap().xmm[0], 0), -1.0);
+
+    state.xcr0 = Some(0b111);
     state.rip = CODE;
     let outcome = execute::step(
         &mut state,
@@ -1304,4 +1329,222 @@ fn vex128_requires_xcr0_sse_when_modelled() {
     .unwrap();
     assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
     assert_eq!(get_f32(&state.sse.as_ref().unwrap().xmm[0], 0), 11.0);
+}
+
+/// Oracle cases for the VEX permute-index forms (Intel SDM Vol. 2B): expected vectors are
+/// hand-computed from the lane/element rules, including the VEX.128 register forms that
+/// used to panic on out-of-range lane iteration.
+#[test]
+fn vex_permute_oracle_cases() {
+    fn run(code: &[u8], setup: impl Fn(&mut LongModeState)) -> LongModeState {
+        let mut state = state_with(0);
+        setup(&mut state);
+        let mut mem = Ram::new(CODE, code);
+        let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+        state
+    }
+    fn dwords(s: &LongModeState, reg: usize, hi: bool) -> [u32; 4] {
+        let sse = s.sse.as_ref().unwrap();
+        let lane = if hi { &sse.ymm_hi[reg] } else { &sse.xmm[reg] };
+        std::array::from_fn(|i| u32::from_le_bytes(lane[i * 4..i * 4 + 4].try_into().unwrap()))
+    }
+    fn qwords(s: &LongModeState, reg: usize, hi: bool) -> [u64; 2] {
+        let sse = s.sse.as_ref().unwrap();
+        let lane = if hi { &sse.ymm_hi[reg] } else { &sse.xmm[reg] };
+        std::array::from_fn(|i| u64::from_le_bytes(lane[i * 8..i * 8 + 8].try_into().unwrap()))
+    }
+    fn set_dwords(s: &mut LongModeState, reg: usize, hi: bool, vals: [u32; 4]) {
+        let sse = s.sse.as_mut().unwrap();
+        let lane = if hi {
+            &mut sse.ymm_hi[reg]
+        } else {
+            &mut sse.xmm[reg]
+        };
+        for (i, v) in vals.iter().enumerate() {
+            lane[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    fn set_qwords(s: &mut LongModeState, reg: usize, hi: bool, vals: [u64; 2]) {
+        let sse = s.sse.as_mut().unwrap();
+        let lane = if hi {
+            &mut sse.ymm_hi[reg]
+        } else {
+            &mut sse.xmm[reg]
+        };
+        for (i, v) in vals.iter().enumerate() {
+            lane[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    // VPERMILPS xmm0, xmm1, xmm2 (128-bit): indices &3 per dword, data = src1.
+    let s = run(&[0xc4, 0xe2, 0x71, 0x0c, 0xc2], |st| {
+        set_dwords(st, 1, false, [10, 11, 12, 13]);
+        set_dwords(
+            st,
+            2,
+            false,
+            [0xFFFF_FFFE, 0xFFFF_FFFD, 0xFFFF_FFFC, 0xFFFF_FFFB],
+        );
+    });
+    assert_eq!(dwords(&s, 0, false), [12, 11, 10, 13]);
+    // The ISSUE-843 repro encoding (same src1 = xmm1) with distinct data must not panic.
+    let s = run(&[0xc4, 0xe2, 0x71, 0x0c, 0xc2], |st| {
+        set_dwords(st, 1, false, [20, 21, 22, 23]);
+        set_dwords(
+            st,
+            2,
+            false,
+            [0xFFFF_FFFE, 0xFFFF_FFFD, 0xFFFF_FFFC, 0xFFFF_FFFB],
+        );
+    });
+    assert_eq!(dwords(&s, 0, false), [22, 21, 20, 23]);
+
+    // VPERMILPD xmm0 (128): index bit 1 selects.
+    let s = run(&[0xc4, 0xe2, 0x71, 0x0d, 0xc2], |st| {
+        set_qwords(st, 1, false, [10, 11]);
+        set_qwords(st, 2, false, [2, 0]);
+    });
+    assert_eq!(qwords(&s, 0, false), [11, 10]);
+
+    // VPERMILPD ymm0 (256): control = 2 (bit 1) picks the odd qwords.
+    let s = run(&[0xc4, 0xe2, 0x75, 0x0d, 0xc2], |st| {
+        set_qwords(st, 1, false, [10, 11]);
+        set_qwords(st, 1, true, [12, 13]);
+        set_qwords(st, 2, false, [2, 2]);
+        set_qwords(st, 2, true, [2, 2]);
+    });
+    assert_eq!(qwords(&s, 0, false), [11, 11]);
+    assert_eq!(qwords(&s, 0, true), [13, 13]);
+
+    // VPERMPS ymm0, ymm1(idx), ymm2(data): reversed dword indices.
+    let s = run(&[0xc4, 0xe2, 0xf5, 0x16, 0xc2], |st| {
+        set_dwords(st, 2, false, [100, 101, 102, 103]);
+        set_dwords(st, 2, true, [104, 105, 106, 107]);
+        set_dwords(st, 1, false, [7, 6, 5, 4]);
+        set_dwords(st, 1, true, [3, 2, 1, 0]);
+    });
+    assert_eq!(dwords(&s, 0, false), [107, 106, 105, 104]);
+    assert_eq!(dwords(&s, 0, true), [103, 102, 101, 100]);
+
+    // VPERMD ymm0, ymm1(idx), ymm2(data): qword indices &3.
+    let s = run(&[0xc4, 0xe2, 0x75, 0x16, 0xc2], |st| {
+        set_qwords(st, 2, false, [100, 101]);
+        set_qwords(st, 2, true, [102, 103]);
+        set_qwords(st, 1, false, [7, 6]);
+        set_qwords(st, 1, true, [5, 4]);
+    });
+    assert_eq!(qwords(&s, 0, false), [103, 102]);
+    assert_eq!(qwords(&s, 0, true), [101, 100]);
+
+    // VPERMPD ymm0, ymm2, 0x93: imm8 fields [3,0,1,2] select the four destination qwords.
+    let s = run(&[0xc4, 0xe3, 0xfd, 0x01, 0xc2, 0x93], |st| {
+        set_qwords(st, 2, false, [100, 101]);
+        set_qwords(st, 2, true, [102, 103]);
+    });
+    assert_eq!(qwords(&s, 0, false), [103, 100]);
+    assert_eq!(qwords(&s, 0, true), [101, 102]);
+
+    // VINSERTF128 ymm0, ymm1, xmm2, 1: imm8[0] replaces the UPPER half.
+    let s = run(&[0xc4, 0xe3, 0x75, 0x18, 0xc2, 0x01], |st| {
+        set_qwords(st, 1, false, [1, 1]);
+        set_qwords(st, 1, true, [1, 1]);
+        set_qwords(st, 2, false, [9, 9]);
+    });
+    assert_eq!(qwords(&s, 0, false), [1, 1]);
+    assert_eq!(qwords(&s, 0, true), [9, 9]);
+
+    // VPMOVMSKB: bit per BYTE (0x80 everywhere -> all ones).
+    let s = run(&[0xc5, 0xfd, 0xd7, 0xc2], |st| {
+        let sse = st.sse.as_mut().unwrap();
+        sse.xmm[2] = [0x80; 16];
+        sse.ymm_hi[2] = [0x80; 16];
+    });
+    assert_eq!(s.gpr[Register::Rax as usize], 0xFFFF_FFFF);
+}
+
+/// A memory backend that refuses reads: `VEXTRACTF128 [rax], ymm0, 1` must still store.
+struct WriteOnlyMem(Ram);
+
+impl GuestMemory for WriteOnlyMem {
+    fn fetch(&mut self, address: u64, context: AccessContext) -> Result<u8, MemoryError> {
+        self.0.fetch(address, context)
+    }
+    fn read(
+        &mut self,
+        _address: u64,
+        _context: AccessContext,
+        _out: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        Err(MemoryError::Backend("read forbidden".into()))
+    }
+    fn write(
+        &mut self,
+        address: u64,
+        context: AccessContext,
+        data: &[u8],
+    ) -> Result<(), MemoryError> {
+        self.0.write(address, context, data)
+    }
+    fn mfence(&mut self, _context: AccessContext) -> Result<(), MemoryError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn vextractf128_store_needs_no_read() {
+    let code = [0xc4, 0xe3, 0x7d, 0x19, 0x00, 0x01]; // vextractf128 [rax], ymm0, 1
+    let mut state = state_with(0);
+    state.gpr[Register::Rax as usize] = DATA;
+    state.sse.as_mut().unwrap().ymm_hi[0] = [7; 16];
+    let mut mem = WriteOnlyMem(Ram::new(CODE, &code));
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(&mem.0.bytes[DATA as usize..DATA as usize + 16], &[7u8; 16]);
+}
+
+/// The scalar merge (VMOVSS register form) runs the full XCR0 gate: without modelled
+/// SSE or YMM it is #UD(6) even though it writes only XMM (it zeroes bits 255:128).
+#[test]
+fn vex_scalar_merge_xcr0_gate() {
+    let code = [0xc5, 0xf2, 0x10, 0xc2]; // vmovss xmm0, xmm1, xmm2
+    for (xcr0, commits) in [
+        (None, true),
+        (Some(0b001), false),
+        (Some(0b011), false),
+        (Some(0b111), true),
+    ] {
+        let mut state = state_with(0);
+        state.xcr0 = xcr0;
+        {
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[1] = f32x4(1.0, 2.0, 3.0, 4.0);
+            sse.xmm[2] = f32x4(10.0, 20.0, 30.0, 40.0);
+            sse.xmm[0] = f32x4(-1.0, -1.0, -1.0, -1.0);
+        }
+        let mut mem = Ram::new(CODE, &code);
+        let outcome = execute::step(
+            &mut state,
+            &mut mem,
+            AccessContext {
+                privilege: od_isa::PrivilegeLevel::Ring0,
+                ..AccessContext::default()
+            },
+        )
+        .unwrap();
+        if commits {
+            assert!(
+                matches!(outcome, StepOutcome::Advanced),
+                "{xcr0:?}: {outcome:?}"
+            );
+            assert_eq!(get_f32(&state.sse.as_ref().unwrap().xmm[0], 0), 10.0);
+            assert_eq!(get_f32(&state.sse.as_ref().unwrap().xmm[0], 1), 2.0);
+        } else {
+            assert!(
+                matches!(outcome, StepOutcome::Fault(ref f) if f.vector == 6),
+                "{xcr0:?}: {outcome:?}"
+            );
+            assert_eq!(get_f32(&state.sse.as_ref().unwrap().xmm[0], 0), -1.0);
+        }
+    }
 }
