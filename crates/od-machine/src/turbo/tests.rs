@@ -6485,7 +6485,7 @@ const TEMPLATES: &[Template] = &[
     Template {
         name: "loop_family",
         variants: 16,
-        jit: no,
+        jit: yes,
         emit: loop_family,
     },
     Template {
@@ -8017,6 +8017,87 @@ fn movmsk_permute_vexlogic_forms_match_the_general_step() {
         machine.sse(0xa9);
     };
     let (relaxed, tso) = Case::new("movmsk/permute/vexlogic forms", 0xa9, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert!(
+            outcome.stats.general_steps <= 1,
+            "general steps: {:?}",
+            outcome.stats
+        );
+    }
+}
+
+/// STC/CLC/CMC and the LOOP/LOOPE/LOOPNE/JRCXZ family (incl. the `67` ECX count) retire in
+/// generated code; the loop count commits whether or not the branch is taken.
+#[test]
+fn carryflag_and_loop_forms_match_the_general_step() {
+    let forms: [&[u8]; 8] = [
+        &[0xF9],             // stc
+        &[0xF8],             // clc
+        &[0xF5],             // cmc
+        &[0xE2, 0x00],       // loop
+        &[0xE1, 0x00],       // loope
+        &[0xE0, 0x00],       // loopne
+        &[0xE3, 0x00],       // jrcxz
+        &[0x67, 0xE2, 0x00], // loop with ECX count
+    ];
+    for bytes in forms {
+        let instructions = decode_all(CODE, bytes).expect("the form decodes");
+        assert!(
+            super::jit::admitted(&instructions[0], super::CodeMode::Supervisor),
+            "{bytes:x?} admitted"
+        );
+    }
+    let mut program: Vec<u8> = Vec::new();
+    // Capture CF after each carry form through pushfq/pop.
+    program.extend_from_slice(&[0xF9, 0x9C, 0x58]); // stc; pushfq; pop rax (CF=1)
+    program.extend_from_slice(&[0xF8, 0x9C, 0x59]); // clc; pushfq; pop rcx (CF=0)
+    program.extend_from_slice(&[0xF5, 0x9C, 0x5A]); // cmc; pushfq; pop rdx (CF=1)
+    program.extend_from_slice(&[0xF9, 0xF5, 0x9C, 0x5B]); // stc; cmc; pushfq; pop rbx (CF=0)
+    // LOOP: three iterations of inc rax.
+    program.extend_from_slice(&[0xB9, 3, 0, 0, 0, 0x31, 0xC0]);
+    let l1 = program.len();
+    program.extend_from_slice(&[0x48, 0xFF, 0xC0]);
+    let disp = (l1 as i64 - (program.len() as i64 + 2)) as i8;
+    program.extend_from_slice(&[0xE2, disp as u8]);
+    // LOOPE with ZF=1: two iterations of a flag-preserving body.
+    program.extend_from_slice(&[0xB9, 2, 0, 0, 0, 0x31, 0xD2, 0x39, 0xD2]);
+    let l2 = program.len();
+    program.extend_from_slice(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+    let disp = (l2 as i64 - (program.len() as i64 + 2)) as i8;
+    program.extend_from_slice(&[0xE1, disp as u8]);
+    // LOOPNE with ZF=1: not taken, ecx still decremented, inc rax runs.
+    program.extend_from_slice(&[0xB9, 5, 0, 0, 0, 0x39, 0xD2]);
+    program.extend_from_slice(&[0xE0, 0x03]);
+    program.extend_from_slice(&[0x48, 0xFF, 0xC0]); // inc rax
+    program.extend_from_slice(&[0x90, 0x90]);
+    // JRCXZ taken over an inc rax.
+    program.extend_from_slice(&[0xB9, 0, 0, 0, 0]);
+    program.extend_from_slice(&[0xE3, 0x03]);
+    program.extend_from_slice(&[0x48, 0xFF, 0xC0]); // inc rax (skipped)
+    program.extend_from_slice(&[0x48, 0xFF, 0xC3]); // inc rbx
+    // The `67` form counts ECX.
+    program.extend_from_slice(&[0xB9, 2, 0, 0, 0, 0x31, 0xC0]);
+    let l5 = program.len();
+    program.extend_from_slice(&[0x48, 0xFF, 0xC0]);
+    let disp = (l5 as i64 - (program.len() as i64 + 3)) as i8;
+    program.extend_from_slice(&[0x67, 0xE2, disp as u8]);
+    // LOOPNE taken (ZF=0): cmp eax,1 with eax=0 clears ZF; three iterations of inc rax.
+    program.extend_from_slice(&[0xB9, 3, 0, 0, 0, 0x31, 0xC0, 0x83, 0xF8, 0x01]);
+    let l6 = program.len();
+    program.extend_from_slice(&[0x48, 0xFF, 0xC0]);
+    let disp = (l6 as i64 - (program.len() as i64 + 2)) as i8;
+    program.extend_from_slice(&[0xE0, disp as u8]);
+    // The `67` form at ECX=0: the decrement wraps to 0xFFFF_FFFF (zero-extended) and the
+    // branch is taken over two NOPs.
+    program.extend_from_slice(&[0xB9, 0, 0, 0, 0, 0x67, 0xE2, 0x02, 0x90, 0x90]);
+    program.push(0xF4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        randomize(machine, &mut Rng::new(0xca11));
+    };
+    let (relaxed, tso) = Case::new("carryflag and loop forms", 0xca11, &prepare)
         .program(&program)
         .check_both_orders();
     for outcome in [&relaxed, &tso] {

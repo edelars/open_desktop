@@ -7,10 +7,10 @@ use super::{
 };
 use od_isa::Register;
 use od_isa::long_decode::{
-    self, AddressBase, ArithmeticKind, ConditionCode, Instruction, LogicKind, MemoryOperand,
-    OpcodeMap, Operand, Operation, Prefixes, ShiftKind, Sse3PermuteKind, Sse3Source, Sse41FpKind,
-    Sse41Kind, Sse41Operand, SseFpArithKind, SseFpMiscKind, SseFpShape, SseLogicPermuteKind,
-    Ssse3IntKind,
+    self, AddressBase, ArithmeticKind, CarryFlagOp, ConditionCode, Instruction, LogicKind,
+    MemoryOperand, OpcodeMap, Operand, Operation, Prefixes, ShiftKind, Sse3PermuteKind, Sse3Source,
+    Sse41FpKind, Sse41Kind, Sse41Operand, SseFpArithKind, SseFpMiscKind, SseFpShape,
+    SseLogicPermuteKind, Ssse3IntKind,
 };
 use od_isa::memory::{AccessContext, GuestMemory, MemoryError};
 use od_isa::mmx_int::MmxIntKind;
@@ -597,6 +597,10 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         Operation::Branch { condition, .. } if fast => {
             p(Role::Terminator, cond_reads(condition), 0, false)
         }
+        // LOOP/JRCXZ: the decoder gives only the bare and `67` forms; the count decrement
+        // commits either way, LOOPE/LOOPNE also read ZF.
+        Operation::Loop { .. } | Operation::Jrcxz { .. } => p(Role::Terminator, 0, 0, false),
+        Operation::Loope { .. } | Operation::Loopne { .. } => p(Role::Terminator, F_ZF, 0, false),
         Operation::Jump { .. } if fast => p(Role::Terminator, 0, 0, false),
         Operation::Call { .. } if fast => p(Role::Terminator, 0, 0, true),
         // REG-PIN stage 4: `2E E8 cd` (a lone CS/DS/ES/SS override, which the general step takes
@@ -1100,6 +1104,15 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         }
         Operation::Cli if insn.prefixes == Prefixes::default() && insn.length == 1 => {
             p(Role::Straight, 0, 0, false)
+        }
+        // STC/CLC/CMC (bare forms only, by the decoder): CF written; CMC also reads it.
+        Operation::CarryFlag { op } => {
+            let reads = if matches!(op, CarryFlagOp::Complement) {
+                F_CF
+            } else {
+                0
+            };
+            p(Role::Straight, reads, F_CF, false)
         }
         Operation::Sti if insn.prefixes == Prefixes::default() && insn.length == 1 => {
             p(Role::Terminator, 0, 0, true)
@@ -13413,6 +13426,29 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::str_imm(8, T0, 19, rflags));
                 true
             }
+            Operation::CarryFlag { op } => {
+                // The guest CF lives inverted in the host C flag, inserted by `rmif` from
+                // bit 1 of the source: STC clears C, CLC sets it, CMC flips it.
+                let asm = &mut self.asm;
+                match op {
+                    CarryFlagOp::Clear => {
+                        asm.emit(a64::movz(false, 14, 2, 0));
+                        asm.emit(a64::rmif(14, 0, 2));
+                    }
+                    CarryFlagOp::Set => {
+                        asm.emit(a64::movz(false, 14, 0, 0));
+                        asm.emit(a64::rmif(14, 0, 2));
+                    }
+                    CarryFlagOp::Complement => {
+                        asm.emit(a64::mrs_nzcv(14));
+                        asm.emit(a64::ubfx(false, 15, 14, 29, 1));
+                        asm.emit(a64::eor_imm(false, 15, 15, 1).unwrap());
+                        asm.emit(a64::lsl_imm(false, 14, 15, 1));
+                        asm.emit(a64::rmif(14, 0, 2));
+                    }
+                }
+                true
+            }
             Operation::InAlDx
             | Operation::OutDxAl
             | Operation::InAlImm8 { .. }
@@ -13913,6 +13949,50 @@ impl<'e> Ctx<'e> {
                 self.goto(next);
                 self.asm.bind(taken);
                 self.goto(target);
+                true
+            }
+            Operation::Loop { displacement }
+            | Operation::Loope { displacement }
+            | Operation::Loopne { displacement }
+            | Operation::Jrcxz { displacement } => {
+                let target = self.next_rip.wrapping_add_signed(i64::from(displacement));
+                if !canonical(target) {
+                    return false;
+                }
+                let next = self.next_rip;
+                let defined = self.defined;
+                self.emit_defined(defined);
+                // The count: RCX, or the zero-extended ECX at address size 32.
+                self.load_gpr64(T0, Register::Rcx);
+                if insn.address_size == OperandSize::Dword {
+                    self.asm.emit(a64::uxtw(T0, T0));
+                }
+                if matches!(insn.operation, Operation::Jrcxz { .. }) {
+                    let taken = self.asm.label();
+                    self.asm.cbz_to(true, T0, taken);
+                    self.goto(next);
+                    self.asm.bind(taken);
+                    self.goto(target);
+                    return true;
+                }
+                // The decremented count commits either way (the general step writes it
+                // before the branch decision is observable); at address size 32 the
+                // decrement wraps in ECX and zero-extends (0 -> 0xFFFF_FFFF).
+                self.asm.emit(a64::sub_imm(true, T1, T0, 1, false));
+                if insn.address_size == OperandSize::Dword {
+                    self.asm.emit(a64::uxtw(T1, T1));
+                }
+                self.store_gpr64(T1, Register::Rcx);
+                let not_taken = self.asm.label();
+                self.asm.cbz_to(true, T1, not_taken);
+                match insn.operation {
+                    Operation::Loope { .. } => self.asm.b_cond_to(Cond::Ne, not_taken),
+                    Operation::Loopne { .. } => self.asm.b_cond_to(Cond::Eq, not_taken),
+                    _ => {}
+                }
+                self.goto(target);
+                self.asm.bind(not_taken);
+                self.goto(next);
                 true
             }
             Operation::Jump { displacement } => {
