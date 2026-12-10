@@ -8,8 +8,9 @@ use super::{
 use od_isa::Register;
 use od_isa::long_decode::{
     self, AddressBase, ArithmeticKind, ConditionCode, Instruction, LogicKind, MemoryOperand,
-    OpcodeMap, Operand, Operation, Prefixes, ShiftKind, Sse3Source, Sse41FpKind, Sse41Kind,
-    Sse41Operand, SseFpArithKind, SseFpMiscKind, SseFpShape, SseLogicPermuteKind, Ssse3IntKind,
+    OpcodeMap, Operand, Operation, Prefixes, ShiftKind, Sse3PermuteKind, Sse3Source, Sse41FpKind,
+    Sse41Kind, Sse41Operand, SseFpArithKind, SseFpMiscKind, SseFpShape, SseLogicPermuteKind,
+    Ssse3IntKind,
 };
 use od_isa::memory::{AccessContext, GuestMemory, MemoryError};
 use od_isa::mmx_int::MmxIntKind;
@@ -1331,6 +1332,20 @@ enum SseForm {
     /// REG-PIN stage 4: PMOVMSKB r32, xmm (SDM Vol. 2B "PMOVMSKB"): the most significant bit of
     /// each byte of XMM `src`, byte `i` into bit `i`, the rest of the 64-bit register cleared.
     MoveMask { dst: Register, src: u8 },
+    /// MOVMSKPS/MOVMSKPD r32/r64, xmm: the sign bits of the dword lanes (`double` false, bits
+    /// 0..3) or the sign bits of the qword lanes (`double` true, bits 0..1) into `dst`.
+    MovmskFp {
+        double: bool,
+        dst: Register,
+        src: u8,
+    },
+    /// MOVSHDUP/MOVSLDUP/MOVDDUP/LDDQU: the duplicated source lane broadcast over each
+    /// quadword (both quadwords for MOVDDUP), LDDQU the plain unaligned 16-byte copy.
+    Permute128 {
+        kind: Sse3PermuteKind,
+        dst: u8,
+        src: Sse3Source,
+    },
     /// REG-PIN stage 4: PSHUFLW (`high` false) and PSHUFHW (`high` true) xmm, xmm/m128, imm8
     /// (SDM Vol. 2B "PSHUFLW", "PSHUFHW"): word `i` of the shuffled quadword := word
     /// `(control >> 2i) & 3` of the same quadword of SRC, the other quadword copied from SRC; a
@@ -2404,6 +2419,8 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::Pinsrw { .. }
             | SseForm::Vector { .. }
             | SseForm::MoveMask { .. }
+            | SseForm::MovmskFp { .. }
+            | SseForm::Permute128 { .. }
             | SseForm::ShuffleWords { .. }
             | SseForm::ExtractLane { .. }
             | SseForm::Pshufb { .. }
@@ -2890,6 +2907,36 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             dst: Register::from_encoding(destination)?,
             src: source,
         }),
+        Operation::SseMovmsk {
+            double,
+            destination,
+            source,
+        } => Some(SseForm::MovmskFp {
+            double,
+            dst: Register::from_encoding(destination)?,
+            src: source,
+        }),
+        Operation::Sse3Permute {
+            kind,
+            destination,
+            source,
+        } => {
+            // LDDQU's register form is #UD in the general step; a stamped memory operand
+            // stays with it (the templates add no segment base here).
+            if kind == Sse3PermuteKind::Lddqu && matches!(source, Sse3Source::Register(_)) {
+                return None;
+            }
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::Permute128 {
+                kind,
+                dst: destination,
+                src: source,
+            })
+        }
         Operation::PshuflwRegister {
             destination,
             source,
@@ -3081,6 +3128,36 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 kind,
                 bits,
                 dst: destination,
+                src: source,
+            })
+        }
+        Operation::VexLogicPermute {
+            kind,
+            bits,
+            destination,
+            src1,
+            source,
+            immediate: _,
+        } => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            // The bitwise VEX forms run through the `VexVector` NEON lanes like the
+            // integer logic forms; the shuffles/unpacks stay with the general step.
+            let op = match kind {
+                SseLogicPermuteKind::And => VecKind::And,
+                SseLogicPermuteKind::Andn => VecKind::Andn,
+                SseLogicPermuteKind::Or => VecKind::Or,
+                SseLogicPermuteKind::Xor => VecKind::Xor,
+                _ => return None,
+            };
+            Some(SseForm::VexVector {
+                op,
+                bits,
+                dst: destination,
+                src1,
                 src: source,
             })
         }
@@ -7566,6 +7643,83 @@ impl<'e> Ctx<'e> {
                 }
                 asm.emit(a64::orr_reg_shift(true, T0, 14, 15, LSL, 8));
                 self.store_gpr64(T0, dst);
+            }
+            SseForm::MovmskFp { double, dst, src } => {
+                self.xmm_ensure(src);
+                self.xmm_pair_gpr(14, 15, src);
+                let asm = &mut self.asm;
+                if double {
+                    // Bit 0 = sign of qword 0, bit 1 = sign of qword 1.
+                    asm.emit(a64::lsr_imm(true, T0, 14, 63));
+                    asm.emit(a64::lsr_imm(true, 13, 15, 63));
+                    asm.emit(a64::orr_reg_shift(true, T0, T0, 13, LSL, 1));
+                } else {
+                    // Bits 0..3 = signs of dwords 0..3.
+                    asm.emit(a64::ubfx(true, T0, 14, 31, 1));
+                    asm.emit(a64::ubfx(true, 13, 14, 63, 1));
+                    asm.emit(a64::orr_reg_shift(true, T0, T0, 13, LSL, 1));
+                    asm.emit(a64::ubfx(true, 13, 15, 31, 1));
+                    asm.emit(a64::orr_reg_shift(true, T0, T0, 13, LSL, 2));
+                    asm.emit(a64::ubfx(true, 13, 15, 63, 1));
+                    asm.emit(a64::orr_reg_shift(true, T0, T0, 13, LSL, 3));
+                }
+                self.store_gpr64(T0, dst);
+            }
+            SseForm::Permute128 { kind, dst, src } => {
+                match src {
+                    Sse3Source::Register(src) => {
+                        self.xmm_ensure(src);
+                        self.xmm_pair_gpr(14, 15, src);
+                    }
+                    Sse3Source::Memory(mem) => {
+                        if kind == Sse3PermuteKind::Movddup {
+                            self.address(&mem, false);
+                            self.load_mem(8, 14, &[]);
+                        } else if kind == Sse3PermuteKind::Lddqu {
+                            // Two scalar spans of the unaligned 16-byte load; the scalar
+                            // load stubs split a page crossing like the general step's
+                            // tracked read does. The first span rides in T0: the second
+                            // load's TLB check overwrites x13..x15.
+                            self.address(&mem, false);
+                            self.load_mem(8, T0, &[]);
+                            self.asm.emit(a64::add_imm(true, ADDR, ADDR, 8, false));
+                            // The first span (T0) must survive the second load's miss stub.
+                            self.load_mem(8, 14, &[T0]);
+                        } else {
+                            self.m128_source(&mem);
+                            self.asm.emit(a64::ldp(14, 15, 13, 0));
+                            if self.memory_order == super::MemoryOrder::Tso {
+                                self.asm.emit(0xD503_39BF); // DMB ISHLD
+                            }
+                        }
+                    }
+                }
+                match kind {
+                    Sse3PermuteKind::Movddup => {
+                        self.xmm_store_pair_home(dst, 14, 14);
+                    }
+                    Sse3PermuteKind::Lddqu => {
+                        self.xmm_store_pair_home(dst, T0, 14);
+                    }
+                    Sse3PermuteKind::Movshdup | Sse3PermuteKind::Movsldup => {
+                        // Each result quadword broadcasts one source dword over its lanes:
+                        // MOVSHDUP takes the high dword of each quadword (SRC[63:32] and
+                        // SRC[127:96]), MOVSLDUP the low dword of each quadword (SRC[31:0]
+                        // and SRC[95:64]).
+                        let (lo_reg, lo_bit, hi_reg, hi_bit) = if kind == Sse3PermuteKind::Movshdup
+                        {
+                            (14, 32, 15, 32)
+                        } else {
+                            (14, 0, 15, 0)
+                        };
+                        let asm = &mut self.asm;
+                        asm.emit(a64::ubfx(true, T0, lo_reg, lo_bit, 32));
+                        asm.emit(a64::orr_reg_shift(true, T0, T0, T0, LSL, 32));
+                        asm.emit(a64::ubfx(true, T1, hi_reg, hi_bit, 32));
+                        asm.emit(a64::orr_reg_shift(true, T1, T1, T1, LSL, 32));
+                        self.xmm_store_pair_home(dst, T0, T1);
+                    }
+                }
             }
             SseForm::ShuffleWords {
                 dst,

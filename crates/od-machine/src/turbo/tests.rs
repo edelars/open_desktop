@@ -7971,6 +7971,63 @@ fn rcl_rcr_shld_forms_match_the_general_step() {
     }
 }
 
+/// MOVMSKPS/PD, the SSE3 permutes (MOVSHDUP/MOVSLDUP/MOVDDUP/LDDQU) and the VEX bitwise
+/// logic forms retire in generated code.
+#[test]
+fn movmsk_permute_vexlogic_forms_match_the_general_step() {
+    let legacy: [&[u8]; 8] = [
+        &[0x0F, 0x50, 0xC1],             // movmskps eax, xmm1
+        &[0x66, 0x48, 0x0F, 0x50, 0xC2], // movmskpd rax, xmm2
+        &[0xF3, 0x0F, 0x16, 0xDB],       // movshdup xmm3, xmm1
+        &[0xF3, 0x0F, 0x12, 0x23],       // movsldup xmm4, [rbx]
+        &[0xF2, 0x0F, 0x12, 0x6B, 0x08], // movddup xmm5, [rbx+8]
+        &[0xF2, 0x0F, 0xF0, 0x73, 0x03], // lddqu xmm6, [rbx+3]
+        &[0xF3, 0x0F, 0x16, 0x1B],       // movshdup xmm3, [rbx]
+        &[0xF2, 0x0F, 0x12, 0xEA],       // movddup xmm5, xmm2
+    ];
+    for bytes in legacy {
+        let instructions = decode_all(CODE, bytes).expect("the sse form decodes");
+        assert!(
+            super::jit::admitted(&instructions[0], super::CodeMode::Supervisor),
+            "{bytes:x?} admitted"
+        );
+    }
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RBX, DATA);
+    asm.mov_imm(RAX, 0x1122_3344_5566_7788);
+    asm.op(&[], 8, &[0x89], RAX, Rm::M(RBX, 0), &[]); // mov [rbx], rax
+    for bytes in legacy {
+        asm.raw(bytes);
+    }
+    asm.enc_vex(&[], false, 0x54, 7, 1, Rm::R(2), &[]); // vandps xmm7, xmm1, xmm2
+    asm.enc_vex(&[], false, 0x55, 8, 1, Rm::R(2), &[]); // vandnps xmm8, xmm1, xmm2
+    asm.enc_vex(&[], false, 0x56, 9, 1, Rm::M(RBX, 0), &[]); // vorps xmm9, xmm1, [rbx]
+    asm.enc_vex(&[0x66], false, 0x54, 11, 1, Rm::R(2), &[]); // vandpd xmm11, xmm1, xmm2
+    asm.enc_vex(&[], true, 0x57, 10, 1, Rm::R(2), &[]); // vxorps ymm10, ymm1, ymm2
+    asm.enc_vex(&[], true, 0x55, 11, 1, Rm::R(2), &[]); // vandnps ymm11, ymm1, ymm2
+    // A page-crossing LDDQU: the second span misses the TLB entry the first span filled,
+    // so its load stub runs with the first span live in T0.
+    asm.mov_imm(RBX, DATA + 0xFF8);
+    asm.raw(&[0xF2, 0x0F, 0xF0, 0x33]); // lddqu xmm6, [rbx]
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        randomize(machine, &mut Rng::new(0xa9));
+        machine.sse(0xa9);
+    };
+    let (relaxed, tso) = Case::new("movmsk/permute/vexlogic forms", 0xa9, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert!(
+            outcome.stats.general_steps <= 1,
+            "general steps: {:?}",
+            outcome.stats
+        );
+    }
+}
+
 /// REG-PIN stage 10: the plan admits exactly the byte port forms of the general step
 /// (`EC`, `EE`, `E4 ib`, `E6 ib`) at CPL0 and refuses them at CPL3, where the class is
 /// `Privileged` (the general step keeps the IOPL and the CPL3 #GP of every port form).
