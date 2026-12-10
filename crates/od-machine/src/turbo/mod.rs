@@ -768,6 +768,10 @@ pub(crate) struct PrivilegedEnv {
     /// Whether the set carries `with_popf_cpl0`: the gate of the `POPFQ` turbo helper (the
     /// general step's CPL0 arm runs only then).
     pub popf_cpl0: bool,
+    /// The run's EFER and `iretq_compatibility32` opt-in for the far-transfer turbo helper
+    /// (`far_transfer_admitted` and the compat-target allowance of `pre_step`).
+    pub efer: u64,
+    pub allow_compat_target: bool,
     /// `(EFER, STAR, LSTAR, SYSCALL_MASK)` cells of `with_syscall`, when all are present.
     pub syscall_cells: Option<(
         *const std::cell::Cell<u64>,
@@ -7573,6 +7577,8 @@ pub(crate) const PRIV_KIND_SGDT: u64 = 11;
 pub(crate) const PRIV_KIND_SIDT: u64 = 12;
 /// `POPFQ` (`9D`/`48 9D`) at CPL0 through `popf_set` (the set's own step, TURBO_GEEKBENCH T9).
 pub(crate) const PRIV_KIND_POPF: u64 = 14;
+/// Far CALL/RET/IRETD at CPL3 compat (the set's `pre_step` far arms, TURBO_GEEKBENCH T10).
+pub(crate) const PRIV_KIND_FAR: u64 = 15;
 
 /// Guest arithmetic flags into `state.rflags` from the ctx host form (the run-end sync of
 /// `run_with_boundary`, for a helper whose transition reads RFLAGS).
@@ -7857,7 +7863,7 @@ unsafe extern "C" fn privileged_helper(
             3
         }
         PRIV_KIND_FX | PRIV_KIND_XSAVE | PRIV_KIND_LGDT | PRIV_KIND_LIDT | PRIV_KIND_SGDT
-        | PRIV_KIND_SIDT | PRIV_KIND_POPF => {
+        | PRIV_KIND_SIDT | PRIV_KIND_POPF | PRIV_KIND_FAR => {
             let rip = arg2;
             let mut noop = |_range: crate::GuestPhysicalRange| {};
             let committed: &mut dyn FnMut(crate::GuestPhysicalRange) =
@@ -7951,6 +7957,35 @@ unsafe extern "C" fn privileged_helper(
                             ctx.defined |= od_isa::POPFQ_INTEGER_FLAGS;
                             ctx_flags_from_state(ctx, state);
                             2
+                        }
+                        _ => return 1,
+                    }
+                }
+                (PRIV_KIND_FAR, Operation::Compat32(_)) => {
+                    ctx_flags_into_state(ctx, state);
+                    let iret = matches!(
+                        instruction.operation,
+                        Operation::Compat32(od_isa::compatibility32::CompatOperation::FarReturn {
+                            iret: true,
+                            ..
+                        })
+                    );
+                    match od_isa::compatibility32::turbo_far_step(
+                        state,
+                        &mut memory,
+                        env.context,
+                        &instruction,
+                        next_rip,
+                        priv_env.efer,
+                        priv_env.allow_compat_target,
+                    ) {
+                        Ok(StepOutcome::Branched) => {
+                            if iret {
+                                ctx.defined |= od_isa::POPFQ_INTEGER_FLAGS;
+                            }
+                            ctx_flags_from_state(ctx, state);
+                            commit(PrivilegedKind::Plain);
+                            3
                         }
                         _ => return 1,
                     }

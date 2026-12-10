@@ -17575,36 +17575,39 @@ fn compatibility_mode_translates_only_the_register_forms() {
     }
     // The compat stack forms (T10) are admitted too.
     for bytes in [
-        &[0x50][..],         // push eax
-        &[0x58],             // pop eax
-        &[0x68, 1, 0, 0, 0], // push imm32
-        &[0x6a, 0xff],       // push imm8
-        &[0x9c],             // pushfd
-        &[0x9d],             // popfd
-        &[0x66, 0x9c],       // pushfw
-        &[0x66, 0x9d],       // popfw
-        &[0xc9],             // leave
-        &[0xc8, 8, 0, 0],    // enter 8, 0
-        &[0x60],             // pushad
-        &[0x61],             // popad
-        &[0xe8, 0, 0, 0, 0], // call rel32
-        &[0xeb, 0x00],       // jmp rel8
-        &[0x75, 0x00],       // jne rel8
-        &[0xe2, 0x00],       // loop rel8
-        &[0xe3, 0x00],       // jecxz rel8
-        &[0xc3],             // ret
-        &[0xff, 0xd0],       // call eax
-        &[0xff, 0xe0],       // jmp eax
-        &[0xa4],             // movsb
-        &[0xaa],             // stosb
-        &[0xac],             // lodsb
-        &[0xa6],             // cmpsb
-        &[0xae],             // scasb
-        &[0xd7],             // xlat
-        &[0xf3, 0xa4],       // rep movsb
-        &[0xf3, 0xac],       // rep lodsb
-        &[0xf3, 0xa6],       // repe cmpsb
-        &[0xf2, 0xae],       // repne scasb
+        &[0x50][..],                     // push eax
+        &[0x58],                         // pop eax
+        &[0x68, 1, 0, 0, 0],             // push imm32
+        &[0x6a, 0xff],                   // push imm8
+        &[0x9c],                         // pushfd
+        &[0x9d],                         // popfd
+        &[0x66, 0x9c],                   // pushfw
+        &[0x66, 0x9d],                   // popfw
+        &[0xc9],                         // leave
+        &[0xc8, 8, 0, 0],                // enter 8, 0
+        &[0x60],                         // pushad
+        &[0x61],                         // popad
+        &[0xe8, 0, 0, 0, 0],             // call rel32
+        &[0xeb, 0x00],                   // jmp rel8
+        &[0x75, 0x00],                   // jne rel8
+        &[0xe2, 0x00],                   // loop rel8
+        &[0xe3, 0x00],                   // jecxz rel8
+        &[0xc3],                         // ret
+        &[0xff, 0xd0],                   // call eax
+        &[0xff, 0xe0],                   // jmp eax
+        &[0x9a, 0, 0, 0, 0, 0x23, 0x00], // call far [sel:off]
+        &[0xcb],                         // retf
+        &[0xcf],                         // iretd
+        &[0xa4],                         // movsb
+        &[0xaa],                         // stosb
+        &[0xac],                         // lodsb
+        &[0xa6],                         // cmpsb
+        &[0xae],                         // scasb
+        &[0xd7],                         // xlat
+        &[0xf3, 0xa4],                   // rep movsb
+        &[0xf3, 0xac],                   // rep lodsb
+        &[0xf3, 0xa6],                   // repe cmpsb
+        &[0xf2, 0xae],                   // repne scasb
     ] {
         assert!(admitted(bytes), "{bytes:02x?}");
     }

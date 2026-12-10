@@ -2165,6 +2165,13 @@ impl<'a> Cpl0ProfileSet<'a> {
         self.popf_cpl0
     }
 
+    /// TURBO_GEEKBENCH T10: the compat-target allowance of the far-transfer turbo helper,
+    /// exactly the conjunction the set loop computes for `pre_step`
+    /// (`iretq_compatibility32` ∧ an EFER cell whose LMA bit is set).
+    pub fn turbo_allow_compat_target(&self) -> bool {
+        self.iretq_compatibility32 && self.msr_efer.is_some_and(|efer| efer.get() & EFER_LMA != 0)
+    }
+
     /// TURBO_GEEKBENCH T8: the `(EFER, STAR, LSTAR, SYSCALL_MASK)` cells of [`Self::with_syscall`]
     /// when all four are present, for the `SYSCALL`/`SYSRET` turbo helpers.
     pub const fn turbo_syscall_cells(

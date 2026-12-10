@@ -18583,6 +18583,18 @@ mod tests {
             assert_eq!(state.rip, USER_CODE_AT + 9, "{label}");
             assert_eq!(state.gpr[Register::Rsp as usize], rsp, "{label}");
             assert_eq!(state.cs_selector, Some(0x23), "{label}");
+            if engine.as_ref().is_some_and(|e| e.compatibility32_enabled) {
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 5,
+                    "{label}: far call/retf must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
             // IRETD from a hand-built frame back to the 32-bit segment.
             let mut boot = compat32_prefix_board(&[0xcf, 0x90]);
             let mut frame = (USER_CODE_AT as u32 + 1).to_le_bytes().to_vec();
@@ -18604,6 +18616,18 @@ mod tests {
                 0x44,
                 "{label}: ZF and PF from the image"
             );
+            if engine.as_ref().is_some_and(|e| e.compatibility32_enabled) {
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 7,
+                    "{label}: iretd must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
         }
     }
 

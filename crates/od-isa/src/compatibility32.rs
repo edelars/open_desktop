@@ -1708,6 +1708,51 @@ fn far_transfer_admitted(state: &LongModeState, context: AccessContext, efer: Op
         && state.cs_selector.is_some_and(|selector| selector & 3 == 3)
 }
 
+/// TURBO_GEEKBENCH T10: a far CALL/RET/IRETD of the turbo helper — the `pre_step` far arms
+/// themselves (`far_call`/`far_return` under `far_transfer_admitted`). A not-modeled transfer
+/// (`Advanced` from the far bodies) is `Unsupported`; an architectural fault is the fault
+/// outcome; the caller (the helper) leaves before the instruction on any non-`Branched`
+/// outcome so the general step answers identically.
+pub fn turbo_far_step(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    instruction: &Instruction,
+    next_rip: u64,
+    efer: u64,
+    allow_compat_target: bool,
+) -> Result<StepOutcome, MemoryError> {
+    let unsupported = StepOutcome::Unsupported {
+        opcode: instruction.opcode.byte,
+    };
+    let outcome = match instruction.operation {
+        Operation::Compat32(CompatOperation::FarCall(target))
+            if far_transfer_admitted(state, context, Some(efer)) =>
+        {
+            far_call(
+                state,
+                memory,
+                context,
+                target,
+                allow_compat_target,
+                next_rip,
+            )
+        }
+        Operation::Compat32(CompatOperation::FarReturn { adjust, iret })
+            if far_transfer_admitted(state, context, Some(efer)) =>
+        {
+            far_return(state, memory, context, adjust, iret, allow_compat_target)
+        }
+        _ => return Ok(unsupported),
+    };
+    match outcome {
+        Ok(StepOutcome::Advanced) => Ok(unsupported),
+        Ok(other) => Ok(other),
+        Err(MemoryError::Architectural(fault)) => Ok(StepOutcome::Fault(fault)),
+        Err(error) => Err(error),
+    }
+}
+
 /// A far JMP (`FarJump`) of the step, in either mode: an architectural fault or a model refusal is
 /// an outcome, a committed jump is `Branched` (the caller stops the run so that the machine
 /// re-evaluates the instruction mode of the new code segment).

@@ -4476,6 +4476,14 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
         }),
         CodeMode::UserNoCode => None,
         CodeMode::Compatibility32 => match insn.operation {
+            // Far CALL/RET/IRETD (T10): through `privileged_helper` like the privileged
+            // family (the template ends the block at its boundary either way).
+            Operation::Compat32(op) if compat_far_form(&op) => Some(Plan {
+                role: Role::Straight,
+                reads: 0,
+                writes: 0,
+                can_exit: true,
+            }),
             // Compat control flow (T10): terminators with 32-bit truncated targets.
             Operation::Compat32(op) if compat_branch_form(&op) => {
                 use od_isa::compatibility32::CompatOperation as C;
@@ -5011,6 +5019,12 @@ fn compat_string_form(operation: &od_isa::compatibility32::CompatOperation) -> b
     }
 }
 
+/// TURBO_GEEKBENCH T10: compat far CALL/RET/IRETD (through `privileged_helper`).
+fn compat_far_form(operation: &od_isa::compatibility32::CompatOperation) -> bool {
+    use od_isa::compatibility32::CompatOperation as C;
+    matches!(operation, C::FarCall(_) | C::FarReturn { .. })
+}
+
 /// TURBO_GEEKBENCH T10: the compat control-flow forms of this slice: relative branches
 /// (target truncated to 32 bits), LOOP/JECXZ, RET and register-indirect CALL/JMP. Memory
 /// indirect forms keep the general step (their addressing is a later slice).
@@ -5414,9 +5428,9 @@ impl<'e> Ctx<'e> {
     /// the loop's machine effects. The block ends here either way.
     fn privileged_template(&mut self, insn: &Instruction) -> bool {
         use super::{
-            PRIV_KIND_CR0, PRIV_KIND_CR2, PRIV_KIND_CR3, PRIV_KIND_CR4, PRIV_KIND_FX,
-            PRIV_KIND_LGDT, PRIV_KIND_LIDT, PRIV_KIND_POPF, PRIV_KIND_SGDT, PRIV_KIND_SIDT,
-            PRIV_KIND_SWAPGS, PRIV_KIND_SYSCALL, PRIV_KIND_SYSRET, PRIV_KIND_XSAVE,
+            PRIV_KIND_CR0, PRIV_KIND_CR2, PRIV_KIND_CR3, PRIV_KIND_CR4, PRIV_KIND_FAR,
+            PRIV_KIND_FX, PRIV_KIND_LGDT, PRIV_KIND_LIDT, PRIV_KIND_POPF, PRIV_KIND_SGDT,
+            PRIV_KIND_SIDT, PRIV_KIND_SWAPGS, PRIV_KIND_SYSCALL, PRIV_KIND_SYSRET, PRIV_KIND_XSAVE,
         };
         let exit = self.exit_before();
         let asm = &mut self.asm;
@@ -5447,6 +5461,10 @@ impl<'e> Ctx<'e> {
             Operation::StoreGdtr { .. } => PRIV_KIND_SGDT,
             Operation::StoreIdtr { .. } => PRIV_KIND_SIDT,
             Operation::PopFlags => PRIV_KIND_POPF,
+            Operation::Compat32(
+                od_isa::compatibility32::CompatOperation::FarCall(_)
+                | od_isa::compatibility32::CompatOperation::FarReturn { .. },
+            ) => PRIV_KIND_FAR,
             _ => unreachable!("privileged_template outside its plan admission"),
         };
         let value_src = match &insn.operation {
@@ -13659,6 +13677,9 @@ impl<'e> Ctx<'e> {
                             false,
                         );
                     }
+                    // Far transfers retire through the privileged helper (their own
+                    // boundary), not inline.
+                    C::FarCall(_) | C::FarReturn { .. } => return self.privileged_template(insn),
                     _ => return false,
                 }
                 true
@@ -15014,6 +15035,10 @@ impl<'e> Ctx<'e> {
             | Operation::StoreGdtr { .. }
             | Operation::StoreIdtr { .. }
             | Operation::PopFlags
+            | Operation::Compat32(
+                od_isa::compatibility32::CompatOperation::FarCall(_)
+                | od_isa::compatibility32::CompatOperation::FarReturn { .. },
+            )
             | Operation::FxsaveRipRelative(_)
             | Operation::Fxsave64RaxDisp8(_)
             | Operation::Fxsave64R12(_)
@@ -15905,7 +15930,7 @@ pub(crate) fn compile_limited(
             };
             long_decode::decode(&mut fetch, at, context).ok().filter(|insn| {
                 od_isa::compatibility32::CompatInstruction::of(insn).is_some()
-                    || matches!(&insn.operation, Operation::Compat32(op) if compat_stack_form(op) || compat_branch_form(op) || compat_memory_stack_form(op) || compat_string_form(op))
+                    || matches!(&insn.operation, Operation::Compat32(op) if compat_stack_form(op) || compat_branch_form(op) || compat_memory_stack_form(op) || compat_string_form(op) || compat_far_form(op))
             })
         } else {
             long_decode::decode(&mut fetch, at, context).ok()
