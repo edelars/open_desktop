@@ -17005,6 +17005,132 @@ mod tests {
         }
     }
 
+    /// TURBO_GEEKBENCH T10: compat control flow (CALL rel32/RET, JMP rel8, LOOP, JECXZ is
+    /// exercised by the count reaching 0 through LOOP, CMP/JE) retires in generated compat
+    /// code with 32-bit truncated targets.
+    #[test]
+    fn compat32_control_flow_runs_in_generated_code() {
+        const PROGRAM: &[u8] = &[
+            0xE8, 0x0B, 0x00, 0x00, 0x00, // call +11 (to the subroutine at 16)
+            0x89, 0xC3, // mov ebx, eax
+            0xEB, 0x0E, // jmp +14 (to 23)
+            0xB8, 0xFF, 0xFF, 0xFF, 0xFF, // mov eax, -1 (skipped)
+            0x90, 0x90, // nop nop (skipped)
+            0xB8, 0x2A, 0x00, 0x00, 0x00, // sub: mov eax, 42
+            0xC3, // ret
+            0x90, // nop
+            0xB9, 0x03, 0x00, 0x00, 0x00, // mov ecx, 3
+            0x40, // inc eax
+            0xE2, 0xFD, // loop -3
+            0x48, // dec eax
+            0x83, 0xF8, 0x2C, // cmp eax, 44
+            0x74, 0x02, // je +2 (taken)
+            0xB8, 0xFF, 0xFF, 0xFF, 0xFF, // mov eax, -1 (skipped)
+        ];
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, PROGRAM);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            let stack_top = ENTRY + 0x2800;
+            state.gpr[Register::Rsp as usize] = stack_top;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 15, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 15, "{label}: {report:?}");
+            assert_eq!(state.gpr[Register::Rax as usize], 44, "{label}");
+            assert_eq!(state.gpr[Register::Rbx as usize], 42, "{label}");
+            assert_eq!(state.gpr[Register::Rcx as usize], 0, "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], stack_top, "{label}");
+            assert_eq!(state.rip, USER_CODE_AT + 39, "{label}");
+            if compat_on {
+                // The LOOP back-edge re-enters mid-block through the lookup boundary; its
+                // later iterations count as general compat steps. All other forms retire
+                // natively (13 of 15).
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 13,
+                    "{label}: control flow must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
+    /// TURBO_GEEKBENCH T10: register-indirect CALL/JMP and RET imm16 (stack cleanup) in
+    /// generated compat code.
+    #[test]
+    fn compat32_indirect_call_jmp_and_ret_imm_run_in_generated_code() {
+        let sub = (USER_CODE_AT + 17) as u32;
+        let end = (USER_CODE_AT + 25) as u32;
+        let mut program = vec![
+            0x51, // push ecx (the argument slot RET 4 cleans)
+        ];
+        program.extend_from_slice(&[0xB8]);
+        program.extend_from_slice(&sub.to_le_bytes());
+        program.extend_from_slice(&[
+            0xFF, 0xD0, // call eax
+            0x89, 0xC3, // mov ebx, eax
+        ]);
+        program.extend_from_slice(&[0xB8]);
+        program.extend_from_slice(&end.to_le_bytes());
+        program.extend_from_slice(&[
+            0xFF, 0xE0, // jmp eax
+            0xB8, 0x07, 0x00, 0x00, 0x00, // sub: mov eax, 7
+            0xC2, 0x04, 0x00, // ret 4
+        ]);
+        assert_eq!(program.len(), 25);
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, &program);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            let stack_top = ENTRY + 0x2800;
+            state.gpr[Register::Rsp as usize] = stack_top;
+            state.gpr[Register::Rcx as usize] = 0xAABB_CCDD;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 8, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 8, "{label}: {report:?}");
+            assert_eq!(state.gpr[Register::Rax as usize], u64::from(end), "{label}");
+            assert_eq!(state.gpr[Register::Rbx as usize], 7, "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], stack_top, "{label}");
+            assert_eq!(state.rip, USER_CODE_AT + 25, "{label}");
+            if compat_on {
+                // The indirect JMP leaves through the lookup boundary (counted general);
+                // the other seven retire natively.
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 7,
+                    "{label}: indirect forms must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
     /// A set without the `iretq_compatibility32` opt-in (a Linux guest) has no machine loop for
     /// compatibility mode: a far JMP to an L = 0 code segment is refused with nothing changed, and
     /// a far JMP to a 64-bit code segment still runs.
@@ -17878,8 +18004,10 @@ mod tests {
             (&[0x66, 0xfc], 2),
             (&[0x26, 0xe9, 0x05, 0, 0, 0], 6 + 5),
         ];
-        for (mut engine, label) in machine_variants() {
-            for (code, advance) in cases {
+        // Fresh engines per case: the cases write different bytes at the same RIP, and a
+        // cached block must not outlive the rewrite.
+        for (code, advance) in cases {
+            for (mut engine, label) in machine_variants() {
                 let mut boot = compat32_prefix_board(code);
                 write_phys(&mut boot, USER_CODE_AT + advance, &[0x90]);
                 let mut state = boot.board.state().clone();

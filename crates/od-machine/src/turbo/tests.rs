@@ -17587,14 +17587,22 @@ fn compatibility_mode_translates_only_the_register_forms() {
         &[0xc8, 8, 0, 0],    // enter 8, 0
         &[0x60],             // pushad
         &[0x61],             // popad
+        &[0xe8, 0, 0, 0, 0], // call rel32
+        &[0xeb, 0x00],       // jmp rel8
+        &[0x75, 0x00],       // jne rel8
+        &[0xe2, 0x00],       // loop rel8
+        &[0xe3, 0x00],       // jecxz rel8
+        &[0xc3],             // ret
+        &[0xff, 0xd0],       // call eax
+        &[0xff, 0xe0],       // jmp eax
     ] {
         assert!(admitted(bytes), "{bytes:02x?}");
     }
-    // Memory-operand, branch and string forms stay on the general path.
+    // Memory-operand, indirect-memory and string forms stay on the general path.
     for bytes in [
         &[0x8b, 0x00][..],
-        &[0xe8, 0, 0, 0, 0],
-        &[0xeb, 0x00],
+        &[0xff, 0x10], // call [eax]
+        &[0xff, 0x20], // jmp [eax]
         &[0xa4],
         &[0x01, 0xd8],
         &[0x89, 0xd8],

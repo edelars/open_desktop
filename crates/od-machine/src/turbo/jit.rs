@@ -4476,6 +4476,26 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
         }),
         CodeMode::UserNoCode => None,
         CodeMode::Compatibility32 => match insn.operation {
+            // Compat control flow (T10): terminators with 32-bit truncated targets.
+            Operation::Compat32(op) if compat_branch_form(&op) => {
+                use od_isa::compatibility32::CompatOperation as C;
+                let reads = match op {
+                    C::Branch { .. } => F_ALL,
+                    C::Loop {
+                        kind:
+                            od_isa::compatibility32::LoopKind::Loope
+                            | od_isa::compatibility32::LoopKind::Loopne,
+                        ..
+                    } => F_ZF,
+                    _ => 0,
+                };
+                Some(Plan {
+                    role: Role::Terminator,
+                    reads,
+                    writes: 0,
+                    can_exit: true,
+                })
+            }
             // The straight-line stack forms (T10): the SS window gate (base 0) is the
             // template's; POPFD/POPFW define the six arithmetic flags and DF.
             Operation::Compat32(op) if compat_stack_form(&op) => {
@@ -4928,6 +4948,23 @@ fn compat_stack_form(operation: &od_isa::compatibility32::CompatOperation) -> bo
             | C::Pushad
             | C::Popad
     )
+}
+
+/// TURBO_GEEKBENCH T10: the compat control-flow forms of this slice: relative branches
+/// (target truncated to 32 bits), LOOP/JECXZ, RET and register-indirect CALL/JMP. Memory
+/// indirect forms keep the general step (their addressing is a later slice).
+fn compat_branch_form(operation: &od_isa::compatibility32::CompatOperation) -> bool {
+    use od_isa::compatibility32::CompatOperation as C;
+    match operation {
+        C::CallRelative(_)
+        | C::JumpRelative(_)
+        | C::Branch { .. }
+        | C::Loop { .. }
+        | C::Jecxz { .. }
+        | C::Return { .. } => true,
+        C::CallIndirect(Operand::Register(_)) | C::JumpIndirect(Operand::Register(_)) => true,
+        _ => false,
+    }
 }
 
 fn is_rdtsc(insn: &Instruction) -> bool {
@@ -13021,6 +13058,14 @@ impl<'e> Ctx<'e> {
                         self.esp_in(ADDR);
                         self.compat_ss_gate(ADDR, len);
                         self.load_mem(len, T1, &[]);
+                        // TF in the image traps after the next instruction: a block must
+                        // not load it (the trap timing is the set loop's per-instruction
+                        // boundary), so refuse before any write and let the general
+                        // step run this POPF/D/W.
+                        let exit = self.exit_before();
+                        let asm = &mut self.asm;
+                        asm.emit(a64::ubfx(false, T2, T1, 8, 1));
+                        asm.cbnz_to(true, T2, exit);
                         // The loaded mask by IOPL: POPFQ_INTEGER_FLAGS | TF | NT (and AC/ID
                         // for the dword form), plus IF only at IOPL = 3.
                         let rflags = self.engine.offsets.rflags;
@@ -15007,6 +15052,146 @@ impl<'e> Ctx<'e> {
     /// The terminator `insn` (it retires; the block ends).
     fn emit_terminator(&mut self, insn: &Instruction) -> bool {
         match insn.operation {
+            // TURBO_GEEKBENCH T10: compat control flow (targets truncate to 32 bits; the
+            // SS gate guards the call push and the return load).
+            Operation::Compat32(op) => {
+                use od_isa::compatibility32::CompatOperation as C;
+                let target32 = |d: i32| u64::from((self.next_rip as u32).wrapping_add(d as u32));
+                match op {
+                    C::JumpRelative(displacement) => {
+                        let target = target32(displacement);
+                        let defined = self.defined;
+                        self.emit_defined(defined);
+                        self.goto(target);
+                        true
+                    }
+                    C::Branch {
+                        condition,
+                        displacement,
+                    } => {
+                        let target = target32(displacement);
+                        let next = self.next_rip;
+                        let defined = self.defined;
+                        self.emit_defined(defined);
+                        let taken = self.asm.label();
+                        match arm_cond(condition) {
+                            Some(cond) => self.asm.b_cond_to(cond, taken),
+                            None => {
+                                let asm = &mut self.asm;
+                                asm.emit(a64::eor_reg_shift(false, 13, 26, 26, a64::LSR, 4));
+                                asm.emit(a64::eor_reg_shift(false, 13, 13, 13, a64::LSR, 2));
+                                asm.emit(a64::eor_reg_shift(false, 13, 13, 13, a64::LSR, 1));
+                                if condition == ConditionCode::Parity {
+                                    asm.tbz_to(13, 0, taken);
+                                } else {
+                                    asm.tbnz_to(13, 0, taken);
+                                }
+                            }
+                        }
+                        self.goto(next);
+                        self.asm.bind(taken);
+                        self.goto(target);
+                        true
+                    }
+                    C::Loop { kind, displacement } => {
+                        let target = target32(i32::from(displacement));
+                        let next = self.next_rip;
+                        let defined = self.defined;
+                        self.emit_defined(defined);
+                        self.load_gpr64(T0, Register::Rcx);
+                        self.asm.emit(a64::uxtw(T0, T0));
+                        self.asm.emit(a64::sub_imm(true, T1, T0, 1, false));
+                        self.asm.emit(a64::uxtw(T1, T1));
+                        self.store_gpr64(T1, Register::Rcx);
+                        let not_taken = self.asm.label();
+                        self.asm.cbz_to(true, T1, not_taken);
+                        match kind {
+                            od_isa::compatibility32::LoopKind::Loope => {
+                                self.asm.b_cond_to(Cond::Ne, not_taken)
+                            }
+                            od_isa::compatibility32::LoopKind::Loopne => {
+                                self.asm.b_cond_to(Cond::Eq, not_taken)
+                            }
+                            od_isa::compatibility32::LoopKind::Loop => {}
+                        }
+                        self.goto(target);
+                        self.asm.bind(not_taken);
+                        self.goto(next);
+                        true
+                    }
+                    C::Jecxz { displacement } => {
+                        let target = target32(i32::from(displacement));
+                        let next = self.next_rip;
+                        let defined = self.defined;
+                        self.emit_defined(defined);
+                        self.load_gpr64(T0, Register::Rcx);
+                        self.asm.emit(a64::uxtw(T0, T0));
+                        let taken = self.asm.label();
+                        self.asm.cbz_to(true, T0, taken);
+                        self.goto(next);
+                        self.asm.bind(taken);
+                        self.goto(target);
+                        true
+                    }
+                    C::CallRelative(displacement) => {
+                        let target = target32(displacement);
+                        self.mov_imm(T2, self.next_rip);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
+                        self.compat_ss_gate(ADDR, 4);
+                        self.store_mem(4, T2, &[]);
+                        self.store_gpr64(ADDR, Register::Rsp);
+                        let defined = self.defined;
+                        self.emit_defined(defined);
+                        self.goto(target);
+                        true
+                    }
+                    C::Return { adjust } => {
+                        self.esp_in(ADDR);
+                        self.compat_ss_gate(ADDR, 4);
+                        self.load_mem(4, T0, &[]);
+                        self.asm.emit(a64::add_imm(true, ADDR, ADDR, 4, false));
+                        if adjust != 0 {
+                            self.asm.mov_imm64(13, u64::from(adjust));
+                            self.asm.emit(a64::add_reg(true, ADDR, ADDR, 13, LSL, 0));
+                        }
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
+                        self.store_gpr64(ADDR, Register::Rsp);
+                        let defined = self.defined;
+                        self.emit_defined(defined);
+                        self.asm.emit(a64::mov_reg(true, 0, T0));
+                        self.lookup_jump(None);
+                        true
+                    }
+                    C::CallIndirect(Operand::Register(view)) => {
+                        // The target is read before the push (a CALL ESP reads the old ESP);
+                        // the return address materializes after the gate (it clobbers T0).
+                        self.load_reg(T2, view);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
+                        self.compat_ss_gate(ADDR, 4);
+                        self.mov_imm(T0, self.next_rip);
+                        self.store_mem(4, T0, &[T2]);
+                        self.store_gpr64(ADDR, Register::Rsp);
+                        let defined = self.defined;
+                        self.emit_defined(defined);
+                        self.asm.emit(a64::mov_reg(true, 0, T2));
+                        self.lookup_jump(None);
+                        true
+                    }
+                    C::JumpIndirect(Operand::Register(view)) => {
+                        self.load_reg(T1, view);
+                        let defined = self.defined;
+                        self.emit_defined(defined);
+                        self.asm.emit(a64::mov_reg(true, 0, T1));
+                        self.lookup_jump(None);
+                        true
+                    }
+                    _ => false,
+                }
+            }
             Operation::Branch {
                 condition,
                 displacement,
@@ -15248,7 +15433,7 @@ pub(crate) fn compile_limited(
             };
             long_decode::decode(&mut fetch, at, context).ok().filter(|insn| {
                 od_isa::compatibility32::CompatInstruction::of(insn).is_some()
-                    || matches!(&insn.operation, Operation::Compat32(op) if compat_stack_form(op))
+                    || matches!(&insn.operation, Operation::Compat32(op) if compat_stack_form(op) || compat_branch_form(op))
             })
         } else {
             long_decode::decode(&mut fetch, at, context).ok()
