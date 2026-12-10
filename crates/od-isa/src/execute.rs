@@ -72840,7 +72840,7 @@ fn step_vex_fp(
     if state.cr4.is_some_and(|cr4| cr4 & CR4_OSXSAVE == 0) {
         return fault(6);
     }
-    if let Some(outcome) = vex_xcr0_yumm_gate(state, bits) {
+    if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
     if let Some(outcome) = sse_fp_gate(state) {
@@ -73117,11 +73117,17 @@ fn step_vex_fp(
 
 /// TURBO_AVX A3: the VEX OSXSAVE gate (shared by the VEX steps): CR4.OSXSAVE = 0 is
 /// #UD before the legacy SSE gates. Returns `Some(fault)` to stop.
-/// TURBO_AVX A5 completion: a 256-bit VEX form requires XCR0.YMM (bit 2) set
-/// when XCR0 is modelled (`Some`); an unmodelled XCR0 (`None`, bare profile)
-/// stays permissive like the OSXSAVE gate below. Hardware raises #UD.
-fn vex_xcr0_yumm_gate(state: &LongModeState, bits: u32) -> Option<StepOutcome> {
-    if bits == 256 && state.xcr0.is_some_and(|xcr0| xcr0 & 0b100 == 0) {
+/// TURBO_AVX A5 completion: every VEX form requires XCR0.SSE (bit 1) enabled
+/// when XCR0 is modelled (`Some`), and a 256-bit form additionally requires
+/// XCR0.YMM (bit 2); an unmodelled XCR0 (`None`, bare profile) stays
+/// permissive like the OSXSAVE gate below. Hardware raises #UD.
+fn vex_xcr0_gate(state: &LongModeState, bits: u32) -> Option<StepOutcome> {
+    // Every VEX form needs XCR0.SSE (bit 1) enabled, and a 256-bit form also
+    // needs XCR0.YMM (bit 2); a modelled XCR0 missing either raises #UD.
+    if state
+        .xcr0
+        .is_some_and(|xcr0| xcr0 & 0b010 == 0 || (bits == 256 && xcr0 & 0b100 == 0))
+    {
         return Some(StepOutcome::Fault(ArchitecturalFault {
             vector: 6,
             error_code: None,
@@ -73163,7 +73169,7 @@ fn step_vex_logic_perm(
     if let Some(outcome) = vex_osxsave_gate(state) {
         return Ok(outcome);
     }
-    if let Some(outcome) = vex_xcr0_yumm_gate(state, bits) {
+    if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
     if let Some(outcome) = sse_fp_gate(state) {
@@ -73257,7 +73263,7 @@ fn step_vex_move(
         return Ok(outcome);
     }
     if let Op::VexMove128 { bits, .. } = operation {
-        if let Some(outcome) = vex_xcr0_yumm_gate(state, bits) {
+        if let Some(outcome) = vex_xcr0_gate(state, bits) {
             return Ok(outcome);
         }
     }
@@ -73368,7 +73374,7 @@ fn step_vex_sse2_int(
     if let Some(outcome) = vex_osxsave_gate(state) {
         return Ok(outcome);
     }
-    if let Some(outcome) = vex_xcr0_yumm_gate(state, bits) {
+    if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
     if let Some(outcome) = sse2_gate_fault(state) {
@@ -73518,7 +73524,7 @@ fn step_vex_cross(
     if let Some(outcome) = vex_osxsave_gate(state) {
         return Ok(outcome);
     }
-    if let Some(outcome) = vex_xcr0_yumm_gate(state, bits) {
+    if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
     if let Some(outcome) = sse_fp_gate(state) {
@@ -73795,7 +73801,7 @@ fn step_vex_shift_imm(
     if let Some(outcome) = vex_osxsave_gate(state) {
         return Ok(outcome);
     }
-    if let Some(outcome) = vex_xcr0_yumm_gate(state, bits) {
+    if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
     if let Some(outcome) = sse2_gate_fault(state) {

@@ -6,7 +6,7 @@
 - **База:** SSE4.1/SSE4.2 + Turbo SSE S1–S5, S2b, S3 (регистровый файл XMM на блок),
   S4 (MMX/SSE2-int остаток) — см. [TURBO_SSE](TURBO_SSE.md).
 - **Статус:** A0–A5 выполнены полностью, включая остаток A5 (CPUID/XCR0/XSAVE/XSETBV,
-  гейт XCR0.YMM) и A6 Turbo (VEX.128 + 256-битные FP arith/cmp/sqrt, а также moves,
+  гейты XCR0.SSE/YMM) и A6 Turbo (VEX.128 + 256-битные FP arith/cmp/sqrt, а также moves,
   SSE2-int lane-local, VEX-сдвиги по imm8 и VPABS); в интерпретаторе также
   декодируются VMOVDQU и VEX-сдвиги по imm8. ISSUE-842 закрыта. Замеры A6: синтетический плотный VEX.256-цикл
   (Turbo против общего шага) — медиана ~401×, preliminary (без `nice −5`, нет sudo);
@@ -65,7 +65,7 @@
 | A2 | Исполнение VEX FP-арифметики/сравнений/конверсий (128 и 256, lane-wise через legacy-ядра `sse_fp`), zeroing верха на 128, гейт OSXSAVE (#UD) до legacy-гейтов | выполнен в `8393203`; тесты `turbo_avx` (decode+execute, zeroing, OSXSAVE #UD, memory) |
 | A3 | VEX moves (VMOVDQA/UPS/APS/APD/UPS load/store 128/256, VMOVSS/SD merge) и logic/permute (AND/ANDN/OR/XOR/SHUF/UNPCK lane-wise) | выполнен в `8393203` |
 | A4 | VEX.256 целочисленных AVX2-форм: lane-local SSE2-int на 256 через `sse2_int::apply` дважды; PACK*/UNPCK* и кросс-лейновые VPERM*/INSERTF128/BROADCAST/VPMOVMSKB-256 — следующий под-срез A4b (256-битная семантика отличается от двух 128) | lane-local выполнен; кросс-лейновые формы не декодируются (отказ) до A4b |
-| A5 | Профили и CPUID: члены AVX в CPL0-set/bare (по готовности A2–A4), CR4.OSXSAVE допустим в политиках, CPUID leaf1 ECX AVX/XSAVE/OSXSAVE + leaf D/XCR0 при наличии XSAVE-исполнителя; XSAVE/XRSTOR-семейство — минимум XGETBV/XSAVE/XRSTOR для SSE+YMM областей, если гость их требует | тесты профилей/CPUID; golden-прогоны без регрессий (гость без AVX не меняется)  Выполнено: XSAVE/XRSTOR/XGETBV/XSETBV, XCR0 в состоянии, CPUID Windows-профиля (ECX 26/27/28, max leaf 0xD, leaf D subleaf0/1), гейт XCR0.YMM для 256-битных форм в интерпретаторе и Turbo; C1-baseline +1 кодировка (XSETBV) |
+| A5 | Профили и CPUID: члены AVX в CPL0-set/bare (по готовности A2–A4), CR4.OSXSAVE допустим в политиках, CPUID leaf1 ECX AVX/XSAVE/OSXSAVE + leaf D/XCR0 при наличии XSAVE-исполнителя; XSAVE/XRSTOR-семейство — минимум XGETBV/XSAVE/XRSTOR для SSE+YMM областей, если гость их требует | тесты профилей/CPUID; golden-прогоны без регрессий (гость без AVX не меняется)  Выполнено: XSAVE/XRSTOR/XGETBV/XSETBV, XCR0 в состоянии, CPUID Windows-профиля (ECX 26/27/28, max leaf 0xD, leaf D subleaf0/1), гейт XCR0.SSE (все VEX-формы) и XCR0.YMM (256-битные) в интерпретаторе и Turbo; C1-baseline +1 кодировка (XSETBV) |
 | A6 | Turbo: VEX.128 формы в домашних регистрах (тот же путь, что legacy, + сброс хая при записи home), VEX.256 — парами лоу/хай; замеры по правилам проекта (K3200/W120 до/после при наличии SSE-нагрузки; иначе — синтетика + честная фиксация отсутствия эффекта как в S3) | дифференциальные семейства в harness Turbo; замеры записаны в план/отчёт; при отсутствии эффекта — фиксация как в S3  Выполнено: VEX.128 FP-семейство и VEX.256 FP arith/cmp/sqrt (лоу в home, хай в scratch v0/v1 против ctx.ymm_hi, один preserve/finish на обе лейны; memory-формы грузят обе половины одним переводом до preserve/flags); дифференциал `sse_vex256` + направленные кейсы; синтетический замер Turbo против общего шага — см. «Проверка A6» |
 
 Вне объёма: EVEX (AVX-512), маски, gather/scatter, FMA (отдельный срез после A4 при
@@ -83,7 +83,7 @@
   не тронут до коммита). Memory-формы грузят обе половины одним переводом host128
   (адрес +16 в том же x13) до preserve/flags: живого scratch через slow-path вызова
   нет (двухпереводная версия давала SIGILL в параллельных random-sequences).
-  Гейты: OSXSAVE (общий `vex_gate`) и XCR0.YMM при моделируемом XCR0 (`vex256_gate`,
+  Гейты: OSXSAVE+SSE (общий `vex_gate`) и XCR0.YMM при моделируемом XCR0 (`vex256_gate`,
   permissive при `None` — как интерпретатор). Align32-гейт memory-операнда — до
   загрузки, exit в эпоху до `m128_source`.
 - Дифференциально: семейства `sse_vex128` (56 вариантов) и `sse_vex256` (28 вариантов:

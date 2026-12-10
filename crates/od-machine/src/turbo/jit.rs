@@ -6050,6 +6050,10 @@ impl<'e> Ctx<'e> {
         let exit = self.exit_before();
         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_OSXSAVE));
         self.asm.cbz_to(true, 16, exit);
+        // Every VEX form also needs XCR0.SSE when XCR0 is modelled (the
+        // general step raises #UD otherwise).
+        self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XCR0_SSE));
+        self.asm.cbz_to(true, 16, exit);
     }
 
     /// TURBO_AVX A5 completion: a 256-bit VEX form also needs XCR0.YMM when

@@ -1054,6 +1054,32 @@ fn vex256_requires_xcr0_yumm_when_modelled() {
         "destination untouched"
     );
 
+    // SSE disabled in a modelled XCR0 faults every VEX form, 256-bit included
+    // (0b101/0b100 have YMM set but SSE clear — states XSETBV itself refuses,
+    // constructed here directly): #UD(6), destination untouched.
+    for xcr0 in [0b101u64, 0b100, 0b001] {
+        state.xcr0 = Some(xcr0);
+        state.rip = CODE;
+        let outcome = execute::step(
+            &mut state,
+            &mut mem,
+            AccessContext {
+                privilege: od_isa::PrivilegeLevel::Ring0,
+                ..AccessContext::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref f) if f.vector == 6),
+            "xcr0 {xcr0:#b}: {outcome:?}"
+        );
+        assert_eq!(
+            get_f32(&state.sse.as_ref().unwrap().xmm[0], 0),
+            -1.0,
+            "xcr0 {xcr0:#b}: destination untouched"
+        );
+    }
+
     // With YMM enabled the same form retires and writes both lanes.
     state.xcr0 = Some(0b111);
     let outcome = execute::step(
@@ -1233,4 +1259,49 @@ fn vex_broadcastss_unaligned_memory_executes() {
             "high lane {lane}"
         );
     }
+}
+
+/// A VEX.128 form with a modelled XCR0 lacking SSE is #UD(6) as well; with
+/// SSE enabled (YMM irrelevant at 128 bits) it retires.
+#[test]
+fn vex128_requires_xcr0_sse_when_modelled() {
+    let code = [0xc5, 0xf0, 0x58, 0xc2]; // vaddps xmm0, xmm1, xmm2
+    let mut state = state_with(0);
+    state.xcr0 = Some(0b001);
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[1] = f32x4(1.0, 2.0, 3.0, 4.0);
+        sse.xmm[2] = f32x4(10.0, 20.0, 30.0, 40.0);
+        sse.xmm[0] = f32x4(-1.0, -1.0, -1.0, -1.0);
+    }
+    let mut mem = Ram::new(CODE, &code);
+    mem.fill(DATA, &vec![0u8; 0x1000]);
+    let outcome = execute::step(
+        &mut state,
+        &mut mem,
+        AccessContext {
+            privilege: od_isa::PrivilegeLevel::Ring0,
+            ..AccessContext::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, StepOutcome::Fault(ref f) if f.vector == 6),
+        "{outcome:?}"
+    );
+    assert_eq!(get_f32(&state.sse.as_ref().unwrap().xmm[0], 0), -1.0);
+
+    state.xcr0 = Some(0b011);
+    state.rip = CODE;
+    let outcome = execute::step(
+        &mut state,
+        &mut mem,
+        AccessContext {
+            privilege: od_isa::PrivilegeLevel::Ring0,
+            ..AccessContext::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(get_f32(&state.sse.as_ref().unwrap().xmm[0], 0), 11.0);
 }

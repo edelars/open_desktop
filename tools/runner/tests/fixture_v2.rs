@@ -39458,7 +39458,11 @@ fn cvtpd2dq_m128_unmasked_literals_and_full_state_matrix() {
                                     &od_testkit::v2::decode_bytes(encoded).unwrap(),
                                 );
                             }
-                            state.sse = Some(SseState { xmm, ymm_hi: [[0; 16]; 16], mxcsr });
+                            state.sse = Some(SseState {
+                                xmm,
+                                ymm_hi: [[0; 16]; 16],
+                                mxcsr,
+                            });
                             state.x87 = Some(od_isa::state::X87State::fixture_seed());
                             let before = state.clone();
                             let controls = Cvtpd2dqMemoryUnmaskedControls {
@@ -39611,7 +39615,11 @@ fn cvtpd2dq_m128_unmasked_literals_and_full_state_matrix() {
                 {
                     out.copy_from_slice(&od_testkit::v2::decode_bytes(encoded).unwrap());
                 }
-                state.sse = Some(SseState { xmm, ymm_hi: [[0; 16]; 16], mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 state.x87 = Some(od_isa::state::X87State::fixture_seed());
                 let before = state.clone();
                 let result = run_with_cvtpd2dq_memory_unmasked_controls(
@@ -39677,7 +39685,11 @@ fn cvtpd2dq_m128_unmasked_literals_and_full_state_matrix() {
             {
                 out.copy_from_slice(&od_testkit::v2::decode_bytes(encoded).unwrap());
             }
-            state.sse = Some(SseState { xmm, ymm_hi: [[0; 16]; 16], mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let stop_rip = state.rip + 4;
             let result = run_with_cvtpd2dq_memory_unmasked_controls(
                 &mut state,
@@ -39987,7 +39999,11 @@ fn cvttpd2dq_m128_unmasked_literals_and_full_state_matrix() {
                                     &od_testkit::v2::decode_bytes(encoded).unwrap(),
                                 );
                             }
-                            state.sse = Some(SseState { xmm, ymm_hi: [[0; 16]; 16], mxcsr });
+                            state.sse = Some(SseState {
+                                xmm,
+                                ymm_hi: [[0; 16]; 16],
+                                mxcsr,
+                            });
                             state.x87 = Some(od_isa::state::X87State::fixture_seed());
                             let before = state.clone();
                             let controls = Cvttpd2dqMemoryUnmaskedControls {
@@ -40140,7 +40156,11 @@ fn cvttpd2dq_m128_unmasked_literals_and_full_state_matrix() {
                 {
                     out.copy_from_slice(&od_testkit::v2::decode_bytes(encoded).unwrap());
                 }
-                state.sse = Some(SseState { xmm, ymm_hi: [[0; 16]; 16], mxcsr });
+                state.sse = Some(SseState {
+                    xmm,
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr,
+                });
                 state.x87 = Some(od_isa::state::X87State::fixture_seed());
                 let before = state.clone();
                 let result = run_with_cvttpd2dq_memory_unmasked_controls(
@@ -40206,7 +40226,11 @@ fn cvttpd2dq_m128_unmasked_literals_and_full_state_matrix() {
             {
                 out.copy_from_slice(&od_testkit::v2::decode_bytes(encoded).unwrap());
             }
-            state.sse = Some(SseState { xmm, ymm_hi: [[0; 16]; 16], mxcsr });
+            state.sse = Some(SseState {
+                xmm,
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
             let stop_rip = state.rip + 4;
             let result = run_with_cvttpd2dq_memory_unmasked_controls(
                 &mut state,

@@ -8381,8 +8381,16 @@ fn vex_sse2int_match_the_general_step() {
     // VPSHUFLW xmm0, xmm1, 0x1b (C5 FB 70 C1 1B) and VPSHUFHW ymm2, [rbx], 0x24
     // (C5 FE 70 13 24), assembler-verified: the word-shuffle templates.
     for (name, code, seed) in [
-        ("vpshuflw xmm0,xmm1,0x1b", &[0xc5u8, 0xfb, 0x70, 0xc1, 0x1b] as &[u8], 0xB07u64),
-        ("vpshufhw ymm2,[rbx],0x24", &[0xc5u8, 0xfe, 0x70, 0x13, 0x24] as &[u8], 0xB08),
+        (
+            "vpshuflw xmm0,xmm1,0x1b",
+            &[0xc5u8, 0xfb, 0x70, 0xc1, 0x1b] as &[u8],
+            0xB07u64,
+        ),
+        (
+            "vpshufhw ymm2,[rbx],0x24",
+            &[0xc5u8, 0xfe, 0x70, 0x13, 0x24] as &[u8],
+            0xB08,
+        ),
     ] {
         let placed = code.to_vec();
         let prog = code.to_vec();
@@ -8393,8 +8401,18 @@ fn vex_sse2int_match_the_general_step() {
             let fp = machine.fp.as_mut().unwrap();
             fp.sse.mxcsr = 0x1f80;
             fp.sse.xmm[1] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-            fp.sse.ymm_hi[1] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
-            for (i, q) in [0x0706_0504_0302_0100u64, 0x0f0e_0d0c_0b0a_0908, 0x1716_1514_1312_1110, 0x1f1e_1d1c_1b1a_1918].iter().enumerate() {
+            fp.sse.ymm_hi[1] = [
+                16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+            ];
+            for (i, q) in [
+                0x0706_0504_0302_0100u64,
+                0x0f0e_0d0c_0b0a_0908,
+                0x1716_1514_1312_1110,
+                0x1f1e_1d1c_1b1a_1918,
+            ]
+            .iter()
+            .enumerate()
+            {
                 put_qword(&machine.bus, DATA + 8 * i as u64, *q);
             }
         };
@@ -8534,7 +8552,7 @@ fn vex_moves_match_the_general_step() {
 #[test]
 fn vex256_xcr0_yumm_gate_matches_the_general_step() {
     let code: &[u8] = &[0xc5, 0xf4, 0x58, 0xc1]; // vaddps ymm0, ymm1, ymm1
-    for (xcr0, commits) in [(0b111u64, true), (0b011, false)] {
+    for (xcr0, commits) in [(0b111u64, true), (0b011, false), (0b101, false)] {
         let placed = code.to_vec();
         let prog = code.to_vec();
         let prepare = move |machine: &mut Machine| {
@@ -8697,6 +8715,41 @@ fn vex256_synthetic_bench() {
         general_ms,
         g_med / t_med
     );
+}
+
+/// TURBO_AVX A5 completion: a VEX.128 template also exits before the
+/// instruction when a modelled XCR0 lacks SSE (the general step's #UD),
+/// and commits with SSE enabled (YMM state irrelevant at 128 bits).
+#[test]
+fn vex128_xcr0_sse_gate_matches_the_general_step() {
+    let code: &[u8] = &[0xc5, 0xf0, 0x58, 0xc1]; // vaddps xmm0, xmm1, xmm1
+    for (xcr0, commits) in [(0b011u64, true), (0b001, false), (0b101, false)] {
+        let placed = code.to_vec();
+        let prog = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            machine.state.xcr0 = Some(xcr0);
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[1] = [1.0f32.to_bits().to_le_bytes().as_slice(), &[0; 12]]
+                .concat()
+                .try_into()
+                .unwrap();
+        };
+        let out = Case::new("vex xcr0 sse gate", 0xA64, &prepare)
+            .program(&prog)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(
+            out.stats.retired,
+            u64::from(commits),
+            "xcr0={xcr0:#b}: {:?}",
+            out.stats
+        );
+    }
 }
 
 /// TURBO_AVX A6: the VEX.128 FP families in generated code.
