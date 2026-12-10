@@ -14506,6 +14506,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
             let pfx = match (prefixes.operand_override, prefixes.group1) {
                 (true, None) => Some(Sse2Prefix::P66),
                 (false, None) => Some(Sse2Prefix::None),
+                // VPSHUFLW/VPSHUFHW (F2/F3 0F 70): the only F2/F3 forms in this
+                // table (other F2/F3 kinds stay refused as before).
+                (false, Some(0xf3)) if opcode_byte == 0x70 => Some(Sse2Prefix::F3),
+                (false, Some(0xf2)) if opcode_byte == 0x70 => Some(Sse2Prefix::F2),
                 _ => None,
             };
             if vex.map == 1 { pfx } else { None }.and_then(|pfx| {

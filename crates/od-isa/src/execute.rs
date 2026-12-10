@@ -73307,23 +73307,35 @@ fn step_vex_move(
             }
             let sse = state.sse.as_mut().expect("checked above");
             let d = usize::from(xmm);
+            // Lane-wise accesses in 16-byte pieces: the paged adapters cap a
+            // single access width below 32 bytes (the full-range check above
+            // already walked both pages, so the split stays atomic here).
             if store {
-                let mut buf = vec![0u8; bytes as usize];
-                buf[..16].copy_from_slice(&sse.xmm[d]);
-                if bits == 256 {
-                    buf[16..].copy_from_slice(&sse.ymm_hi[d]);
-                }
-                if let Err(error) = memory.write(address, context, &buf) {
+                if let Err(error) = memory.write(address, context, &sse.xmm[d]) {
                     return report_memory_error(error);
+                }
+                if bits == 256 {
+                    if let Err(error) = memory.write(address + 16, context, &sse.ymm_hi[d]) {
+                        return report_memory_error(error);
+                    }
                 }
             } else {
-                let mut buf = vec![0u8; bytes as usize];
-                if let Err(error) = memory.read(address, context, &mut buf) {
+                // Both lanes are staged before either commits, so a fault on
+                // the second read leaves the destination untouched (as the
+                // single-buffer read did).
+                let mut lo = [0u8; 16];
+                if let Err(error) = memory.read(address, context, &mut lo) {
                     return report_memory_error(error);
                 }
-                sse.xmm[d].copy_from_slice(&buf[..16]);
+                let mut hi = [0u8; 16];
                 if bits == 256 {
-                    sse.ymm_hi[d].copy_from_slice(&buf[16..]);
+                    if let Err(error) = memory.read(address + 16, context, &mut hi) {
+                        return report_memory_error(error);
+                    }
+                }
+                sse.xmm[d].copy_from_slice(&lo);
+                if bits == 256 {
+                    sse.ymm_hi[d].copy_from_slice(&hi);
                 } else {
                     sse.ymm_hi[d] = [0; 16];
                 }
@@ -74034,9 +74046,16 @@ fn read_sse_fp_memory_wide(
     if let Err(error) = operand.access_range_address_48(state, next_rip, length) {
         return Err(report_memory_error(error));
     }
+    // 16-byte pieces (paged adapters cap single-access width below 32); the
+    // range check above already walked the whole operand.
     let mut raw = vec![0u8; length];
-    if let Err(error) = memory.read(address, context, &mut raw) {
-        return Err(report_memory_error(error));
+    let mut offset = 0usize;
+    while offset < length {
+        let end = (offset + 16).min(length);
+        if let Err(error) = memory.read(address + offset as u64, context, &mut raw[offset..end]) {
+            return Err(report_memory_error(error));
+        }
+        offset = end;
     }
     Ok(raw)
 }
