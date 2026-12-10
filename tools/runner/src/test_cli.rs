@@ -10220,6 +10220,7 @@ mod tests {
                 x87.data_selector = Some(0x2b);
                 input.initial_state.sse = Some(v2::SseSnapshot::from(&od_isa::state::SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 }));
             }

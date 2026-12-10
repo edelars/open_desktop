@@ -697,6 +697,7 @@ pub fn generate_native_xorpd_fixture(seed: u64, sequence: u32) -> Fixture {
             rflags: HexU64(2),
             cr0: None,
             cr4: None,
+            xcr0: None,
             fs_base: None,
             gs_base: None,
             kernel_gs_base: None,

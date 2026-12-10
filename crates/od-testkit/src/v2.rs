@@ -810,6 +810,14 @@ pub struct IntegerState {
         skip_serializing_if = "Option::is_none"
     )]
     pub cr4: Option<HexU64>,
+    /// Present only in profiles whose state carries XCR0 (TURBO_AVX A5);
+    /// omitted to preserve the old profile wire shape.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_hex_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub xcr0: Option<HexU64>,
     /// Present only in `s2-long-fs-base-v1`; omitted to preserve the old profile wire shape.
     #[serde(
         default,
@@ -1305,6 +1313,7 @@ impl TryFrom<&LongModeState> for IntegerState {
             rflags: HexU64(state.rflags),
             cr0: state.cr0.map(HexU64),
             cr4: state.cr4.map(HexU64),
+            xcr0: state.xcr0.map(HexU64),
             fs_base: None,
             gs_base: None,
             kernel_gs_base: state.kernel_gs_base.map(HexU64),
@@ -1377,6 +1386,7 @@ impl IntegerState {
             rflags: self.rflags.get(),
             cr0: self.cr0.map(HexU64::get),
             cr4: self.cr4.map(HexU64::get),
+            xcr0: self.xcr0.map(HexU64::get),
             fs_base: self.fs_base.map_or(0, HexU64::get),
             gs_base: self.gs_base.map_or(0, HexU64::get),
             kernel_gs_base: self.kernel_gs_base.map(HexU64::get),
