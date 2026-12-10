@@ -2159,6 +2159,12 @@ impl<'a> Cpl0ProfileSet<'a> {
         self.cpu_owned_cr3
     }
 
+    /// TURBO_GEEKBENCH T9: whether the set carries [`Self::with_popf_cpl0`], the gate of the
+    /// `POPFQ` turbo helper (the general step's CPL0 arm runs only then).
+    pub const fn turbo_popf_cpl0(&self) -> bool {
+        self.popf_cpl0
+    }
+
     /// TURBO_GEEKBENCH T8: the `(EFER, STAR, LSTAR, SYSCALL_MASK)` cells of [`Self::with_syscall`]
     /// when all four are present, for the `SYSCALL`/`SYSRET` turbo helpers.
     pub const fn turbo_syscall_cells(
@@ -77358,6 +77364,26 @@ pub fn turbo_store_descriptor_table(
         limit,
         base,
     )
+}
+
+/// TURBO_GEEKBENCH T9: `POPFQ` (`9D`/`48 9D`) of the turbo helper — [`popf_set`] itself at the
+/// qword size (the CPL0 arm's shape). A refusal (`Ok(false)`: TF in the current flags or the
+/// image, a non-`Clear` STI shadow at CPL0) becomes `Unsupported`, and a stack fault is the
+/// general step's own error: the helper leaves before the instruction on either, so the
+/// general step answers identically.
+pub fn turbo_popf_step(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    match popf_set(state, memory, context, OperandSize::Qword)? {
+        true => {
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        false => Ok(StepOutcome::Unsupported { opcode: 0x9d }),
+    }
 }
 
 #[cfg(test)]

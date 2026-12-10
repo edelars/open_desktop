@@ -3666,6 +3666,7 @@ fn run_cpl0_set_loop_impl<
                         policy: set.turbo_control_policy(),
                         leaf1_edx: set.turbo_leaf1_edx(),
                         cpu_owned_cr3: set.turbo_cpu_owned_cr3(),
+                        popf_cpl0: set.turbo_popf_cpl0(),
                         syscall_cells: set.turbo_syscall_cells().map(
                             |(efer, star, lstar, fmask)| {
                                 (

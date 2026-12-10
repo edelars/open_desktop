@@ -139,7 +139,9 @@ REP STOSB/STOSQ на CPL3 (T1, отложен выше) и системные п
 - CarryFlag (STC/CLC/CMC через `rmif` C-бита) и семейство LOOP (терминатор по образцу Branch;
   адрес-32 декремент с wrap в ECX), одиночный LODS (DF из состояния, адресация 32 бита).
 
-FXSAVE/XSAVE, записи CR0/CR3/CR4, SWAPGS/SYSCALL/SYSRET и LGDT-семейство (LGDT/LIDT/SGDT/SIDT)
+FXSAVE/XSAVE, записи CR0/CR3/CR4, SWAPGS/SYSCALL/SYSRET, LGDT-семейство (LGDT/LIDT/SGDT/SIDT)
+и POPFQ (`9D`/`48 9D`, T9 — только CPL0, гейт члена `with_popf_cpl0` и отказы `popf_set`
+выходят общему шагу; ускорение отдельно не измерялось, POPF не горячая форма)
 исполнены 2026-12-10 общим помощником `privileged_helper`: шаблон гейтится ctx-флагом
 проброски прогона (`RunEnv.privileged` адаптера с политикой, ячейками MSR и watch-нотой),
 отказ любого профильного гейта — выход до инструкции общему шагу, коммит завершает прогон на

@@ -2924,6 +2924,12 @@ fn alu_jit(_variant: u64) -> bool {
     true
 }
 
+/// `stack_slow` variant 1 (PUSH imm32; POPF) is admitted since the POPFQ template (T9);
+/// variant 0 (memory PUSH/POP) stays on the general path.
+fn stack_slow_jit(variant: u64) -> bool {
+    variant == 1
+}
+
 fn alu_rr(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let kind = (v % 8) as u8;
     let size = SIZES[(v / 8 % 4) as usize];
@@ -3650,7 +3656,8 @@ fn stack(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
-/// PUSH/POP of memory, POPF: the general path.
+/// PUSH/POP of memory (variant 0, the general path) and PUSH imm32; POPF (variant 1, the
+/// POPFQ template since T9).
 fn stack_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let operand = Rm::M(RBX, (rng.below(0x200) * 8) as i32);
     match v {
@@ -6398,7 +6405,7 @@ const TEMPLATES: &[Template] = &[
     Template {
         name: "stack_slow",
         variants: 2,
-        jit: no,
+        jit: stack_slow_jit,
         emit: stack_slow,
     },
     Template {
@@ -7243,6 +7250,7 @@ const CPL3_EXCLUDED: &[&str] = &[
     "scas 22",
     "scas 23",
     // REPNE SCAS and REP LODS templates are CPL0-only (the CPL3 budgeted REP path owns them).
+    "stack_slow 1",
     "repne_scas 0",
     "repne_scas 1",
     "repne_scas 2",
@@ -10582,6 +10590,137 @@ fn privileged_cr_writes_match_the_general_step() {
         outcome.report
     );
     assert_eq!(outcome.state.cr0, Some(0x8001_0033));
+}
+
+/// TURBO_GEEKBENCH T9: POPFQ (`9D`/`48 9D`) retires through `privileged_helper` (`popf_set`):
+/// the loaded bits are exactly `POPFQ_CPL0_FLAGS` over the preserved rest, RSP steps by 8, and
+/// a TF in the image (or in the current flags) refuses before the instruction so the general
+/// step answers `Unsupported` with no state change.
+#[test]
+fn popfq_template_matches_the_general_step() {
+    const STACK: u64 = DATA + 0x1000;
+    const IMAGE: u64 = !0x100u64; // everything set except TF
+    for code in [&[0x9Du8][..], &[0x48, 0x9D][..]] {
+        let placed = code.to_vec();
+        let prog = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.state.gpr[Register::Rsp as usize] = STACK;
+            machine.state.rflags = 2;
+            put_qword(&machine.bus, STACK, IMAGE);
+        };
+        let out = Case::new("popfq commits", 0xC05, &prepare)
+            .program(&prog)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+        assert_eq!(
+            out.stats.general_steps, 0,
+            "popfq must commit in the template: {:?}",
+            out.stats
+        );
+        assert_eq!(out.state.rflags, 0x24_7ED7, "{:#x}", out.state.rflags);
+        assert_eq!(out.state.gpr[Register::Rsp as usize], STACK + 8);
+    }
+
+    // TF in the image: refusal before the instruction, general step answers.
+    let code: &[u8] = &[0x9D];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.state.gpr[Register::Rsp as usize] = STACK;
+        machine.state.rflags = 2;
+        put_qword(&machine.bus, STACK, u64::MAX);
+    };
+    let out = Case::new("popfq tf image", 0xC06, &prepare)
+        .program(code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        out.report.exit, "Run(Unsupported { opcode: 157 })",
+        "{:?}",
+        out.report
+    );
+    assert_eq!(out.state.rflags, 2);
+    assert_eq!(out.state.gpr[Register::Rsp as usize], STACK);
+
+    // TF already set in the current flags: the same refusal.
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.state.gpr[Register::Rsp as usize] = STACK;
+        machine.state.rflags = 2 | (1 << 8);
+        put_qword(&machine.bus, STACK, IMAGE);
+    };
+    let out = Case::new("popfq tf current", 0xC07, &prepare)
+        .program(code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        out.report.exit, "Run(Unsupported { opcode: 157 })",
+        "{:?}",
+        out.report
+    );
+    assert_eq!(out.state.rflags, 2 | (1 << 8));
+    assert_eq!(out.state.gpr[Register::Rsp as usize], STACK);
+
+    // STI in the same block arms the shadow (IF 0 -> 1): POPF then refuses in
+    // the helper (`popf_set` sees the Blocking shadow) and the general step
+    // answers `Unsupported` — only STI retired, the image was not loaded.
+    let code: &[u8] = &[0xFB, 0x9D]; // sti; popfq
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.state.gpr[Register::Rsp as usize] = STACK;
+        machine.state.rflags = 2;
+        put_qword(&machine.bus, STACK, IMAGE);
+    };
+    let out = Case::new("popfq after sti", 0xC08, &prepare)
+        .program(code)
+        .budget(2)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        out.report.exit, "Run(Unsupported { opcode: 157 })",
+        "{:?}",
+        out.report
+    );
+    assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+    // Both instructions were compiled into the block: the refusal came from
+    // the helper inside generated code, not from a block break before POPF.
+    assert!(out.stats.compiled_instructions >= 2, "{:?}", out.stats);
+    assert_eq!(out.state.rflags, 2 | (1 << 9));
+    assert_eq!(out.state.gpr[Register::Rsp as usize], STACK);
+
+    // Stack fault: the helper's read crosses into the unmapped page before
+    // any mutation and the general step delivers the same #PF (RSP within
+    // the last mapped page, so the delivery frame itself fits).
+    let fault_rsp = DATA + DATA_PAGES * 0x1000 - 4;
+    let mut program = vec![0x9D];
+    program.extend_from_slice(&filler(RAX));
+    program.push(0xF4);
+    let placed = program.clone();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.idt();
+        machine.state.gpr[Register::Rsp as usize] = fault_rsp;
+        machine.state.rflags = 2;
+    };
+    let (relaxed, tso) = Case::new("popfq stack fault", 0xC09, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        // The delivery frame was pushed on the still-mapped stack below the
+        // faulting RSP; the flags image was not loaded.
+        assert_eq!(outcome.state.rflags, 2);
+        assert!(outcome.state.gpr[Register::Rsp as usize] < fault_rsp);
+        assert_eq!(outcome.report.delivered.0, 1, "{:?}", outcome.report);
+        assert_eq!(outcome.report.exit, "Run(Halted)", "{:?}", outcome.report);
+    }
 }
 
 /// TURBO_GEEKBENCH T7/T8: SWAPGS exchanges GS with the kernel cell through the helper (the

@@ -743,6 +743,11 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         Operation::Swapgs if insn.length == 3 && insn.prefixes == Prefixes::default() => {
             p(Role::Straight, 0, 0, true)
         }
+        // POPFQ (TURBO_GEEKBENCH T9): the exact shapes of the general step's CPL0 arm
+        // (`9D` bare, `48 9D`), through `privileged_helper` (`popf_set`); the member
+        // gate (`with_popf_cpl0`) and the TF refusals are the helper's. Class
+        // `IoplSensitive(Popf)`, so `plan_for` keeps it out at CPL3.
+        Operation::PopFlags if popfq_exact(insn) => p(Role::Straight, 0, 0, true),
         Operation::Syscall if insn.length == 2 && insn.prefixes == Prefixes::default() => {
             p(Role::Straight, 0, 0, true)
         }
@@ -4828,6 +4833,23 @@ fn rep_lods_admitted(insn: &Instruction) -> bool {
         }
 }
 
+/// The POPFQ shapes of the general step's CPL0 arm (`popf_cpl0` with a control policy):
+/// `9D` bare and `48 9D` (REX.W), qword operand, no operand override (the decoder's
+/// `flags_stack_size` word form and the `66 48 9D` spelling stay out).
+fn popfq_exact(insn: &Instruction) -> bool {
+    insn.opcode.map == OpcodeMap::Primary
+        && insn.opcode.byte == 0x9d
+        && insn.operand_size == OperandSize::Qword
+        && !insn.prefixes.operand_override
+        && (insn.prefixes == Prefixes::default() && insn.length == 1
+            || insn.prefixes
+                == (Prefixes {
+                    rex: Some(0x48),
+                    ..Prefixes::default()
+                })
+                && insn.length == 2)
+}
+
 fn is_rdtsc(insn: &Instruction) -> bool {
     matches!(insn.operation, Operation::Rdtsc)
         && insn.opcode.map == OpcodeMap::Escape0f
@@ -5195,8 +5217,8 @@ impl<'e> Ctx<'e> {
     fn privileged_template(&mut self, insn: &Instruction) -> bool {
         use super::{
             PRIV_KIND_CR0, PRIV_KIND_CR2, PRIV_KIND_CR3, PRIV_KIND_CR4, PRIV_KIND_FX,
-            PRIV_KIND_LGDT, PRIV_KIND_LIDT, PRIV_KIND_SGDT, PRIV_KIND_SIDT, PRIV_KIND_SWAPGS,
-            PRIV_KIND_SYSCALL, PRIV_KIND_SYSRET, PRIV_KIND_XSAVE,
+            PRIV_KIND_LGDT, PRIV_KIND_LIDT, PRIV_KIND_POPF, PRIV_KIND_SGDT, PRIV_KIND_SIDT,
+            PRIV_KIND_SWAPGS, PRIV_KIND_SYSCALL, PRIV_KIND_SYSRET, PRIV_KIND_XSAVE,
         };
         let exit = self.exit_before();
         let asm = &mut self.asm;
@@ -5226,6 +5248,7 @@ impl<'e> Ctx<'e> {
             Operation::LoadIdtr { .. } => PRIV_KIND_LIDT,
             Operation::StoreGdtr { .. } => PRIV_KIND_SGDT,
             Operation::StoreIdtr { .. } => PRIV_KIND_SIDT,
+            Operation::PopFlags => PRIV_KIND_POPF,
             _ => unreachable!("privileged_template outside its plan admission"),
         };
         let value_src = match &insn.operation {
@@ -14138,6 +14161,7 @@ impl<'e> Ctx<'e> {
             | Operation::LoadIdtr { .. }
             | Operation::StoreGdtr { .. }
             | Operation::StoreIdtr { .. }
+            | Operation::PopFlags
             | Operation::FxsaveRipRelative(_)
             | Operation::Fxsave64RaxDisp8(_)
             | Operation::Fxsave64R12(_)

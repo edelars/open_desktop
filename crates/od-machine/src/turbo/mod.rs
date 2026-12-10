@@ -715,6 +715,9 @@ pub(crate) struct PrivilegedEnv {
     pub leaf1_edx: u32,
     /// Whether the set owns CR3: the `MOV CR3` helper's gate.
     pub cpu_owned_cr3: bool,
+    /// Whether the set carries `with_popf_cpl0`: the gate of the `POPFQ` turbo helper (the
+    /// general step's CPL0 arm runs only then).
+    pub popf_cpl0: bool,
     /// `(EFER, STAR, LSTAR, SYSCALL_MASK)` cells of `with_syscall`, when all are present.
     pub syscall_cells: Option<(
         *const std::cell::Cell<u64>,
@@ -7181,6 +7184,8 @@ pub(crate) const PRIV_KIND_LGDT: u64 = 9;
 pub(crate) const PRIV_KIND_LIDT: u64 = 10;
 pub(crate) const PRIV_KIND_SGDT: u64 = 11;
 pub(crate) const PRIV_KIND_SIDT: u64 = 12;
+/// `POPFQ` (`9D`/`48 9D`) at CPL0 through `popf_set` (the set's own step, TURBO_GEEKBENCH T9).
+pub(crate) const PRIV_KIND_POPF: u64 = 14;
 
 /// Guest arithmetic flags into `state.rflags` from the ctx host form (the run-end sync of
 /// `run_with_boundary`, for a helper whose transition reads RFLAGS).
@@ -7319,8 +7324,8 @@ unsafe extern "C" fn privileged_helper(
     use od_isa::execute::{
         ControlRegisterPolicy, Cr4Profile, StepOutcome, cr0_write_is_gp,
         cr4_sets_undeclared_feature, turbo_commit_cr3_value, turbo_decode_one, turbo_fx_state_step,
-        turbo_load_descriptor_table, turbo_store_descriptor_table, turbo_syscall_transition,
-        turbo_sysret_transition, turbo_xsave_step,
+        turbo_load_descriptor_table, turbo_popf_step, turbo_store_descriptor_table,
+        turbo_syscall_transition, turbo_sysret_transition, turbo_xsave_step,
     };
     use od_isa::long_decode::Operation;
     let policy: ControlRegisterPolicy = priv_env.policy;
@@ -7465,7 +7470,7 @@ unsafe extern "C" fn privileged_helper(
             3
         }
         PRIV_KIND_FX | PRIV_KIND_XSAVE | PRIV_KIND_LGDT | PRIV_KIND_LIDT | PRIV_KIND_SGDT
-        | PRIV_KIND_SIDT => {
+        | PRIV_KIND_SIDT | PRIV_KIND_POPF => {
             let rip = arg2;
             let mut noop = |_range: crate::GuestPhysicalRange| {};
             let committed: &mut dyn FnMut(crate::GuestPhysicalRange) =
@@ -7542,6 +7547,24 @@ unsafe extern "C" fn privileged_helper(
                         cell,
                     ) {
                         Ok(StepOutcome::Advanced) => 2,
+                        _ => return 1,
+                    }
+                }
+                (PRIV_KIND_POPF, Operation::PopFlags) => {
+                    // The CPL0 arm only, and only with the member: the general step's
+                    // own shape gate is the template's exact-prefix admission; the
+                    // member gate and `popf_set`'s refusals leave before the
+                    // instruction (TF in the flags or the image, a stack fault).
+                    if !priv_env.popf_cpl0 {
+                        return 1;
+                    }
+                    ctx_flags_into_state(ctx, state);
+                    match turbo_popf_step(state, &mut memory, env.context, next_rip) {
+                        Ok(StepOutcome::Advanced) => {
+                            ctx.defined |= od_isa::POPFQ_INTEGER_FLAGS;
+                            ctx_flags_from_state(ctx, state);
+                            2
+                        }
                         _ => return 1,
                     }
                 }

@@ -923,6 +923,7 @@ fn cpl3_template_exclusions_are_the_forms_with_cpl0_rules() {
         // REG-PIN stage 5: REPE SCAS (a CPL0 template only).
         "RepScas",
         // REPNE SCAS and REP LODS templates are likewise CPL0-only.
+        "PopFlags",
         "RepLods",
         "RepneScas",
         "RepneScasWdqAddr32",
@@ -976,12 +977,13 @@ fn cpl3_template_exclusions_are_the_forms_with_cpl0_rules() {
 /// C5b-1 item 5: the forms whose CPL3 rule differs from CPL0 have no template in any code mode.
 /// TURBO_GEEKBENCH T8 exception: `SYSCALL` (class `CplSpecific`, its executor carries the CPL
 /// rules) runs through `privileged_helper` at CPL0 and CPL3; `SWAPGS` and `MOV CR3, RAX`
-/// (class `Privileged`) through it at CPL0 only.
+/// (class `Privileged`) through it at CPL0 only. TURBO_GEEKBENCH T9: `POPFQ` (class
+/// `IoplSensitive(Popf)`) likewise through it at CPL0 only (the helper runs the CPL0 arm of
+/// `popf_set`; at CPL3 the instruction stays the general step's).
 #[test]
 fn no_template_exists_for_forms_whose_cpl3_rule_differs() {
-    let forms: [(&str, &[u8]); 7] = [
+    let forms: [(&str, &[u8]); 6] = [
         ("Hlt", &[0xF4]),
-        ("PopFlags", &[0x9D]),
         ("IretQ", &[0x48, 0xCF]),
         ("SoftwareInterrupt", &[0xCD, 0x2E]),
         ("Int3", &[0xCC]),
@@ -1004,6 +1006,8 @@ fn no_template_exists_for_forms_whose_cpl3_rule_differs() {
     for (bytes, name) in [
         (&[0x0F, 0x01, 0xF8][..], "Swapgs"),
         (&[0x0F, 0x22, 0xD8][..], "WriteCr3"),
+        (&[0x9D][..], "PopFlags"),
+        (&[0x48, 0x9D][..], "PopFlags"),
     ] {
         let instruction = decode_all(CODE, bytes).unwrap()[0];
         let operation = format!("{:?}", instruction.operation);
