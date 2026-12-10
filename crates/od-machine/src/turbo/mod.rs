@@ -5639,9 +5639,7 @@ unsafe fn rep_run(
     let movs = params & 0x10 != 0;
     engine.stats.rep_calls += 1;
     const DF: u64 = 1 << 10;
-    if state.rflags & DF != 0 {
-        return 1;
-    }
+    let backward = state.rflags & DF != 0;
     use od_isa::Register;
     let count = state.gpr[Register::Rcx as usize];
     if count == 0 {
@@ -5652,19 +5650,27 @@ unsafe fn rep_run(
     let n = count.min(limit);
     let rsi = state.gpr[Register::Rsi as usize];
     let rdi = state.gpr[Register::Rdi as usize];
+    // The address of element `idx` of the run (direction from DF).
+    let at = |base: u64, idx: u64| {
+        if backward {
+            base.wrapping_sub(idx * size)
+        } else {
+            base.wrapping_add(idx * size)
+        }
+    };
     // Every element inside one page (the general path splits a crossing element).
-    if rdi & (size - 1) != 0 && (rdi & 0xfff) + n * size > 0x1000 {
+    if rdi & (size - 1) != 0 && (backward || (rdi & 0xfff) + n * size > 0x1000) {
         let crosses = (0..n).any(|i| {
-            let a = rdi.wrapping_add(i * size);
+            let a = at(rdi, i);
             (a & 0xfff) + size > 0x1000
         });
         if crosses {
             return 1;
         }
     }
-    if movs && rsi & (size - 1) != 0 && (rsi & 0xfff) + n * size > 0x1000 {
+    if movs && rsi & (size - 1) != 0 && (backward || (rsi & 0xfff) + n * size > 0x1000) {
         let crosses = (0..n).any(|i| {
-            let a = rsi.wrapping_add(i * size);
+            let a = at(rsi, i);
             (a & 0xfff) + size > 0x1000
         });
         if crosses {
@@ -5685,10 +5691,14 @@ unsafe fn rep_run(
     let mut src_page = u64::MAX;
     let mut dst_page = u64::MAX;
     while i < n {
-        let d = rdi.wrapping_add(i * size);
-        let mut left = (0x1000 - (d & 0xfff)).div_ceil(size);
+        let d = at(rdi, i);
+        let mut left = if backward {
+            (d & 0xfff) / size + 1
+        } else {
+            (0x1000 - (d & 0xfff)).div_ceil(size)
+        };
         if movs {
-            let a = rsi.wrapping_add(i * size);
+            let a = at(rsi, i);
             if a >> 12 != src_page {
                 src_page = a >> 12;
                 let Some(walk) = engine.rep_walk(env, a & !0xfff, WalkKind::Read) else {
@@ -5697,7 +5707,11 @@ unsafe fn rep_run(
                 walks.push((src_page, walk));
                 src_walk = walks.len() - 1;
             }
-            left = left.min((0x1000 - (a & 0xfff)).div_ceil(size));
+            left = left.min(if backward {
+                (a & 0xfff) / size + 1
+            } else {
+                (0x1000 - (a & 0xfff)).div_ceil(size)
+            });
         }
         if d >> 12 != dst_page {
             dst_page = d >> 12;
@@ -5784,10 +5798,17 @@ unsafe fn rep_run(
             interrupted = true;
             break;
         }
-        let d = rdi.wrapping_add(i * size);
+        let d = at(rdi, i);
         let dst_walk = &walks[chunk.dst].1;
+        // The chunk's lowest destination offset in its page (the first element's offset
+        // going forward, the last element's going backward).
+        let low = if backward {
+            (d & 0xfff) - (chunk.count - 1) * size
+        } else {
+            d & 0xfff
+        };
         // SAFETY: the chunk stays inside the destination's host page.
-        let dst = unsafe { dst_walk.host_page.add((d & 0xfff) as usize) };
+        let dst = unsafe { dst_walk.host_page.add(low as usize) };
         let bytes = (chunk.count * size) as usize;
         let frame = dst_walk.physical >> 12;
         if engine.code_bytes.contains_key(&frame)
@@ -5795,16 +5816,63 @@ unsafe fn rep_run(
                 .ram
                 .code_watch_any(GuestPhysicalAddress::new(frame << 12))
         {
-            code_writes.push((frame, d & 0xfff, (d & 0xfff) + bytes as u64));
+            code_writes.push((frame, low, low + bytes as u64));
         }
         // The chunk took `rep_fast_copy` / `rep_fast_fill` (the TSO engine only).
         let mut fast = false;
         if movs {
-            let a = rsi.wrapping_add(i * size);
+            let a = at(rsi, i);
             // SAFETY: as above for the source page.
             let source_walk = &walks[chunk.src].1;
             let source_offset = a & 0xfff;
-            if engine.memory_order == MemoryOrder::Tso {
+            if backward {
+                // Backward elements copy in iteration order (at() already walks down), one
+                // element at a time (a store may feed a later element's load when the ranges
+                // overlap); the bulk/fast paths below are forward-only.
+                for e in 0..chunk.count {
+                    let soff = (at(rsi, i + e) & 0xfff) as usize;
+                    let doff = (at(rdi, i + e) & 0xfff) as usize;
+                    #[cfg(not(feature = "turbo-no-rep-fence"))]
+                    if engine.memory_order == MemoryOrder::Tso {
+                        let element =
+                            load_ram_scalar(env.ram, source_walk.physical + soff as u64, size)
+                                .expect(
+                                    "REP MOVS backward source remains in the prevalidated RAM page",
+                                );
+                        #[cfg(test)]
+                        record_rep_execution_event(RepExecutionEvent::ElementRead);
+                        store_ram_scalar(
+                            env.ram,
+                            dst_walk.physical + doff as u64,
+                            size,
+                            element,
+                        )
+                        .expect("REP MOVS backward destination remains in the prevalidated RAM page");
+                        #[cfg(test)]
+                        record_rep_execution_event(RepExecutionEvent::ElementWrite);
+                    } else {
+                        // SAFETY: both elements stay inside their host pages.
+                        unsafe {
+                            std::ptr::copy(
+                                source_walk.host_page.add(soff),
+                                dst_walk.host_page.add(doff),
+                                size as usize,
+                            )
+                        };
+                    }
+                    #[cfg(feature = "turbo-no-rep-fence")]
+                    {
+                        // SAFETY: the chunk walk bounds this element to the live pages.
+                        let element =
+                            unsafe { rep_relaxed_load(source_walk.host_page.add(soff), size) };
+                        #[cfg(test)]
+                        record_rep_execution_event(RepExecutionEvent::ElementRead);
+                        unsafe { rep_relaxed_store(dst_walk.host_page.add(doff), size, element) };
+                        #[cfg(test)]
+                        record_rep_execution_event(RepExecutionEvent::ElementWrite);
+                    }
+                }
+            } else if engine.memory_order == MemoryOrder::Tso {
                 // Aligned elements: relaxed atomic accesses of whole elements through the host
                 // pages (`rep_fast_copy`). Otherwise the RAM scalar API, backed by audited
                 // AtomicU{8,16,32,64} accesses (or bytewise split accesses when misaligned), one
@@ -5872,6 +5940,48 @@ unsafe fn rep_run(
                     }
                 }
             }
+        } else if backward {
+            for e in 0..chunk.count {
+                let doff = (at(rdi, i + e) & 0xfff) as usize;
+                #[cfg(not(feature = "turbo-no-rep-fence"))]
+                if engine.memory_order == MemoryOrder::Tso {
+                    store_ram_scalar(env.ram, dst_walk.physical + doff as u64, size, accumulator)
+                        .expect(
+                            "REP STOS backward destination remains in the prevalidated RAM page",
+                        );
+                    #[cfg(test)]
+                    record_rep_execution_event(RepExecutionEvent::ElementWrite);
+                } else {
+                    // SAFETY: the element stays inside the destination host page.
+                    unsafe {
+                        match size {
+                            1 => *dst_walk.host_page.add(doff) = accumulator as u8,
+                            2 => dst_walk
+                                .host_page
+                                .add(doff)
+                                .cast::<u16>()
+                                .write_unaligned(accumulator as u16),
+                            4 => dst_walk
+                                .host_page
+                                .add(doff)
+                                .cast::<u32>()
+                                .write_unaligned(accumulator as u32),
+                            _ => dst_walk
+                                .host_page
+                                .add(doff)
+                                .cast::<u64>()
+                                .write_unaligned(accumulator),
+                        }
+                    };
+                }
+                #[cfg(feature = "turbo-no-rep-fence")]
+                {
+                    // SAFETY: the chunk walk bounds this element to the live page.
+                    unsafe { rep_relaxed_store(dst_walk.host_page.add(doff), size, accumulator) };
+                    #[cfg(test)]
+                    record_rep_execution_event(RepExecutionEvent::ElementWrite);
+                }
+            }
         } else {
             if engine.memory_order == MemoryOrder::Tso {
                 // SAFETY: the chunk stays inside the destination's host page.
@@ -5928,25 +6038,19 @@ unsafe fn rep_run(
             // fast elements raise it once for the chunk, after the data: the fetch caches of the
             // other vCPUs see a write to a table frame by it.
             env.ram.raise_turbo_write_generations(
-                GuestPhysicalAddress::new((frame << 12) | (d & 0xfff)),
+                GuestPhysicalAddress::new((frame << 12) | low),
                 bytes as u64,
             );
         }
-        env.ram.note_turbo_write(
-            GuestPhysicalAddress::new((frame << 12) | (d & 0xfff)),
-            bytes as u64,
-        );
+        env.ram
+            .note_turbo_write(GuestPhysicalAddress::new((frame << 12) | low), bytes as u64);
         i += chunk.count;
         #[cfg(test)]
         rep_test_after_chunk(fast);
     }
     rep_after_elements_fence(engine.memory_order);
-    state.gpr[Register::Rsi as usize] = if movs {
-        rsi.wrapping_add(i * size)
-    } else {
-        rsi
-    };
-    state.gpr[Register::Rdi as usize] = rdi.wrapping_add(i * size);
+    state.gpr[Register::Rsi as usize] = if movs { at(rsi, i) } else { rsi };
+    state.gpr[Register::Rdi as usize] = at(rdi, i);
     state.gpr[Register::Rcx as usize] = count - i;
     let changed = !table_writes.is_empty() || !code_writes.is_empty();
     for frame in table_writes {
@@ -5963,13 +6067,13 @@ unsafe fn rep_run(
     if changed { 4 } else { 0 }
 }
 
-/// REP LODS of generated code (forward only, `size` bytes per element, address size 32 when
+/// REP LODS of generated code (`size` bytes per element, direction from DF, address size 32 when
 /// params bit 0x20 is set): the iterations of `od_isa::execute`'s `RepLods` arm — one read of flat
 /// `DS:[RSI]` per element into the accumulator's low width, RSI stepped, the count decremented;
 /// every completed element's accumulator/RSI/RCX progress is visible at the limit and at a stop
 /// between iterations, as the general path commits it. Element reads go through the fast walk as
 /// in `scas_helper`. Status: 1 nothing is written and the general step runs the instruction (stop
-/// byte at entry, DF = 1, or an element the fast walk does not take); 2 the work limit was reached
+/// byte at entry or an element the fast walk does not take); 2 the work limit was reached
 /// (progress written, not retired); 0 retired (a zero count included, nothing read).
 unsafe fn rep_lods_run(
     ctx: *mut TurboCtx,
@@ -5991,10 +6095,7 @@ unsafe fn rep_lods_run(
     }
     engine.stats.rep_calls += 1;
     const DF: u64 = 1 << 10;
-    if state.rflags & DF != 0 {
-        engine.refusal = Some(Refusal::Rep);
-        return 1;
-    }
+    let backward = state.rflags & DF != 0;
     use od_isa::Register;
     let size = params & 0xf;
     let address32 = params & 0x20 != 0;
@@ -6091,9 +6192,14 @@ unsafe fn rep_lods_run(
             2 => (rax & !0xffff) | value,
             _ => value,
         };
-        // DF = 0 here (the reverse case went to the general step above): forward elements only.
         rsi = if address32 {
-            u64::from((rsi as u32).wrapping_add(size as u32))
+            u64::from(if backward {
+                (rsi as u32).wrapping_sub(size as u32)
+            } else {
+                (rsi as u32).wrapping_add(size as u32)
+            })
+        } else if backward {
+            rsi.wrapping_sub(size)
         } else {
             rsi.wrapping_add(size)
         };
@@ -6121,7 +6227,7 @@ unsafe fn rep_lods_run(
     0
 }
 
-/// TURBO_GEEKBENCH T10: a repeated compat string instruction (forward only, 32-bit
+/// TURBO_GEEKBENCH T10: a repeated compat string instruction (direction from DF, 32-bit
 /// ESI/EDI/ECX) as the interpreter's `string` runs it: per element the source read (MOVS/
 /// LODS/CMPS), the destination write (MOVS/STOS), the accumulator compare for SCAS, indices
 /// stepped and the count decremented; REPE/REPNE CMPS/SCAS end on unequal/equal. The source
@@ -6152,10 +6258,7 @@ unsafe extern "C" fn compat_string_helper(
         return 1;
     }
     const DF: u64 = 1 << 10;
-    if state.rflags & DF != 0 {
-        engine.refusal = Some(Refusal::Rep);
-        return 1;
-    }
+    let backward = state.rflags & DF != 0;
     use od_isa::Register;
     // Kinds: 0 MOVS, 1 STOS, 2 LODS, 3 CMPS, 4 SCAS.
     let kind = (params >> 4) & 0x7;
@@ -6367,11 +6470,21 @@ unsafe extern "C" fn compat_string_helper(
             };
         }
         match kind {
-            0 | 2 | 3 => rsi = u64::from((rsi as u32).wrapping_add(size as u32)),
+            0 | 2 | 3 => {
+                rsi = u64::from(if backward {
+                    (rsi as u32).wrapping_sub(size as u32)
+                } else {
+                    (rsi as u32).wrapping_add(size as u32)
+                })
+            }
             _ => {}
         }
         if needs_dst {
-            rdi = u64::from((rdi as u32).wrapping_add(size as u32));
+            rdi = u64::from(if backward {
+                (rdi as u32).wrapping_sub(size as u32)
+            } else {
+                (rdi as u32).wrapping_add(size as u32)
+            });
         }
         count -= 1;
         completed += 1;
@@ -6419,9 +6532,10 @@ unsafe extern "C" fn compat_string_helper(
     }
 }
 
-/// S7-32: REPE/REPNE CMPS of generated code (forward, 64-bit addresses, `size` bytes per
+/// S7-32: REPE/REPNE CMPS of generated code (`size` bytes per
 /// element, REPE when `repeat_while_equal` is 1) as the general path runs it: per element the
-/// read at RSI, then the one at RDI, the compare, RSI/RDI forward, RCX down; up to the end of
+/// read at RSI, then the one at RDI, the compare, RSI/RDI stepped by DF (32-bit addresses when
+/// `address32` is 1, as in `scas_helper`), RCX down; up to the end of
 /// the count, the first unequal pair (REPE) or equal pair (REPNE) or
 /// `REP_ITERATION_WORK_LIMIT` elements. The iterations run on copies of the registers; every page
 /// is reached through the fast walk on its first touch (its accessed bits, as the general path's
@@ -6438,6 +6552,7 @@ unsafe extern "C" fn cmps_helper(
     length: u64,
     rip: u64,
     repeat_while_equal: u64,
+    address32: u64,
 ) -> u64 {
     // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
     let ctx = unsafe { &mut *ctx };
@@ -6452,12 +6567,14 @@ unsafe extern "C" fn cmps_helper(
     }
     engine.stats.cmps_calls += 1;
     const DF: u64 = 1 << 10;
-    if state.rflags & DF != 0 {
-        engine.refusal = Some(Refusal::Rep);
-        return 1;
-    }
+    let backward = state.rflags & DF != 0;
+    let address32 = address32 != 0;
     use od_isa::Register;
-    let mut count = state.gpr[Register::Rcx as usize];
+    let mut count = if address32 {
+        state.gpr[Register::Rcx as usize] as u32 as u64
+    } else {
+        state.gpr[Register::Rcx as usize]
+    };
     if count == 0 {
         state.rip = rip.wrapping_add(length);
         return 0;
@@ -6523,7 +6640,12 @@ unsafe extern "C" fn cmps_helper(
             }
             break;
         }
-        let Some(source) = host(engine, env, &mut pages, 0, rsi, size) else {
+        let source_address = if address32 {
+            u64::from(rsi as u32)
+        } else {
+            rsi
+        };
+        let Some(source) = host(engine, env, &mut pages, 0, source_address, size) else {
             if ordered && memory_order == MemoryOrder::Tso {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             }
@@ -6535,7 +6657,12 @@ unsafe extern "C" fn cmps_helper(
             ordered = true;
         }
         a = read(source);
-        let Some(destination) = host(engine, env, &mut pages, 1, rdi, size) else {
+        let destination_address = if address32 {
+            u64::from(rdi as u32)
+        } else {
+            rdi
+        };
+        let Some(destination) = host(engine, env, &mut pages, 1, destination_address, size) else {
             if ordered && memory_order == MemoryOrder::Tso {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             }
@@ -6543,8 +6670,24 @@ unsafe extern "C" fn cmps_helper(
             return 1;
         };
         b = read(destination);
-        rsi = rsi.wrapping_add(size);
-        rdi = rdi.wrapping_add(size);
+        if address32 {
+            rsi = u64::from(if backward {
+                (rsi as u32).wrapping_sub(size as u32)
+            } else {
+                (rsi as u32).wrapping_add(size as u32)
+            });
+            rdi = u64::from(if backward {
+                (rdi as u32).wrapping_sub(size as u32)
+            } else {
+                (rdi as u32).wrapping_add(size as u32)
+            });
+        } else if backward {
+            rsi = rsi.wrapping_sub(size);
+            rdi = rdi.wrapping_sub(size);
+        } else {
+            rsi = rsi.wrapping_add(size);
+            rdi = rdi.wrapping_add(size);
+        }
         count -= 1;
         completed += 1;
         // REPE stops on unequal, REPNE on equal (ZF of the compare).
@@ -6584,7 +6727,7 @@ unsafe extern "C" fn cmps_helper(
 /// is taken once per page, the accessed bit is set by the walk, and in TSO mode the reads are the
 /// audited scalar ones (`load_ram_scalar`).
 ///
-/// Status: 1, the general step runs the instruction — the scheduler stop byte, DF = 1, or an element
+/// Status: 1, the general step runs the instruction — the scheduler stop byte or an element
 /// the fast walk does not take (outside RAM, a crossing element, a non-canonical address, a page the
 /// walk does not model). Nothing is written then: the general step runs the whole iteration from the
 /// entry state, as the loop would, with its own `REP_ITERATION_WORK_LIMIT` allowance. 0: the count was
@@ -6613,10 +6756,7 @@ unsafe extern "C" fn scas_helper(
     }
     engine.stats.scas_calls += 1;
     const DF: u64 = 1 << 10;
-    if state.rflags & DF != 0 {
-        engine.refusal = Some(Refusal::Rep);
-        return 1;
-    }
+    let backward = state.rflags & DF != 0;
     use od_isa::Register;
     let address32 = address32 != 0;
     let accumulator = state.gpr[Register::Rax as usize] & width_mask(size);
@@ -6711,9 +6851,14 @@ unsafe extern "C" fn scas_helper(
             ordered = true;
         }
         observed = read(source);
-        // DF = 0 here (the reverse case went to the general step above): forward elements only.
         rdi = if address32 {
-            u64::from((rdi as u32).wrapping_add(size as u32))
+            u64::from(if backward {
+                (rdi as u32).wrapping_sub(size as u32)
+            } else {
+                (rdi as u32).wrapping_add(size as u32)
+            })
+        } else if backward {
+            rdi.wrapping_sub(size)
         } else {
             rdi.wrapping_add(size)
         };

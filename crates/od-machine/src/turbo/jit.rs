@@ -808,13 +808,20 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         // LODS: one read, then the accumulator and RSI commit (the general step is atomic
         // the same way). The direction comes from the state's DF at run time.
         Operation::Lods { .. } => p(Role::Straight, 0, 0, true),
-        // S7-32: REPE CMPS (forward, 64-bit addresses) through `cmps_helper`; a zero count keeps
+        // S7-32: REPE CMPS (64-bit addresses) through `cmps_helper`; a zero count keeps
         // the value of every flag, so all of them stay needed before it (the general step counts
         // the six as defined after it whatever the count: the static effects of the decode).
         Operation::RepCmps { .. } if repe_cmps_admitted(insn) => p(Role::Straight, F_ALL, 0, true),
         // REPNE CMPS at 64-bit addresses (the `F2` twin of REPE CMPS through the same
         // `cmps_helper` with the repeat-while-equal predicate cleared).
         Operation::RepneCmps { .. } if repne_cmps_admitted(insn) => {
+            p(Role::Straight, F_ALL, 0, true)
+        }
+        // REPNE CMPS at 32-bit addresses (`67` spellings) through the same `cmps_helper`
+        // with its address32 argument, as REPNE SCAS.
+        Operation::RepneCmpsbAddr32 | Operation::RepneCmpsWdqAddr32 { .. }
+            if repne_cmps_addr32_admitted(insn) =>
+        {
             p(Role::Straight, F_ALL, 0, true)
         }
         // REG-PIN stage 5: REPE SCAS (all widths, 64- and 32-bit addresses) through
@@ -831,7 +838,7 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         {
             p(Role::Straight, F_ALL, 0, true)
         }
-        // REP LODS through `rep_helper`'s LODS mode (forward only, as the other REP helpers):
+        // REP LODS through `rep_helper`'s LODS mode (direction from DF at run time):
         // the accumulator and RSI commit per completed element, flags untouched.
         Operation::RepLods { .. } if rep_lods_admitted(insn) => p(Role::Straight, 0, 0, true),
         // Long64ProbeConfig rejects CR4.CET and CR4 cannot change inside a turbo run.
@@ -4764,6 +4771,44 @@ fn repne_cmps_admitted(insn: &Instruction) -> bool {
         }
 }
 
+/// The REPNE CMPS forms at 32-bit addresses the general continuation admits: the `F2` twin
+/// of [`repne_scas_admitted`]'s 32-bit spellings (`F2 67 A6`, and `F2 67 A7` at the size of
+/// its 66/REX.W prefixes).
+fn repne_cmps_addr32_admitted(insn: &Instruction) -> bool {
+    let size = match insn.operation {
+        Operation::RepneCmpsWdqAddr32 { size } => size,
+        Operation::RepneCmpsbAddr32 => OperandSize::Byte,
+        _ => return false,
+    };
+    let p = insn.prefixes;
+    let group1 = Some(0xf2);
+    insn.opcode.map == OpcodeMap::Primary
+        && p.group1 == group1
+        && p.segment.is_none()
+        && insn.address_size == OperandSize::Dword
+        && if insn.opcode.byte == 0xa6 {
+            insn.length == 3
+                && p == (Prefixes {
+                    group1,
+                    address_override: true,
+                    ..Prefixes::default()
+                })
+                && size == OperandSize::Byte
+        } else if insn.opcode.byte == 0xa7 {
+            p.rex.is_none_or(|rex| rex & 8 != 0)
+                && match (insn.length, p.operand_override, p.rex) {
+                    (3 | 4, false, None) => size == OperandSize::Dword,
+                    (4 | 5, true, None) => size == OperandSize::Word,
+                    (4, false, Some(0x48..=0x4f)) | (5, true, Some(0x48..=0x4f)) => {
+                        size == OperandSize::Qword
+                    }
+                    _ => false,
+                }
+        } else {
+            false
+        }
+}
+
 fn repe_cmps_admitted(insn: &Instruction) -> bool {
     let Operation::RepCmps { size } = insn.operation else {
         return false;
@@ -4910,8 +4955,7 @@ fn repne_scas_admitted(insn: &Instruction) -> bool {
 
 /// The REP LODS forms the general CPL0 step admits: the decoder's `rep_lods` shapes (`F3 AC` at
 /// 64- or 32-bit addresses, `F3 AD` at the size of its 66/REX.W prefixes, the `67` spellings
-/// included). The helper runs only forward (DF = 1 sends the instruction to the general step),
-/// as the other REP helpers.
+/// included). The direction comes from DF at run time in the helper.
 fn rep_lods_admitted(insn: &Instruction) -> bool {
     let Operation::RepLods { size } = insn.operation else {
         return false;
@@ -14015,7 +14059,17 @@ impl<'e> Ctx<'e> {
                 self.asm.bind(done);
                 true
             }
-            Operation::RepCmps { size } | Operation::RepneCmps { size } => {
+            Operation::RepCmps { .. }
+            | Operation::RepneCmps { .. }
+            | Operation::RepneCmpsWdqAddr32 { .. }
+            | Operation::RepneCmpsbAddr32 => {
+                let size = match insn.operation {
+                    Operation::RepCmps { size }
+                    | Operation::RepneCmps { size }
+                    | Operation::RepneCmpsWdqAddr32 { size } => size,
+                    Operation::RepneCmpsbAddr32 => OperandSize::Byte,
+                    _ => unreachable!("CMPS arm outside its operations"),
+                };
                 let repeat_while_equal =
                     u64::from(matches!(insn.operation, Operation::RepCmps { .. }));
                 // The composition so far first: this one is decided at run time.
@@ -14042,6 +14096,8 @@ impl<'e> Ctx<'e> {
                 asm.mov_imm64(3, u64::from(insn.length));
                 asm.mov_imm64(4, self.rip);
                 asm.mov_imm64(5, repeat_while_equal);
+                let address32 = u64::from(matches!(insn.address_size, OperandSize::Dword));
+                asm.mov_imm64(6, address32);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMPS_HELPER));
                 asm.emit(a64::blr(16));
                 emit_pins(asm, self.gpr, true);

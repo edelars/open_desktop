@@ -8823,6 +8823,111 @@ fn repe_scas_matches_the_general_step() {
     runs_to_the_final_hlt("scas");
 }
 
+/// REPNE CMPS at 32-bit addresses (`67` spellings) through `cmps_helper`'s address32 form:
+/// the byte form stops at the first equal pair (forward), the dword form runs to the count,
+/// and DF = 1 steps both indices down with 32-bit wrap.
+#[test]
+fn repne_cmps_addr32_matches_the_general_step() {
+    let (src, dst) = (DATA + 0x100, DATA + 0x200);
+    // Byte form, forward: "abca!" against "xyza?" — the equal pair at index 3 stops the
+    // scan with RCX = 1 and ZF = 1.
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSI, src);
+    asm.mov_imm(RDI, dst);
+    asm.mov_imm(RCX, 5);
+    asm.raw(&[0xF2, 0x67, 0xA6]); // repne cmpsb (addr32)
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        put(&machine.bus, src, b"abca!");
+        put(&machine.bus, dst, b"xyza?");
+    };
+    let out = Case::new("repne cmpsb addr32", 71, &prepare)
+        .program(&program)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        out.stats.general_steps, 1,
+        "only the HLT is a general step: {:?}",
+        out.stats
+    );
+    assert_eq!(
+        out.state.gpr[usize::from(RCX)],
+        1,
+        "{:#x}",
+        out.state.rflags
+    );
+    assert_eq!(out.state.gpr[usize::from(RSI)], src + 4);
+    assert_eq!(out.state.gpr[usize::from(RDI)], dst + 4);
+    assert_ne!(out.state.rflags & ZF, 0, "ZF set: {:#x}", out.state.rflags);
+
+    // Dword form, forward: [1, 2] against [9, 3] — unequal at the end, RCX = 0, ZF = 0.
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSI, src);
+    asm.mov_imm(RDI, dst);
+    asm.mov_imm(RCX, 2);
+    asm.raw(&[0xF2, 0x67, 0xA7]); // repne cmpsd (addr32)
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        put(&machine.bus, src, &1u32.to_le_bytes());
+        put(&machine.bus, src + 4, &2u32.to_le_bytes());
+        put(&machine.bus, dst, &9u32.to_le_bytes());
+        put(&machine.bus, dst + 4, &3u32.to_le_bytes());
+    };
+    let out = Case::new("repne cmpsd addr32", 72, &prepare)
+        .program(&program)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        out.stats.general_steps, 1,
+        "only the HLT is a general step: {:?}",
+        out.stats
+    );
+    assert_eq!(out.state.gpr[usize::from(RCX)], 0);
+    assert_eq!(out.state.gpr[usize::from(RSI)], src + 8);
+    assert_eq!(
+        out.state.rflags & ZF,
+        0,
+        "ZF clear: {:#x}",
+        out.state.rflags
+    );
+
+    // Byte form, backward from the last bytes: "!" against "?" differs, then the equal
+    // pair stops the scan after two elements.
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSI, src + 4);
+    asm.mov_imm(RDI, dst + 4);
+    asm.mov_imm(RCX, 5);
+    asm.raw(&[0xFD]); // std
+    asm.raw(&[0xF2, 0x67, 0xA6]); // repne cmpsb (addr32)
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        put(&machine.bus, src, b"abca!");
+        put(&machine.bus, dst, b"xyza?");
+    };
+    let out = Case::new("repne cmpsb addr32 df1", 73, &prepare)
+        .program(&program)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        out.stats.general_steps, 1,
+        "only the HLT is a general step: {:?}",
+        out.stats
+    );
+    assert_eq!(out.state.gpr[usize::from(RCX)], 3);
+    assert_eq!(out.state.gpr[usize::from(RSI)], src + 2);
+    assert_eq!(out.state.gpr[usize::from(RDI)], dst + 2);
+    assert_ne!(out.state.rflags & ZF, 0, "ZF set: {:#x}", out.state.rflags);
+}
+
 /// REG-PIN stage 5: a scan whose next element is outside RAM after a comparison leaves the
 /// instruction to the general step, as for REPE CMPS: the `#PF` of the replay is delivered at the
 /// element after the last equal one (the instruction not retired, RIP at the scan).

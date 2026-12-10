@@ -16897,8 +16897,8 @@ mod tests {
                 access: 0xf3,
                 flags: 0xc,
             });
-            let report = run_machine(&mut boot, &mut state, 10, engine.as_deref_mut());
-            assert_eq!(report.instructions_executed, 10, "{label}: {report:?}");
+            let report = run_machine(&mut boot, &mut state, 11, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 11, "{label}: {report:?}");
             assert_eq!(state.gpr[Register::Rax as usize], 0x1111_1111, "{label}");
             assert_eq!(state.gpr[Register::Rcx as usize], 0x2222_2222, "{label}");
             assert_eq!(state.gpr[Register::Rdx as usize], 0x3333_3333, "{label}");
@@ -17377,6 +17377,104 @@ mod tests {
                         .compatibility32_native_retired
                         >= 16,
                     "{label}: REP forms must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
+    /// TURBO_GEEKBENCH T10: REP compat strings with DF = 1 (STD) through
+    /// `compat_string_helper`'s backward stepping, in generated code.
+    #[test]
+    fn compat32_rep_string_backward_forms_run_in_generated_code() {
+        const SRC: u64 = ENTRY + 0x2900;
+        const DST: u64 = ENTRY + 0x2980;
+        const DST3: u64 = ENTRY + 0x2A00;
+        let mut program = Vec::new();
+        let mov_imm32 = |program: &mut Vec<u8>, opcode: u8, value: u64| {
+            program.push(opcode);
+            program.extend_from_slice(&(value as u32).to_le_bytes());
+        };
+        program.push(0xFD); // std: DF = 1 for the whole sequence
+        mov_imm32(&mut program, 0xBE, SRC + 7); // mov esi, SRC+7
+        mov_imm32(&mut program, 0xBF, DST + 7); // mov edi, DST+7
+        mov_imm32(&mut program, 0xB9, 8); // mov ecx, 8
+        program.extend_from_slice(&[0xF3, 0xA4]); // rep movsb (backward)
+        mov_imm32(&mut program, 0xBF, DST3 + 3); // mov edi, DST3+3
+        program.extend_from_slice(&[0xB8, 0x5A, 0x00, 0x00, 0x00]); // mov eax, 0x5A
+        mov_imm32(&mut program, 0xB9, 4); // mov ecx, 4
+        program.extend_from_slice(&[0xF3, 0xAA]); // rep stosb (backward)
+        mov_imm32(&mut program, 0xBE, SRC + 7); // mov esi, SRC+7
+        mov_imm32(&mut program, 0xB9, 8); // mov ecx, 8
+        program.extend_from_slice(&[0xF3, 0xAC]); // rep lodsb (backward): AL = SRC[7]
+        mov_imm32(&mut program, 0xBE, SRC + 7); // mov esi, SRC+7
+        mov_imm32(&mut program, 0xBF, DST + 7); // mov edi, DST+7
+        mov_imm32(&mut program, 0xB9, 8); // mov ecx, 8
+        program.extend_from_slice(&[0xF3, 0xA6]); // repe cmpsb (backward, all equal)
+        mov_imm32(&mut program, 0xBF, DST + 7); // mov edi, DST+7
+        mov_imm32(&mut program, 0xB9, 8); // mov ecx, 8
+        program.extend_from_slice(&[0xF2, 0xAE]); // repne scasb: AL = 0x11 matches DST last
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, &program);
+            write_phys(
+                &mut boot,
+                SRC,
+                &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            );
+            write_phys(&mut boot, DST, &[0u8; 16]);
+            write_phys(&mut boot, DST3, &[0u8; 16]);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            state.gpr[Register::Rsp as usize] = ENTRY + 0x2800;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 19, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 19, "{label}: {report:?}");
+            assert_eq!(
+                state.gpr[Register::Rax as usize] & 0xff,
+                0x11,
+                "{label}: AL from the last backward LODS element"
+            );
+            assert_eq!(state.gpr[Register::Rcx as usize], 0, "{label}");
+            assert_eq!(state.gpr[Register::Rsi as usize], SRC - 1, "{label}");
+            assert_eq!(
+                state.gpr[Register::Rdi as usize],
+                DST - 1,
+                "{label}: SCAS stopped at the lowest equal element"
+            );
+            assert_eq!(
+                read_bytes(&mut boot, DST, 8),
+                [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+                "{label}: backward REP MOVSB copy"
+            );
+            assert_eq!(
+                read_bytes(&mut boot, DST3, 4),
+                [0x5A, 0x5A, 0x5A, 0x5A],
+                "{label}: backward REP STOSB fill"
+            );
+            assert_ne!(
+                state.rflags & (1 << 6),
+                0,
+                "{label}: ZF set at the SCAS match"
+            );
+            assert_ne!(state.rflags & (1 << 10), 0, "{label}: DF still set");
+            if compat_on {
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 18,
+                    "{label}: backward REP forms must retire in generated code: {:?}",
                     engine.as_ref().unwrap().stats
                 );
             }

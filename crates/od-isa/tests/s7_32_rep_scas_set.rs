@@ -620,15 +620,16 @@ fn rtl_compare_memory_ulong_of_the_windows_kernel_runs_through_the_set() {
     }
 }
 
-/// The `67` spellings of REPNE CMPS are not forms of the set step (they run only through the
-/// rep-continuation path): refused `Unsupported` before any access, from any flags. The
-/// 64-bit-address forms are in the set since the REPNE CMPS slice (`RepneCmps`); REPNE SCAS
-/// runs in the set since S7-32 slice S (`s7_32_repne_scas_set.rs`).
+/// The `67` spellings of REPNE CMPS run in the set step since 2026-12-10 (admission
+/// `repne_cmps_addr32_admitted`, iterations `rep_cmps_iterations` at address size 32):
+/// from any entry flags, an equal pair (here: zero bytes) stops REPNE after one element
+/// with ZF set, ECX decremented and both indices stepped by the element size. Outside
+/// the set they remain `Unsupported` for the bare run loop's continuation path.
 #[test]
-fn repne_cmps_stays_outside_the_set() {
-    for (code, opcode) in [
-        (&[0xf2, 0x67, 0xa6][..], 0xa6),
-        (&[0xf2, 0x67, 0xa7][..], 0xa7),
+fn repne_cmps_addr32_runs_in_the_set() {
+    for (code, size) in [
+        (&[0xf2, 0x67, 0xa6][..], 1u64),
+        (&[0xf2, 0x67, 0xa7][..], 4),
     ] {
         for flags in [2, 2 | PF | ZF, 2 | ARITHMETIC] {
             let mut memory = Memory::new(code).region(0x4000, vec![0; 16]);
@@ -636,13 +637,23 @@ fn repne_cmps_stays_outside_the_set() {
             state.gpr[Register::Rcx as usize] = 2;
             state.gpr[Register::Rdi as usize] = 0x4000;
             state.gpr[Register::Rsi as usize] = 0x4008;
-            let before = state.clone();
             let (exit, _, retired, _) =
                 run(&mut state, &mut memory, 1, None, od_isa::INTEGER_FLAGS);
-            assert_eq!(exit, RunExit::Unsupported { opcode }, "{code:02x?}");
-            assert_eq!(retired, 0);
-            assert_eq!(state, before);
-            assert_eq!(memory.reads, 0);
+            assert_eq!(exit, RunExit::InstructionBudgetExhausted, "{code:02x?}");
+            assert_eq!(retired, 1, "{code:02x?}");
+            assert_eq!(state.gpr[Register::Rcx as usize], 1, "{code:02x?}");
+            assert_eq!(
+                state.gpr[Register::Rsi as usize],
+                0x4008 + size,
+                "{code:02x?}"
+            );
+            assert_eq!(
+                state.gpr[Register::Rdi as usize],
+                0x4000 + size,
+                "{code:02x?}"
+            );
+            assert_ne!(state.rflags & ZF, 0, "{code:02x?}");
+            assert_eq!(memory.reads, 2, "{code:02x?}");
         }
     }
 }

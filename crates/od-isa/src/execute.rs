@@ -50942,10 +50942,17 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 && instruction.address_size == OperandSize::Qword
                 && rep_scas_admitted(&instruction, size, 0xf2)
         }
-        // REPNE CMPS at 64-bit addresses only in the CPL0 set (the `67` spellings keep their
-        // continuation path outside the set, as REPNE SCAS's did before slice S).
+        // REPNE CMPS only in the CPL0 set, at 64-bit addresses (`repne_cmps_admitted`) and
+        // at 32-bit addresses (`repne_cmps_addr32_admitted`); outside the set the `67`
+        // spellings keep their continuation path in the bare run loop.
         Operation::RepneCmps { size } => {
             set_cpl && repne_cmps_admitted(&instruction, size)
+        }
+        Operation::RepneCmpsbAddr32 => {
+            set_cpl && repne_cmps_addr32_admitted(&instruction, OperandSize::Byte)
+        }
+        Operation::RepneCmpsWdqAddr32 { size } => {
+            set_cpl && repne_cmps_addr32_admitted(&instruction, size)
         }
         Operation::RepCmps { size } => {
             instruction.opcode.map == OpcodeMap::Primary
@@ -65248,6 +65255,31 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             return Ok(StepOutcome::Unsupported {
                 opcode: instruction.opcode.byte,
             });
+        }
+        // REPNE CMPS at 32-bit addresses in the CPL0 set: the same iterations with the
+        // instruction's 32-bit address size (zero-extended indices, ECX count); outside
+        // the set it stays `Unsupported` below for the bare run loop's continuation.
+        Operation::RepneCmpsbAddr32 | Operation::RepneCmpsWdqAddr32 { .. }
+            if control_policy.is_some() =>
+        {
+            let size = match instruction.operation {
+                Operation::RepneCmpsbAddr32 => OperandSize::Byte,
+                Operation::RepneCmpsWdqAddr32 { size } => size,
+                _ => unreachable!("REPNE CMPS addr32 arm outside its operations"),
+            };
+            if let Some(outcome) = rep_cmps_iterations(
+                state,
+                memory,
+                context,
+                next_rip,
+                size,
+                instruction.address_size,
+                false,
+                rflags_defined,
+                stop_requested,
+            )? {
+                return Ok(outcome);
+            }
         }
         Operation::RepneCmpsbAddr32 | Operation::RepneCmpsWdqAddr32 { .. } => {
             return Ok(StepOutcome::Unsupported {
@@ -79555,6 +79587,38 @@ fn repne_cmps_admitted(instruction: &long_decode::Instruction, size: OperandSize
                     } else {
                         OperandSize::Dword
                     }
+        } else {
+            false
+        }
+}
+
+/// The exact REPNE CMPS forms at 32-bit addresses the CPL0 set admits (the decoder's
+/// `repne_cmps*_addr32` shapes): `F2 67 A6` byte and `F2 67 A7` at the size of its
+/// 66/REX.W prefixes.
+fn repne_cmps_addr32_admitted(instruction: &long_decode::Instruction, size: OperandSize) -> bool {
+    let p = instruction.prefixes;
+    instruction.opcode.map == OpcodeMap::Primary
+        && p.group1 == Some(0xf2)
+        && p.segment.is_none()
+        && instruction.address_size == OperandSize::Dword
+        && if instruction.opcode.byte == 0xa6 {
+            instruction.length == 3
+                && p == (Prefixes {
+                    group1: Some(0xf2),
+                    address_override: true,
+                    ..Prefixes::default()
+                })
+                && size == OperandSize::Byte
+        } else if instruction.opcode.byte == 0xa7 {
+            p.rex.is_none_or(|rex| rex & 8 != 0)
+                && match (instruction.length, p.operand_override, p.rex) {
+                    (3 | 4, false, None) => size == OperandSize::Dword,
+                    (4 | 5, true, None) => size == OperandSize::Word,
+                    (4, false, Some(0x48..=0x4f)) | (5, true, Some(0x48..=0x4f)) => {
+                        size == OperandSize::Qword
+                    }
+                    _ => false,
+                }
         } else {
             false
         }

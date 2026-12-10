@@ -23748,12 +23748,24 @@ s7_32_slice_s_a_quantum_split_inside_a_loop_changes_nothing}`.
 ZF = 0); частичный выход каждые 1 024 итерации и стоп между итерациями; после первого сравнения
 шесть флагов определены, при нулевом счёте значения не меняются (Vol. 2B «REP/REPE/REPZ/REPNE/
 REPNZ», «CMPS/CMPSB/CMPSW/CMPSQ»). **Turbo:** `cmps_helper` обобщён предикатом
-repeat-while-equal (аргумент шаблона; 64-битные адреса, прямое направление; DF = 1 и CPL3 —
-общий шаг, как у REPNE SCAS). Тесты: декодер — `repne_cmpsb_addr32_admits_only_two_normalized_prefix_orders`
+repeat-while-equal (аргумент шаблона; адреса 64 бита и формы с `67` через аргумент
+address32, направление по DF в обе стороны; CPL3 — общий шаг, как у REPNE SCAS). Тесты: декодер — `repne_cmpsb_addr32_admits_only_two_normalized_prefix_orders`
 (добавлены положительные `F2 A6/A7` формы) и `rep_cmps_admits_exact_widths_and_rejects_the_prefix_boundary`;
 набор — `repne_cmps_runs_in_the_set_until_equal_or_count_end` в `s7_32_rep_scas_set.rs`; Turbo —
 семейство `repne_cmps` (`repne_cmps_matches_the_general_step`, DF = 1 и пересекающие страницу
 варианты медленные). Ускорение отдельно не измерялось.
+
+**Формы с `67` в наборе (2026-12-10):** допуск `repne_cmps_addr32_admitted` при `set_cpl`
+(точные формы `F2 67 A6` и `F2 67 A7` с размером по 66/REX.W) и исполнение тех же итераций
+`rep_cmps_iterations` с адресным размером инструкции (ECX, усечённые RSI/RDI с
+zero-extend записи, шаг ±размер по DF) в наборе CPL0/CPL3; вне набора — `Unsupported` и
+прежний continuation-путь голого прогона (`run_with_rep_continuation`); при fault внутри
+итераций здесь та же пара семантик, что у форм `67` REPNE SCAS выше (набор оставляет флаги
+последнего сравнения, continuation восстанавливает входные). Turbo —
+`repne_cmps_addr32_matches_the_general_step` (байт и doubleword формы, DF = 0/1).
+Направление DF = 1 реализовано тем же срезом у всех REP-хелперов Turbo (элементных —
+знаком шага, чанкового REP MOVS/STOS — обратными чанками); ускорение отдельно не
+измерялось.
 
 ### Классификация CPL3 (ADR-0023, срез C1)
 
