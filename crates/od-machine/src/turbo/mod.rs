@@ -2990,7 +2990,10 @@ impl TurboEngine {
         rip: u64,
         physical: GuestPhysicalAddress,
     ) -> Option<usize> {
-        let next_linear = (rip | 0xfff).wrapping_add(1);
+        // ISSUE-858: an instruction crossing the top page has no next page
+        // inside the address space; refusing leaves the fetch to the
+        // general step instead of walking linear page 0.
+        let next_linear = (rip | 0xfff).checked_add(1)?;
         // The fetch walk of the next page (its accessed bits), as the general path's fetch.
         let request = TrackedAccessRequest {
             instruction_rip: rip,
@@ -4821,8 +4824,12 @@ fn cross_page_access(
     } else {
         WalkKind::Read
     };
-    let second = (address | 0xfff).wrapping_add(1);
-    let first_len = second.wrapping_sub(address);
+    // ISSUE-858: at the top page the next page boundary exits u64; refusing
+    // here leaves the access to the general step, whose checked range
+    // arithmetic rejects an interval past the end instead of wrapping the
+    // second span onto linear page 0.
+    let second = (address | 0xfff).checked_add(1)?;
+    let first_len = second - address;
     debug_assert!(first_len < size && size <= 8);
     let walks = [
         engine.stabilize_walk(env, address, kind)?,
@@ -5323,6 +5330,13 @@ fn lanes(
     } else {
         WalkKind::Read
     };
+    // ISSUE-858: a crossing access in the top page would wrap the second
+    // span onto linear page 0; refuse it (the general step rejects the
+    // range past the end of the address space). Non-crossing accesses in
+    // the top page have an empty second span and are unaffected.
+    if (address | 0xfff) == u64::MAX && address & 0xfff > 0xFF0 {
+        return None;
+    }
     let second = (address | 0xfff).wrapping_add(1);
     // A page-aligned access does not cross: its second span is empty and has no walk.
     let first_len = (second.wrapping_sub(address) as usize).min(16);

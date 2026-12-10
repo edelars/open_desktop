@@ -10096,6 +10096,102 @@ fn vex_pbroadcastq_directed_cases_match_the_general_step() {
     }
 }
 
+/// ISSUE-858: a crossing access whose range exits the top of the address
+/// space must be refused by the crossing helpers (the general step's
+/// checked range arithmetic rejects it before any state change), not
+/// wrapped onto linear page 0. Both the scalar m64 path
+/// (`cross_page_access`, reached here through VPBROADCASTQ) and the 16-byte
+/// path (`lanes`/`read128`, reached through PCMPISTRI memory) are pinned
+/// differentially with the top canonical page and page 0 mapped to
+/// distinct RAM frames.
+#[test]
+fn top_canonical_crossing_accesses_match_the_general_step() {
+    const TOP_PAGE: u64 = 0xFFFF_FFFF_FFFF_F000;
+    const TOP_PHYS: u64 = 0xF_0000;
+    const ZERO_PHYS: u64 = 0xF_1000;
+    let map_top_and_zero = |machine: &mut Machine| {
+        // Linear page 0 -> ZERO_PHYS; top canonical page -> TOP_PHYS.
+        put_qword(&machine.bus, PT_A, ZERO_PHYS | P | RW);
+        put_qword(&machine.bus, PDPT_A + 511 * 8, PD_A | P | RW);
+        put_qword(&machine.bus, PD_A + 511 * 8, PT_A | P | RW);
+        put_qword(&machine.bus, PT_A + 511 * 8, TOP_PHYS | P | RW);
+        put_qword(&machine.bus, TOP_PHYS + 0xFF8, 0x0807_0605_0403_0201);
+        put_qword(&machine.bus, ZERO_PHYS, 0xD0C0_B0A0_9080_7060);
+    };
+
+    // Scalar m64: VPBROADCASTQ at TOP_PAGE+0xFFC crosses past u64::MAX.
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RBX, TOP_PAGE + 0xFFC);
+    asm.enc_vex38(&[0x66], true, 0x59, 0, 0, Rm::M(RBX, 0), &[]);
+    asm.raw(&filler(RAX));
+    asm.hlt();
+    let program = asm.bytes.clone();
+    let placed = program.clone();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        machine.idt();
+        map_top_and_zero(machine);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[0] = [0xaa; 16];
+        fp.sse.ymm_hi[0] = [0xbb; 16];
+    };
+    let (relaxed, tso) = Case::new("vpbroadcastq top crossing", 0xB17, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        let sse = &outcome.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(sse.xmm[0], [0xaa; 16], "dst low untouched at the top page");
+        assert_eq!(
+            sse.ymm_hi[0], [0xbb; 16],
+            "dst high untouched at the top page"
+        );
+    }
+
+    // Vector m128: PCMPISTRI at TOP_PAGE+0xFF8 crosses past u64::MAX.
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RBX, TOP_PAGE + 0xFF8);
+    asm.enc(
+        &[0x66],
+        false,
+        false,
+        &[0x0F, 0x3A, 0x61],
+        0,
+        Rm::M(RBX, 0),
+        &[0],
+    );
+    asm.raw(&filler(RAX));
+    asm.hlt();
+    let program = asm.bytes.clone();
+    let placed = program.clone();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        machine.idt();
+        map_top_and_zero(machine);
+        machine.state.gpr[Register::Rcx as usize] = 0xC1C1_C1C1_C1C1_C1C1;
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[0] = [0x11; 16];
+    };
+    let (relaxed, tso) = Case::new("pcmpistri top crossing", 0xB18, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(
+            outcome.state.gpr[Register::Rcx as usize],
+            0xC1C1_C1C1_C1C1_C1C1,
+            "ECX untouched at the top page"
+        );
+        assert_eq!(
+            outcome.turbo.fp.as_ref().unwrap().sse.xmm[0],
+            [0x11; 16],
+            "xmm0 untouched at the top page"
+        );
+    }
+}
+
 /// TURBO_GEEKBENCH T7: control-register writes (CR0/CR4/CR3) retire through
 /// `privileged_helper`; an out-of-policy CR0 value leaves before the instruction and the
 /// general step answers `Unsupported`, with no state change in either path.
