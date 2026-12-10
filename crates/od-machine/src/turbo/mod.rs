@@ -7051,29 +7051,28 @@ fn privileged_store_guard(env: &RunEnv<'_>, rip: u64, addr: u64, size: u64) -> b
     let Some(end) = addr.checked_add(size) else {
         return false;
     };
+    // Half-open overlap without computing `code_page + 0x1000` (overflows at the top page).
     let code_page = rip & !0xfff;
-    if addr < code_page + 0x1000 && end > code_page {
+    if addr <= (code_page | 0xfff) && end > code_page {
         return false;
     }
+    // Pure walks only (review P1): the tracked walk commits accessed bits through its
+    // writer, which would change guest table state before the instruction's own alignment
+    // and gate checks get to fault. The read-only translation's writer is a no-op.
     let walk = |va: u64, fetch: bool| -> Option<(u64, [Option<GuestPhysicalAddress>; 4])> {
-        let request = TrackedAccessRequest {
-            instruction_rip: va,
-            address: GuestLinearAddress::new(va),
-            context: env.context,
-            operation: if fetch {
-                RamAccessOperation::Fetch
-            } else {
-                RamAccessOperation::Read {
-                    width: crate::AccessWidth::Byte,
-                }
-            },
-        };
-        let report = crate::page_walk::access_long64_2m_ram(env.ram, &env.paging, request, |_| {});
-        report.outcome.ok()?;
-        let (physical, tables) = crate::page_walk::data_translation_of_walk_trace(
-            &report.trace,
+        let (physical, tables) = crate::page_walk::translate_long64_2m_ram_read_only_with_tables(
+            env.ram,
+            &env.paging,
+            va,
             GuestLinearAddress::new(va),
-        )?;
+            env.context,
+            if fetch {
+                od_isa::memory::AccessKind::Fetch
+            } else {
+                od_isa::memory::AccessKind::Write
+            },
+        )
+        .ok()?;
         Some((physical.get(), tables))
     };
     let Some((code_phys, code_tables)) = walk(rip, true) else {
@@ -7083,6 +7082,9 @@ fn privileged_store_guard(env: &RunEnv<'_>, rip: u64, addr: u64, size: u64) -> b
         .iter()
         .filter_map(|table| table.map(|frame| frame.get() >> 12))
         .collect();
+    // Last area page first (`end > addr` since `size > 0` at every call site): incrementing
+    // only below it cannot overflow, even at the top canonical page (review P1).
+    let last_page = (end - 1) & !0xfff;
     let mut va = addr & !0xfff;
     loop {
         let Some((phys, tables)) = walk(va, false) else {
@@ -7097,7 +7099,7 @@ fn privileged_store_guard(env: &RunEnv<'_>, rip: u64, addr: u64, size: u64) -> b
         if page == (code_phys >> 12) || forbidden.contains(&page) {
             return false;
         }
-        if va + 0x1000 >= end {
+        if va == last_page {
             return true;
         }
         va += 0x1000;

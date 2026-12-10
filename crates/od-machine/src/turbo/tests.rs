@@ -10146,6 +10146,63 @@ fn privileged_fxsave_over_code_page_uses_general_step() {
     );
 }
 
+/// Review P1: the store-overlap guard's walks are pure (no accessed-bit commits), so a
+/// misaligned FXSAVE that faults `#GP(0)` leaves the data page's table entries untouched —
+/// the general step faults before any data walk. And the guard does not overflow its page
+/// arithmetic at the top canonical page (debug builds panic on overflow).
+#[test]
+fn privileged_store_guard_is_pure_and_overflow_safe() {
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x48, 0xb8]);
+    code.extend_from_slice(&(DATA + 8).to_le_bytes()); // mov rax, DATA+8 (misaligned area)
+    code.extend_from_slice(&[0x48, 0x0f, 0xae, 0x00]); // fxsave64 [rax]
+    code.push(0xf4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(13);
+    };
+    let outcome = Case::new("fxsave misaligned", 0xC0E, &prepare)
+        .program(&code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    // The DATA page's PTE keeps A=0 (bit 5): neither path walked it before the #GP.
+    let pte = get_qword(&outcome.turbo.bus, PT_A + ((DATA >> 12) & 0x1ff) * 8);
+    assert_eq!(pte & 0x20, 0, "DATA PTE accessed bit set: {pte:#x}");
+    assert!(
+        outcome.stats.general_steps >= 1,
+        "the misaligned FXSAVE faulted in the general step: {:?}",
+        outcome.stats
+    );
+
+    // Direct guard calls at the address-space edges: no overflow, walk failure refuses.
+    let mut machine = Machine::new(1);
+    machine.code(CODE, &[0xf4]);
+    let mut quantum_base = 0u64;
+    let mut instruction_budget = 0u64;
+    let env = scalar_helper_env(&machine, &mut quantum_base, &mut instruction_budget);
+    assert!(super::privileged_store_guard(&env, CODE, DATA, 512));
+    assert!(!super::privileged_store_guard(
+        &env,
+        0xFFFF_FFFF_FFFF_F000,
+        DATA,
+        512
+    ));
+    assert!(!super::privileged_store_guard(
+        &env,
+        CODE,
+        0xFFFF_FFFF_FFFF_F000,
+        512
+    ));
+    assert!(!super::privileged_store_guard(
+        &env,
+        CODE,
+        u64::MAX - 0x100,
+        0x200
+    ));
+}
+
 /// TURBO_SSE S2b directed cases: COMISS/UCOMISS relations and MXCSR flags (a quiet NaN is
 /// unordered and, for COMISS, invalid; a signaling NaN is invalid for both; a denormal
 /// operand is DE), the mixed conversions (CVTPD2DQ nearest ties-even, a NaN and a
