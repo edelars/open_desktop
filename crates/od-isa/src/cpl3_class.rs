@@ -159,10 +159,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         // ("operations of the narrow profiles", decision 1). (The x87 forms were here until phase 2b: the
         // FP member now runs all of them at CPL0 and CPL3, see the x87 arm of `Neutral` below.) The MMX
         // conversions `CVT*PI*`/`CVT*PI2*` refuse in the set because their executor `step_sse_mmx_convert`
-        // needs `state.x87`, which the set keeps in the cell (`None`); the `67 F2 A6/A7` REPNE CMPS spellings
-        // run only outside the set.
-        | Operation::RepneCmpsbAddr32
-        | Operation::RepneCmpsWdqAddr32 { .. }
+        // needs `state.x87`, which the set keeps in the cell (`None`).
         | Operation::Cvtpi2pdMemoryRax
         | Operation::Cvtpi2psMemoryRax
         | Operation::Cvtpi2pdXmm0Mm1
@@ -213,6 +210,8 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::RepneScasbAddr32
         | Operation::RepneScasWdqAddr32 { .. }
         | Operation::RepneCmps { .. }
+        | Operation::RepneCmpsbAddr32
+        | Operation::RepneCmpsWdqAddr32 { .. }
         | Operation::RepCmps { .. }
         | Operation::PushImmediate { .. }
         | Operation::PushMemory { .. }

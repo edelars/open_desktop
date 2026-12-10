@@ -23749,7 +23749,8 @@ ZF = 0); частичный выход каждые 1 024 итерации и с
 шесть флагов определены, при нулевом счёте значения не меняются (Vol. 2B «REP/REPE/REPZ/REPNE/
 REPNZ», «CMPS/CMPSB/CMPSW/CMPSQ»). **Turbo:** `cmps_helper` обобщён предикатом
 repeat-while-equal (аргумент шаблона; адреса 64 бита и формы с `67` через аргумент
-address32, направление по DF в обе стороны; CPL3 — общий шаг, как у REPNE SCAS). Тесты: декодер — `repne_cmpsb_addr32_admits_only_two_normalized_prefix_orders`
+address32, направление по DF в обе стороны; на CPL3 формы — класс `Neutral` и тот же
+шаблон, как REPNE SCAS, с C2b-бюджетом только у трассированных MOVS/STOS-форм). Тесты: декодер — `repne_cmpsb_addr32_admits_only_two_normalized_prefix_orders`
 (добавлены положительные `F2 A6/A7` формы) и `rep_cmps_admits_exact_widths_and_rejects_the_prefix_boundary`;
 набор — `repne_cmps_runs_in_the_set_until_equal_or_count_end` в `s7_32_rep_scas_set.rs`; Turbo —
 семейство `repne_cmps` (`repne_cmps_matches_the_general_step`, DF = 1 и пересекающие страницу

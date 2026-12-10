@@ -139,6 +139,18 @@ const INTENTIONAL_GROUPS: &[(&str, &str)] = &[
         "ISSUE-849: `66 0F38.W0 59` is VPBROADCASTQ (the decoder routed the whole `59` row to the dword broadcast `Broadcastss128` on G0, executing it with the wrong element width at CPL0); the sweep's C4/C5 groups hold only these reclassified/rejected forms, so both groups are excluded from the historical baseline",
     ),
     (
+        "P A6 [F2]",
+        "REPNE CMPS in the CPL0 set (2026-12-10): the `F2 A6`/`F2 A7` forms (and their `67` spellings, admitted with them) execute in the set instead of refusing `Unsupported` as on G0; the recorded groups hold the earlier refusal",
+    ),
+    (
+        "P A7 [F2]",
+        "REPNE CMPS in the CPL0 set (2026-12-10): the `F2 A6`/`F2 A7` forms (and their `67` spellings, admitted with them) execute in the set instead of refusing `Unsupported` as on G0; the recorded groups hold the earlier refusal",
+    ),
+    (
+        "P A7 [F2 48]",
+        "REPNE CMPS in the CPL0 set (2026-12-10): the `F2 A6`/`F2 A7` forms (and their `67` spellings, admitted with them) execute in the set instead of refusing `Unsupported` as on G0; the recorded groups hold the earlier refusal",
+    ),
+    (
         "P C5 []",
         "ISSUE-849: `66 0F38.W0 59` is VPBROADCASTQ (the decoder routed the whole `59` row to the dword broadcast `Broadcastss128` on G0, executing it with the wrong element width at CPL0); the sweep's C4/C5 groups hold only these reclassified/rejected forms, so both groups are excluded from the historical baseline",
     ),

@@ -16919,6 +16919,64 @@ mod tests {
         }
     }
 
+    /// A single CMPSB after INC (partial flag definedness in the same block) compares
+    /// the loaded source byte: CF/PF/SF/AF set, ZF/OF clear for 0x11 - 0x22.
+    #[test]
+    fn compat32_single_cmps_after_inc_flags() {
+        const SRC: u64 = ENTRY + 0x2900;
+        const DST: u64 = ENTRY + 0x2980;
+        let mut program = Vec::new();
+        let mov_imm32 = |program: &mut Vec<u8>, opcode: u8, value: u64| {
+            program.push(opcode);
+            program.extend_from_slice(&(value as u32).to_le_bytes());
+        };
+        mov_imm32(&mut program, 0xBE, SRC); // mov esi, SRC
+        mov_imm32(&mut program, 0xBF, DST); // mov edi, DST
+        program.extend_from_slice(&[0x40]); // inc eax
+        program.extend_from_slice(&[0xA6]); // cmpsb
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, &program);
+            write_phys(&mut boot, SRC, &[0x11]);
+            write_phys(&mut boot, DST, &[0x22]);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            state.gpr[Register::Rsp as usize] = ENTRY + 0x2800;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 4, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 4, "{label}: {report:?}");
+            let f = state.rflags;
+            assert_ne!(f & 1, 0, "{label}: CF set: {f:#x}");
+            assert_eq!(f & (1 << 6), 0, "{label}: ZF clear: {f:#x}");
+            assert_eq!(f & (1 << 2), 0, "{label}: PF clear (0xEF odd): {f:#x}");
+            assert_ne!(f & (1 << 7), 0, "{label}: SF set: {f:#x}");
+            assert_eq!(f & (1 << 11), 0, "{label}: OF clear: {f:#x}");
+            assert_ne!(f & (1 << 4), 0, "{label}: AF set: {f:#x}");
+            assert_eq!(state.gpr[Register::Rsi as usize], SRC + 1, "{label}");
+            assert_eq!(state.gpr[Register::Rdi as usize], DST + 1, "{label}");
+            if compat_on {
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 4,
+                    "{label}: sequence must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
     /// TURBO_GEEKBENCH T10 follow-up: the stack forms over a non-flat SS window
     /// (base = ENTRY, ESP an offset) retire in generated code — the gate adds the base
     /// to the offset for the access and leaves ESP/RBP as offsets.
@@ -17749,6 +17807,181 @@ mod tests {
         assert_eq!(
             engine.stats.compatibility32_native_retired, 3,
             "only the three MOVs retire natively; the REP MOVSW refused"
+        );
+    }
+
+    /// ENTER frame sizes above 4095 keep their full u16 in the template (the size is
+    /// subtracted register-wise, not by a 12-bit immediate): after `ENTER 0x1000,0`
+    /// ESP is exactly the old ESP-4-0x1000.
+    #[test]
+    fn compat32_enter_large_frame_size_runs_in_generated_code() {
+        let program: &[u8] = &[
+            0xC8, 0x00, 0x10, 0x00, // enter 0x1000, 0
+            0x89, 0xE0, // mov eax, esp
+            0xC9, // leave
+        ];
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, program);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            let stack_top = ENTRY + 0x2800;
+            state.gpr[Register::Rsp as usize] = stack_top;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 3, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 3, "{label}: {report:?}");
+            assert_eq!(
+                state.gpr[Register::Rax as usize],
+                stack_top - 0x1004,
+                "{label}: ESP after ENTER 0x1000"
+            );
+            assert_eq!(state.gpr[Register::Rsp as usize], stack_top, "{label}");
+            if compat_on {
+                // ENTER and LEAVE retire natively (MOV EAX,ESP takes the general step).
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 2,
+                    "{label}: ENTER/LEAVE must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
+    /// ENTER with the SS limit between the old ESP and the new frame ESP is #SS(0) from
+    /// the general step: the template gates refuse before any store, ESP unchanged.
+    #[test]
+    fn compat32_enter_beyond_ss_limit_is_ss_fault() {
+        let program: &[u8] = &[0xC8, 0x00, 0x10, 0x00]; // enter 0x1000, 0
+        let mut engine = machine_engine(true).expect("arena");
+        let mut boot = user_mode_machine_board(UserMode::Compat32, 17);
+        write_phys(&mut boot, USER_CODE_AT, program);
+        let mut state = boot.board.state().clone();
+        state.rip = USER_CODE_AT;
+        let stack_top = ENTRY + 0x2800;
+        state.gpr[Register::Rsp as usize] = stack_top;
+        state.rflags = 2;
+        state.ss_selector = Some(0x23);
+        state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+            base: 0,
+            limit: (stack_top - 0x800) as u32,
+            access: 0xf3,
+            flags: 0xc,
+        });
+        let report = run_machine(&mut boot, &mut state, 1, Some(&mut *engine));
+        // The #SS(0) itself fires (vector 12 in the exit); its delivery through the
+        // board's gates is not part of this pin.
+        assert!(
+            format!("{:?}", report.exit).contains("vector: 12"),
+            "#SS(0) did not fire: {report:?}"
+        );
+        assert_eq!(
+            state.gpr[Register::Rsp as usize],
+            stack_top,
+            "ESP unchanged"
+        );
+        assert_eq!(
+            engine.stats.compatibility32_native_retired, 0,
+            "ENTER refused in generated code: {:?}",
+            engine.stats
+        );
+    }
+
+    /// An indirect CALL after INC/DEC (definedness partial: CF kept, the rest set by
+    /// the increments) jumps to the register value: `emit_defined` must not clobber
+    /// the target it stages in T2.
+    #[test]
+    fn compat32_indirect_call_after_partial_definedness() {
+        // mov ebx, TARGET; inc ebx; dec ebx; call ebx; mov edx, 1; TARGET: mov ecx, 0x42; ret
+        let mut program = vec![0xBB, 0, 0, 0, 0, 0x43, 0x4B, 0xFF, 0xD3, 0xBA, 1, 0, 0, 0];
+        let target = (USER_CODE_AT + program.len() as u64) as u32;
+        program[1..5].copy_from_slice(&target.to_le_bytes());
+        program.extend_from_slice(&[0xB9, 0x42, 0, 0, 0, 0xC3]);
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, &program);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            state.gpr[Register::Rsp as usize] = ENTRY + 0x2800;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 7, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 7, "{label}: {report:?}");
+            assert_eq!(
+                state.gpr[Register::Rcx as usize] & 0xffff_ffff,
+                0x42,
+                "{label}"
+            );
+            assert_eq!(
+                state.gpr[Register::Rdx as usize] & 0xffff_ffff,
+                1,
+                "{label}"
+            );
+            if compat_on {
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 7,
+                    "{label}: the whole sequence must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
+    /// A POPFD whose stack load faults keeps the entry flag definedness: the template
+    /// applies its definedness only past the load and the TF refusal, so turbo and
+    /// general reports agree after the delivered fault.
+    #[test]
+    fn compat32_popfd_fault_keeps_entry_definedness() {
+        let program: &[u8] = &[0x9D]; // popfd
+        let mut definedness = Vec::new();
+        for (mut engine, label) in machine_variants() {
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, program);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            state.gpr[Register::Rsp as usize] = 0x7F00_0000;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 1, engine.as_deref_mut());
+            assert!(
+                report.delivered_exceptions >= 1,
+                "{label}: fault not delivered: {report:?}"
+            );
+            definedness.push((state.gpr[Register::Rsp as usize], report.rflags_defined));
+        }
+        assert_eq!(
+            definedness[0], definedness[1],
+            "general-step and turbo ESP/definedness after the faulted POPFD"
         );
     }
 

@@ -5759,9 +5759,21 @@ impl<'e> Ctx<'e> {
     }
 
     /// `compat_ss_gate` over an arbitrary compat segment's ctx window slots.
-    fn compat_window_gate(&mut self, offset_reg: u32, len: u32, base_const: u32, limit_const: u32) {
+    fn compat_window_gate(
+        &mut self,
+        mut offset_reg: u32,
+        len: u32,
+        base_const: u32,
+        limit_const: u32,
+    ) {
         let exit = self.exit_before();
         let asm = &mut self.asm;
+        if offset_reg == T0 {
+            // The gate's scratch is T0: park the offset in x13 for the compares (the
+            // gate body never writes x13), or the limit check would read the base slot.
+            asm.emit(a64::mov_reg(true, 13, T0));
+            offset_reg = 13;
+        }
         // The not-modeled sentinel in the base slot leaves before the instruction.
         asm.emit(a64::ldr_imm(8, T0, 21, base_const));
         asm.mov_imm64(T1, u64::MAX);
@@ -12177,6 +12189,8 @@ impl<'e> Ctx<'e> {
                 | Operation::RepStos { .. }
                 | Operation::RepCmps { .. }
                 | Operation::RepneCmps { .. }
+                | Operation::RepneCmpsbAddr32
+                | Operation::RepneCmpsWdqAddr32 { .. }
                 | Operation::RepScas { .. }
                 | Operation::RepneScas { .. }
                 | Operation::RepneScasbAddr32
@@ -13311,7 +13325,6 @@ impl<'e> Ctx<'e> {
                         let word = matches!(op, C::Popfw);
                         let len = if word { 2u32 } else { 4u32 };
                         let after = self.defined.then(effects_of(insn));
-                        self.emit_defined(after);
                         self.esp_in(ADDR);
                         self.compat_ss_gate(ADDR, len);
                         self.load_mem(len, T1, &[]);
@@ -13323,6 +13336,11 @@ impl<'e> Ctx<'e> {
                         let asm = &mut self.asm;
                         asm.emit(a64::ubfx(false, T2, T1, 8, 1));
                         asm.cbnz_to(true, T2, exit);
+                        // Definedness applies only once the instruction is committed to
+                        // retire (past the gate, the load and the TF refusal): a fault
+                        // or refusal above replays on the general step with the entry
+                        // definedness untouched.
+                        self.emit_defined(after);
                         // The loaded mask by IOPL: POPFQ_INTEGER_FLAGS | TF | NT (and AC/ID
                         // for the dword form), plus IF only at IOPL = 3.
                         let rflags = self.engine.offsets.rflags;
@@ -13394,8 +13412,9 @@ impl<'e> Ctx<'e> {
                         // The frame slot (gate 1) and the new ESP inside the limit (gate 2,
                         // the interpreter's operand_start check) before any store/register.
                         self.asm.emit(a64::mov_reg(true, T0, ADDR));
-                        self.asm
-                            .emit(a64::sub_imm(true, T0, T0, u32::from(size), false));
+                        // The frame size is a u16: sub_imm would keep only its low 12 bits.
+                        self.asm.mov_imm64(13, u64::from(size));
+                        self.asm.emit(a64::sub_reg(true, T0, T0, 13, LSL, 0));
                         self.asm.emit(a64::uxtw(T0, T0));
                         self.compat_ss_gate(T0, 1);
                         self.compat_ss_gate(ADDR, 4);
@@ -13406,8 +13425,8 @@ impl<'e> Ctx<'e> {
                         self.asm.emit(a64::sub_imm(true, T0, T0, 4, false));
                         self.asm.emit(a64::uxtw(T0, T0));
                         self.store_gpr64(T0, Register::Rbp);
-                        self.asm
-                            .emit(a64::sub_imm(true, T0, T0, u32::from(size), false));
+                        self.asm.mov_imm64(13, u64::from(size));
+                        self.asm.emit(a64::sub_reg(true, T0, T0, 13, LSL, 0));
                         self.asm.emit(a64::uxtw(T0, T0));
                         self.store_gpr64(T0, Register::Rsp);
                     }
@@ -13675,9 +13694,14 @@ impl<'e> Ctx<'e> {
                                         super::CTX_ES_BASE,
                                         super::CTX_ES_LIMIT,
                                     );
-                                    self.load_mem(size, T1, &[]);
+                                    self.load_mem(size, T1, &[T2]);
                                     let after = self.defined.then(effects_of(insn));
+                                    // emit_defined writes T2 on partial definedness: park
+                                    // the source in x13 across it (x13 is dead here) and
+                                    // restore before the compare reads it.
+                                    self.asm.emit(a64::mov_reg(true, 13, T2));
                                     self.emit_defined(after);
+                                    self.asm.emit(a64::mov_reg(true, T2, 13));
                                     self.arith_flags(
                                         ArithmeticKind::Cmp,
                                         op_size,
@@ -15879,9 +15903,10 @@ impl<'e> Ctx<'e> {
                         self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
                         self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.store_gpr64(ADDR, Register::Rsp);
+                        // x0 first: emit_defined clobbers T2 on partial definedness.
+                        self.asm.emit(a64::mov_reg(true, 0, T2));
                         let defined = self.defined;
                         self.emit_defined(defined);
-                        self.asm.emit(a64::mov_reg(true, 0, T2));
                         self.lookup_jump(None);
                         true
                     }
@@ -15909,9 +15934,9 @@ impl<'e> Ctx<'e> {
                         self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
                         self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.store_gpr64(ADDR, Register::Rsp);
+                        self.asm.emit(a64::mov_reg(true, 0, T2));
                         let defined = self.defined;
                         self.emit_defined(defined);
-                        self.asm.emit(a64::mov_reg(true, 0, T2));
                         self.lookup_jump(None);
                         true
                     }
