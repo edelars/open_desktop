@@ -1,7 +1,11 @@
 # ADR-0023 slice C2a-1: the golden of the legacy CPL3 paths over the reduced sweep of C1-0 (source (a)),
-# recorded on c505401-avx-a5final (slice C1, a clean `git archive` copy with the test files). Line: group | the
+# recorded on bc8ea4a-issue851-regen. Line: group | the
 # FNV-1a 64 fold of the folds of its encodings in byte order (the fold of `c2a_cpl3_legacy_golden.txt`) |
 # the masks of their recorded inputs, run-length coded (`mask*count`).
+# Regenerated 2026-12-10 after the sweep audit of ISSUE-851 (previous recording c505401-avx-a5final).
+# Sweep divergences baked in: XGETBV/XSETBV decodes (Turbo AVX A5 f4fa05b/ffb24d5; group `0F 01 []` 22 -> 23
+# encodings), the reserved-VEX.vvvv guards (df72691/b31ec6d) and the VPBROADCASTQ reclassification
+# (3c4e0f3, ISSUE-849), which emptied group `P C4 []` and shrank `P C5 []` 16 -> 2.
 0F 00 [47]|c2cbe78f5eab3406|fff*38
 0F 00 [48]|08d34e50597dc3cd|fff*32
 0F 00 [4F]|49f7362313b14a5e|fff*32
@@ -19,7 +23,7 @@
 0F 01 [66 48]|ebd2f479dbec35ab|fff*4
 0F 01 [66]|933ab71916bd350c|fff*4
 0F 01 [67]|933ab71916bd350c|fff*4
-0F 01 []|24ea465e2dc63937|fff*20,fc0*1,fff*1
+0F 01 []|fa2d08c7024514af|fff*23
 0F 02 [47]|2d03c6ddb3ee04a5|fff*56
 0F 02 [48]|8482d76aba8b4c45|fff*56
 0F 02 [4F]|2d03c6ddb3ee04a5|fff*56
@@ -3390,8 +3394,7 @@ P C2 []|087e02896c6996f5|fff*56
 P C3 [66]|cbeb888616e2e723|fff*1
 P C3 [F3]|cbeb888616e2e723|fff*1
 P C3 []|cbeb888616e2e723|fff*1
-P C4 []|ff4dc0c18e5d2145|fc0*2
-P C5 []|aa4b3c174dc7aa25|fc0*16
+P C5 []|ff4dc0c18e5d2145|fc0*2
 P C6 [47]|9879518bc5a25f0d|fff*7
 P C6 [48]|c90d3378860b610c|fff*7
 P C6 [4F]|9879518bc5a25f0d|fff*7

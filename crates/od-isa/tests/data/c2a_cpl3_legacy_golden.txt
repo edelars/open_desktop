@@ -1,5 +1,9 @@
-# ADR-0023 slice C2a-1: the golden of the legacy CPL3 paths, recorded on c505401-avx-a5final (slice C1, a clean
-# `git archive` copy with the test files) before the removal of the allow-list (C2a-4).
+# ADR-0023 slice C2a-1: the golden of the legacy CPL3 paths, recorded on bc8ea4a-issue851-regen.
+# Regenerated 2026-12-10 after the sweep audit of ISSUE-851 (previous recording c505401-avx-a5final).
+# Sweep divergences baked in: XGETBV/XSETBV decodes (Turbo AVX A5 f4fa05b/ffb24d5; group `0F 01 []` 22 -> 23
+# encodings), the reserved-VEX.vvvv guards (df72691/b31ec6d) and the VPBROADCASTQ reclassification
+# (3c4e0f3, ISSUE-849), which emptied group `P C4 []` and shrank `P C5 []` 16 -> 2. Corpus folds and
+# masks are byte-identical to the c505401 recording (verified by the regeneration diff).
 # Per corpus encoding (corpus order): the FNV-1a 64 fold of the twelve outcome digests (FP member
 # 0/1 x inputs A B C D E E'; `outcome_digest` of C1-0; Unsupported = NONE_DIGEST) and the 12-bit mask of
 # the recorded inputs (hex). The sweep of C1-0: `c2a_cpl3_legacy_sweep_golden.txt`.
