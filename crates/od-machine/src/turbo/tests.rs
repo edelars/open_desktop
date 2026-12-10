@@ -3094,11 +3094,9 @@ fn shift_imm_jit(v: u64) -> bool {
     let kind = SHIFT_KINDS[(v % 7) as usize];
     let size = SIZES[(v / 7 % 4) as usize];
     let width = u32::from(size) * 8;
-    if matches!(kind, 2 | 3) {
-        return false;
-    }
-    // REG-PIN stage 4: ROL/ROR of 8 and 16 bits by any immediate too (`shift_any`).
-    if width >= 32 || matches!(kind, 0 | 1) {
+    // REG-PIN stage 4: ROL/ROR of 8 and 16 bits by any immediate too (`shift_any`); RCL/RCR
+    // of every width by any immediate likewise (the through-carry loop).
+    if width >= 32 || matches!(kind, 0 | 1 | 2 | 3) {
         return true;
     }
     // 8/16 bits: SHL/SHR/SAR by an immediate below the width; the random count is decided in
@@ -3146,18 +3144,21 @@ const CL_COUNTS: [u64; 7] = [0, 1, 2, 3, 4, 5, 7];
 /// width or more leaves for the general step at run time ([`shift_cl_slow`]).
 fn shift_cl_jit(v: u64) -> bool {
     let kind = CL_KINDS[(v % 6) as usize];
-    matches!(kind, 4 | 5 | 7 | 0 | 1)
+    matches!(kind, 4 | 5 | 7 | 0 | 1 | 2)
 }
 
 /// S7-32 J1d: the variants of [`shift_cl`] that the plan admits but that run on the general step:
-/// 8/16-bit SHL/SHR/SAR by the width, the width + 1 and 31 (a masked count of the width or more).
+/// 8/16-bit SHL/SHR/SAR by the width, the width + 1 and 31 (a masked count of the width or more),
+/// and 8/16-bit RCL by the width + 1 (a whole turn of the carry ring: CF's definedness is the
+/// general step's there).
 fn shift_cl_slow() -> Vec<String> {
     (0..6 * 4 * CL_COUNTS.len() as u64)
         .filter(|v| {
             let kind = CL_KINDS[(v % 6) as usize];
             let size = SIZES[(v / 6 % 4) as usize];
             let index = CL_COUNTS[(v / 24 % 7) as usize];
-            size <= 2 && matches!(kind, 4 | 5 | 7) && matches!(index, 3 | 4 | 5)
+            (size <= 2 && matches!(kind, 4 | 5 | 7) && matches!(index, 3 | 4 | 5))
+                || (size <= 2 && kind == 2 && index == 4)
         })
         .map(|v| format!("shift_cl {v}"))
         .collect()
@@ -6302,7 +6303,7 @@ const TEMPLATES: &[Template] = &[
     Template {
         name: "mul_narrow",
         variants: 8,
-        jit: no,
+        jit: yes,
         emit: mul_narrow,
     },
     Template {
@@ -7825,6 +7826,145 @@ fn locked_and_segmented_rmw_forms_match_the_general_step() {
         // generated code, so a stepped form would exceed this bound.
         assert!(
             outcome.stats.general_steps <= 3,
+            "general steps: {:?}",
+            outcome.stats
+        );
+    }
+}
+
+/// Narrow (8/16-bit) MUL/IMUL/DIV/IDIV and IMUL-immediate: partial accumulator writes
+/// (AL/AH for byte forms) retire in generated code.
+#[test]
+fn narrow_mul_div_imul_forms_match_the_general_step() {
+    let forms: [&[u8]; 10] = [
+        &[0xF6, 0x23],             // mul byte [rbx]
+        &[0xF6, 0x2B],             // imul byte [rbx]
+        &[0x66, 0x0F, 0xAF, 0x03], // imul ax, word [rbx]
+        &[0x6B, 0x03, 0x03],       // imul al, byte [rbx], 3
+        &[0xF6, 0xF1],             // div cl
+        &[0x66, 0xF7, 0xF9],       // idiv cx
+        &[0x66, 0xF7, 0xF1],       // div cx
+        &[0xF6, 0xF9],             // idiv cl
+        &[0x66, 0xF7, 0x23],       // mul word [rbx]
+        &[0xF6, 0xE0],             // mul al
+    ];
+    for bytes in forms {
+        let instructions = decode_all(CODE, bytes).expect("the narrow form decodes");
+        assert!(
+            super::jit::admitted(&instructions[0], super::CodeMode::Supervisor),
+            "{bytes:x?} admitted"
+        );
+    }
+    let mut program = vec![0x48, 0xBB];
+    program.extend_from_slice(&DATA.to_le_bytes());
+    program.extend_from_slice(&[0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+    program.extend_from_slice(&[0x48, 0x89, 0x03]); // mov [rbx], rax
+    program.extend_from_slice(&[0xB0, 0x10]); // mov al, 0x10
+    program.extend_from_slice(forms[0]);
+    program.extend_from_slice(&[0xB0, 0xF0]); // mov al, 0xF0
+    program.extend_from_slice(forms[1]);
+    program.extend_from_slice(&[0x66, 0xB8, 0xFE, 0xFF]); // mov ax, -2
+    program.extend_from_slice(forms[2]);
+    program.extend_from_slice(&[0x9C, 0x58]); // pushfq; pop rax (the IMUL CF/OF are live here)
+    program.extend_from_slice(&[0xB0, 0x14]); // mov al, 20
+    program.extend_from_slice(forms[3]);
+    program.extend_from_slice(&[0x9C, 0x59]); // pushfq; pop rcx (the IMUL-imm CF/OF)
+    program.extend_from_slice(&[0x66, 0xB8, 0xE8, 0x03]); // mov ax, 1000
+    program.extend_from_slice(&[0xB1, 0x07]); // mov cl, 7
+    program.extend_from_slice(forms[4]);
+    program.extend_from_slice(&[0x66, 0xB8, 0xE8, 0x03]); // mov ax, 1000
+    program.extend_from_slice(&[0x66, 0x31, 0xD2]); // xor dx, dx
+    program.extend_from_slice(&[0x66, 0xB9, 0x07, 0x00]); // mov cx, 7
+    program.extend_from_slice(forms[5]);
+    program.extend_from_slice(&[0x66, 0xB8, 0xE8, 0x03]); // mov ax, 1000
+    program.extend_from_slice(&[0x66, 0x31, 0xD2]); // xor dx, dx
+    program.extend_from_slice(&[0x66, 0xB9, 0x07, 0x00]); // mov cx, 7
+    program.extend_from_slice(forms[6]);
+    program.extend_from_slice(&[0x66, 0xB8, 0x44, 0xFD]); // mov ax, -700
+    program.extend_from_slice(&[0xB1, 0x07]); // mov cl, 7
+    program.extend_from_slice(forms[7]);
+    program.extend_from_slice(&[0x66, 0xB8, 0x34, 0x12]); // mov ax, 0x1234
+    program.extend_from_slice(forms[8]);
+    program.extend_from_slice(&[0xB0, 0x10]); // mov al, 0x10
+    program.extend_from_slice(forms[9]);
+    program.push(0xF4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        randomize(machine, &mut Rng::new(0x1a5));
+    };
+    let (relaxed, tso) = Case::new("narrow mul/div/imul", 0x1a5, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert!(
+            outcome.stats.general_steps <= 1,
+            "general steps: {:?}",
+            outcome.stats
+        );
+    }
+}
+
+/// RCL/RCR through the carry (immediate and CL counts, register and memory) and SHLD of
+/// memory by CL retire in generated code; a narrow dynamic rotation by a nonzero multiple
+/// of width+1 leaves to the general step by design (added below, counted in the bound).
+#[test]
+fn rcl_rcr_shld_forms_match_the_general_step() {
+    let forms: [&[u8]; 9] = [
+        &[0xD0, 0x13],             // rcl byte [rbx], 1
+        &[0x66, 0xC1, 0x13, 0x02], // rcl word [rbx], 2
+        &[0x48, 0xD3, 0x1B],       // rcr qword [rbx], cl
+        &[0x48, 0xC1, 0x13, 0x09], // rcl qword [rbx], 9
+        &[0x0F, 0xA5, 0x0B],       // shld dword [rbx], ecx, cl
+        &[0xD0, 0x1B],             // rcr byte [rbx], 1
+        &[0xD2, 0x13],             // rcl byte [rbx], cl (cl = 9 below: the general step's)
+        &[0xD0, 0xD0],             // rcl al, 1
+        &[0x48, 0x0F, 0xAD, 0x0B], // shrd qword [rbx], rcx, cl
+    ];
+    for bytes in forms {
+        let instructions = decode_all(CODE, bytes).expect("the rotate form decodes");
+        assert!(
+            super::jit::admitted(&instructions[0], super::CodeMode::Supervisor),
+            "{bytes:x?} admitted"
+        );
+    }
+    let mut program = vec![0x48, 0xBB];
+    program.extend_from_slice(&DATA.to_le_bytes());
+    program.extend_from_slice(&[0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+    program.extend_from_slice(&[0x48, 0x89, 0x03]); // mov [rbx], rax
+    program.extend_from_slice(&[0xF5]); // stc
+    program.extend_from_slice(forms[0]);
+    program.extend_from_slice(forms[1]);
+    program.extend_from_slice(&[0xB1, 0x05]); // mov cl, 5
+    program.extend_from_slice(forms[2]);
+    program.extend_from_slice(forms[3]);
+    program.extend_from_slice(&[0xB9, 0x04, 0, 0, 0]); // mov ecx, 4
+    program.extend_from_slice(forms[4]);
+    program.extend_from_slice(forms[8]); // shrd qword [rbx], rcx, cl (cl still 4)
+    program.extend_from_slice(&[0xF5]); // stc
+    program.extend_from_slice(forms[5]);
+    // The carry chain: ADD produces CF, RCL consumes it, ADC consumes RCL's CF out. The
+    // in-block producer must not be elided (the plan declares RCL's CF read).
+    program.extend_from_slice(&[0xB7, 0x10]); // mov bh, 0x10
+    program.extend_from_slice(&[0xB4, 0x05]); // mov ah, 5
+    program.extend_from_slice(&[0xB0, 0xF0]); // mov al, 0xF0
+    program.extend_from_slice(&[0xB3, 0x20]); // mov bl, 0x20
+    program.extend_from_slice(&[0x00, 0xD8]); // add al, bl (CF=1)
+    program.extend_from_slice(forms[7]); // rcl al, 1 (AL=0x21, CF=0)
+    program.extend_from_slice(&[0x12, 0xE7]); // adc ah, bh (AH=0x15)
+    program.extend_from_slice(&[0xB1, 0x09]); // mov cl, 9
+    program.extend_from_slice(forms[6]);
+    program.push(0xF4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        randomize(machine, &mut Rng::new(0x5a5));
+    };
+    let (relaxed, tso) = Case::new("rcl/rcr/shld forms", 0x5a5, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        // The two `stc`, the width+1-multiple rotation and the final `hlt` are general steps.
+        assert!(
+            outcome.stats.general_steps <= 4,
             "general steps: {:?}",
             outcome.stats
         );
@@ -11633,6 +11773,24 @@ fn faults_match_the_general_step() {
             asm.op(&[], size, &[0xF7], 6, Rm::R(RCX), &[]);
         });
     }
+    add("divide by zero byte", &|asm| {
+        asm.mov_imm(RCX, 0);
+        asm.op(&[], 1, &[0xF6], 6, Rm::R(RCX), &[]);
+    });
+    add("divide by zero word", &|asm| {
+        asm.mov_imm(RCX, 0);
+        asm.op(&[], 2, &[0xF7], 6, Rm::R(RCX), &[]);
+    });
+    add("idiv overflow byte", &|asm| {
+        asm.mov_imm(RAX, 0x8000);
+        asm.mov_imm(RCX, u64::MAX);
+        asm.op(&[], 1, &[0xF6], 7, Rm::R(RCX), &[]);
+    });
+    add("div overflow byte", &|asm| {
+        asm.mov_imm(RAX, 0xffff);
+        asm.mov_imm(RCX, 1);
+        asm.op(&[], 1, &[0xF6], 6, Rm::R(RCX), &[]);
+    });
     let mut failures = Vec::new();
     for (name, program) in &programs {
         for with_idt in [false, true] {

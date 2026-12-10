@@ -427,13 +427,23 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 } else {
                     0x1f
                 };
-            let rotate = matches!(kind, ShiftKind::Rol | ShiftKind::Ror);
+            let rotate = matches!(
+                kind,
+                ShiftKind::Rol | ShiftKind::Ror | ShiftKind::Rcl | ShiftKind::Rcr
+            );
+            // The through-carry loop reads the incoming CF: declare the read so liveness
+            // keeps an in-block producer's carry (as ADC does).
+            let reads = if matches!(kind, ShiftKind::Rcl | ShiftKind::Rcr) {
+                F_CF
+            } else {
+                0
+            };
             if masked == 0 {
                 p(Role::Straight, 0, 0, memory)
             } else if rotate && masked == 1 {
-                p(Role::Straight, 0, F_CF | F_OF, memory)
+                p(Role::Straight, reads, F_CF | F_OF, memory)
             } else if rotate {
-                p(Role::Straight, 0, F_CF, memory)
+                p(Role::Straight, reads, F_CF, memory)
             } else if masked == 1 {
                 p(Role::Straight, 0, F_CF | F_PF | F_ZF | F_SF | F_OF, memory)
             } else {
@@ -565,9 +575,6 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             p(Role::Straight, 0, 0, false)
         }
         Operation::Imul { src, .. } if fast => {
-            if !matches!(size, OperandSize::Dword | OperandSize::Qword) {
-                return None;
-            }
             if let Operand::Memory(m) = src {
                 if !mem_ok_seg(&m) {
                     return None;
@@ -965,9 +972,7 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             }
         }
         Operation::Divide { divisor, .. }
-            if matches!(size, OperandSize::Dword | OperandSize::Qword)
-                && insn.prefixes.segment.is_none()
-                && insn.prefixes.group1.is_none() =>
+            if insn.prefixes.segment.is_none() && insn.prefixes.group1.is_none() =>
         {
             match divisor {
                 Operand::Register(_) => p(Role::Straight, 0, 0, true),
@@ -1074,10 +1079,8 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         {
             p(Role::Straight, 0, 0, false)
         }
-        Operation::ImulImmediate { dst, src, .. }
-            if matches!(dst.size(), OperandSize::Dword | OperandSize::Qword)
-                && insn.prefixes.segment.is_none()
-                && insn.prefixes.group1.is_none() =>
+        Operation::ImulImmediate { src, .. }
+            if insn.prefixes.segment.is_none() && insn.prefixes.group1.is_none() =>
         {
             match src {
                 Operand::Register(_) => p(Role::Straight, 0, F_CF | F_OF, false),
@@ -1086,9 +1089,7 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             }
         }
         Operation::Mul { operand, .. }
-            if matches!(size, OperandSize::Dword | OperandSize::Qword)
-                && insn.prefixes.segment.is_none()
-                && insn.prefixes.group1.is_none() =>
+            if insn.prefixes.segment.is_none() && insn.prefixes.group1.is_none() =>
         {
             match operand {
                 Operand::Register(_) => p(Role::Straight, 0, F_CF | F_OF, false),
@@ -4515,8 +4516,14 @@ fn shift_any_admitted(insn: &Instruction) -> bool {
         }
         (ShiftKind::Rol | ShiftKind::Ror, Operand::Memory(m), None) => mem_ok(&m),
         (ShiftKind::Rol | ShiftKind::Ror, Operand::Register(_), None) => narrow,
+        // RCL/RCR rotate through the carry: the `shift_any` loop step is width-generic.
+        (ShiftKind::Rcl | ShiftKind::Rcr, Operand::Memory(m), None) => mem_ok(&m),
+        (ShiftKind::Rcl | ShiftKind::Rcr, Operand::Register(_), None) => true,
         (ShiftKind::Shld | ShiftKind::Shrd, Operand::Register(_), Some(Operand::Register(_))) => {
             by_cl && !narrow
+        }
+        (ShiftKind::Shld | ShiftKind::Shrd, Operand::Memory(m), Some(Operand::Register(_))) => {
+            mem_ok(&m) && by_cl && !narrow
         }
         _ => false,
     }
@@ -5773,7 +5780,7 @@ impl<'e> Ctx<'e> {
         true
     }
 
-    /// T2 = T0 * T1 truncated to `size` (dword or qword); with `live` CF = OF = overflow.
+    /// T2 = T0 * T1 truncated to `size` (any width); with `live` CF = OF = overflow.
     fn imul_into(&mut self, size: OperandSize, live: bool) {
         let asm = &mut self.asm;
         if size == OperandSize::Qword {
@@ -5781,6 +5788,18 @@ impl<'e> Ctx<'e> {
             if live {
                 asm.emit(a64::smulh(13, T0, T1));
                 asm.emit(a64::eor_reg_shift(true, 13, 13, T2, a64::ASR, 63));
+            }
+        } else if matches!(size, OperandSize::Byte | OperandSize::Word) {
+            // Narrow IMUL: sign-extend both operands (loaded zero-extended) to 64 bits and
+            // multiply; the caller's partial store keeps the low bits, and the overflow
+            // test compares the product with its sign-extended low half.
+            let bits = size_bytes(size) * 8;
+            asm.emit(a64::sbfx(true, T0, T0, 0, bits));
+            asm.emit(a64::sbfx(true, T1, T1, 0, bits));
+            asm.emit(a64::mul(true, T2, T0, T1));
+            if live {
+                asm.emit(a64::sbfx(true, 13, T2, 0, bits));
+                asm.emit(a64::eor_reg(true, 13, 13, T2));
             }
         } else {
             asm.emit(a64::smull(T2, T0, T1));
@@ -11375,8 +11394,13 @@ impl<'e> Ctx<'e> {
     /// count OF keeps its value and becomes undefined; AF keeps its value and becomes undefined.
     /// ROL and ROR set CF (the low, or the high, bit of the result) and OF for a count of 1 (ROL:
     /// the high bit of the result XOR CF; ROR: the XOR of its two high bits), for another count OF
-    /// keeps its value and becomes undefined; SF, ZF, AF and PF stay as they are. With a count in
-    /// CL the definedness is decided at run time (the composition so far applied first, as SHL
+    /// keeps its value and becomes undefined; SF, ZF, AF and PF stay as they are. RCL and RCR
+    /// rotate through the carry by a single-step loop (the CF out is saved across the
+    /// destination store); their OF for a count of 1 is ROL's and ROR's formulas
+    /// respectively, and a dynamic narrow count that is a nonzero multiple of width + 1
+    /// leaves before the instruction (CF's definedness is the general step's there). With a
+    /// count in CL the definedness is decided at run time (the composition so far applied
+    /// first, as SHL
     /// r32 by CL); with an immediate `effects_of` gives it.
     fn shift_any(
         &mut self,
@@ -11399,6 +11423,7 @@ impl<'e> Ctx<'e> {
         let mask = if x64 { u64::MAX } else { (1u64 << width) - 1 };
         let count_mask = if x64 { 0x3f } else { 0x1f };
         let rotate = matches!(kind, ShiftKind::Rol | ShiftKind::Ror);
+        let through_carry = matches!(kind, ShiftKind::Rcl | ShiftKind::Rcr);
         let dynamic = matches!(count, Operand::Register(_));
         if dynamic {
             let defined = self.defined;
@@ -11428,11 +11453,25 @@ impl<'e> Ctx<'e> {
             _ => unreachable!("a shift destination is a register or memory"),
         }
         load_count(self);
-        if dynamic && narrow && !rotate {
+        if dynamic && narrow && !rotate && !through_carry {
             // count - width >= 0: the general step.
             let exit = self.exit_before();
             self.asm.emit(a64::sub_imm(false, 14, 13, width, false));
             self.asm.tbz_to(14, 31, exit);
+        }
+        if through_carry && dynamic && narrow {
+            // A masked count that is a nonzero multiple of width + 1 rotates the ring a
+            // whole number of turns: CF keeps its value and its definedness, which only
+            // the general step's effects name. Leave before the instruction then.
+            let nonzero = self.asm.label();
+            self.asm.cbz_to(false, 13, nonzero);
+            let exit = self.exit_before();
+            self.asm.emit(a64::movz(false, 15, width + 1, 0));
+            self.asm.emit(a64::udiv(false, 14, 13, 15));
+            self.asm.emit(a64::mul(false, 14, 14, 15));
+            self.asm.emit(a64::sub_reg(false, 14, 13, 14, LSL, 0));
+            self.asm.cbz_to(false, 14, exit);
+            self.asm.bind(nonzero);
         }
         if let Some(view) = source {
             self.load_reg(T1, view);
@@ -11483,7 +11522,45 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::lslv(x64, 15, T1, 14));
                 asm.emit(a64::orr_reg(x64, T2, T2, 15));
             }
-            ShiftKind::Rcl | ShiftKind::Rcr => unreachable!("not admitted"),
+            ShiftKind::Rcl | ShiftKind::Rcr => {
+                // Rotate through the carry by repeated single steps (the masked count in
+                // x13): x14 = CF in/out, x15 = the new CF of each step (moved to x17 at the
+                // loop's end, across the destination store), x16 = steps left.
+                // The host NZCV read below precedes every flag-setting instruction here
+                // (all forms used are non-setting) and follows any helper call, whose stub
+                // restored NZCV.
+                asm.emit(a64::mrs_nzcv(14));
+                asm.emit(a64::ubfx(false, 14, 14, 29, 1));
+                asm.emit(a64::eor_imm(false, 14, 14, 1).unwrap());
+                asm.emit(a64::mov_reg(false, 16, 13));
+                let again = asm.label();
+                let done_steps = asm.label();
+                asm.bind(again);
+                asm.cbz_to(false, 16, done_steps);
+                if kind == ShiftKind::Rcl {
+                    asm.emit(a64::lsr_imm(x64, 15, T0, width - 1));
+                    asm.emit(a64::and_imm(false, 15, 15, 1).unwrap());
+                    asm.emit(a64::lsl_imm(x64, T0, T0, 1));
+                    asm.emit(a64::orr_reg(x64, T0, T0, 14));
+                } else {
+                    asm.emit(a64::and_imm(false, 15, T0, 1).unwrap());
+                    asm.emit(a64::lsr_imm(x64, T0, T0, 1));
+                    asm.emit(a64::lsl_imm(x64, 17, 14, width - 1));
+                    asm.emit(a64::orr_reg(x64, T0, T0, 17));
+                }
+                if narrow {
+                    asm.emit(a64::and_imm(false, T0, T0, mask).unwrap());
+                }
+                asm.emit(a64::mov_reg(false, 14, 15));
+                asm.emit(a64::sub_imm(false, 16, 16, 1, false));
+                asm.b_to(again);
+                asm.bind(done_steps);
+                // The CF out rides in x17 from here: the destination store's TLB check
+                // overwrites x13..x15 on the mainline (the save list only covers the
+                // helper call), and x17 is free until the flag block reads it.
+                asm.emit(a64::mov_reg(false, 17, 15));
+                asm.emit(a64::mov_reg(true, T2, T0));
+            }
         }
         if narrow {
             asm.emit(a64::and_imm(false, T2, T2, mask).unwrap());
@@ -11494,7 +11571,13 @@ impl<'e> Ctx<'e> {
         asm.bind(result);
         match dst {
             Operand::Memory(_) => {
-                self.store_mem(bytes, T2, &[T0, T2]);
+                // The through-carry CF out (x17) must survive the store's helper call.
+                let save: &[u32] = if through_carry {
+                    &[T0, T2, 17]
+                } else {
+                    &[T0, T2]
+                };
+                self.store_mem(bytes, T2, save);
                 load_count(self);
             }
             Operand::Register(view) => self.store_reg(T2, view, true),
@@ -11504,10 +11587,13 @@ impl<'e> Ctx<'e> {
         let done = self.asm.label();
         let asm = &mut self.asm;
         asm.cbz_to(false, 13, done);
-        if rotate {
+        if rotate || through_carry {
             let many = asm.label();
-            // CF into x15, !CF (the C of AArch64) into x14.
-            if kind == ShiftKind::Rol {
+            // CF into x15, !CF (the C of AArch64) into x14. The through-carry forms take
+            // the loop's CF out from x17; the rotates derive it from the result.
+            if through_carry {
+                asm.emit(a64::mov_reg(false, 15, 17));
+            } else if kind == ShiftKind::Rol {
                 asm.emit(a64::and_imm(false, 15, T2, 1).unwrap());
             } else {
                 asm.emit(a64::lsr_imm(x64, 15, T2, width - 1));
@@ -11515,9 +11601,10 @@ impl<'e> Ctx<'e> {
             asm.emit(a64::eor_imm(false, 14, 15, 1).unwrap());
             asm.emit(a64::sub_imm(false, 16, 13, 1, false));
             asm.cbnz_to(false, 16, many);
-            // A count of 1: OF in bit 0, !CF in bit 1; C and V inserted.
+            // A count of 1: OF in bit 0, !CF in bit 1; C and V inserted. RCL shares ROL's
+            // formula (MSB of the result XOR CF), RCR shares ROR's (the two top bits XORed).
             asm.emit(a64::lsr_imm(x64, 16, T2, width - 1));
-            if kind == ShiftKind::Rol {
+            if matches!(kind, ShiftKind::Rol | ShiftKind::Rcl) {
                 asm.emit(a64::eor_reg(false, 16, 16, 15));
             } else {
                 asm.emit(a64::ubfx(x64, 17, T2, width - 2, 1));
@@ -11839,6 +11926,17 @@ impl<'e> Ctx<'e> {
                     if live {
                         asm.emit(a64::smulh(13, a, b));
                         asm.emit(a64::eor_reg_shift(true, 13, 13, T2, a64::ASR, 63));
+                    }
+                } else if matches!(size, OperandSize::Byte | OperandSize::Word) {
+                    // Narrow two-operand IMUL (`imul_into`'s shape): `a`/`b` are the scratch
+                    // registers (narrow views always load there).
+                    let bits = size_bytes(size) * 8;
+                    asm.emit(a64::sbfx(true, a, a, 0, bits));
+                    asm.emit(a64::sbfx(true, b, b, 0, bits));
+                    asm.emit(a64::mul(true, T2, a, b));
+                    if live {
+                        asm.emit(a64::sbfx(true, 13, T2, 0, bits));
+                        asm.emit(a64::eor_reg(true, 13, 13, T2));
                     }
                 } else {
                     asm.emit(a64::smull(T2, a, b));
@@ -13089,6 +13187,38 @@ impl<'e> Ctx<'e> {
                         if signed {
                             self.asm
                                 .emit(a64::eor_reg_shift(true, 13, 13, low, a64::ASR, 63));
+                        }
+                    }
+                } else if matches!(size, OperandSize::Byte | OperandSize::Word) {
+                    // Narrow MUL/IMUL: the full product at 64 bits (operands sign-extended
+                    // when signed), stored partial to AX/AH (byte) or AX/DX (word); the
+                    // shared tail below reads the overflow marker in x13.
+                    let bits = size_bytes(size) * 8;
+                    self.source_value(operand, T1, size, &[]);
+                    self.load_reg(T0, RegisterView::low(Register::Rax, size));
+                    if signed {
+                        self.asm.emit(a64::sbfx(true, T0, T0, 0, bits));
+                        self.asm.emit(a64::sbfx(true, T1, T1, 0, bits));
+                    }
+                    self.asm.emit(a64::mul(true, T2, T0, T1));
+                    self.store_reg(T2, RegisterView::low(Register::Rax, size), false);
+                    self.asm.emit(a64::lsr_imm(true, 14, T2, bits));
+                    if size == OperandSize::Byte {
+                        self.store_reg(
+                            14,
+                            RegisterView::high_byte(Register::Rax, false)
+                                .expect("legacy AH alias is valid"),
+                            false,
+                        );
+                    } else {
+                        self.store_reg(14, RegisterView::low(Register::Rdx, size), false);
+                    }
+                    if live {
+                        if signed {
+                            self.asm.emit(a64::sbfx(true, 13, T2, 0, bits));
+                            self.asm.emit(a64::eor_reg(true, 13, 13, T2));
+                        } else {
+                            self.asm.emit(a64::lsr_imm(true, 13, T2, bits));
                         }
                     }
                 } else {

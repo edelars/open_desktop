@@ -6724,7 +6724,7 @@ unsafe extern "C" fn div_helper(state: *mut LongModeState, divisor: u64, params:
             state.gpr[Register::Rax as usize] = quotient as u64;
             state.gpr[Register::Rdx as usize] = (dividend % u128::from(divisor)) as u64;
         }
-    } else {
+    } else if size == 4 {
         let low = rax & 0xffff_ffff;
         let high = rdx & 0xffff_ffff;
         let divisor = divisor & 0xffff_ffff;
@@ -6754,6 +6754,68 @@ unsafe extern "C" fn div_helper(state: *mut LongModeState, divisor: u64, params:
             }
             state.gpr[Register::Rax as usize] = quotient;
             state.gpr[Register::Rdx as usize] = dividend % divisor;
+        }
+    } else if size == 2 {
+        // Word division: DX:AX / r16 -> AX quotient, DX remainder (partial writes).
+        let low = rax & 0xffff;
+        let high = rdx & 0xffff;
+        let divisor = divisor & 0xffff;
+        if signed {
+            let dividend = ((high << 16) | low) as u32 as i32 as i64;
+            let divisor = divisor as u16 as i16 as i64;
+            if divisor == 0 {
+                return 1;
+            }
+            let Some(quotient) = dividend.checked_div(divisor) else {
+                return 1;
+            };
+            if quotient > i64::from(i16::MAX) || quotient < i64::from(i16::MIN) {
+                return 1;
+            }
+            let remainder = dividend - quotient * divisor;
+            state.gpr[Register::Rax as usize] = (rax & !0xffff) | (quotient as u16 as u64);
+            state.gpr[Register::Rdx as usize] = (rdx & !0xffff) | (remainder as u16 as u64);
+        } else {
+            let dividend = (high << 16) | low;
+            if divisor == 0 {
+                return 1;
+            }
+            let quotient = dividend / divisor;
+            if quotient > u64::from(u16::MAX) {
+                return 1;
+            }
+            state.gpr[Register::Rax as usize] = (rax & !0xffff) | quotient;
+            state.gpr[Register::Rdx as usize] = (rdx & !0xffff) | (dividend % divisor);
+        }
+    } else {
+        // Byte division: AX / r8 -> AL quotient, AH remainder (partial writes).
+        let dividend = rax & 0xffff;
+        let divisor = divisor & 0xff;
+        if signed {
+            let dividend = dividend as u16 as i16 as i64;
+            let divisor = divisor as u8 as i8 as i64;
+            if divisor == 0 {
+                return 1;
+            }
+            let Some(quotient) = dividend.checked_div(divisor) else {
+                return 1;
+            };
+            if quotient > i64::from(i8::MAX) || quotient < i64::from(i8::MIN) {
+                return 1;
+            }
+            let remainder = dividend - quotient * divisor;
+            state.gpr[Register::Rax as usize] =
+                (rax & !0xffff) | (quotient as u8 as u64) | ((remainder as u8 as u64) << 8);
+        } else {
+            if divisor == 0 {
+                return 1;
+            }
+            let quotient = dividend / divisor;
+            if quotient > u64::from(u8::MAX) {
+                return 1;
+            }
+            state.gpr[Register::Rax as usize] =
+                (rax & !0xffff) | quotient | ((dividend % divisor) << 8);
         }
     }
     0
