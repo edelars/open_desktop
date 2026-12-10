@@ -402,7 +402,10 @@ fn vex_cross_lane_forms() {
     assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
     let sm = state_m.sse.as_ref().unwrap();
     assert_eq!(u32::from_le_bytes(sm.xmm[0][0..4].try_into().unwrap()), 3);
-    assert_eq!(u32::from_le_bytes(sm.ymm_hi[0][0..4].try_into().unwrap()), 7);
+    assert_eq!(
+        u32::from_le_bytes(sm.ymm_hi[0][0..4].try_into().unwrap()),
+        7
+    );
 
     // VBROADCASTSS ymm0, xmm1 = c4 e2 7d 18 c1
     let code2 = [0xc4, 0xe2, 0x7d, 0x18, 0xc1];
@@ -420,8 +423,10 @@ fn vex_cross_lane_forms() {
     let mut state3 = state_with(0);
     {
         let s = state3.sse.as_mut().unwrap();
-        s.xmm[1] = [1; 16]; s.ymm_hi[1] = [2; 16];
-        s.xmm[2] = [3; 16]; s.ymm_hi[2] = [4; 16];
+        s.xmm[1] = [1; 16];
+        s.ymm_hi[1] = [2; 16];
+        s.xmm[2] = [3; 16];
+        s.ymm_hi[2] = [4; 16];
     }
     let mut mem3 = Ram::new(CODE, &code3);
     let outcome = execute::step(&mut state3, &mut mem3, AccessContext::default()).unwrap();
@@ -435,10 +440,18 @@ fn vex_cross_lane_forms() {
     let mut state4 = state_with(0);
     {
         let s = state4.sse.as_mut().unwrap();
-        for i in 0..8 { s.xmm[1][2*i..2*i+2].copy_from_slice(&((100 + i) as i16).to_le_bytes()); }
-        for i in 0..8 { s.ymm_hi[1][2*i..2*i+2].copy_from_slice(&((300 + i) as i16).to_le_bytes()); }
-        for i in 0..8 { s.xmm[2][2*i..2*i+2].copy_from_slice(&((1000 + i) as i16).to_le_bytes()); }
-        for i in 0..8 { s.ymm_hi[2][2*i..2*i+2].copy_from_slice(&((2000 + i) as i16).to_le_bytes()); }
+        for i in 0..8 {
+            s.xmm[1][2 * i..2 * i + 2].copy_from_slice(&((100 + i) as i16).to_le_bytes());
+        }
+        for i in 0..8 {
+            s.ymm_hi[1][2 * i..2 * i + 2].copy_from_slice(&((300 + i) as i16).to_le_bytes());
+        }
+        for i in 0..8 {
+            s.xmm[2][2 * i..2 * i + 2].copy_from_slice(&((1000 + i) as i16).to_le_bytes());
+        }
+        for i in 0..8 {
+            s.ymm_hi[2][2 * i..2 * i + 2].copy_from_slice(&((2000 + i) as i16).to_le_bytes());
+        }
     }
     let mut mem4 = Ram::new(CODE, &code4);
     let outcome = execute::step(&mut state4, &mut mem4, AccessContext::default()).unwrap();
@@ -446,4 +459,38 @@ fn vex_cross_lane_forms() {
     let s4 = state4.sse.as_ref().unwrap();
     assert_eq!(s4.xmm[0][0], 100);
     assert_eq!(s4.xmm[0][8], 127);
+}
+
+/// VCVTPD2PS xmm0, ymm1 (c5 fd 5a c1): narrowing 256->128 composition
+/// outs[0][0..8] ++ outs[1][0..8], ymm_hi zeroed.
+#[test]
+fn vex256_cvtpd2ps_narrows_into_low() {
+    let code = [0xc5, 0xfd, 0x5a, 0xc1];
+    let mut state = state_with(0);
+    {
+        let s = state.sse.as_mut().unwrap();
+        let mut lo = [0u8; 16];
+        lo[..8].copy_from_slice(&1.5f64.to_bits().to_le_bytes());
+        lo[8..].copy_from_slice(&2.5f64.to_bits().to_le_bytes());
+        let mut hi = [0u8; 16];
+        hi[..8].copy_from_slice(&3.5f64.to_bits().to_le_bytes());
+        hi[8..].copy_from_slice(&4.5f64.to_bits().to_le_bytes());
+        s.xmm[1] = lo;
+        s.ymm_hi[1] = hi;
+        s.ymm_hi[0] = [0xee; 16];
+    }
+    let mut mem = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let s = state.sse.as_ref().unwrap();
+    assert_eq!(
+        [
+            get_f32(&s.xmm[0], 0),
+            get_f32(&s.xmm[0], 1),
+            get_f32(&s.xmm[0], 2),
+            get_f32(&s.xmm[0], 3)
+        ],
+        [1.5, 2.5, 3.5, 4.5]
+    );
+    assert_eq!(s.ymm_hi[0], [0; 16]);
 }

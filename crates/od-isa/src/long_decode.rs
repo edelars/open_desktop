@@ -14319,79 +14319,100 @@ impl<M: GuestMemory> Fetch<'_, M> {
         // arith/misc/logic/move tables below are map-1 forms and simply won't match
         // their opcodes there (the cross table is consulted first when it matches).
         let bits = vex.bits();
-        // FP arithmetic table (mirror decode_sse_fp_arith).
-        let arith = match opcode_byte {
-            0x58 => Some(SseFpArithKind::Add),
-            0x59 => Some(SseFpArithKind::Mul),
-            0x5c => Some(SseFpArithKind::Sub),
-            0x5e => Some(SseFpArithKind::Div),
-            0x51 => Some(SseFpArithKind::Sqrt),
-            0x5d => Some(SseFpArithKind::Min),
-            0x5f => Some(SseFpArithKind::Max),
-            _ => None,
+        // FP arithmetic table (mirror decode_sse_fp_arith). Map-1 only: in maps
+        // 2/3 these opcodes are the cross-lane forms (e.g. 0F38 59 is not VMULPD).
+        let arith = if vex.map == 1 {
+            match opcode_byte {
+                0x58 => Some(SseFpArithKind::Add),
+                0x59 => Some(SseFpArithKind::Mul),
+                0x5c => Some(SseFpArithKind::Sub),
+                0x5e => Some(SseFpArithKind::Div),
+                0x51 => Some(SseFpArithKind::Sqrt),
+                0x5d => Some(SseFpArithKind::Min),
+                0x5f => Some(SseFpArithKind::Max),
+                _ => None,
+            }
+        } else {
+            None
         };
-        let misc = match opcode_byte {
-            0xc2 => Some(SseFpMiscKind::Cmp),
-            0x5b => Some(match (prefixes.group1, prefixes.operand_override) {
-                (None, false) => SseFpMiscKind::Cvtdq2ps,
-                (None, true) => SseFpMiscKind::Cvtps2dq,
-                (Some(0xf3), false) => SseFpMiscKind::Cvttps2dq,
-                _ => return Err(unsupported(self.length)),
-            }),
-            0x5a => Some(match (prefixes.group1, prefixes.operand_override) {
-                (None, false) => SseFpMiscKind::Cvtps2pd,
-                (None, true) => SseFpMiscKind::Cvtpd2ps,
-                (Some(0xf3), false) => SseFpMiscKind::Cvtss2sd,
-                (Some(0xf2), false) => SseFpMiscKind::Cvtsd2ss,
-                _ => return Err(unsupported(self.length)),
-            }),
-            _ => None,
+        let misc = if vex.map == 1 {
+            match opcode_byte {
+                0xc2 => Some(SseFpMiscKind::Cmp),
+                0x5b => Some(match (prefixes.group1, prefixes.operand_override) {
+                    (None, false) => SseFpMiscKind::Cvtdq2ps,
+                    (None, true) => SseFpMiscKind::Cvtps2dq,
+                    (Some(0xf3), false) => SseFpMiscKind::Cvttps2dq,
+                    _ => return Err(unsupported(self.length)),
+                }),
+                0x5a => Some(match (prefixes.group1, prefixes.operand_override) {
+                    (None, false) => SseFpMiscKind::Cvtps2pd,
+                    (None, true) => SseFpMiscKind::Cvtpd2ps,
+                    (Some(0xf3), false) => SseFpMiscKind::Cvtss2sd,
+                    (Some(0xf2), false) => SseFpMiscKind::Cvtsd2ss,
+                    _ => return Err(unsupported(self.length)),
+                }),
+                _ => None,
+            }
+        } else {
+            None
         };
         // TURBO_AVX A3: packed moves (0F 10/11/28/29 loads/stores, 66 0F 6F/7F movdqa/qu).
-        let move128 = match opcode_byte {
-            // F2/F3-prefixed 0F 10 is the scalar merge move (claimed below), not a packed move.
-            0x10 if prefixes.group1.is_some() => None,
-            0x10 | 0x11 => {
-                let aligned = match (prefixes.group1, prefixes.operand_override) {
-                    (None, false) | (None, true) => false,
-                    _ => return Err(unsupported(self.length)),
-                };
-                Some((opcode_byte == 0x11, aligned))
-            }
-            0x28 | 0x29 => {
-                let aligned = match (prefixes.group1, prefixes.operand_override) {
-                    (None, false) | (None, true) => true,
-                    _ => return Err(unsupported(self.length)),
-                };
-                Some((opcode_byte == 0x29, aligned))
-            }
-            0x6f | 0x7f => {
-                if !prefixes.operand_override || prefixes.group1.is_some() {
-                    return Err(unsupported(self.length));
+        let move128 = if vex.map == 1 {
+            match opcode_byte {
+                // F2/F3-prefixed 0F 10 is the scalar merge move (claimed below), not a packed move.
+                0x10 if prefixes.group1.is_some() => None,
+                0x10 | 0x11 => {
+                    let aligned = match (prefixes.group1, prefixes.operand_override) {
+                        (None, false) | (None, true) => false,
+                        _ => return Err(unsupported(self.length)),
+                    };
+                    Some((opcode_byte == 0x11, aligned))
                 }
-                Some((opcode_byte == 0x7f, true))
+                0x28 | 0x29 => {
+                    let aligned = match (prefixes.group1, prefixes.operand_override) {
+                        (None, false) | (None, true) => true,
+                        _ => return Err(unsupported(self.length)),
+                    };
+                    Some((opcode_byte == 0x29, aligned))
+                }
+                0x6f | 0x7f => {
+                    if !prefixes.operand_override || prefixes.group1.is_some() {
+                        return Err(unsupported(self.length));
+                    }
+                    Some((opcode_byte == 0x7f, true))
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
         // TURBO_AVX A3: scalar move with merge (F3 0F 10/F2 0F 10 register form, L=0 only).
-        let move_scalar = match (opcode_byte, prefixes.group1, vex.l) {
-            (0x10, Some(0xf3), false) => Some(false),
-            (0x10, Some(0xf2), false) => Some(true),
-            _ => None,
+        let move_scalar = if vex.map == 1 {
+            match (opcode_byte, prefixes.group1, vex.l) {
+                (0x10, Some(0xf3), false) => Some(false),
+                (0x10, Some(0xf2), false) => Some(true),
+                _ => None,
+            }
+        } else {
+            None
         };
         // TURBO_AVX A3: logic/permute (AND/ANDN/OR/XOR 54-57, SHUFPS C6, UNPCK* 14/15).
-        let logic = match (opcode_byte, prefixes.operand_override) {
-            (0x54, _) => Some(SseLogicPermuteKind::And),
-            (0x55, _) => Some(SseLogicPermuteKind::Andn),
-            (0x56, _) => Some(SseLogicPermuteKind::Or),
-            (0x57, _) => Some(SseLogicPermuteKind::Xor),
-            (0xc6, false) => Some(SseLogicPermuteKind::Shufps),
-            (0xc6, true) => Some(SseLogicPermuteKind::Shufpd),
-            (0x14, false) => Some(SseLogicPermuteKind::Unpcklps),
-            (0x15, false) => Some(SseLogicPermuteKind::Unpckhps),
-            (0x14, true) => Some(SseLogicPermuteKind::Unpcklpd),
-            (0x15, true) => Some(SseLogicPermuteKind::Unpckhpd),
-            _ => None,
+        let logic = if vex.map == 1 {
+            match (opcode_byte, prefixes.operand_override) {
+                (0x54, _) => Some(SseLogicPermuteKind::And),
+                (0x55, _) => Some(SseLogicPermuteKind::Andn),
+                (0x56, _) => Some(SseLogicPermuteKind::Or),
+                (0x57, _) => Some(SseLogicPermuteKind::Xor),
+                (0xc6, false) => Some(SseLogicPermuteKind::Shufps),
+                (0xc6, true) => Some(SseLogicPermuteKind::Shufpd),
+                (0x14, false) => Some(SseLogicPermuteKind::Unpcklps),
+                (0x15, false) => Some(SseLogicPermuteKind::Unpckhps),
+                (0x14, true) => Some(SseLogicPermuteKind::Unpcklpd),
+                (0x15, true) => Some(SseLogicPermuteKind::Unpckhpd),
+                _ => None,
+            }
+        } else {
+            None
         };
         // TURBO_AVX A4: the lane-wise SSE2 integer table (66 0F ..): every kind whose
         // 256-bit form is lane-local (binary ops, compares, saturating, multiplies,
@@ -14406,7 +14427,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 (false, None) => Some(Sse2Prefix::None),
                 _ => None,
             };
-            pfx.and_then(|pfx| {
+            if vex.map == 1 { pfx } else { None }.and_then(|pfx| {
                 crate::sse2_int::Sse2IntKind::decode(pfx, opcode_byte, true, vex.w)
                     .filter(|k| sse2_vex_lane_local(*k))
             })

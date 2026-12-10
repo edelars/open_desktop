@@ -8068,8 +8068,18 @@ fn vex128_osxsave_gate_matches_the_general_step() {
             }
             let fp = machine.fp.as_mut().unwrap();
             fp.sse.mxcsr = 0x1f80;
-            fp.sse.xmm[0] = words([1.0f32.to_bits(), 2.0f32.to_bits(), 3.0f32.to_bits(), 4.0f32.to_bits()]);
-            fp.sse.xmm[1] = words([10.0f32.to_bits(), 20.0f32.to_bits(), 30.0f32.to_bits(), 40.0f32.to_bits()]);
+            fp.sse.xmm[0] = words([
+                1.0f32.to_bits(),
+                2.0f32.to_bits(),
+                3.0f32.to_bits(),
+                4.0f32.to_bits(),
+            ]);
+            fp.sse.xmm[1] = words([
+                10.0f32.to_bits(),
+                20.0f32.to_bits(),
+                30.0f32.to_bits(),
+                40.0f32.to_bits(),
+            ]);
         };
         let out = Case::new("vex gate", 0xA61, &prepare)
             .program(&prog)
@@ -8077,7 +8087,12 @@ fn vex128_osxsave_gate_matches_the_general_step() {
             .calls(1)
             .fresh()
             .check();
-        assert_eq!(out.stats.retired, u64::from(osxsave), "osxsave={osxsave}: {:?}", out.stats);
+        assert_eq!(
+            out.stats.retired,
+            u64::from(osxsave),
+            "osxsave={osxsave}: {:?}",
+            out.stats
+        );
     }
 }
 

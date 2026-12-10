@@ -72858,7 +72858,31 @@ fn step_vex_fp(
             }
         }
         Sse3Source::Memory(operand) => {
+            if asym_convert
+                && matches!(
+                    form,
+                    FpForm::Misc(
+                        SseFpMiscKind::Cvtpd2dq
+                            | SseFpMiscKind::Cvttpd2dq
+                            | SseFpMiscKind::Cvtpd2ps,
+                        _
+                    )
+                )
+            {
+                // One 32-byte read (the narrowing source is a full YMM operand).
+                match read_sse_fp_memory_wide(state, memory, context, operand, (32, true), next_rip)
+                {
+                    Ok(bytes) => {
+                        raw_lanes.push(bytes[..16].try_into().unwrap());
+                        raw_lanes.push(bytes[16..].try_into().unwrap());
+                    }
+                    Err(done) => return done,
+                }
+            }
             for lane in 0..lane_count {
+                if asym_convert && raw_lanes.len() > lane {
+                    continue;
+                }
                 let access = if asym_convert {
                     let src_len = match form {
                         FpForm::Misc(
@@ -72954,13 +72978,8 @@ fn step_vex_fp(
             let (mut lo, mut hi) = (raw_lanes[0], [0u8; 16]);
             if let Sse3Source::Register(idx) = source {
                 hi = state.sse.as_ref().expect("checked").ymm_hi[usize::from(idx)];
-            } else if let Sse3Source::Memory(operand) = source {
-                let mut op = operand;
-                op.displacement = op.displacement.wrapping_add(16);
-                match read_sse_fp_memory(state, memory, context, op, (16, true), next_rip) {
-                    Ok(bytes) => hi = bytes,
-                    Err(done) => return done,
-                }
+            } else if raw_lanes.len() > 1 {
+                hi = raw_lanes[1];
             }
             let _ = &mut lo;
             for (first, raw) in [(first_low, lo), (first_high, hi)] {
@@ -72991,9 +73010,10 @@ fn step_vex_fp(
             sse.xmm[d] = outs[0];
             sse.ymm_hi[d] = outs[1];
         } else {
-            // Narrowing writes only the low 128 (the kernel result's low half is
-            // the two converted elements; CVTPD2PS zeroed the high half already).
-            sse.xmm[d] = outs[0];
+            // Narrowing: destination low 128 = outs[0][0..8] ++ outs[1][0..8]
+            // (each kernel run zeroes its own high half), ymm_hi zeroed.
+            sse.xmm[d][..8].copy_from_slice(&outs[0][..8]);
+            sse.xmm[d][8..].copy_from_slice(&outs[1][..8]);
             sse.ymm_hi[d] = [0; 16];
         }
         state.rip = next_rip;
@@ -73082,6 +73102,15 @@ fn step_vex_logic_perm(
         return Ok(outcome);
     }
     let wide = bits == 256;
+    if wide {
+        if let Sse3Source::Memory(operand) = source {
+            if let Ok(addr) = operand.linear_address_48(state, next_rip) {
+                if addr & 31 != 0 {
+                    return fault_general_protection();
+                }
+            }
+        }
+    }
     if wide {
         if let Sse3Source::Memory(operand) = source {
             if let Ok(addr) = operand.linear_address_48(state, next_rip) {
@@ -73258,6 +73287,15 @@ fn step_vex_sse2_int(
         return Ok(outcome);
     }
     let wide = bits == 256;
+    if wide {
+        if let Sse3Source::Memory(operand) = source {
+            if let Ok(addr) = operand.linear_address_48(state, next_rip) {
+                if addr & 31 != 0 {
+                    return fault_general_protection();
+                }
+            }
+        }
+    }
     let lane_count = if wide { 2 } else { 1 };
     let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
     match source {
@@ -73472,7 +73510,7 @@ fn step_vex_cross(
         }
         K::PermilpdImm => {
             for lane in 0..4 {
-                let sel = usize::from((immediate >> (lane % 2)) & 1) + (lane / 2) * 2;
+                let sel = usize::from((immediate >> lane) & 1) + (lane / 2) * 2;
                 put64(&mut out, lane, get64(&perm_data, sel));
             }
         }
@@ -73502,8 +73540,16 @@ fn step_vex_cross(
             }
         }
         K::Perm2f128 => {
-            let lo_sel = immediate & 3;
-            let hi_sel = (immediate >> 4) & 3;
+            let lo_sel = if immediate & 0x08 != 0 {
+                2u8
+            } else {
+                immediate & 3
+            };
+            let hi_sel = if immediate & 0x80 != 0 {
+                2u8
+            } else {
+                (immediate >> 4) & 3
+            };
             let lane_of = |vec: &[u8], sel: u8| -> [u8; 16] {
                 match sel {
                     0 => vec[..16].try_into().unwrap(),
@@ -73563,6 +73609,7 @@ fn step_vex_cross(
             };
             let sse = state.sse.as_mut().expect("checked above");
             sse.xmm[usize::from(dst_reg)].copy_from_slice(lane);
+            sse.ymm_hi[usize::from(dst_reg)] = [0; 16];
             state.rip = next_rip;
             return Ok(StepOutcome::Advanced);
         }
