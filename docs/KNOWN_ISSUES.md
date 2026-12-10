@@ -9956,3 +9956,43 @@ Host-only эксперимент с count 1025 вернул machine error вме
   (`None`, bare-профиль) гейты permissive в стиле существующего OSXSAVE-гейта. Проверено:
   `od-isa` полностью (кроме пресуществующего `s2_32f_x87_fwait_env`), `turbo::` 377/377,
   C1/C2a baseline и privilege-model обновлены под XSETBV.
+
+<a id="issue-843"></a>
+### ISSUE-843 — Решена: AVX: допустимая VEX.128 перестановка вызывает host panic
+
+- **Дата и компонент.** 2026-12-10, `crates/od-isa/src/execute.rs`, `step_vex_cross`.
+- **Суть и последствия.** `PermilpsReg` обходит 8 dword даже при 16-байтном источнике VEX.128; `PermilpdReg` аналогично обходит 4 qword. Индексация выходит за пределы `raw`, и допустимая гостевая инструкция вызывает panic процесса host вместо архитектурного результата.
+- **Воспроизведение.** `C4 E2 71 0C C2` (`VPERMILPS xmm0,xmm1,xmm2`) приводит к `range end index 20 out of range for slice of length 16` в `execute.rs:73608`. Подтверждено отдельным минимальным прогоном против `od_isa` 2026-12-10; тест не добавлялся в репозиторий.
+- **Статус.** Закрыта коммитом `1149d92`: циклы PERMIL ограничены шириной VEX; оракул `vex_permute_oracle_cases` (`crates/od-isa/tests/turbo_avx.rs`) покрывает VPERMILPS/PD в обеих ширинах, включая repro-кодировку `C4 E2 71 0C C2`, без panic.
+
+<a id="issue-844"></a>
+### ISSUE-844 — Решена: AVX/AVX2: несколько перестановок и маска байтов дают неверный результат
+
+- **Дата и компонент.** 2026-12-10, `crates/od-isa/src/execute.rs` (`step_vex_cross`), `long_decode.rs` (VPERMPD), `crates/od-isa/tests/turbo_avx.rs` (ошибочное ожидание VPERM2F128).
+- **Суть и последствия.** Подтверждены независимыми входами: `VPERMPS` меняет местами данные и индексы (`C4 E2 75 16 C2`, данные `100..107`, обратные индексы `7..0`: ожидается `107..100`); `VPERMILPD` использует bit 0 вместо bit 1 контрольного qword (`C4 E2 75 0D C2`, control=2: выбирается 10 вместо 20); `VPERM2F128` неверно сопоставляет все четыре половины источников (`C4 E3 75 06 C2 21`: фактически `src2.hi/zero`, ожидается `src1.hi/src2.lo`); `VINSERTF128` проверяет imm8[4] вместо imm8[0] (`C4 E3 75 18 C2 01`: заменяет младшую вместо старшей половины); `VPMOVMSKB` берёт старший бит каждого dword вместо каждого байта (`C5 FD D7 C2`, все 32 байта `0x80`: фактически `0xff`, ожидается `0xffffffff`). Декодер приписывает `VPERMPD` VEX `66.0F38.W1 16`, хотя его VEX-форма — `66.0F3A.W1 01 /r imm8`; допустимая форма отвергается, недействительная принимается. Тест `vex_cross_lane_forms` закрепляет ошибочное ожидание для `VPERM2F128`.
+- **Воспроизведение.** Первые пять случаев подтверждены отдельным минимальным прогоном против `od_isa` 2026-12-10; кодировки `VPERMPD` сверены с Intel SDM Vol. 2. Точные ветки: `execute.rs:73637`, `73643`, `73664`, `73676`, `73769`, `long_decode.rs:14531`.
+- **Статус.** Закрыта коммитом `1149d92`: VPERMPS/VPERMD разведены по vvvv-индексам, VPERMILPD выбирает битом 1, VPERM2F128 сопоставляет четыре источника по SDM, VINSERTF128 проверяет imm8[0], VPMOVMSKB собирает бит с байта; декодер: VPERMD `66 0F38.W0 16`, VPERMPS `W1`, VPERMPD `66 0F3A.W1 01 imm8` (256-битные формы при L=0 — #UD). Ошибочное ожидание в `vex_cross_lane_forms` заменено; оракул — `vex_permute_oracle_cases`.
+
+<a id="issue-845"></a>
+### ISSUE-845 — Решена: AVX: неверные чтения памяти и счётчика сдвига
+
+- **Дата и компонент.** 2026-12-10, `crates/od-isa/src/execute.rs`, `crates/od-machine/src/turbo/jit.rs`.
+- **Суть и последствия.** Упакованные VEX формы наследуют требование выравнивания на 16/32 байта от legacy SSE, хотя обычные арифметические и перестановочные VEX операнды допускают невыравненный адрес. `VPSLLD ymm` и родственные формы читают верхнюю половину регистра счётчика либо 32 байта памяти вместо единого XMM/m128 счётчика для обеих половин результата. `VEXTRACTF128 m128,ymm,imm8` перед записью ошибочно читает write-only адрес назначения и может вернуть ошибку чтения или вызвать побочный эффект MMIO.
+- **Воспроизведение.** `C5 F4 58 00` (`VADDPS ymm0,ymm1,[rax]`) при доступном `rax=0x20001` даёт `#GP(0)`; `C5 F5 F2 C2` (`VPSLLD ymm0,ymm1,xmm2`) при dword источника равных 1 и count low/high=1/2 даёт младшие dword=2, старшие=4 вместо всех 2; `C4 E3 7D 19 00 01` (`VEXTRACTF128 [rax],ymm0,1`) на backend с разрешённой записью и ошибкой чтения возвращает ошибку чтения до записи. Подтверждено отдельным минимальным прогоном 2026-12-10. Основные места: `execute.rs:72871`, `73411`, `73574`; Turbo использует выравнивающий `m128_source` и явные 32-байтные проверки.
+- **Статус.** Закрыта коммитом `1149d92`: ложные alignment-гейты убраны из VEX FP/logic/SSE2/shift-imm/cross шагов (aligned-перемещения в `step_vex_move` не тронуты), счётчик VPSLLD — единый low XMM/m128 для обеих половин (общий шаг и Turbo), VEXTRACTF128 больше не читает место назначения. Тесты: `vex_pabsd_memory_alignment` (misaligned исполняется), `vex_shift_count_and_unaligned_mem_oracle`, `vextractf128_store_needs_no_read`.
+
+<a id="issue-846"></a>
+### ISSUE-846 — Решена: VSHUFPD.256 расходился между интерпретатором и Turbo
+
+- **Дата и компонент.** 2026-12-10, `crates/od-isa/src/execute.rs`, `crates/od-machine/src/turbo/jit.rs`, `crates/od-machine/src/turbo/tests.rs`.
+- **Суть и последствия.** Верхняя 128-битная полоса `VSHUFPD.256` должна брать управляющие биты imm8[3:2]. В родительском коммите интерпретатор и Turbo повторяли imm8[1:0] в обеих полосах, поэтому дифференциальный тест не выявлял неверный общий результат.
+- **Воспроизведение и проверка.** В промежуточном рабочем дереве после правки Turbo, но до правки интерпретатора `cargo test -p od-machine vshufpd_256_lane_immediates_match_intel_oracle --offline --lib` падал при imm8=`0x03`: interpreter upper=`[a3,b3]`, Turbo upper=`[a2,b2]`; ожидалось `[a2,b2]`. На `3702ec2` тот же тест прошёл (1/1). `cargo test -p od-isa --test turbo_avx --offline --quiet` проходит 19/19, но отдельно этот случай не покрывает.
+- **Статус.** Закрыта коммитом `3702ec2`: интерпретатор и Turbo используют imm8[3:2] для верхней полосы, направленный тест проверяет результат.
+
+<a id="issue-847"></a>
+### ISSUE-847 — Решена: AVX: неполный XCR0-гейт у VEX.128 и scalar merge
+
+- **Дата и компонент.** 2026-12-10, `crates/od-isa/src/execute.rs` (`vex_xcr0_gate`, `step_vex_move`), `crates/od-machine/src/turbo/jit.rs` (`vex_gate`, `vex256_gate`).
+- **Суть и последствия.** Гейт проверяет XCR0.YMM только для 256-битных форм, хотя VEX.128 с записью XMM обнуляет верх YMM и требует XCR0[2:1]=`11b` по Intel SDM Vol. 2A, таблице OS XSAVE enabling requirements. `step_vex_move` вызывает XCR0-гейт только для `VexMove128`, так что регистровые `VMOVSS/VMOVSD` scalar merge обходят даже XCR0.SSE. Turbo повторяет слабый 128-битный гейт.
+- **Основание обнаружения.** Статический анализ `execute.rs:73127`, `73277` и `turbo/jit.rs:6311` и сверка с Intel SDM Vol. 2A; отдельный runtime-тест этой комбинации не запускался.
+- **Статус.** Закрыта коммитом `1149d92`: при моделируемом XCR0 все VEX SIMD-формы требуют SSE+YMM (включая VEX.128 и scalar merge VMOVSS/VMOVSD — `vex_xcr0_gate` в `step_vex_move` безусловен, Turbo `vex_gate` проверяет оба слота); runtime-проверки: `vex_scalar_merge_xcr0_gate` (None/SSE-only/YMM-only/полный) в `od-isa` и обновлённый `vex128_xcr0_sse_gate_matches_the_general_step` в Turbo.
