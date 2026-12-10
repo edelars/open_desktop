@@ -1528,6 +1528,11 @@ enum SseForm {
         dst: u8,
         src: Sse3Source,
     },
+    /// TURBO_AVX (VPBROADCASTQ): the low qword of `src` (register low half or
+    /// m64) replicated into every qword lane of `dst`; 128-bit forms zero the
+    /// upper half. The qword is captured into a GP register before the
+    /// destination lane is written, so `dst == src` aliases safely.
+    VexBroadcastq { bits: u32, dst: u8, src: Sse3Source },
     /// TURBO_AVX (SSE2-int): a VEX lane-local binary integer form (VPADDQ and the
     /// like): `dst` := `src1` op `src` per lane through the NEON `VecKind` word.
     VexVector {
@@ -2509,6 +2514,7 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::VexMoveScalar { .. }
             | SseForm::VexShiftImm { .. }
             | SseForm::VexPabs { .. }
+            | SseForm::VexBroadcastq { .. }
             | SseForm::VexVector { .. }
             | SseForm::VexShiftCount { .. }
             | SseForm::VexPack { .. }
@@ -3215,6 +3221,27 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             };
             Some(SseForm::VexPabs {
                 kind,
+                bits,
+                dst: destination,
+                src: source,
+            })
+        }
+        Operation::VexCross {
+            kind: od_isa::long_decode::VexCrossKind::Broadcastq,
+            bits,
+            destination,
+            source,
+            ..
+        } => {
+            // The memory operand is the m64 element alone (the general step reads
+            // exactly one qword); FS/GS-relative addressing stays general like
+            // every other template (`mem_ok`).
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::VexBroadcastq {
                 bits,
                 dst: destination,
                 src: source,
@@ -7170,6 +7197,32 @@ impl<'e> Ctx<'e> {
                     }
                 }
                 if bits == 128 {
+                    self.vex_zero_upper(dst);
+                }
+            }
+            SseForm::VexBroadcastq { bits, dst, src } => {
+                self.vex_gate();
+                if bits == 256 {
+                    self.vex256_gate();
+                }
+                // Capture the source qword first: the destination write below
+                // must not feed back into a register source aliasing `dst`,
+                // and a memory load's helper call flushes the home file.
+                match src {
+                    Sse3Source::Register(r) => {
+                        self.xmm_ensure(r);
+                        self.asm.emit(a64::fmov_x_d(T0, Self::xmm_home(r)));
+                    }
+                    Sse3Source::Memory(mem) => {
+                        self.address(&mem, false);
+                        self.load_mem(8, T0, &[]);
+                    }
+                }
+                self.xmm_store_pair_home(dst, T0, T0);
+                if bits == 256 {
+                    self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+                    self.asm.emit(a64::stp(T0, T0, 16, i32::from(dst) * 16));
+                } else {
                     self.vex_zero_upper(dst);
                 }
             }

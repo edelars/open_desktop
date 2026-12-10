@@ -9495,6 +9495,141 @@ fn vex256_synthetic_bench() {
     );
 }
 
+/// TURBO_AVX (VPBROADCASTQ) synthetic measurement (ignored; run explicitly
+/// with `--ignored --nocapture`): a dense VPBROADCASTQ ymm loop (register
+/// source, idempotent) under Turbo vs the general step, alternating rounds
+/// after a warmup, medians reported. Same methodology and caveat as
+/// `vex256_synthetic_bench`: preliminary on this host (no passwordless
+/// sudo, so `nice -5` is unavailable); each round re-takes a pooled engine.
+#[test]
+#[ignore = "synthetic benchmark: run explicitly with --ignored --nocapture"]
+fn vpbroadcastq_synthetic_bench() {
+    use std::time::Instant;
+    const ITERS: u64 = 300_000;
+    let src_qword = 0x1122_3344_5566_7788u64;
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RCX, ITERS);
+    let loop_start = asm.bytes.len();
+    asm.enc_vex38(&[0x66], true, 0x59, 0, 0, Rm::R(2), &[]); // vpbroadcastq ymm0, xmm2
+    asm.raw(&[0x48, 0xff, 0xc9]); // dec rcx
+    let disp = loop_start as i32 - (asm.bytes.len() as i32 + 2);
+    asm.raw(&[0x75, disp as i8 as u8]); // jnz loop
+    asm.hlt();
+    let program = asm.bytes.clone();
+    let budget = ITERS * 3 + 10;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        machine.sse(29);
+        machine.state.xcr0 = Some(0b111);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[2][..8].copy_from_slice(&src_qword.to_le_bytes());
+        fp.sse.xmm[2][8..].copy_from_slice(&0xaabb_ccdd_eeff_0011u64.to_le_bytes());
+        fp.sse.ymm_hi[2] = [0x5a; 16];
+        fp.sse.xmm[0] = [0xaa; 16];
+        fp.sse.ymm_hi[0] = [0xbb; 16];
+    };
+    let run_turbo_round = |machine: &mut Machine, engine: &mut Engine| {
+        let started = Instant::now();
+        let report = run_turbo(machine, engine.get(), budget);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            report.exit,
+            PagedCpl0SetExit::Run(RunExit::Halted),
+            "{report:?}"
+        );
+        (elapsed, engine.get().stats.general_steps)
+    };
+    let run_general_round = |machine: &mut Machine| {
+        let started = Instant::now();
+        let report = run_reference(machine, budget);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            report.exit,
+            PagedCpl0SetExit::Run(RunExit::Halted),
+            "{report:?}"
+        );
+        elapsed
+    };
+    let check_final = |machine: &Machine| {
+        let fp = machine.fp.as_ref().unwrap();
+        let expected = src_qword.to_le_bytes();
+        for lane in 0..2 {
+            assert_eq!(
+                &fp.sse.xmm[0][lane * 8..lane * 8 + 8],
+                &expected,
+                "low lane {lane}"
+            );
+            assert_eq!(
+                &fp.sse.ymm_hi[0][lane * 8..lane * 8 + 8],
+                &expected,
+                "high lane {lane}"
+            );
+        }
+        assert_eq!(
+            &fp.sse.xmm[2][..8],
+            &expected,
+            "source low qword is unchanged"
+        );
+    };
+    // Warmup (untimed): compile/translate once on each path.
+    {
+        let mut m = Machine::new(0xA65);
+        prepare(&mut m);
+        let mut e = Engine::take_order(&m, super::MemoryOrder::Relaxed);
+        let (_, general_steps) = run_turbo_round(&mut m, &mut e);
+        assert!(
+            general_steps <= 2,
+            "warmup turbo general_steps {general_steps}"
+        );
+        check_final(&m);
+        let mut m = Machine::new(0xA65);
+        prepare(&mut m);
+        run_general_round(&mut m);
+        check_final(&m);
+    }
+    let mut turbo_ms: Vec<f64> = Vec::new();
+    let mut general_ms: Vec<f64> = Vec::new();
+    for round in 0..5u32 {
+        // Alternate the order to cancel drift (S3 methodology).
+        let turbo_first = round % 2 == 0;
+        let do_turbo = |turbo_ms: &mut Vec<f64>| {
+            let mut m = Machine::new(0xA65);
+            prepare(&mut m);
+            let mut e = Engine::take_order(&m, super::MemoryOrder::Relaxed);
+            let (elapsed, general_steps) = run_turbo_round(&mut m, &mut e);
+            assert!(general_steps <= 2, "turbo general_steps {general_steps}");
+            check_final(&m);
+            turbo_ms.push(elapsed.as_secs_f64() * 1e3);
+        };
+        let do_general = |general_ms: &mut Vec<f64>| {
+            let mut m = Machine::new(0xA65);
+            prepare(&mut m);
+            let elapsed = run_general_round(&mut m);
+            check_final(&m);
+            general_ms.push(elapsed.as_secs_f64() * 1e3);
+        };
+        if turbo_first {
+            do_turbo(&mut turbo_ms);
+            do_general(&mut general_ms);
+        } else {
+            do_general(&mut general_ms);
+            do_turbo(&mut turbo_ms);
+        }
+    }
+    let median = |values: &mut Vec<f64>| {
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        values[values.len() / 2]
+    };
+    let (t_med, g_med) = (median(&mut turbo_ms), median(&mut general_ms));
+    println!(
+        "vpbroadcastq synthetic ({ITERS} iterations x 3 guest instr): turbo median {t_med:.1} ms {:?}, general median {g_med:.1} ms {:?}, ratio {:.2}x",
+        turbo_ms,
+        general_ms,
+        g_med / t_med
+    );
+}
+
 /// TURBO_AVX A5 completion: a VEX.128 template also exits before the
 /// instruction when a modelled XCR0 lacks SSE or YMM (the general step's #UD;
 /// VEX.128 forms zero bits 255:128, so YMM is required at 128 bits too), and
@@ -9743,10 +9878,11 @@ fn vex256_directed_cases_match_the_general_step() {
     }
 }
 
-/// VPBROADCASTQ is currently handled by the general interpreter path. Pin its
-/// full YMM result independently of the interpreter/Turbo state comparison.
+/// VPBROADCASTQ commits in generated code (Turbo AVX broadcast template).
+/// Pin its full YMM result independently of the interpreter/Turbo state
+/// comparison, and that no general step was needed.
 #[test]
-fn vex256_pbroadcastq_uses_general_step_and_writes_all_lanes() {
+fn vex256_pbroadcastq_commits_in_template_and_writes_all_lanes() {
     let code = [0xc4, 0xe2, 0x7d, 0x59, 0xc2]; // vpbroadcastq ymm0, xmm2
     let prepare = |machine: &mut Machine| {
         machine.code(CODE, &code);
@@ -9776,10 +9912,188 @@ fn vex256_pbroadcastq_uses_general_step_and_writes_all_lanes() {
     assert_eq!(&sse.ymm_hi[0][..], &expected[16..]);
     assert_eq!(outcome.retired, 1);
     assert_eq!(
-        outcome.stats.general_steps, 1,
-        "must execute through fallback: {:?}",
+        outcome.stats.general_steps, 0,
+        "must commit in the template: {:?}",
         outcome.stats
     );
+}
+
+/// TURBO_AVX (VPBROADCASTQ): the four width/source forms commit in generated
+/// code and match the general step (the differential check), including the
+/// `dst == src` alias, an unaligned m64 source, an m64 source crossing a
+/// page boundary through the scalar load stub, and the modelled-XCR0 gates
+/// (128-bit forms zero YMM state, so SSE|YMM are required there too).
+#[test]
+fn vex_pbroadcastq_directed_cases_match_the_general_step() {
+    let src_qword = 0x1122_3344_5566_7788u64;
+    // (name, code, seed, dst_reg, mem_disp: Some(displacement) for [rbx+disp])
+    let mut cases: Vec<(&str, Vec<u8>, u64, u8, Option<i32>)> = Vec::new();
+    for (label, l256) in [("128", false), ("256", true)] {
+        let mut asm = Asm::new(CODE);
+        asm.enc_vex38(&[0x66], l256, 0x59, 0, 0, Rm::R(2), &[]);
+        cases.push((label, asm.bytes.clone(), 0xB10, 0, None));
+        let mut asm = Asm::new(CODE);
+        asm.enc_vex38(&[0x66], l256, 0x59, 0, 0, Rm::M(RBX, 0), &[]);
+        cases.push((label, asm.bytes.clone(), 0xB11, 0, Some(0)));
+    }
+    // Alias: vpbroadcastq ymm2, xmm2 (destination is the source register).
+    let mut asm = Asm::new(CODE);
+    asm.enc_vex38(&[0x66], true, 0x59, 2, 0, Rm::R(2), &[]);
+    cases.push(("alias", asm.bytes.clone(), 0xB12, 2, None));
+    // Unaligned m64 source: [rbx+1].
+    let mut asm = Asm::new(CODE);
+    asm.enc_vex38(&[0x66], true, 0x59, 0, 0, Rm::M(RBX, 1), &[]);
+    cases.push(("unaligned", asm.bytes.clone(), 0xB13, 0, Some(1)));
+    for (label, code, seed, dst, mem_disp) in cases {
+        let placed = code.clone();
+        let prog = code.clone();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            machine.state.gpr[Register::Rbx as usize] = DATA;
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[2][..8].copy_from_slice(&src_qword.to_le_bytes());
+            fp.sse.xmm[2][8..].copy_from_slice(&0xaabb_ccdd_eeff_0011u64.to_le_bytes());
+            fp.sse.ymm_hi[2] = [0x5a; 16];
+            // The alias case (dst == src == 2) must keep the distinctive
+            // source pattern: the 0xAA sentinel would overwrite it and hide
+            // a capture-after-overwrite bug.
+            if dst != 2 {
+                fp.sse.xmm[dst as usize] = [0xaa; 16];
+                fp.sse.ymm_hi[dst as usize] = [0xbb; 16];
+            }
+            // Distinct bytes: the qword at DATA+1 is not src_qword.
+            for (i, q) in [0x0807_0605_0403_0201u64, 0x100f_0e0d_0c0b_0a09]
+                .iter()
+                .enumerate()
+            {
+                put_qword(&machine.bus, DATA + 8 * i as u64, *q);
+            }
+        };
+        let out = Case::new(label, seed, &prepare)
+            .program(&prog)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1, "{label}: {:?}", out.report);
+        assert_eq!(
+            out.stats.general_steps, 0,
+            "{label}: must commit in the template: {:?}",
+            out.stats
+        );
+        if dst == 2 {
+            // dst == src == 2: every lane is the captured low qword, which
+            // pins both the lane selection and capture-before-overwrite.
+            let expected = src_qword.to_le_bytes();
+            let sse = &out.turbo.fp.as_ref().unwrap().sse;
+            assert_eq!(&sse.xmm[2][..8], &expected, "alias low lane 0");
+            assert_eq!(&sse.xmm[2][8..], &expected, "alias low lane 1");
+            assert_eq!(&sse.ymm_hi[2][..8], &expected, "alias high lane 0");
+            assert_eq!(&sse.ymm_hi[2][8..], &expected, "alias high lane 1");
+        }
+        let _ = mem_disp;
+    }
+
+    // Faulting m64 source (unmapped page): the template must leave the
+    // instruction to the general step with the destination untouched; the
+    // differential check pins Turbo == reference (fault delivery included).
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RBX, UNMAPPED);
+    asm.enc_vex38(&[0x66], true, 0x59, 0, 0, Rm::M(RBX, 0), &[]);
+    asm.raw(&filler(RAX));
+    asm.hlt();
+    let program = asm.bytes.clone();
+    let placed = program.clone();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        machine.idt();
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[0] = [0xaa; 16];
+        fp.sse.ymm_hi[0] = [0xbb; 16];
+    };
+    let (relaxed, tso) = Case::new("vpbroadcastq unmapped", 0xB16, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        let sse = &outcome.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(sse.xmm[0], [0xaa; 16], "dst low untouched on fault");
+        assert_eq!(sse.ymm_hi[0], [0xbb; 16], "dst high untouched on fault");
+    }
+
+    // Page-crossing m64 source at DATA+0xFFC: bytes 05..0C across the boundary.
+    let mut asm = Asm::new(CODE);
+    asm.enc_vex38(&[0x66], true, 0x59, 0, 0, Rm::M(RBX, 0), &[]);
+    let code = asm.bytes.clone();
+    let placed = code.clone();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        machine.state.gpr[Register::Rbx as usize] = DATA + 0xFFC;
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[0] = [0xaa; 16];
+        fp.sse.ymm_hi[0] = [0xbb; 16];
+        put_qword(&machine.bus, DATA + 0xFF8, 0x0807_0605_0403_0201);
+        put_qword(&machine.bus, DATA + 0x1000, 0x100f_0e0d_0c0b_0a09);
+    };
+    let out = Case::new("vpbroadcastq crossing", 0xB14, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 1, "{:?}", out.report);
+    assert_eq!(
+        out.stats.general_steps, 0,
+        "crossing load must resume in the template: {:?}",
+        out.stats
+    );
+    let expected = 0x0c0b_0a09_0807_0605u64.to_le_bytes();
+    let sse = &out.turbo.fp.as_ref().unwrap().sse;
+    assert_eq!(&sse.xmm[0][..8], &expected[..], "low lane 0");
+    assert_eq!(&sse.xmm[0][8..], &expected[..], "low lane 1");
+    assert_eq!(&sse.ymm_hi[0][..8], &expected[..], "high lane 0");
+    assert_eq!(&sse.ymm_hi[0][8..], &expected[..], "high lane 1");
+
+    // Modelled-XCR0 gates: a missing SSE or YMM bit exits before the
+    // instruction at both widths; with both set the template commits.
+    for (l256, xcr0, commits) in [
+        (true, 0b111u64, true),
+        (true, 0b011, false),
+        (true, 0b101, false),
+        (false, 0b111, true),
+        (false, 0b011, false),
+        (false, 0b001, false),
+    ] {
+        let mut asm = Asm::new(CODE);
+        asm.enc_vex38(&[0x66], l256, 0x59, 0, 0, Rm::R(2), &[]);
+        let code = asm.bytes.clone();
+        let placed = code.clone();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            machine.state.xcr0 = Some(xcr0);
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[2][..8].copy_from_slice(&src_qword.to_le_bytes());
+        };
+        let out = Case::new("vpbroadcastq xcr0 gate", 0xB15, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(
+            out.stats.retired,
+            u64::from(commits),
+            "l256={l256} xcr0={xcr0:#b}: {:?}",
+            out.stats
+        );
+    }
 }
 
 /// TURBO_GEEKBENCH T7: control-register writes (CR0/CR4/CR3) retire through
