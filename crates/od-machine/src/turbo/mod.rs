@@ -521,6 +521,10 @@ pub(crate) struct TurboCtx {
     pub fs_limit: u64,  // 520
     pub gs_base: u64,   // 528
     pub gs_limit: u64,  // 536
+    /// ADR-0023 C2b/T1: budget units the last REP helper call consumed (1 for an ordinary
+    /// retire, 0 for a refusal or an unaccounted partial; the iteration count for a
+    /// CPL3 budgeted form). The rep template folds it into the x20 budget register.
+    pub rep_consumed: u64, // 544
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -583,6 +587,7 @@ pub(crate) const CTX_FS_BASE: u32 = 512;
 pub(crate) const CTX_FS_LIMIT: u32 = 520;
 pub(crate) const CTX_GS_BASE: u32 = 528;
 pub(crate) const CTX_GS_LIMIT: u32 = 536;
+pub(crate) const CTX_REP_CONSUMED: u32 = 544;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -639,6 +644,7 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, fs_base) == CTX_FS_BASE as 
 const _: () = assert!(std::mem::offset_of!(TurboCtx, fs_limit) == CTX_FS_LIMIT as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, gs_base) == CTX_GS_BASE as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, gs_limit) == CTX_GS_LIMIT as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, rep_consumed) == CTX_REP_CONSUMED as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -1699,6 +1705,7 @@ impl TurboEngine {
             fs_limit: 0,
             gs_base: 1,
             gs_limit: 0,
+            rep_consumed: 0,
             privileged: 0,
             ss_base: 1,
             ss_limit: 0,
@@ -3742,6 +3749,16 @@ impl TurboEngine {
                                     exit = TurboExit::Rdtsc;
                                     break;
                                 }
+                                EXIT_REP_PARTIAL if self.ctx.budget <= 0 => {
+                                    match exact_poll_after_budget!() {
+                                        Some(true) => continue,
+                                        Some(false) => break,
+                                        None => {
+                                            exit = TurboExit::Budget;
+                                            break;
+                                        }
+                                    }
+                                }
                                 EXIT_REP_PARTIAL => {
                                     exit = TurboExit::RepPartial;
                                     break;
@@ -3784,6 +3801,14 @@ impl TurboEngine {
                     exit = TurboExit::Rdtsc;
                     break;
                 }
+                EXIT_REP_PARTIAL if self.ctx.budget <= 0 => match exact_poll_after_budget!() {
+                    Some(true) => continue,
+                    Some(false) => break,
+                    None => {
+                        exit = TurboExit::Budget;
+                        break;
+                    }
+                },
                 EXIT_REP_PARTIAL => {
                     exit = TurboExit::RepPartial;
                     break;
@@ -5587,13 +5612,14 @@ unsafe extern "C" fn rep_helper(
     params: u64,
     length: u64,
     rip: u64,
+    iter_budget: u64,
 ) -> u64 {
     // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`; the
     // engine is reached through the raw pointer only before and after `rep_run`.
     let engine = unsafe { (*(*ctx).env).engine };
     let started = unsafe { (*engine).profile.is_some() }.then(std::time::Instant::now);
     // SAFETY: as for `rep_helper`.
-    let status = unsafe { rep_run(ctx, state, params, length, rip) };
+    let status = unsafe { rep_run(ctx, state, params, length, rip, iter_budget) };
     // SAFETY: `rep_run` returned; nothing else borrows the engine.
     let engine = unsafe { &mut *engine };
     if status == 1 {
@@ -5620,6 +5646,7 @@ unsafe fn rep_run(
     params: u64,
     length: u64,
     rip: u64,
+    iter_budget: u64,
 ) -> u64 {
     // REP LODS (params bit 0x40) runs its own element loop after `scas_helper`.
     if params & 0x40 != 0 {
@@ -5631,6 +5658,7 @@ unsafe fn rep_run(
     let env = unsafe { &mut *ctx.env };
     let engine = unsafe { &mut *env.engine };
     let state = unsafe { &mut *state };
+    ctx.rep_consumed = 0;
     if env
         .native_stop
         .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
@@ -5642,13 +5670,26 @@ unsafe fn rep_run(
     engine.stats.rep_calls += 1;
     const DF: u64 = 1 << 10;
     let backward = state.rflags & DF != 0;
+    // ADR-0023 C2b/T1: at CPL3 the traced forward forms (`cpl3_rep_string_form`, whose
+    // template passes a nonzero `iter_budget`) charge one budget unit per iteration;
+    // DF = 1 traced forms keep the whole-string rule, as the CPL3 entry's budgeted path
+    // only takes the forward shapes.
+    let budgeted = iter_budget > 0 && !backward;
     use od_isa::Register;
     let count = state.gpr[Register::Rcx as usize];
     if count == 0 {
+        ctx.rep_consumed = 1;
         state.rip = rip.wrapping_add(length);
         return 0;
     }
-    let limit = od_isa::execute::REP_ITERATION_WORK_LIMIT;
+    // A budgeted form runs to the iteration budget (no work-limit cut: the CPL3 budgeted
+    // path has none, its partials are the budget's); every other form keeps the general
+    // path's work limit.
+    let limit = if budgeted {
+        iter_budget
+    } else {
+        od_isa::execute::REP_ITERATION_WORK_LIMIT
+    };
     let n = count.min(limit);
     let rsi = state.gpr[Register::Rsi as usize];
     let rdi = state.gpr[Register::Rdi as usize];
@@ -6062,6 +6103,14 @@ unsafe fn rep_run(
         engine.note_code_write(env.ram, (frame << 12) + start, end - start);
         // A page the engine holds no code of any more stays watched by memory otherwise.
     }
+    let retired = !(interrupted || count > limit);
+    ctx.rep_consumed = if budgeted {
+        if retired { i.max(1) } else { i }
+    } else if retired {
+        1
+    } else {
+        0
+    };
     if interrupted || count > limit {
         return 2;
     }
@@ -6089,6 +6138,7 @@ unsafe fn rep_lods_run(
     let env = unsafe { &mut *ctx.env };
     let engine = unsafe { &mut *env.engine };
     let state = unsafe { &mut *state };
+    ctx.rep_consumed = 0;
     if env
         .native_stop
         .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
@@ -6107,6 +6157,7 @@ unsafe fn rep_lods_run(
         state.gpr[Register::Rcx as usize]
     };
     if count == 0 {
+        ctx.rep_consumed = 1;
         state.rip = rip.wrapping_add(length);
         return 0;
     }
@@ -6225,6 +6276,7 @@ unsafe fn rep_lods_run(
         // instruction at this RIP runs again with the remaining count.
         return 2;
     }
+    ctx.rep_consumed = 1;
     state.rip = rip.wrapping_add(length);
     0
 }
@@ -9042,7 +9094,7 @@ mod rep_helper_tests {
         state.rip = 0x1234;
         let params = size | if movs { 0x10 } else { 0 };
         // SAFETY: the context points at a live RunEnv and both state and engine outlive the call.
-        let status = unsafe { rep_run(&mut ctx, &mut state, params, 2, 0x1234) };
+        let status = unsafe { rep_run(&mut ctx, &mut state, params, 2, 0x1234, 0) };
         (status, state)
     }
 

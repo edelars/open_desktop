@@ -915,22 +915,14 @@ fn cpl3_template_exclusions_are_the_forms_with_cpl0_rules() {
         let name = name.split(|c: char| !c.is_ascii_alphanumeric()).next();
         operations.insert(name.unwrap().to_owned());
     }
+    // ADR-0023 C2b/T1: the REP string forms lost their CPL3 exclusion (the traced
+    // MOVS/STOS shapes run with iteration budgeting in the template fold).
     let expected: BTreeSet<String> = [
         "Cli",
         "Invlpg",
         "ReadControl",
         "Rdtsc",
-        // REG-PIN stage 5: REPE SCAS (a CPL0 template only).
-        "RepScas",
-        // REPNE SCAS, REPNE CMPS and REP LODS templates are likewise CPL0-only.
         "PopFlags",
-        "RepneCmps",
-        "RepLods",
-        "RepneScas",
-        "RepneScasWdqAddr32",
-        "RepneScasbAddr32",
-        "RepMovs",
-        "RepStos",
         "Sti",
         "WriteControl",
     ]
@@ -967,8 +959,9 @@ fn cpl3_template_exclusions_are_the_forms_with_cpl0_rules() {
             "{}",
             hex(bytes)
         );
+        // C2b/T1: admitted at CPL3 too, with iteration budgeting in the template.
         assert!(
-            !jit::admitted(&instruction, CodeMode::User),
+            jit::admitted(&instruction, CodeMode::User),
             "{}",
             hex(bytes)
         );
@@ -1126,11 +1119,11 @@ fn check_supervisor_access(name: &str, program: &[u8], error: u64, address: u64)
         });
 }
 
-/// The REP MOVS/STOS template family at CPL3 (DF = 1 of case 5 of STOS on the general path, as at
-/// CPL0), and REP MOVSQ/STOSW from and into the supervisor page.
+/// The REP MOVS/STOS template family at CPL3 (the DF = 1 STOS variants of case 5 run in
+/// generated code too, backward chunks), and REP MOVSQ/STOSW from and into the supervisor page.
 #[test]
 fn rep_string_forms_match_the_general_step_at_cpl3() {
-    check_templates_user_both_orders(&["rep"], 6, &["rep 41", "rep 43", "rep 45", "rep 47"]);
+    check_templates_user_both_orders(&["rep"], 6, &[]);
     let at = SUPERVISOR + 0x40;
     for (name, rsi, rdi, bytes, error) in [
         (
@@ -1229,12 +1222,12 @@ fn general_path_forms_match_inside_generated_code_at_cpl3() {
     );
 }
 
-/// REPE CMPS at CPL3 (elements across a page and DF = 1 on the general path), and from the
-/// supervisor page at RSI or RDI.
+/// REPE CMPS at CPL3 (elements across a page stay on the general path; DF = 1 runs in
+/// generated code), and from the supervisor page at RSI or RDI.
 #[test]
 fn repe_cmps_matches_the_general_step_at_cpl3() {
     let slow: Vec<String> = (0..28)
-        .filter(|v| matches!(v / 4 % 7, 5 | 6))
+        .filter(|v| matches!(v / 4 % 7, 5))
         .map(|v| format!("cmps {v}"))
         .collect();
     let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
@@ -1277,6 +1270,12 @@ fn runs_to_the_final_hlt_at_cpl3(name: &str) {
 fn repne_scas_matches_the_general_step_at_cpl3() {
     check_templates_user_both_orders(&["repne_scas"], 6, &[]);
     runs_to_the_final_hlt_at_cpl3("repne_scas");
+}
+
+#[test]
+fn rep_lods_matches_the_general_step_at_cpl3() {
+    check_templates_user_both_orders(&["rep_lods"], 6, &[]);
+    runs_to_the_final_hlt_at_cpl3("rep_lods");
 }
 
 #[test]
@@ -1931,9 +1930,9 @@ fn cpl3_self_modifying_code_matches_the_general_step() {
             );
         }
     }
-    // rep stosb (the budgeted CPL3 path) and rep stosw (a template) over translated CPL3 code.
+    // rep stosb (C2b: budgeted template) and rep stosw over translated CPL3 code.
     for (store, count, template) in [
-        (&[0xF3, 0xAA][..], 16, false),
+        (&[0xF3, 0xAA][..], 16, true),
         (&[0xF3, 0x66, 0xAB], 8, true),
     ] {
         let mut asm = Asm::new(CODE);

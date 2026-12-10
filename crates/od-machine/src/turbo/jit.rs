@@ -4474,29 +4474,11 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
     let plan = match mode {
         CodeMode::Supervisor => plan(insn),
         CodeMode::User => plan(insn).filter(|_| {
-            (od_isa::cpl3_class(&insn.operation) == od_isa::Cpl3Class::Neutral
+            od_isa::cpl3_class(&insn.operation) == od_isa::Cpl3Class::Neutral
                 // TURBO_GEEKBENCH T8: SYSCALL is `CplSpecific` (its executor carries the CPL
                 // rules the helper runs through the same transition); the FXSAVE/XSAVE family
                 // is Neutral and already in. Every other non-Neutral form stays out.
-                || matches!(insn.operation, Operation::Syscall))
-                && !od_isa::execute::cpl3_rep_string_form(insn)
-                // REG-PIN stage 5: REPE SCAS is a CPL0 template only. Outside the CPL0 profile
-                // set the general step keeps an entry gate on it (RFLAGS exactly PF|ZF with the
-                // six defined, `execute.rs`), which the helper does not model: at CPL3 the
-                // instruction stays the general step's, as every other REP string of a set
-                // without `F3 48 A5`/`F3 AB` (the CPL3 template exclusions). REPNE SCAS,
-                // REPNE CMPS and REP LODS templates are likewise CPL0-only here (the CPL3
-                // budgeted REP path owns them; `cpl3_rep_string_form` covers only the F3
-                // MOVS/STOS shapes).
-                && !matches!(
-                    insn.operation,
-                    Operation::RepScas { .. }
-                        | Operation::RepneScas { .. }
-                        | Operation::RepneScasbAddr32
-                        | Operation::RepneScasWdqAddr32 { .. }
-                        | Operation::RepLods { .. }
-                        | Operation::RepneCmps { .. }
-                )
+                || matches!(insn.operation, Operation::Syscall)
         }),
         CodeMode::UserNoCode => None,
         CodeMode::Compatibility32 => match insn.operation {
@@ -14139,15 +14121,29 @@ impl<'e> Ctx<'e> {
                 );
                 asm.mov_imm64(3, u64::from(insn.length));
                 asm.mov_imm64(4, self.rip);
+                // ADR-0023 C2b/T1: a traced CPL3 REP MOVS/STOS form charges one budget
+                // unit per iteration — the helper gets the units left in the run at this
+                // instruction (x20 after the block charge, plus this instruction and the
+                // block tail) and reports what it consumed in `ctx.rep_consumed`, folded
+                // into x20 on the done/partial/leave paths below (1 when unaccounted).
+                if self.mode == CodeMode::User && od_isa::execute::cpl3_rep_string_form(insn) {
+                    asm.emit(a64::mov_reg(true, 5, 20));
+                    asm.emit(a64::add_imm(true, 5, 5, (self.len - self.k) as u32, false));
+                } else {
+                    asm.mov_imm64(5, 0);
+                }
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_REP_HELPER));
                 asm.emit(a64::blr(16));
                 emit_pins(asm, self.gpr, true);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
                 asm.emit(a64::msr_nzcv(16));
-                asm.cbz_to(true, 0, done);
-                asm.tbnz_to(0, 1, partial);
+                let done_adj = asm.label();
+                let partial_adj = asm.label();
+                asm.cbz_to(true, 0, done_adj);
+                asm.tbnz_to(0, 1, partial_adj);
                 let leave = asm.label();
-                asm.tbnz_to(0, 2, leave);
+                let leave_adj = asm.label();
+                asm.tbnz_to(0, 2, leave_adj);
                 asm.b_to(exit);
                 self.leaves.push((
                     leave,
@@ -14156,6 +14152,37 @@ impl<'e> Ctx<'e> {
                     self.defined,
                     xmm_home_mask(&self.home_dirty),
                 ));
+                // A budgeted form that completed exactly at the run's budget end must not
+                // fall through into the block tail: leave at the next RIP instead (the
+                // leave add-back then yields the true remaining budget, 0).
+                let budget_leave = asm.label();
+                self.leaves.push((
+                    budget_leave,
+                    self.next_rip,
+                    self.k,
+                    self.defined,
+                    xmm_home_mask(&self.home_dirty),
+                ));
+                // Retired: the block already charged this instruction 1; fold the rest.
+                let asm = &mut self.asm;
+                asm.bind(done_adj);
+                asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_REP_CONSUMED));
+                asm.emit(a64::sub_reg(true, 20, 20, T0, LSL, 0));
+                asm.emit(a64::add_imm(true, 20, 20, 1, false));
+                asm.tbnz_to(20, 63, budget_leave);
+                asm.b_to(done);
+                // Partial: the partial boundary credits this instruction and the tail
+                // back, so fold the whole consumed count here.
+                asm.bind(partial_adj);
+                asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_REP_CONSUMED));
+                asm.emit(a64::sub_reg(true, 20, 20, T0, LSL, 0));
+                asm.b_to(partial);
+                asm.bind(leave_adj);
+                asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_REP_CONSUMED));
+                asm.emit(a64::sub_reg(true, 20, 20, T0, LSL, 0));
+                asm.emit(a64::add_imm(true, 20, 20, 1, false));
+                asm.tbnz_to(20, 63, budget_leave);
+                asm.b_to(leave);
                 self.asm.bind(done);
                 true
             }
