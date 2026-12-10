@@ -40059,7 +40059,16 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::SseFpMisc { .. }
                                 | Operation::SseCvtFromInt { .. }
                                 | Operation::SseCvtToInt { .. }
-                        ) && !general_fp_closed(operation))
+                        ) && !general_fp_closed(operation)
+                        // TURBO_AVX A2: the VEX FP forms run in the bare profile too.
+                        || matches!(
+                            operation,
+                            Operation::VexFpArith { .. }
+                                | Operation::VexFpMisc { .. }
+                                | Operation::VexMove128 { .. }
+                                | Operation::VexMoveScalar { .. }
+                                | Operation::VexLogicPermute { .. }
+                        ))
                         && cr0_profile == Some(Cr0Profile::FpInitLong64V1)
                         && cr4_profile == Some(Cr4Profile::FpInitLong64V1)
                 }
@@ -50909,6 +50918,12 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::Compat32(_) => false,
         // A far JMP at CPL3 of the set in 64-bit mode (`compatibility32::far_jump_step`); in
         // compatibility mode `pre_step` runs it.
+        // TURBO_AVX A2: VEX FP forms run on the local SSE state like their legacy twins.
+        Operation::VexFpArith { .. }
+        | Operation::VexFpMisc { .. }
+        | Operation::VexMove128 { .. }
+        | Operation::VexMoveScalar { .. }
+        | Operation::VexLogicPermute { .. } => state.sse.is_some(),
         Operation::FarJump(_) => {
             control_policy.is_some()
                 && context.privilege == PrivilegeLevel::Ring3
@@ -51169,6 +51184,75 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
         }
         return Ok(outcome);
+    }
+    // TURBO_AVX A2: VEX FP forms (RFLAGS untouched: no COMI in the VEX misc set yet).
+    if let Operation::VexFpArith {
+        kind,
+        shape,
+        bits,
+        destination,
+        src1,
+        source,
+    } = instruction.operation
+    {
+        return step_vex_fp(
+            state,
+            memory,
+            context,
+            (FpForm::Arith(kind), shape, bits, destination, src1, source),
+            instruction.opcode.byte,
+            next_rip,
+        );
+    }
+    if let Operation::VexFpMisc {
+        kind,
+        shape,
+        bits,
+        destination,
+        src1,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_fp(
+            state,
+            memory,
+            context,
+            (
+                FpForm::Misc(kind, immediate),
+                shape,
+                bits,
+                destination,
+                src1,
+                source,
+            ),
+            instruction.opcode.byte,
+            next_rip,
+        );
+    }
+    // TURBO_AVX A3: VEX moves and logic/permute forms.
+    if matches!(
+        instruction.operation,
+        Operation::VexMove128 { .. } | Operation::VexMoveScalar { .. }
+    ) {
+        return step_vex_move(state, memory, context, instruction.operation, next_rip);
+    }
+    if let Operation::VexLogicPermute {
+        kind,
+        bits,
+        destination,
+        src1,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_logic_perm(
+            state,
+            memory,
+            context,
+            (kind, bits, destination, src1, source, immediate),
+            next_rip,
+        );
     }
     // S2-38 (logic and permute remainder): the bitwise, shuffle and unpack forms and MOVMSKPS/MOVMSKPD commit here.
     if let Operation::SseLogicPermute {
@@ -65572,6 +65656,14 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::PshuflwRegister { .. } | Operation::PinsrwMemory { .. } => {
             unreachable!("CPL3 XMM operations commit before general dispatch")
         }
+        // TURBO_AVX A2: handled by the VEX step before this dispatch.
+        Operation::VexFpArith { .. }
+        | Operation::VexFpMisc { .. }
+        | Operation::VexMove128 { .. }
+        | Operation::VexMoveScalar { .. }
+        | Operation::VexLogicPermute { .. } => {
+            unreachable!("VEX operations commit in the VEX steps")
+        }
     }
     *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
     state.rip = next_rip;
@@ -72629,6 +72721,318 @@ fn sse_fp_misc_from_narrow(operation: Operation, double: bool) -> Option<Operati
 /// The alignment-check exception `#AC` of the scalar forms (Table 2-20): an unaligned scalar operand at CPL3
 /// with RFLAGS.AC = 1 (and CR0.AM = 1, or CR0 not carried) is #AC(0) (ADR-0023 C1, decision 4), as in the
 /// S2-34 moves. RFLAGS is neither read nor written; RIP advances only on success.
+/// TURBO_AVX A2: a VEX-encoded FP form. Gates: the VEX #UD rule first (CR4.OSXSAVE = 0
+/// is #UD regardless of CR0.EM/TS, SDM Vol.2A VEX-encoded instructions), then the
+/// legacy SSE gates. The operation itself reuses the legacy kernels per 128-bit lane:
+/// src1 is the first operand, the source (register lane or memory) the second; a
+/// 256-bit form runs both lanes (memory operand 32 bytes, aligned for packed), a
+/// 128-bit form zeroes bits 255:128 of the destination. Scalar forms write element 0
+/// of the low lane and zero 255:32 (VEX scalar rule). Returns the legacy outcome
+/// flags/fault exactly (MXCSR committed by the kernels' caller here).
+fn step_vex_fp(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (form, shape, bits, destination, src1, source): (
+        FpForm,
+        SseFpShape,
+        u32,
+        u8,
+        u8,
+        Sse3Source,
+    ),
+    opcode: u8,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    const CR4_OSXMMEXCPT: u64 = 1 << 10;
+    let fault = |vector| {
+        Ok(StepOutcome::Fault(ArchitecturalFault {
+            vector,
+            error_code: None,
+            linear_address: None,
+        }))
+    };
+    if state.cr4.is_some_and(|cr4| cr4 & CR4_OSXSAVE == 0) {
+        return fault(6);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let mxcsr = state
+        .sse
+        .as_ref()
+        .expect("VEX FP state was prevalidated")
+        .mxcsr;
+    let reads_mxcsr = !matches!(
+        form,
+        FpForm::Misc(SseFpMiscKind::Rcp | SseFpMiscKind::Rsqrt, _)
+    );
+    if reads_mxcsr && mxcsr & crate::sse_fp::MXCSR_RESERVED != 0 {
+        return Ok(StepOutcome::Unsupported { opcode });
+    }
+    if matches!(form, FpForm::Misc(SseFpMiscKind::Cmp, immediate) if immediate > 7) {
+        return Ok(StepOutcome::Unsupported { opcode });
+    }
+    let wide = bits == 256;
+    // Load the second operand per lane. Register: lane slices of the source register.
+    // Memory: read_sse_fp_memory with the lane access (packed: 16B aligned per lane
+    // for 128, 32B aligned total for 256 — modeled as two aligned 16B reads would
+    // split at the page boundary differently; for A2 the 256-bit memory operand is
+    // read as one 32-byte access when wide, which read_sse_fp_memory cannot do
+    // (it caps at the 16-byte vector). So: wide memory reads two 16-byte halves
+    // through the same helper at addr and addr+16.)
+    let lane_count = if wide && shape.is_packed() { 2 } else { 1 };
+    let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    match source {
+        Sse3Source::Register(index) => {
+            let sse = state.sse.as_ref().expect("checked above");
+            raw_lanes.push(sse.xmm[usize::from(index)]);
+            if lane_count == 2 {
+                raw_lanes.push(sse.ymm_hi[usize::from(index)]);
+            }
+        }
+        Sse3Source::Memory(operand) => {
+            for lane in 0..lane_count {
+                let access = match form {
+                    FpForm::Misc(kind, _) => kind.source_access(shape),
+                    FpForm::Arith(_) => (shape.memory_bytes(), shape.is_packed()),
+                };
+                let mut op = operand;
+                if lane == 1 {
+                    op.displacement = op.displacement.wrapping_add(16);
+                }
+                match read_sse_fp_memory(state, memory, context, op, access, next_rip) {
+                    Ok(raw) => raw_lanes.push(raw),
+                    Err(done) => return done,
+                }
+            }
+        }
+    }
+    let (first_low, first_high) = {
+        let sse = state.sse.as_ref().expect("checked above");
+        (
+            sse.xmm[usize::from(src1)],
+            sse.ymm_hi[usize::from(src1)],
+        )
+    };
+    let mut flags_acc = 0u32;
+    let mut fault_acc = false;
+    let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    for lane in 0..lane_count {
+        let first = if lane == 0 { first_low } else { first_high };
+        let raw = raw_lanes[lane];
+        let outcome = match form {
+            FpForm::Arith(kind) => crate::sse_fp::arith(kind, shape, first, raw, mxcsr),
+            FpForm::Misc(kind, immediate) => crate::sse_fp::misc(
+                kind,
+                shape,
+                first,
+                raw,
+                immediate,
+                mxcsr & !crate::sse_fp::MXCSR_RESERVED,
+            ),
+        };
+        flags_acc |= outcome.flags;
+        fault_acc |= outcome.fault;
+        results.push(outcome.result);
+    }
+    if fault_acc {
+        let Some(cr4) = state.cr4 else {
+            return Ok(StepOutcome::Unsupported { opcode });
+        };
+        state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags_acc;
+        return fault(if cr4 & CR4_OSXMMEXCPT != 0 { 19 } else { 6 });
+    }
+    let sse = state.sse.as_mut().expect("checked above");
+    sse.mxcsr = mxcsr | flags_acc;
+    let d = usize::from(destination);
+    if lane_count == 2 {
+        sse.xmm[d] = results[0];
+        sse.ymm_hi[d] = results[1];
+    } else {
+        sse.xmm[d] = results[0];
+        // VEX.128 zeroing; for scalar forms results[0] already carries the kept
+        // upper bits of the low lane from the legacy kernel (first operand = src1),
+        // and bits 255:128 are zeroed by the VEX rule.
+        sse.ymm_hi[d] = [0; 16];
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// TURBO_AVX A3: the VEX OSXSAVE gate (shared by the VEX steps): CR4.OSXSAVE = 0 is
+/// #UD before the legacy SSE gates. Returns `Some(fault)` to stop.
+fn vex_osxsave_gate(state: &LongModeState) -> Option<StepOutcome> {
+    if state.cr4.is_some_and(|cr4| cr4 & (1 << 18) == 0) {
+        return Some(StepOutcome::Fault(ArchitecturalFault {
+            vector: 6,
+            error_code: None,
+            linear_address: None,
+        }));
+    }
+    None
+}
+
+/// TURBO_AVX A3: a VEX logic/permute form, per 128-bit lane through
+/// `logic_permute_result` (the legacy kernel): 256-bit forms run both lanes
+/// independently (UNPCK/SHUF semantics are lane-local in AVX), 128-bit forms zero
+/// bits 255:128 of the destination.
+fn step_vex_logic_perm(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, bits, destination, src1, source, immediate): (
+        SseLogicPermuteKind,
+        u32,
+        u8,
+        u8,
+        Sse3Source,
+        u8,
+    ),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let wide = bits == 256;
+    let lane_count = if wide { 2 } else { 1 };
+    let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    match source {
+        Sse3Source::Register(index) => {
+            let sse = state.sse.as_ref().expect("VEX logic state was prevalidated");
+            raw_lanes.push(sse.xmm[usize::from(index)]);
+            if lane_count == 2 {
+                raw_lanes.push(sse.ymm_hi[usize::from(index)]);
+            }
+        }
+        Sse3Source::Memory(operand) => {
+            for lane in 0..lane_count {
+                let mut op = operand;
+                if lane == 1 {
+                    op.displacement = op.displacement.wrapping_add(16);
+                }
+                match read_sse_fp_memory(state, memory, context, op, (16, true), next_rip) {
+                    Ok(raw) => raw_lanes.push(raw),
+                    Err(done) => return done,
+                }
+            }
+        }
+    }
+    let (low1, high1) = {
+        let sse = state.sse.as_ref().expect("checked above");
+        (sse.xmm[usize::from(src1)], sse.ymm_hi[usize::from(src1)])
+    };
+    let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    for lane in 0..lane_count {
+        let first = if lane == 0 { low1 } else { high1 };
+        results.push(logic_permute_result(kind, first, raw_lanes[lane], immediate));
+    }
+    let sse = state.sse.as_mut().expect("checked above");
+    let d = usize::from(destination);
+    sse.xmm[d] = results[0];
+    if lane_count == 2 {
+        sse.ymm_hi[d] = results[1];
+    } else {
+        sse.ymm_hi[d] = [0; 16];
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// TURBO_AVX A3: VEX packed moves and the scalar merge move.
+/// Loads read `bits` from memory (aligned forms fault #GP(0) when misaligned to
+/// 16/32); stores write `bits`. The scalar merge takes element 0 from `source`,
+/// the rest of the low lane from `src1`, and zeroes bits 255:32... precisely:
+/// bits 255:128 zeroed, low lane = src1 with element 0 replaced.
+fn step_vex_move(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    operation: Operation,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use long_decode::Operation as Op;
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    match operation {
+        Op::VexMoveScalar {
+            double,
+            destination,
+            src1,
+            source,
+        } => {
+            let mut merged = {
+                let sse = state.sse.as_ref().expect("VEX move state was prevalidated");
+                let mut m = sse.xmm[usize::from(src1)];
+                let n = if double { 8 } else { 4 };
+                m[..n].copy_from_slice(&sse.xmm[usize::from(source)][..n]);
+                m
+            };
+            let sse = state.sse.as_mut().expect("checked above");
+            let d = usize::from(destination);
+            sse.xmm[d] = merged;
+            let _ = &mut merged;
+            sse.ymm_hi[d] = [0; 16];
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        Op::VexMove128 {
+            bits,
+            store,
+            aligned,
+            xmm,
+            mem,
+        } => {
+            let bytes = (bits / 8) as u64;
+            let align = if bits == 256 { 32 } else { 16 };
+            let address = match mem.linear_address_48(state, next_rip) {
+                Ok(a) => a,
+                Err(fault) => return Ok(StepOutcome::Fault(fault)),
+            };
+            if aligned && address % align != 0 {
+                return fault_general_protection();
+            }
+            if let Err(error) = mem.access_range_address_48(state, next_rip, bytes as usize) {
+                return report_memory_error(error);
+            }
+            let sse = state.sse.as_mut().expect("checked above");
+            let d = usize::from(xmm);
+            if store {
+                let mut buf = vec![0u8; bytes as usize];
+                buf[..16].copy_from_slice(&sse.xmm[d]);
+                if bits == 256 {
+                    buf[16..].copy_from_slice(&sse.ymm_hi[d]);
+                }
+                if let Err(error) = memory.write(address, context, &buf) {
+                    return report_memory_error(error);
+                }
+            } else {
+                let mut buf = vec![0u8; bytes as usize];
+                if let Err(error) = memory.read(address, context, &mut buf) {
+                    return report_memory_error(error);
+                }
+                sse.xmm[d].copy_from_slice(&buf[..16]);
+                if bits == 256 {
+                    sse.ymm_hi[d].copy_from_slice(&buf[16..]);
+                } else {
+                    sse.ymm_hi[d] = [0; 16];
+                }
+            }
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        _ => unreachable!("step_vex_move takes VexMove128/VexMoveScalar"),
+    }
+}
+
 fn step_sse_fp_arith(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
@@ -73537,6 +73941,24 @@ fn step_sse_logic_permute(
         .as_ref()
         .expect("SSE logic and permute state was prevalidated")
         .xmm[usize::from(destination)];
+    let result = logic_permute_result(kind, first, raw, immediate);
+    state
+        .sse
+        .as_mut()
+        .expect("SSE logic and permute state was prevalidated")
+        .xmm[usize::from(destination)] = result;
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// TURBO_AVX A3: the lane kernel of `step_sse_logic_permute`, pure (shared with the
+/// VEX step, which runs it per lane).
+fn logic_permute_result(
+    kind: SseLogicPermuteKind,
+    first: [u8; 16],
+    raw: [u8; 16],
+    immediate: u8,
+) -> [u8; 16] {
     let dword = |bytes: &[u8; 16], lane: usize| -> [u8; 4] {
         bytes[lane * 4..lane * 4 + 4]
             .try_into()
@@ -73585,13 +74007,7 @@ fn step_sse_logic_permute(
             result[8..].copy_from_slice(&qword(&raw, lane));
         }
     }
-    state
-        .sse
-        .as_mut()
-        .expect("SSE logic and permute state was prevalidated")
-        .xmm[usize::from(destination)] = result;
-    state.rip = next_rip;
-    Ok(StepOutcome::Advanced)
+    result
 }
 
 /// S2-38 (logic and permute remainder): MOVMSKPS and MOVMSKPD (register form) on the local SSE state (Intel SDM

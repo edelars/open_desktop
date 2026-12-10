@@ -3694,5 +3694,5 @@ fn the_code_segment_decision_agrees_with_the_accesses_every_decodable_form_makes
         "forms that reached no memory: reads {inconclusive_reads:?}, writes {inconclusive_writes:?}"
     );
     // The size of the checked set is pinned: a decoder that stops decoding a form must be noticed.
-    assert_eq!((reads, writes), (464, 298));
+    assert_eq!((reads, writes), (468, 298));
 }

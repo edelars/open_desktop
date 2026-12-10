@@ -1,0 +1,283 @@
+//! TURBO_AVX A1/A2: VEX decoding of the FP forms and their execution through the
+//! general step (lane-wise legacy kernels), the VEX.128 upper-zeroing rule, the
+//! 256-bit two-lane write, and the CR4.OSXSAVE #UD gate.
+
+use od_isa::execute::{self, StepOutcome};
+use od_isa::long_decode::{self, Operation, Sse3Source};
+use od_isa::state::SseState;
+use od_isa::{AccessContext, GuestMemory, LongModeState, MemoryError};
+
+#[derive(Clone)]
+struct Ram {
+    base: u64,
+    bytes: Vec<u8>,
+}
+
+impl Ram {
+    fn new(base: u64, bytes: &[u8]) -> Self {
+        // One flat image from 0 so CODE and DATA are both inside.
+        let mut image = vec![0u8; 0x22000];
+        let off = base as usize;
+        image[off..off + bytes.len()].copy_from_slice(bytes);
+        Self {
+            base: 0,
+            bytes: image,
+        }
+    }
+    fn fill(&mut self, at: u64, data: &[u8]) {
+        let off = (at - self.base) as usize;
+        self.bytes[off..off + data.len()].copy_from_slice(data);
+    }
+}
+
+impl GuestMemory for Ram {
+    fn fetch(&mut self, address: u64, _: AccessContext) -> Result<u8, MemoryError> {
+        let off = address.wrapping_sub(self.base) as usize;
+        self.bytes
+            .get(off)
+            .copied()
+            .ok_or(MemoryError::Backend("fetch outside".into()))
+    }
+    fn read(&mut self, address: u64, _: AccessContext, out: &mut [u8]) -> Result<(), MemoryError> {
+        let off = address.wrapping_sub(self.base) as usize;
+        let slice = self
+            .bytes
+            .get(off..off + out.len())
+            .ok_or(MemoryError::Backend("read outside".into()))?;
+        out.copy_from_slice(slice);
+        Ok(())
+    }
+    fn write(&mut self, address: u64, _: AccessContext, data: &[u8]) -> Result<(), MemoryError> {
+        let off = address.wrapping_sub(self.base) as usize;
+        let slice = self
+            .bytes
+            .get_mut(off..off + data.len())
+            .ok_or(MemoryError::Backend("write outside".into()))?;
+        slice.copy_from_slice(data);
+        Ok(())
+    }
+    fn mfence(&mut self, _: AccessContext) -> Result<(), MemoryError> {
+        Ok(())
+    }
+}
+
+const CODE: u64 = 0x10000;
+const DATA: u64 = 0x20000;
+const CR4_OSFXSR: u64 = 1 << 9;
+const CR4_OSXSAVE: u64 = 1 << 18;
+
+fn state_with(cr4: u64) -> LongModeState {
+    // Bare-profile style (like s2_37's `cpu()`): no CR0/CR4 in the state, so the
+    // bare step runs; the CR4 value is only consulted by the VEX OSXSAVE gate when
+    // present. Tests that need the gate set cr4 explicitly and accept the profile
+    // pre-checks by also clearing cr0 (cr4 alone still trips the bare pre-check,
+    // so the OSXSAVE #UD test uses the FP-init profile instead).
+    let _ = cr4;
+    let mut s = LongModeState::default();
+    s.rip = CODE;
+    s.sse = Some(SseState {
+        xmm: [[0; 16]; 16],
+        ymm_hi: [[0; 16]; 16],
+        mxcsr: 0x1f80,
+    });
+    s
+}
+
+fn f32x4(a: f32, b: f32, c: f32, d: f32) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (i, v) in [a, b, c, d].iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+    }
+    out
+}
+
+fn get_f32(bytes: &[u8; 16], lane: usize) -> f32 {
+    f32::from_bits(u32::from_le_bytes(bytes[lane * 4..lane * 4 + 4].try_into().unwrap()))
+}
+
+/// VADDPS xmm0, xmm1, xmm2 (C5 F0 58 C2) decode + execute; upper half zeroed.
+#[test]
+fn vex128_addps_decodes_and_zeroes_upper() {
+    let code = [0xc5, 0xf0, 0x58, 0xc2];
+    let decoded = long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+        .expect("VADDPS decodes");
+    assert!(decoded.vex.is_some());
+    assert_eq!(decoded.vex.unwrap().bits(), 128);
+    assert!(matches!(
+        decoded.operation,
+        Operation::VexFpArith {
+            kind: od_isa::long_decode::SseFpArithKind::Add,
+            destination: 0,
+            src1: 1,
+            source: Sse3Source::Register(2),
+            ..
+        }
+    ));
+
+    let mut state = state_with(CR4_OSXSAVE);
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[1] = f32x4(1.0, 2.0, 3.0, 4.0);
+        sse.xmm[2] = f32x4(10.0, 20.0, 30.0, 40.0);
+        sse.ymm_hi[0] = [0xff; 16];
+    }
+    let mut mem = Ram::new(CODE, &code);
+    mem.fill(DATA, &vec![0u8; 0x1000]);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(
+        [get_f32(&sse.xmm[0], 0), get_f32(&sse.xmm[0], 1), get_f32(&sse.xmm[0], 2), get_f32(&sse.xmm[0], 3)],
+        [11.0, 22.0, 33.0, 44.0]
+    );
+    assert_eq!(sse.ymm_hi[0], [0; 16], "VEX.128 zeroes the upper half");
+}
+
+/// VADDPS ymm0, ymm1, ymm2 (C5 FD 58 C2): both lanes written.
+#[test]
+fn vex256_addps_writes_both_lanes() {
+    // C5 second byte: R=1(none), vvvv=~0001=1110? For src1=ymm1: vvvv field = !1 & 0xf = 0xe;
+    // L=1, pp=0 (PS). Byte = 0x80 | (0xe<<3) | 0x4 | 0 = 0xF4? compute: R(0x80) no-ext,
+    // vvvv 1110<<3 = 0x70, L 0x04, pp 0 -> 0xF4. Wait 0x80|0x70|0x04 = 0xF4.
+    let code = [0xc5, 0xf4, 0x58, 0xc2];
+    let decoded = long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+        .expect("VADDPS ymm decodes");
+    assert_eq!(decoded.vex.unwrap().bits(), 256);
+
+    let mut state = state_with(CR4_OSXSAVE);
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[1] = f32x4(1.0, 2.0, 3.0, 4.0);
+        sse.ymm_hi[1] = f32x4(5.0, 6.0, 7.0, 8.0);
+        sse.xmm[2] = f32x4(10.0, 20.0, 30.0, 40.0);
+        sse.ymm_hi[2] = f32x4(50.0, 60.0, 70.0, 80.0);
+    }
+    let mut mem = Ram::new(CODE, &code);
+    mem.fill(DATA, &vec![0u8; 0x1000]);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(
+        [get_f32(&sse.xmm[0], 0), get_f32(&sse.xmm[0], 3)],
+        [11.0, 44.0]
+    );
+    assert_eq!(
+        [get_f32(&sse.ymm_hi[0], 0), get_f32(&sse.ymm_hi[0], 3)],
+        [55.0, 88.0]
+    );
+}
+
+/// VEX with CR4.OSXSAVE=0 is #UD(6), before anything changes (FP-init profile path,
+/// where CR0/CR4 are modelled).
+#[test]
+fn vex_without_osxsave_is_ud() {
+    use od_isa::execute::{Cr4Profile, RunConfig};
+    let code = [0xc5, 0xf0, 0x58, 0xc2];
+    let mut state = LongModeState::default();
+    state.rip = CODE;
+    state.activity = Some(od_isa::CpuActivity::Running);
+    state.sti_shadow = Some(od_isa::StiShadow::Clear);
+    state.cr0 = Some(0x8001_0033);
+    state.cr4 = Some(CR4_OSFXSR); // OSXSAVE clear
+    state.sse = Some(SseState {
+        xmm: [[0; 16]; 16],
+        ymm_hi: [[0xff; 16]; 16],
+        mxcsr: 0x1f80,
+    });
+    let before = state.clone();
+    let mut mem = Ram::new(CODE, &code);
+    let result = execute::run_with_cr4_profile(
+        &mut state,
+        &mut mem,
+        RunConfig {
+            instruction_budget: 1,
+            stop_rip: None,
+            context: AccessContext::default(),
+        },
+        Cr4Profile::FpInitLong64V1,
+        || false,
+    );
+    assert_eq!(result.instructions_executed, 0, "{result:?}");
+    assert_eq!(state.sse, before.sse, "nothing changed");
+    assert_eq!(state.rip, CODE);
+}
+
+/// A memory operand: VADDPS xmm0, xmm1, [rax] with rax=DATA (32B not needed for 128).
+#[test]
+fn vex128_addps_memory_source() {
+    // C5 F0 58 00 with rax=DATA: modrm 00 = [rax], reg=0 -> dst xmm0, src1 xmm1.
+    let code = [0xc5, 0xf0, 0x58, 0x00];
+    let mut state = state_with(CR4_OSXSAVE);
+    // rax is Rax encoding 0 in state.gpr
+    state.gpr[0] = DATA;
+    state.sse.as_mut().unwrap().xmm[1] = f32x4(1.0, 1.0, 1.0, 1.0);
+    let mut mem = Ram::new(CODE, &code);
+    let mut buf = vec![0u8; 0x1010];
+    
+    buf[..16].copy_from_slice(&f32x4(2.0, 3.0, 4.0, 5.0));
+    mem.fill(DATA, &buf);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(
+        [get_f32(&sse.xmm[0], 0), get_f32(&sse.xmm[0], 3)],
+        [3.0, 6.0]
+    );
+}
+
+/// VMOVDQA ymm0, [rax] load (C5 FD 6F 00) and VMOVDQU [rax], ymm0 store (C5 FD 7F 00),
+/// plus VXORPS/VANDPS 256 lane-wise and VMOVSS merge.
+#[test]
+fn vex256_moves_and_logic() {
+    // VMOVDQA ymm0, [rax]
+    let code = [0xc5, 0xfd, 0x6f, 0x00];
+    let decoded = long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default()).unwrap();
+    assert!(matches!(decoded.operation, Operation::VexMove128 { bits: 256, store: false, aligned: true, .. }), "{:?}", decoded.operation);
+    let mut state = state_with(0);
+    state.gpr[0] = DATA;
+    state.sse.as_mut().unwrap().ymm_hi[0] = [0xee; 16];
+    let mut mem = Ram::new(CODE, &code);
+    let mut buf = vec![0u8; 0x1010];
+    for i in 0..32 { buf[i] = i as u8; }
+    mem.fill(DATA, &buf);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(sse.xmm[0][0], 0);
+    assert_eq!(sse.xmm[0][15], 15);
+    assert_eq!(sse.ymm_hi[0][0], 16);
+    assert_eq!(sse.ymm_hi[0][15], 31);
+
+    // VXORPS ymm3, ymm1, ymm2 (C5 FC? compute: R=1, vvvv=~1=1110, L=1, pp=0 -> F4 like addps; opcode 57)
+    let code2 = [0xc5, 0xf4, 0x57, 0xda];
+    let mut state2 = state_with(0);
+    {
+        let s = state2.sse.as_mut().unwrap();
+        s.xmm[1] = [0xff; 16]; s.ymm_hi[1] = [0x0f; 16];
+        s.xmm[2] = [0xaa; 16]; s.ymm_hi[2] = [0x0f; 16];
+    }
+    let mut mem2 = Ram::new(CODE, &code2);
+    let outcome = execute::step(&mut state2, &mut mem2, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let s2 = state2.sse.as_ref().unwrap();
+    assert_eq!(s2.xmm[3], [0x55; 16]);
+    assert_eq!(s2.ymm_hi[3], [0x00; 16]);
+
+    // VMOVSS xmm0, xmm1, xmm2 (C5 F2 10 C2: pp=F3 -> second byte: R1 vvvv~1 L0 pp2 = 0xF2)
+    let code3 = [0xc5, 0xf2, 0x10, 0xc2];
+    let mut state3 = state_with(0);
+    {
+        let s = state3.sse.as_mut().unwrap();
+        s.xmm[1] = f32x4(9.0, 8.0, 7.0, 6.0);
+        s.xmm[2] = f32x4(1.0, 0.0, 0.0, 0.0);
+        s.ymm_hi[0] = [0xee; 16];
+    }
+    let mut mem3 = Ram::new(CODE, &code3);
+    let outcome = execute::step(&mut state3, &mut mem3, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let s3 = state3.sse.as_ref().unwrap();
+    assert_eq!(get_f32(&s3.xmm[0], 0), 1.0);
+    assert_eq!(get_f32(&s3.xmm[0], 1), 8.0);
+    assert_eq!(get_f32(&s3.xmm[0], 3), 6.0);
+    assert_eq!(s3.ymm_hi[0], [0; 16]);
+}

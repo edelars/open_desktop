@@ -1321,6 +1321,55 @@ pub struct Opcode {
     pub byte: u8,
 }
 
+/// TURBO_AVX A1: the VEX prefix fields of a VEX-encoded instruction (2-byte `C5` or
+/// 3-byte `C4` form). `src1` is the first source register (the inverted `vvvv` field);
+/// `re`/`x`/`b` are the *inverted* R/X/B extension bits as stored (true = no extension).
+/// Legacy encodings carry `None` in the instruction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+pub struct Vex {
+    /// VEX.R inverted: true when the destination register needs no extension.
+    pub re: bool,
+    /// VEX.X inverted (index extension).
+    pub x: bool,
+    /// VEX.B inverted (base/rm extension).
+    pub b: bool,
+    pub w: bool,
+    /// m-mmmm map: 1 = 0F, 2 = 0F38, 3 = 0F3A.
+    pub map: u8,
+    /// Vector length: false = 128, true = 256.
+    pub l: bool,
+    /// pp: 0 none, 1 = 66, 2 = F3, 3 = F2 (note: VEX.pp encoding differs from legacy order).
+    pub pp: u8,
+    /// The first source register (vvvv inverted).
+    pub src1: u8,
+}
+
+impl Vex {
+    /// Vector length in bits (128 or 256).
+    pub fn bits(&self) -> u32 {
+        if self.l { 256 } else { 128 }
+    }
+    /// The legacy prefixes this VEX form expresses (for operand decoding): pp selects
+    /// group1/66 (VEX pp: 0 none, 1 66, 2 F3, 3 F2 — SDM Table 2-5), and REX bits are
+    /// reconstructed from the inverted fields.
+    pub fn legacy_prefixes(&self) -> Prefixes {
+        Prefixes {
+            group1: match self.pp {
+                2 => Some(0xf3),
+                3 => Some(0xf2),
+                _ => None,
+            },
+            segment: None,
+            operand_override: self.pp == 1,
+            address_override: false,
+            rex: Some(
+                0x40 | (u8::from(self.w) << 3) | (u8::from(!self.re) << 2)
+                    | (u8::from(!self.x) << 1) | u8::from(!self.b),
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Prefixes {
     pub group1: Option<u8>,
@@ -3339,6 +3388,60 @@ pub enum Operation {
         destination: u8,
         source: Sse3Source,
     },
+    /// TURBO_AVX A2: a VEX-encoded FP arithmetic form (`VADDPS` and the like): the
+    /// legacy operation with an explicit first source (`src1` = VEX.vvvv) and vector
+    /// length `bits` (128 zeroes bits 255:128 of the destination; 256 writes both
+    /// halves). Executed through the VEX step in `execute`.
+    VexFpArith {
+        kind: SseFpArithKind,
+        shape: SseFpShape,
+        bits: u32,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
+    },
+    /// TURBO_AVX A2: a VEX-encoded FP misc form (compares-to-mask and the packed/scalar
+    /// conversions of S2/S2b): like [`Operation::SseFpMisc`] with `src1`/`bits`.
+    VexFpMisc {
+        kind: SseFpMiscKind,
+        shape: SseFpShape,
+        bits: u32,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
+        immediate: u8,
+    },
+    /// TURBO_AVX A3: a VEX-encoded packed move (VMOVAPS/VMOVUPS/VMOVAPD/VMOVUPD/
+    /// VMOVDQA/VMOVDQU, load or store; `aligned` faults #GP(0) on misalignment).
+    /// A load zeroes the top half at 128 bits; a store writes only `bits`.
+    VexMove128 {
+        bits: u32,
+        store: bool,
+        aligned: bool,
+        xmm: u8,
+        mem: MemoryOperand,
+    },
+    /// TURBO_AVX A3: scalar move with merge (VMOVSS/VMOVSD, register form):
+    /// element 0 of `source` into element 0 of `src1`, bits above element 0 from
+    /// `src1`; the top 128..256 are zeroed (128 form) — the 256 form of MOVSS does
+    /// not exist (L=1 is #UD, refused by the decoder).
+    VexMoveScalar {
+        double: bool,
+        destination: u8,
+        src1: u8,
+        source: u8,
+    },
+    /// TURBO_AVX A3: a VEX-encoded logic/permute form (`VANDPS` and the like, plus
+    /// SHUFPS/UNPCK*): per-lane through `logic_permute_result`; 128-bit forms zero
+    /// the destination's upper half.
+    VexLogicPermute {
+        kind: SseLogicPermuteKind,
+        bits: u32,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
+        immediate: u8,
+    },
     /// S2-38 (general SSE floating-point core): `CMPPS/CMPPD/CMPSS/CMPSD` (`0F C2 /r ib`), `COMISS/COMISD`
     /// (`0F 2F`), `UCOMISS/UCOMISD` (`0F 2E`), `CVTDQ2PS` (`0F 5B`), `CVTPS2DQ` (`66 0F 5B`) and `CVTTPS2DQ`
     /// (`F3 0F 5B`) with an XMM or any memory source. `shape` is the operand shape the prefix selects (the
@@ -4525,6 +4628,8 @@ pub struct Instruction {
     pub length: u8,
     pub opcode: Opcode,
     pub prefixes: Prefixes,
+    /// TURBO_AVX A1: the VEX prefix of a VEX-encoded instruction, `None` for legacy.
+    pub vex: Option<Vex>,
     pub operand_size: OperandSize,
     pub address_size: OperandSize,
     pub operation: Operation,
@@ -5046,6 +5151,20 @@ impl<M: GuestMemory> Fetch<'_, M> {
     }
 
     fn decode(&mut self) -> Result<Instruction, DecodeError> {
+        // TURBO_AVX A1: a leading C4/C5 byte is a VEX prefix (checked on the first
+        // fetched byte, before any legacy prefix is consumed; a legacy prefix byte
+        // before C4/C5 keeps the old refusal path). In 32-bit compatibility mode
+        // C4/C5 are LES/LDS, so this only fires in long mode. The byte is fed to the
+        // prefix loop below through `pending` (no second fetch: fetch counts and the
+        // fault order are unchanged for legacy forms).
+        let mut pending: Option<u8> = None;
+        if self.context.mode != InstructionMode::Compatibility32 {
+            let first = self.byte()?;
+            if matches!(first, 0xc4 | 0xc5) {
+                return self.decode_vex_after_first(first);
+            }
+            pending = Some(first);
+        }
         let mut prefixes = Prefixes::default();
         let mut groups = 0u8;
         let mut duplicate = false;
@@ -5055,7 +5174,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
         let mut prefix_bytes = [0u8; 15];
         let mut prefix_count = 0usize;
         let first = loop {
-            let byte = self.byte()?;
+            let byte = match pending.take() {
+                Some(b) => b,
+                None => self.byte()?,
+            };
             let previous_segment = prefixes.segment;
             let group = match byte {
                 0xf0 | 0xf2 | 0xf3 => {
@@ -5129,6 +5251,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             let size = OperandSize::Qword;
             let (dst, src) = self.mov_operands(opcode.byte, prefixes, size)?;
             return Ok(Instruction {
+                vex: None,
                 length: self.length,
                 opcode,
                 prefixes,
@@ -5175,6 +5298,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     };
                     if prefixes == bare {
                         return Ok(Instruction {
+                            vex: None,
                             length: self.length,
                             opcode,
                             prefixes,
@@ -5199,6 +5323,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
             if prefixes == Prefixes::default() {
                 return Ok(Instruction {
+                    vex: None,
                     length: self.length,
                     opcode,
                     prefixes,
@@ -5326,6 +5451,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
             if cr0_write_rdi {
                 return Ok(Instruction {
+                    vex: None,
                     length: self.length,
                     opcode,
                     prefixes,
@@ -5337,6 +5463,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             if cr4_read && !(prefixes.rex.is_none() && modrm == 0xe0) {
                 let dest = Register::from_encoding((modrm & 7) | ((rex & 1) << 3)).unwrap();
                 return Ok(Instruction {
+                    vex: None,
                     length: self.length,
                     opcode,
                     prefixes,
@@ -5348,6 +5475,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             if cr4_write && !(prefixes.rex.is_none() && modrm == 0xe0) {
                 let src = Register::from_encoding((modrm & 7) | ((rex & 1) << 3)).unwrap();
                 return Ok(Instruction {
+                    vex: None,
                     length: self.length,
                     opcode,
                     prefixes,
@@ -5359,6 +5487,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             if cr3_write && !(prefixes.rex.is_none() && modrm == 0xd8) {
                 let src = Register::from_encoding((modrm & 7) | ((rex & 1) << 3)).unwrap();
                 return Ok(Instruction {
+                    vex: None,
                     length: self.length,
                     opcode,
                     prefixes,
@@ -5370,6 +5499,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             if cr3_read && !(modrm == 0xd8 && matches!(prefixes.rex, None | Some(0x48))) {
                 let dest = Register::from_encoding((modrm & 7) | ((rex & 1) << 3)).unwrap();
                 return Ok(Instruction {
+                    vex: None,
                     length: self.length,
                     opcode,
                     prefixes,
@@ -5383,6 +5513,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 let exact_rax_form =
                     dest == Register::Rax && matches!(prefixes.rex, None | Some(0x48));
                 return Ok(Instruction {
+                    vex: None,
                     length: self.length,
                     opcode,
                     prefixes,
@@ -5396,6 +5527,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 });
             }
             return Ok(Instruction {
+                vex: None,
                 length: self.length,
                 opcode,
                 prefixes,
@@ -5434,6 +5566,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 let modrm = self.byte()?;
                 if modrm == 0xf8 {
                     return Ok(Instruction {
+                        vex: None,
                         length: self.length,
                         opcode,
                         prefixes,
@@ -5457,6 +5590,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                         unreachable!("SGDT requires the memory form")
                     };
                     return Ok(Instruction {
+                        vex: None,
                         length: self.length,
                         opcode,
                         prefixes,
@@ -5470,6 +5604,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 if reg == 7 && modrm >> 6 != 3 {
                     self.rm_operand(modrm, prefixes, OperandSize::Qword)?;
                     return Ok(Instruction {
+                        vex: None,
                         length: self.length,
                         opcode,
                         prefixes,
@@ -5487,6 +5622,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     unreachable!("LGDT/LIDT require the supported memory form")
                 };
                 return Ok(Instruction {
+                    vex: None,
                     length: self.length,
                     opcode,
                     prefixes,
@@ -5529,6 +5665,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     unreachable!("INVLPG/SGDT require the memory form")
                 };
                 return Ok(Instruction {
+                    vex: None,
                     length: self.length,
                     opcode,
                     prefixes,
@@ -5626,6 +5763,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
             self.rm_operand(modrm, prefixes, prefixes.operand_size())?;
             return Ok(Instruction {
+                vex: None,
                 length: self.length,
                 opcode,
                 prefixes,
@@ -5644,6 +5782,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         {
             if self.byte()? == 0xc8 {
                 return Ok(Instruction {
+                    vex: None,
                     length: self.length,
                     opcode,
                     prefixes,
@@ -5666,6 +5805,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         {
             if self.byte()? == 0xfa {
                 return Ok(Instruction {
+                    vex: None,
                     length: self.length,
                     opcode,
                     prefixes,
@@ -10918,6 +11058,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     };
                     let source = self.descriptor_query_source(modrm, prefixes)?;
                     return Ok(Instruction {
+                        vex: None,
                         length: self.length,
                         opcode,
                         prefixes,
@@ -11016,6 +11157,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 );
                 let source = self.descriptor_query_source(modrm, prefixes)?;
                 return Ok(Instruction {
+                    vex: None,
                     length: self.length,
                     opcode,
                     prefixes,
@@ -12018,6 +12160,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                         OperandSize::Qword,
                     );
                     return Ok(Instruction {
+                        vex: None,
                         length: self.length,
                         opcode,
                         prefixes,
@@ -12085,6 +12228,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     };
                     let bit = self.byte()?;
                     return Ok(Instruction {
+                        vex: None,
                         length: self.length,
                         opcode,
                         prefixes,
@@ -13855,6 +13999,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             return Err(self.unsupported(opcode));
         }
         Ok(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -13997,6 +14142,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         let rex = prefixes.rex.unwrap_or(0);
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -14020,6 +14166,287 @@ impl<M: GuestMemory> Fetch<'_, M> {
     /// prefix (`F2`/`F3`), CS/DS/ES/SS/FS/GS overrides, `66`, `67`, then an optional REX that must
     /// immediately precede the opcode (a legacy prefix after it drops it). `Ok(None)` for a repeated
     /// prefix of any group. Returns the prefixes, the LOCK flag and the first non-prefix byte.
+    /// TURBO_AVX A1: decode a VEX-encoded instruction (the first byte, C4 or C5, is
+    /// re-fetched here). Covers the FP arithmetic of `decode_sse_fp_arith` (ADD/SUB/MUL/
+    /// DIV/MIN/MAX/SQRT, packed and scalar) and the mask/conversion miscellany of
+    /// `decode_sse_fp_misc` (CMPxx) as [`Operation::VexFpArith`]/[`Operation::VexFpMisc`]
+    /// with `bits` from VEX.L. Refusals (`Ok(None)` → the caller maps to `Unsupported`):
+    /// EVEX (0x62 never reaches here), maps other than 0F, reserved VEX bits, scalar
+    /// forms with L=1, and every opcode outside the two tables (those instructions
+    /// stay undecoded until their slices). Legacy prefixes before C4/C5 are not
+    /// scanned: a VEX prefix must be the first byte (any legacy prefix before it is
+    /// #UD on hardware; here the peek in `decode_general` only fires at offset 0, and
+    /// a stray legacy-prefixed C4/C5 falls through to the profile decoder's refusal).
+    fn decode_vex_after_first(&mut self, first: u8) -> Result<Instruction, DecodeError> {
+        let vex = if first == 0xc5 {
+            let b = self.byte()?;
+            // C5: R=bit7 (inverted), vvvv=bits6:3 (inverted), L=bit2, pp=bits1:0. Map=0F, W=0.
+            Vex {
+                re: b & 0x80 != 0,
+                x: true,
+                b: true,
+                w: false,
+                map: 1,
+                l: b & 4 != 0,
+                pp: b & 3,
+                src1: (!(b >> 3)) & 0xf,
+            }
+        } else {
+            let b0 = self.byte()?;
+            let b1 = self.byte()?;
+            // C4: byte0: R/X/B inverted, m-mmmm; byte1: W, vvvv, L, pp.
+            if b0 & 0x1f >= 4 || b0 & 0x1f == 0 {
+                return Err(DecodeError::Unsupported {
+                    opcode: Opcode {
+                        map: OpcodeMap::Escape0f,
+                        byte: 0xc4,
+                    },
+                    length: self.length,
+                });
+            }
+            Vex {
+                re: b0 & 0x80 != 0,
+                x: b0 & 0x40 != 0,
+                b: b0 & 0x20 != 0,
+                w: b1 & 0x80 != 0,
+                map: b0 & 0x1f,
+                l: b1 & 4 != 0,
+                pp: b1 & 3,
+                src1: (!(b1 >> 3)) & 0xf,
+            }
+        };
+        let prefixes = vex.legacy_prefixes();
+        let opcode_byte = self.byte()?;
+        let opcode = Opcode {
+            map: match vex.map {
+                1 => OpcodeMap::Escape0f,
+                2 => OpcodeMap::Escape0f38,
+                _ => OpcodeMap::Escape0f3a,
+            },
+            byte: opcode_byte,
+        };
+        let unsupported = |length: u8| DecodeError::Unsupported { opcode, length };
+        if vex.map != 1 {
+            return Err(unsupported(self.length));
+        }
+        let bits = vex.bits();
+        // FP arithmetic table (mirror decode_sse_fp_arith).
+        let arith = match opcode_byte {
+            0x58 => Some(SseFpArithKind::Add),
+            0x59 => Some(SseFpArithKind::Mul),
+            0x5c => Some(SseFpArithKind::Sub),
+            0x5e => Some(SseFpArithKind::Div),
+            0x51 => Some(SseFpArithKind::Sqrt),
+            0x5d => Some(SseFpArithKind::Min),
+            0x5f => Some(SseFpArithKind::Max),
+            _ => None,
+        };
+        let misc = match opcode_byte {
+            0xc2 => Some(SseFpMiscKind::Cmp),
+            0x5b => Some(
+                match (prefixes.group1, prefixes.operand_override) {
+                    (None, false) => SseFpMiscKind::Cvtdq2ps,
+                    (None, true) => SseFpMiscKind::Cvtps2dq,
+                    (Some(0xf3), false) => SseFpMiscKind::Cvttps2dq,
+                    _ => return Err(unsupported(self.length)),
+                },
+            ),
+            0x5a => Some(
+                match (prefixes.group1, prefixes.operand_override) {
+                    (None, false) => SseFpMiscKind::Cvtps2pd,
+                    (None, true) => SseFpMiscKind::Cvtpd2ps,
+                    (Some(0xf3), false) => SseFpMiscKind::Cvtss2sd,
+                    (Some(0xf2), false) => SseFpMiscKind::Cvtsd2ss,
+                    _ => return Err(unsupported(self.length)),
+                },
+            ),
+            _ => None,
+        };
+        // TURBO_AVX A3: packed moves (0F 10/11/28/29 loads/stores, 66 0F 6F/7F movdqa/qu).
+        let move128 = match opcode_byte {
+            // F2/F3-prefixed 0F 10 is the scalar merge move (claimed below), not a packed move.
+            0x10 if prefixes.group1.is_some() => None,
+            0x10 | 0x11 => {
+                let aligned = match (prefixes.group1, prefixes.operand_override) {
+                    (None, false) | (None, true) => false,
+                    _ => return Err(unsupported(self.length)),
+                };
+                Some((opcode_byte == 0x11, aligned))
+            }
+            0x28 | 0x29 => {
+                let aligned = match (prefixes.group1, prefixes.operand_override) {
+                    (None, false) | (None, true) => true,
+                    _ => return Err(unsupported(self.length)),
+                };
+                Some((opcode_byte == 0x29, aligned))
+            }
+            0x6f | 0x7f => {
+                if !prefixes.operand_override || prefixes.group1.is_some() {
+                    return Err(unsupported(self.length));
+                }
+                Some((opcode_byte == 0x7f, true))
+            }
+            _ => None,
+        };
+        // TURBO_AVX A3: scalar move with merge (F3 0F 10/F2 0F 10 register form, L=0 only).
+        let move_scalar = match (opcode_byte, prefixes.group1, vex.l) {
+            (0x10, Some(0xf3), false) => Some(false),
+            (0x10, Some(0xf2), false) => Some(true),
+            _ => None,
+        };
+        // TURBO_AVX A3: logic/permute (AND/ANDN/OR/XOR 54-57, SHUFPS C6, UNPCK* 14/15).
+        let logic = match (opcode_byte, prefixes.operand_override) {
+            (0x54, _) => Some(SseLogicPermuteKind::And),
+            (0x55, _) => Some(SseLogicPermuteKind::Andn),
+            (0x56, _) => Some(SseLogicPermuteKind::Or),
+            (0x57, _) => Some(SseLogicPermuteKind::Xor),
+            (0xc6, false) => Some(SseLogicPermuteKind::Shufps),
+            (0xc6, true) => Some(SseLogicPermuteKind::Shufpd),
+            (0x14, false) => Some(SseLogicPermuteKind::Unpcklps),
+            (0x15, false) => Some(SseLogicPermuteKind::Unpckhps),
+            (0x14, true) => Some(SseLogicPermuteKind::Unpcklpd),
+            (0x15, true) => Some(SseLogicPermuteKind::Unpckhpd),
+            _ => None,
+        };
+        if prefixes.group1.is_some() && move128.is_none() && logic.is_none() {
+            // group1 (F2/F3) is only lawful via the arith/misc/scalar tables above.
+            if arith.is_none() && misc.is_none() && move_scalar.is_none() {
+                return Err(unsupported(self.length));
+            }
+        }
+        let shape = if let Some(kind) = arith {
+            let shape = match (prefixes.group1, prefixes.operand_override) {
+                (None, false) => SseFpShape::Packed32,
+                (None, true) => SseFpShape::Packed64,
+                (Some(0xf3), false) => SseFpShape::Scalar32,
+                (Some(0xf2), false) => SseFpShape::Scalar64,
+                _ => return Err(unsupported(self.length)),
+            };
+            if shape.is_packed() == false && bits == 256 {
+                return Err(unsupported(self.length));
+            }
+            shape
+        } else if let Some(kind) = misc {
+            let shape = match kind {
+                SseFpMiscKind::Cmp => match (prefixes.group1, prefixes.operand_override) {
+                    (None, false) => SseFpShape::Packed32,
+                    (None, true) => SseFpShape::Packed64,
+                    (Some(0xf3), false) => SseFpShape::Scalar32,
+                    (Some(0xf2), false) => SseFpShape::Scalar64,
+                    _ => return Err(unsupported(self.length)),
+                },
+                SseFpMiscKind::Cvtdq2ps | SseFpMiscKind::Cvtps2dq | SseFpMiscKind::Cvttps2dq => {
+                    SseFpShape::Packed32
+                }
+                SseFpMiscKind::Cvtps2pd => SseFpShape::Packed32,
+                SseFpMiscKind::Cvtpd2ps => SseFpShape::Packed64,
+                SseFpMiscKind::Cvtss2sd => SseFpShape::Scalar32,
+                SseFpMiscKind::Cvtsd2ss => SseFpShape::Scalar64,
+                _ => return Err(unsupported(self.length)),
+            };
+            if !shape.is_packed() && bits == 256 {
+                return Err(unsupported(self.length));
+            }
+            shape
+        } else if move128.is_some() || logic.is_some() {
+            // Packed shapes by pp: PS is the default lane width for logic kinds that
+            // are width-free, UNPCKPD/SHUFPD need 66 (already in the kind).
+            if prefixes.operand_override {
+                SseFpShape::Packed64
+            } else {
+                SseFpShape::Packed32
+            }
+        } else if move_scalar.is_some() {
+            if move_scalar.unwrap() {
+                SseFpShape::Scalar64
+            } else {
+                SseFpShape::Scalar32
+            }
+        } else {
+            return Err(unsupported(self.length));
+        };
+        let modrm = self.byte()?;
+        let rex = prefixes.rex.unwrap_or(0);
+        let source = if modrm >> 6 == 3 {
+            Sse3Source::Register((modrm & 7) | ((rex & 1) << 3))
+        } else {
+            Sse3Source::Memory(self.rm_operand(modrm, prefixes, OperandSize::Qword).and_then(|op| match op {
+                Operand::Memory(memory) => Ok(memory),
+                _ => Err(unsupported(self.length)),
+            })?)
+        };
+        let destination = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+        let src1 = vex.src1;
+        let operation = if let Some(kind) = arith {
+            Operation::VexFpArith {
+                kind,
+                shape,
+                bits,
+                destination,
+                src1,
+                source,
+            }
+        } else if let Some((store, aligned)) = move128 {
+            // Loads take the register field as destination; stores invert it.
+            Operation::VexMove128 {
+                bits,
+                store,
+                aligned,
+                xmm: destination,
+                mem: match source {
+                    Sse3Source::Memory(memory) => memory,
+                    Sse3Source::Register(_) => return Err(unsupported(self.length)),
+                },
+            }
+        } else if let Some(double) = move_scalar {
+            let source_reg = match source {
+                Sse3Source::Register(r) => r,
+                Sse3Source::Memory(_) => return Err(unsupported(self.length)),
+            };
+            Operation::VexMoveScalar {
+                double,
+                destination,
+                src1,
+                source: source_reg,
+            }
+        } else if let Some(kind) = logic {
+            let immediate = if kind.has_immediate() { self.byte()? } else { 0 };
+            Operation::VexLogicPermute {
+                kind,
+                bits,
+                destination,
+                src1,
+                source,
+                immediate,
+            }
+        } else {
+            let kind = misc.expect("misc table matched above");
+            let immediate = if kind == SseFpMiscKind::Cmp {
+                self.byte()?
+            } else {
+                0
+            };
+            Operation::VexFpMisc {
+                kind,
+                shape,
+                bits,
+                destination,
+                src1,
+                source,
+                immediate,
+            }
+        };
+        Ok(Instruction {
+            length: self.length,
+            vex: Some(vex),
+            opcode,
+            prefixes,
+            operand_size: OperandSize::Qword,
+            address_size: OperandSize::Qword,
+            operation,
+        })
+    }
+
     fn scan_slice_c_prefixes(&mut self) -> Result<Option<(Prefixes, bool, u8)>, DecodeError> {
         let mut prefixes = Prefixes::default();
         let mut seen = 0u8;
@@ -14116,6 +14543,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             Sse3Source::Memory(memory)
         };
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -14172,6 +14600,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             return Ok(None);
         };
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -14345,6 +14774,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             });
         }
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -14397,6 +14827,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             return Ok(None);
         };
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -14467,6 +14898,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         let destination = ((modrm >> 3) & 7) | ((rex & 4) << 1);
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -14519,6 +14951,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             return Ok(None);
         }
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -14591,6 +15024,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
             let immediate = self.byte()?;
             return Ok(Some(Instruction {
+                vex: None,
                 length: self.length,
                 opcode,
                 prefixes,
@@ -14697,6 +15131,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
         };
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -14766,6 +15201,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             0
         };
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -14874,6 +15310,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             _ => None,
         } {
             return Ok(Some(Instruction {
+                vex: None,
                 length: self.length,
                 opcode,
                 prefixes,
@@ -14910,6 +15347,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             (reg, operand)
         };
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -14960,6 +15398,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             if after_66 == 0x90 {
                 return Ok(Some(Instruction {
                     length: self.length,
+                    vex: None,
                     opcode: Opcode {
                         map: OpcodeMap::Primary,
                         byte: 0x90,
@@ -15010,6 +15449,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         let gpr = |encoding: u8| Register::from_encoding(encoding).expect("a four-bit encoding");
         let instruction = |length: u8, opcode: Opcode, size: OperandSize, operation| Instruction {
             length,
+            vex: None,
             opcode,
             prefixes,
             operand_size: size,
@@ -15601,6 +16041,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             },
         };
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -15677,6 +16118,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             },
         };
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -15757,6 +16199,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             dst_size,
         );
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -15846,6 +16289,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             Sse3Source::Memory(memory)
         };
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -15935,6 +16379,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             0
         };
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -16029,6 +16474,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 Sse3Source::Memory(memory)
             };
             return Ok(Some(Instruction {
+                vex: None,
                 length: self.length,
                 opcode,
                 prefixes,
@@ -16078,6 +16524,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
         };
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -16145,6 +16592,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             0
         };
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -16229,6 +16677,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
         };
         Ok(Some(Instruction {
+            vex: None,
             length: self.length,
             opcode,
             prefixes,
@@ -16929,6 +17378,15 @@ impl Operation {
             Self::Sse2Maskmov { memory, .. } => {
                 visit(memory);
             }
+            Self::VexFpArith { source, .. }
+            | Self::VexFpMisc { source, .. }
+            | Self::VexLogicPermute { source, .. } => {
+                if let Sse3Source::Memory(memory) = source {
+                    visit(memory);
+                }
+            }
+            Self::VexMove128 { mem, .. } => visit(mem),
+            Self::VexMoveScalar { .. } => {}
             Self::SseFpArith { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
                     visit(memory);
@@ -18395,8 +18853,6 @@ mod tests {
             &[0x0f, 0x57, 0x01][..],
             &[0x0f, 0x57][..],
             &[0x0f][..],
-            &[0xc5, 0xf8, 0x57, 0xc1][..],
-            &[0xc4, 0xe1, 0x78, 0x57, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x57, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -18446,7 +18902,6 @@ mod tests {
             &[0x66, 0x0f, 0x57, 0x01][..],
             &[0x66, 0x0f, 0x57][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0x57, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0x57, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -21717,7 +22172,6 @@ mod tests {
             &[0x66, 0x0f, 0x56, 0x01][..],
             &[0x66, 0x0f, 0x56][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0x56, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0x56, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -21797,7 +22251,6 @@ mod tests {
             &[0x66, 0x67, 0x0f, 0x55, 0xc1],
             &[0x66, 0x0f, 0x55],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x55, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x55, 0xc1],
         ] {
             let mut memory = Memory::new(bytes);
@@ -21874,8 +22327,6 @@ mod tests {
             &[0x0f, 0x54, 0x01][..],
             &[0x0f, 0x54][..],
             &[0x0f][..],
-            &[0xc5, 0xf8, 0x54, 0xc1][..],
-            &[0xc4, 0xe1, 0x78, 0x54, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x54, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -21962,8 +22413,6 @@ mod tests {
             &[0x0f, 0x56, 0x01][..],
             &[0x0f, 0x56][..],
             &[0x0f][..],
-            &[0xc5, 0xf8, 0x56, 0xc1][..],
-            &[0xc4, 0xe1, 0x78, 0x56, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x56, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22012,8 +22461,6 @@ mod tests {
             &[0x0f, 0x55, 0x01][..],
             &[0x0f, 0x55][..],
             &[0x0f][..],
-            &[0xc5, 0xf8, 0x55, 0xc1][..],
-            &[0xc4, 0xe1, 0x78, 0x55, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x55, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22065,8 +22512,6 @@ mod tests {
             &[0xf2, 0x45, 0x0f, 0x10][..], // truncated ModR/M
             &[0xf2, 0x0f][..],
             &[0xf2][..],
-            &[0xc5, 0xf8, 0x10, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x7b, 0x10, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0x7f, 0x08, 0x10, 0xc1][..], // EVEX
             &[0xf2, 0xa5][..], // string MOVSD is a distinct primary-map instruction
         ] {
@@ -22127,8 +22572,6 @@ mod tests {
             &[0xf3, 0x45, 0x0f, 0x10][..], // truncated ModR/M in a five-byte form
             &[0xf3, 0x0f][..],
             &[0xf3][..],
-            &[0xc5, 0xf8, 0x10, 0xc1][..],
-            &[0xc4, 0xe1, 0x7a, 0x10, 0xc1][..],
             &[0x62, 0xf1, 0x7e, 0x08, 0x10, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22288,8 +22731,6 @@ mod tests {
             &[0xf3, 0x45, 0x0f, 0x51][..], // truncated ModR/M
             &[0xf3, 0x0f][..],
             &[0xf3][..],
-            &[0xc5, 0xf8, 0x51, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x7a, 0x51, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0x7e, 0x08, 0x51, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -22314,7 +22755,6 @@ mod tests {
             &[0x40, 0xf3, 0x0f, 0x51, 0x00][..],       // reordered prefix
             &[0x66, 0xf3, 0x0f, 0x51, 0x00][..],       // extra prefix
             &[0xf3, 0x0f, 0x51][..],                   // truncated
-            &[0xc5, 0xf8, 0x51, 0x00][..],             // VEX
             &[0x62, 0xf1, 0x7e, 0x08, 0x51, 0x00][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -22357,8 +22797,6 @@ mod tests {
             &[0xf0, 0x0f, 0x51, 0xc1][..],       // lock prefix
             &[0x0f, 0x51][..],
             &[0x45, 0x0f, 0x51][..],                   // truncated ModR/M
-            &[0xc5, 0xf8, 0x51, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x78, 0x51, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0x7c, 0x08, 0x51, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -22406,7 +22844,6 @@ mod tests {
             &[0xf3, 0x66, 0x0f, 0x51, 0xc1][..],
             &[0x66, 0x0f, 0x51][..],
             &[0x66, 0x0f, 0x51, 0x01][..],
-            &[0xc5, 0xfd, 0x51, 0xc1][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x51, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22446,7 +22883,6 @@ mod tests {
             &[0x66, 0xf2, 0x0f, 0x51, 0xc1][..],
             &[0xf2, 0x0f, 0x51][..],
             &[0xf2, 0x0f, 0x51, 0x01][..],
-            &[0xc5, 0xfb, 0x51, 0xc1][..],
             &[0x62, 0xf1, 0xff, 0x08, 0x51, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22486,7 +22922,6 @@ mod tests {
             &[0xf3, 0x66, 0x0f, 0x5c, 0xc1][..],
             &[0x66, 0x0f, 0x5c][..],
             &[0x66, 0x0f, 0x5c, 0x01][..],
-            &[0xc5, 0xfd, 0x5c, 0xc1][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x5c, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22512,7 +22947,6 @@ mod tests {
             &[0x66, 0xf2, 0x0f, 0x5c, 0x00][..],
             &[0xf3, 0x66, 0x0f, 0x5c, 0x00][..],
             &[0x67, 0x66, 0x0f, 0x5c, 0x00][..],
-            &[0xc5, 0xfd, 0x5c, 0x00][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x5c, 0x00][..],
         ] {
             assert!(
@@ -22542,7 +22976,6 @@ mod tests {
             &[0x66, 0xf2, 0x0f, 0x59, 0x00][..],
             &[0xf3, 0x66, 0x0f, 0x59, 0x00][..],
             &[0x67, 0x66, 0x0f, 0x59, 0x00][..],
-            &[0xc5, 0xfd, 0x59, 0x00][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x59, 0x00][..],
         ] {
             assert!(
@@ -22586,7 +23019,6 @@ mod tests {
             &[0xf3, 0x66, 0x0f, 0x59, 0xc1][..],
             &[0x66, 0x0f, 0x59][..],
             &[0x66, 0x0f, 0x59, 0x01][..],
-            &[0xc5, 0xfd, 0x59, 0xc1][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x59, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22626,7 +23058,6 @@ mod tests {
             &[0xf3, 0x66, 0x0f, 0x58, 0xc1][..],
             &[0x66, 0x0f, 0x58][..],
             &[0x66, 0x0f, 0x58, 0x01][..],
-            &[0xc5, 0xfd, 0x58, 0xc1][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x58, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22652,7 +23083,6 @@ mod tests {
             &[0x66, 0xf2, 0x0f, 0x58, 0x00][..],
             &[0xf3, 0x66, 0x0f, 0x58, 0x00][..],
             &[0x67, 0x66, 0x0f, 0x58, 0x00][..],
-            &[0xc5, 0xfd, 0x58, 0x00][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x58, 0x00][..],
         ] {
             assert!(
@@ -22696,7 +23126,6 @@ mod tests {
             &[0xf3, 0x66, 0x0f, 0x5a, 0xc1][..],
             &[0x66, 0x0f, 0x5a][..],
             &[0x66, 0x0f, 0x5a, 0x01][..],
-            &[0xc5, 0xfd, 0x5a, 0xc1][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x5a, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22715,7 +23144,6 @@ mod tests {
             &[0x66, 0x0f, 0x5a, 0x01][..],
             &[0x66, 0x40, 0x0f, 0x5a, 0x00][..],
             &[0x66, 0x67, 0x0f, 0x5a, 0x00][..],
-            &[0xc5, 0xfd, 0x5a, 0x00][..],
         ] {
             let mut memory = Memory::new(bytes);
             assert!(memory.decode().is_err(), "{bytes:02x?}");
@@ -22759,7 +23187,6 @@ mod tests {
             &[0x2e, 0x0f, 0x58, 0xc1][..],
             &[0x0f, 0x58][..],
             &[0x0f, 0x58, 0x01][..],
-            &[0xc5, 0x7c, 0x58, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x58, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22800,7 +23227,6 @@ mod tests {
             &[0x66, 0xf2, 0x0f, 0x58, 0xc1][..],
             &[0xf2, 0x0f, 0x58, 0x01][..],
             &[0xf2, 0x0f, 0x58][..],
-            &[0xc5, 0xfb, 0x58, 0xc1][..],
             &[0x62, 0xf1, 0xff, 0x08, 0x58, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22841,7 +23267,6 @@ mod tests {
             &[0x66, 0xf3, 0x0f, 0x58, 0xc1][..],
             &[0xf3, 0x0f, 0x58, 0x01][..],
             &[0xf3, 0x0f, 0x58][..],
-            &[0xc5, 0xfb, 0x58, 0xc1][..],
             &[0x62, 0xf1, 0x7e, 0x08, 0x58, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22883,7 +23308,6 @@ mod tests {
             &[0xf3, 0x66, 0x0f, 0x5e, 0xc1][..],
             &[0x66, 0x0f, 0x5e][..],
             &[0x66, 0x0f, 0x5e, 0x01][..],
-            &[0xc5, 0xfd, 0x5e, 0xc1][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x5e, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22925,7 +23349,6 @@ mod tests {
             &[0xf3, 0xf2, 0x0f, 0x5e, 0xc1][..],
             &[0xf2, 0x0f, 0x5e][..],
             &[0xf2, 0x0f, 0x5e, 0x01][..],
-            &[0xc5, 0xfd, 0x5e, 0xc1][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x5e, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22948,7 +23371,6 @@ mod tests {
             &[0xf3, 0xf2, 0x0f, 0x5e, 0x00][..],
             &[0xf2, 0x0f, 0x5e][..],
             &[0x66, 0x0f, 0x5e, 0x00][..],
-            &[0xc5, 0xfb, 0x5e, 0x00][..],
             &[0x62, 0xf1, 0xff, 0x08, 0x5e, 0x00][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -22991,7 +23413,6 @@ mod tests {
             &[0x41, 0x41, 0x0f, 0x5e, 0xc1][..],
             &[0x0f, 0x5e][..],
             &[0x0f, 0x5e, 0x01][..],
-            &[0xc5, 0xf8, 0x5e, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x5e, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -23022,7 +23443,6 @@ mod tests {
             &[0x41, 0x0f, 0x5e, 0x00][..],
             &[0x0f, 0x5e, 0x01][..],
             &[0x0f, 0x5e][..],
-            &[0xc5, 0xf8, 0x5e, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x5e, 0x00][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -23066,7 +23486,6 @@ mod tests {
             &[0xf3, 0x41, 0x41, 0x0f, 0x5e, 0xc1][..],
             &[0xf3, 0x0f, 0x5e][..],
             &[0xf3, 0x0f, 0x5e, 0x01][..],
-            &[0xc5, 0xf8, 0x5e, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x5e, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -23091,7 +23510,6 @@ mod tests {
             &[0xf3, 0xf3, 0x0f, 0x5e, 0x00][..],
             &[0x67, 0xf3, 0x0f, 0x5e, 0x00][..],
             &[0xf3, 0x0f, 0x5e][..],
-            &[0xc5, 0xfa, 0x5e, 0x00][..],
             &[0x62, 0xf1, 0x7e, 0x08, 0x5e, 0x00][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -23128,7 +23546,6 @@ mod tests {
             &[0x48, 0x0f, 0x59, 0xc1][..],
             &[0x0f, 0x59][..],
             &[0x0f, 0x59, 0x01][..],
-            &[0xc5, 0xf8, 0x59, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x59, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -23186,7 +23603,6 @@ mod tests {
             &[0x66, 0xf2, 0x0f, 0x59, 0xc1][..],
             &[0xf2, 0x0f, 0x59][..],
             &[0xf2, 0x0f, 0x59, 0x01][..],
-            &[0xc5, 0xfb, 0x59, 0xc1][..],
             &[0x62, 0xf1, 0xff, 0x08, 0x59, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -23226,7 +23642,6 @@ mod tests {
             &[0x66, 0xf3, 0x0f, 0x59, 0xc1][..],
             &[0xf3, 0x0f, 0x59][..],
             &[0xf3, 0x0f, 0x59, 0x01][..],
-            &[0xc5, 0xfb, 0x59, 0xc1][..],
             &[0x62, 0xf1, 0xff, 0x08, 0x59, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -23266,7 +23681,6 @@ mod tests {
             &[0x66, 0xf2, 0x0f, 0x5c, 0xc1][..],
             &[0xf2, 0x0f, 0x5c][..],
             &[0xf2, 0x0f, 0x5c, 0x01][..],
-            &[0xc5, 0xfb, 0x5c, 0xc1][..],
             &[0x62, 0xf1, 0xff, 0x08, 0x5c, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -23306,7 +23720,6 @@ mod tests {
             &[0x66, 0xf3, 0x0f, 0x5c, 0xc1][..],
             &[0xf3, 0x0f, 0x5c][..],
             &[0xf3, 0x0f, 0x5c, 0x01][..],
-            &[0xc5, 0xfb, 0x5c, 0xc1][..],
             &[0x62, 0xf1, 0xff, 0x08, 0x5c, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -23331,7 +23744,6 @@ mod tests {
             &[0xf3, 0xf3, 0x0f, 0x59, 0x00][..],
             &[0x67, 0xf3, 0x0f, 0x59, 0x00][..],
             &[0xf3, 0x0f, 0x59][..],
-            &[0xc5, 0xfa, 0x59, 0x00][..],
             &[0x62, 0xf1, 0x7e, 0x08, 0x59, 0x00][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -23372,7 +23784,6 @@ mod tests {
             &[0x66, 0xf3, 0x0f, 0x5c, 0x00][..],
             &[0xf3, 0xf3, 0x0f, 0x5c, 0x00][..],
             &[0xf3, 0x0f, 0x5c][..],
-            &[0xc5, 0xfa, 0x5c, 0x00][..],
             &[0x62, 0xf1, 0x7e, 0x08, 0x5c, 0x00][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -23393,7 +23804,6 @@ mod tests {
             &[0x66, 0xf2, 0x0f, 0x5c, 0x00][..],
             &[0xf2, 0xf2, 0x0f, 0x5c, 0x00][..],
             &[0xf2, 0x0f, 0x5c][..],
-            &[0xc5, 0xfb, 0x5c, 0x00][..],
             &[0x62, 0xf1, 0xff, 0x08, 0x5c, 0x00][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -23441,7 +23851,6 @@ mod tests {
             &[0xf3, 0x66, 0x0f, 0x5c, 0xc1][..],
             &[0x0f, 0x5c][..],
             &[0x0f, 0x5c, 0x01][..],
-            &[0xc5, 0xfd, 0x5c, 0xc1][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x5c, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -23754,8 +24163,6 @@ mod tests {
             &[0xf0, 0xf3, 0x0f, 0x5d, 0xc1][..],       // LOCK prefix
             &[0xf3, 0x0f, 0x5d][..],                   // truncated ModR/M
             &[0xf3, 0x45, 0x0f, 0x5d][..],             // truncated extended form
-            &[0xc5, 0xfa, 0x5d, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x7a, 0x5d, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0x7e, 0x08, 0x5d, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -23806,8 +24213,6 @@ mod tests {
             &[0xf0, 0xf3, 0x0f, 0x5f, 0xc1][..],       // LOCK prefix
             &[0xf3, 0x0f, 0x5f][..],                   // truncated ModR/M
             &[0xf3, 0x45, 0x0f, 0x5f][..],             // truncated extended form
-            &[0xc5, 0xfa, 0x5f, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x7a, 0x5f, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0x7e, 0x08, 0x5f, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -23865,8 +24270,6 @@ mod tests {
             &[0xf0, 0x0f, 0x5d, 0xc1][..],             // LOCK prefix
             &[0x0f, 0x5d][..],                         // truncated ModR/M
             &[0x40, 0x0f, 0x5d][..],                   // truncated extended form
-            &[0xc5, 0xf8, 0x5d, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x78, 0x5d, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0x7c, 0x08, 0x5d, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -23921,8 +24324,6 @@ mod tests {
             &[0xf0, 0xf2, 0x0f, 0x5d, 0xc1][..],       // LOCK prefix
             &[0xf2, 0x0f, 0x5d][..],                   // truncated ModR/M
             &[0xf2, 0x45, 0x0f, 0x5d][..],             // truncated REX form
-            &[0xc5, 0xfb, 0x5d, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x7b, 0x5d, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0xff, 0x08, 0x5d, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -23960,7 +24361,6 @@ mod tests {
             &[0x66, 0x0f, 0x5d, 0x00][..],             // MINPD prefix neighbor
             &[0x66, 0xf2, 0x0f, 0x5d, 0x00][..],       // reversed prefixes
             &[0xf2, 0x0f, 0x5d][..],                   // truncated ModR/M
-            &[0xc5, 0xfb, 0x5d, 0x00][..],             // VEX
             &[0x62, 0xf1, 0xff, 0x08, 0x5d, 0x00][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -24002,7 +24402,6 @@ mod tests {
             &[0x66, 0x0f, 0x5f, 0x00][..],             // MAXPD prefix
             &[0x0f, 0x5f, 0x00][..],                   // MAXPS prefix
             &[0xf3, 0x0f, 0x5f][..],                   // Truncated ModR/M
-            &[0xc5, 0xfa, 0x5f, 0x00][..],             // VEX
             &[0x62, 0xf1, 0x7e, 0x08, 0x5f, 0x00][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -24044,7 +24443,6 @@ mod tests {
             &[0x66, 0x0f, 0x5d, 0x00][..],             // MINPD prefix
             &[0x0f, 0x5d, 0x00][..],                   // MINPS prefix
             &[0xf3, 0x0f, 0x5d][..],                   // Truncated ModR/M
-            &[0xc5, 0xfa, 0x5d, 0x00][..],             // VEX
             &[0x62, 0xf1, 0x7e, 0x08, 0x5d, 0x00][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -24087,7 +24485,6 @@ mod tests {
             &[0x66, 0x0f, 0x5f, 0x00][..],             // MAXPD prefix neighbor
             &[0x66, 0xf2, 0x0f, 0x5f, 0x00][..],       // reversed prefixes
             &[0xf2, 0x0f, 0x5f][..],                   // truncated ModR/M
-            &[0xc5, 0xfb, 0x5f, 0x00][..],             // VEX
             &[0x62, 0xf1, 0xff, 0x08, 0x5f, 0x00][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -24130,7 +24527,6 @@ mod tests {
             &[0x66, 0x0f, 0x5d, 0x00][..],
             &[0x66, 0xf2, 0x0f, 0x5f, 0x00][..],
             &[0x66, 0x0f, 0x5f][..],
-            &[0xc5, 0xfd, 0x5f, 0x00][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x5f, 0x00][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -24177,8 +24573,6 @@ mod tests {
             &[0xf3, 0x0f, 0x5f, 0x00][..],
             &[0x2e, 0x0f, 0x5f, 0x00][..],
             &[0x0f, 0x5f][..],
-            &[0xc5, 0xf8, 0x5f, 0x00][..],
-            &[0xc4, 0xe1, 0x78, 0x5f, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x5f, 0x00][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -24238,8 +24632,6 @@ mod tests {
             &[0xf0, 0xf2, 0x0f, 0x5f, 0xc1][..],       // LOCK prefix
             &[0xf2, 0x0f, 0x5f][..],                   // truncated ModR/M
             &[0xf2, 0x45, 0x0f, 0x5f][..],             // truncated REX form
-            &[0xc5, 0xfb, 0x5f, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x7b, 0x5f, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0xff, 0x08, 0x5f, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -24281,7 +24673,6 @@ mod tests {
             &[0xf2, 0x66, 0x0f, 0x5f, 0xc1][..],       // extra mandatory prefix
             &[0x66, 0xf3, 0x0f, 0x5f, 0xc1][..],       // extra mandatory prefix
             &[0x66, 0x0f, 0x5f][..],                   // truncated ModR/M
-            &[0xc5, 0xfd, 0x5f, 0xc1][..],             // VEX
             &[0x62, 0x61, 0xfd, 0x08, 0x5f, 0xc1][..], // EVEX
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -24360,7 +24751,6 @@ mod tests {
             &[0x67, 0x66, 0x0f, 0x5d, 0xc1][..],       // address-size override
             &[0xf0, 0x66, 0x0f, 0x5d, 0xc1][..],       // LOCK
             &[0x66, 0x0f, 0x5d][..],                   // truncated ModR/M
-            &[0xc5, 0xfd, 0x5d, 0xc1][..],             // VEX
             &[0x62, 0xf1, 0xfd, 0x08, 0x5d, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -24384,7 +24774,6 @@ mod tests {
             &[0xf3, 0x0f, 0x5d, 0x00][..],
             &[0x66, 0xf2, 0x0f, 0x5d, 0x00][..],
             &[0x66, 0x0f, 0x5d][..],
-            &[0xc5, 0xfd, 0x5d, 0x00][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x5d, 0x00][..],
         ] {
             assert!(
@@ -24416,8 +24805,6 @@ mod tests {
             &[0xf3, 0x0f, 0x5d, 0x00][..],
             &[0x2e, 0x0f, 0x5d, 0x00][..],
             &[0x0f, 0x5d][..],
-            &[0xc5, 0xf8, 0x5d, 0x00][..],
-            &[0xc4, 0xe1, 0x78, 0x5d, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x5d, 0x00][..],
         ] {
             assert!(
@@ -24449,8 +24836,6 @@ mod tests {
             &[0xf3, 0x0f, 0x51, 0x00][..],
             &[0x2e, 0x0f, 0x51, 0x00][..],
             &[0x0f, 0x51][..],
-            &[0xc5, 0xf8, 0x51, 0x00][..],
-            &[0xc4, 0xe1, 0x78, 0x51, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x51, 0x00][..],
         ] {
             assert!(
@@ -24479,7 +24864,6 @@ mod tests {
             &[0xf2, 0x0f, 0x58, 0x00][..],
             &[0xf3, 0x0f, 0x58, 0x00][..],
             &[0x67, 0x0f, 0x58, 0x00][..],
-            &[0xc5, 0xf8, 0x58, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x58, 0x00][..],
         ] {
             assert!(
@@ -24504,8 +24888,6 @@ mod tests {
             &[0x48, 0x0f, 0x5c, 0x00][..],
             &[0x0f, 0x5c, 0x40, 0x00][..],
             &[0x0f, 0x5c, 0x01][..],
-            &[0xc5, 0xf8, 0x5c, 0x00][..],
-            &[0xc4, 0xe1, 0x78, 0x5c, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x5c, 0x00][..],
             &[0x0f, 0x5c][..],
         ] {
@@ -24531,8 +24913,6 @@ mod tests {
             &[0x48, 0x0f, 0x59, 0x00][..],
             &[0x0f, 0x59, 0x40, 0x00][..],
             &[0x0f, 0x59, 0x01][..],
-            &[0xc5, 0xf8, 0x59, 0x00][..],
-            &[0xc4, 0xe1, 0x78, 0x59, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x59, 0x00][..],
             &[0x0f, 0x59][..],
         ] {
@@ -24564,8 +24944,6 @@ mod tests {
             &[0xf2, 0xf3, 0x0f, 0x51, 0x00][..],
             &[0xf2, 0x2e, 0x0f, 0x51, 0x00][..],
             &[0xf2, 0x0f, 0x51][..],
-            &[0xc5, 0xfb, 0x51, 0x00][..],
-            &[0xc4, 0xe1, 0x7b, 0x51, 0x00][..],
             &[0x62, 0xf1, 0xff, 0x08, 0x51, 0x00][..],
         ] {
             assert!(
@@ -24597,8 +24975,6 @@ mod tests {
             &[0x66, 0xf3, 0x0f, 0x51, 0x00][..],
             &[0x66, 0x2e, 0x0f, 0x51, 0x00][..],
             &[0x66, 0x0f, 0x51][..],
-            &[0xc5, 0xf9, 0x51, 0x00][..],
-            &[0xc4, 0xe1, 0x79, 0x51, 0x00][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0x51, 0x00][..],
         ] {
             assert!(
@@ -24667,8 +25043,6 @@ mod tests {
             &[0xf3, 0x0f, 0x5f, 0x01][..],             // scalar memory operand
             &[0x0f, 0x5f][..],                         // truncated ModR/M
             &[0x40, 0x0f, 0x5f][..],                   // truncated extended form
-            &[0xc5, 0xf8, 0x5f, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x78, 0x5f, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0x7c, 0x08, 0x5f, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -24712,8 +25086,6 @@ mod tests {
             &[0xf3, 0x40, 0x41, 0x0f, 0x11, 0xc1][..], // duplicate REX
             &[0xf3, 0x0f, 0x11][..],
             &[0xf3, 0x45, 0x0f, 0x11][..],             // missing ModR/M
-            &[0xc5, 0xf8, 0x11, 0xc1][..],             // VEX
-            &[0xc4, 0xe1, 0x7a, 0x11, 0xc1][..],       // VEX
             &[0x62, 0xf1, 0x7e, 0x08, 0x11, 0xc1][..], // EVEX
         ] {
             let mut memory = Memory::new(bytes);
@@ -24765,8 +25137,6 @@ mod tests {
             &[0xf2, 0x40, 0x41, 0x0f, 0x11, 0xc1][..], // duplicate REX
             &[0xf2, 0x0f, 0x11][..],
             &[0xf2, 0x45, 0x0f, 0x11][..], // truncated ModR/M
-            &[0xc5, 0xf8, 0x11, 0xc1][..],
-            &[0xc4, 0xe1, 0x7b, 0x11, 0xc1][..],
             &[0x62, 0xf1, 0x7f, 0x08, 0x11, 0xc1][..],
             &[0xf2, 0xa5][..], // string MOVSD has a distinct opcode
         ] {
@@ -24832,8 +25202,6 @@ mod tests {
             &[0xf0, 0xf2, 0x0f, 0x10, 0x00][..],
             &[0xf2, 0x0f, 0x10][..], // truncated ModR/M
             &[0xf2, 0x44, 0x0f, 0x10][..],
-            &[0xc5, 0xfb, 0x10, 0x00][..], // VEX
-            &[0xc4, 0xe1, 0x7b, 0x10, 0x00][..],
             &[0x62, 0xf1, 0xff, 0x08, 0x10, 0x00][..], // EVEX
             &[0xf2, 0xa5][..], // string MOVSD is a separate primary-map instruction
         ] {
@@ -24886,7 +25254,6 @@ mod tests {
             &[0xf0, 0xf2, 0x0f, 0x11, 0][..],
             &[0xf2, 0x0f, 0x11][..],
             &[0xf2, 0x44, 0x0f, 0x11][..],
-            &[0xc5, 0xfb, 0x11, 0][..],
             &[0x62, 0xf1, 0xff, 0x08, 0x11, 0][..],
             &[0xf2, 0xa5][..],
         ] {
@@ -25125,7 +25492,6 @@ mod tests {
             &[0x67, 0x0f, 0x28, 0xc1][..],
             &[0xf0, 0x0f, 0x28, 0xc1][..],
             &[0x40, 0x41, 0x0f, 0x28, 0xc1][..],
-            &[0xc5, 0xf8, 0x28, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x28, 0xc1][..],
             &[0x0f, 0x28][..],
         ] {
@@ -25185,7 +25551,6 @@ mod tests {
             &[0x67, 0x0f, 0x29, 0xc1][..],
             &[0xf0, 0x0f, 0x29, 0xc1][..],
             &[0x40, 0x41, 0x0f, 0x29, 0xc1][..],
-            &[0xc5, 0xf8, 0x29, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x29, 0xc1][..],
             &[0x0f, 0x29][..],
         ] {
@@ -25464,7 +25829,6 @@ mod tests {
             &[0x64, 0x66, 0x0f, 0x29, 0xc1][..],
             &[0x67, 0x66, 0x0f, 0x29, 0xc1][..],
             &[0xf0, 0x66, 0x0f, 0x29, 0xc1][..],
-            &[0xc5, 0xf9, 0x29, 0xc1][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x29, 0xc1][..],
             &[0x66, 0x0f, 0x29][..],
         ] {
@@ -25523,8 +25887,6 @@ mod tests {
             &[0xf2, 0x0f, 0x10, 0x01][..], // other-base MOVSD load remains out of this form
             &[0xf0, 0x0f, 0x10, 0x00][..],
             &[0x40, 0x41, 0x0f, 0x10, 0x00][..],
-            &[0xc5, 0xf8, 0x10, 0x00][..],
-            &[0xc4, 0xe1, 0x78, 0x10, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x10, 0x00][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -25567,8 +25929,6 @@ mod tests {
         for bytes in [
             &[0xf0, 0x0f, 0x11, 0x00][..],
             &[0x40, 0x41, 0x0f, 0x11, 0x00][..],
-            &[0xc5, 0xf8, 0x11, 0x00][..],
-            &[0xc4, 0xe1, 0x78, 0x11, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x11, 0x00][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -27464,6 +27824,7 @@ mod tests {
             assert!(matches!(
                 Memory::new(&fmul).decode(),
                 Ok(Instruction {
+                    vex: None,
                     length: 2,
                     operation: Operation::FmulSt0St { source: decoded },
                     prefixes: Prefixes { .. },
@@ -27795,6 +28156,7 @@ mod tests {
         assert!(matches!(
             Memory::new(&[0xd8, 0xe8]).decode(),
             Ok(Instruction {
+                vex: None,
                 length: 2,
                 operation: Operation::FsubrSt0St { source: 0 },
                 ..
@@ -38176,6 +38538,7 @@ mod tests {
             assert!(matches!(
                 memory.decode(),
                 Ok(Instruction {
+                    vex: None,
                     length: 5,
                     operation: Operation::MovFsLoadQ { .. } | Operation::MovGsLoadQ { .. },
                     ..
@@ -41273,7 +41636,6 @@ mod tests {
             &[0x41, 0xf2, 0x0f, 0x5a, 0xc1][..],       // reordered
             &[0xf2, 0xf2, 0x0f, 0x5a, 0xc1][..],       // duplicate mandatory prefix
             &[0x66, 0xf2, 0x0f, 0x5a, 0xc1][..],       // other prefix
-            &[0xc5, 0xfb, 0x5a, 0xc1][..],             // VEX
             &[0x62, 0xf1, 0xff, 0x08, 0x5a, 0xc1][..], // EVEX
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -41727,7 +42089,6 @@ mod tests {
             &[0x0f, 0x5b, 0x40, 0x00][..],             // displacement
             &[0x0f, 0x5b, 0x04, 0x20][..],             // SIB
             &[0x40, 0x0f, 0x5b, 0x00][..],             // unnecessary REX
-            &[0xc5, 0xf8, 0x5b, 0x00][..],             // VEX
             &[0x62, 0xf1, 0x7c, 0x08, 0x5b, 0x00][..], // EVEX
         ] {
             assert!(
@@ -41763,7 +42124,6 @@ mod tests {
             &[0x66, 0x40, 0x0f, 0x5b, 0x00][..],
             &[0x66, 0xf3, 0x0f, 0x5b, 0x00][..],
             &[0xf3, 0x66, 0x0f, 0x5b, 0x00][..],
-            &[0xc5, 0xf8, 0x5b, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x5b, 0x00][..],
         ] {
             assert!(
@@ -41799,7 +42159,6 @@ mod tests {
             &[0xf3, 0x40, 0x0f, 0x5b, 0x00][..],
             &[0x66, 0xf3, 0x0f, 0x5b, 0x00][..],
             &[0xf2, 0xf3, 0x0f, 0x5b, 0x00][..],
-            &[0xc5, 0xf8, 0x5b, 0x00][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x5b, 0x00][..],
         ] {
             assert!(
@@ -41844,7 +42203,6 @@ mod tests {
             &[0xf3, 0x44, 0x0f, 0xc2, 0x00, 0][..],       // REX.R
             &[0x66, 0xf3, 0x0f, 0xc2, 0x00, 0][..],       // extra prefix
             &[0xf3, 0xf3, 0x0f, 0xc2, 0x00, 0][..],       // repeated prefix
-            &[0xc5, 0xf8, 0xc2, 0x00, 0][..],             // VEX
             &[0x62, 0xf1, 0x7c, 0x08, 0xc2, 0x00, 0][..], // EVEX
         ] {
             assert!(
@@ -41892,7 +42250,6 @@ mod tests {
             &[0xf2, 0x44, 0x0f, 0xc2, 0x00, 0][..],       // REX.R
             &[0x66, 0xf2, 0x0f, 0xc2, 0x00, 0][..],       // extra prefix
             &[0xf2, 0xf2, 0x0f, 0xc2, 0x00, 0][..],       // repeated prefix
-            &[0xc5, 0xf8, 0xc2, 0x00, 0][..],             // VEX
             &[0x62, 0xf1, 0x7c, 0x08, 0xc2, 0x00, 0][..], // EVEX
         ] {
             assert!(
@@ -41940,7 +42297,6 @@ mod tests {
             &[0x66, 0x44, 0x0f, 0xc2, 0x00, 0][..],       // REX.R
             &[0x66, 0xf2, 0x0f, 0xc2, 0x00, 0][..],       // wrong mandatory prefix
             &[0x66, 0x66, 0x0f, 0xc2, 0x00, 0][..],       // repeated prefix
-            &[0xc5, 0xf9, 0xc2, 0x00, 0][..],             // VEX
             &[0x62, 0xf1, 0x7d, 0x08, 0xc2, 0x00, 0][..], // EVEX
         ] {
             assert!(
@@ -42023,7 +42379,6 @@ mod tests {
             &[0xf3, 0x0f, 0xc2, 0x00, 0][..],          // CMPSS
             &[0xf2, 0x0f, 0xc2, 0x00, 0][..],          // CMPSD
             &[0x66, 0x0f, 0xc2, 0xc1, 1][..],          // prefixed register neighbor
-            &[0xc5, 0xf8, 0xc2, 0x00, 0][..],          // VEX
             &[0x62, 0xf1, 0x7c, 0x08, 0xc2, 0, 0][..], // EVEX
         ] {
             assert!(
@@ -42058,7 +42413,6 @@ mod tests {
             &[0x40, 0xf2, 0x0f, 0x58, 0x00][..],
             &[0x66, 0xf2, 0x0f, 0x58, 0x00][..],
             &[0xf2, 0x0f, 0x58][..],
-            &[0xc5, 0xf9, 0x58, 0x00][..],
             &[0x62, 0xf1, 0x7e, 0x08, 0x58, 0x00][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -42082,7 +42436,6 @@ mod tests {
             &[0x40, 0xf3, 0x0f, 0x58, 0x00][..],       // reordered prefix
             &[0x66, 0xf3, 0x0f, 0x58, 0x00][..],       // extra prefix
             &[0xf3, 0x0f, 0x58][..],                   // truncated
-            &[0xc5, 0xf8, 0x58, 0x00][..],             // VEX
             &[0x62, 0xf1, 0x7e, 0x08, 0x58, 0x00][..], // EVEX
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -42972,6 +43325,7 @@ mod tests {
             general(&[0x65, 0xf0, 0x09, 0x18]),
             Ok(Instruction {
                 operation: Operation::LockedRmw { destination, .. },
+                vex: None,
                 length: 4,
                 ..
             }) if destination.segment == MemorySegment::Gs

@@ -579,6 +579,12 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::Sse2MmxMove { .. }
         | Operation::SseFpArith { .. }
         | Operation::SseFpMisc { .. }
+        // TURBO_AVX A2: VEX FP forms take SSE's class (the executor owns their CPL rules).
+        | Operation::VexFpArith { .. }
+        | Operation::VexFpMisc { .. }
+        | Operation::VexMove128 { .. }
+        | Operation::VexMoveScalar { .. }
+        | Operation::VexLogicPermute { .. }
         | Operation::SseCvtFromInt { .. }
         | Operation::SseCvtToInt { .. }
         | Operation::Sse41Fp { .. }

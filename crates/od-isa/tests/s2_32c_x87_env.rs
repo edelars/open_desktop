@@ -557,6 +557,7 @@ fn decoder_and_the_fwait_pairs() {
                         decoded,
                         Ok(long_decode::Instruction {
                             operation: Operation::FnsaveMemory { destination },
+                            vex: None,
                             length: 3,
                             ..
                         }) if destination.address_size == od_isa::OperandSize::Dword

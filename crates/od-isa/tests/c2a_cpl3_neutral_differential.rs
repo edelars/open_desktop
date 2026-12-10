@@ -317,6 +317,9 @@ const NEUTRAL_VARIANTS: &[&str] = &[
     "MinssRegisterMasked",
     "MmxInt",
     "MmxMovd",
+    "MmxPinsrw",
+    "MmxPmovmskb",
+    "MmxSse2Int",
     "MmxMovq",
     "MmxShiftImmediate",
     "MmxSsse3",
@@ -508,6 +511,11 @@ const NEUTRAL_VARIANTS: &[&str] = &[
     "SseFpArith",
     "SseFpMisc",
     "SseLogicPermute",
+    "VexFpArith",
+    "VexFpMisc",
+    "VexLogicPermute",
+    "VexMove128",
+    "VexMoveScalar",
     "SseMovmsk",
     "Ssse3Int",
     "StackRegister",
@@ -697,10 +705,32 @@ fn every_neutral_variant_is_covered() {
     );
     // Phase 2b: the variants whose bounded domain the nine inputs do not reach; `x87_set` runs them at CPL0
     // and CPL3 with an operand inside the domain.
-    const NOT_REACHED_BY_THE_INPUTS: &[(&str, &str)] = &[(
-        "Fyl2xp1",
-        "the bounded FYL2XP1 admits |ST0| < 1 - sqrt(2)/2; no input holds such an ST0 (`x87_set`: fyl2xp1_runs_at_cpl0_and_cpl3)",
-    )];
+    const NOT_REACHED_BY_THE_INPUTS: &[(&str, &str)] = &[
+        (
+            "Fyl2xp1",
+            "the bounded FYL2XP1 admits |ST0| < 1 - sqrt(2)/2; no input holds such an ST0 (`x87_set`: fyl2xp1_runs_at_cpl0_and_cpl3)",
+        ),
+        (
+            "VexFpArith",
+            "TURBO_AVX A2: the sweep machine has no CR4.OSXSAVE (the set's CR4 keeps it clear), so VEX forms are #UD there; covered by `turbo_avx` tests",
+        ),
+        (
+            "VexFpMisc",
+            "TURBO_AVX A2: same OSXSAVE gate as VexFpArith",
+        ),
+        (
+            "VexLogicPermute",
+            "TURBO_AVX A3: same OSXSAVE gate; covered by `turbo_avx` tests",
+        ),
+        (
+            "VexMove128",
+            "TURBO_AVX A3: same OSXSAVE gate; covered by `turbo_avx` tests",
+        ),
+        (
+            "VexMoveScalar",
+            "TURBO_AVX A3: same OSXSAVE gate; covered by `turbo_avx` tests",
+        ),
+    ];
     let uncovered: Vec<&&str> = NEUTRAL_VARIANTS
         .iter()
         .filter(|name| !by_variant.get(**name).copied().unwrap_or(false))
