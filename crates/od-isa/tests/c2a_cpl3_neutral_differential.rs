@@ -476,6 +476,7 @@ const NEUTRAL_VARIANTS: &[&str] = &[
     "RepMovs",
     "RepScas",
     "RepStos",
+    "RepneCmps",
     "RepneScas",
     "RepneScasWdqAddr32",
     "RepneScasbAddr32",

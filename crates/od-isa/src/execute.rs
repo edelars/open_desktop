@@ -50935,6 +50935,11 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 && instruction.address_size == OperandSize::Qword
                 && rep_scas_admitted(&instruction, size, 0xf2)
         }
+        // REPNE CMPS at 64-bit addresses only in the CPL0 set (the `67` spellings keep their
+        // continuation path outside the set, as REPNE SCAS's did before slice S).
+        Operation::RepneCmps { size } => {
+            set_cpl && repne_cmps_admitted(&instruction, size)
+        }
         Operation::RepCmps { size } => {
             instruction.opcode.map == OpcodeMap::Primary
                 && instruction.prefixes.group1 == Some(0xf3)
@@ -65211,9 +65216,28 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 return Ok(outcome);
             }
         }
+        // REPNE CMPS at 64-bit addresses runs only in the CPL0 set (admission above), the same
+        // iterations as REPE CMPS with the opposite end condition; outside the set it stays
+        // `Unsupported` below, as REPNE SCAS did before slice S.
+        Operation::RepneCmps { size } if control_policy.is_some() => {
+            if let Some(outcome) = rep_cmps_iterations(
+                state,
+                memory,
+                context,
+                next_rip,
+                size,
+                instruction.address_size,
+                false,
+                rflags_defined,
+                stop_requested,
+            )? {
+                return Ok(outcome);
+            }
+        }
         Operation::RepneScas { .. }
         | Operation::RepneScasbAddr32
-        | Operation::RepneScasWdqAddr32 { .. } => {
+        | Operation::RepneScasWdqAddr32 { .. }
+        | Operation::RepneCmps { .. } => {
             return Ok(StepOutcome::Unsupported {
                 opcode: instruction.opcode.byte,
             });
@@ -65224,86 +65248,18 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             });
         }
         Operation::RepCmps { size } => {
-            let mut completed = 0;
-            let address32 = instruction.address_size == OperandSize::Dword;
-            let count = |state: &LongModeState| {
-                if address32 {
-                    state.gpr[Register::Rcx as usize] as u32 as u64
-                } else {
-                    state.gpr[Register::Rcx as usize]
-                }
-            };
-            while count(state) != 0 {
-                let source = Operand::Memory(MemoryOperand { segment: crate::long_decode::MemorySegment::Flat,
-                    base: AddressBase::Register(Register::Rsi),
-                    index: None,
-                    scale: 1,
-                    displacement: 0,
-                    address_size: instruction.address_size,
-                    size,
-                });
-                let first = match read_operand(state, memory, context, next_rip, source) {
-                    Ok(value) => value,
-                    Err(MemoryError::Architectural(fault)) => {
-                        return Ok(StepOutcome::Fault(fault));
-                    }
-                    Err(error) => return Err(error),
-                };
-                let destination = Operand::Memory(MemoryOperand { segment: crate::long_decode::MemorySegment::Flat,
-                    base: AddressBase::Register(Register::Rdi),
-                    index: None,
-                    scale: 1,
-                    displacement: 0,
-                    address_size: instruction.address_size,
-                    size,
-                });
-                let second = match read_operand(state, memory, context, next_rip, destination) {
-                    Ok(value) => value,
-                    Err(MemoryError::Architectural(fault)) => {
-                        return Ok(StepOutcome::Fault(fault));
-                    }
-                    Err(error) => return Err(error),
-                };
-                let (_, flags) =
-                    arithmetic_result(size, ArithmeticKind::Cmp, first, second, state.rflags);
-                state.rflags = flags;
-                // S7-31c: after one comparison the six arithmetic flags are those of the
-                // compare (Intel SDM, CMPS: the flags are set as CMP sets them); with a zero
-                // count nothing runs and the values of RFLAGS stay as they were, while the
-                // retired instruction still counts the six as defined (the static effects of
-                // the decode, `FlagEffects` of `RepCmps`, applied at retirement).
-                *rflags_defined |= crate::ARITHMETIC_FLAGS;
-                let step = if state.rflags & (1 << 10) == 0 {
-                    size.bytes() as u64
-                } else {
-                    0u64.wrapping_sub(size.bytes() as u64)
-                };
-                if address32 {
-                    let source =
-                        (state.gpr[Register::Rsi as usize] as u32).wrapping_add(step as u32);
-                    let destination =
-                        (state.gpr[Register::Rdi as usize] as u32).wrapping_add(step as u32);
-                    state.gpr[Register::Rsi as usize] = u64::from(source);
-                    state.gpr[Register::Rdi as usize] = u64::from(destination);
-                    state.gpr[Register::Rcx as usize] = count(state).wrapping_sub(1);
-                } else {
-                    state.gpr[Register::Rsi as usize] =
-                        state.gpr[Register::Rsi as usize].wrapping_add(step);
-                    state.gpr[Register::Rdi as usize] =
-                        state.gpr[Register::Rdi as usize].wrapping_add(step);
-                    state.gpr[Register::Rcx as usize] -= 1;
-                }
-                completed += 1;
-                // Completion or mismatch terminates REPE before STOP/limit.
-                if count(state) == 0 || state.rflags & crate::ZF == 0 {
-                    break;
-                }
-                if stop_requested() {
-                    return Ok(StepOutcome::StopRequested);
-                }
-                if completed == REP_ITERATION_WORK_LIMIT {
-                    return Ok(StepOutcome::RepIterationBudgetExhausted);
-                }
+            if let Some(outcome) = rep_cmps_iterations(
+                state,
+                memory,
+                context,
+                next_rip,
+                size,
+                instruction.address_size,
+                true,
+                rflags_defined,
+                stop_requested,
+            )? {
+                return Ok(outcome);
             }
         }
         Operation::Cmps { size } => {
@@ -79468,6 +79424,135 @@ fn rep_scas_admitted(
         } else {
             false
         }
+}
+
+/// The exact REPNE CMPS forms at 64-bit addresses the CPL0 set admits (the decoder's
+/// `repne_cmps` shapes): `F2 A6` byte and `F2 A7` at the size of its 66/REX.W prefixes.
+fn repne_cmps_admitted(instruction: &long_decode::Instruction, size: OperandSize) -> bool {
+    instruction.opcode.map == OpcodeMap::Primary
+        && instruction.prefixes.group1 == Some(0xf2)
+        && instruction.prefixes.segment.is_none()
+        && !instruction.prefixes.address_override
+        && instruction.address_size == OperandSize::Qword
+        && if instruction.opcode.byte == 0xa6 {
+            instruction.length == 2
+                && instruction.prefixes
+                    == (Prefixes {
+                        group1: Some(0xf2),
+                        ..Prefixes::default()
+                    })
+                && size == OperandSize::Byte
+        } else if instruction.opcode.byte == 0xa7 {
+            instruction.prefixes.rex.is_none_or(|rex| rex & 8 != 0)
+                && size
+                    == if instruction.prefixes.rex.is_some_and(|rex| rex & 8 != 0) {
+                        OperandSize::Qword
+                    } else if instruction.prefixes.operand_override {
+                        OperandSize::Word
+                    } else {
+                        OperandSize::Dword
+                    }
+        } else {
+            false
+        }
+}
+
+/// The iterations of one bounded `REP CMPS` step (REPE: `repeat_while_equal`, REPNE: not),
+/// shared by `REPE CMPS` and `REPNE CMPS`: per element the `[RSI]` read, then the `[RDI]` read,
+/// the compare's flags, both indices stepped by DF and the count decremented (RCX, or ECX with
+/// zero-extended indices at address size 32); REPE ends when the count is 0 or ZF = 0, REPNE when
+/// the count is 0 or ZF = 1; with a zero count nothing runs. `None`: the instruction completed;
+/// `Some`: the step ends early (a fault, a stop, the work-limit partial exit).
+#[allow(clippy::too_many_arguments)]
+fn rep_cmps_iterations(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    next_rip: u64,
+    size: OperandSize,
+    address_size: OperandSize,
+    repeat_while_equal: bool,
+    rflags_defined: &mut u64,
+    stop_requested: &mut dyn FnMut() -> bool,
+) -> Result<Option<StepOutcome>, MemoryError> {
+    let mut completed = 0;
+    let address32 = address_size == OperandSize::Dword;
+    let count = |state: &LongModeState| {
+        if address32 {
+            state.gpr[Register::Rcx as usize] as u32 as u64
+        } else {
+            state.gpr[Register::Rcx as usize]
+        }
+    };
+    while count(state) != 0 {
+        let source = Operand::Memory(MemoryOperand {
+            segment: crate::long_decode::MemorySegment::Flat,
+            base: AddressBase::Register(Register::Rsi),
+            index: None,
+            scale: 1,
+            displacement: 0,
+            address_size,
+            size,
+        });
+        let first = match read_operand(state, memory, context, next_rip, source) {
+            Ok(value) => value,
+            Err(MemoryError::Architectural(fault)) => {
+                return Ok(Some(StepOutcome::Fault(fault)));
+            }
+            Err(error) => return Err(error),
+        };
+        let destination = Operand::Memory(MemoryOperand {
+            segment: crate::long_decode::MemorySegment::Flat,
+            base: AddressBase::Register(Register::Rdi),
+            index: None,
+            scale: 1,
+            displacement: 0,
+            address_size,
+            size,
+        });
+        let second = match read_operand(state, memory, context, next_rip, destination) {
+            Ok(value) => value,
+            Err(MemoryError::Architectural(fault)) => {
+                return Ok(Some(StepOutcome::Fault(fault)));
+            }
+            Err(error) => return Err(error),
+        };
+        let (_, flags) = arithmetic_result(size, ArithmeticKind::Cmp, first, second, state.rflags);
+        state.rflags = flags;
+        // After one comparison the six arithmetic flags are those of the compare (Intel SDM,
+        // CMPS: the flags are set as CMP sets them); with a zero count nothing runs and the
+        // values stay, while retirement counts the six as defined (the static effects).
+        *rflags_defined |= crate::ARITHMETIC_FLAGS;
+        let step = if state.rflags & (1 << 10) == 0 {
+            size.bytes() as u64
+        } else {
+            0u64.wrapping_sub(size.bytes() as u64)
+        };
+        if address32 {
+            let source = (state.gpr[Register::Rsi as usize] as u32).wrapping_add(step as u32);
+            let destination = (state.gpr[Register::Rdi as usize] as u32).wrapping_add(step as u32);
+            state.gpr[Register::Rsi as usize] = u64::from(source);
+            state.gpr[Register::Rdi as usize] = u64::from(destination);
+            state.gpr[Register::Rcx as usize] = count(state).wrapping_sub(1);
+        } else {
+            state.gpr[Register::Rsi as usize] =
+                state.gpr[Register::Rsi as usize].wrapping_add(step);
+            state.gpr[Register::Rdi as usize] =
+                state.gpr[Register::Rdi as usize].wrapping_add(step);
+            state.gpr[Register::Rcx as usize] -= 1;
+        }
+        completed += 1;
+        if count(state) == 0 || (state.rflags & crate::ZF != 0) != repeat_while_equal {
+            break;
+        }
+        if stop_requested() {
+            return Ok(Some(StepOutcome::StopRequested));
+        }
+        if completed == REP_ITERATION_WORK_LIMIT {
+            return Ok(Some(StepOutcome::RepIterationBudgetExhausted));
+        }
+    }
+    Ok(None)
 }
 
 /// The iterations of one bounded `REP SCAS` step (REPE: `repeat_while_zf`, REPNE: not), shared by

@@ -922,8 +922,9 @@ fn cpl3_template_exclusions_are_the_forms_with_cpl0_rules() {
         "Rdtsc",
         // REG-PIN stage 5: REPE SCAS (a CPL0 template only).
         "RepScas",
-        // REPNE SCAS and REP LODS templates are likewise CPL0-only.
+        // REPNE SCAS, REPNE CMPS and REP LODS templates are likewise CPL0-only.
         "PopFlags",
+        "RepneCmps",
         "RepLods",
         "RepneScas",
         "RepneScasWdqAddr32",

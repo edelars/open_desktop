@@ -795,6 +795,11 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         // the value of every flag, so all of them stay needed before it (the general step counts
         // the six as defined after it whatever the count: the static effects of the decode).
         Operation::RepCmps { .. } if repe_cmps_admitted(insn) => p(Role::Straight, F_ALL, 0, true),
+        // REPNE CMPS at 64-bit addresses (the `F2` twin of REPE CMPS through the same
+        // `cmps_helper` with the repeat-while-equal predicate cleared).
+        Operation::RepneCmps { .. } if repne_cmps_admitted(insn) => {
+            p(Role::Straight, F_ALL, 0, true)
+        }
         // REG-PIN stage 5: REPE SCAS (all widths, 64- and 32-bit addresses) through
         // `scas_helper`; a zero count keeps the value of every flag, so all of them stay needed
         // before it (the general step counts the six as defined after it whatever the count: the
@@ -4455,9 +4460,10 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
                 // set the general step keeps an entry gate on it (RFLAGS exactly PF|ZF with the
                 // six defined, `execute.rs`), which the helper does not model: at CPL3 the
                 // instruction stays the general step's, as every other REP string of a set
-                // without `F3 48 A5`/`F3 AB` (the CPL3 template exclusions). REPNE SCAS and
-                // REP LODS templates are likewise CPL0-only here (the CPL3 budgeted REP path
-                // owns them; `cpl3_rep_string_form` covers only the F3 MOVS/STOS shapes).
+                // without `F3 48 A5`/`F3 AB` (the CPL3 template exclusions). REPNE SCAS,
+                // REPNE CMPS and REP LODS templates are likewise CPL0-only here (the CPL3
+                // budgeted REP path owns them; `cpl3_rep_string_form` covers only the F3
+                // MOVS/STOS shapes).
                 && !matches!(
                     insn.operation,
                     Operation::RepScas { .. }
@@ -4465,6 +4471,7 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
                         | Operation::RepneScasbAddr32
                         | Operation::RepneScasWdqAddr32 { .. }
                         | Operation::RepLods { .. }
+                        | Operation::RepneCmps { .. }
                 )
         }),
         CodeMode::UserNoCode => None,
@@ -4632,6 +4639,41 @@ fn rep_admitted(insn: &Instruction) -> bool {
 
 /// S7-32: the REPE CMPS forms the general CPL0 step admits with 64-bit addresses: `F3 A6`, and
 /// `F3 A7` with the size of its 66/REX.W prefixes.
+/// The REPNE CMPS forms at 64-bit addresses: the `F2` twin of [`repe_cmps_admitted`].
+fn repne_cmps_admitted(insn: &Instruction) -> bool {
+    let Operation::RepneCmps { size } = insn.operation else {
+        return false;
+    };
+    let p = insn.prefixes;
+    insn.opcode.map == OpcodeMap::Primary
+        && p.group1 == Some(0xf2)
+        && p.segment.is_none()
+        && !p.address_override
+        && insn.address_size == OperandSize::Qword
+        && match insn.opcode.byte {
+            0xa6 => {
+                insn.length == 2
+                    && p == (Prefixes {
+                        group1: Some(0xf2),
+                        ..Prefixes::default()
+                    })
+                    && size == OperandSize::Byte
+            }
+            0xa7 => {
+                p.rex.is_none_or(|rex| rex & 8 != 0)
+                    && size
+                        == if p.rex.is_some_and(|rex| rex & 8 != 0) {
+                            OperandSize::Qword
+                        } else if p.operand_override {
+                            OperandSize::Word
+                        } else {
+                            OperandSize::Dword
+                        }
+            }
+            _ => false,
+        }
+}
+
 fn repe_cmps_admitted(insn: &Instruction) -> bool {
     let Operation::RepCmps { size } = insn.operation else {
         return false;
@@ -11724,6 +11766,7 @@ impl<'e> Ctx<'e> {
                 | Operation::RepMovs { .. }
                 | Operation::RepStos { .. }
                 | Operation::RepCmps { .. }
+                | Operation::RepneCmps { .. }
                 | Operation::RepScas { .. }
                 | Operation::RepneScas { .. }
                 | Operation::RepneScasbAddr32
@@ -13086,7 +13129,9 @@ impl<'e> Ctx<'e> {
                 self.asm.bind(done);
                 true
             }
-            Operation::RepCmps { size } => {
+            Operation::RepCmps { size } | Operation::RepneCmps { size } => {
+                let repeat_while_equal =
+                    u64::from(matches!(insn.operation, Operation::RepCmps { .. }));
                 // The composition so far first: this one is decided at run time.
                 let defined = self.defined;
                 self.emit_defined(defined);
@@ -13110,6 +13155,7 @@ impl<'e> Ctx<'e> {
                 asm.mov_imm64(2, size.bytes() as u64);
                 asm.mov_imm64(3, u64::from(insn.length));
                 asm.mov_imm64(4, self.rip);
+                asm.mov_imm64(5, repeat_while_equal);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMPS_HELPER));
                 asm.emit(a64::blr(16));
                 emit_pins(asm, self.gpr, true);

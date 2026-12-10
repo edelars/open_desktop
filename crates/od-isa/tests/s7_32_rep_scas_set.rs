@@ -620,9 +620,10 @@ fn rtl_compare_memory_ulong_of_the_windows_kernel_runs_through_the_set() {
     }
 }
 
-/// REPNE CMPS is not a form of the set (the decoder has only its `67` spellings and the set
-/// refuses them): it stays `Unsupported` before any access, from any flags. REPNE SCAS runs in
-/// the set since S7-32 slice S (`s7_32_repne_scas_set.rs`).
+/// The `67` spellings of REPNE CMPS are not forms of the set step (they run only through the
+/// rep-continuation path): refused `Unsupported` before any access, from any flags. The
+/// 64-bit-address forms are in the set since the REPNE CMPS slice (`RepneCmps`); REPNE SCAS
+/// runs in the set since S7-32 slice S (`s7_32_repne_scas_set.rs`).
 #[test]
 fn repne_cmps_stays_outside_the_set() {
     for (code, opcode) in [
@@ -751,4 +752,79 @@ fn a_fault_inside_repe_scas_and_cmps_keeps_the_last_comparison_issue_708() {
             }
         }
     }
+}
+
+/// REPNE CMPS at 64-bit addresses in the CPL0 set: scans until the first equal pair (ZF = 1)
+/// or the count ends; a zero count reads nothing and keeps the flag values (retirement still
+/// counts the six defined). The `67` spellings stay outside the set step (above).
+#[test]
+fn repne_cmps_runs_in_the_set_until_equal_or_count_end() {
+    const SRC: u64 = 0x4000;
+    const DST: u64 = 0x4010;
+    // (code, src bytes, dst bytes, count, df, expected iterations until stop)
+    let run_case = |code: &[u8],
+                    src: &[u8],
+                    dst: &[u8],
+                    count: u64,
+                    df: bool,
+                    entry_defined: u64|
+     -> (LongModeState, RunExit, u64, usize) {
+        let end = CODE + code.len() as u64;
+        let mut memory = Memory::new(code)
+            .region(SRC, src.to_vec())
+            .region(DST, dst.to_vec());
+        let mut state = state(2 | if df { DF } else { 0 });
+        state.gpr[Register::Rcx as usize] = count;
+        state.gpr[Register::Rsi as usize] = if df {
+            SRC + (count - 1) as u64 * 8
+        } else {
+            SRC
+        };
+        state.gpr[Register::Rdi as usize] = DST;
+        let (exit, defined, _, _) = run(&mut state, &mut memory, 10, Some(end), entry_defined);
+        (state, exit, defined, memory.reads)
+    };
+
+    // Byte width, DF = 0: mismatch, then equal at the second element.
+    let (state, exit, defined, reads) =
+        run_case(&[0xf2, 0xa6], &[1, 2, 3, 4], &[9, 2, 7, 4], 4, false, 0);
+    assert_eq!(exit, RunExit::StopAddress);
+    assert_eq!(state.gpr[Register::Rcx as usize], 2);
+    assert_eq!(state.gpr[Register::Rsi as usize], SRC + 2);
+    assert_eq!(state.gpr[Register::Rdi as usize], DST + 2);
+    assert_ne!(state.rflags & ZF, 0, "stopped on equal: ZF set");
+    assert_eq!(defined & ARITHMETIC, ARITHMETIC);
+    assert_eq!(reads, 4);
+
+    // No equal pair: runs to the count end with ZF clear.
+    let (state, exit, _, reads) = run_case(&[0xf2, 0xa6], &[1, 2, 3], &[9, 9, 9], 3, false, 0);
+    assert_eq!(exit, RunExit::StopAddress);
+    assert_eq!(state.gpr[Register::Rcx as usize], 0);
+    assert_eq!(state.gpr[Register::Rsi as usize], SRC + 3);
+    assert_eq!(state.rflags & ZF, 0);
+    assert_eq!(reads, 6);
+
+    // Zero count: nothing reads, flag values stay, retirement defines the six.
+    let (state, exit, defined, reads) = run_case(&[0xf2, 0xa6], &[1], &[1], 0, false, 0);
+    assert_eq!(exit, RunExit::StopAddress);
+    assert_eq!(state.rflags, 2);
+    assert_eq!(defined & ARITHMETIC, ARITHMETIC);
+    assert_eq!(reads, 0);
+
+    // Qword width (F2 48 A7): unequal, then equal.
+    let mut src = Vec::new();
+    let mut dst = Vec::new();
+    for value in [1u64, 2] {
+        src.extend_from_slice(&value.to_le_bytes());
+    }
+    for value in [9u64, 2] {
+        dst.extend_from_slice(&value.to_le_bytes());
+    }
+    let (state, exit, _, reads) = run_case(&[0xf2, 0x48, 0xa7], &src, &dst, 2, false, 0);
+    assert_eq!(exit, RunExit::StopAddress);
+    assert_eq!(state.gpr[Register::Rcx as usize], 0);
+    assert_eq!(state.gpr[Register::Rsi as usize], SRC + 16);
+    assert_eq!(state.gpr[Register::Rdi as usize], DST + 16);
+    assert_ne!(state.rflags & ZF, 0);
+    assert_eq!(reads, 4);
 }

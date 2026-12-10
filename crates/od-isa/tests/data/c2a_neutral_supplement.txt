@@ -1379,6 +1379,10 @@ f348ab RepStos
 f34048ab RepStos
 f34148ab RepStos
 f34248ab RepStos
+f2a6 RepneCmps
+f2a7 RepneCmps
+f266a7 RepneCmps
+f248a7 RepneCmps
 f267a7 RepneCmpsWdqAddr32
 f24867a7 RepneCmpsWdqAddr32
 f24967a7 RepneCmpsWdqAddr32

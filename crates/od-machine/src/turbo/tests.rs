@@ -4044,6 +4044,67 @@ fn cmps(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// REPNE CMPS of every size over a copied region (REP MOVSB first): counts 0 and 1, an equal
+/// pair inside, unequal to the end, more than the iteration limit, elements crossing a page
+/// (the general path), and DF = 1 (the general path).
+fn repne_cmps(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let size = SIZES[(v % 4) as usize];
+    let case = v / 4 % 7;
+    let elements = match case {
+        0 => 0,
+        1 => 1,
+        2 => 2 + rng.below(60),
+        // Equal to the end, sometimes over exactly the iteration limit (it retires).
+        3 if rng.chance(40) => REP_ITERATION_WORK_LIMIT,
+        3 => 2 + rng.below(60),
+        4 => REP_ITERATION_WORK_LIMIT + 1 + rng.below(100),
+        _ => 3 + rng.below(40),
+    };
+    let bytes = elements * u64::from(size);
+    // Aligned elements, or in case 5 elements across the end of a page.
+    let (src, dst) = if case == 5 {
+        let src = BIG_PTR - 0x1000 - bytes / 2 - 1;
+        (src, DATA + 0x1000 - bytes / 2 - 3)
+    } else {
+        let align = !(u64::from(size) - 1);
+        (
+            (BIG_PTR - 0x8000 + rng.below(0x4000)) & align,
+            (DATA + 0x20 + rng.below(0x800)) & align,
+        )
+    };
+    if case != 1 {
+        // The destination region a copy of the source (in qwords: a few calls for the longest).
+        asm.mov_imm(RSI, src);
+        asm.mov_imm(RDI, dst);
+        asm.mov_imm(RCX, bytes.div_ceil(8));
+        asm.raw(&[0xF3, 0x48, 0xA5]);
+    }
+    if case == 2 && bytes > 0 {
+        // One byte different somewhere (NOT changes no flag).
+        asm.mov_imm(RDX, dst + rng.below(bytes));
+        asm.enc(&[], false, false, &[0xF6], 2, Rm::M(RDX, 0), &[]);
+    }
+    asm.mov_imm(RSI, src);
+    asm.mov_imm(RDI, dst);
+    asm.mov_imm(RCX, elements);
+    let std = case == 6;
+    if std {
+        asm.raw(&[0xFD]);
+    }
+    let mut encoding = vec![0xF2];
+    if size == 2 {
+        encoding.push(0x66);
+    }
+    if size == 8 {
+        encoding.push(0x48);
+    }
+    encoding.push(wide(0xA6, size));
+    asm.raw(&encoding);
+    if std {
+        asm.raw(&[0xFC]);
+    }
+}
+
 /// REG-PIN stage 5: REPE SCAS at width `SIZES[v % 4]`, with or without `67` (`v / 4 % 2`), over a
 /// zero count, a few elements or more than `REP_ITERATION_WORK_LIMIT` elements (`v / 8 % 3`). The
 /// scanned region is zeroed in generated code (REP STOSQ) and the accumulator is 0, so the scan ends
@@ -6523,6 +6584,12 @@ const TEMPLATES: &[Template] = &[
         emit: cmps,
     },
     Template {
+        name: "repne_cmps",
+        variants: 28,
+        jit: yes,
+        emit: repne_cmps,
+    },
+    Template {
         name: "scas",
         variants: 24,
         jit: yes,
@@ -7251,6 +7318,34 @@ const CPL3_EXCLUDED: &[&str] = &[
     "scas 23",
     // REPNE SCAS and REP LODS templates are CPL0-only (the CPL3 budgeted REP path owns them).
     "stack_slow 1",
+    "repne_cmps 0",
+    "repne_cmps 1",
+    "repne_cmps 2",
+    "repne_cmps 3",
+    "repne_cmps 4",
+    "repne_cmps 5",
+    "repne_cmps 6",
+    "repne_cmps 7",
+    "repne_cmps 8",
+    "repne_cmps 9",
+    "repne_cmps 10",
+    "repne_cmps 11",
+    "repne_cmps 12",
+    "repne_cmps 13",
+    "repne_cmps 14",
+    "repne_cmps 15",
+    "repne_cmps 16",
+    "repne_cmps 17",
+    "repne_cmps 18",
+    "repne_cmps 19",
+    "repne_cmps 20",
+    "repne_cmps 21",
+    "repne_cmps 22",
+    "repne_cmps 23",
+    "repne_cmps 24",
+    "repne_cmps 25",
+    "repne_cmps 26",
+    "repne_cmps 27",
     "repne_scas 0",
     "repne_scas 1",
     "repne_scas 2",
@@ -7743,6 +7838,19 @@ fn repe_cmps_matches_the_general_step() {
         .collect();
     let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
     check_templates_except(&["cmps"], 6, &slow);
+}
+
+/// REPNE CMPS through `cmps_helper` with the predicate cleared (elements across a page and
+/// DF = 1 on the general path, as REPE CMPS).
+#[test]
+fn repne_cmps_matches_the_general_step() {
+    let slow: Vec<String> = (0..28)
+        .filter(|v| matches!(v / 4 % 7, 5 | 6))
+        .map(|v| format!("repne_cmps {v}"))
+        .collect();
+    let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
+    check_templates_except(&["repne_cmps"], 6, &slow);
+    runs_to_the_final_hlt("repne_cmps");
 }
 
 /// REG-PIN stage 6: PCMPISTRI through `pcmpistri_helper` (both operands in XMM registers, every

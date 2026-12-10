@@ -1381,7 +1381,7 @@ pub struct TurboStats {
     pub sse_cross_page_accesses: u64,
     /// S7-32: reads of generated code served from ROM (as the general step's `rom_read`).
     pub rom_reads: u64,
-    /// S7-32: REPE CMPS executions of generated code (`cmps_helper`).
+    /// S7-32: REPE/REPNE CMPS executions of generated code (`cmps_helper`).
     pub cmps_calls: u64,
     /// REG-PIN stage 5: REPE/REPNE SCAS executions of generated code (`scas_helper`).
     pub scas_calls: u64,
@@ -6031,9 +6031,10 @@ unsafe fn rep_lods_run(
     0
 }
 
-/// S7-32: REPE CMPS of generated code (forward, 64-bit addresses, `size` bytes per element) as the
-/// general path runs it: per element the read at RSI, then the one at RDI, the compare, RSI/RDI
-/// forward, RCX down; up to the end of the count, the first unequal pair or
+/// S7-32: REPE/REPNE CMPS of generated code (forward, 64-bit addresses, `size` bytes per
+/// element, REPE when `repeat_while_equal` is 1) as the general path runs it: per element the
+/// read at RSI, then the one at RDI, the compare, RSI/RDI forward, RCX down; up to the end of
+/// the count, the first unequal pair (REPE) or equal pair (REPNE) or
 /// `REP_ITERATION_WORK_LIMIT` elements. The iterations run on copies of the registers; every page
 /// is reached through the fast walk on its first touch (its accessed bits, as the general path's
 /// walk sets them) and must be RAM. Status: bit 0 refused (the registers are untouched; only
@@ -6048,6 +6049,7 @@ unsafe extern "C" fn cmps_helper(
     size: u64,
     length: u64,
     rip: u64,
+    repeat_while_equal: u64,
 ) -> u64 {
     // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
     let ctx = unsafe { &mut *ctx };
@@ -6157,7 +6159,8 @@ unsafe extern "C" fn cmps_helper(
         rdi = rdi.wrapping_add(size);
         count -= 1;
         completed += 1;
-        if count == 0 || a != b {
+        // REPE stops on unequal, REPNE on equal (ZF of the compare).
+        if count == 0 || (a == b) != (repeat_while_equal != 0) {
             break;
         }
         if completed == limit {
@@ -6172,7 +6175,7 @@ unsafe extern "C" fn cmps_helper(
     state.gpr[Register::Rcx as usize] = count;
     ctx.cmp_a = a;
     ctx.cmp_b = b;
-    if count != 0 && a == b {
+    if count != 0 && (a == b) == (repeat_while_equal != 0) {
         // The limit: registers moved, the instruction did not retire.
         return 2 | 4;
     }

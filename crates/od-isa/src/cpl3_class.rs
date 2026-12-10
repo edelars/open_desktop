@@ -212,6 +212,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::RepneScas { .. }
         | Operation::RepneScasbAddr32
         | Operation::RepneScasWdqAddr32 { .. }
+        | Operation::RepneCmps { .. }
         | Operation::RepCmps { .. }
         | Operation::PushImmediate { .. }
         | Operation::PushMemory { .. }

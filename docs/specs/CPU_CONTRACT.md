@@ -23698,7 +23698,9 @@ fault на k-м элементе (k ≥ 2) оставляет флаги пос�
 **Две семантики `67 F2 AE/AF` при fault:** набор — флаги последнего сравнения (отклонение), `run_with_rep_continuation`
 — входные флаги и определённость из токена (`restore_rep_entry_flags`, как SDM); в остальном (RCX, RDI, RIP, число
 чтений, частичные выходы против токена) оба пути совпадают — дифференциальный тест. `REPNE CMPS` в наборе нет (0
-вхождений в 314 образах CPL0 Windows). Turbo форму не компилирует: общий шаг.
+вхождений в 314 образах CPL0 Windows). Turbo форму не компилирует: общий шаг. (Устарело:
+формы с адресом 64 срез REPNE CMPS ниже добавил в декодер, набор и Turbo; формы с `67`
+по-прежнему вне set-шага.)
 
 **LOOP, LOOPE, LOOPNE, JRCXZ.** Декодер: `E0`/`E1`/`E2`/`E3 cb` без префиксов (счётчик RCX) или ровно с `67` (счётчик
 ECX, JECXZ) — `Operation::Loopne`/`Loope`/`Loop`/`Jrcxz { displacement }` (`Loop` сохранил форму для литмусов S6-05;
@@ -23733,6 +23735,25 @@ REP с `67`); SDM в псевдокоде LOOP старшую половину �
 (допущенный быстрым правилом набор и его хеш не изменились). Turbo против общего шага — `od-machine`
 `turbo::tests::{repne_scas_matches_the_general_step, loop_family_matches_the_general_step,
 s7_32_slice_s_a_quantum_split_inside_a_loop_changes_nothing}`.
+
+### REPNE CMPS с адресом 64 в наборе CPL0 и в Turbo (2026-12-10)
+
+**Декодер:** новая `Operation::RepneCmps { size }` для `F2 A6` (байт, точные префиксы
+`{F2}`, длина 2) и `F2 A7` с `66`/`REX.W` (размер по префиксам), только без `67`; формы с `67`
+остаются `RepneCmpsbAddr32`/`RepneCmpsWdqAddr32`. `flag_effects` — шесть арифметических флагов
+определены (как `RepCmps`). **Исполнение:** только в наборе CPL0 (`control_policy.is_some()`,
+допуск `repne_cmps_admitted` при `set_cpl`); вне набора — `Unsupported`, continuation-путь
+форм с `67` прежний. Итерации — общая `rep_cmps_iterations` с `REPE CMPS`: чтение `[RSI]`, затем
+`[RDI]`, флаги `CMP`, оба индекса ± размер по DF, RCX − 1; конец при счёте 0 или ZF = 1 (REPE —
+ZF = 0); частичный выход каждые 1 024 итерации и стоп между итерациями; после первого сравнения
+шесть флагов определены, при нулевом счёте значения не меняются (Vol. 2B «REP/REPE/REPZ/REPNE/
+REPNZ», «CMPS/CMPSB/CMPSW/CMPSQ»). **Turbo:** `cmps_helper` обобщён предикатом
+repeat-while-equal (аргумент шаблона; 64-битные адреса, прямое направление; DF = 1 и CPL3 —
+общий шаг, как у REPNE SCAS). Тесты: декодер — `repne_cmpsb_addr32_admits_only_two_normalized_prefix_orders`
+(добавлены положительные `F2 A6/A7` формы) и `rep_cmps_admits_exact_widths_and_rejects_the_prefix_boundary`;
+набор — `repne_cmps_runs_in_the_set_until_equal_or_count_end` в `s7_32_rep_scas_set.rs`; Turbo —
+семейство `repne_cmps` (`repne_cmps_matches_the_general_step`, DF = 1 и пересекающие страницу
+варианты медленные). Ускорение отдельно не измерялось.
 
 ### Классификация CPL3 (ADR-0023, срез C1)
 

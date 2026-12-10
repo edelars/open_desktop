@@ -4061,6 +4061,11 @@ pub enum Operation {
     RepneCmpsWdqAddr32 {
         size: OperandSize,
     },
+    /// One bounded invocation of long-mode REPNE CMPS (address size 64) at the selected width;
+    /// the `67` spellings are [`Self::RepneCmpsbAddr32`] and [`Self::RepneCmpsWdqAddr32`].
+    RepneCmps {
+        size: OperandSize,
+    },
     /// One bounded invocation of long-mode REPE CMPSB.
     RepCmps {
         size: OperandSize,
@@ -4889,7 +4894,7 @@ impl Instruction {
                 defined: crate::ARITHMETIC_FLAGS,
                 undefined: 0,
             },
-            Operation::RepCmps { .. } => FlagEffects {
+            Operation::RepCmps { .. } | Operation::RepneCmps { .. } => FlagEffects {
                 defined: crate::ARITHMETIC_FLAGS,
                 undefined: 0,
             },
@@ -6242,6 +6247,23 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 } else {
                     prefixes.rex.is_none_or(|rex| rex & 8 != 0)
                 }
+            };
+        // REPNE CMPS at 64-bit addresses: the `F2` twin of the `rep_cmps` shapes without the
+        // `67` spellings (those are the bounded `RepneCmps*Addr32` forms above).
+        let repne_cmps = opcode.map == OpcodeMap::Primary
+            && matches!(opcode.byte, 0xa6 | 0xa7)
+            && prefixes.group1 == Some(0xf2)
+            && prefixes.segment.is_none()
+            && !prefixes.address_override
+            && if opcode.byte == 0xa6 {
+                self.length == 2
+                    && prefixes
+                        == (Prefixes {
+                            group1: Some(0xf2),
+                            ..Prefixes::default()
+                        })
+            } else {
+                prefixes.rex.is_none_or(|rex| rex & 8 != 0)
             };
         // REX.W and REX.X on the register forms of MOVUPS/MOVUPD/MOVAPS/MOVAPD/MOVSS/MOVSD
         // (`[F2|F3|66] 0F 10/11/28/29`, mod = 11) and of PMOVMSKB (`66 0F D7`): REX.W selects no
@@ -8518,6 +8540,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 && !repne_scas
                 && !repne_scasb_addr32
                 && !repne_scas_wdq_addr32
+                && !repne_cmps
                 && !repne_cmpsb_addr32
                 && !repne_cmps_wdq_addr32
                 && !rep_cmps
@@ -12053,6 +12076,18 @@ impl<M: GuestMemory> Fetch<'_, M> {
                         OperandSize::Dword
                     };
                     Operation::RepneCmpsWdqAddr32 { size }
+                } else if repne_cmps && opcode.byte == 0xa6 {
+                    size = OperandSize::Byte;
+                    Operation::RepneCmps { size }
+                } else if repne_cmps {
+                    size = if prefixes.rex.is_some_and(|rex| rex & 8 != 0) {
+                        OperandSize::Qword
+                    } else if prefixes.operand_override {
+                        OperandSize::Word
+                    } else {
+                        OperandSize::Dword
+                    };
+                    Operation::RepneCmps { size }
                 } else if rep_cmps && opcode.byte == 0xa6 {
                     size = OperandSize::Byte;
                     Operation::RepCmps { size }
@@ -18363,6 +18398,7 @@ impl Operation {
             | Self::RepneScasWdqAddr32 { .. }
             | Self::RepneCmpsbAddr32
             | Self::RepneCmpsWdqAddr32 { .. }
+            | Self::RepneCmps { .. }
             | Self::RepCmps { .. }
             | Self::PushImmediate { .. }
             | Self::SignExtendAccumulator { .. }
@@ -31679,13 +31715,22 @@ mod tests {
             assert_eq!(instruction.address_size, OperandSize::Dword);
             assert_eq!(instruction.length, 3);
         }
+        // The bare `F2 A6`/`F2 A7` spellings are REPNE CMPS at 64-bit addresses now.
+        for (bytes, size) in [
+            (&[0xf2, 0xa6][..], OperandSize::Byte),
+            (&[0xf2, 0xa7][..], OperandSize::Dword),
+            (&[0xf2, 0x66, 0xa7][..], OperandSize::Word),
+            (&[0xf2, 0x48, 0xa7][..], OperandSize::Qword),
+        ] {
+            let instruction = Memory::new(bytes).decode().unwrap();
+            assert_eq!(instruction.operation, Operation::RepneCmps { size });
+            assert_eq!(instruction.address_size, OperandSize::Qword);
+        }
         for bytes in [
-            &[0xf2, 0xa6][..],
             &[0xf2, 0x67, 0x67, 0xa6][..],
             &[0xf2, 0x66, 0x67, 0xa6][..],
             &[0xf2, 0x48, 0x67, 0xa6][..],
             &[0xf2, 0x67, 0xf2, 0xa6][..],
-            &[0xf2, 0xa7][..],
         ] {
             assert!(
                 matches!(
@@ -31719,8 +31764,8 @@ mod tests {
             assert_eq!(instruction.address_size, OperandSize::Dword);
             assert_eq!(usize::from(instruction.length), bytes.len());
         }
+        // Bare `F2 A7` is REPNE CMPSW/D/Q at 64-bit addresses now (covered above).
         for bytes in [
-            &[0xf2, 0xa7][..],
             &[0xf2, 0x67, 0x67, 0xa7][..],
             &[0xf2, 0x66, 0x67, 0xa7][..],
             &[0xf2, 0x67, 0x66, 0x66, 0xa7][..],
@@ -31942,7 +31987,8 @@ mod tests {
                 rejected.push(vec![0xf3, 0x67, 0x66, rex, 0xa7]);
             }
         }
-        rejected.extend([vec![0xf2, 0xa6], vec![0xf3, 0x66, 0xa6], vec![0xf2, 0xa7]]);
+        // (`F2 A6`/`F2 A7` bare are REPNE CMPS since this slice; covered below.)
+        rejected.extend([vec![0xf3, 0x66, 0xa6]]);
         for bytes in rejected {
             assert!(
                 matches!(
