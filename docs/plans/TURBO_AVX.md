@@ -5,7 +5,12 @@
   `od-machine` (turbo), `od-jit` (NEON 256-битные формы при необходимости)
 - **База:** SSE4.1/SSE4.2 + Turbo SSE S1–S5, S2b, S3 (регистровый файл XMM на блок),
   S4 (MMX/SSE2-int остаток) — см. [TURBO_SSE](TURBO_SSE.md).
-- **Статус:** A0–A4b и ядро A5 выполнены (2026-12-09); A6 (Turbo VEX.128) выполнен; остаток A5 (CPUID/XCR0/XSAVE) — ISSUE-842.
+- **Статус:** A0–A5 выполнены полностью, включая остаток A5 (CPUID/XCR0/XSAVE/XSETBV,
+  гейт XCR0.YMM) и A6 Turbo (VEX.128 + 256-битные FP arith/cmp/sqrt); в интерпретаторе
+  также декодируются VMOVDQU, VPABS* и VEX-сдвиги по imm8 (Turbo их не шаблоняет —
+  общий шаг). ISSUE-842 закрыта. Замеры A6: ускорение Turbo для 256-битных форм не
+  замерялось по правилам проекта (нет репрезентативной SSE-нагрузки с VEX.256);
+  шаблоны введены ради покрытия, как фундамент (прецедент S3).
 
 ## Что есть сейчас
 
@@ -59,8 +64,8 @@
 | A2 | Исполнение VEX FP-арифметики/сравнений/конверсий (128 и 256, lane-wise через legacy-ядра `sse_fp`), zeroing верха на 128, гейт OSXSAVE (#UD) до legacy-гейтов | выполнен в `8393203`; тесты `turbo_avx` (decode+execute, zeroing, OSXSAVE #UD, memory) |
 | A3 | VEX moves (VMOVDQA/UPS/APS/APD/UPS load/store 128/256, VMOVSS/SD merge) и logic/permute (AND/ANDN/OR/XOR/SHUF/UNPCK lane-wise) | выполнен в `8393203` |
 | A4 | VEX.256 целочисленных AVX2-форм: lane-local SSE2-int на 256 через `sse2_int::apply` дважды; PACK*/UNPCK* и кросс-лейновые VPERM*/INSERTF128/BROADCAST/VPMOVMSKB-256 — следующий под-срез A4b (256-битная семантика отличается от двух 128) | lane-local выполнен; кросс-лейновые формы не декодируются (отказ) до A4b |
-| A5 | Профили и CPUID: члены AVX в CPL0-set/bare (по готовности A2–A4), CR4.OSXSAVE допустим в политиках, CPUID leaf1 ECX AVX/XSAVE/OSXSAVE + leaf D/XCR0 при наличии XSAVE-исполнителя; XSAVE/XRSTOR-семейство — минимум XGETBV/XSAVE/XRSTOR для SSE+YMM областей, если гость их требует | тесты профилей/CPUID; golden-прогоны без регрессий (гость без AVX не меняется) |
-| A6 | Turbo: VEX.128 формы в домашних регистрах (тот же путь, что legacy, + сброс хая при записи home), VEX.256 — парами лоу/хай; замеры по правилам проекта (K3200/W120 до/после при наличии SSE-нагрузки; иначе — синтетика + честная фиксация отсутствия эффекта как в S3) | дифференциальные семейства в harness Turbo; замеры записаны в план/отчёт; при отсутствии эффекта — фиксация как в S3 |
+| A5 | Профили и CPUID: члены AVX в CPL0-set/bare (по готовности A2–A4), CR4.OSXSAVE допустим в политиках, CPUID leaf1 ECX AVX/XSAVE/OSXSAVE + leaf D/XCR0 при наличии XSAVE-исполнителя; XSAVE/XRSTOR-семейство — минимум XGETBV/XSAVE/XRSTOR для SSE+YMM областей, если гость их требует | тесты профилей/CPUID; golden-прогоны без регрессий (гость без AVX не меняется)  Выполнено: XSAVE/XRSTOR/XGETBV/XSETBV, XCR0 в состоянии, CPUID Windows-профиля (ECX 26/27/28, max leaf 0xD, leaf D subleaf0/1), гейт XCR0.YMM для 256-битных форм в интерпретаторе и Turbo; C1-baseline +1 кодировка (XSETBV) |
+| A6 | Turbo: VEX.128 формы в домашних регистрах (тот же путь, что legacy, + сброс хая при записи home), VEX.256 — парами лоу/хай; замеры по правилам проекта (K3200/W120 до/после при наличии SSE-нагрузки; иначе — синтетика + честная фиксация отсутствия эффекта как в S3) | дифференциальные семейства в harness Turbo; замеры записаны в план/отчёт; при отсутствии эффекта — фиксация как в S3  Выполнено: VEX.128 FP-семейство и VEX.256 FP arith/cmp/sqrt (лоу в home, хай в scratch v0/v1 против ctx.ymm_hi, один preserve/finish на обе лейны; memory-формы грузят обе половины одним переводом до preserve/flags); дифференциал `sse_vex256` + направленные кейсы; замеров ускорения нет (см. статус) |
 
 Вне объёма: EVEX (AVX-512), маски, gather/scatter, FMA (отдельный срез после A4 при
 потребности гостя), VZEROALL/VZEROUPPER как отдельные формы — внутри A2/A3

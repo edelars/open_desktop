@@ -9945,4 +9945,14 @@ Host-only эксперимент с count 1025 вернул machine error вме
   который ставит OSXSAVE вслепую, получит работающие VEX-формы.
 - **Следующий шаг.** Срез A5 плана [TURBO_AVX](plans/TURBO_AVX.md): XCR0 в состоянии/профиле,
   XSAVE/XRSTOR/XGETBV (минимум области SSE+YMM), объявление в CPUID только после исполнителя.
-- **Статус.** Открыта (осознанный остаток A5; гейты интерпретатора и Turbo согласованы по биту CR4).
+- **Статус.** Закрыта (2026-12-10, завершение A5): Windows-профиль объявляет XSAVE/OSXSAVE/AVX
+  (CPUID.01H:ECX[26..28], максимальный базовый лист 0xD; лист 0xD subleaf 0: EAX=7 маски XCR0,
+  EBX=832 размер области, ECX=576 размер для XCR0=0; subleaf 1: EAX=0 — XSAVEOPT/XSAVEC/
+  XGETBV-ECX1/XSS не реализованы и не объявляются, EBX=832; subleaf 2: YMM-компонент
+  (размер 256, смещение 576)), XCR0 моделируется (`LongModeState.xcr0`, XSETBV пишет его под гейтами CPL0/OSXSAVE/
+  маски поддерживаемых битов, XGETBV читает), XSAVE/XRSTOR/XGETBV исполняются (FXSAVE-образ +
+  заголовок 64 Б + YMM-области по XCR0.YMM), 256-битные VEX-формы требуют XCR0.YMM при
+  моделируемом XCR0 (#UD, интерпретатор и Turbo-гейт согласованы); при немоделируемом XCR0
+  (`None`, bare-профиль) гейты permissive в стиле существующего OSXSAVE-гейта. Проверено:
+  `od-isa` полностью (кроме пресуществующего `s2_32f_x87_fwait_env`), `turbo::` 377/377,
+  C1/C2a baseline и privilege-model обновлены под XSETBV.
