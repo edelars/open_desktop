@@ -3622,6 +3622,18 @@ fn run_cpl0_set_loop_impl<
                 } else {
                     None
                 };
+                // TURBO_GEEKBENCH T6/T7/T8: the committed-write note of this loop's watch for
+                // the privileged helper's memory adapter (the general step passes `&mut
+                // watch` the same way; it is idle while the run lasts).
+                // SAFETY (the transmute): lifetime only; `run` alone uses the view, and the
+                // closure lives until after it.
+                let committed_write_ptr = unsafe {
+                    std::mem::transmute::<
+                        &mut dyn FnMut(GuestPhysicalRange),
+                        *mut (dyn FnMut(GuestPhysicalRange) + 'static),
+                    >(&mut watch as &mut dyn FnMut(GuestPhysicalRange))
+                };
+                let turbo_control_before = (state.cr0, state.cr4);
                 let mut env = crate::turbo::RunEnv {
                     ram,
                     paging,
@@ -3647,6 +3659,32 @@ fn run_cpl0_set_loop_impl<
                     cr8: set.cr8_tpr().map(|cell| cell as *const std::cell::Cell<u8>),
                     native_stop: hook.native_stop,
                     kick_peer: hook.kick_peer,
+                    // TURBO_GEEKBENCH T6/T7/T8: the set's privileged plumbing for the turbo
+                    // helpers: the control policy and its gates, the SYSCALL/SYSRET cells,
+                    // the SWAPGS cell and the watch note (see `PrivilegedEnv`).
+                    privileged: Some(crate::turbo::PrivilegedEnv {
+                        policy: set.turbo_control_policy(),
+                        leaf1_edx: set.turbo_leaf1_edx(),
+                        cpu_owned_cr3: set.turbo_cpu_owned_cr3(),
+                        syscall_cells: set.turbo_syscall_cells().map(
+                            |(efer, star, lstar, fmask)| {
+                                (
+                                    efer as *const std::cell::Cell<u64>,
+                                    star as *const std::cell::Cell<u64>,
+                                    lstar as *const std::cell::Cell<u64>,
+                                    fmask as *const std::cell::Cell<u64>,
+                                )
+                            },
+                        ),
+                        sysret_commit: set.turbo_user_mode(),
+                        kernel_gs_base: set
+                            .turbo_kernel_gs_base_cell()
+                            .map(|cell| cell as *const std::cell::Cell<u64>),
+                        committed_write: Some(committed_write_ptr),
+                        fp_cell: set.fp_state().map(|cell| {
+                            cell as *const std::cell::RefCell<od_isa::execute::GuestFpState>
+                        }),
+                    }),
                 };
                 // In the STI shadow: one instruction, then the shadow clears (as after any
                 // retired instruction of the set loop).
@@ -3793,6 +3831,155 @@ fn run_cpl0_set_loop_impl<
                     // instruction, and the delivery of a pending IRQ at this boundary is the
                     // loop's at the top of its next turn.
                     crate::turbo::TurboExit::PortBoundary => {
+                        if stop() || parallel_boundary.get() {
+                            break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
+                        }
+                        continue;
+                    }
+                    // TURBO_GEEKBENCH T6/T7/T8: a privileged/system instruction retired
+                    // through `privileged_helper`: apply the machine effects of the general
+                    // step's aftermath for it (the CR3 context change, the CR0/CR4 control
+                    // flush, the SYSCALL/SYSRET journal), then run on from the committed
+                    // state at the next turn.
+                    crate::turbo::TurboExit::PrivilegedBoundary => {
+                        // The kind's machine effects are applied first, unconditionally (as
+                        // the general step's aftermath does): a stop asserted at this
+                        // boundary must not lose the journal/CR3/CR0 effects (review F2).
+                        if let Some(kind) = hook.engine.take_privileged_kind() {
+                            match kind {
+                                crate::turbo::PrivilegedKind::Cr3Write {
+                                    rip,
+                                    old_cr3,
+                                    new_cr3,
+                                } => {
+                                    if let Some(cache) = cache {
+                                        cache.flush();
+                                    }
+                                    if let Some(recorder) = checkpoints.as_deref_mut() {
+                                        recorder.note_cr3_write();
+                                    }
+                                    if ELF_COPY_ENABLED
+                                        && let Some(observations) =
+                                            execution_observations.as_deref_mut()
+                                        && observations.tracks_elf_copy_counters()
+                                    {
+                                        observations.record_elf_copy_cr3(
+                                            rip,
+                                            old_cr3,
+                                            new_cr3,
+                                            if cpl3 { 3 } else { 0 },
+                                        );
+                                    }
+                                    if let Some(exit) = handle_set_exit(
+                                        Cpl0ProfileSetExit::TranslationContextChange(
+                                            TranslationContextChange::Cr3Write { old_cr3, new_cr3 },
+                                        ),
+                                        outcome.retired,
+                                        state,
+                                        &mut efer,
+                                        &mut paging,
+                                        &mut reported_cr3,
+                                        &mut changes,
+                                    ) {
+                                        break (exit, None, None);
+                                    }
+                                }
+                                crate::turbo::PrivilegedKind::SyscallEnter if user_mode => {
+                                    let event = SyscallEvent::Enter {
+                                        nr: state.gpr[od_isa::Register::Rax as usize],
+                                        caller: SyscallUserContext {
+                                            rip: state.gpr[od_isa::Register::Rcx as usize],
+                                            rsp: state.gpr[od_isa::Register::Rsp as usize],
+                                            cr3: paging.cr3(),
+                                        },
+                                    };
+                                    if let Some(publish) = on_syscall.as_deref_mut() {
+                                        publish(event);
+                                    } else {
+                                        if syscall_events.len() == SYSCALL_EVENTS_PER_CALL {
+                                            syscall_events.pop_front();
+                                        }
+                                        syscall_events.push_back(event);
+                                    }
+                                }
+                                // Without the user-mode member the general journal does not
+                                // publish either (review F3); the CPL3 turn itself is refused
+                                // at the loop top in that case, so this is unreachable there.
+                                crate::turbo::PrivilegedKind::SyscallEnter => {}
+                                crate::turbo::PrivilegedKind::SysretExit { rip } => {
+                                    if sysretq_at(rip, bus.ram(), &paging, context, cache) {
+                                        let event = SyscallEvent::Exit {
+                                            rax: state.gpr[od_isa::Register::Rax as usize],
+                                            caller: SyscallUserContext {
+                                                rip: state.rip,
+                                                rsp: state.gpr[od_isa::Register::Rsp as usize],
+                                                cr3: paging.cr3(),
+                                            },
+                                        };
+                                        if let Some(publish) = on_syscall.as_deref_mut() {
+                                            publish(event);
+                                        } else {
+                                            if syscall_events.len() == SYSCALL_EVENTS_PER_CALL {
+                                                syscall_events.pop_front();
+                                            }
+                                            syscall_events.push_back(event);
+                                        }
+                                    }
+                                }
+                                crate::turbo::PrivilegedKind::ControlWrite { rip } => {
+                                    // S7-32 slice R (ISSUE-709), as after the general step:
+                                    // a retired CR0 change rebuilds the walker snapshot
+                                    // before the next boundary (CR4's policy bits are not
+                                    // read by the walker; the journal records CR0 writes).
+                                    if state.cr0 != Some(paging.cr0()) {
+                                        let old_cr0 = paging.cr0();
+                                        paging = match Long64ProbeConfig::from_cpu_state(
+                                            state,
+                                            paging.cr3(),
+                                            efer,
+                                        ) {
+                                            Ok(paging) => paging,
+                                            Err(error) => {
+                                                break (
+                                                    PagedCpl0SetExit::Configuration(error),
+                                                    None,
+                                                    None,
+                                                );
+                                            }
+                                        };
+                                        if let Some(journal) = cr0_journal {
+                                            journal.record(cr0_journal_entry(
+                                                vcpu,
+                                                journal,
+                                                state,
+                                                rip,
+                                                cpl3,
+                                                old_cr0,
+                                                crate::cr0_journal::Cr0WriteOutcome::Changed {
+                                                    new: paging.cr0(),
+                                                },
+                                                instructions_executed - quantum_base - 1,
+                                                delivered_exceptions,
+                                                irq.as_ref()
+                                                    .map_or(0, |hook| hook.counters.irqs_delivered),
+                                            ));
+                                        }
+                                    }
+                                }
+                                crate::turbo::PrivilegedKind::Plain => {}
+                            }
+                        }
+                        if guest_only && let Some(cache) = cache {
+                            if turbo_control_before != (state.cr0, state.cr4) {
+                                cache.flush_after_control_change();
+                            }
+                        } else if let Some(cache) = cache {
+                            if cache.sweep_active()
+                                && turbo_control_before != (state.cr0, state.cr4)
+                            {
+                                cache.sweep_guest_control_change();
+                            }
+                        }
                         if stop() || parallel_boundary.get() {
                             break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
                         }
@@ -4704,7 +4891,7 @@ fn continuation_key(
 
 /// The adapter of the set loop for one instruction or one interrupt delivery: RAM only, the
 /// whole CPL0 set read and write widths, the optional fetch cache.
-fn set_loop_adapter<'a>(
+pub(crate) fn set_loop_adapter<'a>(
     ram: &'a crate::PhysicalMemory,
     mmio: Option<(&'a dyn crate::bus::SetStepMmio, usize)>,
     paging: Long64ProbeConfig,

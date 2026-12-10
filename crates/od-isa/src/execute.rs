@@ -1923,7 +1923,7 @@ const _: () =
 /// while CD is clear (SDM Vol. 2B "MOV—Move to/from Control Registers", 64-Bit Mode Exceptions:
 /// "an attempt to write invalid bit combinations in CR0 (such as ... setting the CD flag to 0 when
 /// the NW flag is set to 1)").
-const fn cr0_write_is_gp(value: u64) -> bool {
+pub const fn cr0_write_is_gp(value: u64) -> bool {
     value & CR0_NW != 0 && value & CR0_CD == 0
 }
 
@@ -1933,7 +1933,7 @@ const fn cr0_write_is_gp(value: u64) -> bool {
 /// Vol. 2B "MOV—Move to/from Control Registers": #GP(0) on an attempt to set a reserved CR4 bit; a
 /// CR4 bit of a feature the processor does not report is reserved, Vol. 3A "Control Registers").
 /// Clearing them is always allowed.
-const fn cr4_sets_undeclared_feature(value: u64, leaf1_edx: u32) -> bool {
+pub const fn cr4_sets_undeclared_feature(value: u64, leaf1_edx: u32) -> bool {
     (value & CR4_DE != 0 && leaf1_edx & CPUID_LEAF1_EDX_DE == 0)
         || (value & CR4_MCE != 0 && leaf1_edx & CPUID_LEAF1_EDX_MCE == 0)
 }
@@ -1982,7 +1982,7 @@ impl ControlRegisterPolicy {
     /// per-register profiles.
     /// Clearing PE or PG while PG=1 in long mode is architecturally `#GP(0)` (from memory); the
     /// policy keeps it a conservative `Unsupported` (out-of-policy value, no state change).
-    const fn accepts_cr0(self, value: u64) -> bool {
+    pub const fn accepts_cr0(self, value: u64) -> bool {
         match self {
             Self::Cpl0BaseLong64V1 => {
                 Cr0Profile::FpInitLong64V1.accepts((value | CR0_WP) & !(CR0_AM | CR0_CD | CR0_NW))
@@ -1997,7 +1997,7 @@ impl ControlRegisterPolicy {
     /// step; whether DE and MCE may be set also depends on the CPUID member
     /// ([`cr4_sets_undeclared_feature`], checked by the writes and at the entry of the set).
     /// `Cr4Profile::accepts` itself is unchanged for the per-register profiles.
-    const fn accepts_cr4(self, value: u64) -> bool {
+    pub const fn accepts_cr4(self, value: u64) -> bool {
         match self {
             Self::Cpl0BaseLong64V1 => {
                 value & !(CR4_DE | CR4_PSE | CR4_MCE | CR4_PGE | (1 << 9) | (1 << 10) | CR4_OSXSAVE)
@@ -2138,6 +2138,64 @@ impl<'a> Cpl0ProfileSet<'a> {
     /// APIC binds it to TPR[7:4] between instructions (S7-32).
     pub const fn cr8_tpr(&self) -> Option<&'a Cell<u8>> {
         self.cr8_tpr
+    }
+
+    /// TURBO_GEEKBENCH T7/T8: the control-register policy of the set, for the turbo privileged
+    /// helpers: `MOV CRn` writes of generated code check the same policy the general step
+    /// checks, and a refusal leaves before the instruction (the general step answers).
+    pub const fn turbo_control_policy(&self) -> ControlRegisterPolicy {
+        self.policy
+    }
+
+    /// TURBO_GEEKBENCH T7: CPUID.01H:EDX of the set's CPUID member (0 without one), for the
+    /// CR4.DE/MCE `#GP(0)` gate of [`cr4_sets_undeclared_feature`] in the turbo helpers.
+    pub fn turbo_leaf1_edx(&self) -> u32 {
+        self.cpuid.map_or(0, |selection| selection.query(1, 0).edx)
+    }
+
+    /// TURBO_GEEKBENCH T7: whether the set owns CR3 ([`Self::with_cpu_owned_cr3`]), the gate of
+    /// the `MOV CR3` turbo helper (the general step commits it only then).
+    pub const fn turbo_cpu_owned_cr3(&self) -> bool {
+        self.cpu_owned_cr3
+    }
+
+    /// TURBO_GEEKBENCH T8: the `(EFER, STAR, LSTAR, SYSCALL_MASK)` cells of [`Self::with_syscall`]
+    /// when all four are present, for the `SYSCALL`/`SYSRET` turbo helpers.
+    pub const fn turbo_syscall_cells(
+        &self,
+    ) -> Option<(&'a Cell<u64>, &'a Cell<u64>, &'a Cell<u64>, &'a Cell<u64>)> {
+        if !self.syscall {
+            return None;
+        }
+        match (
+            self.msr_efer,
+            self.msr_star,
+            self.msr_lstar,
+            self.msr_syscall_mask,
+        ) {
+            (Some(efer), Some(star), Some(lstar), Some(fmask)) => Some((efer, star, lstar, fmask)),
+            _ => None,
+        }
+    }
+
+    /// TURBO_GEEKBENCH T8: whether the set commits a user-mode return ([`Self::with_user_mode`]),
+    /// the gate of the `SYSRET` turbo helper at CPL0.
+    pub const fn turbo_user_mode(&self) -> bool {
+        self.user_mode
+    }
+
+    /// TURBO_GEEKBENCH T7: the IA32_KERNEL_GS_BASE cell `SWAPGS` exchanges with GS in the set
+    /// (the cell branch of the set's `SWAPGS` admission: no standalone swapgs profile runs in a
+    /// set, and an MSR profile that handles the index keeps the cell for RDMSR/WRMSR instead).
+    pub fn turbo_kernel_gs_base_cell(&self) -> Option<&'a Cell<u64>> {
+        if self
+            .msr
+            .is_some_and(|profile| profile.handles_index(0xC000_0102))
+        {
+            None
+        } else {
+            self.msr_kernel_gs_base
+        }
     }
 
     /// Admit the exact bare CLI form under its non-PVI Long64 profile.
@@ -19337,6 +19395,70 @@ fn commit_mov_cr3_with_root(
     state.rip = next_rip;
     *rflags_defined &= !crate::ARITHMETIC_FLAGS;
     Ok(TranslationContextChange::Cr3Write { old_cr3, new_cr3 })
+}
+
+/// TURBO_GEEKBENCH T7: the `MOV CR3` commit of the turbo helper: [`commit_mov_cr3`] itself
+/// (36-bit root limit, definedness cleared) from the source register the generated code synced
+/// into the state. `None` (no modeled CR3) refuses with no change: the helper leaves before
+/// the instruction and the general step answers.
+pub fn turbo_commit_cr3(
+    state: &mut LongModeState,
+    src: Register,
+    next_rip: u64,
+    rflags_defined: &mut u64,
+) -> Option<Result<TranslationContextChange, ArchitecturalFault>> {
+    state.cr3?;
+    Some(commit_mov_cr3(state, src, next_rip, rflags_defined))
+}
+
+/// TURBO_GEEKBENCH T7: [`turbo_commit_cr3`] from the value the generated code passed (the
+/// source register is already synced into the state by the template, so both agree; the value
+/// form avoids re-reading a register the helper does not know). Same bounded commit.
+pub fn turbo_commit_cr3_value(
+    state: &mut LongModeState,
+    value: u64,
+    next_rip: u64,
+    rflags_defined: &mut u64,
+) -> Option<Result<TranslationContextChange, ArchitecturalFault>> {
+    let old_cr3 = state.cr3?;
+    if value & !((1u64 << 36) - 1) != 0 {
+        return Some(Err(ArchitecturalFault {
+            vector: 13,
+            error_code: Some(0),
+            linear_address: None,
+        }));
+    }
+    state.cr3 = Some(value);
+    state.rip = next_rip;
+    *rflags_defined &= !crate::ARITHMETIC_FLAGS;
+    Some(Ok(TranslationContextChange::Cr3Write {
+        old_cr3,
+        new_cr3: value,
+    }))
+}
+
+/// TURBO_GEEKBENCH T6/T7: decode the one instruction at `rip` through `memory` for the turbo
+/// privileged helpers (FXSAVE/XSAVE and the descriptor-table family, whose helpers execute the
+/// set's own step functions on the decoded instruction). `None` on any decode failure or a
+/// page-boundary fetch: the helper leaves before the instruction and the general step answers
+/// (including its fetch fault).
+pub fn turbo_decode_one(
+    memory: &mut impl GuestMemory,
+    rip: u64,
+    context: AccessContext,
+) -> Option<long_decode::Instruction> {
+    let mut fetch = FetchCapture::bounded_to_page(memory, rip);
+    let decoded = long_decode::decode(&mut fetch, rip, context);
+    if fetch.page_boundary_reached {
+        return None;
+    }
+    decoded.ok()
+}
+
+/// Canonical-address predicate for the turbo privileged helpers (`SWAPGS` gate), the same
+/// canonical48 check the step uses.
+pub fn canonical_address(value: u64) -> bool {
+    canonical(value)
 }
 
 fn commit_mov_cr0_wp(
@@ -38917,8 +39039,6 @@ fn execute_syscall(
     efer: Option<&Cell<u64>>,
     cells: Option<GuestMsrCells<'_>>,
 ) -> StepOutcome {
-    const TF: u64 = 1 << 8;
-    const RF: u64 = 1 << 16;
     let refused = StepOutcome::Unsupported {
         opcode: instruction.opcode.byte,
     };
@@ -38946,6 +39066,66 @@ fn execute_syscall(
     if state.cs_selector.is_none_or(|selector| selector & 3 != cpl) {
         return refused;
     }
+    let _ = cs_cache;
+    syscall_transition_core(
+        state,
+        cpl,
+        next_rip,
+        rflags_defined,
+        efer,
+        star,
+        lstar,
+        fmask,
+    )
+}
+
+/// TURBO_GEEKBENCH T8: the `SYSCALL` transition shared by [`execute_syscall`] (after its
+/// form/profile checks) and the turbo privileged helper (whose template admits only the exact
+/// bare form): the `#UD` gates (EFER.LMA/CS.L/EFER.SCE), the TF/selector/LSTAR refusals and the
+/// single commit block. `cpl` is the privilege the caller derived (the helper passes the run's).
+/// A refusal changes nothing.
+pub fn turbo_syscall_transition(
+    state: &mut LongModeState,
+    cpl: u16,
+    next_rip: u64,
+    rflags_defined: &mut u64,
+    efer: &Cell<u64>,
+    star: &Cell<u64>,
+    lstar: &Cell<u64>,
+    fmask_cell: &Cell<u64>,
+) -> StepOutcome {
+    syscall_transition_core(
+        state,
+        cpl,
+        next_rip,
+        rflags_defined,
+        efer,
+        star,
+        lstar,
+        fmask_cell,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn syscall_transition_core(
+    state: &mut LongModeState,
+    cpl: u16,
+    next_rip: u64,
+    rflags_defined: &mut u64,
+    efer: &Cell<u64>,
+    star: &Cell<u64>,
+    lstar: &Cell<u64>,
+    fmask_cell: &Cell<u64>,
+) -> StepOutcome {
+    const TF: u64 = 1 << 8;
+    const RF: u64 = 1 << 16;
+    let refused = StepOutcome::Unsupported { opcode: 0x05 };
+    let Some(cs_cache) = state.cs_cache else {
+        return refused;
+    };
+    if state.cs_selector.is_none_or(|selector| selector & 3 != cpl) {
+        return refused;
+    }
     // SDM: `IA32_EFER.LMA = 0 OR CS.L = 0` (not in 64-bit mode) is `#UD`, then `EFER.SCE = 0`.
     if efer.get() & EFER_LMA == 0 || cs_cache.flags & 0x2 == 0 || efer.get() & 1 == 0 {
         return StepOutcome::Fault(ArchitecturalFault {
@@ -38962,7 +39142,7 @@ fn execute_syscall(
     if !canonical(target) || selector & 3 != 0 {
         return refused;
     }
-    let fmask = fmask.get() & 0xffff_ffff;
+    let fmask = fmask_cell.get() & 0xffff_ffff;
     let old_rflags = state.rflags;
     state.gpr[Register::Rcx as usize] = next_rip;
     state.gpr[Register::R11 as usize] = old_rflags;
@@ -39025,7 +39205,6 @@ fn execute_sysret(
     cells: Option<GuestMsrCells<'_>>,
     boundary: Option<&IretqUserBoundary>,
 ) -> StepOutcome {
-    const SYSRET_UNMODELED_FLAGS: u64 = POPFQ_CPL0_TF | (1 << 19) | (1 << 20);
     let refused = StepOutcome::Unsupported {
         opcode: instruction.opcode.byte,
     };
@@ -39060,8 +39239,79 @@ fn execute_sysret(
     if state.cs_selector.is_none_or(|selector| selector & 3 != cpl) {
         return refused;
     }
-    // The committed-return cell is needed only by the CPL0 commit; CPL3 always faults below.
-    if cpl == 0 && boundary.is_none() {
+    let _ = cs_cache;
+    let projected =
+        boundary.map(|boundary| (&boundary.entry, &boundary.committed, boundary.commit));
+    let (entry, committed, commit) = match projected {
+        Some((entry, committed, commit)) => (Some(entry), Some(committed), commit),
+        None => (None, None, false),
+    };
+    sysret_transition_core(
+        state,
+        cpl,
+        long_form,
+        rflags_defined,
+        efer,
+        star,
+        entry,
+        committed,
+        commit,
+    )
+}
+
+/// TURBO_GEEKBENCH T8: the `SYSRET` transition shared by [`execute_sysret`] (after its
+/// form/profile checks) and the turbo privileged helper (whose template admits only the two
+/// exact forms): the `#UD`/`#GP(0)` gates, the selector/R11 refusals and the single commit
+/// block. `entry`/`committed` are the committed-return cells of the set run (the turbo helper
+/// passes `None` with `commit` from the set's user-mode member: the state commit is identical,
+/// and the loop continues at CPL3 as after a committed return). A refusal changes nothing.
+#[allow(clippy::too_many_arguments)]
+pub fn turbo_sysret_transition(
+    state: &mut LongModeState,
+    cpl: u16,
+    long_form: bool,
+    rflags_defined: &mut u64,
+    efer: &Cell<u64>,
+    star: &Cell<u64>,
+    entry: Option<&Cell<Option<IretqUserEntry>>>,
+    committed: Option<&Cell<bool>>,
+    commit: bool,
+) -> StepOutcome {
+    sysret_transition_core(
+        state,
+        cpl,
+        long_form,
+        rflags_defined,
+        efer,
+        star,
+        entry,
+        committed,
+        commit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sysret_transition_core(
+    state: &mut LongModeState,
+    cpl: u16,
+    long_form: bool,
+    rflags_defined: &mut u64,
+    efer: &Cell<u64>,
+    star: &Cell<u64>,
+    entry: Option<&Cell<Option<IretqUserEntry>>>,
+    committed: Option<&Cell<bool>>,
+    commit: bool,
+) -> StepOutcome {
+    const SYSRET_UNMODELED_FLAGS: u64 = POPFQ_CPL0_TF | (1 << 19) | (1 << 20);
+    let refused = StepOutcome::Unsupported { opcode: 0x07 };
+    let Some(cs_cache) = state.cs_cache else {
+        return refused;
+    };
+    if state.cs_selector.is_none_or(|selector| selector & 3 != cpl) {
+        return refused;
+    }
+    // The committed return is needed only by the CPL0 commit; CPL3 always faults below.
+    if cpl == 0 && !commit {
         return refused;
     }
     // SDM: `(CS.L != 1) or (IA32_EFER.LMA != 1) or (IA32_EFER.SCE != 1)` is `#UD`.
@@ -39100,9 +39350,6 @@ fn execute_sysret(
     if r11 & SYSRET_UNMODELED_FLAGS != 0 {
         return refused;
     }
-    let Some(boundary) = boundary else {
-        return refused;
-    };
     let (cs, ss) = (cs | 3, ss | 3);
     let rflags = (r11 & POPFQ_CPL0_FLAGS) | 2;
     *rflags_defined |= crate::POPFQ_INTEGER_FLAGS;
@@ -39123,14 +39370,18 @@ fn execute_sysret(
     });
     state.ss_unusable = false;
     state.rip = target;
-    boundary.entry.set(Some(IretqUserEntry {
-        rip: target,
-        cs,
-        rflags,
-        rsp: state.gpr[Register::Rsp as usize],
-        ss,
-    }));
-    boundary.committed.set(true);
+    if let Some(entry) = entry {
+        entry.set(Some(IretqUserEntry {
+            rip: target,
+            cs,
+            rflags,
+            rsp: state.gpr[Register::Rsp as usize],
+            ss,
+        }));
+    }
+    if let Some(committed) = committed {
+        committed.set(true);
+    }
     StepOutcome::Advanced
 }
 
@@ -73537,7 +73788,8 @@ fn step_vex_cross(
     let wide = bits == 256;
     // Source bytes: register form lanes, or memory of the operand width.
     let src_bytes_len = match kind {
-        K::Broadcastss | K::Broadcastss128 => 4,
+        K::Broadcastss => 4,
+        K::Broadcastq => 8,
         K::Broadcastsd => 8,
         K::Broadcastf128 | K::Broadcasti128 | K::Insertf128 | K::Extractf128 => 16,
         _ => {
@@ -73749,10 +74001,10 @@ fn step_vex_cross(
             out[..16].copy_from_slice(&raw[..16]);
             out[16..].copy_from_slice(&raw[..16]);
         }
-        K::Broadcastss128 => {
-            let v = get32(&raw, 0);
-            for lane in 0..4 {
-                put32(&mut out, lane, v);
+        K::Broadcastq => {
+            let v = get64(&raw, 0);
+            for lane in 0..(bits as usize / 64) {
+                put64(&mut out, lane, v);
             }
         }
         K::Pabsb | K::Pabsw | K::Pabsd => {
@@ -76974,6 +77226,135 @@ fn step_cpl0_fx_state(
     }
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
+}
+
+/// TURBO_GEEKBENCH T6: FXSAVE/FXRSTOR of the turbo helper — [`step_cpl0_fx_state`] itself (the
+/// set's exact forms and gates), with the FP member's SSE half installed into `state.sse` for
+/// the call and returned to the cell after it: the set's own entry/exit discipline, because
+/// the turbo run does not carry `state.sse`. A fault leaves the earlier field stores written
+/// and no CPU state changed, exactly as the general step (re-executing writes the same bytes).
+pub fn turbo_fx_state_step(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    instruction: &long_decode::Instruction,
+    next_rip: u64,
+    cell: &RefCell<GuestFpState>,
+    cr0: u64,
+    cr4: u64,
+) -> Result<StepOutcome, MemoryError> {
+    let installed = state.sse.is_none();
+    if installed {
+        state.sse = Some(cell.borrow().sse.clone());
+    }
+    let result = step_cpl0_fx_state(
+        state,
+        memory,
+        context,
+        instruction,
+        next_rip,
+        cell,
+        cr0,
+        cr4,
+    );
+    if installed && let Some(sse) = state.sse.take() {
+        cell.borrow_mut().sse = sse;
+    }
+    result
+}
+
+/// TURBO_GEEKBENCH T6: XSAVE/XRSTOR of the turbo helper — [`step_xsave_family`] itself, with
+/// both FP halves installed from the member's cell for the call and returned after it (the
+/// family reads and writes `state.x87`/`state.sse`, which a turbo run does not carry).
+pub fn turbo_xsave_step(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    operation: Operation,
+    opcode: u8,
+    next_rip: u64,
+    cell: &RefCell<GuestFpState>,
+) -> Result<StepOutcome, MemoryError> {
+    let installed_x87 = state.x87.is_none();
+    let installed_sse = state.sse.is_none();
+    if installed_x87 || installed_sse {
+        let fp = cell.borrow();
+        if installed_x87 {
+            state.x87 = Some(fp.x87.clone());
+        }
+        if installed_sse {
+            state.sse = Some(fp.sse.clone());
+        }
+    }
+    let result = step_xsave_family(state, memory, context, operation, opcode, next_rip);
+    if installed_x87 || installed_sse {
+        let mut fp = cell.borrow_mut();
+        if installed_x87 && let Some(x87) = state.x87.take() {
+            fp.x87 = x87;
+        }
+        if installed_sse && let Some(sse) = state.sse.take() {
+            fp.sse = sse;
+        }
+    }
+    result
+}
+
+/// TURBO_GEEKBENCH T7: `LGDT`/`LIDT` of the turbo helper: the set's two-qword pseudo-descriptor
+/// read ([`read_pseudo_descriptor_qwords`], the board adapter's widths) committed to the
+/// carried GDTR/IDTR. A fault changes nothing: the helper leaves before the instruction.
+pub fn turbo_load_descriptor_table(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    next_rip: u64,
+    source: MemoryOperand,
+    idtr: bool,
+) -> Result<(), MemoryError> {
+    let (base, limit) = read_pseudo_descriptor_qwords(state, memory, context, next_rip, source)?;
+    if idtr {
+        state.idtr = Some(crate::state::Idtr { base, limit });
+    } else {
+        state.gdtr = Some(crate::state::Gdtr { base, limit });
+    }
+    Ok(())
+}
+
+/// TURBO_GEEKBENCH T7: `SGDT`/`SIDT` of the turbo helper: the set's two-qword pseudo-descriptor
+/// store ([`store_pseudo_descriptor_qwords`]) of the carried GDTR/IDTR, with the FS/GS segment
+/// base the general step adds. A fault after the first qword leaves it written, exactly as the
+/// general step (re-executing writes the same bytes).
+pub fn turbo_store_descriptor_table(
+    state: &LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    next_rip: u64,
+    dst: MemoryOperand,
+    segment: Option<u8>,
+    idtr: bool,
+) -> Result<(), MemoryError> {
+    let (limit, base) = if idtr {
+        let idtr = state.idtr.expect("SIDT admission requires a modeled IDTR");
+        (idtr.limit, idtr.base)
+    } else {
+        let gdtr = state.gdtr.expect("SGDT admission requires a modeled GDTR");
+        (gdtr.limit, gdtr.base)
+    };
+    let segment_base = match segment {
+        Some(0x64) => state.fs_base,
+        Some(0x65) => state.gs_base,
+        _ => 0,
+    };
+    store_pseudo_descriptor_qwords(
+        state,
+        memory,
+        context,
+        next_rip,
+        dst,
+        segment_base,
+        segment.is_none(),
+        limit,
+        base,
+    )
 }
 
 #[cfg(test)]

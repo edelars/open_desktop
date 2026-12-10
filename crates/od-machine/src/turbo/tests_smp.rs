@@ -354,6 +354,7 @@ mod turbo_litmus {
             cr8: None,
             native_stop,
             kick_peer: None,
+            privileged: None,
         };
         engine.run_with_boundary(&mut env, state, &mut defined, budget, false, boundary)
     }
@@ -2147,6 +2148,7 @@ mod turbo_litmus {
                             cr8: None,
                             native_stop: None,
                             kick_peer: None,
+                            privileged: None,
                         };
                         let instruction_count = instruction_count(litmus, index);
                         let outcome = engine.run(
@@ -2495,6 +2497,7 @@ mod turbo_litmus {
             cr8: None,
             native_stop: None,
             kick_peer: None,
+            privileged: None,
         }
     }
 
@@ -3580,6 +3583,7 @@ fn sibling_pte_write_is_observed_at_the_owners_invlpg_boundary() {
         cr8: None,
         native_stop: None,
         kick_peer: None,
+        privileged: None,
     };
     let _outcome = engine_a.run(&mut env, &mut state, &mut defined, 20, false);
     assert_eq!(
@@ -3653,6 +3657,7 @@ fn new_watch_revokes_a_sibling_write_tlb_before_its_next_store() {
         cr8: None,
         native_stop: None,
         kick_peer: None,
+        privileged: None,
     };
     engine_b.fill_fast(&mut fill_env, DATA_PTR, &walk, true);
     assert!(
@@ -3720,6 +3725,7 @@ fn a_fill_publishes_nothing_after_a_logged_write_cleared_the_bits_of_its_walk() 
         cr8: None,
         native_stop: None,
         kick_peer: None,
+        privileged: None,
     };
     for write in [false, true] {
         let kind = if write {

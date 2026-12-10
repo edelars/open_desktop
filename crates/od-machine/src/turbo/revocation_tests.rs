@@ -86,6 +86,7 @@ fn run_env(memory: &PhysicalMemory, paging: Long64ProbeConfig) -> RunEnv<'_> {
         cr8: None,
         native_stop: None,
         kick_peer: None,
+        privileged: None,
     }
 }
 

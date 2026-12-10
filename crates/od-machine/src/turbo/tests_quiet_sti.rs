@@ -442,6 +442,7 @@ fn sti_helper_whose_own_question_finds_a_vector_leaves_at_the_boundary() {
                 cr8: None,
                 native_stop: None,
                 kick_peer: None,
+                privileged: None,
             };
             // SAFETY: all-zero is valid for the integer and nullable raw-pointer fields of
             // TurboCtx; the helper reads `env`, the segment counters, `masked` and the STI fields.

@@ -1268,6 +1268,71 @@ fn vex_broadcastss_unaligned_memory_executes() {
     }
 }
 
+/// VPBROADCASTQ (`66 0F38.W0 59`) replicates the source low qword across
+/// the selected vector width. Register sources use only their low qword;
+/// memory sources read exactly one qword.
+#[test]
+fn vex_pbroadcastq_register_and_memory_forms() {
+    for (code, expected_lanes) in [
+        (&[0xc4, 0xe2, 0x79, 0x59, 0xc2][..], 2usize),
+        (&[0xc4, 0xe2, 0x7d, 0x59, 0xc2][..], 4usize),
+    ] {
+        let decoded =
+            long_decode::decode(&mut Ram::new(CODE, code), CODE, AccessContext::default())
+                .expect("VPBROADCASTQ register form decodes");
+        assert!(matches!(
+            decoded.operation,
+            Operation::VexCross {
+                kind: od_isa::long_decode::VexCrossKind::Broadcastq,
+                destination: 0,
+                source: Sse3Source::Register(2),
+                ..
+            }
+        ));
+
+        let source = 0x1122_3344_5566_7788u64;
+        let mut state = state_with(0);
+        state.sse.as_mut().unwrap().xmm[2][..8].copy_from_slice(&source.to_le_bytes());
+        let mut mem = Ram::new(CODE, code);
+        let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+        let sse = state.sse.as_ref().unwrap();
+        for lane in 0..expected_lanes {
+            let bytes = if lane < 2 {
+                &sse.xmm[0][lane * 8..lane * 8 + 8]
+            } else {
+                &sse.ymm_hi[0][(lane - 2) * 8..(lane - 2) * 8 + 8]
+            };
+            assert_eq!(bytes, &source.to_le_bytes(), "register result lane {lane}");
+        }
+        if expected_lanes == 2 {
+            assert_eq!(sse.ymm_hi[0], [0; 16], "VEX.128 zeroes the upper half");
+        }
+    }
+
+    let source = 0x8877_6655_4433_2211u64;
+    for (code, expected_lanes) in [
+        (&[0xc4, 0xe2, 0x79, 0x59, 0x00][..], 2usize),
+        (&[0xc4, 0xe2, 0x7d, 0x59, 0x00][..], 4usize),
+    ] {
+        let mut state = state_with(0);
+        state.gpr[Register::Rax as usize] = DATA;
+        let mut mem = Ram::new(CODE, code);
+        mem.fill(DATA, &source.to_le_bytes());
+        let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+        let sse = state.sse.as_ref().unwrap();
+        for lane in 0..expected_lanes {
+            let bytes = if lane < 2 {
+                &sse.xmm[0][lane * 8..lane * 8 + 8]
+            } else {
+                &sse.ymm_hi[0][(lane - 2) * 8..(lane - 2) * 8 + 8]
+            };
+            assert_eq!(bytes, &source.to_le_bytes(), "memory result lane {lane}");
+        }
+    }
+}
+
 /// A VEX.128 form with a modelled XCR0 lacking SSE or YMM is #UD(6): the form
 /// zeroes bits 255:128, so it state-accesses YMM like the 256-bit forms (Intel
 /// SDM Vol. 2A OSXSAVE table). With both enabled it retires.
@@ -1610,7 +1675,7 @@ fn vex_cross_invalid_encodings_refused() {
         &[0xc4, 0xe3, 0x75, 0x04, 0xc2, 0x00], // vpermilps imm with vvvv != 1111b
         &[0xc4, 0xe3, 0x75, 0x05, 0xc2, 0x00], // vpermilpd imm with vvvv != 1111b
         &[0xc4, 0xe3, 0x75, 0x19, 0xc2, 0x00], // vextractf128 with vvvv != 1111b
-        &[0xc5, 0xfd, 0x18, 0xc2],             // vbroadcastss ymm0, xmm2 with vvvv != 1111b
+        &[0xc4, 0xe2, 0x75, 0x18, 0xc2],       // vbroadcastss with vvvv != 1111b
         &[0xc4, 0xe2, 0x75, 0x1c, 0xc2],       // vpabsb ymm0, ymm2 with vvvv != 1111b
     ];
     for code in refused {
@@ -1619,4 +1684,8 @@ fn vex_cross_invalid_encodings_refused() {
             "{code:02x?} must not decode"
         );
     }
+    let valid = [0xc4, 0xe2, 0x7d, 0x18, 0xc2]; // vbroadcastss ymm0, xmm2, reserved vvvv
+    assert!(
+        long_decode::decode(&mut Ram::new(CODE, &valid), CODE, AccessContext::default()).is_ok()
+    );
 }

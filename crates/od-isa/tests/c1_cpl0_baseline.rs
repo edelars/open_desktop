@@ -128,11 +128,21 @@ const INTENTIONAL_ENCODINGS: &[(&str, &str, fn(&[u8]) -> bool)] = &[
 /// The groups C1 changes on purpose as a whole (plan C1-0 item 6): a group name starts with one of
 /// these prefixes; its comparison is skipped and printed. Empty on G0; an entry needs its reason in
 /// the slice report.
-const INTENTIONAL_GROUPS: &[(&str, &str)] = &[(
-    // Every encoding of this group is a `67 E8 rel32` (56 of the sweep).
-    "P E8 [67]",
-    "ADR-0023, решение 1 (C2a): `Neutral` исполняется одинаково на всех CPL набора. `67h` не меняет `CALL rel32` в 64-битном режиме. Адресный размер действует только на операнды памяти и неявные rCX/rSI/rDI; размер стека задаёт режим (SDM Vol. 1 §3.6.1, Vol. 2A CALL). До C2a форма исполнялась только на CPL3 (наследие S6-38, ISSUE-727)",
-)];
+const INTENTIONAL_GROUPS: &[(&str, &str)] = &[
+    (
+        // Every encoding of this group is a `67 E8 rel32` (56 of the sweep).
+        "P E8 [67]",
+        "ADR-0023, решение 1 (C2a): `Neutral` исполняется одинаково на всех CPL набора. `67h` не меняет `CALL rel32` в 64-битном режиме. Адресный размер действует только на операнды памяти и неявные rCX/rSI/rDI; размер стека задаёт режим (SDM Vol. 1 §3.6.1, Vol. 2A CALL). До C2a форма исполнялась только на CPL3 (наследие S6-38, ISSUE-727)",
+    ),
+    (
+        "P C4 []",
+        "ISSUE-849: `66 0F38.W0 59` is VPBROADCASTQ (the decoder routed the whole `59` row to the dword broadcast `Broadcastss128` on G0, executing it with the wrong element width at CPL0); the sweep's C4/C5 groups hold only these reclassified/rejected forms, so both groups are excluded from the historical baseline",
+    ),
+    (
+        "P C5 []",
+        "ISSUE-849: `66 0F38.W0 59` is VPBROADCASTQ (the decoder routed the whole `59` row to the dword broadcast `Broadcastss128` on G0, executing it with the wrong element width at CPL0); the sweep's C4/C5 groups hold only these reclassified/rejected forms, so both groups are excluded from the historical baseline",
+    ),
+];
 
 /// Encodings changed on purpose inside a group that stays compared: in the fold of the group their
 /// digests of G0 (`work/s7-32/c1/base/cpl0-outcomes.txt`, the expanded outcomes written on G0, variants

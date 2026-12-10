@@ -1438,8 +1438,8 @@ pub enum VexCrossKind {
     Broadcastsd,
     /// `66 0F38 1A` VBROADCASTF128 (128-bit source register or memory).
     Broadcastf128,
-    /// `66 0F38 59` VBROADCASTSS from a memory dword into xmm (VEX.128).
-    Broadcastss128,
+    /// `66 0F38.W0 59` VPBROADCASTQ from a register low qword or memory qword.
+    Broadcastq,
     /// `66 0F38 5A` VBROADCASTI128.
     Broadcasti128,
     /// `66 0F D7` VPMOVMSKB r32/r64, ymm (mask over the full width).
@@ -14537,7 +14537,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 (0x18, true, _) => Some(VexCrossKind::Broadcastss),
                 (0x19, true, _) => Some(VexCrossKind::Broadcastsd),
                 (0x1a, true, _) => Some(VexCrossKind::Broadcastf128),
-                (0x59, true, _) => Some(VexCrossKind::Broadcastss128),
+                (0x59, true, false) => Some(VexCrossKind::Broadcastq),
                 (0x5a, true, _) => Some(VexCrossKind::Broadcasti128),
                 (0x1c, true, _) => Some(VexCrossKind::Pabsb),
                 (0x1d, true, _) => Some(VexCrossKind::Pabsw),
@@ -14769,7 +14769,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | VexCrossKind::Broadcastss
                     | VexCrossKind::Broadcastsd
                     | VexCrossKind::Broadcastf128
-                    | VexCrossKind::Broadcastss128
+                    | VexCrossKind::Broadcastq
                     | VexCrossKind::Broadcasti128
                     | VexCrossKind::Pabsb
                     | VexCrossKind::Pabsw

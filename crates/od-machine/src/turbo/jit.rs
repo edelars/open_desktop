@@ -725,6 +725,55 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         Operation::ReadCr3Into(_) | Operation::ReadCr2Into(_) if read_cr_into_exact(insn) => {
             p(Role::Straight, 0, 0, true)
         }
+        // TURBO_GEEKBENCH T6/T7/T8: the privileged/system families through `privileged_helper`
+        // (CR0/CR3/CR4 writes, SWAPGS, SYSCALL/SYSRET, FXSAVE/XSAVE, LGDT/LIDT/SGDT/SIDT):
+        // the exact shapes the general step runs (the write twins of the read shapes above,
+        // the bare system forms), class `Privileged`/`CplSpecific`/`Cr4Gated` except the
+        // Neutral FX forms, so `plan_for` keeps the CPL3 ones out except SYSCALL and the FX
+        // family. The template gates on `ctx.privileged` and the helper's own refusals leave
+        // before the instruction; the six arithmetic flags' definedness is the helper's (the
+        // step clears it for the CR writes, SYSCALL defines the FMASK bits).
+        Operation::WriteCr0 | Operation::WriteCr0Rdi | Operation::WriteCr4 => {
+            p(Role::Straight, 0, 0, true)
+        }
+        Operation::WriteCr4From(_) if write_cr_into_exact(insn) => p(Role::Straight, 0, 0, true),
+        Operation::WriteCr3 if write_cr_rax_exact(insn) => p(Role::Straight, 0, 0, true),
+        Operation::WriteCr3From(_) if write_cr_into_exact(insn) => p(Role::Straight, 0, 0, true),
+        Operation::WriteControl { cr: 0 | 2, .. } => p(Role::Straight, 0, 0, true),
+        Operation::Swapgs if insn.length == 3 && insn.prefixes == Prefixes::default() => {
+            p(Role::Straight, 0, 0, true)
+        }
+        Operation::Syscall if insn.length == 2 && insn.prefixes == Prefixes::default() => {
+            p(Role::Straight, 0, 0, true)
+        }
+        Operation::Sysret
+            if (insn.operand_size == OperandSize::Qword
+                && insn.length == 3
+                && insn.prefixes
+                    == (Prefixes {
+                        rex: Some(0x48),
+                        ..Prefixes::default()
+                    }))
+                || (insn.operand_size == OperandSize::Dword
+                    && insn.length == 2
+                    && insn.prefixes == Prefixes::default()) =>
+        {
+            p(Role::Straight, 0, 0, true)
+        }
+        Operation::LoadGdtr { .. }
+        | Operation::LoadIdtr { .. }
+        | Operation::StoreGdtr { .. }
+        | Operation::StoreIdtr { .. } => p(Role::Straight, 0, 0, true),
+        Operation::FxsaveRipRelative(_)
+        | Operation::Fxsave64RaxDisp8(_)
+        | Operation::Fxsave64R12(_)
+        | Operation::Fxrstor64RbxDisp8(_)
+        | Operation::Fxrstor64RipRelative(_)
+        | Operation::Fxrstor64Rdi(_)
+        | Operation::Fxsave { .. }
+        | Operation::Fxrstor { .. }
+        | Operation::Xsave { .. }
+        | Operation::Xrstor { .. } => p(Role::Straight, 0, 0, true),
         Operation::RepMovs { size: _ } | Operation::RepStos { size: _ }
             if insn.opcode.map == OpcodeMap::Primary
                 && insn.prefixes.group1 == Some(0xf3)
@@ -4352,7 +4401,11 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
     let plan = match mode {
         CodeMode::Supervisor => plan(insn),
         CodeMode::User => plan(insn).filter(|_| {
-            od_isa::cpl3_class(&insn.operation) == od_isa::Cpl3Class::Neutral
+            (od_isa::cpl3_class(&insn.operation) == od_isa::Cpl3Class::Neutral
+                // TURBO_GEEKBENCH T8: SYSCALL is `CplSpecific` (its executor carries the CPL
+                // rules the helper runs through the same transition); the FXSAVE/XSAVE family
+                // is Neutral and already in. Every other non-Neutral form stays out.
+                || matches!(insn.operation, Operation::Syscall))
                 && !od_isa::execute::cpl3_rep_string_form(insn)
                 // REG-PIN stage 5: REPE SCAS is a CPL0 template only. Outside the CPL0 profile
                 // set the general step keeps an entry gate on it (RFLAGS exactly PF|ZF with the
@@ -4448,6 +4501,45 @@ fn read_cr_rax_exact(insn: &Instruction) -> bool {
         && insn.opcode.byte == 0x20
         && ((insn.length == 3 && insn.prefixes == Prefixes::default())
             || (insn.length == 4 && insn.prefixes == rex_w))
+        && insn.operand_size == OperandSize::Qword
+        && insn.address_size == OperandSize::Qword
+}
+
+/// The RAX shapes of `MOV CR3, r64` the general step runs (`WriteCr3`): `0F 22 D8` bare or
+/// with a lone REX.W, qword operand and address (the write twin of `read_cr_rax_exact`).
+fn write_cr_rax_exact(insn: &Instruction) -> bool {
+    let rex_w = Prefixes {
+        rex: Some(0x48),
+        ..Prefixes::default()
+    };
+    insn.opcode.map == OpcodeMap::Escape0f
+        && insn.opcode.byte == 0x22
+        && ((insn.length == 3 && insn.prefixes == Prefixes::default())
+            || (insn.length == 4 && insn.prefixes == rex_w))
+        && insn.operand_size == OperandSize::Qword
+        && insn.address_size == OperandSize::Qword
+}
+
+/// The into-register shapes of `MOV CR4/CR3, r64` the general step runs (`WriteCr4From`/
+/// `WriteCr3From`): `0F 22 /4` resp. `0F 22 /3` with mod = 11, no prefix but a lone REX
+/// without REX.R, a qword operand and address (the write twin of `read_cr_into_exact`).
+fn write_cr_into_exact(insn: &Instruction) -> bool {
+    let rex_only = match insn.prefixes.rex {
+        Some(rex) => {
+            (0x40..=0x4f).contains(&rex)
+                && rex & 0x04 == 0
+                && insn.length == 4
+                && insn.prefixes
+                    == (Prefixes {
+                        rex: Some(rex),
+                        ..Prefixes::default()
+                    })
+        }
+        None => insn.length == 3 && insn.prefixes == Prefixes::default(),
+    };
+    insn.opcode.map == OpcodeMap::Escape0f
+        && insn.opcode.byte == 0x22
+        && rex_only
         && insn.operand_size == OperandSize::Qword
         && insn.address_size == OperandSize::Qword
 }
@@ -4931,6 +5023,140 @@ impl<'e> Ctx<'e> {
         ));
         self.exit_here = Some(label);
         label
+    }
+
+    /// TURBO_GEEKBENCH T6/T7/T8: a privileged/system instruction through `privileged_helper`
+    /// (the port template's shape): gate on `ctx.privileged`, sync NZCV and the pinned GPRs
+    /// into the state, call the helper with (kind, value/next-rip/long-form, rip), then:
+    /// status 1 (a refusal) ends the run before the instruction (`EXIT_SLOW`, the general step
+    /// answers); status 2 retired falling through and status 3 retired with `state.rip`
+    /// final (SYSCALL/SYSRET), both leaving at the boundary after it (`EXIT_PRIVILEGED`) for
+    /// the loop's machine effects. The block ends here either way.
+    fn privileged_template(&mut self, insn: &Instruction) -> bool {
+        use super::{
+            PRIV_KIND_CR0, PRIV_KIND_CR2, PRIV_KIND_CR3, PRIV_KIND_CR4, PRIV_KIND_FX,
+            PRIV_KIND_LGDT, PRIV_KIND_LIDT, PRIV_KIND_SGDT, PRIV_KIND_SIDT, PRIV_KIND_SWAPGS,
+            PRIV_KIND_SYSCALL, PRIV_KIND_SYSRET, PRIV_KIND_XSAVE,
+        };
+        let exit = self.exit_before();
+        let asm = &mut self.asm;
+        asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_PRIVILEGED));
+        asm.cbz_to(true, T0, exit);
+
+        let kind = match &insn.operation {
+            Operation::WriteCr0 | Operation::WriteCr0Rdi => PRIV_KIND_CR0,
+            Operation::WriteCr4 | Operation::WriteCr4From(_) => PRIV_KIND_CR4,
+            Operation::WriteControl { cr: 0, .. } => PRIV_KIND_CR0,
+            Operation::WriteControl { cr: 2, .. } => PRIV_KIND_CR2,
+            Operation::WriteCr3 | Operation::WriteCr3From(_) => PRIV_KIND_CR3,
+            Operation::Swapgs => PRIV_KIND_SWAPGS,
+            Operation::Syscall => PRIV_KIND_SYSCALL,
+            Operation::Sysret => PRIV_KIND_SYSRET,
+            Operation::FxsaveRipRelative(_)
+            | Operation::Fxsave64RaxDisp8(_)
+            | Operation::Fxsave64R12(_)
+            | Operation::Fxrstor64RbxDisp8(_)
+            | Operation::Fxrstor64RipRelative(_)
+            | Operation::Fxrstor64Rdi(_)
+            | Operation::Fxsave { .. }
+            | Operation::Fxrstor { .. } => PRIV_KIND_FX,
+            Operation::Xsave { .. } | Operation::Xrstor { .. } => PRIV_KIND_XSAVE,
+            Operation::LoadGdtr { .. } => PRIV_KIND_LGDT,
+            Operation::LoadIdtr { .. } => PRIV_KIND_LIDT,
+            Operation::StoreGdtr { .. } => PRIV_KIND_SGDT,
+            Operation::StoreIdtr { .. } => PRIV_KIND_SIDT,
+            _ => unreachable!("privileged_template outside its plan admission"),
+        };
+        let value_src = match &insn.operation {
+            Operation::WriteCr0 | Operation::WriteCr3 | Operation::WriteCr4 => Some(Register::Rax),
+            Operation::WriteCr0Rdi => Some(Register::Rdi),
+            Operation::WriteCr4From(src) | Operation::WriteCr3From(src) => Some(*src),
+            Operation::WriteControl { cr: 0, src } | Operation::WriteControl { cr: 2, src } => {
+                Some(*src)
+            }
+            _ => None,
+        };
+        let defined = self.defined;
+        let here = (self.len - self.k) as u32;
+        let rip = self.rip;
+        let next = self.next_rip;
+        // The value source's state offset (after `emit_pins(false)` the state copy is fresh
+        // for pinned registers too).
+        let value_off = value_src.map(|src| self.gpr_off(src));
+        let exit_common = self.engine.exit_common;
+        self.emit_defined(defined);
+        let asm = &mut self.asm;
+        asm.emit(a64::mrs_nzcv(16));
+        asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+        // PF/AF live in x26/x27 during a run (the ctx slots are stale until an exit stores
+        // them): park them in the slots for the helper's flag sync, symmetrically to NZCV.
+        asm.emit(a64::str_imm(8, 26, 21, super::CTX_PF));
+        asm.emit(a64::str_imm(8, 27, 21, super::CTX_AF));
+        // Definedness likewise: `emit_defined` transformed x24 in-register only, and the
+        // helper reads its input definedness from the slot (review F1: without the park it
+        // would read the run-entry value and the reload after the call would clobber the
+        // in-block definedness for every kind, refusals included).
+        asm.emit(a64::str_imm(8, 24, 21, super::CTX_DEFINED));
+        emit_pins(asm, self.gpr, false);
+        asm.emit(a64::mov_reg(true, 0, 21));
+        asm.emit(a64::mov_reg(true, 1, 19));
+        asm.emit(a64::movz(true, 2, kind as u32, 0));
+        match value_off {
+            Some(off) => {
+                asm.emit(a64::ldr_imm(8, 3, 19, off));
+            }
+            None => {
+                asm.emit(a64::movz(true, 3, 0, 0));
+            }
+        }
+        // arg1: the next RIP (CR3, SYSRET); arg0 carries it for SYSCALL below.
+        if kind == PRIV_KIND_CR3 || kind == PRIV_KIND_SYSRET {
+            asm.mov_imm64(4, next);
+        } else {
+            asm.emit(a64::movz(true, 4, 0, 0));
+        }
+        if kind == PRIV_KIND_SYSCALL {
+            asm.mov_imm64(3, next);
+        }
+        if kind == PRIV_KIND_SYSRET {
+            let long_form = insn.operand_size == OperandSize::Qword;
+            asm.emit(a64::movz(true, 3, u32::from(long_form), 0));
+        }
+        asm.mov_imm64(5, rip);
+        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_PRIV_HELPER));
+        asm.emit(a64::blr(16));
+        emit_pins(asm, self.gpr, true);
+        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+        asm.emit(a64::msr_nzcv(16));
+        // The helper's definedness (the CR writes clear the arithmetic flags' definedness,
+        // SYSCALL defines the FMASK bits) lives in `ctx.defined`; `exit_common` stores x24
+        // back over it, so reload x24 from the slot the helper wrote. PF/AF likewise: the
+        // helper synced the slots from the new RFLAGS, so reload x26/x27 from them.
+        asm.emit(a64::ldr_imm(8, 24, 21, super::CTX_DEFINED));
+        asm.emit(a64::ldr_imm(8, 26, 21, super::CTX_PF));
+        asm.emit(a64::ldr_imm(8, 27, 21, super::CTX_AF));
+        let retire_next = asm.label();
+        asm.emit(a64::sub_imm(true, 16, 0, 2, false));
+        asm.cbz_to(true, 16, retire_next);
+        let retire_rip = asm.label();
+        asm.emit(a64::sub_imm(true, 16, 0, 3, false));
+        asm.cbz_to(true, 16, retire_rip);
+        // Status 1: a refusal — the run ends before the instruction.
+        asm.emit(a64::add_imm(true, 20, 20, here, false));
+        asm.mov_imm64(EXIT_RIP, rip);
+        asm.emit(a64::movz(true, 0, super::EXIT_SLOW as u32, 0));
+        asm.b_abs(exit_common);
+        asm.bind(retire_next);
+        asm.emit(a64::add_imm(true, 20, 20, here - 1, false));
+        asm.mov_imm64(EXIT_RIP, next);
+        asm.emit(a64::movz(true, 0, super::EXIT_PRIVILEGED as u32, 0));
+        asm.b_abs(exit_common);
+        asm.bind(retire_rip);
+        asm.emit(a64::add_imm(true, 20, 20, here - 1, false));
+        asm.emit(a64::ldr_imm(8, 16, 19, self.engine.offsets.rip));
+        asm.emit(a64::movz(true, 0, super::EXIT_PRIVILEGED as u32, 0));
+        asm.b_abs(exit_common);
+        true
     }
 
     fn gpr_off(&self, register: Register) -> u32 {
@@ -13681,6 +13907,33 @@ impl<'e> Ctx<'e> {
                 }
                 true
             }
+            // TURBO_GEEKBENCH T6/T7/T8: the privileged/system families through
+            // `privileged_template` (see its doc): CR writes, SWAPGS, SYSCALL/SYSRET,
+            // FXSAVE/XSAVE and the descriptor-table family.
+            Operation::WriteCr0
+            | Operation::WriteCr0Rdi
+            | Operation::WriteCr4
+            | Operation::WriteCr4From(_)
+            | Operation::WriteCr3
+            | Operation::WriteCr3From(_)
+            | (Operation::WriteControl { cr: 0 | 2, .. })
+            | Operation::Swapgs
+            | Operation::Syscall
+            | Operation::Sysret
+            | Operation::LoadGdtr { .. }
+            | Operation::LoadIdtr { .. }
+            | Operation::StoreGdtr { .. }
+            | Operation::StoreIdtr { .. }
+            | Operation::FxsaveRipRelative(_)
+            | Operation::Fxsave64RaxDisp8(_)
+            | Operation::Fxsave64R12(_)
+            | Operation::Fxrstor64RbxDisp8(_)
+            | Operation::Fxrstor64RipRelative(_)
+            | Operation::Fxrstor64Rdi(_)
+            | Operation::Fxsave { .. }
+            | Operation::Fxrstor { .. }
+            | Operation::Xsave { .. }
+            | Operation::Xrstor { .. } => self.privileged_template(insn),
             Operation::InAlDx
             | Operation::OutDxAl
             | Operation::InAlImm8 { .. }

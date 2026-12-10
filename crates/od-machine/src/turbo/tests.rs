@@ -1059,6 +1059,7 @@ fn scalar_helper_env<'a>(
         cr8: None,
         native_stop: None,
         kick_peer: None,
+        privileged: None,
     }
 }
 
@@ -9742,6 +9743,337 @@ fn vex256_directed_cases_match_the_general_step() {
     }
 }
 
+/// VPBROADCASTQ is currently handled by the general interpreter path. Pin its
+/// full YMM result independently of the interpreter/Turbo state comparison.
+#[test]
+fn vex256_pbroadcastq_uses_general_step_and_writes_all_lanes() {
+    let code = [0xc4, 0xe2, 0x7d, 0x59, 0xc2]; // vpbroadcastq ymm0, xmm2
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[2][..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        fp.sse.xmm[2][8..].copy_from_slice(&0xaabb_ccdd_eeff_0011u64.to_le_bytes());
+        fp.sse.ymm_hi[2] = [0x5a; 16];
+        fp.sse.xmm[0] = [0xaa; 16];
+        fp.sse.ymm_hi[0] = [0xbb; 16];
+    };
+    let outcome = Case::new("vpbroadcastq ymm0, xmm2", 0xB06, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+
+    let expected = [
+        0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22,
+        0x11, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33,
+        0x22, 0x11,
+    ];
+    let sse = &outcome.turbo.fp.as_ref().unwrap().sse;
+    assert_eq!(&sse.xmm[0][..], &expected[..16]);
+    assert_eq!(&sse.ymm_hi[0][..], &expected[16..]);
+    assert_eq!(outcome.retired, 1);
+    assert_eq!(
+        outcome.stats.general_steps, 1,
+        "must execute through fallback: {:?}",
+        outcome.stats
+    );
+}
+
+/// TURBO_GEEKBENCH T7: control-register writes (CR0/CR4/CR3) retire through
+/// `privileged_helper`; an out-of-policy CR0 value leaves before the instruction and the
+/// general step answers `Unsupported`, with no state change in either path.
+#[test]
+fn privileged_cr_writes_match_the_general_step() {
+    let code: &[u8] = &[
+        0x0f, 0x20, 0xc0, // mov rax, cr0
+        0x0f, 0x22, 0xc0, // mov cr0, rax
+        0x0f, 0x20, 0xe0, // mov rax, cr4
+        0x0f, 0x22, 0xe0, // mov cr4, rax
+        0x0f, 0x20, 0xd8, // mov rax, cr3
+        0x0f, 0x22, 0xd8, // mov cr3, rax
+        0xf4, // hlt
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.sse(3);
+    };
+    let outcome = Case::new("cr writes roundtrip", 0xC01, &prepare)
+        .program(code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(outcome.retired, 7);
+    assert_eq!(
+        outcome.stats.general_steps, 1,
+        "only the HLT is a general step: {:?}",
+        outcome.stats
+    );
+
+    // PE cleared: out of policy (and not the NW-without-CD #GP) -> Unsupported, no change.
+    let bad: &[u8] = &[
+        0x48, 0xb8, 0x32, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, // mov rax, 0x8001_0032
+        0x0f, 0x22, 0xc0, // mov cr0, rax
+        0xf4,
+    ];
+    let prepare_bad = |machine: &mut Machine| {
+        machine.code(CODE, bad);
+        machine.sse(3);
+    };
+    let outcome = Case::new("cr0 out of policy", 0xC02, &prepare_bad)
+        .program(bad)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        outcome.report.exit, "Run(Unsupported { opcode: 34 })",
+        "{:?}",
+        outcome.report
+    );
+    assert_eq!(outcome.state.cr0, Some(0x8001_0033));
+}
+
+/// TURBO_GEEKBENCH T7/T8: SWAPGS exchanges GS with the kernel cell through the helper (the
+/// set's cell branch), and the SYSCALL/SYSRET pair crosses CPL3 through the transitions.
+#[test]
+fn privileged_swapgs_syscall_sysret_match_the_general_step() {
+    let code: &[u8] = &[
+        0x0f, 0x01, 0xf8, // swapgs
+        0x0f, 0x01, 0xf8, // swapgs
+        0xf4,
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.syscall(0x16000, 0x3_3000);
+    };
+    let outcome = Case::new("swapgs twice", 0xC03, &prepare)
+        .program(code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(outcome.state.gs_base, 0x25000, "two swaps restore GS");
+    assert_eq!(
+        outcome.stats.general_steps, 1,
+        "only the HLT is a general step: {:?}",
+        outcome.stats
+    );
+
+    // CPL3 syscall into a kernel stub that swaps GS and returns with SYSRETQ.
+    const KENTRY: u64 = 0x16000;
+    let kernel: &[u8] = &[0x0f, 0x01, 0xf8, 0x48, 0x0f, 0x07];
+    let user: &[u8] = &[0x0f, 0x05, 0xf4];
+    let prepare3 = |machine: &mut Machine| {
+        machine.syscall(KENTRY, 0x33_0000);
+        machine.code(CODE, user);
+        machine.code(KENTRY, kernel);
+    };
+    let outcome = Case::new("syscall swapgs sysret", 0xC04, &prepare3)
+        .user()
+        .program(user)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(outcome.state.gs_base, 0x33_0000);
+    // Back at CPL3 the closing HLT faults (#GP) into the IDT handler's CPL0 HLT, as in the
+    // reference run (the differential check above already proved the paths agree).
+    assert_eq!(outcome.report.delivered.0, 1, "{:?}", outcome.report);
+    assert_eq!(
+        outcome.stats.general_steps, 2,
+        "the CPL3 HLT (#GP) and the handler HLT are general steps: {:?}",
+        outcome.stats
+    );
+}
+
+/// TURBO_GEEKBENCH T6: FXSAVE64/FXRSTOR64 and XSAVE retire through `privileged_helper` on the
+/// set's own step functions; the image in RAM is the interpreter's (fields at their offsets,
+/// the FP member's XMM0 at +160).
+#[test]
+fn privileged_fxsave_xsave_match_the_general_step() {
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x48, 0xb8]);
+    code.extend_from_slice(&DATA.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x0f, 0xae, 0x40, 0x40]); // fxsave64 [rax+0x40]
+    code.extend_from_slice(&[0x48, 0x0f, 0xae, 0x48, 0x40]); // fxrstor64 [rax+0x40]
+    code.extend_from_slice(&[0x0f, 0xae, 0xa0, 0x00, 0x08, 0x00, 0x00]); // xsave [rax+0x800] (/4)
+    code.push(0xf4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0xF6);
+        // Zero the areas so untouched bytes are observable.
+        put(&machine.bus, DATA + 0x40, &[0u8; 512]);
+        put(&machine.bus, DATA + 0x800, &[0u8; 1024]);
+    };
+    let outcome = Case::new("fxsave64 fxrstor64 xsave", 0xC05, &prepare)
+        .program(&code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        outcome.stats.general_steps, 1,
+        "only the HLT is a general step: {:?}",
+        outcome.stats
+    );
+    let fp = outcome.turbo.fp.as_ref().expect("FP member");
+    let fcw = u16::from_le_bytes([
+        get_qword(&outcome.turbo.bus, DATA + 0x40) as u8,
+        (get_qword(&outcome.turbo.bus, DATA + 0x40) >> 8) as u8,
+    ]);
+    assert_eq!(fcw, fp.x87.control_word);
+    let mxcsr = get_qword(&outcome.turbo.bus, DATA + 0x40 + 24) as u32;
+    assert_eq!(mxcsr, fp.sse.mxcsr);
+    let xmm0_at = get_qword(&outcome.turbo.bus, DATA + 0x40 + 160);
+    let xmm0_lo = u64::from_le_bytes(fp.sse.xmm[0][..8].try_into().unwrap());
+    assert_eq!(xmm0_at, xmm0_lo);
+    // XSAVE area: the FXSAVE image at its base, the header XCOMP_BV (= XCR0 = 1) at +512.
+    let xsave_fcw = get_qword(&outcome.turbo.bus, DATA + 0x800) as u16;
+    assert_eq!(xsave_fcw, fp.x87.control_word);
+    assert_eq!(get_qword(&outcome.turbo.bus, DATA + 0x800 + 512), 1);
+}
+
+/// TURBO_GEEKBENCH T7: SGDT/SIDT store and LGDT/LIDT load the modeled tables through the
+/// helper (the set's two-qword pseudo-descriptor paths).
+#[test]
+fn privileged_descriptor_tables_match_the_general_step() {
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x48, 0xb8]);
+    code.extend_from_slice(&(DATA + 0x1000).to_le_bytes());
+    code.extend_from_slice(&[0x0f, 0x01, 0x00]); // sgdt [rax]
+    code.extend_from_slice(&[0x0f, 0x01, 0x08]); // sidt [rax]
+    code.extend_from_slice(&[0x0f, 0x01, 0x18]); // lidt [rax]
+    code.extend_from_slice(&[0x0f, 0x01, 0x10]); // lgdt [rax]
+    code.push(0xf4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+    };
+    let outcome = Case::new("descriptor tables", 0xC06, &prepare)
+        .program(&code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        outcome.stats.general_steps, 1,
+        "only the HLT is a general step: {:?}",
+        outcome.stats
+    );
+    let stored = get_qword(&outcome.turbo.bus, DATA + 0x1000);
+    assert_eq!(stored as u16, outcome.state.gdtr.unwrap().limit);
+    assert_eq!(
+        stored >> 16,
+        outcome.state.gdtr.unwrap().base & 0xffff_ffff_ffff
+    );
+}
+
+/// Review F1 regression: the definedness of the block up to a privileged instruction must
+/// reach the helper (the template parks x24 in `CTX_DEFINED` before the call; the reload
+/// after it must not resurrect the run-entry definedness). `MOV RAX, CR0` undefines all six,
+/// `BT RAX, 3` defines CF only: after FXSAVE64 the reference definedness is exactly that.
+#[test]
+fn privileged_definedness_reaches_the_helper() {
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x0f, 0x20, 0xc0]); // mov rax, cr0
+    code.extend_from_slice(&[0x48, 0xb8]);
+    code.extend_from_slice(&DATA.to_le_bytes()); // mov rax, DATA
+    code.extend_from_slice(&[0x48, 0x0f, 0xba, 0xe0, 0x03]); // bt rax, 3
+    code.extend_from_slice(&[0x48, 0x0f, 0xae, 0x40, 0x40]); // fxsave64 [rax+0x40]
+    code.push(0xf4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(7);
+        put(&machine.bus, DATA + 0x40, &[0u8; 512]);
+    };
+    let outcome = Case::new("fxsave definedness", 0xC07, &prepare)
+        .program(&code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        outcome.stats.general_steps, 1,
+        "only the HLT is a general step: {:?}",
+        outcome.stats
+    );
+
+    // The same definedness shape into a refused CR0 write (status 1): the reload after the
+    // call must keep the in-block definedness there too.
+    let bad: &[u8] = &[
+        0x0f, 0x20, 0xc0, // mov rax, cr0
+        0x48, 0xb8, 0x32, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, // mov rax, 0x8001_0032
+        0x48, 0x0f, 0xba, 0xe0, 0x03, // bt rax, 3
+        0x0f, 0x22, 0xc0, // mov cr0, rax
+        0xf4,
+    ];
+    let prepare_bad = |machine: &mut Machine| {
+        machine.code(CODE, bad);
+        machine.sse(7);
+    };
+    let outcome = Case::new("cr0 refusal definedness", 0xC08, &prepare_bad)
+        .program(bad)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        outcome.report.exit, "Run(Unsupported { opcode: 34 })",
+        "{:?}",
+        outcome.report
+    );
+
+    // And into a CPL0 SYSCALL (the transition reads RFLAGS and defines the FMASK bits);
+    // the stub halts in the kernel (this machine has no user-mode member for SYSRET).
+    const KENTRY: u64 = 0x16000;
+    let kernel: &[u8] = &[0xf4]; // hlt
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x0f, 0x20, 0xc0]); // mov rax, cr0
+    code.extend_from_slice(&[0x48, 0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00]); // mov rax, 1
+    code.extend_from_slice(&[0x48, 0x0f, 0xba, 0xe0, 0x03]); // bt rax, 3
+    code.extend_from_slice(&[0x0f, 0x05]); // syscall
+    code.push(0xf4);
+    let prepare3 = |machine: &mut Machine| {
+        machine.syscall(KENTRY, 0x33_0000);
+        machine.code(CODE, &code);
+        machine.code(KENTRY, kernel);
+        machine.idt();
+    };
+    let outcome = Case::new("syscall definedness", 0xC09, &prepare3)
+        .program(&code)
+        .budget(32)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(outcome.report.exit, "Run(Halted)", "{:?}", outcome.report);
+}
+
+/// Review F6 pin: the extracted SYSRET core refuses the CPL0 commit before the fault gates
+/// when the set carries no user-mode member (`Unsupported`), where the pre-extraction step
+/// committed through its always-present boundary. Both paths share the core now.
+#[test]
+fn privileged_sysret_without_user_mode_refuses() {
+    let code: &[u8] = &[0x48, 0x0f, 0x07, 0xf4]; // sysretq; hlt
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.syscall(0x16000, 0x33_0000);
+    };
+    let outcome = Case::new("sysret without user mode", 0xC0A, &prepare)
+        .program(code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        outcome.report.exit, "Run(Unsupported { opcode: 7 })",
+        "{:?}",
+        outcome.report
+    );
+}
+
 /// TURBO_SSE S2b directed cases: COMISS/UCOMISS relations and MXCSR flags (a quiet NaN is
 /// unordered and, for COMISS, invalid; a signaling NaN is invalid for both; a denormal
 /// operand is DE), the mixed conversions (CVTPD2DQ nearest ties-even, a NaN and a
@@ -12504,6 +12836,7 @@ fn rdtsc_helper_does_not_extend_a_stopped_run() {
         cr8: None,
         native_stop: Some(&stop),
         kick_peer: None,
+        privileged: None,
     };
     // The helper only uses the live RunEnv pointer and these context fields before honoring stop.
     // SAFETY: all-zero is valid for the integer and nullable raw-pointer fields of TurboCtx.

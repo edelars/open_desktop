@@ -111,6 +111,11 @@ pub(crate) const EXIT_KICK: u64 = 8;
 /// boundary after the instruction belongs to the loop (as after an access to a device that is not
 /// quiet): the loop polls its stop conditions and the interrupt source there.
 pub(crate) const EXIT_PORT_BOUNDARY: u64 = 9;
+/// TURBO_GEEKBENCH T6/T7/T8: a privileged/system instruction retired through `privileged_helper`
+/// and generated code left at the boundary after it: the loop applies the machine effects of
+/// the instruction (CR3/control-change cache flushes, the SYSCALL/SYSRET journal) as after the
+/// general step, then runs on from the committed state.
+pub(crate) const EXIT_PRIVILEGED: u64 = 10;
 
 /// Memory helper op bits.
 pub(crate) const OP_WRITE: u64 = 0x10;
@@ -485,6 +490,15 @@ pub(crate) struct TurboCtx {
     /// (1) when unmodelled — every VEX template gates on it (the general step
     /// raises #UD for a modelled XCR0 without SSE).
     pub xcr0_sse: u64, // 416
+    /// TURBO_GEEKBENCH T6/T7/T8: the privileged/system helper of generated code
+    /// (`privileged_helper`): CR writes, SWAPGS, SYSCALL/SYSRET, FXSAVE/XSAVE and the
+    /// descriptor-table family. A refusal (1) leaves before the instruction (the general
+    /// step answers); a commit (2/3) retires it and leaves at its boundary.
+    pub priv_helper: usize, // 424
+    /// TURBO_GEEKBENCH T6/T7/T8: 1 when the run's env carries the privileged plumbing
+    /// (`RunEnv::privileged` of the set loop), 0 otherwise; set by each run. Every
+    /// privileged template gates on it.
+    pub privileged: u64, // 432
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -532,6 +546,8 @@ pub(crate) const CTX_YMM_HI: u32 = 392;
 pub(crate) const CTX_OSXSAVE: u32 = 400;
 pub(crate) const CTX_XCR0_YUMM: u32 = 408;
 pub(crate) const CTX_XCR0_SSE: u32 = 416;
+pub(crate) const CTX_PRIV_HELPER: u32 = 424;
+pub(crate) const CTX_PRIVILEGED: u32 = 432;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -571,6 +587,8 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, ymm_hi) == CTX_YMM_HI as us
 const _: () = assert!(std::mem::offset_of!(TurboCtx, osxsave) == CTX_OSXSAVE as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xcr0_yumm) == CTX_XCR0_YUMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xcr0_sse) == CTX_XCR0_SSE as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, priv_helper) == CTX_PRIV_HELPER as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, privileged) == CTX_PRIVILEGED as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -660,6 +678,63 @@ impl CodeMode {
     }
 }
 
+/// The machine effect of a privileged/system instruction retired by generated code through
+/// `privileged_helper`, for the set loop to apply as after the general step (TURBO_GEEKBENCH
+/// T6/T7/T8). Plain commits (FXSAVE/XSAVE, SWAPGS, descriptor tables, CR0/CR4 writes) need no
+/// per-instruction effect beyond the loop's next-turn re-derivation; CR3 writes and the
+/// SYSCALL/SYSRET transitions carry theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrivilegedKind {
+    /// A retired `MOV CR3`: the loop flushes the fetch cache, records the write and rebuilds
+    /// the paging snapshot of the new root, as after the general step's context change.
+    Cr3Write {
+        rip: u64,
+        old_cr3: u64,
+        new_cr3: u64,
+    },
+    /// A retired `SYSCALL` from CPL3 (`SyscallEvent::Enter` of the journal).
+    SyscallEnter,
+    /// A retired `SYSRET` to CPL3 (`SyscallEvent::Exit` of the journal; the loop continues at
+    /// CPL3 as after a committed return).
+    SysretExit { rip: u64 },
+    /// A retired control-register write (CR0/CR2/CR4): the loop rebuilds the walker
+    /// snapshot when CR0 changed (and journals it), as after the general step.
+    ControlWrite { rip: u64 },
+    /// Any other retired privileged instruction (no loop effect beyond the next turn).
+    Plain,
+}
+
+/// The privileged plumbing of a run (TURBO_GEEKBENCH T6/T7/T8): what `privileged_helper`
+/// needs from the set loop beyond `ram`/`paging`/`context`. The cells are the set's own
+/// (`Cpl0ProfileSet` accessors in `od-isa`); a set without a member leaves the pointer `None`
+/// and the helper leaves before the instruction, exactly as the general step refuses it.
+pub(crate) struct PrivilegedEnv {
+    /// The set's control-register policy (the `MOV CRn` write gates).
+    pub policy: od_isa::execute::ControlRegisterPolicy,
+    /// CPUID.01H:EDX of the set's CPUID member (0 without one): the CR4.DE/MCE gate.
+    pub leaf1_edx: u32,
+    /// Whether the set owns CR3: the `MOV CR3` helper's gate.
+    pub cpu_owned_cr3: bool,
+    /// `(EFER, STAR, LSTAR, SYSCALL_MASK)` cells of `with_syscall`, when all are present.
+    pub syscall_cells: Option<(
+        *const std::cell::Cell<u64>,
+        *const std::cell::Cell<u64>,
+        *const std::cell::Cell<u64>,
+        *const std::cell::Cell<u64>,
+    )>,
+    /// Whether the set commits a user-mode return (`with_user_mode`): the `SYSRET` gate.
+    pub sysret_commit: bool,
+    /// The IA32_KERNEL_GS_BASE cell `SWAPGS` exchanges with GS, when the set models it.
+    pub kernel_gs_base: Option<*const std::cell::Cell<u64>>,
+    /// The committed-write note of the set loop's watch (the FXSAVE/XSAVE and descriptor
+    /// stores of generated code note their writes as the general step's do).
+    pub committed_write: Option<*mut (dyn FnMut(crate::GuestPhysicalRange) + 'static)>,
+    /// The FP member's cell (`Cpl0ProfileSet::fp_state`), for the FXSAVE/XSAVE helpers
+    /// (the cell the set's own FX step reads and writes; the run's `env.fp` is its contents
+    /// pointer for the SSE templates).
+    pub fp_cell: Option<*const std::cell::RefCell<od_isa::execute::GuestFpState>>,
+}
+
 /// What a run needs from the set loop (borrowed for the duration of one run).
 pub(crate) struct RunEnv<'a> {
     pub ram: &'a PhysicalMemory,
@@ -714,6 +789,10 @@ pub(crate) struct RunEnv<'a> {
     pub native_stop: Option<&'a std::sync::atomic::AtomicU8>,
     /// Wakes peers when a watch journal or revocation becomes pending.
     pub kick_peer: Option<&'a (dyn Fn(usize) + Sync)>,
+    /// TURBO_GEEKBENCH T6/T7/T8: the privileged plumbing of the set loop (policy, cells,
+    /// watch note). `None` outside the paged set loop: every privileged template then leaves
+    /// before its instruction, as before this plumbing existed.
+    pub privileged: Option<PrivilegedEnv>,
 }
 
 impl RunEnv<'_> {
@@ -1022,6 +1101,10 @@ pub(crate) enum TurboExit {
     Kick,
     /// A watch registration could not obtain peer revocation acknowledgements in time.
     RevocationTimeout,
+    /// TURBO_GEEKBENCH T6/T7/T8: a privileged/system instruction retired through
+    /// `privileged_helper` (`EXIT_PRIVILEGED`); [`TurboEngine::take_privileged_kind`] gives
+    /// the machine effect the loop applies as after the general step.
+    PrivilegedBoundary,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1241,6 +1324,9 @@ pub(crate) struct TurboEngine {
     device_error: Option<crate::page_walk::TrackedAccessError>,
     /// REG-PIN stage 10: the error of a port access of generated code, for the loop.
     port_error: Option<crate::BusAccessError>,
+    /// TURBO_GEEKBENCH T6/T7/T8: the machine effect of the privileged instruction the last
+    /// run retired (`privileged_helper` commits it here; the set loop takes it).
+    privileged_kind: Option<PrivilegedKind>,
     /// A watch registration exceeded its bounded peer-wait interval.
     revocation_wait_error: Option<String>,
 }
@@ -1550,6 +1636,8 @@ impl TurboEngine {
             osxsave: 0,
             xcr0_yumm: 1,
             xcr0_sse: 1,
+            priv_helper: privileged_helper as *const () as usize,
+            privileged: 0,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -1627,6 +1715,7 @@ impl TurboEngine {
             refusal: None,
             device_error: None,
             port_error: None,
+            privileged_kind: None,
             revocation_wait_error: None,
         });
         engine.emit_stubs();
@@ -3081,6 +3170,12 @@ impl TurboEngine {
         self.port_error.take()
     }
 
+    /// TURBO_GEEKBENCH T6/T7/T8: the machine effect of the privileged instruction the last
+    /// run retired, for the set loop to apply as after the general step.
+    pub(crate) fn take_privileged_kind(&mut self) -> Option<PrivilegedKind> {
+        self.privileged_kind.take()
+    }
+
     pub(crate) fn take_revocation_wait_error(&mut self) -> Option<String> {
         self.revocation_wait_error.take()
     }
@@ -3326,6 +3421,11 @@ impl TurboEngine {
         // (neither register changes inside a run: their writes are general steps).
         self.ctx.cr3_reads = u64::from(state.cr3.is_some());
         self.ctx.cr3_value = state.cr3.unwrap_or(0);
+        // TURBO_GEEKBENCH T6/T7/T8: the privileged templates run where the set loop carries
+        // the plumbing (`env.privileged`); the profile gates inside the helper (policy,
+        // cells, modeled registers) mirror the general step's, a refusal leaving before the
+        // instruction. CR0/CR4/CR3 do not change inside a run (their writes end it here).
+        self.ctx.privileged = u64::from(env.privileged.is_some());
         self.ctx.cr2_reads = u64::from(state.cr2.is_some());
         self.ctx.cr2_value = state.cr2.unwrap_or(0);
         let mut exit = TurboExit::Budget;
@@ -3558,6 +3658,10 @@ impl TurboEngine {
                                     exit = TurboExit::PortBoundary;
                                     break;
                                 }
+                                EXIT_PRIVILEGED => {
+                                    exit = TurboExit::PrivilegedBoundary;
+                                    break;
+                                }
                                 EXIT_KICK => {
                                     exit = TurboExit::Kick;
                                     break;
@@ -3594,6 +3698,10 @@ impl TurboEngine {
                 }
                 EXIT_PORT_BOUNDARY => {
                     exit = TurboExit::PortBoundary;
+                    break;
+                }
+                EXIT_PRIVILEGED => {
+                    exit = TurboExit::PrivilegedBoundary;
                     break;
                 }
                 EXIT_KICK => {
@@ -6874,6 +6982,356 @@ unsafe extern "C" fn port_helper(
     }
 }
 
+/// TURBO_GEEKBENCH T6/T7/T8: kind tags of [`privileged_helper`] (the `kind` argument the
+/// privileged templates pass). The value/next-rip/long-form arguments ride in `arg0`/`arg1`
+/// and the instruction RIP in `arg2`.
+pub(crate) const PRIV_KIND_CR0: u64 = 0;
+pub(crate) const PRIV_KIND_CR4: u64 = 1;
+pub(crate) const PRIV_KIND_CR2: u64 = 2;
+pub(crate) const PRIV_KIND_CR3: u64 = 3;
+pub(crate) const PRIV_KIND_SWAPGS: u64 = 4;
+pub(crate) const PRIV_KIND_SYSCALL: u64 = 5;
+pub(crate) const PRIV_KIND_SYSRET: u64 = 6;
+pub(crate) const PRIV_KIND_FX: u64 = 7;
+pub(crate) const PRIV_KIND_XSAVE: u64 = 8;
+pub(crate) const PRIV_KIND_LGDT: u64 = 9;
+pub(crate) const PRIV_KIND_LIDT: u64 = 10;
+pub(crate) const PRIV_KIND_SGDT: u64 = 11;
+pub(crate) const PRIV_KIND_SIDT: u64 = 12;
+
+/// Guest arithmetic flags into `state.rflags` from the ctx host form (the run-end sync of
+/// `run_with_boundary`, for a helper whose transition reads RFLAGS).
+fn ctx_flags_into_state(ctx: &TurboCtx, state: &mut LongModeState) {
+    let nzcv = ctx.nzcv;
+    let mut flags = state.rflags & !ARITH;
+    if nzcv & (1 << 31) != 0 {
+        flags |= SF;
+    }
+    if nzcv & (1 << 30) != 0 {
+        flags |= ZF;
+    }
+    if nzcv & (1 << 29) == 0 {
+        flags |= CF;
+    }
+    if nzcv & (1 << 28) != 0 {
+        flags |= OF;
+    }
+    if (ctx.pf as u8).count_ones() % 2 == 0 {
+        flags |= PF;
+    }
+    if ctx.af & 0x10 != 0 {
+        flags |= AF;
+    }
+    state.rflags = flags;
+}
+
+/// `state.rflags` back into the ctx host form (the run-start sync of `run_with_boundary`).
+fn ctx_flags_from_state(ctx: &mut TurboCtx, state: &LongModeState) {
+    let rflags = state.rflags;
+    ctx.nzcv = ((rflags & SF != 0) as u64) << 31
+        | ((rflags & ZF != 0) as u64) << 30
+        | ((rflags & CF == 0) as u64) << 29
+        | ((rflags & OF != 0) as u64) << 28;
+    ctx.pf = if rflags & PF != 0 { 0 } else { 1 };
+    ctx.af = if rflags & AF != 0 { 0x10 } else { 0 };
+}
+
+/// TURBO_GEEKBENCH T6/T7/T8: a privileged/system instruction of generated code, executed
+/// through the set loop's own semantics (`RunEnv::privileged` carrying the policy and cells;
+/// the FXSAVE/XSAVE and descriptor families run the interpreter's set step functions on a
+/// memory adapter built from the run's ram/paging/io, exactly as the general step's).
+///
+/// Returns 1 when the instruction must not retire here (a refusal, a fault the general step
+/// delivers, a missing profile member): nothing was committed (FXSAVE-class fault slices that
+/// were written are the ones the general step writes before the same fault; re-executing the
+/// instruction writes the same bytes) and the run ends before it. Returns 2 when it retired
+/// falling through (the template leaves at its boundary with the next RIP), 3 when it retired
+/// with `state.rip` already final (SYSCALL/SYSRET). The machine effect of a commit is left in
+/// the engine's `privileged_kind` for the loop.
+unsafe extern "C" fn privileged_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    kind: u64,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+) -> i64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    let env = unsafe { &mut *ctx.env };
+    let state = unsafe { &mut *state };
+    let Some(priv_env) = env.privileged.as_ref() else {
+        return 1;
+    };
+
+    use od_isa::execute::{
+        ControlRegisterPolicy, Cr4Profile, StepOutcome, cr0_write_is_gp,
+        cr4_sets_undeclared_feature, turbo_commit_cr3_value, turbo_decode_one, turbo_fx_state_step,
+        turbo_load_descriptor_table, turbo_store_descriptor_table, turbo_syscall_transition,
+        turbo_sysret_transition, turbo_xsave_step,
+    };
+    use od_isa::long_decode::Operation;
+    let policy: ControlRegisterPolicy = priv_env.policy;
+    let mut commit = |effect: PrivilegedKind| {
+        // SAFETY: the engine of the run (`env.engine` is set for its duration).
+        unsafe { (*env.engine).privileged_kind = Some(effect) };
+    };
+    match kind {
+        PRIV_KIND_CR0 => {
+            if cr0_write_is_gp(arg0) || !policy.accepts_cr0(arg0) {
+                return 1;
+            }
+            state.cr0 = Some(arg0);
+            ctx.defined &= !od_isa::ARITHMETIC_FLAGS;
+            commit(PrivilegedKind::ControlWrite { rip: arg2 });
+            2
+        }
+        PRIV_KIND_CR4 => {
+            if arg0 & Cr4Profile::BASE == 0
+                || cr4_sets_undeclared_feature(arg0, priv_env.leaf1_edx)
+                || !policy.accepts_cr4(arg0)
+            {
+                return 1;
+            }
+            state.cr4 = Some(arg0);
+            ctx.defined &= !od_isa::ARITHMETIC_FLAGS;
+            commit(PrivilegedKind::ControlWrite { rip: arg2 });
+            2
+        }
+        PRIV_KIND_CR2 => {
+            state.cr2 = Some(arg0);
+            ctx.defined &= !od_isa::ARITHMETIC_FLAGS;
+            commit(PrivilegedKind::ControlWrite { rip: arg2 });
+            2
+        }
+        PRIV_KIND_CR3 => {
+            if !priv_env.cpu_owned_cr3 {
+                return 1;
+            }
+            let mut defined = ctx.defined;
+            match turbo_commit_cr3_value(state, arg0, arg1, &mut defined) {
+                Some(Ok(od_isa::execute::TranslationContextChange::Cr3Write {
+                    old_cr3,
+                    new_cr3,
+                })) => {
+                    ctx.defined = defined;
+                    commit(PrivilegedKind::Cr3Write {
+                        rip: arg2,
+                        old_cr3,
+                        new_cr3,
+                    });
+                    2
+                }
+                _ => 1,
+            }
+        }
+        PRIV_KIND_SWAPGS => {
+            let Some(cell) = priv_env.kernel_gs_base else {
+                return 1;
+            };
+            // SAFETY: the set's IA32_KERNEL_GS_BASE cell, alive for the run.
+            let cell_ref = unsafe { &*cell };
+            if !od_isa::execute::canonical_address(state.gs_base)
+                || !od_isa::execute::canonical_address(cell_ref.get())
+            {
+                return 1;
+            }
+            let old = state.gs_base;
+            state.gs_base = cell_ref.get();
+            cell_ref.set(old);
+            commit(PrivilegedKind::Plain);
+            2
+        }
+        PRIV_KIND_SYSCALL => {
+            let Some((efer, star, lstar, fmask)) = priv_env.syscall_cells else {
+                return 1;
+            };
+            ctx_flags_into_state(ctx, state);
+            let mut defined = ctx.defined;
+            // SAFETY: the set's MSR cells, alive for the run.
+            let outcome = turbo_syscall_transition(
+                state,
+                env.cpl as u16,
+                arg0,
+                &mut defined,
+                unsafe { &*efer },
+                unsafe { &*star },
+                unsafe { &*lstar },
+                unsafe { &*fmask },
+            );
+            if !matches!(outcome, StepOutcome::Advanced) {
+                return 1;
+            }
+            ctx.defined = defined;
+            ctx_flags_from_state(ctx, state);
+            commit(if env.cpl == 3 {
+                PrivilegedKind::SyscallEnter
+            } else {
+                PrivilegedKind::Plain
+            });
+            3
+        }
+        PRIV_KIND_SYSRET => {
+            let Some((efer, star, _, _)) = priv_env.syscall_cells else {
+                return 1;
+            };
+            if env.cpl == 0 && !priv_env.sysret_commit {
+                return 1;
+            }
+            ctx_flags_into_state(ctx, state);
+            let mut defined = ctx.defined;
+            // SAFETY: the set's MSR cells, alive for the run. No boundary cells (see
+            // `turbo_sysret_transition`): the loop continues at CPL3 as after a commit.
+            let outcome = turbo_sysret_transition(
+                state,
+                env.cpl as u16,
+                arg0 != 0,
+                &mut defined,
+                unsafe { &*efer },
+                unsafe { &*star },
+                None,
+                None,
+                priv_env.sysret_commit,
+            );
+            if !matches!(outcome, StepOutcome::Advanced) {
+                return 1;
+            }
+            ctx.defined = defined;
+            ctx_flags_from_state(ctx, state);
+            commit(PrivilegedKind::SysretExit { rip: arg2 });
+            3
+        }
+        PRIV_KIND_FX | PRIV_KIND_XSAVE | PRIV_KIND_LGDT | PRIV_KIND_LIDT | PRIV_KIND_SGDT
+        | PRIV_KIND_SIDT => {
+            let rip = arg2;
+            let mut noop = |_range: crate::GuestPhysicalRange| {};
+            let committed: &mut dyn FnMut(crate::GuestPhysicalRange) =
+                match priv_env.committed_write {
+                    // SAFETY: the set loop's watch note, alive and idle for the run.
+                    Some(ptr) => unsafe { &mut *ptr },
+                    None => &mut noop,
+                };
+            // RAM-only adapter (review F5): an MMIO area refuses in the helper and the
+            // general step performs it exactly once — a partial MMIO store followed by a
+            // fault would otherwise be replayed by the general step's re-execution.
+            let mut memory = crate::paged_memory_adapter::set_loop_adapter(
+                env.ram, None, env.paging, rip, committed, None, None,
+            );
+            let Some(instruction) = turbo_decode_one(&mut memory, rip, env.context) else {
+                return 1;
+            };
+            let next_rip = rip.wrapping_add(u64::from(instruction.length));
+            let outcome = match (kind, instruction.operation) {
+                (PRIV_KIND_FX, _) => {
+                    let Some(fp) = priv_env.fp_cell else { return 1 };
+                    let cell = unsafe { &*fp };
+                    match turbo_fx_state_step(
+                        state,
+                        &mut memory,
+                        env.context,
+                        &instruction,
+                        next_rip,
+                        cell,
+                        env.paging.cr0(),
+                        env.paging.cr4(),
+                    ) {
+                        Ok(StepOutcome::Advanced) => 2,
+                        _ => return 1,
+                    }
+                }
+                (PRIV_KIND_XSAVE, Operation::Xsave { .. } | Operation::Xrstor { .. }) => {
+                    let Some(fp) = priv_env.fp_cell else { return 1 };
+                    let cell = unsafe { &*fp };
+                    match turbo_xsave_step(
+                        state,
+                        &mut memory,
+                        env.context,
+                        instruction.operation,
+                        instruction.opcode.byte,
+                        next_rip,
+                        cell,
+                    ) {
+                        Ok(StepOutcome::Advanced) => 2,
+                        _ => return 1,
+                    }
+                }
+                (PRIV_KIND_LGDT, Operation::LoadGdtr { source }) => {
+                    if state.gdtr.is_none() {
+                        return 1;
+                    }
+                    match turbo_load_descriptor_table(
+                        state,
+                        &mut memory,
+                        env.context,
+                        next_rip,
+                        source,
+                        false,
+                    ) {
+                        Ok(()) => 2,
+                        Err(_) => return 1,
+                    }
+                }
+                (PRIV_KIND_LIDT, Operation::LoadIdtr { source }) => {
+                    if state.idtr.is_none() {
+                        return 1;
+                    }
+                    match turbo_load_descriptor_table(
+                        state,
+                        &mut memory,
+                        env.context,
+                        next_rip,
+                        source,
+                        true,
+                    ) {
+                        Ok(()) => 2,
+                        Err(_) => return 1,
+                    }
+                }
+                (PRIV_KIND_SGDT, Operation::StoreGdtr { dst }) => {
+                    if state.gdtr.is_none() {
+                        return 1;
+                    }
+                    match turbo_store_descriptor_table(
+                        state,
+                        &mut memory,
+                        env.context,
+                        next_rip,
+                        dst,
+                        instruction.prefixes.segment,
+                        false,
+                    ) {
+                        Ok(()) => 2,
+                        Err(_) => return 1,
+                    }
+                }
+                (PRIV_KIND_SIDT, Operation::StoreIdtr { dst }) => {
+                    if state.idtr.is_none() {
+                        return 1;
+                    }
+                    match turbo_store_descriptor_table(
+                        state,
+                        &mut memory,
+                        env.context,
+                        next_rip,
+                        dst,
+                        instruction.prefixes.segment,
+                        true,
+                    ) {
+                        Ok(()) => 2,
+                        Err(_) => return 1,
+                    }
+                }
+                _ => return 1,
+            };
+            if outcome == 2 {
+                commit(PrivilegedKind::Plain);
+            }
+            outcome
+        }
+        _ => 1,
+    }
+}
+
 /// The default of [`TurboEngine::poll_segment`]: `OD_TURBO_POLL_SEGMENT` (1: a poll after every instruction), 4096 by
 /// default; never below a block unless it is 1.
 fn poll_segment() -> i64 {
@@ -7630,6 +8088,7 @@ mod rep_helper_tests {
             cr8: None,
             native_stop,
             kick_peer: None,
+            privileged: None,
         };
         // `rep_run` reads only `env`; the rest of this C-layout context is unused by the helper.
         // SAFETY: all-zero is valid for its integer and nullable raw-pointer fields.
@@ -7746,6 +8205,7 @@ mod rep_helper_tests {
             cr8: None,
             native_stop: None,
             kick_peer: None,
+            privileged: None,
         };
         let mut state = LongModeState::default();
         state.cr0 = Some(paging.cr0());

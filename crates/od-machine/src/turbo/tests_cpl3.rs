@@ -969,19 +969,19 @@ fn cpl3_template_exclusions_are_the_forms_with_cpl0_rules() {
 }
 
 /// C5b-1 item 5: the forms whose CPL3 rule differs from CPL0 have no template in any code mode.
+/// TURBO_GEEKBENCH T8 exception: `SYSCALL` (class `CplSpecific`, its executor carries the CPL
+/// rules) runs through `privileged_helper` at CPL0 and CPL3; `SWAPGS` and `MOV CR3, RAX`
+/// (class `Privileged`) through it at CPL0 only.
 #[test]
 fn no_template_exists_for_forms_whose_cpl3_rule_differs() {
-    let forms: [(&str, &[u8]); 10] = [
+    let forms: [(&str, &[u8]); 7] = [
         ("Hlt", &[0xF4]),
         ("PopFlags", &[0x9D]),
         ("IretQ", &[0x48, 0xCF]),
-        ("Syscall", &[0x0F, 0x05]),
         ("SoftwareInterrupt", &[0xCD, 0x2E]),
         ("Int3", &[0xCC]),
         ("MovToSreg", &[0x8E, 0x18]), // mov ds, [rax]
-        ("Swapgs", &[0x0F, 0x01, 0xF8]),
         ("ReadMsr", &[0x0F, 0x32]),
-        ("WriteCr3", &[0x0F, 0x22, 0xD8]),
     ];
     for (name, bytes) in forms {
         let instruction = decode_all(CODE, bytes).unwrap()[0];
@@ -990,6 +990,26 @@ fn no_template_exists_for_forms_whose_cpl3_rule_differs() {
         for mode in CodeMode::ALL {
             assert!(!jit::admitted(&instruction, mode), "{name} {mode:?}");
         }
+    }
+    let syscall = decode_all(CODE, &[0x0F, 0x05]).unwrap()[0];
+    assert!(jit::admitted(&syscall, CodeMode::Supervisor));
+    assert!(jit::admitted(&syscall, CodeMode::User));
+    assert!(!jit::admitted(&syscall, CodeMode::UserNoCode));
+    assert!(!jit::admitted(&syscall, CodeMode::Compatibility32));
+    for (bytes, name) in [
+        (&[0x0F, 0x01, 0xF8][..], "Swapgs"),
+        (&[0x0F, 0x22, 0xD8][..], "WriteCr3"),
+    ] {
+        let instruction = decode_all(CODE, bytes).unwrap()[0];
+        let operation = format!("{:?}", instruction.operation);
+        assert!(operation.starts_with(name), "{}: {operation}", hex(bytes));
+        assert!(jit::admitted(&instruction, CodeMode::Supervisor), "{name}");
+        assert!(!jit::admitted(&instruction, CodeMode::User), "{name}");
+        assert!(!jit::admitted(&instruction, CodeMode::UserNoCode), "{name}");
+        assert!(
+            !jit::admitted(&instruction, CodeMode::Compatibility32),
+            "{name}"
+        );
     }
 }
 

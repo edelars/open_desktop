@@ -149,9 +149,10 @@ pub(crate) struct SlowProfile {
     after_slow: u64,
     after_other: u64,
     /// Runs by `TurboExit` (Budget, Slow, Rdtsc, RepPartial, DeviceError, Kick,
-    /// RevocationTimeout, PortIo, PortBoundary); the array is `9` long for the two exits of
-    /// REG-PIN stage 10.
-    runs_by_exit: [u64; 9],
+    /// RevocationTimeout, PortIo, PortBoundary, PrivilegedBoundary); the array is `10` long
+    /// for the two exits of REG-PIN stage 10 and the privileged boundary of
+    /// TURBO_GEEKBENCH T6/T7/T8.
+    runs_by_exit: [u64; 10],
     /// Refusals of the memory helper, by `Refusal`.
     mem_refusals: [u64; REFUSALS],
     /// The linear addresses of the not-RAM refusals (the device registers generated code reaches).
@@ -189,7 +190,7 @@ impl SlowProfile {
             in_runs: 0,
             after_slow: 0,
             after_other: 0,
-            runs_by_exit: [0; 9],
+            runs_by_exit: [0; 10],
             mem_refusals: [0; REFUSALS],
             not_ram: HashMap::default(),
             rdtsc: HashMap::default(),
@@ -272,6 +273,7 @@ impl SlowProfile {
             TurboExit::RevocationTimeout => 6,
             TurboExit::PortIo => 7,
             TurboExit::PortBoundary => 8,
+            TurboExit::PrivilegedBoundary => 9,
         }] += 1;
         match slow {
             Some((rip, cpl, reason, instruction)) => {
@@ -386,7 +388,7 @@ impl SlowProfile {
             "turbo profile: host {:.2} s = in runs {:.2} s ({:.1} %) + after slow exits {:.2} s \
              ({:.1} %) + after other exits {:.2} s ({:.1} %); runs by exit: budget {} slow {} \
              rdtsc {} rep-partial {} device-error {} kick {} revocation-timeout {} port-io {} \
-             port-boundary {}; general steps {}",
+             port-boundary {} privileged-boundary {}; general steps {}",
             seconds(measured),
             seconds(self.in_runs),
             share(self.in_runs, measured),
@@ -403,6 +405,7 @@ impl SlowProfile {
             self.runs_by_exit[6],
             self.runs_by_exit[7],
             self.runs_by_exit[8],
+            self.runs_by_exit[9],
             total,
         );
         let _ = writeln!(
