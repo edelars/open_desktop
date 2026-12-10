@@ -10051,12 +10051,15 @@ fn privileged_definedness_reaches_the_helper() {
     assert_eq!(outcome.report.exit, "Run(Halted)", "{:?}", outcome.report);
 }
 
-/// Review F6 pin: the extracted SYSRET core refuses the CPL0 commit before the fault gates
-/// when the set carries no user-mode member (`Unsupported`), where the pre-extraction step
-/// committed through its always-present boundary. Both paths share the core now.
+/// SYSRET without a user-mode member (review P1): with only `with_syscall` the general
+/// step's always-present boundary commits the return (the extraction must keep that, fault
+/// gates included); the loop then refuses the CPL3 entry. Both paths share the core.
 #[test]
-fn privileged_sysret_without_user_mode_refuses() {
-    let code: &[u8] = &[0x48, 0x0f, 0x07, 0xf4]; // sysretq; hlt
+fn privileged_sysret_without_user_mode_commits() {
+    // mov rcx, CODE + 10 (the HLT); sysretq; hlt
+    let code: &[u8] = &[
+        0x48, 0xc7, 0xc1, 0x0a, 0x00, 0x01, 0x00, 0x48, 0x0f, 0x07, 0xf4,
+    ];
     let prepare = |machine: &mut Machine| {
         machine.code(CODE, code);
         machine.syscall(0x16000, 0x33_0000);
@@ -10068,9 +10071,78 @@ fn privileged_sysret_without_user_mode_refuses() {
         .fresh()
         .check();
     assert_eq!(
-        outcome.report.exit, "Run(Unsupported { opcode: 7 })",
+        outcome.report.exit, "Rejected(WrongPrivilege)",
         "{:?}",
         outcome.report
+    );
+    assert_eq!(outcome.state.cs_selector.map(|cs| cs & 3), Some(3));
+    assert_eq!(outcome.state.rip, CODE + 10);
+}
+
+/// Review P2: `MOV CR0, RDI` without the FP member leaves before the instruction (the
+/// general step refuses it there); with the member it commits like `MOV CR0, RAX`.
+#[test]
+fn privileged_cr0_rdi_requires_the_fp_member() {
+    let code: &[u8] = &[
+        0x0f, 0x20, 0xc7, // mov rdi, cr0
+        0x0f, 0x22, 0xc7, // mov cr0, rdi
+        0xf4,
+    ];
+    let prepare_bare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+    };
+    let outcome = Case::new("mov cr0,rdi bare", 0xC0B, &prepare_bare)
+        .program(code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert!(
+        outcome.stats.general_steps >= 2,
+        "without the FP member the write is the general step's: {:?}",
+        outcome.stats
+    );
+    let prepare_fp = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.sse(3);
+    };
+    let outcome = Case::new("mov cr0,rdi fp", 0xC0C, &prepare_fp)
+        .program(code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        outcome.stats.general_steps, 2,
+        "with the member the CR0 read and the HLT are general steps, the write is not: {:?}",
+        outcome.stats
+    );
+}
+
+/// Review P1 (static risk): an FXSAVE area overlapping the code page is refused by the
+/// store-overlap guard before any store, so the general step executes it (once) instead of
+/// the helper writing part of the image and replaying onto changed code.
+#[test]
+fn privileged_fxsave_over_code_page_uses_general_step() {
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x48, 0xb8]);
+    code.extend_from_slice(&(CODE - 0x40).to_le_bytes()); // mov rax, CODE-0x40
+    code.extend_from_slice(&[0x48, 0x0f, 0xae, 0x40, 0x40]); // fxsave64 [rax+0x40] == CODE..
+    code.push(0xf4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(11);
+    };
+    let outcome = Case::new("fxsave over code page", 0xC0D, &prepare)
+        .program(&code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert!(
+        outcome.stats.general_steps >= 2,
+        "the overlapping FXSAVE is the general step's: {:?}",
+        outcome.stats
     );
 }
 

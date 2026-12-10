@@ -2178,12 +2178,6 @@ impl<'a> Cpl0ProfileSet<'a> {
         }
     }
 
-    /// TURBO_GEEKBENCH T8: whether the set commits a user-mode return ([`Self::with_user_mode`]),
-    /// the gate of the `SYSRET` turbo helper at CPL0.
-    pub const fn turbo_user_mode(&self) -> bool {
-        self.user_mode
-    }
-
     /// TURBO_GEEKBENCH T7: the IA32_KERNEL_GS_BASE cell `SWAPGS` exchanges with GS in the set
     /// (the cell branch of the set's `SWAPGS` admission: no standalone swapgs profile runs in a
     /// set, and an MSR profile that handles the index keeps the cell for RDMSR/WRMSR instead).
@@ -39240,11 +39234,9 @@ fn execute_sysret(
         return refused;
     }
     let _ = cs_cache;
-    let projected =
-        boundary.map(|boundary| (&boundary.entry, &boundary.committed, boundary.commit));
-    let (entry, committed, commit) = match projected {
-        Some((entry, committed, commit)) => (Some(entry), Some(committed), commit),
-        None => (None, None, false),
+    let (entry, committed) = match boundary {
+        Some(boundary) => (Some(&boundary.entry), Some(&boundary.committed)),
+        None => (None, None),
     };
     sysret_transition_core(
         state,
@@ -39255,16 +39247,19 @@ fn execute_sysret(
         star,
         entry,
         committed,
-        commit,
+        boundary.is_some(),
     )
 }
 
 /// TURBO_GEEKBENCH T8: the `SYSRET` transition shared by [`execute_sysret`] (after its
 /// form/profile checks) and the turbo privileged helper (whose template admits only the two
 /// exact forms): the `#UD`/`#GP(0)` gates, the selector/R11 refusals and the single commit
-/// block. `entry`/`committed` are the committed-return cells of the set run (the turbo helper
-/// passes `None` with `commit` from the set's user-mode member: the state commit is identical,
-/// and the loop continues at CPL3 as after a committed return). A refusal changes nothing.
+/// block, in the general step's order (the boundary-presence refusal precedes the fault
+/// gates, as before the extraction). `entry`/`committed` are the committed-return cells of
+/// the set run (the turbo helper passes `None` with `boundary_present` true: the state
+/// commit is identical, and the loop continues at CPL3 as after a committed return; a set
+/// without the user-mode member then refuses the CPL3 entry, exactly as after the general
+/// step's `UserModeEntered`). A refusal changes nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn turbo_sysret_transition(
     state: &mut LongModeState,
@@ -39275,7 +39270,7 @@ pub fn turbo_sysret_transition(
     star: &Cell<u64>,
     entry: Option<&Cell<Option<IretqUserEntry>>>,
     committed: Option<&Cell<bool>>,
-    commit: bool,
+    boundary_present: bool,
 ) -> StepOutcome {
     sysret_transition_core(
         state,
@@ -39286,7 +39281,7 @@ pub fn turbo_sysret_transition(
         star,
         entry,
         committed,
-        commit,
+        boundary_present,
     )
 }
 
@@ -39300,7 +39295,7 @@ fn sysret_transition_core(
     star: &Cell<u64>,
     entry: Option<&Cell<Option<IretqUserEntry>>>,
     committed: Option<&Cell<bool>>,
-    commit: bool,
+    boundary_present: bool,
 ) -> StepOutcome {
     const SYSRET_UNMODELED_FLAGS: u64 = POPFQ_CPL0_TF | (1 << 19) | (1 << 20);
     let refused = StepOutcome::Unsupported { opcode: 0x07 };
@@ -39310,8 +39305,10 @@ fn sysret_transition_core(
     if state.cs_selector.is_none_or(|selector| selector & 3 != cpl) {
         return refused;
     }
-    // The committed return is needed only by the CPL0 commit; CPL3 always faults below.
-    if cpl == 0 && !commit {
+    // The committed-return boundary is needed only by the CPL0 commit; CPL3 always faults
+    // below. (The set executor always passes one; the turbo helper passes presence without
+    // cells, its loop continuing at CPL3 as after a committed return.)
+    if cpl == 0 && !boundary_present {
         return refused;
     }
     // SDM: `(CS.L != 1) or (IA32_EFER.LMA != 1) or (IA32_EFER.SCE != 1)` is `#UD`.
@@ -77261,6 +77258,12 @@ pub fn turbo_fx_state_step(
         cell.borrow_mut().sse = sse;
     }
     result
+}
+
+/// TURBO_GEEKBENCH T6: the XSAVE area size for the turbo helper's store-overlap guard (the
+/// same computation [`step_xsave_family`] ranges over).
+pub fn turbo_xsave_area_bytes(state: &LongModeState) -> u64 {
+    xsave_area_bytes(state)
 }
 
 /// TURBO_GEEKBENCH T6: XSAVE/XRSTOR of the turbo helper — [`step_xsave_family`] itself, with

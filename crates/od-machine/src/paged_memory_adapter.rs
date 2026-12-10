@@ -3676,7 +3676,6 @@ fn run_cpl0_set_loop_impl<
                                 )
                             },
                         ),
-                        sysret_commit: set.turbo_user_mode(),
                         kernel_gs_base: set
                             .turbo_kernel_gs_base_cell()
                             .map(|cell| cell as *const std::cell::Cell<u64>),
@@ -3907,7 +3906,9 @@ fn run_cpl0_set_loop_impl<
                                 // at the loop top in that case, so this is unreachable there.
                                 crate::turbo::PrivilegedKind::SyscallEnter => {}
                                 crate::turbo::PrivilegedKind::SysretExit { rip } => {
-                                    if sysretq_at(rip, bus.ram(), &paging, context, cache) {
+                                    if user_mode
+                                        && sysretq_at(rip, bus.ram(), &paging, context, cache)
+                                    {
                                         let event = SyscallEvent::Exit {
                                             rax: state.gpr[od_isa::Register::Rax as usize],
                                             caller: SyscallUserContext {

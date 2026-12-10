@@ -722,8 +722,6 @@ pub(crate) struct PrivilegedEnv {
         *const std::cell::Cell<u64>,
         *const std::cell::Cell<u64>,
     )>,
-    /// Whether the set commits a user-mode return (`with_user_mode`): the `SYSRET` gate.
-    pub sysret_commit: bool,
     /// The IA32_KERNEL_GS_BASE cell `SWAPGS` exchanges with GS, when the set models it.
     pub kernel_gs_base: Option<*const std::cell::Cell<u64>>,
     /// The committed-write note of the set loop's watch (the FXSAVE/XSAVE and descriptor
@@ -6986,6 +6984,9 @@ unsafe extern "C" fn port_helper(
 /// privileged templates pass). The value/next-rip/long-form arguments ride in `arg0`/`arg1`
 /// and the instruction RIP in `arg2`.
 pub(crate) const PRIV_KIND_CR0: u64 = 0;
+/// `MOV CR0, RDI` (`WriteCr0Rdi`): the general step admits it only with the FP member, so
+/// the helper leaves before it without one (review P2).
+pub(crate) const PRIV_KIND_CR0_RDI: u64 = 13;
 pub(crate) const PRIV_KIND_CR4: u64 = 1;
 pub(crate) const PRIV_KIND_CR2: u64 = 2;
 pub(crate) const PRIV_KIND_CR3: u64 = 3;
@@ -7036,6 +7037,73 @@ fn ctx_flags_from_state(ctx: &mut TurboCtx, state: &LongModeState) {
     ctx.af = if rflags & AF != 0 { 0x10 } else { 0 };
 }
 
+/// Review P1 (static risk): may the helper store `[addr, addr+size)` itself, or must it
+/// leave before the instruction so the general step executes it (once) instead? A refused
+/// helper instruction is re-executed by the general step; if the helper's partial stores
+/// changed the code bytes at `rip` or the page tables the re-fetch/re-translation would use,
+/// the re-execution could lose the original fault. The guard therefore refuses (before any
+/// store) when the area's virtual range touches the code page, when any walk on the way
+/// fails, or when any area page's physical frame is the code frame or a page-table frame of
+/// the rip walk or of the area walks themselves. A permission fault on a verified-distinct
+/// RAM page is safe to replay: the re-execution writes the same bytes to the same frames and
+/// faults at the same slice.
+fn privileged_store_guard(env: &RunEnv<'_>, rip: u64, addr: u64, size: u64) -> bool {
+    let Some(end) = addr.checked_add(size) else {
+        return false;
+    };
+    let code_page = rip & !0xfff;
+    if addr < code_page + 0x1000 && end > code_page {
+        return false;
+    }
+    let walk = |va: u64, fetch: bool| -> Option<(u64, [Option<GuestPhysicalAddress>; 4])> {
+        let request = TrackedAccessRequest {
+            instruction_rip: va,
+            address: GuestLinearAddress::new(va),
+            context: env.context,
+            operation: if fetch {
+                RamAccessOperation::Fetch
+            } else {
+                RamAccessOperation::Read {
+                    width: crate::AccessWidth::Byte,
+                }
+            },
+        };
+        let report = crate::page_walk::access_long64_2m_ram(env.ram, &env.paging, request, |_| {});
+        report.outcome.ok()?;
+        let (physical, tables) = crate::page_walk::data_translation_of_walk_trace(
+            &report.trace,
+            GuestLinearAddress::new(va),
+        )?;
+        Some((physical.get(), tables))
+    };
+    let Some((code_phys, code_tables)) = walk(rip, true) else {
+        return false;
+    };
+    let mut forbidden: Vec<u64> = code_tables
+        .iter()
+        .filter_map(|table| table.map(|frame| frame.get() >> 12))
+        .collect();
+    let mut va = addr & !0xfff;
+    loop {
+        let Some((phys, tables)) = walk(va, false) else {
+            return false;
+        };
+        forbidden.extend(
+            tables
+                .iter()
+                .filter_map(|table| table.map(|frame| frame.get() >> 12)),
+        );
+        let page = phys >> 12;
+        if page == (code_phys >> 12) || forbidden.contains(&page) {
+            return false;
+        }
+        if va + 0x1000 >= end {
+            return true;
+        }
+        va += 0x1000;
+    }
+}
+
 /// TURBO_GEEKBENCH T6/T7/T8: a privileged/system instruction of generated code, executed
 /// through the set loop's own semantics (`RunEnv::privileged` carrying the policy and cells;
 /// the FXSAVE/XSAVE and descriptor families run the interpreter's set step functions on a
@@ -7077,6 +7145,18 @@ unsafe extern "C" fn privileged_helper(
         unsafe { (*env.engine).privileged_kind = Some(effect) };
     };
     match kind {
+        PRIV_KIND_CR0_RDI => {
+            if env.fp.is_none() {
+                return 1;
+            }
+            if cr0_write_is_gp(arg0) || !policy.accepts_cr0(arg0) {
+                return 1;
+            }
+            state.cr0 = Some(arg0);
+            ctx.defined &= !od_isa::ARITHMETIC_FLAGS;
+            commit(PrivilegedKind::ControlWrite { rip: arg2 });
+            2
+        }
         PRIV_KIND_CR0 => {
             if cr0_write_is_gp(arg0) || !policy.accepts_cr0(arg0) {
                 return 1;
@@ -7175,13 +7255,12 @@ unsafe extern "C" fn privileged_helper(
             let Some((efer, star, _, _)) = priv_env.syscall_cells else {
                 return 1;
             };
-            if env.cpl == 0 && !priv_env.sysret_commit {
-                return 1;
-            }
             ctx_flags_into_state(ctx, state);
             let mut defined = ctx.defined;
-            // SAFETY: the set's MSR cells, alive for the run. No boundary cells (see
-            // `turbo_sysret_transition`): the loop continues at CPL3 as after a commit.
+            // SAFETY: the set's MSR cells, alive for the run. No boundary cells but
+            // boundary presence (see `turbo_sysret_transition`): the state commit is the
+            // general step's in every set, and the loop continues at CPL3 as after a
+            // committed return (a set without the user-mode member refuses that entry).
             let outcome = turbo_sysret_transition(
                 state,
                 env.cpl as u16,
@@ -7191,7 +7270,7 @@ unsafe extern "C" fn privileged_helper(
                 unsafe { &*star },
                 None,
                 None,
-                priv_env.sysret_commit,
+                true,
             );
             if !matches!(outcome, StepOutcome::Advanced) {
                 return 1;
@@ -7223,6 +7302,23 @@ unsafe extern "C" fn privileged_helper(
             let next_rip = rip.wrapping_add(u64::from(instruction.length));
             let outcome = match (kind, instruction.operation) {
                 (PRIV_KIND_FX, _) => {
+                    // Store forms only: the overlap guard refuses before any store when a
+                    // replay after a late fault could lose the original fault (review P1).
+                    let save_area = match instruction.operation {
+                        Operation::FxsaveRipRelative(area)
+                        | Operation::Fxsave64RaxDisp8(area)
+                        | Operation::Fxsave64R12(area)
+                        | Operation::Fxsave { area, .. } => Some(area),
+                        _ => None,
+                    };
+                    if let Some(area) = save_area {
+                        let Ok(addr) = area.access_range_address_48(state, next_rip, 512) else {
+                            return 1;
+                        };
+                        if !privileged_store_guard(env, rip, addr, 512) {
+                            return 1;
+                        }
+                    }
                     let Some(fp) = priv_env.fp_cell else { return 1 };
                     let cell = unsafe { &*fp };
                     match turbo_fx_state_step(
@@ -7240,6 +7336,16 @@ unsafe extern "C" fn privileged_helper(
                     }
                 }
                 (PRIV_KIND_XSAVE, Operation::Xsave { .. } | Operation::Xrstor { .. }) => {
+                    if let Operation::Xsave { area, .. } = instruction.operation {
+                        let size = od_isa::execute::turbo_xsave_area_bytes(state);
+                        let Ok(addr) = area.access_range_address_48(state, next_rip, size as usize)
+                        else {
+                            return 1;
+                        };
+                        if !privileged_store_guard(env, rip, addr, size) {
+                            return 1;
+                        }
+                    }
                     let Some(fp) = priv_env.fp_cell else { return 1 };
                     let cell = unsafe { &*fp };
                     match turbo_xsave_step(
@@ -7291,6 +7397,18 @@ unsafe extern "C" fn privileged_helper(
                     if state.gdtr.is_none() {
                         return 1;
                     }
+                    let segment_base = match instruction.prefixes.segment {
+                        Some(0x64) => state.fs_base,
+                        Some(0x65) => state.gs_base,
+                        _ => 0,
+                    };
+                    let addr = dst
+                        .effective_address(state, next_rip)
+                        .wrapping_add(segment_base);
+                    if !privileged_store_guard(env, rip, addr, 10) {
+                        return 1;
+                    }
+
                     match turbo_store_descriptor_table(
                         state,
                         &mut memory,
@@ -7308,6 +7426,18 @@ unsafe extern "C" fn privileged_helper(
                     if state.idtr.is_none() {
                         return 1;
                     }
+                    let segment_base = match instruction.prefixes.segment {
+                        Some(0x64) => state.fs_base,
+                        Some(0x65) => state.gs_base,
+                        _ => 0,
+                    };
+                    let addr = dst
+                        .effective_address(state, next_rip)
+                        .wrapping_add(segment_base);
+                    if !privileged_store_guard(env, rip, addr, 10) {
+                        return 1;
+                    }
+
                     match turbo_store_descriptor_table(
                         state,
                         &mut memory,

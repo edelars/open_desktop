@@ -5044,7 +5044,8 @@ impl<'e> Ctx<'e> {
         asm.cbz_to(true, T0, exit);
 
         let kind = match &insn.operation {
-            Operation::WriteCr0 | Operation::WriteCr0Rdi => PRIV_KIND_CR0,
+            Operation::WriteCr0 => PRIV_KIND_CR0,
+            Operation::WriteCr0Rdi => super::PRIV_KIND_CR0_RDI,
             Operation::WriteCr4 | Operation::WriteCr4From(_) => PRIV_KIND_CR4,
             Operation::WriteControl { cr: 0, .. } => PRIV_KIND_CR0,
             Operation::WriteControl { cr: 2, .. } => PRIV_KIND_CR2,
