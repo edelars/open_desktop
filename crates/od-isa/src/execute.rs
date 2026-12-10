@@ -50938,10 +50938,13 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexSse2Int { .. }
         | Operation::VexCross { .. }
         | Operation::VexShiftImm { .. } => state.sse.is_some(),
-        Operation::Xsave { .. }
-        | Operation::Xrstor { .. }
-        | Operation::Xgetbv => state.sse.is_some() && state.x87.is_some(),
-        Operation::Xsetbv => state.sse.is_some() && state.x87.is_some(),
+        Operation::Xsave { .. } | Operation::Xrstor { .. } => {
+            // The FP member supplies the state from its cell; the bare step
+            // needs it resident. (XGETBV/XSETBV below need neither: they
+            // touch only XCR0, which the state always carries.)
+            (state.sse.is_some() && state.x87.is_some()) || fp_cpl0.is_some()
+        }
+        Operation::Xgetbv | Operation::Xsetbv => true,
         Operation::FarJump(_) => {
             control_policy.is_some()
                 && context.privilege == PrivilegeLevel::Ring3
@@ -76786,7 +76789,9 @@ fn step_xsave_family(
         // Read the FXSAVE image (512B) + header (64B) + YMM areas, stage everything,
         // then restore via the FXSAVE machinery and overlay the YMM halves.
         let mut image = vec![0u8; bytes_total as usize];
-        if let Err(e) = memory.read(address, context, &mut image) {
+        // Piece-wise: paged adapters cap single-access width below the
+        // 832-byte image length.
+        if let Err(e) = read_in_pieces(memory, context, address, &mut image) {
             return report_memory_error(e);
         }
         let fx_image: [u8; 512] = image[..512].try_into().unwrap();
@@ -76818,23 +76823,38 @@ fn step_xsave_family(
                 .as_ref()
                 .expect("XSAVE SSE state was prevalidated"),
         );
-        fxsave(x87, sse_ref, memory, context, address, layout, true)?;
+        // Architectural faults from the image stores are guest #PF outcomes,
+        // not backend errors (the kernel's XSAVE fixup consumes them).
+        if let Err(error) = fxsave(x87, sse_ref, memory, context, address, layout, true) {
+            return report_memory_error(error);
+        }
         let mut header = [0u8; 64];
         header[..8].copy_from_slice(&xcr0.to_le_bytes());
         // 8-byte pieces: the paged adapters accept at most 16-byte accesses and
         // the sweep harness 1/2/4/8/16 (a single 64-byte write would be refused).
         for chunk in header.chunks(8) {
-            memory.write(address + 512, context, chunk)?;
+            if let Err(error) = memory.write(address + 512, context, chunk) {
+                return report_memory_error(error);
+            }
             // NOTE: address advance handled below via offset tracking.
             break;
         }
         for (i, chunk) in header.chunks(8).enumerate().skip(1) {
-            memory.write(address + 512 + (i * 8) as u64, context, chunk)?;
+            if let Err(error) = memory.write(address + 512 + (i * 8) as u64, context, chunk) {
+                return report_memory_error(error);
+            }
         }
         if xcr0 & 0b100 != 0 {
             let sse2 = state.sse.as_ref().expect("checked above");
             for i in 0..16u64 {
-                memory.write(address + 576 + i * 16, context, &sse2.ymm_hi[i as usize])?;
+                if let Err(error) = write_in_pieces(
+                    memory,
+                    context,
+                    address + 576 + i * 16,
+                    &sse2.ymm_hi[i as usize],
+                ) {
+                    return report_memory_error(error);
+                }
             }
         }
     }
