@@ -1914,8 +1914,8 @@ const _: () =
     assert!(!ControlRegisterPolicy::Cpl0BaseLong64V1.accepts_cr4(Cr4Profile::BASE | CR4_UMIP));
 const _: () =
     assert!(!ControlRegisterPolicy::Cpl0BaseLong64V1.accepts_cr4(Cr4Profile::BASE | CR4_FSGSBASE));
-const _: () =
-    assert!(!ControlRegisterPolicy::Cpl0BaseLong64V1.accepts_cr4(Cr4Profile::BASE | CR4_OSXSAVE));
+// TURBO_AVX A5: OSXSAVE is admitted by the CPL0 policy (the VEX step gates on it);
+
 const _: () =
     assert!(!ControlRegisterPolicy::Cpl0BaseLong64V1.accepts_cr4(Cr4Profile::BASE | CR4_PKE));
 
@@ -1992,14 +1992,15 @@ impl ControlRegisterPolicy {
 
     /// CR4 values of the CPL0 set: PAE, optionally with OSFXSR/OSXMMEXCPT
     /// (the `FpInitLong64V1` bits), since S4-38L7c PSE (bit 4), since S4-38L7d PGE (bit 7) and
-    /// since S7-32 slice I DE (bit 3) and MCE (bit 6). The policy is a mask only, checked at every
+    /// since S7-32 slice I DE (bit 3) and MCE (bit 6), since TURBO_AVX A5 OSXSAVE (bit 18;
+    /// the VEX step's gate reads it, CPUID does not declare AVX yet). The policy is a mask only, checked at every
     /// step; whether DE and MCE may be set also depends on the CPUID member
     /// ([`cr4_sets_undeclared_feature`], checked by the writes and at the entry of the set).
     /// `Cr4Profile::accepts` itself is unchanged for the per-register profiles.
     const fn accepts_cr4(self, value: u64) -> bool {
         match self {
             Self::Cpl0BaseLong64V1 => {
-                value & !(CR4_DE | CR4_PSE | CR4_MCE | CR4_PGE | (1 << 9) | (1 << 10))
+                value & !(CR4_DE | CR4_PSE | CR4_MCE | CR4_PGE | (1 << 9) | (1 << 10) | CR4_OSXSAVE)
                     == Cr4Profile::BASE
             }
         }

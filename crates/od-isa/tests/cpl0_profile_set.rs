@@ -587,14 +587,13 @@ fn cr_reads_return_current_values_and_clear_arithmetic_definedness() {
 #[test]
 fn cr4_write_outside_policy_is_unsupported_without_mutation() {
     let set = cr_set();
-    // 0x1020 adds LA57 (bit 12); bit 17 is PCIDE, bit 18 OSXSAVE, bit 2 TSD and
+    // 0x1020 adds LA57 (bit 12); bit 17 is PCIDE, bit 2 TSD and
     // bit 40 is reserved: all outside the CR4 policy (only PSE/PGE/OSFXSR/
-    // OSXMMEXCPT may vary). PAE cleared is not here: it is #GP(0), see
+    // OSXMMEXCPT/OSXSAVE may vary; OSXSAVE joined in TURBO_AVX A5). PAE cleared is not here: it is #GP(0), see
     // `cr4_write_clearing_pae_is_gp_without_mutation`.
     for value in [
         0x1020u64,
         CR4_BASE | (1 << 17),
-        CR4_BASE | (1 << 18),
         CR4_BASE | (1 << 2),
         CR4_BASE | (1 << 40),
     ] {
@@ -2799,7 +2798,7 @@ fn mov_cr4_r64_without_pae_is_gp0_without_mutation() {
 #[test]
 fn mov_cr4_r64_with_bits_outside_the_policy_is_unsupported_without_mutation() {
     // DE (3) and MCE (6) joined the policy in S7-32 slice I (`s7_32_slice_i_...`).
-    for bit in [2u32, 8, 11, 12, 14, 16, 17, 18, 20, 21, 22, 40, 63] {
+    for bit in [2u32, 8, 11, 12, 14, 16, 17, 20, 21, 22, 40, 63] {
         let value = CR4_PSE_PAE | (1u64 << bit);
         let mut state = mov_cr4_state(Register::Rcx as usize, value);
         let before = state.clone();
