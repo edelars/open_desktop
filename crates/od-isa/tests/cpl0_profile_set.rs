@@ -4052,14 +4052,22 @@ fn lgdt_other_addressing_forms_load_gdtr() {
 }
 
 #[test]
-fn lgdt_with_a_register_operand_stays_unsupported() {
-    // `0F 01 D0` (mod = 11, /2) is XGETBV, not an LGDT form: it is not decoded as
-    // one and stays Unsupported (no #UD classification invented for it).
+fn xgetbv_is_not_an_lgdt_form_and_is_ud_without_osxsave() {
+    // `0F 01 D0` (mod = 11, /2) is XGETBV, not an LGDT form: since Turbo AVX A5
+    // (f4fa05b) it decodes and executes in the set, so with CR4.OSXSAVE clear (the
+    // LGDT profile's BASE) it is #UD -- never an LGDT load, no state change, no reads.
     let mut state = lgdt_state(LGDT_DATA);
     let before = state.clone();
     let mut memory = LgdtMemory::new(&[0x0f, 0x01, 0xd0], &pseudo_descriptor(0x1f, GDT_BASE));
     let result = run_lgdt_set(&mut state, &mut memory, &base(), 4);
-    assert_eq!(exit(&result), &RunExit::Unsupported { opcode: 0x01 });
+    assert_eq!(
+        exit(&result),
+        &RunExit::Fault(od_isa::ArchitecturalFault {
+            vector: 6,
+            error_code: None,
+            linear_address: None,
+        })
+    );
     assert_eq!(result.instructions_executed, 0);
     assert_eq!(state, before);
     assert!(memory.reads.is_empty());
@@ -32568,16 +32576,23 @@ fn swapgs_with_a_prefix_is_refused_without_mutation() {
 
 #[test]
 fn other_0f01_forms_stay_unsupported_with_the_member() {
-    // Only `F8` is SWAPGS: RDTSCP (`F9`), XGETBV (`D0`) and a truncated form are not.
+    // Only `F8` is SWAPGS: RDTSCP (`F9`) and the other modrms are not. XGETBV (`D0`)
+    // decodes and executes since Turbo AVX A5 (f4fa05b); with CR4.OSXSAVE clear it is
+    // #UD, not `Unsupported`.
     let kernel_gs = Cell::new(SWAPGS_KERNEL_GS);
     let set = base().with_msr_kernel_gs_base_write(&kernel_gs);
     for modrm in [0xf9u8, 0xd0, 0xf0, 0xfa] {
         let (state, before, result) = run_swapgs(&set, &[0x0f, 0x01, modrm], 1);
-        assert_eq!(
-            exit(&result),
-            &RunExit::Unsupported { opcode: 0x01 },
-            "{modrm:#x}"
-        );
+        let expected = if modrm == 0xd0 {
+            RunExit::Fault(od_isa::ArchitecturalFault {
+                vector: 6,
+                error_code: None,
+                linear_address: None,
+            })
+        } else {
+            RunExit::Unsupported { opcode: 0x01 }
+        };
+        assert_eq!(exit(&result), &expected, "{modrm:#x}");
         assert_eq!(state, before, "{modrm:#x}");
         assert_eq!(kernel_gs.get(), SWAPGS_KERNEL_GS);
     }
