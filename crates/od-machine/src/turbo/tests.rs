@@ -17595,6 +17595,16 @@ fn compatibility_mode_translates_only_the_register_forms() {
         &[0xc3],             // ret
         &[0xff, 0xd0],       // call eax
         &[0xff, 0xe0],       // jmp eax
+        &[0xa4],             // movsb
+        &[0xaa],             // stosb
+        &[0xac],             // lodsb
+        &[0xa6],             // cmpsb
+        &[0xae],             // scasb
+        &[0xd7],             // xlat
+        &[0xf3, 0xa4],       // rep movsb
+        &[0xf3, 0xac],       // rep lodsb
+        &[0xf3, 0xa6],       // repe cmpsb
+        &[0xf2, 0xae],       // repne scasb
     ] {
         assert!(admitted(bytes), "{bytes:02x?}");
     }
@@ -17610,7 +17620,6 @@ fn compatibility_mode_translates_only_the_register_forms() {
     // Other memory-operand and string forms stay on the general path.
     for bytes in [
         &[0x8b, 0x00][..],
-        &[0xa4],
         &[0x01, 0xd8],
         &[0x89, 0xd8],
         &[0x64, 0xa1, 0, 0, 0, 0],

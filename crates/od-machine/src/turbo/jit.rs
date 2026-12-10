@@ -4496,6 +4496,28 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
                     can_exit: true,
                 })
             }
+            // Compat strings/XLAT (T10): single forms inline, REP forms through
+            // `compat_string_helper`; CMPS/SCAS define the six arithmetic flags.
+            Operation::Compat32(op) if compat_string_form(&op) => {
+                use od_isa::compatibility32::{CompatOperation as C, StringKind};
+                let writes = if matches!(
+                    op,
+                    C::String {
+                        kind: StringKind::Cmps | StringKind::Scas,
+                        ..
+                    }
+                ) {
+                    F_ALL
+                } else {
+                    0
+                };
+                Some(Plan {
+                    role: Role::Straight,
+                    reads: 0,
+                    writes,
+                    can_exit: true,
+                })
+            }
             // PUSH/POP m32 (T10): the operand segment gate is the template's.
             Operation::Compat32(op) if compat_memory_stack_form(&op) => Some(Plan {
                 role: Role::Straight,
@@ -4969,6 +4991,18 @@ fn compat_segment_slots(mem: &MemoryOperand) -> Option<(u32, u32)> {
         Segment::Es => Some((super::CTX_ES_BASE, super::CTX_ES_LIMIT)),
         Segment::Ss => Some((super::CTX_SS_BASE, super::CTX_SS_LIMIT)),
         _ => None,
+    }
+}
+
+/// TURBO_GEEKBENCH T10: compat string/XLAT forms over a flat-gated segment (the source
+/// segment resolves to DS/ES/SS; CS/FS/GS sources stay general).
+fn compat_string_form(operation: &od_isa::compatibility32::CompatOperation) -> bool {
+    use od_isa::compatibility32::{CompatOperation as C, Segment};
+    match operation {
+        C::String { source, .. } | C::Xlat { source } => {
+            matches!(source, Segment::Ds | Segment::Es | Segment::Ss)
+        }
+        _ => false,
     }
 }
 
@@ -5645,6 +5679,30 @@ impl<'e> Ctx<'e> {
             asm.b_to(exit);
             asm.bind(aligned);
         }
+    }
+
+    /// The signed DF step for a compat string index (`+size` or `-size` by the DF bit of the
+    /// state slot) into T1.
+    fn compat_df_step(&mut self, size: u32) {
+        let rflags = self.engine.offsets.rflags;
+        let asm = &mut self.asm;
+        asm.emit(a64::ldr_imm(8, T1, 19, rflags));
+        asm.emit(a64::ubfx(false, T1, T1, 10, 1));
+        asm.emit(a64::lsl_imm(false, T1, T1, 1));
+        asm.mov_imm64(13, 1);
+        asm.emit(a64::sub_reg(false, T1, 13, T1, LSL, 0));
+        asm.mov_imm64(13, u64::from(size));
+        asm.emit(a64::mul(true, T1, T1, 13));
+    }
+
+    /// A compat string index register (`step_reg` from `compat_df_step`): low 32 bits plus
+    /// the step, zero-extended back.
+    fn compat_step_index(&mut self, register: Register, step_reg: u32) {
+        self.load_gpr64(T0, register);
+        self.asm.emit(a64::uxtw(T0, T0));
+        self.asm.emit(a64::add_reg(true, T0, T0, step_reg, LSL, 0));
+        self.asm.emit(a64::uxtw(T0, T0));
+        self.store_gpr64(T0, register);
     }
 
     /// ESP (the low 32 bits of RSP, zero-extended) into `rd`.
@@ -13309,6 +13367,277 @@ impl<'e> Ctx<'e> {
                         self.esp_in(ADDR);
                         self.esp_from_addr(4);
                     }
+                    C::String {
+                        kind,
+                        size: op_size,
+                        rep,
+                        source,
+                    } => {
+                        use od_isa::compatibility32::{RepKind, Segment, StringKind};
+                        let size = size_bytes(op_size);
+                        let (src_base_const, src_limit_const) = match source {
+                            Segment::Ds => (super::CTX_DS_BASE, super::CTX_DS_LIMIT),
+                            Segment::Es => (super::CTX_ES_BASE, super::CTX_ES_LIMIT),
+                            _ => (super::CTX_SS_BASE, super::CTX_SS_LIMIT),
+                        };
+                        if rep == RepKind::None {
+                            match kind {
+                                StringKind::Movs => {
+                                    self.load_reg(
+                                        ADDR,
+                                        RegisterView::low(Register::Rsi, OperandSize::Dword),
+                                    );
+                                    self.compat_window_gate(
+                                        ADDR,
+                                        size,
+                                        src_base_const,
+                                        src_limit_const,
+                                    );
+                                    self.load_mem(size, T2, &[]);
+                                    self.load_reg(
+                                        ADDR,
+                                        RegisterView::low(Register::Rdi, OperandSize::Dword),
+                                    );
+                                    self.compat_window_gate(
+                                        ADDR,
+                                        size,
+                                        super::CTX_ES_BASE,
+                                        super::CTX_ES_LIMIT,
+                                    );
+                                    self.store_mem(size, T2, &[]);
+                                    self.compat_df_step(size);
+                                    self.compat_step_index(Register::Rsi, T1);
+                                    self.compat_step_index(Register::Rdi, T1);
+                                }
+                                StringKind::Stos => {
+                                    self.load_reg(
+                                        ADDR,
+                                        RegisterView::low(Register::Rdi, OperandSize::Dword),
+                                    );
+                                    self.compat_window_gate(
+                                        ADDR,
+                                        size,
+                                        super::CTX_ES_BASE,
+                                        super::CTX_ES_LIMIT,
+                                    );
+                                    self.load_reg(T0, RegisterView::low(Register::Rax, op_size));
+                                    self.store_mem(size, T0, &[]);
+                                    self.compat_df_step(size);
+                                    self.compat_step_index(Register::Rdi, T1);
+                                }
+                                StringKind::Lods => {
+                                    self.load_reg(
+                                        ADDR,
+                                        RegisterView::low(Register::Rsi, OperandSize::Dword),
+                                    );
+                                    self.compat_window_gate(
+                                        ADDR,
+                                        size,
+                                        src_base_const,
+                                        src_limit_const,
+                                    );
+                                    self.load_mem(size, T0, &[]);
+                                    self.store_reg(
+                                        T0,
+                                        RegisterView::low(Register::Rax, op_size),
+                                        op_size == OperandSize::Dword,
+                                    );
+                                    self.compat_df_step(size);
+                                    self.compat_step_index(Register::Rsi, T1);
+                                }
+                                StringKind::Scas => {
+                                    self.load_reg(
+                                        ADDR,
+                                        RegisterView::low(Register::Rdi, OperandSize::Dword),
+                                    );
+                                    self.compat_window_gate(
+                                        ADDR,
+                                        size,
+                                        super::CTX_ES_BASE,
+                                        super::CTX_ES_LIMIT,
+                                    );
+                                    self.load_mem(size, T1, &[]);
+                                    self.load_reg(T0, RegisterView::low(Register::Rax, op_size));
+                                    let after = self.defined.then(effects_of(insn));
+                                    self.emit_defined(after);
+                                    self.arith_flags(
+                                        ArithmeticKind::Cmp,
+                                        op_size,
+                                        T0,
+                                        T1,
+                                        true,
+                                        Some(T2),
+                                    );
+                                    self.compat_df_step(size);
+                                    self.compat_step_index(Register::Rdi, T1);
+                                }
+                                StringKind::Cmps => {
+                                    self.load_reg(
+                                        ADDR,
+                                        RegisterView::low(Register::Rsi, OperandSize::Dword),
+                                    );
+                                    self.compat_window_gate(
+                                        ADDR,
+                                        size,
+                                        src_base_const,
+                                        src_limit_const,
+                                    );
+                                    self.load_mem(size, T2, &[]);
+                                    self.load_reg(
+                                        ADDR,
+                                        RegisterView::low(Register::Rdi, OperandSize::Dword),
+                                    );
+                                    self.compat_window_gate(
+                                        ADDR,
+                                        size,
+                                        super::CTX_ES_BASE,
+                                        super::CTX_ES_LIMIT,
+                                    );
+                                    self.load_mem(size, T1, &[]);
+                                    let after = self.defined.then(effects_of(insn));
+                                    self.emit_defined(after);
+                                    self.arith_flags(
+                                        ArithmeticKind::Cmp,
+                                        op_size,
+                                        T2,
+                                        T1,
+                                        true,
+                                        Some(T2),
+                                    );
+                                    self.compat_df_step(size);
+                                    self.compat_step_index(Register::Rsi, T1);
+                                    self.compat_step_index(Register::Rdi, T1);
+                                }
+                            }
+                        } else {
+                            let kind_code = match kind {
+                                StringKind::Movs => 0u64,
+                                StringKind::Stos => 1,
+                                StringKind::Lods => 2,
+                                StringKind::Cmps => 3,
+                                StringKind::Scas => 4,
+                            };
+                            let repeat_while_equal = u64::from(
+                                matches!(kind, StringKind::Cmps | StringKind::Scas)
+                                    && rep == RepKind::Repe,
+                            );
+                            let src_seg_code = match source {
+                                Segment::Ds => 0u64,
+                                Segment::Es => 1,
+                                _ => 2,
+                            };
+                            let params = u64::from(size)
+                                | kind_code << 4
+                                | repeat_while_equal << 7
+                                | src_seg_code << 8;
+                            if matches!(kind, StringKind::Cmps | StringKind::Scas) {
+                                let defined = self.defined;
+                                self.emit_defined(defined);
+                                self.defined = Defined::IDENTITY;
+                                let exit = self.exit_before();
+                                let partial = self.asm.label();
+                                self.partials.push((
+                                    partial,
+                                    self.rip,
+                                    self.k,
+                                    Defined::IDENTITY,
+                                    xmm_home_mask(&self.home_dirty),
+                                ));
+                                let no_compare = self.asm.label();
+                                let asm = &mut self.asm;
+                                asm.emit(a64::mrs_nzcv(16));
+                                asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                                emit_pins(asm, self.gpr, false);
+                                asm.emit(a64::mov_reg(true, 0, 21));
+                                asm.emit(a64::mov_reg(true, 1, 19));
+                                asm.mov_imm64(2, u64::from(size));
+                                asm.mov_imm64(3, u64::from(insn.length));
+                                asm.mov_imm64(4, self.rip);
+                                asm.mov_imm64(5, params);
+                                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_COMPAT_STRING_HELPER));
+                                asm.emit(a64::blr(16));
+                                emit_pins(asm, self.gpr, true);
+                                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                                asm.emit(a64::msr_nzcv(16));
+                                asm.tbnz_to(0, 0, exit);
+                                asm.emit(a64::mov_reg(true, 17, 0));
+                                asm.tbz_to(17, 2, no_compare);
+                                asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_CMP_A));
+                                asm.emit(a64::ldr_imm(8, T1, 21, super::CTX_CMP_B));
+                                self.arith_flags(
+                                    ArithmeticKind::Cmp,
+                                    op_size,
+                                    T0,
+                                    T1,
+                                    true,
+                                    Some(T2),
+                                );
+                                let asm = &mut self.asm;
+                                asm.mov_imm32(T2, od_isa::ARITHMETIC_FLAGS as u32);
+                                asm.emit(a64::orr_reg(true, 24, 24, T2));
+                                asm.bind(no_compare);
+                                asm.tbnz_to(17, 1, partial);
+                            } else {
+                                let exit = self.exit_before();
+                                let partial = self.asm.label();
+                                self.partials.push((
+                                    partial,
+                                    self.rip,
+                                    self.k,
+                                    self.defined,
+                                    xmm_home_mask(&self.home_dirty),
+                                ));
+                                let done = self.asm.label();
+                                let asm = &mut self.asm;
+                                asm.emit(a64::mrs_nzcv(16));
+                                asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                                emit_pins(asm, self.gpr, false);
+                                asm.emit(a64::mov_reg(true, 0, 21));
+                                asm.emit(a64::mov_reg(true, 1, 19));
+                                asm.mov_imm64(2, u64::from(size));
+                                asm.mov_imm64(3, u64::from(insn.length));
+                                asm.mov_imm64(4, self.rip);
+                                asm.mov_imm64(5, params);
+                                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_COMPAT_STRING_HELPER));
+                                asm.emit(a64::blr(16));
+                                emit_pins(asm, self.gpr, true);
+                                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                                asm.emit(a64::msr_nzcv(16));
+                                asm.cbz_to(true, 0, done);
+                                asm.tbnz_to(0, 1, partial);
+                                let leave = asm.label();
+                                asm.tbnz_to(0, 2, leave);
+                                asm.b_to(exit);
+                                self.leaves.push((
+                                    leave,
+                                    self.next_rip,
+                                    self.k,
+                                    self.defined,
+                                    xmm_home_mask(&self.home_dirty),
+                                ));
+                                self.asm.bind(done);
+                            }
+                        }
+                    }
+                    C::Xlat { source } => {
+                        use od_isa::compatibility32::Segment;
+                        let (base_const, limit_const) = match source {
+                            Segment::Ds => (super::CTX_DS_BASE, super::CTX_DS_LIMIT),
+                            Segment::Es => (super::CTX_ES_BASE, super::CTX_ES_LIMIT),
+                            _ => (super::CTX_SS_BASE, super::CTX_SS_LIMIT),
+                        };
+                        self.load_reg(T1, RegisterView::low(Register::Rbx, OperandSize::Dword));
+                        self.load_reg(T0, RegisterView::low(Register::Rax, OperandSize::Byte));
+                        self.asm.emit(a64::add_reg(true, ADDR, T1, T0, LSL, 0));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
+                        self.compat_window_gate(ADDR, 1, base_const, limit_const);
+                        self.load_mem(1, T0, &[]);
+                        self.store_reg(
+                            T0,
+                            RegisterView::low(Register::Rax, OperandSize::Byte),
+                            false,
+                        );
+                    }
                     _ => return false,
                 }
                 true
@@ -15555,7 +15884,7 @@ pub(crate) fn compile_limited(
             };
             long_decode::decode(&mut fetch, at, context).ok().filter(|insn| {
                 od_isa::compatibility32::CompatInstruction::of(insn).is_some()
-                    || matches!(&insn.operation, Operation::Compat32(op) if compat_stack_form(op) || compat_branch_form(op) || compat_memory_stack_form(op))
+                    || matches!(&insn.operation, Operation::Compat32(op) if compat_stack_form(op) || compat_branch_form(op) || compat_memory_stack_form(op) || compat_string_form(op))
             })
         } else {
             long_decode::decode(&mut fetch, at, context).ok()

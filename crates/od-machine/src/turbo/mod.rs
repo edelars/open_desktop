@@ -512,6 +512,8 @@ pub(crate) struct TurboCtx {
     /// The flat ES window pair.
     pub es_base: u64, // 472
     pub es_limit: u64,  // 480
+    /// TURBO_GEEKBENCH T10: `compat_string_helper` (the REP compat string loops).
+    pub compat_string_helper: usize, // 488
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -567,6 +569,7 @@ pub(crate) const CTX_DS_BASE: u32 = 456;
 pub(crate) const CTX_DS_LIMIT: u32 = 464;
 pub(crate) const CTX_ES_BASE: u32 = 472;
 pub(crate) const CTX_ES_LIMIT: u32 = 480;
+pub(crate) const CTX_COMPAT_STRING_HELPER: u32 = 488;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -614,6 +617,9 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, ds_base) == CTX_DS_BASE as 
 const _: () = assert!(std::mem::offset_of!(TurboCtx, ds_limit) == CTX_DS_LIMIT as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, es_base) == CTX_ES_BASE as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, es_limit) == CTX_ES_LIMIT as usize);
+const _: () = assert!(
+    std::mem::offset_of!(TurboCtx, compat_string_helper) == CTX_COMPAT_STRING_HELPER as usize
+);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -1663,6 +1669,7 @@ impl TurboEngine {
             xcr0_yumm: 1,
             xcr0_sse: 1,
             priv_helper: privileged_helper as *const () as usize,
+            compat_string_helper: compat_string_helper as *const () as usize,
             privileged: 0,
             ss_base: 1,
             ss_limit: 0,
@@ -6074,6 +6081,301 @@ unsafe fn rep_lods_run(
     }
     state.rip = rip.wrapping_add(length);
     0
+}
+
+/// TURBO_GEEKBENCH T10: a repeated compat string instruction (forward only, 32-bit
+/// ESI/EDI/ECX) as the interpreter's `string` runs it: per element the source read (MOVS/
+/// LODS/CMPS), the destination write (MOVS/STOS), the accumulator compare for SCAS, indices
+/// stepped and the count decremented; REPE/REPNE CMPS/SCAS end on unequal/equal. The source
+/// segment window is params bits 8-9 (0 = DS, 1 = ES, 2 = SS), the destination is ES; a
+/// non-flat window (base sentinel in the ctx slots) or an element outside the limit refuses
+/// before the instruction (status 1, nothing written by this call beyond earlier elements'
+/// idempotent stores, which the general replay rewrites identically). Status: 0 retired
+/// (zero count included), 4 retired after elements (CMPS/SCAS: bit 2 asks for the last
+/// compare's flags), 2 the work limit (progress committed, not retired; CMPS/SCAS return
+/// 2|4), 1 refused.
+unsafe extern "C" fn compat_string_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    size: u64,
+    length: u64,
+    rip: u64,
+    params: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    let env = unsafe { &mut *ctx.env };
+    let engine = unsafe { &mut *env.engine };
+    let state = unsafe { &mut *state };
+    if env
+        .native_stop
+        .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+    {
+        return 1;
+    }
+    const DF: u64 = 1 << 10;
+    if state.rflags & DF != 0 {
+        engine.refusal = Some(Refusal::Rep);
+        return 1;
+    }
+    use od_isa::Register;
+    // Kinds: 0 MOVS, 1 STOS, 2 LODS, 3 CMPS, 4 SCAS.
+    let kind = (params >> 4) & 0x7;
+    let repeat_while_equal = params & 0x80 != 0;
+    let (src_base, src_limit) = match (params >> 8) & 0x3 {
+        1 => (ctx.es_base, ctx.es_limit),
+        2 => (ctx.ss_base, ctx.ss_limit),
+        _ => (ctx.ds_base, ctx.ds_limit),
+    };
+    let (dst_base, dst_limit) = (ctx.es_base, ctx.es_limit);
+    let needs_src = matches!(kind, 0 | 2 | 3);
+    let needs_dst = matches!(kind, 0 | 1 | 3 | 4);
+    if (needs_src && src_base != 0) || (needs_dst && dst_base != 0) {
+        engine.refusal = Some(Refusal::Rep);
+        return 1;
+    }
+    match kind {
+        3 => engine.stats.cmps_calls += 1,
+        4 => engine.stats.scas_calls += 1,
+        _ => engine.stats.rep_calls += 1,
+    }
+    let mut count = state.gpr[Register::Rcx as usize] as u32 as u64;
+    if count == 0 {
+        state.rip = rip.wrapping_add(length);
+        return 0;
+    }
+    // #AC (the interpreter's per-element `alignment_check`): with AC set and CR0.AM set (or
+    // CR0 unmodeled) a misaligned first element faults before any access; later elements
+    // step by the element size, so their alignment equals the first's. Refusing here lets
+    // the general step deliver #AC(0) itself.
+    if size > 1
+        && state.rflags & (1 << 18) != 0
+        && state.cr0.is_none_or(|cr0| cr0 & (1 << 18) != 0)
+        && ((needs_src && ((state.gpr[Register::Rsi as usize] as u32 as u64) & (size - 1)) != 0)
+            || (needs_dst && ((state.gpr[Register::Rdi as usize] as u32 as u64) & (size - 1)) != 0))
+    {
+        engine.refusal = Some(Refusal::Rep);
+        return 1;
+    }
+    let mut rsi = state.gpr[Register::Rsi as usize] as u32 as u64;
+    let mut rdi = state.gpr[Register::Rdi as usize] as u32 as u64;
+    let mut rax = state.gpr[Register::Rax as usize];
+    let mask = width_mask(size);
+    // Host pages of the last source/destination pages (linear page, host page, physical page base).
+    let mut pages = [(u64::MAX, std::ptr::null::<u8>(), 0u64); 2];
+    let ram = env.ram;
+    let memory_order = engine.memory_order;
+    fn host(
+        engine: &mut TurboEngine,
+        env: &mut RunEnv<'_>,
+        pages: &mut [(u64, *const u8, u64); 2],
+        slot: usize,
+        address: u64,
+        size: u64,
+        limit: u64,
+        write: bool,
+    ) -> Option<(*const u8, u64)> {
+        if address + size - 1 > limit || (address & 0xfff) + size > 0x1000 {
+            return None;
+        }
+        if pages[slot].0 != address >> 12 {
+            let kind = if write {
+                WalkKind::Write
+            } else {
+                WalkKind::Read
+            };
+            let walk = engine.stabilize_walk(env, address, kind)?;
+            if !apply_ad(&walk, write) {
+                return None;
+            }
+            pages[slot] = (address >> 12, walk.host_page, walk.physical & !0xfff);
+        }
+        // SAFETY: inside the host page of the element's page (no crossing, checked above).
+        Some((
+            unsafe { pages[slot].1.add((address & 0xfff) as usize) },
+            pages[slot].2 + (address & 0xfff),
+        ))
+    }
+    let read = |(at, physical): (*const u8, u64)| -> u64 {
+        if memory_order == MemoryOrder::Tso {
+            load_ram_scalar(ram, physical, size)
+                .expect("compat string element remains in the prevalidated RAM page")
+        } else {
+            // SAFETY: `size` bytes inside one host RAM page.
+            unsafe {
+                match size {
+                    1 => u64::from(*at),
+                    2 => u64::from(at.cast::<u16>().read_unaligned()),
+                    4 => u64::from(at.cast::<u32>().read_unaligned()),
+                    _ => at.cast::<u64>().read_unaligned(),
+                }
+            }
+        }
+    };
+    let limit = od_isa::execute::REP_ITERATION_WORK_LIMIT;
+    let mut completed = 0;
+    let mut ordered = false;
+    let (mut a, mut b) = (0, 0);
+    macro_rules! refuse {
+        () => {{
+            engine.refusal = Some(Refusal::Rep);
+            if ordered && memory_order == MemoryOrder::Tso {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            }
+            return 1;
+        }};
+    }
+    loop {
+        if env
+            .native_stop
+            .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+        {
+            if completed == 0 {
+                return 1;
+            }
+            break;
+        }
+        if !ordered && memory_order == MemoryOrder::Tso {
+            match kind {
+                0 | 3 => {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    ordered = true;
+                }
+                _ => {}
+            }
+        }
+        // Source read (MOVS/LODS/CMPS).
+        let mut value = 0;
+        if needs_src {
+            let Some(source) = host(engine, env, &mut pages, 0, rsi, size, src_limit, false) else {
+                refuse!();
+            };
+            if !ordered && memory_order == MemoryOrder::Tso {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                ordered = true;
+            }
+            value = read(source);
+            a = value;
+        }
+        // Destination write (MOVS/STOS) with the watched-page refusal of the mem helper.
+        if matches!(kind, 0 | 1) {
+            let Some(destination) = host(engine, env, &mut pages, 1, rdi, size, dst_limit, true)
+            else {
+                refuse!();
+            };
+            let page = destination.1 >> 12;
+            if engine.pt_frames.contains_key(&page)
+                || engine.overlaps_code(page, destination.1 & 0xfff, size)
+                || env
+                    .ram
+                    .code_watch_any(GuestPhysicalAddress::new(page << 12))
+            {
+                refuse!();
+            }
+            let stored = value | if kind == 1 { rax & mask } else { 0 };
+            if memory_order == MemoryOrder::Tso {
+                if store_ram_scalar(env.ram, destination.1, size, stored).is_err() {
+                    refuse!();
+                }
+            } else {
+                // SAFETY: inside the destination host page (checked in `host`).
+                unsafe {
+                    match size {
+                        1 => *(destination.0 as *mut u8) = stored as u8,
+                        2 => destination
+                            .0
+                            .cast::<u16>()
+                            .cast_mut()
+                            .write_unaligned(stored as u16),
+                        4 => destination
+                            .0
+                            .cast::<u32>()
+                            .cast_mut()
+                            .write_unaligned(stored as u32),
+                        _ => destination
+                            .0
+                            .cast::<u64>()
+                            .cast_mut()
+                            .write_unaligned(stored),
+                    }
+                }
+                env.ram
+                    .note_turbo_write(GuestPhysicalAddress::new(destination.1), size);
+            }
+            if !ordered && memory_order == MemoryOrder::Tso && kind == 1 {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                ordered = true;
+            }
+        }
+        // Destination read (CMPS/SCAS).
+        if matches!(kind, 3 | 4) {
+            let Some(destination) = host(engine, env, &mut pages, 1, rdi, size, dst_limit, false)
+            else {
+                refuse!();
+            };
+            b = read(destination);
+            if kind == 4 {
+                a = rax & mask;
+            }
+        }
+        if kind == 2 {
+            rax = match size {
+                1 => (rax & !0xff) | value,
+                2 => (rax & !0xffff) | value,
+                _ => value,
+            };
+        }
+        match kind {
+            0 | 2 | 3 => rsi = u64::from((rsi as u32).wrapping_add(size as u32)),
+            _ => {}
+        }
+        if needs_dst {
+            rdi = u64::from((rdi as u32).wrapping_add(size as u32));
+        }
+        count -= 1;
+        completed += 1;
+        let stop = match kind {
+            3 | 4 => count == 0 || (a == b) != repeat_while_equal,
+            _ => count == 0,
+        };
+        if stop {
+            break;
+        }
+        if completed == limit {
+            break;
+        }
+    }
+    if ordered && memory_order == MemoryOrder::Tso {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    if kind == 2 {
+        state.gpr[Register::Rax as usize] = rax;
+    }
+    if needs_src {
+        state.gpr[Register::Rsi as usize] = rsi;
+    }
+    if needs_dst {
+        state.gpr[Register::Rdi as usize] = rdi;
+    }
+    state.gpr[Register::Rcx as usize] = count;
+    match kind {
+        3 | 4 => {
+            ctx.cmp_a = a;
+            ctx.cmp_b = b;
+            if count != 0 && (a == b) == repeat_while_equal {
+                return 2 | 4;
+            }
+            state.rip = rip.wrapping_add(length);
+            4
+        }
+        _ => {
+            if count != 0 {
+                return 2;
+            }
+            state.rip = rip.wrapping_add(length);
+            0
+        }
+    }
 }
 
 /// S7-32: REPE/REPNE CMPS of generated code (forward, 64-bit addresses, `size` bytes per

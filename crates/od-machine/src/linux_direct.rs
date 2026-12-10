@@ -17210,6 +17210,222 @@ mod tests {
         }
     }
 
+    /// TURBO_GEEKBENCH T10: single compat string forms (MOVSB/W, LODS, STOS, SCAS, CMPS,
+    /// XLAT) retire in generated code with 32-bit indices and DF steps.
+    #[test]
+    fn compat32_single_string_forms_run_in_generated_code() {
+        const SRC: u64 = ENTRY + 0x2900;
+        const DST: u64 = ENTRY + 0x2980;
+        let mut program = vec![0xBE];
+        program.extend_from_slice(&(SRC as u32).to_le_bytes()); // mov esi, SRC
+        program.push(0xBF);
+        program.extend_from_slice(&(DST as u32).to_le_bytes()); // mov edi, DST
+        program.extend_from_slice(&[
+            0xFC, // cld
+            0xA4, // movsb
+            0x66, 0xA5, // movsw
+            0xAC, // lodsb
+            0xAA, // stosb
+            0xAE, // scasb
+            0xA6, // cmpsb
+        ]);
+        program.push(0xBB);
+        program.extend_from_slice(&(SRC as u32).to_le_bytes()); // mov ebx, SRC
+        program.extend_from_slice(&[
+            0xB0, 0x02, // mov al, 2
+            0xD7, // xlat
+            0xFD, // std
+            0xA4, // movsb (backward)
+            0xFC, // cld
+        ]);
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, &program);
+            write_phys(&mut boot, SRC, &[10, 20, 30, 40, 50, 60, 70, 80]);
+            write_phys(&mut boot, DST, &[0u8; 16]);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            state.gpr[Register::Rsp as usize] = ENTRY + 0x2800;
+            state.gpr[Register::Rax as usize] = 0x1122_3300;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 15, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 15, "{label}: {report:?}");
+            assert_eq!(state.gpr[Register::Rax as usize], 0x1122_331E, "{label}");
+            assert_eq!(state.gpr[Register::Rsi as usize], SRC + 4, "{label}");
+            assert_eq!(state.gpr[Register::Rdi as usize], DST + 5, "{label}");
+            assert_eq!(
+                read_bytes(&mut boot, DST, 8),
+                [10, 20, 30, 40, 0, 0, 60, 0],
+                "{label}: string stores"
+            );
+            assert_eq!(state.rflags & 0x400, 0, "{label}: DF cleared by final CLD");
+            assert_eq!(
+                state.rflags & 0x44,
+                0,
+                "{label}: ZF and PF clear after CMPSB"
+            );
+            if compat_on {
+                // CLD/STD run on the general step (no compat plan) and split blocks;
+                // the string forms themselves retire natively (11 of 15).
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 11,
+                    "{label}: string forms must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
+    /// TURBO_GEEKBENCH T10: REP compat strings (MOVS/STOS/LODS/CMPS/SCAS) through
+    /// `compat_string_helper` in generated code.
+    #[test]
+    fn compat32_rep_string_forms_run_in_generated_code() {
+        const SRC: u64 = ENTRY + 0x2900;
+        const DST: u64 = ENTRY + 0x2980;
+        const DST3: u64 = ENTRY + 0x2A00;
+        let mut program = Vec::new();
+        let mov_imm32 = |program: &mut Vec<u8>, opcode: u8, value: u64| {
+            program.push(opcode);
+            program.extend_from_slice(&(value as u32).to_le_bytes());
+        };
+        mov_imm32(&mut program, 0xBE, SRC); // mov esi, SRC
+        mov_imm32(&mut program, 0xBF, DST); // mov edi, DST
+        mov_imm32(&mut program, 0xB9, 8); // mov ecx, 8
+        program.extend_from_slice(&[0xF3, 0xA4]); // rep movsb
+        mov_imm32(&mut program, 0xBF, DST3); // mov edi, DST3
+        program.extend_from_slice(&[0xB8, 0x5A, 0x00, 0x00, 0x00]); // mov eax, 0x5A
+        mov_imm32(&mut program, 0xB9, 4); // mov ecx, 4
+        program.extend_from_slice(&[0xF3, 0xAA]); // rep stosb
+        mov_imm32(&mut program, 0xBE, SRC); // mov esi, SRC
+        mov_imm32(&mut program, 0xB9, 8); // mov ecx, 8
+        program.extend_from_slice(&[0xF3, 0xAC]); // rep lodsb
+        mov_imm32(&mut program, 0xBE, SRC); // mov esi, SRC
+        mov_imm32(&mut program, 0xBF, DST); // mov edi, DST
+        mov_imm32(&mut program, 0xB9, 8); // mov ecx, 8
+        program.extend_from_slice(&[0xF3, 0xA6]); // repe cmpsb
+        mov_imm32(&mut program, 0xBF, DST); // mov edi, DST
+        program.extend_from_slice(&[0xB8, 0x59, 0x00, 0x00, 0x00]); // mov eax, 0x59
+        mov_imm32(&mut program, 0xB9, 8); // mov ecx, 8
+        program.extend_from_slice(&[0xF2, 0xAE]); // repne scasb (no match)
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, &program);
+            write_phys(
+                &mut boot,
+                SRC,
+                &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            );
+            write_phys(&mut boot, DST, &[0u8; 16]);
+            write_phys(&mut boot, DST3, &[0u8; 16]);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            state.gpr[Register::Rsp as usize] = ENTRY + 0x2800;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 19, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 19, "{label}: {report:?}");
+            assert_eq!(state.gpr[Register::Rax as usize], 0x59, "{label}");
+            assert_eq!(state.gpr[Register::Rcx as usize], 0, "{label}");
+            assert_eq!(state.gpr[Register::Rsi as usize], SRC + 8, "{label}");
+            assert_eq!(state.gpr[Register::Rdi as usize], DST + 8, "{label}");
+            assert_eq!(
+                read_bytes(&mut boot, DST, 8),
+                [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+                "{label}: REP MOVSB copy"
+            );
+            assert_eq!(
+                read_bytes(&mut boot, DST3, 4),
+                [0x5A, 0x5A, 0x5A, 0x5A],
+                "{label}: REP STOSB fill"
+            );
+            assert_eq!(
+                state.rflags & (1 << 6),
+                0,
+                "{label}: ZF clear at no-match end"
+            );
+            assert_ne!(
+                state.rflags & 1,
+                0,
+                "{label}: CF from the last SCAS compare"
+            );
+            if compat_on {
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 16,
+                    "{label}: REP forms must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
+    /// M (T10 strings): with CR0.AM and RFLAGS.AC set, a misaligned REP MOVSW is #AC(0)
+    /// from the general step — `compat_string_helper` refuses before the first element
+    /// instead of committing it. The three MOVs before it retire natively, the REP does not.
+    #[test]
+    fn compat32_rep_string_misaligned_is_ac_fault() {
+        const SRC: u64 = ENTRY + 0x2901;
+        const DST: u64 = ENTRY + 0x2980;
+        let mut program = Vec::new();
+        let mov_imm32 = |program: &mut Vec<u8>, opcode: u8, value: u64| {
+            program.push(opcode);
+            program.extend_from_slice(&(value as u32).to_le_bytes());
+        };
+        mov_imm32(&mut program, 0xBE, SRC);
+        mov_imm32(&mut program, 0xBF, DST);
+        mov_imm32(&mut program, 0xB9, 4);
+        program.extend_from_slice(&[0xF3, 0x66, 0xA5]); // rep movsw
+        let mut engine = machine_engine(true).expect("arena");
+        let mut boot = user_mode_machine_board(UserMode::Compat32, 17);
+        write_phys(&mut boot, USER_CODE_AT, &program);
+        write_phys(&mut boot, SRC, &[0u8; 16]);
+        let mut state = boot.board.state().clone();
+        state.rip = USER_CODE_AT;
+        state.gpr[Register::Rsp as usize] = ENTRY + 0x2800;
+        state.rflags = 2 | (1 << 18); // AC
+        state.cr0 = state.cr0.map(|cr0| cr0 | (1 << 18)); // AM
+        state.ss_selector = Some(0x23);
+        state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+            base: 0,
+            limit: u32::MAX,
+            access: 0xf3,
+            flags: 0xc,
+        });
+        let report = run_machine(&mut boot, &mut state, 4, Some(&mut *engine));
+        assert!(
+            report.delivered_exceptions >= 1,
+            "#AC not delivered: {report:?}"
+        );
+        assert_eq!(
+            engine.stats.compatibility32_native_retired, 3,
+            "only the three MOVs retire natively; the REP MOVSW refused"
+        );
+    }
+
     /// A set without the `iretq_compatibility32` opt-in (a Linux guest) has no machine loop for
     /// compatibility mode: a far JMP to an L = 0 code segment is refused with nothing changed, and
     /// a far JMP to a 64-bit code segment still runs.
