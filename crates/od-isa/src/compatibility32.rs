@@ -56,7 +56,7 @@ pub enum Segment {
 impl Segment {
     /// The segment of a compatibility-mode operand: the override it carries, or SS for an
     /// ESP/EBP base and DS otherwise (SDM Vol. 1 §3.7.4). `None` for a 64-bit-mode operand.
-    pub(crate) fn of_operand(segment: MemorySegment, base: AddressBase) -> Option<Self> {
+    pub fn of_operand(segment: MemorySegment, base: AddressBase) -> Option<Self> {
         Some(match segment {
             MemorySegment::Compat32Default => Self::by_base(base),
             MemorySegment::Compat32Cs => Self::Cs,
@@ -199,7 +199,14 @@ fn window(state: &LongModeState, segment: Segment) -> Option<Window> {
 /// shape the compat stack templates address flat (any other window leaves the instruction to
 /// the general step, which applies the segment checks itself).
 pub fn ss_flat_limit(state: &LongModeState) -> Option<u32> {
-    match window(state, Segment::Ss) {
+    flat_window_limit(state, Segment::Ss)
+}
+
+/// TURBO_GEEKBENCH T10: the limit of `segment` when it is modeled with base 0 — the only
+/// shape the compat memory templates address flat (any other window leaves the instruction
+/// to the general step, which applies the segment checks itself).
+pub fn flat_window_limit(state: &LongModeState, segment: Segment) -> Option<u32> {
+    match window(state, segment) {
         Some(Window::Ready { base: 0, limit }) => Some(limit),
         _ => None,
     }

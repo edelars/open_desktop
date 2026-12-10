@@ -17131,6 +17131,85 @@ mod tests {
         }
     }
 
+    /// TURBO_GEEKBENCH T10: PUSH/POP m32 and memory-indirect CALL/JMP retire in generated
+    /// compat code over flat DS (the segment gate), with the destination of POP addressed
+    /// after the ESP increment.
+    #[test]
+    fn compat32_memory_stack_and_indirect_forms_run_in_generated_code() {
+        const D: u64 = ENTRY + 0x900;
+        const D2: u64 = ENTRY + 0x904;
+        const PTR: u64 = ENTRY + 0x908;
+        const PTR2: u64 = ENTRY + 0x910;
+        let sub = (USER_CODE_AT + 43) as u32;
+        let end = (USER_CODE_AT + 49) as u32;
+        let mut program = vec![0xB8, 0x44, 0x33, 0x22, 0x11]; // mov eax, 0x11223344
+        program.extend_from_slice(&[0xFF, 0x35]);
+        program.extend_from_slice(&(D as u32).to_le_bytes()); // push dword [D]
+        program.push(0x59); // pop ecx
+        program.extend_from_slice(&[0xFF, 0x35]);
+        program.extend_from_slice(&(D2 as u32).to_le_bytes()); // push dword [D2]
+        program.extend_from_slice(&[0x8F, 0x05]);
+        program.extend_from_slice(&(D as u32).to_le_bytes()); // pop dword [D]
+        program.extend_from_slice(&[0xFF, 0x15]);
+        program.extend_from_slice(&(PTR as u32).to_le_bytes()); // call dword [PTR]
+        program.extend_from_slice(&[0x89, 0xC3]); // mov ebx, eax
+        program.extend_from_slice(&[0xFF, 0x25]);
+        program.extend_from_slice(&(PTR2 as u32).to_le_bytes()); // jmp dword [PTR2]
+        program.extend_from_slice(&[
+            0xB8, 0xFF, 0xFF, 0xFF, 0xFF, // mov eax, -1 (skipped)
+            0xB8, 0x07, 0x00, 0x00, 0x00, // sub: mov eax, 7
+            0xC3, // ret
+        ]);
+        assert_eq!(program.len(), 49);
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, &program);
+            write_phys(&mut boot, D, &0xAABB_CCDDu32.to_le_bytes());
+            write_phys(&mut boot, D2, &0x5566_7788u32.to_le_bytes());
+            write_phys(&mut boot, PTR, &sub.to_le_bytes());
+            write_phys(&mut boot, PTR2, &end.to_le_bytes());
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            let stack_top = ENTRY + 0x2800;
+            state.gpr[Register::Rsp as usize] = stack_top;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 10, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 10, "{label}: {report:?}");
+            assert_eq!(state.gpr[Register::Rax as usize], 7, "{label}");
+            assert_eq!(state.gpr[Register::Rbx as usize], 7, "{label}");
+            assert_eq!(state.gpr[Register::Rcx as usize], 0xAABB_CCDD, "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], stack_top, "{label}");
+            assert_eq!(state.rip, USER_CODE_AT + 49, "{label}");
+            assert_eq!(
+                read_bytes(&mut boot, D, 4),
+                0x5566_7788u32.to_le_bytes(),
+                "{label}: POP [D] store"
+            );
+            if compat_on {
+                // The memory-indirect CALL/JMP leave through the lookup boundary (counted
+                // general); the other eight retire natively.
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 8,
+                    "{label}: memory forms must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
     /// A set without the `iretq_compatibility32` opt-in (a Linux guest) has no machine loop for
     /// compatibility mode: a far JMP to an L = 0 code segment is refused with nothing changed, and
     /// a far JMP to a 64-bit code segment still runs.

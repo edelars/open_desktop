@@ -17598,11 +17598,18 @@ fn compatibility_mode_translates_only_the_register_forms() {
     ] {
         assert!(admitted(bytes), "{bytes:02x?}");
     }
-    // Memory-operand, indirect-memory and string forms stay on the general path.
+    // The memory forms over a flat DS (the segment gate is the template's).
+    for bytes in [
+        &[0xff, 0x35, 0, 0, 0, 0], // push dword [disp32]
+        &[0x8f, 0x05, 0, 0, 0, 0], // pop dword [disp32]
+        &[0xff, 0x15, 0, 0, 0, 0], // call dword [disp32]
+        &[0xff, 0x25, 0, 0, 0, 0], // jmp dword [disp32]
+    ] {
+        assert!(admitted(bytes), "{bytes:02x?}");
+    }
+    // Other memory-operand and string forms stay on the general path.
     for bytes in [
         &[0x8b, 0x00][..],
-        &[0xff, 0x10], // call [eax]
-        &[0xff, 0x20], // jmp [eax]
         &[0xa4],
         &[0x01, 0xd8],
         &[0x89, 0xd8],

@@ -4496,6 +4496,13 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
                     can_exit: true,
                 })
             }
+            // PUSH/POP m32 (T10): the operand segment gate is the template's.
+            Operation::Compat32(op) if compat_memory_stack_form(&op) => Some(Plan {
+                role: Role::Straight,
+                reads: 0,
+                writes: 0,
+                can_exit: true,
+            }),
             // The straight-line stack forms (T10): the SS window gate (base 0) is the
             // template's; POPFD/POPFW define the six arithmetic flags and DF.
             Operation::Compat32(op) if compat_stack_form(&op) => {
@@ -4950,6 +4957,21 @@ fn compat_stack_form(operation: &od_isa::compatibility32::CompatOperation) -> bo
     )
 }
 
+/// TURBO_GEEKBENCH T10: the resolved compat segment of a memory operand when it is one the
+/// templates gate flat (DS/ES/SS): the ctx window slot pair for `compat_window_gate`.
+fn compat_segment_slots(mem: &MemoryOperand) -> Option<(u32, u32)> {
+    use od_isa::compatibility32::Segment;
+    if !mem_ok(mem) {
+        return None;
+    }
+    match Segment::of_operand(mem.segment, mem.base)? {
+        Segment::Ds => Some((super::CTX_DS_BASE, super::CTX_DS_LIMIT)),
+        Segment::Es => Some((super::CTX_ES_BASE, super::CTX_ES_LIMIT)),
+        Segment::Ss => Some((super::CTX_SS_BASE, super::CTX_SS_LIMIT)),
+        _ => None,
+    }
+}
+
 /// TURBO_GEEKBENCH T10: the compat control-flow forms of this slice: relative branches
 /// (target truncated to 32 bits), LOOP/JECXZ, RET and register-indirect CALL/JMP. Memory
 /// indirect forms keep the general step (their addressing is a later slice).
@@ -4963,6 +4985,19 @@ fn compat_branch_form(operation: &od_isa::compatibility32::CompatOperation) -> b
         | C::Jecxz { .. }
         | C::Return { .. } => true,
         C::CallIndirect(Operand::Register(_)) | C::JumpIndirect(Operand::Register(_)) => true,
+        C::CallIndirect(Operand::Memory(mem)) | C::JumpIndirect(Operand::Memory(mem)) => {
+            compat_segment_slots(mem).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// TURBO_GEEKBENCH T10: the compat memory stack forms (PUSH/POP m32) over a flat-gated
+/// segment (see `compat_segment_slots`).
+fn compat_memory_stack_form(operation: &od_isa::compatibility32::CompatOperation) -> bool {
+    use od_isa::compatibility32::CompatOperation as C;
+    match operation {
+        C::PushMemory(mem) | C::PopMemory(mem) => compat_segment_slots(mem).is_some(),
         _ => false,
     }
 }
@@ -5570,11 +5605,16 @@ impl<'e> Ctx<'e> {
     /// `alignment_check` after the range check; `operand_start`-only gates pass `len` 1 and
     /// skip it). Clobbers T0/T1/x13/x15; NZCV is preserved across the compare.
     fn compat_ss_gate(&mut self, offset_reg: u32, len: u32) {
+        self.compat_window_gate(offset_reg, len, super::CTX_SS_BASE, super::CTX_SS_LIMIT);
+    }
+
+    /// `compat_ss_gate` over an arbitrary compat segment's ctx window slots.
+    fn compat_window_gate(&mut self, offset_reg: u32, len: u32, base_const: u32, limit_const: u32) {
         let exit = self.exit_before();
         let asm = &mut self.asm;
-        asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_SS_BASE));
+        asm.emit(a64::ldr_imm(8, T0, 21, base_const));
         asm.cbnz_to(true, T0, exit);
-        asm.emit(a64::ldr_imm(8, T1, 21, super::CTX_SS_LIMIT));
+        asm.emit(a64::ldr_imm(8, T1, 21, limit_const));
         asm.emit(a64::add_imm(true, T0, offset_reg, len - 1, false));
         asm.emit(a64::mrs_nzcv(15));
         asm.emit(a64::subs_reg(true, T0, T0, T1));
@@ -13218,6 +13258,57 @@ impl<'e> Ctx<'e> {
                         }
                         self.esp_from_addr(4);
                     }
+                    C::PushMemory(source) => {
+                        let (base_const, limit_const) = compat_segment_slots(&source)
+                            .expect("plan admission gates the segment");
+                        self.address(&source, false);
+                        self.compat_window_gate(ADDR, 4, base_const, limit_const);
+                        self.load_mem(4, T2, &[]);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
+                        self.compat_ss_gate(ADDR, 4);
+                        self.store_mem(4, T2, &[]);
+                        self.store_gpr64(ADDR, Register::Rsp);
+                    }
+                    C::PopMemory(destination) => {
+                        let (base_const, limit_const) = compat_segment_slots(&destination)
+                            .expect("plan admission gates the segment");
+                        // The destination EA is computed with the incremented ESP (an
+                        // ESP-based destination sees the new ESP, as the interpreter),
+                        // but ESP itself commits only after the destination store: a
+                        // fault there must replay from the pre-instruction ESP. The
+                        // temporary +4 adjustment below is restored before any
+                        // exit-capable operation.
+                        match destination.base {
+                            AddressBase::Register(Register::Rsp) => match pin(Register::Rsp) {
+                                Some(host) => {
+                                    self.asm.emit(a64::add_imm(true, host, host, 4, false));
+                                    self.address(&destination, false);
+                                    self.asm.emit(a64::sub_imm(true, host, host, 4, false));
+                                }
+                                None => {
+                                    self.load_gpr64(T1, Register::Rsp);
+                                    self.asm.emit(a64::add_imm(true, T1, T1, 4, false));
+                                    self.store_gpr64(T1, Register::Rsp);
+                                    self.address(&destination, false);
+                                    self.load_gpr64(T1, Register::Rsp);
+                                    self.asm.emit(a64::sub_imm(true, T1, T1, 4, false));
+                                    self.store_gpr64(T1, Register::Rsp);
+                                }
+                            },
+                            _ => self.address(&destination, false),
+                        }
+                        self.compat_window_gate(ADDR, 4, base_const, limit_const);
+                        self.asm.emit(a64::mov_reg(true, T2, ADDR));
+                        self.esp_in(ADDR);
+                        self.compat_ss_gate(ADDR, 4);
+                        self.load_mem(4, T0, &[T2]);
+                        self.asm.emit(a64::mov_reg(true, ADDR, T2));
+                        self.store_mem(4, T0, &[]);
+                        self.esp_in(ADDR);
+                        self.esp_from_addr(4);
+                    }
                     _ => return false,
                 }
                 true
@@ -15189,6 +15280,37 @@ impl<'e> Ctx<'e> {
                         self.lookup_jump(None);
                         true
                     }
+                    C::CallIndirect(Operand::Memory(mem)) => {
+                        let (base_const, limit_const) =
+                            compat_segment_slots(&mem).expect("plan admission gates the segment");
+                        self.address(&mem, false);
+                        self.compat_window_gate(ADDR, 4, base_const, limit_const);
+                        self.load_mem(4, T2, &[]);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
+                        self.compat_ss_gate(ADDR, 4);
+                        self.mov_imm(T0, self.next_rip);
+                        self.store_mem(4, T0, &[T2]);
+                        self.store_gpr64(ADDR, Register::Rsp);
+                        let defined = self.defined;
+                        self.emit_defined(defined);
+                        self.asm.emit(a64::mov_reg(true, 0, T2));
+                        self.lookup_jump(None);
+                        true
+                    }
+                    C::JumpIndirect(Operand::Memory(mem)) => {
+                        let (base_const, limit_const) =
+                            compat_segment_slots(&mem).expect("plan admission gates the segment");
+                        self.address(&mem, false);
+                        self.compat_window_gate(ADDR, 4, base_const, limit_const);
+                        self.load_mem(4, T1, &[]);
+                        let defined = self.defined;
+                        self.emit_defined(defined);
+                        self.asm.emit(a64::mov_reg(true, 0, T1));
+                        self.lookup_jump(None);
+                        true
+                    }
                     _ => false,
                 }
             }
@@ -15433,7 +15555,7 @@ pub(crate) fn compile_limited(
             };
             long_decode::decode(&mut fetch, at, context).ok().filter(|insn| {
                 od_isa::compatibility32::CompatInstruction::of(insn).is_some()
-                    || matches!(&insn.operation, Operation::Compat32(op) if compat_stack_form(op) || compat_branch_form(op))
+                    || matches!(&insn.operation, Operation::Compat32(op) if compat_stack_form(op) || compat_branch_form(op) || compat_memory_stack_form(op))
             })
         } else {
             long_decode::decode(&mut fetch, at, context).ok()
