@@ -73230,11 +73230,19 @@ fn step_vex_logic_perm(
     let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
     for lane in 0..lane_count {
         let first = if lane == 0 { low1 } else { high1 };
+        // VSHUFPD's upper lane selects by imm8[3:2] (Intel SDM Vol. 2B "VSHUFPD"): the
+        // lane-local kernel reads imm8[1:0], so shift the immediate for lane 1. Every
+        // other kind repeats the full immediate per lane.
+        let lane_immediate = if kind == SseLogicPermuteKind::Shufpd && lane == 1 {
+            immediate >> 2
+        } else {
+            immediate
+        };
         results.push(logic_permute_result(
             kind,
             first,
             raw_lanes[lane],
-            immediate,
+            lane_immediate,
         ));
     }
     let sse = state.sse.as_mut().expect("checked above");

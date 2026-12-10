@@ -8226,6 +8226,55 @@ fn vex_shuffle_unpack_forms_match_the_general_step() {
     }
 }
 
+/// Oracle for the VEX SHUFPD lane immediates (Intel SDM Vol. 2B "VSHUFPD"): the low lane
+/// selects by imm8[1:0], the upper lane by imm8[3:2]. The differential compare alone cannot
+/// catch a shared misreading, so the expected qwords are asserted directly.
+#[test]
+fn vshufpd_256_lane_immediates_match_intel_oracle() {
+    let a: [u64; 4] = [0xA0, 0xA1, 0xA2, 0xA3];
+    let b: [u64; 4] = [0xB0, 0xB1, 0xB2, 0xB3];
+    for imm in [0x3u8, 0x9, 0x4, 0xC, 0x0, 0xF] {
+        let mut asm = Asm::new(CODE);
+        asm.enc_vex(&[0x66], true, 0xC6, 12, 1, Rm::R(2), &[imm]); // vshufpd ymm12, ymm1, ymm2, imm
+        let code = asm.bytes;
+        let placed = code.clone();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            let fp = machine.fp.as_mut().unwrap();
+            for i in 0..2 {
+                fp.sse.xmm[1][i * 8..i * 8 + 8].copy_from_slice(&a[i].to_le_bytes());
+                fp.sse.ymm_hi[1][i * 8..i * 8 + 8].copy_from_slice(&a[2 + i].to_le_bytes());
+                fp.sse.xmm[2][i * 8..i * 8 + 8].copy_from_slice(&b[i].to_le_bytes());
+                fp.sse.ymm_hi[2][i * 8..i * 8 + 8].copy_from_slice(&b[2 + i].to_le_bytes());
+            }
+        };
+        let quad = |words: [u64; 2]| -> [u8; 16] {
+            let mut out = [0u8; 16];
+            out[..8].copy_from_slice(&words[0].to_le_bytes());
+            out[8..].copy_from_slice(&words[1].to_le_bytes());
+            out
+        };
+        let expected_lo = quad([a[usize::from(imm & 1)], b[usize::from((imm >> 1) & 1)]]);
+        let expected_hi = quad([
+            a[2 + usize::from((imm >> 2) & 1)],
+            b[2 + usize::from((imm >> 3) & 1)],
+        ]);
+        let (relaxed, tso) = Case::new("vshufpd oracle", u64::from(imm), &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [&relaxed, &tso] {
+            assert_eq!(out.stats.retired, 1, "imm {imm:#x}: {:?}", out.stats);
+            let fp = out.turbo.fp.as_ref().unwrap();
+            assert_eq!(&fp.sse.xmm[12], &expected_lo, "imm {imm:#x} low lane");
+            assert_eq!(&fp.sse.ymm_hi[12], &expected_hi, "imm {imm:#x} upper lane");
+        }
+    }
+}
+
 /// REG-PIN stage 10: the plan admits exactly the byte port forms of the general step
 /// (`EC`, `EE`, `E4 ib`, `E6 ib`) at CPL0 and refuses them at CPL3, where the class is
 /// `Privileged` (the general step keeps the IOPL and the CPL3 #GP of every port form).

@@ -7851,9 +7851,12 @@ impl<'e> Ctx<'e> {
                             }
                         }
                         SseLogicPermuteKind::Shufpd => {
-                            let s1 = if immediate & 1 != 0 { 15 } else { 14 };
+                            // The upper lane selects by imm8[3:2] (Intel VSHUFPD); the
+                            // legacy 128-bit form has only lane 0 and reads imm8[1:0].
+                            let imm = immediate >> (2 * lane);
+                            let s1 = if imm & 1 != 0 { 15 } else { 14 };
                             asm.emit(a64::mov_reg(true, T2, s1));
-                            let s2 = if immediate & 2 != 0 { T1 } else { T0 };
+                            let s2 = if imm & 2 != 0 { T1 } else { T0 };
                             asm.emit(a64::mov_reg(true, ADDR, s2));
                         }
                         SseLogicPermuteKind::Unpcklps | SseLogicPermuteKind::Unpckhps => {
