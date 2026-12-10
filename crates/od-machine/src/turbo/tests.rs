@@ -8174,6 +8174,142 @@ fn vex256_xcr0_yumm_gate_matches_the_general_step() {
     }
 }
 
+/// TURBO_AVX A6 synthetic measurement (ignored; run explicitly with
+/// `--ignored --nocapture`): a dense VEX.256 FP loop (ADD/MUL/SUB/CMP per
+/// iteration, values stable at 1.0 so every form commits in template code)
+/// under Turbo vs the general step, alternating rounds after a warmup,
+/// medians reported. Preliminary on this host: no passwordless sudo, so
+/// `nice -5` is unavailable (the same caveat as the S3 measurements in
+/// `TURBO_SSE.md`); each round re-takes a pooled engine (block compile of
+/// this small loop is negligible next to the iteration count).
+#[test]
+#[ignore = "synthetic benchmark: run explicitly with --ignored --nocapture"]
+fn vex256_synthetic_bench() {
+    use std::time::Instant;
+    const ITERS: u64 = 300_000;
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RCX, ITERS);
+    let loop_start = asm.bytes.len();
+    asm.enc_vex(&[], true, 0x58, 0, 1, Rm::R(2), &[]); // vaddps ymm0, ymm1, ymm2
+    asm.enc_vex(&[], true, 0x59, 0, 0, Rm::R(1), &[]); // vmulps ymm0, ymm0, ymm1
+    asm.enc_vex(&[], true, 0x5c, 0, 0, Rm::R(2), &[]); // vsubps ymm0, ymm0, ymm2
+    asm.enc_vex(&[], true, 0xc2, 5, 0, Rm::R(2), &[1]); // vcmpps ymm5, ymm0, ymm2, 1
+    asm.raw(&[0x48, 0xff, 0xc9]); // dec rcx
+    let disp = loop_start as i32 - (asm.bytes.len() as i32 + 2);
+    asm.raw(&[0x75, disp as i8 as u8]); // jnz loop
+    asm.hlt();
+    let program = asm.bytes.clone();
+    let budget = ITERS * 6 + 10;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        machine.sse(29);
+        machine.state.xcr0 = Some(0b111);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        let one = 1.0f32.to_bits().to_le_bytes();
+        let step = 0.001f32.to_bits().to_le_bytes();
+        for lane in 0..4 {
+            fp.sse.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(&one);
+            fp.sse.ymm_hi[1][lane * 4..lane * 4 + 4].copy_from_slice(&one);
+            fp.sse.xmm[2][lane * 4..lane * 4 + 4].copy_from_slice(&step);
+            fp.sse.ymm_hi[2][lane * 4..lane * 4 + 4].copy_from_slice(&step);
+        }
+    };
+    let run_turbo_round = |machine: &mut Machine, engine: &mut Engine| {
+        let started = Instant::now();
+        let report = run_turbo(machine, engine.get(), budget);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            report.exit,
+            PagedCpl0SetExit::Run(RunExit::Halted),
+            "{report:?}"
+        );
+        (elapsed, engine.get().stats.general_steps)
+    };
+    let run_general_round = |machine: &mut Machine| {
+        let started = Instant::now();
+        let report = run_reference(machine, budget);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            report.exit,
+            PagedCpl0SetExit::Run(RunExit::Halted),
+            "{report:?}"
+        );
+        elapsed
+    };
+    let check_final = |machine: &Machine| {
+        let fp = machine.fp.as_ref().unwrap();
+        for lane in 0..4 {
+            assert_eq!(
+                fp.sse.xmm[0][lane * 4..lane * 4 + 4],
+                1.0f32.to_bits().to_le_bytes(),
+                "low {lane}"
+            );
+            assert_eq!(
+                fp.sse.ymm_hi[0][lane * 4..lane * 4 + 4],
+                1.0f32.to_bits().to_le_bytes(),
+                "high {lane}"
+            );
+        }
+    };
+    // Warmup (untimed): compile/translate once on each path.
+    {
+        let mut m = Machine::new(0xA63);
+        prepare(&mut m);
+        let mut e = Engine::take_order(&m, super::MemoryOrder::Relaxed);
+        let (_, general_steps) = run_turbo_round(&mut m, &mut e);
+        assert!(
+            general_steps <= 2,
+            "warmup turbo general_steps {general_steps}"
+        );
+        check_final(&m);
+        let mut m = Machine::new(0xA63);
+        prepare(&mut m);
+        run_general_round(&mut m);
+        check_final(&m);
+    }
+    let mut turbo_ms: Vec<f64> = Vec::new();
+    let mut general_ms: Vec<f64> = Vec::new();
+    for round in 0..5u32 {
+        // Alternate the order to cancel drift (S3 methodology).
+        let turbo_first = round % 2 == 0;
+        let do_turbo = |turbo_ms: &mut Vec<f64>| {
+            let mut m = Machine::new(0xA63);
+            prepare(&mut m);
+            let mut e = Engine::take_order(&m, super::MemoryOrder::Relaxed);
+            let (elapsed, general_steps) = run_turbo_round(&mut m, &mut e);
+            assert!(general_steps <= 2, "turbo general_steps {general_steps}");
+            check_final(&m);
+            turbo_ms.push(elapsed.as_secs_f64() * 1e3);
+        };
+        let do_general = |general_ms: &mut Vec<f64>| {
+            let mut m = Machine::new(0xA63);
+            prepare(&mut m);
+            let elapsed = run_general_round(&mut m);
+            check_final(&m);
+            general_ms.push(elapsed.as_secs_f64() * 1e3);
+        };
+        if turbo_first {
+            do_turbo(&mut turbo_ms);
+            do_general(&mut general_ms);
+        } else {
+            do_general(&mut general_ms);
+            do_turbo(&mut turbo_ms);
+        }
+    }
+    let median = |values: &mut Vec<f64>| {
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        values[values.len() / 2]
+    };
+    let (t_med, g_med) = (median(&mut turbo_ms), median(&mut general_ms));
+    println!(
+        "vex256 synthetic ({ITERS} iterations x 6 guest instr): turbo median {t_med:.1} ms {:?}, general median {g_med:.1} ms {:?}, ratio {:.2}x",
+        turbo_ms,
+        general_ms,
+        g_med / t_med
+    );
+}
+
 /// TURBO_AVX A6: the VEX.128 FP families in generated code.
 #[test]
 fn vex128_forms_match_the_general_step() {
