@@ -7602,9 +7602,9 @@ fn pcmpistri_the_plan_admits_only_the_forms_with_an_emitter() {
         (&[0x66, 0x0f, 0x3a, 0x63, 0xc1, 0x00], Some(true)),
         (&[0x66, 0x0f, 0x3a, 0x63, 0x07, 0x00], Some(true)),
         (&[0x66, 0x0f, 0x3a, 0x63, 0x04, 0x24, 0x00], Some(true)),
-        // A 67-prefixed memory operand (32-bit addressing) decodes and the plan leaves it
-        // (`mem_ok`) to the general step; an FS-stamped one the decoder refuses.
-        (&[0x67, 0x66, 0x0f, 0x3a, 0x63, 0x07, 0x00], Some(false)),
+        // A 67-prefixed memory operand (32-bit addressing) decodes and the plan admits it:
+        // `address_to` masks the sum to 32 bits; an FS-stamped one the decoder refuses.
+        (&[0x67, 0x66, 0x0f, 0x3a, 0x63, 0x07, 0x00], Some(true)),
         (&[0x64, 0x66, 0x0f, 0x3a, 0x63, 0x07, 0x00], None),
     ];
     for (bytes, expected) in forms {
@@ -7621,6 +7621,86 @@ fn pcmpistri_the_plan_admits_only_the_forms_with_an_emitter() {
             (Err(_), None) => {}
             (decoded, expected) => panic!("{bytes:x?}: {decoded:?}, expected {expected:?}"),
         }
+    }
+}
+
+/// 32-bit addressing (`67` prefix): flat memory operands of the GP templates run in generated
+/// code (asserted through `general_steps`, not only differential equality); the effective
+/// address is the 32-bit sum (the high dwords of base and index are discarded), for
+/// base+disp, base+index*scale+disp, absolute-disp32 and RIP-relative forms alike.
+#[test]
+fn addr32_forms_match_the_general_step() {
+    // mov rbx, DATA+0x20; mov rax, 0x1122...88; mov [rbx], rax;
+    // mov rcx, [rbx] (67, REX.W); mov eax, [rbx+4] (67); add dword [rbx+4], 5 (67);
+    // the SIB form loads through a dirty rsi (below).
+    let target = DATA + 0x20;
+    let mut program = vec![0x48, 0xBB];
+    program.extend_from_slice(&target.to_le_bytes());
+    program.extend_from_slice(&[0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+    program.extend_from_slice(&[0x48, 0x89, 0x03]); // mov [rbx], rax
+    program.extend_from_slice(&[0x67, 0x48, 0x8B, 0x0B]); // mov rcx, [rbx]
+    program.extend_from_slice(&[0x67, 0x8B, 0x43, 0x04]); // mov eax, [rbx+4]
+    program.extend_from_slice(&[0x67, 0x83, 0x43, 0x04, 0x05]); // add dword [rbx+4], 5
+    // The index's high dword is discarded too: rsi = 2^32 contributes 0 to the 32-bit sum.
+    program.extend_from_slice(&[0x48, 0xBE, 0, 0, 0, 0, 1, 0, 0, 0]); // mov rsi, 2^32
+    program.extend_from_slice(&[0x67, 0x8B, 0x54, 0xB3, 0x04]); // mov edx, [rbx+rsi*8+4]
+    // RIP-relative under `67`: the decoder keeps NextRip; the 32-bit sum reaches target+4.
+    // The instruction is 7 bytes (`67 8B 35` + disp32): mov esi, [rip+disp32].
+    let disp32 = i32::try_from((target + 4) - (CODE + program.len() as u64 + 7)).unwrap();
+    program.extend_from_slice(&[0x67, 0x8B, 0x35]);
+    program.extend_from_slice(&disp32.to_le_bytes());
+    // True absolute disp32 under `67` (SIB without base/index): mov r8d, [target+4].
+    program.extend_from_slice(&[0x67, 0x44, 0x8B, 0x04, 0x25]);
+    program.extend_from_slice(&((target + 4) as u32).to_le_bytes());
+    // RIP-relative 64-bit addressing into the data page: mov eax, [rip+disp].
+    let disp = i32::try_from((DATA + 0x28) - (CODE + program.len() as u64 + 6)).unwrap();
+    program.extend_from_slice(&[0x8B, 0x05]);
+    program.extend_from_slice(&disp.to_le_bytes());
+    program.push(0xF4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        randomize(machine, &mut Rng::new(0xad32));
+    };
+    let (relaxed, tso) = Case::new("32-bit addressing", 0xad32, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        // rcx holds the stored qword; edx the incremented dword at [target+4]
+        // (the stored high dword 0x11223344 + 5).
+        assert_eq!(outcome.state.gpr[RCX as usize], 0x1122_3344_5566_7788);
+        assert_eq!(outcome.state.gpr[RDX as usize], 0x1122_3349);
+        // The absolute-disp32 load read the incremented dword at [target+4].
+        assert_eq!(outcome.state.gpr[R8 as usize] & 0xffff_ffff, 0x1122_3349);
+        // The EIP-relative load under `67` read the same dword into esi.
+        assert_eq!(outcome.state.gpr[RSI as usize] & 0xffff_ffff, 0x1122_3349);
+        // Every `67` form above retired in generated code (only the final HLT may step).
+        assert!(
+            outcome.stats.general_steps <= 1,
+            "general steps: {:?}",
+            outcome.stats
+        );
+    }
+    // The high dword of the base is discarded: rbx = 0xDEAD_0000_0002_0020 addresses DATA+0x20.
+    let mut dirty = vec![0x48, 0xBB, 0x20, 0x00, 0x02, 0x00, 0x00, 0x00, 0xAD, 0xDE];
+    dirty.extend_from_slice(&[0x48, 0xB8, 0x2A, 0, 0, 0, 0, 0, 0, 0]); // mov rax, 42
+    dirty.extend_from_slice(&[0x67, 0x89, 0x03]); // mov [rbx], eax
+    dirty.extend_from_slice(&[0x67, 0x48, 0x8B, 0x0B]); // mov rcx, [rbx]
+    dirty.push(0xF4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &dirty);
+        randomize(machine, &mut Rng::new(0xad33));
+    };
+    let (relaxed, tso) = Case::new("32-bit addressing, dirty base", 0xad33, &prepare)
+        .program(&dirty)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        // The dword store wrote 42 at DATA+0x20; the upper dword is the randomized memory.
+        assert_eq!(outcome.state.gpr[RCX as usize] & 0xffff_ffff, 42);
+        assert!(
+            outcome.stats.general_steps <= 1,
+            "general steps: {:?}",
+            outcome.stats
+        );
     }
 }
 

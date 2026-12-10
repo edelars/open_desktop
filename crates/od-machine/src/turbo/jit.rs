@@ -157,8 +157,10 @@ fn mem_ok_seg(mem: &MemoryOperand) -> bool {
 
 fn mem_ok(mem: &MemoryOperand) -> bool {
     // S7-32 W3: an FS/GS-relative operand needs the segment base the templates do not add: the
-    // general step owns it. A null override (zero base) stays with the templates.
-    mem.address_size == OperandSize::Qword
+    // general step owns it. A null override (zero base) stays with the templates. 32-bit
+    // addressing (`67` prefix) is admitted: `address_to` masks the computed sum to 32 bits
+    // (immediate forms mask by `address_size`, the register forms `uxtw` the sum).
+    matches!(mem.address_size, OperandSize::Qword | OperandSize::Dword)
         && !matches!(
             mem.segment,
             od_isa::long_decode::MemorySegment::Fs | od_isa::long_decode::MemorySegment::Gs
