@@ -17610,10 +17610,13 @@ fn compatibility_mode_translates_only_the_register_forms() {
     }
     // The memory forms over a flat DS (the segment gate is the template's).
     for bytes in [
-        &[0xff, 0x35, 0, 0, 0, 0], // push dword [disp32]
-        &[0x8f, 0x05, 0, 0, 0, 0], // pop dword [disp32]
-        &[0xff, 0x15, 0, 0, 0, 0], // call dword [disp32]
-        &[0xff, 0x25, 0, 0, 0, 0], // jmp dword [disp32]
+        &[0xff, 0x35, 0, 0, 0, 0][..],   // push dword [disp32]
+        &[0x8f, 0x05, 0, 0, 0, 0],       // pop dword [disp32]
+        &[0xff, 0x15, 0, 0, 0, 0],       // call dword [disp32]
+        &[0xff, 0x25, 0, 0, 0, 0],       // jmp dword [disp32]
+        &[0x64, 0xff, 0x35, 0, 0, 0, 0], // push dword [FS:disp32]
+        &[0x65, 0x8f, 0x05, 0, 0, 0, 0], // pop dword [GS:disp32]
+        &[0x2e, 0xff, 0x15, 0, 0, 0, 0], // call dword [CS:disp32]
     ] {
         assert!(admitted(bytes), "{bytes:02x?}");
     }

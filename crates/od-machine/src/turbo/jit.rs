@@ -4990,7 +4990,9 @@ fn compat_segment_slots(mem: &MemoryOperand) -> Option<(u32, u32)> {
         Segment::Ds => Some((super::CTX_DS_BASE, super::CTX_DS_LIMIT)),
         Segment::Es => Some((super::CTX_ES_BASE, super::CTX_ES_LIMIT)),
         Segment::Ss => Some((super::CTX_SS_BASE, super::CTX_SS_LIMIT)),
-        _ => None,
+        Segment::Cs => Some((super::CTX_CS_BASE, super::CTX_CS_LIMIT)),
+        Segment::Fs => Some((super::CTX_FS_BASE, super::CTX_FS_LIMIT)),
+        Segment::Gs => Some((super::CTX_GS_BASE, super::CTX_GS_LIMIT)),
     }
 }
 
@@ -5000,7 +5002,10 @@ fn compat_string_form(operation: &od_isa::compatibility32::CompatOperation) -> b
     use od_isa::compatibility32::{CompatOperation as C, Segment};
     match operation {
         C::String { source, .. } | C::Xlat { source } => {
-            matches!(source, Segment::Ds | Segment::Es | Segment::Ss)
+            matches!(
+                source,
+                Segment::Ds | Segment::Es | Segment::Ss | Segment::Cs | Segment::Fs | Segment::Gs
+            )
         }
         _ => false,
     }
@@ -5031,7 +5036,14 @@ fn compat_branch_form(operation: &od_isa::compatibility32::CompatOperation) -> b
 fn compat_memory_stack_form(operation: &od_isa::compatibility32::CompatOperation) -> bool {
     use od_isa::compatibility32::CompatOperation as C;
     match operation {
-        C::PushMemory(mem) | C::PopMemory(mem) => compat_segment_slots(mem).is_some(),
+        C::PushMemory(mem) => compat_segment_slots(mem).is_some(),
+        // A POP store through CS is #GP(0) in the general step (the code segment is not
+        // writable); the template's flat store would commit it, so CS destinations stay out.
+        C::PopMemory(mem) => {
+            compat_segment_slots(mem).is_some()
+                && od_isa::compatibility32::Segment::of_operand(mem.segment, mem.base)
+                    != Some(od_isa::compatibility32::Segment::Cs)
+        }
         _ => false,
     }
 }
@@ -13378,6 +13390,9 @@ impl<'e> Ctx<'e> {
                         let (src_base_const, src_limit_const) = match source {
                             Segment::Ds => (super::CTX_DS_BASE, super::CTX_DS_LIMIT),
                             Segment::Es => (super::CTX_ES_BASE, super::CTX_ES_LIMIT),
+                            Segment::Cs => (super::CTX_CS_BASE, super::CTX_CS_LIMIT),
+                            Segment::Fs => (super::CTX_FS_BASE, super::CTX_FS_LIMIT),
+                            Segment::Gs => (super::CTX_GS_BASE, super::CTX_GS_LIMIT),
                             _ => (super::CTX_SS_BASE, super::CTX_SS_LIMIT),
                         };
                         if rep == RepKind::None {
@@ -13524,6 +13539,9 @@ impl<'e> Ctx<'e> {
                             let src_seg_code = match source {
                                 Segment::Ds => 0u64,
                                 Segment::Es => 1,
+                                Segment::Cs => 3,
+                                Segment::Fs => 4,
+                                Segment::Gs => 5,
                                 _ => 2,
                             };
                             let params = u64::from(size)
@@ -13624,6 +13642,9 @@ impl<'e> Ctx<'e> {
                         let (base_const, limit_const) = match source {
                             Segment::Ds => (super::CTX_DS_BASE, super::CTX_DS_LIMIT),
                             Segment::Es => (super::CTX_ES_BASE, super::CTX_ES_LIMIT),
+                            Segment::Cs => (super::CTX_CS_BASE, super::CTX_CS_LIMIT),
+                            Segment::Fs => (super::CTX_FS_BASE, super::CTX_FS_LIMIT),
+                            Segment::Gs => (super::CTX_GS_BASE, super::CTX_GS_LIMIT),
                             _ => (super::CTX_SS_BASE, super::CTX_SS_LIMIT),
                         };
                         self.load_reg(T1, RegisterView::low(Register::Rbx, OperandSize::Dword));

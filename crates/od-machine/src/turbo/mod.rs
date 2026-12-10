@@ -514,6 +514,13 @@ pub(crate) struct TurboCtx {
     pub es_limit: u64,  // 480
     /// TURBO_GEEKBENCH T10: `compat_string_helper` (the REP compat string loops).
     pub compat_string_helper: usize, // 488
+    /// TURBO_GEEKBENCH T10: the flat CS/FS/GS window pairs (sentinel pair as `ss_base`).
+    pub cs_base: u64, // 496
+    pub cs_limit: u64,  // 504
+    pub fs_base: u64,   // 512
+    pub fs_limit: u64,  // 520
+    pub gs_base: u64,   // 528
+    pub gs_limit: u64,  // 536
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -570,6 +577,12 @@ pub(crate) const CTX_DS_LIMIT: u32 = 464;
 pub(crate) const CTX_ES_BASE: u32 = 472;
 pub(crate) const CTX_ES_LIMIT: u32 = 480;
 pub(crate) const CTX_COMPAT_STRING_HELPER: u32 = 488;
+pub(crate) const CTX_CS_BASE: u32 = 496;
+pub(crate) const CTX_CS_LIMIT: u32 = 504;
+pub(crate) const CTX_FS_BASE: u32 = 512;
+pub(crate) const CTX_FS_LIMIT: u32 = 520;
+pub(crate) const CTX_GS_BASE: u32 = 528;
+pub(crate) const CTX_GS_LIMIT: u32 = 536;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -620,6 +633,12 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, es_limit) == CTX_ES_LIMIT a
 const _: () = assert!(
     std::mem::offset_of!(TurboCtx, compat_string_helper) == CTX_COMPAT_STRING_HELPER as usize
 );
+const _: () = assert!(std::mem::offset_of!(TurboCtx, cs_base) == CTX_CS_BASE as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, cs_limit) == CTX_CS_LIMIT as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, fs_base) == CTX_FS_BASE as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, fs_limit) == CTX_FS_LIMIT as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, gs_base) == CTX_GS_BASE as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, gs_limit) == CTX_GS_LIMIT as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -1670,6 +1689,12 @@ impl TurboEngine {
             xcr0_sse: 1,
             priv_helper: privileged_helper as *const () as usize,
             compat_string_helper: compat_string_helper as *const () as usize,
+            cs_base: 1,
+            cs_limit: 0,
+            fs_base: 1,
+            fs_limit: 0,
+            gs_base: 1,
+            gs_limit: 0,
             privileged: 0,
             ss_base: 1,
             ss_limit: 0,
@@ -3482,6 +3507,15 @@ impl TurboEngine {
         let (es_base, es_limit) = flat(od_isa::compatibility32::Segment::Es);
         self.ctx.es_base = es_base;
         self.ctx.es_limit = es_limit;
+        let (cs_base, cs_limit) = flat(od_isa::compatibility32::Segment::Cs);
+        self.ctx.cs_base = cs_base;
+        self.ctx.cs_limit = cs_limit;
+        let (fs_base, fs_limit) = flat(od_isa::compatibility32::Segment::Fs);
+        self.ctx.fs_base = fs_base;
+        self.ctx.fs_limit = fs_limit;
+        let (gs_base, gs_limit) = flat(od_isa::compatibility32::Segment::Gs);
+        self.ctx.gs_base = gs_base;
+        self.ctx.gs_limit = gs_limit;
         self.ctx.cr2_reads = u64::from(state.cr2.is_some());
         self.ctx.cr2_value = state.cr2.unwrap_or(0);
         let mut exit = TurboExit::Budget;
@@ -6087,7 +6121,7 @@ unsafe fn rep_lods_run(
 /// ESI/EDI/ECX) as the interpreter's `string` runs it: per element the source read (MOVS/
 /// LODS/CMPS), the destination write (MOVS/STOS), the accumulator compare for SCAS, indices
 /// stepped and the count decremented; REPE/REPNE CMPS/SCAS end on unequal/equal. The source
-/// segment window is params bits 8-9 (0 = DS, 1 = ES, 2 = SS), the destination is ES; a
+/// segment window is params bits 8-10 (0 = DS, 1 = ES, 2 = SS, 3 = CS, 4 = FS, 5 = GS), the destination is ES; a
 /// non-flat window (base sentinel in the ctx slots) or an element outside the limit refuses
 /// before the instruction (status 1, nothing written by this call beyond earlier elements'
 /// idempotent stores, which the general replay rewrites identically). Status: 0 retired
@@ -6122,9 +6156,12 @@ unsafe extern "C" fn compat_string_helper(
     // Kinds: 0 MOVS, 1 STOS, 2 LODS, 3 CMPS, 4 SCAS.
     let kind = (params >> 4) & 0x7;
     let repeat_while_equal = params & 0x80 != 0;
-    let (src_base, src_limit) = match (params >> 8) & 0x3 {
+    let (src_base, src_limit) = match (params >> 8) & 0x7 {
         1 => (ctx.es_base, ctx.es_limit),
         2 => (ctx.ss_base, ctx.ss_limit),
+        3 => (ctx.cs_base, ctx.cs_limit),
+        4 => (ctx.fs_base, ctx.fs_limit),
+        5 => (ctx.gs_base, ctx.gs_limit),
         _ => (ctx.ds_base, ctx.ds_limit),
     };
     let (dst_base, dst_limit) = (ctx.es_base, ctx.es_limit);

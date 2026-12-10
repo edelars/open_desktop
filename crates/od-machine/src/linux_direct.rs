@@ -16897,8 +16897,8 @@ mod tests {
                 access: 0xf3,
                 flags: 0xc,
             });
-            let report = run_machine(&mut boot, &mut state, 11, engine.as_deref_mut());
-            assert_eq!(report.instructions_executed, 11, "{label}: {report:?}");
+            let report = run_machine(&mut boot, &mut state, 10, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 10, "{label}: {report:?}");
             assert_eq!(state.gpr[Register::Rax as usize], 0x1111_1111, "{label}");
             assert_eq!(state.gpr[Register::Rcx as usize], 0x2222_2222, "{label}");
             assert_eq!(state.gpr[Register::Rdx as usize], 0x3333_3333, "{label}");
@@ -17424,6 +17424,83 @@ mod tests {
             engine.stats.compatibility32_native_retired, 3,
             "only the three MOVs retire natively; the REP MOVSW refused"
         );
+    }
+
+    /// TURBO_GEEKBENCH T10: flat FS/GS/CS memory operands retire in generated compat code
+    /// (segment window gates), including a CS-relative indirect call.
+    #[test]
+    fn compat32_fs_gs_cs_memory_forms_run_in_generated_code() {
+        const D: u64 = ENTRY + 0x2900;
+        const D2: u64 = ENTRY + 0x2904;
+        const PTR: u64 = ENTRY + 0x2908;
+        let sub = (USER_CODE_AT + 32) as u32;
+        let mut program = vec![0xB8, 0x44, 0x33, 0x22, 0x11]; // mov eax, 0x11223344
+        program.extend_from_slice(&[0x64, 0xFF, 0x35]);
+        program.extend_from_slice(&(D as u32).to_le_bytes()); // push dword [FS:D]
+        program.push(0x59); // pop ecx
+        program.extend_from_slice(&[0x65, 0xFF, 0x35]);
+        program.extend_from_slice(&(D2 as u32).to_le_bytes()); // push dword [GS:D2]
+        program.push(0x5A); // pop edx
+        program.extend_from_slice(&[0x2E, 0xFF, 0x15]);
+        program.extend_from_slice(&(PTR as u32).to_le_bytes()); // call dword [CS:PTR]
+        program.extend_from_slice(&[0x89, 0xC3]); // mov ebx, eax
+        program.extend_from_slice(&[0xEB, 0x06]); // jmp +6 (over the subroutine)
+        program.extend_from_slice(&[0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3]); // sub: mov eax, 7; ret
+        assert_eq!(program.len(), 38);
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, &program);
+            write_phys(&mut boot, D, &0xAABB_CCDDu32.to_le_bytes());
+            write_phys(&mut boot, D2, &0x5566_7788u32.to_le_bytes());
+            write_phys(&mut boot, PTR, &sub.to_le_bytes());
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            let stack_top = ENTRY + 0x2800;
+            state.gpr[Register::Rsp as usize] = stack_top;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            state.fs_selector = 0x1B;
+            state.fs_cache = Some(od_isa::FsDescriptorCache {
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            state.fs_base = 0;
+            state.gs_selector = 0x1B;
+            state.gs_cache = Some(od_isa::FsDescriptorCache {
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            state.gs_base = 0;
+            let report = run_machine(&mut boot, &mut state, 10, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 10, "{label}: {report:?}");
+            assert_eq!(state.gpr[Register::Rax as usize], 7, "{label}");
+            assert_eq!(state.gpr[Register::Rbx as usize], 7, "{label}");
+            assert_eq!(state.gpr[Register::Rcx as usize], 0xAABB_CCDD, "{label}");
+            assert_eq!(state.gpr[Register::Rdx as usize], 0x5566_7788, "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], stack_top, "{label}");
+            assert_eq!(state.rip, USER_CODE_AT + 38, "{label}");
+            if compat_on {
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 9,
+                    "{label}: FS/GS/CS forms must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
     }
 
     /// A set without the `iretq_compatibility32` opt-in (a Linux guest) has no machine loop for
