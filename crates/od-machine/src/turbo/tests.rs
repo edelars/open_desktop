@@ -1241,8 +1241,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            (224, 0x8fb3_8f8e_9564_4ba5),
-            (220, 0xa4a7_2c6e_c9ff_8762),
+            (224, 0xe8f7_6744_b279_c16d),
+            (220, 0xb5ed_9b88_f643_72fa),
         ),
         (
             "sse",
@@ -1253,8 +1253,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             true,
-            (284, 0xffb7_56db_7efa_d8f6),
-            (276, 0x4fbc_58fb_c73b_f691),
+            (284, 0xd3e0_fb71_1552_900e),
+            (276, 0xce1f_4046_8ca6_1339),
         ),
         (
             "locked",
@@ -1266,15 +1266,15 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            (228, 0xc540_af49_7ea2_0be9),
-            (224, 0x086e_21ff_0df6_d222),
+            (228, 0x5aff_660a_dcbf_1211),
+            (224, 0x2264_e42c_4317_5eda),
         ),
         (
             "branch",
             &[0xb9, 0x02, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xf4],
             false,
-            (132, 0xa6c4_43b9_6a48_4ad1),
-            (132, 0xa986_1f79_cc1e_a5a0),
+            (132, 0xe7cf_8720_90c5_ff49),
+            (132, 0x14d2_3dff_a5c7_d6e8),
         ),
     ];
     let mut actual = Vec::new();
@@ -4455,6 +4455,41 @@ fn sse_vex128(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// TURBO_AVX A6 (256-bit): packed VEX FP forms (ADD/SUB/MUL/MIN/MAX/SQRT/CMP) at
+/// L=1: kind `v / 4`, shape PS/PD by `v % 2`, memory source with `v / 2 % 2`
+/// (32-byte aligned). 28 variants.
+fn sse_vex256(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src1, src) = (
+        rng.below(16) as u8,
+        rng.below(16) as u8,
+        rng.below(16) as u8,
+    );
+    let prefix: &[u8] = if v % 2 == 0 { &[] } else { &[0x66] };
+    let rm = if v / 2 % 2 == 1 {
+        // 32-byte aligned (the interpreter requires it for 256-bit packed forms).
+        let disp = (rng.below(0x300) as i32 - 0x100) * 32;
+        match rng.below(3) {
+            0 => Rm::M(RBP, disp),
+            1 => Rm::Abs((DATA_PTR as i32).wrapping_add(disp)),
+            _ => Rm::M(RBX, disp),
+        }
+    } else {
+        Rm::R(src)
+    };
+    match v / 4 {
+        0 => asm.enc_vex(prefix, true, 0x58, dst, src1, rm, &[]),
+        1 => asm.enc_vex(prefix, true, 0x59, dst, src1, rm, &[]),
+        2 => asm.enc_vex(prefix, true, 0x5c, dst, src1, rm, &[]),
+        3 => asm.enc_vex(prefix, true, 0x5d, dst, src1, rm, &[]),
+        4 => asm.enc_vex(prefix, true, 0x5f, dst, src1, rm, &[]),
+        5 => asm.enc_vex(prefix, true, 0x51, dst, src1, rm, &[]),
+        _ => {
+            let predicate = rng.below(8) as u8;
+            asm.enc_vex(prefix, true, 0xc2, dst, src1, rm, &[predicate]);
+        }
+    }
+}
+
 /// The XMM conversions of S2 (CVTPS2PD, CVTPD2PS, CVTSS2SD, CVTSD2SS, CVTDQ2PS, CVTPS2DQ,
 /// CVTTPS2DQ): kind `v / 2`, a memory source with odd `v` (8 bytes for CVTPS2PD, the element
 /// for the scalar forms, a 16-byte aligned operand for the packed ones).
@@ -6299,6 +6334,13 @@ const TEMPLATES: &[Template] = &[
         jit: yes,
         emit: sse_vex128,
     },
+    // TURBO_AVX A6: VEX.256 packed FP forms (28 variants).
+    Template {
+        name: "sse_vex256",
+        variants: 28,
+        jit: yes,
+        emit: sse_vex256,
+    },
     // TURBO_SSE S2b: COMI/UCOMI, the mixed conversions, RCP/RSQRT and the GP conversions.
     Template {
         name: "sse_comi",
@@ -8097,11 +8139,246 @@ fn vex128_osxsave_gate_matches_the_general_step() {
     }
 }
 
+/// TURBO_AVX A5 completion: with a modelled XCR0 lacking YMM the 256-bit
+/// template exits before the instruction (the general step's #UD), and with
+/// YMM enabled it commits in generated code (mirrors the OSXSAVE gate test).
+#[test]
+fn vex256_xcr0_yumm_gate_matches_the_general_step() {
+    let code: &[u8] = &[0xc5, 0xf4, 0x58, 0xc1]; // vaddps ymm0, ymm1, ymm1
+    for (xcr0, commits) in [(0b111u64, true), (0b011, false)] {
+        let placed = code.to_vec();
+        let prog = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            machine.state.xcr0 = Some(xcr0);
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[1] = [0x3f800000u32.to_le_bytes().as_slice(), &[0; 12]]
+                .concat()
+                .try_into()
+                .unwrap();
+        };
+        let out = Case::new("vex xcr0 gate", 0xA62, &prepare)
+            .program(&prog)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(
+            out.stats.retired,
+            u64::from(commits),
+            "xcr0={xcr0:#b}: {:?}",
+            out.stats
+        );
+    }
+}
+
 /// TURBO_AVX A6: the VEX.128 FP families in generated code.
 #[test]
 fn vex128_forms_match_the_general_step() {
-    check_templates(&["sse_vex128"], 12);
+    // sse_vex256 22/23 (VSQRTPS/PD memory): the random memory floats include a
+    // negative element in every run, so the host invalid exception bails to the
+    // general step by design (as for sse_fp 7); the directed cases below pin the
+    // committing path with non-negative data.
+    check_templates_except(
+        &["sse_vex128", "sse_vex256"],
+        12,
+        &["sse_vex256 22", "sse_vex256 23"],
+    );
     check_templates_at_order(&["sse_vex128"], 6, &[], false, super::MemoryOrder::Tso);
+}
+
+/// TURBO_AVX A6 (256-bit): directed VEX.256 FP cases commit in generated code
+/// (register and 32-byte-aligned memory sources, both lanes live), including
+/// VSQRTPS/PD from memory with non-negative operands.
+#[test]
+fn vex256_directed_cases_match_the_general_step() {
+    let words = |words: [u32; 4]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let dwords = |words: [u64; 2]| {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&words[0].to_le_bytes());
+        bytes[8..].copy_from_slice(&words[1].to_le_bytes());
+        bytes
+    };
+    let xmm1 = words([
+        1.5f32.to_bits(),
+        (-2.5f32).to_bits(),
+        3.0f32.to_bits(),
+        4.0f32.to_bits(),
+    ]);
+    let hi1 = words([
+        0.5f32.to_bits(),
+        2.5f32.to_bits(),
+        (-3.0f32).to_bits(),
+        1.0f32.to_bits(),
+    ]);
+    let xmm2 = words([
+        10.0f32.to_bits(),
+        20.0f32.to_bits(),
+        30.0f32.to_bits(),
+        40.0f32.to_bits(),
+    ]);
+    let hi2 = words([
+        (-1.0f32).to_bits(),
+        0.25f32.to_bits(),
+        8.0f32.to_bits(),
+        (-0.5f32).to_bits(),
+    ]);
+    let pd1 = dwords([1.5f64.to_bits(), (-2.5f64).to_bits()]);
+    let pd1_hi = dwords([3.0f64.to_bits(), 4.0f64.to_bits()]);
+    let pd2 = dwords([10.0f64.to_bits(), 20.0f64.to_bits()]);
+    let pd2_hi = dwords([30.0f64.to_bits(), 40.0f64.to_bits()]);
+    // Memory images: three 32-byte blocks at DATA_PTR, +0x20, +0x40.
+    let block = |lo: [u32; 4], hi: [u32; 4]| -> [u64; 4] {
+        let b = [words(lo), words(hi)];
+        [
+            u64::from_le_bytes(b[0][..8].try_into().unwrap()),
+            u64::from_le_bytes(b[0][8..].try_into().unwrap()),
+            u64::from_le_bytes(b[1][..8].try_into().unwrap()),
+            u64::from_le_bytes(b[1][8..].try_into().unwrap()),
+        ]
+    };
+    let sqrt_mem = block(
+        [
+            4.0f32.to_bits(),
+            9.0f32.to_bits(),
+            16.0f32.to_bits(),
+            25.0f32.to_bits(),
+        ],
+        [
+            0.25f32.to_bits(),
+            1.0f32.to_bits(),
+            100.0f32.to_bits(),
+            2.0f32.to_bits(),
+        ],
+    );
+    let cmp_mem = block(
+        [
+            1.0f32.to_bits(),
+            5.0f32.to_bits(),
+            (-1.0f32).to_bits(),
+            3.0f32.to_bits(),
+        ],
+        [
+            7.0f32.to_bits(),
+            (-2.0f32).to_bits(),
+            0.0f32.to_bits(),
+            3.0f32.to_bits(),
+        ],
+    );
+    let mem40: [u64; 4] = [
+        u64::from_le_bytes(pd2[..8].try_into().unwrap()),
+        u64::from_le_bytes(pd2[8..].try_into().unwrap()),
+        u64::from_le_bytes(pd2_hi[..8].try_into().unwrap()),
+        u64::from_le_bytes(pd2_hi[8..].try_into().unwrap()),
+    ];
+    let cases: Vec<(&str, Vec<u8>, u64, [u8; 16], [u8; 16], [u8; 16], [u8; 16])> = {
+        let mut mk = |prefix: &[u8], op: u8, dst: u8, src1: u8, rm: Rm, imm: &[u8]| {
+            let mut asm = Asm::new(CODE);
+            asm.enc_vex(prefix, true, op, dst, src1, rm, imm);
+            asm.bytes
+        };
+        vec![
+            (
+                "vaddps ymm0,ymm1,ymm2",
+                mk(&[], 0x58, 0, 1, Rm::R(2), &[]),
+                0xA600,
+                xmm1,
+                hi1,
+                xmm2,
+                hi2,
+            ),
+            (
+                "vaddps ymm3,ymm1,[rbx]",
+                mk(&[], 0x58, 3, 1, Rm::M(RBX, 0), &[]),
+                0xA601,
+                xmm1,
+                hi1,
+                xmm2,
+                hi2,
+            ),
+            (
+                "vsqrtps ymm6,[rbx]",
+                mk(&[], 0x51, 6, 0, Rm::M(RBX, 0), &[]),
+                0xA602,
+                xmm1,
+                hi1,
+                xmm2,
+                hi2,
+            ),
+            (
+                "vsqrtpd ymm7,ymm2",
+                mk(&[0x66], 0x51, 7, 0, Rm::R(2), &[]),
+                0xA603,
+                pd2,
+                pd2_hi,
+                pd2,
+                pd2_hi,
+            ),
+            (
+                "vcmpps ymm8,ymm1,[rbx+0x20],6",
+                mk(&[], 0xc2, 8, 1, Rm::M(RBX, 0x20), &[6]),
+                0xA604,
+                xmm1,
+                hi1,
+                xmm2,
+                hi2,
+            ),
+            (
+                "vmulpd ymm9,ymm1,[rbx+0x40]",
+                mk(&[0x66], 0x59, 9, 1, Rm::M(RBX, 0x40), &[]),
+                0xA605,
+                pd1,
+                pd1_hi,
+                pd2,
+                pd2_hi,
+            ),
+        ]
+    };
+    for (name, code, seed, src1_lo, src1_hi, src2_lo, src2_hi) in cases {
+        let placed = code.clone();
+        let sqrt_mem = sqrt_mem;
+        let cmp_mem = cmp_mem;
+        let mem40 = mem40;
+        let (xmm2c, hi2c) = (src2_lo, src2_hi);
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[0] = [0xAA; 16];
+            fp.sse.xmm[1] = src1_lo;
+            fp.sse.xmm[2] = xmm2c;
+            fp.sse.ymm_hi[0] = [0xBB; 16];
+            fp.sse.ymm_hi[1] = src1_hi;
+            fp.sse.ymm_hi[2] = hi2c;
+            for (i, q) in sqrt_mem.iter().enumerate() {
+                put_qword(&machine.bus, DATA_PTR + 8 * i as u64, *q);
+            }
+            for (i, q) in cmp_mem.iter().enumerate() {
+                put_qword(&machine.bus, DATA_PTR + 0x20 + 8 * i as u64, *q);
+            }
+            for (i, q) in mem40.iter().enumerate() {
+                put_qword(&machine.bus, DATA_PTR + 0x40 + 8 * i as u64, *q);
+            }
+        };
+        let out = Case::new(name, seed, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1, "{name}: {:?}", out.report);
+        assert_eq!(out.stats.retired, 1, "{name}: {:?}", out.stats);
+    }
 }
 
 /// TURBO_SSE S2b directed cases: COMISS/UCOMISS relations and MXCSR flags (a quiet NaN is

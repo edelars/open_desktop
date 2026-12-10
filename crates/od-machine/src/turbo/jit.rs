@@ -1310,20 +1310,23 @@ enum SseForm {
         dst: u8,
         src: Sse3Source,
     },
-    /// TURBO_AVX A6: a VEX.128 FP arithmetic form (ADD/SUB/MUL/MIN/MAX; SQRT goes
-    /// through the unary path): `dst := src1 op src` in the low lane, upper half
-    /// zeroed on commit. 256-bit forms stay general (A6 scope: 128-bit only).
+    /// TURBO_AVX A6: a VEX FP arithmetic form (ADD/SUB/MUL/MIN/MAX/SQRT): packed
+    /// shapes run lane-wise (`bits` 128: low lane only, upper zeroed on commit;
+    /// 256: low lane in the home file, high lane via scratch v0/v1 against
+    /// ctx.ymm_hi); scalar shapes are 128-only by decode.
     VexFpArith128 {
         kind: SseFpArithKind,
         shape: SseFpShape,
+        bits: u32,
         dst: u8,
         src1: u8,
         src: Sse3Source,
     },
-    /// TURBO_AVX A6: a VEX.128 mask-compare (CMPPS/PD/SS/SD): dst := mask op(src1, src).
+    /// TURBO_AVX A6: a VEX mask-compare (CMPPS/PD packed, CMPSS/SD scalar-128).
     VexFpCmp128 {
         shape: SseFpShape,
         predicate: u8,
+        bits: u32,
         dst: u8,
         src1: u8,
         src: Sse3Source,
@@ -2776,7 +2779,7 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             destination,
             src1,
             source,
-        } if bits == 128
+        } if (bits == 128 || shape.is_packed())
             && matches!(
                 kind,
                 SseFpArithKind::Add
@@ -2795,6 +2798,7 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             Some(SseForm::VexFpArith128 {
                 kind,
                 shape,
+                bits,
                 dst: destination,
                 src1,
                 src: source,
@@ -2808,7 +2812,7 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             src1,
             source,
             immediate,
-        } if bits == 128 && immediate < 8 => {
+        } if immediate < 8 && (bits == 128 || shape.is_packed()) => {
             if let Sse3Source::Memory(mem) = source
                 && !mem_ok(&mem)
             {
@@ -2817,6 +2821,7 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             Some(SseForm::VexFpCmp128 {
                 shape,
                 predicate: immediate,
+                bits,
                 dst: destination,
                 src1,
                 src: source,
@@ -5775,6 +5780,15 @@ impl<'e> Ctx<'e> {
         self.asm.cbz_to(true, 16, exit);
     }
 
+    /// TURBO_AVX A5 completion: a 256-bit VEX form also needs XCR0.YMM when
+    /// modelled (the general step raises #UD otherwise; permissive when the
+    /// guest state does not model XCR0, mirroring the interpreter gate).
+    fn vex256_gate(&mut self) {
+        let exit = self.exit_before();
+        self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XCR0_YUMM));
+        self.asm.cbz_to(true, 16, exit);
+    }
+
     /// TURBO_SSE S3: the host register homing guest xmm `xmm` in the per-block file.
     fn xmm_home(xmm: u8) -> u32 {
         16 + u32::from(xmm)
@@ -6609,33 +6623,44 @@ impl<'e> Ctx<'e> {
             SseForm::VexFpArith128 {
                 kind,
                 shape,
+                bits,
                 dst,
                 src1,
                 src,
             } => {
                 self.vex_gate();
-                if kind == SseFpArithKind::Sqrt {
+                if bits == 256 {
+                    self.vex256_gate();
+                    if kind == SseFpArithKind::Sqrt {
+                        self.vex_sqrt256(shape, dst, src);
+                    } else {
+                        self.vex_arith256(kind, shape, dst, src1, src);
+                    }
+                } else if kind == SseFpArithKind::Sqrt {
                     self.fp_sqrt_base(shape, dst, Some(src1), src);
                 } else {
                     self.fp_arith_src1(kind, shape, dst, src1, src);
                 }
-                // VEX.128 zeroes the destination's upper half (the low lane result is
-                // committed; the hi half of the home is cleared in the guest array by
-                // the interpreter's rule — Turbo ctx has only the low half, and the
-                // interpreter step zeroes ymm_hi when it runs the form. For the
-                // template path the hi half lives in ctx.ymm_hi: flushed here.)
-                self.vex_zero_upper(dst);
+                if bits == 128 {
+                    self.vex_zero_upper(dst);
+                }
             }
             SseForm::VexFpCmp128 {
                 shape,
                 predicate,
+                bits,
                 dst,
                 src1,
                 src,
             } => {
                 self.vex_gate();
-                self.fp_cmp_src1(shape, predicate, dst, src1, src);
-                self.vex_zero_upper(dst);
+                if bits == 256 {
+                    self.vex256_gate();
+                    self.vex_cmp256(shape, predicate, dst, src1, src);
+                } else {
+                    self.fp_cmp_src1(shape, predicate, dst, src1, src);
+                    self.vex_zero_upper(dst);
+                }
             }
             SseForm::FpCvt { kind, dst, src } => {
                 self.fp_cvt(kind, dst, src);
@@ -7858,6 +7883,22 @@ impl<'e> Ctx<'e> {
         (dreg, freg, sreg)
     }
 
+    /// TURBO_AVX A6 (256-bit): load the upper half of guest register `r` from
+    /// ctx.ymm_hi into host vector `v` (v0/v1 scratch; the home file holds lows).
+    fn vex_load_hi(&mut self, v: u32, r: u8) {
+        let asm = &mut self.asm;
+        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+        asm.emit(a64::ldr_q(v, 16, 16 * u32::from(r)));
+    }
+
+    /// TURBO_AVX A6 (256-bit): store host vector `v` to the upper half of guest
+    /// register `r` in ctx.ymm_hi.
+    fn vex_store_hi(&mut self, v: u32, r: u8) {
+        let asm = &mut self.asm;
+        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+        asm.emit(a64::str_q(v, 16, 16 * u32::from(r)));
+    }
+
     /// TURBO_AVX A6: zero the upper half of guest register `dst` in ctx.ymm_hi.
     fn vex_zero_upper(&mut self, dst: u8) {
         let asm = &mut self.asm;
@@ -8063,6 +8104,359 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::vorr(home, 0, 0));
             }
         }
+        self.xmm_mark_dirty(dst);
+    }
+
+    /// TURBO_AVX A6: one packed compare (the predicate table of `fp_cmp`) writing
+    /// the mask into `r` from operands `a`/`b` (no flags/FPCR handling here).
+    fn fp_cmp_words(&mut self, shape: SseFpShape, predicate: u8, r: u32, a: u32, b: u32) {
+        let eq = |rd: u32, rn: u32, rm: u32| match shape {
+            SseFpShape::Packed32 => a64::fcmeq4s(rd, rn, rm),
+            _ => a64::fcmeq2d(rd, rn, rm),
+        };
+        let gt = |rd: u32, rn: u32, rm: u32| match shape {
+            SseFpShape::Packed32 => a64::fcmgt4s(rd, rn, rm),
+            _ => a64::fcmgt2d(rd, rn, rm),
+        };
+        let asm = &mut self.asm;
+        match predicate & 7 {
+            0 => asm.emit(eq(r, a, b)),
+            1 => asm.emit(gt(r, b, a)),
+            2 => {
+                asm.emit(gt(4, b, a));
+                asm.emit(eq(3, a, b));
+                asm.emit(a64::vorr(r, 3, 4));
+            }
+            3 => {
+                asm.emit(eq(3, a, a));
+                asm.emit(a64::mvn16b(3, 3));
+                asm.emit(eq(4, b, b));
+                asm.emit(a64::mvn16b(4, 4));
+                asm.emit(a64::vorr(r, 3, 4));
+            }
+            4 => {
+                asm.emit(eq(r, a, b));
+                asm.emit(a64::mvn16b(r, r));
+            }
+            5 => {
+                asm.emit(gt(r, b, a));
+                asm.emit(a64::mvn16b(r, r));
+            }
+            6 => {
+                asm.emit(gt(4, b, a));
+                asm.emit(eq(3, a, b));
+                asm.emit(a64::vorr(r, 3, 4));
+                asm.emit(a64::mvn16b(r, r));
+            }
+            _ => {
+                asm.emit(eq(3, a, a));
+                asm.emit(eq(4, b, b));
+                asm.emit(a64::vand(r, 3, 4));
+            }
+        }
+    }
+
+    /// TURBO_AVX A6 (256-bit): two-lane FP arith under one preserve/finish pair. Low
+    /// lane in the home file; high lane in scratch v0/v1 loaded from ctx.ymm_hi
+    /// (register src1/src hi halves) or memory[16..32]. Operand flag checks run for
+    /// both lanes before any commit (accumulated into the same v4/v5 masks), the
+    /// arithmetic runs per lane, and the shared tail judges the accumulated host
+    /// status once — bail restores the low home from its v7 snapshot; the high
+    /// half needs no restore (ctx.ymm_hi[dst] is untouched until the commit
+    /// store after the tail), so v6 is free for the memory high operand.
+    /// Scratch v6/v7 are free in these templates (fp_arith uses v2..v5); v8+
+    /// would be callee-saved and are never touched.
+    fn vex_arith256(
+        &mut self,
+        kind: SseFpArithKind,
+        shape: SseFpShape,
+        dst: u8,
+        src1: u8,
+        src: Sse3Source,
+    ) {
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        // Load both operands before any preserve/flags state exists live in
+        // scratch: the only helper-calling path (a memory TLB miss) then runs
+        // with just the homes live (flushed and re-ensured, the standard
+        // pattern). A 256-bit memory operand must be 32-byte aligned (the
+        // general step raises #GP otherwise): the gate runs before the load,
+        // and with it both halves share one page and one host128 translation.
+        let (dreg, freg, sreg) = match src {
+            Sse3Source::Register(_) => self.fp_load_binary_src1(shape, dst, src1, src),
+            Sse3Source::Memory(mem) => {
+                self.address(&mem, false);
+                let exit = self.exit_before();
+                self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                self.asm.cbnz_to(true, 15, exit);
+                self.m128_source(&mem);
+                self.asm.emit(a64::ldr_q(1, 13, 0));
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF); // DMB ISHLD
+                }
+                self.asm.emit(a64::ldr_q(6, 13, 16));
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF); // DMB ISHLD
+                }
+                self.xmm_ensure(src1);
+                self.xmm_ensure(dst);
+                (Self::xmm_home(dst), Self::xmm_home(src1), 1)
+            }
+        };
+        // The high second operand: v1 for a register source (loaded from
+        // ctx.ymm_hi below), v6 for a memory source (loaded above; the low
+        // half sits in v1 and v4/v5 are the flag accumulators).
+        let hi_src = if matches!(src, Sse3Source::Memory(_)) {
+            6
+        } else {
+            1
+        };
+        self.fp_preserve_home(dst);
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_operand_flags(shape, freg, true);
+        self.fp_operand_flags(shape, sreg, false);
+        self.vex_load_hi(0, src1);
+        if let Sse3Source::Register(r) = src {
+            self.vex_load_hi(1, r);
+        }
+        self.fp_operand_flags(shape, 0, false);
+        self.fp_operand_flags(shape, hi_src, false);
+        self.fp_reduce_flags(shape);
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_set_rounding();
+        // 256-bit forms are packed only (decoder guarantees).
+        // Low lane (in-place into dreg), scratch-commit style for packed: compute
+        // into dreg directly (preserve snapshot in v7 guards the bail).
+        if matches!(kind, SseFpArithKind::Min | SseFpArithKind::Max) {
+            let (eq_lo, op_lo) = match shape {
+                SseFpShape::Packed32 => (
+                    a64::fcmeq4s(3, freg, sreg),
+                    if kind == SseFpArithKind::Min {
+                        a64::fmin4s(2, freg, sreg)
+                    } else {
+                        a64::fmax4s(2, freg, sreg)
+                    },
+                ),
+                _ => (
+                    a64::fcmeq2d(3, freg, sreg),
+                    if kind == SseFpArithKind::Min {
+                        a64::fmin2d(2, freg, sreg)
+                    } else {
+                        a64::fmax2d(2, freg, sreg)
+                    },
+                ),
+            };
+            let asm = &mut self.asm;
+            asm.emit(eq_lo);
+            asm.emit(op_lo);
+            asm.emit(a64::vand(4, 3, sreg));
+            asm.emit(a64::vbic(dreg, 2, 3));
+            asm.emit(a64::vorr(dreg, dreg, 4));
+            // Hi lane in v0/hi_src -> v2 result, select by equality mask in v3.
+            let (eq_hi, op_hi) = match shape {
+                SseFpShape::Packed32 => (
+                    a64::fcmeq4s(3, 0, hi_src),
+                    if kind == SseFpArithKind::Min {
+                        a64::fmin4s(2, 0, hi_src)
+                    } else {
+                        a64::fmax4s(2, 0, hi_src)
+                    },
+                ),
+                _ => (
+                    a64::fcmeq2d(3, 0, hi_src),
+                    if kind == SseFpArithKind::Min {
+                        a64::fmin2d(2, 0, hi_src)
+                    } else {
+                        a64::fmax2d(2, 0, hi_src)
+                    },
+                ),
+            };
+            asm.emit(eq_hi);
+            asm.emit(op_hi);
+            asm.emit(a64::vand(4, 3, hi_src));
+            asm.emit(a64::vbic(0, 2, 3));
+            asm.emit(a64::vorr(0, 0, 4));
+        } else {
+            self.asm
+                .emit(Self::fp_arith_word(kind, shape, dreg, freg, sreg));
+            self.asm
+                .emit(Self::fp_arith_word(kind, shape, 0, 0, hi_src));
+        }
+        let nan_bail = matches!(kind, SseFpArithKind::Min | SseFpArithKind::Max);
+        self.fp_finish256(dst, nan_bail);
+        // Commit hi lane (v0) to ctx.ymm_hi[dst] after the shared tail passed.
+        self.vex_store_hi(0, dst);
+    }
+
+    /// TURBO_AVX A6 (256-bit): two-lane compare under one preserve/finish pair.
+    fn vex_cmp256(&mut self, shape: SseFpShape, predicate: u8, dst: u8, src1: u8, src: Sse3Source) {
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        // Load both operands up front under one translation: see vex_arith256.
+        let (dreg, freg, sreg) = match src {
+            Sse3Source::Register(_) => self.fp_load_binary_src1(shape, dst, src1, src),
+            Sse3Source::Memory(mem) => {
+                self.address(&mem, false);
+                let exit = self.exit_before();
+                self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                self.asm.cbnz_to(true, 15, exit);
+                self.m128_source(&mem);
+                self.asm.emit(a64::ldr_q(1, 13, 0));
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF); // DMB ISHLD
+                }
+                self.asm.emit(a64::ldr_q(6, 13, 16));
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF); // DMB ISHLD
+                }
+                self.xmm_ensure(src1);
+                self.xmm_ensure(dst);
+                (Self::xmm_home(dst), Self::xmm_home(src1), 1)
+            }
+        };
+        let hi_src = if matches!(src, Sse3Source::Memory(_)) {
+            6
+        } else {
+            1
+        };
+        self.fp_preserve_home(dst);
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_operand_flags(shape, freg, true);
+        self.fp_operand_flags(shape, sreg, false);
+        self.vex_load_hi(0, src1);
+        if let Sse3Source::Register(r) = src {
+            self.vex_load_hi(1, r);
+        }
+        self.fp_operand_flags(shape, 0, false);
+        self.fp_operand_flags(shape, hi_src, false);
+        self.fp_reduce_flags(shape);
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_set_rounding();
+        // Low lane compare into dreg, hi lane compare into v0 (same predicate code).
+        self.fp_cmp_words(shape, predicate, dreg, freg, sreg);
+        self.fp_cmp_words(shape, predicate, 0, 0, hi_src);
+        let signaling = matches!(predicate & 7, 1 | 2 | 5 | 6);
+        self.fp_finish256(dst, signaling);
+        self.vex_store_hi(0, dst);
+    }
+
+    /// TURBO_AVX A6 (256-bit): two-lane SQRT of the source under one tail.
+    fn vex_sqrt256(&mut self, shape: SseFpShape, dst: u8, src: Sse3Source) {
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        // Load both lanes up front under one translation: see vex_arith256.
+        let sreg = match src {
+            Sse3Source::Register(_) => self.fp_load_source(src, shape.memory_bytes() as u32),
+            Sse3Source::Memory(mem) => {
+                self.address(&mem, false);
+                let exit = self.exit_before();
+                self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                self.asm.cbnz_to(true, 15, exit);
+                self.m128_source(&mem);
+                self.asm.emit(a64::ldr_q(1, 13, 0));
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF); // DMB ISHLD
+                }
+                self.asm.emit(a64::ldr_q(6, 13, 16));
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF); // DMB ISHLD
+                }
+                self.xmm_ensure(dst);
+                1
+            }
+        };
+        let dreg = Self::xmm_home(dst);
+        let hi_src = if matches!(src, Sse3Source::Memory(_)) {
+            6
+        } else {
+            1
+        };
+        self.fp_preserve_home(dst);
+        if let Sse3Source::Register(r) = src {
+            self.vex_load_hi(1, r);
+        }
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_operand_flags(shape, sreg, true);
+        self.fp_operand_flags(shape, hi_src, false);
+        self.fp_reduce_flags(shape);
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_set_rounding();
+        match shape {
+            SseFpShape::Packed32 => {
+                self.asm.emit(a64::fsqrt4s(dreg, sreg));
+                self.asm.emit(a64::fsqrt4s(0, hi_src));
+            }
+            _ => {
+                self.asm.emit(a64::fsqrt2d(dreg, sreg));
+                self.asm.emit(a64::fsqrt2d(0, hi_src));
+            }
+        }
+        self.fp_finish256(dst, true);
+        self.vex_store_hi(0, dst);
+    }
+
+    /// TURBO_AVX A6 (256-bit): the shared tail for two-lane forms: like
+    /// `fp_finish` in-place (the high half needs no restore: ctx.ymm_hi[dst]
+    /// still holds the pre-instruction value until the commit store).
+    fn fp_finish256(&mut self, dst: u8, nan_bail: bool) {
+        let exit = self.exit_before();
+        let home = Self::xmm_home(dst);
+        let asm = &mut self.asm;
+        macro_rules! bail_restore {
+            () => {{
+                asm.emit(a64::vorr(home, 7, 7));
+            }};
+        }
+        asm.emit(a64::mrs_fpsr(13));
+        asm.emit(a64::msr_fpcr(14));
+        asm.emit(a64::msr_fpsr(15));
+        asm.emit(a64::and_imm(false, 12, 13, 0xf).unwrap());
+        let bad = asm.label();
+        let cont = asm.label();
+        asm.cbnz_to(false, 12, bad);
+        asm.b_to(cont);
+        asm.bind(bad);
+        bail_restore!();
+        asm.b_to(exit);
+        asm.bind(cont);
+        let bad = asm.label();
+        let cont = asm.label();
+        asm.tbnz_to(13, 7, bad);
+        asm.b_to(cont);
+        asm.bind(bad);
+        bail_restore!();
+        asm.b_to(exit);
+        asm.bind(cont);
+        if nan_bail {
+            let bad = asm.label();
+            let cont = asm.label();
+            asm.cbnz_to(true, 10, bad);
+            asm.b_to(cont);
+            asm.bind(bad);
+            bail_restore!();
+            asm.b_to(exit);
+            asm.bind(cont);
+        }
+        asm.emit(a64::and_imm(false, 13, 13, 0x10).unwrap());
+        asm.emit(a64::lsl_imm(false, 13, 13, 1));
+        asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
+        asm.emit(a64::orr_reg(false, 13, 13, 17));
+        let no_pe = asm.label();
+        asm.cbz_to(false, 13, no_pe);
+        asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+        asm.emit(a64::ldr_imm(4, 17, 14, 0));
+        asm.emit(a64::orr_reg(false, 17, 17, 13));
+        asm.emit(a64::str_imm(4, 17, 14, 0));
+        asm.bind(no_pe);
         self.xmm_mark_dirty(dst);
     }
 

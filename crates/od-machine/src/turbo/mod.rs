@@ -478,6 +478,9 @@ pub(crate) struct TurboCtx {
     /// TURBO_AVX A6: 1 when CR4.OSXSAVE is set in the run's state (the VEX templates'
     /// gate; without it the general step raises #UD and Turbo must exit before).
     pub osxsave: u64, // 400
+    /// TURBO_AVX A5 completion: bit 2 (YMM) of the modelled XCR0, permissive
+    /// (1) when XCR0 is unmodelled — mirrors the interpreter's 256-bit gate.
+    pub xcr0_yumm: u64, // 408
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -523,6 +526,7 @@ pub(crate) const CTX_X87: u32 = 376;
 pub(crate) const CTX_MASKMOV_HELPER: u32 = 384;
 pub(crate) const CTX_YMM_HI: u32 = 392;
 pub(crate) const CTX_OSXSAVE: u32 = 400;
+pub(crate) const CTX_XCR0_YUMM: u32 = 408;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -560,6 +564,7 @@ const _: () =
     assert!(std::mem::offset_of!(TurboCtx, maskmov_helper) == CTX_MASKMOV_HELPER as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, ymm_hi) == CTX_YMM_HI as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, osxsave) == CTX_OSXSAVE as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, xcr0_yumm) == CTX_XCR0_YUMM as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -1537,6 +1542,7 @@ impl TurboEngine {
             maskmov_helper: maskmov_helper as *const () as usize,
             ymm_hi: 0,
             osxsave: 0,
+            xcr0_yumm: 1,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -3273,6 +3279,7 @@ impl TurboEngine {
             _ => 0,
         };
         self.ctx.osxsave = u64::from(state.cr4.is_some_and(|cr4| cr4 & (1 << 18) != 0));
+        self.ctx.xcr0_yumm = u64::from(state.xcr0.is_none_or(|xcr0| xcr0 & 0b100 != 0));
         self.ctx.x87 = match env.fp {
             // SAFETY: as for XMM above.
             Some(fp) if sse_gate_open(state) => unsafe {
