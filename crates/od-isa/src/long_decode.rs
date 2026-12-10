@@ -1441,6 +1441,31 @@ pub enum VexCrossKind {
     Broadcasti128,
     /// `66 0F D7` VPMOVMSKB r32/r64, ymm (mask over the full width).
     Pmovmskb,
+    /// `66 0F38 1C` VPABSB (unary, lane-wise): unsigned magnitude of source bytes.
+    Pabsb,
+    /// `66 0F38 1D` VPABSW: unsigned magnitude of signed source words.
+    Pabsw,
+    /// `66 0F38 1E` VPABSD: unsigned magnitude of signed source dwords.
+    Pabsd,
+}
+
+/// TURBO_AVX (remaining forms): a VEX shift-by-immediate (`66 0F 71/72/73` groups):
+/// the ModRM.reg digit selects the shift, the destination is VEX.vvvv (inverted),
+/// the source is the r/m operand and imm8 the count (assembler-verified encodings:
+/// `vpsllw xmm0, xmm1, 3` = `c5 f9 71 f1 03`, `vpsrad ymm3, ymm2, 5` =
+/// `c5 e5 72 e2 05`, `vpsrldq xmm4, xmm5, 2` = `c5 d9 73 dd 02`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VexShiftImmKind {
+    Psrlw,
+    Psraw,
+    Psllw,
+    Psrld,
+    Psrad,
+    Pslld,
+    Psrlq,
+    Psrldq,
+    Psllq,
+    Pslldq,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2326,6 +2351,9 @@ pub enum Operation {
     /// TURBO_AVX A5: `0F 01 D0` XGETBV (ECX = XCR index, result EDX:EAX; CPL0 only in
     /// this model — the set's gate; XCR0 is the only modeled index).
     Xgetbv,
+    /// TURBO_AVX A5 completion: `XSETBV` (0F 01 D1): EDX:EAX -> XCR0 (ECX must be 0;
+    /// CPL0 only, gated by CR4.OSXSAVE; unsupported bits #GP(0)).
+    Xsetbv,
     /// S7-32 (ISA batch W4): `NP [REX.W] 0F AE /1` FXRSTOR/FXRSTOR64 m512byte, the forms of
     /// [`Operation::Fxsave`].
     Fxrstor {
@@ -3518,6 +3546,16 @@ pub enum Operation {
         bits: u32,
         destination: u8,
         src1: u8,
+        source: Sse3Source,
+        immediate: u8,
+    },
+    /// TURBO_AVX (remaining forms): a VEX shift by imm8 (`VPSLLW xmm1, xmm2, imm8`
+    /// and the like): `destination` is VEX.vvvv, count in `immediate`; lane-wise
+    /// (byte shifts shift within each 128-bit lane).
+    VexShiftImm {
+        kind: VexShiftImmKind,
+        bits: u32,
+        destination: u8,
         source: Sse3Source,
         immediate: u8,
     },
@@ -5678,6 +5716,18 @@ impl<M: GuestMemory> Fetch<'_, M> {
                         operand_size: OperandSize::Qword,
                         address_size: OperandSize::Qword,
                         operation: Operation::Swapgs,
+                    });
+                }
+                // TURBO_AVX A5: XSETBV (0F 01 D1, EDX:EAX -> XCR0).
+                if modrm == 0xd1 {
+                    return Ok(Instruction {
+                        vex: None,
+                        length: self.length,
+                        opcode,
+                        prefixes,
+                        operand_size: OperandSize::Qword,
+                        address_size: OperandSize::Qword,
+                        operation: Operation::Xsetbv,
                     });
                 }
                 // TURBO_AVX A5: XGETBV (0F 01 D0, ECX selects the XCR).
@@ -14404,10 +14454,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     Some((opcode_byte == 0x29, aligned))
                 }
                 0x6f | 0x7f => {
-                    if !prefixes.operand_override || prefixes.group1.is_some() {
-                        return Err(unsupported(self.length));
-                    }
-                    Some((opcode_byte == 0x7f, true))
+                    // 66 = MOVDQA (aligned), F3 = MOVDQU (unaligned).
+                    let aligned = match (prefixes.operand_override, prefixes.group1) {
+                        (true, None) => true,
+                        (false, Some(0xf3)) => false,
+                        _ => return Err(unsupported(self.length)),
+                    };
+                    Some((opcode_byte == 0x7f, aligned))
                 }
                 _ => None,
             }
@@ -14477,6 +14530,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 (0x1a, true, _) => Some(VexCrossKind::Broadcastf128),
                 (0x59, true, _) => Some(VexCrossKind::Broadcastss128),
                 (0x5a, true, _) => Some(VexCrossKind::Broadcasti128),
+                (0x1c, true, _) => Some(VexCrossKind::Pabsb),
+                (0x1d, true, _) => Some(VexCrossKind::Pabsw),
+                (0x1e, true, _) => Some(VexCrossKind::Pabsd),
                 _ => None,
             }
         } else if vex.map == 3 {
@@ -14507,6 +14563,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 return Err(unsupported(self.length));
             }
         }
+        // VEX shift-by-immediate groups (66 0F 71/72/73): pp must be 66; the
+        // ModRM.reg digit (read below) selects the shift kind.
+        let shift_group = vex.map == 1
+            && prefixes.operand_override
+            && prefixes.group1.is_none()
+            && matches!(opcode_byte, 0x71..=0x73);
         let shape = if let Some(kind) = arith {
             let shape = match (prefixes.group1, prefixes.operand_override) {
                 (None, false) => SseFpShape::Packed32,
@@ -14555,7 +14617,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             } else {
                 SseFpShape::Packed32
             }
-        } else if sse2_kind.is_some() {
+        } else if sse2_kind.is_some() || shift_group {
             SseFpShape::Packed64
         } else if move_scalar.is_some() {
             if move_scalar.unwrap() {
@@ -14581,7 +14643,31 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         let destination = ((modrm >> 3) & 7) | ((rex & 4) << 1);
         let src1 = vex.src1;
-        let operation = if let Some(kind) = arith {
+        let operation = if shift_group {
+            use VexShiftImmKind as SK;
+            let digit = (modrm >> 3) & 7;
+            let kind = match (opcode_byte, digit) {
+                (0x71, 2) => SK::Psrlw,
+                (0x71, 4) => SK::Psraw,
+                (0x71, 6) => SK::Psllw,
+                (0x72, 2) => SK::Psrld,
+                (0x72, 4) => SK::Psrad,
+                (0x72, 6) => SK::Pslld,
+                (0x73, 2) => SK::Psrlq,
+                (0x73, 3) => SK::Psrldq,
+                (0x73, 6) => SK::Psllq,
+                (0x73, 7) => SK::Pslldq,
+                _ => return Err(unsupported(self.length)),
+            };
+            let immediate = self.byte()?;
+            Operation::VexShiftImm {
+                kind,
+                bits,
+                destination: src1,
+                source,
+                immediate,
+            }
+        } else if let Some(kind) = arith {
             Operation::VexFpArith {
                 kind,
                 shape,
@@ -17632,14 +17718,15 @@ impl Operation {
             | Self::VexFpMisc { source, .. }
             | Self::VexLogicPermute { source, .. }
             | Self::VexSse2Int { source, .. }
-            | Self::VexCross { source, .. } => {
+            | Self::VexCross { source, .. }
+            | Self::VexShiftImm { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
                     visit(memory);
                 }
             }
             Self::VexMove128 { mem, .. } => visit(mem),
             Self::Xsave { area, .. } | Self::Xrstor { area, .. } => visit(area),
-            Self::Xgetbv => {}
+            Self::Xgetbv | Self::Xsetbv => {}
             Self::VexMoveScalar { .. } => {}
             Self::SseFpArith { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
@@ -21359,10 +21446,24 @@ mod tests {
             &[0x66, 0x0f, 0x71, 0xd9, 1][..],
             &[0x66, 0x0f, 0x71, 0x71, 1][..],
             &[0x66, 0x0f, 0x71, 0xf1][..],
-            &[0xc5, 0xf9, 0x71, 0xf1, 1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
         }
+        // The VEX form (TURBO_AVX remaining forms): destination in vvvv,
+        // source the r/m register, count the imm8.
+        assert_eq!(
+            Memory::new(&[0xc5, 0xf9, 0x71, 0xf1, 1])
+                .decode()
+                .unwrap()
+                .operation,
+            Operation::VexShiftImm {
+                kind: VexShiftImmKind::Psllw,
+                bits: 128,
+                destination: 0,
+                source: Sse3Source::Register(1),
+                immediate: 1,
+            },
+        );
     }
 
     #[test]
@@ -21419,10 +21520,24 @@ mod tests {
             &[0x66, 0x0f, 0x72, 0x71, 1][..], // memory destination
             &[0x66, 0x0f, 0x72, 0xf1][..],
             &[0x66, 0xf3, 0x0f, 0x72, 0xf1, 1][..],
-            &[0xc5, 0xf9, 0x72, 0xf1, 1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
         }
+        // The VEX form (TURBO_AVX remaining forms): destination in vvvv,
+        // source the r/m register, count the imm8.
+        assert_eq!(
+            Memory::new(&[0xc5, 0xf9, 0x72, 0xf1, 1])
+                .decode()
+                .unwrap()
+                .operation,
+            Operation::VexShiftImm {
+                kind: VexShiftImmKind::Pslld,
+                bits: 128,
+                destination: 0,
+                source: Sse3Source::Register(1),
+                immediate: 1,
+            },
+        );
     }
 
     #[test]
@@ -21469,10 +21584,24 @@ mod tests {
             &[0x66, 0x0f, 0x73, 0x71, 1][..], // /6 memory destination
             &[0x66, 0x0f, 0x73, 0xf1][..],
             &[0x66, 0xf3, 0x0f, 0x73, 0xf1, 1][..],
-            &[0xc5, 0xf9, 0x73, 0xf1, 1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
         }
+        // The VEX form (TURBO_AVX remaining forms): destination in vvvv,
+        // source the r/m register, count the imm8.
+        assert_eq!(
+            Memory::new(&[0xc5, 0xf9, 0x73, 0xf1, 1])
+                .decode()
+                .unwrap()
+                .operation,
+            Operation::VexShiftImm {
+                kind: VexShiftImmKind::Psllq,
+                bits: 128,
+                destination: 0,
+                source: Sse3Source::Register(1),
+                immediate: 1,
+            },
+        );
     }
 
     #[test]
@@ -21539,10 +21668,24 @@ mod tests {
             &[0x66, 0x0f, 0x73, 0x51, 1][..], // /2 memory destination
             &[0x66, 0x0f, 0x73, 0xd1][..],
             &[0x66, 0xf3, 0x0f, 0x73, 0xd1, 1][..],
-            &[0xc5, 0xf9, 0x73, 0xd1, 1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
         }
+        // The VEX form (TURBO_AVX remaining forms): destination in vvvv,
+        // source the r/m register, count the imm8.
+        assert_eq!(
+            Memory::new(&[0xc5, 0xf9, 0x73, 0xd1, 1])
+                .decode()
+                .unwrap()
+                .operation,
+            Operation::VexShiftImm {
+                kind: VexShiftImmKind::Psrlq,
+                bits: 128,
+                destination: 0,
+                source: Sse3Source::Register(1),
+                immediate: 1,
+            },
+        );
     }
 
     #[test]
@@ -21569,10 +21712,24 @@ mod tests {
             &[0x66, 0x0f, 0x73, 0x79, 1][..], // /7 memory destination
             &[0x66, 0x0f, 0x73, 0xf1][..],
             &[0x66, 0xf3, 0x0f, 0x73, 0xf1, 1][..],
-            &[0xc5, 0xf9, 0x73, 0xf1, 1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
         }
+        // The VEX form (TURBO_AVX remaining forms): destination in vvvv,
+        // source the r/m register, count the imm8.
+        assert_eq!(
+            Memory::new(&[0xc5, 0xf9, 0x73, 0xf1, 1])
+                .decode()
+                .unwrap()
+                .operation,
+            Operation::VexShiftImm {
+                kind: VexShiftImmKind::Psllq,
+                bits: 128,
+                destination: 0,
+                source: Sse3Source::Register(1),
+                immediate: 1,
+            },
+        );
         for (code, expected) in [
             (
                 &[0x66, 0x0f, 0x73, 0xf1, 1][..],
@@ -21818,10 +21975,24 @@ mod tests {
             &[0x66, 0x0f, 0x72, 0x71, 1][..], // memory destination
             &[0x66, 0x0f, 0x72, 0xd1][..],
             &[0x66, 0xf3, 0x0f, 0x72, 0xd1, 1][..],
-            &[0xc5, 0xf9, 0x72, 0xd1, 1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
         }
+        // The VEX form (TURBO_AVX remaining forms): destination in vvvv,
+        // source the r/m register, count the imm8.
+        assert_eq!(
+            Memory::new(&[0xc5, 0xf9, 0x72, 0xd1, 1])
+                .decode()
+                .unwrap()
+                .operation,
+            Operation::VexShiftImm {
+                kind: VexShiftImmKind::Psrld,
+                bits: 128,
+                destination: 0,
+                source: Sse3Source::Register(1),
+                immediate: 1,
+            },
+        );
     }
 
     #[test]
@@ -21886,10 +22057,24 @@ mod tests {
             &[0x66, 0x0f, 0x72, 0x61, 1][..], // memory destination
             &[0x66, 0xf3, 0x0f, 0x72, 0xe1, 1][..],
             &[0x66, 0x0f, 0x72, 0xe1][..],
-            &[0xc5, 0xf9, 0x72, 0xe1, 1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
         }
+        // The VEX form (TURBO_AVX remaining forms): destination in vvvv,
+        // source the r/m register, count the imm8.
+        assert_eq!(
+            Memory::new(&[0xc5, 0xf9, 0x72, 0xe1, 1])
+                .decode()
+                .unwrap()
+                .operation,
+            Operation::VexShiftImm {
+                kind: VexShiftImmKind::Psrad,
+                bits: 128,
+                destination: 0,
+                source: Sse3Source::Register(1),
+                immediate: 1,
+            },
+        );
     }
 
     #[test]
@@ -21934,10 +22119,24 @@ mod tests {
             &[0x66, 0x0f, 0x71, 0xd9, 1][..],
             &[0x66, 0x0f, 0x71, 0x51, 1][..],
             &[0x66, 0x0f, 0x71, 0xd1][..],
-            &[0xc5, 0xf9, 0x71, 0xd1, 1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
         }
+        // The VEX form (TURBO_AVX remaining forms): destination in vvvv,
+        // source the r/m register, count the imm8.
+        assert_eq!(
+            Memory::new(&[0xc5, 0xf9, 0x71, 0xd1, 1])
+                .decode()
+                .unwrap()
+                .operation,
+            Operation::VexShiftImm {
+                kind: VexShiftImmKind::Psrlw,
+                bits: 128,
+                destination: 0,
+                source: Sse3Source::Register(1),
+                immediate: 1,
+            },
+        );
     }
 
     #[test]
@@ -21983,10 +22182,24 @@ mod tests {
             &[0x0f, 0x71, 0xe1, 1][..],
             &[0x66, 0x0f, 0x71, 0x61, 1][..],
             &[0x66, 0x0f, 0x71, 0xe1][..],
-            &[0xc5, 0xf9, 0x71, 0xe1, 1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
         }
+        // The VEX form (TURBO_AVX remaining forms): destination in vvvv,
+        // source the r/m register, count the imm8.
+        assert_eq!(
+            Memory::new(&[0xc5, 0xf9, 0x71, 0xe1, 1])
+                .decode()
+                .unwrap()
+                .operation,
+            Operation::VexShiftImm {
+                kind: VexShiftImmKind::Psraw,
+                bits: 128,
+                destination: 0,
+                source: Sse3Source::Register(1),
+                immediate: 1,
+            },
+        );
     }
 
     #[test]

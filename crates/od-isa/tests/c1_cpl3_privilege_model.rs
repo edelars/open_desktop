@@ -152,6 +152,8 @@ fn sdm_class(bytes: &[u8]) -> Model {
             (_, true, Some(0xf8)) => Model::Privileged,
             // Vol. 2B "RDTSCP" (0F 01 F9): CR4.TSD.
             (_, true, Some(0xf9)) => Model::Tsd,
+            // Vol. 2B "XSETBV" (0F 01 D1): CPL must be 0 (writes XCR0).
+            (_, true, Some(0xd1)) => Model::Privileged,
             // SGDT, SIDT, SMSW (UMIP).
             (Some(0 | 1 | 4), false, _) | (Some(4), true, _) => Model::Umip,
             // LGDT, LIDT, LMSW, INVLPG (Table 2-3).

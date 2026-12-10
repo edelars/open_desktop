@@ -101,6 +101,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::ReadCr4Into(..)
         | Operation::WriteCr4From(..)
         | Operation::WriteCr3From(..)
+        | Operation::Xsetbv
         | Operation::Invlpg => Cpl3Class::Privileged,
         // Vol. 2B "RDTSC": #GP(0) if CR4.TSD = 1 and CPL > 0.
         Operation::Rdtsc => Cpl3Class::Cr4Gated(Cr4Gate::Tsd),
@@ -592,6 +593,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexCross { .. }
+        | Operation::VexShiftImm { .. }
         | Operation::SseCvtFromInt { .. }
         | Operation::SseCvtToInt { .. }
         | Operation::Sse41Fp { .. }

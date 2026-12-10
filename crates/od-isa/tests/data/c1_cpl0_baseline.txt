@@ -3,7 +3,7 @@
 # has on-demand mapping ON (part of the frozen `machine()`). Variants: CPL0 x IOPL {0, 3} x CR4 {0x6f8, 0x6f8 & !DE}.
 # Line: group (map opcode [prefix set]) | encodings | FNV-1a 64 fold of the outcome digests; the encodings of
 # INTENTIONAL_ENCODINGS (c1_cpl0_baseline.rs) are excluded from both and counted in `# intentional`.
-# encodings 157961
+# encodings 157962
 # intentional 3493
 0F 00 [47]|28|ca9d18dd80c8ee24
 0F 00 [48]|18|8149881fb1c476db
@@ -20,7 +20,7 @@
 0F 01 [66 48]|4|19c9eea0066d6f45
 0F 01 [66]|4|62284ed4df73b5fc
 0F 01 [67]|4|62284ed4df73b5fc
-0F 01 []|22|4d0487855e633a5d
+0F 01 []|23|e134c4bfabe6c9c6
 0F 09 []|1|a66e1e3a553502f4
 0F 0D [47]|4|9a392787afe3a025
 0F 0D [48]|4|9a392787afe3a025
