@@ -253,6 +253,21 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 | Operation::Extend { .. }
                 | Operation::Imul { .. }
         )
+        // The dedicated segmented locked/RMW variants: their templates add the stamped base
+        // (`segmented_address`, or `alu` for the OR forms). (`LockSubDwordImm8`'s exemption
+        // is belt-and-braces: the decoder refuses segment prefixes for the LOCK group.)
+        && !matches!(
+            insn.operation,
+            Operation::CmpxchgFsMem { .. }
+                | Operation::CmpxchgGsMem { .. }
+                | Operation::XaddFsMem { .. }
+                | Operation::XaddGsMem { .. }
+                | Operation::OrFsMem { .. }
+                | Operation::OrGsMem { .. }
+                | Operation::PushFsMem { .. }
+                | Operation::PushGsMem { .. }
+                | Operation::LockSubDwordImm8 { .. }
+        )
         && matches!(insn.prefixes.segment, Some(0x64 | 0x65))
         && matches!(
             insn.operation.memory_segment(),
@@ -757,6 +772,12 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         {
             p(Role::Straight, 0, F_ALL, true)
         }
+        // OR m, r with the FS/GS base (no LOCK; one read, one write through `alu` non-atomic).
+        Operation::OrGsMem { destination, .. } | Operation::OrFsMem { destination, .. }
+            if insn.prefixes.group1.is_none() && mem_ok_seg(&destination) =>
+        {
+            p(Role::Straight, 0, F_ALL & !F_AF, true)
+        }
         Operation::LogicGsMemImm { dst, .. } | Operation::LogicFsMemImm { dst, .. }
             if insn.prefixes.group1.is_none() && mem_ok_seg(&dst) =>
         {
@@ -799,8 +820,11 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         {
             p(Role::Straight, F_CF, F_ALL & !F_CF, true)
         }
-        // `LockSubDwordImm8` (executed by the general CPL0 step since S7-32 W2) is not admitted:
-        // the engine leaves it to the general step.
+        // `LockSubDwordImm8` (`F0 [REX] 83 /5 ib` at dword width; the other selectors of the
+        // same group decode as `LockedRmw` below) through `alu` with the locked walk.
+        Operation::LockSubDwordImm8 { destination, .. } if mem_ok_seg(&destination) => {
+            p(Role::Straight, 0, F_ALL, true)
+        }
         Operation::LockAddMem { destination, .. }
         | Operation::LockSubMem { destination, .. }
         | Operation::LockAddMemReg { destination, .. }
@@ -828,18 +852,16 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             p(Role::Straight, 0, F_CF, true)
         }
         // S7-32 J1b: the locked read-modify-write forms of the general decoder at every width
-        // (the general step admits every lockable kind in the set at CPL0 and CPL3); 8/16-bit
-        // ADC/SBB have no emitter (as the plain forms).
+        // (the general step admits every lockable kind in the set at CPL0 and CPL3); the `alu`
+        // locked walk computes narrow ADC/SBB like the plain forms.
         Operation::LockedRmw { op, destination }
             if op.is_lockable()
                 && mem_ok(&destination)
                 && !matches!(insn.prefixes.segment, Some(0x64 | 0x65)) =>
         {
             use od_isa::long_decode::LockedRmwOp;
-            let narrow = matches!(destination.size, OperandSize::Byte | OperandSize::Word);
             match op {
                 LockedRmwOp::Arithmetic { kind, .. } => match kind {
-                    ArithmeticKind::Adc | ArithmeticKind::Sbb if narrow => None,
                     ArithmeticKind::Adc | ArithmeticKind::Sbb => {
                         p(Role::Straight, F_CF, F_ALL, true)
                     }
@@ -1039,6 +1061,12 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         {
             p(Role::Straight, 0, 0, true)
         }
+        // PUSH m64 with the FS/GS base (`65 FF /6` and its FS twin).
+        Operation::PushGsMem { source } | Operation::PushFsMem { source }
+            if source.size == OperandSize::Qword && mem_ok_seg(&source) =>
+        {
+            p(Role::Straight, 0, 0, true)
+        }
         Operation::SignExtendAccumulator { .. }
             if matches!(size, OperandSize::Dword | OperandSize::Qword)
                 && insn.prefixes.segment.is_none()
@@ -1108,6 +1136,17 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         } if sreg <= 5 && mem.size == OperandSize::Word && mem_ok(&mem) => {
             p(Role::Straight, 0, 0, true)
         }
+        // CMPXCHG with the FS/GS base (no LOCK; `cmpxchg_mem` through `segmented_address`).
+        Operation::CmpxchgFsMem {
+            destination,
+            source,
+        }
+        | Operation::CmpxchgGsMem {
+            destination,
+            source,
+        } if mem_ok_seg(&destination) && source.size() == destination.size => {
+            p(Role::Straight, 0, F_ALL, true)
+        }
         Operation::LockCmpxchgMem {
             destination,
             source,
@@ -1120,6 +1159,18 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             && source.size() == destination.size
             && !matches!(insn.prefixes.segment, Some(0x64 | 0x65)) =>
         {
+            p(Role::Straight, 0, F_ALL, true)
+        }
+        // XADD with the FS/GS base (no LOCK; `xadd_mem` through `segmented_address`).
+        // The decoder refuses the qword forms of these variants; whatever it gives is admitted.
+        Operation::XaddFsMem {
+            destination,
+            source,
+        }
+        | Operation::XaddGsMem {
+            destination,
+            source,
+        } if mem_ok_seg(&destination) && source.size() == destination.size => {
             p(Role::Straight, 0, F_ALL, true)
         }
         Operation::LockXaddMem {
@@ -12395,6 +12446,35 @@ impl<'e> Ctx<'e> {
                 )
             }
 
+            Operation::OrGsMem {
+                destination,
+                source,
+            } => self.alu(
+                AluKind::Logic(LogicKind::Or),
+                Operand::Memory(destination),
+                Operand::Register(source),
+                destination.size,
+                true,
+                false,
+                live_after,
+            ),
+            Operation::OrFsMem {
+                destination,
+                source,
+            } => {
+                let mut destination = destination;
+                destination.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.alu(
+                    AluKind::Logic(LogicKind::Or),
+                    Operand::Memory(destination),
+                    Operand::Register(source),
+                    destination.size,
+                    true,
+                    false,
+                    live_after,
+                )
+            }
+
             Operation::TestGsMemByte { src, immediate } => self.alu(
                 AluKind::Logic(LogicKind::Test),
                 Operand::Memory(src),
@@ -12551,6 +12631,19 @@ impl<'e> Ctx<'e> {
                 true,
                 live_after,
             ),
+            Operation::LockSubDwordImm8 {
+                destination,
+                immediate,
+            } => self.alu(
+                AluKind::Arith(ArithmeticKind::Sub),
+                Operand::Memory(destination),
+                Operand::Immediate(immediate),
+                destination.size,
+                false,
+                true,
+                live_after,
+            ),
+
             Operation::LockAddMemReg {
                 destination,
                 source,
@@ -12898,7 +12991,27 @@ impl<'e> Ctx<'e> {
                 true
             }
             Operation::PushMemory { source } => {
-                self.address(&source, false);
+                self.segmented_address(&source, source.segment);
+                self.load_mem(8, T0, &[]);
+                self.addr_below_rsp(8);
+                self.store_mem(8, T0, &[]);
+                self.store_gpr64(ADDR, Register::Rsp);
+                true
+            }
+            Operation::PushGsMem { source } => {
+                let mut source = source;
+                source.segment = od_isa::long_decode::MemorySegment::Gs;
+                self.segmented_address(&source, source.segment);
+                self.load_mem(8, T0, &[]);
+                self.addr_below_rsp(8);
+                self.store_mem(8, T0, &[]);
+                self.store_gpr64(ADDR, Register::Rsp);
+                true
+            }
+            Operation::PushFsMem { source } => {
+                let mut source = source;
+                source.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.segmented_address(&source, source.segment);
                 self.load_mem(8, T0, &[]);
                 self.addr_below_rsp(8);
                 self.store_mem(8, T0, &[]);
@@ -13137,6 +13250,24 @@ impl<'e> Ctx<'e> {
                 destination,
                 source,
             } => self.cmpxchg_mem(destination, source),
+            // The dedicated variants arrive Flat-stamped (the segment lives in the variant):
+            // stamp the copy so `cmpxchg_mem` adds the base.
+            Operation::CmpxchgFsMem {
+                destination,
+                source,
+            } => {
+                let mut destination = destination;
+                destination.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.cmpxchg_mem(destination, source)
+            }
+            Operation::CmpxchgGsMem {
+                destination,
+                source,
+            } => {
+                let mut destination = destination;
+                destination.segment = od_isa::long_decode::MemorySegment::Gs;
+                self.cmpxchg_mem(destination, source)
+            }
             Operation::LockXaddMem {
                 destination,
                 source,
@@ -13149,6 +13280,22 @@ impl<'e> Ctx<'e> {
                 destination,
                 source,
             } => self.xadd_mem(destination, source),
+            Operation::XaddFsMem {
+                destination,
+                source,
+            } => {
+                let mut destination = destination;
+                destination.segment = od_isa::long_decode::MemorySegment::Fs;
+                self.xadd_mem(destination, source)
+            }
+            Operation::XaddGsMem {
+                destination,
+                source,
+            } => {
+                let mut destination = destination;
+                destination.segment = od_isa::long_decode::MemorySegment::Gs;
+                self.xadd_mem(destination, source)
+            }
             Operation::IncDecGsMem { destination, kind } => {
                 let live = live_after & (F_ALL & !F_CF) != 0;
                 let bytes = size_bytes(destination.size);
@@ -13209,7 +13356,7 @@ impl<'e> Ctx<'e> {
         let bytes = size_bytes(destination.size);
         let start = self.asm.label();
         self.asm.bind(start);
-        self.address(&destination, false);
+        self.segmented_address(&destination, destination.segment);
         self.rmw_check(bytes, start);
         // x9 = expected (accumulator), x10 = replacement (both zero-extended from the width, so
         // that a 32-bit compare of narrow values is their equality).
@@ -13273,7 +13420,7 @@ impl<'e> Ctx<'e> {
         let bytes = size_bytes(destination.size);
         let start = self.asm.label();
         self.asm.bind(start);
-        self.address(&destination, false);
+        self.segmented_address(&destination, destination.segment);
         self.rmw_check(bytes, start);
         self.load_reg(T1, source);
         #[cfg(not(feature = "turbo-nonatomic-lock"))]
@@ -13336,8 +13483,7 @@ impl<'e> Ctx<'e> {
 
     /// S7-32 J1b: the locked read-modify-write forms of the general decoder (`LockedRmw`, any
     /// width): ADD/ADC/SUB/SBB/INC/DEC/NEG and AND/OR/XOR/NOT through [`Self::alu`] with the
-    /// locked walk, XADD, CMPXCHG, XCHG and BTS/BTR/BTC. The plan admits the forms the emitters
-    /// have (no 8/16-bit ADC/SBB). Atomicity: one vCPU runs turbo (see [`Self::rmw_check`];
+    /// locked walk, XADD, CMPXCHG, XCHG and BTS/BTR/BTC. Atomicity: one vCPU runs turbo (see [`Self::rmw_check`];
     /// contract 4.7).
     fn locked_rmw(
         &mut self,

@@ -4236,8 +4236,8 @@ fn fs(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
-/// The LOCK forms `jit::plan` admits (all but `LOCK SUB m32, imm8`, a form the general CPL0 step
-/// refuses, see `lock_sub_dword_imm8_is_refused_by_the_general_step`).
+/// The LOCK forms `jit::plan` admits (`LOCK SUB m32, imm8` is variant 10, exercised by its own
+/// template below).
 fn lock(asm: &mut Asm, rng: &mut Rng, v: u64) {
     lock_any(asm, rng, if v >= 10 { v + 1 } else { v });
 }
@@ -6118,10 +6118,10 @@ fn lock_bit(asm: &mut Asm, rng: &mut Rng, v: u64) {
 /// (variant % 4; the bit forms have no 8-bit form and use 16 bits there).
 const LOCKED_RMW_OPS: u64 = 28;
 
-/// S7-32 J1b: 8- and 16-bit LOCK ADC/SBB stay on the general path (no emitter).
-fn locked_rmw_jit(v: u64) -> bool {
-    let op = v / 4;
-    !(matches!(op, 2 | 3 | 9 | 10) && v % 4 < 2)
+/// S7-32 J1b: every locked-RMW variant is admitted, including 8- and 16-bit ADC/SBB (the
+/// `alu` locked walk computes them like the plain forms).
+fn locked_rmw_jit(_v: u64) -> bool {
+    true
 }
 
 /// S7-32 J1b: the locked read-modify-write forms (the general decoder's `LockedRmw` and the profile
@@ -6434,7 +6434,7 @@ const TEMPLATES: &[Template] = &[
     Template {
         name: "lock_sub_dword_imm8",
         variants: 1,
-        jit: no,
+        jit: yes,
         emit: lock_sub_dword_imm8,
     },
     Template {
@@ -6765,7 +6765,7 @@ const TEMPLATES: &[Template] = &[
 /// Templates kept out of the random sequences: known differences (each has an ignored test of its
 /// own, none at present) and forms the general CPL0 step refuses (both runs stop there, so in the
 /// middle of a sequence they would cut it short).
-const KNOWN_MISMATCHES: &[&str] = &["lock_sub_dword_imm8"];
+const KNOWN_MISMATCHES: &[&str] = &[];
 
 fn template(name: &str) -> &'static Template {
     TEMPLATES
@@ -7749,6 +7749,82 @@ fn segmented_generic_forms_match_the_general_step() {
     for outcome in [&relaxed, &tso] {
         assert!(
             outcome.stats.general_steps <= 1,
+            "general steps: {:?}",
+            outcome.stats
+        );
+    }
+}
+
+/// Locked narrow ADC/SBB (`LockedRmw`) and the imm8 locked SUB (`LockSubDwordImm8`), plus the
+/// segmented CMPXCHG/XADD/OR/PUSH forms retire in generated code (both cmpxchg branches).
+#[test]
+fn locked_and_segmented_rmw_forms_match_the_general_step() {
+    let forms: [&[u8]; 11] = [
+        &[0xF0, 0x10, 0x03],       // lock adc byte [rbx], al
+        &[0xF0, 0x66, 0x19, 0x03], // lock sbb word [rbx], ax
+        &[0xF0, 0x83, 0x2B, 0x05], // lock sub dword [rbx], 5 (LockSubDwordImm8)
+        &[0x65, 0x0F, 0xB1, 0x0B], // cmpxchg gs:[rbx], ecx
+        &[0x65, 0x0F, 0xC1, 0x03], // xadd gs:[rbx], eax
+        &[0x64, 0x66, 0x09, 0x03], // or word fs:[rbx], ax
+        &[0x65, 0xFF, 0x33],       // push gs:[rbx]
+        &[0x64, 0x0F, 0xB1, 0x0B], // cmpxchg fs:[rbx], ecx
+        &[0x64, 0x0F, 0xC1, 0x03], // xadd fs:[rbx], eax
+        &[0x65, 0x66, 0x09, 0x03], // or word gs:[rbx], ax
+        &[0x64, 0xFF, 0x33],       // push fs:[rbx]
+    ];
+    for bytes in forms {
+        let instructions = decode_all(CODE, bytes).expect("the rmw form decodes");
+        assert!(
+            super::jit::admitted(&instructions[0], super::CodeMode::Supervisor),
+            "{bytes:x?} admitted"
+        );
+    }
+    let mut program = vec![0x48, 0xBB];
+    program.extend_from_slice(&DATA.to_le_bytes());
+    program.extend_from_slice(&[0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+    program.extend_from_slice(&[0x48, 0x89, 0x03]); // mov [rbx], rax
+    program.extend_from_slice(&[0xB0, 0x10]); // mov al, 0x10
+    program.extend_from_slice(&[0xF5]); // stc
+    program.extend_from_slice(forms[0]);
+    program.extend_from_slice(forms[2]);
+    program.extend_from_slice(&[0x66, 0xB8, 0x11, 0x11]); // mov ax, 0x1111
+    program.extend_from_slice(&[0xF5]); // stc
+    program.extend_from_slice(forms[1]);
+    program.extend_from_slice(&[0x48, 0x31, 0xDB]); // xor ebx, ebx (gs/fs base = DATA)
+    program.extend_from_slice(&[0x65, 0x8B, 0x03]); // mov eax, gs:[rbx]
+    program.extend_from_slice(&[0xB9, 0xEF, 0xBE, 0xAD, 0xDE]); // mov ecx, 0xDEADBEEF
+    program.extend_from_slice(forms[3]); // cmpxchg not-equal branch
+    program.extend_from_slice(&[0x65, 0x8B, 0x03]); // mov eax, gs:[rbx] (reloaded)
+    program.extend_from_slice(forms[3]); // cmpxchg equal branch
+    program.extend_from_slice(&[0x64, 0x8B, 0x03]); // mov eax, fs:[rbx]
+    program.extend_from_slice(forms[7]); // cmpxchg fs, equal branch
+    program.extend_from_slice(&[0xB8, 0x07, 0, 0, 0]); // mov eax, 7
+    program.extend_from_slice(forms[4]);
+    program.extend_from_slice(forms[8]); // xadd fs
+    program.extend_from_slice(&[0x66, 0xB8, 0x0F, 0x0F]); // mov ax, 0x0F0F
+    program.extend_from_slice(forms[5]);
+    program.extend_from_slice(forms[9]); // or gs
+    program.extend_from_slice(forms[10]); // push fs:[rbx]
+    program.extend_from_slice(&[0x58]); // pop rax
+    program.extend_from_slice(&[0x65, 0x89, 0x43, 0x20]); // mov gs:[rbx+32], eax
+    program.extend_from_slice(forms[6]); // push gs:[rbx]
+    program.extend_from_slice(&[0x58]); // pop rax
+    program.push(0xF4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        randomize(machine, &mut Rng::new(0x10c3));
+        // Distinct bases: an Fs/Gs swap in a restamp reads a different page on each path.
+        machine.state.gs_base = DATA;
+        machine.state.fs_base = DATA + 0x1000;
+    };
+    let (relaxed, tso) = Case::new("locked and segmented rmw forms", 0x10c3, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        // The two `stc` and the final `hlt` have no template; every form above retires in
+        // generated code, so a stepped form would exceed this bound.
+        assert!(
+            outcome.stats.general_steps <= 3,
             "general steps: {:?}",
             outcome.stats
         );
@@ -12142,12 +12218,12 @@ fn cmpxchg_with_an_unequal_accumulator_loads_the_old_memory_value() {
     check_templates(&["cmpxchg_unequal"], 4);
 }
 
-/// `LOCK SUB m32, imm8` (`F0 83 /5 ib` without REX.W, the decoder's `LockSubDwordImm8`): since the
-/// S7-32 ISA batch W2 the general CPL0 step executes it (before, it stopped there as
-/// `Unsupported { opcode: 0x83 }`); `jit::plan` does not admit it, so the turbo run leaves it to the
-/// general step and both runs end alike. (Found by these tests: the engine once executed it.)
+/// `LOCK SUB m32, imm8` (`F0 83 /5 ib` without REX.W, the decoder's `LockSubDwordImm8`): the
+/// general CPL0 step executes it since the S7-32 ISA batch W2 (before, it stopped there as
+/// `Unsupported { opcode: 0x83 }`), and `jit::plan` admits it through `alu` with the locked
+/// walk. (Found by these tests: the engine once executed it without the general step's form.)
 #[test]
-fn lock_sub_dword_imm8_runs_through_the_general_step() {
+fn lock_sub_dword_imm8_matches_the_general_step() {
     // lock sub dword [rbx + 0x40], 5; hlt
     let program = [0xF0, 0x83, 0x6B, 0x40, 0x05, 0xF4];
     scenario("lock sub m32, imm8", &program, &|_| {});
