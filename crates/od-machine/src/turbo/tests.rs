@@ -4130,6 +4130,48 @@ fn repne_scas(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// REP LODS at width `SIZES[v % 4]`, with or without `67` (`v / 4 % 2`), DF 0 or 1 (`v / 8 % 2`,
+/// restored after), over 0, a few or more than `REP_ITERATION_WORK_LIMIT` elements of the data
+/// pages (`v / 16 % 3`); the accumulator starts from a random value so the width's preserve /
+/// zero-extend semantics are observable.
+fn rep_lods(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let size = SIZES[(v % 4) as usize];
+    let address32 = v / 4 % 2 == 1;
+    let std = v / 8 % 2 == 1;
+    let elements = match v / 16 % 3 {
+        0 => 0,
+        1 => 1 + rng.below(60),
+        _ => REP_ITERATION_WORK_LIMIT + 1 + rng.below(60),
+    };
+    let align = !(u64::from(size) - 1);
+    let start = if std {
+        (DATA + 0x7ff8 - rng.below(0x100)) & align
+    } else {
+        (DATA + 0x800 + rng.below(0x100)) & align
+    };
+    asm.mov_imm(RSI, start);
+    asm.mov_imm(RCX, elements);
+    asm.mov_imm(RAX, rng.next());
+    if std {
+        asm.raw(&[0xFD]);
+    }
+    let mut encoding = vec![0xF3];
+    if address32 {
+        encoding.push(0x67);
+    }
+    if size == 2 {
+        encoding.push(0x66);
+    }
+    if size == 8 {
+        encoding.push(0x48);
+    }
+    encoding.push(wide(0xAC, size));
+    asm.raw(&encoding);
+    if std {
+        asm.raw(&[0xFC]);
+    }
+}
+
 /// S7-32 slice S: LOOPNE/LOOPE/LOOP/JRCXZ (`E0 + v % 4`), with or without `67` (`v / 4 % 2`). The
 /// loops run a two-instruction body the turbo compiles (`add rax, 1; xor rdx, rax`) for a count of
 /// 1 or 2..9 (`v / 8 % 2`); JRCXZ jumps over two NOPs with a count of 0 or not with a nonzero one.
@@ -6485,13 +6527,19 @@ const TEMPLATES: &[Template] = &[
         jit: yes,
         emit: pcmpistri,
     },
-    // S7-32 slice S: REPNE SCAS and the LOOP family run on the general step (turbo compiles
-    // neither): the block ends before them and goes on after them.
+    // S7-32 slice S: REPNE SCAS now commits through `scas_helper` (forward only; the DF = 1
+    // variants stay on the general step, listed slow by their test).
     Template {
         name: "repne_scas",
         variants: 48,
-        jit: no,
+        jit: yes,
         emit: repne_scas,
+    },
+    Template {
+        name: "rep_lods",
+        variants: 48,
+        jit: yes,
+        emit: rep_lods,
     },
     Template {
         name: "loop_family",
@@ -7133,15 +7181,164 @@ pub(super) fn check_templates_user_at(
 /// that is MOVSB, MOVSD, STOSB, STOSD and STOSQ); `cpl3_template_exclusions_are_the_forms_with_cpl0_rules`
 /// pins the set of operations.
 const CPL3_EXCLUDED: &[&str] = &[
-    "misc 7", "misc 8", "misc 9", "misc 10", "rdtsc 0", "rep 0", "rep 1", "rep 4", "rep 5",
-    "rep 7", "rep 8", "rep 9", "rep 12", "rep 13", "rep 15", "rep 16", "rep 17", "rep 20",
-    "rep 21", "rep 23", "rep 24", "rep 25", "rep 28", "rep 29", "rep 31", "rep 32", "rep 33",
-    "rep 36", "rep 37", "rep 39", "rep 40", "rep 41", "rep 44", "rep 45", "rep 47",
+    "misc 7",
+    "misc 8",
+    "misc 9",
+    "misc 10",
+    "rdtsc 0",
+    "rep 0",
+    "rep 1",
+    "rep 4",
+    "rep 5",
+    "rep 7",
+    "rep 8",
+    "rep 9",
+    "rep 12",
+    "rep 13",
+    "rep 15",
+    "rep 16",
+    "rep 17",
+    "rep 20",
+    "rep 21",
+    "rep 23",
+    "rep 24",
+    "rep 25",
+    "rep 28",
+    "rep 29",
+    "rep 31",
+    "rep 32",
+    "rep 33",
+    "rep 36",
+    "rep 37",
+    "rep 39",
+    "rep 40",
+    "rep 41",
+    "rep 44",
+    "rep 45",
+    "rep 47",
     // REG-PIN stage 5: REPE SCAS is a CPL0 template only (the `PF|ZF` entry gate of a path
     // without the control policy is the general step's).
-    "scas 0", "scas 1", "scas 2", "scas 3", "scas 4", "scas 5", "scas 6", "scas 7", "scas 8",
-    "scas 9", "scas 10", "scas 11", "scas 12", "scas 13", "scas 14", "scas 15", "scas 16",
-    "scas 17", "scas 18", "scas 19", "scas 20", "scas 21", "scas 22", "scas 23",
+    "scas 0",
+    "scas 1",
+    "scas 2",
+    "scas 3",
+    "scas 4",
+    "scas 5",
+    "scas 6",
+    "scas 7",
+    "scas 8",
+    "scas 9",
+    "scas 10",
+    "scas 11",
+    "scas 12",
+    "scas 13",
+    "scas 14",
+    "scas 15",
+    "scas 16",
+    "scas 17",
+    "scas 18",
+    "scas 19",
+    "scas 20",
+    "scas 21",
+    "scas 22",
+    "scas 23",
+    // REPNE SCAS and REP LODS templates are CPL0-only (the CPL3 budgeted REP path owns them).
+    "repne_scas 0",
+    "repne_scas 1",
+    "repne_scas 2",
+    "repne_scas 3",
+    "repne_scas 4",
+    "repne_scas 5",
+    "repne_scas 6",
+    "repne_scas 7",
+    "repne_scas 8",
+    "repne_scas 9",
+    "repne_scas 10",
+    "repne_scas 11",
+    "repne_scas 12",
+    "repne_scas 13",
+    "repne_scas 14",
+    "repne_scas 15",
+    "repne_scas 16",
+    "repne_scas 17",
+    "repne_scas 18",
+    "repne_scas 19",
+    "repne_scas 20",
+    "repne_scas 21",
+    "repne_scas 22",
+    "repne_scas 23",
+    "repne_scas 24",
+    "repne_scas 25",
+    "repne_scas 26",
+    "repne_scas 27",
+    "repne_scas 28",
+    "repne_scas 29",
+    "repne_scas 30",
+    "repne_scas 31",
+    "repne_scas 32",
+    "repne_scas 33",
+    "repne_scas 34",
+    "repne_scas 35",
+    "repne_scas 36",
+    "repne_scas 37",
+    "repne_scas 38",
+    "repne_scas 39",
+    "repne_scas 40",
+    "repne_scas 41",
+    "repne_scas 42",
+    "repne_scas 43",
+    "repne_scas 44",
+    "repne_scas 45",
+    "repne_scas 46",
+    "repne_scas 47",
+    "rep_lods 0",
+    "rep_lods 1",
+    "rep_lods 2",
+    "rep_lods 3",
+    "rep_lods 4",
+    "rep_lods 5",
+    "rep_lods 6",
+    "rep_lods 7",
+    "rep_lods 8",
+    "rep_lods 9",
+    "rep_lods 10",
+    "rep_lods 11",
+    "rep_lods 12",
+    "rep_lods 13",
+    "rep_lods 14",
+    "rep_lods 15",
+    "rep_lods 16",
+    "rep_lods 17",
+    "rep_lods 18",
+    "rep_lods 19",
+    "rep_lods 20",
+    "rep_lods 21",
+    "rep_lods 22",
+    "rep_lods 23",
+    "rep_lods 24",
+    "rep_lods 25",
+    "rep_lods 26",
+    "rep_lods 27",
+    "rep_lods 28",
+    "rep_lods 29",
+    "rep_lods 30",
+    "rep_lods 31",
+    "rep_lods 32",
+    "rep_lods 33",
+    "rep_lods 34",
+    "rep_lods 35",
+    "rep_lods 36",
+    "rep_lods 37",
+    "rep_lods 38",
+    "rep_lods 39",
+    "rep_lods 40",
+    "rep_lods 41",
+    "rep_lods 42",
+    "rep_lods 43",
+    "rep_lods 44",
+    "rep_lods 45",
+    "rep_lods 46",
+    "rep_lods 47",
 ];
 
 fn check_templates_at(names: &[&str], seeds: u64, slow: &[&str], user: bool) {
@@ -8568,11 +8765,32 @@ fn pcmpistri(asm: &mut Asm, rng: &mut Rng, v: u64) {
     asm.raw(&bytes);
 }
 
-/// S7-32 slice S: REPNE SCAS (general step: partial exits, DF = 1, `67`) inside generated code.
+/// REPNE SCAS (S7-32 slice S forms) through `scas_helper` in generated code: every width, 64-
+/// and 32-bit addresses, partial exits at the iteration limit; the DF = 1 variants
+/// (`v / 8 % 2 == 1`) stay on the general step.
 #[test]
 fn repne_scas_matches_the_general_step() {
-    check_templates(&["repne_scas"], 6);
+    let slow: Vec<String> = (0..48)
+        .filter(|v| v / 8 % 2 == 1)
+        .map(|v| format!("repne_scas {v}"))
+        .collect();
+    let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
+    check_templates_except(&["repne_scas"], 6, &slow);
     runs_to_the_final_hlt("repne_scas");
+}
+
+/// REP LODS through `rep_helper`'s LODS mode in generated code: every width, 64- and 32-bit
+/// addresses, partial exits at the iteration limit; the DF = 1 variants (`v / 8 % 2 == 1`) stay
+/// on the general step.
+#[test]
+fn rep_lods_matches_the_general_step() {
+    let slow: Vec<String> = (0..48)
+        .filter(|v| v / 8 % 2 == 1)
+        .map(|v| format!("rep_lods {v}"))
+        .collect();
+    let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
+    check_templates_except(&["rep_lods"], 6, &slow);
+    runs_to_the_final_hlt("rep_lods");
 }
 
 /// Every variant of `name` runs to its final HLT (the general step executes the form rather than
@@ -9624,6 +9842,125 @@ fn vpbroadcastq_synthetic_bench() {
     let (t_med, g_med) = (median(&mut turbo_ms), median(&mut general_ms));
     println!(
         "vpbroadcastq synthetic ({ITERS} iterations x 3 guest instr): turbo median {t_med:.1} ms {:?}, general median {g_med:.1} ms {:?}, ratio {:.2}x",
+        turbo_ms,
+        general_ms,
+        g_med / t_med
+    );
+}
+
+/// REPNE SCAS + REP LODS synthetic measurement (ignored; run explicitly with
+/// `--ignored --nocapture`): a dense loop of short scans/loads (16 zero bytes:
+/// REPNE SCASB never matches 0xFF, REP LODSB loads them) under Turbo vs the
+/// general step, alternating rounds after a warmup, medians reported. Same
+/// methodology and caveat as `vex256_synthetic_bench`: preliminary on this
+/// host (no passwordless sudo, so `nice -5` is unavailable).
+#[test]
+#[ignore = "synthetic benchmark: run explicitly with --ignored --nocapture"]
+fn rep_strings_synthetic_bench() {
+    use std::time::Instant;
+    const ITERS: u64 = 50_000;
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RBX, DATA);
+    asm.mov_imm(R8, ITERS);
+    let loop_start = asm.bytes.len();
+    asm.raw(&[0x48, 0x8d, 0x3b]); // lea rdi, [rbx]
+    asm.raw(&[0xb9, 16, 0, 0, 0]); // mov ecx, 16
+    asm.raw(&[0xb0, 0xff]); // mov al, 0xff
+    asm.raw(&[0xf2, 0xae]); // repne scasb (no match in the zeroed buffer)
+    asm.raw(&[0x48, 0x8d, 0x33]); // lea rsi, [rbx]
+    asm.raw(&[0xb9, 16, 0, 0, 0]); // mov ecx, 16
+    asm.raw(&[0xf3, 0xac]); // rep lodsb
+    asm.raw(&[0x49, 0xff, 0xc8]); // dec r8
+    let disp = loop_start as i32 - (asm.bytes.len() as i32 + 2);
+    asm.raw(&[0x75, disp as i8 as u8]); // jnz loop
+    asm.hlt();
+    let program = asm.bytes.clone();
+    let budget = ITERS * 9 + 10;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        put(&machine.bus, DATA, &[0u8; 64]);
+    };
+    let run_turbo_round = |machine: &mut Machine, engine: &mut Engine| {
+        let started = Instant::now();
+        let report = run_turbo(machine, engine.get(), budget);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            report.exit,
+            PagedCpl0SetExit::Run(RunExit::Halted),
+            "{report:?}"
+        );
+        (elapsed, engine.get().stats.general_steps)
+    };
+    let run_general_round = |machine: &mut Machine| {
+        let started = Instant::now();
+        let report = run_reference(machine, budget);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            report.exit,
+            PagedCpl0SetExit::Run(RunExit::Halted),
+            "{report:?}"
+        );
+        elapsed
+    };
+    let check_final = |machine: &Machine| {
+        assert_eq!(machine.state.gpr[Register::Rax as usize] & 0xff, 0);
+        assert_eq!(machine.state.gpr[Register::Rcx as usize], 0);
+        assert_eq!(machine.state.gpr[Register::Rsi as usize], DATA + 16);
+        assert_eq!(machine.state.gpr[Register::Rdi as usize], DATA + 16);
+        assert_eq!(machine.state.gpr[Register::R8 as usize], 0);
+    };
+    // Warmup (untimed): compile/translate once on each path.
+    {
+        let mut m = Machine::new(0xB20);
+        prepare(&mut m);
+        let mut e = Engine::take_order(&m, super::MemoryOrder::Relaxed);
+        let (_, general_steps) = run_turbo_round(&mut m, &mut e);
+        assert!(
+            general_steps <= 2,
+            "warmup turbo general_steps {general_steps}"
+        );
+        check_final(&m);
+        let mut m = Machine::new(0xB20);
+        prepare(&mut m);
+        run_general_round(&mut m);
+        check_final(&m);
+    }
+    let mut turbo_ms: Vec<f64> = Vec::new();
+    let mut general_ms: Vec<f64> = Vec::new();
+    for round in 0..5u32 {
+        // Alternate the order to cancel drift (S3 methodology).
+        let turbo_first = round % 2 == 0;
+        let do_turbo = |turbo_ms: &mut Vec<f64>| {
+            let mut m = Machine::new(0xB20);
+            prepare(&mut m);
+            let mut e = Engine::take_order(&m, super::MemoryOrder::Relaxed);
+            let (elapsed, general_steps) = run_turbo_round(&mut m, &mut e);
+            assert!(general_steps <= 2, "turbo general_steps {general_steps}");
+            check_final(&m);
+            turbo_ms.push(elapsed.as_secs_f64() * 1e3);
+        };
+        let do_general = |general_ms: &mut Vec<f64>| {
+            let mut m = Machine::new(0xB20);
+            prepare(&mut m);
+            let elapsed = run_general_round(&mut m);
+            check_final(&m);
+            general_ms.push(elapsed.as_secs_f64() * 1e3);
+        };
+        if turbo_first {
+            do_turbo(&mut turbo_ms);
+            do_general(&mut general_ms);
+        } else {
+            do_general(&mut general_ms);
+            do_turbo(&mut turbo_ms);
+        }
+    }
+    let median = |values: &mut Vec<f64>| {
+        values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        values[values.len() / 2]
+    };
+    let (t_med, g_med) = (median(&mut turbo_ms), median(&mut general_ms));
+    println!(
+        "rep strings synthetic ({ITERS} iterations x 9 guest instr): turbo median {t_med:.1} ms {:?}, general median {g_med:.1} ms {:?}, ratio {:.2}x",
         turbo_ms,
         general_ms,
         g_med / t_med

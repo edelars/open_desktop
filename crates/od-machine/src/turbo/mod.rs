@@ -1380,7 +1380,7 @@ pub struct TurboStats {
     pub rom_reads: u64,
     /// S7-32: REPE CMPS executions of generated code (`cmps_helper`).
     pub cmps_calls: u64,
-    /// REG-PIN stage 5: REPE SCAS executions of generated code (`scas_helper`).
+    /// REG-PIN stage 5: REPE/REPNE SCAS executions of generated code (`scas_helper`).
     pub scas_calls: u64,
     /// ADR-0023 slice C5b: the runs of a CPL3 code mode and the instructions they retired (in
     /// generated code; diagnostics of `--turbo-stats` only).
@@ -5526,6 +5526,11 @@ unsafe fn rep_run(
     length: u64,
     rip: u64,
 ) -> u64 {
+    // REP LODS (params bit 0x40) runs its own element loop after `scas_helper`.
+    if params & 0x40 != 0 {
+        // SAFETY: called only from generated code during `TurboEngine::run`.
+        return unsafe { rep_lods_run(ctx, state, params, length, rip) };
+    }
     // SAFETY: called only from generated code during `TurboEngine::run`.
     let ctx = unsafe { &mut *ctx };
     let env = unsafe { &mut *ctx.env };
@@ -5865,6 +5870,164 @@ unsafe fn rep_run(
     if changed { 4 } else { 0 }
 }
 
+/// REP LODS of generated code (forward only, `size` bytes per element, address size 32 when
+/// params bit 0x20 is set): the iterations of `od_isa::execute`'s `RepLods` arm — one read of flat
+/// `DS:[RSI]` per element into the accumulator's low width, RSI stepped, the count decremented;
+/// every completed element's accumulator/RSI/RCX progress is visible at the limit and at a stop
+/// between iterations, as the general path commits it. Element reads go through the fast walk as
+/// in `scas_helper`. Status: 1 nothing is written and the general step runs the instruction (stop
+/// byte at entry, DF = 1, or an element the fast walk does not take); 2 the work limit was reached
+/// (progress written, not retired); 0 retired (a zero count included, nothing read).
+unsafe fn rep_lods_run(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    params: u64,
+    length: u64,
+    rip: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    let env = unsafe { &mut *ctx.env };
+    let engine = unsafe { &mut *env.engine };
+    let state = unsafe { &mut *state };
+    if env
+        .native_stop
+        .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+    {
+        return 1;
+    }
+    engine.stats.rep_calls += 1;
+    const DF: u64 = 1 << 10;
+    if state.rflags & DF != 0 {
+        engine.refusal = Some(Refusal::Rep);
+        return 1;
+    }
+    use od_isa::Register;
+    let size = params & 0xf;
+    let address32 = params & 0x20 != 0;
+    let mut count = if address32 {
+        state.gpr[Register::Rcx as usize] as u32 as u64
+    } else {
+        state.gpr[Register::Rcx as usize]
+    };
+    if count == 0 {
+        state.rip = rip.wrapping_add(length);
+        return 0;
+    }
+    let mut rsi = state.gpr[Register::Rsi as usize];
+    let mut rax = state.gpr[Register::Rax as usize];
+    // The host page of the last element's page (linear page, host page, physical page).
+    let mut pages = [(u64::MAX, std::ptr::null::<u8>(), 0u64); 1];
+    let ram = env.ram;
+    let memory_order = engine.memory_order;
+    let host = |engine: &mut TurboEngine,
+                env: &mut RunEnv<'_>,
+                pages: &mut [(u64, *const u8, u64); 1],
+                address: u64,
+                size: u64| {
+        if (address & 0xfff) + size > 0x1000 {
+            return None;
+        }
+        if pages[0].0 != address >> 12 {
+            let walk = engine.stabilize_walk(env, address, WalkKind::Read)?;
+            if !apply_ad(&walk, false) {
+                return None;
+            }
+            pages[0] = (address >> 12, walk.host_page, walk.physical & !0xfff);
+        }
+        // SAFETY: inside the host page of the element's page (no crossing, checked above).
+        Some((
+            unsafe { pages[0].1.add((address & 0xfff) as usize) },
+            pages[0].2 + (address & 0xfff),
+        ))
+    };
+    let read = |(at, physical): (*const u8, u64)| -> u64 {
+        if memory_order == MemoryOrder::Tso {
+            load_ram_scalar(ram, physical, size)
+                .expect("REP LODS element remains in the prevalidated RAM page")
+        } else {
+            // SAFETY: `size` bytes inside one host RAM page.
+            unsafe {
+                match size {
+                    1 => u64::from(*at),
+                    2 => u64::from(at.cast::<u16>().read_unaligned()),
+                    4 => u64::from(at.cast::<u32>().read_unaligned()),
+                    _ => at.cast::<u64>().read_unaligned(),
+                }
+            }
+        }
+    };
+    let limit = od_isa::execute::REP_ITERATION_WORK_LIMIT;
+    let mut completed = 0;
+    let mut ordered = false;
+    loop {
+        if env
+            .native_stop
+            .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+        {
+            if completed == 0 {
+                return 1;
+            }
+            break;
+        }
+        // The address of the read: the 32-bit form of `67` ignores the upper half of RSI, as the
+        // general step's `access_address_48` does.
+        let address = if address32 {
+            u64::from(rsi as u32)
+        } else {
+            rsi
+        };
+        let Some(source) = host(engine, env, &mut pages, address, size) else {
+            if ordered && memory_order == MemoryOrder::Tso {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            }
+            engine.refusal = Some(Refusal::Rep);
+            // Nothing is written: the general step runs the instruction from the entry state
+            // and commits the same completed elements itself (as `scas_helper`).
+            return 1;
+        };
+        if !ordered && memory_order == MemoryOrder::Tso {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            ordered = true;
+        }
+        let value = read(source);
+        // The accumulator write of the general step (`RegisterView::low`): byte/word forms
+        // preserve the bits above the width, dword zero-extends, qword replaces.
+        rax = match size {
+            1 => (rax & !0xff) | value,
+            2 => (rax & !0xffff) | value,
+            _ => value,
+        };
+        // DF = 0 here (the reverse case went to the general step above): forward elements only.
+        rsi = if address32 {
+            u64::from((rsi as u32).wrapping_add(size as u32))
+        } else {
+            rsi.wrapping_add(size)
+        };
+        count -= 1;
+        completed += 1;
+        if count == 0 {
+            break;
+        }
+        if completed == limit {
+            break;
+        }
+    }
+    if ordered && memory_order == MemoryOrder::Tso {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    state.gpr[Register::Rax as usize] = rax;
+    state.gpr[Register::Rsi as usize] = rsi;
+    state.gpr[Register::Rcx as usize] = count;
+    if count != 0 {
+        // The work limit (or a stop between iterations): progress is committed, the
+        // instruction at this RIP runs again with the remaining count.
+        return 2;
+    }
+    state.rip = rip.wrapping_add(length);
+    0
+}
+
 /// S7-32: REPE CMPS of generated code (forward, 64-bit addresses, `size` bytes per element) as the
 /// general path runs it: per element the read at RSI, then the one at RDI, the compare, RSI/RDI
 /// forward, RCX down; up to the end of the count, the first unequal pair or
@@ -6014,13 +6177,14 @@ unsafe extern "C" fn cmps_helper(
     4
 }
 
-/// REG-PIN stage 5: REPE SCAS of generated code at `rip` (`length` bytes, element width `size`,
-/// address size 32 when `address32` is 1), the iterations of `od_isa::execute`'s
-/// `rep_scas_iterations`: one width-sized read of flat `ES:[RDI]` per element (`CMP` of AL/AX/EAX/RAX
-/// against it, `SetStatusFlags`), RDI stepped by DF and the count decremented; REPE ends when the
-/// count is 0 or ZF = 0. The flags of the last compare are computed in generated code from
-/// `ctx.cmp_a` (the accumulator) and `ctx.cmp_b` (the element read) after the call, as for REPE
-/// CMPS; with a zero count every flag keeps its value.
+/// REG-PIN stage 5: REPE/REPNE SCAS of generated code at `rip` (`length` bytes, element width
+/// `size`, address size 32 when `address32` is 1, REPE when `repeat_while_zf` is 1), the iterations
+/// of `od_isa::execute`'s `rep_scas_iterations`: one width-sized read of flat `ES:[RDI]` per element
+/// (`CMP` of AL/AX/EAX/RAX against it, `SetStatusFlags`), RDI stepped by DF and the count
+/// decremented; REPE ends when the count is 0 or ZF = 0, REPNE when the count is 0 or ZF = 1. The
+/// flags of the last compare are computed in generated code from `ctx.cmp_a` (the accumulator) and
+/// `ctx.cmp_b` (the element read) after the call, as for REPE CMPS; with a zero count every flag
+/// keeps its value.
 ///
 /// The element is read through the fast walk (`cmps_helper`): the host page of the element's page
 /// is taken once per page, the accessed bit is set by the walk, and in TSO mode the reads are the
@@ -6040,6 +6204,7 @@ unsafe extern "C" fn scas_helper(
     length: u64,
     rip: u64,
     address32: u64,
+    repeat_while_zf: u64,
 ) -> u64 {
     // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
     let ctx = unsafe { &mut *ctx };
@@ -6160,7 +6325,9 @@ unsafe extern "C" fn scas_helper(
         };
         count -= 1;
         completed += 1;
-        if count == 0 || accumulator != observed {
+        // REPE stops on unequal, REPNE on equal (ZF of the compare).
+        let equal = accumulator == observed;
+        if count == 0 || equal != (repeat_while_zf != 0) {
             break;
         }
         if completed == limit {
@@ -6174,7 +6341,8 @@ unsafe extern "C" fn scas_helper(
     state.gpr[Register::Rcx as usize] = count;
     ctx.cmp_a = accumulator;
     ctx.cmp_b = observed;
-    if count != 0 && accumulator == observed {
+    let equal = accumulator == observed;
+    if count != 0 && equal == (repeat_while_zf != 0) {
         // The limit: the registers moved, the instruction did not retire.
         return 2 | 4;
     }

@@ -795,6 +795,18 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         // before it (the general step counts the six as defined after it whatever the count: the
         // static effects of the decode).
         Operation::RepScas { .. } if repe_scas_admitted(insn) => p(Role::Straight, F_ALL, 0, true),
+        // REPNE SCAS (the `F2` twin of REPE SCAS, through the same `scas_helper` with the
+        // repeat-while-ZF predicate cleared; 64- and 32-bit addresses).
+        Operation::RepneScas { .. }
+        | Operation::RepneScasbAddr32
+        | Operation::RepneScasWdqAddr32 { .. }
+            if repne_scas_admitted(insn) =>
+        {
+            p(Role::Straight, F_ALL, 0, true)
+        }
+        // REP LODS through `rep_helper`'s LODS mode (forward only, as the other REP helpers):
+        // the accumulator and RSI commit per completed element, flags untouched.
+        Operation::RepLods { .. } if rep_lods_admitted(insn) => p(Role::Straight, 0, 0, true),
         // Long64ProbeConfig rejects CR4.CET and CR4 cannot change inside a turbo run.
         // This is only the exact CET-disabled RDSSPQ RDX encoding, with no state effects.
         Operation::Pause | Operation::Endbr64Nop | Operation::RdsspqRdxNop => {
@@ -4438,8 +4450,17 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
                 // set the general step keeps an entry gate on it (RFLAGS exactly PF|ZF with the
                 // six defined, `execute.rs`), which the helper does not model: at CPL3 the
                 // instruction stays the general step's, as every other REP string of a set
-                // without `F3 48 A5`/`F3 AB` (the CPL3 template exclusions).
-                && !matches!(insn.operation, Operation::RepScas { .. })
+                // without `F3 48 A5`/`F3 AB` (the CPL3 template exclusions). REPNE SCAS and
+                // REP LODS templates are likewise CPL0-only here (the CPL3 budgeted REP path
+                // owns them; `cpl3_rep_string_form` covers only the F3 MOVS/STOS shapes).
+                && !matches!(
+                    insn.operation,
+                    Operation::RepScas { .. }
+                        | Operation::RepneScas { .. }
+                        | Operation::RepneScasbAddr32
+                        | Operation::RepneScasWdqAddr32 { .. }
+                        | Operation::RepLods { .. }
+                )
         }),
         CodeMode::UserNoCode => None,
         CodeMode::Compatibility32 => match insn.operation {
@@ -4669,6 +4690,118 @@ fn repe_scas_admitted(insn: &Instruction) -> bool {
                     && insn.address_size == OperandSize::Dword))
                 && size == OperandSize::Byte
         } else if insn.opcode.byte == 0xaf {
+            p.rex.is_none_or(|rex| rex & 8 != 0)
+                && if insn.address_size == OperandSize::Dword {
+                    match (insn.length, p.operand_override, p.rex) {
+                        (3 | 4, false, None) => size == OperandSize::Dword,
+                        (4 | 5, true, None) => size == OperandSize::Word,
+                        (4, false, Some(0x48..=0x4f)) | (5, true, Some(0x48..=0x4f)) => {
+                            size == OperandSize::Qword
+                        }
+                        _ => false,
+                    }
+                } else {
+                    !p.address_override
+                        && size
+                            == if p.rex.is_some_and(|rex| rex & 8 != 0) {
+                                OperandSize::Qword
+                            } else if p.operand_override {
+                                OperandSize::Word
+                            } else {
+                                OperandSize::Dword
+                            }
+                }
+        } else {
+            false
+        }
+}
+
+/// The REPNE SCAS forms the general CPL0 step admits: the `F2` twin of [`repe_scas_admitted`]
+/// (`RepneScas` at 64-bit addresses, `RepneScasbAddr32`/`RepneScasWdqAddr32` at 32-bit).
+fn repne_scas_admitted(insn: &Instruction) -> bool {
+    let size = match insn.operation {
+        Operation::RepneScas { size } | Operation::RepneScasWdqAddr32 { size } => size,
+        Operation::RepneScasbAddr32 => OperandSize::Byte,
+        _ => return false,
+    };
+    let p = insn.prefixes;
+    let group1 = Some(0xf2);
+    insn.opcode.map == OpcodeMap::Primary
+        && p.group1 == group1
+        && p.segment.is_none()
+        && if insn.opcode.byte == 0xae {
+            ((insn.length == 2
+                && p == (Prefixes {
+                    group1,
+                    ..Prefixes::default()
+                })
+                && insn.address_size == OperandSize::Qword)
+                || (insn.length == 3
+                    && p == (Prefixes {
+                        group1,
+                        address_override: true,
+                        ..Prefixes::default()
+                    })
+                    && insn.address_size == OperandSize::Dword))
+                && size == OperandSize::Byte
+        } else if insn.opcode.byte == 0xaf {
+            p.rex.is_none_or(|rex| rex & 8 != 0)
+                && if insn.address_size == OperandSize::Dword {
+                    match (insn.length, p.operand_override, p.rex) {
+                        (3 | 4, false, None) => size == OperandSize::Dword,
+                        (4 | 5, true, None) => size == OperandSize::Word,
+                        (4, false, Some(0x48..=0x4f)) | (5, true, Some(0x48..=0x4f)) => {
+                            size == OperandSize::Qword
+                        }
+                        _ => false,
+                    }
+                } else {
+                    !p.address_override
+                        && size
+                            == if p.rex.is_some_and(|rex| rex & 8 != 0) {
+                                OperandSize::Qword
+                            } else if p.operand_override {
+                                OperandSize::Word
+                            } else {
+                                OperandSize::Dword
+                            }
+                }
+        } else {
+            false
+        }
+}
+
+/// The REP LODS forms the general CPL0 step admits: the decoder's `rep_lods` shapes (`F3 AC` at
+/// 64- or 32-bit addresses, `F3 AD` at the size of its 66/REX.W prefixes, the `67` spellings
+/// included). The helper runs only forward (DF = 1 sends the instruction to the general step),
+/// as the other REP helpers.
+fn rep_lods_admitted(insn: &Instruction) -> bool {
+    let Operation::RepLods { size } = insn.operation else {
+        return false;
+    };
+    let p = insn.prefixes;
+    let group1 = Some(0xf3);
+    insn.opcode.map == OpcodeMap::Primary
+        && p.group1 == group1
+        && p.segment.is_none()
+        && if insn.opcode.byte == 0xac {
+            !p.operand_override
+                && p.rex.is_none()
+                && ((insn.length == 2
+                    && p == (Prefixes {
+                        group1,
+                        ..Prefixes::default()
+                    })
+                    && insn.address_size == OperandSize::Qword)
+                    || (insn.length == 3
+                        && p == (Prefixes {
+                            group1,
+                            address_override: true,
+                            ..Prefixes::default()
+                        })
+                        && insn.address_size == OperandSize::Dword))
+                && size == OperandSize::Byte
+        } else if insn.opcode.byte == 0xad {
             p.rex.is_none_or(|rex| rex & 8 != 0)
                 && if insn.address_size == OperandSize::Dword {
                     match (insn.length, p.operand_override, p.rex) {
@@ -11569,6 +11702,10 @@ impl<'e> Ctx<'e> {
                 | Operation::RepStos { .. }
                 | Operation::RepCmps { .. }
                 | Operation::RepScas { .. }
+                | Operation::RepneScas { .. }
+                | Operation::RepneScasbAddr32
+                | Operation::RepneScasWdqAddr32 { .. }
+                | Operation::RepLods { .. }
                 | Operation::WriteControl { cr: 8, .. }
                 | Operation::Sti
                 | Operation::InAlDx
@@ -12875,8 +13012,11 @@ impl<'e> Ctx<'e> {
                 self.store_gpr64(T2, Register::Rsi);
                 true
             }
-            Operation::RepMovs { size } | Operation::RepStos { size } => {
+            Operation::RepMovs { size }
+            | Operation::RepStos { size }
+            | Operation::RepLods { size } => {
                 let movs = matches!(insn.operation, Operation::RepMovs { .. });
+                let lods = matches!(insn.operation, Operation::RepLods { .. });
                 let exit = self.exit_before();
                 let partial = self.asm.label();
                 self.partials.push((
@@ -12893,7 +13033,14 @@ impl<'e> Ctx<'e> {
                 emit_pins(asm, self.gpr, false);
                 asm.emit(a64::mov_reg(true, 0, 21));
                 asm.emit(a64::mov_reg(true, 1, 19));
-                asm.mov_imm64(2, size.bytes() as u64 | if movs { 0x10 } else { 0 });
+                let address32 = u64::from(matches!(insn.address_size, OperandSize::Dword));
+                asm.mov_imm64(
+                    2,
+                    size.bytes() as u64
+                        | if movs { 0x10 } else { 0 }
+                        | address32 << 5
+                        | if lods { 0x40 } else { 0 },
+                );
                 asm.mov_imm64(3, u64::from(insn.length));
                 asm.mov_imm64(4, self.rip);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_REP_HELPER));
@@ -12964,7 +13111,19 @@ impl<'e> Ctx<'e> {
             // REG-PIN stage 5: REPE SCAS through `scas_helper`, the same composition as REPE CMPS
             // (a zero count keeps every flag; the flags of the last compare come from
             // `ctx.cmp_a`/`ctx.cmp_b`; the limit is the loop's partial boundary at this RIP).
-            Operation::RepScas { size } => {
+            // REPNE SCAS shares the arm with the repeat-while-ZF predicate cleared.
+            Operation::RepScas { .. }
+            | Operation::RepneScas { .. }
+            | Operation::RepneScasWdqAddr32 { .. }
+            | Operation::RepneScasbAddr32 => {
+                let (size, repeat_while_zf) = match insn.operation {
+                    Operation::RepScas { size } => (size, 1u64),
+                    Operation::RepneScas { size } | Operation::RepneScasWdqAddr32 { size } => {
+                        (size, 0)
+                    }
+                    Operation::RepneScasbAddr32 => (OperandSize::Byte, 0),
+                    _ => unreachable!("SCAS arm outside its operations"),
+                };
                 let defined = self.defined;
                 self.emit_defined(defined);
                 self.defined = Defined::IDENTITY;
@@ -12989,6 +13148,7 @@ impl<'e> Ctx<'e> {
                 asm.mov_imm64(3, u64::from(insn.length));
                 asm.mov_imm64(4, self.rip);
                 asm.mov_imm64(5, address32);
+                asm.mov_imm64(6, repeat_while_zf);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_SCAS_HELPER));
                 asm.emit(a64::blr(16));
                 emit_pins(asm, self.gpr, true);
