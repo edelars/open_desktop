@@ -499,22 +499,22 @@ pub(crate) struct TurboCtx {
     /// (`RunEnv::privileged` of the set loop), 0 otherwise; set by each run. Every
     /// privileged template gates on it.
     pub privileged: u64, // 432
-    /// TURBO_GEEKBENCH T10: the flat SS base of a compatibility run (0 when the SS window is
-    /// modeled with base 0, 1 sentinel otherwise); set by each run. The compat stack
+    /// TURBO_GEEKBENCH T10: the SS base of a compatibility run (the modeled window base;
+    /// `u64::MAX` sentinel when SS is not modeled); set by each run. The compat stack
     /// templates gate on it.
     pub ss_base: u64, // 440
     /// The modeled SS limit paired with `ss_base` (0 with the sentinel).
     pub ss_limit: u64, // 448
-    /// TURBO_GEEKBENCH T10: the flat DS window of a compatibility run (base 0 sentinel pair
-    /// as `ss_base`); the compat memory templates gate on it.
+    /// TURBO_GEEKBENCH T10: the DS window of a compatibility run (sentinel as `ss_base`);
+    /// the compat memory templates gate on it.
     pub ds_base: u64, // 456
     pub ds_limit: u64,  // 464
-    /// The flat ES window pair.
+    /// The ES window pair.
     pub es_base: u64, // 472
     pub es_limit: u64,  // 480
     /// TURBO_GEEKBENCH T10: `compat_string_helper` (the REP compat string loops).
     pub compat_string_helper: usize, // 488
-    /// TURBO_GEEKBENCH T10: the flat CS/FS/GS window pairs (sentinel pair as `ss_base`).
+    /// TURBO_GEEKBENCH T10: the CS/FS/GS window pairs (sentinel as `ss_base`).
     pub cs_base: u64, // 496
     pub cs_limit: u64,  // 504
     pub fs_base: u64,   // 512
@@ -3497,10 +3497,12 @@ impl TurboEngine {
         // cells, modeled registers) mirror the general step's, a refusal leaving before the
         // instruction. CR0/CR4/CR3 do not change inside a run (their writes end it here).
         self.ctx.privileged = u64::from(env.privileged.is_some());
-        // TURBO_GEEKBENCH T10: the flat SS/DS/ES windows of the run for the compat templates.
-        let flat = |segment| match od_isa::compatibility32::flat_window_limit(state, segment) {
-            Some(limit) => (0, u64::from(limit)),
-            None => (1, 0),
+        // TURBO_GEEKBENCH T10: the SS/DS/ES/CS/FS/GS windows of the run for the compat
+        // templates — the modeled (base, limit) pair; `u64::MAX` in the base slot is the
+        // not-modeled sentinel (the gates leave before the instruction then).
+        let flat = |segment| match od_isa::compatibility32::segment_window(state, segment) {
+            Some((base, limit)) => (u64::from(base), u64::from(limit)),
+            None => (u64::MAX, 0),
         };
         let (ss_base, ss_limit) = flat(od_isa::compatibility32::Segment::Ss);
         self.ctx.ss_base = ss_base;
@@ -6231,8 +6233,9 @@ unsafe fn rep_lods_run(
 /// ESI/EDI/ECX) as the interpreter's `string` runs it: per element the source read (MOVS/
 /// LODS/CMPS), the destination write (MOVS/STOS), the accumulator compare for SCAS, indices
 /// stepped and the count decremented; REPE/REPNE CMPS/SCAS end on unequal/equal. The source
-/// segment window is params bits 8-10 (0 = DS, 1 = ES, 2 = SS, 3 = CS, 4 = FS, 5 = GS), the destination is ES; a
-/// non-flat window (base sentinel in the ctx slots) or an element outside the limit refuses
+/// segment window is params bits 8-10 (0 = DS, 1 = ES, 2 = SS, 3 = CS, 4 = FS, 5 = GS), the destination is ES; the
+/// linear address is base+offset (32-bit wrap) against the offset limit; an unmodeled
+/// window (base sentinel in the ctx slots) or an element outside the limit refuses
 /// before the instruction (status 1, nothing written by this call beyond earlier elements'
 /// idempotent stores, which the general replay rewrites identically). Status: 0 retired
 /// (zero count included), 4 retired after elements (CMPS/SCAS: bit 2 asks for the last
@@ -6274,7 +6277,7 @@ unsafe extern "C" fn compat_string_helper(
     let (dst_base, dst_limit) = (ctx.es_base, ctx.es_limit);
     let needs_src = matches!(kind, 0 | 2 | 3);
     let needs_dst = matches!(kind, 0 | 1 | 3 | 4);
-    if (needs_src && src_base != 0) || (needs_dst && dst_base != 0) {
+    if (needs_src && src_base == u64::MAX) || (needs_dst && dst_base == u64::MAX) {
         engine.refusal = Some(Refusal::Rep);
         return 1;
     }
@@ -6314,30 +6317,31 @@ unsafe extern "C" fn compat_string_helper(
         env: &mut RunEnv<'_>,
         pages: &mut [(u64, *const u8, u64); 2],
         slot: usize,
-        address: u64,
+        offset: u64,
+        linear: u64,
         size: u64,
         limit: u64,
         write: bool,
     ) -> Option<(*const u8, u64)> {
-        if address + size - 1 > limit || (address & 0xfff) + size > 0x1000 {
+        if offset + size - 1 > limit || (linear & 0xfff) + size > 0x1000 {
             return None;
         }
-        if pages[slot].0 != address >> 12 {
+        if pages[slot].0 != linear >> 12 {
             let kind = if write {
                 WalkKind::Write
             } else {
                 WalkKind::Read
             };
-            let walk = engine.stabilize_walk(env, address, kind)?;
+            let walk = engine.stabilize_walk(env, linear, kind)?;
             if !apply_ad(&walk, write) {
                 return None;
             }
-            pages[slot] = (address >> 12, walk.host_page, walk.physical & !0xfff);
+            pages[slot] = (linear >> 12, walk.host_page, walk.physical & !0xfff);
         }
         // SAFETY: inside the host page of the element's page (no crossing, checked above).
         Some((
-            unsafe { pages[slot].1.add((address & 0xfff) as usize) },
-            pages[slot].2 + (address & 0xfff),
+            unsafe { pages[slot].1.add((linear & 0xfff) as usize) },
+            pages[slot].2 + (linear & 0xfff),
         ))
     }
     let read = |(at, physical): (*const u8, u64)| -> u64 {
@@ -6391,7 +6395,10 @@ unsafe extern "C" fn compat_string_helper(
         // Source read (MOVS/LODS/CMPS).
         let mut value = 0;
         if needs_src {
-            let Some(source) = host(engine, env, &mut pages, 0, rsi, size, src_limit, false) else {
+            let src_linear = u64::from((src_base as u32).wrapping_add(rsi as u32));
+            let Some(source) = host(
+                engine, env, &mut pages, 0, rsi, src_linear, size, src_limit, false,
+            ) else {
                 refuse!();
             };
             if !ordered && memory_order == MemoryOrder::Tso {
@@ -6403,8 +6410,10 @@ unsafe extern "C" fn compat_string_helper(
         }
         // Destination write (MOVS/STOS) with the watched-page refusal of the mem helper.
         if matches!(kind, 0 | 1) {
-            let Some(destination) = host(engine, env, &mut pages, 1, rdi, size, dst_limit, true)
-            else {
+            let dst_linear = u64::from((dst_base as u32).wrapping_add(rdi as u32));
+            let Some(destination) = host(
+                engine, env, &mut pages, 1, rdi, dst_linear, size, dst_limit, true,
+            ) else {
                 refuse!();
             };
             let page = destination.1 >> 12;
@@ -6453,8 +6462,10 @@ unsafe extern "C" fn compat_string_helper(
         }
         // Destination read (CMPS/SCAS).
         if matches!(kind, 3 | 4) {
-            let Some(destination) = host(engine, env, &mut pages, 1, rdi, size, dst_limit, false)
-            else {
+            let dst_linear = u64::from((dst_base as u32).wrapping_add(rdi as u32));
+            let Some(destination) = host(
+                engine, env, &mut pages, 1, rdi, dst_linear, size, dst_limit, false,
+            ) else {
                 refuse!();
             };
             b = read(destination);

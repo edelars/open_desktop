@@ -16919,6 +16919,234 @@ mod tests {
         }
     }
 
+    /// TURBO_GEEKBENCH T10 follow-up: the stack forms over a non-flat SS window
+    /// (base = ENTRY, ESP an offset) retire in generated code — the gate adds the base
+    /// to the offset for the access and leaves ESP/RBP as offsets.
+    #[test]
+    fn compat32_nonflat_ss_window_stack_forms_run_in_generated_code() {
+        const PROGRAM: &[u8] = &[
+            0xB8, 0x11, 0x11, 0x11, 0x11, // mov eax, 0x11111111
+            0xB9, 0x22, 0x22, 0x22, 0x22, // mov ecx, 0x22222222
+            0xBA, 0x33, 0x33, 0x33, 0x33, // mov edx, 0x33333333
+            0x60, // pushad
+            0x33, 0xC0, // xor eax, eax
+            0x33, 0xC9, // xor ecx, ecx
+            0x61, // popad
+            0xC8, 0x08, 0x00, 0x00, // enter 8, 0
+            0xC9, // leave
+            0x55, // push ebp
+            0x5D, // pop ebp
+        ];
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, PROGRAM);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            state.gpr[Register::Rsp as usize] = 0x2800;
+            state.gpr[Register::Rbp as usize] = 0xCAFE_BABE;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: ENTRY as u32,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 11, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 11, "{label}: {report:?}");
+            assert_eq!(state.gpr[Register::Rax as usize], 0x1111_1111, "{label}");
+            assert_eq!(state.gpr[Register::Rcx as usize], 0x2222_2222, "{label}");
+            assert_eq!(state.gpr[Register::Rdx as usize], 0x3333_3333, "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], 0x2800, "{label}");
+            assert_eq!(state.gpr[Register::Rbp as usize], 0xCAFE_BABE, "{label}");
+            if compat_on {
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 11,
+                    "{label}: non-flat SS stack forms must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
+    /// The straddling sibling: the PUSHAD frame crosses a page boundary so the ESP
+    /// slot is the first touch of the lower page (slow stub path) — the saved ESP must
+    /// survive it (the final ESP store reads it back).
+    #[test]
+    fn compat32_nonflat_ss_window_pushad_straddling_a_page() {
+        const PROGRAM: &[u8] = &[
+            0xB8, 0x11, 0x11, 0x11, 0x11, // mov eax, 0x11111111
+            0xB9, 0x22, 0x22, 0x22, 0x22, // mov ecx, 0x22222222
+            0xBA, 0x33, 0x33, 0x33, 0x33, // mov edx, 0x33333333
+            0x60, // pushad
+            0x33, 0xC0, // xor eax, eax
+            0x33, 0xC9, // xor ecx, ecx
+            0x61, // popad
+        ];
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, PROGRAM);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            // ESP offset 0x2010: slots land at 0x200C..0x2000 (upper page), the ESP slot
+            // at 0x1FFC is the lower page's first touch.
+            state.gpr[Register::Rsp as usize] = 0x2010;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: ENTRY as u32,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 7, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 7, "{label}: {report:?}");
+            assert_eq!(state.gpr[Register::Rax as usize], 0x1111_1111, "{label}");
+            assert_eq!(state.gpr[Register::Rcx as usize], 0x2222_2222, "{label}");
+            assert_eq!(state.gpr[Register::Rdx as usize], 0x3333_3333, "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], 0x2010, "{label}");
+            if compat_on {
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 7,
+                    "{label}: straddling PUSHAD/POPAD must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
+    /// TURBO_GEEKBENCH T10 follow-up: REP string forms over non-flat DS/ES windows
+    /// (base = ENTRY, ESI/EDI offsets) retire in generated code.
+    #[test]
+    fn compat32_nonflat_window_rep_strings_run_in_generated_code() {
+        const SRC: u64 = ENTRY + 0x2900;
+        const DST: u64 = ENTRY + 0x2980;
+        let mut program = Vec::new();
+        let mov_imm32 = |program: &mut Vec<u8>, opcode: u8, value: u64| {
+            program.push(opcode);
+            program.extend_from_slice(&(value as u32).to_le_bytes());
+        };
+        mov_imm32(&mut program, 0xBE, 0x2900); // mov esi, SRC-ENTRY (DS offset)
+        mov_imm32(&mut program, 0xBF, 0x2980); // mov edi, DST-ENTRY (ES offset)
+        mov_imm32(&mut program, 0xB9, 8); // mov ecx, 8
+        program.extend_from_slice(&[0xF3, 0xA4]); // rep movsb
+        mov_imm32(&mut program, 0xBE, 0x2900); // mov esi, SRC-ENTRY
+        mov_imm32(&mut program, 0xB9, 8); // mov ecx, 8
+        program.extend_from_slice(&[0xF3, 0xAC]); // rep lodsb: AL = last byte
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, &program);
+            write_phys(
+                &mut boot,
+                SRC,
+                &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            );
+            write_phys(&mut boot, DST, &[0u8; 16]);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            state.gpr[Register::Rsp as usize] = ENTRY + 0x2800;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            state.ds_selector = 0x23;
+            state.ds_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: ENTRY as u32,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            state.es_selector = 0x23;
+            state.es_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: ENTRY as u32,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 7, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 7, "{label}: {report:?}");
+            assert_eq!(state.gpr[Register::Rax as usize] & 0xff, 0x88, "{label}");
+            assert_eq!(state.gpr[Register::Rsi as usize], 0x2908, "{label}");
+            assert_eq!(state.gpr[Register::Rdi as usize], 0x2988, "{label}");
+            assert_eq!(
+                read_bytes(&mut boot, DST, 8),
+                [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+                "{label}: REP MOVSB over non-flat windows"
+            );
+            if compat_on {
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 7,
+                    "{label}: non-flat REP forms must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
+    /// TURBO_GEEKBENCH T10 follow-up: repeated port I/O with ECX = 0 advances in
+    /// generated code with no port access; the count never reaches a port.
+    #[test]
+    fn compat32_rep_portio_zero_count_advances_in_generated_code() {
+        let mut program = Vec::new();
+        program.extend_from_slice(&[0xB9, 0, 0, 0, 0]); // mov ecx, 0
+        program.extend_from_slice(&[0xF3, 0x6C]); // rep insb
+        program.extend_from_slice(&[0xF3, 0x6E]); // rep outsb
+        program.extend_from_slice(&[0xF3, 0x66, 0x6D]); // rep insw
+        for (mut engine, label) in machine_variants() {
+            let compat_on = engine.as_ref().is_some_and(|e| e.compatibility32_enabled);
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, USER_CODE_AT, &program);
+            let mut state = boot.board.state().clone();
+            state.rip = USER_CODE_AT;
+            state.gpr[Register::Rsp as usize] = ENTRY + 0x2800;
+            state.rflags = 2;
+            state.ss_selector = Some(0x23);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            let report = run_machine(&mut boot, &mut state, 4, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 4, "{label}: {report:?}");
+            assert_eq!(state.gpr[Register::Rcx as usize], 0, "{label}");
+            if compat_on {
+                assert!(
+                    engine
+                        .as_ref()
+                        .unwrap()
+                        .stats
+                        .compatibility32_native_retired
+                        >= 4,
+                    "{label}: zero-count REP port I/O must retire in generated code: {:?}",
+                    engine.as_ref().unwrap().stats
+                );
+            }
+        }
+    }
+
     /// M1: POPAD reads all eight slots before writing any register — a frame crossing into
     /// an unmapped page faults with every register and ESP untouched, on the general step
     /// and through the template's preflight reads alike.

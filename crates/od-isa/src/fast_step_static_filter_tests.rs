@@ -276,10 +276,13 @@ fn the_static_rule_admits_the_pinned_set_of_every_generated_decode() {
     // are unchanged.
     // TURBO_AVX A5 completion: 1 more decode (XSETBV `0F 01 D1`) and none
     // admitted (the rule gives `Xsetbv` no class); the admitted set and its
-    // hash are unchanged.
+    // hash are unchanged. REPNE CMPS (2026-12-10): 5 more decodes (`F2 A6`,
+    // `F2 A7` at the sizes of its 66/REX.W prefixes, in the decoder's normalized
+    // prefix orders) and none admitted (`fast_handler` gives `RepneCmps` no
+    // class); the admitted set and its hash are unchanged.
     assert_eq!(
         (decodes, straight, transfers, admitted.len()),
-        (153_727, 32_208, 978, 33_186)
+        (153_732, 32_208, 978, 33_186)
     );
     assert_eq!(hash, 0x2f46_080a_9189_62f2, "the admitted set changed");
 }

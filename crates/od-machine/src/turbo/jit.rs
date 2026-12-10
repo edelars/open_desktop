@@ -4557,7 +4557,15 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
                 writes: 0,
                 can_exit: true,
             }),
-            // The straight-line stack forms (T10): the SS window gate (base 0) is the
+            // Repeated port I/O (T10 follow-up): only the ECX = 0 advance retires in the
+            // template; a nonzero count leaves before the instruction.
+            Operation::Compat32(op) if compat_portio_form(insn, &op) => Some(Plan {
+                role: Role::Straight,
+                reads: 0,
+                writes: 0,
+                can_exit: true,
+            }),
+            // The straight-line stack forms (T10): the SS window gate is the
             // template's; POPFD/POPFW define the six arithmetic flags and DF.
             Operation::Compat32(op) if compat_stack_form(&op) => {
                 use od_isa::compatibility32::CompatOperation as C;
@@ -5084,6 +5092,19 @@ fn compat_string_form(operation: &od_isa::compatibility32::CompatOperation) -> b
 fn compat_far_form(operation: &od_isa::compatibility32::CompatOperation) -> bool {
     use od_isa::compatibility32::CompatOperation as C;
     matches!(operation, C::FarCall(_) | C::FarReturn { .. })
+}
+
+/// TURBO_GEEKBENCH T10 follow-up: the repeated port-I/O forms (`REP INS/OUTS`) — the
+/// template retires only the zero-count case (the interpreter advances before any
+/// IOPL/TSS check, LOCK is refused by the compat decoder itself); a nonzero ECX leaves
+/// before the instruction to the general step. A segment prefix keeps the form general
+/// (the template has no segment in the zero-count path to mirror).
+fn compat_portio_form(
+    insn: &Instruction,
+    operation: &od_isa::compatibility32::CompatOperation,
+) -> bool {
+    use od_isa::compatibility32::CompatOperation as C;
+    matches!(operation, C::PortIo { repeated: true, .. }) && insn.prefixes.segment.is_none()
 }
 
 /// TURBO_GEEKBENCH T10: the compat control-flow forms of this slice: relative branches
@@ -5739,14 +5760,18 @@ impl<'e> Ctx<'e> {
         asm.emit(a64::orr_reg(true, rd, rd, 16));
     }
 
-    /// TURBO_GEEKBENCH T10: the compat stack gate — `offset_reg` holds the u32 stack offset
-    /// (zero-extended); leaves before the instruction unless the run's SS window is modeled
-    /// flat (base 0 in `ctx.ss_base`) and the whole `len`-byte access at that offset is
-    /// inside its limit (`offset + len - 1 <= limit`, the interpreter's `operand_range`).
-    /// For `len` above 1 it also leaves on the alignment-check condition (AC set in RFLAGS
-    /// and CR0.AM set or CR0 unmodeled, misaligned offset — the interpreter's
-    /// `alignment_check` after the range check; `operand_start`-only gates pass `len` 1 and
-    /// skip it). Clobbers T0/T1/x13/x15; NZCV is preserved across the compare.
+    /// TURBO_GEEKBENCH T10: the compat window gate — `offset_reg` holds the u32 segment
+    /// offset (zero-extended); leaves before the instruction unless the run's window is
+    /// modeled (not the `u64::MAX` sentinel in the base slot) and the whole `len`-byte
+    /// access at that offset is inside its limit (`offset + len - 1 <= limit`, the
+    /// interpreter's `operand_range`). On success `offset_reg` becomes the linear address
+    /// (`base.wrapping_add(offset)` truncated to 32 bits, the interpreter's
+    /// `operand_start`) — callers that still need the offset afterwards (the ESP stores of
+    /// the push family) reload it from the register pin. For `len` above 1 it also leaves
+    /// on the alignment-check condition (AC set in RFLAGS and CR0.AM set or CR0 unmodeled,
+    /// misaligned offset — the interpreter's `alignment_check` after the range check;
+    /// `operand_start`-only gates pass `len` 1 and skip it). Clobbers T0/T1/x13/x15; NZCV
+    /// is preserved across the compares.
     fn compat_ss_gate(&mut self, offset_reg: u32, len: u32) {
         self.compat_window_gate(offset_reg, len, super::CTX_SS_BASE, super::CTX_SS_LIMIT);
     }
@@ -5755,8 +5780,17 @@ impl<'e> Ctx<'e> {
     fn compat_window_gate(&mut self, offset_reg: u32, len: u32, base_const: u32, limit_const: u32) {
         let exit = self.exit_before();
         let asm = &mut self.asm;
+        // The not-modeled sentinel in the base slot leaves before the instruction.
         asm.emit(a64::ldr_imm(8, T0, 21, base_const));
-        asm.cbnz_to(true, T0, exit);
+        asm.mov_imm64(T1, u64::MAX);
+        asm.emit(a64::mrs_nzcv(15));
+        asm.emit(a64::subs_reg(true, T0, T0, T1));
+        let modeled = asm.label();
+        asm.b_cond_to(Cond::Ne, modeled);
+        asm.emit(a64::msr_nzcv(15));
+        asm.b_to(exit);
+        asm.bind(modeled);
+        asm.emit(a64::msr_nzcv(15));
         asm.emit(a64::ldr_imm(8, T1, 21, limit_const));
         asm.emit(a64::add_imm(true, T0, offset_reg, len - 1, false));
         asm.emit(a64::mrs_nzcv(15));
@@ -5788,6 +5822,26 @@ impl<'e> Ctx<'e> {
             asm.b_to(exit);
             asm.bind(aligned);
         }
+        // The access must not cross the end of the 4 GiB linear space (the interpreter's
+        // `operand_range` answers AddressOverflow there): base+offset+len-1 as u64
+        // against u32::MAX leaves before the instruction.
+        let asm = &mut self.asm;
+        asm.emit(a64::ldr_imm(8, T0, 21, base_const));
+        asm.emit(a64::add_reg(true, T0, T0, offset_reg, LSL, 0));
+        asm.emit(a64::add_imm(true, T0, T0, len - 1, false));
+        asm.mov_imm64(T1, u64::from(u32::MAX));
+        asm.emit(a64::mrs_nzcv(15));
+        asm.emit(a64::subs_reg(true, T0, T0, T1));
+        let fits = asm.label();
+        asm.b_cond_to(Cond::Ls, fits);
+        asm.emit(a64::msr_nzcv(15));
+        asm.b_to(exit);
+        asm.bind(fits);
+        asm.emit(a64::msr_nzcv(15));
+        // Success: the offset becomes the linear address (32-bit wrap, zero-extended).
+        asm.emit(a64::ldr_imm(8, T0, 21, base_const));
+        asm.emit(a64::add_reg(true, offset_reg, offset_reg, T0, LSL, 0));
+        asm.emit(a64::uxtw(offset_reg, offset_reg));
     }
 
     /// The signed DF step for a compat string index (`+size` or `-size` by the DF bit of the
@@ -13221,6 +13275,10 @@ impl<'e> Ctx<'e> {
                         self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.compat_ss_gate(ADDR, 4);
                         self.store_mem(4, T2, &[]);
+                        // ADDR is linear now; the new ESP offset reloads from the pin.
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.store_gpr64(ADDR, Register::Rsp);
                     }
                     C::PushImmediate(value) => {
@@ -13230,6 +13288,9 @@ impl<'e> Ctx<'e> {
                         self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.compat_ss_gate(ADDR, 4);
                         self.store_mem(4, T2, &[]);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.store_gpr64(ADDR, Register::Rsp);
                     }
                     C::Pushfd => {
@@ -13239,6 +13300,9 @@ impl<'e> Ctx<'e> {
                         self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.compat_ss_gate(ADDR, 4);
                         self.store_mem(4, T2, &[]);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.store_gpr64(ADDR, Register::Rsp);
                     }
                     C::Pushfw => {
@@ -13248,12 +13312,16 @@ impl<'e> Ctx<'e> {
                         self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.compat_ss_gate(ADDR, 2);
                         self.store_mem(2, T2, &[]);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 2, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.store_gpr64(ADDR, Register::Rsp);
                     }
                     C::PopRegister(register) => {
                         self.esp_in(ADDR);
                         self.compat_ss_gate(ADDR, 4);
                         self.load_mem(4, T0, &[]);
+                        self.esp_in(ADDR);
                         self.esp_from_addr(4);
                         self.store_reg(T0, RegisterView::low(register, OperandSize::Dword), true);
                     }
@@ -13317,6 +13385,7 @@ impl<'e> Ctx<'e> {
                         asm.emit(a64::ubfx(false, T1, T2, 4, 1));
                         asm.emit(a64::lsl_imm(false, T1, T1, 4));
                         asm.emit(a64::mov_reg(true, 27, T1));
+                        self.esp_in(ADDR);
                         self.esp_from_addr(len);
                     }
                     C::Leave => {
@@ -13324,6 +13393,9 @@ impl<'e> Ctx<'e> {
                         self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.compat_ss_gate(ADDR, 4);
                         self.load_mem(4, T0, &[]);
+                        // ADDR is linear now; the new ESP offset is EBP+4 again.
+                        self.load_gpr64(ADDR, Register::Rbp);
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.esp_from_addr(4);
                         self.store_reg(
                             T0,
@@ -13346,10 +13418,14 @@ impl<'e> Ctx<'e> {
                         self.compat_ss_gate(T0, 1);
                         self.compat_ss_gate(ADDR, 4);
                         self.store_mem(4, T2, &[]);
-                        self.store_gpr64(ADDR, Register::Rbp);
-                        // The gate clobbered T0: recompute the new ESP from the frame in ADDR.
+                        // The gates left linear addresses in T0/ADDR; the frame pointer
+                        // and the new ESP are offsets, recomputed from the ESP pin.
+                        self.esp_in(T0);
+                        self.asm.emit(a64::sub_imm(true, T0, T0, 4, false));
+                        self.asm.emit(a64::uxtw(T0, T0));
+                        self.store_gpr64(T0, Register::Rbp);
                         self.asm
-                            .emit(a64::sub_imm(true, T0, ADDR, u32::from(size), false));
+                            .emit(a64::sub_imm(true, T0, T0, u32::from(size), false));
                         self.asm.emit(a64::uxtw(T0, T0));
                         self.store_gpr64(T0, Register::Rsp);
                     }
@@ -13374,15 +13450,22 @@ impl<'e> Ctx<'e> {
                         .enumerate()
                         {
                             if register == Register::Rsp {
-                                self.store_mem(4, T2, &[]);
+                                // The value register joins the save list: the slow stub
+                                // must not clobber the saved ESP for the final store.
+                                self.store_mem(4, T2, &[T2]);
                             } else {
                                 self.load_reg(T0, RegisterView::low(register, OperandSize::Dword));
-                                self.store_mem(4, T0, &[]);
+                                // T2 (the saved ESP) survives the slow path for the final store.
+                                self.store_mem(4, T0, &[T2]);
                             }
                             if index < 7 {
                                 self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
                             }
                         }
+                        // ADDR walked the linear slots; the new ESP is the saved ESP - 32.
+                        self.asm.emit(a64::mov_reg(true, ADDR, T2));
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 32, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.store_gpr64(ADDR, Register::Rsp);
                     }
                     C::Popad => {
@@ -13423,7 +13506,9 @@ impl<'e> Ctx<'e> {
                                 self.asm.emit(a64::add_imm(true, ADDR, ADDR, 4, false));
                             }
                         }
-                        self.esp_from_addr(4);
+                        // ADDR walked the linear slots; reload the ESP offset (+32).
+                        self.esp_in(ADDR);
+                        self.esp_from_addr(32);
                     }
                     C::PushMemory(source) => {
                         let (base_const, limit_const) = compat_segment_slots(&source)
@@ -13436,6 +13521,9 @@ impl<'e> Ctx<'e> {
                         self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.compat_ss_gate(ADDR, 4);
                         self.store_mem(4, T2, &[]);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.store_gpr64(ADDR, Register::Rsp);
                     }
                     C::PopMemory(destination) => {
@@ -13755,6 +13843,18 @@ impl<'e> Ctx<'e> {
                             RegisterView::low(Register::Rax, OperandSize::Byte),
                             false,
                         );
+                    }
+                    // Repeated port I/O: ECX = 0 advances with no access (the
+                    // interpreter's first PortIo check); anything else leaves before
+                    // the instruction to the general step.
+                    C::PortIo { repeated: true, .. } => {
+                        let exit = self.exit_before();
+                        self.load_reg(T0, RegisterView::low(Register::Rcx, OperandSize::Dword));
+                        let done = self.asm.label();
+                        let asm = &mut self.asm;
+                        asm.cbz_to(true, T0, done);
+                        asm.b_to(exit);
+                        asm.bind(done);
                     }
                     // Far transfers retire through the privileged helper (their own
                     // boundary), not inline.
@@ -15710,6 +15810,9 @@ impl<'e> Ctx<'e> {
                         self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.compat_ss_gate(ADDR, 4);
                         self.store_mem(4, T2, &[]);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.store_gpr64(ADDR, Register::Rsp);
                         let defined = self.defined;
                         self.emit_defined(defined);
@@ -15720,6 +15823,8 @@ impl<'e> Ctx<'e> {
                         self.esp_in(ADDR);
                         self.compat_ss_gate(ADDR, 4);
                         self.load_mem(4, T0, &[]);
+                        // ADDR is linear now; reload the ESP offset before the adjust.
+                        self.esp_in(ADDR);
                         self.asm.emit(a64::add_imm(true, ADDR, ADDR, 4, false));
                         if adjust != 0 {
                             self.asm.mov_imm64(13, u64::from(adjust));
@@ -15743,6 +15848,9 @@ impl<'e> Ctx<'e> {
                         self.compat_ss_gate(ADDR, 4);
                         self.mov_imm(T0, self.next_rip);
                         self.store_mem(4, T0, &[T2]);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.store_gpr64(ADDR, Register::Rsp);
                         let defined = self.defined;
                         self.emit_defined(defined);
@@ -15770,6 +15878,9 @@ impl<'e> Ctx<'e> {
                         self.compat_ss_gate(ADDR, 4);
                         self.mov_imm(T0, self.next_rip);
                         self.store_mem(4, T0, &[T2]);
+                        self.esp_in(ADDR);
+                        self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 4, false));
+                        self.asm.emit(a64::uxtw(ADDR, ADDR));
                         self.store_gpr64(ADDR, Register::Rsp);
                         let defined = self.defined;
                         self.emit_defined(defined);
@@ -16033,7 +16144,7 @@ pub(crate) fn compile_limited(
             };
             long_decode::decode(&mut fetch, at, context).ok().filter(|insn| {
                 od_isa::compatibility32::CompatInstruction::of(insn).is_some()
-                    || matches!(&insn.operation, Operation::Compat32(op) if compat_stack_form(op) || compat_branch_form(op) || compat_memory_stack_form(op) || compat_string_form(op) || compat_far_form(op))
+                    || matches!(&insn.operation, Operation::Compat32(op) if compat_stack_form(op) || compat_branch_form(op) || compat_memory_stack_form(op) || compat_string_form(op) || compat_far_form(op) || compat_portio_form(insn, op))
             })
         } else {
             long_decode::decode(&mut fetch, at, context).ok()

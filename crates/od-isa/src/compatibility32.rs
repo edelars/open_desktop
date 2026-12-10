@@ -212,6 +212,16 @@ pub fn flat_window_limit(state: &LongModeState, segment: Segment) -> Option<u32>
     }
 }
 
+/// TURBO_GEEKBENCH T10 follow-up: the modeled `(base, limit)` window of `segment` —
+/// the pair the turbo compat templates address with (their ctx slots carry it, with
+/// `u64::MAX` as the not-modeled sentinel in the base slot).
+pub fn segment_window(state: &LongModeState, segment: Segment) -> Option<(u32, u32)> {
+    match window(state, segment) {
+        Some(Window::Ready { base, limit }) => Some((base, limit)),
+        _ => None,
+    }
+}
+
 /// The base of a modeled segment (0 for a segment the model does not hold).
 pub(crate) fn segment_base(state: &LongModeState, segment: Segment) -> u64 {
     match window(state, segment) {
