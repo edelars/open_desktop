@@ -13,7 +13,15 @@ Two boot paths:
 
 * `firmware` (default): the Debian kernel and initrd on an ESP, the image as a second NVMe
   disk, booted by the UEFI firmware in the unified loop with Turbo. This is the accelerated
-  path and the one that runs the full machine CPU profile.
+  path and the one that runs the full machine CPU profile. It is the proxy for Windows
+  performance (faster than booting Windows, machine-readable result), so it must run in the
+  same conditions as the Windows guest: `--guest windows` (same CPUID profile, CPL0 set and
+  MSR policy), the same multi-NVMe board, the NVMe write cache enabled (the Windows
+  canonical run passes `--disk-write-cache` too) and no Turbo statistics overhead by
+  default. The one necessary difference is `--msr-unknown gp`:
+  the Debian kernel probes MSRs the virtual CPU does not model and handles the architectural
+  #GP(0) with `rdmsr_safe`, where the Windows default would stop the run (ISSUE-836); a
+  Windows bench never triggers the unknown-MSR stop, so the flag does not change its path.
 * `linux-direct`: the kernel loaded directly by the runner, the image attached as
   `--rootfs-raw`. A diagnostic path of the CPL0 set; its CPU profile is a subset.
 
@@ -155,7 +163,7 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
         # architectural #GP(0) with rdmsr_safe; the ADR-0013 stop stays the Windows default
         # (ISSUE-836).
         "--msr-unknown", "gp",
-        "--turbo-stats",
+        *(["--turbo-stats"] if args.turbo_stats else []),
         *(["--turbo-profile"] if args.turbo_profile else []),
     ]
     # Several disks with the parallel loop need the multi-NVMe board (the runner and the
@@ -243,12 +251,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-write-cache",
         action="store_true",
-        help="attach the rootfs without the NVMe write cache (durable writes, slower)",
+        help="attach the rootfs without the NVMe write cache (durable writes, slower; "
+             "the cache is on by default on both bench paths, as on the Windows runs)",
     )
     parser.add_argument(
         "--turbo-stats",
         action="store_true",
-        help="linux-direct only: print the Turbo statistics of every vCPU to stderr",
+        help="print the Turbo statistics of every vCPU to stderr (off by default: "
+             "statistics overhead must not skew measured runs)",
     )
     parser.add_argument(
         "--turbo-profile",
