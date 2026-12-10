@@ -8174,6 +8174,58 @@ fn lods_forms_match_the_general_step() {
     }
 }
 
+/// SHUFPS/SHUFPD and the UNPCKPS/PD + UNPCKHPS/PD families (legacy 128-bit and VEX
+/// 128/256-bit) retire in generated code.
+#[test]
+fn vex_shuffle_unpack_forms_match_the_general_step() {
+    let legacy: [&[u8]; 3] = [
+        &[0x0F, 0xC6, 0x1B, 0x93], // shufps xmm3, xmm1, [rbx], 0x93
+        &[0x0F, 0x14, 0xE1],       // unpcklps xmm4, xmm1
+        &[0x66, 0x0F, 0x15, 0x2B], // unpckhpd xmm5, [rbx]
+    ];
+    for bytes in legacy {
+        let instructions = decode_all(CODE, bytes).expect("the shuffle form decodes");
+        assert!(
+            super::jit::admitted(&instructions[0], super::CodeMode::Supervisor),
+            "{bytes:x?} admitted"
+        );
+    }
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RBX, DATA);
+    asm.mov_imm(RAX, 0x1122_3344_5566_7788);
+    asm.op(&[], 8, &[0x89], RAX, Rm::M(RBX, 0), &[]);
+    asm.op(&[], 8, &[0x89], RAX, Rm::M(RBX, 16), &[]);
+    for bytes in legacy {
+        asm.raw(bytes);
+    }
+    asm.enc_vex(&[], false, 0xC6, 6, 1, Rm::R(2), &[0x93]); // vshufps xmm6, xmm1, xmm2, 0x93
+    asm.enc_vex(&[], true, 0xC6, 7, 1, Rm::M(RBX, 0), &[0xE4]); // vshufps ymm7, ymm1, [rbx], 0xE4
+    asm.enc_vex(&[], true, 0x14, 8, 1, Rm::R(2), &[]); // vunpcklps ymm8, ymm1, ymm2
+    asm.enc_vex(&[0x66], false, 0x15, 9, 2, Rm::R(1), &[]); // vunpckhpd xmm9, xmm2, xmm1
+    asm.enc_vex(&[0x66], false, 0xC6, 10, 1, Rm::M(RBX, 0), &[0x01]); // vshufpd xmm10, xmm1, [rbx], 1
+    asm.enc_vex(&[], true, 0x15, 11, 1, Rm::R(2), &[]); // vunpckhps ymm11, ymm1, ymm2
+    asm.enc_vex(&[0x66], true, 0xC6, 12, 1, Rm::R(2), &[0x03]); // vshufpd ymm12, ymm1, ymm2, 3
+    asm.enc_vex(&[0x66], true, 0x14, 13, 2, Rm::R(1), &[]); // vunpcklpd ymm13, ymm2, ymm1
+    asm.raw(&[0x66, 0x0F, 0x14, 0xE1]); // unpcklpd xmm4, xmm1
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        randomize(machine, &mut Rng::new(0x59));
+        machine.sse(0x59);
+    };
+    let (relaxed, tso) = Case::new("vex shuffle/unpack forms", 0x59, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert!(
+            outcome.stats.general_steps <= 1,
+            "general steps: {:?}",
+            outcome.stats
+        );
+    }
+}
+
 /// REG-PIN stage 10: the plan admits exactly the byte port forms of the general step
 /// (`EC`, `EE`, `E4 ib`, `E6 ib`) at CPL0 and refuses them at CPL3, where the class is
 /// `Privileged` (the general step keeps the IOPL and the CPL3 #GP of every port form).

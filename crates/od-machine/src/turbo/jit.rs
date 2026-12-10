@@ -1362,6 +1362,18 @@ enum SseForm {
         dst: u8,
         src: Sse3Source,
     },
+    /// SHUFPS/SHUFPD and the UNPCKPS/PD family (legacy 128-bit with `src1 == dst`, and the
+    /// VEX 128/256-bit forms): dword/qword picks of the two sources by the immediate,
+    /// computed on GP quadword pairs per lane.
+    ShuffleFp {
+        kind: SseLogicPermuteKind,
+        bits: u32,
+        vex: bool,
+        dst: u8,
+        src1: u8,
+        src: Sse3Source,
+        immediate: u8,
+    },
     /// REG-PIN stage 4: PSHUFLW (`high` false) and PSHUFHW (`high` true) xmm, xmm/m128, imm8
     /// (SDM Vol. 2B "PSHUFLW", "PSHUFHW"): word `i` of the shuffled quadword := word
     /// `(control >> 2i) & 3` of the same quadword of SRC, the other quadword copied from SRC; a
@@ -2437,6 +2449,7 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::MoveMask { .. }
             | SseForm::MovmskFp { .. }
             | SseForm::Permute128 { .. }
+            | SseForm::ShuffleFp { .. }
             | SseForm::ShuffleWords { .. }
             | SseForm::ExtractLane { .. }
             | SseForm::Pshufb { .. }
@@ -2712,24 +2725,35 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             kind,
             destination,
             source,
-            ..
+            immediate,
         } => {
-            let op = match kind {
-                SseLogicPermuteKind::And => XmmLogic::And,
-                SseLogicPermuteKind::Andn => XmmLogic::Andn,
-                SseLogicPermuteKind::Or => XmmLogic::Or,
-                SseLogicPermuteKind::Xor => XmmLogic::Xor,
-                _ => return None,
-            };
             if let Sse3Source::Memory(mem) = source
                 && !mem_ok(&mem)
             {
                 return None;
             }
-            Some(SseForm::Logic {
-                op,
+            let logic = match kind {
+                SseLogicPermuteKind::And => Some(XmmLogic::And),
+                SseLogicPermuteKind::Andn => Some(XmmLogic::Andn),
+                SseLogicPermuteKind::Or => Some(XmmLogic::Or),
+                SseLogicPermuteKind::Xor => Some(XmmLogic::Xor),
+                _ => None,
+            };
+            if let Some(op) = logic {
+                return Some(SseForm::Logic {
+                    op,
+                    dst: destination,
+                    src: source,
+                });
+            }
+            Some(SseForm::ShuffleFp {
+                kind,
+                bits: 128,
+                vex: false,
                 dst: destination,
+                src1: destination,
                 src: source,
+                immediate,
             })
         }
         Operation::PadddRegister {
@@ -3153,7 +3177,7 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             destination,
             src1,
             source,
-            immediate: _,
+            immediate,
         } => {
             if let Sse3Source::Memory(mem) = source
                 && !mem_ok(&mem)
@@ -3161,20 +3185,31 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 return None;
             }
             // The bitwise VEX forms run through the `VexVector` NEON lanes like the
-            // integer logic forms; the shuffles/unpacks stay with the general step.
+            // integer logic forms; the shuffles/unpacks through the GP lane picks.
             let op = match kind {
-                SseLogicPermuteKind::And => VecKind::And,
-                SseLogicPermuteKind::Andn => VecKind::Andn,
-                SseLogicPermuteKind::Or => VecKind::Or,
-                SseLogicPermuteKind::Xor => VecKind::Xor,
-                _ => return None,
+                SseLogicPermuteKind::And => Some(VecKind::And),
+                SseLogicPermuteKind::Andn => Some(VecKind::Andn),
+                SseLogicPermuteKind::Or => Some(VecKind::Or),
+                SseLogicPermuteKind::Xor => Some(VecKind::Xor),
+                _ => None,
             };
-            Some(SseForm::VexVector {
-                op,
+            if let Some(op) = op {
+                return Some(SseForm::VexVector {
+                    op,
+                    bits,
+                    dst: destination,
+                    src1,
+                    src: source,
+                });
+            }
+            Some(SseForm::ShuffleFp {
+                kind,
                 bits,
+                vex: true,
                 dst: destination,
                 src1,
                 src: source,
+                immediate,
             })
         }
         Operation::VexSse2Int {
@@ -7735,6 +7770,133 @@ impl<'e> Ctx<'e> {
                         asm.emit(a64::orr_reg_shift(true, T1, T1, T1, LSL, 32));
                         self.xmm_store_pair_home(dst, T0, T1);
                     }
+                }
+            }
+            SseForm::ShuffleFp {
+                kind,
+                bits,
+                vex,
+                dst,
+                src1,
+                src,
+                immediate,
+            } => {
+                if vex {
+                    self.vex_gate();
+                    if bits == 256 {
+                        self.vex256_gate();
+                    }
+                }
+                // Per lane: src1's pair in x14/x15, src2's in T0/T1, the picks into
+                // (T2, ADDR) through x13, then the lane store (the 256-bit second lane
+                // goes through the ymm_hi slot like the other VEX forms). Lane 1's
+                // aligned/TLB exits after lane 0's store are dynamically unreachable:
+                // the 32-byte alignment gate puts both halves on one page and entry.
+                for lane in 0..bits / 128 {
+                    // Src2 first: its memory load's TLB check overwrites x13..x15, which
+                    // would destroy src1's pair if it were loaded before.
+                    match src {
+                        Sse3Source::Register(r) => {
+                            self.xmm_ensure(r);
+                            if lane == 0 {
+                                self.xmm_pair_gpr(T0, T1, r);
+                            } else {
+                                self.vex_load_hi(1, r);
+                                self.vex_pair_from_reg(T0, T1, 1);
+                            }
+                        }
+                        Sse3Source::Memory(mem) => {
+                            self.address(&mem, false);
+                            if bits == 256 && lane == 0 {
+                                let exit = self.exit_before();
+                                self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                                self.asm.cbnz_to(true, 15, exit);
+                            }
+                            self.m128_source(&mem);
+                            self.asm
+                                .emit(a64::ldp(T0, T1, 13, if lane == 0 { 0 } else { 16 }));
+                            if self.memory_order == super::MemoryOrder::Tso {
+                                self.asm.emit(0xD503_39BF); // DMB ISHLD
+                            }
+                        }
+                    }
+                    if lane == 0 {
+                        self.xmm_ensure(src1);
+                        self.xmm_pair_gpr(14, 15, src1);
+                    } else {
+                        self.vex_load_hi(1, src1);
+                        self.vex_pair_from_reg(14, 15, 1);
+                    }
+                    let asm = &mut self.asm;
+                    match kind {
+                        SseLogicPermuteKind::Shufps => {
+                            for i in 0..4u32 {
+                                let sel = u32::from((immediate >> (2 * i)) & 3);
+                                let (reg, bit) = if i < 2 {
+                                    ([14, 15][(sel / 2) as usize], 32 * (sel % 2))
+                                } else {
+                                    ([T0, T1][(sel / 2) as usize], 32 * (sel % 2))
+                                };
+                                let (out, pos) = if i < 2 {
+                                    (T2, 32 * i)
+                                } else {
+                                    (ADDR, 32 * (i - 2))
+                                };
+                                if i % 2 == 0 {
+                                    asm.emit(a64::ubfx(true, out, reg, bit, 32));
+                                } else {
+                                    asm.emit(a64::ubfx(true, 13, reg, bit, 32));
+                                    asm.emit(a64::bfi(true, out, 13, pos, 32));
+                                }
+                            }
+                        }
+                        SseLogicPermuteKind::Shufpd => {
+                            let s1 = if immediate & 1 != 0 { 15 } else { 14 };
+                            asm.emit(a64::mov_reg(true, T2, s1));
+                            let s2 = if immediate & 2 != 0 { T1 } else { T0 };
+                            asm.emit(a64::mov_reg(true, ADDR, s2));
+                        }
+                        SseLogicPermuteKind::Unpcklps | SseLogicPermuteKind::Unpckhps => {
+                            // [s1.d0, s2.d0] into T2, [s1.d1, s2.d1] into ADDR (low halves);
+                            // [s1.d2, s2.d2] / [s1.d3, s2.d3] for the high halves.
+                            if kind == SseLogicPermuteKind::Unpcklps {
+                                asm.emit(a64::ubfx(true, T2, 14, 0, 32));
+                                asm.emit(a64::ubfx(true, 13, T0, 0, 32));
+                                asm.emit(a64::bfi(true, T2, 13, 32, 32));
+                                asm.emit(a64::ubfx(true, ADDR, 14, 32, 32));
+                                asm.emit(a64::ubfx(true, 13, T0, 32, 32));
+                                asm.emit(a64::bfi(true, ADDR, 13, 32, 32));
+                            } else {
+                                asm.emit(a64::ubfx(true, T2, 15, 0, 32));
+                                asm.emit(a64::ubfx(true, 13, T1, 0, 32));
+                                asm.emit(a64::bfi(true, T2, 13, 32, 32));
+                                asm.emit(a64::ubfx(true, ADDR, 15, 32, 32));
+                                asm.emit(a64::ubfx(true, 13, T1, 32, 32));
+                                asm.emit(a64::bfi(true, ADDR, 13, 32, 32));
+                            }
+                        }
+                        SseLogicPermuteKind::Unpcklpd | SseLogicPermuteKind::Unpckhpd => {
+                            let (s1, s2) = if kind == SseLogicPermuteKind::Unpckhpd {
+                                (15, T1)
+                            } else {
+                                (14, T0)
+                            };
+                            asm.emit(a64::mov_reg(true, T2, s1));
+                            asm.emit(a64::mov_reg(true, ADDR, s2));
+                        }
+                        _ => unreachable!("the sse_form gives ShuffleFp only shuffle/unpack kinds"),
+                    }
+                    if lane == 0 {
+                        self.xmm_store_pair_home(dst, T2, ADDR);
+                    } else {
+                        self.asm.emit(a64::fmov_d_x(0, T2));
+                        self.asm.emit(a64::fmov_d_x(2, ADDR));
+                        self.asm.emit(a64::ins_d(0, 2, 1));
+                        self.vex_store_hi(0, dst);
+                    }
+                }
+                if vex && bits == 128 {
+                    self.vex_zero_upper(dst);
                 }
             }
             SseForm::ShuffleWords {
