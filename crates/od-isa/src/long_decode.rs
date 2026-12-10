@@ -2310,6 +2310,22 @@ pub enum Operation {
         area: MemoryOperand,
         layout: FxsaveLayout,
     },
+    /// TURBO_AVX A5: `0F AE /4` XSAVE / `0F C7 /4` XSAVEOPT m (memory), NP + REX.W forms
+    /// like FXSAVE; region size is profile-fixed (576 bytes: 512 FXSAVE + 64 header)
+    /// plus the YMM areas when XCR0.YMM is set (576 + 256 per register: 16 regs = 4672 total
+    /// for full YMM state; this model stores all 16 YMM upper halves).
+    Xsave {
+        area: MemoryOperand,
+        layout: FxsaveLayout,
+    },
+    /// TURBO_AVX A5: `0F AE /5` XRSTOR m (the restore twin of [`Operation::Xsave`]).
+    Xrstor {
+        area: MemoryOperand,
+        layout: FxsaveLayout,
+    },
+    /// TURBO_AVX A5: `0F 01 D0` XGETBV (ECX = XCR index, result EDX:EAX; CPL0 only in
+    /// this model — the set's gate; XCR0 is the only modeled index).
+    Xgetbv,
     /// S7-32 (ISA batch W4): `NP [REX.W] 0F AE /1` FXRSTOR/FXRSTOR64 m512byte, the forms of
     /// [`Operation::Fxsave`].
     Fxrstor {
@@ -5662,6 +5678,18 @@ impl<M: GuestMemory> Fetch<'_, M> {
                         operand_size: OperandSize::Qword,
                         address_size: OperandSize::Qword,
                         operation: Operation::Swapgs,
+                    });
+                }
+                // TURBO_AVX A5: XGETBV (0F 01 D0, ECX selects the XCR).
+                if modrm == 0xd0 {
+                    return Ok(Instruction {
+                        vex: None,
+                        length: self.length,
+                        opcode,
+                        prefixes,
+                        operand_size: OperandSize::Qword,
+                        address_size: OperandSize::Qword,
+                        operation: Operation::Xgetbv,
                     });
                 }
                 // LGDT m (`/2`) and LIDT m (`/3`) take a memory operand. The register
@@ -15950,7 +15978,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     return Ok(None);
                 }
                 match (modrm >> 3) & 7 {
-                    digit @ (0 | 1) => {
+                    digit @ (0 | 1 | 4 | 5) => {
                         let Operand::Memory(area) =
                             self.rm_operand(modrm, prefixes, OperandSize::Qword)?
                         else {
@@ -15961,10 +15989,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                         } else {
                             FxsaveLayout::Plain
                         };
-                        let operation = if digit == 0 {
-                            Operation::Fxsave { area, layout }
-                        } else {
-                            Operation::Fxrstor { area, layout }
+                        let operation = match digit {
+                            0 => Operation::Fxsave { area, layout },
+                            1 => Operation::Fxrstor { area, layout },
+                            // TURBO_AVX A5: /4 XSAVE, /5 XRSTOR (same area rules).
+                            4 => Operation::Xsave { area, layout },
+                            _ => Operation::Xrstor { area, layout },
                         };
                         Ok(Some(instruction(
                             self.length,
@@ -17608,6 +17638,8 @@ impl Operation {
                 }
             }
             Self::VexMove128 { mem, .. } => visit(mem),
+            Self::Xsave { area, .. } | Self::Xrstor { area, .. } => visit(area),
+            Self::Xgetbv => {}
             Self::VexMoveScalar { .. } => {}
             Self::SseFpArith { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
@@ -18287,9 +18319,11 @@ impl Operation {
             | Self::SseCvtToInt { .. }
             | Self::SseLogicPermute { .. }
             // CLFLUSH checks its operand as a read of one byte (SDM Vol. 3 §5.3.1).
+            | Self::Xrstor { .. }
             | Self::Clflush { .. }
             | Self::FildM32Int { .. } => Read,
             Self::Fxsave { .. }
+            | Self::Xsave { .. }
             | Self::Stmxcsr(..)
             | Self::MovsdStoreMemory { .. }
             | Self::MovssStoreMemory { .. }
@@ -38366,6 +38400,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -38413,6 +38448,7 @@ mod tests {
         let mut memory = Memory::new(&[0x0f, 0x0b]);
         let mut state = crate::LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: memory.base,
@@ -38630,6 +38666,7 @@ mod tests {
     fn canonical48_checks_select_ss_only_for_rsp_rbp_bases() {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             gpr: [0x8000_0000_0000; 16],
@@ -40333,8 +40370,6 @@ mod tests {
             &[0x67, 0x0f, 0x01, 0x55, 0][..],
             &[0x2e, 0x0f, 0x01, 0x55, 0][..],
             &[0x48, 0x0f, 0x01, 0x55, 0][..],
-            // Register operand (mod = 11): XGETBV, not an LGDT form.
-            &[0x0f, 0x01, 0xd0][..],
             &[0xf0, 0x0f, 0x01, 0xd0][..],
         ] {
             assert!(

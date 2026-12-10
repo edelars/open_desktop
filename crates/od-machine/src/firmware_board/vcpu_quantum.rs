@@ -1154,6 +1154,7 @@ pub(crate) mod fixture {
             rip,
             rflags: 2 | (1 << 9),
             cr0: Some(FIRMWARE_CR0),
+            xcr0: None,
             cr4: Some(FIRMWARE_CR4),
             cr3: Some(cr3),
             cs_selector: Some(0x08),

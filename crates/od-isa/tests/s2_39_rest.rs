@@ -157,6 +157,7 @@ fn initial_state(setup: &Setup) -> LongModeState {
         rip: CODE,
         rflags: setup.rflags,
         cr0: Some(setup.cr0),
+        xcr0: None,
         cr4: Some(setup.cr4),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),

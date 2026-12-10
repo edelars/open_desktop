@@ -1,5 +1,5 @@
 # ADR-0023 slice C2a-1: the golden of the legacy CPL3 paths over the reduced sweep of C1-0 (source (a)),
-# recorded on c505401-avx-a3 (slice C1, a clean `git archive` copy with the test files). Line: group | the
+# recorded on c505401-avx-a5final (slice C1, a clean `git archive` copy with the test files). Line: group | the
 # FNV-1a 64 fold of the folds of its encodings in byte order (the fold of `c2a_cpl3_legacy_golden.txt`) |
 # the masks of their recorded inputs, run-length coded (`mask*count`).
 0F 00 [47]|c2cbe78f5eab3406|fff*38
@@ -19,7 +19,7 @@
 0F 01 [66 48]|ebd2f479dbec35ab|fff*4
 0F 01 [66]|933ab71916bd350c|fff*4
 0F 01 [67]|933ab71916bd350c|fff*4
-0F 01 []|451d802659e36280|fff*21
+0F 01 []|24ea465e2dc63937|fff*20,fc0*1,fff*1
 0F 02 [47]|2d03c6ddb3ee04a5|fff*56
 0F 02 [48]|8482d76aba8b4c45|fff*56
 0F 02 [4F]|2d03c6ddb3ee04a5|fff*56
@@ -1060,13 +1060,13 @@
 0F AD [66]|9dbecdffb2b4c4b2|fff*56
 0F AD [67]|50624befcc375537|fff*56
 0F AD []|d3f868bbf606d60f|fff*56
-0F AE [47]|9aad318e80ce4688|fc0*4,000*2,fc0*2,fff*2,fc0*4,000*2,fc0*2,fff*2
-0F AE [48]|0fa47b6d3262699e|fc0*4,fff*2,fc0*4,fff*2
-0F AE [4F]|89416eeaa4b1e702|fc0*4,fff*2,fc0*4,fff*2
+0F AE [47]|3e75a480000eb0c8|fc0*4,000*2,fc0*6,fff*2,fc0*4,000*2,fc0*6,fff*2
+0F AE [48]|ef8762733bbb4b5e|fc0*8,fff*2,fc0*8,fff*2
+0F AE [4F]|bd9c23028f5279c2|fc0*8,fff*2,fc0*8,fff*2
 0F AE [64]|ad1d8d12786b6f0e|fc0*4,000*2,fc0*6,000*2,fc0*2
 0F AE [65]|d017447588724c84|fc0*4,000*2,fc0*6,000*2,fc0*2
-0F AE [67]|7a7165124c7afded|fc0*6,fff*2,fc0*6,fff*2
-0F AE []|1804eb841eae93f2|fc0*4,000*2,fc0*2,fff*2,fc0*4,000*2,fc0*2,fff*5
+0F AE [67]|192928b0b540874d|fc0*10,fff*2,fc0*10,fff*2
+0F AE []|58f40c380b61d8d2|fc0*4,000*2,fc0*6,fff*2,fc0*4,000*2,fc0*6,fff*5
 0F AF [47]|ab5f5b15da7a375d|fff*56
 0F AF [48]|c282b34806cf4673|fff*56
 0F AF [4F]|02daa75bec3221b6|fff*56

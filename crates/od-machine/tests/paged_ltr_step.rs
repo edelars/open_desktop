@@ -93,6 +93,7 @@ fn state() -> LongModeState {
     let mut state = LongModeState {
         rip: CODE_LINEAR,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         cr3: Some(ROOT),
         gdtr: Some(Gdtr {

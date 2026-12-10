@@ -396,6 +396,7 @@ pub(crate) fn linux_entry_state(plan: &LinuxPlacement) -> LongModeState {
         rip: plan.kernel.start + LINUX_ENTRY_OFFSET,
         rflags: RFLAGS_ENTRY,
         cr0: Some(LINUX_ENTRY_CR0),
+        xcr0: None,
         cr4: Some(LINUX_ENTRY_CR4),
         cs_selector: Some(LINUX_BOOT_CS),
         cs_cache: Some(code),

@@ -638,6 +638,7 @@ fn in_set(
         rip: CODE,
         rflags: FLAGS,
         cr0: Some(cr0),
+        xcr0: None,
         cr4: Some(cr4),
         activity: Some(od_isa::CpuActivity::Running),
         sti_shadow: Some(od_isa::StiShadow::Clear),

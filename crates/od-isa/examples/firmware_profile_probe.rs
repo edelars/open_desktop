@@ -151,6 +151,7 @@ fn main() {
             rip: RIP,
             rflags: 0x8d7,
             cr0: Some(od_isa::execute::Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(od_isa::execute::Cr4Profile::BASE),
             activity: Some(CpuActivity::Running),
             sti_shadow: Some(StiShadow::Clear),

@@ -234,6 +234,7 @@ fn state() -> LongModeState {
         rip: RIP,
         rflags: 0x8d7,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),

@@ -489,6 +489,7 @@ mod tests {
     fn cr0_state_rejects_run_and_step_before_stop_or_memory_access() {
         let mut cpu = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: Some(crate::execute::Cr0Profile::BASE),
             ..LongModeState::default()
@@ -724,6 +725,7 @@ mod tests {
     fn state() -> LongModeState {
         LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             rip: CODE,
             rflags: 2 | IF,
@@ -762,6 +764,7 @@ mod tests {
         LongModeState {
             cr0: Some(crate::execute::Cr0Profile::BASE),
             cr3: Some(0x1000),
+            xcr0: None,
             cr4: Some(crate::execute::Cr4Profile::BASE),
             ..state()
         }
@@ -1602,6 +1605,7 @@ mod tests {
                 let old_rsp = 0xf00 + offset;
                 let mut cpu = LongModeState {
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     rip: CODE,
                     rflags: 2 | (iopl << 12),

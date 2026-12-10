@@ -543,6 +543,9 @@ const NEUTRAL_VARIANTS: &[&str] = &[
     "UcomissMemoryRax",
     "X87",
     "X87Image",
+    "Xgetbv",
+    "Xrstor",
+    "Xsave",
     "Xadd",
     "XaddDsMem",
     "XaddFsMem",
@@ -726,6 +729,18 @@ fn every_neutral_variant_is_covered() {
         (
             "VexMoveScalar",
             "TURBO_AVX A3: same OSXSAVE gate; covered by `turbo_avx` tests",
+        ),
+        (
+            "Xsave",
+            "TURBO_AVX A5: sweep machine has no OSXSAVE/XCR0 setup and no FP cell image; covered by `turbo_avx` tests",
+        ),
+        (
+            "Xrstor",
+            "TURBO_AVX A5: same as Xsave",
+        ),
+        (
+            "Xgetbv",
+            "TURBO_AVX A5: same OSXSAVE gate; covered by `turbo_avx` tests",
         ),
     ];
     let uncovered: Vec<&&str> = NEUTRAL_VARIANTS

@@ -726,6 +726,7 @@ pub fn load_stage4_huge_pages_probe(
         rip: STAGE4_HUGE_PAGES_ENTRY_GVA,
         rflags: 2,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         sti_shadow: Some(StiShadow::Clear),
         activity: Some(CpuActivity::Running),

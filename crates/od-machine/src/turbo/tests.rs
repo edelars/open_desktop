@@ -568,6 +568,7 @@ impl Machine {
             rip: CODE,
             rflags: 2,
             cr0: Some(CR0),
+            xcr0: None,
             cr4: Some(CR4),
             cr3: Some(PML4_A),
             cs_selector: Some(0x08),

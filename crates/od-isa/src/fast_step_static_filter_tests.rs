@@ -276,7 +276,7 @@ fn the_static_rule_admits_the_pinned_set_of_every_generated_decode() {
     // are unchanged.
     assert_eq!(
         (decodes, straight, transfers, admitted.len()),
-        (153_706, 32_208, 978, 33_186)
+        (153_726, 32_208, 978, 33_186)
     );
     assert_eq!(hash, 0x2f46_080a_9189_62f2, "the admitted set changed");
 }

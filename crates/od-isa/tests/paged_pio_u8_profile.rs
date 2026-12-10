@@ -166,6 +166,7 @@ fn initial_state() -> LongModeState {
         rip: RIP,
         rflags: 0x8d7,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         ..LongModeState::default()
     };

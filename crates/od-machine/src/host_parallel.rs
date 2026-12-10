@@ -1064,6 +1064,7 @@ mod tests {
             rip: CODE_RIP,
             cr0: Some(0x8001_0033),
             cr3: None,
+            xcr0: None,
             cr4: Some(1 << 5),
             rflags: 0x202,
             activity: Some(CpuActivity::Running),

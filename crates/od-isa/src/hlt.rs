@@ -98,6 +98,7 @@ mod tests {
     fn state() -> LongModeState {
         LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             rip: RIP,
             rflags: 0x2 | (1 << 9) | (1 << 10) | (1 << 0),
@@ -305,6 +306,7 @@ mod tests {
 
         let mut legacy = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             rip: RIP,
             ..LongModeState::default()

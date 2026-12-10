@@ -200,6 +200,7 @@ fn kernel_state() -> LongModeState {
         rip: KERNEL_RIP,
         rflags: 2 | IF,
         cr0: Some(0x8001_0033),
+        xcr0: None,
         cr4: Some(0x20),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),

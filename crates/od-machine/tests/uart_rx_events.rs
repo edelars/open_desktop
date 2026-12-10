@@ -276,6 +276,7 @@ fn scheduled_rx_bytes_feed_paged_in_in_in_and_hlt_execution() {
         cr3: None,
         rip: CODE_LINEAR,
         cr0: Some(CR0),
+        xcr0: None,
         cr4: Some(CR4),
         ..LongModeState::default()
     };

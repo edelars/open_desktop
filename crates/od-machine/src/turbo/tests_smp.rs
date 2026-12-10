@@ -368,6 +368,7 @@ mod turbo_litmus {
             rflags: 2,
             cr0: Some(CR0),
             cr3: Some(PML4),
+            xcr0: None,
             cr4: Some(CR4),
             cs_selector: Some(0x08),
             ..LongModeState::default()
@@ -2092,6 +2093,7 @@ mod turbo_litmus {
                         rflags: 2,
                         cr0: Some(CR0),
                         cr3: Some(PML4),
+                        xcr0: None,
                         cr4: Some(CR4),
                         cs_selector: Some(0x08),
                         ..LongModeState::default()
@@ -2590,6 +2592,7 @@ mod turbo_litmus {
                         rflags: 2,
                         cr0: Some(CR0),
                         cr3: Some(PML4),
+                        xcr0: None,
                         cr4: Some(CR4),
                         cs_selector: Some(0x08),
                         ..LongModeState::default()

@@ -282,6 +282,10 @@ pub struct LongModeState {
     pub cr0: Option<u64>,
     /// Optional CR4 value carried only by the bounded S2-25b FP-init profile.
     pub cr4: Option<u64>,
+    /// TURBO_AVX A5: XCR0 (architectural register, XCR0[0]=x87, [1]=SSE, [2]=YMM/opmask
+    /// state for AVX). `None` in profiles that do not model it (treated as the reset
+    /// value 1 = x87 only by the VEX/XSAVE gates).
+    pub xcr0: Option<u64>,
     /// Architectural CR2 value carried by profiles that model page-fault state.
     pub cr2: Option<u64>,
     /// Optional authoritative CR3 value carried only by explicit paging profiles.
@@ -501,6 +505,7 @@ impl Default for LongModeState {
             rflags: 2,
             cr0: None,
             cr4: None,
+            xcr0: None,
             cr2: None,
             cr3: None,
             syscall: None,
@@ -820,6 +825,7 @@ mod tests {
     fn fragment_adapter_rejects_cr4_state_instead_of_dropping_it() {
         let state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: Some(0x20),
             ..LongModeState::default()
         };
@@ -883,6 +889,7 @@ mod tests {
         for shadow in [StiShadow::Clear, StiShadow::Blocking] {
             let state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: Some(shadow),
                 ..LongModeState::default()
@@ -903,6 +910,7 @@ mod tests {
         ] {
             let state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 activity: Some(activity),
                 ..LongModeState::default()
@@ -970,6 +978,7 @@ mod tests {
                         ldtr_null_selector: None,
                         debug_registers: [None; 8],
                         cr3: None,
+                        xcr0: None,
                         cr4: None,
                         cr0: None,
                         sti_shadow: None,
@@ -1032,6 +1041,7 @@ mod tests {
             assert_eq!(rex.register() as u8, encoding);
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 gpr: [u64::MAX; 16],

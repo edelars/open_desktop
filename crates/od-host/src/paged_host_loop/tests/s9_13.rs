@@ -219,6 +219,7 @@ fn state(rip: u64, rsp: u64) -> LongModeState {
         cr0: Some(CR0),
         cr2: Some(0),
         cr3: None,
+        xcr0: None,
         cr4: Some(CR4),
         cs_selector: Some(0x08),
         cs_cache: Some(CodeSegmentDescriptorCache {

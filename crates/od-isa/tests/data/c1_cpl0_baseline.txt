@@ -3,7 +3,7 @@
 # has on-demand mapping ON (part of the frozen `machine()`). Variants: CPL0 x IOPL {0, 3} x CR4 {0x6f8, 0x6f8 & !DE}.
 # Line: group (map opcode [prefix set]) | encodings | FNV-1a 64 fold of the outcome digests; the encodings of
 # INTENTIONAL_ENCODINGS (c1_cpl0_baseline.rs) are excluded from both and counted in `# intentional`.
-# encodings 157920
+# encodings 157961
 # intentional 3493
 0F 00 [47]|28|ca9d18dd80c8ee24
 0F 00 [48]|18|8149881fb1c476db
@@ -20,7 +20,7 @@
 0F 01 [66 48]|4|19c9eea0066d6f45
 0F 01 [66]|4|62284ed4df73b5fc
 0F 01 [67]|4|62284ed4df73b5fc
-0F 01 []|21|386cc0a53423f847
+0F 01 []|22|4d0487855e633a5d
 0F 09 []|1|a66e1e3a553502f4
 0F 0D [47]|4|9a392787afe3a025
 0F 0D [48]|4|9a392787afe3a025
@@ -1043,13 +1043,13 @@
 0F AD [66]|56|1ec58f729d369505
 0F AD [67]|56|383ae04aeedfda75
 0F AD []|56|638b226dea8e2675
-0F AE [47]|20|dfe6a9647a64f49e
-0F AE [48]|12|97e88b6db25b36e4
-0F AE [4F]|12|7cf80b16dbb03cc4
+0F AE [47]|28|b618f045cba1b3be
+0F AE [48]|20|b80d7f80654ebad4
+0F AE [4F]|20|d5fd208e8f016c14
 0F AE [64]|16|3e8e300b2a606ff2
 0F AE [65]|16|0b21ec6b7317bed9
-0F AE [67]|16|7e07bf3eb309dc63
-0F AE []|23|4ed359a151ff7a37
+0F AE [67]|24|fe2714a546510653
+0F AE []|31|38317500eabeb397
 0F AF [47]|56|719500740082fdeb
 0F AF [48]|56|72219eb3c15d3bc9
 0F AF [4F]|56|7d0c43a33078431a

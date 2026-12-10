@@ -116,6 +116,7 @@ impl ProtectedCpu {
             cr0: Some(u64::from(self.cr0)),
             cr2: Some(0),
             cr3: Some(u64::from(self.cr3)),
+            xcr0: None,
             cr4: Some(u64::from(self.cr4)),
             syscall: preserved.syscall.map(|mut s| {
                 s.efer = self.efer;
@@ -256,6 +257,7 @@ mod tests {
             cr0: Some(0xBAD),
             cr2: Some(0xBAD),
             cr3: Some(0xBAD),
+            xcr0: None,
             cr4: Some(0xBAD),
             syscall: Some(SyscallState {
                 efer: 0xBAD0_0000,

@@ -1,4 +1,4 @@
-# ADR-0023 slice C2a-1: the golden of the legacy CPL3 paths, recorded on c505401-avx-a3 (slice C1, a clean
+# ADR-0023 slice C2a-1: the golden of the legacy CPL3 paths, recorded on c505401-avx-a5final (slice C1, a clean
 # `git archive` copy with the test files) before the removal of the allow-list (C2a-4).
 # Per corpus encoding (corpus order): the FNV-1a 64 fold of the twelve outcome digests (FP member
 # 0/1 x inputs A B C D E E'; `outcome_digest` of C1-0; Unsupported = NONE_DIGEST) and the 12-bit mask of

@@ -198,6 +198,7 @@ fn cvtdq2ps_memory_pm_zero_schema_keeps_prerequisite_fault_priority() {
 fn iretq_cs_ss_snapshot_fields_are_opt_in_and_lossless() {
     let cpu = od_isa::LongModeState {
         cr3: None,
+        xcr0: None,
         cr4: None,
         cs_selector: Some(8),
         cs_cache: Some(od_isa::CodeSegmentDescriptorCache {

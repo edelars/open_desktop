@@ -117,6 +117,7 @@ fn board_state() -> LongModeState {
         rip: RIP,
         rflags: 2 | IF,
         cr0: Some(CR0_BASE),
+        xcr0: None,
         cr4: Some(CR4_BASE),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),
@@ -756,6 +757,7 @@ fn em_ts_set_through_mov_cr0_keeps_fninit_closed() {
 fn legacy_state() -> LongModeState {
     LongModeState {
         cr0: None,
+        xcr0: None,
         cr4: None,
         activity: None,
         sti_shadow: None,
@@ -2654,6 +2656,7 @@ fn mov_r64_cr4_stays_unsupported_outside_the_set() {
         let mut state = LongModeState {
             rip: RIP,
             rflags: 2 | IF,
+            xcr0: None,
             cr4: None,
             ..LongModeState::default()
         };
@@ -2917,6 +2920,7 @@ fn mov_cr4_r64_stays_unsupported_outside_the_set() {
         let mut state = LongModeState {
             rip: RIP,
             rflags: 2 | IF,
+            xcr0: None,
             cr4: None,
             ..LongModeState::default()
         };
@@ -3823,6 +3827,7 @@ fn legacy_entries_do_not_gain_null_loads_over_loaded_caches() {
     for modrm in [0xd8u8, 0xc0, 0xd0] {
         let mut state = LongModeState {
             cr0: None,
+            xcr0: None,
             cr4: None,
             activity: None,
             sti_shadow: None,
@@ -3964,6 +3969,7 @@ fn lgdt_state(rax: u64) -> LongModeState {
 fn lgdt_legacy_state(rax: u64) -> LongModeState {
     LongModeState {
         cr0: None,
+        xcr0: None,
         cr4: None,
         activity: None,
         sti_shadow: None,
@@ -12714,6 +12720,7 @@ fn mov_cr4_pge_stays_unsupported_outside_the_set_and_gp_at_cpl3() {
     let mut state = LongModeState {
         rip: RIP,
         rflags: 2 | IF,
+        xcr0: None,
         cr4: None,
         ..LongModeState::default()
     };
@@ -54058,6 +54065,7 @@ fn mov_sreg_register_form_outside_the_set_is_unsupported() {
     // The plain entry has no control-register policy: the form is not admitted.
     let mut state = LongModeState {
         cr0: None,
+        xcr0: None,
         cr4: None,
         activity: None,
         sti_shadow: None,
@@ -54813,6 +54821,7 @@ fn mov_fs_gs_register_form_with_a_lone_rex_b_loads_from_r8w_to_r15w() {
 fn mov_es_ss_ds_register_form_outside_the_set_is_unsupported() {
     let mut state = LongModeState {
         cr0: None,
+        xcr0: None,
         cr4: None,
         activity: None,
         sti_shadow: None,

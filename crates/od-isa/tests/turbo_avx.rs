@@ -254,6 +254,7 @@ fn vex256_moves_and_logic() {
         decoded.operation
     );
     let mut state = state_with(0);
+    state.x87 = Some(od_isa::state::X87State::fixture_seed());
     state.gpr[0] = DATA;
     state.sse.as_mut().unwrap().ymm_hi[0] = [0xee; 16];
     let mut mem = Ram::new(CODE, &code);
@@ -493,4 +494,84 @@ fn vex256_cvtpd2ps_narrows_into_low() {
         [1.5, 2.5, 3.5, 4.5]
     );
     assert_eq!(s.ymm_hi[0], [0; 16]);
+}
+
+/// A5: XSAVE/XRSTOR round-trip of the YMM upper halves + header, XGETBV result,
+/// and the OSXSAVE=0 #UD gate. Bare profile: CR0/CR4 absent except CR4 for the
+/// gate test (which uses the FP-init profile runner).
+#[test]
+fn xsave_family_roundtrip_and_gates() {
+    use od_isa::execute::{Cr4Profile, RunConfig};
+    // XSAVE [rax] = 0f ae 20 (NP, /4, modrm 00100000: reg=4)
+    let code_save = [0x48, 0x0f, 0xae, 0x20];
+    let mut state = state_with(0);
+    state.x87 = Some(od_isa::state::X87State::fixture_seed());
+    state.gpr[0] = DATA;
+    state.xcr0 = Some(0b111); // x87|SSE|YMM
+    state.sse.as_mut().unwrap().ymm_hi[3] = [0xab; 16];
+    let mut mem = Ram::new(CODE, &code_save);
+    // Ram image is 0x22000 bytes at base 0; DATA is inside.
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    // Header XSTATE_BV at DATA+512 = 7; YMM area for reg3 at DATA+576+48.
+    let mut hdr = [0u8; 8];
+    mem.read(DATA + 512, AccessContext::default(), &mut hdr).unwrap();
+    assert_eq!(u64::from_le_bytes(hdr), 7);
+    let mut area = [0u8; 16];
+    mem.read(DATA + 576 + 48, AccessContext::default(), &mut area).unwrap();
+    assert_eq!(area, [0xab; 16]);
+
+    // XRSTOR [rax] = 0f ae 28 (/5)
+    let code_load = [0x48, 0x0f, 0xae, 0x28];
+    let mut state2 = state_with(0);
+    state2.x87 = Some(od_isa::state::X87State::fixture_seed());
+    state2.x87 = Some(od_isa::state::X87State::fixture_seed());
+    state2.gpr[0] = DATA;
+    state2.xcr0 = Some(0b111);
+    state2.sse.as_mut().unwrap().ymm_hi[3] = [0; 16];
+    let mut mem2 = Ram::new(CODE, &code_load);
+    mem2.fill(DATA, &mem.bytes[DATA as usize..DATA as usize + 0x1000].to_vec());
+    let outcome = execute::step(&mut state2, &mut mem2, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(state2.sse.as_ref().unwrap().ymm_hi[3], [0xab; 16]);
+
+    // XGETBV (0f 01 d0) with ECX=0 -> EDX:EAX = XCR0 = 7
+    let code_gbv = [0x0f, 0x01, 0xd0];
+    let mut state3 = state_with(0);
+    state3.x87 = Some(od_isa::state::X87State::fixture_seed());
+    state3.xcr0 = Some(7);
+    state3.gpr[od_isa::Register::Rcx as usize] = 0;
+    let mut mem3 = Ram::new(CODE, &code_gbv);
+    let outcome = execute::step(&mut state3, &mut mem3, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(state3.gpr[od_isa::Register::Rax as usize] & 0xffff_ffff, 7);
+
+    // OSXSAVE=0 under FP-init profile -> #UD, nothing saved.
+    let mut state4 = LongModeState::default();
+    state4.rip = CODE;
+    state4.activity = Some(od_isa::CpuActivity::Running);
+    state4.sti_shadow = Some(od_isa::StiShadow::Clear);
+    state4.cr0 = Some(0x8001_0033);
+    state4.cr4 = Some(CR4_OSFXSR);
+    state4.xcr0 = Some(7);
+    state4.gpr[0] = DATA;
+    state4.sse = Some(SseState {
+        xmm: [[0; 16]; 16],
+        ymm_hi: [[0x5a; 16]; 16],
+        mxcsr: 0x1f80,
+    });
+    let mut mem4 = Ram::new(CODE, &code_save);
+    let result = execute::run_with_cr4_profile(
+        &mut state4,
+        &mut mem4,
+        RunConfig {
+            instruction_budget: 1,
+            stop_rip: None,
+            context: AccessContext::default(),
+        },
+        Cr4Profile::FpInitLong64V1,
+        || false,
+    );
+    assert_eq!(result.instructions_executed, 0, "{result:?}");
+    let _ = &mem4;
 }

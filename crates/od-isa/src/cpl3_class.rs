@@ -345,6 +345,11 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::Fxrstor64Rdi(..)
         | Operation::Fxsave { .. }
         | Operation::Fxrstor { .. }
+        // TURBO_AVX A5: XSAVE/XRSTOR are FP-member forms like FXSAVE; XGETBV is privileged-ish
+        // (CPL0 in this model).
+        | Operation::Xsave { .. }
+        | Operation::Xrstor { .. }
+        | Operation::Xgetbv
         | Operation::LdmxcsrMemory { .. } => Cpl3Class::Neutral,
         // Neutral (Vol. 3A §5.6.1: explicit accesses with the privilege of the context, implicit
         // descriptor-table accesses as supervisor) — SSE..SSE4.2, POPCNT, CRC32.

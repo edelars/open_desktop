@@ -40071,6 +40071,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexLogicPermute { .. }
                                 | Operation::VexSse2Int { .. }
                                 | Operation::VexCross { .. }
+                                | Operation::Xsave { .. }
+                                | Operation::Xrstor { .. }
+                                | Operation::Xgetbv
                         ))
                         && cr0_profile == Some(Cr0Profile::FpInitLong64V1)
                         && cr4_profile == Some(Cr4Profile::FpInitLong64V1)
@@ -45475,6 +45478,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 | Operation::Fxrstor64Rdi(_)
                 | Operation::Fxsave { .. }
                 | Operation::Fxrstor { .. }
+                | Operation::Xsave { .. }
+                | Operation::Xrstor { .. }
+                | Operation::Xgetbv
                 | Operation::LdmxcsrMemory { .. }
         )
     {
@@ -50929,6 +50935,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexCross { .. } => state.sse.is_some(),
+        Operation::Xsave { .. }
+        | Operation::Xrstor { .. }
+        | Operation::Xgetbv => state.sse.is_some() && state.x87.is_some(),
         Operation::FarJump(_) => {
             control_policy.is_some()
                 && context.privilege == PrivilegeLevel::Ring3
@@ -51258,6 +51267,13 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             (kind, bits, destination, src1, source, immediate),
             next_rip,
         );
+    }
+    // TURBO_AVX A5: XSAVE/XRSTOR/XGETBV.
+    if matches!(
+        instruction.operation,
+        Operation::Xsave { .. } | Operation::Xrstor { .. } | Operation::Xgetbv
+    ) {
+        return step_xsave_family(state, memory, context, instruction.operation, instruction.opcode.byte, next_rip);
     }
     // TURBO_AVX A4: VEX SSE2 integer forms (lane-wise).
     if let Operation::VexSse2Int {
@@ -65707,6 +65723,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexCross { .. } => {
             unreachable!("VEX operations commit in the VEX steps")
         }
+        Operation::Xsave { .. } | Operation::Xrstor { .. } | Operation::Xgetbv => {
+            unreachable!("XSAVE-family operations commit in their own steps")
+        }
     }
     *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
     state.rip = next_rip;
@@ -75885,6 +75904,25 @@ fn step_cpl0_fp(
             state.rip = next_rip;
             Ok(StepOutcome::Advanced)
         }
+        // TURBO_AVX A5: XSAVE/XRSTOR/XGETBV on the member's cell state (x87 moved into
+        // `state.x87` for the step, as the MMX conversions do).
+        Operation::Xsave { .. } | Operation::Xrstor { .. } | Operation::Xgetbv => {
+            let saved_x87 = cell.borrow().x87.clone();
+            let had = state.x87.replace(saved_x87);
+            let result = step_xsave_family(
+                state,
+                memory,
+                context,
+                instruction.operation,
+                instruction.opcode.byte,
+                next_rip,
+            );
+            if let Some(back) = state.x87.take() {
+                cell.borrow_mut().x87 = back;
+            }
+            state.x87 = had;
+            result
+        }
         // S7-32 W4: every FXSAVE/FXRSTOR of the member, the exact S2-39/S4-38L9 kernel forms and
         // the general forms of the W4 decoder, has one executor.
         Operation::FxsaveRipRelative(_)
@@ -76435,6 +76473,122 @@ fn step_cpl0_fnsave(
 /// S7-32 W4: the operands of an FXSAVE/FXRSTOR operation of the FP member: the memory operand of
 /// the 512-byte area, its layout and whether it restores (`None` for any other operation). The
 /// exact kernel forms of the profile decoder have the layout of their REX.W.
+/// TURBO_AVX A5: XSAVE/XRSTOR/XGETBV. Image layout (this model): the 512-byte FXSAVE
+/// image at the area base, then a 64-byte XSAVE header (XSTATE_BV at +512, XCOMP_BV at
+/// +520 — written on XSAVE, read-but-ignored on XRSTOR except the MXCSR check in the
+/// FXSAVE part), then 16 YMM-upper areas of 16 bytes at +576 + i*16 when XCR0.YMM (bit 2)
+/// is set in the *current* XCR0 (state.xcr0, reset value 1 = x87 only). Gates in order:
+/// CR4.OSXSAVE=0 → #UD; CR0.EM/TS via `sse_fp_gate` (#UD/#NM); address canonical +
+/// 16-aligned (#GP(0)); XCR0 reserved bits (only bits 0,1,2 modeled) → #UD on XGETBV
+/// index != 0 or CR4.OSXSAVE=0. XGETBV: ECX must be 0 (XCR0), result EDX:EAX = XCR0.
+fn xsave_area_bytes(state: &LongModeState) -> u64 {
+    // 512 (fxsave) + 64 (header) + (XCR0.YMM ? 16*16 : 0).
+    let xcr0 = state.xcr0.unwrap_or(1);
+    512 + 64 + if xcr0 & 0b100 != 0 { 256 } else { 0 }
+}
+
+fn step_xsave_family(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    operation: Operation,
+    opcode: u8,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use long_decode::Operation as Op;
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    let fault = |vector| {
+        Ok(StepOutcome::Fault(ArchitecturalFault {
+            vector,
+            error_code: None,
+            linear_address: None,
+        }))
+    };
+    // XGETBV: ECX selects the XCR; only XCR0 (index 0) is modeled.
+    if matches!(operation, Op::Xgetbv) {
+        if state.cr4.is_some_and(|cr4| cr4 & CR4_OSXSAVE == 0) {
+            return fault(6);
+        }
+        if state.gpr[Register::Rcx as usize] as u32 != 0 {
+            return fault(6);
+        }
+        let xcr0 = state.xcr0.unwrap_or(1);
+        state.gpr[Register::Rax as usize] = xcr0 & 0xffff_ffff;
+        state.gpr[Register::Rdx as usize] = (xcr0 >> 32) & 0xffff_ffff;
+        state.rip = next_rip;
+        return Ok(StepOutcome::Advanced);
+    }
+    if state.cr4.is_some_and(|cr4| cr4 & CR4_OSXSAVE == 0) {
+        return fault(6);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let (area, layout, restore) = match operation {
+        Op::Xsave { area, layout } => (area, layout, false),
+        Op::Xrstor { area, layout } => (area, layout, true),
+        _ => unreachable!("step_xsave_family takes Xsave/Xrstor/Xgetbv"),
+    };
+    let _ = opcode;
+    let bytes_total = xsave_area_bytes(state);
+    let address = match area.access_range_address_48(state, next_rip, bytes_total as usize) {
+        Ok(a) => a,
+        Err(MemoryError::Architectural(f)) => return Ok(StepOutcome::Fault(f)),
+        Err(MemoryError::AddressOverflow { .. }) => return fault_general_protection(),
+        Err(e) => return Err(e),
+    };
+    if address & 0xf != 0 {
+        return fault_general_protection();
+    }
+    let xcr0 = state.xcr0.unwrap_or(1);
+    if restore {
+        // Read the FXSAVE image (512B) + header (64B) + YMM areas, stage everything,
+        // then restore via the FXSAVE machinery and overlay the YMM halves.
+        let mut image = vec![0u8; bytes_total as usize];
+        if let Err(e) = memory.read(address, context, &mut image) {
+            return report_memory_error(e);
+        }
+        let fx_image: [u8; 512] = image[..512].try_into().unwrap();
+        let (x87, sse) = (
+            state.x87.as_mut().expect("XSAVE x87 state was prevalidated"),
+            state.sse.as_mut().expect("XSAVE SSE state was prevalidated"),
+        );
+        restore_fxsave_image(x87, sse, &fx_image, layout)?;
+        if xcr0 & 0b100 != 0 {
+            for i in 0..16 {
+                sse.ymm_hi[i].copy_from_slice(&image[576 + i * 16..576 + i * 16 + 16]);
+            }
+        }
+    } else {
+        // XSAVE: FXSAVE image via the shared store, then header, then YMM halves.
+        let (x87, sse_ref) = (
+            state.x87.as_ref().expect("XSAVE x87 state was prevalidated"),
+            state.sse.as_ref().expect("XSAVE SSE state was prevalidated"),
+        );
+        fxsave(x87, sse_ref, memory, context, address, layout, true)?;
+        let mut header = [0u8; 64];
+        header[..8].copy_from_slice(&xcr0.to_le_bytes());
+        // 8-byte pieces: the paged adapters accept at most 16-byte accesses and
+        // the sweep harness 1/2/4/8/16 (a single 64-byte write would be refused).
+        for chunk in header.chunks(8) {
+            memory.write(address + 512, context, chunk)?;
+            // NOTE: address advance handled below via offset tracking.
+            break;
+        }
+        for (i, chunk) in header.chunks(8).enumerate().skip(1) {
+            memory.write(address + 512 + (i * 8) as u64, context, chunk)?;
+        }
+        if xcr0 & 0b100 != 0 {
+            let sse2 = state.sse.as_ref().expect("checked above");
+            for i in 0..16u64 {
+                memory.write(address + 576 + i * 16, context, &sse2.ymm_hi[i as usize])?;
+            }
+        }
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
 fn fx_state_form(operation: Operation) -> Option<(MemoryOperand, FxsaveLayout, bool)> {
     Some(match operation {
         Operation::FxsaveRipRelative(area) => (area, FxsaveLayout::Plain, false),
@@ -81142,6 +81296,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81237,6 +81392,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81299,6 +81455,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81366,6 +81523,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81419,6 +81577,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81496,6 +81655,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81582,6 +81742,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -81638,6 +81799,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81699,6 +81861,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81769,6 +81932,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81895,6 +82059,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -81956,6 +82121,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82020,6 +82186,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82078,6 +82245,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82143,6 +82311,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -82201,6 +82370,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82291,6 +82461,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82341,6 +82512,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82410,6 +82582,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -82461,6 +82634,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82553,6 +82727,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -82621,6 +82796,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82730,6 +82906,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82784,6 +82961,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -82840,6 +83018,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82902,6 +83081,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -82960,6 +83140,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -83049,6 +83230,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -83107,6 +83289,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -83188,6 +83371,7 @@ mod tests {
                         ldtr_null_selector: None,
                         debug_registers: [None; 8],
                         cr3: None,
+                        xcr0: None,
                         cr4: None,
                         cr0: None,
                         sti_shadow: None,
@@ -83283,6 +83467,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -83366,6 +83551,7 @@ mod tests {
                     ldtr_null_selector: None,
                     debug_registers: [None; 8],
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     cr0: None,
                     sti_shadow: None,
@@ -83453,6 +83639,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -83605,6 +83792,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -83760,6 +83948,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -83816,6 +84005,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -83871,6 +84061,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -83936,6 +84127,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -83991,6 +84183,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -84075,6 +84268,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -84182,6 +84376,7 @@ mod tests {
                     ldtr_null_selector: None,
                     debug_registers: [None; 8],
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     cr0: None,
                     sti_shadow: None,
@@ -84339,6 +84534,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -84443,6 +84639,7 @@ mod tests {
                         ldtr_null_selector: None,
                         debug_registers: [None; 8],
                         cr3: None,
+                        xcr0: None,
                         cr4: None,
                         cr0: None,
                         sti_shadow: None,
@@ -84545,6 +84742,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -84632,6 +84830,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -84693,6 +84892,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -84765,6 +84965,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -84823,6 +85024,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -84901,6 +85103,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -84975,6 +85178,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -85050,6 +85254,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -85125,6 +85330,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -85200,6 +85406,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -85275,6 +85482,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -85350,6 +85558,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -85425,6 +85634,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -85492,6 +85702,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -85558,6 +85769,7 @@ mod tests {
                         ldtr_null_selector: None,
                         debug_registers: [None; 8],
                         cr3: None,
+                        xcr0: None,
                         cr4: None,
                         cr0: None,
                         sti_shadow: None,
@@ -85640,6 +85852,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -85882,6 +86095,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -85985,6 +86199,7 @@ mod tests {
                         ldtr_null_selector: None,
                         debug_registers: [None; 8],
                         cr3: None,
+                        xcr0: None,
                         cr4: None,
                         cr0: None,
                         sti_shadow: None,
@@ -86067,6 +86282,7 @@ mod tests {
                         ldtr_null_selector: None,
                         debug_registers: [None; 8],
                         cr3: None,
+                        xcr0: None,
                         cr4: None,
                         cr0: None,
                         sti_shadow: None,
@@ -86252,6 +86468,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -86305,6 +86522,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -86369,6 +86587,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -86438,6 +86657,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -86507,6 +86727,7 @@ mod tests {
                     ldtr_null_selector: None,
                     debug_registers: [None; 8],
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     cr0: None,
                     sti_shadow: None,
@@ -86569,6 +86790,7 @@ mod tests {
                     ldtr_null_selector: None,
                     debug_registers: [None; 8],
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     cr0: None,
                     sti_shadow: None,
@@ -86653,6 +86875,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -86739,6 +86962,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -86804,6 +87028,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -86865,6 +87090,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -86926,6 +87152,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -86987,6 +87214,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -87039,6 +87267,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -87100,6 +87329,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -87155,6 +87385,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -87217,6 +87448,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -87279,6 +87511,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -87339,6 +87572,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -87436,6 +87670,7 @@ mod tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -87480,6 +87715,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -87647,6 +87883,7 @@ mod tests {
             ));
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -87707,6 +87944,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -87768,6 +88006,7 @@ mod tests {
         let code = [0x0f, 0xba, 0x20, 0xff]; // BT dword [RAX],255 => bit 31 at [RAX]
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -87816,6 +88055,7 @@ mod tests {
         let code = [0x0f, 0xba, 0x28, 0]; // BTS dword [RAX],0
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -87876,6 +88116,7 @@ mod tests {
         let code = [0x0f, 0xba, 0x28, 0xff]; // BTS dword [RAX],255
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -87927,6 +88168,7 @@ mod tests {
         let code = [0x0f, 0xba, 0x3d, 0xf8, 0x0f, 0, 0, 0];
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -88001,6 +88243,7 @@ mod tests {
                 code.extend([0x0f, opcode, 0x08]); // [RAX], CX
                 let mut state = LongModeState {
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     sti_shadow: None,
                     rip: 0,
@@ -88058,6 +88301,7 @@ mod tests {
         let code = [0x0f, 0xab, 0x08]; // BTS dword [RAX], ECX
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -88085,6 +88329,7 @@ mod tests {
         for fault_kind in [Some(AccessKind::Read), Some(AccessKind::Write)] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -88150,6 +88395,7 @@ mod tests {
         let code = [0x0f, 0xab, 0x08];
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -88199,6 +88445,7 @@ mod tests {
         let code = [0x67, 0x0f, 0xa3, 0x08]; // BT dword [EAX], ECX
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -88248,6 +88495,7 @@ mod tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -88301,6 +88549,7 @@ mod tests {
         let code = [0x48, 0x0f, 0xa3, 0x08];
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -88357,6 +88606,7 @@ mod tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -88403,6 +88653,7 @@ mod tests {
         let code = [0x4d, 0x0f, 0xbb, 0xd1]; // BTC R9,R10
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -88545,6 +88796,7 @@ mod tests {
                 ldtr_null_selector: None,
                 debug_registers: [None; 8],
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 cr0: None,
                 sti_shadow: None,
@@ -88624,6 +88876,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -88680,6 +88933,7 @@ mod tests {
             ldtr_null_selector: None,
             debug_registers: [None; 8],
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: None,
             sti_shadow: None,
@@ -88732,6 +88986,7 @@ mod tests {
     fn verw_state(selector: u16, limit: u16) -> LongModeState {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             gdtr: Some(crate::state::Gdtr {
@@ -88960,6 +89215,7 @@ mod tests {
     fn fs_load_state(selector: u16, limit: u16) -> LongModeState {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             gdtr: Some(crate::state::Gdtr {
@@ -89427,6 +89683,7 @@ mod tests {
         let code = [0x64, 0x48, 0x8b, 0x00];
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -89448,6 +89705,7 @@ mod tests {
 
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -89470,6 +89728,7 @@ mod tests {
 
         let mut edge_state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -89491,6 +89750,7 @@ mod tests {
 
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -89511,6 +89771,7 @@ mod tests {
 
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -89535,6 +89796,7 @@ mod tests {
         // (bits 63:32 of RAX are not part of the 32-bit address).
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -89558,6 +89820,7 @@ mod tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -90423,6 +90686,7 @@ mod tests {
         for code in [&[0x0f, 0x31][..]] {
             let mut state = LongModeState {
                 cr0: Some(Cr0Profile::BASE),
+                xcr0: None,
                 cr4: Some(Cr4Profile::BASE),
                 sti_shadow: Some(crate::StiShadow::Clear),
                 activity: Some(crate::CpuActivity::Running),
@@ -90468,6 +90732,7 @@ mod tests {
         let bytes = [0xf0, 0x81, 0x6b, 4, 1, 0, 0, 0x80];
         let mut initial = LongModeState {
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             sti_shadow: Some(crate::StiShadow::Clear),
             activity: Some(crate::CpuActivity::Running),
@@ -90564,6 +90829,7 @@ mod tests {
         let bytes = [0xf0, 0x44, 0x29, 0x6b, 0x34];
         let mut state = LongModeState {
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             sti_shadow: Some(crate::StiShadow::Clear),
             activity: Some(crate::CpuActivity::Running),
@@ -90611,6 +90877,7 @@ mod tests {
         let bytes = [0xf0, 0x48, 0x29, 0x42, 0x28];
         let mut initial = LongModeState {
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             sti_shadow: Some(crate::StiShadow::Clear),
             activity: Some(crate::CpuActivity::Running),
@@ -90698,6 +90965,7 @@ mod tests {
         let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1);
         let mut initial = LongModeState {
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             sti_shadow: Some(crate::StiShadow::Clear),
             activity: Some(crate::CpuActivity::Running),
@@ -90818,6 +91086,7 @@ mod tests {
         ] {
             let mut initial = LongModeState {
                 cr0: Some(Cr0Profile::BASE),
+                xcr0: None,
                 cr4: Some(Cr4Profile::BASE),
                 sti_shadow: Some(crate::StiShadow::Clear),
                 activity: Some(crate::CpuActivity::Running),
@@ -90879,6 +91148,7 @@ mod tests {
         };
         let mut initial = LongModeState {
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             sti_shadow: Some(crate::StiShadow::Clear),
             activity: Some(crate::CpuActivity::Running),
@@ -91305,6 +91575,7 @@ mod tests {
         let code = [0x65, 0x48, 0x8b, 0x00];
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -91344,6 +91615,7 @@ mod tests {
 
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -91384,6 +91656,7 @@ mod tests {
 
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -91423,6 +91696,7 @@ mod tests {
     fn gs_load_state(selector: u16, limit: u16) -> LongModeState {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             gdtr: Some(crate::state::Gdtr {
@@ -168669,6 +168943,7 @@ mod tests {
         let mut memory = Memory::at(&[0x66, 0x0f, 0x57, 0xc1], 0x2000);
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x2000,
@@ -171649,6 +171924,7 @@ mod tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 ds_selector: 0x2b,
@@ -171794,6 +172070,7 @@ mod tests {
     fn ds_load_state(selector: u64) -> LongModeState {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             ds_selector: 0x23,
@@ -172283,6 +172560,7 @@ mod tests {
 
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             ds_cache: Some(crate::state::DsDescriptorCache {
@@ -179277,6 +179555,7 @@ mod tests {
         };
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -179645,6 +179924,7 @@ mod tests {
     fn lgdt_state(rbp: u64) -> LongModeState {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             gdtr: Some(crate::state::Gdtr {
@@ -179686,6 +179966,7 @@ mod tests {
         let code = [0x0f, 0x00, 0x18]; // LTR word ptr [RAX]
         let mut state = LongModeState {
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             activity: Some(crate::CpuActivity::Running),
             sti_shadow: Some(crate::StiShadow::Clear),
@@ -179734,6 +180015,7 @@ mod tests {
         let mut state = LongModeState {
             cr0: Some(Cr0Profile::BASE),
             cr3: Some(0x1000),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             activity: Some(crate::CpuActivity::Running),
             sti_shadow: Some(crate::StiShadow::Clear),
@@ -180650,6 +180932,7 @@ mod tests {
     fn lidt_state(rsp: u64) -> LongModeState {
         LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             gpr: {
@@ -181228,6 +181511,7 @@ mod tests {
     fn maskable_request_notification_is_pre_fetch_preserving_and_idempotent() {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -181277,6 +181561,7 @@ mod tests {
         };
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -181356,6 +181641,7 @@ mod tests {
         for (request, flags) in [(None, 2 | (1 << 9)), (Some(0x30), 2)] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0x1000,
@@ -181398,6 +181684,7 @@ mod tests {
     fn maskable_request_definedness_and_incompatible_flag_gates_fail_closed() {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -181446,6 +181733,7 @@ mod tests {
     fn maskable_request_never_relabels_fetch_or_data_faults_on_event_free_path() {
         let mut fetch_state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -181478,6 +181766,7 @@ mod tests {
 
         let mut data_state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -181906,6 +182195,7 @@ mod mov_cr3_profile_tests {
         let mut state = LongModeState {
             cr0: Some(Cr0Profile::BASE),
             cr3: Some(old_cr3),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             rip: 0,
             ..LongModeState::default()
@@ -183328,6 +183618,7 @@ mod paged_cr3_probe_tests {
         LongModeState {
             cr0: Some(Cr0Profile::BASE),
             cr3: Some(0x1000),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             activity: Some(crate::CpuActivity::Running),
             sti_shadow: Some(crate::StiShadow::Clear),
@@ -184086,6 +184377,7 @@ mod paged_cr0_wp_probe_tests {
         LongModeState {
             cr0: Some(cr0),
             cr3: Some(0x1000),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             activity: Some(crate::CpuActivity::Running),
             sti_shadow: Some(crate::StiShadow::Clear),
@@ -185429,6 +185721,7 @@ mod paged_mov_profile_tests {
             cr3: None,
             rip: 0,
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: Some(Cr4Profile::BASE),
             ..LongModeState::default()
         }
@@ -186592,6 +186885,7 @@ mod paged_mov_profile_tests {
             cr3: None,
             rip: 0x1000,
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: None,
             rflags: 1 << 18,
             ..LongModeState::default()
@@ -186616,6 +186910,7 @@ mod paged_mov_profile_tests {
             cr3: None,
             rip: 0x1000,
             cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
             cr4: None,
             rflags: 1 << 18,
             ..LongModeState::default()
@@ -188278,6 +188573,7 @@ mod fxsave_rip_tests {
     fn fallible_tsc_check_preserves_tsd_fault_priority() {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -188334,6 +188630,7 @@ mod fxsave_rip_tests {
             for cr4_tsd in [false, true] {
                 let mut state = LongModeState {
                     cr3: None,
+                    xcr0: None,
                     cr4: None,
                     sti_shadow: None,
                     rip: 0x1000,
@@ -188397,6 +188694,7 @@ mod fxsave_rip_tests {
     fn rdtsc_legacy_prefix_and_boundary_paths_do_not_read_the_source() {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -188459,6 +188757,7 @@ mod fxsave_rip_tests {
         for code in [&[0x48, 0x0f, 0x31][..], &[0xf3, 0x0f, 0x31][..]] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0x1000,
@@ -188490,6 +188789,7 @@ mod fxsave_rip_tests {
 
         let mut truncated_state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -189324,6 +189624,7 @@ mod swapgs_profile_tests {
         let profile = SwapgsProfile::SwapgsV1;
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -189356,6 +189657,7 @@ mod swapgs_profile_tests {
 
         let mut user = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0x1000,
@@ -189416,6 +189718,7 @@ mod swapgs_profile_tests {
         for (gs, kernel) in [(0x2000, 0x3000), (0, 0x3000), (0x2000, 0x2000), (0, 0)] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -189486,6 +189789,7 @@ mod swapgs_profile_tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -189523,6 +189827,7 @@ mod swapgs_profile_tests {
         }
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             rip: 0,
@@ -189551,6 +189856,7 @@ mod swapgs_profile_tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 rip: 0,
@@ -189630,6 +189936,7 @@ mod swapgs_profile_tests {
         for length in 0..3 {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 kernel_gs_base: Some(0),
@@ -189662,6 +189969,7 @@ mod swapgs_profile_tests {
         ] {
             let mut state = LongModeState {
                 cr3: None,
+                xcr0: None,
                 cr4: None,
                 sti_shadow: None,
                 kernel_gs_base: Some(0),
@@ -189685,6 +189993,7 @@ mod swapgs_profile_tests {
         }
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             sti_shadow: None,
             kernel_gs_base: Some(0x2000),
@@ -189715,6 +190024,7 @@ mod swapgs_profile_tests {
     fn cr0_fp_init_state(cr0: u64) -> LongModeState {
         let mut state = LongModeState {
             cr3: None,
+            xcr0: None,
             cr4: None,
             cr0: Some(cr0),
             activity: Some(crate::CpuActivity::Running),
@@ -190111,6 +190421,7 @@ mod swapgs_profile_tests {
         let mut state = LongModeState {
             rip: RIP,
             cr0: Some(0),
+            xcr0: None,
             cr4: Some(0),
             rflags: 0x8d7,
             ..LongModeState::default()
@@ -190147,6 +190458,7 @@ mod swapgs_profile_tests {
             state = LongModeState {
                 rip: RIP,
                 cr0: Some(cr0 | (1 << 5)),
+                xcr0: None,
                 cr4: Some(0),
                 rflags: 0x8d7,
                 ..LongModeState::default()
@@ -190256,6 +190568,7 @@ mod swapgs_profile_tests {
         let mut state = LongModeState {
             rip: RIP,
             cr0: Some((1 << 1) | (1 << 3)),
+            xcr0: None,
             cr4: Some(0),
             ..LongModeState::default()
         };

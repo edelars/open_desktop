@@ -164,6 +164,7 @@ fn initial_state(case: &Case) -> LongModeState {
         rip: CODE,
         rflags: 2 | (1 << 9) | 0x85,
         cr0: Some(case.cr0),
+        xcr0: None,
         cr4: Some(case.cr4),
         activity: Some(CpuActivity::Running),
         sti_shadow: Some(StiShadow::Clear),

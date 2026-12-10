@@ -785,6 +785,7 @@ fn rex_w_still_selects_cmpxchg16b_and_is_not_cmpxchg8b() {
 fn cpl0_state() -> LongModeState {
     let mut cpu = LongModeState {
         cr0: Some(Cr0Profile::BASE),
+        xcr0: None,
         cr4: Some(Cr4Profile::BASE),
         sti_shadow: Some(StiShadow::Clear),
         activity: Some(CpuActivity::Running),
