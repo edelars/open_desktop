@@ -14678,6 +14678,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 immediate,
             }
         } else if let Some(kind) = arith {
+            if kind == SseFpArithKind::Sqrt && shape.is_packed() && src1 != 0 {
+                return Err(unsupported(self.length));
+            }
             Operation::VexFpArith {
                 kind,
                 shape,
@@ -14687,6 +14690,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 source,
             }
         } else if let Some((store, aligned)) = move128 {
+            if src1 != 0 {
+                return Err(unsupported(self.length));
+            }
             // Loads take the register field as destination; stores invert it.
             Operation::VexMove128 {
                 bits,
@@ -14720,6 +14726,15 @@ impl<M: GuestMemory> Fetch<'_, M> {
             } else {
                 0
             };
+            if matches!(
+                kind,
+                crate::sse2_int::Sse2IntKind::Pshufd
+                    | crate::sse2_int::Sse2IntKind::Pshufhw
+                    | crate::sse2_int::Sse2IntKind::Pshuflw
+            ) && src1 != 0
+            {
+                return Err(unsupported(self.length));
+            }
             Operation::VexSse2Int {
                 kind,
                 bits,
@@ -14810,6 +14825,17 @@ impl<M: GuestMemory> Fetch<'_, M> {
             } else {
                 0
             };
+            if matches!(
+                kind,
+                SseFpMiscKind::Cvtdq2ps
+                    | SseFpMiscKind::Cvtps2dq
+                    | SseFpMiscKind::Cvttps2dq
+                    | SseFpMiscKind::Cvtps2pd
+                    | SseFpMiscKind::Cvtpd2ps
+            ) && src1 != 0
+            {
+                return Err(unsupported(self.length));
+            }
             Operation::VexFpMisc {
                 kind,
                 shape,

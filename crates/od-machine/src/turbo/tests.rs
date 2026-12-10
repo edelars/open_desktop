@@ -4514,7 +4514,16 @@ fn sse_vex128(asm: &mut Asm, rng: &mut Rng, v: u64) {
         2 => asm.enc_vex(prefix, false, 0x5c, dst, src1, rm, &[]),
         3 => asm.enc_vex(prefix, false, 0x5d, dst, src1, rm, &[]),
         4 => asm.enc_vex(prefix, false, 0x5f, dst, src1, rm, &[]),
-        5 => asm.enc_vex(prefix, false, 0x51, dst, src1, rm, &[]),
+        // Packed SQRT is unary (reserved vvvv = 1111b); scalar SQRT merges src1.
+        5 => asm.enc_vex(
+            prefix,
+            false,
+            0x51,
+            dst,
+            if shape < 2 { 0 } else { src1 },
+            rm,
+            &[],
+        ),
         _ => {
             let predicate = rng.below(8) as u8;
             asm.enc_vex(prefix, false, 0xc2, dst, src1, rm, &[predicate]);
@@ -4554,7 +4563,7 @@ fn sse_vex256(asm: &mut Asm, rng: &mut Rng, v: u64) {
         2 => asm.enc_vex(prefix, true, 0x5c, dst, src1, rm, &[]),
         3 => asm.enc_vex(prefix, true, 0x5d, dst, src1, rm, &[]),
         4 => asm.enc_vex(prefix, true, 0x5f, dst, src1, rm, &[]),
-        5 => asm.enc_vex(prefix, true, 0x51, dst, src1, rm, &[]),
+        5 => asm.enc_vex(prefix, true, 0x51, dst, 0, rm, &[]), // packed SQRT: reserved vvvv
         _ => {
             let predicate = rng.below(8) as u8;
             asm.enc_vex(prefix, true, 0xc2, dst, src1, rm, &[predicate]);
@@ -4668,8 +4677,9 @@ fn sse_vexint(asm: &mut Asm, rng: &mut Rng, v: u64) {
     };
     let _ = imm;
     if v % 12 == 9 {
+        // VPSHUFD is unary (dest, src, imm8): reserved vvvv = 1111b.
         let control = rng.below(256) as u8;
-        asm.enc_vex(&[0x66], l256, opcode, dst, src1, rm, &[control]);
+        asm.enc_vex(&[0x66], l256, opcode, dst, 0, rm, &[control]);
     } else {
         asm.enc_vex(&[0x66], l256, opcode, dst, src1, rm, &[]);
     }

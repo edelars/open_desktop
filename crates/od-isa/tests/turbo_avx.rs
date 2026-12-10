@@ -346,8 +346,9 @@ fn vex256_paddq_and_pshufd() {
     assert_eq!(u64::from_le_bytes(s.ymm_hi[0][..8].try_into().unwrap()), 33);
     assert_eq!(u64::from_le_bytes(s.ymm_hi[0][8..].try_into().unwrap()), 44);
 
-    // VPSHUFD ymm0, ymm1, imm 0x1B (66 0F 70): C5 F5 70 C1 1B (dst0, src1=ymm1 via modrm, src1-vvvv ignored but decoded)
-    let code2 = [0xc5, 0xf5, 0x70, 0xc1, 0x1b];
+    // VPSHUFD ymm0, ymm1, imm 0x1B (66 0F 70): C5 FD 70 C1 1B (dst0, src=ymm1 via modrm;
+    // VEX.vvvv is reserved and must be 1111b for this unary form).
+    let code2 = [0xc5, 0xfd, 0x70, 0xc1, 0x1b];
     let mut state2 = state_with(0);
     {
         let s = state2.sse.as_mut().unwrap();
