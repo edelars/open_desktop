@@ -1331,6 +1331,92 @@ enum SseForm {
         src1: u8,
         src: Sse3Source,
     },
+    /// TURBO_AVX (moves): a VEX packed move load/store (VMOVAPS/UPS/APD/UPD/DQA/DQU):
+    /// array-based like [`Self::Move128`] (the file is flushed before it by host128
+    ///slow paths) plus the `ctx.ymm_hi` half at 256 bits; 128-bit loads zero the top.
+    VexMove128 {
+        bits: u32,
+        store: bool,
+        aligned: bool,
+        xmm: u8,
+        mem: MemoryOperand,
+    },
+    /// TURBO_AVX (moves): VMOVSS/VMOVSD register merge (`double`): element 0 of
+    /// `src` into element 0 of `dst` := `src1` low, the rest from `src1`, top zeroed.
+    VexMoveScalar {
+        double: bool,
+        dst: u8,
+        src1: u8,
+        src: u8,
+    },
+    /// TURBO_AVX (shift-imm): a VEX shift by imm8: `dst` (VEX.vvvv) := `src` shifted
+    /// by `count`, lane-wise (byte shifts are per-lane too).
+    VexShiftImm {
+        kind: XmmShift,
+        bits: u32,
+        dst: u8,
+        src: Sse3Source,
+        count: u8,
+    },
+    /// TURBO_AVX (VPABS): unsigned magnitude of `src` lane-wise into `dst`.
+    VexPabs {
+        kind: Ssse3IntKind,
+        bits: u32,
+        dst: u8,
+        src: Sse3Source,
+    },
+    /// TURBO_AVX (SSE2-int): a VEX lane-local binary integer form (VPADDQ and the
+    /// like): `dst` := `src1` op `src` per lane through the NEON `VecKind` word.
+    VexVector {
+        op: VecKind,
+        bits: u32,
+        dst: u8,
+        src1: u8,
+        src: Sse3Source,
+    },
+    /// TURBO_AVX (SSE2-int): a VEX shift by an XMM count: `dst` := `src1` shifted
+    /// by the low quadword of `src` (per lane), `dir`/`elem` as a legacy ShiftCount.
+    VexShiftCount {
+        dir: ShiftDir,
+        elem: u32,
+        bits: u32,
+        dst: u8,
+        src1: u8,
+        src: Sse3Source,
+    },
+    /// TURBO_AVX (SSE2-int): VPACKSSWB/USWB/SSDW at 128 bits only (the 256-bit
+    /// layout is cross-lane and stays general): `dst` := pack(`src1`, `src`).
+    VexPack {
+        kind: PackKind,
+        dst: u8,
+        src1: u8,
+        src: Sse3Source,
+    },
+    /// TURBO_AVX (SSE2-int): VPSHUFD (unary shuffle of `src` by `control`).
+    VexPshufd {
+        dst: u8,
+        src: Sse3Source,
+        control: u8,
+        bits: u32,
+    },
+    /// TURBO_AVX (SSE2-int): VPSHUFLW/PSHUFHW (`high`): one quadword of `src`
+    /// word-shuffled, the other copied.
+    VexShuffleWords {
+        dst: u8,
+        src: Sse3Source,
+        control: u8,
+        high: bool,
+        bits: u32,
+    },
+    /// TURBO_AVX (SSE2-int): the scalar-lane multiplies/sums (PMULHW/HUW, PMADDWD,
+    /// PMULUDQ, PSADBW): array-based like the legacy form (not homed).
+    VexSse2Scalar {
+        kind: Sse2ScalarKind,
+        bits: u32,
+        dst: u8,
+        src1: u8,
+        src: Sse3Source,
+    },
     /// CMPPS/CMPPD/CMPSS/CMPSD: XMM `dst` := the all-ones/zero mask of `predicate` (imm8 bits
     /// 2:0) on XMM `dst` and the source, under the same MXCSR admission as [`Self::FpArith`].
     FpCmp {
@@ -2254,6 +2340,14 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::FpArith { .. }
             | SseForm::VexFpArith128 { .. }
             | SseForm::VexFpCmp128 { .. }
+            | SseForm::VexMoveScalar { .. }
+            | SseForm::VexShiftImm { .. }
+            | SseForm::VexPabs { .. }
+            | SseForm::VexVector { .. }
+            | SseForm::VexShiftCount { .. }
+            | SseForm::VexPack { .. }
+            | SseForm::VexPshufd { .. }
+            | SseForm::VexShuffleWords { .. }
             | SseForm::FpCmp { .. }
             | SseForm::FpCvt { .. }
             | SseForm::FpComi { .. }
@@ -2826,6 +2920,184 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 src1,
                 src: source,
             })
+        }
+        Operation::VexMove128 {
+            bits,
+            store,
+            aligned,
+            xmm,
+            mem,
+        } => {
+            if !mem_ok(&mem) {
+                return None;
+            }
+            Some(SseForm::VexMove128 {
+                bits,
+                store,
+                aligned,
+                xmm,
+                mem,
+            })
+        }
+        Operation::VexMoveScalar {
+            double,
+            destination,
+            src1,
+            source,
+        } => Some(SseForm::VexMoveScalar {
+            double,
+            dst: destination,
+            src1,
+            src: source,
+        }),
+        Operation::VexShiftImm {
+            kind,
+            bits,
+            destination,
+            source,
+            immediate,
+        } => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            use od_isa::long_decode::VexShiftImmKind as SK;
+            let kind = match kind {
+                SK::Psllw => XmmShift::Left { bits: 16 },
+                SK::Pslld => XmmShift::Left { bits: 32 },
+                SK::Psllq => XmmShift::Left { bits: 64 },
+                SK::Psrlw => XmmShift::Right { bits: 16 },
+                SK::Psrld => XmmShift::Right { bits: 32 },
+                SK::Psrlq => XmmShift::Right { bits: 64 },
+                SK::Psraw => XmmShift::Arith { bits: 16 },
+                SK::Psrad => XmmShift::Arith { bits: 32 },
+                SK::Psrldq => XmmShift::RightBytes,
+                SK::Pslldq => XmmShift::LeftBytes,
+            };
+            Some(SseForm::VexShiftImm {
+                kind,
+                bits,
+                dst: destination,
+                src: source,
+                count: immediate,
+            })
+        }
+        Operation::VexCross {
+            kind,
+            bits,
+            destination,
+            source,
+            ..
+        } if matches!(
+            kind,
+            od_isa::long_decode::VexCrossKind::Pabsb
+                | od_isa::long_decode::VexCrossKind::Pabsw
+                | od_isa::long_decode::VexCrossKind::Pabsd
+        ) =>
+        {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            let kind = match kind {
+                od_isa::long_decode::VexCrossKind::Pabsb => Ssse3IntKind::Pabsb,
+                od_isa::long_decode::VexCrossKind::Pabsw => Ssse3IntKind::Pabsw,
+                _ => Ssse3IntKind::Pabsd,
+            };
+            Some(SseForm::VexPabs {
+                kind,
+                bits,
+                dst: destination,
+                src: source,
+            })
+        }
+        Operation::VexSse2Int {
+            kind,
+            bits,
+            destination,
+            src1,
+            source,
+            immediate,
+        } => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            if let Some(op) = vec_kind(kind) {
+                return Some(SseForm::VexVector {
+                    op,
+                    bits,
+                    dst: destination,
+                    src1,
+                    src: source,
+                });
+            }
+            match kind {
+                Sse2IntKind::Packsswb | Sse2IntKind::Packuswb | Sse2IntKind::Packssdw => {
+                    // The 256-bit PACK layout is cross-lane (stays general).
+                    if bits == 256 {
+                        return None;
+                    }
+                    let kind = match kind {
+                        Sse2IntKind::Packsswb => PackKind::Sswb,
+                        Sse2IntKind::Packuswb => PackKind::Uswb,
+                        _ => PackKind::Ssdw,
+                    };
+                    Some(SseForm::VexPack {
+                        kind,
+                        dst: destination,
+                        src1,
+                        src: source,
+                    })
+                }
+                Sse2IntKind::Pshufd => Some(SseForm::VexPshufd {
+                    dst: destination,
+                    src: source,
+                    control: immediate,
+                    bits,
+                }),
+                Sse2IntKind::Pshuflw | Sse2IntKind::Pshufhw => Some(SseForm::VexShuffleWords {
+                    dst: destination,
+                    src: source,
+                    control: immediate,
+                    high: kind == Sse2IntKind::Pshufhw,
+                    bits,
+                }),
+                Sse2IntKind::Pmulhw
+                | Sse2IntKind::Pmulhuw
+                | Sse2IntKind::Pmaddwd
+                | Sse2IntKind::Pmuludq
+                | Sse2IntKind::Psadbw => {
+                    let kind = match kind {
+                        Sse2IntKind::Pmulhw => Sse2ScalarKind::MulHw,
+                        Sse2IntKind::Pmulhuw => Sse2ScalarKind::MulHuw,
+                        Sse2IntKind::Pmaddwd => Sse2ScalarKind::Maddwd,
+                        Sse2IntKind::Pmuludq => Sse2ScalarKind::MulUdq,
+                        _ => Sse2ScalarKind::Psadbw,
+                    };
+                    Some(SseForm::VexSse2Scalar {
+                        kind,
+                        bits,
+                        dst: destination,
+                        src1,
+                        src: source,
+                    })
+                }
+                _ => match sse2_shift_dir_elem(kind) {
+                    Some((dir, elem)) => Some(SseForm::VexShiftCount {
+                        dir,
+                        elem,
+                        bits,
+                        dst: destination,
+                        src1,
+                        src: source,
+                    }),
+                    None => None,
+                },
+            }
         }
         // The SSE floating-point ADD/SUB/MUL/MIN/MAX/SQRT: one NEON instruction when MXCSR is
         // admitted and the operands and result cannot raise an exception whose x86 response
@@ -5789,6 +6061,105 @@ impl<'e> Ctx<'e> {
         self.asm.cbz_to(true, 16, exit);
     }
 
+    /// TURBO_AVX (unary forms): the source lanes of a VEX unary form (shift-imm,
+    /// VPABS) as host registers: low in its home (register) or v1 (memory), high
+    /// in v1 (register, from ctx.ymm_hi) or v6 (memory). Both memory halves load
+    /// under one translation BEFORE any live scratch exists (the FP256 pattern);
+    /// the 32-byte alignment gate runs before the load (256-bit forms).
+    fn vex_unary_src(&mut self, bits: u32, src: Sse3Source) -> (u32, u32) {
+        match src {
+            Sse3Source::Register(r) => {
+                self.xmm_ensure(r);
+                let lo = Self::xmm_home(r);
+                let hi = if bits == 256 {
+                    self.vex_load_hi(1, r);
+                    1
+                } else {
+                    1
+                };
+                (lo, hi)
+            }
+            Sse3Source::Memory(mem) => {
+                if bits == 256 {
+                    self.address(&mem, false);
+                    let exit = self.exit_before();
+                    self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                    self.asm.cbnz_to(true, 15, exit);
+                }
+                self.m128_source(&mem);
+                self.asm.emit(a64::ldr_q(1, 13, 0));
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF); // DMB ISHLD
+                }
+                if bits == 256 {
+                    self.asm.emit(a64::ldr_q(6, 13, 16));
+                    if self.memory_order == super::MemoryOrder::Tso {
+                        self.asm.emit(0xD503_39BF); // DMB ISHLD
+                    }
+                }
+                (1, 6)
+            }
+        }
+    }
+
+    /// TURBO_AVX (SSE2-int): both binary operands per lane as host registers:
+    /// `((first_lo, second_lo), (first_hi, second_hi))`. Register operands live
+    /// in their homes (high halves loaded to v1/v2); a memory second operand
+    /// loads both lanes up front under one translation (v1 low, v6 high).
+    fn vex_bin_lanes(&mut self, bits: u32, src1: u8, src: Sse3Source) -> ((u32, u32), (u32, u32)) {
+        match src {
+            Sse3Source::Register(r) => {
+                self.xmm_ensure(src1);
+                self.xmm_ensure(r);
+                let (flo, slo) = (Self::xmm_home(src1), Self::xmm_home(r));
+                let (fhi, shi) = if bits == 256 {
+                    self.vex_load_hi(1, src1);
+                    self.vex_load_hi(2, r);
+                    (1, 2)
+                } else {
+                    (1, 2)
+                };
+                ((flo, slo), (fhi, shi))
+            }
+            Sse3Source::Memory(mem) => {
+                if bits == 256 {
+                    self.address(&mem, false);
+                    let exit = self.exit_before();
+                    self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                    self.asm.cbnz_to(true, 15, exit);
+                }
+                self.m128_source(&mem);
+                self.asm.emit(a64::ldr_q(1, 13, 0));
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF); // DMB ISHLD
+                }
+                if bits == 256 {
+                    self.asm.emit(a64::ldr_q(6, 13, 16));
+                    if self.memory_order == super::MemoryOrder::Tso {
+                        self.asm.emit(0xD503_39BF); // DMB ISHLD
+                    }
+                }
+                self.xmm_ensure(src1);
+                let fhi = if bits == 256 {
+                    self.vex_load_hi(2, src1);
+                    2
+                } else {
+                    2
+                };
+                ((Self::xmm_home(src1), 1), (fhi, 6))
+            }
+        }
+    }
+
+    /// TURBO_AVX (SSE2-int): the quadwords of host vector register `vreg` into the
+    /// GP pair (`lo`, `hi`) (the `xmm_pair_gpr` shape from an arbitrary register).
+    fn vex_pair_from_reg(&mut self, lo: u32, hi: u32, vreg: u32) {
+        let asm = &mut self.asm;
+        asm.emit(a64::fmov_x_d(lo, vreg));
+        asm.emit(a64::dup_d(2, vreg, 1));
+        asm.emit(a64::fmov_x_d(hi, 2));
+    }
+
     /// TURBO_SSE S3: the host register homing guest xmm `xmm` in the per-block file.
     fn xmm_home(xmm: u8) -> u32 {
         16 + u32::from(xmm)
@@ -6016,6 +6387,27 @@ impl<'e> Ctx<'e> {
         }
     }
 
+    /// TURBO_AVX (moves): the high 16 bytes of a 256-bit move against `ctx.ymm_hi`
+    /// at the same array offset, the host pointer already in x13 at the low half
+    /// (the access stays one page: the emit arms gate alignment/crossing first).
+    fn move128_hi(&mut self, store: bool, xmm: u8) {
+        let at = 16 * i32::from(xmm);
+        self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+        if store {
+            self.asm.emit(a64::ldp(T0, T1, 16, at));
+            if self.memory_order == super::MemoryOrder::Tso {
+                self.asm.emit(0xD503_3ABF); // DMB ISHST
+            }
+            self.asm.emit(a64::stp(T0, T1, 13, 16));
+        } else {
+            self.asm.emit(a64::ldp(T0, T1, 13, 16));
+            if self.memory_order == super::MemoryOrder::Tso {
+                self.asm.emit(0xD503_39BF); // DMB ISHLD
+            }
+            self.asm.emit(a64::stp(T0, T1, 16, at));
+        }
+    }
+
     /// REG-PIN stage 7: the 16 bytes of a `Move128` that crosses a page boundary, through
     /// `cross128_helper`: the helper makes the whole access (the general step's walk of both
     /// pages, the accessed and dirty bits, the bytes) and fills both TLB entries; status 0 means
@@ -6128,6 +6520,608 @@ impl<'e> Ctx<'e> {
                 let asm = &mut self.asm;
                 asm.emit(a64::movz(true, 26, 1, 0));
                 asm.emit(a64::movz(true, 27, 0, 0));
+            }
+            SseForm::VexShiftImm {
+                kind,
+                bits,
+                dst,
+                src,
+                count,
+            } => {
+                self.vex_gate();
+                if bits == 256 {
+                    self.vex256_gate();
+                }
+                if matches!(kind, XmmShift::RightBytes | XmmShift::LeftBytes) {
+                    // Byte shifts run on the GP pair (the legacy ShiftImm path):
+                    // the lane comes in as two quadwords in x14:x15.
+                    let right = kind == XmmShift::RightBytes;
+                    let (lo, hi) = self.vex_unary_src(bits, src);
+                    for (lane_reg, is_hi) in [(lo, false), (hi, true)] {
+                        if bits == 128 && is_hi {
+                            break;
+                        }
+                        self.asm.emit(a64::fmov_x_d(14, lane_reg));
+                        self.asm.emit(a64::dup_d(2, lane_reg, 1));
+                        self.asm.emit(a64::fmov_x_d(15, 2));
+                        let asm = &mut self.asm;
+                        if count >= 16 {
+                            asm.emit(a64::movz(true, 14, 0, 0));
+                            asm.emit(a64::movz(true, 15, 0, 0));
+                        } else if count >= 8 {
+                            let shift = 8 * u32::from(count - 8);
+                            if right {
+                                if shift != 0 {
+                                    asm.emit(a64::lsr_imm(true, 14, 15, shift));
+                                } else {
+                                    asm.emit(a64::mov_reg(true, 14, 15));
+                                }
+                                asm.emit(a64::movz(true, 15, 0, 0));
+                            } else {
+                                if shift != 0 {
+                                    asm.emit(a64::lsl_imm(true, 15, 14, shift));
+                                } else {
+                                    asm.emit(a64::mov_reg(true, 15, 14));
+                                }
+                                asm.emit(a64::movz(true, 14, 0, 0));
+                            }
+                        } else if count != 0 {
+                            let shift = 8 * u32::from(count);
+                            if right {
+                                asm.emit(a64::extr(true, 14, 15, 14, shift));
+                                asm.emit(a64::lsr_imm(true, 15, 15, shift));
+                            } else {
+                                asm.emit(a64::extr(true, 15, 15, 14, 64 - shift));
+                                asm.emit(a64::lsl_imm(true, 14, 14, shift));
+                            }
+                        }
+                        if is_hi {
+                            asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+                            asm.emit(a64::stp(14, 15, 16, i32::from(dst) * 16));
+                        } else {
+                            self.xmm_store_pair_home(dst, 14, 15);
+                        }
+                    }
+                    if bits == 128 {
+                        self.vex_zero_upper(dst);
+                    }
+                } else {
+                    let (lo, hi) = self.vex_unary_src(bits, src);
+                    let shift_word =
+                        |left: bool, arith: bool, bitsz: u32, count: u32, src_reg: u32| -> u32 {
+                            match (left, arith, bitsz) {
+                                (true, _, 16) => a64::shl8h(0, src_reg, count),
+                                (true, _, 32) => a64::shl4s(0, src_reg, count),
+                                (true, _, _) => a64::shl2d(0, src_reg, count),
+                                (false, true, 16) => a64::sshr8h(0, src_reg, count),
+                                (false, true, 32) => a64::sshr4s(0, src_reg, count),
+                                (false, true, _) => a64::sshr2d(0, src_reg, count),
+                                (false, _, 16) => a64::ushr8h(0, src_reg, count),
+                                (false, _, 32) => a64::ushr4s(0, src_reg, count),
+                                (false, _, _) => a64::ushr2d(0, src_reg, count),
+                            }
+                        };
+                    let (left, arith, bitsz) = match kind {
+                        XmmShift::Left { bits: b } => (true, false, b),
+                        XmmShift::Right { bits: b } => (false, false, b),
+                        XmmShift::Arith { bits: b } => (false, true, b),
+                        _ => unreachable!("byte kinds took the GP path above"),
+                    };
+                    let count32 = u32::from(count);
+                    for (lane_reg, is_hi) in [(lo, false), (hi, true)] {
+                        if bits == 128 && is_hi {
+                            break;
+                        }
+                        let asm = &mut self.asm;
+                        if arith {
+                            if count32 == 0 {
+                                asm.emit(a64::vorr(0, lane_reg, lane_reg));
+                            } else {
+                                asm.emit(shift_word(
+                                    left,
+                                    arith,
+                                    bitsz,
+                                    count32.min(bitsz - 1),
+                                    lane_reg,
+                                ));
+                            }
+                        } else if count32 == 0 {
+                            asm.emit(a64::vorr(0, lane_reg, lane_reg));
+                        } else if count32 >= bitsz {
+                            asm.emit(a64::veor(0, lane_reg, lane_reg));
+                        } else {
+                            asm.emit(shift_word(left, arith, bitsz, count32, lane_reg));
+                        }
+                        if is_hi {
+                            self.vex_store_hi(0, dst);
+                        } else {
+                            asm.emit(a64::vorr(Self::xmm_home(dst), 0, 0));
+                            self.xmm_mark_dirty(dst);
+                        }
+                    }
+                    if bits == 128 {
+                        self.vex_zero_upper(dst);
+                    }
+                }
+            }
+            SseForm::VexPabs {
+                kind,
+                bits,
+                dst,
+                src,
+            } => {
+                self.vex_gate();
+                if bits == 256 {
+                    self.vex256_gate();
+                }
+                let size = match kind {
+                    Ssse3IntKind::Pabsb => 0,
+                    Ssse3IntKind::Pabsw => 1,
+                    _ => 2,
+                };
+                let (lo, hi) = self.vex_unary_src(bits, src);
+                for (lane_reg, is_hi) in [(lo, false), (hi, true)] {
+                    if bits == 128 && is_hi {
+                        break;
+                    }
+                    let asm = &mut self.asm;
+                    asm.emit(a64::abs_vec(size, 0, lane_reg));
+                    if is_hi {
+                        self.vex_store_hi(0, dst);
+                    } else {
+                        asm.emit(a64::vorr(Self::xmm_home(dst), 0, 0));
+                        self.xmm_mark_dirty(dst);
+                    }
+                }
+                if bits == 128 {
+                    self.vex_zero_upper(dst);
+                }
+            }
+            SseForm::VexVector {
+                op,
+                bits,
+                dst,
+                src1,
+                src,
+            } => {
+                self.vex_gate();
+                if bits == 256 {
+                    self.vex256_gate();
+                }
+                let ((flo, slo), (fhi, shi)) = self.vex_bin_lanes(bits, src1, src);
+                self.xmm_ensure(dst);
+                for (f, s, is_hi) in [(flo, slo, false), (fhi, shi, true)] {
+                    if bits == 128 && is_hi {
+                        break;
+                    }
+                    self.asm.emit(match op {
+                        VecKind::Op(op, size) => a64::vec3(op, size, 0, f, s),
+                        VecKind::And => a64::vand(0, f, s),
+                        VecKind::Andn => a64::vbic(0, s, f),
+                        VecKind::Or => a64::vorr(0, f, s),
+                        VecKind::Xor => a64::veor(0, f, s),
+                    });
+                    if is_hi {
+                        self.vex_store_hi(0, dst);
+                    } else {
+                        let asm = &mut self.asm;
+                        asm.emit(a64::vorr(Self::xmm_home(dst), 0, 0));
+                        self.xmm_mark_dirty(dst);
+                    }
+                }
+                if bits == 128 {
+                    self.vex_zero_upper(dst);
+                }
+            }
+            SseForm::VexShiftCount {
+                dir,
+                elem,
+                bits,
+                dst,
+                src1,
+                src,
+            } => {
+                self.vex_gate();
+                if bits == 256 {
+                    self.vex256_gate();
+                }
+                let ((flo, slo), (fhi, shi)) = self.vex_bin_lanes(bits, src1, src);
+                let bitsz = elem * 8;
+                let limit = bitsz - 1;
+                for (f, s, is_hi) in [(flo, slo, false), (fhi, shi, true)] {
+                    if bits == 128 && is_hi {
+                        break;
+                    }
+                    let asm = &mut self.asm;
+                    // Count first (the pair load below clobbers v2), then the legacy
+                    // clamp + per-element loop on the GP pair T0:T1.
+                    asm.emit(a64::fmov_x_d(13, s));
+                    asm.emit(a64::mrs_nzcv(11));
+                    asm.emit(a64::str_imm(8, 11, 21, super::CTX_NZCV));
+                    asm.emit(a64::movz(false, 12, bitsz, 0));
+                    asm.emit(a64::subs_reg(true, XZR, 13, 12));
+                    asm.emit(a64::movn(true, 14, 0, 0));
+                    asm.emit(a64::csel(true, 11, 14, XZR, Cond::Hs));
+                    asm.emit(a64::movz(false, 12, limit, 0));
+                    asm.emit(a64::subs_reg(true, XZR, 13, 12));
+                    asm.emit(a64::csel(true, 13, 12, 13, Cond::Hs));
+                    // v3 is the dup temp (v2 may hold the high-lane operands
+                    // loaded up front by vex_bin_lanes).
+                    asm.emit(a64::fmov_x_d(T0, f));
+                    asm.emit(a64::dup_d(3, f, 1));
+                    asm.emit(a64::fmov_x_d(T1, 3));
+                    for i in 0..16 / elem {
+                        let dq = if i * elem < 8 { T0 } else { T1 };
+                        let pos = (i % (8 / elem)) * bitsz;
+                        match dir {
+                            ShiftDir::Left => {
+                                asm.emit(a64::ubfx(true, 12, dq, pos, bitsz));
+                                asm.emit(a64::lslv(true, 12, 12, 13));
+                                asm.emit(a64::bic_reg(true, 12, 12, 11));
+                            }
+                            ShiftDir::LogRight => {
+                                asm.emit(a64::ubfx(true, 12, dq, pos, bitsz));
+                                asm.emit(a64::lsrv(true, 12, 12, 13));
+                                asm.emit(a64::bic_reg(true, 12, 12, 11));
+                            }
+                            ShiftDir::ArithRight => {
+                                asm.emit(a64::sbfx(true, 12, dq, pos, bitsz));
+                                asm.emit(a64::asrv(true, 12, 12, 13));
+                            }
+                        }
+                        asm.emit(a64::bfi(true, dq, 12, pos, bitsz));
+                    }
+                    asm.emit(a64::ldr_imm(8, 11, 21, super::CTX_NZCV));
+                    asm.emit(a64::msr_nzcv(11));
+                    if is_hi {
+                        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+                        asm.emit(a64::stp(T0, T1, 16, i32::from(dst) * 16));
+                    } else {
+                        // Inline pair commit (xmm_store_pair_home would clobber
+                        // v2, which holds the high-lane operands loaded above).
+                        let dreg = Self::xmm_home(dst);
+                        asm.emit(a64::fmov_d_x(dreg, T0));
+                        asm.emit(a64::fmov_d_x(3, T1));
+                        asm.emit(a64::ins_d(dreg, 3, 1));
+                        self.xmm_mark_dirty(dst);
+                    }
+                }
+                if bits == 128 {
+                    self.vex_zero_upper(dst);
+                }
+            }
+            SseForm::VexPack {
+                kind,
+                dst,
+                src1,
+                src,
+            } => {
+                self.vex_gate();
+                let sreg = match src {
+                    Sse3Source::Register(r) => {
+                        self.xmm_ensure(r);
+                        Self::xmm_home(r)
+                    }
+                    Sse3Source::Memory(mem) => {
+                        self.m128_source(&mem);
+                        self.asm.emit(a64::ldr_q(1, 13, 0));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                        1
+                    }
+                };
+                self.xmm_ensure(src1);
+                let freg = Self::xmm_home(src1);
+                let asm = &mut self.asm;
+                match kind {
+                    PackKind::Sswb => {
+                        asm.emit(a64::sqxtn8b(2, freg));
+                        asm.emit(a64::sqxtn8b(3, sreg));
+                    }
+                    PackKind::Uswb => {
+                        asm.emit(a64::sqxtun8b(2, freg));
+                        asm.emit(a64::sqxtun8b(3, sreg));
+                    }
+                    PackKind::Ssdw => {
+                        asm.emit(a64::sqxtn4h(2, freg));
+                        asm.emit(a64::sqxtn4h(3, sreg));
+                    }
+                    PackKind::Usdw => {
+                        asm.emit(a64::sqxtun4h(2, freg));
+                        asm.emit(a64::sqxtun4h(3, sreg));
+                    }
+                }
+                asm.emit(a64::fmov_x_d(14, 2));
+                asm.emit(a64::fmov_x_d(15, 3));
+                self.xmm_store_pair_home(dst, 14, 15);
+                self.vex_zero_upper(dst);
+            }
+            SseForm::VexPshufd {
+                dst,
+                src,
+                control,
+                bits,
+            } => {
+                self.vex_gate();
+                if bits == 256 {
+                    self.vex256_gate();
+                }
+                let (lo, hi) = self.vex_unary_src(bits, src);
+                for (lane_reg, is_hi) in [(lo, false), (hi, true)] {
+                    if bits == 128 && is_hi {
+                        break;
+                    }
+                    self.vex_pair_from_reg(14, 15, lane_reg);
+                    let asm = &mut self.asm;
+                    let lane = |i: u8| {
+                        let select = (control >> (2 * i)) & 3;
+                        (if select < 2 { 14 } else { 15 }, 32 * u32::from(select & 1))
+                    };
+                    for (rd, low, high) in [(T0, 0u8, 1u8), (T1, 2, 3)] {
+                        let (lo_reg, lo_shift) = lane(low);
+                        let (hi_reg, hi_shift) = lane(high);
+                        asm.emit(a64::ubfx(true, rd, lo_reg, lo_shift, 32));
+                        asm.emit(a64::ubfx(true, 13, hi_reg, hi_shift, 32));
+                        asm.emit(a64::orr_reg_shift(true, rd, rd, 13, LSL, 32));
+                    }
+                    if is_hi {
+                        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+                        asm.emit(a64::stp(T0, T1, 16, i32::from(dst) * 16));
+                    } else {
+                        self.xmm_store_pair_home(dst, T0, T1);
+                    }
+                }
+                if bits == 128 {
+                    self.vex_zero_upper(dst);
+                }
+            }
+            SseForm::VexShuffleWords {
+                dst,
+                src,
+                control,
+                high,
+                bits,
+            } => {
+                self.vex_gate();
+                if bits == 256 {
+                    self.vex256_gate();
+                }
+                let (lo, hi) = self.vex_unary_src(bits, src);
+                for (lane_reg, is_hi) in [(lo, false), (hi, true)] {
+                    if bits == 128 && is_hi {
+                        break;
+                    }
+                    self.vex_pair_from_reg(14, 15, lane_reg);
+                    let quadword = if high { 15 } else { 14 };
+                    let asm = &mut self.asm;
+                    for word in 0..4u32 {
+                        let select = u32::from(control >> (2 * word)) & 3;
+                        if word == 0 {
+                            asm.emit(a64::ubfx(true, T0, quadword, 16 * select, 16));
+                        } else {
+                            asm.emit(a64::ubfx(true, 13, quadword, 16 * select, 16));
+                            asm.emit(a64::bfi(true, T0, 13, 16 * word, 16));
+                        }
+                    }
+                    if is_hi {
+                        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+                        if high {
+                            asm.emit(a64::stp(14, T0, 16, i32::from(dst) * 16));
+                        } else {
+                            asm.emit(a64::stp(T0, 15, 16, i32::from(dst) * 16));
+                        }
+                    } else if high {
+                        self.xmm_store_pair_home(dst, 14, T0);
+                    } else {
+                        self.xmm_store_pair_home(dst, T0, 15);
+                    }
+                }
+                if bits == 128 {
+                    self.vex_zero_upper(dst);
+                }
+            }
+            SseForm::VexSse2Scalar {
+                kind,
+                bits,
+                dst,
+                src1,
+                src,
+            } => {
+                // Array-based like the legacy scalar form (the file was flushed
+                // at entry): per lane, sq in x14:x15, dq in T0:T1, loops copied
+                // from the legacy arm with src1 as the first operand.
+                self.vex_gate();
+                if bits == 256 {
+                    self.vex256_gate();
+                    if let Sse3Source::Memory(mem) = src {
+                        self.address(&mem, false);
+                        let exit = self.exit_before();
+                        self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                        self.asm.cbnz_to(true, 15, exit);
+                    }
+                }
+                let lanes = if bits == 256 { 2 } else { 1 };
+                for lane in 0..lanes {
+                    let is_hi = lane == 1;
+                    // sq (second operand) into x14:x15 (x16 = the operand's array base).
+                    match src {
+                        Sse3Source::Register(r) => {
+                            if is_hi {
+                                self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+                            } else {
+                                self.xmm_reload();
+                            }
+                            self.asm.emit(a64::ldp(14, 15, 16, at(r)));
+                        }
+                        Sse3Source::Memory(mem) => {
+                            // The scalar loops clobber x13 (a temp there), so the
+                            // high lane re-translates instead of reusing the
+                            // low lane's host pointer at [x13+16].
+                            let mut mem_lane = mem;
+                            if is_hi {
+                                mem_lane.displacement = mem_lane.displacement.wrapping_add(16);
+                            }
+                            self.m128_source(&mem_lane);
+                            self.asm.emit(a64::ldp(14, 15, 13, 0));
+                            if self.memory_order == super::MemoryOrder::Tso {
+                                self.asm.emit(0xD503_39BF); // DMB ISHLD
+                            }
+                            if is_hi {
+                                self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+                            }
+                        }
+                    }
+                    self.asm.emit(a64::ldp(T0, T1, 16, at(src1)));
+                    let asm = &mut self.asm;
+                    match kind {
+                        Sse2ScalarKind::MulHw | Sse2ScalarKind::MulHuw => {
+                            for i in 0..8u32 {
+                                let (dq, sq) = if i < 4 { (T0, 14) } else { (T1, 15) };
+                                let pos = (i % 4) * 16;
+                                if kind == Sse2ScalarKind::MulHw {
+                                    asm.emit(a64::sbfx(true, 12, dq, pos, 16));
+                                    asm.emit(a64::sbfx(true, 11, sq, pos, 16));
+                                    asm.emit(a64::lsl_imm(true, 12, 12, 48));
+                                    asm.emit(a64::smulh(12, 12, 11));
+                                } else {
+                                    asm.emit(a64::ubfx(true, 12, dq, pos, 16));
+                                    asm.emit(a64::ubfx(true, 11, sq, pos, 16));
+                                    asm.emit(a64::lsl_imm(true, 12, 12, 48));
+                                    asm.emit(a64::umulh(12, 12, 11));
+                                }
+                                asm.emit(a64::bfi(true, dq, 12, pos, 16));
+                            }
+                        }
+                        Sse2ScalarKind::Maddwd => {
+                            for i in 0..4u32 {
+                                let (dq, sq) = if i < 2 { (T0, 14) } else { (T1, 15) };
+                                let pos = (i % 2) * 32;
+                                asm.emit(a64::sbfx(true, 12, dq, pos, 16));
+                                asm.emit(a64::sbfx(true, 11, sq, pos, 16));
+                                asm.emit(a64::mul(true, 12, 12, 11));
+                                asm.emit(a64::sbfx(true, 11, dq, pos + 16, 16));
+                                asm.emit(a64::sbfx(true, 13, sq, pos + 16, 16));
+                                asm.emit(a64::mul(true, 11, 11, 13));
+                                asm.emit(a64::add_reg(true, 12, 12, 11, LSL, 0));
+                                asm.emit(a64::bfi(true, dq, 12, pos, 32));
+                            }
+                        }
+                        Sse2ScalarKind::MulUdq => {
+                            for i in 0..2u32 {
+                                let (dq, sq) = if i == 0 { (T0, 14) } else { (T1, 15) };
+                                asm.emit(a64::ubfx(true, 12, dq, 0, 32));
+                                asm.emit(a64::ubfx(true, 11, sq, 0, 32));
+                                asm.emit(a64::mul(true, 12, 12, 11));
+                                asm.emit(a64::mov_reg(true, dq, 12));
+                            }
+                        }
+                        Sse2ScalarKind::Psadbw => {
+                            for (dq, sq) in [(T0, 14u32), (T1, 15u32)] {
+                                asm.emit(a64::movz(true, 11, 0, 0));
+                                for j in 0..8u32 {
+                                    asm.emit(a64::ubfx(true, 13, dq, j * 8, 8));
+                                    asm.emit(a64::ubfx(true, 12, sq, j * 8, 8));
+                                    asm.emit(a64::sub_reg(true, 13, 13, 12, LSL, 0));
+                                    asm.emit(a64::asr_imm(true, 12, 13, 63));
+                                    asm.emit(a64::eor_reg_shift(true, 13, 13, 12, LSL, 0));
+                                    asm.emit(a64::sub_reg(true, 13, 13, 12, LSL, 0));
+                                    asm.emit(a64::add_reg(true, 11, 11, 13, LSL, 0));
+                                }
+                                asm.emit(a64::mov_reg(true, dq, 11));
+                            }
+                        }
+                    }
+                    asm.emit(a64::stp(T0, T1, 16, at(dst)));
+                }
+                if bits == 128 {
+                    self.vex_zero_upper(dst);
+                }
+            }
+            SseForm::VexMove128 {
+                bits,
+                store,
+                aligned,
+                xmm,
+                mem,
+            } => {
+                self.vex_gate();
+                if bits == 256 {
+                    self.vex256_gate();
+                }
+                self.address(&mem, false);
+                if aligned && bits == 256 {
+                    // 32-byte aligned: one page, one translation, both lanes.
+                    let exit = self.exit_before();
+                    self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                    self.asm.cbnz_to(true, 15, exit);
+                    self.host128(store);
+                    self.move128(store, xmm);
+                    self.move128_hi(store, xmm);
+                } else if aligned {
+                    self.aligned128();
+                    self.host128(store);
+                    self.move128(store, xmm);
+                    if !store {
+                        self.vex_zero_upper(xmm);
+                    }
+                } else if bits == 128 {
+                    // The legacy unaligned structure (single page or cross128).
+                    let single = self.asm.label();
+                    let cross = self.asm.label();
+                    let done = self.asm.label();
+                    {
+                        let asm = &mut self.asm;
+                        asm.emit(a64::and_imm(true, 15, ADDR, 0xfff).unwrap());
+                        asm.emit(a64::add_imm(true, 15, 15, 15, false));
+                        asm.tbnz_to(15, 12, cross);
+                    }
+                    self.asm.bind(single);
+                    self.host128(store);
+                    self.move128(store, xmm);
+                    self.asm.b_to(done);
+                    self.asm.bind(cross);
+                    self.cross128(store, xmm);
+                    self.asm.bind(done);
+                    if !store {
+                        self.vex_zero_upper(xmm);
+                    }
+                } else {
+                    // Unaligned 32-byte access: a page-crossing operand goes to the
+                    // general step; otherwise one translation covers both lanes.
+                    let exit = self.exit_before();
+                    {
+                        let asm = &mut self.asm;
+                        asm.emit(a64::and_imm(true, 15, ADDR, 0xfff).unwrap());
+                        asm.emit(a64::add_imm(true, 15, 15, 31, false));
+                        asm.tbnz_to(15, 12, exit);
+                    }
+                    self.host128(store);
+                    self.move128(store, xmm);
+                    self.move128_hi(store, xmm);
+                }
+            }
+            SseForm::VexMoveScalar {
+                double,
+                dst,
+                src1,
+                src,
+            } => {
+                self.vex_gate();
+                let s1 = Self::xmm_home(src1);
+                let sreg = Self::xmm_home(src);
+                self.xmm_ensure(src1);
+                self.xmm_ensure(src);
+                let asm = &mut self.asm;
+                asm.emit(a64::vorr(0, s1, s1));
+                if double {
+                    asm.emit(a64::ins_d0(0, sreg));
+                } else {
+                    asm.emit(a64::ins_s0(0, sreg));
+                }
+                asm.emit(a64::vorr(Self::xmm_home(dst), 0, 0));
+                self.xmm_mark_dirty(dst);
+                self.vex_zero_upper(dst);
             }
             SseForm::Move128 {
                 store,
@@ -7903,7 +8897,7 @@ impl<'e> Ctx<'e> {
     fn vex_zero_upper(&mut self, dst: u8) {
         let asm = &mut self.asm;
         asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
-        asm.emit(a64::str_imm(16, XZR, 16, 16 * u32::from(dst)));
+        asm.emit(a64::stp(XZR, XZR, 16, i32::from(dst) * 16));
     }
 
     /// The two operands of a binary SSE FP template as host registers (TURBO_SSE S3):

@@ -675,6 +675,36 @@ pub fn ushr2d(rd: u32, rn: u32, shift: u32) -> u32 {
     0x6F00_0400 | ((128 - shift) << 16) | (rn << 5) | rd
 }
 
+/// `SHL Vd.8H, Vn.8H, #shift` (0..=15).
+pub fn shl8h(rd: u32, rn: u32, shift: u32) -> u32 {
+    debug_assert!(shift < 16);
+    0x4F00_5400 | ((16 + shift) << 16) | (rn << 5) | rd
+}
+
+/// `USHR Vd.8H, Vn.8H, #shift` (1..=16).
+pub fn ushr8h(rd: u32, rn: u32, shift: u32) -> u32 {
+    debug_assert!((1..=16).contains(&shift));
+    0x6F00_0400 | ((32 - shift) << 16) | (rn << 5) | rd
+}
+
+/// `SSHR Vd.8H, Vn.8H, #shift` (1..=16).
+pub fn sshr8h(rd: u32, rn: u32, shift: u32) -> u32 {
+    debug_assert!((1..=16).contains(&shift));
+    0x4F00_0400 | ((32 - shift) << 16) | (rn << 5) | rd
+}
+
+/// `ABS Vd.T, Vn.T` (the unsigned magnitude per element; `size` is the element
+/// size: 0 for 16B, 1 for 8H, 2 for 4S, 3 for 2D).
+pub fn abs_vec(size: u32, rd: u32, rn: u32) -> u32 {
+    0x4E20_B800 | (size << 22) | (rn << 5) | rd
+}
+
+/// `EXT Vd.16B, Vn.16B, Vm.16B, #imm` (0..=15): byte `i` of the result is byte
+/// `i + imm` of the concatenation `Vn:Vm`.
+pub fn ext16b(rd: u32, rn: u32, rm: u32, imm: u32) -> u32 {
+    0x6E00_0000 | (rm << 16) | (imm << 11) | (rn << 5) | rd
+}
+
 /// `CMEQ Vd.4S, Vn.4S, #0`: all ones in the zero words.
 pub fn cmeq_zero4s(rd: u32, rn: u32) -> u32 {
     0x4EA0_9800 | (rn << 5) | rd
