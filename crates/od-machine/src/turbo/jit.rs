@@ -2200,6 +2200,44 @@ fn narrow_sse_int_cvt(operation: &Operation) -> Option<SseForm> {
     })
 }
 
+/// TURBO_SSE S3: the forms whose XMM operands live in the per-block register file
+/// (host v16..v31, [`Ctx::xmm_ensure`]); every other SSE form is memory-backed and the
+/// file is flushed/invalidated before it runs (see `emit_sse`).
+fn sse_form_homed(form: &SseForm) -> bool {
+    matches!(
+        form,
+        SseForm::Copy { .. }
+            | SseForm::FromInteger { .. }
+            | SseForm::Logic { .. }
+            | SseForm::Paddd { .. }
+            | SseForm::Paddq { .. }
+            | SseForm::Punpckldq { .. }
+            | SseForm::Punpcklqdq { .. }
+            | SseForm::Pshufd { .. }
+            | SseForm::Half { .. }
+            | SseForm::ToGpr { .. }
+            | SseForm::LoadPart { .. }
+            | SseForm::StorePart { .. }
+            | SseForm::LowMove { .. }
+            | SseForm::Pinsrw { .. }
+            | SseForm::Vector { .. }
+            | SseForm::MoveMask { .. }
+            | SseForm::ShuffleWords { .. }
+            | SseForm::ExtractLane { .. }
+            | SseForm::Pshufb { .. }
+            | SseForm::Pack { .. }
+            | SseForm::FpArith { .. }
+            | SseForm::FpCmp { .. }
+            | SseForm::FpCvt { .. }
+            | SseForm::FpComi { .. }
+            | SseForm::CvtFromInt { .. }
+            | SseForm::CvtToInt { .. }
+            | SseForm::FpApprox { .. }
+            | SseForm::FpRound { .. }
+            | SseForm::FpDot { .. }
+    )
+}
+
 /// The SSE template of `insn`, if it has one.
 fn sse_form(insn: &Instruction) -> Option<SseForm> {
     if insn.prefixes.segment.is_some() {
@@ -4141,6 +4179,18 @@ struct MmioTail {
     next: u64,
     k: usize,
     defined: Defined,
+    /// TURBO_SSE S3: the dirty XMM home registers at the tail (flushed when it binds).
+    homes: u16,
+}
+
+/// TURBO_SSE S3: the dirty-mask of the XMM homes (bit i = guest xmm i differs from the
+/// context array). A free function so emission sites holding `&mut self.asm` can snapshot
+/// the disjoint `home_dirty` field.
+fn xmm_home_mask(dirty: &[bool; 16]) -> u16 {
+    dirty
+        .iter()
+        .enumerate()
+        .fold(0u16, |mask, (i, d)| if *d { mask | (1 << i) } else { mask })
 }
 
 struct Ctx<'e> {
@@ -4152,22 +4202,22 @@ struct Ctx<'e> {
     fs_base: u32,
     gs_base: u32,
     slow: Vec<SlowStub>,
-    exits: Vec<(Label, u64, usize, Defined)>,
+    exits: Vec<(Label, u64, usize, Defined, u16)>,
     /// Exits after an instruction that retired and changed code or tables: (label, next RIP,
     /// index, definedness).
-    leaves: Vec<(Label, u64, usize, Defined)>,
+    leaves: Vec<(Label, u64, usize, Defined, u16)>,
     /// Exits of a partial REP (the instruction did not retire).
-    partials: Vec<(Label, u64, usize, Defined)>,
+    partials: Vec<(Label, u64, usize, Defined, u16)>,
     /// S7-32: the ends of plain loads and stores whose access went to a device.
     mmio_tails: Vec<MmioTail>,
     /// After an RDTSC: (boundary exit, short-budget exit, next RIP, index, definedness so far).
-    boundaries: Vec<(Label, Label, u64, usize, Defined)>,
+    boundaries: Vec<(Label, Label, u64, usize, Defined, u16)>,
     /// S7-32 J1c: the loop's boundary after a CR8 write that made a vector deliverable (its
     /// helper started the segment the write belongs to): (label, next RIP, index, definedness
     /// after the instruction).
-    boundaries_after: Vec<(Label, u64, usize, Defined)>,
+    boundaries_after: Vec<(Label, u64, usize, Defined, u16)>,
     /// The loop's boundary before an instruction that did nothing (label, its RIP, its index).
-    boundaries_before: Vec<(Label, u64, usize, Defined)>,
+    boundaries_before: Vec<(Label, u64, usize, Defined, u16)>,
     /// The exit before the current instruction.
     exit_here: Option<Label>,
     /// No instruction after the current one needs the definedness of an arithmetic flag as the
@@ -4185,6 +4235,12 @@ struct Ctx<'e> {
     chain: bool,
     /// The link sites of the block: (word index of the first word of the lookup path, target).
     links: Vec<(usize, u64)>,
+    /// TURBO_SSE S3: the per-block XMM register file: guest xmm i is homed in host
+    /// v(16+i) when `home_valid[i]`, and its home differs from the context array when
+    /// `home_dirty[i]`. Translator-side only (the block is straight-line): validity and
+    /// dirtiness at each emission point decide the lazy loads and the flush stores.
+    home_valid: [bool; 16],
+    home_dirty: [bool; 16],
 }
 
 const T0: u32 = 9;
@@ -4302,7 +4358,13 @@ impl<'e> Ctx<'e> {
             return label;
         }
         let label = self.asm.label();
-        self.exits.push((label, self.rip, self.k, self.defined));
+        self.exits.push((
+            label,
+            self.rip,
+            self.k,
+            self.defined,
+            xmm_home_mask(&self.home_dirty),
+        ));
         self.exit_here = Some(label);
         label
     }
@@ -4572,6 +4634,8 @@ impl<'e> Ctx<'e> {
     }
 
     fn load_mem_with(&mut self, size: u32, dst: u32, save: &[u32], mmio: Option<MmioRest>) {
+        // TURBO_SSE S3: a miss calls the memory helper, which clobbers the homes.
+        self.xmm_flush_invalidate();
         let slow = self.asm.label();
         let resume = self.asm.label();
         self.tlb_check(size, false, slow);
@@ -4600,6 +4664,8 @@ impl<'e> Ctx<'e> {
     /// [`Self::store_mem`]; with `mmio` the store is the last effect of the instruction and may
     /// go to a device.
     fn store_mem_with(&mut self, size: u32, value: u32, save: &[u32], mmio: bool) {
+        // TURBO_SSE S3: a miss calls the memory helper, which clobbers the homes.
+        self.xmm_flush_invalidate();
         let slow = self.asm.label();
         let resume = self.asm.label();
         self.tlb_check(size, true, slow);
@@ -4731,6 +4797,7 @@ impl<'e> Ctx<'e> {
             next: self.next_rip,
             k: self.k,
             defined: self.defined,
+            homes: xmm_home_mask(&self.home_dirty),
         });
         label
     }
@@ -5594,6 +5661,9 @@ impl<'e> Ctx<'e> {
             self.load_mem(4, T0, &[]);
             self.asm.mov_imm32(13, !od_isa::TARGET_FXSAVE_MXCSR_MASK);
             self.asm.emit(a64::and_reg(false, 14, T0, 13));
+            // TURBO_SSE S3: `load_mem` above may have flushed and rotated the exit
+            // epoch; branch to the current epoch's record, not the pre-flush capture.
+            let exit = self.exit_before();
             self.asm.cbnz_to(false, 14, exit);
             self.asm.emit(a64::ldr_imm(8, 16, 21, pointer));
             self.asm.emit(a64::str_imm(4, T0, 16, 0));
@@ -5612,6 +5682,101 @@ impl<'e> Ctx<'e> {
         let exit = self.exit_before();
         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XMM));
         self.asm.cbz_to(true, 16, exit);
+    }
+
+    /// TURBO_SSE S3: the host register homing guest xmm `xmm` in the per-block file.
+    fn xmm_home(xmm: u8) -> u32 {
+        16 + u32::from(xmm)
+    }
+
+    /// TURBO_SSE S3: the dirty mask of the homes (see [`xmm_home_mask`]).
+    fn home_dirty_mask(&self) -> u16 {
+        xmm_home_mask(&self.home_dirty)
+    }
+
+    /// TURBO_SSE S3: store the homes set in `mask` to the context array (the base is
+    /// reloaded into x16 first: intervening code may have clobbered it). Used at the
+    /// block's exit bindings, where the mask is the snapshot of the exit record.
+    fn xmm_flush_mask(&mut self, mask: u16) {
+        if mask == 0 {
+            return;
+        }
+        let asm = &mut self.asm;
+        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XMM));
+        for i in 0..16u8 {
+            if mask & (1 << i) != 0 {
+                asm.emit(a64::str_q(Self::xmm_home(i), 16, 16 * u32::from(i)));
+            }
+        }
+    }
+
+    /// TURBO_SSE S3: store every dirty home to the context array and mark it clean (the
+    /// homes stay resident). The fallthrough/terminator flush of the block.
+    fn xmm_flush(&mut self) {
+        let mask = self.home_dirty_mask();
+        if mask == 0 {
+            return;
+        }
+        self.xmm_flush_mask(mask);
+        self.home_dirty = [false; 16];
+    }
+
+    /// TURBO_SSE S3: store every dirty home and invalidate the file. Before every path
+    /// that may call a Rust helper (the memory slow stubs, the SSE helpers) or read the
+    /// context array directly (the memory-backed forms): the helper clobbers v16..v31
+    /// (caller-saved) and the array is canonical again. The exit-before epoch rotates:
+    /// bail branches emitted after this point get a fresh exit record whose snapshot is
+    /// the post-flush dirty mask (branches emitted before still target the old record,
+    /// whose snapshot the binding flushes while the homes are still resident).
+    fn xmm_flush_invalidate(&mut self) {
+        let flushed = self.home_dirty_mask() != 0;
+        self.xmm_flush();
+        self.home_valid = [false; 16];
+        if flushed {
+            self.exit_here = None;
+        }
+    }
+
+    /// TURBO_SSE S3: make guest xmm `xmm` resident in its home register, loading it from
+    /// the context array on first use in the block. The array base is reloaded into x16
+    /// first: a memory slow stub on the way here clobbers x16 (it returns the status
+    /// there), so the caller's x16 is not trusted.
+    fn xmm_ensure(&mut self, xmm: u8) {
+        if !self.home_valid[usize::from(xmm)] {
+            let asm = &mut self.asm;
+            asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XMM));
+            asm.emit(a64::ldr_q(Self::xmm_home(xmm), 16, 16 * u32::from(xmm)));
+            self.home_valid[usize::from(xmm)] = true;
+        }
+    }
+
+    /// TURBO_SSE S3: the two quadwords of a resident home into a GPR pair (the low one
+    /// straight, the high one through v2, dead at the call sites). The caller ensured
+    /// the home.
+    fn xmm_pair_gpr(&mut self, lo: u32, hi: u32, xmm: u8) {
+        let home = Self::xmm_home(xmm);
+        let asm = &mut self.asm;
+        asm.emit(a64::fmov_x_d(lo, home));
+        asm.emit(a64::dup_d(2, home, 1));
+        asm.emit(a64::fmov_x_d(hi, 2));
+    }
+
+    /// TURBO_SSE S3: a GPR pair into the home of `xmm` (both quadwords overwritten),
+    /// marking it dirty. The GPR pair's high half travels through v2.
+    fn xmm_store_pair_home(&mut self, xmm: u8, lo: u32, hi: u32) {
+        let home = Self::xmm_home(xmm);
+        let asm = &mut self.asm;
+        asm.emit(a64::fmov_d_x(home, lo));
+        asm.emit(a64::fmov_d_x(2, hi));
+        asm.emit(a64::ins_d(home, 2, 1));
+        self.xmm_mark_dirty(xmm);
+    }
+
+    /// TURBO_SSE S3: record that the home of `xmm` was overwritten in generated code
+    /// (the value differs from the context array until flushed).
+    fn xmm_mark_dirty(&mut self, xmm: u8) {
+        self.home_valid[usize::from(xmm)] = true;
+        self.home_dirty[usize::from(xmm)] = true;
     }
 
     /// The XMM base into x16 again (a helper call clobbers it).
@@ -5696,6 +5861,9 @@ impl<'e> Ctx<'e> {
     /// before the check runs again; an access the helper does not take (a crossing, not RAM, a
     /// fault, a watched page) leaves before the instruction. x16 is clobbered.
     fn host128(&mut self, write: bool) {
+        // TURBO_SSE S3: a miss calls the memory helper, which clobbers the homes. The
+        // flush sits before the restart label, so the stub's return does not redo it.
+        self.xmm_flush_invalidate();
         let restart = self.asm.label();
         let slow = self.asm.label();
         self.asm.bind(restart);
@@ -5771,6 +5939,12 @@ impl<'e> Ctx<'e> {
     fn emit_sse(&mut self, form: SseForm) -> bool {
         let at = |xmm: u8| 16 * i32::from(xmm);
         self.xmm_gate();
+        // TURBO_SSE S3: the homed forms keep their XMM operands in the per-block file;
+        // every other SSE form is memory-backed and reads/writes the context array
+        // directly, so the file is flushed and invalidated before it runs.
+        if !sse_form_homed(&form) {
+            self.xmm_flush_invalidate();
+        }
         match form {
             SseForm::Pcmpistri {
                 xmm,
@@ -5889,8 +6063,10 @@ impl<'e> Ctx<'e> {
                 }
             }
             SseForm::Copy { dst, src } => {
-                self.asm.emit(a64::ldp(T0, T1, 16, at(src)));
-                self.asm.emit(a64::stp(T0, T1, 16, at(dst)));
+                self.xmm_ensure(src);
+                let home = Self::xmm_home(src);
+                self.asm.emit(a64::vorr(Self::xmm_home(dst), home, home));
+                self.xmm_mark_dirty(dst);
             }
             SseForm::FromInteger { dst, src } => {
                 match src {
@@ -5902,12 +6078,16 @@ impl<'e> Ctx<'e> {
                     }
                     Operand::Immediate(_) => return false,
                 }
-                self.asm.emit(a64::stp(T0, XZR, 16, at(dst)));
+                self.asm.emit(a64::fmov_d_x(Self::xmm_home(dst), T0));
+                self.xmm_mark_dirty(dst);
             }
             SseForm::Logic { op, dst, src } => {
-                // x9:x10 the destination, x14:x15 the source.
+                // x9:x10 the destination, x14:x15 the source (TURBO_SSE S3: from the homes).
                 match src {
-                    Sse3Source::Register(src) => self.asm.emit(a64::ldp(14, 15, 16, at(src))),
+                    Sse3Source::Register(src) => {
+                        self.xmm_ensure(src);
+                        self.xmm_pair_gpr(14, 15, src);
+                    }
                     Sse3Source::Memory(mem) => {
                         self.address(&mem, false);
                         self.aligned128();
@@ -5919,7 +6099,8 @@ impl<'e> Ctx<'e> {
                         }
                     }
                 }
-                self.asm.emit(a64::ldp(T0, T1, 16, at(dst)));
+                self.xmm_ensure(dst);
+                self.xmm_pair_gpr(T0, T1, dst);
                 for (d, s) in [(T0, 14), (T1, 15)] {
                     self.asm.emit(match op {
                         XmmLogic::And => a64::and_reg(true, d, d, s),
@@ -5928,11 +6109,13 @@ impl<'e> Ctx<'e> {
                         XmmLogic::Xor => a64::eor_reg(true, d, d, s),
                     });
                 }
-                self.asm.emit(a64::stp(T0, T1, 16, at(dst)));
+                self.xmm_store_pair_home(dst, T0, T1);
             }
             SseForm::Paddd { dst, src } => {
-                self.asm.emit(a64::ldp(T0, T1, 16, at(dst)));
-                self.asm.emit(a64::ldp(14, 15, 16, at(src)));
+                self.xmm_ensure(dst);
+                self.xmm_pair_gpr(T0, T1, dst);
+                self.xmm_ensure(src);
+                self.xmm_pair_gpr(14, 15, src);
                 for (d, s) in [(T0, 14), (T1, 15)] {
                     let asm = &mut self.asm;
                     // The low dword (a W operation zero-extends), then the high one above it.
@@ -5942,37 +6125,46 @@ impl<'e> Ctx<'e> {
                     asm.emit(a64::add_reg(false, d, d, s, LSL, 0));
                     asm.emit(a64::orr_reg_shift(true, d, 13, d, LSL, 32));
                 }
-                self.asm.emit(a64::stp(T0, T1, 16, at(dst)));
+                self.xmm_store_pair_home(dst, T0, T1);
             }
             SseForm::Paddq { dst, src } => {
-                self.asm.emit(a64::ldp(T0, T1, 16, at(dst)));
-                self.asm.emit(a64::ldp(14, 15, 16, at(src)));
+                self.xmm_ensure(dst);
+                self.xmm_pair_gpr(T0, T1, dst);
+                self.xmm_ensure(src);
+                self.xmm_pair_gpr(14, 15, src);
                 self.asm.emit(a64::add_reg(true, T0, T0, 14, LSL, 0));
                 self.asm.emit(a64::add_reg(true, T1, T1, 15, LSL, 0));
-                self.asm.emit(a64::stp(T0, T1, 16, at(dst)));
+                self.xmm_store_pair_home(dst, T0, T1);
             }
             SseForm::Punpckldq { dst, src } => {
                 // Only the low quadwords take part: d1:d0 in x9, s1:s0 in x14.
+                self.xmm_ensure(dst);
+                self.xmm_ensure(src);
                 let asm = &mut self.asm;
-                asm.emit(a64::ldr_imm(8, T0, 16, at(dst) as u32));
-                asm.emit(a64::ldr_imm(8, 14, 16, at(src) as u32));
+                asm.emit(a64::fmov_x_d(T0, Self::xmm_home(dst)));
+                asm.emit(a64::fmov_x_d(14, Self::xmm_home(src)));
                 asm.emit(a64::lsr_imm(true, T1, T0, 32));
                 asm.emit(a64::lsr_imm(true, 15, 14, 32));
                 asm.emit(a64::uxtw(T0, T0));
                 asm.emit(a64::orr_reg_shift(true, T0, T0, 14, LSL, 32));
                 asm.emit(a64::orr_reg_shift(true, T1, T1, 15, LSL, 32));
-                asm.emit(a64::stp(T0, T1, 16, at(dst)));
+                self.xmm_store_pair_home(dst, T0, T1);
             }
             SseForm::Punpcklqdq { dst, src } => {
+                self.xmm_ensure(src);
+                self.xmm_ensure(dst);
                 let asm = &mut self.asm;
-                asm.emit(a64::ldr_imm(8, T0, 16, at(src) as u32));
-                asm.emit(a64::str_imm(8, T0, 16, at(dst) as u32 + 8));
+                asm.emit(a64::fmov_x_d(T0, Self::xmm_home(src)));
+                asm.emit(a64::fmov_d_x(2, T0));
+                asm.emit(a64::ins_d(Self::xmm_home(dst), 2, 1));
+                self.xmm_mark_dirty(dst);
             }
             SseForm::Pshufd { dst, src, control } => {
                 // The source quadwords x14 (dwords 0, 1) and x15 (2, 3); each result dword picks
                 // one of them.
+                self.xmm_ensure(src);
+                self.xmm_pair_gpr(14, 15, src);
                 let asm = &mut self.asm;
-                asm.emit(a64::ldp(14, 15, 16, at(src)));
                 let lane = |i: u8| {
                     let select = (control >> (2 * i)) & 3;
                     (if select < 2 { 14 } else { 15 }, 32 * u32::from(select & 1))
@@ -5984,7 +6176,7 @@ impl<'e> Ctx<'e> {
                     asm.emit(a64::ubfx(true, 13, hi_reg, hi_shift, 32));
                     asm.emit(a64::orr_reg_shift(true, rd, rd, 13, LSL, 32));
                 }
-                asm.emit(a64::stp(T0, T1, 16, at(dst)));
+                self.xmm_store_pair_home(dst, T0, T1);
             }
             SseForm::Half {
                 dst,
@@ -5992,15 +6184,31 @@ impl<'e> Ctx<'e> {
                 src,
                 src_high,
             } => {
-                let quadword = |xmm: u8, high: bool| (at(xmm) + 8 * i32::from(high)) as u32;
+                self.xmm_ensure(src);
+                self.xmm_ensure(dst);
                 let asm = &mut self.asm;
-                asm.emit(a64::ldr_imm(8, T0, 16, quadword(src, src_high)));
-                asm.emit(a64::str_imm(8, T0, 16, quadword(dst, dst_high)));
+                if src_high {
+                    asm.emit(a64::dup_d(2, Self::xmm_home(src), 1));
+                    asm.emit(a64::fmov_x_d(T0, 2));
+                } else {
+                    asm.emit(a64::fmov_x_d(T0, Self::xmm_home(src)));
+                }
+                asm.emit(a64::fmov_d_x(2, T0));
+                if dst_high {
+                    asm.emit(a64::ins_d(Self::xmm_home(dst), 2, 1));
+                } else {
+                    asm.emit(a64::ins_d0(Self::xmm_home(dst), 2));
+                }
+                self.xmm_mark_dirty(dst);
             }
             SseForm::ToGpr { src, dst, dword } => {
-                // A 32-bit load zero-extends: MOVD r32, xmm clears bits 63:32 of the register.
-                let bytes = if dword { 4 } else { 8 };
-                self.asm.emit(a64::ldr_imm(bytes, T0, 16, at(src) as u32));
+                // A 32-bit move zero-extends: MOVD r32, xmm clears bits 63:32 of the register.
+                self.xmm_ensure(src);
+                if dword {
+                    self.asm.emit(a64::fmov_w_s(T0, Self::xmm_home(src)));
+                } else {
+                    self.asm.emit(a64::fmov_x_d(T0, Self::xmm_home(src)));
+                }
                 self.store_gpr64(T0, dst);
             }
             SseForm::LoadPart {
@@ -6013,15 +6221,22 @@ impl<'e> Ctx<'e> {
                 debug_assert!(if zero_rest { !high } else { bytes == 8 });
                 self.address(&mem, false);
                 self.load_mem(bytes, T0, &[]);
-                self.xmm_reload();
+                let home = Self::xmm_home(xmm);
                 if zero_rest {
                     // x9 holds the value zero-extended (a 4-byte load included): the low quadword
-                    // of the register, the high one cleared.
-                    self.asm.emit(a64::stp(T0, XZR, 16, at(xmm)));
+                    // of the register, the high one cleared (FMOV D clears it).
+                    self.asm.emit(a64::fmov_d_x(home, T0));
                 } else {
-                    let offset = (at(xmm) + 8 * i32::from(high)) as u32;
-                    self.asm.emit(a64::str_imm(8, T0, 16, offset));
+                    self.xmm_ensure(xmm);
+                    let asm = &mut self.asm;
+                    asm.emit(a64::fmov_d_x(2, T0));
+                    if high {
+                        asm.emit(a64::ins_d(home, 2, 1));
+                    } else {
+                        asm.emit(a64::ins_d0(home, 2));
+                    }
                 }
+                self.xmm_mark_dirty(xmm);
             }
             SseForm::StorePart {
                 xmm,
@@ -6029,10 +6244,18 @@ impl<'e> Ctx<'e> {
                 bytes,
                 high,
             } => {
-                // The value first (x16 is clobbered by a call of the memory helper), then the
-                // address and the store (T0 is passed to the helper on a miss).
-                let offset = (at(xmm) + 8 * i32::from(high)) as u32;
-                self.asm.emit(a64::ldr_imm(bytes, T0, 16, offset));
+                // The value first (the store's helper call clobbers the homes; T0 is
+                // passed to it on a miss), then the address and the store.
+                self.xmm_ensure(xmm);
+                let home = Self::xmm_home(xmm);
+                if high {
+                    self.asm.emit(a64::dup_d(2, home, 1));
+                    self.asm.emit(a64::fmov_x_d(T0, 2));
+                } else if bytes == 4 {
+                    self.asm.emit(a64::fmov_w_s(T0, home));
+                } else {
+                    self.asm.emit(a64::fmov_x_d(T0, home));
+                }
                 self.address(&mem, false);
                 self.store_mem(bytes, T0, &[]);
             }
@@ -6042,46 +6265,62 @@ impl<'e> Ctx<'e> {
                 bytes,
                 zero_rest,
             } => {
-                let asm = &mut self.asm;
-                asm.emit(a64::ldr_imm(bytes, T0, 16, at(src) as u32));
+                self.xmm_ensure(src);
+                self.asm.emit(a64::fmov_x_d(T0, Self::xmm_home(src)));
+                let dreg = Self::xmm_home(dst);
                 if zero_rest {
                     debug_assert_eq!(bytes, 8);
-                    asm.emit(a64::stp(T0, XZR, 16, at(dst)));
+                    self.asm.emit(a64::fmov_d_x(dreg, T0));
                 } else {
-                    asm.emit(a64::str_imm(bytes, T0, 16, at(dst) as u32));
+                    self.xmm_ensure(dst);
+                    let asm = &mut self.asm;
+                    if bytes == 8 {
+                        asm.emit(a64::fmov_d_x(2, T0));
+                        asm.emit(a64::ins_d0(dreg, 2));
+                    } else {
+                        asm.emit(a64::fmov_s_w(2, T0));
+                        asm.emit(a64::ins_s0(dreg, 2));
+                    }
                 }
+                self.xmm_mark_dirty(dst);
             }
             SseForm::ShiftImm { kind, dst, count } => {
                 self.xmm_shift(kind, at(dst), u32::from(count));
             }
             SseForm::Vector { op, dst, src } => {
-                // v1 the source, v0 the destination and the result.
-                match src {
-                    Sse3Source::Register(src) => self.asm.emit(a64::ldr_q(1, 16, at(src) as u32)),
+                // TURBO_SSE S3: the operands are the homes (the source in v1 for a memory
+                // operand).
+                let dreg = Self::xmm_home(dst);
+                let sreg = match src {
+                    Sse3Source::Register(src) => {
+                        self.xmm_ensure(src);
+                        Self::xmm_home(src)
+                    }
                     Sse3Source::Memory(mem) => {
                         self.m128_source(&mem);
                         self.asm.emit(a64::ldr_q(1, 13, 0));
                         if self.memory_order == super::MemoryOrder::Tso {
                             self.asm.emit(0xD503_39BF); // DMB ISHLD
                         }
+                        1
                     }
-                }
-                let asm = &mut self.asm;
-                asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
-                asm.emit(match op {
-                    VecKind::Op(op, size) => a64::vec3(op, size, 0, 0, 1),
-                    VecKind::And => a64::vand(0, 0, 1),
-                    VecKind::Andn => a64::vbic(0, 1, 0),
-                    VecKind::Or => a64::vorr(0, 0, 1),
-                    VecKind::Xor => a64::veor(0, 0, 1),
+                };
+                self.xmm_ensure(dst);
+                self.asm.emit(match op {
+                    VecKind::Op(op, size) => a64::vec3(op, size, dreg, dreg, sreg),
+                    VecKind::And => a64::vand(dreg, dreg, sreg),
+                    VecKind::Andn => a64::vbic(dreg, sreg, dreg),
+                    VecKind::Or => a64::vorr(dreg, dreg, sreg),
+                    VecKind::Xor => a64::veor(dreg, dreg, sreg),
                 });
-                asm.emit(a64::str_q(0, 16, at(dst) as u32));
+                self.xmm_mark_dirty(dst);
             }
             SseForm::MoveMask { dst, src } => {
                 // Per quadword: the sign bits of its bytes (bits 8i + 7) times 0x0002040810204081
                 // land in bits 56..63 in order (no two partial products meet), then down to bit 0.
+                self.xmm_ensure(src);
+                self.xmm_pair_gpr(14, 15, src);
                 let asm = &mut self.asm;
-                asm.emit(a64::ldp(14, 15, 16, at(src)));
                 asm.mov_imm64(T1, 0x0002_0408_1020_4081);
                 for r in [14, 15] {
                     asm.emit(a64::and_imm(true, r, r, 0x8080_8080_8080_8080).unwrap());
@@ -6099,7 +6338,10 @@ impl<'e> Ctx<'e> {
             } => {
                 // The source quadwords in x14 (low) and x15 (high).
                 match src {
-                    Sse3Source::Register(src) => self.asm.emit(a64::ldp(14, 15, 16, at(src))),
+                    Sse3Source::Register(src) => {
+                        self.xmm_ensure(src);
+                        self.xmm_pair_gpr(14, 15, src);
+                    }
                     Sse3Source::Memory(mem) => {
                         self.m128_source(&mem);
                         self.asm.emit(a64::ldp(14, 15, 13, 0));
@@ -6119,11 +6361,11 @@ impl<'e> Ctx<'e> {
                         asm.emit(a64::bfi(true, T0, 13, 16 * word, 16));
                     }
                 }
-                asm.emit(if high {
-                    a64::stp(14, T0, 16, at(dst))
+                if high {
+                    self.xmm_store_pair_home(dst, 14, T0);
                 } else {
-                    a64::stp(T0, 15, 16, at(dst))
-                });
+                    self.xmm_store_pair_home(dst, T0, 15);
+                }
             }
             SseForm::ExtractLane {
                 bytes,
@@ -6131,9 +6373,24 @@ impl<'e> Ctx<'e> {
                 src,
                 dst,
             } => {
-                // The lane load zero-extends into T0 (a 32-bit destination's upper bits clear).
-                let offset = at(src) as u32 + bytes * u32::from(lane);
-                self.asm.emit(a64::ldr_imm(bytes, T0, 16, offset));
+                // The lane out of the home, zero-extended into T0 (a 32-bit destination's
+                // upper bits clear): through v2 for the high quadword.
+                self.xmm_ensure(src);
+                let home = Self::xmm_home(src);
+                let byte_off = bytes * u32::from(lane);
+                let asm = &mut self.asm;
+                if byte_off >= 8 {
+                    asm.emit(a64::dup_d(2, home, 1));
+                } else {
+                    asm.emit(a64::vorr(2, home, home));
+                }
+                asm.emit(a64::fmov_x_d(T0, 2));
+                if byte_off % 8 != 0 {
+                    asm.emit(a64::lsr_imm(true, T0, T0, (byte_off % 8) * 8));
+                }
+                if bytes < 8 {
+                    asm.emit(a64::ubfx(true, T0, T0, 0, bytes * 8));
+                }
                 match dst {
                     ExtractDest::Gpr(reg) => self.store_gpr64(T0, reg),
                     ExtractDest::Mem(mem) => {
@@ -6143,67 +6400,79 @@ impl<'e> Ctx<'e> {
                 }
             }
             SseForm::Pshufb { dst, src } => {
-                // v1 the index source, v0 the table (the destination), v2 the transformed
-                // index: `(src & 0x0F) | ((src >> 7) << 4)` per byte, so a set high bit makes
+                // TURBO_SSE S3: the table is the destination home, the index source its
+                // home (v1 for a memory operand), v2 the transformed index:
+                // `(src & 0x0F) | ((src >> 7) << 4)` per byte, so a set high bit makes
                 // the index 16..31 and TBL yields zero, exactly PSHUFB's rule (indices
                 // 16..127 wrap by & 0x0F instead of zeroing, which TBL alone would not do).
-                match src {
-                    Sse3Source::Register(src) => self.asm.emit(a64::ldr_q(1, 16, at(src) as u32)),
+                let dreg = Self::xmm_home(dst);
+                let sreg = match src {
+                    Sse3Source::Register(src) => {
+                        self.xmm_ensure(src);
+                        Self::xmm_home(src)
+                    }
                     Sse3Source::Memory(mem) => {
                         self.m128_source(&mem);
                         self.asm.emit(a64::ldr_q(1, 13, 0));
                         if self.memory_order == super::MemoryOrder::Tso {
                             self.asm.emit(0xD503_39BF); // DMB ISHLD
                         }
+                        1
                     }
-                }
+                };
+                self.xmm_ensure(dst);
                 let asm = &mut self.asm;
-                asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
                 asm.emit(a64::movi0f16b(4));
-                asm.emit(a64::vand(2, 1, 4));
-                asm.emit(a64::ushr16b(3, 1, 7));
+                asm.emit(a64::vand(2, sreg, 4));
+                asm.emit(a64::ushr16b(3, sreg, 7));
                 asm.emit(a64::shl16b(3, 3, 4));
                 asm.emit(a64::vorr(2, 2, 3));
-                asm.emit(a64::vorr(3, 0, 0));
-                asm.emit(a64::tbl16b(0, 3, 2));
-                asm.emit(a64::str_q(0, 16, at(dst) as u32));
+                asm.emit(a64::vorr(3, dreg, dreg));
+                asm.emit(a64::tbl16b(dreg, 3, 2));
+                self.xmm_mark_dirty(dst);
             }
             SseForm::Pack { kind, dst, src } => {
-                // v1 the source, v0 the destination; v2/v3 the narrowed halves (low quadword
-                // each), stored back as the two quadwords of `dst`.
-                match src {
-                    Sse3Source::Register(src) => self.asm.emit(a64::ldr_q(1, 16, at(src) as u32)),
+                // TURBO_SSE S3: the narrowed halves (v2/v3, low quadword each) come from
+                // the homes (the source in v1 for a memory operand) and are stored back
+                // as the two quadwords of the destination home.
+                let dreg = Self::xmm_home(dst);
+                let sreg = match src {
+                    Sse3Source::Register(src) => {
+                        self.xmm_ensure(src);
+                        Self::xmm_home(src)
+                    }
                     Sse3Source::Memory(mem) => {
                         self.m128_source(&mem);
                         self.asm.emit(a64::ldr_q(1, 13, 0));
                         if self.memory_order == super::MemoryOrder::Tso {
                             self.asm.emit(0xD503_39BF); // DMB ISHLD
                         }
+                        1
                     }
-                }
+                };
+                self.xmm_ensure(dst);
                 let asm = &mut self.asm;
-                asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
                 match kind {
                     PackKind::Sswb => {
-                        asm.emit(a64::sqxtn8b(2, 0));
-                        asm.emit(a64::sqxtn8b(3, 1));
+                        asm.emit(a64::sqxtn8b(2, dreg));
+                        asm.emit(a64::sqxtn8b(3, sreg));
                     }
                     PackKind::Uswb => {
-                        asm.emit(a64::sqxtun8b(2, 0));
-                        asm.emit(a64::sqxtun8b(3, 1));
+                        asm.emit(a64::sqxtun8b(2, dreg));
+                        asm.emit(a64::sqxtun8b(3, sreg));
                     }
                     PackKind::Ssdw => {
-                        asm.emit(a64::sqxtn4h(2, 0));
-                        asm.emit(a64::sqxtn4h(3, 1));
+                        asm.emit(a64::sqxtn4h(2, dreg));
+                        asm.emit(a64::sqxtn4h(3, sreg));
                     }
                     PackKind::Usdw => {
-                        asm.emit(a64::sqxtun4h(2, 0));
-                        asm.emit(a64::sqxtun4h(3, 1));
+                        asm.emit(a64::sqxtun4h(2, dreg));
+                        asm.emit(a64::sqxtun4h(3, sreg));
                     }
                 }
                 asm.emit(a64::fmov_x_d(14, 2));
                 asm.emit(a64::fmov_x_d(15, 3));
-                asm.emit(a64::stp(14, 15, 16, at(dst)));
+                self.xmm_store_pair_home(dst, 14, 15);
             }
             SseForm::Pinsrw {
                 dst,
@@ -6214,9 +6483,9 @@ impl<'e> Ctx<'e> {
                 // The source lane first (a memory helper may clobber the SIMD registers and
                 // x16), then the destination quadwords in x14/x15 with the lane inserted.
                 self.source_value(src, T0, lane_size(bytes), &[]);
-                self.xmm_reload();
+                self.xmm_ensure(dst);
+                self.xmm_pair_gpr(14, 15, dst);
                 let asm = &mut self.asm;
-                asm.emit(a64::ldp(14, 15, 16, at(dst)));
                 let bytepos = bytes * u32::from(lane);
                 let quad = if bytepos < 8 { 14 } else { 15 };
                 if bytes == 8 {
@@ -6224,7 +6493,7 @@ impl<'e> Ctx<'e> {
                 } else {
                     asm.emit(a64::bfi(true, quad, T0, (bytepos % 8) * 8, bytes * 8));
                 }
-                asm.emit(a64::stp(14, 15, 16, at(dst)));
+                self.xmm_store_pair_home(dst, 14, 15);
             }
             SseForm::FpArith {
                 kind,
@@ -7405,34 +7674,37 @@ impl<'e> Ctx<'e> {
     /// The NEON word of one [`SseForm::FpArith`]: `v0 := v0 op v1` for a packed shape, `v2 := v0 op
     /// v1` for a scalar one (a scalar operation clears the rest of its destination register, while
     /// the x86 scalar forms keep it: the caller inserts the element back into v0).
-    fn fp_arith_word(kind: SseFpArithKind, shape: SseFpShape) -> u32 {
+    fn fp_arith_word(kind: SseFpArithKind, shape: SseFpShape, rd: u32, rn: u32, rm: u32) -> u32 {
         use SseFpArithKind::{Add, Mul, Sub};
         match (kind, shape) {
-            (Add, SseFpShape::Packed32) => a64::fadd4s(0, 0, 1),
-            (Sub, SseFpShape::Packed32) => a64::fsub4s(0, 0, 1),
-            (Mul, SseFpShape::Packed32) => a64::fmul4s(0, 0, 1),
-            (Add, SseFpShape::Packed64) => a64::fadd2d(0, 0, 1),
-            (Sub, SseFpShape::Packed64) => a64::fsub2d(0, 0, 1),
-            (Mul, SseFpShape::Packed64) => a64::fmul2d(0, 0, 1),
-            (Add, SseFpShape::Scalar32) => a64::fadd_s(2, 0, 1),
-            (Sub, SseFpShape::Scalar32) => a64::fsub_s(2, 0, 1),
-            (Mul, SseFpShape::Scalar32) => a64::fmul_s(2, 0, 1),
-            (Add, SseFpShape::Scalar64) => a64::fadd_d(2, 0, 1),
-            (Sub, SseFpShape::Scalar64) => a64::fsub_d(2, 0, 1),
-            (Mul, SseFpShape::Scalar64) => a64::fmul_d(2, 0, 1),
+            (Add, SseFpShape::Packed32) => a64::fadd4s(rd, rn, rm),
+            (Sub, SseFpShape::Packed32) => a64::fsub4s(rd, rn, rm),
+            (Mul, SseFpShape::Packed32) => a64::fmul4s(rd, rn, rm),
+            (Add, SseFpShape::Packed64) => a64::fadd2d(rd, rn, rm),
+            (Sub, SseFpShape::Packed64) => a64::fsub2d(rd, rn, rm),
+            (Mul, SseFpShape::Packed64) => a64::fmul2d(rd, rn, rm),
+            (Add, SseFpShape::Scalar32) => a64::fadd_s(rd, rn, rm),
+            (Sub, SseFpShape::Scalar32) => a64::fsub_s(rd, rn, rm),
+            (Mul, SseFpShape::Scalar32) => a64::fmul_s(rd, rn, rm),
+            (Add, SseFpShape::Scalar64) => a64::fadd_d(rd, rn, rm),
+            (Sub, SseFpShape::Scalar64) => a64::fsub_d(rd, rn, rm),
+            (Mul, SseFpShape::Scalar64) => a64::fmul_d(rd, rn, rm),
             _ => unreachable!("sse_form admits only ADD/SUB/MUL"),
         }
     }
 
-    /// The two operands of a binary SSE FP template into v0 (XMM `dst`) and v1 (the source):
-    /// a register source whole, a packed memory source through the aligned 16-byte path, a
-    /// scalar one in element 0. The destination is read after any memory helper call.
-    fn fp_load_binary(&mut self, shape: SseFpShape, dst: u8, src: Sse3Source) {
-        let at = |xmm: u8| 16 * i32::from(xmm);
+    /// The two operands of a binary SSE FP template as host registers (TURBO_SSE S3):
+    /// `(home(dst), home(src))` for a register source (both ensured in the file), or
+    /// `(home(dst), v1)` for a memory source (the packed operand through the aligned
+    /// 16-byte path into v1, a scalar one in element 0). The destination is ensured
+    /// after any memory helper call.
+    fn fp_load_binary(&mut self, shape: SseFpShape, dst: u8, src: Sse3Source) -> (u32, u32) {
+        let dreg = Self::xmm_home(dst);
         match src {
             Sse3Source::Register(src) => {
-                self.asm.emit(a64::ldr_q(1, 16, at(src) as u32));
-                self.asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+                self.xmm_ensure(src);
+                self.xmm_ensure(dst);
+                (dreg, Self::xmm_home(src))
             }
             Sse3Source::Memory(mem) => {
                 if shape.is_packed() {
@@ -7451,20 +7723,23 @@ impl<'e> Ctx<'e> {
                         asm.emit(a64::fmov_s_w(1, T0));
                     }
                 }
-                // The memory access may have called a helper, which clobbers the SIMD registers
-                // (caller-saved): the destination is read after it, from the XMM array.
+                // The memory access may have called a helper, which clobbers the SIMD
+                // registers (caller-saved): the destination is ensured after it.
                 self.xmm_reload();
-                self.asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+                self.xmm_ensure(dst);
+                (dreg, 1)
             }
         }
     }
 
-    /// One source operand into v1: a register whole, or `mem_bytes` (4, 8 or a 16-byte aligned
-    /// operand) from memory into the low bytes.
-    fn fp_load_source(&mut self, src: Sse3Source, mem_bytes: u32) {
+    /// One source operand as a host register (TURBO_SSE S3): its home register for a
+    /// register source (ensured), v1 for a memory source (`mem_bytes` from memory into
+    /// the low bytes, 16-byte aligned for a packed operand).
+    fn fp_load_source(&mut self, src: Sse3Source, mem_bytes: u32) -> u32 {
         match src {
             Sse3Source::Register(src) => {
-                self.asm.emit(a64::ldr_q(1, 16, 16 * u32::from(src)));
+                self.xmm_ensure(src);
+                Self::xmm_home(src)
             }
             Sse3Source::Memory(mem) => {
                 if mem_bytes == 16 {
@@ -7483,6 +7758,7 @@ impl<'e> Ctx<'e> {
                         asm.emit(a64::fmov_s_w(1, T0));
                     }
                 }
+                1
             }
         }
     }
@@ -7518,14 +7794,39 @@ impl<'e> Ctx<'e> {
         asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
     }
 
-    /// The shared tail of the SSE FP templates: the result is in v0; the saved FPCR/FPSR (x14,
-    /// x15) go back first, then the host exceptions are judged. Only an inexact result commits
-    /// (as MXCSR.PE, plus the DE of x17); any other host exception — or, with `nan_bail`, a NaN
-    /// operand the host propagates differently — exits before the instruction with the XMM
-    /// register and MXCSR untouched. `zero_high` stores the low quadword and zeroes the high
-    /// one (CVTPD2PS) instead of the whole register at byte offset `at` of the XMM array.
-    fn fp_finish(&mut self, exit: Label, at: i32, nan_bail: bool, zero_high: bool) {
+    /// TURBO_SSE S3: snapshot the home of `dst` into v7 before an in-place template
+    /// overwrites it, so the bail trampolines of [`Self::fp_finish`] can restore the
+    /// pre-instruction value (which may be dirty in the home, not yet in the array).
+    /// v7 is free in every in-place FP template (their scratch is v2..v5).
+    fn fp_preserve_home(&mut self, dst: u8) {
+        self.xmm_ensure(dst);
+        let home = Self::xmm_home(dst);
+        self.asm.emit(a64::vorr(7, home, home));
+    }
+
+    /// The shared tail of the SSE FP templates (TURBO_SSE S3): the result is in v0
+    /// (`in_place` false: it is moved into the home of `dst` on commit) or already in
+    /// the home of `dst` (`in_place` true, restored from the context array on a bail);
+    /// the saved FPCR/FPSR (x14, x15) go back first, then the host exceptions are
+    /// judged. Only an inexact result commits (as MXCSR.PE, plus the DE of x17); any
+    /// other host exception — or, with `nan_bail`, a NaN operand the host propagates
+    /// differently — exits before the instruction with the XMM register and MXCSR
+    /// untouched (the bail trampolines restore an in-place home). `zero_high` commits
+    /// the low quadword of v0 into the home and zeroes its high quadword (CVTPD2PS).
+    /// The exit label is the current epoch's (see `xmm_flush_invalidate`).
+    fn fp_finish(&mut self, dst: u8, nan_bail: bool, zero_high: bool, in_place: bool) {
+        let exit = self.exit_before();
+        let home = Self::xmm_home(dst);
         let asm = &mut self.asm;
+        // A bail trampoline for an in-place result: the home still holds the computed
+        // value, so restore the pre-instruction snapshot taken in v7 by
+        // `fp_preserve_home`. (Reloading the context array would lose a still-dirty
+        // home from an earlier instruction of the block.)
+        macro_rules! bail_restore {
+            () => {{
+                asm.emit(a64::vorr(home, 7, 7));
+            }};
+        }
         asm.emit(a64::mrs_fpsr(13));
         asm.emit(a64::msr_fpcr(14));
         asm.emit(a64::msr_fpsr(15));
@@ -7534,10 +7835,39 @@ impl<'e> Ctx<'e> {
         // tininess, invalid): the general step decides it. IDC here is the host's signaling-NaN
         // (or invalid conversion) signal.
         asm.emit(a64::and_imm(false, 12, 13, 0xf).unwrap());
-        asm.cbnz_to(false, 12, exit);
-        asm.tbnz_to(13, 7, exit); // IDC
-        if nan_bail {
-            asm.cbnz_to(true, 10, exit);
+        if in_place {
+            let bad = asm.label();
+            let cont = asm.label();
+            asm.cbnz_to(false, 12, bad);
+            asm.b_to(cont);
+            asm.bind(bad);
+            bail_restore!();
+            asm.b_to(exit);
+            asm.bind(cont);
+            let bad = asm.label();
+            let cont = asm.label();
+            asm.tbnz_to(13, 7, bad); // IDC
+            asm.b_to(cont);
+            asm.bind(bad);
+            bail_restore!();
+            asm.b_to(exit);
+            asm.bind(cont);
+            if nan_bail {
+                let bad = asm.label();
+                let cont = asm.label();
+                asm.cbnz_to(true, 10, bad);
+                asm.b_to(cont);
+                asm.bind(bad);
+                bail_restore!();
+                asm.b_to(exit);
+                asm.bind(cont);
+            }
+        } else {
+            asm.cbnz_to(false, 12, exit);
+            asm.tbnz_to(13, 7, exit); // IDC
+            if nan_bail {
+                asm.cbnz_to(true, 10, exit);
+            }
         }
         // MXCSR gets the flags the general step would set: PE for an inexact result and DE for a
         // denormal operand (x17; the host raised no exception for it).
@@ -7552,14 +7882,16 @@ impl<'e> Ctx<'e> {
         asm.emit(a64::orr_reg(false, 17, 17, 13));
         asm.emit(a64::str_imm(4, 17, 14, 0));
         asm.bind(no_pe);
-        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XMM));
-        if zero_high {
-            asm.emit(a64::fmov_x_d(9, 0));
-            asm.emit(a64::str_imm(8, 9, 16, at as u32));
-            asm.emit(a64::str_imm(8, XZR, 16, (at + 8) as u32));
-        } else {
-            asm.emit(a64::str_q(0, 16, at as u32));
+        if !in_place {
+            if zero_high {
+                // The low quadword of v0 into the home; FMOV D clears the high quadword.
+                asm.emit(a64::fmov_x_d(9, 0));
+                asm.emit(a64::fmov_d_x(home, 9));
+            } else {
+                asm.emit(a64::vorr(home, 0, 0));
+            }
         }
+        self.xmm_mark_dirty(dst);
     }
 
     /// [`SseForm::FpArith`] of ADD/SUB/MUL/MIN/MAX (SQRT goes through [`Self::fp_sqrt`]): the
@@ -7575,11 +7907,11 @@ impl<'e> Ctx<'e> {
     /// before the instruction with the XMM register and MXCSR untouched; the general step
     /// then runs it with its exact semantics.
     fn fp_arith(&mut self, kind: SseFpArithKind, shape: SseFpShape, dst: u8, src: Sse3Source) {
-        let at = |xmm: u8| 16 * i32::from(xmm);
         self.xmm_gate();
         let exit = self.exit_before();
         self.fp_mxcsr_gate(exit);
-        self.fp_load_binary(shape, dst, src);
+        let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
+        self.fp_preserve_home(dst);
         // FPCR and FPSR are the thread's: saved for the one operation, which runs with the guest
         // rounding and a cleared status, and restored before any exit or the commit.
         self.asm.emit(a64::mrs_fpcr(14));
@@ -7589,8 +7921,8 @@ impl<'e> Ctx<'e> {
         // ones (which suppress the denormal flag of their lane). FCMEQ may have raised invalid on
         // a signaling NaN: that case exits on the operation's own flags, and the status starts
         // clean here.
-        self.fp_operand_flags(shape, 0, true);
-        self.fp_operand_flags(shape, 1, false);
+        self.fp_operand_flags(shape, dreg, true);
+        self.fp_operand_flags(shape, sreg, false);
         self.fp_reduce_flags(shape);
         self.asm.emit(a64::msr_fpsr(31));
         self.fp_set_rounding();
@@ -7602,53 +7934,59 @@ impl<'e> Ctx<'e> {
             let asm = &mut self.asm;
             let (eq, op) = match (kind, shape) {
                 (SseFpArithKind::Min, SseFpShape::Packed32) => {
-                    (a64::fcmeq4s(3, 0, 1), a64::fmin4s(2, 0, 1))
+                    (a64::fcmeq4s(3, dreg, sreg), a64::fmin4s(2, dreg, sreg))
                 }
                 (SseFpArithKind::Min, SseFpShape::Packed64) => {
-                    (a64::fcmeq2d(3, 0, 1), a64::fmin2d(2, 0, 1))
+                    (a64::fcmeq2d(3, dreg, sreg), a64::fmin2d(2, dreg, sreg))
                 }
                 (SseFpArithKind::Min, SseFpShape::Scalar32) => {
-                    (a64::fcmeq_s(3, 0, 1), a64::fmin_s(2, 0, 1))
+                    (a64::fcmeq_s(3, dreg, sreg), a64::fmin_s(2, dreg, sreg))
                 }
                 (SseFpArithKind::Min, SseFpShape::Scalar64) => {
-                    (a64::fcmeq_d(3, 0, 1), a64::fmin_d(2, 0, 1))
+                    (a64::fcmeq_d(3, dreg, sreg), a64::fmin_d(2, dreg, sreg))
                 }
                 (SseFpArithKind::Max, SseFpShape::Packed32) => {
-                    (a64::fcmeq4s(3, 0, 1), a64::fmax4s(2, 0, 1))
+                    (a64::fcmeq4s(3, dreg, sreg), a64::fmax4s(2, dreg, sreg))
                 }
                 (SseFpArithKind::Max, SseFpShape::Packed64) => {
-                    (a64::fcmeq2d(3, 0, 1), a64::fmax2d(2, 0, 1))
+                    (a64::fcmeq2d(3, dreg, sreg), a64::fmax2d(2, dreg, sreg))
                 }
                 (SseFpArithKind::Max, SseFpShape::Scalar32) => {
-                    (a64::fcmeq_s(3, 0, 1), a64::fmax_s(2, 0, 1))
+                    (a64::fcmeq_s(3, dreg, sreg), a64::fmax_s(2, dreg, sreg))
                 }
-                _ => (a64::fcmeq_d(3, 0, 1), a64::fmax_d(2, 0, 1)),
+                _ => (a64::fcmeq_d(3, dreg, sreg), a64::fmax_d(2, dreg, sreg)),
             };
             asm.emit(eq);
             asm.emit(op);
-            asm.emit(a64::vand(4, 3, 1));
+            asm.emit(a64::vand(4, 3, sreg));
             if scalar {
                 asm.emit(a64::vbic(2, 2, 3));
                 asm.emit(a64::vorr(2, 2, 4));
                 if matches!(shape, SseFpShape::Scalar32) {
-                    asm.emit(a64::ins_s0(0, 2));
+                    asm.emit(a64::ins_s0(dreg, 2));
                 } else {
-                    asm.emit(a64::ins_d0(0, 2));
+                    asm.emit(a64::ins_d0(dreg, 2));
                 }
             } else {
-                asm.emit(a64::vbic(0, 2, 3));
-                asm.emit(a64::vorr(0, 0, 4));
+                asm.emit(a64::vbic(dreg, 2, 3));
+                asm.emit(a64::vorr(dreg, dreg, 4));
             }
         } else {
-            self.asm.emit(Self::fp_arith_word(kind, shape));
-            if matches!(shape, SseFpShape::Scalar32) {
-                self.asm.emit(a64::ins_s0(0, 2));
-            } else if matches!(shape, SseFpShape::Scalar64) {
-                self.asm.emit(a64::ins_d0(0, 2));
+            if scalar {
+                self.asm
+                    .emit(Self::fp_arith_word(kind, shape, 2, dreg, sreg));
+                if matches!(shape, SseFpShape::Scalar32) {
+                    self.asm.emit(a64::ins_s0(dreg, 2));
+                } else {
+                    self.asm.emit(a64::ins_d0(dreg, 2));
+                }
+            } else {
+                self.asm
+                    .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
             }
         }
         let nan_bail = matches!(kind, SseFpArithKind::Min | SseFpArithKind::Max);
-        self.fp_finish(exit, at(dst), nan_bail, false);
+        self.fp_finish(dst, nan_bail, false, true);
     }
 
     /// [`SseForm::FpArith`] of SQRT: the square root of the source alone (the destination takes
@@ -7656,41 +7994,41 @@ impl<'e> Ctx<'e> {
     /// admission as [`Self::fp_arith`]. A NaN source bails (the host's propagation is not
     /// trusted bit for bit); a negative one sets IDC on the host and bails on that.
     fn fp_sqrt(&mut self, shape: SseFpShape, dst: u8, src: Sse3Source) {
-        let at = |xmm: u8| 16 * i32::from(xmm);
         self.xmm_gate();
         let exit = self.exit_before();
         self.fp_mxcsr_gate(exit);
-        self.fp_load_source(src, shape.memory_bytes() as u32);
-        // A scalar SQRT keeps the destination above element 0: read it into v0 after the source
+        let sreg = self.fp_load_source(src, shape.memory_bytes() as u32);
+        let dreg = Self::xmm_home(dst);
+        // A scalar SQRT keeps the destination above element 0: ensure it after the source
         // load (a memory helper may have clobbered the SIMD registers).
         if matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64) {
-            self.xmm_reload();
-            self.asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+            self.xmm_ensure(dst);
         }
+        self.fp_preserve_home(dst);
         self.asm.emit(a64::mrs_fpcr(14));
         self.asm.emit(a64::mrs_fpsr(15));
         self.asm.emit(a64::msr_fpsr(31));
-        self.fp_operand_flags(shape, 1, true);
+        self.fp_operand_flags(shape, sreg, true);
         self.fp_reduce_flags(shape);
         self.asm.emit(a64::msr_fpsr(31));
         self.fp_set_rounding();
         match shape {
             SseFpShape::Packed32 => {
-                self.asm.emit(a64::fsqrt4s(0, 1));
+                self.asm.emit(a64::fsqrt4s(dreg, sreg));
             }
             SseFpShape::Packed64 => {
-                self.asm.emit(a64::fsqrt2d(0, 1));
+                self.asm.emit(a64::fsqrt2d(dreg, sreg));
             }
             SseFpShape::Scalar32 => {
-                self.asm.emit(a64::fsqrt_s(2, 1));
-                self.asm.emit(a64::ins_s0(0, 2));
+                self.asm.emit(a64::fsqrt_s(2, sreg));
+                self.asm.emit(a64::ins_s0(dreg, 2));
             }
             SseFpShape::Scalar64 => {
-                self.asm.emit(a64::fsqrt_d(2, 1));
-                self.asm.emit(a64::ins_d0(0, 2));
+                self.asm.emit(a64::fsqrt_d(2, sreg));
+                self.asm.emit(a64::ins_d0(dreg, 2));
             }
         }
-        self.fp_finish(exit, at(dst), true, false);
+        self.fp_finish(dst, true, false, true);
     }
 
     /// [`SseForm::FpRound`]: ROUNDPS/ROUNDPD/ROUNDSS/ROUNDSD (SDM Vol. 2B): the source rounded
@@ -7700,15 +8038,15 @@ impl<'e> Ctx<'e> {
     /// none for ROUND) and a NaN operand bails there; the only other exception ROUND can signal
     /// is IE (a signaling NaN: IDC on the host, bailed in `fp_finish`).
     fn fp_round(&mut self, shape: SseFpShape, dst: u8, src: Sse3Source, immediate: u8) {
-        let at = |xmm: u8| 16 * i32::from(xmm);
         self.xmm_gate();
         let exit = self.exit_before();
         self.fp_mxcsr_gate(exit);
-        self.fp_load_binary(shape, dst, src);
+        let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
+        self.fp_preserve_home(dst);
         self.asm.emit(a64::mrs_fpcr(14));
         self.asm.emit(a64::mrs_fpsr(15));
         self.asm.emit(a64::msr_fpsr(31));
-        self.fp_operand_flags(shape, 1, true);
+        self.fp_operand_flags(shape, sreg, true);
         self.fp_reduce_flags(shape);
         self.asm.emit(a64::msr_fpsr(31));
         let mode = if immediate & 4 != 0 {
@@ -7719,16 +8057,16 @@ impl<'e> Ctx<'e> {
             // (FRINTM), 10 toward +inf (FRINTP), 11 toward zero (FRINTZ).
             [0, 2, 1, 3][(immediate & 3) as usize]
         };
+        // The packed result goes to the scratch v0: the inexactness compare below reads
+        // the result against the source, which the destination may alias (dst == src).
         match shape {
-            SseFpShape::Packed32 => self.asm.emit(a64::frint4s(mode, 0, 1)),
-            SseFpShape::Packed64 => self.asm.emit(a64::frint2d(mode, 0, 1)),
+            SseFpShape::Packed32 => self.asm.emit(a64::frint4s(mode, 0, sreg)),
+            SseFpShape::Packed64 => self.asm.emit(a64::frint2d(mode, 0, sreg)),
             SseFpShape::Scalar32 => {
-                self.asm.emit(a64::frint_s(mode, 2, 1));
-                self.asm.emit(a64::ins_s0(0, 2));
+                self.asm.emit(a64::frint_s(mode, 2, sreg));
             }
             SseFpShape::Scalar64 => {
-                self.asm.emit(a64::frint_d(mode, 2, 1));
-                self.asm.emit(a64::ins_d0(0, 2));
+                self.asm.emit(a64::frint_d(mode, 2, sreg));
             }
         }
         // FRINT* never sets the host IXC (verified on the host: 0.5 -> 0 leaves FPSR clear,
@@ -7740,14 +8078,14 @@ impl<'e> Ctx<'e> {
             let exact = asm.label();
             match shape {
                 SseFpShape::Packed32 => {
-                    asm.emit(a64::vec3(a64::VecOp::Cmeq, 2, 3, 0, 1));
+                    asm.emit(a64::vec3(a64::VecOp::Cmeq, 2, 3, 0, sreg));
                     asm.emit(a64::mvn16b(3, 3));
                     asm.emit(a64::umaxv4s(4, 3));
                     asm.emit(a64::fmov_w_s(13, 4));
                     asm.cbz_to(false, 13, exact);
                 }
                 SseFpShape::Packed64 => {
-                    asm.emit(a64::vec3(a64::VecOp::Cmeq, 3, 3, 0, 1));
+                    asm.emit(a64::vec3(a64::VecOp::Cmeq, 3, 3, 0, sreg));
                     asm.emit(a64::mvn16b(3, 3));
                     asm.emit(a64::addp2d(4, 3));
                     asm.emit(a64::fmov_x_d(13, 4));
@@ -7755,13 +8093,13 @@ impl<'e> Ctx<'e> {
                 }
                 SseFpShape::Scalar32 => {
                     asm.emit(a64::fmov_w_s(12, 2));
-                    asm.emit(a64::fmov_w_s(13, 1));
+                    asm.emit(a64::fmov_w_s(13, sreg));
                     asm.emit(a64::eor_reg(false, 12, 12, 13));
                     asm.cbz_to(false, 12, exact);
                 }
                 SseFpShape::Scalar64 => {
                     asm.emit(a64::fmov_x_d(12, 2));
-                    asm.emit(a64::fmov_x_d(13, 1));
+                    asm.emit(a64::fmov_x_d(13, sreg));
                     asm.emit(a64::eor_reg(true, 12, 12, 13));
                     asm.cbz_to(true, 12, exact);
                 }
@@ -7781,8 +8119,14 @@ impl<'e> Ctx<'e> {
             asm.emit(a64::bic_reg(false, 13, 13, 12));
             asm.emit(a64::msr_fpsr(13));
         }
+        if matches!(shape, SseFpShape::Scalar32) {
+            self.asm.emit(a64::ins_s0(dreg, 2));
+        } else if matches!(shape, SseFpShape::Scalar64) {
+            self.asm.emit(a64::ins_d0(dreg, 2));
+        }
         self.asm.emit(a64::movz(true, 17, 0, 0));
-        self.fp_finish(exit, at(dst), true, false);
+        // Packed results commit from the scratch; scalar ones are already in the home.
+        self.fp_finish(dst, true, false, !shape.is_packed());
     }
 
     /// [`SseForm::FpDot`]: DPPS/DPPD (SDM Vol. 2A): the selected products (imm8[7:4] for DPPS,
@@ -7796,7 +8140,6 @@ impl<'e> Ctx<'e> {
     /// operands into x11/x9 (the multiply operands, the products and, for DPPS, the pair sums
     /// — every operand of every stage), so the shared tail commits the DE of x17 exactly.
     fn fp_dot(&mut self, double: bool, dst: u8, src: Sse3Source, immediate: u8) {
-        let at = |xmm: u8| 16 * i32::from(xmm);
         let shape = if double {
             SseFpShape::Packed64
         } else {
@@ -7805,7 +8148,16 @@ impl<'e> Ctx<'e> {
         self.xmm_gate();
         let exit = self.exit_before();
         self.fp_mxcsr_gate(exit);
-        self.fp_load_binary(shape, dst, src);
+        let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
+        // The stages below zero lanes in v0/v1: work on copies of the homes in the
+        // scratch registers (the homes stay intact until the tail commits v0).
+        {
+            let asm = &mut self.asm;
+            if sreg != 1 {
+                asm.emit(a64::vorr(1, sreg, sreg));
+            }
+            asm.emit(a64::vorr(0, dreg, dreg));
+        }
         // Zero the unselected input lanes first: an unselected product is the constant +0.0
         // in the general step, so its operands must neither raise host exceptions in the
         // packed multiply nor count into the DE/NaN operand checks below.
@@ -7833,6 +8185,7 @@ impl<'e> Ctx<'e> {
         self.asm.emit(a64::mrs_fpcr(14));
         self.asm.emit(a64::mrs_fpsr(15));
         self.asm.emit(a64::msr_fpsr(31));
+        // The stage operands are the v0/v1 copies (with the unselected lanes zeroed).
         self.fp_operand_flags(shape, 0, true);
         self.fp_operand_flags(shape, 1, false);
         self.fp_reduce_flags(shape);
@@ -7944,7 +8297,7 @@ impl<'e> Ctx<'e> {
             asm.emit(a64::mov_reg(true, 10, 9));
             asm.emit(a64::mov_reg(true, 17, 11));
         }
-        self.fp_finish(exit, at(dst), true, false);
+        self.fp_finish(dst, true, false, false);
     }
 
     /// [`SseForm::FpCmp`]: the mask of `predicate` (imm8 bits 2:0) on the two operands, either
@@ -7953,22 +8306,22 @@ impl<'e> Ctx<'e> {
     /// NaN operand: x86 raises IE for a quiet NaN there, the host compares do not. A signaling
     /// NaN sets IDC on the host and bails in [`Self::fp_finish`].
     fn fp_cmp(&mut self, shape: SseFpShape, predicate: u8, dst: u8, src: Sse3Source) {
-        let at = |xmm: u8| 16 * i32::from(xmm);
         self.xmm_gate();
         let exit = self.exit_before();
         self.fp_mxcsr_gate(exit);
-        self.fp_load_binary(shape, dst, src);
+        let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
+        self.fp_preserve_home(dst);
         self.asm.emit(a64::mrs_fpcr(14));
         self.asm.emit(a64::mrs_fpsr(15));
         self.asm.emit(a64::msr_fpsr(31));
-        self.fp_operand_flags(shape, 0, true);
-        self.fp_operand_flags(shape, 1, false);
+        self.fp_operand_flags(shape, dreg, true);
+        self.fp_operand_flags(shape, sreg, false);
         self.fp_reduce_flags(shape);
         self.asm.emit(a64::msr_fpsr(31));
         self.fp_set_rounding();
-        // The result register: v0 packed, v2 scalar (inserted into v0 below, which still holds
-        // the destination for the lanes above element 0).
-        let r = if shape.is_packed() { 0 } else { 2 };
+        // The result register: the home packed, v2 scalar (inserted into the home below,
+        // which still holds the destination for the lanes above element 0).
+        let r = if shape.is_packed() { dreg } else { 2 };
         let eq = |rd: u32, rn: u32, rm: u32| match shape {
             SseFpShape::Packed32 => a64::fcmeq4s(rd, rn, rm),
             SseFpShape::Packed64 => a64::fcmeq2d(rd, rn, rm),
@@ -7985,52 +8338,52 @@ impl<'e> Ctx<'e> {
         // v3/v4 are the second compare results; the masks of a scalar compare sit in element 0
         // with the rest cleared, so the vector ORR/MVN below stays exact in that element.
         match predicate & 7 {
-            0 => asm.emit(eq(r, 0, 1)),
-            1 => asm.emit(gt(r, 1, 0)),
+            0 => asm.emit(eq(r, dreg, sreg)),
+            1 => asm.emit(gt(r, sreg, dreg)),
             2 => {
-                asm.emit(gt(4, 1, 0));
-                asm.emit(eq(3, 0, 1));
+                asm.emit(gt(4, sreg, dreg));
+                asm.emit(eq(3, dreg, sreg));
                 asm.emit(a64::vorr(r, 3, 4));
             }
             3 => {
                 // UNORD without FCMGT (a signaling compare on the host: it raises IDC on a
                 // quiet NaN): a lane is unordered when it differs from itself.
-                asm.emit(eq(3, 0, 0));
+                asm.emit(eq(3, dreg, dreg));
                 asm.emit(a64::mvn16b(3, 3));
-                asm.emit(eq(4, 1, 1));
+                asm.emit(eq(4, sreg, sreg));
                 asm.emit(a64::mvn16b(4, 4));
                 asm.emit(a64::vorr(r, 3, 4));
             }
             4 => {
-                asm.emit(eq(r, 0, 1));
+                asm.emit(eq(r, dreg, sreg));
                 asm.emit(a64::mvn16b(r, r));
             }
             5 => {
-                asm.emit(gt(r, 1, 0));
+                asm.emit(gt(r, sreg, dreg));
                 asm.emit(a64::mvn16b(r, r));
             }
             6 => {
-                asm.emit(gt(4, 1, 0));
-                asm.emit(eq(3, 0, 1));
+                asm.emit(gt(4, sreg, dreg));
+                asm.emit(eq(3, dreg, sreg));
                 asm.emit(a64::vorr(r, 3, 4));
                 asm.emit(a64::mvn16b(r, r));
             }
             _ => {
                 // ORD: both operands equal themselves (see UNORD above).
-                asm.emit(eq(3, 0, 0));
-                asm.emit(eq(4, 1, 1));
+                asm.emit(eq(3, dreg, dreg));
+                asm.emit(eq(4, sreg, sreg));
                 asm.emit(a64::vand(r, 3, 4));
             }
         }
         if r == 2 {
             if matches!(shape, SseFpShape::Scalar32) {
-                asm.emit(a64::ins_s0(0, 2));
+                asm.emit(a64::ins_s0(dreg, 2));
             } else {
-                asm.emit(a64::ins_d0(0, 2));
+                asm.emit(a64::ins_d0(dreg, 2));
             }
         }
         let signaling = matches!(predicate & 7, 1 | 2 | 5 | 6);
-        self.fp_finish(exit, at(dst), signaling, false);
+        self.fp_finish(dst, signaling, false, true);
     }
 
     /// [`SseForm::FpCvt`]: one NEON conversion of the source (v1), the destination in v0 for
@@ -8041,7 +8394,6 @@ impl<'e> Ctx<'e> {
     /// source through the host's IDC (the host saturates, x86 delivers the indefinite value).
     fn fp_cvt(&mut self, kind: SseFpMiscKind, dst: u8, src: Sse3Source) {
         use SseFpMiscKind::*;
-        let at = |xmm: u8| 16 * i32::from(xmm);
         self.xmm_gate();
         let exit = self.exit_before();
         self.fp_mxcsr_gate(exit);
@@ -8063,17 +8415,24 @@ impl<'e> Ctx<'e> {
             Cvtsd2ss => 8,
             _ => 16,
         };
-        self.fp_load_source(src, mem_bytes);
+        let mut sreg = self.fp_load_source(src, mem_bytes);
+        let dreg = Self::xmm_home(dst);
         if kind == Cvtps2pd && matches!(src, Sse3Source::Register(_)) {
-            // Only the low two words participate: clear the rest of v1.
+            // Only the low two words participate: copy the home into v1 and clear the
+            // rest there (the home itself must stay intact).
+            self.asm.emit(a64::vorr(1, sreg, sreg));
             self.asm.emit(a64::fmov_x_d(9, 1));
             self.asm.emit(a64::fmov_d_x(1, 9));
+            sreg = 1;
         }
         let scalar = matches!(kind, Cvtss2sd | Cvtsd2ss);
         if scalar {
-            // The kept upper bits of the destination, read after any memory helper call.
-            self.xmm_reload();
-            self.asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+            // The kept upper bits of the destination, ensured after any memory helper call.
+            self.xmm_ensure(dst);
+        }
+        if !matches!(kind, Cvtpd2ps | Cvtpd2dq | Cvttpd2dq) {
+            // The in-place kinds write the home directly; snapshot it for the tail.
+            self.fp_preserve_home(dst);
         }
         self.asm.emit(a64::mrs_fpcr(14));
         self.asm.emit(a64::mrs_fpsr(15));
@@ -8089,7 +8448,7 @@ impl<'e> Ctx<'e> {
         };
         match flags_shape {
             Some(shape) => {
-                self.fp_operand_flags(shape, 1, true);
+                self.fp_operand_flags(shape, sreg, true);
                 self.fp_reduce_flags(shape);
             }
             None => {
@@ -8101,39 +8460,40 @@ impl<'e> Ctx<'e> {
         self.fp_set_rounding();
         match kind {
             Cvtps2pd => {
-                self.asm.emit(a64::fcvtl2d(0, 1));
+                self.asm.emit(a64::fcvtl2d(dreg, sreg));
             }
             Cvtpd2ps => {
-                self.asm.emit(a64::fcvtn2s(0, 1));
+                // Into the scratch (the finish zeroes the home's high quadword).
+                self.asm.emit(a64::fcvtn2s(0, sreg));
             }
             Cvtss2sd => {
-                self.asm.emit(a64::fcvt_d_s(2, 1));
-                self.asm.emit(a64::ins_d0(0, 2));
+                self.asm.emit(a64::fcvt_d_s(2, sreg));
+                self.asm.emit(a64::ins_d0(dreg, 2));
             }
             Cvtsd2ss => {
-                self.asm.emit(a64::fcvt_s_d(2, 1));
-                self.asm.emit(a64::ins_s0(0, 2));
+                self.asm.emit(a64::fcvt_s_d(2, sreg));
+                self.asm.emit(a64::ins_s0(dreg, 2));
             }
             Cvtdq2ps => {
-                self.asm.emit(a64::scvtf4s(0, 1));
+                self.asm.emit(a64::scvtf4s(dreg, sreg));
             }
             Cvtps2dq => {
-                self.asm.emit(a64::fcvtns4s(0, 1));
+                self.asm.emit(a64::fcvtns4s(dreg, sreg));
             }
             Cvttps2dq => {
-                self.asm.emit(a64::fcvtzs4s(0, 1));
+                self.asm.emit(a64::fcvtzs4s(dreg, sreg));
             }
             // TURBO_SSE S2b: CVTDQ2PD is exact (a 32-bit integer in a binary64), so the
             // scalar SCVTF lanes set no flag; the two low doublewords leave v1.
             Cvtdq2pd => {
                 let asm = &mut self.asm;
-                asm.emit(a64::fmov_w_s(9, 1));
-                asm.emit(a64::dup_s(2, 1, 1));
+                asm.emit(a64::fmov_w_s(9, sreg));
+                asm.emit(a64::dup_s(2, sreg, 1));
                 asm.emit(a64::fmov_w_s(10, 2));
                 asm.emit(a64::scvtf_d_w(2, 9));
-                asm.emit(a64::ins_d0(0, 2));
+                asm.emit(a64::ins_d0(dreg, 2));
                 asm.emit(a64::scvtf_d_w(2, 10));
-                asm.emit(a64::ins_d(0, 2, 1));
+                asm.emit(a64::ins_d(dreg, 2, 1));
             }
             // TURBO_SSE S2b: CVTPD2DQ/CVTTPD2DQ through the scalar converters (an invalid
             // lane sets the host status and `fp_finish` bails: the host saturates, x86
@@ -8147,8 +8507,8 @@ impl<'e> Ctx<'e> {
                         a64::fcvtzs_w_d(rd, rn)
                     });
                 };
-                convert(asm, 9, 1);
-                asm.emit(a64::dup_d(2, 1, 1));
+                convert(asm, 9, sreg);
+                asm.emit(a64::dup_d(2, sreg, 1));
                 convert(asm, 10, 2);
                 asm.emit(a64::fmov_s_w(0, 9));
                 asm.emit(a64::fmov_s_w(2, 10));
@@ -8157,10 +8517,10 @@ impl<'e> Ctx<'e> {
             _ => unreachable!("sse_form admits only the XMM conversions of the slice"),
         }
         self.fp_finish(
-            exit,
-            at(dst),
+            dst,
             nan_bail,
             matches!(kind, Cvtpd2ps | Cvtpd2dq | Cvttpd2dq),
+            !matches!(kind, Cvtpd2ps | Cvtpd2dq | Cvttpd2dq),
         );
     }
 
@@ -8170,7 +8530,8 @@ impl<'e> Ctx<'e> {
     /// (an invalid conversion: the host saturates where x86 delivers the indefinite
     /// value) exits before the instruction with MXCSR and the destination untouched, and
     /// the general step decides it. The result is in T0.
-    fn fp_finish_cvt(&mut self, exit: Label) {
+    fn fp_finish_cvt(&mut self) {
+        let exit = self.exit_before();
         let asm = &mut self.asm;
         asm.emit(a64::mrs_fpsr(13));
         asm.emit(a64::msr_fpcr(14));
@@ -8205,12 +8566,12 @@ impl<'e> Ctx<'e> {
         self.xmm_gate();
         let exit = self.exit_before();
         self.fp_mxcsr_gate(exit);
-        self.fp_load_binary(shape, dst, src);
+        let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
         self.asm.emit(a64::mrs_fpcr(14));
         self.asm.emit(a64::mrs_fpsr(15));
         self.asm.emit(a64::msr_fpsr(31));
-        self.fp_operand_flags(shape, 0, true);
-        self.fp_operand_flags(shape, 1, false);
+        self.fp_operand_flags(shape, dreg, true);
+        self.fp_operand_flags(shape, sreg, false);
         self.fp_reduce_flags(shape);
         self.asm.emit(a64::msr_fpsr(31));
         {
@@ -8220,11 +8581,11 @@ impl<'e> Ctx<'e> {
             // platform register and is never touched.)
             asm.emit(a64::mov_reg(true, 16, 10));
             if double {
-                asm.emit(a64::fmov_x_d(9, 0));
-                asm.emit(a64::fmov_x_d(10, 1));
+                asm.emit(a64::fmov_x_d(9, dreg));
+                asm.emit(a64::fmov_x_d(10, sreg));
             } else {
-                asm.emit(a64::fmov_w_s(9, 0));
-                asm.emit(a64::fmov_w_s(10, 1));
+                asm.emit(a64::fmov_w_s(9, dreg));
+                asm.emit(a64::fmov_w_s(10, sreg));
             }
             // x13 := any signaling NaN (magnitude past the infinity encoding, quiet bit clear).
             asm.emit(a64::movz(true, 13, 0, 0));
@@ -8267,9 +8628,9 @@ impl<'e> Ctx<'e> {
             asm.emit(a64::movz(true, 13, 0, 0));
             asm.emit(a64::msr_fpcr(13));
             asm.emit(if double {
-                a64::fcmp_d(0, 1)
+                a64::fcmp_d(dreg, sreg)
             } else {
-                a64::fcmp_s(0, 1)
+                a64::fcmp_s(dreg, sreg)
             });
             asm.emit(a64::mrs_nzcv(13));
             // x11 := unordered (V), x12 := ZF, x9 := CF, from the FCMP NZCV.
@@ -8313,7 +8674,6 @@ impl<'e> Ctx<'e> {
     /// MXCSR.PE can arise, through [`Self::fp_finish_cvt`]. Element 0 of the destination
     /// is replaced, the bits above it kept.
     fn cvt_from_int(&mut self, double: bool, dst: u8, src: Operand) {
-        let at = |xmm: u8| 16 * i32::from(xmm);
         self.xmm_gate();
         let exit = self.exit_before();
         self.fp_mxcsr_gate(exit);
@@ -8335,15 +8695,17 @@ impl<'e> Ctx<'e> {
         } else {
             a64::scvtf_s_x(2, T0)
         });
-        self.fp_finish_cvt(exit);
-        self.xmm_reload();
-        self.asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+        self.fp_finish_cvt();
+        // The destination was not ensured yet (the conversion above reads nothing of
+        // it): ensure it now and insert element 0 into its home.
+        self.xmm_ensure(dst);
+        let dreg = Self::xmm_home(dst);
         if double {
-            self.asm.emit(a64::ins_d0(0, 2));
+            self.asm.emit(a64::ins_d0(dreg, 2));
         } else {
-            self.asm.emit(a64::ins_s0(0, 2));
+            self.asm.emit(a64::ins_s0(dreg, 2));
         }
-        self.asm.emit(a64::str_q(0, 16, at(dst) as u32));
+        self.xmm_mark_dirty(dst);
     }
 
     /// TURBO_SSE S2b: [`SseForm::CvtToInt`] CVTSS2SI/CVTTSS2SI/CVTSD2SI/CVTTSD2SI. The
@@ -8361,7 +8723,7 @@ impl<'e> Ctx<'e> {
             asm.emit(a64::ubfx(false, 15, 15, 13, 2));
             asm.cbnz_to(false, 15, exit);
         }
-        self.fp_load_source(src, if double { 8 } else { 4 });
+        let sreg = self.fp_load_source(src, if double { 8 } else { 4 });
         self.asm.emit(a64::mrs_fpcr(14));
         self.asm.emit(a64::mrs_fpsr(15));
         self.asm.emit(a64::msr_fpsr(31));
@@ -8372,16 +8734,16 @@ impl<'e> Ctx<'e> {
         self.asm.emit(a64::msr_fpcr(13));
         let wide = dst.size() == OperandSize::Qword;
         self.asm.emit(match (double, wide, truncate) {
-            (false, false, false) => a64::fcvtns_w_s(T0, 1),
-            (false, false, true) => a64::fcvtzs_w_s(T0, 1),
-            (false, true, false) => a64::fcvtns_x_s(T0, 1),
-            (false, true, true) => a64::fcvtzs_x_s(T0, 1),
-            (true, false, false) => a64::fcvtns_w_d(T0, 1),
-            (true, false, true) => a64::fcvtzs_w_d(T0, 1),
-            (true, true, false) => a64::fcvtns_x_d(T0, 1),
-            (true, true, true) => a64::fcvtzs_x_d(T0, 1),
+            (false, false, false) => a64::fcvtns_w_s(T0, sreg),
+            (false, false, true) => a64::fcvtzs_w_s(T0, sreg),
+            (false, true, false) => a64::fcvtns_x_s(T0, sreg),
+            (false, true, true) => a64::fcvtzs_x_s(T0, sreg),
+            (true, false, false) => a64::fcvtns_w_d(T0, sreg),
+            (true, false, true) => a64::fcvtzs_w_d(T0, sreg),
+            (true, true, false) => a64::fcvtns_x_d(T0, sreg),
+            (true, true, true) => a64::fcvtzs_x_d(T0, sreg),
         });
-        self.fp_finish_cvt(exit);
+        self.fp_finish_cvt();
         self.store_reg(T0, dst, true);
     }
 
@@ -8395,15 +8757,16 @@ impl<'e> Ctx<'e> {
     /// positive normal (RSQRT) or a nonzero normal below the threshold (RCP) whose
     /// reciprocal is a normal. No MXCSR flag exists for these forms.
     fn fp_approx(&mut self, rsqrt: bool, scalar: bool, dst: u8, src: Sse3Source) {
-        let at = |xmm: u8| 16 * i32::from(xmm);
         self.xmm_gate();
         let exit = self.exit_before();
         self.fp_mxcsr_gate(exit);
-        self.fp_load_source(src, if scalar { 4 } else { 16 });
+        let sreg = self.fp_load_source(src, if scalar { 4 } else { 16 });
+        let dreg = Self::xmm_home(dst);
         if scalar {
-            self.xmm_reload();
-            self.asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+            // The destination above element 0 is kept: ensure it after the source load.
+            self.xmm_ensure(dst);
         }
+        // The packed form overwrites all four lanes below, so the home needs no load.
         self.asm.emit(a64::mrs_fpcr(14));
         self.asm.emit(a64::mrs_fpsr(15));
         self.asm.emit(a64::msr_fpsr(31));
@@ -8427,7 +8790,7 @@ impl<'e> Ctx<'e> {
             let sqrt_fdiv = self.asm.label();
             let sign_zero = self.asm.label();
             let asm = &mut self.asm;
-            asm.emit(a64::dup_s(2, 1, lane));
+            asm.emit(a64::dup_s(2, sreg, lane));
             asm.emit(a64::fmov_w_s(9, 2));
             asm.emit(a64::lsr_imm(false, 10, 9, 23));
             asm.emit(a64::and_imm(false, 10, 10, 0xff).unwrap());
@@ -8495,13 +8858,12 @@ impl<'e> Ctx<'e> {
             asm.emit(a64::lsl_imm(false, 9, 9, 31));
             asm.bind(done);
             asm.emit(a64::fmov_s_w(2, 9));
-            asm.emit(a64::ins_s(0, 2, lane));
+            asm.emit(a64::ins_s(dreg, 2, lane));
         }
         self.asm.emit(a64::msr_fpcr(14));
         self.asm.emit(a64::msr_fpsr(15));
         self.asm.emit(a64::msr_nzcv(16));
-        self.xmm_reload();
-        self.asm.emit(a64::str_q(0, 16, at(dst) as u32));
+        self.xmm_mark_dirty(dst);
     }
 
     /// REG-PIN stage 4: the host address of a 16-byte aligned source operand into x13 (`#GP(0)`
@@ -8640,6 +9002,25 @@ impl<'e> Ctx<'e> {
         }
         if let Some(form) = sse_form(insn) {
             return self.emit_sse(form);
+        }
+        // TURBO_SSE S3: these forms call a Rust helper (the port, divide, REP and system
+        // helpers), which clobbers the XMM homes: flush and invalidate first.
+        if matches!(
+            insn.operation,
+            Operation::Rdtsc
+                | Operation::Divide { .. }
+                | Operation::RepMovs { .. }
+                | Operation::RepStos { .. }
+                | Operation::RepCmps { .. }
+                | Operation::RepScas { .. }
+                | Operation::WriteControl { cr: 8, .. }
+                | Operation::Sti
+                | Operation::InAlDx
+                | Operation::OutDxAl
+                | Operation::InAlImm8 { .. }
+                | Operation::OutImm8Al { .. }
+        ) {
+            self.xmm_flush_invalidate();
         }
         let size = insn.operand_size;
         match insn.operation {
@@ -9677,11 +10058,22 @@ impl<'e> Ctx<'e> {
                 let exit = self.exit_before();
                 let boundary = self.asm.label();
                 let short = self.asm.label();
-                self.boundaries
-                    .push((boundary, short, self.next_rip, self.k, self.defined));
+                self.boundaries.push((
+                    boundary,
+                    short,
+                    self.next_rip,
+                    self.k,
+                    self.defined,
+                    xmm_home_mask(&self.home_dirty),
+                ));
                 let before = self.asm.label();
-                self.boundaries_before
-                    .push((before, self.rip, self.k, self.defined));
+                self.boundaries_before.push((
+                    before,
+                    self.rip,
+                    self.k,
+                    self.defined,
+                    xmm_home_mask(&self.home_dirty),
+                ));
                 let rest = (self.len - self.k - 1) as u32;
                 let here = (self.len - self.k) as u32;
                 let asm = &mut self.asm;
@@ -9782,8 +10174,13 @@ impl<'e> Ctx<'e> {
                 let exit = self.exit_before();
                 let boundary = self.asm.label();
                 let after = self.defined.then(effects_of(insn));
-                self.boundaries_after
-                    .push((boundary, self.next_rip, self.k, after));
+                self.boundaries_after.push((
+                    boundary,
+                    self.next_rip,
+                    self.k,
+                    after,
+                    xmm_home_mask(&self.home_dirty),
+                ));
                 let here = (self.len - self.k) as u32;
                 self.load_gpr64(T0, src);
                 let done = self.asm.label();
@@ -9815,8 +10212,13 @@ impl<'e> Ctx<'e> {
                 let movs = matches!(insn.operation, Operation::RepMovs { .. });
                 let exit = self.exit_before();
                 let partial = self.asm.label();
-                self.partials
-                    .push((partial, self.rip, self.k, self.defined));
+                self.partials.push((
+                    partial,
+                    self.rip,
+                    self.k,
+                    self.defined,
+                    xmm_home_mask(&self.home_dirty),
+                ));
                 let done = self.asm.label();
                 let asm = &mut self.asm;
                 asm.emit(a64::mrs_nzcv(16));
@@ -9837,8 +10239,13 @@ impl<'e> Ctx<'e> {
                 let leave = asm.label();
                 asm.tbnz_to(0, 2, leave);
                 asm.b_to(exit);
-                self.leaves
-                    .push((leave, self.next_rip, self.k, self.defined));
+                self.leaves.push((
+                    leave,
+                    self.next_rip,
+                    self.k,
+                    self.defined,
+                    xmm_home_mask(&self.home_dirty),
+                ));
                 self.asm.bind(done);
                 true
             }
@@ -9849,8 +10256,13 @@ impl<'e> Ctx<'e> {
                 self.defined = Defined::IDENTITY;
                 let exit = self.exit_before();
                 let partial = self.asm.label();
-                self.partials
-                    .push((partial, self.rip, self.k, Defined::IDENTITY));
+                self.partials.push((
+                    partial,
+                    self.rip,
+                    self.k,
+                    Defined::IDENTITY,
+                    xmm_home_mask(&self.home_dirty),
+                ));
                 let no_compare = self.asm.label();
                 let asm = &mut self.asm;
                 asm.emit(a64::mrs_nzcv(16));
@@ -9891,8 +10303,13 @@ impl<'e> Ctx<'e> {
                 self.defined = Defined::IDENTITY;
                 let exit = self.exit_before();
                 let partial = self.asm.label();
-                self.partials
-                    .push((partial, self.rip, self.k, Defined::IDENTITY));
+                self.partials.push((
+                    partial,
+                    self.rip,
+                    self.k,
+                    Defined::IDENTITY,
+                    xmm_home_mask(&self.home_dirty),
+                ));
                 let no_compare = self.asm.label();
                 let address32 = u64::from(matches!(insn.address_size, OperandSize::Dword));
                 let asm = &mut self.asm;
@@ -10381,8 +10798,13 @@ impl<'e> Ctx<'e> {
                 // can drain this engine's journal before executing the next instruction.
                 let boundary = self.asm.label();
                 let after = self.defined.then(effects_of(insn));
-                self.boundaries_after
-                    .push((boundary, self.next_rip, self.k, after));
+                self.boundaries_after.push((
+                    boundary,
+                    self.next_rip,
+                    self.k,
+                    after,
+                    xmm_home_mask(&self.home_dirty),
+                ));
                 let exit = self.exit_before();
                 let asm = &mut self.asm;
                 asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_WATCH_PENDING));
@@ -11483,6 +11905,8 @@ pub(crate) fn compile_limited(
         // A crossing instruction depends on the translation of the next page as well.
         chain: next_host.is_none(),
         links: Vec::new(),
+        home_valid: [false; 16],
+        home_dirty: [false; 16],
     };
     // Prologue: the budget.
     let budget_exit = ctx.asm.label();
@@ -11494,6 +11918,8 @@ pub(crate) fn compile_limited(
         ctx.k = index;
         ctx.exit_here = None;
         let ok = if plan.role == Role::Terminator {
+            // TURBO_SSE S3: the block ends at the terminator; its homes are flushed.
+            ctx.xmm_flush();
             // The terminator's definedness is applied before it (none of them change it).
             ctx.defined = ctx.defined.then(effects_of(insn));
             ctx.emit_terminator(insn)
@@ -11509,6 +11935,8 @@ pub(crate) fn compile_limited(
         }
     }
     if !terminated {
+        // TURBO_SSE S3: the fallthrough leaves the block; its homes are flushed.
+        ctx.xmm_flush();
         let defined = ctx.defined;
         ctx.emit_defined(defined);
         ctx.goto(end_rip);
@@ -11602,6 +12030,7 @@ pub(crate) fn compile_limited(
     let tails = std::mem::take(&mut ctx.mmio_tails);
     for tail in tails {
         ctx.asm.bind(tail.label);
+        ctx.xmm_flush_mask(tail.homes);
         ctx.load_end(tail.rest);
         ctx.emit_defined(tail.defined);
         ctx.asm
@@ -11613,8 +12042,9 @@ pub(crate) fn compile_limited(
     }
     // Exits before an instruction.
     let exits = std::mem::take(&mut ctx.exits);
-    for (label, exit_rip, k, defined) in exits {
+    for (label, exit_rip, k, defined, homes) in exits {
         ctx.asm.bind(label);
+        ctx.xmm_flush_mask(homes);
         ctx.emit_defined(defined);
         ctx.asm
             .emit(a64::add_imm(true, 20, 20, (len - k) as u32, false));
@@ -11623,10 +12053,11 @@ pub(crate) fn compile_limited(
         ctx.asm.b_abs(exit_common);
     }
     let boundaries = std::mem::take(&mut ctx.boundaries);
-    for (boundary, short, next, k, defined) in boundaries {
+    for (boundary, short, next, k, defined, homes) in boundaries {
         // The loop owns the boundary after the RDTSC: the budget after it, one below the budget
         // before it the helper left in the context (the RDTSC starts the segment, ISSUE-741).
         ctx.asm.bind(boundary);
+        ctx.xmm_flush_mask(homes);
         ctx.emit_defined(defined);
         ctx.asm.emit(a64::ldr_imm(8, 20, 21, super::CTX_SEG_START));
         ctx.asm.emit(a64::sub_imm(true, 20, 20, 1, false));
@@ -11636,6 +12067,7 @@ pub(crate) fn compile_limited(
         ctx.asm.b_abs(exit_common);
         // The new quantum is shorter than the rest of the block: one instruction at a time.
         ctx.asm.bind(short);
+        ctx.xmm_flush_mask(homes);
         ctx.emit_defined(defined);
         ctx.asm
             .emit(a64::add_imm(true, 20, 20, (len - k - 1) as u32, false));
@@ -11646,8 +12078,9 @@ pub(crate) fn compile_limited(
     // S7-32 J1c: the loop's boundary after a CR8 write that made a vector deliverable: the
     // budget after the write (the write retired).
     let after = std::mem::take(&mut ctx.boundaries_after);
-    for (label, next, k, defined) in after {
+    for (label, next, k, defined, homes) in after {
         ctx.asm.bind(label);
+        ctx.xmm_flush_mask(homes);
         ctx.emit_defined(defined);
         ctx.asm
             .emit(a64::add_imm(true, 20, 20, (len - k - 1) as u32, false));
@@ -11657,8 +12090,9 @@ pub(crate) fn compile_limited(
         ctx.asm.b_abs(exit_common);
     }
     let before = std::mem::take(&mut ctx.boundaries_before);
-    for (label, rip, k, defined) in before {
+    for (label, rip, k, defined, homes) in before {
         ctx.asm.bind(label);
+        ctx.xmm_flush_mask(homes);
         ctx.emit_defined(defined);
         ctx.asm
             .emit(a64::add_imm(true, 20, 20, (len - k) as u32, false));
@@ -11668,8 +12102,9 @@ pub(crate) fn compile_limited(
         ctx.asm.b_abs(exit_common);
     }
     let leaves = std::mem::take(&mut ctx.leaves);
-    for (label, next, k, defined) in leaves {
+    for (label, next, k, defined, homes) in leaves {
         ctx.asm.bind(label);
+        ctx.xmm_flush_mask(homes);
         ctx.emit_defined(defined);
         ctx.asm
             .emit(a64::add_imm(true, 20, 20, (len - k - 1) as u32, false));
@@ -11679,8 +12114,9 @@ pub(crate) fn compile_limited(
         ctx.asm.b_abs(exit_common);
     }
     let partials = std::mem::take(&mut ctx.partials);
-    for (label, exit_rip, k, defined) in partials {
+    for (label, exit_rip, k, defined, homes) in partials {
         ctx.asm.bind(label);
+        ctx.xmm_flush_mask(homes);
         ctx.emit_defined(defined);
         ctx.asm
             .emit(a64::add_imm(true, 20, 20, (len - k) as u32, false));

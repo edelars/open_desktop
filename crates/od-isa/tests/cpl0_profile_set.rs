@@ -310,6 +310,7 @@ fn admission_rejects_before_any_fetch_and_without_mutation() {
             |s| {
                 s.sse = Some(od_isa::state::SseState {
                     xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
                     mxcsr: 0x1f80,
                 })
             },
@@ -43412,6 +43413,7 @@ fn dirty_fp_state() -> GuestFpState {
         x87,
         sse: SseState {
             xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x0000_1fa0,
         },
     }
@@ -59221,7 +59223,11 @@ fn w4_restore_image() -> ([u8; 512], GuestFpState, GuestFpState) {
     long64.x87.data_pointer = 0x8877_6655_4433_2211;
     long64.x87.instruction_selector = Some(0);
     long64.x87.data_selector = Some(0);
-    long64.sse = SseState { xmm, mxcsr: 0x9fa0 };
+    long64.sse = SseState {
+        xmm,
+        ymm_hi: [[0; 16]; 16],
+        mxcsr: 0x9fa0,
+    };
     let mut plain = long64.clone();
     plain.x87.instruction_pointer = 0x5566_7788;
     plain.x87.instruction_selector = Some(0x3344);

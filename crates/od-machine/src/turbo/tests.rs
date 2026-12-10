@@ -1239,8 +1239,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            (224, 0xad5e_f145_5739_2596),
-            (220, 0xfdf7_e99e_e94c_4ac1),
+            (224, 0x8fb3_8f8e_9564_4ba5),
+            (220, 0xa4a7_2c6e_c9ff_8762),
         ),
         (
             "sse",
@@ -1251,8 +1251,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             true,
-            (284, 0x22d7_0f50_6a87_2989),
-            (276, 0x9e44_88ad_f2db_8416),
+            (284, 0xffb7_56db_7efa_d8f6),
+            (276, 0x4fbc_58fb_c73b_f691),
         ),
         (
             "locked",
@@ -1264,15 +1264,15 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            (228, 0xa72d_53b7_f387_bf52),
-            (224, 0xbc73_0051_9969_2885),
+            (228, 0xc540_af49_7ea2_0be9),
+            (224, 0x086e_21ff_0df6_d222),
         ),
         (
             "branch",
             &[0xb9, 0x02, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xf4],
             false,
-            (132, 0x0611_d020_93d7_8492),
-            (132, 0xed16_4a3f_8212_eccf),
+            (132, 0xa6c4_43b9_6a48_4ad1),
+            (132, 0xa986_1f79_cc1e_a5a0),
         ),
     ];
     let mut actual = Vec::new();
@@ -8250,6 +8250,62 @@ fn sse_pshufb_matches_the_general_step() {
         0x1f80,
         true,
     );
+}
+
+/// TURBO_SSE S3 (review P1): a homed SSE instruction dirties a home, then a locked RMW to
+/// an untouched page takes the memory-helper path (which clobbers the homes in the host
+/// registers), then a store of the dirtied xmm to memory must still see the SSE result:
+/// `addps xmm0, xmm1; mov rax, COLD; lock add [rax], eax; movdqu [rsi], xmm0; hlt`
+/// (`66 0F 58 C1` is ADDPS — `0F 58` addps; `F0 01 00` lock add [rax], eax;
+/// `F3 0F 7F 06` movdqu [rsi], xmm0). Both paths and the final RAM compare cover it.
+#[test]
+fn sse_dirty_home_survives_a_cold_locked_rmw() {
+    let words = |words: [u32; 4]| {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let xmm0 = words([
+        1.5f32.to_bits(),
+        (-2.5f32).to_bits(),
+        3.0f32.to_bits(),
+        4.0f32.to_bits(),
+    ]);
+    let xmm1 = words([
+        0.5f32.to_bits(),
+        2.5f32.to_bits(),
+        (-3.0f32).to_bits(),
+        1.0f32.to_bits(),
+    ]);
+    let cold = DATA + 0x6000;
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSI, DATA_PTR);
+    asm.mov_imm(RAX, cold);
+    asm.raw(&[0x0f, 0x58, 0xc1]); // addps xmm0, xmm1
+    asm.raw(&[0xf0, 0x01, 0x00]); // lock add [rax], eax
+    asm.raw(&[0x48, 0xb8]);
+    asm.raw(&(DATA + 0x7000).to_le_bytes()); // mov rax, cold2
+    asm.raw(&[0xf0, 0x01, 0x00]); // lock add [rax], eax (cold again)
+    asm.raw(&[0xf3, 0x0f, 0x7f, 0x06]); // movdqu [rsi], xmm0
+    asm.hlt();
+    let placed = asm.bytes.clone();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[0] = xmm0;
+        fp.sse.xmm[1] = xmm1;
+    };
+    let out = Case::new("sse dirty home cold lock", 0x531, &prepare)
+        .program(&asm.bytes)
+        .budget(10)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 8, "retired {}", out.retired);
 }
 
 /// CRC32 in every source width, register and memory: one NEON CRC32C instruction per chunk

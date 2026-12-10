@@ -1163,6 +1163,7 @@ impl SseSnapshot {
         }
         Ok(od_isa::state::SseState {
             xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: self.mxcsr.get() as u32,
         })
     }

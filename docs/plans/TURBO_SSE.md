@@ -71,7 +71,7 @@ CVTTPS2DQ — регистр и память, включая narrow-регист
 | S1 | ADD/SUB/MUL PS/PD/SS/SD, регистр и память, MXCSR-допуск, FPCR-округление, FPSR→MXCSR.PE/DE, точные отказы | выполнен 2026-12-09 |
 | S2 | MIN/MAX, SQRT, CMP, XMM-конверсии (CVTPS2PD/CVTPD2PS/CVTSS2SD/CVTSD2SS/CVTDQ2PS/CVTPS2DQ/CVTTPS2DQ); DIV остаётся общим шагом (в NEON нет FDIV) | выполнен 2026-12-09 |
 | S2b | Остаток S2: COMISS/UCOMISS/COMISD/UCOMISD (шаблон с записью EFLAGS), GP-конверсии CVTSI2SS/SD и CVTSS2SI/CVTTSS2SI/CVTSD2SI/CVTTSD2SI, смешанные CVTDQ2PD/CVTPD2DQ/CVTTPD2DQ, приближения RCPPS/RCPSS/RSQRTPS/RSQRTSS | выполнен 2026-12-09 |
-| S3 | Регистровый файл XMM v0–v15 на блок с ленивой загрузкой, сбросом на каждом выходе и синхронизацией вокруг помощников; обязательные замеры до/после | открыт |
+| S3 | Регистровый файл XMM на блок с ленивой загрузкой, сбросом на каждом выходе и синхронизацией вокруг помощников; обязательные замеры до/после | выполнен 2026-12-09 (замеры: измеримого эффекта нет, см. «Проверка S3») |
 | S4 | Остаток MMX/SSE2-int: SSE2-формы PMULHW/PMULHUW/PMADDWD/PMULUDQ/PSADBW и сдвиги по XMM-счётчику, MASKMOVDQU через хелпер, MMX-формы (бинарные через 64-битный NEON, сдвиги по счётчику и по imm, PMOVMSKB, PINSRW, MOVD/MOVQ, MOVDQ2Q/MOVQ2DQ, EMMS, SSSE3 на MM-регистрах) с состоянием x87 (`ctx.x87`, гейт с pending-исключением, `enter_mmx_state`) | выполнен 2026-12-09 |
 | S5 | Остаток SSE4.1/SSE4.2: целочисленные формы (PMOVSX/ZX, PMIN/MAX, PCMPEQQ, PCMPGTQ, PMULLD, PMULDQ, PACKUSDW, PBLENDVB/W, PEXTR*/PINSR*, PHMINPOSUW, MPSADBW, PTEST), FP-формы битовых пересылок (BLENDP*/BLENDVP*, INSERTPS, EXTRACTPS), ROUND* и DPPS/DPPD; строковые PCMPESTRM/PCMPESTRI/PCMPISTRM — через хелперы `pcmpstrx*` (PCMPISTRI был раньше) | выполнен 2026-12-09 |
 | S6 | Фиксированная цена интерпретаторного шага (маршалинг состояния, проход по страницам) — после S3–S5, по профилю | открыт |
@@ -173,6 +173,46 @@ CVTTPS2DQ — регистр и память, включая narrow-регист
   `FCVTZS W` (INT_MAX на +переполнении) перепроверены нативной программой на arm64.
 - Полный набор `turbo::` (`od-machine --lib`): 372 passed, 6 ignored, 0 failed.
   `od-jit --lib`: 603 passed.
+
+## Проверка S3
+
+- Реализация: гостевой xmm i живёт в хостовом v(16+i) внутри блока (`Ctx.home_valid`/
+  `home_dirty`, ленивая загрузка `xmm_ensure`, `xmm_flush` на fallthrough/терминаторе,
+  `xmm_flush_invalidate` перед slow-stub вызовами памяти, SSE-помощниками, портовыми/
+  REP/деление/RDTSC-формами и перед memory-backed SSE-формами; снапшоты dirty-маски в
+  записях выходов и MMIO-хвостов, ротация эпохи exit-метки при реальном сбросе).
+  Гомленные формы: FP-семейство целиком (FpArith/FpCmp/FpCvt/FpComi/FpRound/FpDot,
+  плечей GP-конверсий и аппроксимаций), Vector/Logic/Paddd/Paddq/Punpck*/Pshufd/Half/
+  ToGpr/LoadPart/StorePart/LowMove/Copy/FromInteger/Pinsrw/MoveMask/ShuffleWords/
+  ExtractLane/Pshufb/Pack. In-place FP-формы делают снимок home в v7
+  (`fp_preserve_home`) для bail-транспорта восстановления значения до инструкции
+  (восстановление из массива теряло незафлашенный результат предыдущего участка —
+  поймано направленным кейсом MOVAPS+ROUNDSS; тот же класс бага — сравнение
+  результата ROUND с источником при dst==src, исправлено scratch-результатом).
+  Не-гомленные формы (Move128, Ptest, Pmuldq, Widen, Blend*, Insertps, Phminposuw,
+  Mpsadbw, S4/S5-скаляры, MMX) остаются memory-backed: перед ними файл сбрасывается.
+- Дифференциально: полный `turbo::` 372 passed / 6 ignored (все семейства, CPL0 Relaxed
+  и TSO, CPL3, random sequences — резидентность пересекает границы инструкций и выходов,
+  поэтому именно sequences закрывают взаимодействие сбросов). Golden-слова
+  `relaxed_turbo_words_match_two_way_baselines`: от S3 изменился только locked-кейс
+  (flush перед LOCK-формами после фикса P1 ревью — `LockedRmw`/`XchgMemory` в списке
+  сброса перед helper-вызовами); остальные программы гомленных форм не используют,
+  сброс чистого файла слов не добавляет.
+- Замеры (Apple M3 Max, без sudo: nice −5 недоступен, все числа preliminary; опора —
+  `host_instr_per_guest` из `time -l` и медианы чередующихся A/B пар сохранённых
+  бинарников базы `7974bad` и S3):
+  - K3200 (3,2·10⁹): база 14,9051 (14,9044–14,9286), S3 14,9164 (14,9158–14,9184)
+    host/guest — интервалы перекрываются, медиана S3 на +0,08 % хуже: измеримого
+    эффекта на целевой нагрузке нет (доля SSE в ядре/прошивке мала).
+  - F100 (10⁸): база медиана 26,81, S3 26,96 host/guest; чередование A/B — тот же знак.
+  - Синтетический плотный SSE-цикл (register-only ADDPS/PADDD/XORPS/PSHUFB/MOVAPS,
+    2·10⁷ гостевых инструкций, in-process elapsed): база 17456/17534 мс, S3 17423/17440 мс
+    — в пределах шума (±0,5 %).
+- Вывод: ускорения измерениями не подтверждено. Реализация оставлена как фундамент
+  (она не замедляет измеримо и разгружает будущие формы от пары load/store на операнд),
+  но дальнейшая конвертация не-homеd форм и развитие файла — только под новый замер
+  с нагрузкой, где SSE-формы реально горячи; прежнее ожидание «ускоряет уже
+  исполняемые» не оправдалось на доступных нагрузках.
 
 ## Проверка S5
 

@@ -380,6 +380,7 @@ fn cpu() -> LongModeState {
             xmm: core::array::from_fn(|index| {
                 core::array::from_fn(|lane| (index as u8).wrapping_mul(0x11) ^ (lane as u8) ^ 0x5a)
             }),
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         }),
         ..LongModeState::default()

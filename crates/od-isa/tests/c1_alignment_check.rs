@@ -175,6 +175,7 @@ fn bare_state() -> LongModeState {
         x87: Some(x87),
         sse: Some(SseState {
             xmm: cpl3_sweep::fp_seed().sse.xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         }),
         ..LongModeState::default()

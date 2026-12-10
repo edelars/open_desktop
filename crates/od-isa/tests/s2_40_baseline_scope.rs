@@ -542,6 +542,7 @@ fn cpu() -> LongModeState {
                     (index as u8).wrapping_mul(0x11) ^ (lane as u8).wrapping_mul(7) ^ 0x35
                 })
             }),
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         }),
         ..LongModeState::default()

@@ -9815,6 +9815,7 @@ fn generalized_movsd_memory_decode_keeps_the_legacy_nonprofile_boundary() {
     state.x87 = Some(od_isa::state::X87State::fixture_seed());
     state.sse = Some(od_isa::state::SseState {
         xmm: [[0xa5; 16]; 16],
+        ymm_hi: [[0; 16]; 16],
         mxcsr: 0x1f80,
     });
     state.gpr[Register::Rbp as usize] = DATA + 0x18;
@@ -9850,6 +9851,7 @@ fn newly_decoded_movsd_rax_zero_displacements_stay_outside_the_legacy_profile() 
         state.x87 = Some(od_isa::state::X87State::fixture_seed());
         state.sse = Some(od_isa::state::SseState {
             xmm: [[0xa5; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
             mxcsr: 0x1f80,
         });
         state.gpr[Register::Rax as usize] = DATA;

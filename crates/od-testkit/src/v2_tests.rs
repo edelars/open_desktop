@@ -11273,6 +11273,7 @@ fn subsd_m64_unmasked_matrix_matches_independent_raw_u64_oracle() {
                         state.rflags = (1 << 1) | (1 << 11);
                         state.sse = Some(od_isa::state::SseState {
                             xmm: [[0x5a; 16]; 16],
+                            ymm_hi: [[0; 16]; 16],
                             mxcsr,
                         });
                         state.sse.as_mut().unwrap().xmm[0][..8].copy_from_slice(&lhs.to_le_bytes());

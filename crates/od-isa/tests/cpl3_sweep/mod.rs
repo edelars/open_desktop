@@ -928,7 +928,11 @@ pub fn fp_seed() -> GuestFpState {
     }
     GuestFpState {
         x87,
-        sse: SseState { xmm, mxcsr: 0x1f80 },
+        sse: SseState {
+            xmm,
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        },
     }
 }
 

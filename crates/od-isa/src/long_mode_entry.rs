@@ -279,6 +279,7 @@ mod tests {
             x87: Some(X87State::fixture_seed()),
             sse: Some(SseState {
                 xmm: [[0xA5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1F80,
             }),
             nmi_blocked: true,
@@ -419,6 +420,7 @@ mod tests {
             state.sse,
             Some(SseState {
                 xmm: [[0xA5; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
                 mxcsr: 0x1F80
             })
         );

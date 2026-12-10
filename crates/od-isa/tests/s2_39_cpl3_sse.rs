@@ -291,6 +291,7 @@ fn bare(code: &[u8], case: &Case, level: Level, count: u64) -> Observed {
     state.ss_cache = None;
     state.sse = Some(SseState {
         xmm: case.xmm,
+        ymm_hi: [[0; 16]; 16],
         mxcsr: case.mxcsr,
     });
     state.x87 = Some(X87State::fixture_seed());
@@ -339,6 +340,7 @@ fn cell_for(case: &Case) -> RefCell<GuestFpState> {
         x87,
         sse: SseState {
             xmm: case.xmm,
+            ymm_hi: [[0; 16]; 16],
             mxcsr: case.mxcsr,
         },
     })
