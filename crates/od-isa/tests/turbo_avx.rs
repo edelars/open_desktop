@@ -281,3 +281,46 @@ fn vex256_moves_and_logic() {
     assert_eq!(get_f32(&s3.xmm[0], 3), 6.0);
     assert_eq!(s3.ymm_hi[0], [0; 16]);
 }
+
+/// VPADDQ ymm0, ymm1, ymm2 (C4 E1 FD D4 C2-ish, 3-byte VEX with W0) and
+/// VPERM* (not yet): VPADDQ is the lane-local AVX2 representative; also VPSHUFD.
+#[test]
+fn vex256_paddq_and_pshufd() {
+    // VPADDQ ymm0, ymm1, ymm2: 66-prefix -> pp=1; C5: R=1, vvvv=~1=1110, L=1, pp=1 -> 0xF5; opcode D4; modrm C2 (dst0, src2)
+    let code = [0xc5, 0xf5, 0xd4, 0xc2];
+    let decoded = long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default()).unwrap();
+    assert!(matches!(decoded.operation, Operation::VexSse2Int { bits: 256, destination: 0, src1: 1, source: Sse3Source::Register(2), .. }), "{:?}", decoded.operation);
+    let mut state = state_with(0);
+    {
+        let s = state.sse.as_mut().unwrap();
+        s.xmm[1] = [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
+        s.ymm_hi[1] = [3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
+        s.xmm[2] = [10, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0];
+        s.ymm_hi[2] = [30, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0];
+    }
+    let mut mem = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let s = state.sse.as_ref().unwrap();
+    assert_eq!(u64::from_le_bytes(s.xmm[0][..8].try_into().unwrap()), 11);
+    assert_eq!(u64::from_le_bytes(s.xmm[0][8..].try_into().unwrap()), 22);
+    assert_eq!(u64::from_le_bytes(s.ymm_hi[0][..8].try_into().unwrap()), 33);
+    assert_eq!(u64::from_le_bytes(s.ymm_hi[0][8..].try_into().unwrap()), 44);
+
+    // VPSHUFD ymm0, ymm1, imm 0x1B (66 0F 70): C5 F5 70 C1 1B (dst0, src1=ymm1 via modrm, src1-vvvv ignored but decoded)
+    let code2 = [0xc5, 0xf5, 0x70, 0xc1, 0x1b];
+    let mut state2 = state_with(0);
+    {
+        let s = state2.sse.as_mut().unwrap();
+        s.xmm[1] = [0,0,0,0, 1,0,0,0, 2,0,0,0, 3,0,0,0];
+        s.ymm_hi[1] = [4,0,0,0, 5,0,0,0, 6,0,0,0, 7,0,0,0];
+    }
+    let mut mem2 = Ram::new(CODE, &code2);
+    let outcome = execute::step(&mut state2, &mut mem2, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let s2 = state2.sse.as_ref().unwrap();
+    // imm 0x1B: dword selects [3,2,1,0] per lane.
+    assert_eq!(u32::from_le_bytes(s2.xmm[0][0..4].try_into().unwrap()), 3);
+    assert_eq!(u32::from_le_bytes(s2.xmm[0][4..8].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(s2.ymm_hi[0][0..4].try_into().unwrap()), 7);
+}

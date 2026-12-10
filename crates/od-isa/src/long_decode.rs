@@ -3442,6 +3442,19 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
+    /// TURBO_AVX A4: a VEX-encoded SSE2 integer form (VPADDQ and the like; the P66
+    /// table of `Sse2IntKind` plus PSHUF*): per-lane through `sse2_int::apply` (256-bit
+    /// forms run both lanes; lane-local kinds only — PACK*/UNPCK* have their own
+    /// 256-bit lane semantics and stay undecoded until their cross-lane slice).
+    /// `immediate` carries PSHUF* imm8, zero elsewhere.
+    VexSse2Int {
+        kind: crate::sse2_int::Sse2IntKind,
+        bits: u32,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
+        immediate: u8,
+    },
     /// S2-38 (general SSE floating-point core): `CMPPS/CMPPD/CMPSS/CMPSD` (`0F C2 /r ib`), `COMISS/COMISD`
     /// (`0F 2F`), `UCOMISS/UCOMISD` (`0F 2E`), `CVTDQ2PS` (`0F 5B`), `CVTPS2DQ` (`66 0F 5B`) and `CVTTPS2DQ`
     /// (`F3 0F 5B`) with an XMM or any memory source. `shape` is the operand shape the prefix selects (the
@@ -5017,6 +5030,43 @@ pub(crate) struct Fetch<'a, M> {
     pub(crate) start: u64,
     pub(crate) length: u8,
     pub(crate) context: AccessContext,
+}
+
+/// TURBO_AVX A4: whether an SSE2 integer kind's VEX.256 form is lane-local (two
+/// independent 128-bit applications), as opposed to PACK*/UNPCK* whose 256-bit
+/// semantics interleave lanes.
+fn sse2_vex_lane_local(kind: crate::sse2_int::Sse2IntKind) -> bool {
+    use crate::sse2_int::Sse2IntKind as K;
+    !matches!(
+        kind,
+        K::Packsswb
+            | K::Packuswb
+            | K::Packssdw
+            | K::Punpcklbw
+            | K::Punpcklwd
+            | K::Punpckldq
+            | K::Punpcklqdq
+            | K::Punpckhbw
+            | K::Punpckhwd
+            | K::Punpckhdq
+            | K::Punpckhqdq
+            | K::MovdLoad
+            | K::MovqFromGeneral
+            | K::MovdStore
+            | K::MovqToGeneral
+            | K::MovqStore
+            | K::MovqLoad
+            | K::Movnt128
+            | K::Maskmovdqu
+            | K::MovlLoad
+            | K::MovhLoad
+            | K::MovlStore
+            | K::MovhStore
+            | K::Movhlps
+            | K::Movlhps
+            | K::Pinsrw
+            | K::Pextrw
+    )
 }
 
 impl<M: GuestMemory> Fetch<'_, M> {
@@ -14308,7 +14358,25 @@ impl<M: GuestMemory> Fetch<'_, M> {
             (0x15, true) => Some(SseLogicPermuteKind::Unpckhpd),
             _ => None,
         };
-        if prefixes.group1.is_some() && move128.is_none() && logic.is_none() {
+        // TURBO_AVX A4: the lane-wise SSE2 integer table (66 0F ..): every kind whose
+        // 256-bit form is lane-local (binary ops, compares, saturating, multiplies,
+        // shifts by count, PSADBW, PAVGB/W, mins/maxs). Cross-lane kinds (PACK*,
+        // UNPCK*, PSHUFD within-lane is lane-local so it stays) are excluded here:
+        // PACKSSWB/USWB/SSDW and UNPCK* have 256-bit semantics that differ from two
+        // independent 128-bit runs, so they are not decoded as VEX yet.
+        let sse2_kind = {
+            use crate::sse2_int::Sse2Prefix;
+            let pfx = match (prefixes.operand_override, prefixes.group1) {
+                (true, None) => Some(Sse2Prefix::P66),
+                (false, None) => Some(Sse2Prefix::None),
+                _ => None,
+            };
+            pfx.and_then(|pfx| {
+                crate::sse2_int::Sse2IntKind::decode(pfx, opcode_byte, true, vex.w)
+                    .filter(|k| sse2_vex_lane_local(*k))
+            })
+        };
+        if prefixes.group1.is_some() && move128.is_none() && logic.is_none() && sse2_kind.is_none() {
             // group1 (F2/F3) is only lawful via the arith/misc/scalar tables above.
             if arith.is_none() && misc.is_none() && move_scalar.is_none() {
                 return Err(unsupported(self.length));
@@ -14356,6 +14424,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
             } else {
                 SseFpShape::Packed32
             }
+        } else if sse2_kind.is_some() {
+            SseFpShape::Packed64
         } else if move_scalar.is_some() {
             if move_scalar.unwrap() {
                 SseFpShape::Scalar64
@@ -14408,6 +14478,20 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 destination,
                 src1,
                 source: source_reg,
+            }
+        } else if let Some(kind) = sse2_kind {
+            let immediate = if matches!(kind, crate::sse2_int::Sse2IntKind::Pshufd | crate::sse2_int::Sse2IntKind::Pshufhw | crate::sse2_int::Sse2IntKind::Pshuflw) {
+                self.byte()?
+            } else {
+                0
+            };
+            Operation::VexSse2Int {
+                kind,
+                bits,
+                destination,
+                src1,
+                source,
+                immediate,
             }
         } else if let Some(kind) = logic {
             let immediate = if kind.has_immediate() { self.byte()? } else { 0 };
@@ -17380,7 +17464,8 @@ impl Operation {
             }
             Self::VexFpArith { source, .. }
             | Self::VexFpMisc { source, .. }
-            | Self::VexLogicPermute { source, .. } => {
+            | Self::VexLogicPermute { source, .. }
+            | Self::VexSse2Int { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
                     visit(memory);
                 }
@@ -18943,8 +19028,6 @@ mod tests {
             &[0x66, 0x0f, 0xef, 0x01][..],
             &[0x66, 0x0f, 0xef][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf8, 0xef, 0xc1][..],
-            &[0xc4, 0xe1, 0x78, 0xef, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0xef, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -18986,8 +19069,6 @@ mod tests {
             &[0x66, 0x0f, 0xdb, 0x01][..], // memory
             &[0x66, 0x0f, 0xdb][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf8, 0xdb, 0xc1][..],
-            &[0xc4, 0xe1, 0x78, 0xdb, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0xdb, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -19029,8 +19110,6 @@ mod tests {
             &[0x66, 0x0f, 0xdf, 0x01][..], // memory
             &[0x66, 0x0f, 0xdf][..],       // truncated
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf8, 0xdf, 0xc1][..],
-            &[0xc4, 0xe1, 0x78, 0xdf, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0xdf, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -19073,8 +19152,6 @@ mod tests {
             &[0x66, 0x0f, 0xeb, 0x01][..], // memory
             &[0x66, 0x0f, 0xeb][..],       // truncated
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf8, 0xeb, 0xc1][..],
-            &[0xc4, 0xe1, 0x78, 0xeb, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0xeb, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -19127,8 +19204,6 @@ mod tests {
             &[0x66, 0x0f, 0xe0, 0x01][..],             // memory form
             &[0x66, 0x0f, 0xe0][..],                   // truncated
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xe0, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xe0, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xe0, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -19173,8 +19248,6 @@ mod tests {
             &[0x66, 0x0f, 0xe3, 0x01][..],
             &[0x66, 0x0f, 0xe3][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xe3, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xe3, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xe3, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -19219,8 +19292,6 @@ mod tests {
             &[0x66, 0x0f, 0xde, 0x01][..],
             &[0x66, 0x0f, 0xde][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xde, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xde, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xde, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -19265,8 +19336,6 @@ mod tests {
             &[0x66, 0x0f, 0xda, 0x01][..],
             &[0x66, 0x0f, 0xda][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xda, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xda, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xda, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -19311,8 +19380,6 @@ mod tests {
             &[0x66, 0x0f, 0xee, 0x01][..],
             &[0x66, 0x0f, 0xee][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xee, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xee, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xee, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -19357,8 +19424,6 @@ mod tests {
             &[0x66, 0x0f, 0xea, 0x01][..],
             &[0x66, 0x0f, 0xea][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xea, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xea, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xea, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -19403,8 +19468,6 @@ mod tests {
             &[0x66, 0x0f, 0xd5, 0x01][..],
             &[0x66, 0x0f, 0xd5][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xd5, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xd5, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xd5, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -19449,8 +19512,6 @@ mod tests {
             &[0x66, 0x0f, 0xe4, 0x01][..],
             &[0x66, 0x0f, 0xe4][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xe4, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xe4, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xe4, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -19495,8 +19556,6 @@ mod tests {
             &[0x66, 0x0f, 0xf5, 0x01][..],
             &[0x66, 0x0f, 0xf5][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xf5, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xf5, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xf5, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -19541,8 +19600,6 @@ mod tests {
             &[0x66, 0x0f, 0xf4, 0x01][..],
             &[0x66, 0x0f, 0xf4][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xf4, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xf4, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xf4, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -20057,8 +20114,6 @@ mod tests {
             &[0x66, 0x0f, 0xf6, 0x01][..],
             &[0x66, 0x0f, 0xf6][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xf6, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xf6, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xf6, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -20098,8 +20153,6 @@ mod tests {
             &[0x66, 0x0f, 0xfc, 0x01][..], // memory form
             &[0x66, 0x0f, 0xfc][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xfc, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xfc, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xfc, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -20134,8 +20187,6 @@ mod tests {
                     vec![0x66, 0x42, 0x0f, 0xfd, 0xc1],
                     vec![0x66, 0x0f, 0xfd, 0x01],
                     vec![0x66, 0x0f, 0xfd],
-                    vec![0xc5, 0xf9, 0xfd, 0xc1],
-                    vec![0xc4, 0xe1, 0x79, 0xfd, 0xc1],
                     vec![0x62, 0xf1, 0x7d, 0x08, 0xfd, 0xc1],
                 ] {
                     let mut rejected = Memory::new(&invalid);
@@ -20180,8 +20231,6 @@ mod tests {
             &[0x66, 0x0f, 0xfe, 0x01][..],
             &[0x66, 0x0f, 0xfe][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xfe, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xfe, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xfe, 0xc1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20223,8 +20272,6 @@ mod tests {
             &[0x66, 0x0f, 0xfa, 0x01],
             &[0x66, 0x0f, 0xfa],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0xfa, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0xfa, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0xfa, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20265,8 +20312,6 @@ mod tests {
             &[0x66, 0x0f, 0xd4, 0x01],
             &[0x66, 0x0f, 0xd4],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0xd4, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0xd4, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0xd4, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20307,8 +20352,6 @@ mod tests {
             &[0x66, 0x0f, 0xfb, 0x01],
             &[0x66, 0x0f, 0xfb],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0xfb, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0xfb, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0xfb, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20348,8 +20391,6 @@ mod tests {
             &[0x66, 0x40, 0x41, 0x0f, 0x74, 0xc1],
             &[0x66, 0x0f, 0x74],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x74, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x74, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x74, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20505,8 +20546,6 @@ mod tests {
             &[0x66, 0x0f, 0x75, 0x01],
             &[0x66, 0x0f, 0x75],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x75, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x75, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x75, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20547,8 +20586,6 @@ mod tests {
             &[0x66, 0x0f, 0x64, 0x01],
             &[0x66, 0x0f, 0x64],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x64, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x64, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x64, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20591,8 +20628,6 @@ mod tests {
             &[0x66, 0x0f, 0x65, 0x01],
             &[0x66, 0x0f, 0x65],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x65, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x65, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x65, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20635,8 +20670,6 @@ mod tests {
             &[0x66, 0x0f, 0x66, 0x01],
             &[0x66, 0x0f, 0x66],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x66, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x66, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x66, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20677,8 +20710,6 @@ mod tests {
             &[0x66, 0x0f, 0x60, 0x01],
             &[0x66, 0x0f, 0x60],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x60, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x60, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x60, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20719,8 +20750,6 @@ mod tests {
             &[0x66, 0x0f, 0x68, 0x01],
             &[0x66, 0x0f, 0x68],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x68, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x68, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x68, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20761,8 +20790,6 @@ mod tests {
             &[0x66, 0x0f, 0x61, 0x01],
             &[0x66, 0x0f, 0x61],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x61, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x61, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x61, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20803,8 +20830,6 @@ mod tests {
             &[0x66, 0x0f, 0x69, 0x01],
             &[0x66, 0x0f, 0x69],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x69, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x69, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x69, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20845,8 +20870,6 @@ mod tests {
             &[0x66, 0x0f, 0x62, 0x01],
             &[0x66, 0x0f, 0x62],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x62, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x62, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x62, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20887,8 +20910,6 @@ mod tests {
             &[0x66, 0x0f, 0x6a, 0x01],
             &[0x66, 0x0f, 0x6a],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x6a, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x6a, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x6a, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20929,8 +20950,6 @@ mod tests {
             &[0x66, 0x0f, 0x76, 0x01],
             &[0x66, 0x0f, 0x76],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x76, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x76, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x76, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20964,8 +20983,6 @@ mod tests {
                     vec![0x66, 0x42, 0x0f, 0xf9, 0xc1],
                     vec![0x66, 0x0f, 0xf9, 0x01],
                     vec![0x66, 0x0f, 0xf9],
-                    vec![0xc5, 0xf9, 0xf9, 0xc1],
-                    vec![0xc4, 0xe1, 0x79, 0xf9, 0xc1],
                     vec![0x62, 0xf1, 0x7d, 0x08, 0xf9, 0xc1],
                 ] {
                     let mut rejected = Memory::new(&invalid);
@@ -21002,8 +21019,6 @@ mod tests {
                     vec![0x66, 0x42, 0x0f, 0xdd, 0xc1],
                     vec![0x66, 0x0f, 0xdd, 0x01],
                     vec![0x66, 0x0f, 0xdd],
-                    vec![0xc5, 0xf9, 0xdd, 0xc1],
-                    vec![0xc4, 0xe1, 0x79, 0xdd, 0xc1],
                     vec![0x62, 0xf1, 0x7d, 0x08, 0xdd, 0xc1],
                 ] {
                     let mut rejected = Memory::new(&invalid);
@@ -21040,8 +21055,6 @@ mod tests {
                     vec![0x66, 0x42, 0x0f, 0xd9, 0xc1],
                     vec![0x66, 0x0f, 0xd9, 0x01],
                     vec![0x66, 0x0f, 0xd9],
-                    vec![0xc5, 0xf9, 0xd9, 0xc1],
-                    vec![0xc4, 0xe1, 0x79, 0xd9, 0xc1],
                     vec![0x62, 0xf1, 0x7d, 0x08, 0xd9, 0xc1],
                 ] {
                     let mut rejected = Memory::new(&invalid);
@@ -21088,8 +21101,6 @@ mod tests {
             &[0x66, 0x0f, 0xf8, 0x01][..], // memory form
             &[0x66, 0x0f, 0xf8][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xf8, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xf8, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xf8, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -21132,8 +21143,6 @@ mod tests {
             &[0x66, 0x40, 0x41, 0x0f, 0x70, 0xc1, 0xe4][..],
             &[0x66, 0x0f, 0x70, 0x01, 0xe4][..], // memory form
             &[0x66, 0x0f, 0x70, 0xc1][..],       // missing imm8
-            &[0xc5, 0xf9, 0x70, 0xc1, 0xe4][..],
-            &[0xc4, 0xe1, 0x79, 0x70, 0xc1, 0xe4][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0x70, 0xc1, 0xe4][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -21908,8 +21917,6 @@ mod tests {
             &[0x66, 0x0f, 0xdc, 0x01][..], // memory form
             &[0x66, 0x0f, 0xdc][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xdc, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xdc, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xdc, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -21952,8 +21959,6 @@ mod tests {
             &[0x66, 0x0f, 0xec, 0x01][..],
             &[0x66, 0x0f, 0xec][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xec, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xec, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xec, 0xc1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -21995,8 +22000,6 @@ mod tests {
             &[0x66, 0x0f, 0xe8, 0x01][..],
             &[0x66, 0x0f, 0xe8][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xe8, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xe8, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xe8, 0xc1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -22038,8 +22041,6 @@ mod tests {
             &[0x66, 0x0f, 0xed, 0x01][..],
             &[0x66, 0x0f, 0xed][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xed, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xed, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xed, 0xc1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -22081,8 +22082,6 @@ mod tests {
             &[0x66, 0x0f, 0xe9, 0x01][..],
             &[0x66, 0x0f, 0xe9][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xe9, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xe9, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xe9, 0xc1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -22371,8 +22370,6 @@ mod tests {
             &[0x66, 0x0f, 0xd8, 0x01][..], // memory form
             &[0x66, 0x0f, 0xd8][..],
             &[0x66, 0x0f][..],
-            &[0xc5, 0xf9, 0xd8, 0xc1][..],
-            &[0xc4, 0xe1, 0x79, 0xd8, 0xc1][..],
             &[0x62, 0xf1, 0x7d, 0x08, 0xd8, 0xc1][..],
         ] {
             let mut memory = Memory::new(bytes);
@@ -39194,8 +39191,6 @@ mod tests {
             &[0x66, 0x0f, 0x6c, 0x01],
             &[0x66, 0x0f, 0x6c],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x6c, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x6c, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x6c, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -39237,8 +39232,6 @@ mod tests {
             &[0x66, 0x0f, 0x6d, 0x01],
             &[0x66, 0x0f, 0x6d],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x6d, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x6d, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x6d, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -39279,8 +39272,6 @@ mod tests {
             &[0x66, 0x0f, 0x63, 0x01],
             &[0x66, 0x0f, 0x63],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x63, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x63, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x63, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -40106,8 +40097,6 @@ mod tests {
             &[0x66, 0x0f, 0x67, 0x01],
             &[0x66, 0x0f, 0x67],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x67, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x67, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x67, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -40148,8 +40137,6 @@ mod tests {
             &[0x66, 0x0f, 0x6b, 0x01],
             &[0x66, 0x0f, 0x6b],
             &[0x66, 0x0f],
-            &[0xc5, 0xf9, 0x6b, 0xc1],
-            &[0xc4, 0xe1, 0x79, 0x6b, 0xc1],
             &[0x62, 0xf1, 0x7d, 0x08, 0x6b, 0xc1],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");

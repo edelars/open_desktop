@@ -40068,6 +40068,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexMove128 { .. }
                                 | Operation::VexMoveScalar { .. }
                                 | Operation::VexLogicPermute { .. }
+                                | Operation::VexSse2Int { .. }
                         ))
                         && cr0_profile == Some(Cr0Profile::FpInitLong64V1)
                         && cr4_profile == Some(Cr4Profile::FpInitLong64V1)
@@ -50923,7 +50924,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexFpMisc { .. }
         | Operation::VexMove128 { .. }
         | Operation::VexMoveScalar { .. }
-        | Operation::VexLogicPermute { .. } => state.sse.is_some(),
+        | Operation::VexLogicPermute { .. }
+        | Operation::VexSse2Int { .. } => state.sse.is_some(),
         Operation::FarJump(_) => {
             control_policy.is_some()
                 && context.privilege == PrivilegeLevel::Ring3
@@ -51247,6 +51249,24 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
     } = instruction.operation
     {
         return step_vex_logic_perm(
+            state,
+            memory,
+            context,
+            (kind, bits, destination, src1, source, immediate),
+            next_rip,
+        );
+    }
+    // TURBO_AVX A4: VEX SSE2 integer forms (lane-wise).
+    if let Operation::VexSse2Int {
+        kind,
+        bits,
+        destination,
+        src1,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_sse2_int(
             state,
             memory,
             context,
@@ -65661,7 +65681,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexFpMisc { .. }
         | Operation::VexMove128 { .. }
         | Operation::VexMoveScalar { .. }
-        | Operation::VexLogicPermute { .. } => {
+        | Operation::VexLogicPermute { .. }
+        | Operation::VexSse2Int { .. } => {
             unreachable!("VEX operations commit in the VEX steps")
         }
     }
@@ -73031,6 +73052,75 @@ fn step_vex_move(
         }
         _ => unreachable!("step_vex_move takes VexMove128/VexMoveScalar"),
     }
+}
+
+/// TURBO_AVX A4: a VEX SSE2 integer form, per 128-bit lane through
+/// `sse2_int::apply` (lane-local kinds only, enforced by the decoder). Memory
+/// operands are 16 bytes per lane (32 total at 256 bits, read as two aligned
+/// halves at addr and addr+16 — the alignment rule of the legacy forms).
+fn step_vex_sse2_int(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, bits, destination, src1, source, immediate): (
+        crate::sse2_int::Sse2IntKind,
+        u32,
+        u8,
+        u8,
+        Sse3Source,
+        u8,
+    ),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse2_gate_fault(state) {
+        return Ok(outcome);
+    }
+    let wide = bits == 256;
+    let lane_count = if wide { 2 } else { 1 };
+    let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    match source {
+        Sse3Source::Register(index) => {
+            let sse = state.sse.as_ref().expect("VEX int state was prevalidated");
+            raw_lanes.push(sse.xmm[usize::from(index)]);
+            if lane_count == 2 {
+                raw_lanes.push(sse.ymm_hi[usize::from(index)]);
+            }
+        }
+        Sse3Source::Memory(operand) => {
+            for lane in 0..lane_count {
+                let mut op = operand;
+                if lane == 1 {
+                    op.displacement = op.displacement.wrapping_add(16);
+                }
+                match read_sse_fp_memory(state, memory, context, op, (16, true), next_rip) {
+                    Ok(raw) => raw_lanes.push(raw),
+                    Err(done) => return done,
+                }
+            }
+        }
+    }
+    let (low1, high1) = {
+        let sse = state.sse.as_ref().expect("checked above");
+        (sse.xmm[usize::from(src1)], sse.ymm_hi[usize::from(src1)])
+    };
+    let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    for lane in 0..lane_count {
+        let first = if lane == 0 { low1 } else { high1 };
+        results.push(crate::sse2_int::apply(kind, first, raw_lanes[lane], immediate));
+    }
+    let sse = state.sse.as_mut().expect("checked above");
+    let d = usize::from(destination);
+    sse.xmm[d] = results[0];
+    if lane_count == 2 {
+        sse.ymm_hi[d] = results[1];
+    } else {
+        sse.ymm_hi[d] = [0; 16];
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
 }
 
 fn step_sse_fp_arith(

@@ -585,6 +585,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::VexMove128 { .. }
         | Operation::VexMoveScalar { .. }
         | Operation::VexLogicPermute { .. }
+        | Operation::VexSse2Int { .. }
         | Operation::SseCvtFromInt { .. }
         | Operation::SseCvtToInt { .. }
         | Operation::Sse41Fp { .. }
