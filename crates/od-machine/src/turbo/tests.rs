@@ -7704,6 +7704,57 @@ fn addr32_forms_match_the_general_step() {
     }
 }
 
+/// Segmented GP forms: five generic shapes (no dedicated GS/FS variant) whose stamped base
+/// the templates now add (`alu` through `address` with the segment, Mov/Imul through
+/// `segmented_address`), plus the dedicated byte store. All forms retire in generated code.
+#[test]
+fn segmented_generic_forms_match_the_general_step() {
+    let forms: [&[u8]; 6] = [
+        &[0x65, 0x00, 0x03],       // add byte gs:[rbx], al
+        &[0x65, 0x02, 0x43, 0x10], // add al, byte gs:[rbx+16]
+        &[0x64, 0x38, 0x43, 0x04], // cmp byte fs:[rbx+4], al
+        &[0x65, 0x88, 0x4B, 0x18], // mov byte gs:[rbx+24], cl
+        &[0x65, 0x8A, 0x43, 0x01], // mov al, byte gs:[rbx+1]
+        &[0x65, 0x0F, 0xAF, 0x03], // imul eax, dword gs:[rbx]
+    ];
+    for bytes in forms {
+        let instructions = decode_all(CODE, bytes).expect("the segmented form decodes");
+        assert!(
+            super::jit::admitted(&instructions[0], super::CodeMode::Supervisor),
+            "{bytes:x?} admitted"
+        );
+    }
+    let mut program = vec![0x48, 0xBB];
+    program.extend_from_slice(&DATA.to_le_bytes());
+    program.extend_from_slice(&[0x48, 0xB8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]);
+    program.extend_from_slice(&[0x48, 0x89, 0x03]); // mov [rbx], rax
+    program.extend_from_slice(&[0x48, 0x89, 0x43, 0x10]); // mov [rbx+16], rax
+    program.extend_from_slice(&[0xB1, 0x5A]); // mov cl, 0x5A
+    program.extend_from_slice(&[0x48, 0x31, 0xDB]); // xor ebx, ebx
+    for form in &forms[..5] {
+        program.extend_from_slice(form);
+    }
+    program.extend_from_slice(&[0xB8, 0x03, 0, 0, 0]); // mov eax, 3
+    program.extend_from_slice(forms[5]); // imul eax, dword gs:[rbx]
+    program.push(0xF4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        randomize(machine, &mut Rng::new(0x5e65));
+        machine.state.gs_base = DATA;
+        machine.state.fs_base = DATA;
+    };
+    let (relaxed, tso) = Case::new("segmented generic forms", 0x5e65, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert!(
+            outcome.stats.general_steps <= 1,
+            "general steps: {:?}",
+            outcome.stats
+        );
+    }
+}
+
 /// REG-PIN stage 10: the plan admits exactly the byte port forms of the general step
 /// (`EC`, `EE`, `E4 ib`, `E6 ib`) at CPL0 and refuses them at CPL3, where the class is
 /// `Privileged` (the general step keeps the IOPL and the CPL3 #GP of every port form).
@@ -14514,8 +14565,10 @@ fn j2d_swapgs_changes_the_base_seen_by_the_cached_load() {
     );
 }
 
+/// `mov al, gs:[ebx]` under `67`: the 32-bit sum is truncated before the GS base is added.
+/// The generic segmented Mov form runs in generated code at CPL0 and CPL3 alike.
 #[test]
-fn j2d_address32_stays_on_the_general_path() {
+fn segmented_address32_mov_runs_in_generated_code() {
     let code = [0x65, 0x67, 0x8a, 0x03]; // mov al, gs:[ebx], truncate before adding gs_base
     let prepare = |machine: &mut Machine| {
         machine.code(CODE, &code);
@@ -14534,8 +14587,9 @@ fn j2d_address32_stays_on_the_general_path() {
             case.check()
         };
         assert_eq!(out.retired, 1);
-        assert_eq!(out.stats.retired, 0, "{:?}", out.stats);
-        assert_eq!(out.stats.general_steps, 1, "{:?}", out.stats);
+        assert_eq!(out.stats.general_steps, 0, "{:?}", out.stats);
+        assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+        assert_eq!(out.stats.cpl3_retired, u64::from(user), "{:?}", out.stats);
     }
 }
 

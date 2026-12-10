@@ -147,12 +147,13 @@ fn canonical(address: u64) -> bool {
     ((address as i64) >> 47) == 0 || ((address as i64) >> 47) == -1
 }
 
-/// [`mem_ok`] for the dedicated GS/FS variant arms: their templates add the segment base
-/// (`address` with `gs`). The dedicated variants arrive with Flat-stamped operands (the
+/// [`mem_ok`] for the dedicated GS/FS variant arms and the generic segmented forms: their
+/// templates add the segment base (`address` with `gs`, which follows the stamp, or
+/// `segmented_address`). The dedicated variants arrive with Flat-stamped operands (the
 /// segment lives in the variant); the FS emit arms stamp their copy, and this admits the
-/// stamped copy beside the Flat form.
+/// stamped copy beside the Flat form. 32-bit addressing is admitted on the terms of [`mem_ok`].
 fn mem_ok_seg(mem: &MemoryOperand) -> bool {
-    mem.address_size == OperandSize::Qword
+    matches!(mem.address_size, OperandSize::Qword | OperandSize::Dword)
 }
 
 fn mem_ok(mem: &MemoryOperand) -> bool {
@@ -240,6 +241,18 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 | Operation::MovsxdFsLoad { .. }
                 | Operation::IncDecFsMem { .. }
         )
+        // The generic GP families whose templates add the stamped base (`alu`/`load_into`/
+        // `store_into` through `address` with the segment, Mov/Extend through
+        // `segmented_address`, Imul through `source_value`).
+        && !matches!(
+            insn.operation,
+            Operation::Arithmetic { .. }
+                | Operation::Logic { .. }
+                | Operation::Mov { .. }
+                | Operation::MovImmediate { .. }
+                | Operation::Extend { .. }
+                | Operation::Imul { .. }
+        )
         && matches!(insn.prefixes.segment, Some(0x64 | 0x65))
         && matches!(
             insn.operation.memory_segment(),
@@ -252,7 +265,7 @@ fn plan(insn: &Instruction) -> Option<Plan> {
     // ECX and the six flags (PF and AF cleared) change, and the FP member's gate can end the run.
     // REG-PIN stage 9: the memory form through `pcmpistri_memory_helper` (the same flags; the
     // 16-byte operand is read with the general step's checks). The plan admits exactly the forms
-    // `sse_form` has, so an operand the emitter leaves (a 32-bit addressing memory operand) ends
+    // `sse_form` has, so an operand the emitter leaves (an FS/GS-stamped memory operand) ends
     // the block before the instruction instead of dropping the whole block as `Compiled::Slow`.
     if matches!(
         sse_form(insn),
@@ -297,7 +310,21 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             can_exit: true,
         });
     }
-    let fast = od_isa::execute::fast_handler(insn).is_some();
+    // The former fast-path class, extended to the generic segmented GP families: an FS/GS
+    // prefix refuses the class in `fast_handler`, but their templates add the stamped base,
+    // so the same no-group1 condition admits them here.
+    let fast = od_isa::execute::fast_handler(insn).is_some()
+        || (insn.prefixes.group1.is_none()
+            && matches!(insn.prefixes.segment, Some(0x64 | 0x65))
+            && matches!(
+                insn.operation,
+                Operation::Arithmetic { .. }
+                    | Operation::Logic { .. }
+                    | Operation::Mov { .. }
+                    | Operation::MovImmediate { .. }
+                    | Operation::Extend { .. }
+                    | Operation::Imul { .. }
+            ));
     let size = insn.operand_size;
     let p = |role, reads, writes, can_exit| {
         Some(Plan {
@@ -311,12 +338,12 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         Operation::Arithmetic { kind, dst, src } if fast => {
             let mem = matches!(dst, Operand::Memory(_)) || matches!(src, Operand::Memory(_));
             if let Operand::Memory(m) = dst {
-                if !mem_ok(&m) {
+                if !mem_ok_seg(&m) {
                     return None;
                 }
             }
             if let Operand::Memory(m) = src {
-                if !mem_ok(&m) {
+                if !mem_ok_seg(&m) {
                     return None;
                 }
             }
@@ -331,12 +358,12 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         }
         Operation::Logic { kind, dst, src } if fast => {
             if let Operand::Memory(m) = dst {
-                if !mem_ok(&m) {
+                if !mem_ok_seg(&m) {
                     return None;
                 }
             }
             if let Operand::Memory(m) = src {
-                if !mem_ok(&m) {
+                if !mem_ok_seg(&m) {
                     return None;
                 }
             }
@@ -489,20 +516,10 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 _ => None,
             }
         }
-        Operation::Mov { dst, src }
-            if fast
-                || (insn.prefixes.group1.is_none()
-                    && matches!(insn.prefixes.segment, Some(0x64 | 0x65))
-                    && matches!((dst, src), (Operand::Register(_), Operand::Memory(m)) if m.size == OperandSize::Byte)) =>
-        {
+        Operation::Mov { dst, src } if fast => {
             for operand in [dst, src] {
                 if let Operand::Memory(m) = operand {
-                    if !mem_ok(&m)
-                        && !(matches!(dst, Operand::Register(_))
-                            && matches!(src, Operand::Memory(_))
-                            && m.size == OperandSize::Byte
-                            && m.address_size == OperandSize::Qword)
-                    {
+                    if !mem_ok_seg(&m) {
                         return None;
                     }
                 }
@@ -512,7 +529,7 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         }
         Operation::MovImmediate { dst, .. } if fast => {
             if let Operand::Memory(m) = dst {
-                if !mem_ok(&m) {
+                if !mem_ok_seg(&m) {
                     return None;
                 }
             }
@@ -520,7 +537,7 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         }
         Operation::Extend { src, .. } if fast => {
             if let Operand::Memory(m) = src {
-                if !mem_ok(&m) {
+                if !mem_ok_seg(&m) {
                     return None;
                 }
             }
@@ -537,7 +554,7 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 return None;
             }
             if let Operand::Memory(m) = src {
-                if !mem_ok(&m) {
+                if !mem_ok_seg(&m) {
                     return None;
                 }
             }
@@ -5818,10 +5835,23 @@ impl<'e> Ctx<'e> {
                             self.mov_imm(T1, value);
                         }
                         Operand::Memory(mem) => {
-                            if !mem_ok(&mem) && !(gs && mem.address_size == OperandSize::Qword) {
+                            if !mem_ok_seg(&mem)
+                                && !(gs
+                                    && matches!(
+                                        mem.address_size,
+                                        OperandSize::Qword | OperandSize::Dword
+                                    ))
+                            {
                                 return false;
                             }
-                            self.address(&mem, gs);
+                            self.address(
+                                &mem,
+                                gs || matches!(
+                                    mem.segment,
+                                    od_isa::long_decode::MemorySegment::Fs
+                                        | od_isa::long_decode::MemorySegment::Gs
+                                ),
+                            );
                             self.load_mem(size_bytes(mem.size), T1, &[]);
                         }
                     }
@@ -5836,14 +5866,23 @@ impl<'e> Ctx<'e> {
                 true
             }
             Operand::Memory(mem) => {
-                if !mem_ok(&mem) && !(gs && mem.address_size == OperandSize::Qword) {
+                if !mem_ok_seg(&mem)
+                    && !(gs && matches!(mem.address_size, OperandSize::Qword | OperandSize::Dword))
+                {
                     return false;
                 }
                 let bytes = size_bytes(size);
                 if atomic {
                     let start = self.asm.label();
                     self.asm.bind(start);
-                    self.address(&mem, gs);
+                    self.address(
+                        &mem,
+                        gs || matches!(
+                            mem.segment,
+                            od_isa::long_decode::MemorySegment::Fs
+                                | od_isa::long_decode::MemorySegment::Gs
+                        ),
+                    );
                     self.rmw_check(bytes, start);
                     // ADDR becomes the host address (no slow path after this point).
                     self.asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
@@ -5861,7 +5900,14 @@ impl<'e> Ctx<'e> {
                     }
                     self.asm.emit(a64::ldr_imm(bytes, T0, ADDR, 0));
                 } else {
-                    self.address(&mem, gs);
+                    self.address(
+                        &mem,
+                        gs || matches!(
+                            mem.segment,
+                            od_isa::long_decode::MemorySegment::Fs
+                                | od_isa::long_decode::MemorySegment::Gs
+                        ),
+                    );
                     self.load_mem(bytes, T0, &[]);
                 }
                 let mut b = T1;
@@ -5957,10 +6003,18 @@ impl<'e> Ctx<'e> {
 
     /// A load of `mem` (through the GS base with `gs`) into `dst`, zero- or sign-extended.
     fn load_into(&mut self, dst: RegisterView, mem: MemoryOperand, gs: bool, signed: bool) -> bool {
-        if !mem_ok(&mem) && !(gs && mem.address_size == OperandSize::Qword) {
+        if !mem_ok_seg(&mem)
+            && !(gs && matches!(mem.address_size, OperandSize::Qword | OperandSize::Dword))
+        {
             return false;
         }
-        self.address(&mem, gs);
+        self.address(
+            &mem,
+            gs || matches!(
+                mem.segment,
+                od_isa::long_decode::MemorySegment::Fs | od_isa::long_decode::MemorySegment::Gs
+            ),
+        );
         if let Some(host) = self.full_dst(dst) {
             if signed {
                 self.load_mem(size_bytes(mem.size), T0, &[]);
@@ -5987,7 +6041,9 @@ impl<'e> Ctx<'e> {
 
     /// A store of `value` (register or immediate) of `mem.size` bytes (GS base with `gs`).
     fn store_into(&mut self, mem: MemoryOperand, value: Operand, gs: bool) -> bool {
-        if !mem_ok(&mem) && !(gs && mem.address_size == OperandSize::Qword) {
+        if !mem_ok_seg(&mem)
+            && !(gs && matches!(mem.address_size, OperandSize::Qword | OperandSize::Dword))
+        {
             return false;
         }
         let value = match value {
@@ -5998,7 +6054,13 @@ impl<'e> Ctx<'e> {
             }
             Operand::Memory(_) => return false,
         };
-        self.address(&mem, gs);
+        self.address(
+            &mem,
+            gs || matches!(
+                mem.segment,
+                od_isa::long_decode::MemorySegment::Fs | od_isa::long_decode::MemorySegment::Gs
+            ),
+        );
         self.store_mem(size_bytes(mem.size), value, &[]);
         true
     }
@@ -10767,7 +10829,7 @@ impl<'e> Ctx<'e> {
             Operand::Register(view) => self.load_reg(rd, view),
             Operand::Immediate(value) => self.mov_imm(rd, value & size.mask()),
             Operand::Memory(mem) => {
-                self.address(&mem, false);
+                self.segmented_address(&mem, mem.segment);
                 self.load_mem(size_bytes(mem.size), rd, save);
             }
         }
@@ -11615,12 +11677,12 @@ impl<'e> Ctx<'e> {
                     }
                     (Operand::Memory(mem), Operand::Register(s)) => {
                         let value = self.low_in(s, T0);
-                        self.address(&mem, false);
+                        self.segmented_address(&mem, mem.segment);
                         self.store_mem_with(size_bytes(mem.size), value, &[], true);
                     }
                     (Operand::Memory(mem), Operand::Immediate(value)) => {
                         self.mov_imm(T0, value & mem.size.mask());
-                        self.address(&mem, false);
+                        self.segmented_address(&mem, mem.segment);
                         self.store_mem_with(size_bytes(mem.size), T0, &[], true);
                     }
                     _ => return false,
@@ -11638,7 +11700,7 @@ impl<'e> Ctx<'e> {
                     },
                     Operand::Memory(mem) => {
                         self.mov_imm(T0, value & mem.size.mask());
-                        self.address(&mem, false);
+                        self.segmented_address(&mem, mem.segment);
                         self.store_mem_with(size_bytes(mem.size), T0, &[], true);
                     }
                     Operand::Immediate(_) => return false,
@@ -11658,7 +11720,7 @@ impl<'e> Ctx<'e> {
                             return true;
                         }
                         Operand::Memory(mem) if !signed => {
-                            self.address(&mem, false);
+                            self.segmented_address(&mem, mem.segment);
                             let end = Some(MmioRest::Direct);
                             self.load_mem_with(size_bytes(mem.size), host, &[], end);
                             return true;
@@ -11679,7 +11741,7 @@ impl<'e> Ctx<'e> {
                         end(view.size())
                     }
                     Operand::Memory(mem) => {
-                        self.address(&mem, false);
+                        self.segmented_address(&mem, mem.segment);
                         let end = end(mem.size);
                         self.load_mem_with(size_bytes(mem.size), T0, &[], Some(end));
                         end
