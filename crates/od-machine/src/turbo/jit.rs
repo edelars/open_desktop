@@ -769,6 +769,23 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         | Operation::LoadIdtr { .. }
         | Operation::StoreGdtr { .. }
         | Operation::StoreIdtr { .. } => p(Role::Straight, 0, 0, true),
+        // TURBO_GEEKBENCH T10: the x87 family of the FP member through `privileged_helper`
+        // (`turbo_x87_step` runs the set's own executors; the template gates on
+        // `ctx.privileged`, the helper refuses without the FP cell).
+        Operation::X87 { .. }
+        | Operation::X87Image { .. }
+        | Operation::F2xm1
+        | Operation::Fyl2x
+        | Operation::Fptan
+        | Operation::Fpatan
+        | Operation::Fyl2xp1
+        | Operation::Fsincos
+        | Operation::Fsin
+        | Operation::Fcos
+        | Operation::Fwait => p(Role::Straight, 0, 0, true),
+        // The narrow x87 variants (FLD1, FADDP ST(i), …): separate `Operation`s on the
+        // D8–DF escape bytes, one executor (`x87_form_of`) behind the same helper.
+        _ if is_x87_opcode(insn) => p(Role::Straight, 0, 0, true),
         Operation::FxsaveRipRelative(_)
         | Operation::Fxsave64RaxDisp8(_)
         | Operation::Fxsave64R12(_)
@@ -5062,6 +5079,11 @@ fn compat_memory_stack_form(operation: &od_isa::compatibility32::CompatOperation
     }
 }
 
+/// The x87 escape bytes D8..DF (including the narrow per-form operations on them).
+fn is_x87_opcode(insn: &Instruction) -> bool {
+    insn.opcode.map == OpcodeMap::Primary && (0xd8..=0xdf).contains(&insn.opcode.byte)
+}
+
 fn is_rdtsc(insn: &Instruction) -> bool {
     matches!(insn.operation, Operation::Rdtsc)
         && insn.opcode.map == OpcodeMap::Escape0f
@@ -5430,7 +5452,8 @@ impl<'e> Ctx<'e> {
         use super::{
             PRIV_KIND_CR0, PRIV_KIND_CR2, PRIV_KIND_CR3, PRIV_KIND_CR4, PRIV_KIND_FAR,
             PRIV_KIND_FX, PRIV_KIND_LGDT, PRIV_KIND_LIDT, PRIV_KIND_POPF, PRIV_KIND_SGDT,
-            PRIV_KIND_SIDT, PRIV_KIND_SWAPGS, PRIV_KIND_SYSCALL, PRIV_KIND_SYSRET, PRIV_KIND_XSAVE,
+            PRIV_KIND_SIDT, PRIV_KIND_SWAPGS, PRIV_KIND_SYSCALL, PRIV_KIND_SYSRET, PRIV_KIND_X87,
+            PRIV_KIND_XSAVE,
         };
         let exit = self.exit_before();
         let asm = &mut self.asm;
@@ -5465,6 +5488,18 @@ impl<'e> Ctx<'e> {
                 od_isa::compatibility32::CompatOperation::FarCall(_)
                 | od_isa::compatibility32::CompatOperation::FarReturn { .. },
             ) => PRIV_KIND_FAR,
+            Operation::X87 { .. }
+            | Operation::X87Image { .. }
+            | Operation::F2xm1
+            | Operation::Fyl2x
+            | Operation::Fptan
+            | Operation::Fpatan
+            | Operation::Fyl2xp1
+            | Operation::Fsincos
+            | Operation::Fsin
+            | Operation::Fcos
+            | Operation::Fwait => PRIV_KIND_X87,
+            _ if is_x87_opcode(insn) => PRIV_KIND_X87,
             _ => unreachable!("privileged_template outside its plan admission"),
         };
         let value_src = match &insn.operation {
@@ -15039,6 +15074,17 @@ impl<'e> Ctx<'e> {
                 od_isa::compatibility32::CompatOperation::FarCall(_)
                 | od_isa::compatibility32::CompatOperation::FarReturn { .. },
             )
+            | Operation::X87 { .. }
+            | Operation::X87Image { .. }
+            | Operation::F2xm1
+            | Operation::Fyl2x
+            | Operation::Fptan
+            | Operation::Fpatan
+            | Operation::Fyl2xp1
+            | Operation::Fsincos
+            | Operation::Fsin
+            | Operation::Fcos
+            | Operation::Fwait
             | Operation::FxsaveRipRelative(_)
             | Operation::Fxsave64RaxDisp8(_)
             | Operation::Fxsave64R12(_)
@@ -15049,6 +15095,7 @@ impl<'e> Ctx<'e> {
             | Operation::Fxrstor { .. }
             | Operation::Xsave { .. }
             | Operation::Xrstor { .. } => self.privileged_template(insn),
+            _ if is_x87_opcode(insn) => self.privileged_template(insn),
             Operation::InAlDx
             | Operation::OutDxAl
             | Operation::InAlImm8 { .. }

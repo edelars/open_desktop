@@ -77329,6 +77329,102 @@ pub fn turbo_store_descriptor_table(
     )
 }
 
+/// TURBO_GEEKBENCH T10: one x87-family instruction of the turbo helper — the set's own
+/// executors (`step_cpl0_x87`/`step_cpl0_x87_image`/`step_cpl0_fp`'s FWAIT arm), with the
+/// bounded transcendentals through the bare profile's restricted plan
+/// (`bounded_x87_math_plan`) under `step_cpl0_bounded_x87`'s selector discipline.
+/// `rflags_defined` is threaded through for
+/// the FCOMI-family flag effects. Any non-`Advanced` outcome leaves the caller to refuse
+/// before the instruction, exactly as the general step answers it.
+pub fn turbo_x87_step(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    rflags_defined: &mut u64,
+    instruction: &long_decode::Instruction,
+    next_rip: u64,
+    cell: &RefCell<GuestFpState>,
+) -> Result<StepOutcome, MemoryError> {
+    let opcode = instruction.opcode.byte;
+    // The helper's state carries the block-entry RIP; the executors read the
+    // instruction at `state.rip` (and stamp it into the x87 instruction pointer).
+    state.rip = next_rip.wrapping_sub(u64::from(instruction.length));
+    match instruction.operation {
+        Operation::X87Image {
+            kind,
+            memory: operand,
+        } => step_cpl0_x87_image(
+            state,
+            memory,
+            context,
+            instruction,
+            next_rip,
+            cell,
+            (kind, operand),
+        ),
+        Operation::Fwait => {
+            step_cpl0_fp(state, memory, context, instruction, next_rip, cell, false)
+        }
+        ref op if cpl0_bounded_x87_form(op) => {
+            // The bounded transcendentals, with `step_cpl0_bounded_x87`'s gates and
+            // selector discipline (CR0 modeled, #NM on EM|TS, CS required, selectors
+            // taken out for the step, FCS = CS on success) and the bare profile's own
+            // restricted plan (`bounded_x87_math_plan`) applied exactly as the bare
+            // step applies it — the pure executor rounds and admits differently.
+            let Some(cr0) = state.cr0 else {
+                return Ok(StepOutcome::Unsupported { opcode });
+            };
+            if cr0 & 0xc != 0 {
+                return Ok(StepOutcome::Fault(ArchitecturalFault {
+                    vector: 7,
+                    error_code: None,
+                    linear_address: None,
+                }));
+            }
+            let Some(cs) = state.cs_selector else {
+                return Ok(StepOutcome::Unsupported { opcode });
+            };
+            let mut x87 = cell.borrow().x87.clone();
+            let selectors = (x87.instruction_selector.take(), x87.data_selector.take());
+            state.x87 = Some(x87);
+            let plan = bounded_x87_math_plan(state, *op);
+            let mut x87 = state
+                .x87
+                .take()
+                .expect("the bounded x87 step keeps the x87 state");
+            let Some(plan) = plan else {
+                return Ok(StepOutcome::Unsupported { opcode });
+            };
+            for (index, bytes) in plan.registers.into_iter().flatten() {
+                x87.registers[usize::from(index)] = bytes;
+            }
+            for (index, tag) in plan.tags.into_iter().flatten() {
+                let _ = x87.set_tag(index, tag);
+            }
+            x87.status_word = plan.status_word;
+            x87.instruction_pointer = state.rip;
+            (x87.instruction_selector, x87.data_selector) = selectors;
+            x87.instruction_selector = Some(cs);
+            cell.borrow_mut().x87 = x87;
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        ref op => match long_decode::x87_form_of(op, context.mode, state.rflags) {
+            Some((form, operand)) => step_cpl0_x87(
+                state,
+                memory,
+                context,
+                rflags_defined,
+                instruction,
+                next_rip,
+                cell,
+                (form, operand),
+            ),
+            None => Ok(StepOutcome::Unsupported { opcode }),
+        },
+    }
+}
+
 /// TURBO_GEEKBENCH T9: `POPFQ` (`9D`/`48 9D`) of the turbo helper — [`popf_set`] itself at the
 /// qword size (the CPL0 arm's shape). A refusal (`Ok(false)`: TF in the current flags or the
 /// image, a non-`Clear` STI shadow at CPL0) becomes `Unsupported`, and a stack fault is the

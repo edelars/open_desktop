@@ -7579,6 +7579,8 @@ pub(crate) const PRIV_KIND_SIDT: u64 = 12;
 pub(crate) const PRIV_KIND_POPF: u64 = 14;
 /// Far CALL/RET/IRETD at CPL3 compat (the set's `pre_step` far arms, TURBO_GEEKBENCH T10).
 pub(crate) const PRIV_KIND_FAR: u64 = 15;
+/// The x87 family of the FP member (`turbo_x87_step`: the set's own x87 executors, T10).
+pub(crate) const PRIV_KIND_X87: u64 = 16;
 
 /// Guest arithmetic flags into `state.rflags` from the ctx host form (the run-end sync of
 /// `run_with_boundary`, for a helper whose transition reads RFLAGS).
@@ -7718,7 +7720,7 @@ unsafe extern "C" fn privileged_helper(
         ControlRegisterPolicy, Cr4Profile, StepOutcome, cr0_write_is_gp,
         cr4_sets_undeclared_feature, turbo_commit_cr3_value, turbo_decode_one, turbo_fx_state_step,
         turbo_load_descriptor_table, turbo_popf_step, turbo_store_descriptor_table,
-        turbo_syscall_transition, turbo_sysret_transition, turbo_xsave_step,
+        turbo_syscall_transition, turbo_sysret_transition, turbo_x87_step, turbo_xsave_step,
     };
     use od_isa::long_decode::Operation;
     let policy: ControlRegisterPolicy = priv_env.policy;
@@ -7863,7 +7865,7 @@ unsafe extern "C" fn privileged_helper(
             3
         }
         PRIV_KIND_FX | PRIV_KIND_XSAVE | PRIV_KIND_LGDT | PRIV_KIND_LIDT | PRIV_KIND_SGDT
-        | PRIV_KIND_SIDT | PRIV_KIND_POPF | PRIV_KIND_FAR => {
+        | PRIV_KIND_SIDT | PRIV_KIND_POPF | PRIV_KIND_FAR | PRIV_KIND_X87 => {
             let rip = arg2;
             let mut noop = |_range: crate::GuestPhysicalRange| {};
             let committed: &mut dyn FnMut(crate::GuestPhysicalRange) =
@@ -7986,6 +7988,29 @@ unsafe extern "C" fn privileged_helper(
                             ctx_flags_from_state(ctx, state);
                             commit(PrivilegedKind::Plain);
                             3
+                        }
+                        _ => return 1,
+                    }
+                }
+                (PRIV_KIND_X87, _) => {
+                    let Some(fp) = priv_env.fp_cell else { return 1 };
+                    // SAFETY: the FP member's cell, alive for the run.
+                    let cell = unsafe { &*fp };
+                    ctx_flags_into_state(ctx, state);
+                    let mut defined = ctx.defined;
+                    match turbo_x87_step(
+                        state,
+                        &mut memory,
+                        env.context,
+                        &mut defined,
+                        &instruction,
+                        next_rip,
+                        cell,
+                    ) {
+                        Ok(StepOutcome::Advanced) => {
+                            ctx.defined = defined;
+                            ctx_flags_from_state(ctx, state);
+                            2
                         }
                         _ => return 1,
                     }

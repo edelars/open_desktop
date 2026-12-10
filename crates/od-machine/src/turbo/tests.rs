@@ -10831,6 +10831,137 @@ fn popfq_template_matches_the_general_step() {
     }
 }
 
+/// TURBO_GEEKBENCH T10: x87 instructions of the FP member retire through
+/// `privileged_helper` (`turbo_x87_step`): FLD1/FLDZ/FADDP leave 1.0 in ST(0), FNSTSW AX
+/// stores the status word, and every instruction but the closing HLT is a template step.
+#[test]
+fn x87_template_matches_the_general_step() {
+    let code: &[u8] = &[
+        0xD9, 0xE8, // fld1
+        0xD9, 0xEE, // fldz
+        0xDE, 0xC1, // faddp st(1), st(0)
+        0xDF, 0xE0, // fnstsw ax
+        0x66, 0x89, 0x03, // mov [rbx], ax
+        0xF4, // hlt
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.sse(29);
+        machine.state.gpr[Register::Rbx as usize] = DATA;
+    };
+    let out = Case::new("x87 fld faddp fnstsw", 0xC10, &prepare)
+        .program(code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 6, "{:?}", out.report);
+    assert_eq!(
+        out.stats.general_steps, 1,
+        "only the HLT is a general step: {:?}",
+        out.stats
+    );
+    let mut stored = [0u8; 2];
+    out.turbo
+        .bus
+        .physical_memory()
+        .load_bytes(at(DATA), &mut stored)
+        .unwrap();
+    // Status word after FLD1/FLDZ/FADDP: TOP=7 (one valid entry), C0-C3 clear, PE/C1/IE set
+    // by the empty-stack FADDP error handling of the set's executor — the differential
+    // check above already pinned it against the general step; here only the AX round-trip
+    // through memory is asserted literally (the general step's own word).
+    assert_eq!(
+        u16::from_le_bytes(stored) & 0x3800,
+        0x3800,
+        "TOP=7: {stored:02x?}"
+    );
+
+    // Bounded transcendental (the restricted plan path) + image form FNSTENV.
+    let code: &[u8] = &[
+        0xD9, 0xEE, // fldz
+        0xD9, 0xFE, // fsin
+        0xD9, 0x1B, // fnstenv [rbx]
+        0xF4, // hlt
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.sse(30);
+        machine.state.gpr[Register::Rbx as usize] = DATA;
+    };
+    let out = Case::new("x87 fsin fnstenv", 0xC11, &prepare)
+        .program(code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 4, "{:?}", out.report);
+    assert_eq!(
+        out.stats.general_steps, 1,
+        "only the HLT is a general step: {:?}",
+        out.stats
+    );
+
+    // FCOMI: 0 < 1 sets CF, clears ZF; definedness comes through the helper threading.
+    let code: &[u8] = &[
+        0xD9, 0xE8, // fld1
+        0xD9, 0xEE, // fldz
+        0xDB, 0xF1, // fcomi st, st(1)
+        0xF4,
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.sse(31);
+    };
+    let out = Case::new("x87 fcomi", 0xC12, &prepare)
+        .program(code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 4, "{:?}", out.report);
+    assert_eq!(
+        out.stats.general_steps, 1,
+        "only the HLT is a general step: {:?}",
+        out.stats
+    );
+    assert_ne!(out.state.rflags & 1, 0, "CF set: {:#x}", out.state.rflags);
+    assert_eq!(
+        out.state.rflags & (1 << 6),
+        0,
+        "ZF clear: {:#x}",
+        out.state.rflags
+    );
+
+    // PC=24 control word: the bounded plan computes at Extended64 (PC ignored) — the
+    // differential check pins the template to the general step's rounding here.
+    let code: &[u8] = &[
+        0xD9, 0xE8, // fld1
+        0xD9, 0x2B, // fldcw [rbx]
+        0xD9, 0xFE, // fsin
+        0xD9, 0x1B, // fnstenv [rbx]
+        0xF4, // hlt
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.sse(32);
+        machine.state.gpr[Register::Rbx as usize] = DATA;
+        put(&machine.bus, DATA, &0x007fu16.to_le_bytes());
+    };
+    let out = Case::new("x87 fsin pc24", 0xC13, &prepare)
+        .program(code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 5, "{:?}", out.report);
+    assert_eq!(
+        out.stats.general_steps, 1,
+        "only the HLT is a general step: {:?}",
+        out.stats
+    );
+}
+
 /// TURBO_GEEKBENCH T7/T8: SWAPGS exchanges GS with the kernel cell through the helper (the
 /// set's cell branch), and the SYSCALL/SYSRET pair crosses CPL3 through the transitions.
 #[test]
@@ -17306,8 +17437,9 @@ fn cpl3_rex_b_ldmxcsr_falls_back_after_native_nop_under_tso() {
         .check();
     assert_eq!(out.retired, 5);
     assert_eq!(out.report.instructions_executed, 5);
-    assert_eq!(out.stats.retired, 3, "native retirements: {:?}", out.stats);
-    assert_eq!(out.stats.general_steps, 2, "general steps: {:?}", out.stats);
+    // NOP, FLDCW (x87 helper), MOV and RET retire natively; only the REX.B LDMXCSR falls back.
+    assert_eq!(out.stats.retired, 4, "native retirements: {:?}", out.stats);
+    assert_eq!(out.stats.general_steps, 1, "general steps: {:?}", out.stats);
     assert_eq!(out.reference_rip, CODE + code.len() as u64);
     assert_eq!(out.state.rip, out.reference_rip);
     assert_eq!(out.state.rflags, flags);
@@ -17504,11 +17636,11 @@ fn cpl3_rex_prefixed_direct_near_jmp_uses_native_rel32_semantics() {
     assert_eq!(stored, [1]);
 }
 
-/// Phase 2b: the general x87 operations (`Operation::X87`, `Operation::X87Image`, and the narrow x87 variants
-/// the profile decoder keeps) are never translated: a block ends before them in every code mode, so the general
-/// step (the FP member of the set) runs them.
+/// TURBO_GEEKBENCH T10: the x87 family runs through `privileged_helper` (`turbo_x87_step`
+/// executes the set's own x87 executors): admitted at CPL0 and CPL3 (class `Neutral`), never
+/// in `UserNoCode` or compatibility mode (compat x87 stays on the general step).
 #[test]
-fn the_x87_operations_are_not_admitted_in_any_code_mode() {
+fn the_x87_operations_are_admitted_as_privileged_templates() {
     for (mode, instruction_mode) in [
         (super::CodeMode::Supervisor, InstructionMode::Long64),
         (super::CodeMode::User, InstructionMode::Long64),
@@ -17541,8 +17673,10 @@ fn the_x87_operations_are_not_admitted_in_any_code_mode() {
         ] {
             let mut memory = Bytes { at: CODE, bytes };
             let instruction = od_isa::long_decode::decode(&mut memory, CODE, context).unwrap();
-            assert!(
-                !super::jit::admitted(&instruction, mode),
+            let expected = matches!(mode, super::CodeMode::Supervisor | super::CodeMode::User);
+            assert_eq!(
+                super::jit::admitted(&instruction, mode),
+                expected,
                 "{mode:?} {bytes:02x?}: {:?}",
                 instruction.operation
             );
