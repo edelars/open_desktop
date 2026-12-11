@@ -154,6 +154,9 @@ final class MachineTabWorkspace: ObservableObject {
         }, showNetwork: { [weak self, weak library] in
             self?.activateWelcome()
             DispatchQueue.main.async { library?.pendingNetworkEdit = machine }
+        }, showAdditionalDisks: { [weak self, weak library] in
+            self?.activateWelcome()
+            DispatchQueue.main.async { library?.pendingAdditionalDisks = machine }
         })
             .environment(\.locale, AppLocalization.locale))
         configure(window, title: machine.displayName)
@@ -705,6 +708,7 @@ private struct MachineOverviewView: View {
     @ObservedObject var library: LibraryModel
     let showSnapshots: () -> Void
     let showNetwork: () -> Void
+    let showAdditionalDisks: () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -748,6 +752,13 @@ private struct MachineOverviewView: View {
                         }
                         .disabled(!machine.allowsVcpuCountEdit)
                         .help(AppLocalization.string("network.stopped", defaultValue: "Stop the Windows machine before changing its network."))
+                    }
+                    if machine.config?.machineProfile == .windowsX64 {
+                        Button(action: showAdditionalDisks) {
+                            Label(AppLocalization.string("disks.menu", defaultValue: "NVMe disks…"), systemImage: "internaldrive")
+                        }
+                        .disabled(!machine.allowsVcpuCountEdit)
+                        .help(AppLocalization.string("disks.stopped", defaultValue: "Stop the Windows machine before changing disks."))
                     }
                     Text(AppLocalization.string("Дисплей появится в этой вкладке после запуска VM.", defaultValue: "The display will appear in this tab when the VM starts."))
                         .font(.caption).foregroundColor(.secondary)

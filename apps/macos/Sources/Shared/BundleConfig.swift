@@ -38,6 +38,17 @@ public enum BundleConfigLimits {
     public static let windowsDiskName = "system.raw"
     public static let windowsMinDiskGiB = 64
     public static let windowsMaxDiskGiB = 1_023
+
+    /// A data disk is an internal RAW image with a bounded, ASCII-only slug.
+    public static func isWindowsDataDiskName(_ name: String) -> Bool {
+        let bytes = Array(name.utf8)
+        let prefix = Array("data-".utf8), suffix = Array(".raw".utf8)
+        guard bytes.starts(with: prefix), bytes.suffix(suffix.count).elementsEqual(suffix),
+              (1...64).contains(bytes.count - prefix.count - suffix.count) else { return false }
+        return bytes[prefix.count..<(bytes.count - suffix.count)].allSatisfy {
+            (97...122).contains($0) || (48...57).contains($0) || $0 == 95 || $0 == 45
+        }
+    }
 }
 
 // MARK: closed enumerations of v1
@@ -572,8 +583,14 @@ public enum BundleConfigCodec {
         if profile == .windowsX64 {
             // 3.4 item 1: the fixed shape of the profile.
             guard memoryMiB >= BundleConfigLimits.windowsMinMemoryMiB else { return invalid("memory_mib", "is below 4096 for windows-x64") }
-            guard disks.count == 1, disks[0].location == .inBundle(name: BundleConfigLimits.windowsDiskName), disks[0].writable else {
-                return invalid("disks", "must be exactly one writable disks/system.raw for windows-x64")
+            guard let system = disks.first, system.location == .inBundle(name: BundleConfigLimits.windowsDiskName), system.writable else {
+                return invalid("disks", "first disk must be writable disks/system.raw for windows-x64")
+            }
+            for (index, disk) in disks.enumerated().dropFirst() {
+                guard case .inBundle(let name) = disk.location, disk.writable,
+                      BundleConfigLimits.isWindowsDataDiskName(name) else {
+                    return invalid("disks[\(index)]", "must be a writable internal data-<slug>.raw image")
+                }
             }
             guard !audio else { return invalid("audio", "must be false for windows-x64") }
             guard sharedFolders.isEmpty else { return invalid("shared_folders", "must be empty for windows-x64") }
@@ -940,6 +957,14 @@ public enum BundleConfigStore {
     /// A lock that is busy, or a file that is not valid, throws as `write` does. Nothing is written when `transform` returns false.
     @discardableResult
     public static func update(bundle: URL, _ transform: (inout BundleConfig) -> Bool) throws -> BundleConfig {
+        try withLockedConfig(bundle: bundle, body: transform, onWriteFailure: { _ in })
+    }
+
+    /// Runs file operations and an optional configuration update under the same bundle lock.
+    /// A failed write invokes the recovery callback while the lock is held; callers must treat an ambiguous commit conservatively.
+    @discardableResult
+    public static func withLockedConfig(bundle: URL, body: (inout BundleConfig) throws -> Bool,
+                                        onWriteFailure: (Error) -> Void) throws -> BundleConfig {
         let lock: BundleWriterLock
         do {
             lock = try BundleWriterLock.acquire(bundle: bundle)
@@ -951,8 +976,14 @@ public enum BundleConfigStore {
         guard case .valid(var config) = current else {
             throw BundleConfigWriteError.currentFileNotValid(current.kind, current.issue ?? .fileMissing)
         }
-        guard transform(&config) else { return config }
-        try writeHolding(data: try BundleConfigCodec.encode(config), config: config, bundle: bundle, mode: .update, suffix: nil)
+        let original = config
+        guard try body(&config) else { return original }
+        do {
+            try writeHolding(data: try BundleConfigCodec.encode(config), config: config, bundle: bundle, mode: .update, suffix: nil)
+        } catch {
+            onWriteFailure(error)
+            throw error
+        }
         return config
     }
 

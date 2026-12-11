@@ -341,7 +341,8 @@ extension Lifecycle {
             isInstallation = false
         }
         let options = WindowsRunOptions(memoryMiB: UInt32(configuration.memoryMiB), vcpuCount: configuration.vcpuCount,
-                                        installMode: isInstallation ? mode : nil, natMAC: configuration.network == 1 ? natMAC : nil)
+                                        installMode: isInstallation ? mode : nil, natMAC: configuration.network == 1 ? natMAC : nil,
+                                        dataDisks: configuration.disks.dropFirst().map { String(decoding: $0.name, as: UTF8.self) })
         do {
             try windows.startRun(options)
         } catch {

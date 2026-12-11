@@ -252,6 +252,7 @@ struct WindowsRunOptions {
     /// The mode of the installation that this run belongs to (nil: the installed system).
     var installMode: InstallMode?
     var natMAC: String? = nil
+    var dataDisks: [String] = []
 }
 
 struct WindowsRunExit {
@@ -528,6 +529,9 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         var arguments = baseArguments("run") + ["--memory-mib", String(options.memoryMiB), "--vcpus", String(options.vcpuCount),
                                                   "--stop-on-sigterm", "--stop-on-parent-exit", "--firmware", firmware] + lockArguments
         if let mac = options.natMAC { arguments += ["--nat-mac", mac] }
+        if options.installMode == nil {
+            for name in options.dataDisks { arguments += ["--data-disk", name] }
+        }
         if wantsInput { arguments += ["--input-fd", "6", "--frame-shm-fd", "7"] }
         // The limit of guest restarts belongs to the installation modes only; the installed system runs under the executor's own policy.
         if options.installMode != nil { arguments += ["--reset-restarts", "32"] }

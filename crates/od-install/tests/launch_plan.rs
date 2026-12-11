@@ -135,6 +135,7 @@ fn installed_argv_equals_the_python_boot_argv() {
         let paths = BootPaths {
             payload: Some("/R/run-1/boot-payload.raw".into()),
             target: "/R/run-1/target.raw".into(),
+            data_disks: Vec::new(),
             nvram_in: "/R/run-1/install-launch/nvram-final.bin".into(),
             tpm_state_in: "/R/run-1/install-launch/tpm-final.bin".into(),
         };
@@ -807,5 +808,61 @@ fn usb_storage_channel_is_passed_only_to_supported_windows_plans() {
     assert_eq!(
         plan_install(tools(), &layout.install_paths(), &files, &unattended).unwrap_err(),
         PlanError::UnattendedHasNoInput
+    );
+}
+
+#[test]
+fn additional_data_disks_follow_the_system_and_are_installed_only() {
+    let layout = BundleLayout::new("/R/Win.odvm");
+    let files = RunFiles::in_bundle(&layout);
+    let options = LaunchOptions::new(100);
+    let mut paths = layout.product_boot_paths();
+    for count in 0..=3 {
+        paths.data_disks = (0..count)
+            .map(|n| layout.root().join(format!("disks/data-disk{n}.raw")))
+            .collect();
+        let plan = plan_installed(tools(), &paths, &files, &options).unwrap();
+        assert_eq!(plan.disks.len(), 1 + count);
+        assert_eq!(plan.disks[0].role, DiskRole::Target);
+        assert_eq!(
+            value_of(&plan.argv, "--disk"),
+            Some("/R/Win.odvm/disks/system.raw")
+        );
+        assert_eq!(
+            plan.argv.iter().filter(|s| *s == "--data-disk").count(),
+            count
+        );
+        assert!(
+            plan.disks[1..]
+                .iter()
+                .all(|disk| disk.role == DiskRole::Data && !disk.read_only)
+        );
+        assert!(!plan.argv.iter().any(|arg| arg == "--disk-write-cache"));
+    }
+    paths
+        .data_disks
+        .push(layout.root().join("disks/data-fourth.raw"));
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+        PlanError::InvalidDataDisks
+    );
+    paths.data_disks = vec![
+        layout.root().join("disks/data-ok.raw"),
+        layout.root().join("disks/data-ok.raw"),
+    ];
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+        PlanError::InvalidDataDisks
+    );
+    paths.data_disks = vec![layout.root().join("disks/data-Upper.raw")];
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+        PlanError::InvalidDataDisks
+    );
+    paths.data_disks = vec![layout.root().join("disks/data-ok.raw")];
+    paths.payload = Some("/R/payload.raw".into());
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+        PlanError::InvalidDataDisks
     );
 }

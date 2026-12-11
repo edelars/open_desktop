@@ -205,7 +205,7 @@ struct SnapshotSheet: View {
                 Button(tr("snapshot.restore_confirm", "Restore"), role: .destructive) { perform(.restore(item.id)) }
                 Button(tr("snapshot.cancel", "Cancel"), role: .cancel) {}
             } message: { item in
-                Text("\(item.name) · \(Date(timeIntervalSince1970: Double(item.created)).formatted())\n\n\(tr("snapshot.restore_warning", "Current disk and installation changes will be lost. Firmware and TPM state will roll back, which may affect encrypted data and credentials."))")
+                Text("\(item.name) · \(Date(timeIntervalSince1970: Double(item.created)).formatted())\n\n\(tr("snapshot.restore_warning", "Current system disk and installation changes will be lost. Firmware and TPM state will roll back, which may affect encrypted data and credentials. Additional NVMe disks are not restored."))")
             }
         .alert(tr("snapshot.confirm_delete_title", "Delete snapshot?"), isPresented: Binding(
             get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } }), presenting: confirmDelete) { item in

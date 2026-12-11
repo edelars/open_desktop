@@ -118,6 +118,21 @@ final class WindowsRunnerXCTests: XCTestCase {
         _ = runner.stopRun()
     }
 
+    func testDataDisksArePassedInOrderOnlyToInstalledSystem() throws {
+        for (label, mode) in [("installed", nil), ("install", InstallMode.manual)] as [(String, InstallMode?)] {
+            let output = directory.appendingPathComponent("data-args-" + label).path
+            let helper = try script("echo \"$@\" > \"\(output)\"\nexec sleep 30")
+            let runner = makeRunner(helper)
+            try runner.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: mode,
+                                                  dataDisks: ["data-one.raw", "data-two.raw"]))
+            waitFor("helper arguments") { FileManager.default.fileExists(atPath: output) }
+            let args = try String(contentsOfFile: output, encoding: .utf8)
+            if mode == nil { XCTAssertTrue(args.contains("--data-disk data-one.raw --data-disk data-two.raw"), args) }
+            else { XCTAssertFalse(args.contains("--data-disk"), args) }
+            _ = runner.stopRun()
+        }
+    }
+
     func testRunPassesWindowsSetupEnvironmentForBothVcpuCounts() throws {
         let defaults = [
             ("OD_WINDOWS_2P_QUANTUM", "65536"),

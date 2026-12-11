@@ -123,6 +123,7 @@ pub struct BootPaths {
     /// ([`Topology::InstalledTargetOnly`]).
     pub payload: Option<PathBuf>,
     pub target: PathBuf,
+    pub data_disks: Vec<PathBuf>,
     pub nvram_in: PathBuf,
     pub tpm_state_in: PathBuf,
 }
@@ -162,6 +163,7 @@ impl BundleLayout {
         BootPaths {
             payload,
             target: self.system_disk(),
+            data_disks: Vec::new(),
             nvram_in: self.nvram(),
             tpm_state_in: self.tpm_state(),
         }
@@ -232,6 +234,20 @@ pub fn parse_nat_mac(value: &str) -> Option<[u8; 6]> {
 }
 fn valid_nat_mac(mac: [u8; 6]) -> bool {
     mac[0] == 0x02 && mac != [0x02, 0x4f, 0x44, 0, 0, 2]
+}
+
+/// A private additional disk's single-component name.
+pub fn valid_data_disk_name(name: &str) -> bool {
+    let Some(slug) = name
+        .strip_prefix("data-")
+        .and_then(|s| s.strip_suffix(".raw"))
+    else {
+        return false;
+    };
+    (1..=64).contains(&slug.len())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 /// Knobs of a launch. [`LaunchOptions::new`] gives the defaults of the pipeline.
@@ -332,6 +348,7 @@ pub enum PlanError {
     /// The Windows product launch accepts only the configured 2- or 4-vCPU profiles.
     InvalidVcpuCount(u32),
     InvalidNatMac,
+    InvalidDataDisks,
     TooManyRestarts,
     /// The target write cache on a launch of an installed system.
     OptionNotForInstalled(&'static str),
@@ -374,6 +391,7 @@ impl fmt::Display for PlanError {
                 write!(f, "disk path {} contains a comma", path.display())
             }
             Self::InvalidNatMac => f.write_str("invalid NAT MAC"),
+            Self::InvalidDataDisks => f.write_str("invalid additional disk list"),
             Self::NonUtf8Path(path) => write!(f, "path {} is not UTF-8", path.display()),
             Self::RelativePath(path) => write!(f, "path {} is not absolute", path.display()),
             Self::MissingTpmStateOut => {
@@ -431,7 +449,7 @@ pub fn plan_install(
             DiskRole::Target => Some((role, &paths.target, false)),
             DiskRole::Payload => Some((role, &paths.payload, false)),
             // Not a disk; `INSTALL_DISK_ORDER` never lists it.
-            DiskRole::Nvram => None,
+            DiskRole::Nvram | DiskRole::Data => None,
         })
         .map(|(role, path, read_only)| PlannedDisk {
             role,
@@ -480,7 +498,7 @@ pub fn plan_manual_install(
         .filter_map(|role| match role {
             DiskRole::InstallMedia => Some((role, &paths.media, !options.install_media_write)),
             DiskRole::Target => Some((role, &paths.target, false)),
-            DiskRole::Payload | DiskRole::Nvram => None,
+            DiskRole::Payload | DiskRole::Nvram | DiskRole::Data => None,
         })
         .map(|(role, path, read_only)| PlannedDisk {
             role,
@@ -552,6 +570,30 @@ pub fn plan_installed(
         path: paths.target.clone(),
         read_only: false,
     });
+    if paths.data_disks.len() > 3
+        || (!paths.data_disks.is_empty()
+            && (paths.payload.is_some()
+                || paths.target.file_name().and_then(|n| n.to_str()) != Some("system.raw")))
+    {
+        return Err(PlanError::InvalidDataDisks);
+    }
+    for (i, path) in paths.data_disks.iter().enumerate() {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|name| valid_data_disk_name(name));
+        if name.is_none()
+            || path.parent() != paths.target.parent()
+            || paths.data_disks[..i].iter().any(|p| p == path)
+        {
+            return Err(PlanError::InvalidDataDisks);
+        }
+        disks.push(PlannedDisk {
+            role: DiskRole::Data,
+            path: path.clone(),
+            read_only: false,
+        });
+    }
     let topology = if paths.payload.is_some() {
         Topology::Installed
     } else {
@@ -644,7 +686,14 @@ fn common_argv(
         if disk.path.to_string_lossy().contains(',') {
             return Err(PlanError::PathHasComma(disk.path.clone()));
         }
-        argv.push("--disk".to_owned());
+        argv.push(
+            if disk.role == DiskRole::Data {
+                "--data-disk"
+            } else {
+                "--disk"
+            }
+            .to_owned(),
+        );
         let path = text(&disk.path)?;
         argv.push(if disk.read_only {
             format!("{path},ro")

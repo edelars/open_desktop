@@ -387,6 +387,35 @@ final class BundleConfigXCTests: XCTestCase {
 
     // MARK: lock (2.1)
 
+    func testLockedConfigTransactionAndWriteRecovery() throws {
+        let bundle = try makeBundle()
+        let original = try validConfigOnDisk(in: bundle)
+        let path = bundle.appendingPathComponent("config.plist")
+        let before = try Data(contentsOf: path)
+        var recoveryCalled = false
+        let result = try BundleConfigStore.withLockedConfig(bundle: bundle, body: { config in
+            XCTAssertEqual(BundleWriterLock.probeFailure(bundle: bundle), .busy)
+            XCTAssertEqual(config, original)
+            config.name = "not saved"
+            return false
+        }, onWriteFailure: { _ in recoveryCalled = true })
+        XCTAssertFalse(recoveryCalled)
+        XCTAssertEqual(result, original)
+        XCTAssertEqual(try Data(contentsOf: path), before)
+        AtomicReplace.fault = .beforeRename
+        defer { AtomicReplace.fault = nil }
+        XCTAssertThrowsError(try BundleConfigStore.withLockedConfig(bundle: bundle, body: { config in
+            config.name = "write fails"
+            return true
+        }, onWriteFailure: { _ in
+            recoveryCalled = true
+            XCTAssertEqual(BundleWriterLock.probeFailure(bundle: bundle), .busy)
+            XCTAssertEqual(BundleConfigCodec.read(bundle: bundle).config, original)
+        }))
+        XCTAssertTrue(recoveryCalled)
+        XCTAssertEqual(try Data(contentsOf: path), before)
+    }
+
     func testWriteNeedsTheBundleLock() throws {
         let bundle = try makeBundle()
         let config = try validConfigOnDisk(in: bundle)
@@ -507,6 +536,28 @@ final class BundleConfigXCTests: XCTestCase {
             ("clipboard", { (c: inout BundleConfig) in c.clipboardSync = true }),
         ] as [(String, (inout BundleConfig) -> Void)] {
             guard case .invalid = try state(edit) else { return XCTFail(label) }
+        }
+    }
+
+    func testWindowsDataDiskNamesAndConfiguration() throws {
+        for name in ["data-a.raw", "data-0123_-.raw", "data-" + String(repeating: "a", count: 64) + ".raw"] {
+            XCTAssertTrue(BundleConfigLimits.isWindowsDataDiskName(name), name)
+        }
+        for name in ["system.raw", "data-.raw", "data-A.raw", "data-ä.raw", "data-a/b.raw", "data-" + String(repeating: "a", count: 65) + ".raw"] {
+            XCTAssertFalse(BundleConfigLimits.isWindowsDataDiskName(name), name)
+        }
+        func state(_ disks: [BundleDisk]) throws -> BundleConfigState {
+            let config = windowsConfig { $0.disks = disks }
+            return BundleConfigCodec.parse(data: try PropertyListSerialization.data(
+                fromPropertyList: BundleConfigCodec.plistDictionary(for: config), format: .xml, options: 0))
+        }
+        let system = BundleDisk(location: .inBundle(name: "system.raw"))
+        let data = BundleDisk(location: .inBundle(name: "data-one.raw"))
+        guard case .valid = try state([system, data, BundleDisk(location: .inBundle(name: "data-two.raw"))]) else {
+            return XCTFail("valid data disks")
+        }
+        for disks in [[data], [system, system], [system, data, data], [system, BundleDisk(location: .inBundle(name: "data-A.raw"))]] {
+            guard case .invalid = try state(disks) else { return XCTFail("invalid disks accepted") }
         }
     }
 

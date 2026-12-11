@@ -543,6 +543,12 @@ final class ControlV2XCTests: XCTestCase {
             edit(&value)
             return value
         }
+        let dataDisk = ControlV2Configure.Disk(source: 1, format: 1, writable: 1, name: Array("data-one.raw".utf8))
+        XCTAssertNil(windows { $0.disks.append(dataDisk) }.validate(allowWindowsX64: true))
+        XCTAssertNotNil(windows { $0.disks[0].name = Array("data-one.raw".utf8) }.validate(allowWindowsX64: true))
+        XCTAssertNotNil(windows { $0.disks += [dataDisk, dataDisk] }.validate(allowWindowsX64: true))
+        XCTAssertNotNil(windows { $0.disks.append(.init(source: 2, format: 1, writable: 1, name: [])) }.validate(allowWindowsX64: true))
+        XCTAssertNotNil(windows { $0.disks.append(.init(source: 1, format: 1, writable: 0, name: Array("data-one.raw".utf8))) }.validate(allowWindowsX64: true))
         XCTAssertNil(windows().validate(allowWindowsX64: true))
         XCTAssertNil(windows { $0.vcpuCount = 4 }.validate(allowWindowsX64: true))
         // The VMHost does not accept the profile until slice 6: without the flag it is an unknown profile (offset 0).

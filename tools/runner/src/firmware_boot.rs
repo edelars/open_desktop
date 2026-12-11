@@ -230,6 +230,7 @@ struct Options {
     /// S8-21: `--disk <path>,ro`: shared read lease and a write-protected namespace.
     disk_read_only: bool,
     extra_disks: Vec<(String, bool)>,
+    data_disks: Vec<String>,
     disk_write_cache: Option<usize>,
     tpm: bool,
     /// S7-32 slice W: `--tpm-log` (with `--tpm`): the report carries the CRB command log.
@@ -456,6 +457,22 @@ fn apply_unified(config: &mut FirmwareBoardConfig) {
         .get_or_insert(RTC_BASE_UNIX_SECONDS);
 }
 
+fn data_disk_identity(name: &str) -> od_machine::NvmeConfig {
+    let hash = sha256_hex(name.as_bytes());
+    let mut config = od_machine::NvmeConfig::default();
+    config.serial[..3].copy_from_slice(b"ODD");
+    config.serial[3..].copy_from_slice(&hash.as_bytes()[..17]);
+    for i in 1..16 {
+        config.subsystem_uuid[i] =
+            u8::from_str_radix(&hash[2 * (i - 1)..2 * i], 16).expect("sha256 hex");
+        config.namespace_uuid[i] =
+            u8::from_str_radix(&hash[32 + 2 * (i - 1)..32 + 2 * i], 16).expect("sha256 hex");
+    }
+    config.subsystem_uuid[0] = 0xd1;
+    config.namespace_uuid[0] = 0xd2;
+    config
+}
+
 fn board_config(
     fv_app: Option<FirmwareFvApp>,
     reboot: bool,
@@ -666,9 +683,17 @@ pub fn run(args: &[String]) -> ExitCode {
             .map(|index| {
                 let mut identity = od_machine::NvmeConfig::default();
                 if index > 0 {
-                    identity.serial[11] = b'1' + index as u8;
-                    identity.subsystem_uuid[0] ^= index as u8;
-                    identity.namespace_uuid[0] ^= index as u8;
+                    if let Some(path) = options.data_disks.get(index - 1) {
+                        let name = Path::new(path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .expect("validated data name");
+                        identity = data_disk_identity(name);
+                    } else {
+                        identity.serial[11] = b'1' + index as u8;
+                        identity.subsystem_uuid[0] ^= index as u8;
+                        identity.namespace_uuid[0] ^= index as u8;
+                    }
                 }
                 // `--nvme-mdts` applies to every controller.
                 if let Some(mdts) = options.nvme_mdts {
@@ -732,6 +757,7 @@ pub fn run(args: &[String]) -> ExitCode {
         restart: 0,
         retained_backends: Vec::new(),
         extra_disks: options.extra_disks.clone(),
+        data_disks: options.data_disks.clone(),
         disk_write_cache: options.disk_write_cache,
         scheduled_xhci: options.scheduled_xhci.clone(),
         stop_on_sigterm: options.stop_on_sigterm,
@@ -1989,6 +2015,7 @@ struct Diagnostics {
     restart: u32,
     retained_backends: Vec<(Box<dyn od_machine::NvmeBackend + Send>, bool)>,
     extra_disks: Vec<(String, bool)>,
+    data_disks: Vec<String>,
     disk_write_cache: Option<usize>,
     scheduled_xhci: Vec<(u64, u8, bool)>,
     /// `--stop-on-sigterm`: the unified loop ends with a guest-like shutdown after SIGTERM.
@@ -2010,7 +2037,7 @@ struct Diagnostics {
 /// where the phase journal, `--reset-restarts` and the channels are supported. **One definition**
 /// for the argument parser and for `boot`.
 fn is_parallel_candidate(parallel: bool, vcpus: usize, extra_disks: usize) -> bool {
-    cfg!(feature = "s8-20-nvme-fixture") && parallel && (2..=4).contains(&vcpus) && extra_disks <= 2
+    cfg!(feature = "s8-20-nvme-fixture") && parallel && (2..=4).contains(&vcpus) && extra_disks <= 3
 }
 
 /// `--com1-live` is a file of its own: not the image and not `--com1-out`, by what the paths name
@@ -2253,6 +2280,34 @@ fn attach_disk(
             4,
         ),
     })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn attach_data_disk(nvme: &od_machine::NvmeHandle, path: &str) -> Result<(), (Value, u8)> {
+    let file = od_host::storage_io::HostFileStorage::open_bundle_data_disk(Path::new(path))
+        .map_err(|e| {
+            (
+                failure("invalid_input", "data_disk", format!("{path}: {e}")),
+                3,
+            )
+        })?;
+    od_host::persistent_nvme::attach_persistent_nvme_storage(nvme, file).map_err(|e| {
+        (
+            failure("invalid_input", "data_disk", format!("{path}: {e:?}")),
+            3,
+        )
+    })
+}
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn attach_data_disk(_nvme: &od_machine::NvmeHandle, _path: &str) -> Result<(), (Value, u8)> {
+    Err((
+        failure(
+            "invalid_input",
+            "data_disk",
+            "data disks need macOS arm64".to_owned(),
+        ),
+        3,
+    ))
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -2701,14 +2756,19 @@ fn boot(
             )?;
         }
         for (index, (path, read_only)) in diagnostics.extra_disks.iter().enumerate() {
-            attach_disk(
-                &board
-                    .nvme_at(index + 1)
-                    .expect("runner enabled each NVMe controller"),
-                path,
-                *read_only,
-                diagnostics.disk_write_cache == Some(index + 1),
-            )?;
+            let handle = board
+                .nvme_at(index + 1)
+                .expect("runner enabled each NVMe controller");
+            if diagnostics.data_disks.get(index).is_some_and(|p| p == path) {
+                attach_data_disk(&handle, path)?;
+            } else {
+                attach_disk(
+                    &handle,
+                    path,
+                    *read_only,
+                    diagnostics.disk_write_cache == Some(index + 1),
+                )?;
+            }
         }
     }
     // Hashes of the inputs the stop snapshot records (only computed when it is requested).
@@ -3653,6 +3713,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut framebuffer_out = None;
     let mut nvme_image = None;
     let mut disks: Vec<&String> = Vec::new();
+    let mut data_disks: Vec<String> = Vec::new();
     let mut disk_write_cache = None;
     let mut tpm = false;
     let mut stop_on_sigterm = false;
@@ -3796,6 +3857,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         .ok_or_else(|| "invalid --usb-storage-fd".to_owned())?,
                 );
             }
+            "--data-disk" if data_disks.len() < 3 => data_disks.push(value.clone()),
             "--input-fd" if input_fd.is_none() => {
                 input_fd = Some(value.parse::<i32>().ok().filter(|fd| *fd > 2).ok_or_else(
                     || format!("invalid --input-fd '{value}'; expected a descriptor above 2"),
@@ -4177,22 +4239,63 @@ fn parse(args: &[String]) -> Result<Options, String> {
         _ => None,
     };
     let (first_disks, rest_disks) = if cfg!(feature = "s8-20-nvme-fixture") && disks.len() > 1 {
-        if disks.len() > 4 {
-            return Err("at most four --disk options".to_owned());
+        if disks.len() > 3 {
+            return Err("at most three --disk options".to_owned());
         }
         disks.split_at(1)
     } else {
         (disks.as_slice(), &[][..])
     };
-    let extra_disks: Vec<(String, bool)> = rest_disks
+    let mut extra_disks: Vec<(String, bool)> = rest_disks
         .iter()
         .map(|disk| parse_disks(&[*disk]).map(|value| value.expect("one disk")))
         .collect::<Result<_, _>>()?;
+    if !data_disks.is_empty() {
+        if !cfg!(feature = "s8-20-nvme-fixture") {
+            return Err("--data-disk requires the multi-NVMe feature".to_owned());
+        }
+        if disks.len() != 1 || nvme_image.is_some() {
+            return Err("--data-disk requires exactly one system --disk".to_owned());
+        }
+        for (i, path) in data_disks.iter().enumerate() {
+            let p = Path::new(path);
+            if !p.is_absolute()
+                || p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_none_or(|n| !od_install::plan::valid_data_disk_name(n))
+                || data_disks[..i].contains(path)
+                || path.contains(',')
+            {
+                return Err("invalid or duplicate --data-disk".to_owned());
+            }
+            extra_disks.push((path.clone(), false));
+        }
+    }
     let (disk, disk_read_only) = match parse_disks(first_disks)? {
         Some((path, read_only)) => (Some(path), read_only),
         None => (None, false),
     };
+    if !data_disks.is_empty() {
+        let system = disk
+            .as_deref()
+            .map(Path::new)
+            .ok_or_else(|| "missing system disk".to_owned())?;
+        if disk_read_only
+            || !system.is_absolute()
+            || system.file_name().and_then(|n| n.to_str()) != Some("system.raw")
+            || data_disks
+                .iter()
+                .any(|path| Path::new(path).parent() != system.parent())
+        {
+            return Err(
+                "--data-disk requires a writable system.raw in the same disks directory".to_owned(),
+            );
+        }
+    }
     let disk_write_cache = if let Some(path) = disk_write_cache {
+        if !data_disks.is_empty() {
+            return Err("--disk-write-cache is forbidden with data disks".to_owned());
+        }
         if reboot_cycles.is_some() || nvram_reboot_out.is_some() {
             return Err("--disk-write-cache does not support legacy reboot modes".to_owned());
         }
@@ -4463,6 +4566,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         disk,
         disk_read_only,
         extra_disks,
+        data_disks,
         disk_write_cache,
         tpm,
         tpm_log,
@@ -7375,6 +7479,75 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    fn windows_data_disks_accept_three_with_restart_and_reject_legacy_four() {
+        let base = [
+            "--budget",
+            "1",
+            "--vcpus",
+            "2",
+            "--nvme-pci",
+            "--parallel",
+            "--reset-restarts",
+            "unlimited",
+            "--disk",
+            "/vm/disks/system.raw",
+        ];
+        let mut args = base.to_vec();
+        args.extend([
+            "--data-disk",
+            "/vm/disks/data-a.raw",
+            "--data-disk",
+            "/vm/disks/data-b.raw",
+            "--data-disk",
+            "/vm/disks/data-c.raw",
+        ]);
+        let parsed = unified_with_args(&args).unwrap();
+        assert_eq!(parsed.data_disks.len(), 3);
+        assert_eq!(parsed.extra_disks.len(), 3);
+        for bad in [
+            "/vm/disks/system.raw",
+            "/vm/disks/data-UP.raw",
+            "../data-ok.raw",
+        ] {
+            let mut invalid = base.to_vec();
+            invalid.extend(["--data-disk", bad]);
+            assert!(unified_with_args(&invalid).is_err());
+        }
+        let mut duplicate = base.to_vec();
+        duplicate.extend([
+            "--data-disk",
+            "/vm/disks/data-a.raw",
+            "--data-disk",
+            "/vm/disks/data-a.raw",
+        ]);
+        assert!(unified_with_args(&duplicate).is_err());
+        let mut cached = base.to_vec();
+        cached.extend([
+            "--data-disk",
+            "/vm/disks/data-a.raw",
+            "--disk-write-cache",
+            "/vm/disks/data-a.raw",
+        ]);
+        assert!(unified_with_args(&cached).is_err());
+        let mut legacy = base.to_vec();
+        legacy.extend(["--disk", "a", "--disk", "b", "--disk", "c"]);
+        assert!(unified_with_args(&legacy).is_err());
+    }
+
+    #[test]
+    fn data_disk_identity_is_stable_independent_of_ordinal() {
+        let a = data_disk_identity("data-a.raw");
+        let b = data_disk_identity("data-b.raw");
+        let again = data_disk_identity("data-a.raw");
+        assert_eq!(a.serial, again.serial);
+        assert_eq!(a.namespace_uuid, again.namespace_uuid);
+        assert_ne!(a.serial, b.serial);
+        assert_ne!(a.serial, od_machine::NvmeConfig::default().serial);
+        assert_ne!(a.namespace_uuid, b.namespace_uuid);
     }
 
     #[test]

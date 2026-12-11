@@ -143,6 +143,9 @@ struct LibraryView: View {
         .sheet(item: $model.pendingUSBStorage) { machine in
             if let channel = machine.usbStorage { USBStorageSheet(machine: machine, channel: channel) }
         }
+        .sheet(item: $model.pendingAdditionalDisks) { machine in
+            AdditionalDisksSheet(machine: machine, model: model)
+        }
         .sheet(item: $model.pendingNetworkEdit) { machine in
             NetworkEditSheet(machine: machine, model: model)
         }
@@ -283,6 +286,7 @@ struct MachineActionButtons: View {
     var includeDelete = true
     var showSnapshots: ((MachineController) -> Void)?
     var showNetwork: ((MachineController) -> Void)?
+    var showAdditionalDisks: ((MachineController) -> Void)?
     var showUSB: ((MachineController) -> Void)?
 
     var body: some View {
@@ -319,6 +323,13 @@ struct MachineActionButtons: View {
             }
             .disabled(!machine.allowsVcpuCountEdit)
             .help(AppLocalization.string("network.stopped", defaultValue: "Stop the Windows machine before changing its network."))
+            Button {
+                if let showAdditionalDisks { showAdditionalDisks(machine) } else { model.pendingAdditionalDisks = machine }
+            } label: {
+                Label(AppLocalization.string("disks.menu", defaultValue: "NVMe disks…"), systemImage: "internaldrive")
+            }
+            .disabled(!machine.allowsVcpuCountEdit)
+            .help(AppLocalization.string("disks.stopped", defaultValue: "Stop the Windows machine before changing disks."))
             Button { model.pendingVcpuEdit = machine } label: {
                 Label(AppLocalization.string("machine.cpu-count-edit", defaultValue: "Change CPU cores…"), systemImage: "cpu")
             }
@@ -438,6 +449,9 @@ struct MachineCommands: Commands {
             }, showNetwork: { machine in
                 tabs.activateWelcome()
                 DispatchQueue.main.async { model.pendingNetworkEdit = machine }
+            }, showAdditionalDisks: { machine in
+                tabs.activateWelcome()
+                DispatchQueue.main.async { model.pendingAdditionalDisks = machine }
             }, showUSB: { machine in
                 tabs.activateWelcome()
                 DispatchQueue.main.async { model.pendingUSBStorage = machine }

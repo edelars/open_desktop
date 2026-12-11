@@ -462,7 +462,8 @@ private final class FakeWindows: WindowsInstallControlling {
 
 final class WindowsLifecycleXCTests: XCTestCase {
     private func make(_ status: WindowsInstallStatus, bootMedia: UInt8 = 1, pristine: Bool? = true,
-                      vcpuCount: UInt16 = 2, network: UInt8 = 0, natMAC: String? = nil) throws -> (Lifecycle, FakeWindows, FakeProfileRunner) {
+                      vcpuCount: UInt16 = 2, network: UInt8 = 0, natMAC: String? = nil,
+                      dataDisks: [String] = []) throws -> (Lifecycle, FakeWindows, FakeProfileRunner) {
         let windows = FakeWindows()
         windows.status = status
         windows.pristine = pristine
@@ -470,7 +471,8 @@ final class WindowsLifecycleXCTests: XCTestCase {
         let lifecycle = Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30, windows: windows, natMAC: natMAC)
         _ = try send(lifecycle, .hello, id: 0)
         let configure = ControlV2Configure(machineProfile: 128, memoryMiB: 4096, vcpuCount: vcpuCount, displayScreens: 1, network: network, bootMedia: bootMedia,
-                                           disks: [.init(source: 1, format: 1, writable: 1, name: Array("system.raw".utf8))])
+                                           disks: [.init(source: 1, format: 1, writable: 1, name: Array("system.raw".utf8))]
+                                               + dataDisks.map { .init(source: 1, format: 1, writable: 1, name: Array($0.utf8)) })
         let output = try send(lifecycle, .configure(configure), id: 1)
         let responses = try output.frames.map { try ControlV2Response.parse($0) }
         XCTAssertTrue(responses.contains { if case .ack = $0 { return true } else { return false } }, "\(responses)")
@@ -825,6 +827,15 @@ final class WindowsLifecycleXCTests: XCTestCase {
         let known = try firstError(try send(lifecycle, .finishInstall, id: 3))
         XCTAssertEqual(known?.code, ControlV2ErrorCode.installIncomplete.rawValue)
         XCTAssertEqual(known?.aux0, 5)
+    }
+
+    func testConfiguredDataDisksReachEachInstalledRun() throws {
+        let names = ["data-one.raw", "data-two.raw"]
+        let (lifecycle, windows, _) = try make(WindowsInstallStatus(phase: .absent), bootMedia: 0, dataDisks: names)
+        XCTAssertNil(try firstError(try send(lifecycle, .start(operationID: 0), id: 2)))
+        XCTAssertNil(try firstError(try send(lifecycle, .stop(operationID: 0), id: 3)))
+        XCTAssertNil(try firstError(try send(lifecycle, .start(operationID: 0), id: 4)))
+        XCTAssertEqual(windows.startedWith.map(\.dataDisks), [names, names])
     }
 
     func testPauseResumeAndShutdownAreRefusedForProfile128() throws {

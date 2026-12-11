@@ -64,6 +64,7 @@ struct Request {
     memory_mib: u32,
     vcpus: u32,
     nat_mac: Option<[u8; 6]>,
+    data_disks: Vec<String>,
     completion_source_com1: bool,
     completion_source_given: bool,
     reset_restarts: Option<u32>,
@@ -81,7 +82,7 @@ struct Request {
 }
 
 fn parse(args: &[String]) -> Result<Request, Failure> {
-    let options = Options::parse(
+    let options = Options::parse_with_repeated(
         args,
         &[
             "--bundle",
@@ -106,7 +107,14 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
             "--parallel",
             "--fast-storage",
         ],
+        Some("--data-disk"),
     )?;
+    let data_disks = options.repeated().to_vec();
+    for (index, name) in data_disks.iter().enumerate() {
+        if !od_install::plan::valid_data_disk_name(name) || data_disks[..index].contains(name) {
+            return Err(Failure::usage("invalid or duplicate --data-disk name"));
+        }
+    }
     let layout = options.bundle()?;
     options.distinct_fds(&[
         "--lock-fd",
@@ -154,6 +162,7 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         layout,
         memory_mib,
         vcpus,
+        data_disks,
         nat_mac: options
             .get("--nat-mac")
             .map(|value| {
@@ -449,7 +458,21 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
                     ));
                 }
             }
-            plan_installed(tools, &layout.product_boot_paths(), &files, &options)
+            for name in &request.data_disks {
+                let path = layout.root().join("disks").join(name);
+                let checked = od_host::storage_io::HostFileStorage::open_bundle_data_disk(&path)
+                    .map_err(|error| {
+                        Failure::new("data_disk_invalid", EXIT_FAILED, format!("{name}: {error}"))
+                    })?;
+                drop(checked);
+            }
+            let mut paths = layout.product_boot_paths();
+            paths.data_disks = request
+                .data_disks
+                .iter()
+                .map(|name| layout.root().join("disks").join(name))
+                .collect();
+            plan_installed(tools, &paths, &files, &options)
         }
     }
     .map_err(plan_failure)?;
@@ -993,6 +1016,40 @@ mod tests {
 
     fn status() -> std::process::ExitStatus {
         std::process::ExitStatus::from_raw(0)
+    }
+
+    #[test]
+    fn data_disk_arguments_are_bounded_unique_basenames() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        let bundle = layout.root().to_string_lossy().into_owned();
+        let parse_names = |names: &[&str]| {
+            let mut args = vec!["--bundle".to_owned(), bundle.clone()];
+            for name in names {
+                args.push("--data-disk".into());
+                args.push((*name).into());
+            }
+            parse(&args)
+        };
+        assert_eq!(
+            parse_names(&["data-a.raw", "data-b.raw", "data-c.raw"])
+                .unwrap()
+                .data_disks
+                .len(),
+            3
+        );
+        for bad in [
+            &["data-a.raw", "data-a.raw"][..],
+            &["data-a.raw", "data-b.raw", "data-c.raw", "data-d.raw"],
+            &["../data-a.raw"],
+            &["data-.raw"],
+            &["data-A.raw"],
+            &["system.raw"],
+        ] {
+            assert!(parse_names(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_names(&[&format!("data-{}.raw", "a".repeat(64))]).is_ok());
+        assert!(parse_names(&[&format!("data-{}.raw", "a".repeat(65))]).is_err());
     }
 
     #[test]

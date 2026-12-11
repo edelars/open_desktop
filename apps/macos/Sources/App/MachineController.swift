@@ -579,6 +579,23 @@ final class MachineController: ObservableObject, Identifiable {
         }
     }
 
+    func performDiskOperation<T>(_ work: @escaping (URL, String) throws -> T,
+                                 completion: @escaping (Result<T, Error>) -> Void) {
+        guard allowsVcpuCountEdit, let identity = config?.identity else {
+            completion(.failure(AdditionalDiskError.unavailable)); return
+        }
+        requestInFlight = true
+        let bundle = entry.bundleURL
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try work(bundle, identity) }
+            DispatchQueue.main.async {
+                self.requestInFlight = false
+                self.refreshInstallStatus()
+                completion(result)
+            }
+        }
+    }
+
     /// Resource edits are allowed only for a stopped Windows bundle with no local session or request in flight.
     var allowsVcpuCountEdit: Bool {
         config?.machineProfile == .windowsX64 && runState == .stopped && !hasSession && !requestInFlight
