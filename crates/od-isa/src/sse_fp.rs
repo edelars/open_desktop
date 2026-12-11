@@ -839,6 +839,234 @@ pub(crate) fn fma(
     commit(lanes, width, shape.is_double(), destination, mxcsr)
 }
 
+/// TURBO_NEON_DIRECT N3: one exact half→single lane (CVTPH2PS). DAZ zeroes a denormal
+/// half operand first (mirroring the arithmetic lanes); a signaling NaN is invalid and
+/// quieted, a denormal operand raises DE. The conversion itself is exact.
+fn cvt_ph2ps_lane(half: u16, mxcsr: u32) -> Lane {
+    let sign = u32::from(half >> 15) << 31;
+    let exp = (half >> 10) & 0x1f;
+    let mut frac = u32::from(half & 0x3ff);
+    if mxcsr & MXCSR_DAZ != 0 && exp == 0 {
+        frac = 0;
+    }
+    let is_nan = exp == 31 && frac != 0;
+    let pre = if is_nan && frac >> 9 == 0 {
+        MXCSR_IE
+    } else {
+        0
+    } | if exp == 0 && frac != 0 { MXCSR_DE } else { 0 };
+    let bits = if exp == 31 {
+        if frac == 0 {
+            sign | (0xff << 23)
+        } else {
+            // NaN with the payload shifted into the single fraction (quieted).
+            sign | (0xff << 23) | ((frac << 13) | (1 << 22))
+        }
+    } else if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let p = 31 - frac.leading_zeros() as i32;
+            sign | (((p + 103) as u32) << 23) | ((frac << (23 - p)) & 0x7f_ffff)
+        }
+    } else {
+        sign | (((exp + 112) as u32) << 23) | (frac << 13)
+    };
+    Lane {
+        bits: u64::from(bits),
+        pre,
+        overflow: false,
+        inexact: false,
+        unbounded_inexact: false,
+        tiny: false,
+    }
+}
+
+/// TURBO_NEON_DIRECT N3: one single→half lane (CVTPS2PH) with the imm8 rounding mode
+/// (0 nearest-even, 1 toward −∞, 2 toward +∞, 3 toward zero). Overflow follows the
+/// mode (infinity or maximum finite); underflow is tiny-and-inexact at half precision.
+fn cvt_ps2ph_lane(single: u32, imm: u8, mxcsr: u32) -> Lane {
+    let sign = single >> 31;
+    let value = if mxcsr & MXCSR_DAZ != 0
+        && Binary32::from_bits(single).class() == BinaryClass::Subnormal
+    {
+        single & (1 << 31)
+    } else {
+        single
+    };
+    let f = Binary32::from_bits(value);
+    let class = f.class();
+    let nan = matches!(class, BinaryClass::QuietNaN | BinaryClass::SignalingNaN);
+    let frac = single & 0x7f_ffff;
+    if nan {
+        let invalid = class == BinaryClass::SignalingNaN;
+        return Lane {
+            bits: u64::from((sign << 15) | 0x7c00 | ((frac >> 13) | 0x200)),
+            pre: if invalid { MXCSR_IE } else { 0 },
+            overflow: false,
+            inexact: false,
+            unbounded_inexact: false,
+            tiny: false,
+        };
+    }
+    let pre = if class == BinaryClass::Subnormal {
+        MXCSR_DE
+    } else {
+        0
+    };
+    if class == BinaryClass::Infinity {
+        return Lane {
+            bits: u64::from((sign << 15) | 0x7c00),
+            pre,
+            overflow: false,
+            inexact: false,
+            unbounded_inexact: false,
+            tiny: false,
+        };
+    }
+    if class == BinaryClass::Zero {
+        return Lane {
+            bits: u64::from(sign << 15),
+            pre,
+            overflow: false,
+            inexact: false,
+            unbounded_inexact: false,
+            tiny: false,
+        };
+    }
+    let finite = f.normalize_finite().expect("finite operand");
+    let sig = u128::from(finite.significand());
+    let exp = finite.exponent();
+    // Round the normalized 64-bit significand to the half precision at this exponent:
+    // normal halves keep 11 bits (drop `shift`), subnormal halves drop more.
+    let shift: u32 = if exp >= -14 {
+        53
+    } else {
+        (53 + (-14 - exp)) as u32
+    };
+    let (kept, rem_nonzero, rem_cmp_half) = if shift >= 128 {
+        (0u128, true, core::cmp::Ordering::Less)
+    } else {
+        let kept = sig >> shift;
+        let rem = sig & ((1u128 << shift) - 1);
+        let tie = 1u128 << (shift - 1);
+        let cmp = rem.cmp(&tie);
+        (kept, rem != 0, cmp)
+    };
+    let increment = match imm {
+        0 => {
+            rem_cmp_half == core::cmp::Ordering::Greater
+                || (rem_cmp_half == core::cmp::Ordering::Equal && kept & 1 == 1)
+        }
+        1 => sign == 1 && rem_nonzero,
+        2 => sign == 0 && rem_nonzero,
+        _ => false,
+    };
+    let kept = kept + u128::from(increment);
+    let inexact = rem_nonzero;
+    if exp >= -14 {
+        // Rounding carry out of the 11-bit significand bumps the exponent.
+        let (e, kept) = if kept >= 0x800 {
+            (exp + 1, kept >> 1)
+        } else {
+            (exp, kept)
+        };
+        if e > 15 {
+            let to_inf = match imm {
+                0 => true,
+                1 => sign == 1,
+                2 => sign == 0,
+                _ => false,
+            };
+            return Lane {
+                bits: u64::from((sign << 15) | if to_inf { 0x7c00 } else { 0x7bff }),
+                pre,
+                overflow: true,
+                inexact: true,
+                unbounded_inexact: inexact,
+                tiny: false,
+            };
+        }
+        Lane {
+            bits: (u64::from(sign) << 15) | (((e + 15) as u64) << 10) | (kept as u64 & 0x3ff),
+            pre,
+            overflow: false,
+            inexact,
+            unbounded_inexact: inexact,
+            tiny: false,
+        }
+    } else {
+        // Subnormal (or zero) half result; kept == 0x400 is the smallest normal.
+        Lane {
+            bits: (u64::from(sign) << 15) | (kept as u64),
+            pre,
+            overflow: false,
+            inexact,
+            unbounded_inexact: inexact,
+            tiny: kept < 0x400 && inexact,
+        }
+    }
+}
+
+/// TURBO_NEON_DIRECT N3: `commit` at half element width (sign mask is bit 15).
+fn commit16(lanes: [Option<Lane>; 4], destination: [u8; 16], mxcsr: u32) -> FpOutcome {
+    let masks = mxcsr >> MXCSR_MASK_SHIFT & 0x3f;
+    let pre = lanes
+        .iter()
+        .flatten()
+        .fold(0, |flags, lane| flags | lane.pre);
+    if pre & !masks != 0 {
+        return FpOutcome {
+            result: destination,
+            flags: pre,
+            fault: true,
+        };
+    }
+    let mut flags = pre;
+    let mut fault = false;
+    let mut result = destination;
+    for (index, lane) in lanes.iter().enumerate() {
+        let Some(lane) = lane else { break };
+        let settled = settle(lane, masks, mxcsr, 1 << 15);
+        flags |= settled.flags;
+        if settled.fault {
+            fault = true;
+            continue;
+        }
+        result[index * 2..(index + 1) * 2]
+            .copy_from_slice(&(settled.bits as u16).to_le_bytes());
+    }
+    let fault = fault || flags & MXCSR_PE != 0 && masks & MXCSR_PE == 0;
+    FpOutcome {
+        result: if fault { destination } else { result },
+        flags,
+        fault,
+    }
+}
+
+/// TURBO_NEON_DIRECT N3: four half→single conversions from the low 64 bits of `source`.
+pub(crate) fn cvt_ph2ps(source: [u8; 16], mxcsr: u32) -> FpOutcome {
+    debug_assert_eq!(mxcsr & MXCSR_RESERVED, 0);
+    let mut lanes = [None; 4];
+    for (index, slot) in lanes.iter_mut().enumerate() {
+        let half = u16::from_le_bytes(source[index * 2..index * 2 + 2].try_into().unwrap());
+        *slot = Some(cvt_ph2ps_lane(half, mxcsr));
+    }
+    commit(lanes, 4, false, [0; 16], mxcsr)
+}
+
+/// TURBO_NEON_DIRECT N3: four single→half conversions from `source` (the low 128 bits
+/// become the low 64 bits of the result; the rest is zero) under imm8 rounding `imm`.
+pub(crate) fn cvt_ps2ph(source: [u8; 16], imm: u8, mxcsr: u32) -> FpOutcome {
+    debug_assert_eq!(mxcsr & MXCSR_RESERVED, 0);
+    let mut lanes = [None; 4];
+    for (index, slot) in lanes.iter_mut().enumerate() {
+        let single = u32::from_le_bytes(source[index * 4..index * 4 + 4].try_into().unwrap());
+        *slot = Some(cvt_ps2ph_lane(single, imm, mxcsr));
+    }
+    commit16(lanes, [0; 16], mxcsr)
+}
+
 /// Applies the MXCSR policy to the per-element outcomes and assembles the destination (shared by every
 /// form of this module). `width` is the element size in bytes; `lanes` holds the computed elements, `None`
 /// past the element count.

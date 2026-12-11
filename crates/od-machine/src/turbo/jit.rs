@@ -1606,6 +1606,17 @@ enum SseForm {
         src1: u8,
         src: Sse3Source,
     },
+    /// TURBO_NEON_DIRECT N3: an F16C conversion (legacy or VEX): FCVTL/FCVTL2 widen
+    /// halves to singles, FCVTN/FCVTN2 narrow singles to halves under the imm8
+    /// rounding mode. NaN inputs and host overflow/underflow bail to the general step.
+    F16c {
+        to_half: bool,
+        wide: bool,
+        vex: bool,
+        dst: u8,
+        src: Sse3Source,
+        immediate: u8,
+    },
     /// TURBO_AVX A6: a VEX mask-compare (CMPPS/PD packed, CMPSS/SD scalar-128).
     VexFpCmp128 {
         shape: SseFpShape,
@@ -2688,6 +2699,7 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::Pclmul { .. }
             | SseForm::Aes { .. }
             | SseForm::Vnni { .. }
+            | SseForm::F16c { .. }
             | SseForm::VexFpArith128 { .. }
             | SseForm::VexFpCmp128 { .. }
             | SseForm::VexMoveScalar { .. }
@@ -3839,6 +3851,29 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 dst: destination,
                 src1,
                 src: source,
+            })
+        }
+        // TURBO_NEON_DIRECT N3: F16C conversions (legacy and VEX).
+        Operation::F16c {
+            to_half,
+            wide,
+            vex,
+            destination,
+            source,
+            immediate,
+        } => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::F16c {
+                to_half,
+                wide,
+                vex,
+                dst: destination,
+                src: source,
+                immediate,
             })
         }
         // CMPPS/CMPPD/CMPSS/CMPSD (the reserved imm8 bits 7:3 stay general: the executor
@@ -9637,6 +9672,22 @@ impl<'e> Ctx<'e> {
                     self.vex_zero_upper(dst);
                 }
             }
+            SseForm::F16c {
+                to_half,
+                wide,
+                vex,
+                dst,
+                src,
+                immediate,
+            } => {
+                if vex {
+                    self.vex_gate();
+                    if wide {
+                        self.vex256_gate();
+                    }
+                }
+                self.f16c(to_half, wide, vex, dst, src, immediate);
+            }
             SseForm::VexFpArith128 {
                 kind,
                 shape,
@@ -12132,6 +12183,217 @@ impl<'e> Ctx<'e> {
         Self::vnni_lane(&mut self.asm, 0, 3, 6, 2);
         self.vex_store_hi(0, dst);
         self.xmm_mark_dirty(dst);
+    }
+
+    /// TURBO_NEON_DIRECT N3: the half-precision operand conditions for CVTPH2PS in the
+    /// `fp_operand_flags` convention: x17 := OR of the denormal-half mask words (the
+    /// finish maps its bit 1 to MXCSR.DE), x10 := OR of the NaN-half mask words (the
+    /// nan_bail). A half is denormal when `0 < |h| < 0x0400`, NaN when `|h| > 0x7c00`;
+    /// a NaN lane suppresses its denormal bit. v2..v5 are scratch; the caller has
+    /// already zeroed the non-participating lanes of `vector`.
+    fn f16c_half_flags(&mut self, vector: u32) {
+        let asm = &mut self.asm;
+        let broadcast = |asm: &mut Asm, rd: u32, value: u32| {
+            asm.emit(a64::movz(false, 9, value, 0));
+            asm.emit(a64::dup8h(rd, 9));
+        };
+        broadcast(asm, 3, 0x7fff);
+        asm.emit(a64::vand(2, vector, 3)); // v2 = |h| per half
+        asm.emit(a64::veor(3, 3, 3));
+        asm.emit(a64::cmhi8h(4, 2, 3)); // |h| != 0
+        broadcast(asm, 3, 0x0400);
+        asm.emit(a64::cmhi8h(3, 3, 2)); // 0x0400 > |h|
+        asm.emit(a64::vand(4, 4, 3)); // denormal mask
+        broadcast(asm, 3, 0x7c00);
+        asm.emit(a64::cmhi8h(5, 2, 3)); // NaN mask
+        asm.emit(a64::vbic(4, 4, 5));
+        // Reduce each 8H mask to a GP word: OR in the low word after each 2-byte
+        // EXT step, so every half reaches bits 15:0 of the accumulator.
+        let reduce = |asm: &mut Asm, target: u32, vector: u32| {
+            asm.emit(a64::fmov_w_s(target, vector));
+            for _ in 0..7 {
+                asm.emit(a64::ext16b(vector, vector, vector, 2));
+                asm.emit(a64::fmov_w_s(9, vector));
+                asm.emit(a64::orr_reg(false, target, target, 9));
+            }
+        };
+        reduce(asm, 17, 4);
+        reduce(asm, 10, 5);
+    }
+
+    /// TURBO_NEON_DIRECT N3: the CVTPS2PH tail (the `fp_finish` in-place shape with an
+    /// overflow commit): the host delivers the overflow result x86 delivers (infinity
+    /// or the maximum finite half by rounding mode) and raises OFC together with IXC
+    /// (verified on hardware for exact and inexact overflow, RN and RZ), which map to
+    /// MXCSR.OE|PE exactly as the general step's masked overflow lane does. Underflow
+    /// (UFC), an sNaN (IDC) and any NaN operand (x10) bail to the general step: the
+    /// tininess definition and the NaN payload rules stay with the interpreter. The
+    /// result is already in the home; v7 holds its snapshot for the bail trampolines.
+    fn f16c_ps_finish(&mut self, dst: u8) {
+        let exit = self.exit_before();
+        let home = Self::xmm_home(dst);
+        let asm = &mut self.asm;
+        asm.emit(a64::mrs_fpsr(13));
+        asm.emit(a64::msr_fpcr(14));
+        asm.emit(a64::msr_fpsr(15));
+        // Bail on IOC/DZC/UFC (bits 0,1,3), IDC (bit 7) or a NaN operand: restore the
+        // home from the v7 snapshot and exit before the instruction.
+        asm.emit(a64::and_imm(false, 12, 13, 0x3).unwrap());
+        let bad = asm.label();
+        let cont = asm.label();
+        asm.cbnz_to(false, 12, bad);
+        asm.b_to(cont);
+        asm.bind(bad);
+        asm.emit(a64::vorr(home, 7, 7));
+        asm.b_to(exit);
+        asm.bind(cont);
+        let bad = asm.label();
+        let cont = asm.label();
+        asm.tbnz_to(13, 3, bad); // UFC
+        asm.b_to(cont);
+        asm.bind(bad);
+        asm.emit(a64::vorr(home, 7, 7));
+        asm.b_to(exit);
+        asm.bind(cont);
+        let bad = asm.label();
+        let cont = asm.label();
+        asm.tbnz_to(13, 7, bad); // IDC
+        asm.b_to(cont);
+        asm.bind(bad);
+        asm.emit(a64::vorr(home, 7, 7));
+        asm.b_to(exit);
+        asm.bind(cont);
+        let bad = asm.label();
+        let cont = asm.label();
+        asm.cbnz_to(true, 10, bad);
+        asm.b_to(cont);
+        asm.bind(bad);
+        asm.emit(a64::vorr(home, 7, 7));
+        asm.b_to(exit);
+        asm.bind(cont);
+        // MXCSR |= OE|PE from OFC|IXC (bits 2,4 -> 3,5; UFC is excluded by the
+        // bail above), plus DE from x17.
+        asm.emit(a64::and_imm(false, 13, 13, 0x1c).unwrap());
+        asm.emit(a64::lsl_imm(false, 13, 13, 1));
+        asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
+        asm.emit(a64::orr_reg(false, 13, 13, 17));
+        let done = asm.label();
+        asm.cbz_to(false, 13, done);
+        asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+        asm.emit(a64::ldr_imm(4, 17, 14, 0));
+        asm.emit(a64::orr_reg(false, 17, 17, 13));
+        asm.emit(a64::str_imm(4, 17, 14, 0));
+        asm.bind(done);
+        self.xmm_mark_dirty(dst);
+    }
+
+    /// TURBO_NEON_DIRECT N3: [`SseForm::F16c`]. FPCR/FPSR save, operand flags, rounding
+    /// and the finish mirror `(fp_cvt)`: a NaN input or a host overflow/underflow
+    /// (CVTPS2PH) bails through `fp_finish` to the general step, which owns the exact
+    /// payload/exception rules; an inexact narrowing commits as MXCSR.PE and a
+    /// denormal operand as MXCSR.DE. CVTPS2PH's imm8 rounding (not MXCSR.RC) drives
+    /// FPCR.RMode (x86 01->ARM 10, 10->ARM 01).
+    fn f16c(&mut self, to_half: bool, wide: bool, vex: bool, dst: u8, src: Sse3Source, immediate: u8) {
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        let home = Self::xmm_home(dst);
+        // Source registers: `lo`/`hi` are the 128-bit lanes the conversion reads
+        // (hi only for the 256-bit forms' second source lane).
+        let (lo, hi): (u32, Option<u32>) = match src {
+            Sse3Source::Register(r) => {
+                self.xmm_ensure(r);
+                if to_half {
+                    if wide { self.vex_load_hi(6, r); }
+                    (Self::xmm_home(r), if wide { Some(6) } else { None })
+                } else if wide {
+                    // v6 := xmm[r].low64 ++ ymm_hi[r].low64 (the eight source halves).
+                    self.asm.emit(a64::vorr(6, Self::xmm_home(r), Self::xmm_home(r)));
+                    self.vex_load_hi(0, r);
+                    self.asm.emit(a64::fmov_x_d(9, 0));
+                    self.asm.emit(a64::fmov_d_x(2, 9));
+                    self.asm.emit(a64::ins_d(6, 2, 1));
+                    (6, None)
+                } else {
+                    (Self::xmm_home(r), None)
+                }
+            }
+            Sse3Source::Memory(mem) => {
+                if to_half && wide {
+                    self.address(&mem, false);
+                    let exit = self.exit_before();
+                    self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                    self.asm.cbnz_to(true, 15, exit);
+                    self.m128_source(&mem);
+                    self.asm.emit(a64::ldr_q(1, 13, 0));
+                    if self.memory_order == super::MemoryOrder::Tso {
+                        self.asm.emit(0xD503_39BF); // DMB ISHLD
+                    }
+                    self.asm.emit(a64::ldr_q(6, 13, 16));
+                    if self.memory_order == super::MemoryOrder::Tso {
+                        self.asm.emit(0xD503_39BF); // DMB ISHLD
+                    }
+                    (1, Some(6))
+                } else if !to_half && !wide {
+                    (self.fp_load_source(src, 8), None)
+                } else {
+                    (self.fp_load_source(src, 16), None)
+                }
+            }
+        };
+        self.fp_preserve_home(dst);
+        // CVTPH2PS at 128 bits reads only the low four halves: zero-extend them into
+        // v6 so the upper source lanes take no part in flags or conversion.
+        let lo = if !to_half && !wide {
+            self.asm.emit(a64::fmov_x_d(9, lo));
+            self.asm.emit(a64::fmov_d_x(6, 9));
+            6
+        } else {
+            lo
+        };
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        if to_half {
+            self.fp_operand_flags(SseFpShape::Packed32, lo, true);
+            if let Some(hi) = hi {
+                self.fp_operand_flags(SseFpShape::Packed32, hi, false);
+            }
+            self.fp_reduce_flags(SseFpShape::Packed32);
+        } else {
+            self.f16c_half_flags(lo);
+        }
+        self.asm.emit(a64::msr_fpsr(31));
+        if to_half {
+            let arm_mode = [0u32, 2, 1, 3][usize::from(immediate & 3)];
+            self.asm.emit(a64::movz(true, 13, arm_mode << 6, 1));
+            self.asm.emit(a64::msr_fpcr(13));
+        } else {
+            self.fp_set_rounding();
+        }
+        if to_half {
+            self.asm.emit(a64::fcvtn4h(home, lo));
+            if let Some(hi) = hi {
+                // FCVTN2 writes the converted halves into bits 127:64 of its
+                // destination, preserving the low FCVTN result (verified on HW).
+                self.asm.emit(a64::fcvtn2_8h(home, hi));
+            }
+        } else {
+            self.asm.emit(a64::fcvtl4s(home, lo));
+            if wide {
+                self.asm.emit(a64::fcvtl2_4s(0, lo));
+            }
+        }
+        if to_half {
+            self.f16c_ps_finish(dst);
+        } else {
+            self.fp_finish(dst, true, false, true);
+        }
+        if !to_half && wide {
+            self.vex_store_hi(0, dst);
+        } else if vex && (!wide || to_half) {
+            self.vex_zero_upper(dst);
+        }
     }
 
     /// [`SseForm::FpArith`] of SQRT: the square root of the source alone (the destination takes

@@ -3532,6 +3532,19 @@ pub enum Operation {
         src1: u8,
         source: Sse3Source,
     },
+    /// TURBO_NEON_DIRECT N3: `CVTPH2PS`/`VCVTPH2PS` (`to_half` false) and
+    /// `CVTPS2PH`/`VCVTPS2PH` (`to_half` true): halves widen to singles (source is
+    /// m64/xmm-low64 at 128, m128/xmm at 256) or singles narrow to halves under the
+    /// imm8 rounding mode (source m128/xmm at 128, m256/ymm at 256, destination the low
+    /// halves). `immediate` is the TPS2PH rounding selector (0..3), else 0.
+    F16c {
+        to_half: bool,
+        wide: bool,
+        vex: bool,
+        destination: u8,
+        source: Sse3Source,
+        immediate: u8,
+    },
     /// S2-39 (integer SSE2 remainder): the integer SSE2 forms the narrow register profile does not carry (see
     /// [`Sse2IntKind`]): the packed integer arithmetic, logic, compare, pack/unpack, shift-by-XMM-count and shuffle
     /// forms with an XMM or any 16-byte aligned memory source, MOVD/MOVQ between XMM and general registers or memory,
@@ -14709,6 +14722,16 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         // TURBO_NEON_DIRECT N7: VPDPBUSD (map 2, pp=66, W=0; the EVEX form is out of scope).
         let vnni = vex.map == 2 && vex.pp == 1 && !vex.w && opcode_byte == 0x50;
+        // TURBO_NEON_DIRECT N3: VCVTPH2PS (map 2, pp=66, W=0) / VCVTPS2PH (map 3, pp=66, W=0).
+        let f16c = if vex.pp == 1 && !vex.w {
+            match (vex.map, opcode_byte) {
+                (2, 0x13) => Some(false),
+                (3, 0x1d) => Some(true),
+                _ => None,
+            }
+        } else {
+            None
+        };
         // FP arithmetic table (mirror decode_sse_fp_arith). Map-1 only: in maps
         // 2/3 these opcodes are the cross-lane forms (e.g. 0F38 59 is not VMULPD).
         let arith = if vex.map == 1 {
@@ -15153,7 +15176,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             SseFpShape::Packed64
         } else if let Some((_, _, shape)) = fma {
             shape
-        } else if aes.is_some() || vnni {
+        } else if aes.is_some() || vnni || f16c.is_some() {
             SseFpShape::Packed64
         } else {
             return Err(unsupported(self.length));
@@ -15200,6 +15223,23 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 kind,
                 bits,
                 destination: src1,
+                source,
+                immediate,
+            }
+        } else if let Some(to_half) = f16c {
+            // Unary conversions: the VEX.vvvv field is reserved (must be all ones).
+            if src1 != 0 {
+                return Err(unsupported(self.length));
+            }
+            let immediate = if to_half { self.byte()? } else { 0 };
+            if immediate > 3 {
+                return Err(unsupported(self.length));
+            }
+            Operation::F16c {
+                to_half,
+                wide: vex.l,
+                vex: true,
+                destination,
                 source,
                 immediate,
             }
@@ -16324,6 +16364,64 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     vex: false,
                     destination: ((modrm >> 3) & 7) | ((rex & 4) << 1),
                     src1: None,
+                    source: src,
+                    immediate,
+                },
+            }));
+        }
+        // TURBO_NEON_DIRECT N3: the legacy F16C conversions beside the SSE4.1 table
+        // (`66 0F38 13` CVTPH2PS, `66 0F3A 1D` CVTPS2PH with imm8 rounding 0..3).
+        let f16c_kind = match (opcode.map, opcode.byte) {
+            (OpcodeMap::Escape0f38, 0x13) => Some(false),
+            (OpcodeMap::Escape0f3a, 0x1d) => Some(true),
+            _ => None,
+        };
+        if let Some(to_half) = f16c_kind {
+            if !prefixes.operand_override
+                || prefixes.group1.is_some()
+                || matches!(prefixes.segment, Some(0x64 | 0x65))
+            {
+                return Ok(None);
+            }
+            let modrm = self.byte()?;
+            if locked {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            let src = if modrm >> 6 == 3 {
+                Sse3Source::Register((modrm & 7) | ((rex & 1) << 3))
+            } else {
+                let Operand::Memory(memory) = self.rm_operand(modrm, prefixes, OperandSize::Qword)?
+                else {
+                    return Ok(None);
+                };
+                Sse3Source::Memory(memory)
+            };
+            let immediate = if to_half { self.byte()? } else { 0 };
+            if immediate > 3 {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            return Ok(Some(Instruction {
+                vex: None,
+                length: self.length,
+                opcode,
+                prefixes,
+                operand_size: OperandSize::Qword,
+                address_size: if prefixes.address_override {
+                    OperandSize::Dword
+                } else {
+                    OperandSize::Qword
+                },
+                operation: Operation::F16c {
+                    to_half,
+                    wide: false,
+                    vex: false,
+                    destination: ((modrm >> 3) & 7) | ((rex & 4) << 1),
                     source: src,
                     immediate,
                 },
@@ -18564,7 +18662,7 @@ impl Operation {
                     visit(memory);
                 }
             }
-            Self::Aes { source, .. } | Self::Vpdpbusd { source, .. } => {
+            Self::Aes { source, .. } | Self::Vpdpbusd { source, .. } | Self::F16c { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
                     visit(memory);
                 }
@@ -19696,6 +19794,8 @@ pub(crate) fn decode_general(
         }
         // TURBO_NEON_DIRECT N6: PCLMULQDQ (`66 0F 3A 44`), decoded beside the SSE4.1 table.
         (OpcodeMap::Escape0f3a, 0x44) => fetch.decode_sse41(),
+        // TURBO_NEON_DIRECT N3: the legacy F16C conversions, beside the SSE4.1 table.
+        (OpcodeMap::Escape0f38, 0x13) | (OpcodeMap::Escape0f3a, 0x1d) => fetch.decode_sse41(),
         // TURBO_NEON_DIRECT N4: the legacy AES forms, decoded beside the SSE4.1 table.
         (OpcodeMap::Escape0f38, 0xdb..=0xdf) | (OpcodeMap::Escape0f3a, 0xdf) => {
             fetch.decode_sse41()
@@ -34724,6 +34824,56 @@ mod tests {
         // VEX.W=1 is not a VPDPBUSD spelling.
         assert!(matches!(
             Memory::new(&[0xc4, 0xe2, 0xf1, 0x50, 0xc2]).decode(),
+            Err(DecodeError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn f16c_decodes_assembler_bytes() {
+        // TURBO_NEON_DIRECT N3, assembler-verified bytes: legacy CVTPH2PS xmm0,xmm1
+        // and CVTPS2PH xmm0,xmm1,2; VEX.128/256 VCVTPH2PS and VCVTPS2PH.
+        for (bytes, to_half, wide, vex) in [
+            (&[0x66, 0x0f, 0x38, 0x13, 0xc1][..], false, false, false),
+            (&[0xc4, 0xe2, 0x79, 0x13, 0xc1][..], false, false, true),
+            (&[0xc4, 0xe2, 0x7d, 0x13, 0xc1][..], false, true, true),
+        ] {
+            let decoded = Memory::new(bytes).decode_general().expect("CVTPH2PS decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::F16c { to_half: t, wide: w, vex: v, destination: 0, source: Sse3Source::Register(1), immediate: 0 }
+                    if t == to_half && w == wide && v == vex
+            ));
+        }
+        for (bytes, wide) in [
+            (&[0x66, 0x0f, 0x3a, 0x1d, 0xc1, 0x02][..], false),
+            (&[0xc4, 0xe3, 0x79, 0x1d, 0xc1, 0x02][..], false),
+            (&[0xc4, 0xe3, 0x7d, 0x1d, 0xc1, 0x03][..], true),
+        ] {
+            let decoded = Memory::new(bytes).decode_general().expect("CVTPS2PH decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::F16c { to_half: true, wide: w, vex: _, destination: 0, source: Sse3Source::Register(1), immediate: 2 | 3 }
+                    if w == wide
+            ));
+        }
+        // Memory source decodes to Sse3Source::Memory.
+        let decoded = Memory::new(&[0xc4, 0xe2, 0x79, 0x13, 0x00]).decode_general().unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::F16c { source: Sse3Source::Memory(_), .. }
+        ));
+        // imm8 rounding selector above 3 is #UD, as is a VEX.vvvv != 1111 field.
+        assert!(matches!(
+            Memory::new(&[0xc4, 0xe3, 0x79, 0x1d, 0xc1, 0x04]).decode_general(),
+            Err(DecodeError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            Memory::new(&[0xc4, 0xe2, 0x71, 0x13, 0xc1]).decode_general(),
+            Err(DecodeError::Unsupported { .. })
+        ));
+        // VEX.W=1 is not an F16C spelling.
+        assert!(matches!(
+            Memory::new(&[0xc4, 0xe2, 0xf9, 0x13, 0xc1]).decode_general(),
             Err(DecodeError::Unsupported { .. })
         ));
     }

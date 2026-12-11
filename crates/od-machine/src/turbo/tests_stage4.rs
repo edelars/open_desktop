@@ -463,6 +463,64 @@ fn vaes128_zeroes_ymm_hi_like_the_general_step() {
     assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
 }
 
+/// TURBO_NEON_DIRECT N3: CVTPS2PH forms commit in generated code on in-range inputs
+/// (register and memory, legacy and VEX.256) with a dirty ymm_hi[dst].
+#[test]
+fn vcvtps2ph_commits_in_generated_code() {
+    let singles: [u8; 16] = {
+        let mut v = [0u8; 16];
+        for (i, s) in [0x3f80_0001u32, 0xbf80_0001, 0x4000_0000, 0xc000_0000]
+            .iter()
+            .enumerate()
+        {
+            v[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+        }
+        v
+    };
+    let cases: [(&[u8], [u8; 16], [u8; 16]); 4] = [
+        (&[0xc4, 0xe3, 0x79, 0x1d, 0xc1, 0x02], singles, [0xa5; 16]),
+        (&[0x66, 0x0f, 0x3a, 0x1d, 0x03, 0x00], singles, [0xa5; 16]),
+        (&[0xc4, 0xe3, 0x7d, 0x1d, 0xc1, 0x00], singles, [0xa5; 16]),
+        (
+            &[0xc4, 0xe3, 0x7d, 0x1d, 0x03, 0x00],
+            {
+                let mut v = [0u8; 16];
+                v.copy_from_slice(&singles);
+                v
+            },
+            [0xa5; 16],
+        ),
+    ];
+    for (code, data, sentinel) in cases {
+        let placed = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.code(DATA_PTR, &data);
+            machine.code(DATA_PTR + 16, &data);
+            machine.state.gpr[od_isa::Register::Rbx as usize] = DATA_PTR;
+            machine.sse(29);
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[1] = data;
+            fp.sse.ymm_hi[1] = data;
+            fp.sse.ymm_hi[0] = sentinel;
+        };
+        let out = Case::new("vcvtps2ph commit", 1, &prepare)
+            .program(code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1);
+        assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+    }
+}
+
+#[test]
+fn f16c_forms_match_the_general_step() {
+    check_templates(&["f16c"], 48);
+}
+
 #[test]
 fn vnni_forms_match_the_general_step() {
     check_templates(&["vnni"], 12);
@@ -476,6 +534,7 @@ fn aes_forms_match_the_general_step() {
     check_templates(&["aes_slow"], 8);
 }
 
+#[test]
 fn pclmul_forms_match_the_general_step() {
     check_templates(&["pclmul"], 12);
     check_templates_at_order(&["pclmul"], 6, &[], false, crate::turbo::MemoryOrder::Tso);

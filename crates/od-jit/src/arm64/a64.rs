@@ -752,6 +752,36 @@ pub fn movi16b(rd: u32, imm8: u32) -> u32 {
     0x4F00_E400 | ((imm8 & 0xe0) << 11) | ((imm8 & 0x1f) << 5) | rd
 }
 
+/// `FCVTL Vd.4S, Vn.4H` (TURBO_NEON_DIRECT N3, the VCVTPH2PS lowering).
+pub fn fcvtl4s(rd: u32, rn: u32) -> u32 {
+    0x0E21_7800 | (rn << 5) | rd
+}
+
+/// `FCVTL2 Vd.4S, Vn.8H`.
+pub fn fcvtl2_4s(rd: u32, rn: u32) -> u32 {
+    0x4E21_7800 | (rn << 5) | rd
+}
+
+/// `FCVTN Vd.4H, Vn.4S` (the VCVTPS2PH lowering).
+pub fn fcvtn4h(rd: u32, rn: u32) -> u32 {
+    0x0E21_6800 | (rn << 5) | rd
+}
+
+/// `FCVTN2 Vd.8H, Vn.4S`.
+pub fn fcvtn2_8h(rd: u32, rn: u32) -> u32 {
+    0x4E21_6800 | (rn << 5) | rd
+}
+
+/// `CMHI Vd.8H, Vn.8H, Vm.8H` (unsigned compare-greater-than on halves).
+pub fn cmhi8h(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x6E60_3400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `DUP Vd.8H, Wn`: broadcast the low halfword of a general register to all lanes.
+pub fn dup8h(rd: u32, rn: u32) -> u32 {
+    0x4E02_0C00 | (rn << 5) | rd
+}
+
 /// `FNEG Vd.4S, Vn.4S`.
 pub fn fneg4s(rd: u32, rn: u32) -> u32 {
     0x6EA0_F800 | (rn << 5) | rd
@@ -1734,10 +1764,16 @@ mod tests {
             (fnmsub_d(0, 1, 2, 3), 0x1f628c20, "fnmsub d0, d1, d2, d3"),
             (fmla4s(0, 1, 2), 0x4e22cc20, "fmla v0.4s, v1.4s, v2.4s"),
             (udot4s(0, 1, 2), 0x6e829420, "udot v0.4s, v1.16b, v2.16b"),
+            (fcvtl4s(0, 1), 0x0e217820, "fcvtl v0.4s, v1.4h"),
+            (fcvtl2_4s(0, 1), 0x4e217820, "fcvtl2 v0.4s, v1.8h"),
+            (fcvtn4h(0, 1), 0x0e216820, "fcvtn v0.4h, v1.4s"),
+            (fcvtn2_8h(0, 1), 0x4e216820, "fcvtn2 v0.8h, v1.4s"),
             (udot4s(5, 6, 7), 0x6e8794c5, "udot v5.4s, v6.16b, v7.16b"),
             (uaddlp8h(0, 1), 0x6e202820, "uaddlp v0.8h, v1.16b"),
             (uaddlp4s(0, 1), 0x6e602820, "uaddlp v0.4s, v1.8h"),
             (movi16b(2, 0x80), 0x4f04e402, "movi v2.16b, #128"),
+            (cmhi8h(0, 1, 2), 0x6e623420, "cmhi v0.8h, v1.8h, v2.8h"),
+            (dup8h(2, 9), 0x4e020d22, "dup v2.8h, w9"),
             (pmull1q(0, 1, 2), 0x0ee2e020, "pmull v0.1q, v1.1d, v2.1d"),
             (aese(0, 1), 0x4e284820, "aese v0.16b, v1.16b"),
             (aesd(0, 1), 0x4e285820, "aesd v0.16b, v1.16b"),

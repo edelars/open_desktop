@@ -5507,6 +5507,41 @@ fn aes_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// TURBO_NEON_DIRECT N3: F16C forms: v % 16 (legacy ph2ps reg/mem, legacy ps2ph
+/// reg/mem, VEX.128 ph2ps reg/mem, VEX.256 ph2ps reg/mem, VEX.128 ps2ph reg/mem,
+/// VEX.256 ps2ph reg/mem, then ph2ps reg at 128/256 and ps2ph reg at 128/256 again
+/// with the next imm8 rounding selector); ps2ph imm8 cycles 0,1,2,3 over the
+/// ps2ph variants (2,3 -> 0; 8,9 -> 1; 10,11 -> 2; 14,15 -> 3).
+fn f16c(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let dst = rng.below(16) as u8;
+    let reg = Rm::R(rng.below(16) as u8);
+    let imm = match v % 16 {
+        2 | 3 => 0,
+        8 | 9 => 1,
+        10 | 11 => 2,
+        14 | 15 => 3,
+        _ => 0,
+    };
+    match v % 16 {
+        0 => asm.enc(&[0x66], false, false, &[0x0F, 0x38, 0x13], dst, reg, &[]),
+        1 => asm.enc(&[0x66], false, false, &[0x0F, 0x38, 0x13], dst, mem(rng, 8), &[]),
+        2 => asm.enc(&[0x66], false, false, &[0x0F, 0x3A, 0x1D], dst, reg, &[imm]),
+        3 => asm.enc(&[0x66], false, false, &[0x0F, 0x3A, 0x1D], dst, mem128(rng, true), &[imm]),
+        4 => asm.enc_vex3wl(2, 1, false, false, 0x13, dst, 0, reg, &[]),
+        5 => asm.enc_vex3wl(2, 1, false, false, 0x13, dst, 0, mem(rng, 8), &[]),
+        6 => asm.enc_vex3wl(2, 1, false, true, 0x13, dst, 0, reg, &[]),
+        7 => asm.enc_vex3wl(2, 1, false, true, 0x13, dst, 0, mem128(rng, true), &[]),
+        8 => asm.enc_vex3wl(3, 1, false, false, 0x1d, dst, 0, reg, &[imm]),
+        9 => asm.enc_vex3wl(3, 1, false, false, 0x1d, dst, 0, mem(rng, 16), &[imm]),
+        10 => asm.enc_vex3wl(3, 1, false, true, 0x1d, dst, 0, reg, &[imm]),
+        11 => asm.enc_vex3wl(3, 1, false, true, 0x1d, dst, 0, mem256(rng), &[imm]),
+        12 => asm.enc_vex3wl(2, 1, false, false, 0x13, dst, 0, reg, &[]),
+        13 => asm.enc_vex3wl(2, 1, false, true, 0x13, dst, 0, reg, &[]),
+        14 => asm.enc_vex3wl(3, 1, false, false, 0x1d, dst, 0, reg, &[imm]),
+        _ => asm.enc_vex3wl(3, 1, false, true, 0x1d, dst, 0, reg, &[imm]),
+    }
+}
+
 /// TURBO_NEON_DIRECT N7: VPDPBUSD forms: form = v % 4 (VEX-128 reg, VEX-256 reg,
 /// VEX-128 mem, VEX-256 mem).
 fn vnni(asm: &mut Asm, rng: &mut Rng, v: u64) {
@@ -7102,6 +7137,13 @@ const TEMPLATES: &[Template] = &[
         variants: 4,
         jit: yes,
         emit: vnni,
+    },
+    // TURBO_NEON_DIRECT N3: F16C conversions.
+    Template {
+        name: "f16c",
+        variants: 16,
+        jit: yes,
+        emit: f16c,
     },
     Template {
         name: "movntdqa",

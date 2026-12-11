@@ -51252,7 +51252,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::Fma { .. }
         | Operation::Pclmulqdq { .. }
         | Operation::Aes { .. }
-        | Operation::Vpdpbusd { .. } => state.sse.is_some(),
+        | Operation::Vpdpbusd { .. }
+        | Operation::F16c { .. } => state.sse.is_some(),
         Operation::Xsave { .. } | Operation::Xrstor { .. } => {
             // The FP member supplies the state from its cell; the bare step
             // needs it resident. (XGETBV/XSETBV below need neither: they
@@ -51554,6 +51555,25 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             memory,
             context,
             (dst, src, immediate),
+            next_rip,
+        );
+    }
+    // TURBO_NEON_DIRECT N3: F16C conversions (legacy and VEX).
+    if let Operation::F16c {
+        to_half,
+        wide,
+        vex,
+        destination,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_f16c(
+            state,
+            memory,
+            context,
+            (to_half, wide, vex, destination, source, immediate),
+            instruction.opcode.byte,
             next_rip,
         );
     }
@@ -52699,6 +52719,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::Pclmulqdq { .. } => unreachable!("PCLMULQDQ commits in step_pclmulqdq above"),
         Operation::Aes { .. } => unreachable!("AES forms commit in step_aes above"),
         Operation::Vpdpbusd { .. } => unreachable!("VPDPBUSD commits in step_vpdpbusd above"),
+        Operation::F16c { .. } => unreachable!("F16C forms commit in step_f16c above"),
         Operation::ReadCr0
         | Operation::WriteCr0
         | Operation::WriteCr0Rdi
@@ -74022,6 +74043,156 @@ fn step_aes(
     Ok(StepOutcome::Advanced)
 }
 
+/// TURBO_NEON_DIRECT N3: `CVTPH2PS`/`VCVTPH2PS` and `CVTPS2PH`/`VCVTPS2PH`. Gates mirror
+/// `step_vex_fp` (VEX: OSXSAVE, then XCR0, then the legacy SSE gates; legacy: the SSE
+/// gates only). The conversions run the exact kernels in `sse_fp` per 128-bit lane;
+/// an unmasked exception sets the detected MXCSR flags, writes no destination, and
+/// raises #XM (vector 19) or #UD by CR4.OSXMMEXCPT, as in `step_vex_fp`.
+fn step_f16c(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (to_half, wide, vex, destination, source, immediate): (bool, bool, bool, u8, Sse3Source, u8),
+    opcode: u8,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    const CR4_OSXMMEXCPT: u64 = 1 << 10;
+    let fault = |vector| {
+        Ok(StepOutcome::Fault(ArchitecturalFault {
+            vector,
+            error_code: None,
+            linear_address: None,
+        }))
+    };
+    if vex {
+        if let Some(outcome) = vex_osxsave_gate(state) {
+            return Ok(outcome);
+        }
+        if let Some(outcome) = vex_xcr0_gate(state, if wide { 256 } else { 128 }) {
+            return Ok(outcome);
+        }
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let mxcsr = state
+        .sse
+        .as_ref()
+        .expect("F16C state was prevalidated")
+        .mxcsr;
+    if mxcsr & crate::sse_fp::MXCSR_RESERVED != 0 {
+        return Ok(StepOutcome::Unsupported { opcode });
+    }
+    // Source lanes as 128-bit vectors (a 256-bit narrowing source is two lanes; a
+    // 256-bit widening register source likewise: xmm holds halves 0..3, ymm_hi 4..7).
+    let lane_count = if wide && (to_half || matches!(source, Sse3Source::Register(_))) {
+        2
+    } else {
+        1
+    };
+    let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    match source {
+        Sse3Source::Register(index) => {
+            let sse = state.sse.as_ref().expect("checked above");
+            raw_lanes.push(sse.xmm[usize::from(index)]);
+            if lane_count == 2 {
+                raw_lanes.push(sse.ymm_hi[usize::from(index)]);
+            }
+        }
+        Sse3Source::Memory(operand) => {
+            // Operand widths: CVTPH2PS reads m64 at 128 and m128 at 256; CVTPS2PH
+            // reads m128 at 128 and m256 at 256. Legacy packed operands keep the
+            // 16-byte alignment rule; VEX operands are unaligned-tolerant.
+            let (bytes, aligned): (u64, bool) = match (to_half, wide) {
+                (false, false) => (8, false),
+                (false, true) => (16, false),
+                (true, false) => (16, !vex),
+                (true, true) => (32, false),
+            };
+            if bytes == 32 {
+                match read_sse_fp_memory_wide(state, memory, context, operand, (32, false), next_rip)
+                {
+                    Ok(raw) => {
+                        raw_lanes.push(raw[..16].try_into().unwrap());
+                        raw_lanes.push(raw[16..].try_into().unwrap());
+                    }
+                    Err(done) => return done,
+                }
+            } else {
+                match read_sse_fp_memory(state, memory, context, operand, (bytes, aligned), next_rip)
+                {
+                    Ok(raw) => raw_lanes.push(raw),
+                    Err(done) => return done,
+                }
+            }
+        }
+    }
+    let mut flags_acc = 0u32;
+    let mut fault_acc = false;
+    let mut results: Vec<[u8; 16]> = Vec::new();
+    if to_half {
+        for lane in raw_lanes.iter().take(lane_count) {
+            let outcome = crate::sse_fp::cvt_ps2ph(*lane, immediate, mxcsr);
+            flags_acc |= outcome.flags;
+            fault_acc |= outcome.fault;
+            results.push(outcome.result);
+        }
+    } else {
+        // The kernel converts the low four halves; the 256-bit form's upper four
+        // halves ride in the high 64 bits of the single 128-bit source lane.
+        let outcome = crate::sse_fp::cvt_ph2ps(raw_lanes[0], mxcsr);
+        flags_acc |= outcome.flags;
+        fault_acc |= outcome.fault;
+        results.push(outcome.result);
+        if wide {
+            // Upper halves: from the second register lane, or the high 64 bits of
+            // the single 128-bit memory lane.
+            let mut hi_src = [0u8; 16];
+            if raw_lanes.len() == 2 {
+                hi_src[..8].copy_from_slice(&raw_lanes[1][..8]);
+            } else {
+                hi_src[..8].copy_from_slice(&raw_lanes[0][8..16]);
+            }
+            let outcome = crate::sse_fp::cvt_ph2ps(hi_src, mxcsr);
+            flags_acc |= outcome.flags;
+            fault_acc |= outcome.fault;
+            results.push(outcome.result);
+        }
+    }
+    if fault_acc {
+        let Some(cr4) = state.cr4 else {
+            return Ok(StepOutcome::Unsupported { opcode });
+        };
+        state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags_acc;
+        return fault(if cr4 & CR4_OSXMMEXCPT != 0 { 19 } else { 6 });
+    }
+    let sse = state.sse.as_mut().expect("checked above");
+    sse.mxcsr = mxcsr | flags_acc;
+    let d = usize::from(destination);
+    if to_half {
+        // Halves pack into the low 64 bits of the low lane (per source lane); the
+        // rest of the destination is zero (VEX zeroing also clears ymm_hi).
+        sse.xmm[d][..8].copy_from_slice(&results[0][..8]);
+        if wide {
+            sse.xmm[d][8..].copy_from_slice(&results[1][..8]);
+        } else {
+            sse.xmm[d][8..].copy_from_slice(&[0; 8]);
+        }
+        if vex {
+            sse.ymm_hi[d] = [0; 16];
+        }
+    } else {
+        sse.xmm[d] = results[0];
+        if wide {
+            sse.ymm_hi[d] = results[1];
+        } else if vex {
+            sse.ymm_hi[d] = [0; 16];
+        }
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
 /// TURBO_NEON_DIRECT N7: `VPDPBUSD` — per dword lane, accumulate the dot product of
 /// unsigned bytes (`src1`) by signed bytes (r/m operand) in groups of four, wrapping
 /// i32 arithmetic (no saturation, no flags, no MXCSR). Gates mirror `step_aes`'s VEX arm.
@@ -91654,6 +91825,149 @@ mod tests {
         assert_eq!(got, [2114, 16297, -12546, 2147482317]);
         assert_eq!(sse.ymm_hi[0], [0; 16], "VEX.128 zeroes the upper half");
         assert_eq!(sse.mxcsr, 0x1f80);
+    }
+
+    #[test]
+    fn f16c_conversions_execute() {
+        // TURBO_NEON_DIRECT N3: CVTPH2PS (legacy) — halves [1.0, min subnormal, +inf,
+        // QNaN] widen exactly; the denormal operand sets DE (all exceptions masked).
+        let run = |code: &[u8], xmm1: [u8; 16], ymm1_hi: [u8; 16]| {
+            let mut sse = crate::state::SseState {
+                xmm: [[0u8; 16]; 16],
+                ymm_hi: [[0xa5; 16]; 16],
+                mxcsr: 0x1f80,
+            };
+            sse.xmm[1] = xmm1;
+            sse.ymm_hi[1] = ymm1_hi;
+            let mut state = LongModeState {
+                sse: Some(sse),
+                ..LongModeState::default()
+            };
+            let mut memory = Memory::new(code);
+            let mut flags_defined = crate::INTEGER_FLAGS;
+            let outcome = step_tracked(
+                &mut state,
+                &mut memory,
+                AccessContext::default(),
+                &mut flags_defined,
+            )
+            .unwrap();
+            assert_eq!(outcome, StepOutcome::Advanced);
+            state.sse.as_ref().unwrap().clone()
+        };
+        let halves: [u8; 16] = {
+            let mut v = [0u8; 16];
+            for (i, h) in [0x3c00u16, 0x0001, 0x7c00, 0x7e00].iter().enumerate() {
+                v[i * 2..i * 2 + 2].copy_from_slice(&h.to_le_bytes());
+            }
+            v
+        };
+        let sse = run(&[0x66, 0x0f, 0x38, 0x13, 0xc1], halves, [0xa5; 16]);
+        let singles: [u32; 4] = std::array::from_fn(|i| {
+            u32::from_le_bytes(sse.xmm[0][i * 4..i * 4 + 4].try_into().unwrap())
+        });
+        assert_eq!(singles, [0x3f80_0000, 0x3380_0000, 0x7f80_0000, 0x7fc0_0000]);
+        assert_eq!(sse.mxcsr, 0x1f80 | crate::sse_fp::MXCSR_DE);
+        assert_eq!(sse.ymm_hi[0], [0xa5; 16], "legacy form leaves ymm_hi");
+
+        // VEX.256 CVTPH2PS: the source high halves (elements 4..7) widen into ymm_hi.
+        let hi_halves: [u8; 16] = {
+            let mut v = [0u8; 16];
+            for (i, h) in [0xbc00u16, 0x0000, 0x8000, 0x3555].iter().enumerate() {
+                v[i * 2..i * 2 + 2].copy_from_slice(&h.to_le_bytes());
+            }
+            v
+        };
+        let sse = run(&[0xc4, 0xe2, 0x7d, 0x13, 0xc1], halves, hi_halves);
+        let hi: [u32; 4] = std::array::from_fn(|i| {
+            u32::from_le_bytes(sse.ymm_hi[0][i * 4..i * 4 + 4].try_into().unwrap())
+        });
+        assert_eq!(hi, [0xbf80_0000, 0, 0x8000_0000, 0x3eaa_a000]);
+
+        // CVTPS2PH (legacy, imm0 nearest-even): [1+eps, -1-eps, 1.5*2^-25, 2^-20]
+        // -> [1.0, -1.0, min subnormal (rounds up past the shift>=64 tie), exact subn.].
+        let singles_in: [u8; 16] = {
+            let mut v = [0u8; 16];
+            for (i, s) in [0x3f80_0001u32, 0xbf80_0001, 0x3340_0000, 0x3580_0000]
+                .iter()
+                .enumerate()
+            {
+                v[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+            }
+            v
+        };
+        let sse = run(&[0x66, 0x0f, 0x3a, 0x1d, 0xc1, 0x00], singles_in, [0xa5; 16]);
+        let hs: [u16; 4] = std::array::from_fn(|i| {
+            u16::from_le_bytes(sse.xmm[0][i * 2..i * 2 + 2].try_into().unwrap())
+        });
+        assert_eq!(hs, [0x3c00, 0xbc00, 0x0001, 0x0010]);
+        assert_eq!(sse.xmm[0][8..], [0; 8]);
+        assert_eq!(
+            sse.mxcsr,
+            0x1f80 | crate::sse_fp::MXCSR_PE | crate::sse_fp::MXCSR_UE
+        );
+
+        // VEX.256 CVTPS2PH imm2 (toward +inf): low lane truncates toward +inf upward,
+        // high lane converts 1.0/-1.0/2.0/-2.0; ymm_hi[dst] is zeroed.
+        let hi_singles: [u8; 16] = {
+            let mut v = [0u8; 16];
+            for (i, s) in [0x3f80_0000u32, 0xbf80_0000, 0x4000_0000, 0xc000_0000]
+                .iter()
+                .enumerate()
+            {
+                v[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+            }
+            v
+        };
+        let sse = run(&[0xc4, 0xe3, 0x7d, 0x1d, 0xc1, 0x02], singles_in, hi_singles);
+        let hs8: [u16; 8] = std::array::from_fn(|i| {
+            u16::from_le_bytes(sse.xmm[0][i * 2..i * 2 + 2].try_into().unwrap())
+        });
+        assert_eq!(
+            hs8,
+            [0x3c01, 0xbc00, 0x0001, 0x0010, 0x3c00, 0xbc00, 0x4000, 0xc000]
+        );
+        assert_eq!(sse.ymm_hi[0], [0; 16], "VEX ps2ph zeroes ymm_hi");
+
+        // imm1 (toward -inf): the positive eps truncates, the negative eps rounds
+        // away from zero to the next half.
+        let sse = run(&[0x66, 0x0f, 0x3a, 0x1d, 0xc1, 0x01], singles_in, [0xa5; 16]);
+        let hs: [u16; 4] = std::array::from_fn(|i| {
+            u16::from_le_bytes(sse.xmm[0][i * 2..i * 2 + 2].try_into().unwrap())
+        });
+        assert_eq!(hs, [0x3c00, 0xbc01, 0x0000, 0x0010]);
+        // Overflow (70000.0, imm0) delivers +inf with OE|PE (all masked).
+        let big: [u8; 16] = {
+            let mut v = [0u8; 16];
+            for (i, s) in [0x4788_b800u32, 0x3f80_0000, 0x3f80_0000, 0x3f80_0000]
+                .iter()
+                .enumerate()
+            {
+                v[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+            }
+            v
+        };
+        let sse = run(&[0x66, 0x0f, 0x3a, 0x1d, 0xc1, 0x00], big, [0xa5; 16]);
+        let hs: [u16; 4] = std::array::from_fn(|i| {
+            u16::from_le_bytes(sse.xmm[0][i * 2..i * 2 + 2].try_into().unwrap())
+        });
+        assert_eq!(hs[0], 0x7c00);
+        assert_eq!(
+            sse.mxcsr,
+            0x1f80 | crate::sse_fp::MXCSR_OE | crate::sse_fp::MXCSR_PE
+        );
+        // A signaling half NaN widens to the quieted single with IE.
+        let snan: [u8; 16] = {
+            let mut v = [0u8; 16];
+            v[0..2].copy_from_slice(&0x7c01u16.to_le_bytes());
+            v
+        };
+        let sse = run(&[0x66, 0x0f, 0x38, 0x13, 0xc1], snan, [0xa5; 16]);
+        assert_eq!(
+            u32::from_le_bytes(sse.xmm[0][0..4].try_into().unwrap()),
+            0x7fc0_2000
+        );
+        assert_eq!(sse.mxcsr, 0x1f80 | crate::sse_fp::MXCSR_IE);
     }
 
     #[test]
