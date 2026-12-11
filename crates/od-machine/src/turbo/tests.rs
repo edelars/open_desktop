@@ -5507,6 +5507,30 @@ fn aes_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// TURBO_NEON_DIRECT N5: SHA-NI forms: v % 28 (kind = v % 7 in the order
+/// SHA1RNDS4/SHA1NEXTE/SHA1MSG1/SHA1MSG2/SHA256RNDS2/SHA256MSG1/SHA256MSG2,
+/// memory source when v / 7 % 2 == 1, SHA1RNDS4 imm8 = (v / 7) % 4).
+fn sha(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    // SHA256RNDS2 (kind 4) always targets xmm0: the implicit-operand snapshot
+    // aliasing case pinned by the plan's N5 directed criterion.
+    let dst = if v % 7 == 4 { 0 } else { rng.below(16) as u8 };
+    let src = if v / 7 % 2 == 1 {
+        mem(rng, 16)
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    let imm = ((v / 7) % 4) as u8;
+    match v % 7 {
+        0 => asm.enc(&[], false, false, &[0x0F, 0x3A, 0xCC], dst, src, &[imm]),
+        1 => asm.enc(&[], false, false, &[0x0F, 0x38, 0xC8], dst, src, &[]),
+        2 => asm.enc(&[], false, false, &[0x0F, 0x38, 0xC9], dst, src, &[]),
+        3 => asm.enc(&[], false, false, &[0x0F, 0x38, 0xCA], dst, src, &[]),
+        4 => asm.enc(&[], false, false, &[0x0F, 0x38, 0xCB], dst, src, &[]),
+        5 => asm.enc(&[], false, false, &[0x0F, 0x38, 0xCC], dst, src, &[]),
+        _ => asm.enc(&[], false, false, &[0x0F, 0x38, 0xCD], dst, src, &[]),
+    }
+}
+
 /// TURBO_NEON_DIRECT N3: F16C forms: v % 16 (legacy ph2ps reg/mem, legacy ps2ph
 /// reg/mem, VEX.128 ph2ps reg/mem, VEX.256 ph2ps reg/mem, VEX.128 ps2ph reg/mem,
 /// VEX.256 ps2ph reg/mem, then ph2ps reg at 128/256 and ps2ph reg at 128/256 again
@@ -7144,6 +7168,13 @@ const TEMPLATES: &[Template] = &[
         variants: 16,
         jit: yes,
         emit: f16c,
+    },
+    // TURBO_NEON_DIRECT N5: SHA-NI forms.
+    Template {
+        name: "sha",
+        variants: 28,
+        jit: yes,
+        emit: sha,
     },
     Template {
         name: "movntdqa",

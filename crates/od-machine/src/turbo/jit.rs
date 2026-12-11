@@ -1606,6 +1606,15 @@ enum SseForm {
         src1: u8,
         src: Sse3Source,
     },
+    /// TURBO_NEON_DIRECT N5: a SHA-NI form (legacy only): ARM SHA1C/P/M + shuffles
+    /// for SHA1RNDS4, NEON compositions for SHA1NEXTE/MSG1/MSG2, SHA256SU0/SU1 for
+    /// the message steps and SHA256H+H2 lane extraction for SHA256RNDS2.
+    Sha {
+        kind: od_isa::long_decode::ShaKind,
+        dst: u8,
+        src: Sse3Source,
+        immediate: u8,
+    },
     /// TURBO_NEON_DIRECT N3: an F16C conversion (legacy or VEX): FCVTL/FCVTL2 widen
     /// halves to singles, FCVTN/FCVTN2 narrow singles to halves under the imm8
     /// rounding mode. NaN inputs and host overflow/underflow bail to the general step.
@@ -2699,6 +2708,7 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::Pclmul { .. }
             | SseForm::Aes { .. }
             | SseForm::Vnni { .. }
+            | SseForm::Sha { .. }
             | SseForm::F16c { .. }
             | SseForm::VexFpArith128 { .. }
             | SseForm::VexFpCmp128 { .. }
@@ -3851,6 +3861,25 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 dst: destination,
                 src1,
                 src: source,
+            })
+        }
+        // TURBO_NEON_DIRECT N5: SHA-NI forms (legacy only).
+        Operation::Sha {
+            kind,
+            destination,
+            source,
+            immediate,
+        } => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::Sha {
+                kind,
+                dst: destination,
+                src: source,
+                immediate,
             })
         }
         // TURBO_NEON_DIRECT N3: F16C conversions (legacy and VEX).
@@ -9672,6 +9701,14 @@ impl<'e> Ctx<'e> {
                     self.vex_zero_upper(dst);
                 }
             }
+            SseForm::Sha {
+                kind,
+                dst,
+                src,
+                immediate,
+            } => {
+                self.sha(kind, dst, src, immediate);
+            }
             SseForm::F16c {
                 to_half,
                 wide,
@@ -12185,6 +12222,153 @@ impl<'e> Ctx<'e> {
         self.xmm_mark_dirty(dst);
     }
 
+    /// TURBO_NEON_DIRECT N5: reverse the dwords of `rn` into `rd` (rd != rn;
+    /// v7 is the dup temporary).
+    fn sha_reverse4s(asm: &mut Asm, rd: u32, rn: u32) {
+        for (dst_lane, src_lane) in [(0u32, 3u32), (1, 2), (2, 1), (3, 0)] {
+            asm.emit(a64::dup_elem4s(7, rn, src_lane));
+            asm.emit(a64::ins_s(rd, 7, dst_lane));
+        }
+    }
+
+    /// TURBO_NEON_DIRECT N5: [`SseForm::Sha`]. Every operand is copied into scratch
+    /// (v0..v6) before the destination home is written, so dst==src and
+    /// dst==xmm0 (SHA256RNDS2's implicit operand) alias safely. The compositions
+    /// were verified against the SDM pseudocode models on random data.
+    fn sha(&mut self, kind: od_isa::long_decode::ShaKind, dst: u8, src: Sse3Source, immediate: u8) {
+        use od_isa::long_decode::ShaKind as K;
+        self.xmm_gate();
+        let home = Self::xmm_home(dst);
+        let sreg = self.fp_load_source(src, 16);
+        self.xmm_ensure(dst);
+        if kind == K::Sha256Rnds2 {
+            self.xmm_ensure(0);
+        }
+        let asm = &mut self.asm;
+        match kind {
+            K::Sha1Rnds4 => {
+                // ARM x = reversed ABCD; Rn = 0 (E travels inside w); w = reversed
+                // source + K broadcast; result reversed back into the home.
+                Self::sha_reverse4s(asm, 0, home);
+                Self::sha_reverse4s(asm, 6, sreg);
+                let k = [0x5a82_7999u32, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c1d6]
+                    [usize::from(immediate & 3)];
+                asm.emit(a64::movz(false, 9, k & 0xffff, 0));
+                asm.emit(a64::movk(false, 9, k >> 16, 1));
+                asm.emit(a64::fmov_s_w(3, 9));
+                asm.emit(a64::dup4s(3, 3));
+                asm.emit(a64::vec3(a64::VecOp::Add, 2, 6, 6, 3));
+                asm.emit(a64::veor(2, 2, 2));
+                let opc = [0u32, 1, 2, 1][usize::from(immediate & 3)];
+                asm.emit(a64::sha3reg(opc, 0, 2, 6));
+                Self::sha_reverse4s(asm, 4, 0);
+                asm.emit(a64::vorr(home, 4, 4));
+            }
+            K::Sha1Nexte => {
+                // v0 = src with lane3 += rol30(dst lane3).
+                asm.emit(a64::vorr(0, sreg, sreg));
+                asm.emit(a64::dup_elem4s(3, home, 3));
+                asm.emit(a64::shl4s(4, 3, 30));
+                asm.emit(a64::ushr4s(5, 3, 2));
+                asm.emit(a64::vorr(3, 4, 5));
+                asm.emit(a64::vec3(a64::VecOp::Add, 2, 6, sreg, 3));
+                asm.emit(a64::dup_elem4s(4, 6, 3));
+                asm.emit(a64::ins_s(0, 4, 3));
+                asm.emit(a64::vorr(home, 0, 0));
+            }
+            K::Sha1Msg1 => {
+                // tmpA = dst ^ ext(dst,8); tmpB = dst ^ ext(src,8); low64 from tmpB.
+                asm.emit(a64::vorr(0, home, home));
+                asm.emit(a64::ext16b(4, 0, 0, 8));
+                asm.emit(a64::veor(0, 0, 4));
+                asm.emit(a64::vorr(5, home, home));
+                asm.emit(a64::ext16b(6, sreg, sreg, 8));
+                asm.emit(a64::veor(5, 5, 6));
+                asm.emit(a64::ins_d(0, 5, 0));
+                asm.emit(a64::vorr(home, 0, 0));
+            }
+            K::Sha1Msg2 => {
+                // tmp = dst ^ ext(src,12); W16 = rol1(tmp lane3) broadcast;
+                // V = ext(W16vec, src, 12); result = rol1(dst ^ V).
+                asm.emit(a64::vorr(0, home, home));
+                asm.emit(a64::ext16b(4, sreg, sreg, 12));
+                asm.emit(a64::veor(0, 0, 4));
+                asm.emit(a64::ext16b(5, 0, 0, 12));
+                asm.emit(a64::dup_elem4s(5, 5, 0));
+                asm.emit(a64::shl4s(6, 5, 1));
+                asm.emit(a64::ushr4s(7, 5, 31));
+                asm.emit(a64::vorr(5, 6, 7));
+                asm.emit(a64::ext16b(6, 5, sreg, 12));
+                asm.emit(a64::vorr(0, home, home));
+                asm.emit(a64::veor(0, 0, 6));
+                asm.emit(a64::shl4s(4, 0, 1));
+                asm.emit(a64::ushr4s(7, 0, 31));
+                asm.emit(a64::vorr(0, 4, 7));
+                asm.emit(a64::vorr(home, 0, 0));
+            }
+            K::Sha256Rnds2 => {
+                // w = [WK0, WK1, 0, 0] from the implicit XMM0 (snapshotted first).
+                asm.emit(a64::vorr(2, Self::xmm_home(0), Self::xmm_home(0)));
+                asm.emit(a64::fmov_x_d(9, 2));
+                asm.emit(a64::fmov_d_x(2, 9));
+                // xin (v0) = [S3,S2,D3,D2]; yin (v1) = [S1,S0,D1,D0].
+                asm.emit(a64::vorr(0, sreg, sreg));
+                asm.emit(a64::dup_elem4s(3, sreg, 3));
+                asm.emit(a64::ins_s(0, 3, 0));
+                asm.emit(a64::dup_elem4s(3, sreg, 2));
+                asm.emit(a64::ins_s(0, 3, 1));
+                asm.emit(a64::dup_elem4s(3, home, 3));
+                asm.emit(a64::ins_s(0, 3, 2));
+                asm.emit(a64::dup_elem4s(3, home, 2));
+                asm.emit(a64::ins_s(0, 3, 3));
+                // yin is built in v6 (not v1: a memory source lives in v1 and its
+                // lanes are read throughout the build).
+                asm.emit(a64::vorr(6, sreg, sreg));
+                asm.emit(a64::dup_elem4s(3, sreg, 1));
+                asm.emit(a64::ins_s(6, 3, 0));
+                asm.emit(a64::dup_elem4s(3, sreg, 0));
+                asm.emit(a64::ins_s(6, 3, 1));
+                asm.emit(a64::dup_elem4s(3, home, 1));
+                asm.emit(a64::ins_s(6, 3, 2));
+                asm.emit(a64::dup_elem4s(3, home, 0));
+                asm.emit(a64::ins_s(6, 3, 3));
+                // SHA256H: v0 = x after 4 rounds; SHA256H2 (Vd=yin copy v5,
+                // Vn=xin copy v4): v5 = y after 4 rounds.
+                asm.emit(a64::vorr(4, 0, 0));
+                asm.emit(a64::vorr(5, 6, 6));
+                asm.emit(a64::sha3reg(4, 0, 6, 2));
+                asm.emit(a64::sha3reg(5, 5, 4, 2));
+                // ABEF2 guest layout: [F2=y4.l3, E2=y4.l2, B2=x4.l3, A2=x4.l2].
+                asm.emit(a64::vorr(6, 5, 5));
+                asm.emit(a64::dup_elem4s(3, 5, 3));
+                asm.emit(a64::ins_s(6, 3, 0));
+                asm.emit(a64::dup_elem4s(3, 5, 2));
+                asm.emit(a64::ins_s(6, 3, 1));
+                asm.emit(a64::dup_elem4s(3, 0, 3));
+                asm.emit(a64::ins_s(6, 3, 2));
+                asm.emit(a64::dup_elem4s(3, 0, 2));
+                asm.emit(a64::ins_s(6, 3, 3));
+                asm.emit(a64::vorr(home, 6, 6));
+            }
+            K::Sha256Msg1 => {
+                asm.emit(a64::vorr(0, home, home));
+                asm.emit(a64::sha256su0(0, sreg));
+                asm.emit(a64::vorr(home, 0, 0));
+            }
+            K::Sha256Msg2 => {
+                // SU1(dest=copy of dst, Vn=zero, Vm=src with lane0 zeroed).
+                asm.emit(a64::vorr(0, home, home));
+                asm.emit(a64::vorr(1, sreg, sreg));
+                asm.emit(a64::veor(3, 3, 3));
+                asm.emit(a64::ins_s(1, 3, 0));
+                asm.emit(a64::veor(2, 2, 2));
+                asm.emit(a64::sha3reg(6, 0, 2, 1));
+                asm.emit(a64::vorr(home, 0, 0));
+            }
+        }
+        self.xmm_mark_dirty(dst);
+    }
+
     /// TURBO_NEON_DIRECT N3: the half-precision operand conditions for CVTPH2PS in the
     /// `fp_operand_flags` convention: x17 := OR of the denormal-half mask words (the
     /// finish maps its bit 1 to MXCSR.DE), x10 := OR of the NaN-half mask words (the
@@ -12678,10 +12862,10 @@ impl<'e> Ctx<'e> {
                 // register clears its upper lanes, so none of them may be v6 here; and the
                 // pair sums live in s1/s7, which the operand checks below do not touch
                 // (they use v2..v5). s1 = p1 + p0, s7 = p3 + p2 (the general step's orders).
-                asm.emit(a64::dup_s(0, 6, 0));
-                asm.emit(a64::dup_s(1, 6, 1));
-                asm.emit(a64::dup_s(5, 6, 2));
-                asm.emit(a64::dup_s(7, 6, 3));
+                asm.emit(a64::dup_elem4s(0, 6, 0));
+                asm.emit(a64::dup_elem4s(1, 6, 1));
+                asm.emit(a64::dup_elem4s(5, 6, 2));
+                asm.emit(a64::dup_elem4s(7, 6, 3));
                 asm.emit(a64::fadd_s(1, 1, 0));
                 asm.emit(a64::fadd_s(7, 7, 5));
             }
@@ -12701,7 +12885,7 @@ impl<'e> Ctx<'e> {
             {
                 let asm = &mut self.asm;
                 // s1 = pair01 + pair23 (low), s7 = pair23 + pair01 (high), via a copy in s3.
-                asm.emit(a64::dup_s(3, 1, 0));
+                asm.emit(a64::dup_elem4s(3, 1, 0));
                 asm.emit(a64::fadd_s(1, 1, 7));
                 asm.emit(a64::fadd_s(7, 7, 3));
                 asm.emit(a64::dup4s(0, 1));
@@ -13008,7 +13192,7 @@ impl<'e> Ctx<'e> {
             Cvtdq2pd => {
                 let asm = &mut self.asm;
                 asm.emit(a64::fmov_w_s(9, sreg));
-                asm.emit(a64::dup_s(2, sreg, 1));
+                asm.emit(a64::dup_elem4s(2, sreg, 1));
                 asm.emit(a64::fmov_w_s(10, 2));
                 asm.emit(a64::scvtf_d_w(2, 9));
                 asm.emit(a64::ins_d0(dreg, 2));
@@ -13310,7 +13494,7 @@ impl<'e> Ctx<'e> {
             let sqrt_fdiv = self.asm.label();
             let sign_zero = self.asm.label();
             let asm = &mut self.asm;
-            asm.emit(a64::dup_s(2, sreg, lane));
+            asm.emit(a64::dup_elem4s(2, sreg, lane));
             asm.emit(a64::fmov_w_s(9, 2));
             asm.emit(a64::lsr_imm(false, 10, 9, 23));
             asm.emit(a64::and_imm(false, 10, 10, 0xff).unwrap());

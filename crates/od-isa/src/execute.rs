@@ -51253,7 +51253,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::Pclmulqdq { .. }
         | Operation::Aes { .. }
         | Operation::Vpdpbusd { .. }
-        | Operation::F16c { .. } => state.sse.is_some(),
+        | Operation::F16c { .. }
+        | Operation::Sha { .. } => state.sse.is_some(),
         Operation::Xsave { .. } | Operation::Xrstor { .. } => {
             // The FP member supplies the state from its cell; the bare step
             // needs it resident. (XGETBV/XSETBV below need neither: they
@@ -51574,6 +51575,22 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             context,
             (to_half, wide, vex, destination, source, immediate),
             instruction.opcode.byte,
+            next_rip,
+        );
+    }
+    // TURBO_NEON_DIRECT N5: SHA-NI forms.
+    if let Operation::Sha {
+        kind,
+        destination,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_sha(
+            state,
+            memory,
+            context,
+            (kind, destination, source, immediate),
             next_rip,
         );
     }
@@ -52720,6 +52737,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::Aes { .. } => unreachable!("AES forms commit in step_aes above"),
         Operation::Vpdpbusd { .. } => unreachable!("VPDPBUSD commits in step_vpdpbusd above"),
         Operation::F16c { .. } => unreachable!("F16C forms commit in step_f16c above"),
+        Operation::Sha { .. } => unreachable!("SHA forms commit in step_sha above"),
         Operation::ReadCr0
         | Operation::WriteCr0
         | Operation::WriteCr0Rdi
@@ -74043,6 +74061,162 @@ fn step_aes(
     Ok(StepOutcome::Advanced)
 }
 
+/// TURBO_NEON_DIRECT N5: the four dwords of a vector in stored order (d0 = bits 31:0).
+fn sha_dwords(vector: [u8; 16]) -> [u32; 4] {
+    std::array::from_fn(|i| u32::from_le_bytes(vector[i * 4..i * 4 + 4].try_into().unwrap()))
+}
+
+fn sha_pack(words: [u32; 4]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (i, w) in words.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// `A` is bits[127:96] (d3), `B` d2, `C` d1, `D` d0 in the SDM pseudocode's naming.
+fn sha1_rounds4(dst: [u32; 4], src: [u32; 4], immediate: u8) -> [u32; 4] {
+    let (k, parity) = match immediate & 3 {
+        0 => (0x5a82_7999u32, 0),
+        1 => (0x6ed9_eba1, 1),
+        2 => (0x8f1b_bcdc, 2),
+        _ => (0xca62_c1d6, 3),
+    };
+    let f = |b: u32, c: u32, d: u32| match parity {
+        0 => (b & c) ^ (!b & d),
+        2 => (b & c) ^ (b & d) ^ (c & d),
+        _ => b ^ c ^ d,
+    };
+    let (mut a, mut b, mut c, mut d) = (dst[3], dst[2], dst[1], dst[0]);
+    let mut e = 0u32;
+    // src lanes: d3 = W0+E (first round), d2 = W1, d1 = W2, d0 = W3.
+    let w = [src[3], src[2], src[1], src[0]];
+    for i in 0..4 {
+        let next_a = f(b, c, d)
+            .wrapping_add(a.rotate_left(5))
+            .wrapping_add(w[i])
+            .wrapping_add(e)
+            .wrapping_add(k);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = next_a;
+    }
+    [d, c, b, a]
+}
+
+fn sha256_sigma0(x: u32) -> u32 {
+    x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3)
+}
+
+fn sha256_sigma1(x: u32) -> u32 {
+    x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
+}
+
+fn sha256_round(state: &mut [u32; 8], wk: u32) {
+    let (a, b, c, d, e, f, g, h) = (
+        state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
+    );
+    let ch = (e & f) ^ (!e & g);
+    let maj = (a & b) ^ (a & c) ^ (b & c);
+    let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+    let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+    let t1 = ch
+        .wrapping_add(s1)
+        .wrapping_add(h)
+        .wrapping_add(wk);
+    let t2 = maj.wrapping_add(s0);
+    *state = [
+        t1.wrapping_add(t2),
+        a,
+        b,
+        c,
+        t1.wrapping_add(d),
+        e,
+        f,
+        g,
+    ];
+}
+
+/// TURBO_NEON_DIRECT N5: the SHA-NI forms (legacy SSE only). Gates and operand access
+/// mirror `step_aes`'s legacy arm; the arithmetic is the SDM pseudocode per form
+/// (wrapping u32, no flags, no MXCSR). SHA256RNDS2 reads the implicit XMM0 operand
+/// (WK0 = XMM0[31:0], WK1 = XMM0[63:32]), snapshotted before any write.
+fn step_sha(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, destination, source, immediate): (
+        crate::long_decode::ShaKind,
+        u8,
+        Sse3Source,
+        u8,
+    ),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use crate::long_decode::ShaKind as K;
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let lane_of = |index: u8| -> [u8; 16] {
+        state.sse.as_ref().expect("SHA state was prevalidated").xmm[usize::from(index)]
+    };
+    let dst_before = lane_of(destination);
+    let rm = match source {
+        Sse3Source::Register(index) => lane_of(index),
+        Sse3Source::Memory(operand) => {
+            match read_sse_fp_memory(state, memory, context, operand, (16, false), next_rip) {
+                Ok(raw) => raw,
+                Err(done) => return done,
+            }
+        }
+    };
+    let d = sha_dwords(dst_before);
+    let s = sha_dwords(rm);
+    let result = match kind {
+        K::Sha1Rnds4 => sha_pack(sha1_rounds4(d, s, immediate)),
+        K::Sha1Nexte => {
+            // DEST[127:96] = SRC2[127:96] + (SRC1[127:96] ROL 30); low dwords = SRC2.
+            let mut out = s;
+            out[3] = s[3].wrapping_add(d[3].rotate_left(30));
+            sha_pack(out)
+        }
+        K::Sha1Msg1 => sha_pack([s[2] ^ d[0], s[3] ^ d[1], d[0] ^ d[2], d[1] ^ d[3]]),
+        K::Sha1Msg2 => {
+            let w16 = (d[3] ^ s[2]).rotate_left(1);
+            let w17 = (d[2] ^ s[1]).rotate_left(1);
+            let w18 = (d[1] ^ s[0]).rotate_left(1);
+            let w19 = (d[0] ^ w16).rotate_left(1);
+            sha_pack([w19, w18, w17, w16])
+        }
+        K::Sha256Rnds2 => {
+            let wk = sha_dwords(lane_of(0));
+            // SRC1 (destination before) = C,D,G,H; SRC2 (source) = A,B,E,F.
+            let mut st = [s[3], s[2], d[3], d[2], s[1], s[0], d[1], d[0]];
+            sha256_round(&mut st, wk[0]);
+            sha256_round(&mut st, wk[1]);
+            sha_pack([st[5], st[4], st[1], st[0]])
+        }
+        K::Sha256Msg1 => sha_pack([
+            d[0].wrapping_add(sha256_sigma0(d[1])),
+            d[1].wrapping_add(sha256_sigma0(d[2])),
+            d[2].wrapping_add(sha256_sigma0(d[3])),
+            d[3].wrapping_add(sha256_sigma0(s[0])),
+        ]),
+        K::Sha256Msg2 => {
+            let w16 = d[0].wrapping_add(sha256_sigma1(s[2]));
+            let w17 = d[1].wrapping_add(sha256_sigma1(s[3]));
+            let w18 = d[2].wrapping_add(sha256_sigma1(w16));
+            let w19 = d[3].wrapping_add(sha256_sigma1(w17));
+            sha_pack([w16, w17, w18, w19])
+        }
+    };
+    state.sse.as_mut().expect("checked above").xmm[usize::from(destination)] = result;
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
 /// TURBO_NEON_DIRECT N3: `CVTPH2PS`/`VCVTPH2PS` and `CVTPS2PH`/`VCVTPS2PH`. Gates mirror
 /// `step_vex_fp` (VEX: OSXSAVE, then XCR0, then the legacy SSE gates; legacy: the SSE
 /// gates only). The conversions run the exact kernels in `sse_fp` per 128-bit lane;
@@ -91968,6 +92142,266 @@ mod tests {
             0x7fc0_2000
         );
         assert_eq!(sse.mxcsr, 0x1f80 | crate::sse_fp::MXCSR_IE);
+    }
+
+    #[test]
+    fn sha_forms_execute_and_compress() {
+        // TURBO_NEON_DIRECT N5: unit vectors (expected values computed independently
+        // from the SDM pseudocode) plus full SHA-1/SHA-256 compressions of "abc"
+        // through guest instructions against the FIPS 180-4 digests.
+        fn pack(words: [u32; 4]) -> [u8; 16] {
+            let mut out = [0u8; 16];
+            for (i, w) in words.iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            out
+        }
+        fn unpack(v: [u8; 16]) -> [u32; 4] {
+            std::array::from_fn(|i| u32::from_le_bytes(v[i * 4..i * 4 + 4].try_into().unwrap()))
+        }
+        fn exec(state: &mut LongModeState, code: &[u8]) {
+            let mut memory = Memory::new(code);
+            let mut flags_defined = crate::INTEGER_FLAGS;
+            state.rip = 0;
+            let outcome = step_tracked(
+                state,
+                &mut memory,
+                AccessContext::default(),
+                &mut flags_defined,
+            )
+            .unwrap();
+            assert_eq!(outcome, StepOutcome::Advanced, "code {code:02x?}");
+        }
+        fn set(state: &mut LongModeState, reg: usize, words: [u32; 4]) {
+            state.sse.as_mut().unwrap().xmm[reg] = pack(words);
+        }
+        fn get(state: &LongModeState, reg: usize) -> [u32; 4] {
+            unpack(state.sse.as_ref().unwrap().xmm[reg])
+        }
+        let d = [0x0123_4567u32, 0x89ab_cdef, 0xfedc_ba98, 0x7654_3210];
+        let s = [0x1111_1111u32, 0x2222_2222, 0x4444_4444, 0x8888_8888];
+        let fresh = |setup: &dyn Fn(&mut LongModeState)| {
+            let mut state = LongModeState {
+                sse: Some(crate::state::SseState {
+                    xmm: [[0u8; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                }),
+                ..LongModeState::default()
+            };
+            setup(&mut state);
+            state
+        };
+        // Unit vectors: dst=xmm0 holds D, xmm1 holds S (RNDS4/RNDS2 use xmm1/xmm2).
+        let mut st = fresh(&|st| {
+            set(st, 0, d);
+            set(st, 1, s);
+        });
+        exec(&mut st, &[0x0f, 0x38, 0xc9, 0xc1]); // SHA1MSG1 xmm0, xmm1
+        assert_eq!(get(&st, 0), [0x4567_0123, 0x0123_4567, 0xffff_ffff, 0xffff_ffff]);
+        let mut st = fresh(&|st| {
+            set(st, 0, d);
+            set(st, 1, s);
+        });
+        exec(&mut st, &[0x0f, 0x38, 0xca, 0xc1]); // SHA1MSG2 xmm0, xmm1
+        assert_eq!(get(&st, 0), [0xca07_539e, 0x3175_b9fd, 0xb9fd_3175, 0x6420_eca8]);
+        let mut st = fresh(&|st| {
+            set(st, 0, d);
+            set(st, 1, s);
+        });
+        exec(&mut st, &[0x0f, 0x38, 0xc8, 0xc1]); // SHA1NEXTE xmm0, xmm1
+        assert_eq!(get(&st, 0), [0x1111_1111, 0x2222_2222, 0x4444_4444, 0xa61d_950c]);
+        let mut st = fresh(&|st| {
+            set(st, 0, d);
+            set(st, 1, s);
+        });
+        exec(&mut st, &[0x0f, 0x3a, 0xcc, 0xc1, 0x00]); // SHA1RNDS4 xmm0, xmm1, 0
+        assert_eq!(get(&st, 0), [0x8dcf_4487, 0x51d3_0dbe, 0x0d6e_7576, 0x76f6_7496]);
+        let mut st = fresh(&|st| {
+            set(st, 0, d);
+            set(st, 1, s);
+        });
+        exec(&mut st, &[0x0f, 0x38, 0xcc, 0xc1]); // SHA256MSG1 xmm0, xmm1
+        assert_eq!(get(&st, 0), [0x3e81_11b3, 0x8a2b_df80, 0x217e_ee4b, 0xda98_7654]);
+        let mut st = fresh(&|st| {
+            set(st, 0, d);
+            set(st, 1, s);
+        });
+        exec(&mut st, &[0x0f, 0x38, 0xcd, 0xc1]); // SHA256MSG2 xmm0, xmm1
+        assert_eq!(get(&st, 0), [0xabdf_0122, 0xdf23_4566, 0x5f7c_b1ec, 0x407c_aeb4]);
+        let mut st = fresh(&|st| {
+            set(st, 2, d); // CDGH (destination)
+            set(st, 1, s); // ABEF (source)
+            set(st, 0, [0x428a_2f98, 0x7137_4491, 0, 0]); // WK0, WK1 in XMM0
+        });
+        exec(&mut st, &[0x0f, 0x38, 0xcb, 0xd1]); // SHA256RNDS2 xmm2, xmm1
+        assert_eq!(get(&st, 2), [0xa9f1_db41, 0x37d6_a022, 0x339d_64ed, 0xe02c_23fc]);
+        assert_eq!(get(&st, 1), s, "source register unchanged");
+        assert_eq!(get(&st, 0), [0x428a_2f98, 0x7137_4491, 0, 0]);
+        // dst=xmm0: the implicit WK operand (XMM0[31:0]/[63:32] = H/G here) is
+        // snapshotted before the destination overwrite (plan N5 directed case).
+        let mut st = fresh(&|st| {
+            set(st, 0, d); // CDGH and WK0=H, WK1=G in one register
+            set(st, 1, s);
+        });
+        exec(&mut st, &[0x0f, 0x38, 0xcb, 0xc1]); // SHA256RNDS2 xmm0, xmm1
+        assert_eq!(get(&st, 0), [0x688a_f110, 0xe196_a09d, 0xf236_7abc, 0x5bc7_b3ed]);
+        assert_eq!(get(&st, 1), s, "source register unchanged");
+
+        // Padded block for "abc".
+        let mut block = [0u8; 64];
+        block[0..3].copy_from_slice(b"abc");
+        block[3] = 0x80;
+        block[56..64].copy_from_slice(&24u64.to_be_bytes());
+        let w_be = |i: usize| u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+
+        // ---- SHA-1 compression through guest instructions ----
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = w_be(i);
+        }
+        {
+            let mut st = fresh(&|_| {});
+            // vec(base): stored [W[base+3], W[base+2], W[base+1], W[base]].
+            let vec = |base: usize, w: &[u32; 80]| [w[base + 3], w[base + 2], w[base + 1], w[base]];
+            for base in (0..64).step_by(4) {
+                // r = MSG1(A, B); the schedule's remaining lanes are test-side
+                // shuffles of already-known words (round-key setting, as in the
+                // AES directed test): r[0] ^= W[base+11] (the W[i-8] term of the
+                // group's last word) and X = rot1(C) ^ D; group = MSG2(r, X).
+                set(&mut st, 3, vec(base, &w));
+                set(&mut st, 4, vec(base + 4, &w));
+                exec(&mut st, &[0x0f, 0x38, 0xc9, 0xdc]); // SHA1MSG1 xmm3, xmm4
+                let c = vec(base + 8, &w);
+                let dv = vec(base + 12, &w);
+                let mut r = get(&st, 3);
+                r[0] ^= c[0];
+                set(&mut st, 3, r);
+                set(
+                    &mut st,
+                    6,
+                    [
+                        c[1] ^ dv[0],
+                        c[2] ^ dv[1],
+                        c[3] ^ dv[2],
+                        c[0] ^ dv[3],
+                    ],
+                );
+                exec(&mut st, &[0x0f, 0x38, 0xca, 0xde]); // SHA1MSG2 xmm3, xmm6
+                let g = get(&st, 3);
+                w[base + 16] = g[3];
+                w[base + 17] = g[2];
+                w[base + 18] = g[1];
+                w[base + 19] = g[0];
+            }
+        }
+        let h_init = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
+        let mut st = fresh(&|st| {
+            set(st, 0, [h_init[3], h_init[2], h_init[1], h_init[0]]);
+        });
+        let mut a_prev = 0u32;
+        for g in 0..20 {
+            let a_start = get(&st, 0)[3];
+            if g == 0 {
+                set(&mut st, 1, [w[3], w[2], w[1], w[0].wrapping_add(h_init[4])]);
+            } else {
+                set(&mut st, 1, [0, 0, 0, a_prev]);
+                set(&mut st, 2, [w[4 * g + 3], w[4 * g + 2], w[4 * g + 1], w[4 * g]]);
+                exec(&mut st, &[0x0f, 0x38, 0xc8, 0xca]); // SHA1NEXTE xmm1, xmm2
+            }
+            let imm = [0u8, 1, 2, 3][(g / 5) as usize];
+            exec(&mut st, &[0x0f, 0x3a, 0xcc, 0xc1, imm]); // SHA1RNDS4 xmm0, xmm1, imm
+            a_prev = a_start;
+        }
+        let abcd = get(&st, 0);
+        let e_final = a_prev.rotate_left(30);
+        let digest: [u32; 5] = [
+            h_init[0].wrapping_add(abcd[3]),
+            h_init[1].wrapping_add(abcd[2]),
+            h_init[2].wrapping_add(abcd[1]),
+            h_init[3].wrapping_add(abcd[0]),
+            h_init[4].wrapping_add(e_final),
+        ];
+        assert_eq!(
+            digest,
+            [0xa999_3e36, 0x4706_816a, 0xba3e_2571, 0x7850_c26c, 0x9cd0_d89d],
+            "SHA1(abc)"
+        );
+
+        // ---- SHA-256 compression through guest instructions ----
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut w2 = [0u32; 64];
+        for i in 0..16 {
+            w2[i] = w_be(i);
+        }
+        {
+            let mut st = fresh(&|_| {});
+            let vec = |base: usize, w2: &[u32; 64]| {
+                [w2[base], w2[base + 1], w2[base + 2], w2[base + 3]]
+            };
+            for i in (16..64).step_by(4) {
+                set(&mut st, 3, vec(i - 16, &w2));
+                set(&mut st, 4, [w2[i - 12], 0, 0, 0]);
+                exec(&mut st, &[0x0f, 0x38, 0xcc, 0xdc]); // SHA256MSG1 xmm3, xmm4
+                // The W[i-7] addition is host-side glue for brevity; the MSG1/MSG2
+                // steps around it are guest instructions.
+                let partial = get(&st, 3);
+                let add = vec(i - 7, &w2);
+                set(
+                    &mut st,
+                    3,
+                    std::array::from_fn(|j| partial[j].wrapping_add(add[j])),
+                );
+                set(&mut st, 6, vec(i - 4, &w2));
+                exec(&mut st, &[0x0f, 0x38, 0xcd, 0xde]); // SHA256MSG2 xmm3, xmm6
+                w2[i..i + 4].copy_from_slice(&get(&st, 3));
+            }
+        }
+        let mut h = [
+            0x6a09_e667u32, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c,
+            0x1f83_d9ab, 0x5be0_cd19,
+        ];
+        let mut vars = h;
+        let mut st = fresh(&|_| {});
+        for i in (0..64).step_by(2) {
+            set(&mut st, 1, [vars[5], vars[4], vars[1], vars[0]]); // ABEF
+            set(&mut st, 2, [vars[7], vars[6], vars[3], vars[2]]); // CDGH
+            set(
+                &mut st,
+                0,
+                [
+                    w2[i].wrapping_add(K[i]),
+                    w2[i + 1].wrapping_add(K[i + 1]),
+                    0,
+                    0,
+                ],
+            );
+            exec(&mut st, &[0x0f, 0x38, 0xcb, 0xd1]); // SHA256RNDS2 xmm2, xmm1
+            let r = get(&st, 2); // [F2, E2, B2, A2]
+            vars = [r[3], r[2], vars[0], vars[1], r[1], r[0], vars[4], vars[5]];
+        }
+        for i in 0..8 {
+            h[i] = h[i].wrapping_add(vars[i]);
+        }
+        assert_eq!(
+            h,
+            [
+                0xba78_16bf, 0x8f01_cfea, 0x4141_40de, 0x5dae_2223, 0xb003_61a3, 0x9617_7a9c,
+                0xb410_ff61, 0xf200_15ad
+            ],
+            "SHA256(abc)"
+        );
     }
 
     #[test]

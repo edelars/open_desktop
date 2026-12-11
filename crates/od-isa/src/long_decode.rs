@@ -1465,6 +1465,19 @@ pub enum FmaForm {
     Form231,
 }
 
+/// TURBO_NEON_DIRECT N5: the SHA-NI instructions (legacy encodings, no mandatory
+/// prefix): `0F3A CC` SHA1RNDS4 (imm8[1:0] function), `0F38 C8-CD` the rest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShaKind {
+    Sha1Rnds4,
+    Sha1Nexte,
+    Sha1Msg1,
+    Sha1Msg2,
+    Sha256Rnds2,
+    Sha256Msg1,
+    Sha256Msg2,
+}
+
 /// TURBO_NEON_DIRECT N4: the AES-round operation (legacy AESENC-family and VAES).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AesKind {
@@ -3541,6 +3554,17 @@ pub enum Operation {
         to_half: bool,
         wide: bool,
         vex: bool,
+        destination: u8,
+        source: Sse3Source,
+        immediate: u8,
+    },
+    /// TURBO_NEON_DIRECT N5: a SHA-NI form (legacy SSE only, no VEX encoding):
+    /// `destination` is ModRM.reg (both source and destination except where the
+    /// pseudocode reads it as SRC1), `source` the r/m operand, `immediate` the
+    /// SHA1RNDS4 function selector (0..3), else 0. SHA256RNDS2 also reads the
+    /// implicit XMM0 operand in `step_sha`.
+    Sha {
+        kind: ShaKind,
         destination: u8,
         source: Sse3Source,
         immediate: u8,
@@ -16308,6 +16332,71 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 },
             }));
         }
+        // TURBO_NEON_DIRECT N5: the SHA-NI forms beside the SSE4.1 table (no `66`
+        // prefix: `0F3A CC` SHA1RNDS4 with imm8, `0F38 C8-CD` the rest).
+        let sha_kind = match (opcode.map, opcode.byte) {
+            (OpcodeMap::Escape0f3a, 0xcc) => Some(ShaKind::Sha1Rnds4),
+            (OpcodeMap::Escape0f38, 0xc8) => Some(ShaKind::Sha1Nexte),
+            (OpcodeMap::Escape0f38, 0xc9) => Some(ShaKind::Sha1Msg1),
+            (OpcodeMap::Escape0f38, 0xca) => Some(ShaKind::Sha1Msg2),
+            (OpcodeMap::Escape0f38, 0xcb) => Some(ShaKind::Sha256Rnds2),
+            (OpcodeMap::Escape0f38, 0xcc) => Some(ShaKind::Sha256Msg1),
+            (OpcodeMap::Escape0f38, 0xcd) => Some(ShaKind::Sha256Msg2),
+            _ => None,
+        };
+        if let Some(kind) = sha_kind {
+            if prefixes.operand_override
+                || prefixes.group1.is_some()
+                || matches!(prefixes.segment, Some(0x64 | 0x65))
+            {
+                return Ok(None);
+            }
+            let modrm = self.byte()?;
+            if locked {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            let src = if modrm >> 6 == 3 {
+                Sse3Source::Register((modrm & 7) | ((rex & 1) << 3))
+            } else {
+                let Operand::Memory(memory) = self.rm_operand(modrm, prefixes, OperandSize::Qword)?
+                else {
+                    return Ok(None);
+                };
+                Sse3Source::Memory(memory)
+            };
+            let immediate = if kind == ShaKind::Sha1Rnds4 {
+                self.byte()?
+            } else {
+                0
+            };
+            if immediate > 3 {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            return Ok(Some(Instruction {
+                vex: None,
+                length: self.length,
+                opcode,
+                prefixes,
+                operand_size: OperandSize::Qword,
+                address_size: if prefixes.address_override {
+                    OperandSize::Dword
+                } else {
+                    OperandSize::Qword
+                },
+                operation: Operation::Sha {
+                    kind,
+                    destination: ((modrm >> 3) & 7) | ((rex & 4) << 1),
+                    source: src,
+                    immediate,
+                },
+            }));
+        }
         // TURBO_NEON_DIRECT N4: the legacy AES forms beside the SSE4.1 table
         // (`66 0F38 DB-DF`, `66 0F3A DF` with imm8 for KEYGENASSIST).
         let aes_kind = match (opcode.map, opcode.byte) {
@@ -18662,7 +18751,7 @@ impl Operation {
                     visit(memory);
                 }
             }
-            Self::Aes { source, .. } | Self::Vpdpbusd { source, .. } | Self::F16c { source, .. } => {
+            Self::Aes { source, .. } | Self::Vpdpbusd { source, .. } | Self::F16c { source, .. } | Self::Sha { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
                     visit(memory);
                 }
@@ -19796,6 +19885,10 @@ pub(crate) fn decode_general(
         (OpcodeMap::Escape0f3a, 0x44) => fetch.decode_sse41(),
         // TURBO_NEON_DIRECT N3: the legacy F16C conversions, beside the SSE4.1 table.
         (OpcodeMap::Escape0f38, 0x13) | (OpcodeMap::Escape0f3a, 0x1d) => fetch.decode_sse41(),
+        // TURBO_NEON_DIRECT N5: the SHA-NI forms, beside the SSE4.1 table.
+        (OpcodeMap::Escape0f38, 0xc8..=0xcd) | (OpcodeMap::Escape0f3a, 0xcc) => {
+            fetch.decode_sse41()
+        }
         // TURBO_NEON_DIRECT N4: the legacy AES forms, decoded beside the SSE4.1 table.
         (OpcodeMap::Escape0f38, 0xdb..=0xdf) | (OpcodeMap::Escape0f3a, 0xdf) => {
             fetch.decode_sse41()
@@ -34875,6 +34968,41 @@ mod tests {
         assert!(matches!(
             Memory::new(&[0xc4, 0xe2, 0xf9, 0x13, 0xc1]).decode_general(),
             Err(DecodeError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn sha_decodes_assembler_bytes() {
+        // TURBO_NEON_DIRECT N5, assembler-verified bytes (dst=xmm0, src=xmm1/[rax]).
+        for (bytes, kind) in [
+            (&[0x0f, 0x3a, 0xcc, 0xc1, 0x02][..], ShaKind::Sha1Rnds4),
+            (&[0x0f, 0x38, 0xc8, 0xc1][..], ShaKind::Sha1Nexte),
+            (&[0x0f, 0x38, 0xc9, 0xc1][..], ShaKind::Sha1Msg1),
+            (&[0x0f, 0x38, 0xca, 0xc1][..], ShaKind::Sha1Msg2),
+            (&[0x0f, 0x38, 0xcb, 0xc1][..], ShaKind::Sha256Rnds2),
+            (&[0x0f, 0x38, 0xcc, 0xc1][..], ShaKind::Sha256Msg1),
+            (&[0x0f, 0x38, 0xcd, 0xc1][..], ShaKind::Sha256Msg2),
+        ] {
+            let decoded = Memory::new(bytes).decode_general().expect("SHA decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::Sha { kind: k, destination: 0, source: Sse3Source::Register(1), .. }
+                    if k == kind
+            ));
+        }
+        let decoded = Memory::new(&[0x0f, 0x38, 0xcb, 0x00]).decode_general().unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::Sha { source: Sse3Source::Memory(_), .. }
+        ));
+        // The 66 prefix is not a SHA spelling; imm8 > 3 Selector is invalid.
+        assert!(matches!(
+            Memory::new(&[0x66, 0x0f, 0x38, 0xcb, 0xc1]).decode_general(),
+            Err(DecodeError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            Memory::new(&[0x0f, 0x3a, 0xcc, 0xc1, 0x04]).decode_general(),
+            Err(DecodeError::Invalid { .. })
         ));
     }
 

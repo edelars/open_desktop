@@ -284,9 +284,13 @@ fn the_static_rule_admits_the_pinned_set_of_every_generated_decode() {
     // 66-prefixed word forms of `F3 0F BC/BD` across the generated addressing/prefix corpus)
     // and none admitted (`fast_handler` gives `BitScan` no class); the admitted set and its
     // hash are unchanged.
+    // TURBO_NEON_DIRECT N5 (2026-12-11): 20 more decodes (the SHA-NI forms
+    // `0F38 C8-CD` and `0F3A CC` across the generated corpus) and none admitted
+    // (`fast_handler` gives `Sha` no class); the admitted set and its hash are
+    // unchanged.
     assert_eq!(
         (decodes, straight, transfers, admitted.len()),
-        (153_932, 32_208, 978, 33_186)
+        (153_952, 32_208, 978, 33_186)
     );
     assert_eq!(hash, 0x2f46_080a_9189_62f2, "the admitted set changed");
 }

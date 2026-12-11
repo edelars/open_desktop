@@ -782,6 +782,24 @@ pub fn dup8h(rd: u32, rn: u32) -> u32 {
     0x4E02_0C00 | (rn << 5) | rd
 }
 
+/// TURBO_NEON_DIRECT N5: the three-register crypto forms `OP Vd.4S, Vn.4S, Vm.4S`
+/// (`opcode` in bits 14:12: SHA1C 0, SHA1P 1, SHA1M 2, SHA1SU0 3, SHA256H 4,
+/// SHA256H2 5, SHA256SU1 6; semantics verified on hardware).
+pub fn sha3reg(opcode: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    debug_assert!(opcode < 8);
+    0x5E00_0000 | (rm << 16) | (opcode << 12) | (rn << 5) | rd
+}
+
+/// TURBO_NEON_DIRECT N5: `SHA1SU1 Vd.4S, Vn.4S` (two-register schedule update).
+pub fn sha1su1(rd: u32, rn: u32) -> u32 {
+    0x5E28_1800 | (rn << 5) | rd
+}
+
+/// TURBO_NEON_DIRECT N5: `SHA256SU0 Vd.4S, Vn.4S`.
+pub fn sha256su0(rd: u32, rn: u32) -> u32 {
+    0x5E28_2800 | (rn << 5) | rd
+}
+
 /// `FNEG Vd.4S, Vn.4S`.
 pub fn fneg4s(rd: u32, rn: u32) -> u32 {
     0x6EA0_F800 | (rn << 5) | rd
@@ -1182,6 +1200,13 @@ pub fn frint_d(mode: u32, rd: u32, rn: u32) -> u32 {
 pub fn dup_s(rd: u32, rn: u32, index: u32) -> u32 {
     debug_assert!(index < 4);
     0x5E04_0400 | (index << 19) | (rn << 5) | rd
+}
+
+/// TURBO_NEON_DIRECT N5: `DUP Vd.4S, Vn.S[index]`: broadcast one element of a
+/// vector register to all lanes (the vector form of [`dup_s`]).
+pub fn dup_elem4s(rd: u32, rn: u32, index: u32) -> u32 {
+    debug_assert!(index < 4);
+    0x4E04_0400 | (index << 19) | (rn << 5) | rd
 }
 
 /// `DUP Dd, Vn.D[index]`: the element into the low scalar (the rest cleared).
@@ -1773,6 +1798,15 @@ mod tests {
             (uaddlp4s(0, 1), 0x6e602820, "uaddlp v0.4s, v1.8h"),
             (movi16b(2, 0x80), 0x4f04e402, "movi v2.16b, #128"),
             (cmhi8h(0, 1, 2), 0x6e623420, "cmhi v0.8h, v1.8h, v2.8h"),
+            (sha3reg(0, 0, 1, 2), 0x5e020020, "sha1c v0.4s, v1.4s, v2.4s"),
+            (sha3reg(1, 0, 1, 2), 0x5e021020, "sha1p v0.4s, v1.4s, v2.4s"),
+            (sha3reg(2, 0, 1, 2), 0x5e022020, "sha1m v0.4s, v1.4s, v2.4s"),
+            (sha3reg(3, 0, 1, 2), 0x5e023020, "sha1su0 v0.4s, v1.4s, v2.4s"),
+            (sha3reg(4, 0, 1, 2), 0x5e024020, "sha256h v0.4s, v1.4s, v2.4s"),
+            (sha3reg(5, 0, 1, 2), 0x5e025020, "sha256h2 v0.4s, v1.4s, v2.4s"),
+            (sha3reg(6, 0, 1, 2), 0x5e026020, "sha256su1 v0.4s, v1.4s, v2.4s"),
+            (sha1su1(0, 1), 0x5e281820, "sha1su1 v0.4s, v1.4s"),
+            (sha256su0(0, 1), 0x5e282820, "sha256su0 v0.4s, v1.4s"),
             (dup8h(2, 9), 0x4e020d22, "dup v2.8h, w9"),
             (pmull1q(0, 1, 2), 0x0ee2e020, "pmull v0.1q, v1.1d, v2.1d"),
             (aese(0, 1), 0x4e284820, "aese v0.16b, v1.16b"),
@@ -4315,6 +4349,7 @@ mod tests {
                     frint_s(1, 0, 1),
                     frint_d(3, 0, 1),
                     dup_s(0, 1, 2),
+                    dup_elem4s(0, 1, 2),
                     dup_d(0, 1, 1),
                     ins_s(0, 1, 3),
                     ins_d(0, 1, 1),
@@ -4433,6 +4468,7 @@ mod tests {
                 (0x1e24_c020, "frintp s0, s1"),
                 (0x1e65_c020, "frintz d0, d1"),
                 (0x5e14_0420, "dup s0, v1.s[2]"),
+                (0x4e14_0420, "dup v0.4s, v1.s[2]"),
                 (0x5e18_0420, "dup d0, v1.d[1]"),
                 (0x6e1c_0420, "ins v0.s[3], v1.s[0]"),
                 (0x6e18_0420, "ins v0.d[1], v1.d[0]"),
