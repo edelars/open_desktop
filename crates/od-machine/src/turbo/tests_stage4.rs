@@ -269,6 +269,173 @@ fn bmi_forms_match_the_general_step() {
     check_templates(&["bmi_slow"], 8);
 }
 
+/// TURBO_NEON_DIRECT N2: the seed-0x10003 lane pattern (denormal multiplicands; lane 0
+/// sums to an inexact denormal, so the host UFC bails the whole form to the general step
+/// by the FpArith policy — states still compare equal).
+#[test]
+fn fma_denormal_lanes_bail_like_the_general_step() {
+    let dst = [
+        0xf1, 0, 0, 0, 0, 0, 0, 0, 0xff, 0x7f, 0, 0, 0, 0, 0, 0,
+    ];
+    let src1 = [
+        0x80, 0, 0, 0, 0, 0, 0, 0, 0x35, 0x48, 0x99, 0x31, 0x5c, 0xd4, 0xd3, 0x8d,
+    ];
+    // vfmadd132ps xmm7, xmm1, xmm1 (src1 == rm): a=xmm7, b=c=xmm1.
+    let code: &[u8] = &[0xc4, 0xe2, 0x71, 0x98, 0xf9, 0xf4];
+    let placed = code.to_vec();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[7] = dst;
+        fp.sse.xmm[1] = src1;
+    };
+    let out = Case::new("fma denormal lanes", 1, &prepare)
+        .program(code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 1);
+    assert_eq!(out.stats.retired, 0, "inexact denormal lane bails: {:?}", out.stats);
+}
+
+/// TURBO_NEON_DIRECT N2: directed FMA3 cases (denormal products, every rounding mode):
+/// the fused result and MXCSR of both paths must agree bit for bit.
+#[test]
+fn fma_directed_cases_match_the_general_step() {
+    fn words32(words: [u32; 4]) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+    for rc in 0..4u32 {
+        for (name, dst, src1, rm, in_code) in [
+            (
+                "finite packed",
+                words32([0x4000_0000, 0x4040_0000, 0x4080_0000, 0x40a0_0000]),
+                words32([0x40e0_0000, 0x4100_0000, 0x4110_0000, 0x4120_0000]),
+                words32([0x4130_0000, 0x4140_0000, 0x4150_0000, 0x4160_0000]),
+                true,
+            ),
+            (
+                "denormal product",
+                words32([0x0080_0000, 0x3f80_0001, 0x4000_0000, 0x0080_0001]),
+                words32([0x0000_0001, 0, 0x8000_0000, 0x3f80_0000]),
+                words32([0x0080_0000, 0x4000_0000, 0x3f00_0000, 0x4000_0000]),
+                // Lane 0 underflows to a denormal: the host UFC bail leaves it to the
+                // general step (the FpArith policy), so nothing retires in the template.
+                false,
+            ),
+            (
+                "tiny cancellation",
+                words32([0x3f80_0800, 0x4b00_0000, 0x0080_0000, 0x3f80_0000]),
+                words32([0xbf80_0000, 0xcb00_0000, 0x0000_0001, 0x3f80_0000]),
+                words32([0x3f80_0800, 0x3f80_0000, 0x4000_0000, 0x4000_0000]),
+                true,
+            ),
+        ] {
+            let code: &[u8] = &[0xc4, 0xe2, 0x71, 0x98, 0xc2, 0xf4];
+            let placed = code.to_vec();
+            let prepare = move |machine: &mut Machine| {
+                machine.code(CODE, &placed);
+                machine.sse(29);
+                let fp = machine.fp.as_mut().unwrap();
+                fp.sse.mxcsr = 0x1f80 | (rc << 13);
+                fp.sse.xmm[0] = dst;
+                fp.sse.xmm[1] = src1;
+                fp.sse.xmm[2] = rm;
+            };
+            let out = Case::new(format!("fma {name} rc={rc}"), 1, &prepare)
+                .program(code)
+                .budget(1)
+                .calls(1)
+                .fresh()
+                .check();
+            assert_eq!(out.retired, 1, "{name} rc={rc}");
+            assert_eq!(
+                out.stats.retired,
+                u64::from(in_code),
+                "{name} rc={rc}: {:?}",
+                out.stats
+            );
+        }
+    }
+}
+
+/// TURBO_NEON_DIRECT N2: the fma63 shape (Fnmsub PD-256 memory) with denormal lanes whose
+/// exact result is a denormal rounding — the host UFC/IXC must bail to the general step.
+#[test]
+fn fma256_denormal_memory_case_bails_like_the_general_step() {
+    let words64 = |words: [u64; 4]| {
+        let mut bytes = [0u8; 32];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[8 * lane..8 * lane + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let dst = words64([
+        0x0000_0000_0000_00e1,
+        0x0000_0000_0000_7fff,
+        0,
+        0,
+    ]);
+    let src1 = words64([
+        0x0000_0000_0000_00db,
+        0x0000_0000_0000_0092,
+        0,
+        0,
+    ]);
+    let rm = words64([
+        0xe8b2_ef0f_2429_46ec,
+        0x3303_9c7c_30f0_9478,
+        0x51ae_2495_845a_8827,
+        0x307b_1e92_f9d2_660a,
+    ]);
+    // vfnmsub132pd ymm1, ymm14, [rbx-3744]
+    let code: &[u8] = &[0xc4, 0xe2, 0x8d, 0x9e, 0x8b, 0x60, 0xf1, 0xff, 0xff, 0xf4];
+    let placed = code.to_vec();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.code(DATA_PTR, &rm);
+        machine.code(DATA_PTR + 32, &[0; 32]);
+        machine.sse(29);
+        machine.state.gpr[Register::Rbx as usize] = DATA_PTR + 3744;
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[1][..16].copy_from_slice(&dst[..16]);
+        fp.sse.xmm[14][..16].copy_from_slice(&src1[..16]);
+    };
+    let out = Case::new("fma256 denormal memory", 1, &prepare)
+        .program(code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 1);
+    assert_eq!(out.stats.retired, 0, "denormal inexact lane must bail: {:?}", out.stats);
+}
+
+/// TURBO_NEON_DIRECT N2: FMA3 in generated code against the general step (the harness
+/// randomizes MXCSR within the admitted mask most of the time; NaN lanes bail to the
+/// general step in both engines by construction).
+#[test]
+fn fma_forms_match_the_general_step() {
+    // A product of two random bit patterns overflows or underflows a lane on most seeds,
+    // so these variants (deterministic seeds) never commit on random data — their lanes
+    // still compare through the general step, and the directed cases pin the committing
+    // paths. (Precedent: the SQRT-memory slow variants of `sse_fp2`.)
+    let slow = [
+        "fma 60", "fma 65", "fma 70", "fma 71", "fma 96", "fma 99", "fma 141", "fma 145",
+        "fma 153", "fma 154", "fma 157", "fma 166",
+    ];
+    check_templates_except(&["fma"], 8, &slow);
+    check_templates_at_order(&["fma"], 8, &slow, false, crate::turbo::MemoryOrder::Tso);
+}
+
 // ---- shifts -----------------------------------------------------------------------------------
 
 /// The shifts of `shift_any`: memory forms of every kind, width and count (by CL with counts 0,

@@ -2662,13 +2662,30 @@ impl Asm {
     }
 
     /// TURBO_NEON_DIRECT N1: a three-byte VEX form with explicit map (2 or 3), pp code and
-    /// W bit (BMI GPR forms; `enc_vex38` is map 2/W=0 only).
+    /// W bit, L=0 (BMI GPR forms; `enc_vex38` is map 2/W=0 only).
     #[allow(clippy::too_many_arguments)]
     fn enc_vex3w(
         &mut self,
         map: u8,
         pp: u8,
         w: bool,
+        opcode: u8,
+        reg: u8,
+        src1: u8,
+        rm: Rm,
+        imm: &[u8],
+    ) {
+        self.enc_vex3wl(map, pp, w, false, opcode, reg, src1, rm, imm);
+    }
+
+    /// TURBO_NEON_DIRECT N2: `enc_vex3w` with an explicit VEX.L bit.
+    #[allow(clippy::too_many_arguments)]
+    fn enc_vex3wl(
+        &mut self,
+        map: u8,
+        pp: u8,
+        w: bool,
+        l256: bool,
         opcode: u8,
         reg: u8,
         src1: u8,
@@ -2686,7 +2703,7 @@ impl Asm {
         let mut out = vec![
             0xc4,
             re | xe | be | map,
-            (u8::from(w) << 7) | ((!src1 & 0xf) << 3) | pp,
+            (u8::from(w) << 7) | ((!src1 & 0xf) << 3) | (u8::from(l256) << 2) | pp,
             opcode,
         ];
         let reg3 = (reg & 7) << 3;
@@ -5395,6 +5412,45 @@ fn bmi_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// TURBO_NEON_DIRECT N2: FMA3 forms over the full grid: kind = v % 4, form = (v / 4) % 3,
+/// shape = (v / 12) % 4 (PS/PD/SS/SD), L bit = (v / 48) % 2 (packed only), memory = (v / 96) % 2
+/// (scalar memory via `mem`, packed-128 via `mem(16)`, packed-256 via aligned `mem128`).
+fn fma(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let base: u8 = match (v % 4, (v / 4) % 3) {
+        (0, 0) => 0x98,
+        (0, 1) => 0xa8,
+        (0, _) => 0xb8,
+        (1, 0) => 0x9a,
+        (1, 1) => 0xaa,
+        (1, _) => 0xba,
+        (2, 0) => 0x9c,
+        (2, 1) => 0xac,
+        (2, _) => 0xbc,
+        (_, 0) => 0x9e,
+        (_, 1) => 0xae,
+        _ => 0xbe,
+    };
+    let shape = (v / 12) % 4;
+    let scalar = shape >= 2;
+    let w = shape % 2 == 1;
+    let opcode = base + u8::from(scalar);
+    let l256 = !scalar && (v / 48) % 2 == 1;
+    let dst = rng.below(16) as u8;
+    let src1 = rng.below(16) as u8;
+    let src = if (v / 96) % 2 == 1 {
+        if scalar {
+            mem(rng, if w { 8 } else { 4 })
+        } else if l256 {
+            mem128(rng, true)
+        } else {
+            mem(rng, 16)
+        }
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    asm.enc_vex3wl(2, 1, w, l256, opcode, dst, src1, src, &[]);
+}
+
 /// S7-32 J1a: MOVNTDQA xmm, m128 (an aligned operand).
 fn movntdqa(asm: &mut Asm, rng: &mut Rng, _: u64) {
     let xmm = rng.below(16) as u8;
@@ -6935,6 +6991,14 @@ const TEMPLATES: &[Template] = &[
         variants: 8,
         jit: no,
         emit: bmi_slow,
+    },
+    // TURBO_NEON_DIRECT N2: FMA3 (kind/form/shape/L/mem grid: 144 semantic combinations
+    // in 192 numbered variants — the scalar ones repeat across the irrelevant L bit).
+    Template {
+        name: "fma",
+        variants: 192,
+        jit: yes,
+        emit: fma,
     },
     Template {
         name: "movntdqa",

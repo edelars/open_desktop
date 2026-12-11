@@ -29,7 +29,7 @@ use crate::binary_float::{
     Binary32, Binary64, BinaryClass, BinaryComparisonMode, BinaryComparisonRelation,
     RationalRoundingMode,
 };
-use crate::long_decode::{SseFpArithKind, SseFpMiscKind, SseFpShape};
+use crate::long_decode::{FmaForm, FmaKind, SseFpArithKind, SseFpMiscKind, SseFpShape};
 
 /// MXCSR flag bits 0..5 (sticky): invalid, denormal operand, divide-by-zero, overflow, underflow, inexact.
 pub(crate) const MXCSR_IE: u32 = 1 << 0;
@@ -693,6 +693,147 @@ pub(crate) fn arith(
             arith_lane64(kind, lhs, rhs, mxcsr)
         } else {
             arith_lane32(kind, lhs as u32, rhs as u32, mxcsr)
+        });
+    }
+    commit(lanes, width, shape.is_double(), destination, mxcsr)
+}
+
+/// TURBO_NEON_DIRECT N2: one fused lane (`±(a*b) ± c`) to a [`Lane`], mirroring the slow
+/// arithmetic lane: DAZ zeroes subnormal operands first, the denormal-operand flag is
+/// suppressed by any NaN operand or an invalid operation (Vol. 1 §4.9.2 priorities).
+fn fma_lane32(kind: FmaKind, a: u32, b: u32, c: u32, mxcsr: u32) -> Lane {
+    let mode = rounding_mode(mxcsr);
+    let source = |bits: u32| {
+        if mxcsr & MXCSR_DAZ != 0 && Binary32::from_bits(bits).class() == BinaryClass::Subnormal {
+            bits & (1 << 31)
+        } else {
+            bits
+        }
+    };
+    let (a, b, c) = (source(a), source(b), source(c));
+    let (fa, fb, fc) = (
+        Binary32::from_bits(a),
+        Binary32::from_bits(b),
+        Binary32::from_bits(c),
+    );
+    let (neg_product, neg_addend) = match kind {
+        FmaKind::Fmadd => (false, false),
+        FmaKind::Fmsub => (false, true),
+        FmaKind::Fnmadd => (true, false),
+        FmaKind::Fnmsub => (true, true),
+    };
+    let result = Binary32::fma_raw_result(fa, fb, fc, mode, neg_product, neg_addend);
+    let nan = |value: Binary32| {
+        matches!(
+            value.class(),
+            BinaryClass::QuietNaN | BinaryClass::SignalingNaN
+        )
+    };
+    let denormal = !nan(fa)
+        && !nan(fb)
+        && !nan(fc)
+        && !result.invalid_operation()
+        && [fa, fb, fc]
+            .iter()
+            .any(|value| value.class() == BinaryClass::Subnormal);
+    Lane {
+        bits: u64::from(result.value().to_bits()),
+        pre: if result.invalid_operation() { MXCSR_IE } else { 0 }
+            | if denormal { MXCSR_DE } else { 0 },
+        overflow: result.overflow(),
+        inexact: result.inexact(),
+        unbounded_inexact: result.unbounded_inexact(),
+        tiny: result.tiny_after_precision_rounding(),
+    }
+}
+
+/// TURBO_NEON_DIRECT N2: the binary64 twin of [`fma_lane32`].
+fn fma_lane64(kind: FmaKind, a: u64, b: u64, c: u64, mxcsr: u32) -> Lane {
+    let mode = rounding_mode(mxcsr);
+    let source = |bits: u64| {
+        if mxcsr & MXCSR_DAZ != 0 && Binary64::from_bits(bits).class() == BinaryClass::Subnormal {
+            bits & (1 << 63)
+        } else {
+            bits
+        }
+    };
+    let (a, b, c) = (source(a), source(b), source(c));
+    let (fa, fb, fc) = (
+        Binary64::from_bits(a),
+        Binary64::from_bits(b),
+        Binary64::from_bits(c),
+    );
+    let (neg_product, neg_addend) = match kind {
+        FmaKind::Fmadd => (false, false),
+        FmaKind::Fmsub => (false, true),
+        FmaKind::Fnmadd => (true, false),
+        FmaKind::Fnmsub => (true, true),
+    };
+    let result = Binary64::fma_raw_result(fa, fb, fc, mode, neg_product, neg_addend);
+    let nan = |value: Binary64| {
+        matches!(
+            value.class(),
+            BinaryClass::QuietNaN | BinaryClass::SignalingNaN
+        )
+    };
+    let denormal = !nan(fa)
+        && !nan(fb)
+        && !nan(fc)
+        && !result.invalid_operation()
+        && [fa, fb, fc]
+            .iter()
+            .any(|value| value.class() == BinaryClass::Subnormal);
+    Lane {
+        bits: result.value().to_bits(),
+        pre: if result.invalid_operation() { MXCSR_IE } else { 0 }
+            | if denormal { MXCSR_DE } else { 0 },
+        overflow: result.overflow(),
+        inexact: result.inexact(),
+        unbounded_inexact: result.unbounded_inexact(),
+        tiny: result.tiny_after_precision_rounding(),
+    }
+}
+
+/// TURBO_NEON_DIRECT N2: one 128-bit lane of an FMA3 form (`destination` is ModRM.reg,
+/// `src1` is VEX.vvvv, `source` is the r/m operand), with the same MXCSR policy as
+/// [`arith`]. For a scalar shape only element 0 is computed.
+pub(crate) fn fma(
+    kind: FmaKind,
+    form: FmaForm,
+    shape: SseFpShape,
+    destination: [u8; 16],
+    src1: [u8; 16],
+    source: [u8; 16],
+    mxcsr: u32,
+) -> FpOutcome {
+    debug_assert_eq!(mxcsr & MXCSR_RESERVED, 0);
+    let (width, count) = match shape {
+        SseFpShape::Packed32 => (4, 4),
+        SseFpShape::Packed64 => (8, 2),
+        SseFpShape::Scalar32 => (4, 1),
+        SseFpShape::Scalar64 => (8, 1),
+    };
+    let element = |vector: &[u8; 16], index: usize| {
+        let mut raw = [0u8; 8];
+        raw[..width].copy_from_slice(&vector[index * width..(index + 1) * width]);
+        u64::from_le_bytes(raw)
+    };
+    let mut lanes = [None; 4];
+    for (index, slot) in lanes.iter_mut().enumerate().take(count) {
+        let (dst, s1, src) = (
+            element(&destination, index),
+            element(&src1, index),
+            element(&source, index),
+        );
+        let (a, b, c) = match form {
+            FmaForm::Form132 => (dst, src, s1),
+            FmaForm::Form213 => (s1, dst, src),
+            FmaForm::Form231 => (s1, src, dst),
+        };
+        *slot = Some(if shape.is_double() {
+            fma_lane64(kind, a, b, c, mxcsr)
+        } else {
+            fma_lane32(kind, a as u32, b as u32, c as u32, mxcsr)
         });
     }
     commit(lanes, width, shape.is_double(), destination, mxcsr)

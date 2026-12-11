@@ -1440,6 +1440,31 @@ pub enum BmiKind {
     Pext,
 }
 
+/// TURBO_NEON_DIRECT N2: the FMA3 operation selected by the 0F38 opcode group
+/// (assembler-verified encodings: FMADD 98/99·A8/A9·B8/B9, FMSUB 9A/9B·AA/AB·BA/BB,
+/// FNMADD 9C/9D·AC/AD·BC/BD, FNMSUB 9E/9F·AE/AF·BE/BF for 132/213/231; even opcode =
+/// packed, odd = scalar, VEX.W selects double).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FmaKind {
+    Fmadd,
+    Fmsub,
+    Fnmadd,
+    Fnmsub,
+}
+
+/// Which FMA3 operand the ModRM.reg destination plays: 132 (first multiplicand),
+/// 213 (second multiplicand) or 231 (addend). The other two roles are VEX.vvvv and
+/// the r/m operand in encoding order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FmaForm {
+    /// `dst = dst * src2 + src1`
+    Form132,
+    /// `dst = src1 * dst + src2`
+    Form213,
+    /// `dst = src1 * src2 + dst`
+    Form231,
+}
+
 /// TURBO_AVX A4b: the cross-lane VEX forms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VexCrossKind {
@@ -3733,6 +3758,17 @@ pub enum Operation {
         aux: Option<RegisterView>,
         src: Operand,
         immediate: u8,
+    },
+    /// TURBO_NEON_DIRECT N2: a VEX FMA3 form. `destination` is ModRM.reg, `src1` is
+    /// VEX.vvvv, `source` is the r/m operand; `form` assigns the roles (see [`FmaForm`]).
+    Fma {
+        kind: FmaKind,
+        form: FmaForm,
+        shape: SseFpShape,
+        bits: u32,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
     },
     /// S2-54 slice C: x87 `FISTTP m16int/m32int/m64int` (`DF /1`, `DB /1`, `DD /1`): store ST(0) as a
     /// signed integer with truncation and pop. `memory.size` is Word, Dword or Qword. Decoded only
@@ -14572,6 +14608,43 @@ impl<M: GuestMemory> Fetch<'_, M> {
         // arith/misc/logic/move tables below are map-1 forms and simply won't match
         // their opcodes there (the cross table is consulted first when it matches).
         let bits = vex.bits();
+        // TURBO_NEON_DIRECT N2: FMA3 table (map 2, pp=66; even opcode packed, odd scalar,
+        // VEX.W double). Scalar forms have no 256-bit spelling.
+        let fma = if vex.map == 2 && vex.pp == 1 {
+            let m = match opcode_byte {
+                0x98 | 0x99 => Some((FmaKind::Fmadd, FmaForm::Form132)),
+                0xa8 | 0xa9 => Some((FmaKind::Fmadd, FmaForm::Form213)),
+                0xb8 | 0xb9 => Some((FmaKind::Fmadd, FmaForm::Form231)),
+                0x9a | 0x9b => Some((FmaKind::Fmsub, FmaForm::Form132)),
+                0xaa | 0xab => Some((FmaKind::Fmsub, FmaForm::Form213)),
+                0xba | 0xbb => Some((FmaKind::Fmsub, FmaForm::Form231)),
+                0x9c | 0x9d => Some((FmaKind::Fnmadd, FmaForm::Form132)),
+                0xac | 0xad => Some((FmaKind::Fnmadd, FmaForm::Form213)),
+                0xbc | 0xbd => Some((FmaKind::Fnmadd, FmaForm::Form231)),
+                0x9e | 0x9f => Some((FmaKind::Fnmsub, FmaForm::Form132)),
+                0xae | 0xaf => Some((FmaKind::Fnmsub, FmaForm::Form213)),
+                0xbe | 0xbf => Some((FmaKind::Fnmsub, FmaForm::Form231)),
+                _ => None,
+            };
+            m.map(|(kind, form)| {
+                let scalar = opcode_byte & 1 == 1;
+                let shape = match (scalar, vex.w) {
+                    (false, false) => SseFpShape::Packed32,
+                    (false, true) => SseFpShape::Packed64,
+                    (true, false) => SseFpShape::Scalar32,
+                    (true, true) => SseFpShape::Scalar64,
+                };
+                (kind, form, shape)
+            })
+        } else {
+            None
+        };
+        if let Some((_, _, shape)) = fma
+            && !shape.is_packed()
+            && bits == 256
+        {
+            return Err(unsupported(self.length));
+        }
         // FP arithmetic table (mirror decode_sse_fp_arith). Map-1 only: in maps
         // 2/3 these opcodes are the cross-lane forms (e.g. 0F38 59 is not VMULPD).
         let arith = if vex.map == 1 {
@@ -15014,6 +15087,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
         } else if zero_upper.is_some() || mxcsr_vex {
             SseFpShape::Packed64
+        } else if let Some((_, _, shape)) = fma {
+            shape
         } else {
             return Err(unsupported(self.length));
         };
@@ -15061,6 +15136,16 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 destination: src1,
                 source,
                 immediate,
+            }
+        } else if let Some((kind, form, _)) = fma {
+            Operation::Fma {
+                kind,
+                form,
+                shape,
+                bits,
+                destination,
+                src1,
+                source,
             }
         } else if let Some(kind) = arith {
             if kind == SseFpArithKind::Sqrt && shape.is_packed() && src1 != 0 {
@@ -18255,6 +18340,7 @@ impl Operation {
                 visit(memory);
             }
             Self::VexFpArith { source, .. }
+            | Self::Fma { source, .. }
             | Self::VexFpMisc { source, .. }
             | Self::VexLogicPermute { source, .. }
             | Self::VexSse2Int { source, .. }
@@ -34237,6 +34323,54 @@ mod tests {
             &[0xc4, 0xe2, 0x74, 0xf2, 0xc2][..], // andn with L=1
             &[0xc4, 0xe2, 0x78, 0xf3, 0xc2][..], // bls digit 0
             &[0xc4, 0x62, 0x78, 0xf3, 0xda][..], // bls with VEX.R extension
+        ] {
+            assert!(
+                matches!(
+                    Memory::new(bytes).decode(),
+                    Err(DecodeError::Unsupported { .. })
+                ),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fma3_vex_forms_decode_assembler_bytes_and_reject_scalar_l() {
+        // Bytes assembler-verified (clang x86_64): dst=xmm0, src1=xmm5, rm=xmm2.
+        use FmaKind as K;
+        use FmaForm as F;
+        for (bytes, kind, form, shape) in [
+            (&[0xc4, 0xe2, 0x55, 0x98, 0xc2][..], K::Fmadd, F::Form132, SseFpShape::Packed32),
+            (&[0xc4, 0xe2, 0xd1, 0x98, 0xc2][..], K::Fmadd, F::Form132, SseFpShape::Packed64),
+            (&[0xc4, 0xe2, 0x51, 0x99, 0xc2][..], K::Fmadd, F::Form132, SseFpShape::Scalar32),
+            (&[0xc4, 0xe2, 0xd1, 0x99, 0xc2][..], K::Fmadd, F::Form132, SseFpShape::Scalar64),
+            (&[0xc4, 0xe2, 0x55, 0xa8, 0xc2][..], K::Fmadd, F::Form213, SseFpShape::Packed32),
+            (&[0xc4, 0xe2, 0x55, 0xb8, 0xc2][..], K::Fmadd, F::Form231, SseFpShape::Packed32),
+            (&[0xc4, 0xe2, 0x55, 0x9a, 0xc2][..], K::Fmsub, F::Form132, SseFpShape::Packed32),
+            (&[0xc4, 0xe2, 0x51, 0xab, 0xc2][..], K::Fmsub, F::Form213, SseFpShape::Scalar32),
+            (&[0xc4, 0xe2, 0xd1, 0xbb, 0xc2][..], K::Fmsub, F::Form231, SseFpShape::Scalar64),
+            (&[0xc4, 0xe2, 0x55, 0x9c, 0xc2][..], K::Fnmadd, F::Form132, SseFpShape::Packed32),
+            (&[0xc4, 0xe2, 0xd1, 0xac, 0xc2][..], K::Fnmadd, F::Form213, SseFpShape::Packed64),
+            (&[0xc4, 0xe2, 0x51, 0xbd, 0xc2][..], K::Fnmadd, F::Form231, SseFpShape::Scalar32),
+            (&[0xc4, 0xe2, 0x55, 0x9e, 0xc2][..], K::Fnmsub, F::Form132, SseFpShape::Packed32),
+            (&[0xc4, 0xe2, 0xd1, 0xaf, 0xc2][..], K::Fnmsub, F::Form213, SseFpShape::Scalar64),
+            (&[0xc4, 0xe2, 0xd1, 0xbe, 0xc2][..], K::Fnmsub, F::Form231, SseFpShape::Packed64),
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("FMA3 form decodes");
+            assert!(
+                matches!(
+                    decoded.operation,
+                    Operation::Fma { kind: k, form: f, shape: s, destination: 0, src1: 5, source: Sse3Source::Register(2), .. }
+                        if k == kind && f == form && s == shape
+                ),
+                "{bytes:02x?} (got {:?})",
+                decoded.operation
+            );
+        }
+        // Scalar spelling with VEX.L=1 and a wrong pp stay refused.
+        for bytes in [
+            &[0xc4, 0xe2, 0x55, 0x99, 0xc2][..],
+            &[0xc4, 0xe2, 0x50, 0x99, 0xc2][..],
         ] {
             assert!(
                 matches!(

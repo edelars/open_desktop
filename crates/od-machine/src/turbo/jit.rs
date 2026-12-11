@@ -1566,6 +1566,18 @@ enum SseForm {
         src1: u8,
         src: Sse3Source,
     },
+    /// TURBO_NEON_DIRECT N2: a VEX FMA3 form (fused multiply-add in one NEON fused
+    /// instruction; the FN spellings negate the first multiplicand first). Scalar shapes
+    /// are 128-only by decode; packed shapes run lane-wise like `VexFpArith128`.
+    Fma {
+        kind: od_isa::long_decode::FmaKind,
+        form: od_isa::long_decode::FmaForm,
+        shape: SseFpShape,
+        bits: u32,
+        dst: u8,
+        src1: u8,
+        src: Sse3Source,
+    },
     /// TURBO_AVX A6: a VEX mask-compare (CMPPS/PD packed, CMPSS/SD scalar-128).
     VexFpCmp128 {
         shape: SseFpShape,
@@ -2644,6 +2656,7 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::Pshufb { .. }
             | SseForm::Pack { .. }
             | SseForm::FpArith { .. }
+            | SseForm::Fma { .. }
             | SseForm::VexFpArith128 { .. }
             | SseForm::VexFpCmp128 { .. }
             | SseForm::VexMoveScalar { .. }
@@ -3249,6 +3262,31 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             }
             Some(SseForm::VexFpArith128 {
                 kind,
+                shape,
+                bits,
+                dst: destination,
+                src1,
+                src: source,
+            })
+        }
+        // TURBO_NEON_DIRECT N2: VEX FMA3 forms (packed 128/256 and scalar 128).
+        Operation::Fma {
+            kind,
+            form,
+            shape,
+            bits,
+            destination,
+            src1,
+            source,
+        } => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::Fma {
+                kind,
+                form,
                 shape,
                 bits,
                 dst: destination,
@@ -9490,6 +9528,24 @@ impl<'e> Ctx<'e> {
                     self.vex_zero_upper(dst);
                 }
             }
+            SseForm::Fma {
+                kind,
+                form,
+                shape,
+                bits,
+                dst,
+                src1,
+                src,
+            } => {
+                self.vex_gate();
+                if bits == 256 {
+                    self.vex256_gate();
+                    self.vex_fma256(kind, form, shape, dst, src1, src);
+                } else {
+                    self.fp_fma(kind, form, shape, dst, src1, src);
+                    self.vex_zero_upper(dst);
+                }
+            }
             SseForm::VexFpCmp128 {
                 shape,
                 predicate,
@@ -11505,6 +11561,215 @@ impl<'e> Ctx<'e> {
         }
         let nan_bail = matches!(kind, SseFpArithKind::Min | SseFpArithKind::Max);
         self.fp_finish(dst, nan_bail, false, true);
+    }
+
+    /// TURBO_NEON_DIRECT N2: one fused word for the 128-bit FMA template: the scalar
+    /// spellings go to v2 (the caller inserts element 0 into the destination home, whose
+    /// upper elements the x86 scalar form preserves), the packed ones name `rd` directly.
+    /// The FN spellings negate the first multiplicand into v3 first (packed only; the
+    /// scalar forms have direct FN encodings).
+    fn fp_fma_word(
+        asm: &mut Asm,
+        kind: od_isa::long_decode::FmaKind,
+        shape: SseFpShape,
+        rd: u32,
+        a: u32,
+        b: u32,
+        c: u32,
+    ) {
+        use od_isa::long_decode::FmaKind as FK;
+        let neg = matches!(kind, FK::Fnmadd | FK::Fnmsub);
+        // Packed vector FMA accumulates into Rd itself: seed Rd with the addend first —
+        // but a multiplicand may itself live in Rd (Form132's a, Form213's b), so aliased
+        // multiplicands are copied to scratch (v2/v4; the flag accumulators are already
+        // reduced into x17/x10 by now) before the seed copy overwrites Rd.
+        let (a, b) = if shape.is_packed() {
+            // Aliased multiplicands copy to v4/v5 (free after the flag reduction; the
+            // 256-bit template's high operands live in v0/v1|v2/v6 and its result in v6).
+            let a = if a == rd {
+                asm.emit(a64::vorr(4, a, a));
+                4
+            } else {
+                a
+            };
+            let b = if b == rd {
+                asm.emit(a64::vorr(5, b, b));
+                5
+            } else {
+                b
+            };
+            (a, b)
+        } else {
+            (a, b)
+        };
+        let a_src = if neg && shape.is_packed() {
+            asm.emit(match shape {
+                SseFpShape::Packed32 => a64::fneg4s(3, a),
+                _ => a64::fneg2d(3, a),
+            });
+            3
+        } else {
+            a
+        };
+        // Packed vector FMA always accumulates into Rd itself — seed Rd with the addend
+        // (negated for the SUB spellings, whose FMLS form would compute acc-a*b instead
+        // of a*b-acc), then FMLA. The scalar spellings below have direct encodings.
+        if shape.is_packed() {
+            if matches!(kind, FK::Fmsub | FK::Fnmsub) {
+                asm.emit(match shape {
+                    SseFpShape::Packed32 => a64::fneg4s(rd, c),
+                    _ => a64::fneg2d(rd, c),
+                });
+            } else if rd != c {
+                asm.emit(a64::vorr(rd, c, c));
+            }
+        }
+        asm.emit(match (kind, shape) {
+            (FK::Fmadd, SseFpShape::Packed32) => a64::fmla4s(rd, a_src, b),
+            (FK::Fmadd, SseFpShape::Packed64) => a64::fmla2d(rd, a_src, b),
+            (FK::Fmsub, SseFpShape::Packed32) => a64::fmla4s(rd, a_src, b),
+            (FK::Fmsub, SseFpShape::Packed64) => a64::fmla2d(rd, a_src, b),
+            (FK::Fnmadd, SseFpShape::Packed32) => a64::fmla4s(rd, a_src, b),
+            (FK::Fnmadd, SseFpShape::Packed64) => a64::fmla2d(rd, a_src, b),
+            (FK::Fnmsub, SseFpShape::Packed32) => a64::fmla4s(rd, a_src, b),
+            (FK::Fnmsub, SseFpShape::Packed64) => a64::fmla2d(rd, a_src, b),
+            // ARM scalar spellings negate around the accumulator: FMSUB = Ra−Rn*Rm,
+            // FNMADD = −(Ra+Rn*Rm), FNMSUB = −(Ra−Rn*Rm) (verified on hardware), so the
+            // x86 SUB spellings map permuted: Fmsub->FNMSUB, Fnmadd->FMSUB, Fnmsub->FNMADD
+            // (all with Ra = the addend c).
+            (FK::Fmadd, SseFpShape::Scalar32) => a64::fmadd_s(rd, a, b, c),
+            (FK::Fmadd, SseFpShape::Scalar64) => a64::fmadd_d(rd, a, b, c),
+            (FK::Fmsub, SseFpShape::Scalar32) => a64::fnmsub_s(rd, a, b, c),
+            (FK::Fmsub, SseFpShape::Scalar64) => a64::fnmsub_d(rd, a, b, c),
+            (FK::Fnmadd, SseFpShape::Scalar32) => a64::fmsub_s(rd, a, b, c),
+            (FK::Fnmadd, SseFpShape::Scalar64) => a64::fmsub_d(rd, a, b, c),
+            (FK::Fnmsub, SseFpShape::Scalar32) => a64::fnmadd_s(rd, a, b, c),
+            _ => a64::fnmadd_d(rd, a, b, c),
+        });
+    }
+
+    /// TURBO_NEON_DIRECT N2: the 128-bit FMA3 template (packed in-place into the
+    /// destination home, scalar through v2 with the destination's upper elements kept).
+    /// A NaN in any lane bails to the general step (payload priority is not trusted).
+    fn fp_fma(
+        &mut self,
+        kind: od_isa::long_decode::FmaKind,
+        form: od_isa::long_decode::FmaForm,
+        shape: SseFpShape,
+        dst: u8,
+        src1: u8,
+        src: Sse3Source,
+    ) {
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        let (dreg, freg, sreg) = self.fp_load_binary_src1(shape, dst, src1, src);
+        self.fp_preserve_home(dst);
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_operand_flags(shape, dreg, true);
+        self.fp_operand_flags(shape, freg, false);
+        self.fp_operand_flags(shape, sreg, false);
+        self.fp_reduce_flags(shape);
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_set_rounding();
+        let (a, b, c) = match form {
+            od_isa::long_decode::FmaForm::Form132 => (dreg, sreg, freg),
+            od_isa::long_decode::FmaForm::Form213 => (freg, dreg, sreg),
+            od_isa::long_decode::FmaForm::Form231 => (freg, sreg, dreg),
+        };
+        let scalar = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64);
+        if scalar {
+            Self::fp_fma_word(&mut self.asm, kind, shape, 2, a, b, c);
+            if matches!(shape, SseFpShape::Scalar32) {
+                self.asm.emit(a64::ins_s0(dreg, 2));
+            } else {
+                self.asm.emit(a64::ins_d0(dreg, 2));
+            }
+        } else {
+            Self::fp_fma_word(&mut self.asm, kind, shape, dreg, a, b, c);
+        }
+        self.fp_finish(dst, true, false, true);
+    }
+
+    /// TURBO_NEON_DIRECT N2: the 256-bit FMA3 template (packed only), mirroring
+    /// `vex_arith256`: low lane in the home file, high lane roles in v0 (dst hi),
+    /// v1 (src1 hi) and v2/v6 (rm hi, register/memory); one preserve/finish pair.
+    fn vex_fma256(
+        &mut self,
+        kind: od_isa::long_decode::FmaKind,
+        form: od_isa::long_decode::FmaForm,
+        shape: SseFpShape,
+        dst: u8,
+        src1: u8,
+        src: Sse3Source,
+    ) {
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        let (dreg, freg, sreg) = match src {
+            Sse3Source::Register(_) => self.fp_load_binary_src1(shape, dst, src1, src),
+            Sse3Source::Memory(mem) => {
+                self.address(&mem, false);
+                let exit = self.exit_before();
+                self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                self.asm.cbnz_to(true, 15, exit);
+                self.m128_source(&mem);
+                self.asm.emit(a64::ldr_q(1, 13, 0));
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF); // DMB ISHLD
+                }
+                self.asm.emit(a64::ldr_q(6, 13, 16));
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF); // DMB ISHLD
+                }
+                self.xmm_ensure(src1);
+                self.xmm_ensure(dst);
+                (Self::xmm_home(dst), Self::xmm_home(src1), 1)
+            }
+        };
+        // High-lane operand flags run through v0 (like `vex_arith256`): v2/v3 are the
+        // flag temps and v4/v5 the packed accumulators, so live hi operands sit in
+        // v0 (dst hi), v1 (src1 hi, register rm) or v2 (src1 hi, memory rm — v1 then
+        // holds rm low), and v6 (rm hi). The hi lane computes first into v0 and moves
+        // to v6, freeing the alias-copy scratches v4/v5 for the low lane.
+        let hi_rm = 6;
+        let hi_src1 = if matches!(src, Sse3Source::Memory(_)) { 2 } else { 1 };
+        self.fp_preserve_home(dst);
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_operand_flags(shape, dreg, true);
+        self.fp_operand_flags(shape, freg, false);
+        self.fp_operand_flags(shape, sreg, false);
+        self.vex_load_hi(0, src1);
+        self.fp_operand_flags(shape, 0, false);
+        if let Sse3Source::Register(r) = src {
+            self.vex_load_hi(hi_rm, r);
+        }
+        self.fp_operand_flags(shape, hi_rm, false);
+        self.vex_load_hi(0, dst);
+        self.fp_operand_flags(shape, 0, false);
+        self.vex_load_hi(hi_src1, src1);
+        self.fp_reduce_flags(shape);
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_set_rounding();
+        let (a_hi, b_hi, c_hi) = match form {
+            od_isa::long_decode::FmaForm::Form132 => (0, hi_rm, hi_src1),
+            od_isa::long_decode::FmaForm::Form213 => (hi_src1, 0, hi_rm),
+            od_isa::long_decode::FmaForm::Form231 => (hi_src1, hi_rm, 0),
+        };
+        Self::fp_fma_word(&mut self.asm, kind, shape, 0, a_hi, b_hi, c_hi);
+        self.asm.emit(a64::vorr(hi_rm, 0, 0));
+        let (a_lo, b_lo, c_lo) = match form {
+            od_isa::long_decode::FmaForm::Form132 => (dreg, sreg, freg),
+            od_isa::long_decode::FmaForm::Form213 => (freg, dreg, sreg),
+            od_isa::long_decode::FmaForm::Form231 => (freg, sreg, dreg),
+        };
+        Self::fp_fma_word(&mut self.asm, kind, shape, dreg, a_lo, b_lo, c_lo);
+        self.fp_finish256(dst, true);
+        self.vex_store_hi(hi_rm, dst);
     }
 
     /// [`SseForm::FpArith`] of SQRT: the square root of the source alone (the destination takes

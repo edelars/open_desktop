@@ -51248,7 +51248,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexCross { .. }
-        | Operation::VexShiftImm { .. } => state.sse.is_some(),
+        | Operation::VexShiftImm { .. }
+        | Operation::Fma { .. } => state.sse.is_some(),
         Operation::Xsave { .. } | Operation::Xrstor { .. } => {
             // The FP member supplies the state from its cell; the bare step
             // needs it resident. (XGETBV/XSETBV below need neither: they
@@ -51537,6 +51538,26 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
         }
         return Ok(outcome);
+    }
+    // TURBO_NEON_DIRECT N2: VEX FMA3 forms.
+    if let Operation::Fma {
+        kind,
+        form,
+        shape,
+        bits,
+        destination,
+        src1,
+        source,
+    } = instruction.operation
+    {
+        return step_fma(
+            state,
+            memory,
+            context,
+            (kind, form, shape, bits, destination, src1, source),
+            instruction.opcode.byte,
+            next_rip,
+        );
     }
     // TURBO_AVX A2: VEX FP forms (RFLAGS untouched: no COMI in the VEX misc set yet).
     if let Operation::VexFpArith {
@@ -52621,6 +52642,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
 
         Operation::Int3 => unreachable!("INT3 commits in its profile-gated state path"),
         Operation::Bmi { .. } => unreachable!("BMI forms commit in step_bmi above"),
+        Operation::Fma { .. } => unreachable!("FMA forms commit in step_fma above"),
         Operation::ReadCr0
         | Operation::WriteCr0
         | Operation::WriteCr0Rdi
@@ -73515,6 +73537,122 @@ fn step_vex_fp(
     Ok(StepOutcome::Advanced)
 }
 
+/// TURBO_NEON_DIRECT N2: a VEX FMA3 form. Gates and operand access mirror the generic
+/// tail of `step_vex_fp` (OSXSAVE, then XCR0, then the legacy SSE gates; VEX packed
+/// operands are unaligned-tolerant); the arithmetic is the fused kernel in
+/// `sse_fp::fma`, run per 128-bit lane.
+fn step_fma(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, form, shape, bits, destination, src1, source): (
+        crate::long_decode::FmaKind,
+        crate::long_decode::FmaForm,
+        SseFpShape,
+        u32,
+        u8,
+        u8,
+        Sse3Source,
+    ),
+    opcode: u8,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    const CR4_OSXMMEXCPT: u64 = 1 << 10;
+    let fault = |vector| {
+        Ok(StepOutcome::Fault(ArchitecturalFault {
+            vector,
+            error_code: None,
+            linear_address: None,
+        }))
+    };
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_gate(state, bits) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let mxcsr = state
+        .sse
+        .as_ref()
+        .expect("FMA state was prevalidated")
+        .mxcsr;
+    if mxcsr & crate::sse_fp::MXCSR_RESERVED != 0 {
+        return Ok(StepOutcome::Unsupported { opcode });
+    }
+    let wide = bits == 256;
+    let lane_count = if wide { 2 } else { 1 };
+    let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    match source {
+        Sse3Source::Register(index) => {
+            let sse = state.sse.as_ref().expect("checked above");
+            raw_lanes.push(sse.xmm[usize::from(index)]);
+            if lane_count == 2 {
+                raw_lanes.push(sse.ymm_hi[usize::from(index)]);
+            }
+        }
+        Sse3Source::Memory(operand) => {
+            for lane in 0..lane_count {
+                let access = (shape.memory_bytes(), false);
+                let mut op = operand;
+                if lane == 1 {
+                    op.displacement = op.displacement.wrapping_add(16);
+                }
+                match read_sse_fp_memory(state, memory, context, op, access, next_rip) {
+                    Ok(raw) => raw_lanes.push(raw),
+                    Err(done) => return done,
+                }
+            }
+        }
+    }
+    let (dst_low, dst_high) = {
+        let sse = state.sse.as_ref().expect("checked above");
+        (
+            sse.xmm[usize::from(destination)],
+            sse.ymm_hi[usize::from(destination)],
+        )
+    };
+    let (src1_low, src1_high) = {
+        let sse = state.sse.as_ref().expect("checked above");
+        (sse.xmm[usize::from(src1)], sse.ymm_hi[usize::from(src1)])
+    };
+    let mut flags_acc = 0u32;
+    let mut fault_acc = false;
+    let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    for lane in 0..lane_count {
+        let (dst, s1) = if lane == 0 {
+            (dst_low, src1_low)
+        } else {
+            (dst_high, src1_high)
+        };
+        let outcome = crate::sse_fp::fma(kind, form, shape, dst, s1, raw_lanes[lane], mxcsr);
+        flags_acc |= outcome.flags;
+        fault_acc |= outcome.fault;
+        results.push(outcome.result);
+    }
+    if fault_acc {
+        let Some(cr4) = state.cr4 else {
+            return Ok(StepOutcome::Unsupported { opcode });
+        };
+        state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags_acc;
+        return fault(if cr4 & CR4_OSXMMEXCPT != 0 { 19 } else { 6 });
+    }
+    let sse = state.sse.as_mut().expect("checked above");
+    sse.mxcsr = mxcsr | flags_acc;
+    let d = usize::from(destination);
+    if lane_count == 2 {
+        sse.xmm[d] = results[0];
+        sse.ymm_hi[d] = results[1];
+    } else {
+        sse.xmm[d] = results[0];
+        sse.ymm_hi[d] = [0; 16];
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
 /// TURBO_AVX A3: the VEX OSXSAVE gate (shared by the VEX steps): CR4.OSXSAVE = 0 is
 /// #UD before the legacy SSE gates. Returns `Some(fault)` to stop.
 /// TURBO_AVX A5 completion: every VEX form requires XCR0.SSE and XCR0.YMM
@@ -90696,6 +90834,156 @@ mod tests {
         .unwrap();
         assert_eq!(run.instructions_executed, 1);
         assert_eq!(state.gpr[Register::Rax as usize], 0x00f0);
+    }
+
+    #[test]
+    fn fma3_forms_execute_scalar_packed_fused_and_flags() {
+        // TURBO_NEON_DIRECT N2: bare-step directed cases with exact fused results.
+        // dst=xmm0, src1=xmm1, rm=xmm2 (register forms).
+        fn vec32(a: f32, b: f32, c: f32, d: f32) -> [u8; 16] {
+            let mut v = [0u8; 16];
+            for (i, value) in [a, b, c, d].iter().enumerate() {
+                v[i * 4..(i + 1) * 4].copy_from_slice(&value.to_bits().to_le_bytes());
+            }
+            v
+        }
+        fn lane32(v: &[u8; 16], i: usize) -> u32 {
+            u32::from_le_bytes(v[i * 4..(i + 1) * 4].try_into().unwrap())
+        }
+        let run = |code: &[u8], xmm0: [u8; 16], xmm1: [u8; 16], xmm2: [u8; 16]| {
+            let mut ymm = [[0x5au8; 16]; 16];
+            ymm[0] = [0xa5; 16];
+            let mut state = LongModeState {
+                sse: Some(crate::state::SseState {
+                    xmm: {
+                        let mut x = [[0u8; 16]; 16];
+                        x[0] = xmm0;
+                        x[1] = xmm1;
+                        x[2] = xmm2;
+                        x
+                    },
+                    ymm_hi: ymm,
+                    mxcsr: 0x1f80,
+                }),
+                ..LongModeState::default()
+            };
+            let mut flags_defined = crate::INTEGER_FLAGS;
+            let outcome = step_tracked(
+                &mut state,
+                &mut Memory::new(code),
+                AccessContext::default(),
+                &mut flags_defined,
+            )
+            .unwrap();
+            assert_eq!(outcome, StepOutcome::Advanced, "{code:02x?}");
+            let sse = state.sse.as_ref().unwrap();
+            (sse.xmm[0], sse.ymm_hi[0], sse.mxcsr)
+        };
+        // 132ss: 5*11+7 = 62; upper dst lanes preserved, ymm_hi zeroed.
+        let (out, hi, mxcsr) = run(
+            &[0xc4, 0xe2, 0x71, 0x99, 0xc2],
+            vec32(5.0, 100.0, 200.0, 300.0),
+            vec32(7.0, 0.0, 0.0, 0.0),
+            vec32(11.0, 0.0, 0.0, 0.0),
+        );
+        assert_eq!(lane32(&out, 0), 62.0f32.to_bits());
+        assert_eq!(lane32(&out, 1), 100.0f32.to_bits());
+        assert_eq!(hi, [0; 16]);
+        assert_eq!(mxcsr, 0x1f80);
+        // 213ss: 7*5+11 = 46.
+        let (out, _, _) = run(
+            &[0xc4, 0xe2, 0x71, 0xa9, 0xc2],
+            vec32(5.0, 100.0, 200.0, 300.0),
+            vec32(7.0, 0.0, 0.0, 0.0),
+            vec32(11.0, 0.0, 0.0, 0.0),
+        );
+        assert_eq!(lane32(&out, 0), 46.0f32.to_bits());
+        assert_eq!(lane32(&out, 1), 100.0f32.to_bits());
+        // 231ss: 7*11+5 = 82.
+        let (out, _, _) = run(
+            &[0xc4, 0xe2, 0x71, 0xb9, 0xc2],
+            vec32(5.0, 100.0, 200.0, 300.0),
+            vec32(7.0, 0.0, 0.0, 0.0),
+            vec32(11.0, 0.0, 0.0, 0.0),
+        );
+        assert_eq!(lane32(&out, 0), 82.0f32.to_bits());
+        // Fused: (1+2^-12)^2 - 1 = 2^-11 + 2^-24 (unfused would give 2^-11).
+        let a = f32::from_bits(0x3f80_0800);
+        let (out, _, mxcsr) = run(
+            &[0xc4, 0xe2, 0x71, 0x99, 0xc2],
+            vec32(a, 0.0, 0.0, 0.0),
+            vec32(-1.0, 0.0, 0.0, 0.0),
+            vec32(a, 0.0, 0.0, 0.0),
+        );
+        assert_eq!(lane32(&out, 0), 0x3a00_0400);
+        assert_eq!(mxcsr, 0x1f80, "exact in binary32: no PE");
+        // Packed132ps: [2,3,4,5]*[11,12,13,14] + [7,8,9,10].
+        let (out, _, _) = run(
+            &[0xc4, 0xe2, 0x71, 0x98, 0xc2],
+            vec32(2.0, 3.0, 4.0, 5.0),
+            vec32(7.0, 8.0, 9.0, 10.0),
+            vec32(11.0, 12.0, 13.0, 14.0),
+        );
+        assert_eq!(lane32(&out, 0), 29.0f32.to_bits());
+        assert_eq!(lane32(&out, 1), 44.0f32.to_bits());
+        assert_eq!(lane32(&out, 2), 61.0f32.to_bits());
+        assert_eq!(lane32(&out, 3), 80.0f32.to_bits());
+        // Overflow: max*max + 0 -> +inf, OE|PE in MXCSR.
+        let (out, _, mxcsr) = run(
+            &[0xc4, 0xe2, 0x71, 0x99, 0xc2],
+            vec32(f32::MAX, 0.0, 0.0, 0.0),
+            vec32(0.0, 0.0, 0.0, 0.0),
+            vec32(f32::MAX, 0.0, 0.0, 0.0),
+        );
+        assert_eq!(lane32(&out, 0), 0x7f80_0000);
+        assert_eq!(mxcsr, 0x1f80 | (1 << 3) | (1 << 5));
+        // SNaN multiplicand: quieted payload, IE set (masked).
+        let snan = f32::from_bits(0x7f80_0001);
+        let (out, _, mxcsr) = run(
+            &[0xc4, 0xe2, 0x71, 0x99, 0xc2],
+            vec32(snan, 0.0, 0.0, 0.0),
+            vec32(1.0, 0.0, 0.0, 0.0),
+            vec32(1.0, 0.0, 0.0, 0.0),
+        );
+        assert_eq!(lane32(&out, 0), 0x7fc0_0001);
+        assert_eq!(mxcsr, 0x1f80 | 1);
+        // NaN priority (a, b, c) and no sign flip under negation (the `add_sub`
+        // precedent): these pin the current model — physical-oracle verification of
+        // the priority/sign is ISSUE-864.
+        let qnan = |payload: u32| f32::from_bits(0x7fc0_0000 | payload);
+        let (out, _, mxcsr) = run(
+            &[0xc4, 0xe2, 0x71, 0x99, 0xc2],
+            vec32(qnan(1), 0.0, 0.0, 0.0),
+            vec32(1.0, 0.0, 0.0, 0.0),
+            vec32(1.0, 0.0, 0.0, 0.0),
+        );
+        assert_eq!(lane32(&out, 0), 0x7fc0_0001);
+        assert_eq!(mxcsr, 0x1f80);
+        // b's QNaN wins over c's QNaN.
+        let (out, _, _) = run(
+            &[0xc4, 0xe2, 0x71, 0x99, 0xc2],
+            vec32(1.0, 0.0, 0.0, 0.0),
+            vec32(qnan(3), 0.0, 0.0, 0.0),
+            vec32(qnan(2), 0.0, 0.0, 0.0),
+        );
+        assert_eq!(lane32(&out, 0), 0x7fc0_0002);
+        // FNMSUB132SS: a negative QNaN keeps its sign.
+        let (out, _, _) = run(
+            &[0xc4, 0xe2, 0x71, 0x9f, 0xc2],
+            vec32(f32::from_bits(0xffc0_0001), 0.0, 0.0, 0.0),
+            vec32(1.0, 0.0, 0.0, 0.0),
+            vec32(1.0, 0.0, 0.0, 0.0),
+        );
+        assert_eq!(lane32(&out, 0), 0xffc0_0001);
+        // Inf*0 with a QNaN addend: the NaN wins, no IE.
+        let (out, _, mxcsr) = run(
+            &[0xc4, 0xe2, 0x71, 0x99, 0xc2],
+            vec32(f32::INFINITY, 0.0, 0.0, 0.0),
+            vec32(qnan(7), 0.0, 0.0, 0.0),
+            vec32(0.0, 0.0, 0.0, 0.0),
+        );
+        assert_eq!(lane32(&out, 0), 0x7fc0_0007);
+        assert_eq!(mxcsr, 0x1f80);
     }
 
     #[test]

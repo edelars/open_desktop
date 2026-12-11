@@ -651,6 +651,67 @@ pub fn fmul_d(rd: u32, rn: u32, rm: u32) -> u32 {
     0x1E60_0800 | (rm << 16) | (rn << 5) | rd
 }
 
+/// `FMADD Sd, Sn, Sm, Sa` (the rest of the destination register is cleared).
+pub fn fmadd_s(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x1F00_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
+}
+
+/// `FMADD Dd, Dn, Dm, Da`.
+pub fn fmadd_d(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x1F40_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
+}
+
+/// `FMSUB Sd, Sn, Sm, Sa`.
+pub fn fmsub_s(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x1F00_8000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
+}
+
+/// `FMSUB Dd, Dn, Dm, Da`.
+pub fn fmsub_d(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x1F40_8000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
+}
+
+/// `FNMADD Sd, Sn, Sm, Sa`.
+pub fn fnmadd_s(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x1F20_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
+}
+
+/// `FNMADD Dd, Dn, Dm, Da`.
+pub fn fnmadd_d(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x1F60_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
+}
+
+/// `FNMSUB Sd, Sn, Sm, Sa`.
+pub fn fnmsub_s(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x1F20_8000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
+}
+
+/// `FNMSUB Dd, Dn, Dm, Da`.
+pub fn fnmsub_d(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x1F60_8000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
+}
+
+/// `FMLA Vd.4S, Vn.4S, Vm.4S`: Vd is the accumulator and destination (`Vd := Vd + Vn*Vm`),
+/// there is no separate accumulator register in the vector encoding.
+pub fn fmla4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E20_CC00 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FMLA Vd.2D, Vn.2D, Vm.2D` (Vd accumulator/destination).
+pub fn fmla2d(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E60_CC00 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FNEG Vd.4S, Vn.4S`.
+pub fn fneg4s(rd: u32, rn: u32) -> u32 {
+    0x6EA0_F800 | (rn << 5) | rd
+}
+
+/// `FNEG Vd.2D, Vn.2D`.
+pub fn fneg2d(rd: u32, rn: u32) -> u32 {
+    0x6EE0_F800 | (rn << 5) | rd
+}
+
 /// `SHL Vd.4S, Vn.4S, #shift` (0..=31).
 pub fn shl4s(rd: u32, rn: u32, shift: u32) -> u32 {
     debug_assert!(shift < 32);
@@ -1617,6 +1678,13 @@ mod tests {
             (cnt8b(0, 0), 0x0e205800, "cnt v0.8b, v0.8b"),
             (addv8b(0, 0), 0x0e31b800, "addv b0, v0.8b"),
             (fmov_w_s(9, 0), 0x1e260009, "fmov w9, s0"),
+            (fmadd_s(0, 1, 2, 3), 0x1f020c20, "fmadd s0, s1, s2, s3"),
+            (fmsub_s(0, 1, 2, 3), 0x1f028c20, "fmsub s0, s1, s2, s3"),
+            (fnmadd_s(0, 1, 2, 3), 0x1f220c20, "fnmadd s0, s1, s2, s3"),
+            (fnmsub_d(0, 1, 2, 3), 0x1f628c20, "fnmsub d0, d1, d2, d3"),
+            (fmla4s(0, 1, 2), 0x4e22cc20, "fmla v0.4s, v1.4s, v2.4s"),
+            (fneg4s(0, 1), 0x6ea0f820, "fneg v0.4s, v1.4s"),
+            (fneg2d(0, 1), 0x6ee0f820, "fneg v0.2d, v1.2d"),
         ]);
     }
 

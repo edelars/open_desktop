@@ -1084,6 +1084,72 @@ impl Binary32 {
         )
     }
 
+    /// TURBO_NEON_DIRECT N2: fused `±(lhs*rhs) ± addend` with one rounding (x86 FMA
+    /// semantics): NaN priority is lhs, rhs, addend (a signaling NaN is invalid and
+    /// quieted); `Inf*0` and `Inf + -Inf` are invalid indefinite QNaNs. The finite path
+    /// is exact (see `fma_finite_quotient`) and rounds once through the pack quotient.
+    pub fn fma_raw_result(
+        lhs: Self,
+        rhs: Self,
+        addend: Self,
+        mode: RationalRoundingMode,
+        neg_product: bool,
+        neg_addend: bool,
+    ) -> BinaryArithmeticResult<Self> {
+        for operand in [lhs, rhs, addend] {
+            let class = operand.class();
+            if matches!(class, BinaryClass::QuietNaN | BinaryClass::SignalingNaN) {
+                let invalid = class == BinaryClass::SignalingNaN
+                    || [lhs, rhs, addend]
+                        .iter()
+                        .any(|op| op.class() == BinaryClass::SignalingNaN);
+                return BinaryArithmeticResult::exact(
+                    Self::from_bits(operand.to_bits() | (1 << 22)),
+                    invalid,
+                );
+            }
+        }
+        let lhs_infinity = lhs.class() == BinaryClass::Infinity;
+        let rhs_infinity = rhs.class() == BinaryClass::Infinity;
+        let lhs_zero = lhs.class() == BinaryClass::Zero;
+        let rhs_zero = rhs.class() == BinaryClass::Zero;
+        if (lhs_infinity && rhs_zero) || (lhs_zero && rhs_infinity) {
+            return BinaryArithmeticResult::exact(Self::from_bits(0xffc0_0000), true);
+        }
+        let product_sign = lhs.sign() ^ rhs.sign() ^ neg_product;
+        let addend_sign = addend.sign() ^ neg_addend;
+        let product_infinity = lhs_infinity || rhs_infinity;
+        let addend_infinity = addend.class() == BinaryClass::Infinity;
+        if product_infinity && addend_infinity && product_sign != addend_sign {
+            return BinaryArithmeticResult::exact(Self::from_bits(0xffc0_0000), true);
+        }
+        let infinity = |sign: bool| {
+            BinaryArithmeticResult::exact(
+                Self::from_bits((Self::EXPONENT_MASK << 23) | (u32::from(sign) << 31)),
+                false,
+            )
+        };
+        if product_infinity {
+            return infinity(product_sign);
+        }
+        if addend_infinity {
+            return infinity(addend_sign);
+        }
+        let (sign, exponent, quotient, remainder, denominator) = fma_finite_quotient(
+            lhs.normalize_finite().expect("finite binary32 operand"),
+            rhs.normalize_finite().expect("finite binary32 operand"),
+            addend.normalize_finite().expect("finite binary32 operand"),
+            neg_product,
+            neg_addend,
+            mode == RationalRoundingMode::TowardNegative,
+        );
+        BinaryArithmeticResult::new(
+            Self::round_pack_quotient(sign, exponent, quotient, remainder, denominator, mode)
+                .expect("fma quotient packs"),
+            false,
+        )
+    }
+
     /// Divides finite values and reports bounded binary32 rounding diagnostics.
     ///
     /// A zero divisor returns `None`; a zero numerator returns exact signed
@@ -1936,6 +2002,70 @@ impl Binary64 {
         )
     }
 
+    /// TURBO_NEON_DIRECT N2: fused `±(lhs*rhs) ± addend` with one rounding (x86 FMA
+    /// semantics); see the binary32 twin for the NaN/Inf priority rules.
+    pub fn fma_raw_result(
+        lhs: Self,
+        rhs: Self,
+        addend: Self,
+        mode: RationalRoundingMode,
+        neg_product: bool,
+        neg_addend: bool,
+    ) -> BinaryArithmeticResult<Self> {
+        for operand in [lhs, rhs, addend] {
+            let class = operand.class();
+            if matches!(class, BinaryClass::QuietNaN | BinaryClass::SignalingNaN) {
+                let invalid = class == BinaryClass::SignalingNaN
+                    || [lhs, rhs, addend]
+                        .iter()
+                        .any(|op| op.class() == BinaryClass::SignalingNaN);
+                return BinaryArithmeticResult::exact(
+                    Self::from_bits(operand.to_bits() | (1 << 51)),
+                    invalid,
+                );
+            }
+        }
+        let lhs_infinity = lhs.class() == BinaryClass::Infinity;
+        let rhs_infinity = rhs.class() == BinaryClass::Infinity;
+        let lhs_zero = lhs.class() == BinaryClass::Zero;
+        let rhs_zero = rhs.class() == BinaryClass::Zero;
+        if (lhs_infinity && rhs_zero) || (lhs_zero && rhs_infinity) {
+            return BinaryArithmeticResult::exact(Self::from_bits(0xfff8_0000_0000_0000), true);
+        }
+        let product_sign = lhs.sign() ^ rhs.sign() ^ neg_product;
+        let addend_sign = addend.sign() ^ neg_addend;
+        let product_infinity = lhs_infinity || rhs_infinity;
+        let addend_infinity = addend.class() == BinaryClass::Infinity;
+        if product_infinity && addend_infinity && product_sign != addend_sign {
+            return BinaryArithmeticResult::exact(Self::from_bits(0xfff8_0000_0000_0000), true);
+        }
+        let infinity = |sign: bool| {
+            BinaryArithmeticResult::exact(
+                Self::from_bits((Self::EXPONENT_MASK << 52) | (u64::from(sign) << 63)),
+                false,
+            )
+        };
+        if product_infinity {
+            return infinity(product_sign);
+        }
+        if addend_infinity {
+            return infinity(addend_sign);
+        }
+        let (sign, exponent, quotient, remainder, denominator) = fma_finite_quotient(
+            lhs.normalize_finite().expect("finite binary64 operand"),
+            rhs.normalize_finite().expect("finite binary64 operand"),
+            addend.normalize_finite().expect("finite binary64 operand"),
+            neg_product,
+            neg_addend,
+            mode == RationalRoundingMode::TowardNegative,
+        );
+        BinaryArithmeticResult::new(
+            Self::round_pack_quotient(sign, exponent, quotient, remainder, denominator, mode)
+                .expect("fma quotient packs"),
+            false,
+        )
+    }
+
     /// Divides finite values and reports bounded binary64 rounding diagnostics.
     ///
     /// A zero divisor returns `None`; a zero numerator returns exact signed
@@ -2425,6 +2555,209 @@ fn finite_sum_quotient(
     Some((sign, normalized_exponent, quotient, remainder, denominator))
 }
 
+/// TURBO_NEON_DIRECT N2: the exact finite sum `±(a*b) ± c` of three normalized finite
+/// operands as a pack-ready quotient `(sign, exponent, quotient, remainder, 2^63)` with
+/// value `(-1)^sign * (quotient + remainder/2^63) * 2^(exponent-63)`, rounded once by the
+/// caller. `neg_product`/`neg_addend` flip the product/addend signs (the FMSUB/FNMADD/
+/// FNMSUB spellings). The exact product (128 bits) and the addend (significand shifted to
+/// the product scale) are aligned *exactly* in dynamic limbs at the smaller exponent —
+/// no sticky fabrication: a sticky from a wide alignment gap can invent inexactness at
+/// denormal result precision, where the general step must stay bit-exact. A zero quotient
+/// is returned for an exact-zero sum with the sign already resolved by the caller-visible
+/// rule (common sign, or negative only toward -inf).
+fn fma_finite_quotient(
+    lhs: BinaryFinite,
+    rhs: BinaryFinite,
+    addend: BinaryFinite,
+    neg_product: bool,
+    neg_addend: bool,
+    toward_negative: bool,
+) -> (bool, i32, u64, u64, u64) {
+    let (_, product_exp, product_mag) = multiply_finite_significands(lhs, rhs);
+    let product_sign = lhs.sign ^ rhs.sign ^ neg_product;
+    let addend_sign = addend.sign ^ neg_addend;
+    // Zero operands carry the canonical exponent 0, which must not enter the alignment
+    // below: a lone product or addend packs directly.
+    if product_mag == 0 && addend.significand == 0 {
+        let zero_sign = if product_sign == addend_sign {
+            product_sign
+        } else {
+            toward_negative
+        };
+        return (zero_sign, 0, 0, 0, 1_u64 << 63);
+    }
+    if product_mag == 0 {
+        return (
+            addend_sign,
+            addend.exponent,
+            addend.significand,
+            0,
+            1_u64 << 63,
+        );
+    }
+    if addend.significand == 0 {
+        let mag = vec![product_mag as u64, (product_mag >> 64) as u64];
+        return quotient_from_limbs(product_sign, product_exp, &mag);
+    }
+    // Magnitudes at the common scale `value = Mag * 2^(scale_exp - 127)`:
+    // product `pmag * 2^(product_exp - 127)`, addend `(sig << 64) * 2^(addend_exp - 127)`.
+    // Align both *up* to the smaller exponent (left shifts only, exact) in dynamic limbs.
+    let scale_exp = product_exp.min(addend.exponent);
+    let product_mag_limbs = shl_limbs(
+        &[product_mag as u64, (product_mag >> 64) as u64, 0],
+        (product_exp - scale_exp) as u32,
+    );
+    let addend_mag_limbs = shl_limbs(
+        &[0, addend.significand, 0],
+        (addend.exponent - scale_exp) as u32,
+    );
+    let width = product_mag_limbs.len().max(addend_mag_limbs.len());
+    let (sign, magnitude) = if product_sign == addend_sign {
+        (product_sign, add_limbs(&product_mag_limbs, &addend_mag_limbs, width))
+    } else if cmp_limbs(&product_mag_limbs, &addend_mag_limbs) >= 0 {
+        (product_sign, sub_limbs(&product_mag_limbs, &addend_mag_limbs))
+    } else {
+        (addend_sign, sub_limbs(&addend_mag_limbs, &product_mag_limbs))
+    };
+    if magnitude.iter().all(|&limb| limb == 0) {
+        let zero_sign = if product_sign == addend_sign {
+            product_sign
+        } else {
+            toward_negative
+        };
+        return (zero_sign, 0, 0, 0, 1_u64 << 63);
+    }
+    quotient_from_limbs(sign, scale_exp, &magnitude)
+}
+
+/// Narrows an exact magnitude at scale `value = Mag * 2^(scale_exp-127)` to the pack
+/// quotient form. The remainder is the exact fraction below the 64-bit quotient scaled
+/// to denominator 2^63; bits below the kept 63 remainder bits collapse to the low bit
+/// (above/below/at half classification and directed-mode inexactness are preserved:
+/// a nonzero lost part makes the encoded remainder exceed the exact-half value exactly
+/// when the true fraction does).
+fn quotient_from_limbs(
+    sign: bool,
+    scale_exp: i32,
+    magnitude: &[u64],
+) -> (bool, i32, u64, u64, u64) {
+    let top = top_bit_limbs(magnitude).expect("nonzero magnitude");
+    let shift = top - 63;
+    let quotient = if shift >= 0 {
+        bits64_limbs(magnitude, shift as u32, 64)
+    } else {
+        // top < 63: the whole magnitude fits below bit 64; shift it up to the top.
+        (low_bits_limbs(magnitude, (top + 1) as u32) as u64) << (-shift)
+    };
+    let remainder = if shift <= 0 {
+        0
+    } else if shift <= 63 {
+        (low_bits_limbs(magnitude, shift as u32) << (63 - shift)) as u64
+    } else {
+        let kept = bits64_limbs(magnitude, (shift - 63) as u32, 63);
+        let lost = (0..(shift - 63) as u32).any(|bit| bit_limbs(magnitude, bit));
+        kept | u64::from(lost)
+    };
+    (sign, scale_exp + top - 127, quotient, remainder, 1_u64 << 63)
+}
+
+fn shl_limbs(mag: &[u64], shift: u32) -> Vec<u64> {
+    let limb_shift = (shift / 64) as usize;
+    let bits = shift % 64;
+    let mut out = vec![0u64; mag.len() + limb_shift + 1];
+    for (i, &value) in mag.iter().enumerate() {
+        let dst = i + limb_shift;
+        out[dst] |= value << bits;
+        if bits != 0 {
+            out[dst + 1] |= value >> (64 - bits);
+        }
+    }
+    out
+}
+
+fn add_limbs(lhs: &[u64], rhs: &[u64], width: usize) -> Vec<u64> {
+    let mut out = vec![0u64; width + 1];
+    let mut carry = 0u128;
+    for i in 0..width {
+        let l = u128::from(*lhs.get(i).unwrap_or(&0));
+        let r = u128::from(*rhs.get(i).unwrap_or(&0));
+        let sum = l + r + carry;
+        out[i] = sum as u64;
+        carry = sum >> 64;
+    }
+    out[width] = carry as u64;
+    out
+}
+
+fn cmp_limbs(lhs: &[u64], rhs: &[u64]) -> i32 {
+    let width = lhs.len().max(rhs.len());
+    for i in (0..width).rev() {
+        let l = *lhs.get(i).unwrap_or(&0);
+        let r = *rhs.get(i).unwrap_or(&0);
+        match l.cmp(&r) {
+            core::cmp::Ordering::Equal => continue,
+            core::cmp::Ordering::Less => return -1,
+            core::cmp::Ordering::Greater => return 1,
+        }
+    }
+    0
+}
+
+fn sub_limbs(large: &[u64], small: &[u64]) -> Vec<u64> {
+    let mut out = vec![0u64; large.len()];
+    let mut borrow = 0i128;
+    for i in 0..large.len() {
+        let diff = i128::from(large[i]) - i128::from(*small.get(i).unwrap_or(&0)) - borrow;
+        if diff < 0 {
+            out[i] = (diff + (1i128 << 64)) as u64;
+            borrow = 1;
+        } else {
+            out[i] = diff as u64;
+            borrow = 0;
+        }
+    }
+    debug_assert_eq!(borrow, 0, "large >= small by the caller's comparison");
+    out
+}
+
+fn top_bit_limbs(mag: &[u64]) -> Option<i32> {
+    for i in (0..mag.len()).rev() {
+        if mag[i] != 0 {
+            return Some((i as i32) * 64 + (63 - mag[i].leading_zeros() as i32));
+        }
+    }
+    None
+}
+
+fn bit_limbs(mag: &[u64], bit: u32) -> bool {
+    let limb = (bit / 64) as usize;
+    limb < mag.len() && (mag[limb] >> (bit % 64)) & 1 != 0
+}
+
+/// Bits `[start, start + width)` of `mag` (width <= 64).
+fn bits64_limbs(mag: &[u64], start: u32, width: u32) -> u64 {
+    let limb = (start / 64) as usize;
+    let bits = start % 64;
+    let mut value = if limb < mag.len() { mag[limb] >> bits } else { 0 };
+    if bits != 0 && limb + 1 < mag.len() {
+        value |= mag[limb + 1] << (64 - bits);
+    }
+    if width < 64 {
+        value &= (1u64 << width) - 1;
+    }
+    value
+}
+
+/// The low `bits` bits of `mag` as a u128 (bits <= 128 by the caller's ranges).
+fn low_bits_limbs(mag: &[u64], bits: u32) -> u128 {
+    let low = u128::from(*mag.get(0).unwrap_or(&0)) | (u128::from(*mag.get(1).unwrap_or(&0)) << 64);
+    if bits >= 128 {
+        low
+    } else {
+        low & ((1u128 << bits) - 1)
+    }
+}
+
 fn finite_exponent_gap(lhs: BinaryFinite, rhs: BinaryFinite) -> u64 {
     (i64::from(lhs.exponent) - i64::from(rhs.exponent)).unsigned_abs()
 }
@@ -2724,6 +3057,69 @@ mod tests {
     use crate::finite_arithmetic::integer_sqrt_u128;
 
     use core::cmp::Ordering;
+
+    /// TURBO_NEON_DIRECT N2: the fused finite core against the host hardware FMA
+    /// (`mul_add`, round-to-nearest) on random finite operands of both widths, including
+    /// wide-exponent-gap and cancellation cases. Directed modes are covered by the
+    /// Turbo differential families (the host FMA under the same FPCR modes).
+    #[test]
+    fn fma_finite_matches_host_mul_add() {
+        let mode = RationalRoundingMode::NearestTiesEven;
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20000 {
+            let bits64 = [next(), next(), next()];
+            let (a, b, c) = (
+                f64::from_bits(bits64[0]),
+                f64::from_bits(bits64[1]),
+                f64::from_bits(bits64[2]),
+            );
+            if ![a, b, c].iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            for (neg_p, neg_c) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (aa, bb, cc) = (
+                    if neg_p { -a } else { a },
+                    b,
+                    if neg_c { -c } else { c },
+                );
+                let expect = aa.mul_add(bb, cc).to_bits();
+                let got = Binary64::fma_raw_result(
+                    Binary64::from_bits(a.to_bits()),
+                    Binary64::from_bits(b.to_bits()),
+                    Binary64::from_bits(c.to_bits()),
+                    mode,
+                    neg_p,
+                    neg_c,
+                )
+                .value()
+                .to_bits();
+                assert_eq!(got, expect, "f64 a={a:?} b={b:?} c={c:?} neg=({neg_p},{neg_c})");
+                let (a32, b32, c32) = (a as f32, b as f32, c as f32);
+                if [a32, b32, c32].iter().all(|v| v.is_finite()) {
+                    let expect32 = (if neg_p { -a32 } else { a32 })
+                        .mul_add(b32, if neg_c { -c32 } else { c32 })
+                        .to_bits();
+                    let got32 = Binary32::fma_raw_result(
+                        Binary32::from_bits(a32.to_bits()),
+                        Binary32::from_bits(b32.to_bits()),
+                        Binary32::from_bits(c32.to_bits()),
+                        mode,
+                        neg_p,
+                        neg_c,
+                    )
+                    .value()
+                    .to_bits();
+                    assert_eq!(got32, expect32, "f32 a={a32:?} b={b32:?} c={c32:?}");
+                }
+            }
+        }
+    }
 
     /// S2-37: the precision-rounding inexactness with an unbounded exponent differs from the final `inexact`
     /// for an overflow (the delivered infinity or maximum is always inexact; the unbounded result may be exact)
