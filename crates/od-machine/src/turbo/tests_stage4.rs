@@ -461,3 +461,377 @@ fn push_of_memory_matches_the_general_step() {
         }
     }
 }
+
+/// ISSUE-861: the exact straight-line forms of the TBB `local_wait_for_all` loop in
+/// which the Debian Geekbench 4-vCPU run died on `movzbl 0x10(%r14),%eax`: the two pointer
+/// loads feeding R14, `test r14,r14`, `movzx eax,[r14+0x10]` (REX.B base), `test al,1`,
+/// `je`, `add r14,0x400` (REX.W+B), the `[r14+disp]` loads, the stack-slot load and the store
+/// through RCX, plus `movzx ecx,[rax+0x10]` / `test cl,1`.
+#[test]
+fn tbb_wait_loop_forms_match_the_general_step() {
+    let program: &[u8] = &[
+        0x48, 0x8B, 0x83, 0xA8, 0x00, 0x00, 0x00, // mov rax,[rbx+0xa8]
+        0x4C, 0x8B, 0x70, 0x40, // mov r14,[rax+0x40]
+        0x4D, 0x85, 0xF6, // test r14,r14
+        0x41, 0x0F, 0xB6, 0x46, 0x10, // movzx eax,[r14+0x10]
+        0xA8, 0x01, // test al,1
+        0x74, 0x26, // je done
+        0x49, 0x81, 0xC6, 0x00, 0x04, 0x00, 0x00, // add r14,0x400
+        0x49, 0x8B, 0x46, 0x10, // mov rax,[r14+0x10]
+        0x49, 0x8B, 0x46, 0x20, // mov rax,[r14+0x20]
+        0x48, 0x8B, 0x4C, 0x24, 0x10, // mov rcx,[rsp+0x10]
+        0x48, 0x89, 0x41, 0x08, // mov [rcx+8],rax
+        0x48, 0x8B, 0x83, 0xA8, 0x00, 0x00, 0x00, // mov rax,[rbx+0xa8]
+        0x0F, 0xB6, 0x48, 0x10, // movzx ecx,[rax+0x10]
+        0xF6, 0xC1, 0x01, // test cl,1
+        0xF4, // done: hlt
+    ];
+    for flag in [0x01u64, 0x02, 0x80, 0xFF] {
+        for user in [false, true] {
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, program);
+                randomize(machine, &mut Rng::new(0x861));
+                let slot = DATA;
+                let obj = DATA + 0x0800;
+                let task = DATA + 0x1000;
+                let rcx_obj = DATA + 0x1800;
+                let stack = DATA + 0x7000;
+                put_qword(&machine.bus, slot + 0xA8, obj);
+                put_qword(&machine.bus, obj + 0x40, task);
+                put_qword(&machine.bus, task + 0x10, 0xAABB_CCDD_EEFF_1100 | flag);
+                put_qword(&machine.bus, task + 0x400 + 0x10, 0x1122_3344_5566_7788);
+                put_qword(&machine.bus, task + 0x400 + 0x20, 0x99AA_BBCC_DDEE_FF00);
+                put_qword(&machine.bus, stack + 0x10, rcx_obj);
+                machine.state.gpr[RBX as usize] = slot;
+                machine.state.gpr[RSP as usize] = stack;
+                machine.state.gpr[R14 as usize] = 0xDEAD_0000;
+            };
+            let case = Case::new(
+                format!("tbb wait loop flag {flag:#x} user {user}"),
+                1,
+                &prepare,
+            )
+            .program(program);
+            let case = if user { case.user() } else { case };
+            let (relaxed, tso) = case.check_both_orders();
+            for outcome in [&relaxed, &tso] {
+                assert_eq!(outcome.report.exit, "Run(Halted)", "{flag:#x} user {user}");
+            }
+        }
+    }
+}
+
+/// ISSUE-861: faulting forms at high unmapped bases — the delivered #PF linear address must
+/// match the general step exactly (at CPL3 it is read back from CR2, the value the guest
+/// handler sees), for the byte/word/qword load forms and the byte store around the faulting
+/// `movzx eax,[r14+0x10]`.
+#[test]
+fn fault_linear_addresses_match_the_general_step() {
+    let bases: Vec<(&str, u64)> = vec![
+        ("lowcanon 7f1f", 0x0000_7F1F_6EB5_0000),
+        ("lowcanon heap", 0x0000_5555_1234_5000),
+        ("high alias unmapped", HIGH + UNMAPPED),
+        ("low unmapped", UNMAPPED),
+    ];
+    let forms: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "movzx eax,[r14+0x10]",
+            vec![0x41, 0x0F, 0xB6, 0x46, 0x10, 0xF4],
+        ),
+        ("mov rax,[r14+0x10]", vec![0x49, 0x8B, 0x46, 0x10, 0xF4]),
+        (
+            "movzx ecx,word [r14+0x10]",
+            vec![0x41, 0x0F, 0xB7, 0x4E, 0x10, 0xF4],
+        ),
+        ("mov [r14+0x10],al", vec![0x41, 0x88, 0x46, 0x10, 0xF4]),
+        (
+            "movsx eax,[r14+0x10]",
+            vec![0x41, 0x0F, 0xBE, 0x46, 0x10, 0xF4],
+        ),
+    ];
+    for (bname, base) in &bases {
+        for (fname, program) in &forms {
+            for user in [false, true] {
+                let prog = program.clone();
+                let prog_in = prog.clone();
+                let base = *base;
+                let prepare = move |machine: &mut Machine| {
+                    machine.code(CODE, &prog_in);
+                    randomize(machine, &mut Rng::new(0x866));
+                    machine.state.gpr[R14 as usize] = base;
+                    machine.state.gpr[RAX as usize] = 0x5A;
+                    machine.state.gpr[RSP as usize] = STACK + 0x800;
+                };
+                let case = Case::new(format!("fault {fname} at {bname} user {user}"), 1, &prepare)
+                    .program(&prog);
+                let case = if user { case.user() } else { case };
+                let (relaxed, _) = case.check_both_orders();
+                if user {
+                    assert_eq!(
+                        relaxed.state.cr2,
+                        Some(base + 0x10),
+                        "fault {fname} at {bname} user {user} cr2"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// ISSUE-861: the same memory forms at a high canonical base (the HIGH
+/// alias of the DATA pages, `0xFFFF_FF80_0002_2000`): `movzx eax,[r14+0x10]` (byte, REX.B),
+/// `mov rax,[r14+0x18]`, `movzx ecx,word [r14+0x20]`, `movsx eax,[r14+0x28]` (byte signed),
+/// `mov [r14+0x30],al`, `mov byte [r14+0x38],0x7f`.
+#[test]
+fn high_canonical_address_forms_match_the_general_step() {
+    let program: &[u8] = &[
+        0x41, 0x0F, 0xB6, 0x46, 0x10, // movzx eax,[r14+0x10]
+        0x49, 0x8B, 0x46, 0x18, // mov rax,[r14+0x18]
+        0x41, 0x0F, 0xB7, 0x4E, 0x20, // movzx ecx,word [r14+0x20]
+        0x41, 0x0F, 0xBE, 0x46, 0x28, // movsx eax,[r14+0x28]
+        0x41, 0x88, 0x46, 0x30, // mov [r14+0x30],al
+        0x41, 0xC6, 0x46, 0x38, 0x7F, // mov byte [r14+0x38],0x7f
+        0xF4,
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, program);
+        randomize(machine, &mut Rng::new(0x864));
+        let base = DATA + 0x2000;
+        put_qword(&machine.bus, base + 0x10, 0xAABB_CCDD_EEFF_115A);
+        put_qword(&machine.bus, base + 0x18, 0x1122_3344_5566_7788);
+        put_qword(&machine.bus, base + 0x20, 0x0000_0000_0000_BEEF);
+        put_qword(&machine.bus, base + 0x28, 0x0000_0000_0000_0080);
+        machine.state.gpr[R14 as usize] = HIGH + base;
+    };
+    let (relaxed, tso) = every_budget("high-address forms", program, &prepare);
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.report.exit, "Run(Halted)", "{:?}", outcome.stats);
+        assert_eq!(outcome.state.gpr[RAX as usize] & 0xFF, 0x80);
+    }
+}
+
+/// ISSUE-861: the forms immediately after the faulting `movzx eax,[r14+0x10]`
+/// in the same TBB loop — the `add r14,0x400` block (`[r14+disp]` loads, `[rcx+disp]` stores,
+/// `je rel32`, the `[rsp+0x18]` chain, `cmp ecx,[rsp+0x30]`, `movzx ecx,word [rsp+0x34]`,
+/// `cmp [rax+4],cx`), the `movzx eax,[rdi+0xf]` / `cmp al,-1` block, and the post-call block
+/// (`mov rcx,[r14]`, `movzx eax,al`, `movw [rdx+0x12],0xffff`, `movzx ecx,word [rcx+0x10]`,
+/// `movw [rdx+0x10],cx`).
+/// CPL0 at every budget; CPL3 (`user`) at budgets 1..=40.
+#[test]
+fn tbb_wait_loop_next_forms_match_the_general_step() {
+    #[derive(Clone, Copy)]
+    struct P {
+        flag: u64,
+        dword_eq: bool,
+        word_eq: bool,
+        byte_f: u64,
+        rax_low: u64,
+    }
+    let poke = |machine: &mut Machine, p: P| {
+        let slot = DATA;
+        let obj = DATA + 0x0800;
+        let task = DATA + 0x1000;
+        let rcx_obj = DATA + 0x1800;
+        let ctx = DATA + 0x2000;
+        let ctx2 = DATA + 0x2800;
+        let stack = DATA + 0x7000;
+        put_qword(&machine.bus, slot + 0xA8, obj);
+        put_qword(&machine.bus, obj + 0x40, task);
+        put_qword(&machine.bus, task + 0x10, 0xAABB_CCDD_EEFF_1100 | p.flag);
+        put_qword(&machine.bus, task + 0x400 + 0x10, 0x1122_3344_5566_7788);
+        put_qword(&machine.bus, task + 0x400 + 0x20, 0x99AA_BBCC_DDEE_FF00);
+        put_qword(&machine.bus, task, ctx);
+        put_qword(&machine.bus, stack + 0x10, rcx_obj);
+        put_qword(&machine.bus, stack + 0x18, ctx);
+        put_qword(&machine.bus, stack + 0x30, 0x0000_037F_0000_1F80);
+        put_qword(&machine.bus, rcx_obj, task);
+        put_qword(&machine.bus, ctx, ctx2);
+        let dword = if p.dword_eq { 0x1F80 } else { 0xBEEF };
+        let word = if p.word_eq { 0x037F } else { 0x1234 };
+        put_qword(&machine.bus, ctx2, dword | (word << 32));
+        put_qword(
+            &machine.bus,
+            ctx2 + 8,
+            (p.byte_f << 56) | 0x1122_3344_5566_7788,
+        );
+        put_qword(&machine.bus, ctx2 + 0x10, task);
+        machine.state.gpr[RBX as usize] = slot;
+        machine.state.gpr[RSP as usize] = stack;
+        machine.state.gpr[R14 as usize] = task;
+        machine.state.gpr[RAX as usize] = 0xDEAD_0000_0000_0000 | p.rax_low;
+        machine.state.gpr[RCX as usize] = 0x5555_0000;
+        machine.state.gpr[RDI as usize] = ctx2;
+    };
+    // Segment A: cca0 block through the word compare, branches patched to the final HLT.
+    let segment_a = |patch: bool| {
+        let mut prog: Vec<u8> = Vec::new();
+        let mut rel8_patches = Vec::new();
+        let mut rel32_patch = 0usize;
+        prog.extend_from_slice(&[0x49, 0x81, 0xC6, 0x00, 0x04, 0x00, 0x00]); // add r14,0x400
+        prog.extend_from_slice(&[0x49, 0x8B, 0x46, 0x10]); // mov rax,[r14+0x10]
+        prog.extend_from_slice(&[0x48, 0x8B, 0x4C, 0x24, 0x10]); // mov rcx,[rsp+0x10]
+        prog.extend_from_slice(&[0x48, 0x89, 0x41, 0x08]); // mov [rcx+8],rax
+        prog.extend_from_slice(&[0x49, 0x8B, 0x46, 0x20]); // mov rax,[r14+0x20]
+        prog.extend_from_slice(&[0x48, 0x89, 0x41, 0x20]); // mov [rcx+0x20],rax
+        prog.extend_from_slice(&[0x4D, 0x85, 0xF6]); // test r14,r14
+        prog.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // je rel32 -> hlt
+        rel32_patch = prog.len() - 4;
+        prog.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x18]); // mov rax,[rsp+0x18]
+        prog.extend_from_slice(&[0x48, 0x8B, 0x00]); // mov rax,[rax]
+        prog.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax,rax
+        prog.extend_from_slice(&[0x74, 0]); // je -> hlt
+        rel8_patches.push(prog.len() - 1);
+        prog.extend_from_slice(&[0x8B, 0x08]); // mov ecx,[rax]
+        prog.extend_from_slice(&[0x3B, 0x4C, 0x24, 0x30]); // cmp ecx,[rsp+0x30]
+        prog.extend_from_slice(&[0x75, 0]); // jne -> hlt
+        rel8_patches.push(prog.len() - 1);
+        prog.extend_from_slice(&[0x0F, 0xB7, 0x4C, 0x24, 0x34]); // movzx ecx,word [rsp+0x34]
+        prog.extend_from_slice(&[0x66, 0x39, 0x48, 0x04]); // cmp [rax+4],cx
+        prog.extend_from_slice(&[0x75, 0]); // jne -> hlt
+        rel8_patches.push(prog.len() - 1);
+        let hlt_at = prog.len();
+        prog.push(0xF4);
+        if patch {
+            let d32 = rel32_patch;
+            let disp = (hlt_at - (d32 + 4)) as u32;
+            prog[d32..d32 + 4].copy_from_slice(&disp.to_le_bytes());
+            for at in rel8_patches {
+                prog[at] = (hlt_at - (at + 1)) as u8;
+            }
+        }
+        prog
+    };
+    // Segment B: movzx eax,[rdi+0xf]; cmp al,-1; jne; mov rdi,[rdi+0x10]; hlt
+    let segment_b = {
+        let mut prog: Vec<u8> = Vec::new();
+        prog.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x18]);
+        prog.extend_from_slice(&[0x48, 0x8B, 0x38]);
+        prog.extend_from_slice(&[0x0F, 0xB6, 0x47, 0x0F]);
+        prog.extend_from_slice(&[0x3C, 0xFF]);
+        prog.extend_from_slice(&[0x75, 0]);
+        let patch_at = prog.len() - 1;
+        prog.extend_from_slice(&[0x48, 0x8B, 0x7F, 0x10]);
+        let hlt_at = prog.len();
+        prog.push(0xF4);
+        prog[patch_at] = (hlt_at - (patch_at + 1)) as u8;
+        prog
+    };
+    // Segment C: post-call forms.
+    let segment_c: &[u8] = &[
+        0x49, 0x8B, 0x0E, // mov rcx,[r14]
+        0x0F, 0xB6, 0xC0, // movzx eax,al
+        0x4C, 0x89, 0xF7, // mov rdi,r14
+        0x48, 0x8B, 0x74, 0x24, 0x18, // mov rsi,[rsp+0x18]
+        0x48, 0x8B, 0x54, 0x24, 0x10, // mov rdx,[rsp+0x10]
+        0x66, 0xC7, 0x42, 0x12, 0xFF, 0xFF, // movw [rdx+0x12],0xffff
+        0x48, 0x8B, 0x0A, // mov rcx,[rdx]
+        0x0F, 0xB7, 0x49, 0x10, // movzx ecx,word [rcx+0x10]
+        0x66, 0x89, 0x4A, 0x10, // movw [rdx+0x10],cx
+        0xF4,
+    ];
+
+    let cases: Vec<(String, Vec<u8>, P)> = vec![
+        (
+            "A eq/eq".into(),
+            segment_a(true),
+            P {
+                flag: 1,
+                dword_eq: true,
+                word_eq: true,
+                byte_f: 0xFF,
+                rax_low: 1,
+            },
+        ),
+        (
+            "A ne-dword".into(),
+            segment_a(true),
+            P {
+                flag: 1,
+                dword_eq: false,
+                word_eq: true,
+                byte_f: 0xFF,
+                rax_low: 1,
+            },
+        ),
+        (
+            "A ne-word".into(),
+            segment_a(true),
+            P {
+                flag: 1,
+                dword_eq: true,
+                word_eq: false,
+                byte_f: 0xFF,
+                rax_low: 1,
+            },
+        ),
+        (
+            "B byte ff".into(),
+            segment_b.clone(),
+            P {
+                flag: 0,
+                dword_eq: true,
+                word_eq: true,
+                byte_f: 0xFF,
+                rax_low: 0,
+            },
+        ),
+        (
+            "B byte 01".into(),
+            segment_b.clone(),
+            P {
+                flag: 0,
+                dword_eq: true,
+                word_eq: true,
+                byte_f: 0x01,
+                rax_low: 0,
+            },
+        ),
+        (
+            "C post-call".into(),
+            segment_c.to_vec(),
+            P {
+                flag: 0x55,
+                dword_eq: true,
+                word_eq: true,
+                byte_f: 0,
+                rax_low: 0x100 | 1,
+            },
+        ),
+    ];
+    for (name, program, p) in &cases {
+        let prep_cpl0 = {
+            let program = program.clone();
+            let p = *p;
+            move |machine: &mut Machine| {
+                machine.code(CODE, &program);
+                randomize(machine, &mut Rng::new(0x862));
+                poke(machine, p);
+            }
+        };
+        let (relaxed, tso) = every_budget(&format!("next-forms {name}"), program, &prep_cpl0);
+        for outcome in [&relaxed, &tso] {
+            assert_eq!(outcome.report.exit, "Run(Halted)", "{name}");
+        }
+        // CPL3 at every small budget.
+        for budget in 1..=40u64 {
+            let prep_user = {
+                let program = program.clone();
+                let p = *p;
+                move |machine: &mut Machine| {
+                    machine.code(CODE, &program);
+                    randomize(machine, &mut Rng::new(0x863));
+                    poke(machine, p);
+                }
+            };
+            let _outcome = Case::new(
+                format!("next-forms {name} user budget {budget}"),
+                1,
+                &prep_user,
+            )
+            .program(program)
+            .user()
+            .budget(budget)
+            .check_both_orders();
+        }
+    }
+}
