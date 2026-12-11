@@ -630,3 +630,203 @@ fn firmware_code_reaches_the_bar_registers_through_the_exact_window() {
     let status = u32::from_le_bytes(get(&mut board, 0x0300_0000, 4).try_into().unwrap());
     assert_eq!(status & 3, 3);
 }
+
+#[test]
+fn shared_windows_quantum_services_nic_with_xhci_for_two_and_four_vcpus() {
+    for count in [2, 4] {
+        for parallel in [false, true] {
+            let config = FirmwareBoardConfig {
+                vcpu_count: count,
+                xhci: Some(crate::xhci::XhciConfig::default()),
+                ..linux_nic_config()
+            };
+            let mut board = load_firmware_image(&minor19_image(&[0xf4]), &config).unwrap();
+            let wire = WireBackend::default();
+            board
+                .nic()
+                .unwrap()
+                .attach_backend(Box::new(wire.clone()))
+                .unwrap();
+            program_rings(&mut board);
+            let outbound = frame_to(crate::NIC_GATEWAY_MAC);
+            let inbound = frame_to(GUEST_MAC);
+            queue_frame(&mut board, &outbound);
+            write(&mut board, bar(0x3818), 1);
+            wire.0.lock().unwrap().to_guest.push(inbound.clone());
+            if parallel {
+                board.set_execution_mode(crate::ExecutionMode::Parallel);
+            }
+            // The product entry point initializes the BSP CR3, entry descriptors, Windows
+            // CPUID profile and interrupt platform before selecting the requested SMP runner.
+            let run = crate::run_firmware_unified_guest(
+                &mut board,
+                1000,
+                None,
+                Vec::new(),
+                None,
+                false,
+                crate::UnifiedGuest::Windows,
+            )
+            .unwrap();
+            assert_eq!(
+                run.run.exit,
+                PagedProbeExit::Halted,
+                "count={count} parallel={parallel}"
+            );
+            assert_eq!(
+                wire.0.lock().unwrap().sent,
+                vec![outbound],
+                "count={count} parallel={parallel}"
+            );
+            assert_eq!(get(&mut board, RX_BUFFER, 60), inbound);
+        }
+    }
+}
+
+#[test]
+fn shared_port_decode_tracks_bar2_and_rejects_collisions() {
+    use od_isa::PortIo;
+    let mut board = loaded(&nic_config());
+    board.set_execution_mode(crate::ExecutionMode::Parallel);
+    write(&mut board, cfg(4), 1);
+    {
+        let (_, io) = board.bus.split_for_set_step_shared(0);
+        assert_eq!(
+            io.port_io().read_u32(NIC_PCI_IO_BAR_BASE as u16).unwrap(),
+            0
+        );
+    }
+    write(&mut board, cfg(0x18), 0x3001);
+    {
+        let (_, io) = board.bus.split_for_set_step_shared(0);
+        assert!(io.port_io().read_u32(NIC_PCI_IO_BAR_BASE as u16).is_err());
+        assert_eq!(io.port_io().read_u32(0x3000).unwrap(), 0);
+    }
+    write(&mut board, cfg(0x18), 0x3f9);
+    {
+        let (_, io) = board.bus.split_for_set_step_shared(0);
+        assert!(io.port_io().read_u32(0x3000).is_err());
+        // COM1 retains the conflicting port range.
+        assert!(io.port_io().read_u8(0x3f8).is_ok());
+    }
+}
+
+#[test]
+fn nic_intx_line_tracks_cause_clear_and_platform_reset() {
+    let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_nic_config()).unwrap();
+    assert!(board.enable_pit_ioapic_irq() && board.enable_uart_ioapic_irq4());
+    let line = board.nic_intx.clone().unwrap();
+    write(&mut board, cfg(4), 0x6);
+    write(&mut board, bar(0xd0), 1);
+    write(&mut board, bar(0xc8), 1);
+    line.publish_waiting();
+    assert!(line.accepted());
+    assert_eq!(read(&mut board, bar(0xc0)) & 1, 1);
+    line.publish_waiting();
+    assert!(!line.accepted());
+    write(&mut board, bar(0xc8), 1);
+    line.publish_waiting();
+    assert!(line.accepted());
+    board.nic().unwrap().platform_reset();
+    line.publish_waiting();
+    assert!(!line.accepted());
+}
+
+#[test]
+fn parallel_idle_rechecks_rx_irq_after_zero_time_all_idle_decision() {
+    use crate::parallel_run::{
+        NmiPaging, ParallelConfig, ParallelFinish, ThreadRunOptions, run_threads_rooted,
+    };
+    use crate::smp_scheduler::Executed;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct SecondPoll {
+        polls: Arc<AtomicUsize>,
+        frame: Option<Vec<u8>>,
+    }
+    impl NetBackend for SecondPoll {
+        fn transmit(&mut self, _: &[u8]) -> Result<(), Dropped> {
+            Ok(())
+        }
+        fn poll_receive(&mut self, buf: &mut [u8]) -> Option<usize> {
+            let poll = self.polls.fetch_add(1, Ordering::SeqCst);
+            if poll != 1 {
+                return None;
+            }
+            let frame = self.frame.take()?;
+            buf[..frame.len()].copy_from_slice(&frame);
+            Some(frame.len())
+        }
+        fn counters(&self) -> NetCounters {
+            NetCounters::default()
+        }
+        fn reset(&mut self) {}
+    }
+    let config = FirmwareBoardConfig {
+        vcpu_count: 2,
+        ..linux_nic_config()
+    };
+    let mut board = load_firmware_image(&minor19_image(&[0xf4]), &config).unwrap();
+    board.bus_mut().enable_apic_mmio_windows();
+    assert!(board.enable_pit_ioapic_irq() && board.enable_uart_ioapic_irq4());
+    board.serve_firmware_set_windows();
+    board.enable_clock_owner().unwrap();
+    let polls = Arc::new(AtomicUsize::new(0));
+    board
+        .nic()
+        .unwrap()
+        .attach_backend(Box::new(SecondPoll {
+            polls: polls.clone(),
+            frame: Some(frame_to(GUEST_MAC)),
+        }))
+        .unwrap();
+    program_rings(&mut board);
+    write(&mut board, bar(0xd0), 1 << 7);
+    write(
+        &mut board,
+        GuestPhysicalAddress::new(crate::LOCAL_APIC_MMIO_BASE + 0xf0),
+        0x1ff,
+    );
+    write(
+        &mut board,
+        GuestPhysicalAddress::new(crate::IO_APIC_MMIO_BASE),
+        0x34,
+    );
+    write(
+        &mut board,
+        GuestPhysicalAddress::new(crate::IO_APIC_MMIO_BASE + 0x10),
+        0xa062,
+    );
+    board.state_mut().rflags |= 1 << 9;
+    board.state_mut().activity = Some(od_isa::CpuActivity::Halted);
+    let (report, finished) = run_threads_rooted(
+        &mut board,
+        ParallelConfig {
+            budget: 1,
+            ..ParallelConfig::default()
+        },
+        &|_| {
+            Ok(Executed {
+                retired: 1,
+                ..Executed::default()
+            })
+        },
+        None,
+        ThreadRunOptions {
+            source_free: true,
+            windows: true,
+            nmi_paging: NmiPaging::Board,
+            discard_startup_port_ticks: true,
+            fetch_cache: false,
+            frame_observer: None,
+            nvme_scalar: false,
+        },
+        |control| control.wait_finished(Duration::from_secs(2)),
+    )
+    .unwrap();
+    assert!(finished);
+    assert_ne!(report.finished, ParallelFinish::AllIdle);
+    assert!(polls.load(Ordering::SeqCst) >= 2);
+    assert_eq!(get(&mut board, RX_BUFFER, 60), frame_to(GUEST_MAC));
+}

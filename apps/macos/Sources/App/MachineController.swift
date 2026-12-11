@@ -712,7 +712,8 @@ final class MachineController: ObservableObject, Identifiable {
         // With a window host the VMHost gets `--display-fd 5` and `--input-fd 4` (S11-10); without one, nothing of the kind.
         let withWindow = windowHost != nil
         let launch = ControlClientLaunch(
-            vmhostPath: vmhost.url.path, bundlePath: entry.bundleURL.path, displayChannel: withWindow, inputChannel: withWindow)
+            vmhostPath: vmhost.url.path, bundlePath: entry.bundleURL.path, displayChannel: withWindow, inputChannel: withWindow,
+            natMAC: config.network == .nat && config.machineProfile == .windowsX64 ? NATIdentity.mac(identity: config.identity) : nil)
         do {
             // The row is `starting` before the process exists: a launcher may deliver an event only on the main queue, after this returns.
             runState = .starting

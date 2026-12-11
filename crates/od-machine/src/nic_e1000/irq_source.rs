@@ -5,33 +5,49 @@
 use super::NicHandle;
 use crate::IoApicHandle;
 use crate::irq_source::BoardIrqSource;
-use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Samples PCI INTA of the NIC function. The device has committed its event before the level
 /// is visible here. A failed APIC delivery does not consume the transition, so the source can
 /// retry when the route is ready.
-pub(crate) struct NicIoapicIrqSource {
-    inner: Box<dyn BoardIrqSource>,
+#[derive(Clone)]
+pub(crate) struct NicIntxLine {
     nic: NicHandle,
     io_apic: IoApicHandle,
-    accepted_level: Cell<bool>,
+    accepted_level: Arc<AtomicBool>,
+    serial: Arc<Mutex<()>>,
 }
 
-impl NicIoapicIrqSource {
-    pub(crate) fn new(
-        inner: Box<dyn BoardIrqSource>,
-        nic: NicHandle,
-        io_apic: IoApicHandle,
-    ) -> Self {
+impl NicIntxLine {
+    pub(crate) fn new(nic: NicHandle, io_apic: IoApicHandle) -> Self {
         Self {
-            inner,
             nic,
             io_apic,
-            accepted_level: Cell::new(false),
+            accepted_level: Arc::new(AtomicBool::new(false)),
+            serial: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub(crate) fn nic(&self) -> &NicHandle {
+        &self.nic
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accepted(&self) -> bool {
+        self.accepted_level.load(Ordering::Relaxed)
+    }
+
+    fn publish(&self, level: bool) {
+        if (level || self.accepted_level.load(Ordering::Relaxed))
+            && self.io_apic.set_nic_line(level).is_ok()
+        {
+            self.accepted_level.store(level, Ordering::Relaxed);
         }
     }
 
     fn sample(&self) -> bool {
+        let _guard = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(level) = self.nic.try_sample_pci_interrupts() else {
             return false;
         };
@@ -39,12 +55,23 @@ impl NicIoapicIrqSource {
         true
     }
 
-    fn publish(&self, level: bool) {
-        // Re-present an asserted level even after it was accepted: a masked IOAPIC may have
-        // been reset since the last sample.
-        if (level || self.accepted_level.get()) && self.io_apic.set_nic_line(level).is_ok() {
-            self.accepted_level.set(level);
-        }
+    pub(crate) fn publish_waiting(&self) {
+        let _guard = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        self.publish(self.nic.sample_pci_interrupts());
+    }
+}
+
+pub(crate) struct NicIoapicIrqSource {
+    inner: Box<dyn BoardIrqSource>,
+    line: NicIntxLine,
+}
+
+impl NicIoapicIrqSource {
+    pub(crate) fn new(inner: Box<dyn BoardIrqSource>, line: NicIntxLine) -> Self {
+        Self { inner, line }
+    }
+    fn sample(&self) -> bool {
+        self.line.sample()
     }
 }
 
@@ -58,7 +85,7 @@ impl BoardIrqSource for NicIoapicIrqSource {
     }
 
     fn refresh_device_lines(&self) {
-        self.publish(self.nic.sample_pci_interrupts());
+        self.line.publish_waiting();
         self.inner.refresh_device_lines();
     }
 

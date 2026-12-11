@@ -42,6 +42,7 @@ struct ControlV2Options {
     let iosurfaceBootstrapFD: Int32?
     /// `--windows-helper PATH`: the `od-runner` of profile 128. Without it the helper is `od-runner` next to this executable, and
     /// without that file the profile is not offered (`CONFIGURE` answers `unsupported`).
+    let natMAC: String?
     let windowsHelperPath: String?
     /// `--windows-firmware PATH`: the firmware image for `run` (`--firmware` of the helper). Without it the bundle resource
     /// `Contents/Resources/Firmware/firmware.bin` next to `Contents/Helpers/`; without that file `START` answers `io_error`.
@@ -70,6 +71,7 @@ struct ControlV2Options {
         var firmwareOwnerConInTest = false
         var stage11AgentProbeTest = false
         var iosurfaceBootstrapFD: Int32?
+        var natMAC: String?
         var windowsHelperPath: String?
         var windowsFirmwarePath: String?
         var windowsInstallTestCOM1Completion = false
@@ -127,6 +129,11 @@ struct ControlV2Options {
                     throw ControlV2UsageError(message: "--windows-stop-grace-ms must be 10..60000")
                 }
                 windowsStopGraceMs = milliseconds
+            case "--nat-mac":
+                guard natMAC == nil, NATIdentity.valid(value) else {
+                    throw ControlV2UsageError(message: "--nat-mac must be one valid lowercase local MAC")
+                }
+                natMAC = value
             case "--windows-helper":
                 guard windowsHelperPath == nil, value.hasPrefix("/") else {
                     throw ControlV2UsageError(message: "--windows-helper must be given once, as an absolute path")
@@ -191,7 +198,7 @@ struct ControlV2Options {
                                 firmwareOwnerTestImagePath: firmwareOwnerTestImagePath,
                                 firmwareOwnerConInTest: firmwareOwnerConInTest,
                                 stage11AgentProbeTest: stage11AgentProbeTest, iosurfaceBootstrapFD: iosurfaceBootstrapFD,
-                                windowsHelperPath: windowsHelperPath,
+                                natMAC: natMAC, windowsHelperPath: windowsHelperPath,
                                 windowsFirmwarePath: windowsFirmwarePath,
                                 windowsInstallTestCOM1Completion: windowsInstallTestCOM1Completion,
                                 windowsStopGraceMs: windowsStopGraceMs)
@@ -879,7 +886,7 @@ enum ControlV2Host {
         let lifecycle = Lifecycle(runner: runner, lockFailure: lockFailure, hostMemoryBytes: physicalMemoryBytes(),
                                   bundlePath: options.bundlePath, hasDetachedAgentInjection: options.agentTestFD != nil,
                                   allowStage11AgentProbe: options.stage11AgentProbeTest,
-                                  agentConfiguration: agentConfiguration, enableFileDrop: true, windows: windows)
+                                  agentConfiguration: agentConfiguration, enableFileDrop: true, windows: windows, natMAC: options.natMAC)
         let connection = ControlV2Connection(fd: socketFD, lifecycle: lifecycle, runner: runner, input: input,
                                              agent: nil, agentChannel: nil, startupAgentFactory: agentFactory,
                                              startupAgentFD: options.agentTestFD, agentConfiguration: agentConfiguration)

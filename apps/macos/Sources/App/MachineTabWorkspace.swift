@@ -151,6 +151,9 @@ final class MachineTabWorkspace: ObservableObject {
         window.contentView = NSHostingView(rootView: MachineOverviewView(machine: machine, library: library, showSnapshots: { [weak self, weak library] in
             self?.activateWelcome()
             DispatchQueue.main.async { library?.pendingSnapshots = machine }
+        }, showNetwork: { [weak self, weak library] in
+            self?.activateWelcome()
+            DispatchQueue.main.async { library?.pendingNetworkEdit = machine }
         })
             .environment(\.locale, AppLocalization.locale))
         configure(window, title: machine.displayName)
@@ -701,6 +704,7 @@ private struct MachineOverviewView: View {
     @ObservedObject var machine: MachineController
     @ObservedObject var library: LibraryModel
     let showSnapshots: () -> Void
+    let showNetwork: () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -737,6 +741,13 @@ private struct MachineOverviewView: View {
                         }
                         .disabled(!machine.allowsSnapshots)
                         .help(AppLocalization.string("snapshot.stopped", defaultValue: "Available when the Windows machine is stopped and no operation is in progress."))
+                    }
+                    if machine.config?.machineProfile == .windowsX64 {
+                        Button(action: showNetwork) {
+                            Label(AppLocalization.string("network.title", defaultValue: "Network…"), systemImage: "network")
+                        }
+                        .disabled(!machine.allowsVcpuCountEdit)
+                        .help(AppLocalization.string("network.stopped", defaultValue: "Stop the Windows machine before changing its network."))
                     }
                     Text(AppLocalization.string("Дисплей появится в этой вкладке после запуска VM.", defaultValue: "The display will appear in this tab when the VM starts."))
                         .font(.caption).foregroundColor(.secondary)

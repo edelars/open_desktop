@@ -5,7 +5,12 @@
 //! byte and the special field. Everything is served from `service`, never from a register write.
 
 use super::regs::*;
-use super::{NicState, RAH_VALID, RX_BUDGET, TX_ASSEMBLY_LIMIT, TX_BUDGET};
+use super::tx_offload::{self, Context, Packet, TsoContext, TsoPending};
+use super::{
+    Hw, NicCounters, NicState, RAH_VALID, RX_BUDGET, TX_ASSEMBLY_LIMIT, TX_BUDGET,
+    TX_SEGMENT_BUDGET, TX_TSO_LIMIT,
+};
+use crate::net_backend::NetBackend;
 use crate::nvme::GuestDma;
 
 const DESCRIPTOR_BYTES: u64 = 16;
@@ -29,6 +34,38 @@ fn descriptor_address(base: u64, index: u32) -> Option<u64> {
     (base & !0xF).checked_add(u64::from(index) * DESCRIPTOR_BYTES)
 }
 
+fn drain_tso(
+    hw: &mut Hw,
+    backend: &mut Option<Box<dyn NetBackend>>,
+    counters: &mut NicCounters,
+    budget: &mut usize,
+) {
+    while *budget > 0 {
+        let Some(pending) = hw.tso_pending.as_mut() else {
+            break;
+        };
+        let Some(frame) = pending.next() else {
+            hw.tso_pending = None;
+            counters.tx_discarded += 1;
+            break;
+        };
+        *budget -= 1;
+        match backend.as_mut() {
+            Some(backend) => match backend.transmit(&frame) {
+                Ok(()) => {
+                    counters.tx_frames += 1;
+                    counters.tx_bytes += frame.len() as u64;
+                }
+                Err(_) => counters.tx_backend_dropped += 1,
+            },
+            None => counters.tx_no_backend += 1,
+        }
+        if hw.tso_pending.as_ref().is_some_and(TsoPending::complete) {
+            hw.tso_pending = None;
+        }
+    }
+}
+
 impl NicState {
     /// Consumes transmit descriptors from TDH to TDT (at most [`TX_BUDGET`]) and returns how
     /// many. A chain of descriptors up to the one with EOP is one frame.
@@ -37,8 +74,19 @@ impl NicState {
         if hw.tctl & TCTL_EN == 0 || hw.tx_fault {
             return 0;
         }
+        let mut segments = TX_SEGMENT_BUDGET;
+        let was_pending = hw.tso_pending.is_some();
+        drain_tso(hw, &mut self.backend, &mut self.counters, &mut segments);
+        if hw.tso_pending.is_some() {
+            self.host_dirty
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return 0;
+        }
         let count = hw.tdlen / DESCRIPTOR_BYTES as u32;
         if count == 0 || hw.tdh == hw.tdt {
+            if was_pending && count != 0 && hw.tdh == hw.tdt {
+                hw.icr |= INT_TXQE;
+            }
             return 0;
         }
         if hw.tdh >= count || hw.tdt >= count {
@@ -58,44 +106,140 @@ impl NicState {
                 hw.tx_fault = true;
                 break;
             }
-            let buffer = u64::from_le_bytes(descriptor[0..8].try_into().expect("8 bytes"));
-            let length = usize::from(u16::from_le_bytes([descriptor[8], descriptor[9]]));
             let command = descriptor[11];
+            let extended = command & CMD_DEXT != 0;
+            let kind = descriptor[10] >> 4;
             self.counters.tx_descriptors += 1;
-            if command & CMD_DEXT != 0 {
-                // Context and extended data descriptors are not implemented: the packet they
-                // belong to is dropped at its last descriptor.
-                hw.tx_discard = true;
-            } else if length > 0 && !hw.tx_discard {
-                let start = hw.tx_frame.len();
-                if start + length > TX_ASSEMBLY_LIMIT {
+            // A context descriptor contains no data; bit 0 here means TCP, not EOP.
+            if extended && kind == 0 {
+                if hw.tx_packet.is_some() {
                     hw.tx_discard = true;
+                }
+                if command & 4 == 0 {
+                    hw.tx_context = Some(Context::from_descriptor(&descriptor));
                 } else {
-                    hw.tx_frame.resize(start + length, 0);
-                    if dma.read(buffer, &mut hw.tx_frame[start..]).is_err() {
-                        self.counters.dma_errors += 1;
+                    hw.tso_context = Some(TsoContext::from_descriptor(&descriptor));
+                }
+            } else {
+                let data_descriptor = !extended || kind == 1;
+                let packet = if extended {
+                    Packet::Extended {
+                        options: descriptor[13],
+                        segmentation: command & 4 != 0,
+                    }
+                } else {
+                    Packet::Legacy {
+                        start: descriptor[13] as usize,
+                    }
+                };
+                if let Some(current) = hw.tx_packet {
+                    if !match (current, packet) {
+                        (Packet::Legacy { .. }, Packet::Legacy { .. }) => true,
+                        (
+                            Packet::Extended {
+                                segmentation: a, ..
+                            },
+                            Packet::Extended {
+                                segmentation: b, ..
+                            },
+                        ) => a == b,
+                        _ => false,
+                    } {
                         hw.tx_discard = true;
                     }
+                } else {
+                    hw.tx_packet = Some(packet);
                 }
-            }
-            if command & CMD_EOP != 0 {
-                if hw.tx_discard {
-                    self.counters.tx_discarded += 1;
-                } else if !hw.tx_frame.is_empty() {
-                    match self.backend.as_mut() {
-                        Some(backend) => match backend.transmit(&hw.tx_frame) {
-                            Ok(()) => {
-                                self.counters.tx_frames += 1;
-                                self.counters.tx_bytes += hw.tx_frame.len() as u64;
-                            }
-                            // A lost packet, not a device error (NETWORK.md section 4).
-                            Err(_) => self.counters.tx_backend_dropped += 1,
-                        },
-                        None => self.counters.tx_no_backend += 1,
+                // Unknown extended descriptor types are discarded at EOP.
+                if !data_descriptor {
+                    hw.tx_discard = true;
+                }
+                let buffer = u64::from_le_bytes(descriptor[0..8].try_into().expect("8 bytes"));
+                let length = usize::from(u16::from_le_bytes([descriptor[8], descriptor[9]]))
+                    | if extended {
+                        usize::from(descriptor[10] & 0x0f) << 16
+                    } else {
+                        0
+                    };
+                if buffer != 0 && length > 0 && !hw.tx_discard {
+                    let start = hw.tx_frame.len();
+                    let limit = if matches!(
+                        hw.tx_packet,
+                        Some(Packet::Extended {
+                            segmentation: true,
+                            ..
+                        })
+                    ) {
+                        TX_TSO_LIMIT
+                    } else {
+                        TX_ASSEMBLY_LIMIT
+                    };
+                    if start > limit || length > limit - start {
+                        hw.tx_discard = true;
+                    } else {
+                        hw.tx_frame.resize(start + length, 0);
+                        if dma.read(buffer, &mut hw.tx_frame[start..]).is_err() {
+                            self.counters.dma_errors += 1;
+                            hw.tx_discard = true;
+                        }
                     }
                 }
-                hw.tx_frame.clear();
-                hw.tx_discard = false;
+                if command & CMD_EOP != 0 {
+                    if !hw.tx_discard && !hw.tx_frame.is_empty() {
+                        match hw.tx_packet {
+                            Some(Packet::Legacy { start }) if command & 4 != 0 => {
+                                tx_offload::legacy_insert(
+                                    &mut hw.tx_frame,
+                                    start,
+                                    descriptor[10] as usize,
+                                );
+                            }
+                            Some(Packet::Extended {
+                                options,
+                                segmentation: false,
+                            }) if options & 3 != 0 => {
+                                if !hw.tx_context.is_some_and(|context| {
+                                    context.insert(&mut hw.tx_frame, options)
+                                }) {
+                                    hw.tx_discard = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !hw.tx_discard && !hw.tx_frame.is_empty() {
+                        if let Some(Packet::Extended {
+                            options,
+                            segmentation: true,
+                        }) = hw.tx_packet
+                        {
+                            let frame = std::mem::take(&mut hw.tx_frame);
+                            hw.tso_pending = hw
+                                .tso_context
+                                .and_then(|context| TsoPending::new(context, frame, options));
+                            if hw.tso_pending.is_none() {
+                                hw.tx_discard = true;
+                            }
+                        }
+                    }
+                    if hw.tx_discard {
+                        self.counters.tx_discarded += 1;
+                    } else if !hw.tx_frame.is_empty() {
+                        match self.backend.as_mut() {
+                            Some(backend) => match backend.transmit(&hw.tx_frame) {
+                                Ok(()) => {
+                                    self.counters.tx_frames += 1;
+                                    self.counters.tx_bytes += hw.tx_frame.len() as u64;
+                                }
+                                Err(_) => self.counters.tx_backend_dropped += 1,
+                            },
+                            None => self.counters.tx_no_backend += 1,
+                        }
+                    }
+                    hw.tx_frame.clear();
+                    hw.tx_packet = None;
+                    hw.tx_discard = false;
+                }
             }
             if command & CMD_RS != 0 {
                 if dma.write(address + 12, &[STA_DD]).is_err() {
@@ -105,13 +249,19 @@ impl NicState {
             }
             hw.tdh = (hw.tdh + 1) % count;
             done += 1;
+            if hw.tso_pending.is_some() {
+                drain_tso(hw, &mut self.backend, &mut self.counters, &mut segments);
+                if hw.tso_pending.is_some() {
+                    break;
+                }
+            }
         }
-        if done == TX_BUDGET && hw.tdh != hw.tdt {
+        if hw.tso_pending.is_some() || (done == TX_BUDGET && hw.tdh != hw.tdt) {
             // More work than one call does: the next quantum ends at once and comes back.
             self.host_dirty
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        if done > 0 && hw.tdh == hw.tdt {
+        if done > 0 && hw.tdh == hw.tdt && hw.tso_pending.is_none() {
             hw.icr |= INT_TXQE;
         }
         done

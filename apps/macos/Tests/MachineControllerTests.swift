@@ -285,6 +285,18 @@ final class MachineControllerXCTests: XCTestCase {
         XCTAssertFalse(messages.contains { $0.contains(localizedUI("display.file-cancel-failed", "Could not cancel transfer.")) })
     }
 
+    func testWindowsNATLaunchCarriesDerivedMAC() {
+        let launcher = FakeLauncher()
+        let machine = makeController(launcher, status: makeStatus { config in
+            config.machineProfile = .windowsX64
+            config.network = .nat
+            config.identity = "12345678-1234-1234-1234-123456789abc"
+            config.disks = [BundleDisk(location: .inBundle(name: BundleConfigLimits.windowsDiskName))]
+        })
+        machine.start()
+        XCTAssertEqual(launcher.launches.first?.natMAC, "02ae1908d5ee")
+    }
+
     func testStartShowsRunningOnlyAfterTheStateChangedEvent() {
         let launcher = FakeLauncher()
         let machine = makeController(launcher)
@@ -700,6 +712,26 @@ final class LibraryModelXCTests: XCTestCase {
         configure(&config)
         try BundleConfigStore.write(config, bundle: bundle, mode: .create)
         return bundle
+    }
+
+    func testNetworkSettingIsStoredOnlyForStoppedWindows() throws {
+        let bundle = try makeBundle("Windows") { config in
+            config.machineProfile = .windowsX64
+            config.vcpuCount = 2
+            config.disks = [BundleDisk(location: .inBundle(name: BundleConfigLimits.windowsDiskName))]
+        }
+        let model = makeModel()
+        model.load()
+        XCTAssertTrue(model.open(bundle: bundle))
+        let machine = try XCTUnwrap(model.selected)
+        XCTAssertEqual(machine.config?.network, .some(.none))
+        try model.updateNetwork(for: machine, to: .nat)
+        XCTAssertEqual(BundleConfigCodec.read(bundle: bundle).config?.network, .nat)
+        try model.updateNetwork(for: machine, to: .none)
+        XCTAssertEqual(BundleConfigCodec.read(bundle: bundle).config?.network, .some(.none))
+        let testBundle = try makeBundle("Pattern")
+        XCTAssertTrue(model.open(bundle: testBundle))
+        XCTAssertThrowsError(try model.updateNetwork(for: try XCTUnwrap(model.selected), to: .nat))
     }
 
     func testEmptyLibraryHasNoMachines() {

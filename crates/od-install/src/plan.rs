@@ -215,6 +215,25 @@ impl RunFiles {
     }
 }
 
+/// Canonical local unicast address used by the Windows NAT route.
+pub fn parse_nat_mac(value: &str) -> Option<[u8; 6]> {
+    if value.len() != 12
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return None;
+    }
+    let mut mac = [0; 6];
+    for (index, byte) in mac.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    valid_nat_mac(mac).then_some(mac)
+}
+fn valid_nat_mac(mac: [u8; 6]) -> bool {
+    mac[0] == 0x02 && mac != [0x02, 0x4f, 0x44, 0, 0, 2]
+}
+
 /// Knobs of a launch. [`LaunchOptions::new`] gives the defaults of the pipeline.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchOptions {
@@ -224,6 +243,8 @@ pub struct LaunchOptions {
     pub budget: Option<u64>,
     /// Number of Windows virtual CPUs (`--vcpus`); product launch plans allow 2 or 4.
     pub vcpus: u32,
+    /// Optional local MAC for the NAT device.
+    pub nat_mac: Option<[u8; 6]>,
     /// `--reset-restarts`: how many guest resets one run survives. **For the
     /// installation modes** (it ends the run of a guest that resets forever;
     /// at most [`MAX_RESET_RESTARTS`]; required there, [`PlanError::RestartLimitRequired`]).
@@ -269,6 +290,7 @@ impl LaunchOptions {
         Self {
             budget: Some(budget),
             vcpus: DEFAULT_VCPUS,
+            nat_mac: None,
             reset_restarts: Some(DEFAULT_RESET_RESTARTS),
             ram_mib: DEFAULT_RAM_MIB,
             turbo_compat32: false,
@@ -306,6 +328,7 @@ pub enum PlanError {
     ZeroRam,
     /// The Windows product launch accepts only the configured 2- or 4-vCPU profiles.
     InvalidVcpuCount(u32),
+    InvalidNatMac,
     TooManyRestarts,
     /// The target write cache on a launch of an installed system.
     OptionNotForInstalled(&'static str),
@@ -347,6 +370,7 @@ impl fmt::Display for PlanError {
             Self::PathHasComma(path) => {
                 write!(f, "disk path {} contains a comma", path.display())
             }
+            Self::InvalidNatMac => f.write_str("invalid NAT MAC"),
             Self::NonUtf8Path(path) => write!(f, "path {} is not UTF-8", path.display()),
             Self::RelativePath(path) => write!(f, "path {} is not absolute", path.display()),
             Self::MissingTpmStateOut => {
@@ -580,6 +604,9 @@ fn common_argv(
     {
         return Err(PlanError::TooManyRestarts);
     }
+    if options.nat_mac.is_some_and(|mac| !valid_nat_mac(mac)) {
+        return Err(PlanError::InvalidNatMac);
+    }
     let mut argv = vec![
         text(tools.runner)?,
         "boot-firmware".to_owned(),
@@ -599,6 +626,10 @@ fn common_argv(
         options.ram_mib.to_string(),
         "--nvme-pci".to_owned(),
     ];
+    if let Some(mac) = options.nat_mac {
+        argv.push("--nat-mac".into());
+        argv.push(mac.iter().map(|b| format!("{b:02x}")).collect());
+    }
     if options.lock_memory {
         argv.push("--lock-memory".to_owned());
     }

@@ -909,6 +909,14 @@ impl SmpScheduler {
         } else {
             self.idle_anchor = None;
         }
+        // A host wake during pacing can have queued device input after the preceding turn.
+        // Publish it and re-check runnable vCPUs before an AllIdle decision ends the run.
+        if host.serve_devices() {
+            self.wake_ready(host)?;
+            if (0..self.counters.len()).any(|cpu| host.activity(cpu) == SchedActivity::Running) {
+                return Ok(None);
+            }
+        }
         let step = host
             .scheduler_clock()
             .idle_step(self.stop.requested(), &views, &deadlines)
@@ -1435,7 +1443,12 @@ where
     }
 
     fn serve_devices(&mut self) -> bool {
-        !self.standalone_linux && self.board.service_xhci_between_turns()
+        if self.standalone_linux {
+            return false;
+        }
+        let xhci = self.board.service_xhci_between_turns();
+        let nic = self.board.service_nic_between_turns();
+        xhci || nic
     }
 
     /// The edge of the board's source the clock has not reached. An edge the clock has reached is

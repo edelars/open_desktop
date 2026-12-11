@@ -115,7 +115,7 @@ fn build_rig(attach_backend: bool) -> Rig {
         vec![],
     )
     .unwrap();
-    bus.register_nic_pio_slot(0).unwrap();
+    bus.register_nic_pio_slot(0, nic.clone()).unwrap();
     let script = ScriptedBackend::default();
     if attach_backend {
         nic.attach_backend(Box::new(script.clone())).unwrap();
@@ -906,11 +906,12 @@ fn extended_descriptors_drop_their_packet_and_complete() {
     rig.init_tx(8);
     // A context descriptor, then a data descriptor of the same packet, then a good frame.
     rig.put_tx(0, &[0u8; 8], CMD_DEXT | CMD_RS);
-    rig.put_tx(
+    let invalid = rig.put_tx(
         1,
         &frame_to(NIC_GATEWAY_MAC, 60),
         CMD_DEXT | CMD_EOP | CMD_RS,
     );
+    rig.mem_write(invalid + 10, &[0x20]); // unknown extended descriptor type
     let good = frame_to(NIC_GATEWAY_MAC, 64);
     rig.put_tx(2, &good, CMD_EOP | CMD_RS);
     rig.set_reg(TDT, 3);
@@ -1392,4 +1393,174 @@ fn transmit_then_receive_round_trips_through_the_scripted_backend() {
     assert_eq!((report.tx_descriptors, report.rx_frames), (1, 1));
     assert_eq!(rig.nic.backend_counters().unwrap().tx_frames, 1);
     assert_eq!(rig.nic.mac(), GUEST_MAC);
+}
+
+/// Independent wire checksum verifier for the synthetic IPv4/TCP/UDP frames below.
+fn offload_sum(bytes: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for pair in bytes.chunks(2) {
+        sum += u32::from(pair[0]) << 8;
+        if pair.len() > 1 {
+            sum += u32::from(pair[1]);
+        }
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
+
+fn checksum_offload_frame(protocol: u8) -> Vec<u8> {
+    let transport_len = if protocol == 6 { 25usize } else { 13 };
+    let mut frame = vec![0u8; 14 + 20 + transport_len];
+    frame[..6].copy_from_slice(&NIC_GATEWAY_MAC);
+    frame[6..12].copy_from_slice(&GUEST_MAC);
+    frame[12..14].copy_from_slice(&[0x08, 0x00]);
+    frame[14] = 0x45;
+    frame[16..18].copy_from_slice(&((20 + transport_len) as u16).to_be_bytes());
+    frame[22] = 64;
+    frame[23] = protocol;
+    frame[26..34].copy_from_slice(&[192, 0, 2, 1, 198, 51, 100, 2]);
+    frame[34..38].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    if protocol == 6 {
+        frame[46] = 0x50;
+    } else {
+        frame[38..40].copy_from_slice(&(transport_len as u16).to_be_bytes());
+    }
+    let mut pseudo = frame[26..34].to_vec();
+    pseudo.extend_from_slice(&[0, protocol]);
+    pseudo.extend_from_slice(&(transport_len as u16).to_be_bytes());
+    let offset = if protocol == 6 { 50 } else { 40 };
+    frame[offset..offset + 2].copy_from_slice(&offload_sum(&pseudo).to_be_bytes());
+    let last = frame.len() - 1;
+    frame[last] = 0x9a;
+    frame
+}
+
+#[test]
+fn extended_checksum_context_survives_chains_and_writes_ipv4_udp_tcp() {
+    let mut rig = rig();
+    rig.init_tx(16);
+    for (index, protocol) in [(0u32, 17u8), (3, 6)] {
+        let frame = checksum_offload_frame(protocol);
+        let mut context = [0u8; 16];
+        context[..4].copy_from_slice(&[14, 24, 33, 0]);
+        context[4..8].copy_from_slice(&[34, if protocol == 6 { 50 } else { 40 }, 0, 0]);
+        context[11] = CMD_DEXT | CMD_RS; // checksum context, no packet/EOP
+        rig.mem_write(TX_RING + u64::from(index) * 16, &context);
+        let first = rig.put_tx(index + 1, &frame[..23], CMD_DEXT | CMD_RS);
+        rig.mem_write(first + 10, &[0x10]); // DTYP=data
+        rig.mem_write(first + 13, &[3]); // IXSM and TXSM, first descriptor only
+        let last = rig.put_tx(index + 2, &frame[23..], CMD_DEXT | CMD_EOP | CMD_RS);
+        rig.mem_write(last + 10, &[0x10]);
+        rig.set_reg(TDT, index + 2);
+        assert_eq!(rig.service().tx_descriptors, 2); // packet survives across service calls
+        rig.set_reg(TDT, index + 3);
+        assert_eq!(rig.service().tx_descriptors, 1);
+        assert_eq!(rig.tx_status(index), STA_DD);
+        assert_eq!(rig.tx_status(index + 2), STA_DD);
+        let sent = rig.script.script().sent.last().unwrap().clone();
+        assert_eq!(offload_sum(&sent[14..34]), 0xffff);
+        let mut transport = sent[26..34].to_vec();
+        transport.extend_from_slice(&[0, protocol]);
+        transport.extend_from_slice(&((sent.len() - 34) as u16).to_be_bytes());
+        transport.extend_from_slice(&sent[34..]);
+        assert_eq!(offload_sum(&transport), 0xffff);
+    }
+    assert_eq!(rig.nic.counters().tx_frames, 2);
+}
+
+#[test]
+fn invalid_context_and_tso_drop_without_poisoning_next_packet() {
+    let mut rig = rig();
+    rig.init_tx(8);
+    let frame = checksum_offload_frame(17);
+    let d = rig.put_tx(0, &frame, CMD_DEXT | CMD_EOP | CMD_RS);
+    rig.mem_write(d + 10, &[0x10]);
+    rig.mem_write(d + 13, &[3]); // no checksum context
+    let d = rig.put_tx(1, &frame, CMD_DEXT | CMD_EOP | CMD_RS | 4);
+    rig.mem_write(d + 10, &[0x10]); // TSE is explicitly unsupported
+    let good = frame_to(NIC_GATEWAY_MAC, 60);
+    rig.put_tx(2, &good, CMD_EOP | CMD_RS);
+    rig.set_reg(TDT, 3);
+    rig.service();
+    assert_eq!(rig.script.script().sent, vec![good]);
+    assert_eq!(rig.nic.counters().tx_discarded, 2);
+    assert_eq!(rig.tx_status(0), STA_DD);
+    assert_eq!(rig.tx_status(1), STA_DD);
+}
+
+#[test]
+fn legacy_checksum_uses_first_css_and_last_cso() {
+    let mut rig = rig();
+    rig.init_tx(8);
+    let frame = checksum_offload_frame(17);
+    let first = rig.put_tx(0, &frame[..29], CMD_RS);
+    rig.mem_write(first + 13, &[34]);
+    let last = rig.put_tx(1, &frame[29..], CMD_EOP | CMD_RS | 4);
+    rig.mem_write(last + 10, &[40]);
+    rig.set_reg(TDT, 2);
+    rig.service();
+    let sent = rig.script.script().sent[0].clone();
+    let mut verify = sent[26..34].to_vec();
+    verify.extend_from_slice(&[0, 17]);
+    verify.extend_from_slice(&((sent.len() - 34) as u16).to_be_bytes());
+    verify.extend_from_slice(&sent[34..]);
+    assert_eq!(offload_sum(&verify), 0xffff);
+}
+
+#[test]
+fn reset_clears_checksum_context() {
+    let mut rig = rig();
+    rig.init_tx(8);
+    let mut context = [0u8; 16];
+    context[..4].copy_from_slice(&[14, 24, 33, 0]);
+    context[11] = CMD_DEXT | CMD_RS;
+    rig.mem_write(TX_RING, &context);
+    rig.set_reg(TDT, 1);
+    rig.service();
+    rig.set_reg(CTRL, CTRL_RST);
+    rig.init_tx(8);
+    let descriptor = rig.put_tx(0, &checksum_offload_frame(17), CMD_DEXT | CMD_EOP | CMD_RS);
+    rig.mem_write(descriptor + 10, &[0x10]);
+    rig.mem_write(descriptor + 13, &[1]);
+    rig.set_reg(TDT, 1);
+    rig.service();
+    assert!(rig.script.script().sent.is_empty());
+    assert_eq!(rig.nic.counters().tx_discarded, 1);
+    assert_eq!(rig.tx_status(0), STA_DD);
+}
+
+#[test]
+fn tso_ring_finishes_dma_before_dd_and_continues_after_service_budget() {
+    let mut rig = rig();
+    rig.init_tx(8);
+    let mut context = [0u8; 16];
+    context[..8].copy_from_slice(&[14, 24, 33, 0, 34, 50, 0, 0]);
+    context[8] = 70;
+    context[11] = CMD_DEXT | 4 | 3;
+    context[13] = 54;
+    context[14..16].copy_from_slice(&1u16.to_le_bytes());
+    rig.mem_write(TX_RING, &context);
+    let mut frame = checksum_offload_frame(6);
+    frame.resize(54 + 70, 0x42);
+    frame[47] = 0x19;
+    let mut pseudo = frame[26..34].to_vec();
+    pseudo.extend_from_slice(&[0, 6, 0, 0]);
+    frame[50..52].copy_from_slice(&offload_sum(&pseudo).to_be_bytes());
+    let descriptor = rig.put_tx(1, &frame, CMD_DEXT | CMD_EOP | CMD_RS | 4);
+    rig.mem_write(descriptor + 10, &[0x10]);
+    rig.mem_write(descriptor + 13, &[3]);
+    rig.set_reg(TDT, 2);
+    assert_eq!(rig.service().tx_descriptors, 2);
+    assert_eq!(rig.tx_status(1), STA_DD);
+    assert_eq!(rig.script.script().sent.len(), TX_SEGMENT_BUDGET);
+    assert!(rig.nic.wakeup_pending());
+    assert_eq!(rig.service().tx_descriptors, 0);
+    assert_eq!(rig.script.script().sent.len(), 70);
+    assert!(!rig.nic.wakeup_pending());
+    assert_ne!(rig.reg(ICR) & INT_TXQE, 0);
+    let script = rig.script.script();
+    assert!(script.sent[..69].iter().all(|frame| frame[47] & 9 == 0));
+    assert_eq!(script.sent[69][47] & 9, 9);
 }

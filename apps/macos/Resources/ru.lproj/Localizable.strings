@@ -726,3 +726,8 @@
 "snapshot.error.io_error" = "Операция со снимком не выполнена.";
 "snapshot.empty" = "Снимков пока нет.";
 "snapshot.name_hint" = "Введите имя длиной 1–128 байт UTF-8 без управляющих символов.";
+"network.title" = "Сеть…";
+"network.heading" = "Сеть";
+"network.enable" = "Включить экспериментальный NAT";
+"network.stopped" = "Остановите Windows VM перед изменением сети.";
+"network.warning" = "Экспериментальный NAT разрешает исходящие соединения в сеть Mac, включая LAN и не-loopback адреса Mac. Работа сети в Windows ещё не подтверждена.";

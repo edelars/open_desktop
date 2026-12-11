@@ -220,6 +220,7 @@ final class Lifecycle {
     var earlyExitWindowNs: UInt64 = 300_000_000
     /// The child-process side of profile 128 (WindowsMachineRunner); nil without an `od-runner` helper: `CONFIGURE` of profile 128 is `unsupported`.
     let windows: WindowsInstallControlling?
+    let natMAC: String?
     /// The repeat of `PROGRESS` of a long `PREPARE_INSTALL` (INSTALL_MESSAGES.md 2, "Живость": at least every 10 s).
     let installProgressRepeatNs: UInt64
     /// The clock of the timers of this file; the tests replace it.
@@ -247,9 +248,10 @@ final class Lifecycle {
          agent: GuestAgentLink? = nil, hasDetachedAgentInjection: Bool = false, allowStage11AgentProbe: Bool = false,
          agentConfiguration: AgentService.Configuration = AgentService.Configuration(), enableFileDrop: Bool = false,
          prepareDrop: @escaping (Int32, UInt64) throws -> AgentService.PreparedFileTransfer = FileDropSource.prepare,
-         windows: WindowsInstallControlling? = nil, installProgressRepeatNs: UInt64 = 2_000_000_000,
+         windows: WindowsInstallControlling? = nil, natMAC: String? = nil, installProgressRepeatNs: UInt64 = 2_000_000_000,
          clock: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }) {
         self.windows = windows
+        self.natMAC = natMAC
         self.installProgressRepeatNs = installProgressRepeatNs
         self.clock = clock
         self.runner = runner

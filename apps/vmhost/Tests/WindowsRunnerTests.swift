@@ -89,6 +89,18 @@ final class WindowsRunnerXCTests: XCTestCase {
         _ = runner.stopRun()
     }
 
+    func testOnlyRunReceivesConfiguredNATMAC() throws {
+        let out = directory.path
+        let helper = try script("echo \"$@\" > \"\(out)/nat-args\"\nexec sleep 30")
+        let runner = makeRunner(helper)
+        try runner.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: .unattended, natMAC: "02ae1908d5ee"))
+        waitFor("the helper started") { FileManager.default.fileExists(atPath: out + "/nat-args") }
+        let arguments = try String(contentsOfFile: out + "/nat-args", encoding: .utf8)
+        XCTAssertTrue(arguments.contains("windows-install run"), arguments)
+        XCTAssertTrue(arguments.contains("--nat-mac 02ae1908d5ee"), arguments)
+        _ = runner.stopRun()
+    }
+
     func testRunPassesWindowsSetupEnvironmentForBothVcpuCounts() throws {
         let defaults = [
             ("OD_WINDOWS_2P_QUANTUM", "65536"),

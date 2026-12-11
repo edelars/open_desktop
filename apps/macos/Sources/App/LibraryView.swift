@@ -140,6 +140,9 @@ struct LibraryView: View {
         .sheet(item: $model.pendingDelete) { machine in
             DeleteMachineSheet(machine: machine, model: model)
         }
+        .sheet(item: $model.pendingNetworkEdit) { machine in
+            NetworkEditSheet(machine: machine, model: model)
+        }
         .sheet(item: $model.pendingSnapshots) { machine in
             SnapshotSheet(machine: machine, model: model)
         }
@@ -276,6 +279,7 @@ struct MachineActionButtons: View {
     @ObservedObject var model: LibraryModel
     var includeDelete = true
     var showSnapshots: ((MachineController) -> Void)?
+    var showNetwork: ((MachineController) -> Void)?
 
     var body: some View {
         Button { machine?.start() } label: { Label(AppLocalization.string("Запустить", defaultValue: "Start"), systemImage: "play.fill") }
@@ -299,6 +303,13 @@ struct MachineActionButtons: View {
             }
             .disabled(!machine.allowsSnapshots)
             .help(AppLocalization.string("snapshot.stopped", defaultValue: "Available when the Windows machine is stopped and no operation is in progress."))
+            Button {
+                if let showNetwork { showNetwork(machine) } else { model.pendingNetworkEdit = machine }
+            } label: {
+                Label(AppLocalization.string("network.title", defaultValue: "Network…"), systemImage: "network")
+            }
+            .disabled(!machine.allowsVcpuCountEdit)
+            .help(AppLocalization.string("network.stopped", defaultValue: "Stop the Windows machine before changing its network."))
             Button { model.pendingVcpuEdit = machine } label: {
                 Label(AppLocalization.string("machine.cpu-count-edit", defaultValue: "Change CPU cores…"), systemImage: "cpu")
             }
@@ -311,6 +322,40 @@ struct MachineActionButtons: View {
             }
                 .disabled(!(machine?.allows(.delete) ?? false))
         }
+    }
+}
+
+private struct NetworkEditSheet: View {
+    @ObservedObject var machine: MachineController
+    @ObservedObject var model: LibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var enabled: Bool
+    @State private var failure: String?
+
+    init(machine: MachineController, model: LibraryModel) {
+        self.machine = machine
+        self.model = model
+        _enabled = State(initialValue: machine.config?.network == .nat)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("\(AppLocalization.string("network.heading", defaultValue: "Network")) — \(machine.displayName)").font(.title3.bold())
+            Toggle(AppLocalization.string("network.enable", defaultValue: "Enable experimental NAT"), isOn: $enabled)
+            Text(AppLocalization.string("network.warning", defaultValue: "Experimental NAT allows outgoing connections to the Mac's network, including the LAN and the Mac's non-loopback addresses. Windows connectivity has not yet been verified."))
+                .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(AppLocalization.string("network.stopped", defaultValue: "Stop the Windows machine before changing its network."))
+                .font(.caption).foregroundColor(.secondary)
+            if let failure { Text(failure).foregroundColor(.red).textSelection(.enabled) }
+            HStack {
+                Button(AppLocalization.string("Отмена", defaultValue: "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(AppLocalization.string("machine.cpu-count-save", defaultValue: "Save")) {
+                    do { try model.updateNetwork(for: machine, to: enabled ? .nat : .none); dismiss() }
+                    catch { failure = String(describing: error) }
+                }.disabled(!machine.allowsVcpuCountEdit).keyboardShortcut(.defaultAction)
+            }
+        }.padding(20).frame(width: 480)
     }
 }
 
@@ -381,6 +426,9 @@ struct MachineCommands: Commands {
             MachineActionButtons(machine: windows.active?.machine ?? tabs.activeMachine ?? model.selected, model: model, showSnapshots: { machine in
                 tabs.activateWelcome()
                 DispatchQueue.main.async { model.pendingSnapshots = machine }
+            }, showNetwork: { machine in
+                tabs.activateWelcome()
+                DispatchQueue.main.async { model.pendingNetworkEdit = machine }
             })
             Divider()
             // Control + Option + Command + G: the same chord captures here and releases inside the captured window (INPUT_TRANSPORT_V1.md 11).

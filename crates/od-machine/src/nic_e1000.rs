@@ -14,6 +14,7 @@ mod regs;
 mod rings;
 #[cfg(test)]
 mod tests;
+mod tx_offload;
 
 use self::eeprom::Microwire;
 use self::phy::Phy;
@@ -54,6 +55,8 @@ const RX_BUDGET: u32 = 64;
 /// Largest frame the transmit side assembles from descriptors (the jumbo limit of the chip); a
 /// longer chain is dropped as a whole.
 const TX_ASSEMBLY_LIMIT: usize = 16 * 1024;
+const TX_TSO_LIMIT: usize = (1 << 20) - 1 + 240;
+const TX_SEGMENT_BUDGET: usize = 64;
 
 /// What the host configures; the rest of the NIC is fixed by the contract.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,6 +165,10 @@ struct Hw {
     tx_fault: bool,
     rx_fault: bool,
     tx_frame: Vec<u8>,
+    tx_context: Option<tx_offload::Context>,
+    tso_context: Option<tx_offload::TsoContext>,
+    tso_pending: Option<tx_offload::TsoPending>,
+    tx_packet: Option<tx_offload::Packet>,
 }
 
 impl Hw {
@@ -199,6 +206,10 @@ impl Hw {
             tx_fault: false,
             rx_fault: false,
             tx_frame: Vec::with_capacity(NET_MAX_FRAME),
+            tx_context: None,
+            tso_context: None,
+            tso_pending: None,
+            tx_packet: None,
         }
     }
 }
@@ -209,6 +220,8 @@ impl Hw {
     fn reset_tx_chain(&mut self) {
         self.tx_frame.clear();
         self.tx_discard = false;
+        self.tx_packet = None;
+        self.tso_pending = None;
         self.tx_fault = false;
     }
 }
@@ -645,7 +658,11 @@ impl NicDevice {
         if !state.memory_decode_enabled() {
             return Ok(u64::MAX >> (64 - access.width.bytes() * 8));
         }
-        state.read_register(access.offset, access.width)
+        let result = state.read_register(access.offset, access.width);
+        if access.offset & !3 == ICR {
+            state.host_dirty.store(true, Ordering::Relaxed);
+        }
+        result
     }
 
     pub(crate) fn write_mmio(&self, access: DeviceAccess, value: u64) -> Result<(), DeviceError> {
@@ -689,6 +706,9 @@ impl NicDevice {
         }
         let register = state.hw.ioaddr;
         let value = state.read_dword(u64::from(register));
+        if u64::from(register) == ICR {
+            state.host_dirty.store(true, Ordering::Relaxed);
+        }
         let shift = (access.offset - 4) * 8;
         Ok(u64::from(value) >> shift)
     }
@@ -751,11 +771,15 @@ impl NicHandle {
         if !self.pci_pending.swap(false, Ordering::AcqRel) {
             return None;
         }
+        Some(self.pci_snapshot())
+    }
+
+    pub(crate) fn pci_snapshot(&self) -> NicPciSnapshot {
         let state = lock(&self.state);
-        Some(NicPciSnapshot {
+        NicPciSnapshot {
             io_bar2_base: state.io_bar2_base,
             io_enabled: state.io_decode_enabled(),
-        })
+        }
     }
 
     /// Connects the backend (NETWORK.md section 4). One backend per NIC; the NIC owns it from now
@@ -823,13 +847,21 @@ impl NicHandle {
         bus: &mut MachineBus,
         committed_write: impl FnMut(GuestPhysicalRange),
     ) -> NicServiceReport {
+        self.service_ram(bus.physical_memory(), committed_write)
+    }
+
+    pub(crate) fn service_ram(
+        &self,
+        memory: &crate::PhysicalMemory,
+        committed_write: impl FnMut(GuestPhysicalRange),
+    ) -> NicServiceReport {
         let mut state = lock(&self.state);
         state.host_dirty.store(false, Ordering::Relaxed);
         if !state.dma_enabled() {
             return NicServiceReport::default();
         }
         let mut dma = BusDma {
-            memory: bus.physical_memory(),
+            memory,
             committed: committed_write,
         };
         state.service(&mut dma)

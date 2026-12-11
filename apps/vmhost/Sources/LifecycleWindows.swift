@@ -98,7 +98,7 @@ extension Lifecycle {
     func windowsStartChecks(_ configuration: ControlV2Configure) -> ControlV2ValueError? {
         // The disk gate does not apply (ADR-0034, D10) and `boot_media = 1` is allowed. The rest of 7.3 keeps its order.
         let unsupported: [(Bool, UInt64, String)] = [
-            (configuration.network != 0, 12, "network"), (configuration.audio != 0, 13, "audio"),
+            (configuration.network == 1 && natMAC == nil, 12, "network MAC"), (configuration.audio != 0, 13, "audio"),
             (configuration.clipboardSync != 0, 14, "clipboard_sync"), (!configuration.sharedFolders.isEmpty, 17, "shared folders"),
         ]
         if let first = unsupported.first(where: { $0.0 }) {
@@ -341,7 +341,7 @@ extension Lifecycle {
             isInstallation = false
         }
         let options = WindowsRunOptions(memoryMiB: UInt32(configuration.memoryMiB), vcpuCount: configuration.vcpuCount,
-                                        installMode: isInstallation ? mode : nil)
+                                        installMode: isInstallation ? mode : nil, natMAC: configuration.network == 1 ? natMAC : nil)
         do {
             try windows.startRun(options)
         } catch {

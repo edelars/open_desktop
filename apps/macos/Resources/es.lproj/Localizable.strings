@@ -720,3 +720,8 @@
 "snapshot.error.io_error" = "La operación de instantánea falló.";
 "snapshot.empty" = "Todavía no hay instantáneas.";
 "snapshot.name_hint" = "Introduzca un nombre de 1 a 128 bytes UTF-8 sin caracteres de control.";
+"network.title" = "Red…";
+"network.heading" = "Red";
+"network.enable" = "Activar NAT experimental";
+"network.stopped" = "Detenga la VM Windows antes de cambiar su red.";
+"network.warning" = "El NAT experimental permite conexiones salientes a la red del Mac, incluida la LAN y las direcciones no locales del Mac. La conectividad de Windows aún no se ha verificado.";

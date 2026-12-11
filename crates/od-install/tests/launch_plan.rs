@@ -697,3 +697,58 @@ fn the_write_cache_is_for_the_installation_only_and_every_plan_runs_in_the_paral
         ))
     );
 }
+
+#[test]
+fn nat_mac_is_optional_validated_and_passed_in_every_windows_topology() {
+    use od_install::plan::parse_nat_mac;
+    let mac = parse_nat_mac("021122334455").unwrap();
+    for invalid in [
+        "011122334455",
+        "02112233445A",
+        "024f44000002",
+        "02112233445",
+        "ff1122334455",
+    ] {
+        assert!(parse_nat_mac(invalid).is_none(), "{invalid}");
+    }
+    let files = RunFiles::in_dir(Path::new("/R/run"));
+    let layout = BundleLayout::new("/R/Win.odvm");
+    let mut opts = LaunchOptions::new(100);
+    let without = plan_install(tools(), &layout.install_paths(), &files, &opts).unwrap();
+    assert!(!without.argv.iter().any(|arg| arg == "--nat-mac"));
+    opts.nat_mac = Some(mac);
+    let plans = [
+        plan_install(tools(), &layout.install_paths(), &files, &opts).unwrap(),
+        plan_manual_install(
+            tools(),
+            &ManualInstallPaths {
+                media: "/R/media.raw".into(),
+                target: "/R/target.raw".into(),
+                nvram_in: "/R/nvram.bin".into(),
+                tpm_state_in: None,
+            },
+            &files,
+            &opts,
+        )
+        .unwrap(),
+        plan_installed(
+            tools(),
+            &layout.boot_paths(Some("/R/payload.raw".into())),
+            &files,
+            &opts,
+        )
+        .unwrap(),
+    ];
+    for plan in plans {
+        assert!(
+            plan.argv
+                .windows(2)
+                .any(|pair| pair == ["--nat-mac", "021122334455"])
+        );
+    }
+    opts.nat_mac = Some([1, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        plan_install(tools(), &layout.install_paths(), &files, &opts).unwrap_err(),
+        PlanError::InvalidNatMac
+    );
+}

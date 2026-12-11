@@ -462,14 +462,14 @@ private final class FakeWindows: WindowsInstallControlling {
 
 final class WindowsLifecycleXCTests: XCTestCase {
     private func make(_ status: WindowsInstallStatus, bootMedia: UInt8 = 1, pristine: Bool? = true,
-                      vcpuCount: UInt16 = 2) throws -> (Lifecycle, FakeWindows, FakeProfileRunner) {
+                      vcpuCount: UInt16 = 2, network: UInt8 = 0, natMAC: String? = nil) throws -> (Lifecycle, FakeWindows, FakeProfileRunner) {
         let windows = FakeWindows()
         windows.status = status
         windows.pristine = pristine
         let runner = FakeProfileRunner()
-        let lifecycle = Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30, windows: windows)
+        let lifecycle = Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30, windows: windows, natMAC: natMAC)
         _ = try send(lifecycle, .hello, id: 0)
-        let configure = ControlV2Configure(machineProfile: 128, memoryMiB: 4096, vcpuCount: vcpuCount, displayScreens: 1, bootMedia: bootMedia,
+        let configure = ControlV2Configure(machineProfile: 128, memoryMiB: 4096, vcpuCount: vcpuCount, displayScreens: 1, network: network, bootMedia: bootMedia,
                                            disks: [.init(source: 1, format: 1, writable: 1, name: Array("system.raw".utf8))])
         let output = try send(lifecycle, .configure(configure), id: 1)
         let responses = try output.frames.map { try ControlV2Response.parse($0) }
@@ -501,6 +501,19 @@ final class WindowsLifecycleXCTests: XCTestCase {
             let (lifecycle, _, _) = try make(status, bootMedia: media)
             XCTAssertEqual(lifecycle.guestDelivery, expected, note)
         }
+    }
+
+    func testNATRequiresMACAndIsOnlyPassedForNetworkOne() throws {
+        let status = WindowsInstallStatus(phase: .absent)
+        let (missing, missingWindows, _) = try make(status, bootMedia: 0, network: 1)
+        XCTAssertEqual(try firstError(try send(missing, .start(operationID: 0), id: 2))?.code, ControlV2ErrorCode.unsupported.rawValue)
+        XCTAssertTrue(missingWindows.startedWith.isEmpty)
+        let (enabled, enabledWindows, _) = try make(status, bootMedia: 0, network: 1, natMAC: "02ae1908d5ee")
+        XCTAssertNil(try firstError(try send(enabled, .start(operationID: 0), id: 2)))
+        XCTAssertEqual(enabledWindows.startedWith.first?.natMAC, "02ae1908d5ee")
+        let (disabled, disabledWindows, _) = try make(status, bootMedia: 0, natMAC: "02ae1908d5ee")
+        XCTAssertNil(try firstError(try send(disabled, .start(operationID: 0), id: 2)))
+        XCTAssertNil(disabledWindows.startedWith.first?.natMAC)
     }
 
     func testStartPassesTheModeAndRefusesAMediumWithoutAPreparation() throws {

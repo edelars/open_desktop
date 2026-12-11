@@ -140,7 +140,9 @@ func runRun(_ parsed: ParsedArguments) throws -> Int32 {
 
     let session: HostSession
     do {
-        session = try HostSession(vmhost: vmhost, bundle: resolved.url, onEvent: reporter.control)
+        session = try HostSession(vmhost: vmhost, bundle: resolved.url,
+                                  natMAC: config.machineProfile == .windowsX64 && config.network == .nat ? NATIdentity.mac(identity: config.identity) : nil,
+                                  onEvent: reporter.control)
     } catch {
         throw CLIFailure.client(.spawnFailed, details: ["\(error)"])
     }

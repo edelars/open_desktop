@@ -229,6 +229,7 @@ fn quantum(board: &mut LoadedFirmwareBoard, cpu: usize, budget: u64) -> u64 {
         stop_on_pit_write: parts.pit_ioapic_source.is_some(),
         nvme: parts.nvme.clone(),
         xhci: parts.xhci.clone(),
+        nic: parts.nic.clone(),
         #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
         nvme_scalar: false,
         uart_irq_source: parts.uart_irq_source,

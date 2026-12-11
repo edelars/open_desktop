@@ -720,3 +720,8 @@
 "snapshot.error.io_error" = "The snapshot operation failed.";
 "snapshot.empty" = "No snapshots yet.";
 "snapshot.name_hint" = "Enter a name of 1–128 UTF-8 bytes without control characters.";
+"network.title" = "Network…";
+"network.heading" = "Network";
+"network.enable" = "Enable experimental NAT";
+"network.stopped" = "Stop the Windows machine before changing its network.";
+"network.warning" = "Experimental NAT allows outgoing connections to the Mac's network, including the LAN and the Mac's non-loopback addresses. Windows connectivity has not yet been verified.";

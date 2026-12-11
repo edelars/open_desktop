@@ -63,6 +63,7 @@ struct Request {
     layout: BundleLayout,
     memory_mib: u32,
     vcpus: u32,
+    nat_mac: Option<[u8; 6]>,
     completion_source_com1: bool,
     completion_source_given: bool,
     reset_restarts: Option<u32>,
@@ -85,6 +86,7 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
             "--bundle",
             "--memory-mib",
             "--vcpus",
+            "--nat-mac",
             "--completion-source",
             "--reset-restarts",
             "--budget",
@@ -145,6 +147,13 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         layout,
         memory_mib,
         vcpus,
+        nat_mac: options
+            .get("--nat-mac")
+            .map(|value| {
+                od_install::plan::parse_nat_mac(value)
+                    .ok_or_else(|| Failure::usage("invalid --nat-mac"))
+            })
+            .transpose()?,
         completion_source_com1,
         completion_source_given: options.has_value("--completion-source"),
         reset_restarts,
@@ -362,6 +371,7 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
     options.budget = request.budget;
     options.ram_mib = request.memory_mib;
     options.vcpus = request.vcpus;
+    options.nat_mac = request.nat_mac;
     options.input_fd = request.input_fd;
     options.frame_shm_fd = request.frame_shm_fd;
     let fast_storage = request.fast_storage;
@@ -1003,6 +1013,45 @@ mod tests {
                 value.into(),
             ]);
             assert!(result.is_err(), "accepted --vcpus {value}");
+        }
+    }
+
+    #[test]
+    fn nat_mac_is_optional_and_strictly_validated() {
+        let scratch = Scratch::new();
+        let _layout = private_bundle(&scratch);
+        let bundle = scratch
+            .0
+            .join("machine.odvm")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            parse(&["--bundle".into(), bundle.clone()])
+                .unwrap()
+                .nat_mac
+                .is_none()
+        );
+        assert_eq!(
+            parse(&[
+                "--bundle".into(),
+                bundle.clone(),
+                "--nat-mac".into(),
+                "021122334455".into()
+            ])
+            .unwrap()
+            .nat_mac,
+            Some([2, 17, 34, 51, 68, 85])
+        );
+        for mac in ["02112233445A", "011122334455", "024f44000002", "0200"] {
+            assert!(
+                parse(&[
+                    "--bundle".into(),
+                    bundle.clone(),
+                    "--nat-mac".into(),
+                    mac.into()
+                ])
+                .is_err()
+            );
         }
     }
 

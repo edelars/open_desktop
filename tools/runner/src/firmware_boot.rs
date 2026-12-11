@@ -196,6 +196,7 @@ struct Options {
     /// S7-32: `--nvme-pci` (unified loop with an NVMe source): the controller is a PCI function
     /// (slot 4, BAR0 0xFC004000) instead of the firmware's fixed window.
     nvme_pci: bool,
+    nat_mac: Option<[u8; 6]>,
     /// `--nvme-mdts <1..8>` (with an NVMe source): the controller's MDTS, 8 by default.
     nvme_mdts: Option<u8>,
     com1_out: String,
@@ -640,6 +641,7 @@ pub fn run(args: &[String]) -> ExitCode {
     };
     let mut config = board_config(options.fv_app, options.nvram_reboot_out.is_some(), tpm);
     config.vcpu_count = options.vcpus;
+    config.nic = options.nat_mac.map(|mac| od_machine::NicConfig { mac });
     if options.unified {
         apply_unified(&mut config);
     }
@@ -2599,6 +2601,34 @@ fn boot(
     let loaded = load_firmware_image(image, config);
     let mut board =
         loaded.map_err(|error| (failure("loader_error", "loader", format!("{error:?}")), 4))?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut nat_worker = if let Some(nic) = config.nic {
+        let (endpoint, worker) =
+            od_host::nat::worker::start(nic.mac, board.host_wake()).map_err(|error| {
+                (
+                    failure("loader_error", "nat_start", format!("{error:?}")),
+                    4,
+                )
+            })?;
+        board
+            .nic()
+            .ok_or_else(|| {
+                (
+                    failure("loader_error", "nat_attach", "NIC missing".to_owned()),
+                    4,
+                )
+            })?
+            .attach_backend(Box::new(endpoint))
+            .map_err(|error| {
+                (
+                    failure("loader_error", "nat_attach", format!("{error:?}")),
+                    4,
+                )
+            })?;
+        Some(worker)
+    } else {
+        None
+    };
     #[cfg(feature = "s8-20-nvme-fixture")]
     if !diagnostics.scheduled_xhci.is_empty() {
         board
@@ -3430,6 +3460,27 @@ fn boot(
             od_machine::UnifiedGuest::Windows => "windows",
         });
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(worker) = nat_worker.take() {
+        worker.stop().map_err(|_| {
+            (
+                failure("run_error", "nat_worker", "NAT worker panicked".to_owned()),
+                5,
+            )
+        })?;
+        if let Some(nic) = board.nic() {
+            let device = nic.counters();
+            if let Some(net) = nic.backend_counters() {
+                result["network"] = json!({"tx_frames": net.tx_frames, "rx_frames": net.rx_frames,
+                    "tx_bytes": net.tx_bytes, "rx_bytes": net.rx_bytes, "resets": net.resets,
+                    "drop_tx_queue_full": net.drop_tx_queue_full, "drop_rx_queue_full": net.drop_rx_queue_full,
+                    "drop_runt": net.drop_runt, "drop_oversize": net.drop_oversize,
+                    "arp_replies": net.arp_replies, "dhcp_offers": net.dhcp_offers, "dhcp_acks": net.dhcp_acks,
+                    "dns_queries": net.dns_queries, "tcp_opened": net.tcp_opened, "udp_flows_opened": net.udp_flows_opened,
+                    "nic_tx_descriptors": device.tx_descriptors, "nic_rx_descriptors": device.rx_descriptors});
+            }
+        }
+    }
     result["ram_bytes"] = json!(config.ram_bytes);
     if config.nvme_pci {
         result["nvme_pci"] = json!(true);
@@ -3606,6 +3657,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut msr_windows_unknown_gp: Option<bool> = None;
     let mut ram_mib: Option<u64> = None;
     let mut nvme_pci = false;
+    let mut nat_mac = None;
     let mut nvme_mdts: Option<u8> = None;
     let mut device_errors: Option<Option<u64>> = None;
     let mut cr0_log: Option<usize> = None;
@@ -3877,6 +3929,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--framebuffer-max-bytes" if framebuffer_max_bytes.is_none() => {
                 framebuffer_max_bytes = Some(parse_positive(name, value)?);
+            }
+            "--nat-mac" if nat_mac.is_none() => {
+                nat_mac = Some(
+                    od_install::plan::parse_nat_mac(value)
+                        .ok_or_else(|| "invalid --nat-mac".to_owned())?,
+                );
             }
             "--cpu-loop" if cpu_loop.is_none() => match value.as_str() {
                 "unified" => cpu_loop = Some(true),
@@ -4185,6 +4243,18 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if nvme_mdts.is_some() && disk.is_none() && nvme_image.is_none() {
         return Err("--nvme-mdts requires --nvme-image or --disk".to_owned());
     }
+    if nat_mac.is_some()
+        && (!cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            || !unified
+            || guest != Some(od_machine::UnifiedGuest::Windows)
+            || !nvme_pci
+            || !matches!(vcpus, Some(2 | 4)))
+    {
+        return Err(
+            "--nat-mac requires macOS arm64 unified Windows, --nvme-pci and --vcpus 2 or 4"
+                .to_owned(),
+        );
+    }
     if nvme_pci && !(unified && (disk.is_some() || nvme_image.is_some())) {
         return Err("--nvme-pci requires --cpu-loop unified and --nvme-image or --disk".to_owned());
     }
@@ -4314,6 +4384,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         msr_windows_unknown_gp: msr_windows_unknown_gp.unwrap_or(false),
         ram_mib,
         nvme_pci,
+        nat_mac,
         nvme_mdts,
         com1_out,
         budget: budget.ok_or_else(|| format!("--budget is required; usage: {USAGE}"))?,
@@ -5120,6 +5191,42 @@ mod tests {
         ]);
         given.extend(args(extra));
         given
+    }
+
+    #[test]
+    fn nat_option_requires_the_supported_windows_pci_topology() {
+        let base = [
+            "--guest",
+            "windows",
+            "--nvme-pci",
+            "--disk",
+            "/tmp/disk.raw",
+            "--nat-mac",
+            "021122334455",
+        ];
+        let mut valid = unified_with(&base);
+        valid.extend(args(&["--vcpus", "2"]));
+        assert_eq!(
+            parse(&valid).is_ok(),
+            cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        );
+        for count in ["1", "3", "5"] {
+            let mut invalid = unified_with(&base);
+            invalid.extend(args(&["--vcpus", count]));
+            assert!(parse(&invalid).is_err());
+        }
+        let bad_mac = unified_with(&[
+            "--guest",
+            "windows",
+            "--nvme-pci",
+            "--disk",
+            "/tmp/disk.raw",
+            "--vcpus",
+            "2",
+            "--nat-mac",
+            "02112233445A",
+        ]);
+        assert!(parse(&bad_mac).is_err());
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

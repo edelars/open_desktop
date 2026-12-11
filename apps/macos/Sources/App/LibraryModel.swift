@@ -138,6 +138,7 @@ final class LibraryModel: ObservableObject {
     /// The stopped Windows machine whose vCPU count is being edited.
     @Published var pendingVcpuEdit: MachineController?
     @Published var pendingSnapshots: MachineController?
+    @Published var pendingNetworkEdit: MachineController?
     /// The wizard "Создать машину…" is open (S11-08b).
     @Published var presentingCreate = false
     /// A line about the library itself (a damaged or newer index, a failed add or delete), not about one machine.
@@ -205,6 +206,23 @@ final class LibraryModel: ObservableObject {
             return true
         }
         guard updated.machineProfile == .windowsX64, updated.vcpuCount == count else { throw VcpuCountEditError.notWindowsProfile }
+        catalog.load()
+        setBanner(presentation: Self.banner(for: catalog.warnings))
+        rebuild()
+    }
+
+    /// Change the network mode under the bundle writer lock, preserving all other configuration.
+    func updateNetwork(for machine: MachineController, to mode: NetworkMode) throws {
+        guard machine.allowsVcpuCountEdit, let identity = machine.config?.identity else { throw VcpuCountEditError.notStopped }
+        let updated = try BundleConfigStore.update(bundle: machine.entry.bundleURL) { config in
+            guard config.machineProfile == .windowsX64, config.identity == identity else { return false }
+            guard config.network != mode else { return false }
+            config.network = mode
+            return true
+        }
+        guard updated.machineProfile == .windowsX64, updated.identity == identity, updated.network == mode else {
+            throw VcpuCountEditError.notWindowsProfile
+        }
         catalog.load()
         setBanner(presentation: Self.banner(for: catalog.warnings))
         rebuild()

@@ -496,18 +496,31 @@ final class BundleConfigXCTests: XCTestCase {
                 fromPropertyList: BundleConfigCodec.plistDictionary(for: windowsConfig(edit)), format: .xml, options: 0))
         }
         guard case .valid = try state({ _ in }) else { return XCTFail("valid") }
+        guard case .valid = try state({ $0.network = .nat }) else { return XCTFail("Windows NAT should be valid") }
         for (label, edit) in [
             ("memory below 4096", { (c: inout BundleConfig) in c.memoryMiB = 4095 }),
             ("no disk", { (c: inout BundleConfig) in c.disks = [] }),
             ("two disks", { (c: inout BundleConfig) in c.disks.append(BundleDisk(location: .inBundle(name: "second.raw"))) }),
             ("another disk name", { (c: inout BundleConfig) in c.disks = [BundleDisk(location: .inBundle(name: "disk0.img"))] }),
             ("read-only disk", { (c: inout BundleConfig) in c.disks[0].writable = false }),
-            ("network", { (c: inout BundleConfig) in c.network = .nat }),
             ("audio", { (c: inout BundleConfig) in c.audio = true }),
             ("clipboard", { (c: inout BundleConfig) in c.clipboardSync = true }),
         ] as [(String, (inout BundleConfig) -> Void)] {
             guard case .invalid = try state(edit) else { return XCTFail(label) }
         }
+    }
+
+    func testWindowsNATIdentityAndLaunch() {
+        var config = windowsConfig()
+        XCTAssertEqual(config.network, .none)
+        config.network = .nat
+        XCTAssertNil(config.launchRefusal(hostMemoryBytes: 64 << 30))
+        XCTAssertEqual(NATIdentity.mac(identity: "12345678-1234-1234-1234-123456789abc"), "02ae1908d5ee")
+        XCTAssertNil(NATIdentity.mac(identity: "12345678-1234-1234-1234-123456789ABC"))
+        XCTAssertEqual(NATIdentity.mac(digestPrefix: [0x4f, 0x44, 0, 0, 2]), "024f44000003")
+        XCTAssertFalse(NATIdentity.valid("024f44000002"))
+        XCTAssertFalse(NATIdentity.valid("02AA00000001"))
+        XCTAssertTrue(NATIdentity.valid("02ae1908d5ee"))
     }
 
     func testWindowsLaunchRefusal() {

@@ -25,8 +25,8 @@ final class HostSession {
     private var activityCounter = 0
 
     /// Spawns the VMHost. `onEvent` runs on the delivery queue, in the order of the events, before a waiter is woken.
-    init(vmhost: String, bundle: URL, onEvent: ((ControlClientEvent) -> Void)? = nil) throws {
-        let launch = ControlClientLaunch(vmhostPath: vmhost, bundlePath: bundle.path, displayChannel: false)
+    init(vmhost: String, bundle: URL, natMAC: String? = nil, onEvent: ((ControlClientEvent) -> Void)? = nil) throws {
+        let launch = ControlClientLaunch(vmhostPath: vmhost, bundlePath: bundle.path, displayChannel: false, natMAC: natMAC)
         let deliveryQueue = DispatchQueue(label: "dev.opendesk.odctl.events")
         // The handler needs `self`, which does not exist before the client does: a box that is filled right after. `launch` starts the
         // reader and sends HELLO, so an early event (`READY`, `exited` of a refused start) may be ready before the box is filled: the queue

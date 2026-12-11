@@ -39,7 +39,7 @@ use crate::irq_source::{BoardIrqSource, IrqBoundaryHook, IrqCounters, NoIrqSourc
 use crate::linux_checkpoints::{
     CheckpointRecorder, LinuxCheckpointRecord, LinuxCheckpointTable, LinuxCheckpointTableError,
 };
-use crate::nic_e1000::irq_source::NicIoapicIrqSource;
+use crate::nic_e1000::irq_source::{NicIntxLine, NicIoapicIrqSource};
 use crate::nic_e1000::{
     NIC_PCI_BAR_BASE, NIC_PCI_BAR_BYTES, NIC_PCI_SLOT, NicConfig, NicDevice, NicHandle,
 };
@@ -1750,6 +1750,7 @@ pub struct LoadedFirmwareBoard {
     xhci: Option<XhciHandle>,
     /// The INTA line of the xHCI on the IOAPIC, once the Windows interrupt chain is installed.
     xhci_intx: Option<XhciIntxLine>,
+    nic_intx: Option<NicIntxLine>,
     /// How the run loops spend the time of a guest whose vCPUs all sleep (default: instantly).
     idle_pacing: crate::IdlePacing,
     /// Longest chunk of one real-time idle wait.
@@ -1978,6 +1979,7 @@ pub(crate) struct ThreadParts<'a> {
     /// The xHCI and its INTx line, for the quanta that serve it; `None` without the function and
     /// without the IOAPIC chain.
     pub(crate) xhci: Option<XhciIntxLine>,
+    pub(crate) nic: Option<NicIntxLine>,
     pub(crate) uart_irq_source: Option<&'a UartPicIrqSource>,
     pub(crate) uart_ioapic_source: Option<&'a UartIoapicIrqSource>,
     pub(crate) irq_source: &'a mut dyn BoardIrqSource,
@@ -2159,9 +2161,9 @@ impl LoadedFirmwareBoard {
                 "thread_parts: xHCI is not supported by parallel execution",
             ));
         }
-        if self.nic.is_some() {
+        if self.nic.is_some() && !serve_xhci {
             return Err(FirmwareBoardError::Config(
-                "thread_parts: NIC is not supported by parallel execution",
+                "thread_parts: NIC is not supported by this parallel execution profile",
             ));
         }
         self.quantum_parts(force_rdtsc_source, serve_xhci)
@@ -2191,8 +2193,8 @@ impl LoadedFirmwareBoard {
         self.quantum_parts(self.vcpus.len() > 1, true)
     }
 
-    /// `serve_xhci`: the caller serves the xHCI between and inside its quanta
-    /// ([`ThreadQuantumEnv::service_xhci`]); NIC and audio are never served by shared quanta.
+    /// `serve_xhci`: the Windows caller serves both xHCI and NIC between and inside quanta.
+    /// Audio is not served by shared quanta.
     fn quantum_parts(
         &mut self,
         force_rdtsc_source: bool,
@@ -2215,9 +2217,9 @@ impl LoadedFirmwareBoard {
                 "thread_parts: dynamic PCI display requires exclusive instruction-boundary remapping",
             ));
         }
-        // ISSUE-702: nor do they service the opt-in PCI functions or sample their INTx lines;
-        // only the xHCI is served, by the callers that ask for it.
-        if self.nic.is_some() || self.audio.is_some() || (self.xhci.is_some() && !serve_xhci) {
+        // Only the Windows shared quanta serve the xHCI and NIC and sample their INTx lines.
+        // No shared profile serves audio.
+        if self.audio.is_some() || ((self.xhci.is_some() || self.nic.is_some()) && !serve_xhci) {
             return Err(FirmwareBoardError::Config(
                 "thread_parts: the xHCI, NIC and audio functions are not serviced by the parallel loops",
             ));
@@ -2225,6 +2227,11 @@ impl LoadedFirmwareBoard {
         if self.xhci.is_some() && self.xhci_intx.is_none() {
             return Err(FirmwareBoardError::Config(
                 "quantum parts: the xHCI needs the IOAPIC interrupt chain",
+            ));
+        }
+        if self.nic.is_some() && self.nic_intx.is_none() {
+            return Err(FirmwareBoardError::Config(
+                "quantum parts: the NIC needs the IOAPIC interrupt chain",
             ));
         }
         let owner = match &mut self.clock_driver {
@@ -2247,6 +2254,7 @@ impl LoadedFirmwareBoard {
             pit_ioapic_source: self.pit_ioapic_source.clone(),
             nvme: self.nvme.iter().chain(&self.nvme_extra).cloned().collect(),
             xhci: self.xhci_intx.clone(),
+            nic: self.nic_intx.clone(),
             uart_irq_source: self.uart_irq_source.as_ref(),
             uart_ioapic_source: self.uart_ioapic_source.as_ref(),
             irq_source: &mut *self.irq_source,
@@ -3338,7 +3346,9 @@ impl LoadedFirmwareBoard {
         }
         // The NIC INTA line (GSI 18) on top of that.
         if let Some(nic) = &self.nic {
-            chain = Box::new(NicIoapicIrqSource::new(chain, nic.clone(), io_apic.clone()));
+            let line = NicIntxLine::new(nic.clone(), io_apic.clone());
+            chain = Box::new(NicIoapicIrqSource::new(chain, line.clone()));
+            self.nic_intx = Some(line);
         }
         // The audio INTA line (GSI 19) on top; its stream events also cut the quantum.
         if let Some(audio) = &self.audio {
@@ -3728,6 +3738,17 @@ impl LoadedFirmwareBoard {
             line.publish_waiting();
         }
         true
+    }
+
+    pub(crate) fn service_nic_between_turns(&mut self) -> bool {
+        if self.nic_intx.is_none() {
+            return false;
+        }
+        self.apply_pending_nic_pci_update();
+        let line = self.nic_intx.as_ref().expect("NIC line remains installed");
+        let report = line.nic().service_ram(self.bus.physical_memory(), |_| {});
+        line.publish_waiting();
+        report.tx_descriptors != 0 || report.rx_frames != 0
     }
 
     /// The completion time of a running xHCI port reset, for the idle jump of the scheduler.
@@ -6530,8 +6551,11 @@ fn assemble_board_with_layout(
     )
     .map_err(FirmwareBoardError::BusBuild)?;
     if let Some(device_index) = nic_pio_device_index {
-        bus.register_nic_pio_slot(device_index)
-            .map_err(FirmwareBoardError::BusBuild)?;
+        bus.register_nic_pio_slot(
+            device_index,
+            nic.as_ref().expect("NIC slot has a handle").clone(),
+        )
+        .map_err(FirmwareBoardError::BusBuild)?;
     }
     if display_pci_test_profile {
         let enabled = bus
@@ -6713,6 +6737,7 @@ impl AssembledBoard {
             ecam_mmio,
             xhci,
             xhci_intx: None,
+            nic_intx: None,
             idle_pacing: crate::IdlePacing::default(),
             idle_poll: crate::DEFAULT_IDLE_POLL,
             host_wake: Arc::new(crate::HostWake::new()),
@@ -6829,6 +6854,7 @@ impl AssembledBoard {
             ecam_mmio: None,
             xhci,
             xhci_intx: None,
+            nic_intx: None,
             idle_pacing: crate::IdlePacing::default(),
             idle_poll: crate::DEFAULT_IDLE_POLL,
             host_wake: Arc::new(crate::HostWake::new()),

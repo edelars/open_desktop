@@ -658,6 +658,7 @@ struct SharedState<'a> {
     frame_display: crate::DisplayHandle,
     /// The xHCI and its INTx line, served by the idle arbiter when every vCPU sleeps.
     xhci: Option<crate::xhci::irq_source::XhciIntxLine>,
+    nic: Option<crate::nic_e1000::irq_source::NicIntxLine>,
     kicks: Arc<Kicks>,
     cells: Vec<Cell>,
     /// The controller asks every vCPU to stand still.
@@ -1099,6 +1100,14 @@ impl SharedState<'_> {
                     apic: self.lapics[cpu].clone(),
                 })
                 .collect();
+            if let Some(line) = &self.nic {
+                line.nic()
+                    .service_ram(self.frame_bus.physical_memory(), |_| {});
+                line.publish_waiting();
+                if !self.quiescent_for_idle() {
+                    return;
+                }
+            }
             if self.serve_xhci_while_idle() && !self.quiescent_for_idle() {
                 return;
             }
@@ -1230,6 +1239,14 @@ impl SharedState<'_> {
             self.idle_jumps.fetch_add(u64::from(step.idle_ns > 0), SEQ);
             // The frame callback of this episode may have queued input, and the jump may have
             // reached a port reset: serve before judging "nothing can wake".
+            if let Some(line) = &self.nic {
+                line.nic()
+                    .service_ram(self.frame_bus.physical_memory(), |_| {});
+                line.publish_waiting();
+                if !self.quiescent_for_idle() {
+                    return;
+                }
+            }
             if self.serve_xhci_while_idle() && !self.quiescent_for_idle() {
                 return;
             }
@@ -2238,6 +2255,7 @@ fn run_threads_inner<R>(
         pit_ioapic_source,
         nvme,
         xhci,
+        nic,
         uart_irq_source,
         uart_ioapic_source,
         irq_source,
@@ -2293,6 +2311,7 @@ fn run_threads_inner<R>(
         stop_on_pit_write: pit_ioapic_source.is_some(),
         nvme,
         xhci,
+        nic,
         #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
         nvme_scalar,
         uart_irq_source,
@@ -2318,6 +2337,7 @@ fn run_threads_inner<R>(
         frame_bus: bus,
         frame_display,
         xhci: env.xhci.clone(),
+        nic: env.nic.clone(),
         kicks: Arc::clone(&kicks),
         cells: vcpus.iter().map(Cell::new).collect(),
         stop_all: AtomicBool::new(false),
@@ -2906,6 +2926,7 @@ mod tests {
                 stop_on_pit_write: parts.pit_ioapic_source.is_some(),
                 nvme: controllers,
                 xhci: None,
+                nic: None,
                 nvme_scalar: false,
                 uart_irq_source: parts.uart_irq_source,
                 uart_ioapic_source: parts.uart_ioapic_source,
