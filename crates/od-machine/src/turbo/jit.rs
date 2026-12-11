@@ -1615,6 +1615,17 @@ enum SseForm {
         src: Sse3Source,
         immediate: u8,
     },
+    /// TURBO_NEON_DIRECT N2b: an AMD FMA4 form (128-bit only); src2/src3 are the
+    /// r/m operand and the imm8[7:4] register in the order `imm_is_src2` selects.
+    Fma4 {
+        kind: od_isa::long_decode::FmaKind,
+        shape: SseFpShape,
+        dst: u8,
+        src1: u8,
+        src: Sse3Source,
+        imm_reg: u8,
+        imm_is_src2: bool,
+    },
     /// TURBO_NEON_DIRECT N3: an F16C conversion (legacy or VEX): FCVTL/FCVTL2 widen
     /// halves to singles, FCVTN/FCVTN2 narrow singles to halves under the imm8
     /// rounding mode. NaN inputs and host overflow/underflow bail to the general step.
@@ -2709,6 +2720,7 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::Aes { .. }
             | SseForm::Vnni { .. }
             | SseForm::Sha { .. }
+            | SseForm::Fma4 { .. }
             | SseForm::F16c { .. }
             | SseForm::VexFpArith128 { .. }
             | SseForm::VexFpCmp128 { .. }
@@ -3345,6 +3357,31 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 dst: destination,
                 src1,
                 src: source,
+            })
+        }
+        // TURBO_NEON_DIRECT N2b: AMD FMA4 forms (VEX, 128-bit only).
+        Operation::Fma4 {
+            kind,
+            shape,
+            destination,
+            src1,
+            source,
+            imm_reg,
+            imm_is_src2,
+        } => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::Fma4 {
+                kind,
+                shape,
+                dst: destination,
+                src1,
+                src: source,
+                imm_reg,
+                imm_is_src2,
             })
         }
         Operation::VexFpMisc {
@@ -9768,6 +9805,19 @@ impl<'e> Ctx<'e> {
                     self.vex_zero_upper(dst);
                 }
             }
+            SseForm::Fma4 {
+                kind,
+                shape,
+                dst,
+                src1,
+                src,
+                imm_reg,
+                imm_is_src2,
+            } => {
+                self.vex_gate();
+                self.fp_fma4(kind, shape, dst, src1, src, imm_reg, imm_is_src2);
+                self.vex_zero_upper(dst);
+            }
             SseForm::VexFpCmp128 {
                 shape,
                 predicate,
@@ -11915,6 +11965,63 @@ impl<'e> Ctx<'e> {
         self.fp_finish(dst, true, false, true);
     }
 
+    /// TURBO_NEON_DIRECT N2b: the 128-bit FMA4 template: like `fp_fma` but the
+    /// destination is a pure output (seeded from the addend operand by
+    /// `fp_fma_word`), and the scalar upper bits come from the addend register.
+    /// A NaN in any lane bails to the general step (payload priority not trusted).
+    #[allow(clippy::too_many_arguments)]
+    fn fp_fma4(
+        &mut self,
+        kind: od_isa::long_decode::FmaKind,
+        shape: SseFpShape,
+        dst: u8,
+        src1: u8,
+        src: Sse3Source,
+        imm_reg: u8,
+        imm_is_src2: bool,
+    ) {
+        self.xmm_gate();
+        let exit = self.exit_before();
+        self.fp_mxcsr_gate(exit);
+        // Loads mirror `fp_fma`: scalar memory operands read only their element
+        // (the scalar upper bits then come from the load's zero pad, as in the
+        // general step).
+        let (dreg, freg, sreg) = self.fp_load_binary_src1(shape, dst, src1, src);
+        self.xmm_ensure(imm_reg);
+        let ireg = Self::xmm_home(imm_reg);
+        let (src2reg, src3reg) = if imm_is_src2 {
+            (ireg, sreg)
+        } else {
+            (sreg, ireg)
+        };
+        self.fp_preserve_home(dst);
+        self.asm.emit(a64::mrs_fpcr(14));
+        self.asm.emit(a64::mrs_fpsr(15));
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_operand_flags(shape, freg, true);
+        self.fp_operand_flags(shape, src2reg, false);
+        self.fp_operand_flags(shape, src3reg, false);
+        self.fp_reduce_flags(shape);
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_set_rounding();
+        let scalar = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64);
+        if scalar {
+            Self::fp_fma_word(&mut self.asm, kind, shape, 2, freg, src2reg, src3reg);
+            // Scalar upper bits come from the addend operand (src3).
+            if src3reg != dreg {
+                self.asm.emit(a64::vorr(dreg, src3reg, src3reg));
+            }
+            if matches!(shape, SseFpShape::Scalar32) {
+                self.asm.emit(a64::ins_s0(dreg, 2));
+            } else {
+                self.asm.emit(a64::ins_d0(dreg, 2));
+            }
+        } else {
+            Self::fp_fma_word(&mut self.asm, kind, shape, dreg, freg, src2reg, src3reg);
+        }
+        self.fp_finish(dst, true, false, true);
+    }
+
     /// TURBO_NEON_DIRECT N2: the 256-bit FMA3 template (packed only), mirroring
     /// `vex_arith256`: low lane in the home file, high lane roles in v0 (dst hi),
     /// v1 (src1 hi) and v2/v6 (rm hi, register/memory); one preserve/finish pair.
@@ -12000,13 +12107,13 @@ impl<'e> Ctx<'e> {
         self.xmm_gate();
         let (dreg, sreg) = self.fp_load_binary(SseFpShape::Packed32, dst, src);
         let asm = &mut self.asm;
-        let a_reg = if immediate & 2 != 0 {
+        let a_reg = if immediate & 1 != 0 {
             asm.emit(a64::ext16b(2, dreg, dreg, 8));
             2
         } else {
             dreg
         };
-        let b_reg = if immediate & 1 != 0 {
+        let b_reg = if immediate & 16 != 0 {
             asm.emit(a64::ext16b(3, sreg, sreg, 8));
             3
         } else {

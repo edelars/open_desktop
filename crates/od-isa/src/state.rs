@@ -286,6 +286,10 @@ pub struct LongModeState {
     /// state for AVX). `None` in profiles that do not model it (treated as the reset
     /// value 1 = x87 only by the VEX/XSAVE gates).
     pub xcr0: Option<u64>,
+    /// TURBO_EVEX E1: opmask registers k0..k7 (EVEX writemasks). Zero at reset;
+    /// lives on the long-mode state (not `SseState`, whose literals are
+    /// pervasive) until Turbo hosting moves it into the FP context block.
+    pub opmask: [u16; 8],
     /// Architectural CR2 value carried by profiles that model page-fault state.
     pub cr2: Option<u64>,
     /// Optional authoritative CR3 value carried only by explicit paging profiles.
@@ -506,6 +510,7 @@ impl Default for LongModeState {
             cr0: None,
             cr4: None,
             xcr0: None,
+            opmask: [0; 8],
             cr2: None,
             cr3: None,
             syscall: None,
@@ -972,6 +977,7 @@ mod tests {
                     OperandSize::Qword,
                 ] {
                     let mut state = LongModeState {
+                        opmask: [0; 8],
                         syscall: None,
                         cr2: None,
                         tr: None,

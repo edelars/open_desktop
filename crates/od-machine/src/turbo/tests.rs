@@ -5459,7 +5459,7 @@ fn pclmul(asm: &mut Asm, rng: &mut Rng, v: u64) {
     } else {
         Rm::R(rng.below(16) as u8)
     };
-    asm.enc(&[0x66], false, false, &[0x0F, 0x3A, 0x44], dst, src, &[(v % 4) as u8]);
+    asm.enc(&[0x66], false, false, &[0x0F, 0x3A, 0x44], dst, src, &[[0u8, 1, 16, 17][(v % 4) as usize]]);
 }
 
 /// TURBO_NEON_DIRECT N4: AES Enc-family forms: kind = v % 4 (ENC/ENCLAST/DEC/DECLAST),
@@ -5505,6 +5505,35 @@ fn aes_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
     } else {
         asm.enc_vex3wl(3, 1, false, false, 0xdf, dst, 0, src, &[0x36]);
     }
+}
+
+/// TURBO_NEON_DIRECT N2b: AMD FMA4 forms: v % 64 (kind = v % 4 in the order
+/// FMADD/FMSUB/FNMADD/FNMSUB, shape = (v / 4) % 4 as PS/PD/SS/SD, VEX.W (imm reg
+/// is src2, r/m is src3) when (v / 16) % 2 == 1, memory r/m when (v / 32) % 2
+/// == 1; all 64 combinations are distinct variants).
+fn fma4(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let base: u8 = match v % 4 {
+        0 => 0x68,
+        1 => 0x6c,
+        2 => 0x78,
+        _ => 0x7c,
+    };
+    let opcode = base + ((v / 4) % 4) as u8;
+    let scalar = (v / 4) % 4 >= 2;
+    let w = (v / 16) % 2 == 1;
+    let dst = rng.below(16) as u8;
+    let src1 = rng.below(16) as u8;
+    let imm_reg = rng.below(16) as u8;
+    let src = if v / 32 % 2 == 1 {
+        if scalar {
+            mem(rng, if opcode & 1 == 1 { 8 } else { 4 })
+        } else {
+            mem(rng, 16)
+        }
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    asm.enc_vex3wl(3, 1, w, false, opcode, dst, src1, src, &[imm_reg << 4]);
 }
 
 /// TURBO_NEON_DIRECT N5: SHA-NI forms: v % 28 (kind = v % 7 in the order
@@ -7175,6 +7204,13 @@ const TEMPLATES: &[Template] = &[
         variants: 28,
         jit: yes,
         emit: sha,
+    },
+    // TURBO_NEON_DIRECT N2b: AMD FMA4 forms.
+    Template {
+        name: "fma4",
+        variants: 64,
+        jit: yes,
+        emit: fma4,
     },
     Template {
         name: "movntdqa",

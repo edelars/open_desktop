@@ -517,6 +517,11 @@ fn vcvtps2ph_commits_in_generated_code() {
 }
 
 #[test]
+fn fma4_forms_match_the_general_step() {
+    check_templates(&["fma4"], 32);
+}
+
+#[test]
 fn sha_forms_match_the_general_step() {
     check_templates(&["sha"], 12);
 }

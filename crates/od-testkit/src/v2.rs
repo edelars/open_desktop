@@ -1367,6 +1367,7 @@ impl IntegerState {
     pub fn to_cpu_for(&self, profile: Profile) -> Result<LongModeState, FormatError> {
         self.validate_for(profile)?;
         Ok(LongModeState {
+            opmask: [0; 8],
             syscall: None,
             cr2: None,
             tr: None,
