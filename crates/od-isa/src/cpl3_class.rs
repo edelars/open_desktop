@@ -601,6 +601,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::VexCross { .. }
         | Operation::VexShiftImm { .. }
         | Operation::Fma { .. }
+        | Operation::Pclmulqdq { .. }
         | Operation::SseCvtFromInt { .. }
         | Operation::SseCvtToInt { .. }
         | Operation::Sse41Fp { .. }

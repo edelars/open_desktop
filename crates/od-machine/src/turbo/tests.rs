@@ -5451,6 +5451,17 @@ fn fma(asm: &mut Asm, rng: &mut Rng, v: u64) {
     asm.enc_vex3wl(2, 1, w, l256, opcode, dst, src1, src, &[]);
 }
 
+/// TURBO_NEON_DIRECT N6: PCLMULQDQ forms: imm = v % 4, memory source for v >= 4.
+fn pclmul(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let dst = rng.below(16) as u8;
+    let src = if v >= 4 {
+        mem(rng, 16)
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    asm.enc(&[0x66], false, false, &[0x0F, 0x3A, 0x44], dst, src, &[(v % 4) as u8]);
+}
+
 /// S7-32 J1a: MOVNTDQA xmm, m128 (an aligned operand).
 fn movntdqa(asm: &mut Asm, rng: &mut Rng, _: u64) {
     let xmm = rng.below(16) as u8;
@@ -6999,6 +7010,13 @@ const TEMPLATES: &[Template] = &[
         variants: 192,
         jit: yes,
         emit: fma,
+    },
+    // TURBO_NEON_DIRECT N6: PCLMULQDQ.
+    Template {
+        name: "pclmul",
+        variants: 8,
+        jit: yes,
+        emit: pclmul,
     },
     Template {
         name: "movntdqa",

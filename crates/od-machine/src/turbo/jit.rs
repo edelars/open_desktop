@@ -1578,6 +1578,13 @@ enum SseForm {
         src1: u8,
         src: Sse3Source,
     },
+    /// TURBO_NEON_DIRECT N6: PCLMULQDQ (legacy): the carryless product of the qwords
+    /// selected by `immediate`[1:0] via one `PMULL.1Q` (EXT selects the high halves).
+    Pclmul {
+        dst: u8,
+        src: Sse3Source,
+        immediate: u8,
+    },
     /// TURBO_AVX A6: a VEX mask-compare (CMPPS/PD packed, CMPSS/SD scalar-128).
     VexFpCmp128 {
         shape: SseFpShape,
@@ -2657,6 +2664,7 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::Pack { .. }
             | SseForm::FpArith { .. }
             | SseForm::Fma { .. }
+            | SseForm::Pclmul { .. }
             | SseForm::VexFpArith128 { .. }
             | SseForm::VexFpCmp128 { .. }
             | SseForm::VexMoveScalar { .. }
@@ -3747,6 +3755,23 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 shape,
                 dst: destination,
                 src: source,
+            })
+        }
+        // TURBO_NEON_DIRECT N6: PCLMULQDQ (legacy, 128-bit).
+        Operation::Pclmulqdq {
+            dst,
+            src,
+            immediate,
+        } => {
+            if let Sse3Source::Memory(mem) = src
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::Pclmul {
+                dst,
+                src,
+                immediate,
             })
         }
         // CMPPS/CMPPD/CMPSS/CMPSD (the reserved imm8 bits 7:3 stay general: the executor
@@ -9503,6 +9528,13 @@ impl<'e> Ctx<'e> {
             } => {
                 self.fp_cmp(shape, predicate, dst, src);
             }
+            SseForm::Pclmul {
+                dst,
+                src,
+                immediate,
+            } => {
+                self.pclmul(dst, src, immediate);
+            }
             SseForm::VexFpArith128 {
                 kind,
                 shape,
@@ -11770,6 +11802,28 @@ impl<'e> Ctx<'e> {
         Self::fp_fma_word(&mut self.asm, kind, shape, dreg, a_lo, b_lo, c_lo);
         self.fp_finish256(dst, true);
         self.vex_store_hi(hi_rm, dst);
+    }
+
+    /// TURBO_NEON_DIRECT N6: PCLMULQDQ via one `PMULL.1Q` on the selected qwords
+    /// (EXT brings a high qword to the low lane PMULL reads; no flags, no FP state).
+    fn pclmul(&mut self, dst: u8, src: Sse3Source, immediate: u8) {
+        self.xmm_gate();
+        let (dreg, sreg) = self.fp_load_binary(SseFpShape::Packed32, dst, src);
+        let asm = &mut self.asm;
+        let a_reg = if immediate & 2 != 0 {
+            asm.emit(a64::ext16b(2, dreg, dreg, 8));
+            2
+        } else {
+            dreg
+        };
+        let b_reg = if immediate & 1 != 0 {
+            asm.emit(a64::ext16b(3, sreg, sreg, 8));
+            3
+        } else {
+            sreg
+        };
+        asm.emit(a64::pmull1q(dreg, a_reg, b_reg));
+        self.xmm_mark_dirty(dst);
     }
 
     /// [`SseForm::FpArith`] of SQRT: the square root of the source alone (the destination takes

@@ -51249,7 +51249,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexSse2Int { .. }
         | Operation::VexCross { .. }
         | Operation::VexShiftImm { .. }
-        | Operation::Fma { .. } => state.sse.is_some(),
+        | Operation::Fma { .. }
+        | Operation::Pclmulqdq { .. } => state.sse.is_some(),
         Operation::Xsave { .. } | Operation::Xrstor { .. } => {
             // The FP member supplies the state from its cell; the bare step
             // needs it resident. (XGETBV/XSETBV below need neither: they
@@ -51538,6 +51539,21 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
         }
         return Ok(outcome);
+    }
+    // TURBO_NEON_DIRECT N6: PCLMULQDQ.
+    if let Operation::Pclmulqdq {
+        dst,
+        src,
+        immediate,
+    } = instruction.operation
+    {
+        return step_pclmulqdq(
+            state,
+            memory,
+            context,
+            (dst, src, immediate),
+            next_rip,
+        );
     }
     // TURBO_NEON_DIRECT N2: VEX FMA3 forms.
     if let Operation::Fma {
@@ -52643,6 +52659,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::Int3 => unreachable!("INT3 commits in its profile-gated state path"),
         Operation::Bmi { .. } => unreachable!("BMI forms commit in step_bmi above"),
         Operation::Fma { .. } => unreachable!("FMA forms commit in step_fma above"),
+        Operation::Pclmulqdq { .. } => unreachable!("PCLMULQDQ commits in step_pclmulqdq above"),
         Operation::ReadCr0
         | Operation::WriteCr0
         | Operation::WriteCr0Rdi
@@ -73653,6 +73670,68 @@ fn step_fma(
     Ok(StepOutcome::Advanced)
 }
 
+/// TURBO_NEON_DIRECT N6: carryless multiply of two 64-bit polynomials (no carries),
+/// the `PCLMULQDQ` operation core.
+fn clmul64(lhs: u64, rhs: u64) -> u128 {
+    let mut result = 0u128;
+    let mut multiplicand = u128::from(lhs);
+    let mut multiplier = rhs;
+    while multiplier != 0 {
+        if multiplier & 1 != 0 {
+            result ^= multiplicand;
+        }
+        multiplicand <<= 1;
+        multiplier >>= 1;
+    }
+    result
+}
+
+/// TURBO_NEON_DIRECT N6: `PCLMULQDQ xmm, xmm/m128, imm8` (legacy SSE gate; no MXCSR
+/// interaction, no flags). The destination and source qwords selected by imm8[1:0]
+/// multiply carrylessly into the full destination; bits 255:128 are preserved (legacy
+/// form). The memory operand is read whole before the write (fault leaves state intact).
+fn step_pclmulqdq(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (destination, source, immediate): (u8, Sse3Source, u8),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let dst_bytes = state
+        .sse
+        .as_ref()
+        .expect("PCLMULQDQ state was prevalidated")
+        .xmm[usize::from(destination)];
+    let src_bytes = match source {
+        Sse3Source::Register(index) => state
+            .sse
+            .as_ref()
+            .expect("checked above")
+            .xmm[usize::from(index)],
+        Sse3Source::Memory(operand) => {
+            match read_sse_fp_memory(state, memory, context, operand, (16, false), next_rip) {
+                Ok(raw) => raw,
+                Err(done) => return done,
+            }
+        }
+    };
+    let qword = |bytes: &[u8; 16], high: bool| {
+        let off = if high { 8 } else { 0 };
+        u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+    };
+    let product = clmul64(
+        qword(&dst_bytes, immediate & 2 != 0),
+        qword(&src_bytes, immediate & 1 != 0),
+    );
+    let sse = state.sse.as_mut().expect("checked above");
+    sse.xmm[usize::from(destination)] = product.to_le_bytes();
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
 /// TURBO_AVX A3: the VEX OSXSAVE gate (shared by the VEX steps): CR4.OSXSAVE = 0 is
 /// #UD before the legacy SSE gates. Returns `Some(fault)` to stop.
 /// TURBO_AVX A5 completion: every VEX form requires XCR0.SSE and XCR0.YMM
@@ -90984,6 +91063,71 @@ mod tests {
         );
         assert_eq!(lane32(&out, 0), 0x7fc0_0007);
         assert_eq!(mxcsr, 0x1f80);
+    }
+
+    #[test]
+    fn pclmulqdq_executes_all_imm_selects_register_and_memory() {
+        // TURBO_NEON_DIRECT N6: carryless products of the selected qwords (expected
+        // values computed by hand: clmul64 over the GF(2) definition).
+        let dst = [
+            0x0123_4567_89ab_cdefu64.to_le_bytes(),
+            0xfedc_ba98_7654_3210u64.to_le_bytes(),
+        ]
+        .concat();
+        let src = [
+            0x8000_0000_0000_0001u64.to_le_bytes(),
+            0x00ff_00ff_00ff_00ffu64.to_le_bytes(),
+        ]
+        .concat();
+        let run = |code: &[u8], xmm0: [u8; 16], xmm1: [u8; 16], mem16: Option<[u8; 16]>| {
+            let mut state = LongModeState {
+                sse: Some(crate::state::SseState {
+                    xmm: {
+                        let mut x = [[0u8; 16]; 16];
+                        x[0] = xmm0;
+                        x[1] = xmm1;
+                        x
+                    },
+                    ymm_hi: [[0xa5; 16]; 16],
+                    mxcsr: 0x1f80,
+                }),
+                ..LongModeState::default()
+            };
+            state.gpr[Register::Rbx as usize] = 0x1000 + 1;
+            let mut memory = Memory::new(code);
+            if let Some(bytes) = mem16 {
+                memory.bytes[1..17].copy_from_slice(&bytes);
+            }
+            let mut flags_defined = crate::INTEGER_FLAGS;
+            let outcome = step_tracked(
+                &mut state,
+                &mut memory,
+                AccessContext::default(),
+                &mut flags_defined,
+            )
+            .unwrap();
+            assert_eq!(outcome, StepOutcome::Advanced, "{code:02x?}");
+            let sse = state.sse.as_ref().unwrap();
+            (sse.xmm[0], sse.ymm_hi[0], sse.mxcsr)
+        };
+        let d: [u8; 16] = dst.clone().try_into().unwrap();
+        let s: [u8; 16] = src.clone().try_into().unwrap();
+        for (imm, expected) in [
+            (0u8, 0x91a2_b3c4_d5e6_f781_2345_6789_abcde_fu128),
+            (1, 0xe1dd_0078_e1a5_0000_e1dd_0078_e1a5u128),
+            (2, 0x7f6e_5d4c_3b2a_1908_fedc_ba98_7654_3210u128),
+            (3, 0x55e1_8800_2de1_f000_55e1_8800_2de1_f0u128),
+        ] {
+            let code = [0x66, 0x0f, 0x3a, 0x44, 0xc1, imm];
+            let (out, hi, mxcsr) = run(&code, d, s, None);
+            assert_eq!(out, expected.to_le_bytes(), "imm={imm}");
+            assert_eq!(hi, [0xa5; 16], "legacy form keeps ymm_hi");
+            assert_eq!(mxcsr, 0x1f80);
+        }
+        // Memory source: pclmulqdq xmm0, [rbx], 1.
+        let code = [0x66, 0x0f, 0x3a, 0x44, 0x03, 0x01];
+        let (out, _, _) = run(&code, d, [0; 16], Some(s));
+        assert_eq!(out, 0xe1dd_0078_e1a5_0000_e1dd_0078_e1a5u128.to_le_bytes());
     }
 
     #[test]

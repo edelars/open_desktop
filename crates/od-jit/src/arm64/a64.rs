@@ -702,6 +702,12 @@ pub fn fmla2d(rd: u32, rn: u32, rm: u32) -> u32 {
     0x4E60_CC00 | (rm << 16) | (rn << 5) | rd
 }
 
+/// `PMULL Vd.1Q, Vn.1D, Vm.1D`: carryless 64x64->128 polynomial multiply of the low
+/// qwords (TURBO_NEON_DIRECT N6, the PCLMULQDQ lowering).
+pub fn pmull1q(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x0EE0_E000 | (rm << 16) | (rn << 5) | rd
+}
+
 /// `FNEG Vd.4S, Vn.4S`.
 pub fn fneg4s(rd: u32, rn: u32) -> u32 {
     0x6EA0_F800 | (rn << 5) | rd
@@ -1683,6 +1689,8 @@ mod tests {
             (fnmadd_s(0, 1, 2, 3), 0x1f220c20, "fnmadd s0, s1, s2, s3"),
             (fnmsub_d(0, 1, 2, 3), 0x1f628c20, "fnmsub d0, d1, d2, d3"),
             (fmla4s(0, 1, 2), 0x4e22cc20, "fmla v0.4s, v1.4s, v2.4s"),
+            (pmull1q(0, 1, 2), 0x0ee2e020, "pmull v0.1q, v1.1d, v2.1d"),
+            (pmull1q(5, 6, 7), 0x0ee7e0c5, "pmull v5.1q, v6.1d, v7.1d"),
             (fneg4s(0, 1), 0x6ea0f820, "fneg v0.4s, v1.4s"),
             (fneg2d(0, 1), 0x6ee0f820, "fneg v0.2d, v1.2d"),
         ]);

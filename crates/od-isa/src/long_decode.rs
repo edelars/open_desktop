@@ -3485,6 +3485,15 @@ pub enum Operation {
         operand: Sse41Operand,
         immediate: u8,
     },
+    /// TURBO_NEON_DIRECT N6: `PCLMULQDQ xmm, xmm/m128, imm8` (`66 0F 3A 44 /r ib`): the
+    /// carryless product of the qwords selected by imm8[1:0] (bit 1 = destination high,
+    /// bit 0 = source high) into the full destination. Decoded by the SSE4.1 fallback;
+    /// executed through `step_pclmulqdq`. imm8[7:2] must be zero (decode `#UD`).
+    Pclmulqdq {
+        dst: u8,
+        src: Sse3Source,
+        immediate: u8,
+    },
     /// S2-39 (integer SSE2 remainder): the integer SSE2 forms the narrow register profile does not carry (see
     /// [`Sse2IntKind`]): the packed integer arithmetic, logic, compare, pack/unpack, shift-by-XMM-count and shuffle
     /// forms with an XMM or any 16-byte aligned memory source, MOVD/MOVQ between XMM and general registers or memory,
@@ -16123,6 +16132,55 @@ impl<M: GuestMemory> Fetch<'_, M> {
             byte: self.byte()?,
         };
         let rex = prefixes.rex.unwrap_or(0);
+        // TURBO_NEON_DIRECT N6: PCLMULQDQ (`66 0F 3A 44 /r ib`) beside the SSE4.1 table.
+        if opcode.map == OpcodeMap::Escape0f3a && opcode.byte == 0x44 {
+            if !prefixes.operand_override
+                || prefixes.group1.is_some()
+                || matches!(prefixes.segment, Some(0x64 | 0x65))
+            {
+                return Ok(None);
+            }
+            let modrm = self.byte()?;
+            if locked {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            let src = if modrm >> 6 == 3 {
+                Sse3Source::Register((modrm & 7) | ((rex & 1) << 3))
+            } else {
+                let Operand::Memory(memory) = self.rm_operand(modrm, prefixes, OperandSize::Qword)?
+                else {
+                    return Ok(None);
+                };
+                Sse3Source::Memory(memory)
+            };
+            let immediate = self.byte()?;
+            if immediate > 3 {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            return Ok(Some(Instruction {
+                vex: None,
+                length: self.length,
+                opcode,
+                prefixes,
+                operand_size: OperandSize::Qword,
+                address_size: if prefixes.address_override {
+                    OperandSize::Dword
+                } else {
+                    OperandSize::Qword
+                },
+                operation: Operation::Pclmulqdq {
+                    dst: ((modrm >> 3) & 7) | ((rex & 4) << 1),
+                    src,
+                    immediate,
+                },
+            }));
+        }
         let Some(kind) = Sse41Kind::from_opcode(opcode.map, opcode.byte, rex & 8 != 0) else {
             return Ok(None);
         };
@@ -18353,6 +18411,11 @@ impl Operation {
                     visit(memory);
                 }
             }
+            Self::Pclmulqdq { src, .. } => {
+                if let Sse3Source::Memory(memory) = src {
+                    visit(memory);
+                }
+            }
             Self::VexMove128 { mem, .. } | Self::VexMoveScalarStore { mem, .. } => visit(mem),
             Self::VexMoveReg { .. } | Self::VexZeroUpper { .. } => {}
             Self::Xsave { area, .. } | Self::Xrstor { area, .. } => visit(area),
@@ -19478,6 +19541,8 @@ pub(crate) fn decode_general(
         {
             fetch.decode_ssse3_int()
         }
+        // TURBO_NEON_DIRECT N6: PCLMULQDQ (`66 0F 3A 44`), decoded beside the SSE4.1 table.
+        (OpcodeMap::Escape0f3a, 0x44) => fetch.decode_sse41(),
         // S2-55 slice A: the integer SSE4.1 forms (and, S2-56, PCMPGTQ).
         (OpcodeMap::Escape0f38 | OpcodeMap::Escape0f3a, byte)
             if Sse41Kind::from_opcode(opcode.map, byte, false).is_some() =>
@@ -34376,6 +34441,49 @@ mod tests {
                 matches!(
                     Memory::new(bytes).decode(),
                     Err(DecodeError::Unsupported { .. })
+                ),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pclmulqdq_decodes_assembler_bytes_and_rejects_reserved_imm() {
+        // Bytes assembler-verified (clang x86_64): pclmulqdq xmm0, xmm1, imm / [rax].
+        for (bytes, src, immediate) in [
+            (&[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00][..], Sse3Source::Register(1), 0u8),
+            (&[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x01][..], Sse3Source::Register(1), 1),
+            (&[0x66, 0x0f, 0x3a, 0x44, 0xc2, 0x01][..], Sse3Source::Register(2), 0x01),
+        ] {
+            let decoded = Memory::new(bytes).decode_general().expect("PCLMULQDQ decodes");
+            assert_eq!(
+                decoded.operation,
+                Operation::Pclmulqdq {
+                    dst: 0,
+                    src,
+                    immediate,
+                },
+                "{bytes:02x?}"
+            );
+        }
+        let decoded = Memory::new(&[0x66, 0x0f, 0x3a, 0x44, 0x00, 0x01]).decode_general().unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::Pclmulqdq {
+                dst: 0,
+                src: Sse3Source::Memory(_),
+                immediate: 0x01,
+            }
+        ));
+        // imm8 with reserved bits set is a decode #UD; LOCK likewise.
+        for bytes in [
+            &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x20][..],
+            &[0xf0, 0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00][..],
+        ] {
+            assert!(
+                matches!(
+                    Memory::new(bytes).decode_general(),
+                    Err(DecodeError::Invalid { .. })
                 ),
                 "{bytes:02x?}"
             );

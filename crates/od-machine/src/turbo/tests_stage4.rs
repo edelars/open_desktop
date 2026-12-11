@@ -419,6 +419,31 @@ fn fma256_denormal_memory_case_bails_like_the_general_step() {
     assert_eq!(out.stats.retired, 0, "denormal inexact lane must bail: {:?}", out.stats);
 }
 
+#[test]
+fn pclmul_directed_case() {
+    let qwords = |lo: u64, hi: u64| {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&lo.to_le_bytes());
+        bytes[8..].copy_from_slice(&hi.to_le_bytes());
+        bytes
+    };
+    directed_fp_case(
+        "pclmulqdq imm0",
+        7,
+        &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00, 0xf4],
+        qwords(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210),
+        qwords(0x8000_0000_0000_0001, 0x00ff_00ff_00ff_00ff),
+        0x1f80,
+        true,
+    );
+}
+
+#[test]
+fn pclmul_forms_match_the_general_step() {
+    check_templates(&["pclmul"], 12);
+    check_templates_at_order(&["pclmul"], 6, &[], false, crate::turbo::MemoryOrder::Tso);
+}
+
 /// TURBO_NEON_DIRECT N2: FMA3 in generated code against the general step (the harness
 /// randomizes MXCSR within the admitted mask most of the time; NaN lanes bail to the
 /// general step in both engines by construction).
