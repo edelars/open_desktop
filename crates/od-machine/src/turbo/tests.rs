@@ -5462,6 +5462,51 @@ fn pclmul(asm: &mut Asm, rng: &mut Rng, v: u64) {
     asm.enc(&[0x66], false, false, &[0x0F, 0x3A, 0x44], dst, src, &[(v % 4) as u8]);
 }
 
+/// TURBO_NEON_DIRECT N4: AES Enc-family forms: kind = v % 4 (ENC/ENCLAST/DEC/DECLAST),
+/// form = (v / 4) % 3 (legacy-128, VEX-128, VEX-256), memory for v >= 12.
+fn aes(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let opcode = [0xdc, 0xdd, 0xde, 0xdf][(v % 4) as usize];
+    let dst = rng.below(16) as u8;
+    match (v / 4) % 3 {
+        0 => {
+            let src = if v >= 12 { mem(rng, 16) } else { Rm::R(rng.below(16) as u8) };
+            asm.enc(&[0x66], false, false, &[0x0F, 0x38, opcode], dst, src, &[]);
+        }
+        form => {
+            let src1 = rng.below(16) as u8;
+            let src = if v >= 12 {
+                if form == 2 { mem128(rng, true) } else { mem(rng, 16) }
+            } else {
+                Rm::R(rng.below(16) as u8)
+            };
+            asm.enc_vex3wl(2, 1, false, form == 2, opcode, dst, src1, src, &[]);
+        }
+    }
+}
+
+/// TURBO_NEON_DIRECT N4: AESIMC forms (legacy and VEX-128): memory for v >= 2.
+fn aesimc(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let dst = rng.below(16) as u8;
+    let src = if v >= 2 { mem(rng, 16) } else { Rm::R(rng.below(16) as u8) };
+    if v % 2 == 0 {
+        asm.enc(&[0x66], false, false, &[0x0F, 0x38, 0xdb], dst, src, &[]);
+    } else {
+        asm.enc_vex3wl(2, 1, false, false, 0xdb, dst, 0, src, &[]);
+    }
+}
+
+/// TURBO_NEON_DIRECT N4: AESKEYGENASSIST (no Turbo template; the general step runs it):
+/// legacy/VEX register and memory forms.
+fn aes_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let dst = rng.below(16) as u8;
+    let src = if v >= 2 { mem(rng, 16) } else { Rm::R(rng.below(16) as u8) };
+    if v % 2 == 0 {
+        asm.enc(&[0x66], false, false, &[0x0F, 0x3A, 0xdf], dst, src, &[0x36]);
+    } else {
+        asm.enc_vex3wl(3, 1, false, false, 0xdf, dst, 0, src, &[0x36]);
+    }
+}
+
 /// S7-32 J1a: MOVNTDQA xmm, m128 (an aligned operand).
 fn movntdqa(asm: &mut Asm, rng: &mut Rng, _: u64) {
     let xmm = rng.below(16) as u8;
@@ -7017,6 +7062,25 @@ const TEMPLATES: &[Template] = &[
         variants: 8,
         jit: yes,
         emit: pclmul,
+    },
+    // TURBO_NEON_DIRECT N4: AES rounds + AESKEYGENASSIST (general step).
+    Template {
+        name: "aes",
+        variants: 24,
+        jit: yes,
+        emit: aes,
+    },
+    Template {
+        name: "aesimc",
+        variants: 4,
+        jit: yes,
+        emit: aesimc,
+    },
+    Template {
+        name: "aes_slow",
+        variants: 4,
+        jit: no,
+        emit: aes_slow,
     },
     Template {
         name: "movntdqa",

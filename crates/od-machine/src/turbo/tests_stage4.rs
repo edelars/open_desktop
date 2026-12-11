@@ -438,7 +438,38 @@ fn pclmul_directed_case() {
     );
 }
 
+/// TURBO_NEON_DIRECT N4 (review B1): a VEX.128 AES form zeroes `ymm_hi[dst]` in both
+/// engines even when the upper half was dirty.
 #[test]
+fn vaes128_zeroes_ymm_hi_like_the_general_step() {
+    let code: &[u8] = &[0xc4, 0xe2, 0x71, 0xdc, 0xc2, 0xf4];
+    let placed = code.to_vec();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[1] = [7u8; 16];
+        fp.sse.xmm[2] = [9u8; 16];
+        fp.sse.ymm_hi[0] = [0xa5; 16];
+    };
+    let out = Case::new("vaes128 zero hi", 1, &prepare)
+        .program(code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 1);
+    assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+}
+
+#[test]
+fn aes_forms_match_the_general_step() {
+    check_templates(&["aes", "aesimc"], 12);
+    check_templates_at_order(&["aes", "aesimc"], 6, &[], false, crate::turbo::MemoryOrder::Tso);
+    check_templates(&["aes_slow"], 8);
+}
+
 fn pclmul_forms_match_the_general_step() {
     check_templates(&["pclmul"], 12);
     check_templates_at_order(&["pclmul"], 6, &[], false, crate::turbo::MemoryOrder::Tso);

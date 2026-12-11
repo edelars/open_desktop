@@ -1465,6 +1465,23 @@ pub enum FmaForm {
     Form231,
 }
 
+/// TURBO_NEON_DIRECT N4: the AES-round operation (legacy AESENC-family and VAES).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AesKind {
+    /// `AESENC`: MixColumns(ShiftRows(SubBytes(state))) ^ key.
+    Enc,
+    /// `AESENCLAST`: ShiftRows(SubBytes(state)) ^ key.
+    Enclast,
+    /// `AESDEC`: InvMixColumns(InvShiftRows(InvSubBytes(state))) ^ key.
+    Dec,
+    /// `AESDECLAST`: InvShiftRows(InvSubBytes(state)) ^ key.
+    Declast,
+    /// `AESIMC`: InvMixColumns(state) (state is the r/m operand).
+    Imc,
+    /// `AESKEYGENASSIST`: the SDM assist words (see `step_aes`).
+    Keygenassist,
+}
+
 /// TURBO_AVX A4b: the cross-lane VEX forms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VexCrossKind {
@@ -3492,6 +3509,19 @@ pub enum Operation {
     Pclmulqdq {
         dst: u8,
         src: Sse3Source,
+        immediate: u8,
+    },
+    /// TURBO_NEON_DIRECT N4: an AES round form (legacy `66 0F38 DB-DF` / `66 0F3A DF`
+    /// or VEX VAES). For Enc-family kinds `src1` is the state operand (legacy: the
+    /// destination itself, `src1` None; VEX: VEX.vvvv); for Imc/Keygenassist the state
+    /// is the r/m operand. `immediate` is the keygenassist imm8, else 0.
+    Aes {
+        kind: AesKind,
+        bits: u32,
+        vex: bool,
+        destination: u8,
+        src1: Option<u8>,
+        source: Sse3Source,
         immediate: u8,
     },
     /// S2-39 (integer SSE2 remainder): the integer SSE2 forms the narrow register profile does not carry (see
@@ -14654,6 +14684,21 @@ impl<M: GuestMemory> Fetch<'_, M> {
         {
             return Err(unsupported(self.length));
         }
+        // TURBO_NEON_DIRECT N4: VAES forms (map 2, pp=66; IM C and KEYGENASSIST are
+        // 128-bit only — VEX.L=1 is refused like the other reserved forms).
+        let aes = if vex.pp == 1 {
+            match (vex.map, opcode_byte) {
+                (2, 0xdb) if !vex.l => Some(AesKind::Imc),
+                (2, 0xdc) => Some(AesKind::Enc),
+                (2, 0xdd) => Some(AesKind::Enclast),
+                (2, 0xde) => Some(AesKind::Dec),
+                (2, 0xdf) => Some(AesKind::Declast),
+                (3, 0xdf) if !vex.l => Some(AesKind::Keygenassist),
+                _ => None,
+            }
+        } else {
+            None
+        };
         // FP arithmetic table (mirror decode_sse_fp_arith). Map-1 only: in maps
         // 2/3 these opcodes are the cross-lane forms (e.g. 0F38 59 is not VMULPD).
         let arith = if vex.map == 1 {
@@ -15098,6 +15143,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
             SseFpShape::Packed64
         } else if let Some((_, _, shape)) = fma {
             shape
+        } else if aes.is_some() {
+            SseFpShape::Packed64
         } else {
             return Err(unsupported(self.length));
         };
@@ -15143,6 +15190,29 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 kind,
                 bits,
                 destination: src1,
+                source,
+                immediate,
+            }
+        } else if let Some(kind) = aes {
+            // IM C / KEYGENASSIST have no VEX.vvvv operand: the field must be all ones.
+            if matches!(kind, AesKind::Imc | AesKind::Keygenassist) && src1 != 0 {
+                return Err(unsupported(self.length));
+            }
+            let immediate = if kind == AesKind::Keygenassist {
+                self.byte()?
+            } else {
+                0
+            };
+            Operation::Aes {
+                kind,
+                bits,
+                vex: true,
+                destination,
+                src1: if matches!(kind, AesKind::Imc | AesKind::Keygenassist) {
+                    None
+                } else {
+                    Some(src1)
+                },
                 source,
                 immediate,
             }
@@ -16177,6 +16247,67 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 operation: Operation::Pclmulqdq {
                     dst: ((modrm >> 3) & 7) | ((rex & 4) << 1),
                     src,
+                    immediate,
+                },
+            }));
+        }
+        // TURBO_NEON_DIRECT N4: the legacy AES forms beside the SSE4.1 table
+        // (`66 0F38 DB-DF`, `66 0F3A DF` with imm8 for KEYGENASSIST).
+        let aes_kind = match (opcode.map, opcode.byte) {
+            (OpcodeMap::Escape0f38, 0xdb) => Some(AesKind::Imc),
+            (OpcodeMap::Escape0f38, 0xdc) => Some(AesKind::Enc),
+            (OpcodeMap::Escape0f38, 0xdd) => Some(AesKind::Enclast),
+            (OpcodeMap::Escape0f38, 0xde) => Some(AesKind::Dec),
+            (OpcodeMap::Escape0f38, 0xdf) => Some(AesKind::Declast),
+            (OpcodeMap::Escape0f3a, 0xdf) => Some(AesKind::Keygenassist),
+            _ => None,
+        };
+        if let Some(kind) = aes_kind {
+            if !prefixes.operand_override
+                || prefixes.group1.is_some()
+                || matches!(prefixes.segment, Some(0x64 | 0x65))
+            {
+                return Ok(None);
+            }
+            let modrm = self.byte()?;
+            if locked {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            let src = if modrm >> 6 == 3 {
+                Sse3Source::Register((modrm & 7) | ((rex & 1) << 3))
+            } else {
+                let Operand::Memory(memory) = self.rm_operand(modrm, prefixes, OperandSize::Qword)?
+                else {
+                    return Ok(None);
+                };
+                Sse3Source::Memory(memory)
+            };
+            let immediate = if kind == AesKind::Keygenassist {
+                self.byte()?
+            } else {
+                0
+            };
+            return Ok(Some(Instruction {
+                vex: None,
+                length: self.length,
+                opcode,
+                prefixes,
+                operand_size: OperandSize::Qword,
+                address_size: if prefixes.address_override {
+                    OperandSize::Dword
+                } else {
+                    OperandSize::Qword
+                },
+                operation: Operation::Aes {
+                    kind,
+                    bits: 128,
+                    vex: false,
+                    destination: ((modrm >> 3) & 7) | ((rex & 4) << 1),
+                    src1: None,
+                    source: src,
                     immediate,
                 },
             }));
@@ -18416,6 +18547,11 @@ impl Operation {
                     visit(memory);
                 }
             }
+            Self::Aes { source, .. } => {
+                if let Sse3Source::Memory(memory) = source {
+                    visit(memory);
+                }
+            }
             Self::VexMove128 { mem, .. } | Self::VexMoveScalarStore { mem, .. } => visit(mem),
             Self::VexMoveReg { .. } | Self::VexZeroUpper { .. } => {}
             Self::Xsave { area, .. } | Self::Xrstor { area, .. } => visit(area),
@@ -19543,6 +19679,10 @@ pub(crate) fn decode_general(
         }
         // TURBO_NEON_DIRECT N6: PCLMULQDQ (`66 0F 3A 44`), decoded beside the SSE4.1 table.
         (OpcodeMap::Escape0f3a, 0x44) => fetch.decode_sse41(),
+        // TURBO_NEON_DIRECT N4: the legacy AES forms, decoded beside the SSE4.1 table.
+        (OpcodeMap::Escape0f38, 0xdb..=0xdf) | (OpcodeMap::Escape0f3a, 0xdf) => {
+            fetch.decode_sse41()
+        }
         // S2-55 slice A: the integer SSE4.1 forms (and, S2-56, PCMPGTQ).
         (OpcodeMap::Escape0f38 | OpcodeMap::Escape0f3a, byte)
             if Sse41Kind::from_opcode(opcode.map, byte, false).is_some() =>
@@ -34484,6 +34624,61 @@ mod tests {
                 matches!(
                     Memory::new(bytes).decode_general(),
                     Err(DecodeError::Invalid { .. })
+                ),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn aes_forms_decode_assembler_bytes_and_reject_256_imc_keygen() {
+        // Bytes assembler-verified (clang x86_64).
+        use AesKind as K;
+        for (bytes, kind) in [
+            (&[0x66, 0x0f, 0x38, 0xdc, 0xc1][..], K::Enc),
+            (&[0x66, 0x0f, 0x38, 0xdd, 0xc1][..], K::Enclast),
+            (&[0x66, 0x0f, 0x38, 0xde, 0xc1][..], K::Dec),
+            (&[0x66, 0x0f, 0x38, 0xdf, 0xc1][..], K::Declast),
+            (&[0x66, 0x0f, 0x38, 0xdb, 0xc1][..], K::Imc),
+        ] {
+            let decoded = Memory::new(bytes).decode_general().expect("AES decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::Aes { kind: k, bits: 128, vex: false, destination: 0, src1: None, source: Sse3Source::Register(1), immediate: 0 }
+                    if k == kind
+            ));
+        }
+        let decoded = Memory::new(&[0x66, 0x0f, 0x3a, 0xdf, 0xc1, 0x36])
+            .decode_general()
+            .unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::Aes { kind: K::Keygenassist, immediate: 0x36, .. }
+        ));
+        // VAES: 128 and 256 Enc-family, 128 IMC / KEYGENASSIST.
+        for (bytes, kind, bits) in [
+            (&[0xc4, 0xe2, 0x71, 0xdc, 0xc2][..], K::Enc, 128u32),
+            (&[0xc4, 0xe2, 0x75, 0xdc, 0xc2][..], K::Enc, 256),
+            (&[0xc4, 0xe2, 0x71, 0xdd, 0xc2][..], K::Enclast, 128),
+            (&[0xc4, 0xe2, 0x75, 0xde, 0xc2][..], K::Dec, 256),
+            (&[0xc4, 0xe2, 0x71, 0xdf, 0xc2][..], K::Declast, 128),
+            (&[0xc4, 0xe2, 0x79, 0xdb, 0xc1][..], K::Imc, 128),
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("VAES decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::Aes { kind: k, bits: b, vex: true, destination: 0, .. }
+                    if k == kind && b == bits
+            ));
+        }
+        for bytes in [
+            &[0xc4, 0xe2, 0x7d, 0xdb, 0xc1][..], // VAESIMC with L=1
+            &[0xc4, 0xe3, 0x7d, 0xdf, 0xc1, 0x36][..], // VAESKEYGENASSIST with L=1
+        ] {
+            assert!(
+                matches!(
+                    Memory::new(bytes).decode(),
+                    Err(DecodeError::Unsupported { .. })
                 ),
                 "{bytes:02x?}"
             );

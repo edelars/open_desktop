@@ -708,6 +708,27 @@ pub fn pmull1q(rd: u32, rn: u32, rm: u32) -> u32 {
     0x0EE0_E000 | (rm << 16) | (rn << 5) | rd
 }
 
+/// `AESE Vd.16B, Vn.16B`: Vd (state, in place) = ShiftRows(SubBytes(Vd ^ Vn)) — no
+/// MixColumns (TURBO_NEON_DIRECT N4; verified on hardware in the N0 probe).
+pub fn aese(rd: u32, rn: u32) -> u32 {
+    0x4E28_4800 | (rn << 5) | rd
+}
+
+/// `AESD Vd.16B, Vn.16B`: inverse shift/subtract round (no InvMixColumns).
+pub fn aesd(rd: u32, rn: u32) -> u32 {
+    0x4E28_5800 | (rn << 5) | rd
+}
+
+/// `AESMC Vd.16B, Vn.16B`: MixColumns.
+pub fn aesmc(rd: u32, rn: u32) -> u32 {
+    0x4E28_6800 | (rn << 5) | rd
+}
+
+/// `AESIMC Vd.16B, Vn.16B`: InvMixColumns.
+pub fn aesimc(rd: u32, rn: u32) -> u32 {
+    0x4E28_7800 | (rn << 5) | rd
+}
+
 /// `FNEG Vd.4S, Vn.4S`.
 pub fn fneg4s(rd: u32, rn: u32) -> u32 {
     0x6EA0_F800 | (rn << 5) | rd
@@ -1690,6 +1711,11 @@ mod tests {
             (fnmsub_d(0, 1, 2, 3), 0x1f628c20, "fnmsub d0, d1, d2, d3"),
             (fmla4s(0, 1, 2), 0x4e22cc20, "fmla v0.4s, v1.4s, v2.4s"),
             (pmull1q(0, 1, 2), 0x0ee2e020, "pmull v0.1q, v1.1d, v2.1d"),
+            (aese(0, 1), 0x4e284820, "aese v0.16b, v1.16b"),
+            (aesd(0, 1), 0x4e285820, "aesd v0.16b, v1.16b"),
+            (aesmc(0, 1), 0x4e286820, "aesmc v0.16b, v1.16b"),
+            (aesimc(0, 1), 0x4e287820, "aesimc v0.16b, v1.16b"),
+            (aese(5, 6), 0x4e2848c5, "aese v5.16b, v6.16b"),
             (pmull1q(5, 6, 7), 0x0ee7e0c5, "pmull v5.1q, v6.1d, v7.1d"),
             (fneg4s(0, 1), 0x6ea0f820, "fneg v0.4s, v1.4s"),
             (fneg2d(0, 1), 0x6ee0f820, "fneg v0.2d, v1.2d"),

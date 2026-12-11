@@ -51250,7 +51250,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexCross { .. }
         | Operation::VexShiftImm { .. }
         | Operation::Fma { .. }
-        | Operation::Pclmulqdq { .. } => state.sse.is_some(),
+        | Operation::Pclmulqdq { .. }
+        | Operation::Aes { .. } => state.sse.is_some(),
         Operation::Xsave { .. } | Operation::Xrstor { .. } => {
             // The FP member supplies the state from its cell; the bare step
             // needs it resident. (XGETBV/XSETBV below need neither: they
@@ -51552,6 +51553,25 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             memory,
             context,
             (dst, src, immediate),
+            next_rip,
+        );
+    }
+    // TURBO_NEON_DIRECT N4: AES forms (legacy and VEX).
+    if let Operation::Aes {
+        kind,
+        bits,
+        vex,
+        destination,
+        src1,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_aes(
+            state,
+            memory,
+            context,
+            (kind, bits, vex, destination, src1, source, immediate),
             next_rip,
         );
     }
@@ -52660,6 +52680,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::Bmi { .. } => unreachable!("BMI forms commit in step_bmi above"),
         Operation::Fma { .. } => unreachable!("FMA forms commit in step_fma above"),
         Operation::Pclmulqdq { .. } => unreachable!("PCLMULQDQ commits in step_pclmulqdq above"),
+        Operation::Aes { .. } => unreachable!("AES forms commit in step_aes above"),
         Operation::ReadCr0
         | Operation::WriteCr0
         | Operation::WriteCr0Rdi
@@ -73732,6 +73753,257 @@ fn step_pclmulqdq(
     Ok(StepOutcome::Advanced)
 }
 
+/// TURBO_NEON_DIRECT N4: GF(2^8) arithmetic for the AES rounds (polynomial x^8+x^4+x^3+x+1).
+const fn gf_pow254_const(value: u8) -> u8 {
+    let mut result = 1u8;
+    let mut base = value;
+    let mut exponent = 254u32;
+    while exponent != 0 {
+        if exponent & 1 != 0 {
+            result = gf_mul8(result, base);
+        }
+        base = gf_mul8(base, base);
+        exponent >>= 1;
+    }
+    result
+}
+
+const fn gf_mul8(lhs: u8, rhs: u8) -> u8 {
+    let mut result = 0u8;
+    let mut a = lhs;
+    let mut b = rhs;
+    while b != 0 {
+        if b & 1 != 0 {
+            result ^= a;
+        }
+        let carry = a & 0x80 != 0;
+        a <<= 1;
+        if carry {
+            a ^= 0x1b;
+        }
+        b >>= 1;
+    }
+    result
+}
+
+/// The AES S-box, generated from its GF(2^8) definition (inverse + affine transform).
+const AES_SBOX: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut value = 0usize;
+    while value < 256 {
+        let v = value as u8;
+        let inv = if v == 0 { 0 } else { gf_pow254_const(v) };
+        let mut s = inv;
+        let mut shift = 1u32;
+        while shift <= 4 {
+            s ^= inv.rotate_left(shift);
+            shift += 1;
+        }
+        table[value] = s ^ 0x63;
+        value += 1;
+    }
+    table
+};
+
+/// The inverse S-box (permutation inverse of [`AES_SBOX`]).
+const AES_INV_SBOX: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut value = 0usize;
+    while value < 256 {
+        table[AES_SBOX[value] as usize] = value as u8;
+        value += 1;
+    }
+    table
+};
+
+fn aes_shift_rows(state: &mut [u8; 16], inverse: bool) {
+    let old = *state;
+    for col in 0..4 {
+        for row in 0..4 {
+            let src_col = if inverse {
+                (col + 4 - row) % 4
+            } else {
+                (col + row) % 4
+            };
+            state[col * 4 + row] = old[src_col * 4 + row];
+        }
+    }
+}
+
+fn aes_mix_columns(state: &mut [u8; 16], inverse: bool) {
+    for col in 0..4 {
+        let a = [
+            state[col * 4],
+            state[col * 4 + 1],
+            state[col * 4 + 2],
+            state[col * 4 + 3],
+        ];
+        let out = if inverse {
+            [
+                gf_mul8(a[0], 14) ^ gf_mul8(a[1], 11) ^ gf_mul8(a[2], 13) ^ gf_mul8(a[3], 9),
+                gf_mul8(a[0], 9) ^ gf_mul8(a[1], 14) ^ gf_mul8(a[2], 11) ^ gf_mul8(a[3], 13),
+                gf_mul8(a[0], 13) ^ gf_mul8(a[1], 9) ^ gf_mul8(a[2], 14) ^ gf_mul8(a[3], 11),
+                gf_mul8(a[0], 11) ^ gf_mul8(a[1], 13) ^ gf_mul8(a[2], 9) ^ gf_mul8(a[3], 14),
+            ]
+        } else {
+            [
+                gf_mul8(a[0], 2) ^ gf_mul8(a[1], 3) ^ a[2] ^ a[3],
+                a[0] ^ gf_mul8(a[1], 2) ^ gf_mul8(a[2], 3) ^ a[3],
+                a[0] ^ a[1] ^ gf_mul8(a[2], 2) ^ gf_mul8(a[3], 3),
+                gf_mul8(a[0], 3) ^ a[1] ^ a[2] ^ gf_mul8(a[3], 2),
+            ]
+        };
+        state[col * 4..col * 4 + 4].copy_from_slice(&out);
+    }
+}
+
+/// One AES lane: `state`/`key` are the raw 16-byte operands (column-major state layout,
+/// as loaded). KEYGENASSIST follows the SDM pseudocode (X1/X3 = SRC[63:32]/[127:96]):
+/// DEST[31:0] = SubWord(X1), DEST[63:32] = RotWord(SubWord(X1)) ^ imm8,
+/// DEST[95:64] = SubWord(X3), DEST[127:96] = RotWord(SubWord(X3)) ^ imm8.
+fn aes_round_lane(
+    kind: crate::long_decode::AesKind,
+    state: [u8; 16],
+    key: [u8; 16],
+) -> [u8; 16] {
+    use crate::long_decode::AesKind as K;
+    let mut s = state;
+    match kind {
+        K::Enc | K::Enclast => {
+            for byte in &mut s {
+                *byte = AES_SBOX[*byte as usize];
+            }
+            aes_shift_rows(&mut s, false);
+            if kind == K::Enc {
+                aes_mix_columns(&mut s, false);
+            }
+        }
+        K::Dec | K::Declast => {
+            for byte in &mut s {
+                *byte = AES_INV_SBOX[*byte as usize];
+            }
+            aes_shift_rows(&mut s, true);
+            if kind == K::Dec {
+                aes_mix_columns(&mut s, true);
+            }
+        }
+        K::Imc => {
+            aes_mix_columns(&mut s, true);
+            return s;
+        }
+        K::Keygenassist => {
+            // handled by the caller (needs imm8)
+            unreachable!("keygenassist assembles in step_aes");
+        }
+    }
+    for i in 0..16 {
+        s[i] ^= key[i];
+    }
+    s
+}
+
+fn aes_keygenassist_lane(src: [u8; 16], immediate: u8) -> [u8; 16] {
+    let subword = |word: &[u8] | -> [u8; 4] {
+        [AES_SBOX[word[0] as usize], AES_SBOX[word[1] as usize], AES_SBOX[word[2] as usize], AES_SBOX[word[3] as usize]]
+    };
+    let rotword_sub = |word: &[u8]| -> [u8; 4] {
+        let s = subword(word);
+        [s[1] ^ immediate, s[2], s[3], s[0]]
+    };
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&subword(&src[4..8]));
+    out[4..8].copy_from_slice(&rotword_sub(&src[4..8]));
+    out[8..12].copy_from_slice(&subword(&src[12..16]));
+    out[12..16].copy_from_slice(&rotword_sub(&src[12..16]));
+    out
+}
+
+/// TURBO_NEON_DIRECT N4: an AES form (legacy or VEX). Gates mirror `step_fma`
+/// (legacy forms take only the SSE gate; VEX forms take OSXSAVE, then XCR0, then the
+/// SSE gate). No MXCSR is read or written.
+fn step_aes(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, bits, vex, destination, src1, source, immediate): (
+        crate::long_decode::AesKind,
+        u32,
+        bool,
+        u8,
+        Option<u8>,
+        Sse3Source,
+        u8,
+    ),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use crate::long_decode::AesKind as K;
+    if vex {
+        if let Some(outcome) = vex_osxsave_gate(state) {
+            return Ok(outcome);
+        }
+        if let Some(outcome) = vex_xcr0_gate(state, bits) {
+            return Ok(outcome);
+        }
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let lane_count = if bits == 256 { 2 } else { 1 };
+    let lane_of = |index: u8, lane: usize| -> [u8; 16] {
+        let sse = state.sse.as_ref().expect("AES state was prevalidated");
+        if lane == 0 {
+            sse.xmm[usize::from(index)]
+        } else {
+            sse.ymm_hi[usize::from(index)]
+        }
+    };
+    let mut rm_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    match source {
+        Sse3Source::Register(index) => {
+            for lane in 0..lane_count {
+                rm_lanes.push(lane_of(index, lane));
+            }
+        }
+        Sse3Source::Memory(operand) => {
+            for lane in 0..lane_count {
+                let mut op = operand;
+                if lane == 1 {
+                    op.displacement = op.displacement.wrapping_add(16);
+                }
+                match read_sse_fp_memory(state, memory, context, op, (16, false), next_rip) {
+                    Ok(raw) => rm_lanes.push(raw),
+                    Err(done) => return done,
+                }
+            }
+        }
+    }
+    let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    for lane in 0..lane_count {
+        let result = match kind {
+            K::Keygenassist => aes_keygenassist_lane(rm_lanes[lane], immediate),
+            K::Imc => aes_round_lane(kind, rm_lanes[lane], [0; 16]),
+            K::Enc | K::Enclast | K::Dec | K::Declast => {
+                let state_bytes = match src1 {
+                    Some(index) => lane_of(index, lane),
+                    None => lane_of(destination, lane),
+                };
+                aes_round_lane(kind, state_bytes, rm_lanes[lane])
+            }
+        };
+        results.push(result);
+    }
+    let sse = state.sse.as_mut().expect("checked above");
+    let d = usize::from(destination);
+    sse.xmm[d] = results[0];
+    if lane_count == 2 {
+        sse.ymm_hi[d] = results[1];
+    } else if vex {
+        sse.ymm_hi[d] = [0; 16];
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
 /// TURBO_AVX A3: the VEX OSXSAVE gate (shared by the VEX steps): CR4.OSXSAVE = 0 is
 /// #UD before the legacy SSE gates. Returns `Some(fault)` to stop.
 /// TURBO_AVX A5 completion: every VEX form requires XCR0.SSE and XCR0.YMM
@@ -91128,6 +91400,121 @@ mod tests {
         let code = [0x66, 0x0f, 0x3a, 0x44, 0x03, 0x01];
         let (out, _, _) = run(&code, d, [0; 16], Some(s));
         assert_eq!(out, 0xe1dd_0078_e1a5_0000_e1dd_0078_e1a5u128.to_le_bytes());
+    }
+
+    #[test]
+    fn aes_forms_execute_rounds_and_keygenassist() {
+        // TURBO_NEON_DIRECT N4: directed vectors (state = FIPS-197 initial round state,
+        // key = round key 1; expected values from the AES round definitions).
+        fn hex16(s: &str) -> [u8; 16] {
+            let bytes: Vec<u8> = (0..16).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect();
+            bytes.try_into().unwrap()
+        }
+        let state = hex16("00102030405060708090a0b0c0d0e0f0");
+        let key = hex16("d6aa74fdd2af72fadaa678f1d6ab76fe");
+        let run = |code: &[u8], xmm0: [u8; 16], xmm1: [u8; 16], xmm2: [u8; 16]| {
+            let mut sse = crate::state::SseState {
+                xmm: [[0u8; 16]; 16],
+                ymm_hi: [[0xa5; 16]; 16],
+                mxcsr: 0x1f80,
+            };
+            sse.xmm[0] = xmm0;
+            sse.xmm[1] = xmm1;
+            sse.xmm[2] = xmm2;
+            let mut state = LongModeState {
+                sse: Some(sse),
+                ..LongModeState::default()
+            };
+            let mut memory = Memory::new(code);
+            let mut flags_defined = crate::INTEGER_FLAGS;
+            let outcome = step_tracked(
+                &mut state,
+                &mut memory,
+                AccessContext::default(),
+                &mut flags_defined,
+            )
+            .unwrap();
+            assert_eq!(outcome, StepOutcome::Advanced, "{code:02x?}");
+            let sse = state.sse.as_ref().unwrap();
+            (sse.xmm[0], sse.ymm_hi[0], sse.mxcsr)
+        };
+        for (code, expected) in [
+            (&[0x66, 0x0f, 0x38, 0xdc, 0xc1][..], "89d810e8855ace682d1843d8cb128fe4"),
+            (&[0x66, 0x0f, 0x38, 0xdd, 0xc1][..], "b5f99471dbcf93fe17d6cfa06c61a619"),
+            (&[0x66, 0x0f, 0x38, 0xde, 0xc1][..], "4e88a83e2db2fbc352f0b4f653e65e0f"),
+            (&[0x66, 0x0f, 0x38, 0xdf, 0xc1][..], "84ca332da0d3d206e0ca2ce6c93de6f6"),
+        ] {
+            let (out, hi, mxcsr) = run(code, state, key, [0; 16]);
+            assert_eq!(out, hex16(expected), "{code:02x?}");
+            assert_eq!(hi, [0xa5; 16], "legacy form keeps ymm_hi");
+            assert_eq!(mxcsr, 0x1f80);
+        }
+        // AESIMC: dst = IMC(src).
+        let (out, _, _) = run(&[0x66, 0x0f, 0x38, 0xdb, 0xc1], [0; 16], key, [0; 16]);
+        assert_eq!(out, hex16("8c56dff0825dd3f9805ad3fc8659d7fd"));
+        // AESKEYGENASSIST (SDM pseudocode; see step_aes).
+        let (out, _, _) = run(&[0x66, 0x0f, 0x3a, 0xdf, 0xc1, 0x36], [0; 16], key, [0; 16]);
+        assert_eq!(out, hex16("b579402d4f402db5f66238bb5438bbf6"));
+        // VAESENC 256: both lanes from the same round (hi lane state/key zero-extended
+        // by replication in xmm1/xmm2 upper halves here: src1=ymm1 hi = key hi here).
+        let (out, hi, _) = run(
+            &[0xc4, 0xe2, 0x75, 0xdc, 0xc2],
+            [0; 16],
+            state,
+            key,
+        );
+        assert_eq!(out, hex16("89d810e8855ace682d1843d8cb128fe4"));
+        // Hi lane runs on the 0xa5 sentinel operands in ymm1/ymm2 upper halves.
+        assert_eq!(hi, [0xa3; 16]);
+        // Full AES-128 (FIPS-197, key 000102..0f) through the guest rounds: initial
+        // whitening, nine AESENC rounds, AESENCLAST — the intermediate state after
+        // whitening is `state` above, round keys rk1..rk10 follow.
+        let round_keys = [
+            "d6aa74fdd2af72fadaa678f1d6ab76fe",
+            "b692cf0b643dbdf1be9bc5006830b3fe",
+            "b6ff744ed2c2c9bf6c590cbf0469bf41",
+            "47f7f7bc95353e03f96c32bcfd058dfd",
+            "3caaa3e8a99f9deb50f3af57adf622aa",
+            "5e390f7df7a69296a7553dc10aa31f6b",
+            "14f9701ae35fe28c440adf4d4ea9c026",
+            "47438735a41c65b9e016baf4aebf7ad2",
+            "549932d1f08557681093ed9cbe2c974e",
+            "13111d7fe3944a17f307a78b4d2b30c5",
+        ];
+        let mut sse = crate::state::SseState {
+            xmm: [[0u8; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        };
+        sse.xmm[0] = state;
+        let mut state_full = LongModeState {
+            sse: Some(sse),
+            ..LongModeState::default()
+        };
+        for (round, rk) in round_keys.iter().enumerate() {
+            state_full.sse.as_mut().unwrap().xmm[1] = hex16(rk);
+            let code: &[u8] = if round < 9 {
+                &[0x66, 0x0f, 0x38, 0xdc, 0xc1]
+            } else {
+                &[0x66, 0x0f, 0x38, 0xdd, 0xc1]
+            };
+            let mut memory = Memory::new(code);
+            let mut flags_defined = crate::INTEGER_FLAGS;
+            state_full.rip = 0;
+            let outcome = step_tracked(
+                &mut state_full,
+                &mut memory,
+                AccessContext::default(),
+                &mut flags_defined,
+            )
+            .unwrap();
+            assert_eq!(outcome, StepOutcome::Advanced, "round {round}");
+        }
+        assert_eq!(
+            state_full.sse.as_ref().unwrap().xmm[0],
+            hex16("69c4e0d86a7b0430d8cdb78070b4c55a"),
+            "FIPS-197 AES-128 ciphertext"
+        );
     }
 
     #[test]
