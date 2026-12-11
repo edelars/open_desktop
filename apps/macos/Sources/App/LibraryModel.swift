@@ -137,6 +137,7 @@ final class LibraryModel: ObservableObject {
     @Published var pendingInstallFinish: MachineController?
     /// The stopped Windows machine whose vCPU count is being edited.
     @Published var pendingVcpuEdit: MachineController?
+    @Published var pendingSnapshots: MachineController?
     /// The wizard "Создать машину…" is open (S11-08b).
     @Published var presentingCreate = false
     /// A line about the library itself (a damaged or newer index, a failed add or delete), not about one machine.

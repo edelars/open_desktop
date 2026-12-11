@@ -165,6 +165,12 @@ final class MachineActionTableXCTests: XCTestCase {
         XCTAssertEqual(allowed(.stopped, session: false), [.start, .delete])
     }
 
+    func testStoppedWithoutSessionIsBlockedDuringOfflineOperation() {
+        XCTAssertEqual(allowed(.stopped, session: false, inFlight: true), [])
+        XCTAssertEqual(allowed(.stopped, session: false, inFlight: true, usable: false), [])
+        XCTAssertEqual(allowed(.stopped, session: false, inFlight: false), [.start, .delete])
+    }
+
     func testBrokenBundleCannotStartButCanBeRemoved() {
         XCTAssertEqual(allowed(.stopped, session: false, usable: false), [.delete])
     }
@@ -237,6 +243,21 @@ final class MachineActionTableXCTests: XCTestCase {
 // MARK: 2. transitions by events
 
 final class MachineControllerXCTests: XCTestCase {
+    func testSnapshotOperationBlocksActionsUntilCompletionWithoutSession() {
+        let machine = makeController(FakeLauncher(), status: makeStatus { $0.machineProfile = .windowsX64 })
+        let completed = expectation(description: "offline operation completes")
+        XCTAssertEqual(machine.allowedActions, [.start, .delete])
+        machine.performSnapshot(.list) { _ in
+            XCTAssertFalse(machine.requestInFlight)
+            XCTAssertEqual(machine.allowedActions, [.start, .delete])
+            completed.fulfill()
+        }
+        XCTAssertTrue(machine.requestInFlight)
+        XCTAssertFalse(machine.hasSession)
+        XCTAssertEqual(machine.allowedActions, [])
+        wait(for: [completed], timeout: 5)
+    }
+
     func testFileQueueWaitsForTerminalAndCancelRefusalDoesNotOverwriteSaved() throws {
         let launcher = FakeLauncher()
         let machine = makeController(launcher)

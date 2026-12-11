@@ -12,6 +12,7 @@ mod finish_cmd;
 mod lock;
 mod prepare;
 mod run_cmd;
+mod snapshot;
 
 use od_install::state::{InstallState, StateError};
 use od_install::{BundleLayout, InstallPhase};
@@ -40,6 +41,7 @@ pub fn run(args: &[String]) -> ExitCode {
         "run" => run_cmd::run(rest),
         "finish" => finish_cmd::finish(rest),
         "status" => finish_cmd::status(rest),
+        "snapshot" => snapshot::run(rest),
         _ => emit_failure(Failure::usage(format!("unknown subcommand {verb}"))),
     }
 }

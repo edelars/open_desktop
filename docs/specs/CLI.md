@@ -226,6 +226,20 @@ od-runner windows-install status  --bundle DIR [--boot-media 0|1]
 | 4 | `busy` (lock занят) или `unsupported` (сборка без `s8-20-nvme-fixture`) |
 | 5 | Остановлено SIGTERM при `--stop-on-sigterm` (`unattended`: `failed`, `host_stop`; `manual`: фаза остаётся `installing`) |
 
+#### Снимки остановленной машины
+
+Приложение запускает отдельный процесс `od-vmhost --offline-snapshot`. VMHost передаёт параметры соседнему `od-runner windows-install snapshot` и заменяет себя этим процессом. Это служебный режим для [остановленной Windows VM](VM_BUNDLE.md#23-снимки-остановленной-windows-vm). Номера команд control v2 и набор команд `odctl` не меняются.
+
+```text
+od-vmhost --offline-snapshot --bundle DIR --identity UUID --config-sha256 HEX --action ACTION [--id UUID] [--name-hex HEX]
+```
+
+Приложение проверяет профиль и идентичность машины по тем же байтам `config.plist`, для которых вычисляет SHA-256. Runner под эксклюзивной блокировкой сверяет этот дайджест с файлом на диске. Проверка относится к текущему запросу. Изменения числа vCPU или удаление `boot_media` после установки не делают прошлые снимки недоступными.
+
+Для `list` дополнительных параметров нет. Для `create` требуется имя, для `rename` идентификатор снимка и имя, для `restore` и `delete` только идентификатор снимка. Имя после удаления крайних пробелов занимает 1–128 байт UTF-8 без управляющих символов. В аргументах имя и дайджест передаются шестнадцатеричными цифрами нижнего регистра. Идентификаторы имеют каноническую форму UUID в нижнем регистре.
+
+Ответ — одна строка JSON с `event = result`. Успех возвращает `ok = true`, `snapshots` (для каждой записи `id`, `name`, `created` в секундах Unix, `size` в логических байтах), `pending_restore` (UUID или null) и массив `warnings` с предупреждениями о неполном списке или незавершённой очистке. При отказе возвращается `ok = false` с `error.code` и `error.message`. Если ответ потерян, перед следующим изменением перечитайте список. Мутации автоматически не повторяются.
+
 ### 9.4. `od-runner boot-firmware --input-fd`
 
 **Реализовано** (срезы I-3 и I-4 плана ввода, `tools/runner/src/{input_channel,frame_channel,published_epoch,com1_live,host_stop}.rs`; [ADR-0034](../decisions/ADR-0034-windows-install-from-iso-route.md), «Ввод в гостя»). Диагностическая подкоманда `od-runner boot-firmware` — исполнитель, на котором строится `windows-install run`; ввод и живой кадр добавляются к ней, а не к `windows-install`.

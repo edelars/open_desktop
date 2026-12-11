@@ -140,6 +140,9 @@ struct LibraryView: View {
         .sheet(item: $model.pendingDelete) { machine in
             DeleteMachineSheet(machine: machine, model: model)
         }
+        .sheet(item: $model.pendingSnapshots) { machine in
+            SnapshotSheet(machine: machine, model: model)
+        }
         .sheet(item: $model.pendingVcpuEdit) { machine in
             VcpuCountEditSheet(machine: machine, model: model)
         }
@@ -272,6 +275,7 @@ struct MachineActionButtons: View {
     let machine: MachineController?
     @ObservedObject var model: LibraryModel
     var includeDelete = true
+    var showSnapshots: ((MachineController) -> Void)?
 
     var body: some View {
         Button { machine?.start() } label: { Label(AppLocalization.string("Запустить", defaultValue: "Start"), systemImage: "play.fill") }
@@ -288,6 +292,13 @@ struct MachineActionButtons: View {
             .disabled(!(machine?.allows(.abort) ?? false))
         if let machine, machine.config?.machineProfile == .windowsX64 {
             Divider()
+            Button {
+                if let showSnapshots { showSnapshots(machine) } else { model.pendingSnapshots = machine }
+            } label: {
+                Label(AppLocalization.string("snapshot.title", defaultValue: "Snapshots…"), systemImage: "camera")
+            }
+            .disabled(!machine.allowsSnapshots)
+            .help(AppLocalization.string("snapshot.stopped", defaultValue: "Available when the Windows machine is stopped and no operation is in progress."))
             Button { model.pendingVcpuEdit = machine } label: {
                 Label(AppLocalization.string("machine.cpu-count-edit", defaultValue: "Change CPU cores…"), systemImage: "cpu")
             }
@@ -367,7 +378,10 @@ struct MachineCommands: Commands {
                 if model.presentOpenPanel(), let machine = model.selected { tabs.open(machine) }
             }.keyboardShortcut("o")
             Divider()
-            MachineActionButtons(machine: windows.active?.machine ?? tabs.activeMachine ?? model.selected, model: model)
+            MachineActionButtons(machine: windows.active?.machine ?? tabs.activeMachine ?? model.selected, model: model, showSnapshots: { machine in
+                tabs.activateWelcome()
+                DispatchQueue.main.async { model.pendingSnapshots = machine }
+            })
             Divider()
             // Control + Option + Command + G: the same chord captures here and releases inside the captured window (INPUT_TRANSPORT_V1.md 11).
             Button(windows.captureMenuTitle) { windows.toggleCapture() }

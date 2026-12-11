@@ -20,6 +20,18 @@ struct VmHostSmoke {
         var socketFD: Int32 = -1
         do {
             let args = Array(CommandLine.arguments.dropFirst())
+            if args.first == "--offline-snapshot" {
+                guard let executable = Bundle.main.executableURL else { exit(EXIT_FAILURE) }
+                let runner = executable.deletingLastPathComponent().appendingPathComponent("od-runner").path
+                let arguments = [runner, "windows-install", "snapshot"] + Array(args.dropFirst())
+                let pointers = arguments.map { strdup($0) } + [nil]
+                pointers.withUnsafeBufferPointer { buffer in
+                    _ = execv(runner, UnsafeMutablePointer(mutating: buffer.baseAddress!))
+                }
+                pointers.compactMap { $0 }.forEach { free($0) }
+                fputs("od-vmhost: cannot execute snapshot runner\n", stderr)
+                exit(EXIT_FAILURE)
+            }
             if args.contains("--control-v3") { exit(ControlV3Host.run(args: args)) }
             if let status = IOSurfaceBrokerMode.run(args) { exit(status) }
             if let status = IOSurfaceBrokerClient.adversary(args: args) { exit(status) }

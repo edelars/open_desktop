@@ -71,7 +71,7 @@ enum MachineAction: CaseIterable, Hashable {
 enum MachineActionTable {
     static func allowed(state: MachineRunState, hasSession: Bool, requestInFlight: Bool, bundleUsable: Bool) -> Set<MachineAction> {
         if !hasSession {
-            guard state == .stopped else { return [] }
+            guard state == .stopped, !requestInFlight else { return [] }
             return bundleUsable ? [.start, .delete] : [.delete]
         }
         if state == .starting { return [.abort] }
@@ -555,6 +555,28 @@ final class MachineController: ObservableObject, Identifiable {
     }
 
     var hasSession: Bool { session != nil }
+
+    var allowsSnapshots: Bool {
+        config?.machineProfile == .windowsX64 && runState == .stopped && !hasSession && !requestInFlight
+    }
+
+    func performSnapshot(_ action: SnapshotAction, completion: @escaping (Result<SnapshotResult, Error>) -> Void) {
+        guard allowsSnapshots, let identity = config?.identity else {
+            completion(.failure(SnapshotError(code: "busy", message: "Machine is unavailable")))
+            return
+        }
+        requestInFlight = true
+        let bundle = entry.bundleURL
+        let executable = vmhost.url
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try SnapshotRunner.run(executable: executable, bundle: bundle, identity: identity, action: action) }
+            DispatchQueue.main.async {
+                self.requestInFlight = false
+                self.refreshInstallStatus()
+                completion(result)
+            }
+        }
+    }
 
     /// Resource edits are allowed only for a stopped Windows bundle with no local session or request in flight.
     var allowsVcpuCountEdit: Bool {

@@ -693,3 +693,36 @@
 "machine.cpu-count-title" = "Ядра процессора";
 "machine.cpu-count-stopped-note" = "Остановите VM перед изменением числа ядер. Новое значение сохранится в конфигурации и применится при следующем запуске.";
 "machine.cpu-count-save" = "Сохранить";
+
+/* Offline snapshots */
+"snapshot.heading" = "Снимки";
+"snapshot.title" = "Снимки…";
+"snapshot.stopped" = "Доступно для остановленной Windows VM, когда нет выполняющейся операции.";
+"snapshot.explanation" = "Холодный снимок сохраняет диск, прошивку, TPM и состояние установки. RAM и CPU не сохраняются; конфигурация VM не меняется. Нужна APFS. Снимки могут содержать секреты TPM и данные установочного носителя, включая пароли.";
+"snapshot.pending" = "Восстановление прервано. Доступен только повтор этого восстановления с новым подтверждением.";
+"snapshot.restore" = "Восстановить…";
+"snapshot.rename" = "Переименовать";
+"snapshot.delete" = "Удалить…";
+"snapshot.name" = "Имя снимка";
+"snapshot.create" = "Создать";
+"snapshot.save" = "Сохранить имя";
+"snapshot.cancel" = "Отмена";
+"snapshot.refresh" = "Обновить";
+"snapshot.close" = "Закрыть";
+"snapshot.confirm_restore_title" = "Восстановить снимок?";
+"snapshot.restore_confirm" = "Восстановить";
+"snapshot.restore_warning" = "Текущие изменения диска и установки будут потеряны. Состояние прошивки и TPM откатится, что может повлиять на шифрованные данные и учётные данные.";
+"snapshot.confirm_delete_title" = "Удалить снимок?";
+"snapshot.delete_confirm" = "Удалить";
+"snapshot.logical_size" = "Логический размер";
+"snapshot.restored" = "Снимок восстановлен.";
+"snapshot.incomplete" = "Некоторые записи снимков повреждены или принадлежат другой машине; список может быть неполным.";
+"snapshot.error.busy" = "Машина используется. Остановите её и повторите попытку.";
+"snapshot.error.config_changed" = "Конфигурация машины изменилась. Обновите библиотеку и повторите попытку.";
+"snapshot.error.snapshot_invalid" = "Снимок недействителен или повреждён.";
+"snapshot.error.snapshot_unsupported" = "Снимки не поддерживаются для этой машины или хранилища.";
+"snapshot.error.restore_pending" = "Ожидается восстановление. Обновите список и повторите его.";
+"snapshot.error.invalid_argument" = "Недопустимый запрос снимка.";
+"snapshot.error.io_error" = "Операция со снимком не выполнена.";
+"snapshot.empty" = "Снимков пока нет.";
+"snapshot.name_hint" = "Введите имя длиной 1–128 байт UTF-8 без управляющих символов.";
