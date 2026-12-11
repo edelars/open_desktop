@@ -51,7 +51,7 @@ fn register(reg: Reg) -> u32 {
 }
 
 /// (register, bit, name, owner task): declared because the owner task is implemented and merged.
-const DECLARED: [(Reg, u32, &str, &str); 33] = [
+const DECLARED: [(Reg, u32, &str, &str); 38] = [
     // S2-57 slice C (S2-16 and S2-21 accepted, confirmed by the owner 2026-11-21). Bit numbers:
     // Intel SDM rev. 093, Vol. 1, Table 21-10 (pp. 21-12 and 21-13). TSC and the rest of the target
     // table follow below (S7-32 decision of 2026-11-25).
@@ -70,6 +70,13 @@ const DECLARED: [(Reg, u32, &str, &str); 33] = [
     (Reg::Ecx1, 26, "XSAVE", "TURBO_AVX A5"),
     (Reg::Ecx1, 27, "OSXSAVE", "TURBO_AVX A5"),
     (Reg::Ecx1, 28, "AVX", "TURBO_AVX A5"),
+    // TURBO_NEON_DIRECT N9 (owner decision 2026-12-11: the Windows profile is edited
+    // in place): the families of slices N1-N7 join the declared set.
+    (Reg::Ecx1, 1, "PCLMULQDQ", "TURBO_NEON_DIRECT N9"),
+    (Reg::Ecx1, 12, "FMA", "TURBO_NEON_DIRECT N9"),
+    (Reg::Ecx1, 25, "AES", "TURBO_NEON_DIRECT N9"),
+    (Reg::Ecx1, 29, "F16C", "TURBO_NEON_DIRECT N9"),
+    (Reg::Ecx80000001, 5, "LZCNT", "TURBO_NEON_DIRECT N9"),
     (Reg::Ecx80000001, 0, "LAHF_SAHF_64", "S2-52"),
     (Reg::Ecx80000001, 8, "PREFETCHW", "S2-53"),
     // S7-32 decision of 2026-11-25 (architectural, under the owner's instruction to decide the
@@ -109,21 +116,17 @@ const DECLARED: [(Reg, u32, &str, &str); 33] = [
 
 /// (register, bit, name, why it is clear). The profile is built from the owner-task table of S2-57,
 /// not from the Linux table: a bit whose owner is not accepted, or has no task, stays clear.
-const UNDECLARED: [(Reg, u32, &str, &str); 16] = [
+const UNDECLARED: [(Reg, u32, &str, &str); 12] = [
     (Reg::Edx1, 1, "VME", "no task"),
     (Reg::Edx1, 11, "SEP", "no task"),
     (Reg::Edx1, 17, "PSE-36", "no task"),
     (Reg::Edx1, 28, "HTT", "ADR-0013, S6-18 (topology)"),
-    (Reg::Ecx1, 1, "PCLMULQDQ", "no task"),
     (Reg::Ecx1, 3, "MONITOR", "separate bit, not in S2-54"),
     (Reg::Ecx1, 5, "VMX", "ADR-0013, decision 3"),
-    (Reg::Ecx1, 12, "FMA", "no task"),
     (Reg::Ecx1, 21, "x2APIC", "no task"),
     (Reg::Ecx1, 22, "MOVBE", "no task"),
     (Reg::Ecx1, 24, "TSC-deadline", "no task"),
-    (Reg::Ecx1, 25, "AES", "no task"),
     (Reg::Ecx1, 31, "hypervisor", "ADR-0013, decision 3"),
-    (Reg::Ecx80000001, 5, "LZCNT", "no task"),
     (Reg::Edx80000001, 26, "1 GiB pages", "no task"),
     (Reg::Edx80000001, 27, "RDTSCP", "no task"),
 ];
@@ -144,21 +147,26 @@ fn every_bit_of_a_task_that_is_not_accepted_or_has_no_task_is_clear() {
 
 #[test]
 fn feature_registers_are_exactly_the_declared_bits() {
-    // ECX of leaf 1: bits 0, 9, 13, 19, 20, 23, 26, 27, 28 (TURBO_AVX A5). 80000001H ECX: bits 0 and 8.
+    // ECX of leaf 1: bits 0, 9, 13, 19, 20, 23, 26, 27, 28 (TURBO_AVX A5) plus 1, 12, 25, 29
+    // (TURBO_NEON_DIRECT N9). 80000001H ECX: bits 0, 5 (N9) and 8.
     assert_eq!(
         register(Reg::Ecx1),
         0x0000_0001
+            | 0x0000_0002
             | 0x0000_0200
+            | 0x0000_1000
             | 0x0000_2000
             | 0x0008_0000
             | 0x0010_0000
             | 0x0080_0000
+            | 0x0200_0000
             | 0x0400_0000
             | 0x0800_0000
             | 0x1000_0000
+            | 0x2000_0000
     );
-    assert_eq!(register(Reg::Ecx1), 0x1c98_2201);
-    assert_eq!(register(Reg::Ecx80000001), 0x0000_0101);
+    assert_eq!(register(Reg::Ecx1), 0x3e98_3203);
+    assert_eq!(register(Reg::Ecx80000001), 0x0000_0121);
     // EDX of leaf 1: the target table (S7-32 decision 2026-11-25) plus DE, MCE, MTRR, MCA and CLFSH
     // (slice I). 80000001H EDX: SYSCALL [11], NX [20], LM [29]. No bit is left over that the lists
     // above do not name.
@@ -346,11 +354,11 @@ fn cpuid_in_long64_returns_the_table_byte_for_byte() {
     // EBX: CLFLUSH line size 8 * 8 = 64 bytes in bits 15:8.
     assert_eq!(
         cpuid_leaf(1),
-        [0x0009_06c0, 0x800, 0x1c98_2201, 0x0789_f3fd]
+        [0x0009_06c0, 0x800, 0x3e98_3203, 0x0789_f3fd]
     );
     assert_eq!(cpuid_leaf(0x8000_0000), [0x8000_0008, 0, 0, 0]);
     // EDX: SYSCALL, NX, LM.
-    assert_eq!(cpuid_leaf(0x8000_0001), [0, 0, 0x101, 0x2010_0800]);
+    assert_eq!(cpuid_leaf(0x8000_0001), [0, 0, 0x121, 0x2010_0800]);
     // "Inte" "l(R)" " Cel" "eron" | "(R) " "N510" "5 @ " "2.00" | "GHz" NUL and zeros.
     assert_eq!(
         cpuid_leaf(0x8000_0002),
@@ -370,9 +378,16 @@ fn cpuid_in_long64_returns_the_table_byte_for_byte() {
     assert_eq!(cpuid_subleaf(4, 2), [0x0000_0143, 0x02c0_003f, 0x7ff, 0]);
     assert_eq!(cpuid_subleaf(4, 3), [0x0000_0163, 0x03c0_003f, 0xfff, 0x6]);
     assert_eq!(cpuid_subleaf(4, 4), [0, 0, 0, 0]);
-    // Unlisted leaves: four zeros (no serial number, no MONITOR/MWAIT leaf, no leaf 7 or any
-    // leaf above the maximum, no hypervisor leaves, no invariant TSC).
-    for leaf in [3, 5, 7, 0xb, 0x15, 0x4000_0000, 0x8000_0007] {
+    // TURBO_NEON_DIRECT N9: leaf 7 subleaf 0 (BMI1/BMI2/SHA in EBX, AVX-VNNI in ECX);
+    // higher subleaves stay zero.
+    assert_eq!(
+        cpuid_subleaf(7, 0),
+        [0, (1 << 3) | (1 << 8) | (1 << 29), 1 << 4, 0]
+    );
+    assert_eq!(cpuid_subleaf(7, 1), [0, 0, 0, 0]);
+    // Unlisted leaves: four zeros (no serial number, no MONITOR/MWAIT leaf, no leaf
+    // above the maximum, no hypervisor leaves, no invariant TSC).
+    for leaf in [3, 5, 0xb, 0x15, 0x4000_0000, 0x8000_0007] {
         assert_eq!(cpuid_leaf(leaf), [0, 0, 0, 0], "{leaf:#x}");
     }
 }
