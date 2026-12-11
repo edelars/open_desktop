@@ -1407,6 +1407,39 @@ fn flags_stack_size(prefixes: Prefixes) -> Option<OperandSize> {
     )
 }
 
+/// TURBO_NEON_DIRECT N1: the VEX-encoded BMI1/BMI2 general-register forms (assembler-verified
+/// encodings, clang x86_64): ANDN `66`-free VEX.0F38.F2 pp=0, the BLS group VEX.0F38.F3 pp=0 with
+/// the ModRM.reg digit (1=BLSR, 2=BLSMSK, 3=BLSI), BEXTR VEX.0F38.F7 pp=0, SARX/SHLX/SHRX the
+/// F7 pp=F3/66/F2 spellings, PDEP/PEXT VEX.0F38.F5 pp=F2/F3, MULX VEX.0F38.F6 pp=F2 and RORX
+/// VEX.0F3A.F0 pp=F2 — all VEX.L=0, VEX.W selects r32/r64.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BmiKind {
+    /// `ANDN dst, src1, src`: dst = !src1 & src (SF/ZF defined, CF/OF clear).
+    Andn,
+    /// `BLSI dst, src`: dst = src & -src (flags defined).
+    Blsi,
+    /// `BLSMSK dst, src`: dst = src ^ (src - 1) (flags defined, ZF always clear).
+    Blsmsk,
+    /// `BLSR dst, src`: dst = src & (src - 1) (flags defined).
+    Blsr,
+    /// `BEXTR dst, src, control` (ZF defined, CF/OF clear).
+    Bextr,
+    /// `SARX dst, src, count` (no flags).
+    Sarx,
+    /// `SHLX dst, src, count` (no flags).
+    Shlx,
+    /// `SHRX dst, src, count` (no flags).
+    Shrx,
+    /// `RORX dst, src, imm8` (no flags).
+    Rorx,
+    /// `MULX dst_low, dst_high, src`: full unsigned product split (no flags).
+    Mulx,
+    /// `PDEP dst, src, mask`: deposit bits of src at mask positions (no flags).
+    Pdep,
+    /// `PEXT dst, src, mask`: extract bits of src at mask positions (no flags).
+    Pext,
+}
+
 /// TURBO_AVX A4b: the cross-lane VEX forms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VexCrossKind {
@@ -3688,6 +3721,19 @@ pub enum Operation {
         dst: RegisterView,
         src: Operand,
     },
+    /// TURBO_NEON_DIRECT N1: a VEX-encoded BMI1/BMI2 form (`Operation::Bmi`). `dst` is the
+    /// ModRM.reg operand (32- or 64-bit by VEX.W; for MULX the high half destination);
+    /// `aux` is the VEX.vvvv operand (src1 for ANDN, count for the shifts, control for
+    /// BEXTR, mask for PDEP/PEXT, the low half destination for MULX) and the destination
+    /// itself for the BLS group; `src` is the r/m operand; `immediate` carries the RORX
+    /// count and is 0 elsewhere. MULX's other multiplicand is implicit EDX/RDX (SDM).
+    Bmi {
+        kind: BmiKind,
+        dst: RegisterView,
+        aux: Option<RegisterView>,
+        src: Operand,
+        immediate: u8,
+    },
     /// S2-54 slice C: x87 `FISTTP m16int/m32int/m64int` (`DF /1`, `DB /1`, `DD /1`): store ST(0) as a
     /// signed integer with truncation and pop. `memory.size` is Word, Dword or Qword. Decoded only
     /// as the fallback of [`decode`]; executed through `step_fisttp`.
@@ -5022,6 +5068,26 @@ impl Instruction {
             // PTEST: ZF and CF come from the operands, AF, OF, PF and SF are cleared (SDM), so all six
             // arithmetic flags are defined afterwards. PCMPxSTRx (S2-56 slice B) writes CF, ZF, SF, OF and
             // resets AF and PF: all six are defined as well.
+            // TURBO_NEON_DIRECT N1: BLS*/ANDN define CF/ZF/SF/OF (AF/PF undefined per SDM);
+            // BEXTR defines CF/ZF/OF (AF/SF/PF undefined); the BMI2 forms touch no flags.
+            Operation::Bmi {
+                kind:
+                    BmiKind::Blsi
+                    | BmiKind::Blsmsk
+                    | BmiKind::Blsr
+                    | BmiKind::Andn,
+                ..
+            } => FlagEffects {
+                defined: crate::CF | crate::ZF | crate::SF | crate::OF,
+                undefined: crate::PF | crate::AF,
+            },
+            Operation::Bmi {
+                kind: BmiKind::Bextr,
+                ..
+            } => FlagEffects {
+                defined: crate::CF | crate::ZF | crate::OF,
+                undefined: crate::AF | crate::SF | crate::PF,
+            },
             Operation::BitScan { .. }
             | Operation::Popcnt { .. }
             | Operation::Sse41 {
@@ -14747,6 +14813,113 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else {
             None
         };
+        // TURBO_NEON_DIRECT N1: VEX-encoded BMI1/BMI2 general-register forms (encodings
+        // assembler-verified at [`BmiKind`]): VEX.L=0, VEX.W selects r32/r64, general-register
+        // operands — handled here because the tables below read XMM-shaped sources. The BLS
+        // group takes its digit from ModRM.reg with VEX.R in the no-extension spelling.
+        let bmi_candidate = !vex.l
+            && ((vex.map == 2
+                && matches!(
+                    (opcode_byte, vex.pp),
+                    (0xf2, 0)
+                        | (0xf3, 0)
+                        | (0xf5, 2)
+                        | (0xf5, 3)
+                        | (0xf6, 3)
+                        | (0xf7, 0..=3)
+                ))
+                || (vex.map == 3 && opcode_byte == 0xf0 && vex.pp == 3));
+        if bmi_candidate {
+            let size = if vex.w {
+                OperandSize::Qword
+            } else {
+                OperandSize::Dword
+            };
+            let rex = prefixes.rex.unwrap_or(0);
+            let modrm = self.byte()?;
+            let digit = (modrm >> 3) & 7;
+            let reg_view = |enc: u8| {
+                RegisterView::low(Register::from_encoding(enc).unwrap(), size)
+            };
+            let reg_enc = digit | ((rex & 4) << 1);
+            let (kind, dst, aux) = match (vex.map, opcode_byte, vex.pp) {
+                (2, 0xf2, _) => (
+                    BmiKind::Andn,
+                    reg_view(reg_enc),
+                    Some(reg_view(vex.src1)),
+                ),
+                (2, 0xf3, _) => {
+                    if !vex.re {
+                        return Err(unsupported(self.length));
+                    }
+                    let kind = match digit {
+                        1 => BmiKind::Blsr,
+                        2 => BmiKind::Blsmsk,
+                        3 => BmiKind::Blsi,
+                        _ => return Err(unsupported(self.length)),
+                    };
+                    (kind, reg_view(vex.src1), None)
+                }
+                (2, 0xf5, 2) => (
+                    BmiKind::Pext,
+                    reg_view(reg_enc),
+                    Some(reg_view(vex.src1)),
+                ),
+                (2, 0xf5, 3) => (
+                    BmiKind::Pdep,
+                    reg_view(reg_enc),
+                    Some(reg_view(vex.src1)),
+                ),
+                (2, 0xf6, _) => (
+                    BmiKind::Mulx,
+                    reg_view(reg_enc),
+                    Some(reg_view(vex.src1)),
+                ),
+                (2, 0xf7, 0) => (
+                    BmiKind::Bextr,
+                    reg_view(reg_enc),
+                    Some(reg_view(vex.src1)),
+                ),
+                (2, 0xf7, 1) => (
+                    BmiKind::Shlx,
+                    reg_view(reg_enc),
+                    Some(reg_view(vex.src1)),
+                ),
+                (2, 0xf7, 2) => (
+                    BmiKind::Sarx,
+                    reg_view(reg_enc),
+                    Some(reg_view(vex.src1)),
+                ),
+                (2, 0xf7, _) => (
+                    BmiKind::Shrx,
+                    reg_view(reg_enc),
+                    Some(reg_view(vex.src1)),
+                ),
+                (3, 0xf0, _) => (BmiKind::Rorx, reg_view(reg_enc), None),
+                _ => unreachable!("bmi_candidate matched above"),
+            };
+            let src = self.rm_operand(modrm, prefixes, size)?;
+            let immediate = if kind == BmiKind::Rorx {
+                self.byte()?
+            } else {
+                0
+            };
+            return Ok(Instruction {
+                length: self.length,
+                vex: Some(vex),
+                opcode,
+                prefixes,
+                operand_size: size,
+                address_size: OperandSize::Qword,
+                operation: Operation::Bmi {
+                    kind,
+                    dst,
+                    aux,
+                    src,
+                    immediate,
+                },
+            });
+        }
         if prefixes.group1.is_some()
             && move128.is_none()
             && logic.is_none()
@@ -18182,6 +18355,11 @@ impl Operation {
                 }
             }
             Self::BitScan { src, .. } => {
+                if let Operand::Memory(memory) = src {
+                    visit(memory);
+                }
+            }
+            Self::Bmi { src, .. } => {
                 if let Operand::Memory(memory) = src {
                     visit(memory);
                 }
@@ -33994,6 +34172,76 @@ mod tests {
                 matches!(
                     decoded.operation,
                     Operation::BitScan { kind: k, dst, .. } if k == kind && dst.size() == size
+                ),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bmi_vex_forms_decode_assembler_bytes_and_reject_bad_shapes() {
+        // Bytes assembler-verified (clang x86_64, intel syntax in comments).
+        use BmiKind as K;
+        for (bytes, kind, dst, aux, size) in [
+            (&[0xc4, 0xe2, 0x70, 0xf2, 0xc2][..], K::Andn, Register::Rax, Some(Register::Rcx), OperandSize::Dword), // andn eax,ecx,edx
+            (&[0xc4, 0xe2, 0xf0, 0xf2, 0xc2][..], K::Andn, Register::Rax, Some(Register::Rcx), OperandSize::Qword), // andn rax,rcx,rdx
+            (&[0xc4, 0xe2, 0x78, 0xf3, 0xda][..], K::Blsi, Register::Rax, None, OperandSize::Dword), // blsi eax,edx
+            (&[0xc4, 0xe2, 0x78, 0xf3, 0xd2][..], K::Blsmsk, Register::Rax, None, OperandSize::Dword), // blsmsk eax,edx
+            (&[0xc4, 0xe2, 0x78, 0xf3, 0xca][..], K::Blsr, Register::Rax, None, OperandSize::Dword), // blsr eax,edx
+            (&[0xc4, 0xe2, 0x70, 0xf7, 0xc2][..], K::Bextr, Register::Rax, Some(Register::Rcx), OperandSize::Dword), // bextr eax,edx,ecx
+            (&[0xc4, 0xe2, 0x72, 0xf7, 0xc2][..], K::Sarx, Register::Rax, Some(Register::Rcx), OperandSize::Dword), // sarx eax,edx,ecx
+            (&[0xc4, 0xe2, 0xf1, 0xf7, 0xc2][..], K::Shlx, Register::Rax, Some(Register::Rcx), OperandSize::Qword), // shlx rax,rdx,rcx
+            (&[0xc4, 0xe2, 0x73, 0xf7, 0xc2][..], K::Shrx, Register::Rax, Some(Register::Rcx), OperandSize::Dword), // shrx eax,edx,ecx
+            (&[0xc4, 0xe2, 0x73, 0xf6, 0xc2][..], K::Mulx, Register::Rax, Some(Register::Rcx), OperandSize::Dword), // mulx eax,ecx,edx
+            (&[0xc4, 0xe2, 0xf3, 0xf6, 0xc2][..], K::Mulx, Register::Rax, Some(Register::Rcx), OperandSize::Qword), // mulx rax,rcx,rdx
+            (&[0xc4, 0xe2, 0x73, 0xf5, 0xc2][..], K::Pdep, Register::Rax, Some(Register::Rcx), OperandSize::Dword), // pdep eax,ecx,edx
+            (&[0xc4, 0xe2, 0xf2, 0xf5, 0xc2][..], K::Pext, Register::Rax, Some(Register::Rcx), OperandSize::Qword), // pext rax,rcx,rdx
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("BMI form decodes");
+            assert_eq!(
+                decoded.operation,
+                Operation::Bmi {
+                    kind,
+                    dst: RegisterView::low(dst, size),
+                    aux: aux.map(|reg| RegisterView::low(reg, size)),
+                    src: Operand::Register(RegisterView::low(Register::Rdx, size)),
+                    immediate: 0,
+                },
+                "{bytes:02x?}"
+            );
+        }
+        // RORX carries the imm8 count.
+        for (bytes, size, immediate) in [
+            (&[0xc4, 0xe3, 0x7b, 0xf0, 0xc2, 0x03][..], OperandSize::Dword, 3u8),
+            (&[0xc4, 0xe3, 0xfb, 0xf0, 0xc2, 0x09][..], OperandSize::Qword, 9),
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("RORX decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::Bmi { kind: K::Rorx, dst, aux: None, src: _, immediate: imm }
+                    if dst.size() == size && imm == immediate
+            ));
+        }
+        // Memory source: andn eax, ecx, [rdx].
+        let decoded = Memory::new(&[0xc4, 0xe2, 0x70, 0xf2, 0x02]).decode().unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::Bmi {
+                kind: K::Andn,
+                src: Operand::Memory(m),
+                ..
+            } if m.size == OperandSize::Dword
+        ));
+        // VEX.L=1, a BLS digit outside 1..=3 and VEX.R-extension on the BLS group stay refused.
+        for bytes in [
+            &[0xc4, 0xe2, 0x74, 0xf2, 0xc2][..], // andn with L=1
+            &[0xc4, 0xe2, 0x78, 0xf3, 0xc2][..], // bls digit 0
+            &[0xc4, 0x62, 0x78, 0xf3, 0xda][..], // bls with VEX.R extension
+        ] {
+            assert!(
+                matches!(
+                    Memory::new(bytes).decode(),
+                    Err(DecodeError::Unsupported { .. })
                 ),
                 "{bytes:02x?}"
             );

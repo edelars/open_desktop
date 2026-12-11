@@ -2661,6 +2661,67 @@ impl Asm {
         self.bytes.extend(out);
     }
 
+    /// TURBO_NEON_DIRECT N1: a three-byte VEX form with explicit map (2 or 3), pp code and
+    /// W bit (BMI GPR forms; `enc_vex38` is map 2/W=0 only).
+    #[allow(clippy::too_many_arguments)]
+    fn enc_vex3w(
+        &mut self,
+        map: u8,
+        pp: u8,
+        w: bool,
+        opcode: u8,
+        reg: u8,
+        src1: u8,
+        rm: Rm,
+        imm: &[u8],
+    ) {
+        let (b, x) = match rm {
+            Rm::R(r) | Rm::M(r, _) => (r >> 3, 0),
+            Rm::Sib(base, index, _, _) => (base >> 3, index >> 3),
+            Rm::Abs(_) | Rm::Rip(_) => (0, 0),
+        };
+        let re = if reg >= 8 { 0 } else { 0x80 };
+        let xe = if x == 0 { 0x40 } else { 0 };
+        let be = if b == 0 { 0x20 } else { 0 };
+        let mut out = vec![
+            0xc4,
+            re | xe | be | map,
+            (u8::from(w) << 7) | ((!src1 & 0xf) << 3) | pp,
+            opcode,
+        ];
+        let reg3 = (reg & 7) << 3;
+        match rm {
+            Rm::R(r) => out.push(0xC0 | reg3 | (r & 7)),
+            Rm::M(base, disp) => {
+                let _ = x;
+                let (mode, bytes) = disp_mode(disp, base);
+                out.push(mode << 6 | reg3 | if base & 7 == 4 { 4 } else { base & 7 });
+                if base & 7 == 4 {
+                    out.push(0x24);
+                }
+                out.extend(bytes);
+            }
+            Rm::Sib(base, index, scale, disp) => {
+                let (mode, bytes) = disp_mode(disp, base);
+                out.push(mode << 6 | reg3 | 4);
+                out.push(scale << 6 | (index & 7) << 3 | (base & 7));
+                out.extend(bytes);
+            }
+            Rm::Abs(disp) => {
+                out.push(reg3 | 4);
+                out.push(0x25);
+                out.extend(disp.to_le_bytes());
+            }
+            Rm::Rip(target) => {
+                out.push(reg3 | 5);
+                let end = self.pc() + out.len() as u64 + 4 + imm.len() as u64;
+                out.extend((target.wrapping_sub(end) as i32).to_le_bytes());
+            }
+        }
+        out.extend_from_slice(imm);
+        self.bytes.extend(out);
+    }
+
     /// An operation of `size` bytes: `extra` prefixes, then 66 for a word; REX.W for a qword.
     fn op(&mut self, extra: &[u8], size: u8, opcode: &[u8], reg: u8, rm: Rm, imm: &[u8]) {
         let mut prefixes = extra.to_vec();
@@ -5293,6 +5354,47 @@ fn tzcnt(asm: &mut Asm, rng: &mut Rng, v: u64) {
     asm.op(&[0xF3], size, &[0x0F, kind], dst, src, &[]);
 }
 
+/// TURBO_NEON_DIRECT N1: the direct BMI forms (ANDN/BLS*/BEXTR/SARX/SHLX/SHRX/RORX/MULX):
+/// kind = v % 10, size = [4, 8][(v / 10) % 2], memory source for v >= 20.
+fn bmi(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let size = [4u8, 8][((v / 10) % 2) as usize];
+    let w = size == 8;
+    let dst = free(rng);
+    let aux = free(rng);
+    let src = if v >= 20 { mem(rng, size) } else { Rm::R(free(rng)) };
+    match v % 10 {
+        0 => asm.enc_vex3w(2, 0, w, 0xf2, dst, aux, src, &[]),
+        1 => asm.enc_vex3w(2, 0, w, 0xf3, 3, dst, src, &[]),
+        2 => asm.enc_vex3w(2, 0, w, 0xf3, 2, dst, src, &[]),
+        3 => asm.enc_vex3w(2, 0, w, 0xf3, 1, dst, src, &[]),
+        4 => {
+            // BEXTR control partly in range (template commits) and partly out (bail path).
+            let control = (rng.below(40) << 8) | rng.below(40);
+            asm.mov_imm(aux, control);
+            asm.enc_vex3w(2, 0, w, 0xf7, dst, aux, src, &[]);
+        }
+        5 => asm.enc_vex3w(2, 2, w, 0xf7, dst, aux, src, &[]),
+        6 => asm.enc_vex3w(2, 1, w, 0xf7, dst, aux, src, &[]),
+        7 => asm.enc_vex3w(2, 3, w, 0xf7, dst, aux, src, &[]),
+        8 => asm.enc_vex3w(3, 3, w, 0xf0, dst, 0, src, &[rng.below(64) as u8]),
+        _ => asm.enc_vex3w(2, 3, w, 0xf6, dst, aux, src, &[]),
+    }
+}
+
+/// TURBO_NEON_DIRECT N1: PDEP/PEXT (no Turbo template; the general step executes).
+fn bmi_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let size = [4u8, 8][((v / 2) % 2) as usize];
+    let w = size == 8;
+    let dst = free(rng);
+    let aux = free(rng);
+    let src = if v >= 4 { mem(rng, size) } else { Rm::R(free(rng)) };
+    if v % 2 == 0 {
+        asm.enc_vex3w(2, 3, w, 0xf5, dst, aux, src, &[]);
+    } else {
+        asm.enc_vex3w(2, 2, w, 0xf5, dst, aux, src, &[]);
+    }
+}
+
 /// S7-32 J1a: MOVNTDQA xmm, m128 (an aligned operand).
 fn movntdqa(asm: &mut Asm, rng: &mut Rng, _: u64) {
     let xmm = rng.below(16) as u8;
@@ -6820,6 +6922,19 @@ const TEMPLATES: &[Template] = &[
         variants: 12,
         jit: yes,
         emit: tzcnt,
+    },
+    // TURBO_NEON_DIRECT N1: BMI direct forms + PDEP/PEXT (general step).
+    Template {
+        name: "bmi",
+        variants: 40,
+        jit: yes,
+        emit: bmi,
+    },
+    Template {
+        name: "bmi_slow",
+        variants: 8,
+        jit: no,
+        emit: bmi_slow,
     },
     Template {
         name: "movntdqa",

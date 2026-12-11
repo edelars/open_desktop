@@ -50331,6 +50331,18 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                     && cpu_owned_cr3.is_none()
             }
         }
+        // TURBO_NEON_DIRECT N1: BMI forms admitted exactly like POPCNT (their only gate is
+        // OSXSAVE, checked in `step_bmi`).
+        Operation::Bmi { .. } => {
+            if control_policy.is_some() {
+                set_cpl
+            } else {
+                cr0_profile.is_none()
+                    && cr4_profile.is_none()
+                    && mov_cr3_profile.is_none()
+                    && cpu_owned_cr3.is_none()
+            }
+        }
         // S2-52/S2-53: LAHF (`9F`), SAHF (`9E`) and PREFETCHW (`0F 0D /1 m8`). Admitted exactly like
         // CMPXCHG16B: in the CPL0 set at Ring0 and Ring3 (ADR-0023 slice C2a) and in the bare run (no
         // CR profile, no CPL0 set).
@@ -51425,6 +51437,27 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
     ) {
         return step_mmx_operation(state, memory, context, &instruction, next_rip)
             .expect("an MMX operation");
+    }
+    // TURBO_NEON_DIRECT N1: BMI forms commit here as well.
+    if let Operation::Bmi {
+        kind,
+        dst,
+        aux,
+        src,
+        immediate,
+    } = instruction.operation
+    {
+        let outcome = step_bmi(
+            state,
+            memory,
+            context,
+            (kind, dst, aux, src, immediate),
+            next_rip,
+        )?;
+        if matches!(outcome, StepOutcome::Advanced) {
+            *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
+        }
+        return Ok(outcome);
     }
     // S2-56 slice A: POPCNT and CRC32 commit here as well.
     if let Operation::Popcnt { dst, src } | Operation::Crc32 { dst, src } = instruction.operation {
@@ -52587,6 +52620,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         }
 
         Operation::Int3 => unreachable!("INT3 commits in its profile-gated state path"),
+        Operation::Bmi { .. } => unreachable!("BMI forms commit in step_bmi above"),
         Operation::ReadCr0
         | Operation::WriteCr0
         | Operation::WriteCr0Rdi
@@ -75242,6 +75276,157 @@ fn step_popcnt_crc32(
     Ok(StepOutcome::Advanced)
 }
 
+/// TURBO_NEON_DIRECT N1: the VEX-encoded BMI1/BMI2 forms (SDM Vol. 2B per instruction). The
+/// OSXSAVE gate is the only `#UD` gate (CR4.OSXSAVE=0); the forms touch no vector state.
+/// The source operand and `aux` are read completely before any write, so a memory fault
+/// leaves the state untouched and an aliased MULX destination pair sees the old values in
+/// both halves. Flag writes follow the SDM per instruction (BLS group, ANDN, BEXTR; the
+/// BMI2 forms write none — definedness in `flag_effects`, Turbo matches).
+fn step_bmi(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, dst, aux, src, immediate): (
+        crate::long_decode::BmiKind,
+        RegisterView,
+        Option<RegisterView>,
+        Operand,
+        u8,
+    ),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use crate::long_decode::BmiKind as K;
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    let size = dst.size();
+    let width = operand_width(size);
+    let mask = size.mask();
+    let source = match read_operand(state, memory, context, next_rip, src) {
+        Ok(value) => value & mask,
+        Err(MemoryError::Architectural(fault)) => return Ok(StepOutcome::Fault(fault)),
+        Err(error) => return Err(error),
+    };
+    let aux_value = aux.map_or(0, |view| state.read(view) & mask);
+    let count_mask = u64::from(width - 1);
+    let result = match kind {
+        // SDM ANDN: DEST := (NOT SRC1) AND SRC2, SRC1 = VEX.vvvv, SRC2 = r/m.
+        K::Andn => !aux_value & source,
+        K::Blsi => source & source.wrapping_neg(),
+        // SDM BLSMSK: temp := SRC ^ (SRC - 1) (all bits up to and including the lowest set
+        // bit; all ones for a zero source).
+        K::Blsmsk => source ^ source.wrapping_sub(1),
+        K::Blsr => source & source.wrapping_sub(1),
+        K::Bextr => {
+            let index = aux_value & 0xff;
+            let len = (aux_value >> 8) & 0xff;
+            if index >= u64::from(width) || len == 0 {
+                0
+            } else {
+                let len_mask = if len >= u64::from(width) {
+                    mask
+                } else {
+                    (1u64 << len) - 1
+                };
+                (source >> index) & len_mask
+            }
+        }
+        K::Sarx => {
+            let count = (aux_value & count_mask) as u32;
+            if width == 64 {
+                ((source as i64) >> count) as u64
+            } else {
+                ((source as u32 as i32) >> count) as u32 as u64
+            }
+        }
+        K::Shlx => source.wrapping_shl((aux_value & count_mask) as u32),
+        K::Shrx => source.wrapping_shr((aux_value & count_mask) as u32),
+        K::Rorx => {
+            let amount = u64::from(immediate) & count_mask;
+            if width == 64 {
+                source.rotate_right(amount as u32)
+            } else {
+                u64::from((source as u32).rotate_right(amount as u32))
+            }
+        }
+        // MULX writes both halves from the full product below; PDEP/PEXT compute in their arms.
+        K::Mulx | K::Pdep | K::Pext => 0,
+    };
+    match kind {
+        K::Blsi | K::Blsmsk | K::Blsr => {
+            // SDM flags per instruction: SF = result MSB, OF cleared for all three;
+            // CF: BLSI sets it when the source is nonzero, BLSR/BLSMSK when it is zero;
+            // ZF: result==0 for BLSI/BLSR, always cleared for BLSMSK. AF/PF undefined
+            // (this model writes 0; definedness is in `flag_effects`).
+            let value = result & mask;
+            state.write(dst, value);
+            let cf = match kind {
+                K::Blsi => source != 0,
+                _ => source == 0,
+            };
+            let zf = kind != K::Blsmsk && value == 0;
+            let flags = if zf { crate::ZF } else { 0 }
+                | (value >> (width - 1)) * u64::from(crate::SF)
+                | if cf { crate::CF } else { 0 };
+            state.rflags = (state.rflags & !crate::ARITHMETIC_FLAGS) | flags;
+        }
+        K::Mulx => {
+            // SDM: the multiplicands are implicit EDX/RDX and the r/m operand; the low
+            // half goes to VEX.vvvv (`aux`), the high half to ModRM.reg (`dst`) — when they
+            // are the same register the high half wins, so the low write comes first.
+            let implicit = state.read(RegisterView::low(Register::Rdx, size)) & mask;
+            let product = u128::from(implicit) * u128::from(source);
+            if let Some(view) = aux {
+                state.write(view, product as u64);
+            }
+            state.write(dst, (product >> width) as u64);
+        }
+        K::Pdep => {
+            let mut deposited = 0u64;
+            let (mut bits, mut mask_bits) = (aux_value, source);
+            while mask_bits != 0 {
+                let low = mask_bits & mask_bits.wrapping_neg();
+                if bits & 1 != 0 {
+                    deposited |= low;
+                }
+                bits >>= 1;
+                mask_bits &= mask_bits - 1;
+            }
+            state.write(dst, deposited);
+        }
+        K::Pext => {
+            let mut extracted = 0u64;
+            let mut out_bit = 0u32;
+            let mut mask_bits = source;
+            while mask_bits != 0 {
+                let low = mask_bits & mask_bits.wrapping_neg();
+                extracted |= ((aux_value >> low.trailing_zeros()) & 1) << out_bit;
+                out_bit += 1;
+                mask_bits &= mask_bits - 1;
+            }
+            state.write(dst, extracted);
+        }
+        K::Andn => {
+            // SDM: SF/ZF from the result, CF/OF cleared; AF/PF undefined (written 0 here).
+            let value = result & mask;
+            state.write(dst, value);
+            let flags = if value == 0 { crate::ZF } else { 0 }
+                | (value >> (width - 1)) * u64::from(crate::SF);
+            state.rflags = (state.rflags & !crate::ARITHMETIC_FLAGS) | flags;
+        }
+        K::Bextr => {
+            // SDM: ZF = (result is zero), CF/OF cleared; AF/SF/PF undefined (written 0 here).
+            let value = result & mask;
+            state.write(dst, value);
+            let flags = if value == 0 { crate::ZF } else { 0 };
+            state.rflags = (state.rflags & !crate::ARITHMETIC_FLAGS) | flags;
+        }
+        _ => state.write(dst, result & mask),
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
 /// S2-39n: the register forms of the narrow profile decoder (raw 128-bit register moves, MOVSS/MOVSD
 /// register forms, the integer SSE2 forms on XMM registers) that the CPL0 set executes on `state.sse`
 /// with the same executors as the plain `step`; see `sse_cpl0_form`.
@@ -90330,6 +90515,187 @@ mod tests {
         assert_eq!(run.instructions_executed, 1);
         assert_eq!(state.gpr[Register::Rax as usize], 4);
         assert_eq!(state.rflags, 0x0cd7 & !crate::ARITHMETIC_FLAGS);
+    }
+
+    #[test]
+    fn bmi_forms_execute_andn_bls_shifts_mulx_pdep_pext() {
+        // TURBO_NEON_DIRECT N1: VEX BMI forms through the CPL0 profile set. Flag writes per
+        // SDM (`step_bmi`): BMI2 forms leave RFLAGS at 0x0cd7, BLS/ANDN define CF/ZF/SF/OF,
+        // BEXTR defines CF/ZF/OF (expected flags computed inline per case).
+        let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1);
+        let config = RunConfig {
+            instruction_budget: 1,
+            stop_rip: None,
+            context: AccessContext {
+                privilege: PrivilegeLevel::Ring0,
+                ..AccessContext::default()
+            },
+        };
+        let keep = 0x0cd7 & !crate::ARITHMETIC_FLAGS;
+        for (code, rcx, rdx, expected_rax, expected_rcx, expected_flags) in [
+            // andn eax, ecx, edx: !ecx & edx = !0x0f0f & 0x00ff = 0xf0; SF/ZF=0
+            (&[0xc4, 0xe2, 0x70, 0xf2, 0xc2][..], 0x0f0fu64, 0x00ff, 0x00f0, 0x0f0f, keep),
+            // blsi eax, edx: lowbit of 0x18 is 8, CF=1 (source nonzero)
+            (&[0xc4, 0xe2, 0x78, 0xf3, 0xda][..], 0, 0x18, 8, 0, keep | crate::CF),
+            // blsi eax, edx of 0: result 0, ZF=1, CF=0
+            (&[0xc4, 0xe2, 0x78, 0xf3, 0xda][..], 0, 0, 0, 0, keep | crate::ZF),
+            // blsr eax, edx of 0x0f: 0x0e, CF=0 (source nonzero)
+            (&[0xc4, 0xe2, 0x78, 0xf3, 0xca][..], 0, 0x0f, 0x0e, 0, keep),
+            // blsr eax, edx of 0: result 0, CF=1, ZF=1
+            (&[0xc4, 0xe2, 0x78, 0xf3, 0xca][..], 0, 0, 0, 0, keep | crate::ZF | crate::CF),
+            // blsmsk eax, edx of 0x18: 0x18 ^ 0x17 = 0x0f, CF=0, ZF forced 0
+            (&[0xc4, 0xe2, 0x78, 0xf3, 0xd2][..], 0, 0x18, 0x0f, 0, keep),
+            // blsmsk eax, edx of 0: all ones, SF=1, CF=1, ZF cleared
+            (
+                &[0xc4, 0xe2, 0x78, 0xf3, 0xd2][..],
+                0,
+                0,
+                0xffff_ffff,
+                0,
+                keep | crate::SF | crate::CF,
+            ),
+            // bextr eax, edx, ecx(idx=8,len=8) -> 0x56, ZF=0
+            (&[0xc4, 0xe2, 0x70, 0xf7, 0xc2][..], 0x0808, 0x1234_5678, 0x56, 0x0808, keep),
+            // bextr len=0 -> 0, ZF=1 (control = len<<8 | idx = 8)
+            (
+                &[0xc4, 0xe2, 0x70, 0xf7, 0xc2][..],
+                0x0008,
+                0x1234_5678,
+                0,
+                0x0008,
+                keep | crate::ZF,
+            ),
+            // bextr idx=40 >= width -> 0, ZF=1
+            (
+                &[0xc4, 0xe2, 0x70, 0xf7, 0xc2][..],
+                0x0828,
+                0x1234_5678,
+                0,
+                0x0828,
+                keep | crate::ZF,
+            ),
+            // bextr rax, rdx, rcx(len=64,idx=0) -> rdx unchanged
+            (
+                &[0xc4, 0xe2, 0xf0, 0xf7, 0xc2][..],
+                0x4000,
+                0x1234_5678_9abc_def0,
+                0x1234_5678_9abc_def0,
+                0x4000,
+                keep,
+            ),
+            // bextr rax, rdx, rcx(len=63,idx=1) of all-ones -> 2^63-1
+            (
+                &[0xc4, 0xe2, 0xf0, 0xf7, 0xc2][..],
+                0x3f01,
+                0xffff_ffff_ffff_ffff,
+                0x7fff_ffff_ffff_ffff,
+                0x3f01,
+                keep,
+            ),
+            // sarx eax, edx, ecx: 0x8000_0000 >>a 4
+            (&[0xc4, 0xe2, 0x72, 0xf7, 0xc2][..], 4, 0x8000_0000, 0xf800_0000, 4, 0x0cd7),
+            // shlx rax, rdx, rcx: 1 << 63
+            (&[0xc4, 0xe2, 0xf1, 0xf7, 0xc2][..], 63, 1, 0x8000_0000_0000_0000, 63, 0x0cd7),
+            // shrx eax, edx, ecx: 0x8000_0000 >> 31
+            (&[0xc4, 0xe2, 0x73, 0xf7, 0xc2][..], 31, 0x8000_0000, 1, 31, 0x0cd7),
+            // rorx eax, edx, 3: 0x81 -> bit0->29, bit7->4
+            (&[0xc4, 0xe3, 0x7b, 0xf0, 0xc2, 0x03][..], 0, 0x81, 0x2000_0010, 0, 0x0cd7),
+            // mulx eax, ecx, edx: EDX*EDX (implicit EDX = the r/m operand here):
+            // low -> ecx = 1, high -> eax = 0xffff_fffe
+            (
+                &[0xc4, 0xe2, 0x73, 0xf6, 0xc2][..],
+                0xffff_ffff,
+                0xffff_ffff,
+                0xffff_fffe,
+                1,
+                0x0cd7,
+            ),
+            // mulx rax, rcx, rdx: implicit RDX=2 times r/m RDX=2 -> low rcx=4, high rax=0
+            (
+                &[0xc4, 0xe2, 0xf3, 0xf6, 0xc2][..],
+                0xffff_ffff_ffff_ffff,
+                2,
+                0,
+                4,
+                0x0cd7,
+            ),
+            // mulx eax, eax, edx (dst == aux): the high half wins
+            (
+                &[0xc4, 0xe2, 0x7b, 0xf6, 0xc2][..],
+                0x7777,
+                0xffff_ffff,
+                0xffff_fffe,
+                0x7777,
+                0x0cd7,
+            ),
+            // pdep eax, ecx, edx: deposit 0b1010 at mask 0x0f0f -> bits 1,3 set -> 0b1010
+            (&[0xc4, 0xe2, 0x73, 0xf5, 0xc2][..], 0b1010, 0x0f0f, 0b1010, 0b1010, 0x0cd7),
+            // pext rax, rcx, rdx: extract mask positions 0..7 of 0x00f0 -> 0xf0 (positions kept)
+            (
+                &[0xc4, 0xe2, 0xf2, 0xf5, 0xc2][..],
+                0x00f0,
+                0x00ff,
+                0xf0,
+                0x00f0,
+                0x0cd7,
+            ),
+        ] {
+            let mut state = LongModeState {
+                cr0: Some(Cr0Profile::BASE),
+                xcr0: None,
+                // OSXSAVE: the BMI forms are VEX-encoded (their #UD gate).
+                cr4: Some(Cr4Profile::BASE | (1 << 18)),
+                sti_shadow: Some(crate::StiShadow::Clear),
+                activity: Some(crate::CpuActivity::Running),
+                rflags: 0x0cd7,
+                ..LongModeState::default()
+            };
+            state.gpr[Register::Rax as usize] = 0x5555_5555_5555_5555;
+            state.gpr[Register::Rcx as usize] = rcx;
+            state.gpr[Register::Rdx as usize] = rdx;
+            let mut memory = Memory::new(code);
+            let run = run_with_cpl0_profile_set(
+                &mut state,
+                &mut memory,
+                config,
+                crate::INTEGER_FLAGS,
+                &set,
+                None,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(run.instructions_executed, 1, "{code:02x?}");
+            assert_eq!(state.gpr[Register::Rax as usize], expected_rax, "{code:02x?}");
+            assert_eq!(state.gpr[Register::Rcx as usize], expected_rcx, "{code:02x?}");
+            assert_eq!(state.rflags, expected_flags, "{code:02x?}");
+        }
+        // Memory source: andn eax, ecx, [rdx] with the dword at offset 16.
+        let mut state = LongModeState {
+            cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
+            cr4: Some(Cr4Profile::BASE | (1 << 18)),
+            sti_shadow: Some(crate::StiShadow::Clear),
+            activity: Some(crate::CpuActivity::Running),
+            rflags: 0x0cd7,
+            ..LongModeState::default()
+        };
+        state.gpr[Register::Rcx as usize] = 0x0f0f;
+        state.gpr[Register::Rdx as usize] = 0x1000 + 16;
+        let code = [0xc4, 0xe2, 0x70, 0xf2, 0x02];
+        let mut memory = Memory::new(&code);
+        memory.bytes[16..20].copy_from_slice(&0x00ffu32.to_le_bytes());
+        let run = run_with_cpl0_profile_set(
+            &mut state,
+            &mut memory,
+            config,
+            crate::INTEGER_FLAGS,
+            &set,
+            None,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(run.instructions_executed, 1);
+        assert_eq!(state.gpr[Register::Rax as usize], 0x00f0);
     }
 
     #[test]

@@ -1129,6 +1129,41 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 _ => None,
             }
         }
+        // TURBO_NEON_DIRECT N1: VEX BMI forms (direct subset; PDEP/PEXT have no NEON/scalar
+        // lowering and ride the general step). Flag definedness per SDM below.
+        Operation::Bmi {
+            kind,
+            dst,
+            aux,
+            src,
+            ..
+        } if !matches!(
+            kind,
+            od_isa::long_decode::BmiKind::Pdep | od_isa::long_decode::BmiKind::Pext
+        ) && insn.prefixes.segment.is_none()
+            && matches!(dst.size(), OperandSize::Dword | OperandSize::Qword)
+            && aux.is_none_or(|view| view.size() == dst.size()) =>
+        {
+            // SDM definedness: BLS*/ANDN write CF/ZF/SF/OF, BEXTR writes CF/ZF/OF,
+            // the BMI2 forms write no flags.
+            let flags = match kind {
+                od_isa::long_decode::BmiKind::Blsi
+                | od_isa::long_decode::BmiKind::Blsmsk
+                | od_isa::long_decode::BmiKind::Blsr
+                | od_isa::long_decode::BmiKind::Andn => F_CF | F_ZF | F_SF | F_OF,
+                od_isa::long_decode::BmiKind::Bextr => F_CF | F_ZF | F_OF,
+                _ => 0,
+            };
+            match src {
+                Operand::Register(view) if view.size() == dst.size() => {
+                    p(Role::Straight, 0, flags, false)
+                }
+                Operand::Memory(m) if mem_ok(&m) && m.size == dst.size() => {
+                    p(Role::Straight, 0, flags, true)
+                }
+                _ => None,
+            }
+        }
         // CRC32 r32/r64, r/m8/16/32/64 (`F2 [REX.W] 0F 38 F0/F1`, no segment prefix): one scalar
         // CRC32C instruction by the source width; no flag changes (unlike POPCNT above).
         Operation::Crc32 { dst, src }
@@ -15439,6 +15474,177 @@ impl<'e> Ctx<'e> {
                     _ => a64::crc32cx(T0, T0, T1),
                 });
                 self.store_reg(T0, dst, true);
+                true
+            }
+            // TURBO_NEON_DIRECT N1: VEX BMI forms. `vex_gate` first (OSXSAVE/XCR0 bail to the
+            // general step, whose own gate is OSXSAVE only — bailing is always safe). The
+            // source lands in T1, aux (count/control/src1; low-dest for MULX, where the load
+            // is dead) in T0.
+            Operation::Bmi {
+                kind,
+                dst,
+                aux,
+                src,
+                immediate,
+            } => {
+                use od_isa::long_decode::BmiKind as BK;
+                self.vex_gate();
+                let x64 = dst.size() == OperandSize::Qword;
+                self.source_value(src, T1, dst.size(), &[]);
+                if let Some(view) = aux {
+                    self.load_gpr64(T0, view.register());
+                }
+                if kind == BK::Mulx {
+                    // Implicit EDX/RDX multiplicand into x14 (snapshot before any write).
+                    self.load_gpr64(14, Register::Rdx);
+                }
+                let bextr_exit = if kind == BK::Bextr {
+                    Some(self.exit_before())
+                } else {
+                    None
+                };
+                let asm = &mut self.asm;
+                match kind {
+                    BK::Andn => {
+                        // SDM: dst = (!SRC1) & SRC2 where SRC1 = vvvv (T0), SRC2 = r/m (T1):
+                        // BIC T0, T1, T0. Flags: SF/ZF from the result, CF/OF clear.
+                        asm.emit(a64::bic_reg(x64, T0, T1, T0));
+                        if x64 {
+                            asm.emit(a64::tst_reg(true, T0, T0));
+                        } else {
+                            asm.emit(a64::lsl_imm(true, 12, T0, 32));
+                            asm.emit(a64::tst_reg(true, 12, 12));
+                        }
+                        asm.emit(a64::movz(false, 26, 1, 0));
+                        asm.emit(a64::movz(true, 27, 0, 0));
+                        asm.emit(a64::movz(false, 14, 2, 0));
+                        asm.emit(a64::rmif(14, 0, 0b0011));
+                        self.store_reg(T0, dst, true);
+                    }
+                    BK::Sarx => {
+                        asm.emit(a64::asrv(x64, T0, T1, T0));
+                        self.store_reg(T0, dst, true);
+                    }
+                    BK::Shlx => {
+                        asm.emit(a64::lslv(x64, T0, T1, T0));
+                        self.store_reg(T0, dst, true);
+                    }
+                    BK::Shrx => {
+                        asm.emit(a64::lsrv(x64, T0, T1, T0));
+                        self.store_reg(T0, dst, true);
+                    }
+                    BK::Rorx => {
+                        asm.emit(a64::movz(false, T0, u32::from(immediate), 0));
+                        asm.emit(a64::rorv(x64, T0, T1, T0));
+                        self.store_reg(T0, dst, true);
+                    }
+                    BK::Mulx => {
+                        // SDM: multiplicands are implicit EDX/RDX (x14, loaded above) and
+                        // the r/m operand (T1); the low half goes to VEX.vvvv (aux), the
+                        // high half to ModRM.reg (dst) — aliased dst==aux keeps the high
+                        // half, so the low store comes first.
+                        if x64 {
+                            asm.emit(a64::umulh(13, 14, T1));
+                            asm.emit(a64::mul(true, T0, 14, T1));
+                        } else {
+                            // Zero-extend both operands, take the full 64-bit product:
+                            // low32 -> aux, bits [63:32] -> dst. (UMULH would give [127:64].)
+                            asm.emit(a64::mov_reg(false, T1, T1));
+                            asm.emit(a64::mov_reg(false, 14, 14));
+                            asm.emit(a64::mul(true, T0, 14, T1));
+                            asm.emit(a64::mov_reg(true, 13, T0));
+                            asm.emit(a64::lsr_imm(true, 13, 13, 32));
+                        }
+                        if let Some(view) = aux {
+                            // The dword low half is not zero-extended in T0 (full product).
+                            self.store_reg(T0, view, false);
+                        }
+                        self.store_reg(13, dst, true);
+                    }
+                    BK::Blsi | BK::Blsr | BK::Blsmsk => {
+                        // t in x13. SDM flags: CF = (src != 0) for BLSI, (src == 0) for
+                        // BLSR/BLSMSK; ZF = (t == 0) except BLSMSK (always clear); SF = t
+                        // MSB; OF clear; AF/PF undefined (written 0: x26 = 1, x27 = 0).
+                        match kind {
+                            BK::Blsi => {
+                                asm.emit(a64::sub_reg(x64, 13, 31, T1, LSL, 0));
+                                asm.emit(a64::and_reg(x64, 13, T1, 13));
+                            }
+                            BK::Blsr => {
+                                asm.emit(a64::sub_imm(x64, 13, T1, 1, false));
+                                asm.emit(a64::and_reg(x64, 13, T1, 13));
+                            }
+                            _ => {
+                                asm.emit(a64::sub_imm(x64, 13, T1, 1, false));
+                                asm.emit(a64::eor_reg(x64, 13, T1, 13));
+                            }
+                        }
+                        // Host C (inverted by `flags_image`) from the tst of the source:
+                        // BLSI needs host C = (src == 0), the others host C = (src != 0).
+                        asm.emit(a64::tst_reg(true, T1, T1));
+                        asm.emit(a64::cset(true, 14, Cond::Eq));
+                        if kind != BK::Blsi {
+                            asm.emit(a64::eor_imm(false, 14, 14, 1).unwrap());
+                        }
+                        asm.emit(a64::lsl_imm(false, 14, 14, 1));
+                        if x64 {
+                            asm.emit(a64::tst_reg(true, 13, 13));
+                        } else {
+                            asm.emit(a64::lsl_imm(true, 12, 13, 32));
+                            asm.emit(a64::tst_reg(true, 12, 12));
+                        }
+                        asm.emit(a64::movz(false, 26, 1, 0));
+                        asm.emit(a64::movz(true, 27, 0, 0));
+                        // N/Z from the tst (BLSMSK writes Z=0 via the mask), C from r14, V = 0.
+                        let mask = if kind == BK::Blsmsk { 0b0111 } else { 0b0011 };
+                        asm.emit(a64::rmif(14, 0, mask));
+                        self.store_reg(13, dst, true);
+                    }
+                    BK::Bextr => {
+                        // Out-of-range control (idx >= width, len > width, len == 64) bails
+                        // to the general step before the instruction. The checks use only
+                        // arithmetic and cbz/cbnz on computed values — no flag-setting
+                        // instruction — so the checks themselves never touch guest flags
+                        // (the template writes BEXTR's own flags at the end).
+                        let width: u32 = if x64 { 64 } else { 32 };
+                        let exit = bextr_exit.expect("BEXTR exit label");
+                        // len > width: (width - len) sign-extends negative.
+                        asm.emit(a64::ubfx(false, 14, T0, 8, 8));
+                        asm.emit(a64::movz(false, 12, width, 0));
+                        asm.emit(a64::sub_reg(false, 13, 12, 14, LSL, 0));
+                        asm.emit(a64::asr_imm(false, 13, 13, 31));
+                        asm.cbnz_to(true, 13, exit);
+                        if x64 {
+                            // len == 64: the mask shift would wrap modulo 64.
+                            asm.emit(a64::movz(false, 12, 64, 0));
+                            asm.emit(a64::sub_reg(false, 13, 14, 12, LSL, 0));
+                            asm.cbz_to(true, 13, exit);
+                        }
+                        // idx >= width: (idx - width) is non-negative.
+                        asm.emit(a64::movz(false, 12, width, 0));
+                        asm.emit(a64::ubfx(false, 13, T0, 0, 8));
+                        asm.emit(a64::sub_reg(false, 13, 13, 12, LSL, 0));
+                        asm.emit(a64::asr_imm(false, 13, 13, 31));
+                        asm.cbz_to(true, 13, exit);
+                        // Reload idx/len for the computation.
+                        asm.emit(a64::ubfx(false, 13, T0, 0, 8));
+                        asm.emit(a64::ubfx(false, 14, T0, 8, 8));
+                        asm.emit(a64::lsrv(x64, T1, T1, 13));
+                        asm.emit(a64::movz(false, 12, 1, 0));
+                        asm.emit(a64::lslv(true, 12, 12, 14));
+                        asm.emit(a64::sub_imm(true, 12, 12, 1, false));
+                        asm.emit(a64::and_reg(x64, T1, T1, 12));
+                        // SDM flags: ZF = (result == 0), CF/OF clear; AF/SF/PF undefined
+                        // (written 0). Z comes from this tst; the rmif preserves it.
+                        asm.emit(a64::tst_reg(true, T1, T1));
+                        asm.emit(a64::movz(false, 26, 1, 0));
+                        asm.emit(a64::movz(true, 27, 0, 0));
+                        asm.emit(a64::movz(false, 14, 2, 0));
+                        asm.emit(a64::rmif(14, 0, 0b0011));
+                        self.store_reg(T1, dst, true);
+                    }
+                    BK::Pdep | BK::Pext => unreachable!("PDEP/PEXT are not admitted"),
+                }
                 true
             }
             Operation::BitScan { kind, dst, src } => {

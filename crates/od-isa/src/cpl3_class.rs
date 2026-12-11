@@ -220,6 +220,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::Bswap { .. }
         | Operation::Bit { .. }
         | Operation::BitScan { .. }
+        | Operation::Bmi { .. }
         | Operation::Arithmetic { .. }
         | Operation::Logic { .. }
         | Operation::Mul { .. }

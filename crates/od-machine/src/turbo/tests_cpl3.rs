@@ -1359,7 +1359,7 @@ fn sse_shifts_by_an_immediate_match_the_general_step_at_cpl3() {
 /// or more).
 #[test]
 fn stage4_forms_match_the_general_step_at_cpl3() {
-    check_templates_user_both_orders(&["sse_int", "sse_int_mem", "popcnt"], 3, &[]);
+    check_templates_user_both_orders(&["sse_int", "sse_int_mem", "popcnt", "bmi", "bmi_slow"], 3, &[]);
     let slow = super::shift_any_slow();
     let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
     check_templates_user_both_orders(&["shift_any", "shift_mem", "shld_slow"], 3, &slow);

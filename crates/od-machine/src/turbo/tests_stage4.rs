@@ -259,6 +259,16 @@ fn tzcnt_lzcnt_matches_the_general_step() {
     check_templates_at_order(&["tzcnt"], 4, &[], false, crate::turbo::MemoryOrder::Tso);
 }
 
+/// TURBO_NEON_DIRECT N1: the direct BMI forms in generated code against the general step
+/// (BEXTR with a random control exercises the template bail path too); PDEP/PEXT ride the
+/// general step in both engines.
+#[test]
+fn bmi_forms_match_the_general_step() {
+    check_templates(&["bmi"], 8);
+    check_templates_at_order(&["bmi"], 4, &[], false, crate::turbo::MemoryOrder::Tso);
+    check_templates(&["bmi_slow"], 8);
+}
+
 // ---- shifts -----------------------------------------------------------------------------------
 
 /// The shifts of `shift_any`: memory forms of every kind, width and count (by CL with counts 0,
