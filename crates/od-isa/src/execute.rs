@@ -51251,7 +51251,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexShiftImm { .. }
         | Operation::Fma { .. }
         | Operation::Pclmulqdq { .. }
-        | Operation::Aes { .. } => state.sse.is_some(),
+        | Operation::Aes { .. }
+        | Operation::Vpdpbusd { .. } => state.sse.is_some(),
         Operation::Xsave { .. } | Operation::Xrstor { .. } => {
             // The FP member supplies the state from its cell; the bare step
             // needs it resident. (XGETBV/XSETBV below need neither: they
@@ -51553,6 +51554,22 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             memory,
             context,
             (dst, src, immediate),
+            next_rip,
+        );
+    }
+    // TURBO_NEON_DIRECT N7: VPDPBUSD.
+    if let Operation::Vpdpbusd {
+        bits,
+        destination,
+        src1,
+        source,
+    } = instruction.operation
+    {
+        return step_vpdpbusd(
+            state,
+            memory,
+            context,
+            (bits, destination, src1, source),
             next_rip,
         );
     }
@@ -52681,6 +52698,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::Fma { .. } => unreachable!("FMA forms commit in step_fma above"),
         Operation::Pclmulqdq { .. } => unreachable!("PCLMULQDQ commits in step_pclmulqdq above"),
         Operation::Aes { .. } => unreachable!("AES forms commit in step_aes above"),
+        Operation::Vpdpbusd { .. } => unreachable!("VPDPBUSD commits in step_vpdpbusd above"),
         Operation::ReadCr0
         | Operation::WriteCr0
         | Operation::WriteCr0Rdi
@@ -74004,6 +74022,83 @@ fn step_aes(
     Ok(StepOutcome::Advanced)
 }
 
+/// TURBO_NEON_DIRECT N7: `VPDPBUSD` — per dword lane, accumulate the dot product of
+/// unsigned bytes (`src1`) by signed bytes (r/m operand) in groups of four, wrapping
+/// i32 arithmetic (no saturation, no flags, no MXCSR). Gates mirror `step_aes`'s VEX arm.
+fn step_vpdpbusd(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (bits, destination, src1, source): (u32, u8, u8, Sse3Source),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_gate(state, bits) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let lane_count = if bits == 256 { 2 } else { 1 };
+    let lane_of = |index: u8, lane: usize| -> [u8; 16] {
+        let sse = state.sse.as_ref().expect("VPDPBUSD state was prevalidated");
+        if lane == 0 {
+            sse.xmm[usize::from(index)]
+        } else {
+            sse.ymm_hi[usize::from(index)]
+        }
+    };
+    let mut rm_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    match source {
+        Sse3Source::Register(index) => {
+            for lane in 0..lane_count {
+                rm_lanes.push(lane_of(index, lane));
+            }
+        }
+        Sse3Source::Memory(operand) => {
+            for lane in 0..lane_count {
+                let mut op = operand;
+                if lane == 1 {
+                    op.displacement = op.displacement.wrapping_add(16);
+                }
+                match read_sse_fp_memory(state, memory, context, op, (16, false), next_rip) {
+                    Ok(raw) => rm_lanes.push(raw),
+                    Err(done) => return done,
+                }
+            }
+        }
+    }
+    let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
+    for lane in 0..lane_count {
+        let acc = lane_of(destination, lane);
+        let unsigned = lane_of(src1, lane);
+        let signed = rm_lanes[lane];
+        let mut out = [0u8; 16];
+        for group in 0..4 {
+            let mut sum = i32::from_le_bytes(acc[group * 4..group * 4 + 4].try_into().unwrap());
+            for j in 0..4 {
+                let a = i32::from(unsigned[group * 4 + j]);
+                let b = i32::from(signed[group * 4 + j] as i8);
+                sum = sum.wrapping_add(a.wrapping_mul(b));
+            }
+            out[group * 4..group * 4 + 4].copy_from_slice(&sum.to_le_bytes());
+        }
+        results.push(out);
+    }
+    let sse = state.sse.as_mut().expect("checked above");
+    let d = usize::from(destination);
+    sse.xmm[d] = results[0];
+    if lane_count == 2 {
+        sse.ymm_hi[d] = results[1];
+    } else {
+        sse.ymm_hi[d] = [0; 16];
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
 /// TURBO_AVX A3: the VEX OSXSAVE gate (shared by the VEX steps): CR4.OSXSAVE = 0 is
 /// #UD before the legacy SSE gates. Returns `Some(fault)` to stop.
 /// TURBO_AVX A5 completion: every VEX form requires XCR0.SSE and XCR0.YMM
@@ -91515,6 +91610,50 @@ mod tests {
             hex16("69c4e0d86a7b0430d8cdb78070b4c55a"),
             "FIPS-197 AES-128 ciphertext"
         );
+    }
+
+    #[test]
+    fn vpdpbusd_executes_signed_dot_product() {
+        // TURBO_NEON_DIRECT N7: acc[i] += sum_j unsigned(a) * signed(b) over groups of 4,
+        // wrapping i32 (expected values computed independently).
+        let acc: [u8; 16] = {
+            let mut v = [0u8; 16];
+            for (i, value) in [100i32, -5, 0, i32::MAX].iter().enumerate() {
+                v[i * 4..(i + 1) * 4].copy_from_slice(&value.to_le_bytes());
+            }
+            v
+        };
+        let a: [u8; 16] = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+        let b: [u8; 16] = std::array::from_fn(|i| (i as u8).wrapping_mul(91).wrapping_add(7));
+        let mut sse = crate::state::SseState {
+            xmm: [[0u8; 16]; 16],
+            ymm_hi: [[0xa5; 16]; 16],
+            mxcsr: 0x1f80,
+        };
+        sse.xmm[0] = acc;
+        sse.xmm[1] = a;
+        sse.xmm[2] = b;
+        let mut state = LongModeState {
+            sse: Some(sse),
+            ..LongModeState::default()
+        };
+        let mut memory = Memory::new(&[0xc4, 0xe2, 0x71, 0x50, 0xc2]);
+        let mut flags_defined = crate::INTEGER_FLAGS;
+        let outcome = step_tracked(
+            &mut state,
+            &mut memory,
+            AccessContext::default(),
+            &mut flags_defined,
+        )
+        .unwrap();
+        assert_eq!(outcome, StepOutcome::Advanced);
+        let sse = state.sse.as_ref().unwrap();
+        let got: [i32; 4] = std::array::from_fn(|i| {
+            i32::from_le_bytes(sse.xmm[0][i * 4..(i + 1) * 4].try_into().unwrap())
+        });
+        assert_eq!(got, [2114, 16297, -12546, 2147482317]);
+        assert_eq!(sse.ymm_hi[0], [0; 16], "VEX.128 zeroes the upper half");
+        assert_eq!(sse.mxcsr, 0x1f80);
     }
 
     #[test]

@@ -3524,6 +3524,14 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
+    /// TURBO_NEON_DIRECT N7: `VPDPBUSD dst, src1, src2` (VEX.66.0F38.W0 50): per dword
+    /// lane, `dst += sum of unsigned(src1 bytes) * signed(src2 bytes)` over groups of 4.
+    Vpdpbusd {
+        bits: u32,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
+    },
     /// S2-39 (integer SSE2 remainder): the integer SSE2 forms the narrow register profile does not carry (see
     /// [`Sse2IntKind`]): the packed integer arithmetic, logic, compare, pack/unpack, shift-by-XMM-count and shuffle
     /// forms with an XMM or any 16-byte aligned memory source, MOVD/MOVQ between XMM and general registers or memory,
@@ -14699,6 +14707,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else {
             None
         };
+        // TURBO_NEON_DIRECT N7: VPDPBUSD (map 2, pp=66, W=0; the EVEX form is out of scope).
+        let vnni = vex.map == 2 && vex.pp == 1 && !vex.w && opcode_byte == 0x50;
         // FP arithmetic table (mirror decode_sse_fp_arith). Map-1 only: in maps
         // 2/3 these opcodes are the cross-lane forms (e.g. 0F38 59 is not VMULPD).
         let arith = if vex.map == 1 {
@@ -15143,7 +15153,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             SseFpShape::Packed64
         } else if let Some((_, _, shape)) = fma {
             shape
-        } else if aes.is_some() {
+        } else if aes.is_some() || vnni {
             SseFpShape::Packed64
         } else {
             return Err(unsupported(self.length));
@@ -15192,6 +15202,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 destination: src1,
                 source,
                 immediate,
+            }
+        } else if vnni {
+            Operation::Vpdpbusd {
+                bits,
+                destination,
+                src1,
+                source,
             }
         } else if let Some(kind) = aes {
             // IM C / KEYGENASSIST have no VEX.vvvv operand: the field must be all ones.
@@ -18547,7 +18564,7 @@ impl Operation {
                     visit(memory);
                 }
             }
-            Self::Aes { source, .. } => {
+            Self::Aes { source, .. } | Self::Vpdpbusd { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
                     visit(memory);
                 }
@@ -34683,6 +34700,32 @@ mod tests {
                 "{bytes:02x?}"
             );
         }
+    }
+
+    #[test]
+    fn vpdpbusd_decodes_assembler_bytes() {
+        // Bytes assembler-verified ({vex} vpdpbusd): dst=xmm0, src1=xmm1, rm=xmm2/[rax].
+        for (bytes, bits) in [
+            (&[0xc4, 0xe2, 0x71, 0x50, 0xc2][..], 128u32),
+            (&[0xc4, 0xe2, 0x75, 0x50, 0xc2][..], 256),
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("VPDPBUSD decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::Vpdpbusd { bits: b, destination: 0, src1: 1, source: Sse3Source::Register(2) }
+                    if b == bits
+            ));
+        }
+        let decoded = Memory::new(&[0xc4, 0xe2, 0x71, 0x50, 0x00]).decode().unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::Vpdpbusd { source: Sse3Source::Memory(_), .. }
+        ));
+        // VEX.W=1 is not a VPDPBUSD spelling.
+        assert!(matches!(
+            Memory::new(&[0xc4, 0xe2, 0xf1, 0x50, 0xc2]).decode(),
+            Err(DecodeError::Unsupported { .. })
+        ));
     }
 
     #[test]

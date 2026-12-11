@@ -603,6 +603,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::Fma { .. }
         | Operation::Pclmulqdq { .. }
         | Operation::Aes { .. }
+        | Operation::Vpdpbusd { .. }
         | Operation::SseCvtFromInt { .. }
         | Operation::SseCvtToInt { .. }
         | Operation::Sse41Fp { .. }

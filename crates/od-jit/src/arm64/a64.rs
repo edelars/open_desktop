@@ -729,6 +729,29 @@ pub fn aesimc(rd: u32, rn: u32) -> u32 {
     0x4E28_7800 | (rn << 5) | rd
 }
 
+/// `UDOT Vd.4S, Vn.16B, Vm.16B`: unsigned dot product accumulating into Vd
+/// (TURBO_NEON_DIRECT N7; both sources unsigned on hardware — the signed second
+/// operand of VPDPBUSD is emulated by the sign-flip correction in the template).
+pub fn udot4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x6E80_9400 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `UADDLP Vd.8H, Vn.16B`: pairwise unsigned widening sums of adjacent bytes.
+pub fn uaddlp8h(rd: u32, rn: u32) -> u32 {
+    0x6E20_2800 | (rn << 5) | rd
+}
+
+/// `UADDLP Vd.4S, Vn.8H`: pairwise unsigned widening sums of adjacent halves.
+pub fn uaddlp4s(rd: u32, rn: u32) -> u32 {
+    0x6E60_2800 | (rn << 5) | rd
+}
+
+/// `MOVI Vd.16B, #imm8`: broadcast an immediate byte to all lanes.
+pub fn movi16b(rd: u32, imm8: u32) -> u32 {
+    debug_assert!(imm8 < 256);
+    0x4F00_E400 | ((imm8 & 0xe0) << 11) | ((imm8 & 0x1f) << 5) | rd
+}
+
 /// `FNEG Vd.4S, Vn.4S`.
 pub fn fneg4s(rd: u32, rn: u32) -> u32 {
     0x6EA0_F800 | (rn << 5) | rd
@@ -1710,6 +1733,11 @@ mod tests {
             (fnmadd_s(0, 1, 2, 3), 0x1f220c20, "fnmadd s0, s1, s2, s3"),
             (fnmsub_d(0, 1, 2, 3), 0x1f628c20, "fnmsub d0, d1, d2, d3"),
             (fmla4s(0, 1, 2), 0x4e22cc20, "fmla v0.4s, v1.4s, v2.4s"),
+            (udot4s(0, 1, 2), 0x6e829420, "udot v0.4s, v1.16b, v2.16b"),
+            (udot4s(5, 6, 7), 0x6e8794c5, "udot v5.4s, v6.16b, v7.16b"),
+            (uaddlp8h(0, 1), 0x6e202820, "uaddlp v0.8h, v1.16b"),
+            (uaddlp4s(0, 1), 0x6e602820, "uaddlp v0.4s, v1.8h"),
+            (movi16b(2, 0x80), 0x4f04e402, "movi v2.16b, #128"),
             (pmull1q(0, 1, 2), 0x0ee2e020, "pmull v0.1q, v1.1d, v2.1d"),
             (aese(0, 1), 0x4e284820, "aese v0.16b, v1.16b"),
             (aesd(0, 1), 0x4e285820, "aesd v0.16b, v1.16b"),

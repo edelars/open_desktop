@@ -5507,6 +5507,20 @@ fn aes_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// TURBO_NEON_DIRECT N7: VPDPBUSD forms: form = v % 4 (VEX-128 reg, VEX-256 reg,
+/// VEX-128 mem, VEX-256 mem).
+fn vnni(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let dst = rng.below(16) as u8;
+    let src1 = rng.below(16) as u8;
+    let l256 = v % 4 >= 2;
+    let src = if v % 4 % 2 == 1 {
+        if l256 { mem128(rng, true) } else { mem(rng, 16) }
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    asm.enc_vex3wl(2, 1, false, l256, 0x50, dst, src1, src, &[]);
+}
+
 /// S7-32 J1a: MOVNTDQA xmm, m128 (an aligned operand).
 fn movntdqa(asm: &mut Asm, rng: &mut Rng, _: u64) {
     let xmm = rng.below(16) as u8;
@@ -7081,6 +7095,13 @@ const TEMPLATES: &[Template] = &[
         variants: 4,
         jit: no,
         emit: aes_slow,
+    },
+    // TURBO_NEON_DIRECT N7: VPDPBUSD.
+    Template {
+        name: "vnni",
+        variants: 4,
+        jit: yes,
+        emit: vnni,
     },
     Template {
         name: "movntdqa",

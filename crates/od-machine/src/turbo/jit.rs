@@ -1597,6 +1597,15 @@ enum SseForm {
         src: Sse3Source,
         immediate: u8,
     },
+    /// TURBO_NEON_DIRECT N7: VPDPBUSD (unsigned×signed dot product): UDOT (unsigned×
+    /// unsigned on hardware) on the sign-flipped second operand minus 128× the
+    /// per-group unsigned byte sums of the first operand.
+    Vnni {
+        bits: u32,
+        dst: u8,
+        src1: u8,
+        src: Sse3Source,
+    },
     /// TURBO_AVX A6: a VEX mask-compare (CMPPS/PD packed, CMPSS/SD scalar-128).
     VexFpCmp128 {
         shape: SseFpShape,
@@ -2678,6 +2687,7 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::Fma { .. }
             | SseForm::Pclmul { .. }
             | SseForm::Aes { .. }
+            | SseForm::Vnni { .. }
             | SseForm::VexFpArith128 { .. }
             | SseForm::VexFpCmp128 { .. }
             | SseForm::VexMoveScalar { .. }
@@ -3810,6 +3820,25 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 src1,
                 src: source,
                 immediate,
+            })
+        }
+        // TURBO_NEON_DIRECT N7: VPDPBUSD (VEX form only).
+        Operation::Vpdpbusd {
+            bits,
+            destination,
+            src1,
+            source,
+        } => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::Vnni {
+                bits,
+                dst: destination,
+                src1,
+                src: source,
             })
         }
         // CMPPS/CMPPD/CMPSS/CMPSD (the reserved imm8 bits 7:3 stay general: the executor
@@ -9593,6 +9622,21 @@ impl<'e> Ctx<'e> {
                     self.vex_zero_upper(dst);
                 }
             }
+            SseForm::Vnni {
+                bits,
+                dst,
+                src1,
+                src,
+            } => {
+                self.vex_gate();
+                if bits == 256 {
+                    self.vex256_gate();
+                    self.vex_vnni256(dst, src1, src);
+                } else {
+                    self.vnni128(dst, src1, src);
+                    self.vex_zero_upper(dst);
+                }
+            }
             SseForm::VexFpArith128 {
                 kind,
                 shape,
@@ -12022,6 +12066,71 @@ impl<'e> Ctx<'e> {
             self.asm.emit(a64::veor(2, 2, 2));
             Self::aes_lane_words(&mut self.asm, kind, dreg, sreg, 2);
         }
+        self.xmm_mark_dirty(dst);
+    }
+
+    /// TURBO_NEON_DIRECT N7: one VPDPBUSD lane: `acc += Σ unsigned(a) * signed(b)` over
+    /// groups of four bytes, via UDOT on the sign-flipped second operand minus
+    /// 128× the per-group unsigned sums of `a` (b_signed = (b^0x80) − 128). `sign_reg`
+    /// holds the broadcast 0x80 vector; scratch v4 carries the flipped operand and
+    /// then the correction sums.
+    fn vnni_lane(asm: &mut Asm, acc: u32, a: u32, b: u32, sign_reg: u32) {
+        // The correction sums of `a` are computed before UDOT overwrites the
+        // accumulator (which may alias `a` or `b`); the flipped `b` first.
+        asm.emit(a64::uaddlp8h(5, a));
+        asm.emit(a64::uaddlp4s(5, 5));
+        asm.emit(a64::shl4s(5, 5, 7));
+        asm.emit(a64::veor(4, b, sign_reg));
+        asm.emit(a64::udot4s(acc, a, 4));
+        asm.emit(a64::vec3(a64::VecOp::Sub, 2, acc, acc, 5));
+    }
+
+    /// TURBO_NEON_DIRECT N7: the 128-bit VPDPBUSD template.
+    fn vnni128(&mut self, dst: u8, src1: u8, src: Sse3Source) {
+        self.xmm_gate();
+        let (dreg, freg, sreg) =
+            self.fp_load_binary_src1(SseFpShape::Packed32, dst, src1, src);
+        self.asm.emit(a64::movi16b(2, 0x80));
+        Self::vnni_lane(&mut self.asm, dreg, freg, sreg, 2);
+        self.xmm_mark_dirty(dst);
+    }
+
+    /// TURBO_NEON_DIRECT N7: the 256-bit VPDPBUSD template (low lane in the home file,
+    /// high lane in v0/v3/v6 scratch; the 0x80 broadcast in v2 spans both lanes).
+    fn vex_vnni256(&mut self, dst: u8, src1: u8, src: Sse3Source) {
+        self.xmm_gate();
+        let (dreg, freg, sreg) = match src {
+            Sse3Source::Register(_) => {
+                self.fp_load_binary_src1(SseFpShape::Packed32, dst, src1, src)
+            }
+            Sse3Source::Memory(mem) => {
+                self.address(&mem, false);
+                let exit = self.exit_before();
+                self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                self.asm.cbnz_to(true, 15, exit);
+                self.m128_source(&mem);
+                self.asm.emit(a64::ldr_q(1, 13, 0));
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF); // DMB ISHLD
+                }
+                self.asm.emit(a64::ldr_q(6, 13, 16));
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF); // DMB ISHLD
+                }
+                self.xmm_ensure(src1);
+                self.xmm_ensure(dst);
+                (Self::xmm_home(dst), Self::xmm_home(src1), 1)
+            }
+        };
+        self.vex_load_hi(0, dst);
+        self.vex_load_hi(3, src1);
+        if let Sse3Source::Register(r) = src {
+            self.vex_load_hi(6, r);
+        }
+        self.asm.emit(a64::movi16b(2, 0x80));
+        Self::vnni_lane(&mut self.asm, dreg, freg, sreg, 2);
+        Self::vnni_lane(&mut self.asm, 0, 3, 6, 2);
+        self.vex_store_hi(0, dst);
         self.xmm_mark_dirty(dst);
     }
 

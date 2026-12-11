@@ -464,6 +464,12 @@ fn vaes128_zeroes_ymm_hi_like_the_general_step() {
 }
 
 #[test]
+fn vnni_forms_match_the_general_step() {
+    check_templates(&["vnni"], 12);
+    check_templates_at_order(&["vnni"], 6, &[], false, crate::turbo::MemoryOrder::Tso);
+}
+
+#[test]
 fn aes_forms_match_the_general_step() {
     check_templates(&["aes", "aesimc"], 12);
     check_templates_at_order(&["aes", "aesimc"], 6, &[], false, crate::turbo::MemoryOrder::Tso);
