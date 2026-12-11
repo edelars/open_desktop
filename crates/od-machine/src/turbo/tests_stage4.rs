@@ -251,6 +251,14 @@ fn popcnt_matches_the_general_step() {
     check_templates_at_order(&["popcnt"], 4, &[], false, crate::turbo::MemoryOrder::Tso);
 }
 
+/// TURBO_NEON_DIRECT N1: TZCNT/LZCNT in generated code against the general step (zero
+/// sources included); the 16-bit forms have no template and ride the general step in both.
+#[test]
+fn tzcnt_lzcnt_matches_the_general_step() {
+    check_templates(&["tzcnt"], 8);
+    check_templates_at_order(&["tzcnt"], 4, &[], false, crate::turbo::MemoryOrder::Tso);
+}
+
 // ---- shifts -----------------------------------------------------------------------------------
 
 /// The shifts of `shift_any`: memory forms of every kind, width and count (by CL with counts 0,

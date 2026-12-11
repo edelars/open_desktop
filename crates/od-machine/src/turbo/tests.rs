@@ -5274,6 +5274,25 @@ fn popcnt(asm: &mut Asm, rng: &mut Rng, v: u64) {
     asm.op(&[0xF3], size, &[0x0F, 0xB8], dst, src, &[]);
 }
 
+/// TURBO_NEON_DIRECT N1: TZCNT/LZCNT r32/r64 (the F3 forms of 0F BC/BD): variants 0..5
+/// TZCNT, 6..11 LZCNT; each kind in dword/qword register and memory forms, zero sources now
+/// and then. (The 16-bit forms stay with the general step — no template admission.)
+fn tzcnt(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let kind: u8 = if v < 6 { 0xbc } else { 0xbd };
+    let size = [4u8, 8][((v % 6) / 3) as usize];
+    let dst = free(rng);
+    let src = if v % 3 == 0 {
+        let src = free(rng);
+        if rng.chance(25) {
+            asm.mov_imm(src, 0);
+        }
+        Rm::R(src)
+    } else {
+        mem(rng, size)
+    };
+    asm.op(&[0xF3], size, &[0x0F, kind], dst, src, &[]);
+}
+
 /// S7-32 J1a: MOVNTDQA xmm, m128 (an aligned operand).
 fn movntdqa(asm: &mut Asm, rng: &mut Rng, _: u64) {
     let xmm = rng.below(16) as u8;
@@ -6794,6 +6813,13 @@ const TEMPLATES: &[Template] = &[
         variants: 6,
         jit: yes,
         emit: popcnt,
+    },
+    // TURBO_NEON_DIRECT N1: TZCNT/LZCNT.
+    Template {
+        name: "tzcnt",
+        variants: 12,
+        jit: yes,
+        emit: tzcnt,
     },
     Template {
         name: "movntdqa",

@@ -8518,19 +8518,41 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     && prefixes.rex.unwrap() & 0x0b == 0);
         // S4-38L4g: `F3 0F BC /r` (optionally with one REX byte right before the opcode) is
         // decoded as BSF with an ignored REP prefix, which is the architectural behaviour of
-        // this encoding on a CPU without BMI1. The 16-bit, segment and address-override forms
-        // stay outside; execution is admitted only inside the CPL0 profile set.
+        // this encoding on a CPU without BMI1. TURBO_NEON_DIRECT N1: the same F3 forms execute
+        // with BMI1 count semantics (TZCNT/LZCNT, see `commit_bit_scan`) in the profile-set
+        // step, Turbo and the firmware fast path; the bare `step()` keeps refusing them (its
+        // admission gate is unchanged). Profile-aware selection returns with N9. The segment and
+        // address-override forms stay outside; execution is admitted only inside the CPL0 set.
         let rep_bsf = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0xbc
             && prefixes.group1 == Some(0xf3)
             && prefixes.segment.is_none()
-            && !prefixes.operand_override
             && !prefixes.address_override
             && (prefix_count == 1 && prefixes.rex.is_none()
                 || prefix_count == 2
                     && prefixes.rex.is_some()
                     && prefix_bytes[0] == 0xf3
-                    && prefix_bytes[1] == prefixes.rex.unwrap());
+                    && prefix_bytes[1] == prefixes.rex.unwrap()
+                || prefix_count == 2
+                    && prefixes.rex.is_none()
+                    && prefixes.operand_override
+                    && (prefix_bytes[0] == 0xf3 && prefix_bytes[1] == 0x66
+                        || prefix_bytes[0] == 0x66 && prefix_bytes[1] == 0xf3));
+        let rep_bsr = opcode.map == OpcodeMap::Escape0f
+            && opcode.byte == 0xbd
+            && prefixes.group1 == Some(0xf3)
+            && prefixes.segment.is_none()
+            && !prefixes.address_override
+            && (prefix_count == 1 && prefixes.rex.is_none()
+                || prefix_count == 2
+                    && prefixes.rex.is_some()
+                    && prefix_bytes[0] == 0xf3
+                    && prefix_bytes[1] == prefixes.rex.unwrap()
+                || prefix_count == 2
+                    && prefixes.rex.is_none()
+                    && prefixes.operand_override
+                    && (prefix_bytes[0] == 0xf3 && prefix_bytes[1] == 0x66
+                        || prefix_bytes[0] == 0x66 && prefix_bytes[1] == 0xf3));
         // S4-38L9b: exactly `F3 90` (no other prefix, no REX, two bytes in total) is PAUSE.
         // Every other prefixed `90` form keeps the refusal below.
         let pause = opcode.map == OpcodeMap::Primary
@@ -8580,6 +8602,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 && !rep_ret
                 && !rep_jcc
                 && !rep_bsf
+                && !rep_bsr
                 && !rep_stosb
                 && !rep_stos
                 && !rep_lods
@@ -33920,14 +33943,12 @@ mod tests {
             );
         }
         // S4-38L4g: `F3 0F BC` decodes as BSF (REP ignored); every other REP/REPNE/LOCK or
-        // prefix-mixed form and LZCNT-shaped `F3 0F BD` stay unsupported.
+        // prefix-mixed form stays unsupported. TURBO_NEON_DIRECT N1: `F3 0F BD` (LZCNT) and
+        // the 66/F3 word forms decode too (count semantics live in `commit_bit_scan`).
         for bytes in [
-            &[0xf3, 0x0f, 0xbd, 0xc1][..],
             &[0xf2, 0x0f, 0xbc, 0xc1][..],
             &[0xf0, 0x0f, 0xbc, 0xc1][..],
             &[0xf0, 0xf3, 0x0f, 0xbc, 0xc1][..],
-            &[0x66, 0xf3, 0x0f, 0xbc, 0xc1][..],
-            &[0xf3, 0x66, 0x0f, 0xbc, 0xc1][..],
             &[0x48, 0xf3, 0x0f, 0xbc, 0xc1][..],
             &[0xf3, 0x64, 0x0f, 0xbc, 0xc1][..],
             &[0xf3, 0x67, 0x0f, 0xbc, 0xc1][..],
@@ -33955,6 +33976,24 @@ mod tests {
                         dst,
                         ..
                     } if dst.size() == size
+                ),
+                "{bytes:02x?}"
+            );
+        }
+        // TURBO_NEON_DIRECT N1: LZCNT (`F3 0F BD`) and the 66-prefixed word forms of both
+        // count instructions decode as BitScan with the F3 prefix preserved for the executor.
+        for (bytes, kind, size) in [
+            (&[0xf3, 0x0f, 0xbd, 0xc1][..], BitScanKind::Reverse, OperandSize::Dword),
+            (&[0xf3, 0x48, 0x0f, 0xbd, 0xc1][..], BitScanKind::Reverse, OperandSize::Qword),
+            (&[0x66, 0xf3, 0x0f, 0xbc, 0xc1][..], BitScanKind::Forward, OperandSize::Word),
+            (&[0xf3, 0x66, 0x0f, 0xbd, 0xc1][..], BitScanKind::Reverse, OperandSize::Word),
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("count form decodes");
+            assert_eq!(decoded.prefixes.group1, Some(0xf3));
+            assert!(
+                matches!(
+                    decoded.operation,
+                    Operation::BitScan { kind: k, dst, .. } if k == kind && dst.size() == size
                 ),
                 "{bytes:02x?}"
             );

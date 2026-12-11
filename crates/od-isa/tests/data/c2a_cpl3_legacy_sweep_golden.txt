@@ -1,10 +1,6 @@
 # ADR-0023 slice C2a-1: the golden of the legacy CPL3 paths over the reduced sweep of C1-0 (source (a)),
-# recorded on bebe60a-audit-20261211.
-# Regenerated 2026-12-11 after the sweep audit of ISSUE-862 (previous recording bc8ea4a-issue851-regen).
-# Sweep divergences baked in: REPNE CMPS decodes (7e56e59; groups `P A6 [F2]`, `P A7 [F2]`, `P A7 [F2 48]`
-# appeared) and the VEX transfer forms (bebe60a, ISSUE-860; group `P C5 []` 2 -> 5 encodings: VZEROALL,
-# VMOVSD load/store). Corpus folds, masks and decision-2 rows are byte-identical to the
-# bc8ea4a-issue851-regen recording (verified by the regeneration diff). Line: group | the
+# recorded on d60e0a233-n1-tzcnt. Regenerated 2026-12-11 for TURBO_NEON_DIRECT N1 (TZCNT/LZCNT decodes;
+# previous divergences from ISSUE-862 remain baked in). Line: group | the
 # FNV-1a 64 fold of the folds of its encodings in byte order (the fold of `c2a_cpl3_legacy_golden.txt`) |
 # the masks of their recorded inputs, run-length coded (`mask*count`).
 0F 00 [47]|c2cbe78f5eab3406|fff*38
@@ -1161,8 +1157,8 @@
 0F BC [66 48]|d9ee1e405def360c|fff*56
 0F BC [66]|80a864ad335cf822|fff*56
 0F BC [67]|c460c64bbb771297|fff*56
-0F BC [F3 48]|d9ee1e405def360c|fff*56
-0F BC [F3]|c460c64bbb771297|fff*56
+0F BC [F3 48]|4d432ca4c5c6482f|fff*56
+0F BC [F3]|0b439960bd847c19|fff*56
 0F BC []|eab12fa3c18effbc|fff*56
 0F BD [47]|a3627fffe02cd00b|fff*56
 0F BD [48]|fae1d9f9ac277d97|fff*56
@@ -1172,6 +1168,8 @@
 0F BD [66 48]|728574c441c50d7e|fff*56
 0F BD [66]|d2b0860c9cd40c1a|fff*56
 0F BD [67]|a65a2eb63b6ea610|fff*56
+0F BD [F3 48]|5b6d672b2e23c316|fff*56
+0F BD [F3]|a9459ac579a1c75a|fff*56
 0F BD []|22f271f5d566862b|fff*56
 0F BE [47]|a6e315157f3b1762|fff*56
 0F BE [48]|9d751a9f7bf274a8|fff*56

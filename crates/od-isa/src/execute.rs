@@ -20729,7 +20729,7 @@ fn step_paged_probe_mode<P: crate::PortIo>(
                     ..Prefixes::default()
                 }) =>
         {
-            commit_bit_scan(state, BitScanKind::Forward, dst, state.read(src));
+            commit_bit_scan(state, BitScanKind::Forward, dst, state.read(src), true);
             state.rip = next_rip;
             return PagedProbeResult {
                 exit: PagedProbeExit::Retired,
@@ -65586,7 +65586,13 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 }
                 Err(error) => return Err(error),
             };
-            commit_bit_scan(state, kind, dst, source);
+            commit_bit_scan(
+                state,
+                kind,
+                dst,
+                source,
+                instruction.prefixes.group1 == Some(0xf3),
+            );
         }
         Operation::Xadd {
             destination,
@@ -66054,8 +66060,37 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
     Ok(StepOutcome::Advanced)
 }
 
-fn commit_bit_scan(state: &mut LongModeState, kind: BitScanKind, dst: RegisterView, source: u64) {
+fn commit_bit_scan(
+    state: &mut LongModeState,
+    kind: BitScanKind,
+    dst: RegisterView,
+    source: u64,
+    count: bool,
+) {
+    let width = operand_width(dst.size());
+    let source = if width < 64 {
+        source & ((1u64 << width) - 1)
+    } else {
+        source
+    };
     let zero = source == 0;
+    if count {
+        // TURBO_NEON_DIRECT N1: TZCNT/LZCNT (the F3 forms). The result is always written;
+        // a zero source yields the operand width. Flags per SDM: CF and ZF are set when the
+        // source is zero (SF/AF/PF/OF undefined there — this model clears them; Turbo matches).
+        let index = if zero {
+            width
+        } else {
+            match kind {
+                BitScanKind::Forward => source.trailing_zeros(),
+                BitScanKind::Reverse => source.leading_zeros() - (64 - width),
+            }
+        };
+        state.write(dst, u64::from(index));
+        let flags = if zero { crate::ZF | crate::CF } else { 0 };
+        state.rflags = (state.rflags & !crate::ARITHMETIC_FLAGS) | flags;
+        return;
+    }
     if !zero {
         let index = match kind {
             BitScanKind::Forward => source.trailing_zeros(),
@@ -90201,6 +90236,100 @@ mod tests {
             assert_eq!(flags_defined, crate::INTEGER_FLAGS, "{kind:?} {code:02x?}");
             assert_eq!(state.rip, code.len() as u64, "{code:02x?}");
         }
+    }
+
+    #[test]
+    fn tzcnt_lzcnt_count_semantics_cover_widths_zero_and_flags() {
+        // TURBO_NEON_DIRECT N1: the F3 forms execute as TZCNT/LZCNT in the CPL0 set (the bare
+        // step admits only the non-F3 BSF/BSR forms): the result is always written, a zero
+        // source yields the operand width and sets ZF|CF (the rest clear).
+        let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1);
+        let config = RunConfig {
+            instruction_budget: 1,
+            stop_rip: None,
+            context: AccessContext {
+                privilege: PrivilegeLevel::Ring0,
+                ..AccessContext::default()
+            },
+        };
+        for (code, width, source, expected) in [
+            (&[0xf3, 0x0f, 0xbc, 0xc1][..], 32u32, 0u64, 32u64),
+            (&[0xf3, 0x0f, 0xbc, 0xc1][..], 32, 0x10, 4),
+            (&[0xf3, 0x48, 0x0f, 0xbc, 0xc1][..], 64, 0, 64),
+            (&[0xf3, 0x48, 0x0f, 0xbc, 0xc1][..], 64, 0x8000_0000_0000_0000, 63),
+            (&[0x66, 0xf3, 0x0f, 0xbc, 0xc1][..], 16, 0x8000, 15),
+            (&[0xf3, 0x0f, 0xbd, 0xc1][..], 32, 0, 32),
+            (&[0xf3, 0x0f, 0xbd, 0xc1][..], 32, 0x8000_0000, 0),
+            (&[0xf3, 0x48, 0x0f, 0xbd, 0xc1][..], 64, 1, 63),
+            (&[0x66, 0xf3, 0x0f, 0xbd, 0xc1][..], 16, 0, 16),
+            (&[0x66, 0xf3, 0x0f, 0xbd, 0xc1][..], 16, 1, 15),
+        ] {
+            let mut state = LongModeState {
+                cr0: Some(Cr0Profile::BASE),
+                xcr0: None,
+                cr4: Some(Cr4Profile::BASE),
+                sti_shadow: Some(crate::StiShadow::Clear),
+                activity: Some(crate::CpuActivity::Running),
+                rflags: 0x0cd7,
+                ..LongModeState::default()
+            };
+            state.gpr[Register::Rax as usize] = 0xfeed_face_dead_beef;
+            state.gpr[Register::Rcx as usize] = source;
+            let mut memory = Memory::new(code);
+            let run = run_with_cpl0_profile_set(
+                &mut state,
+                &mut memory,
+                config,
+                crate::INTEGER_FLAGS,
+                &set,
+                None,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(run.instructions_executed, 1, "{code:02x?}");
+            let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+            // A word write keeps the upper bits; dword and qword writes replace them.
+            let expected_rax = if width == 16 {
+                (0xfeed_face_dead_beef & !mask) | expected
+            } else {
+                expected
+            };
+            assert_eq!(state.gpr[Register::Rax as usize], expected_rax, "{code:02x?}");
+            let expected_flags = (0x0cd7 & !crate::ARITHMETIC_FLAGS)
+                | if source & mask == 0 {
+                    crate::ZF | crate::CF
+                } else {
+                    0
+                };
+            assert_eq!(state.rflags, expected_flags, "{code:02x?}");
+            assert_eq!(state.rip, code.len() as u64, "{code:02x?}");
+        }
+        // Aliasing dst == src: the source is read whole before the write.
+        let mut state = LongModeState {
+            cr0: Some(Cr0Profile::BASE),
+            xcr0: None,
+            cr4: Some(Cr4Profile::BASE),
+            sti_shadow: Some(crate::StiShadow::Clear),
+            activity: Some(crate::CpuActivity::Running),
+            rflags: 0x0cd7,
+            ..LongModeState::default()
+        };
+        state.gpr[Register::Rax as usize] = 0x10;
+        let code = [0xf3, 0x0f, 0xbc, 0xc0];
+        let mut memory = Memory::new(&code);
+        let run = run_with_cpl0_profile_set(
+            &mut state,
+            &mut memory,
+            config,
+            crate::INTEGER_FLAGS,
+            &set,
+            None,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(run.instructions_executed, 1);
+        assert_eq!(state.gpr[Register::Rax as usize], 4);
+        assert_eq!(state.rflags, 0x0cd7 & !crate::ARITHMETIC_FLAGS);
     }
 
     #[test]

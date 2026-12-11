@@ -1,9 +1,9 @@
-# ADR-0023 slice C2a-1: the golden of the legacy CPL3 paths, recorded on bebe60a-audit-20261211.
-# Regenerated 2026-12-11 after the sweep audit of ISSUE-862 (previous recording bc8ea4a-issue851-regen).
-# Sweep divergences baked in: REPNE CMPS decodes (7e56e59; groups `P A6 [F2]`, `P A7 [F2]`, `P A7 [F2 48]`
-# appeared) and the VEX transfer forms (bebe60a, ISSUE-860; group `P C5 []` 2 -> 5 encodings: VZEROALL,
-# VMOVSD load/store). Corpus folds, masks and decision-2 rows are byte-identical to the
-# bc8ea4a-issue851-regen recording (verified by the regeneration diff).
+# ADR-0023 slice C2a-1: the golden of the legacy CPL3 paths, recorded on d60e0a233-n1-tzcnt.
+# Regenerated 2026-12-11 for TURBO_NEON_DIRECT N1 (previous recording bebe60a-audit-20261211).
+# Divergence baked in: TZCNT/LZCNT decodes (`F3 0F BC/BD`; groups `0F BD [F3]`, `0F BD [F3 48]`
+# appeared, 10 corpus rows changed folds). Previous divergences (REPNE CMPS and the VEX transfer
+# forms, ISSUE-862) remain baked in. All other corpus rows are byte-identical to the
+# bebe60a-audit-20261211 recording (verified by the regeneration diff).
 # Per corpus encoding (corpus order): the FNV-1a 64 fold of the twelve outcome digests (FP member
 # 0/1 x inputs A B C D E E'; `outcome_digest` of C1-0; Unsupported = NONE_DIGEST) and the 12-bit mask of
 # the recorded inputs (hex). The sweep of C1-0: `c2a_cpl3_legacy_sweep_golden.txt`.
@@ -15057,10 +15057,10 @@ e6903b5081f4af75fc0
 999438a9daf1c4c4fc0
 2e5e60f9b9012135fc0
 fd5f3cab563034b9fc0
-f0a34524a9767c4dfff
-f58058ee2afcdf01fff
-5a8436285fe92325fff
-5f45d849a18bdc65fff
+12dbf87711f18d85fff
+455ae66d0be6a789fff
+820eacc50ed18121fff
+9bde6599adb0eb5dfff
 28bc28f4446c55f3fc0
 eecfc4d1176f1b57fc0
 112e96f633f49d63fc0
@@ -15101,15 +15101,15 @@ cc1d8cd2f077897efc0
 6fa169dd05ef2495fff
 6fa169dd05ef2495fff
 6fa169dd05ef2495fff
-764d01c40afc67a1fff
-5fbbc3aac6dd7129fff
+6304df9202e693d5fff
+520d2ef73be20645fff
 1510ac75933ae8c1fff
 edb012c2b08e6335fff
 a02d31ae415d8d25fff
-a9ed91ffacb1429dfff
-ee6cc6035236db25fff
-2b9042256cd78b65fff
-008292c03a37ba61fff
+383c57de17ad7ae5fff
+983f5de98772a189fff
+8f4daacac6ca3ebdfff
+8bc5e8f551ad1221fff
 8bc5e8f551ad1221fff
 b0d7156ff9a06a61fff
 56939a4d4ca50815fff

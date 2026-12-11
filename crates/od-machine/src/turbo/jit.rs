@@ -15442,6 +15442,10 @@ impl<'e> Ctx<'e> {
                 true
             }
             Operation::BitScan { kind, dst, src } => {
+                // TURBO_NEON_DIRECT N1: the F3 forms are TZCNT/LZCNT in both engines (see
+                // `commit_bit_scan`): the result is always written (zero source -> width)
+                // and PF clears instead of carrying the source parity.
+                let count = insn.prefixes.group1 == Some(0xf3);
                 self.source_value(src, T1, dst.size(), &[]);
                 self.load_gpr64(T0, dst.register());
                 let asm = &mut self.asm;
@@ -15449,24 +15453,60 @@ impl<'e> Ctx<'e> {
                     od_isa::long_decode::BitScanKind::Forward => {
                         asm.emit(a64::rbit(true, 13, T1));
                         asm.emit(a64::clz(true, 13, 13));
+                        if count {
+                            // CLZ of a zero source is 64; TZCNT wants the operand width.
+                            // (Admission admits only Dword/Qword; Word is the general step.)
+                            let (x64, width) = match dst.size() {
+                                OperandSize::Dword => (false, 32),
+                                OperandSize::Qword => (true, 64),
+                                _ => unreachable!("BitScan admission is Dword/Qword only"),
+                            };
+                            asm.emit(a64::tst_reg(true, T1, T1));
+                            asm.emit(a64::movz(x64, 14, width, 0));
+                            asm.emit(a64::csel(true, 13, 14, 13, Cond::Eq));
+                        }
                     }
                     od_isa::long_decode::BitScanKind::Reverse => {
-                        asm.emit(a64::clz(true, 13, T1));
-                        asm.emit(a64::movz(false, 14, 63, 0));
-                        asm.emit(a64::sub_reg(false, 13, 14, 13, LSL, 0));
+                        if count {
+                            // LZCNT: CLZ at the operand width (zero -> width directly).
+                            debug_assert!(matches!(
+                                dst.size(),
+                                OperandSize::Dword | OperandSize::Qword
+                            ));
+                            asm.emit(a64::clz(dst.size() == OperandSize::Qword, 13, T1));
+                        } else {
+                            asm.emit(a64::clz(true, 13, T1));
+                            asm.emit(a64::movz(false, 14, 63, 0));
+                            asm.emit(a64::sub_reg(false, 13, 14, 13, LSL, 0));
+                        }
                     }
                 }
-                // The destination only for a nonzero source (a zero one leaves all 64 bits).
                 asm.emit(a64::tst_reg(true, T1, T1));
-                asm.emit(a64::csel(true, T2, T0, 13, Cond::Eq));
-                // PF: parity of the whole source folded into the low byte of x26; AF clear.
-                asm.emit(a64::eor_reg_shift(true, 26, T1, T1, a64::LSR, 32));
-                asm.emit(a64::eor_reg_shift(false, 26, 26, 26, a64::LSR, 16));
-                asm.emit(a64::eor_reg_shift(false, 26, 26, 26, a64::LSR, 8));
-                asm.emit(a64::and_imm(false, 26, 26, 0xff).unwrap());
+                if count {
+                    asm.emit(a64::mov_reg(true, T2, 13));
+                    // PF convention of `flags_image`: x26 = 1 (odd) clears PF.
+                    asm.emit(a64::movz(false, 26, 1, 0));
+                } else {
+                    // The destination only for a nonzero source (a zero one leaves all 64 bits).
+                    asm.emit(a64::csel(true, T2, T0, 13, Cond::Eq));
+                    // PF: parity of the whole source folded into the low byte of x26; AF clear.
+                    asm.emit(a64::eor_reg_shift(true, 26, T1, T1, a64::LSR, 32));
+                    asm.emit(a64::eor_reg_shift(false, 26, 26, 26, a64::LSR, 16));
+                    asm.emit(a64::eor_reg_shift(false, 26, 26, 26, a64::LSR, 8));
+                    asm.emit(a64::and_imm(false, 26, 26, 0xff).unwrap());
+                }
                 asm.emit(a64::movz(true, 27, 0, 0));
-                // N = 0, C = 1 (CF = 0), V = 0; Z from the tst above.
-                asm.emit(a64::movz(false, 14, 2, 0));
+                if count {
+                    // SDM: CF is set when the source is zero. Host C (inverted by
+                    // `flags_image`) must be !zero, from the tst Z above; the cset/eor/lsl
+                    // chain sets no flags, so Z survives to the rmif.
+                    asm.emit(a64::cset(true, 14, Cond::Eq));
+                    asm.emit(a64::eor_imm(false, 14, 14, 1).unwrap());
+                    asm.emit(a64::lsl_imm(false, 14, 14, 1));
+                } else {
+                    // N = 0, C = 1 (CF = 0), V = 0; Z from the tst above.
+                    asm.emit(a64::movz(false, 14, 2, 0));
+                }
                 asm.emit(a64::rmif(14, 0, 0b1011));
                 match dst.size() {
                     OperandSize::Word => self.store_reg(
