@@ -3,7 +3,7 @@
 //! scanned (reads only: Link TRBs, chains, validation), then executed against the device and guest
 //! buffers, and its events are planned; the controller posts them and moves the endpoint.
 
-use super::device::{ControlResponse, InterruptStatus, UsbDevice};
+use super::device::{ControlResponse, InterruptStatus, UsbBulk, UsbDevice};
 use super::slots::Endpoint;
 use super::trb::{
     CC_BABBLE_DETECTED_ERROR, CC_DATA_BUFFER_ERROR, CC_SHORT_PACKET, CC_STALL_ERROR, CC_SUCCESS,
@@ -332,6 +332,7 @@ fn read_chain(
     cursor: &mut Cursor,
     first: Located,
     markers: &mut Vec<Located>,
+    max_bytes: u32,
 ) -> Result<Result<Option<Vec<Located>>, Located>, ScanStop> {
     let mut chain = vec![first];
     while chain.last().is_some_and(|last| last.trb.chain()) {
@@ -364,7 +365,7 @@ fn read_chain(
         chain.push(next);
     }
     let total: u32 = chain.iter().map(|located| located.trb.length()).sum();
-    if total > MAX_TD_BYTES {
+    if total > max_bytes {
         return Ok(Err(first));
     }
     // Immediate data is the only Transfer TRB of its TD (xHCI table 6-34).
@@ -464,7 +465,7 @@ fn scan_control_inner(
                 }
                 _ => {
                     (cursor.pointer, cursor.dcs, cursor.used) = before;
-                    let chain = match read_chain(dma, cursor, first, &mut markers)? {
+                    let chain = match read_chain(dma, cursor, first, &mut markers, MAX_TD_BYTES)? {
                         Err(invalid) => return Ok(Scan::Invalid(invalid)),
                         Ok(None) => return Ok(Scan::Incomplete),
                         Ok(Some(chain)) => chain,
@@ -519,7 +520,7 @@ pub(super) fn scan_interrupt(
     };
     cursor.settle(dma);
     let start = cursor.position();
-    let scan = scan_interrupt_inner(dma, &mut cursor, start);
+    let scan = scan_interrupt_inner(dma, &mut cursor, start, MAX_TD_BYTES);
     *budget -= cursor.used.min(*budget);
     scan
 }
@@ -528,6 +529,7 @@ fn scan_interrupt_inner(
     dma: &mut dyn GuestDma,
     cursor: &mut Cursor,
     start: Position,
+    max_bytes: u32,
 ) -> Result<Scan, ScanStop> {
     let Some(first) = cursor.next(dma)? else {
         return Ok(Scan::Empty);
@@ -541,7 +543,7 @@ fn scan_interrupt_inner(
     // The Interrupt IN TD of `usbxhci` ends at an Event Data TRB too: the driver completes
     // the report from the marker's event, not from a Normal TRB of its chain.
     let mut markers = Vec::new();
-    let chain = match read_chain(dma, cursor, first, &mut markers)? {
+    let chain = match read_chain(dma, cursor, first, &mut markers, max_bytes)? {
         Err(invalid) => return Ok(Scan::Invalid(invalid)),
         Ok(None) => return Ok(Scan::Incomplete),
         Ok(Some(chain)) => chain,
@@ -558,6 +560,122 @@ fn scan_interrupt_inner(
         markers,
         markers_before_data: 0,
     }))
+}
+
+pub(super) fn scan_bulk(
+    dma: &mut dyn GuestDma,
+    endpoint: &Endpoint,
+    budget: &mut u32,
+) -> Result<Scan, ScanStop> {
+    let mut cursor = Cursor {
+        pointer: endpoint.dequeue,
+        dcs: endpoint.dcs,
+        used: 0,
+        limit: *budget,
+    };
+    cursor.settle(dma);
+    let start = cursor.position();
+    let scan = scan_interrupt_inner(dma, &mut cursor, start, 1024 * 1024);
+    *budget -= cursor.used.min(*budget);
+    scan
+}
+
+pub(super) fn execute_bulk(
+    dma: &mut dyn GuestDma,
+    td: &Td,
+    device: &mut dyn UsbDevice,
+    usable: bool,
+    input: bool,
+    held: &mut Option<Vec<u8>>,
+) -> Execution {
+    let first = td.data[0];
+    let total = td.total_length();
+    if !usable {
+        if !input {
+            *held = None;
+        }
+        return Execution {
+            events: vec![PlannedEvent::new(&first, CC_USB_TRANSACTION_ERROR, total)],
+            disposition: Disposition::Halt(td.start),
+        };
+    }
+    let reply = if input {
+        device.bulk_in(total as usize)
+    } else {
+        if held.is_none() {
+            match read_chain_data(dma, &td.data) {
+                Ok(data) => *held = Some(data),
+                Err(index) => {
+                    let bad = &td.data[index];
+                    return Execution {
+                        events: vec![PlannedEvent::new(
+                            bad,
+                            CC_DATA_BUFFER_ERROR,
+                            bad.trb.length(),
+                        )],
+                        disposition: Disposition::Halt(Position::of(bad)),
+                    };
+                }
+            }
+        }
+        device.bulk_out(held.as_deref().unwrap_or_default())
+    };
+    match reply {
+        UsbBulk::Pending => Execution {
+            events: Vec::new(),
+            disposition: Disposition::Retry,
+        },
+        UsbBulk::Stall => {
+            if !input {
+                *held = None;
+            }
+            Execution {
+                events: vec![PlannedEvent::new(&first, CC_STALL_ERROR, total)],
+                disposition: Disposition::Halt(td.start),
+            }
+        }
+        UsbBulk::Complete(data) => {
+            if !input {
+                *held = None;
+            }
+            if (input && data.len() > total as usize) || (!input && !data.is_empty()) {
+                return Execution {
+                    events: vec![PlannedEvent::new(&first, CC_BABBLE_DETECTED_ERROR, total)],
+                    disposition: Disposition::Halt(td.start),
+                };
+            }
+            if input && let Err(index) = write_chain(dma, &td.data, &data) {
+                let bad = &td.data[index];
+                return Execution {
+                    events: vec![PlannedEvent::new(
+                        bad,
+                        CC_DATA_BUFFER_ERROR,
+                        bad.trb.length(),
+                    )],
+                    disposition: Disposition::Halt(Position::of(bad)),
+                };
+            }
+            let transferred = if input { data.len() as u32 } else { total };
+            let mut events = data_events(&td.data, transferred);
+            for (index, marker) in td.markers.iter().enumerate() {
+                if marker.trb.ioc() {
+                    events.push(PlannedEvent::marker(
+                        marker,
+                        if transferred < total {
+                            CC_SHORT_PACKET
+                        } else {
+                            CC_SUCCESS
+                        },
+                        if index == 0 { transferred } else { 0 },
+                    ));
+                }
+            }
+            Execution {
+                events,
+                disposition: Disposition::Done(td.end),
+            }
+        }
+    }
 }
 
 /// The events of data that ended after `transferred` of the chain's bytes (contract 9.3).

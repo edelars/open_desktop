@@ -384,6 +384,17 @@ fn address_device_with_root_port_3_is_a_parameter_error() {
 }
 
 #[test]
+fn address_device_on_enabled_empty_storage_port_reports_transaction_error() {
+    let mut rig = rig();
+    rig.xhci.enable_storage_port();
+    rig.start();
+    let slot = rig.enabled_slot();
+    let event = rig.address_command(slot, &Input::address(3), false);
+    assert_eq!(event.code, CC_USB_TRANSACTION_ERROR);
+    assert_eq!(rig.slot_state_field(slot), 0);
+}
+
+#[test]
 fn address_device_with_an_interrupter_target_is_a_parameter_error() {
     address_parameter_error(|input| input.slot[2] |= 1 << 22);
 }

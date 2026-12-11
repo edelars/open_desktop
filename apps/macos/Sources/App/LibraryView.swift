@@ -140,6 +140,9 @@ struct LibraryView: View {
         .sheet(item: $model.pendingDelete) { machine in
             DeleteMachineSheet(machine: machine, model: model)
         }
+        .sheet(item: $model.pendingUSBStorage) { machine in
+            if let channel = machine.usbStorage { USBStorageSheet(machine: machine, channel: channel) }
+        }
         .sheet(item: $model.pendingNetworkEdit) { machine in
             NetworkEditSheet(machine: machine, model: model)
         }
@@ -280,6 +283,7 @@ struct MachineActionButtons: View {
     var includeDelete = true
     var showSnapshots: ((MachineController) -> Void)?
     var showNetwork: ((MachineController) -> Void)?
+    var showUSB: ((MachineController) -> Void)?
 
     var body: some View {
         Button { machine?.start() } label: { Label(AppLocalization.string("Запустить", defaultValue: "Start"), systemImage: "play.fill") }
@@ -296,6 +300,11 @@ struct MachineActionButtons: View {
             .disabled(!(machine?.allows(.abort) ?? false))
         if let machine, machine.config?.machineProfile == .windowsX64 {
             Divider()
+            Button {
+                if let showUSB { showUSB(machine) } else { model.pendingUSBStorage = machine }
+            } label: { Label(AppLocalization.string("usb.menu", defaultValue: "USB storage…"), systemImage: "externaldrive") }
+            .disabled(machine.runState != .running || machine.usbStorage == nil)
+            .help(AppLocalization.string("usb.running", defaultValue: "Available while interactive Windows is running."))
             Button {
                 if let showSnapshots { showSnapshots(machine) } else { model.pendingSnapshots = machine }
             } label: {
@@ -429,6 +438,9 @@ struct MachineCommands: Commands {
             }, showNetwork: { machine in
                 tabs.activateWelcome()
                 DispatchQueue.main.async { model.pendingNetworkEdit = machine }
+            }, showUSB: { machine in
+                tabs.activateWelcome()
+                DispatchQueue.main.async { model.pendingUSBStorage = machine }
             })
             Divider()
             // Control + Option + Command + G: the same chord captures here and releases inside the captured window (INPUT_TRANSPORT_V1.md 11).

@@ -138,6 +138,7 @@ final class LibraryModel: ObservableObject {
     /// The stopped Windows machine whose vCPU count is being edited.
     @Published var pendingVcpuEdit: MachineController?
     @Published var pendingSnapshots: MachineController?
+    @Published var pendingUSBStorage: MachineController?
     @Published var pendingNetworkEdit: MachineController?
     /// The wizard "Создать машину…" is open (S11-08b).
     @Published var presentingCreate = false

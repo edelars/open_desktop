@@ -19,6 +19,8 @@ const SPEED_FULL: u32 = 1;
 /// State of one port. CCS is always 1; PEC, WRC, OCC, PLC and CEC are never set.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Port {
+    connected: bool,
+    high_speed: bool,
     ped: bool,
     pr: bool,
     reset_done_ns: u64,
@@ -31,6 +33,8 @@ impl Port {
     /// Attached, not reset: PED = 0, Polling, connect change not yet reported.
     pub(super) fn new() -> Self {
         Self {
+            connected: true,
+            high_speed: false,
             ped: false,
             pr: false,
             reset_done_ns: 0,
@@ -40,18 +44,47 @@ impl Port {
         }
     }
 
+    pub(super) fn storage(connected: bool) -> Self {
+        Self {
+            connected,
+            high_speed: true,
+            ped: false,
+            pr: false,
+            reset_done_ns: 0,
+            csc: connected,
+            prc: false,
+            event_reported: false,
+        }
+    }
+
+    pub(super) fn set_connected(&mut self, connected: bool) -> bool {
+        if self.connected == connected {
+            return false;
+        }
+        self.connected = connected;
+        self.ped = false;
+        self.pr = false;
+        self.csc = true;
+        self.event_reported = false;
+        true
+    }
+
     pub(super) fn portsc(&self) -> u32 {
         let pls = if self.ped && !self.pr {
             PLS_U0
         } else {
             PLS_POLLING
         };
-        PORTSC_CCS
+        (if self.connected { PORTSC_CCS } else { 0 })
             | if self.ped { PORTSC_PED } else { 0 }
             | if self.pr { PORTSC_PR } else { 0 }
             | (pls << PORTSC_PLS_SHIFT)
             | PORTSC_PP
-            | (SPEED_FULL << PORTSC_SPEED_SHIFT)
+            | (if self.connected {
+                if self.high_speed { 3 } else { SPEED_FULL }
+            } else {
+                0
+            } << PORTSC_SPEED_SHIFT)
             | if self.csc { PORTSC_CSC } else { 0 }
             | if self.prc { PORTSC_PRC } else { 0 }
     }
@@ -112,7 +145,7 @@ impl Port {
         if value & PORTSC_PED != 0 && self.ped && !self.pr {
             self.ped = false;
         }
-        if value & PORTSC_PR != 0 && !self.pr {
+        if value & PORTSC_PR != 0 && self.connected && !self.pr {
             self.pr = true;
             self.ped = false;
             self.reset_done_ns = now_ns.saturating_add(reset_ns);

@@ -75,6 +75,8 @@ impl Endpoint {
 /// DCI of the control endpoint and of the Interrupt IN endpoint.
 pub(super) const DCI_EP0: u32 = 1;
 pub(super) const DCI_INTERRUPT_IN: u32 = 3;
+pub(super) const DCI_BULK_OUT: u32 = 2;
+pub(super) const DCI_BULK_IN: u32 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Slot {
@@ -83,6 +85,8 @@ pub(super) struct Slot {
     pub(super) port: u8,
     pub(super) ep0: Endpoint,
     pub(super) interrupt_in: Endpoint,
+    pub(super) bulk_out: Endpoint,
+    pub(super) bulk_in: Endpoint,
     /// DCIs whose EP State changed outside a command (doorbell Stopped to Running) and has not
     /// been written to the Output Endpoint Context yet.
     pub(super) unmirrored: u32,
@@ -90,6 +94,8 @@ pub(super) struct Slot {
     /// a report. Cleared when the ring is empty, the endpoint is not Running, or an Interrupt IN
     /// poll got a NAK (the controller sets it again when the device has a report).
     pub(super) pending: u32,
+    /// Bulk TDs that returned Pending and await a backend notification.
+    pub(super) bulk_waiting: u32,
 }
 
 impl Slot {
@@ -99,8 +105,11 @@ impl Slot {
             port: 0,
             ep0: Endpoint::disabled(),
             interrupt_in: Endpoint::disabled(),
+            bulk_out: Endpoint::disabled(),
+            bulk_in: Endpoint::disabled(),
             unmirrored: 0,
             pending: 0,
+            bulk_waiting: 0,
         }
     }
 
@@ -114,6 +123,8 @@ impl Slot {
         match dci {
             DCI_EP0 => Some(&self.ep0),
             DCI_INTERRUPT_IN => Some(&self.interrupt_in),
+            DCI_BULK_OUT => Some(&self.bulk_out),
+            DCI_BULK_IN => Some(&self.bulk_in),
             _ => None,
         }
     }
@@ -122,6 +133,8 @@ impl Slot {
         match dci {
             DCI_EP0 => Some(&mut self.ep0),
             DCI_INTERRUPT_IN => Some(&mut self.interrupt_in),
+            DCI_BULK_OUT => Some(&mut self.bulk_out),
+            DCI_BULK_IN => Some(&mut self.bulk_in),
             _ => None,
         }
     }

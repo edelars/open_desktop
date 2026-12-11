@@ -71,6 +71,7 @@ struct Request {
     lock_fd: Option<i32>,
     input_fd: Option<i32>,
     frame_shm_fd: Option<i32>,
+    usb_storage_fd: Option<i32>,
     firmware: Option<PathBuf>,
     /// `--com1-live FILE` (a diagnostic, not passed by VMHost): the guest's COM1 streamed into a new file.
     com1_live: Option<PathBuf>,
@@ -93,6 +94,7 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
             "--lock-fd",
             "--input-fd",
             "--frame-shm-fd",
+            "--usb-storage-fd",
             "--firmware",
             "--com1-live",
         ],
@@ -106,7 +108,12 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         ],
     )?;
     let layout = options.bundle()?;
-    options.distinct_fds(&["--lock-fd", "--input-fd", "--frame-shm-fd"])?;
+    options.distinct_fds(&[
+        "--lock-fd",
+        "--input-fd",
+        "--frame-shm-fd",
+        "--usb-storage-fd",
+    ])?;
     let completion_source_com1 = match options.get("--completion-source") {
         None | Some("payload") => false,
         Some("com1") => true,
@@ -161,6 +168,7 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         lock_fd: options.fd("--lock-fd")?,
         input_fd: options.fd("--input-fd")?,
         frame_shm_fd: options.fd("--frame-shm-fd")?,
+        usb_storage_fd: options.fd("--usb-storage-fd")?,
         firmware,
         com1_live: options
             .get("--com1-live")
@@ -374,6 +382,7 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
     options.nat_mac = request.nat_mac;
     options.input_fd = request.input_fd;
     options.frame_shm_fd = request.frame_shm_fd;
+    options.usb_storage_fd = request.usb_storage_fd;
     let fast_storage = request.fast_storage;
     if fast_storage {
         validate_private_install_media(layout)?;

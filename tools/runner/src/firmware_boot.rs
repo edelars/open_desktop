@@ -247,6 +247,7 @@ struct Options {
     /// `--frame-shm-fd N` (unified Windows, 2..=4 vCPUs): the shared-memory frame channel
     /// (EXECUTOR_CHANNELS_V1 section 3), and `--frame-interval-ms` its shortest real-time period.
     frame_shm_fd: Option<i32>,
+    usb_storage_fd: Option<i32>,
     frame_interval: std::time::Duration,
     /// S7-26: boot, reset in process and boot again this many times (`--fv-app reboot`).
     reboot_cycles: Option<u64>,
@@ -739,6 +740,7 @@ pub fn run(args: &[String]) -> ExitCode {
         input: None,
         frame: None,
         epoch: None,
+        usb_storage_fd: options.usb_storage_fd,
     };
     // The headers are checked before the guest starts: a bad channel is a refusal (code 3).
     if options.input_fd.is_some() || options.frame_shm_fd.is_some() {
@@ -2000,6 +2002,7 @@ struct Diagnostics {
     frame: Option<std::sync::Arc<std::sync::Mutex<crate::frame_channel::FrameChannel>>>,
     /// The published epoch both channels share; told about every new board by `boot`.
     epoch: Option<crate::published_epoch::SharedEpoch>,
+    usb_storage_fd: Option<i32>,
 }
 
 /// Whether a launch is a candidate of the parallel multi-vCPU Windows loop with the install route's
@@ -2626,6 +2629,21 @@ fn boot(
                 )
             })?;
         Some(worker)
+    } else {
+        None
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut usb_channel = if let Some(fd) = diagnostics.usb_storage_fd {
+        let xhci = board.xhci().ok_or_else(|| {
+            (
+                failure("loader_error", "usb_storage", "xHCI missing".to_owned()),
+                4,
+            )
+        })?;
+        Some(
+            crate::usb_storage_channel::UsbStorageChannel::start(fd, xhci)
+                .map_err(|error| (failure("loader_error", "usb_storage", error.to_string()), 4))?,
+        )
     } else {
         None
     };
@@ -3596,6 +3614,22 @@ fn boot(
     if flush_error.is_some() {
         return Err(flush_failure(result, code));
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(mut channel) = usb_channel.take() {
+        // Only a genuine guest shutdown is safe to return to the host. SIGTERM is injected
+        // as ACPI S5 and does not establish that Windows flushed/unmounted the volume.
+        let clean = code == 0
+            && matches!(report.exit, PagedProbeExit::Stopped)
+            && report.stop_reason == Some(MachineStopReason::Shutdown)
+            && !host_stop_issued.load(std::sync::atomic::Ordering::Acquire)
+            && !stop_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            && !crate::host_stop::parent_exited();
+        channel
+            .stop(clean)
+            .map_err(|error| (failure("run_error", "usb_storage", error.to_string()), 5))?;
+    }
     Ok(BootRun {
         board,
         report: result,
@@ -3627,6 +3661,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut idle_pacing: Option<IdlePacing> = None;
     let mut input_fd: Option<i32> = None;
     let mut frame_shm_fd: Option<i32> = None;
+    let mut usb_storage_fd: Option<i32> = None;
     let mut frame_interval_ms: Option<u64> = None;
     let mut xhci = false;
     let mut xhci_keys: Option<Vec<(u8, bool)>> = None;
@@ -3751,6 +3786,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--disk" => disks.push(value),
             "--disk-write-cache" if disk_write_cache.is_none() => {
                 disk_write_cache = Some(value.clone())
+            }
+            "--usb-storage-fd" if usb_storage_fd.is_none() => {
+                usb_storage_fd = Some(
+                    value
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|fd| *fd > 2)
+                        .ok_or_else(|| "invalid --usb-storage-fd".to_owned())?,
+                );
             }
             "--input-fd" if input_fd.is_none() => {
                 input_fd = Some(value.parse::<i32>().ok().filter(|fd| *fd > 2).ok_or_else(
@@ -4334,6 +4378,21 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if parallel && (cr0_log.is_some() || (phase_log.is_some() && !parallel_candidate)) {
         return Err("--parallel does not support --cr0-log or --phase-log".to_owned());
     }
+    if usb_storage_fd.is_some()
+        && (!cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            || !unified
+            || guest != Some(od_machine::UnifiedGuest::Windows)
+            || !matches!(vcpus, 2 | 4)
+            || !xhci)
+    {
+        return Err(
+            "--usb-storage-fd requires macOS arm64 unified Windows with xHCI and 2 or 4 vCPUs"
+                .to_owned(),
+        );
+    }
+    if usb_storage_fd.is_some() && (usb_storage_fd == input_fd || usb_storage_fd == frame_shm_fd) {
+        return Err("--usb-storage-fd conflicts with another channel".to_owned());
+    }
     if input_fd.is_some() && input_fd == frame_shm_fd {
         return Err("--input-fd and --frame-shm-fd name the same descriptor".to_owned());
     }
@@ -4412,6 +4471,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         scheduled_xhci,
         input_fd,
         frame_shm_fd,
+        usb_storage_fd,
         frame_interval: frame_interval_ms.map_or(
             crate::frame_channel::DEFAULT_INTERVAL,
             std::time::Duration::from_millis,
@@ -7716,6 +7776,37 @@ mod tests {
                 "--parallel",
                 "--turbo-order",
                 "tso"
+            ])
+            .is_err()
+        );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn usb_storage_channel_needs_no_input_channel() {
+        let options = unified_with_args(&[
+            "--budget",
+            "1",
+            "--vcpus",
+            "2",
+            "--xhci",
+            "--usb-storage-fd",
+            "8",
+        ])
+        .unwrap();
+        assert_eq!(options.usb_storage_fd, Some(8));
+        assert_eq!(options.input_fd, None);
+        assert!(
+            unified_with_args(&[
+                "--budget",
+                "1",
+                "--vcpus",
+                "2",
+                "--xhci",
+                "--usb-storage-fd",
+                "8",
+                "--input-fd",
+                "8"
             ])
             .is_err()
         );

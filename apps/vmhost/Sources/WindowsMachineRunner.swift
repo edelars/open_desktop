@@ -313,6 +313,7 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         var finishTimeoutSeconds: Double = 120
         /// `--display-fd` of the process, the frame link to the UI.
         var displayFD: Int32?
+        var usbStorageFD: Int32?
         /// The reading of the frame memory is limited to this rate (EXECUTOR_CHANNELS_V1 section 3: 30 Hz).
         var frameIntervalNs: UInt64 = 33_000_000
         var useWatchdog = true
@@ -537,6 +538,10 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         // never for the installed system.
         if configuration.com1Completion, options.installMode == .unattended { arguments += ["--completion-source", "com1"] }
         var inherit = lockInherit
+        if wantsInput, let usb = configuration.usbStorageFD {
+            arguments += ["--usb-storage-fd", "8"]
+            inherit.append(HelperProcess.Inherit(source: usb, target: 8))
+        }
         if let input { inherit.append(HelperProcess.Inherit(source: input.readFD, target: 6)) }
         if let frames { inherit.append(HelperProcess.Inherit(source: frames.executorFD, target: 7)) }
         let process = try spawn(arguments: arguments, inherit: inherit, environmentDefaults: Self.runEnvironmentDefaults)

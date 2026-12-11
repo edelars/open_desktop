@@ -752,3 +752,60 @@ fn nat_mac_is_optional_validated_and_passed_in_every_windows_topology() {
         PlanError::InvalidNatMac
     );
 }
+
+#[test]
+fn usb_storage_channel_is_passed_only_to_supported_windows_plans() {
+    let files = RunFiles::in_dir(Path::new("/R/run"));
+    let layout = BundleLayout::new("/R/Win.odvm");
+    let manual_paths = ManualInstallPaths {
+        media: "/R/media.raw".into(),
+        target: "/R/target.raw".into(),
+        nvram_in: "/R/nvram.bin".into(),
+        tpm_state_in: None,
+    };
+    let boot_paths = layout.boot_paths(Some("/R/payload.raw".into()));
+    let defaults = LaunchOptions::new(100);
+    let manual =
+        |options: &LaunchOptions| plan_manual_install(tools(), &manual_paths, &files, options);
+    let installed = |options: &LaunchOptions| plan_installed(tools(), &boot_paths, &files, options);
+
+    for plan in [manual(&defaults).unwrap(), installed(&defaults).unwrap()] {
+        assert!(!plan.argv.iter().any(|arg| arg == "--usb-storage-fd"));
+    }
+    let connected = LaunchOptions {
+        input_fd: Some(5),
+        frame_shm_fd: Some(6),
+        usb_storage_fd: Some(7),
+        ..defaults.clone()
+    };
+    for plan in [manual(&connected).unwrap(), installed(&connected).unwrap()] {
+        assert_eq!(plan.argv.iter().filter(|arg| *arg == "--xhci").count(), 1);
+        for (flag, value) in [
+            ("--input-fd", "5"),
+            ("--frame-shm-fd", "6"),
+            ("--usb-storage-fd", "7"),
+        ] {
+            assert_eq!(plan.argv.iter().filter(|arg| *arg == flag).count(), 1);
+            assert_eq!(value_of(&plan.argv, flag), Some(value));
+        }
+    }
+    for fd in [2, 5, 6] {
+        let conflict = LaunchOptions {
+            usb_storage_fd: Some(fd),
+            ..connected.clone()
+        };
+        assert_eq!(manual(&conflict).unwrap_err(), PlanError::BadChannelFd(fd));
+        assert_eq!(
+            installed(&conflict).unwrap_err(),
+            PlanError::BadChannelFd(fd)
+        );
+    }
+    let unattended = LaunchOptions {
+        usb_storage_fd: Some(7),
+        ..defaults
+    };
+    assert_eq!(
+        plan_install(tools(), &layout.install_paths(), &files, &unattended).unwrap_err(),
+        PlanError::UnattendedHasNoInput
+    );
+}

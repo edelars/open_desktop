@@ -3,7 +3,7 @@
 
 /// Slots and ports of the controller (HCSPARAMS1).
 pub(super) const MAX_SLOTS: usize = 8;
-pub(super) const MAX_PORTS: usize = 2;
+pub(super) const MAX_PORTS: usize = 3;
 
 /// CAPLENGTH (byte at 0x00), HCIVERSION (word at 0x02): xHCI interface 1.0.
 pub(super) const CAPLENGTH: u32 = 0x20;

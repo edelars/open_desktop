@@ -13,7 +13,9 @@ use super::contexts::{
 use super::device::UsbDevice;
 use super::ports::Port;
 use super::regs::{MAX_PORTS, MAX_SLOTS};
-use super::slots::{DCI_EP0, DCI_INTERRUPT_IN, Endpoint, EndpointState, Slot, SlotState};
+use super::slots::{
+    DCI_BULK_IN, DCI_BULK_OUT, DCI_EP0, DCI_INTERRUPT_IN, Endpoint, EndpointState, Slot, SlotState,
+};
 use super::trb::{
     CC_CONTEXT_STATE_ERROR, CC_NO_SLOTS_AVAILABLE, CC_PARAMETER_ERROR, CC_SLOT_NOT_ENABLED,
     CC_STOPPED, CC_STOPPED_LENGTH_INVALID, CC_SUCCESS, CC_TRB_ERROR, CC_USB_TRANSACTION_ERROR,
@@ -45,6 +47,8 @@ pub(super) struct CommandResult {
     pub(super) code: u32,
     pub(super) slot_id: u32,
     pub(super) transfer_event: Option<Trb>,
+    /// Endpoint contexts replaced or dropped by a successful Configure Endpoint command.
+    pub(super) changed_endpoints: u32,
 }
 
 impl CommandResult {
@@ -53,6 +57,7 @@ impl CommandResult {
             code,
             slot_id,
             transfer_event: None,
+            changed_endpoints: 0,
         }
     }
 }
@@ -65,6 +70,7 @@ pub(super) struct CommandEnv<'a> {
     pub(super) ports: &'a mut [Port; MAX_PORTS],
     pub(super) devices: &'a mut [Box<dyn UsbDevice>; MAX_PORTS],
     pub(super) max_slots_enabled: u8,
+    pub(super) port_count: usize,
     pub(super) dcbaap: u64,
     pub(super) dma: &'a mut dyn GuestDma,
 }
@@ -183,10 +189,10 @@ fn disable_slot(env: &mut CommandEnv<'_>, trb: &Trb) -> CommandResult {
 
 /// Slot Context checks of Address Device (xHCI 6.2.2.1): Route String 0, a root port of the
 /// model, Interrupter Target 0, Context Entries 1.
-fn slot_context_valid(context: &Context) -> bool {
+fn slot_context_valid(context: &Context, port_count: usize) -> bool {
     let port = sc::root_hub_port(context) as usize;
     sc::route_string(context) == 0
-        && (1..=MAX_PORTS).contains(&port)
+        && (1..=port_count).contains(&port)
         && sc::interrupter_target(context) == 0
         && sc::context_entries(context) == 1
 }
@@ -234,7 +240,7 @@ fn address_device(env: &mut CommandEnv<'_>, trb: &Trb) -> Reply {
     let ep0_context = read_context(env.dma, input_endpoint(input, DCI_EP0))?;
     if contexts::drop_flags(&control) != 0
         || contexts::add_flags(&control) != FLAGS_SLOT_AND_EP0
-        || !slot_context_valid(&slot_context)
+        || !slot_context_valid(&slot_context, env.port_count)
         || !ep0_context_valid(&ep0_context)
     {
         return reply(CC_PARAMETER_ERROR);
@@ -270,6 +276,10 @@ fn address_device(env: &mut CommandEnv<'_>, trb: &Trb) -> Reply {
         dcs: true,
     };
     slot.interrupt_in = Endpoint::disabled();
+    slot.bulk_out = Endpoint::disabled();
+    slot.bulk_in = Endpoint::disabled();
+    slot.pending = 0;
+    slot.bulk_waiting = 0;
     reply(CC_SUCCESS)
 }
 
@@ -292,6 +302,100 @@ fn interrupt_in_context_valid(context: &Context, port: u8) -> bool {
         && dequeue_valid(context)
 }
 
+fn configure_storage(env: &mut CommandEnv<'_>, trb: &Trb, index: usize) -> Reply {
+    let slot_id = trb.slot_id();
+    let slot = env.slots[index];
+    let output = env.output_context(slot_id)?;
+    let deconfigure = trb.0[3] & TRB_BSR_OR_DC != 0;
+    let (drop, add, input) = if deconfigure {
+        ((1 << DCI_BULK_OUT) | (1 << DCI_BULK_IN), 1, 0)
+    } else {
+        let input = trb.parameter() & !0xf;
+        if !input.is_multiple_of(64) {
+            return Ok(CommandResult::new(CC_TRB_ERROR, slot_id));
+        }
+        let control = read_context(env.dma, input)?;
+        (
+            contexts::drop_flags(&control),
+            contexts::add_flags(&control),
+            input,
+        )
+    };
+    let mask = (1 << DCI_BULK_OUT) | (1 << DCI_BULK_IN);
+    if drop & FLAGS_SLOT_AND_EP0 != 0 || add & FLAGS_SLOT_AND_EP0 != 1 || add & !(1 | mask) != 0 {
+        return Ok(CommandResult::new(CC_PARAMETER_ERROR, slot_id));
+    }
+    let mut next = [slot.bulk_out, slot.bulk_in];
+    let mut contexts = [None, None];
+    for (i, (dci, kind)) in [(DCI_BULK_OUT, 2), (DCI_BULK_IN, 6)]
+        .into_iter()
+        .enumerate()
+    {
+        let bit = 1 << dci;
+        if add & bit != 0 {
+            if next[i].state != EndpointState::Disabled && drop & bit == 0 {
+                return Ok(CommandResult::new(CC_PARAMETER_ERROR, slot_id));
+            }
+            let context = read_context(env.dma, input_endpoint(input, dci))?;
+            if ep::state(&context) != 0
+                || ep::endpoint_type(&context) != kind
+                || ep::max_packet_size(&context) != 512
+                || ep::mult_and_streams(&context) != 0
+                || ep::max_burst(&context) != 0
+                || !dequeue_valid(&context)
+            {
+                return Ok(CommandResult::new(CC_PARAMETER_ERROR, slot_id));
+            }
+            next[i] = Endpoint {
+                state: EndpointState::Running,
+                dequeue: ep::dequeue_raw(&context) & !0xf,
+                dcs: ep::dequeue_raw(&context) & 1 != 0,
+            };
+            contexts[i] = Some(context);
+        } else if drop & bit != 0 {
+            next[i] = Endpoint::disabled();
+        }
+    }
+    for (i, dci) in [DCI_BULK_OUT, DCI_BULK_IN].into_iter().enumerate() {
+        if let Some(mut context) = contexts[i] {
+            ep::set_state(&mut context, EndpointState::Running.context_value());
+            write_context(env.dma, output_endpoint(output, dci), &context)?;
+        } else if drop & (1 << dci) != 0 {
+            write_context(env.dma, output_endpoint(output, dci), &[0; 8])?;
+        }
+    }
+    let configured = next
+        .iter()
+        .any(|endpoint| endpoint.state != EndpointState::Disabled);
+    let state = if configured {
+        SlotState::Configured
+    } else {
+        SlotState::Addressed
+    };
+    env.update_context(output_slot(output), |context| {
+        sc::set_context_entries(
+            context,
+            if next[1].state != EndpointState::Disabled {
+                DCI_BULK_IN
+            } else if next[0].state != EndpointState::Disabled {
+                DCI_BULK_OUT
+            } else {
+                1
+            },
+        );
+        sc::set_slot_state(context, state.context_value());
+    })?;
+    let target = &mut env.slots[index];
+    target.bulk_out = next[0];
+    target.bulk_in = next[1];
+    target.state = state;
+    target.pending &= !drop;
+    target.bulk_waiting &= !drop;
+    let mut result = CommandResult::new(CC_SUCCESS, slot_id);
+    result.changed_endpoints = (drop | add) & mask;
+    Ok(result)
+}
+
 /// Configure Endpoint: adds, drops or replaces the Interrupt IN endpoint (DCI 3), or with DC = 1
 /// deconfigures the slot.
 fn configure_endpoint(env: &mut CommandEnv<'_>, trb: &Trb) -> Reply {
@@ -309,6 +413,9 @@ fn configure_endpoint(env: &mut CommandEnv<'_>, trb: &Trb) -> Reply {
     let slot = env.slots[index];
     if !matches!(slot.state, SlotState::Addressed | SlotState::Configured) {
         return reply(CC_CONTEXT_STATE_ERROR);
+    }
+    if slot.port == 3 {
+        return configure_storage(env, trb, index);
     }
     let was_configured = slot.interrupt_in.state != EndpointState::Disabled;
     if deconfigure {
@@ -488,6 +595,7 @@ fn stop_endpoint(env: &mut CommandEnv<'_>, trb: &Trb) -> Reply {
         slot_id,
         // The transfer event of a stopped TD points to a TRB, not to the value of an Event Data
         // TRB (the model does not keep the EDTLA of a TD that was not executed to its end).
+        changed_endpoints: 0,
         transfer_event: Some(transfer_event(
             endpoint.dequeue,
             code,
@@ -598,6 +706,11 @@ fn reset_device(env: &mut CommandEnv<'_>, trb: &Trb) -> Reply {
     if slot.interrupt_in.state != EndpointState::Disabled {
         write_context(env.dma, output_endpoint(output, DCI_INTERRUPT_IN), &[0; 8])?;
     }
+    for dci in [DCI_BULK_OUT, DCI_BULK_IN] {
+        if slot.endpoint_state(dci) != EndpointState::Disabled {
+            write_context(env.dma, output_endpoint(output, dci), &[0; 8])?;
+        }
+    }
     // The device is reset with the slot: it answers to address 0 again.
     if let Some(port) = (slot.port as usize).checked_sub(1) {
         env.devices[port].reset();
@@ -606,5 +719,9 @@ fn reset_device(env: &mut CommandEnv<'_>, trb: &Trb) -> Reply {
     slot.state = SlotState::Default;
     slot.ep0.state = EndpointState::Running;
     slot.interrupt_in = Endpoint::disabled();
+    slot.bulk_out = Endpoint::disabled();
+    slot.bulk_in = Endpoint::disabled();
+    slot.pending = 0;
+    slot.bulk_waiting = 0;
     reply(CC_SUCCESS)
 }

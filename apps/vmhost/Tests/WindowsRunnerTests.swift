@@ -27,7 +27,7 @@ final class WindowsRunnerXCTests: XCTestCase {
         return path
     }
 
-    private func makeRunner(_ helper: String, displayFD: Int32? = nil) -> WindowsMachineRunner {
+    private func makeRunner(_ helper: String, displayFD: Int32? = nil, usbFD: Int32? = nil) -> WindowsMachineRunner {
         var configuration = WindowsMachineRunner.Configuration(helperPath: helper, bundlePath: directory.path)
         configuration.useWatchdog = false
         let firmware = directory.appendingPathComponent("firmware.bin").path
@@ -35,6 +35,7 @@ final class WindowsRunnerXCTests: XCTestCase {
         configuration.firmwarePath = firmware
         configuration.keepExecutorDescriptor = true
         configuration.displayFD = displayFD
+        configuration.usbStorageFD = usbFD
         configuration.frameIntervalNs = 0
         return WindowsMachineRunner(configuration: configuration)
     }
@@ -87,6 +88,22 @@ final class WindowsRunnerXCTests: XCTestCase {
         XCTAssertTrue(arguments.contains("--vcpus 4"), arguments)
         XCTAssertFalse(arguments.contains("--input-fd"), "unattended execution creates no input or shared memory channel: \(arguments)")
         _ = runner.stopRun()
+    }
+
+    func testUSBChannelOnlyGoesToInteractiveRunner() throws {
+        var sockets: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets), 0)
+        defer { sockets.forEach { close($0) } }
+        for (name, mode, expected) in [("interactive", InstallMode.manual, true), ("unattended", .unattended, false)] {
+            let output = directory.appendingPathComponent("usb-" + name).path
+            let helper = try script("echo \"$@\" > \"\(output)\"\nexec sleep 30")
+            let runner = makeRunner(helper, usbFD: sockets[1])
+            try runner.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: mode))
+            waitFor("helper arguments") { FileManager.default.fileExists(atPath: output) }
+            let args = try String(contentsOfFile: output, encoding: .utf8)
+            XCTAssertEqual(args.contains("--usb-storage-fd 8"), expected, args)
+            _ = runner.stopRun()
+        }
     }
 
     func testOnlyRunReceivesConfiguredNATMAC() throws {

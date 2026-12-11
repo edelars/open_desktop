@@ -283,6 +283,8 @@ pub struct LaunchOptions {
     /// `--frame-shm-fd N`: the inherited frame shared memory (same contract and
     /// state as `input_fd`, slice I-4).
     pub frame_shm_fd: Option<i32>,
+    /// Session USB storage control stream (never persisted).
+    pub usb_storage_fd: Option<i32>,
 }
 
 impl LaunchOptions {
@@ -301,6 +303,7 @@ impl LaunchOptions {
             xhci: false,
             input_fd: None,
             frame_shm_fd: None,
+            usb_storage_fd: None,
         }
     }
 }
@@ -411,7 +414,11 @@ pub fn plan_install(
     files: &RunFiles,
     options: &LaunchOptions,
 ) -> Result<LaunchPlan, PlanError> {
-    if options.xhci || options.input_fd.is_some() || options.frame_shm_fd.is_some() {
+    if options.xhci
+        || options.input_fd.is_some()
+        || options.frame_shm_fd.is_some()
+        || options.usb_storage_fd.is_some()
+    {
         return Err(PlanError::UnattendedHasNoInput);
     }
     if options.reset_restarts.is_none() {
@@ -753,7 +760,11 @@ fn push_execution_mode(argv: &mut Vec<String>, topology: Topology) {
 
 /// `--xhci` and the channel descriptors, with their combination rules.
 fn push_xhci(argv: &mut Vec<String>, options: &LaunchOptions) -> Result<(), PlanError> {
-    let channels = [options.input_fd, options.frame_shm_fd];
+    let channels = [
+        options.input_fd,
+        options.frame_shm_fd,
+        options.usb_storage_fd,
+    ];
     if !options.xhci {
         return if channels.iter().any(Option::is_some) {
             Err(PlanError::ChannelWithoutXhci)
@@ -775,6 +786,10 @@ fn push_xhci(argv: &mut Vec<String>, options: &LaunchOptions) -> Result<(), Plan
     }
     if let Some(fd) = options.frame_shm_fd {
         argv.push("--frame-shm-fd".to_owned());
+        argv.push(fd.to_string());
+    }
+    if let Some(fd) = options.usb_storage_fd {
+        argv.push("--usb-storage-fd".to_owned());
         argv.push(fd.to_string());
     }
     Ok(())

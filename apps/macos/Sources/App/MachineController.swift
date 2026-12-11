@@ -310,6 +310,7 @@ final class MachineController: ObservableObject, Identifiable {
     @Published private(set) var bundleStatus: CatalogBundleStatus
     @Published private(set) var runState: MachineRunState = .stopped
     @Published private(set) var requestInFlight = false
+    @Published private(set) var usbStorage: USBStorageChannel?
     @Published private(set) var notice: MachineNotice?
     /// What the VMHost answered to the last explicit "Обновить" (`QUERY`). Information only: it does not change `runState`.
     @Published private(set) var lastQueryText: String?
@@ -711,15 +712,26 @@ final class MachineController: ObservableObject, Identifiable {
         let current = generation
         // With a window host the VMHost gets `--display-fd 5` and `--input-fd 4` (S11-10); without one, nothing of the kind.
         let withWindow = windowHost != nil
+        var usb: (parent: Int32, child: Int32)?
+        if withWindow && config.machineProfile == .windowsX64 {
+            var sockets: [Int32] = [-1, -1]
+            if socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 {
+                sockets.forEach { _ = fcntl($0, F_SETFD, FD_CLOEXEC) }
+                usb = (sockets[0], sockets[1])
+            }
+        }
         let launch = ControlClientLaunch(
             vmhostPath: vmhost.url.path, bundlePath: entry.bundleURL.path, displayChannel: withWindow, inputChannel: withWindow,
-            natMAC: config.network == .nat && config.machineProfile == .windowsX64 ? NATIdentity.mac(identity: config.identity) : nil)
+            natMAC: config.network == .nat && config.machineProfile == .windowsX64 ? NATIdentity.mac(identity: config.identity) : nil,
+            usbStorage: usb)
         do {
             // The row is `starting` before the process exists: a launcher may deliver an event only on the main queue, after this returns.
             runState = .starting
             clipboardSync.machineStateChanged(.starting)
             session = try launcher(launch) { [weak self] event in self?.handle(event, generation: current) }
+            if let usb { Darwin.close(usb.child); usbStorage = USBStorageChannel(fd: usb.parent) }
         } catch {
+            if let usb { Darwin.close(usb.child); Darwin.close(usb.parent) }
             runState = .stopped
             session = nil
             notice = .startFailed(ErrorPresentation.client(.spawnFailed, technical: "\(error)", context: errorContext()))
@@ -1041,6 +1053,7 @@ final class MachineController: ObservableObject, Identifiable {
             notice = offered.explainsExit ? offered : nil
         }
         interruptFiles()
+        usbStorage = nil
         session = nil
         clipboardSync.machineStateChanged(.stopped)
         requestInFlight = false
