@@ -3832,15 +3832,25 @@ impl TurboEngine {
                 other => panic!("turbo: unknown exit {other}"),
             }
         }
-        if self.revocation_wait_error.is_some() {
-            exit = TurboExit::RevocationTimeout;
-        } else if env
-            .native_stop
-            .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
-            && exit != TurboExit::DeviceError
-            && !matches!(boundary_result, Some(TurboBoundary::Irq(_)))
-        {
-            exit = TurboExit::Kick;
+        // A retired privileged instruction's kind carries the machine effects the caller
+        // must apply (a CR3/CR0/CR4 rebuild, the syscall journal) before any stop is
+        // reported: overriding this boundary with a kick or a revocation timeout would
+        // drop the kind and leave the caller's translation snapshot stale while the
+        // guest state has moved on (the Debian parallel-boot #PF in `entry_SYSCALL_64`,
+        // whose GS load walked the trampoline CR3 the snapshot still held). The caller
+        // stops at the next boundary instead: its loop polls the stop conditions there,
+        // and this engine's next run leaves on the pending kick before retiring more.
+        if exit != TurboExit::PrivilegedBoundary {
+            if self.revocation_wait_error.is_some() {
+                exit = TurboExit::RevocationTimeout;
+            } else if env
+                .native_stop
+                .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+                && exit != TurboExit::DeviceError
+                && !matches!(boundary_result, Some(TurboBoundary::Irq(_)))
+            {
+                exit = TurboExit::Kick;
+            }
         }
         if exit == TurboExit::Kick
             && let Some(stop) = env.native_stop

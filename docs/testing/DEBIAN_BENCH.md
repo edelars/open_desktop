@@ -160,6 +160,34 @@ Background Blur, ~105 мин), оценок нет (Geekbench печатает �
 Multi-Core не начат. Подробности и времена секций — [отчёт прогона](../reports/GEEKBENCH_FULL_1VCPU_2026-12-10.md),
 сырой вывод — [geekbench-full-1vcpu-20261210/](../reports/data/geekbench-full-1vcpu-20261210/).
 
+2026-12-10 (вечер): параллельный firmware-путь на 2/4 vCPU доходил только до
+загрузки ядра — две новые причины закрыты в тот же день ([ISSUE-859](../KNOWN_ISSUES.md#issue-859)
+— потерянный эффект MOV CR3 при kick в конце Turbo-прогона; [ISSUE-860](../KNOWN_ISSUES.md#issue-860)
+— отсутствовавшие VEX-формы MOVD/MOVQ/CVT/VUCOMI/MXCSR/VZEROUPPER и регистровых packed-move,
+найденные статическим сканом бинаря и динамической энумерацией исполнимых сайтов).
+После исправлений Geekbench на 4 vCPU был запущен заново:
+`sudo -n nice -n -5 su senya -c 'python3 tools/bench/debian_bench.py --vcpus 4 --mode geekbench --budget 1000000000000000000 --com1-live'`
+(runner release sha256 `0d1b4eca…`, прогон `work/debian-bench/runs/20261210-234008-firmware-geekbench-4vcpu/`;
+бюджет фактически безлимитный, так как 60·10¹² на 4 vCPU исчерпался бы в Multi-Core
+раньше печати оценок). Этот запуск остановлен сигналом SIGTERM (`exit=-15`,
+`completed=false`) после 189 с хост-времени, пока выполнялась секция File Compression.
+Geekbench не напечатал оценки; этот результат не является завершённым замером.
+На тот момент завершённого повторного запуска ещё не было.
+
+Следующий запуск 4 vCPU (runner release sha256 `d0cfef05…`, прогон
+`work/debian-bench/runs/20261211-002209-firmware-geekbench-4vcpu/`, бюджет 10¹⁸)
+прошёл дальше: завершены все 16 секций Single-Core и первые 7 секций Multi-Core.
+На 8-й секции Multi-Core (Asset Compression) потоки 266/267/268 одновременно
+получили segfault по адресу `0x1f6eb5010` (`error 4`) на одной инструкции
+`movzbl 0x10(%r14),%eax` в `geekbench_x86_64` (offset `0x222cd9a`); гостевой
+процесс завершился, `run.sh` напечатал
+`ODBENCH-END mode=geekbench seconds=3800 status=255`, раннер остановился штатным
+выключением гостя (`completed=false`, `exit=0`, `Shutdown`). Geekbench оценок не
+напечатал. Хост-время 21 740,066 с (~6,04 ч), исполнено 3 664 632 590 726
+инструкций (~168,6 млн/с суммарно по 4 vCPU), гостевое виртуальное время —
+3806 с. Этот результат не является завершённым замером; падение заведено как
+[ISSUE-861](../KNOWN_ISSUES.md#issue-861), причина не установлена.
+
 | Прогон | Итог |
 |---|---|
 | Turbo в потоковом Linux-пути (`linux-direct --turbo`), 1 vCPU | **1·10⁹ инструкций за 2,5 с (≈400 млн/с)** — ускорение заработало после проводки движка в `run_shared_set_quantum` |

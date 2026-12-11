@@ -497,7 +497,8 @@ mod tests {
     use crate::firmware_board::vcpu_quantum::ThreadQuantumEnv;
     use crate::firmware_board::vcpu_quantum::fixture;
     use crate::firmware_board::vcpu_quantum::fixture::{
-        CODE_0, CODE_1, STACK_0, STACK_1, TABLES_1, board, install, long_state, patch, tables,
+        CODE_0, CODE_1, STACK_0, STACK_1, TABLES_0, TABLES_1, board, dword, install, long_state,
+        patch, tables,
     };
     use crate::firmware_board::{FIRMWARE_EFER, ThreadParts};
     use crate::parallel_run::QuantumCall;
@@ -1710,6 +1711,92 @@ mod tests {
         assert_eq!(board.vcpu(0).unwrap().state.gpr[Register::Rbx as usize], 64);
         let stats = board.turbo_engine_for(0).unwrap().stats;
         assert!(stats.runs > 0 && stats.retired > stats.runs, "{stats:?}");
+    }
+
+    /// Regression: a kick that lands while a privileged instruction (here `MOV CR3`)
+    /// retires must not turn the run's exit into `Kick` before the caller applies the
+    /// instruction's machine effects. The guest toggles CR3 between two roots that map
+    /// the same data VA to different physical pages and increments through the VA after
+    /// each toggle: a lost CR3 effect walks the old root for the increment (and the
+    /// snapshot/report pair resyncs on the trampoline root), so the two physical
+    /// counters diverge. A test thread pulses vCPU 0's native-stop byte for the whole
+    /// run, the host-side equivalent of a peer's journal kick.
+    #[test]
+    fn a_kick_during_a_privileged_boundary_keeps_its_machine_effects() {
+        use std::sync::atomic::AtomicBool;
+        let Some(mut board) = parallel_ap_board(&[0xf4]) else {
+            return;
+        };
+        let root_b = board.vcpu(1).unwrap().state.cr3.unwrap();
+        let root_a = tables(&mut board, TABLES_0, 0x60_0000, 0);
+        patch(&mut board, 0x60_0000, &[0; 4]);
+        patch(&mut board, 0x80_0000, &[0; 4]);
+        const ITERATIONS: u64 = 3_000;
+        let mut code = Vec::new();
+        code.extend_from_slice(&[0x48, 0xbb, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00]); // mov rbx, 0x400000
+        code.extend_from_slice(&[0x48, 0xb9]);
+        code.extend_from_slice(&ITERATIONS.to_le_bytes()); // mov rcx, ITERATIONS
+        let loop_start = code.len();
+        code.extend_from_slice(&[0x48, 0xb8]);
+        code.extend_from_slice(&root_b.to_le_bytes()); // mov rax, root_b
+        code.extend_from_slice(&[0x0f, 0x22, 0xd8]); // mov cr3, rax
+        code.extend_from_slice(&[0xff, 0x03]); // inc dword [rbx]
+        code.extend_from_slice(&[0x48, 0xb8]);
+        code.extend_from_slice(&root_a.to_le_bytes()); // mov rax, root_a
+        code.extend_from_slice(&[0x0f, 0x22, 0xd8]); // mov cr3, rax
+        code.extend_from_slice(&[0xff, 0x03]); // inc dword [rbx]
+        code.extend_from_slice(&[0x48, 0xff, 0xc9]); // dec rcx
+        let rel = loop_start as i64 - (code.len() as i64 + 2);
+        code.extend_from_slice(&[0x75, rel as u8]); // jnz loop
+        code.push(0xf4); // hlt
+        patch(&mut board, CODE_0, &code);
+        install(
+            &mut board,
+            0,
+            long_state(CODE_0, STACK_0, root_a, false),
+            FIRMWARE_EFER,
+        );
+        let stop = board.bus_mut().physical_memory().code_watch_stop_cell(0);
+        let done = AtomicBool::new(false);
+        // Set `done` even if the parallel run panics, so the hammer thread joins
+        // instead of spinning in `thread::scope`'s join forever.
+        struct DoneOnDrop<'a>(&'a AtomicBool);
+        impl Drop for DoneOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let (report, _) = std::thread::scope(|scope| {
+            let _done_guard = DoneOnDrop(&done);
+            let stop = &stop;
+            let done = &done;
+            scope.spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    stop.store(1, Ordering::SeqCst);
+                    for _ in 0..20 {
+                        std::hint::spin_loop();
+                    }
+                    stop.store(0, Ordering::SeqCst);
+                    for _ in 0..200 {
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+            let outcome = run_windows_parallel(&mut board, 2_000_000, None);
+            done.store(true, Ordering::Relaxed);
+            outcome.unwrap()
+        });
+        assert!(report.cpus[0].retired > 0, "{report:?}");
+        assert_eq!(
+            dword(&mut board, 0x60_0000),
+            ITERATIONS as u32,
+            "root A counter: every `MOV CR3` effect must land before its increment",
+        );
+        assert_eq!(
+            dword(&mut board, 0x80_0000),
+            ITERATIONS as u32,
+            "root B counter: every `MOV CR3` effect must land before its increment",
+        );
     }
 
     #[test]

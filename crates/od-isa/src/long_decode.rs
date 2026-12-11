@@ -3506,15 +3506,59 @@ pub enum Operation {
         xmm: u8,
         mem: MemoryOperand,
     },
-    /// TURBO_AVX A3: scalar move with merge (VMOVSS/VMOVSD, register form):
-    /// element 0 of `source` into element 0 of `src1`, bits above element 0 from
-    /// `src1`; the top 128..256 are zeroed (128 form) — the 256 form of MOVSS does
-    /// not exist (L=1 is #UD, refused by the decoder).
+    /// TURBO_AVX A3: scalar move with merge (VMOVSS/VMOVSD): element 0 of
+    /// `source` (an XMM register or a 4/8-byte memory operand) into element 0 of
+    /// `src1`, bits above element 0 from `src1`; at 128 bits the top half is
+    /// zeroed, at 256 bits the upper lane comes from `src1`.
     VexMoveScalar {
         double: bool,
+        bits: u32,
         destination: u8,
         src1: u8,
+        source: Sse3Source,
+    },
+    /// TURBO_AVX: scalar move store (VMOVSS/VMOVSD m32/m64, xmm): the low
+    /// dword/quadword of `src` (the ModRM.reg field) stored to `mem`.
+    VexMoveScalarStore {
+        double: bool,
+        src: u8,
+        mem: MemoryOperand,
+    },
+    /// TURBO_AVX: a VEX packed-move register copy (VMOVAPS/UPS/APD/UPD/DQA/DQU
+    /// xmm/ymm, xmm/ymm): `source` copied to `destination`; at 128 bits the
+    /// destination's upper half is zeroed.
+    VexMoveReg {
+        bits: u32,
+        destination: u8,
         source: u8,
+    },
+    /// TURBO_AVX: VCVTSI2SS/VCVTSI2SD: the integer in `source` (a general
+    /// register or a 4/8-byte memory operand by `wide`) converted to
+    /// single/double (`double`) and merged into element 0 of `dst` := `src1`
+    /// (the rest from `src1`; at 128 bits the upper half is zeroed).
+    VexCvtFromInt {
+        double: bool,
+        wide: bool,
+        bits: u32,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
+    },
+    /// TURBO_AVX: VCVTSS2SI/VCVTSD2SI (rounding by MXCSR.RC) and the
+    /// VCVTTSS2SI/VCVTTSD2SI truncating forms: element 0 of `source` (an XMM
+    /// register or a 4/8-byte memory operand) converted to a 32/64-bit integer
+    /// in the general register `destination` (128-bit forms only).
+    VexCvtToInt {
+        double: bool,
+        wide: bool,
+        truncate: bool,
+        destination: u8,
+        source: Sse3Source,
+    },
+    /// TURBO_AVX: VZEROUPPER (`all` false) / VZEROALL (`all` true): bits
+    /// 255:128 of every YMM register zeroed (and, for VZEROALL, bits 127:64 too).
+    VexZeroUpper {
+        all: bool,
     },
     /// TURBO_AVX A3: a VEX-encoded logic/permute form (`VANDPS` and the like, plus
     /// SHUFPS/UNPCK*): per-lane through `logic_permute_result`; 128-bit forms zero
@@ -4994,6 +5038,10 @@ impl Instruction {
             },
             // COMISS/COMISD/UCOMISS/UCOMISD (S2-38): ZF, PF, CF from the relation, OF, SF, AF cleared.
             Operation::SseFpMisc {
+                kind: SseFpMiscKind::Comi | SseFpMiscKind::Ucomi,
+                ..
+            }
+            | Operation::VexFpMisc {
                 kind: SseFpMiscKind::Comi | SseFpMiscKind::Ucomi,
                 ..
             } => FlagEffects {
@@ -14467,6 +14515,18 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     (Some(0xf2), false) => SseFpMiscKind::Cvtsd2ss,
                     _ => return Err(unsupported(self.length)),
                 }),
+                // VUCOMISS/VUCOMISD (0F 2E) and VCOMISS/VCOMISD (0F 2F): pp selects
+                // the scalar width through the shape below.
+                0x2e | 0x2f => Some(match (prefixes.group1, prefixes.operand_override) {
+                    (None, false) | (None, true) => {
+                        if opcode_byte == 0x2f {
+                            SseFpMiscKind::Comi
+                        } else {
+                            SseFpMiscKind::Ucomi
+                        }
+                    }
+                    _ => return Err(unsupported(self.length)),
+                }),
                 _ => None,
             }
         } else {
@@ -14477,6 +14537,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
             match opcode_byte {
                 // F2/F3-prefixed 0F 10 is the scalar merge move (claimed below), not a packed move.
                 0x10 if prefixes.group1.is_some() => None,
+                // F2/F3-prefixed 0F 11 is the scalar merge/store move (claimed below).
+                0x11 if matches!(prefixes.group1, Some(0xf2 | 0xf3)) => None,
                 0x10 | 0x11 => {
                     let aligned = match (prefixes.group1, prefixes.operand_override) {
                         (None, false) | (None, true) => false,
@@ -14505,12 +14567,64 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else {
             None
         };
-        // TURBO_AVX A3: scalar move with merge (F3 0F 10/F2 0F 10 register form, L=0 only).
+        // TURBO_AVX A3: scalar move with merge (F3 0F 10/F2 0F 10, register or
+        // memory source, both widths: the 256-bit form merges into the low
+        // element and keeps the rest of `src1`).
         let move_scalar = if vex.map == 1 {
-            match (opcode_byte, prefixes.group1, vex.l) {
-                (0x10, Some(0xf3), false) => Some(false),
-                (0x10, Some(0xf2), false) => Some(true),
+            match (opcode_byte, prefixes.group1) {
+                (0x10, Some(0xf3)) => Some(false),
+                (0x10, Some(0xf2)) => Some(true),
                 _ => None,
+            }
+        } else {
+            None
+        };
+        // Scalar move store / register merge (F3/F2 0F 11): a memory r/m operand
+        // stores the low element of the ModRM.reg XMM; a register r/m operand is
+        // the merge form with the destination in r/m (claimed in construction).
+        let move_scalar_store = if vex.map == 1 {
+            match (opcode_byte, prefixes.group1) {
+                (0x11, Some(0xf3)) => Some(false),
+                (0x11, Some(0xf2)) => Some(true),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // VCVTSI2SS/SD (F3/F2 0F 2A): three-operand scalar convert from an
+        // integer register/memory operand (`wide` = VEX.W selects r/m64).
+        let cvt_from_int = if vex.map == 1 && opcode_byte == 0x2a {
+            match prefixes.group1 {
+                Some(0xf3) => Some(false),
+                Some(0xf2) => Some(true),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // VCVTSS2SI/VCVTSD2SI (F3/F2 0F 2D, MXCSR rounding) and the truncating
+        // VCVTTSS2SI/VCVTTSD2SI (F3/F2 0F 2C): 128-bit forms only.
+        let cvt_to_int = if vex.map == 1 && matches!(opcode_byte, 0x2c | 0x2d) && !vex.l {
+            match prefixes.group1 {
+                Some(0xf3) => Some(false),
+                Some(0xf2) => Some(true),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // VLDMXCSR/VSTMXCSR (VEX.128.0F AE /2, /3, pp=00): decoded to the legacy
+        // MXCSR operations below.
+        let mxcsr_vex = vex.map == 1
+            && opcode_byte == 0xae
+            && prefixes.group1.is_none()
+            && !prefixes.operand_override
+            && !vex.l;
+        // VZEROUPPER (VEX.128.0F 77) / VZEROALL (VEX.256.0F 77): no ModRM byte.
+        let zero_upper = if vex.map == 1 && opcode_byte == 0x77 {
+            match (prefixes.group1, prefixes.operand_override) {
+                (None, false) => Some(vex.l),
+                _ => return Err(unsupported(self.length)),
             }
         } else {
             None
@@ -14544,15 +14658,28 @@ impl<M: GuestMemory> Fetch<'_, M> {
             let pfx = match (prefixes.operand_override, prefixes.group1) {
                 (true, None) => Some(Sse2Prefix::P66),
                 (false, None) => Some(Sse2Prefix::None),
-                // VPSHUFLW/VPSHUFHW (F2/F3 0F 70): the only F2/F3 forms in this
-                // table (other F2/F3 kinds stay refused as before).
-                (false, Some(0xf3)) if opcode_byte == 0x70 => Some(Sse2Prefix::F3),
+                // VPSHUFLW/VPSHUFHW (F2/F3 0F 70) and VMOVQ xmm, r/m64 (F3 0F 7E):
+                // the only F2/F3 forms in this table (other F2/F3 kinds stay
+                // refused as before).
+                (false, Some(0xf3)) if opcode_byte == 0x70 || opcode_byte == 0x7e => {
+                    Some(Sse2Prefix::F3)
+                }
                 (false, Some(0xf2)) if opcode_byte == 0x70 => Some(Sse2Prefix::F2),
                 _ => None,
             };
             if vex.map == 1 { pfx } else { None }.and_then(|pfx| {
-                crate::sse2_int::Sse2IntKind::decode(pfx, opcode_byte, true, vex.w)
-                    .filter(|k| sse2_vex_lane_local(*k))
+                crate::sse2_int::Sse2IntKind::decode(pfx, opcode_byte, true, vex.w).filter(|k| {
+                    sse2_vex_lane_local(*k)
+                        || (!vex.l
+                            && matches!(
+                                *k,
+                                crate::sse2_int::Sse2IntKind::MovdLoad
+                                    | crate::sse2_int::Sse2IntKind::MovqFromGeneral
+                                    | crate::sse2_int::Sse2IntKind::MovdStore
+                                    | crate::sse2_int::Sse2IntKind::MovqToGeneral
+                                    | crate::sse2_int::Sse2IntKind::MovqLoad
+                            ))
+                })
             })
         };
         // TURBO_AVX A4b: cross-lane forms, routings assembler-verified (clang x86_64):
@@ -14604,7 +14731,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && cross.is_none()
         {
             // group1 (F2/F3) is only lawful via the arith/misc/scalar tables above.
-            if arith.is_none() && misc.is_none() && move_scalar.is_none() {
+            if arith.is_none()
+                && misc.is_none()
+                && move_scalar.is_none()
+                && move_scalar_store.is_none()
+                && cvt_from_int.is_none()
+                && cvt_to_int.is_none()
+            {
                 return Err(unsupported(self.length));
             }
         }
@@ -14642,6 +14775,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 SseFpMiscKind::Cvtpd2ps => SseFpShape::Packed64,
                 SseFpMiscKind::Cvtss2sd => SseFpShape::Scalar32,
                 SseFpMiscKind::Cvtsd2ss => SseFpShape::Scalar64,
+                SseFpMiscKind::Comi | SseFpMiscKind::Ucomi => {
+                    if prefixes.operand_override {
+                        SseFpShape::Scalar64
+                    } else {
+                        SseFpShape::Scalar32
+                    }
+                }
                 _ => return Err(unsupported(self.length)),
             };
             if !shape.is_packed() && bits == 256 {
@@ -14664,30 +14804,44 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
         } else if sse2_kind.is_some() || shift_group {
             SseFpShape::Packed64
-        } else if move_scalar.is_some() {
-            if move_scalar.unwrap() {
+        } else if move_scalar.is_some() || move_scalar_store.is_some() {
+            if move_scalar.or(move_scalar_store).unwrap() {
                 SseFpShape::Scalar64
             } else {
                 SseFpShape::Scalar32
             }
+        } else if cvt_from_int.is_some() || cvt_to_int.is_some() {
+            if cvt_from_int.or(cvt_to_int).unwrap() {
+                SseFpShape::Scalar64
+            } else {
+                SseFpShape::Scalar32
+            }
+        } else if zero_upper.is_some() || mxcsr_vex {
+            SseFpShape::Packed64
         } else {
             return Err(unsupported(self.length));
         };
-        let modrm = self.byte()?;
         let rex = prefixes.rex.unwrap_or(0);
-        let source = if modrm >> 6 == 3 {
-            Sse3Source::Register((modrm & 7) | ((rex & 1) << 3))
-        } else {
-            Sse3Source::Memory(
-                self.rm_operand(modrm, prefixes, OperandSize::Qword)
-                    .and_then(|op| match op {
-                        Operand::Memory(memory) => Ok(memory),
-                        _ => Err(unsupported(self.length)),
-                    })?,
-            )
-        };
-        let destination = ((modrm >> 3) & 7) | ((rex & 4) << 1);
         let src1 = vex.src1;
+        // VZEROUPPER/VZEROALL have no ModRM byte.
+        let (modrm, source, destination) = if zero_upper.is_some() {
+            (0, Sse3Source::Register(0), 0)
+        } else {
+            let modrm = self.byte()?;
+            let source = if modrm >> 6 == 3 {
+                Sse3Source::Register((modrm & 7) | ((rex & 1) << 3))
+            } else {
+                Sse3Source::Memory(
+                    self.rm_operand(modrm, prefixes, OperandSize::Qword)
+                        .and_then(|op| match op {
+                            Operand::Memory(memory) => Ok(memory),
+                            _ => Err(unsupported(self.length)),
+                        })?,
+                )
+            };
+            let destination = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+            (modrm, source, destination)
+        };
         let operation = if shift_group {
             use VexShiftImmKind as SK;
             let digit = (modrm >> 3) & 7;
@@ -14729,26 +14883,96 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 return Err(unsupported(self.length));
             }
             // Loads take the register field as destination; stores invert it.
-            Operation::VexMove128 {
-                bits,
-                store,
-                aligned,
-                xmm: destination,
-                mem: match source {
-                    Sse3Source::Memory(memory) => memory,
-                    Sse3Source::Register(_) => return Err(unsupported(self.length)),
+            // A register r/m operand is the register-copy form.
+            match source {
+                Sse3Source::Memory(memory) => Operation::VexMove128 {
+                    bits,
+                    store,
+                    aligned,
+                    xmm: destination,
+                    mem: memory,
+                },
+                Sse3Source::Register(rm) => Operation::VexMoveReg {
+                    bits,
+                    destination: if store { rm } else { destination },
+                    source: if store { destination } else { rm },
                 },
             }
         } else if let Some(double) = move_scalar {
-            let source_reg = match source {
-                Sse3Source::Register(r) => r,
-                Sse3Source::Memory(_) => return Err(unsupported(self.length)),
-            };
+            // L is ignored for scalar moves. Memory loads reserve vvvv;
+            // register forms use it as the merge source.
+            if matches!(source, Sse3Source::Memory(_)) && src1 != 0 {
+                return Err(unsupported(self.length));
+            }
             Operation::VexMoveScalar {
                 double,
+                bits: 128,
                 destination,
                 src1,
-                source: source_reg,
+                source,
+            }
+        } else if let Some(double) = move_scalar_store {
+            match source {
+                // Register r/m: the merge form with the destination in r/m and
+                // the source element in ModRM.reg.
+                Sse3Source::Register(dst) => Operation::VexMoveScalar {
+                    double,
+                    bits: 128,
+                    destination: dst,
+                    src1,
+                    source: Sse3Source::Register(destination),
+                },
+                // Memory r/m: the store form; VEX.vvvv is reserved and the
+                // 256-bit encoding does not exist.
+                Sse3Source::Memory(mem) => {
+                    if src1 != 0 {
+                        return Err(unsupported(self.length));
+                    }
+                    Operation::VexMoveScalarStore {
+                        double,
+                        src: destination,
+                        mem,
+                    }
+                }
+            }
+        } else if let Some(double) = cvt_from_int {
+            Operation::VexCvtFromInt {
+                double,
+                wide: vex.w,
+                bits: 128,
+                destination,
+                src1,
+                source,
+            }
+        } else if let Some(double) = cvt_to_int {
+            if src1 != 0 {
+                return Err(unsupported(self.length));
+            }
+            Operation::VexCvtToInt {
+                double,
+                wide: vex.w,
+                truncate: opcode_byte == 0x2c,
+                destination,
+                source,
+            }
+        } else if let Some(all) = zero_upper {
+            if src1 != 0 {
+                return Err(unsupported(self.length));
+            }
+            Operation::VexZeroUpper { all }
+        } else if mxcsr_vex {
+            if src1 != 0 {
+                return Err(unsupported(self.length));
+            }
+            let Sse3Source::Memory(mut mem) = source else {
+                return Err(unsupported(self.length));
+            };
+            // The MXCSR operand is m32; the VEX source stamp above is Qword.
+            mem.size = OperandSize::Dword;
+            match (modrm >> 3) & 7 {
+                2 => Operation::LdmxcsrMemory { source: mem },
+                3 => Operation::Stmxcsr(mem),
+                _ => return Err(unsupported(self.length)),
             }
         } else if let Some(kind) = sse2_kind {
             let immediate = if matches!(
@@ -14761,11 +14985,18 @@ impl<M: GuestMemory> Fetch<'_, M> {
             } else {
                 0
             };
+            // The MOVD/MOVQ transfer forms have no VEX.vvvv operand either: the
+            // reserved field must be all ones (src1 == 0 here), else #UD.
             if matches!(
                 kind,
                 crate::sse2_int::Sse2IntKind::Pshufd
                     | crate::sse2_int::Sse2IntKind::Pshufhw
                     | crate::sse2_int::Sse2IntKind::Pshuflw
+                    | crate::sse2_int::Sse2IntKind::MovdLoad
+                    | crate::sse2_int::Sse2IntKind::MovqFromGeneral
+                    | crate::sse2_int::Sse2IntKind::MovdStore
+                    | crate::sse2_int::Sse2IntKind::MovqToGeneral
+                    | crate::sse2_int::Sse2IntKind::MovqLoad
             ) && src1 != 0
             {
                 return Err(unsupported(self.length));
@@ -14867,6 +15098,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | SseFpMiscKind::Cvttps2dq
                     | SseFpMiscKind::Cvtps2pd
                     | SseFpMiscKind::Cvtpd2ps
+                    | SseFpMiscKind::Comi
+                    | SseFpMiscKind::Ucomi
             ) && src1 != 0
             {
                 return Err(unsupported(self.length));
@@ -17830,15 +18063,18 @@ impl Operation {
             | Self::VexLogicPermute { source, .. }
             | Self::VexSse2Int { source, .. }
             | Self::VexCross { source, .. }
-            | Self::VexShiftImm { source, .. } => {
+            | Self::VexShiftImm { source, .. }
+            | Self::VexMoveScalar { source, .. }
+            | Self::VexCvtFromInt { source, .. }
+            | Self::VexCvtToInt { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
                     visit(memory);
                 }
             }
-            Self::VexMove128 { mem, .. } => visit(mem),
+            Self::VexMove128 { mem, .. } | Self::VexMoveScalarStore { mem, .. } => visit(mem),
+            Self::VexMoveReg { .. } | Self::VexZeroUpper { .. } => {}
             Self::Xsave { area, .. } | Self::Xrstor { area, .. } => visit(area),
             Self::Xgetbv | Self::Xsetbv => {}
-            Self::VexMoveScalar { .. } => {}
             Self::SseFpArith { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
                     visit(memory);
@@ -19312,6 +19548,19 @@ mod tests {
         ] {
             let mut memory = Memory::new(bytes);
             assert!(memory.decode().is_err(), "{bytes:02x?}");
+        }
+        for (bytes, load) in [
+            (&[0xc4, 0xe1, 0xf8, 0xae, 0x13][..], true),
+            (&[0xc4, 0xe1, 0xf8, 0xae, 0x1b][..], false),
+        ] {
+            let mut memory = Memory::new(bytes);
+            let instruction = memory.decode().unwrap();
+            assert_eq!(instruction.vex.unwrap().w, true, "{bytes:02x?}");
+            assert_eq!(
+                matches!(instruction.operation, Operation::LdmxcsrMemory { .. }),
+                load,
+                "{bytes:02x?}"
+            );
         }
     }
 
@@ -23162,6 +23411,101 @@ mod tests {
     }
 
     #[test]
+    fn vex_movd_movq_transfers_decode_and_reject_their_corners() {
+        use crate::sse2_int::Sse2IntKind as K;
+        let valid: Vec<(&[u8], K, u8, u8)> = vec![
+            // VMOVQ rax, xmm1 (66 0F.W1 7E)
+            (&[0xc4, 0xe1, 0xf9, 0x7e, 0xc8], K::MovqToGeneral, 1, 0),
+            // VMOVD eax, xmm2 (66 0F.W0 7E)
+            (&[0xc4, 0xe1, 0x79, 0x7e, 0xd0], K::MovdStore, 2, 0),
+            // VMOVD xmm0, ecx (66 0F.W0 6E)
+            (&[0xc4, 0xe1, 0x79, 0x6e, 0xc1], K::MovdLoad, 0, 1),
+            // VMOVQ xmm0, rcx (66 0F.W1 6E)
+            (&[0xc4, 0xe1, 0xf9, 0x6e, 0xc1], K::MovqFromGeneral, 0, 1),
+            // VMOVQ xmm1, xmm0 (F3 0F.W1 7E)
+            (&[0xc4, 0xe1, 0xfa, 0x7e, 0xc8], K::MovqLoad, 1, 0),
+            // VMOVQ xmm1, xmm0 (F3 0F.W0 7E: W is ignored for this form)
+            (&[0xc4, 0xe1, 0x7a, 0x7e, 0xc8], K::MovqLoad, 1, 0),
+        ];
+        for (bytes, kind, destination, source) in valid {
+            let mut memory = Memory::new(bytes);
+            assert_eq!(
+                memory.decode().unwrap().operation,
+                Operation::VexSse2Int {
+                    kind,
+                    bits: 128,
+                    destination,
+                    src1: 0,
+                    source: Sse3Source::Register(source),
+                    immediate: 0,
+                },
+                "{bytes:02x?}"
+            );
+        }
+        // Scalar moves are 128-bit operations; VEX.L is ignored.
+        let mut memory = Memory::new(&[0xc5, 0xff, 0x10, 0x03]);
+        assert!(matches!(
+            memory.decode().unwrap().operation,
+            Operation::VexMoveScalar {
+                double: true,
+                bits: 128,
+                destination: 0,
+                src1: 0,
+                source: Sse3Source::Memory(_),
+            }
+        ));
+        let mut memory = Memory::new(&[0xc5, 0xff, 0x10, 0xca]);
+        assert_eq!(
+            memory.decode().unwrap().operation,
+            Operation::VexMoveScalar {
+                double: true,
+                bits: 128,
+                destination: 1,
+                src1: 0,
+                source: Sse3Source::Register(2),
+            }
+        );
+        let mut memory = Memory::new(&[0xc5, 0xff, 0x11, 0xca]);
+        assert_eq!(
+            memory.decode().unwrap().operation,
+            Operation::VexMoveScalar {
+                double: true,
+                bits: 128,
+                destination: 2,
+                src1: 0,
+                source: Sse3Source::Register(1),
+            }
+        );
+        let mut memory = Memory::new(&[0xc5, 0xff, 0x2a, 0xc1]);
+        assert!(matches!(
+            memory.decode().unwrap().operation,
+            Operation::VexCvtFromInt { bits: 128, .. }
+        ));
+        let mut memory = Memory::new(&[0xc4, 0xe1, 0x7b, 0x11, 0x03]);
+        assert!(matches!(
+            memory.decode().unwrap().operation,
+            Operation::VexMoveScalarStore {
+                double: true,
+                src: 0,
+                mem: _,
+            }
+        ));
+        for bytes in [
+            &[0xc4, 0xe1, 0xfd, 0x7e, 0xc8][..], // L=1: no 256-bit form exists
+            &[0xc4, 0xe1, 0xf1, 0x7e, 0xc8][..], // VEX.vvvv != 1111 (reserved)
+            &[0xc4, 0xe1, 0xfb, 0x7e, 0xc8][..], // pp=F2: no such form
+            &[0xc4, 0xe1, 0xf8, 0x7e, 0xc8][..], // pp=none: no such form
+            &[0xc4, 0xe1, 0x7b, 0x6e, 0xc1][..], // F2 0F 6E: no such form
+        ] {
+            let mut memory = Memory::new(bytes);
+            assert!(
+                matches!(memory.decode(), Err(DecodeError::Unsupported { .. })),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    #[test]
     fn sqrtss_register_decodes_all_xmm_pairs_and_rejects_other_encodings() {
         for destination in 0..16u8 {
             for source in 0..16u8 {
@@ -25912,11 +26256,7 @@ mod tests {
                 matches!(memory.decode(), Err(DecodeError::Unsupported { .. })),
                 "{bytes:02x?}"
             );
-            for bytes in [
-                vec![0xc5, 0xf8, opcode, 0xc1],
-                vec![0xc4, 0xe1, 0x78, opcode, 0xc1],
-                vec![0x62, 0xf1, 0x7c, 0x08, opcode, 0xc1],
-            ] {
+            for bytes in [vec![0x62, 0xf1, 0x7c, 0x08, opcode, 0xc1]] {
                 let mut memory = Memory::new(&bytes);
                 assert!(
                     matches!(memory.decode(), Err(DecodeError::Unsupported { .. })),
@@ -39971,7 +40311,6 @@ mod tests {
             &[0xf2, 0x4d, 0x0f, 0x2d, 0x00],
             &[0xf2, 0x44, 0x0f, 0x2d, 0x00],
             &[0xf2, 0x45, 0x0f, 0x2d, 0x00],
-            &[0xc5, 0xfb, 0x2d, 0xc0],
             &[0x62, 0xf1, 0xff, 0x08, 0x2d, 0xc0],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -40133,7 +40472,6 @@ mod tests {
             &[0xf2, 0x48, 0x0f, 0x2d, 0x08],
             &[0xf2, 0x48, 0x0f, 0x2d, 0x40, 0x00],
             &[0xf2, 0x48, 0x0f, 0x2d, 0x04, 0x00],
-            &[0xc4, 0xe1, 0xfb, 0x2d, 0xc0],
             &[0x62, 0xf1, 0xff, 0x08, 0x2d, 0xc0],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -40482,7 +40820,6 @@ mod tests {
             &[0xf2, 0x42, 0x0f, 0x2c, 0xc0],
             &[0xf2, 0xf2, 0x0f, 0x2c, 0xc0],
             &[0x48, 0xf2, 0x0f, 0x2c, 0xc0],
-            &[0xc5, 0xfb, 0x2c, 0xc0],
             &[0x62, 0xf1, 0xff, 0x08, 0x2c, 0xc0],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");

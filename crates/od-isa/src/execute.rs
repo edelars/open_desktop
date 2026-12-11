@@ -40089,6 +40089,22 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             context.privilege,
             PrivilegeLevel::Ring0 | PrivilegeLevel::Ring3
         );
+    // VEX MXCSR load/store reuse legacy Operation variants, so the normal VEX
+    // executor gates never see them. Preserve VEX state gating at this shared
+    // dispatch boundary.
+    if instruction.vex.is_some()
+        && matches!(
+            instruction.operation,
+            Operation::LdmxcsrMemory { .. } | Operation::Stmxcsr(_)
+        )
+    {
+        if let Some(outcome) = vex_osxsave_gate(state) {
+            return Ok(outcome);
+        }
+        if let Some(outcome) = vex_xcr0_gate(state, 128) {
+            return Ok(outcome);
+        }
+    }
     let general_fp_closed = |operation: Operation| match operation {
         Operation::SseFpArith {
             kind: SseFpArithKind::Sqrt | SseFpArithKind::Min | SseFpArithKind::Max,
@@ -40329,6 +40345,11 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexFpMisc { .. }
                                 | Operation::VexMove128 { .. }
                                 | Operation::VexMoveScalar { .. }
+                                | Operation::VexMoveScalarStore { .. }
+                                | Operation::VexMoveReg { .. }
+                                | Operation::VexCvtFromInt { .. }
+                                | Operation::VexCvtToInt { .. }
+                                | Operation::VexZeroUpper { .. }
                                 | Operation::VexLogicPermute { .. }
                                 | Operation::VexSse2Int { .. }
                                 | Operation::VexCross { .. }
@@ -51207,6 +51228,11 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexFpMisc { .. }
         | Operation::VexMove128 { .. }
         | Operation::VexMoveScalar { .. }
+        | Operation::VexMoveScalarStore { .. }
+        | Operation::VexMoveReg { .. }
+        | Operation::VexCvtFromInt { .. }
+        | Operation::VexCvtToInt { .. }
+        | Operation::VexZeroUpper { .. }
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexCross { .. }
@@ -51508,7 +51534,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         immediate,
     } = instruction.operation
     {
-        return step_vex_fp(
+        let outcome = step_vex_fp(
             state,
             memory,
             context,
@@ -51522,12 +51548,22 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             ),
             instruction.opcode.byte,
             next_rip,
-        );
+        )?;
+        if matches!(outcome, StepOutcome::Advanced) {
+            *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
+        }
+        return Ok(outcome);
     }
     // TURBO_AVX A3: VEX moves and logic/permute forms.
     if matches!(
         instruction.operation,
-        Operation::VexMove128 { .. } | Operation::VexMoveScalar { .. }
+        Operation::VexMove128 { .. }
+            | Operation::VexMoveScalar { .. }
+            | Operation::VexMoveScalarStore { .. }
+            | Operation::VexMoveReg { .. }
+            | Operation::VexCvtFromInt { .. }
+            | Operation::VexCvtToInt { .. }
+            | Operation::VexZeroUpper { .. }
     ) {
         return step_vex_move(state, memory, context, instruction.operation, next_rip);
     }
@@ -65998,6 +66034,11 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexFpMisc { .. }
         | Operation::VexMove128 { .. }
         | Operation::VexMoveScalar { .. }
+        | Operation::VexMoveScalarStore { .. }
+        | Operation::VexMoveReg { .. }
+        | Operation::VexCvtFromInt { .. }
+        | Operation::VexCvtToInt { .. }
+        | Operation::VexZeroUpper { .. }
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexCross { .. }
@@ -73113,6 +73154,42 @@ fn step_vex_fp(
     if matches!(form, FpForm::Misc(SseFpMiscKind::Cmp, immediate) if immediate > 7) {
         return Ok(StepOutcome::Unsupported { opcode });
     }
+    // VCOMISS/VCOMISD/VUCOMISS/VUCOMISD write EFLAGS from the low-element
+    // relation (the legacy step's early path in `step_sse_fp_arith`): no
+    // destination register is written.
+    if let FpForm::Misc(kind @ (SseFpMiscKind::Comi | SseFpMiscKind::Ucomi), _) = form {
+        let raw = match source {
+            Sse3Source::Register(index) => {
+                state.sse.as_ref().expect("checked above").xmm[usize::from(index)]
+            }
+            Sse3Source::Memory(operand) => {
+                let access = kind.source_access(shape);
+                match read_sse_fp_memory(state, memory, context, operand, access, next_rip) {
+                    Ok(raw) => raw,
+                    Err(done) => return done,
+                }
+            }
+        };
+        let first = state.sse.as_ref().expect("checked above").xmm[usize::from(destination)];
+        let outcome = sse_fp::compare_flags(
+            kind == SseFpMiscKind::Comi,
+            shape.is_double(),
+            first,
+            raw,
+            mxcsr,
+        );
+        if outcome.fault {
+            let Some(cr4) = state.cr4 else {
+                return Ok(StepOutcome::Unsupported { opcode });
+            };
+            state.sse.as_mut().expect("checked above").mxcsr = mxcsr | outcome.flags;
+            return fault(if cr4 & CR4_OSXMMEXCPT != 0 { 19 } else { 6 });
+        }
+        state.sse.as_mut().expect("checked above").mxcsr = mxcsr | outcome.flags;
+        state.rflags = state.rflags & !sse_fp::EFLAGS_COMPARE_MASK | outcome.eflags;
+        state.rip = next_rip;
+        return Ok(StepOutcome::Advanced);
+    }
     let wide = bits == 256;
     // Load the second operand per lane. Register: lane slices of the source register.
     // Memory: read_sse_fp_memory with the lane access (packed: 16B aligned per lane
@@ -73517,22 +73594,231 @@ fn step_vex_move(
     match operation {
         Op::VexMoveScalar {
             double,
+            bits,
             destination,
             src1,
             source,
         } => {
-            let mut merged = {
-                let sse = state.sse.as_ref().expect("VEX move state was prevalidated");
-                let mut m = sse.xmm[usize::from(src1)];
-                let n = if double { 8 } else { 4 };
-                m[..n].copy_from_slice(&sse.xmm[usize::from(source)][..n]);
-                m
-            };
+            let n = if double { 8 } else { 4 };
+            // Element 0 staged first: a memory fault leaves the destination
+            // untouched, and the merge below reads `src1` after the read.
+            let mut elem = [0u8; 16];
+            match source {
+                Sse3Source::Register(index) => {
+                    let sse = state.sse.as_ref().expect("VEX move state was prevalidated");
+                    elem[..n].copy_from_slice(&sse.xmm[usize::from(index)][..n]);
+                }
+                Sse3Source::Memory(mem) => {
+                    let address = match mem.linear_address_48(state, next_rip) {
+                        Ok(a) => a,
+                        Err(fault) => return Ok(StepOutcome::Fault(fault)),
+                    };
+                    if let Err(error) = mem.access_range_address_48(state, next_rip, n) {
+                        return report_memory_error(error);
+                    }
+                    if let Some(fault) = alignment_check_fault(state, context, address, n as u8) {
+                        return Ok(StepOutcome::Fault(fault));
+                    }
+                    if let Err(error) = memory.read(address, context, &mut elem[..n]) {
+                        return report_memory_error(error);
+                    }
+                }
+            }
             let sse = state.sse.as_mut().expect("checked above");
             let d = usize::from(destination);
+            let mut merged = match source {
+                // The memory form zeros bits above the scalar element. Only
+                // the register form merges the rest of the low XMM lane.
+                Sse3Source::Memory(_) => [0; 16],
+                Sse3Source::Register(_) => sse.xmm[usize::from(src1)],
+            };
+            merged[..n].copy_from_slice(&elem[..n]);
             sse.xmm[d] = merged;
-            let _ = &mut merged;
-            sse.ymm_hi[d] = [0; 16];
+            if bits == 256 {
+                let hi = sse.ymm_hi[usize::from(src1)];
+                sse.ymm_hi[d] = hi;
+            } else {
+                sse.ymm_hi[d] = [0; 16];
+            }
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        Op::VexMoveScalarStore { double, src, mem } => {
+            let n = if double { 8 } else { 4 };
+            let address = match mem.linear_address_48(state, next_rip) {
+                Ok(a) => a,
+                Err(fault) => return Ok(StepOutcome::Fault(fault)),
+            };
+            if let Err(error) = mem.access_range_address_48(state, next_rip, n) {
+                return report_memory_error(error);
+            }
+            if let Some(fault) = alignment_check_fault(state, context, address, n as u8) {
+                return Ok(StepOutcome::Fault(fault));
+            }
+            let sse = state.sse.as_ref().expect("checked above");
+            let mut bytes = [0u8; 8];
+            bytes[..n].copy_from_slice(&sse.xmm[usize::from(src)][..n]);
+            if let Err(error) = memory.write(address, context, &bytes[..n]) {
+                return report_memory_error(error);
+            }
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        Op::VexMoveReg {
+            bits,
+            destination,
+            source,
+        } => {
+            let sse = state.sse.as_mut().expect("checked above");
+            let lo = sse.xmm[usize::from(source)];
+            let hi = sse.ymm_hi[usize::from(source)];
+            let d = usize::from(destination);
+            sse.xmm[d] = lo;
+            sse.ymm_hi[d] = if bits == 256 { hi } else { [0; 16] };
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        Op::VexCvtFromInt {
+            double,
+            wide,
+            bits,
+            destination,
+            src1,
+            source,
+        } => {
+            let mxcsr = state
+                .sse
+                .as_ref()
+                .expect("VEX move state was prevalidated")
+                .mxcsr;
+            if mxcsr & sse_fp::MXCSR_RESERVED != 0 {
+                return Ok(StepOutcome::Unsupported { opcode: 0x2a });
+            }
+            let size = if wide { 8 } else { 4 };
+            let value = match source {
+                Sse3Source::Register(index) => {
+                    let raw = state.gpr[index as usize];
+                    if wide {
+                        raw as i64
+                    } else {
+                        i64::from(raw as u32 as i32)
+                    }
+                }
+                Sse3Source::Memory(operand) => {
+                    let bytes = match read_sse_fp_memory(
+                        state,
+                        memory,
+                        context,
+                        operand,
+                        (size, false),
+                        next_rip,
+                    ) {
+                        Ok(bytes) => bytes,
+                        Err(done) => return done,
+                    };
+                    if wide {
+                        i64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"))
+                    } else {
+                        i64::from(i32::from_le_bytes(
+                            bytes[..4].try_into().expect("four bytes"),
+                        ))
+                    }
+                }
+            };
+            let first = state.sse.as_ref().expect("checked above").xmm[usize::from(src1)];
+            let outcome = sse_fp::int_to_float(double, first, value, mxcsr);
+            if outcome.fault {
+                let Some(cr4) = state.cr4 else {
+                    return Ok(StepOutcome::Unsupported { opcode: 0x2a });
+                };
+                state.sse.as_mut().expect("checked above").mxcsr = mxcsr | outcome.flags;
+                return Ok(StepOutcome::Fault(ArchitecturalFault {
+                    vector: if cr4 & (1 << 10) != 0 { 19 } else { 6 },
+                    error_code: None,
+                    linear_address: None,
+                }));
+            }
+            let sse = state.sse.as_mut().expect("checked above");
+            sse.mxcsr = mxcsr | outcome.flags;
+            let d = usize::from(destination);
+            sse.xmm[d] = outcome.result;
+            if bits == 256 {
+                let hi = sse.ymm_hi[usize::from(src1)];
+                sse.ymm_hi[d] = hi;
+            } else {
+                sse.ymm_hi[d] = [0; 16];
+            }
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        Op::VexCvtToInt {
+            double,
+            wide,
+            truncate,
+            destination,
+            source,
+        } => {
+            let mxcsr = state
+                .sse
+                .as_ref()
+                .expect("VEX move state was prevalidated")
+                .mxcsr;
+            let opcode = if truncate { 0x2c } else { 0x2d };
+            if mxcsr & sse_fp::MXCSR_RESERVED != 0 {
+                return Ok(StepOutcome::Unsupported { opcode });
+            }
+            let raw = match source {
+                Sse3Source::Register(index) => {
+                    state.sse.as_ref().expect("checked above").xmm[usize::from(index)]
+                }
+                Sse3Source::Memory(operand) => {
+                    match read_sse_fp_memory(
+                        state,
+                        memory,
+                        context,
+                        operand,
+                        (if double { 8 } else { 4 }, false),
+                        next_rip,
+                    ) {
+                        Ok(bytes) => bytes,
+                        Err(done) => return done,
+                    }
+                }
+            };
+            let outcome = sse_fp::float_to_int((double, wide, truncate), raw, mxcsr);
+            if outcome.fault {
+                let Some(cr4) = state.cr4 else {
+                    return Ok(StepOutcome::Unsupported { opcode });
+                };
+                state.sse.as_mut().expect("checked above").mxcsr = mxcsr | outcome.flags;
+                return Ok(StepOutcome::Fault(ArchitecturalFault {
+                    vector: if cr4 & (1 << 10) != 0 { 19 } else { 6 },
+                    error_code: None,
+                    linear_address: None,
+                }));
+            }
+            let sse = state.sse.as_mut().expect("checked above");
+            sse.mxcsr = mxcsr | outcome.flags;
+            let view = RegisterView::low(
+                Register::from_encoding(destination).expect("a REX-extended register number"),
+                if wide {
+                    OperandSize::Qword
+                } else {
+                    OperandSize::Dword
+                },
+            );
+            state.write(view, outcome.value);
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        Op::VexZeroUpper { all } => {
+            let sse = state.sse.as_mut().expect("checked above");
+            for i in 0..16 {
+                sse.ymm_hi[i] = [0; 16];
+                if all {
+                    sse.xmm[i] = [0; 16];
+                }
+            }
             state.rip = next_rip;
             Ok(StepOutcome::Advanced)
         }
@@ -73593,7 +73879,7 @@ fn step_vex_move(
             state.rip = next_rip;
             Ok(StepOutcome::Advanced)
         }
-        _ => unreachable!("step_vex_move takes VexMove128/VexMoveScalar"),
+        _ => unreachable!("step_vex_move takes the VexMove* operations"),
     }
 }
 
@@ -73623,6 +73909,115 @@ fn step_vex_sse2_int(
     }
     if let Some(outcome) = sse2_gate_fault(state) {
         return Ok(outcome);
+    }
+    // VMOVD/VMOVQ transfers (66/F3 0F 6E/7E, 128-bit only, decoder-enforced): one
+    // side is a general register or a 4/8-byte memory operand, the other the low
+    // dword/quadword of an XMM register (the ModRM.reg field, `destination` here),
+    // so they commit directly instead of through the lane machinery below. The
+    // memory checks mirror the legacy forms in `step_sse2_int` (canonical, range,
+    // then the CPL3 alignment check; no 16-byte alignment rule for these widths).
+    {
+        use crate::sse2_int::Sse2IntKind as K;
+        if matches!(
+            kind,
+            K::MovdLoad | K::MovqFromGeneral | K::MovdStore | K::MovqToGeneral | K::MovqLoad
+        ) {
+            let length = kind.memory_bytes();
+            let mut address = 0;
+            if let Sse3Source::Memory(memory_operand) = source {
+                address = match memory_operand.linear_address_48(state, next_rip) {
+                    Ok(address) => address,
+                    Err(fault) => return Ok(StepOutcome::Fault(fault)),
+                };
+                if let Err(error) = memory_operand.access_range_address_48(state, next_rip, length)
+                {
+                    return report_memory_error(error);
+                }
+                if let Some(fault) = alignment_check_fault(
+                    state,
+                    context,
+                    address,
+                    sse_alignment_requirement(length),
+                ) {
+                    return Ok(StepOutcome::Fault(fault));
+                }
+            }
+            let general = |encoding: u8| {
+                Register::from_encoding(encoding).expect("a REX-extended register number") as usize
+            };
+            match kind {
+                K::MovdLoad | K::MovqFromGeneral => {
+                    let mask = if length == 4 {
+                        u64::from(u32::MAX)
+                    } else {
+                        u64::MAX
+                    };
+                    let value = match source {
+                        Sse3Source::Register(index) => state.gpr[general(index)] & mask,
+                        Sse3Source::Memory(_) => {
+                            let mut bytes = [0u8; 8];
+                            if let Err(error) = memory.read(address, context, &mut bytes[..length])
+                            {
+                                return report_memory_error(error);
+                            }
+                            u64::from_le_bytes(bytes) & mask
+                        }
+                    };
+                    let sse = state.sse.as_mut().expect("VEX int state was prevalidated");
+                    let mut result = [0u8; 16];
+                    result[..length].copy_from_slice(&value.to_le_bytes()[..length]);
+                    sse.xmm[usize::from(destination)] = result;
+                    sse.ymm_hi[usize::from(destination)] = [0; 16];
+                }
+                K::MovqLoad => {
+                    let low = match source {
+                        Sse3Source::Register(index) => {
+                            let sse = state.sse.as_ref().expect("VEX int state was prevalidated");
+                            u64::from_le_bytes(sse.xmm[usize::from(index)][..8].try_into().unwrap())
+                        }
+                        Sse3Source::Memory(_) => {
+                            let mut bytes = [0u8; 8];
+                            if let Err(error) = memory.read(address, context, &mut bytes) {
+                                return report_memory_error(error);
+                            }
+                            u64::from_le_bytes(bytes)
+                        }
+                    };
+                    let sse = state.sse.as_mut().expect("VEX int state was prevalidated");
+                    sse.xmm[usize::from(destination)] = [0; 16];
+                    sse.xmm[usize::from(destination)][..8].copy_from_slice(&low.to_le_bytes());
+                    sse.ymm_hi[usize::from(destination)] = [0; 16];
+                }
+                K::MovdStore | K::MovqToGeneral => {
+                    let mut bytes = [0u8; 8];
+                    bytes.copy_from_slice(
+                        &state
+                            .sse
+                            .as_ref()
+                            .expect("VEX int state was prevalidated")
+                            .xmm[usize::from(destination)][..8],
+                    );
+                    match source {
+                        Sse3Source::Register(index) => {
+                            // MOVD writes the zero-extended low dword, MOVQ the whole register.
+                            state.gpr[general(index)] = if length == 4 {
+                                u64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap()))
+                            } else {
+                                u64::from_le_bytes(bytes)
+                            };
+                        }
+                        Sse3Source::Memory(_) => {
+                            if let Err(error) = memory.write(address, context, &bytes[..length]) {
+                                return report_memory_error(error);
+                            }
+                        }
+                    }
+                }
+                _ => unreachable!("transfer kinds matched above"),
+            }
+            state.rip = next_rip;
+            return Ok(StepOutcome::Advanced);
+        }
     }
     let wide = bits == 256;
     let lane_count = if wide { 2 } else { 1 };
@@ -76322,10 +76717,19 @@ fn step_cpl0_fp(
                 segment: None,
                 ..instruction.prefixes
             };
-            let allowed_prefixes = prefixes_without_segment == Prefixes::default()
-                || (prefixes_without_segment.group1.is_none()
+            let allowed_prefixes = if instruction.vex.is_some() {
+                // VEX.W is ignored by VLDMXCSR; VEX.R/X/B still carry valid
+                // register/address extensions and are already reflected in
+                // the decoded memory operand.
+                prefixes_without_segment.group1.is_none()
                     && !prefixes_without_segment.operand_override
-                    && prefixes_without_segment.rex.is_some_and(|rex| rex & 8 == 0));
+                    && !prefixes_without_segment.address_override
+            } else {
+                prefixes_without_segment == Prefixes::default()
+                    || (prefixes_without_segment.group1.is_none()
+                        && !prefixes_without_segment.operand_override
+                        && prefixes_without_segment.rex.is_some_and(|rex| rex & 8 == 0))
+            };
             if instruction.opcode.map != OpcodeMap::Escape0f
                 || instruction.opcode.byte != 0xae
                 || !allowed_prefixes

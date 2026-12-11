@@ -9387,6 +9387,56 @@ fn vex128_osxsave_gate_matches_the_general_step() {
     }
 }
 
+#[test]
+fn vex_mxcsr_load_store_obey_osxsave_gate() {
+    for code in [
+        &[0xc5, 0xf8, 0xae, 0x13][..], // vldmxcsr [rbx]
+        &[0xc5, 0xf8, 0xae, 0x1b][..], // vstmxcsr [rbx]
+    ] {
+        let program = code.to_vec();
+        let placed = program.clone();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            machine.fp_sse_declared = true;
+            machine.state.cr4 = machine.state.cr4.map(|v| v & !(1 << 18));
+            machine.state.gpr[Register::Rbx as usize] = DATA;
+            put_qword(&machine.bus, DATA, 0x3f80);
+        };
+        let out = Case::new("vex mxcsr osxsave gate", 0xa62, &prepare)
+            .program(&program)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.stats.retired, 0, "{:?}", out.report);
+        assert!(out.report.exit.contains("Fault"), "{:?}", out.report);
+    }
+}
+
+#[test]
+fn vex_mxcsr_load_store_obey_xcr0_gate() {
+    for xcr0 in [0b010, 0b100] {
+        let program = [0xc5, 0xf8, 0xae, 0x13]; // vldmxcsr [rbx]
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &program);
+            machine.sse(29);
+            machine.fp_sse_declared = true;
+            machine.state.xcr0 = Some(xcr0);
+            machine.state.gpr[Register::Rbx as usize] = DATA;
+            put_qword(&machine.bus, DATA, 0x3f80);
+        };
+        let out = Case::new("vex mxcsr xcr0 gate", 0xa63, &prepare)
+            .program(&program)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.stats.retired, 0, "xcr0={xcr0:#b}: {:?}", out.report);
+        assert!(out.report.exit.contains("Fault"), "{:?}", out.report);
+    }
+}
+
 /// TURBO_AVX (SSE2-int): the lane-local integer families in generated code,
 /// plus a directed 128-bit upper-zeroing case.
 #[test]
@@ -16771,6 +16821,240 @@ fn segmented_address32_mov_runs_in_generated_code() {
         assert_eq!(out.stats.general_steps, 0, "{:?}", out.stats);
         assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
         assert_eq!(out.stats.cpl3_retired, u64::from(user), "{:?}", out.stats);
+    }
+}
+
+/// TURBO_AVX: VMOVD/VMOVQ transfers (66/F3 0F 6E/7E, 128-bit): to/from a general
+/// register and memory, each committing in the template and matching the general
+/// step (the differential `Case` check), with the upper half of a destination XMM
+/// (and its YMM upper) cleared by the VEX forms.
+#[test]
+fn vex_movd_movq_transfers_match_the_general_step() {
+    const Q0: u64 = 0x0807_0605_0403_0201;
+    const Q1: u64 = 0x1122_3344_5566_7788;
+    let prepare_for = |program: Vec<u8>| {
+        move |machine: &mut Machine| {
+            machine.code(CODE, &program);
+            machine.sse(29);
+            machine.fp_sse_declared = true;
+            machine.idt();
+            machine.state.gpr[Register::Rax as usize] = 0xDEAD_BEEF_CAFE_F00D;
+            machine.state.gpr[Register::Rbx as usize] = DATA;
+            machine.state.gpr[Register::Rcx as usize] = 0xAABB_CCDD_1122_3344;
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1f80;
+            fp.sse.xmm[0][..8].copy_from_slice(&Q0.to_le_bytes());
+            fp.sse.xmm[0][8..].copy_from_slice(&0x100f_0e0d_0c0b_0a09u64.to_le_bytes());
+            fp.sse.xmm[1][..8].copy_from_slice(&Q1.to_le_bytes());
+            fp.sse.xmm[1][8..].copy_from_slice(&0x2233_4455_6677_8899u64.to_le_bytes());
+            fp.sse.xmm[2][..4].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+            for hi in &mut fp.sse.ymm_hi[..3] {
+                *hi = [0xbb; 16];
+            }
+            put_qword(&machine.bus, DATA, Q0 ^ 0xFFFF_FFFF_FFFF_FFFF);
+            put_qword(&machine.bus, DATA + 8, 0x100f_0e0d_0c0b_0a09);
+            if program.starts_with(&[0xc4, 0xe1, 0xf8, 0xae, 0x13]) {
+                put_qword(&machine.bus, DATA, 0x3f80);
+            }
+        }
+    };
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        // VMOVQ rax, xmm1 (66 0F.W1 7E /r, register dest)
+        ("vmovq rax,xmm1", vec![0xc4, 0xe1, 0xf9, 0x7e, 0xc8, 0xf4]),
+        // VMOVD eax, xmm2 (66 0F.W0 7E /r, register dest, zero-extended)
+        ("vmovd eax,xmm2", vec![0xc4, 0xe1, 0x79, 0x7e, 0xd0, 0xf4]),
+        // VMOVQ [rbx], xmm0 (66 0F.W1 7E /r, memory dest)
+        ("vmovq [rbx],xmm0", vec![0xc4, 0xe1, 0xf9, 0x7e, 0x03, 0xf4]),
+        // VMOVD [rbx], xmm0 (66 0F.W0 7E /r, memory dest)
+        ("vmovd [rbx],xmm0", vec![0xc4, 0xe1, 0x79, 0x7e, 0x03, 0xf4]),
+        // VMOVD xmm0, ecx (66 0F.W0 6E /r, register source)
+        ("vmovd xmm0,ecx", vec![0xc4, 0xe1, 0x79, 0x6e, 0xc1, 0xf4]),
+        // VMOVQ xmm0, rcx (66 0F.W1 6E /r, register source)
+        ("vmovq xmm0,rcx", vec![0xc4, 0xe1, 0xf9, 0x6e, 0xc1, 0xf4]),
+        // VMOVD xmm0, [rbx] (66 0F.W0 6E /r, memory source)
+        ("vmovd xmm0,[rbx]", vec![0xc4, 0xe1, 0x79, 0x6e, 0x03, 0xf4]),
+        // VMOVQ xmm0, [rbx] (66 0F.W1 6E /r, memory source)
+        ("vmovq xmm0,[rbx]", vec![0xc4, 0xe1, 0xf9, 0x6e, 0x03, 0xf4]),
+        // VMOVQ xmm1, xmm0 (F3 0F.W1 7E /r, register source)
+        ("vmovq xmm1,xmm0", vec![0xc4, 0xe1, 0xfa, 0x7e, 0xc8, 0xf4]),
+        // VMOVQ xmm0, [rbx] (F3 0F.W1 7E /r, memory source)
+        ("vmovq xmm0,[rbx]", vec![0xc4, 0xe1, 0xfa, 0x7e, 0x03, 0xf4]),
+        // VMOVSD ymm0, ymm0, [rbx] (VEX.256.F2 0F 10, memory source)
+        ("vmovsd xmm0,[rbx]", vec![0xc5, 0xff, 0x10, 0x03, 0xf4]),
+        // VMOVSD xmm1,xmm0,xmm2 (VEX.L ignored)
+        ("vmovsd xmm1,xmm0,xmm2", vec![0xc5, 0xff, 0x10, 0xca, 0xf4]),
+        // VMOVSS [rbx], xmm0 (VEX.F3 0F 11, memory dest)
+        (
+            "vmovss [rbx],xmm0",
+            vec![0xc4, 0xe1, 0x7a, 0x11, 0x03, 0xf4],
+        ),
+        // VMOVSD [rbx], xmm0 (VEX.F2 0F 11, memory dest)
+        (
+            "vmovsd [rbx],xmm0",
+            vec![0xc4, 0xe1, 0x7b, 0x11, 0x03, 0xf4],
+        ),
+        // VUCOMISS xmm0, xmm1 (VEX.128 0F 2E, register source)
+        ("vucomiss xmm0,xmm1", vec![0xc5, 0xf8, 0x2e, 0xc1, 0xf4]),
+        // VUCOMISD xmm0, xmm1 (VEX.128.66 0F 2F, register source)
+        ("vucomisd xmm0,xmm1", vec![0xc5, 0xf9, 0x2f, 0xc1, 0xf4]),
+        // VSTMXCSR [rbx] (VEX.128 0F AE /3, memory dest; general step: the
+        // template MXCSR form refuses VEX prefixes)
+        ("vstmxcsr [rbx]", vec![0xc5, 0xf8, 0xae, 0x1b, 0xf4]),
+        // VLDMXCSR [rbx] (VEX.128 0F AE /2, memory source)
+        ("vldmxcsr [rbx]", vec![0xc5, 0xf8, 0xae, 0x13, 0xf4]),
+        // W is ignored for MXCSR memory forms.
+        (
+            "vstmxcsr.w1 [rbx]",
+            vec![0xc4, 0xe1, 0xf8, 0xae, 0x1b, 0xf4],
+        ),
+        (
+            "vldmxcsr.w1 [rbx]",
+            vec![0xc4, 0xe1, 0xf8, 0xae, 0x13, 0xf4],
+        ),
+        ("vzeroupper", vec![0xc5, 0xf8, 0x77, 0xf4]),
+        ("vzeroall", vec![0xc5, 0xfc, 0x77, 0xf4]),
+    ];
+    for (label, program) in cases {
+        let out = Case::new(label, 0xA11CE, &prepare_for(program.clone()))
+            .program(&program)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1, "{label}: {:?}", out.report);
+        if !label.contains("mxcsr") {
+            assert_eq!(
+                out.stats.general_steps, 0,
+                "{label}: must commit in the template: {:?}",
+                out.stats
+            );
+        }
+        let sse = &out.turbo.fp.as_ref().unwrap().sse;
+        match label {
+            "vmovq rax,xmm1" => {
+                assert_eq!(out.state.gpr[Register::Rax as usize], Q1, "{label}");
+                assert_eq!(&sse.xmm[1][..8], &Q1.to_le_bytes(), "{label}");
+            }
+            "vmovd eax,xmm2" => {
+                assert_eq!(
+                    out.state.gpr[Register::Rax as usize],
+                    0xCAFE_BABE,
+                    "{label}"
+                );
+            }
+            "vmovq [rbx],xmm0" => {
+                assert_eq!(get_qword(&out.turbo.bus, DATA), Q0, "{label}");
+            }
+            "vmovd [rbx],xmm0" => {
+                assert_eq!(
+                    get_qword(&out.turbo.bus, DATA) & 0xFFFF_FFFF,
+                    Q0 & 0xFFFF_FFFF,
+                    "{label}"
+                );
+                // Bytes 4..8 of the destination are not written by a dword store.
+                assert_eq!(
+                    get_qword(&out.turbo.bus, DATA) >> 32,
+                    (Q0 ^ 0xFFFF_FFFF_FFFF_FFFF) >> 32,
+                    "{label}"
+                );
+            }
+            "vmovd xmm0,ecx" => {
+                assert_eq!(&sse.xmm[0][..4], &0x1122_3344u32.to_le_bytes(), "{label}");
+                assert_eq!(&sse.xmm[0][4..], &[0u8; 12], "{label}");
+                assert_eq!(sse.ymm_hi[0], [0u8; 16], "{label}");
+            }
+            "vmovq xmm0,rcx" => {
+                assert_eq!(
+                    &sse.xmm[0][..8],
+                    &0xAABB_CCDD_1122_3344u64.to_le_bytes(),
+                    "{label}"
+                );
+                assert_eq!(&sse.xmm[0][8..], &[0u8; 8], "{label}");
+                assert_eq!(sse.ymm_hi[0], [0u8; 16], "{label}");
+            }
+            "vmovd xmm0,[rbx]" => {
+                let mem = (Q0 ^ 0xFFFF_FFFF_FFFF_FFFF) as u32;
+                assert_eq!(&sse.xmm[0][..4], &mem.to_le_bytes(), "{label}");
+                assert_eq!(&sse.xmm[0][4..], &[0u8; 12], "{label}");
+                assert_eq!(sse.ymm_hi[0], [0u8; 16], "{label}");
+            }
+            "vmovq xmm0,[rbx]" => {
+                assert_eq!(
+                    &sse.xmm[0][..8],
+                    &(Q0 ^ 0xFFFF_FFFF_FFFF_FFFF).to_le_bytes(),
+                    "{label}"
+                );
+                assert_eq!(&sse.xmm[0][8..], &[0u8; 8], "{label}");
+                assert_eq!(sse.ymm_hi[0], [0u8; 16], "{label}");
+            }
+            "vmovq xmm1,xmm0" => {
+                assert_eq!(&sse.xmm[1][..8], &Q0.to_le_bytes(), "{label}");
+                assert_eq!(&sse.xmm[1][8..], &[0u8; 8], "{label}");
+                assert_eq!(sse.ymm_hi[1], [0u8; 16], "{label}");
+            }
+            "vmovsd xmm0,[rbx]" => {
+                // Memory load zeros all bits above the low qword.
+                assert_eq!(
+                    &sse.xmm[0][..8],
+                    &(Q0 ^ 0xFFFF_FFFF_FFFF_FFFF).to_le_bytes(),
+                    "{label}"
+                );
+                assert_eq!(&sse.xmm[0][8..], &[0u8; 8], "{label}");
+                assert_eq!(sse.ymm_hi[0], [0u8; 16], "{label}");
+            }
+            "vmovsd xmm1,xmm0,xmm2" => {
+                assert_eq!(&sse.xmm[1][..8], &sse.xmm[2][..8], "{label}");
+                assert_eq!(&sse.xmm[1][8..], &sse.xmm[0][8..], "{label}");
+                assert_eq!(sse.ymm_hi[1], [0u8; 16], "{label}");
+            }
+            "vmovss [rbx],xmm0" => {
+                assert_eq!(
+                    get_qword(&out.turbo.bus, DATA) & 0xFFFF_FFFF,
+                    Q0 & 0xFFFF_FFFF,
+                    "{label}"
+                );
+                assert_eq!(
+                    get_qword(&out.turbo.bus, DATA) >> 32,
+                    (Q0 ^ 0xFFFF_FFFF_FFFF_FFFF) >> 32,
+                    "{label}"
+                );
+            }
+            "vmovsd [rbx],xmm0" => {
+                assert_eq!(get_qword(&out.turbo.bus, DATA), Q0, "{label}");
+            }
+            "vucomiss xmm0,xmm1" | "vucomisd xmm0,xmm1" => {
+                // Flags are pinned by the differential check against the step.
+            }
+            "vstmxcsr [rbx]" => {
+                assert_eq!(
+                    get_qword(&out.turbo.bus, DATA) & 0xFFFF_FFFF,
+                    0x1f80,
+                    "{label}"
+                );
+            }
+            "vstmxcsr.w1 [rbx]" => {
+                assert_eq!(
+                    get_qword(&out.turbo.bus, DATA) & 0xFFFF_FFFF,
+                    0x1f80,
+                    "{label}"
+                );
+            }
+            "vldmxcsr [rbx]" => {}
+            "vldmxcsr.w1 [rbx]" => assert_eq!(sse.mxcsr, 0x3f80, "{label}"),
+            "vzeroupper" => {
+                for xmm in &sse.xmm {
+                    assert_ne!(*xmm, [0u8; 16], "low XMM lane must be preserved");
+                }
+                for ymm_hi in &sse.ymm_hi {
+                    assert_eq!(*ymm_hi, [0u8; 16], "upper YMM lane must be cleared");
+                }
+            }
+            "vzeroall" => {
+                assert_eq!(sse.xmm, [[0u8; 16]; 16]);
+                assert_eq!(sse.ymm_hi, [[0u8; 16]; 16]);
+            }
+            _ => unreachable!(),
+        }
     }
 }
 
