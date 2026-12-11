@@ -1341,6 +1341,18 @@ pub fn cnt8b(rd: u32, rn: u32) -> u32 {
     0x0E20_5800 | (rn << 5) | rd
 }
 
+/// TURBO_NEON_DIRECT N8 prototype: `CNT Vd.16B, Vn.16B` (per-byte popcounts; the
+/// VPOPCNTDQ lane sequence CNT + UADDLP chain, verified on hardware — execution
+/// itself waits for the EVEX decoder slice).
+pub fn cnt16b(rd: u32, rn: u32) -> u32 {
+    0x4E20_5800 | (rn << 5) | rd
+}
+
+/// TURBO_NEON_DIRECT N8 prototype: `UADDLP Vd.2D, Vn.4S`.
+pub fn uaddlp2d(rd: u32, rn: u32) -> u32 {
+    0x6EA0_2800 | (rn << 5) | rd
+}
+
 /// `ADDV Bd, Vn.8B`: the sum of the eight bytes of the low doubleword (the rest cleared).
 pub fn addv8b(rd: u32, rn: u32) -> u32 {
     0x0E31_B800 | (rn << 5) | rd
@@ -1781,6 +1793,8 @@ mod tests {
             ),
             (fmov_d_x(0, 9), 0x9e670120, "fmov d0, x9"),
             (cnt8b(0, 0), 0x0e205800, "cnt v0.8b, v0.8b"),
+            (cnt16b(0, 1), 0x4e205820, "cnt v0.16b, v1.16b"),
+            (uaddlp2d(0, 1), 0x6ea02820, "uaddlp v0.2d, v1.4s"),
             (addv8b(0, 0), 0x0e31b800, "addv b0, v0.8b"),
             (fmov_w_s(9, 0), 0x1e260009, "fmov w9, s0"),
             (fmadd_s(0, 1, 2, 3), 0x1f020c20, "fmadd s0, s1, s2, s3"),
