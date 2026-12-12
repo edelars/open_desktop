@@ -2613,11 +2613,20 @@ fn fma_finite_quotient(
     );
     let width = product_mag_limbs.len().max(addend_mag_limbs.len());
     let (sign, magnitude) = if product_sign == addend_sign {
-        (product_sign, add_limbs(&product_mag_limbs, &addend_mag_limbs, width))
+        (
+            product_sign,
+            add_limbs(&product_mag_limbs, &addend_mag_limbs, width),
+        )
     } else if cmp_limbs(&product_mag_limbs, &addend_mag_limbs) >= 0 {
-        (product_sign, sub_limbs(&product_mag_limbs, &addend_mag_limbs))
+        (
+            product_sign,
+            sub_limbs(&product_mag_limbs, &addend_mag_limbs),
+        )
     } else {
-        (addend_sign, sub_limbs(&addend_mag_limbs, &product_mag_limbs))
+        (
+            addend_sign,
+            sub_limbs(&addend_mag_limbs, &product_mag_limbs),
+        )
     };
     if magnitude.iter().all(|&limb| limb == 0) {
         let zero_sign = if product_sign == addend_sign {
@@ -2658,7 +2667,13 @@ fn quotient_from_limbs(
         let lost = (0..(shift - 63) as u32).any(|bit| bit_limbs(magnitude, bit));
         kept | u64::from(lost)
     };
-    (sign, scale_exp + top - 127, quotient, remainder, 1_u64 << 63)
+    (
+        sign,
+        scale_exp + top - 127,
+        quotient,
+        remainder,
+        1_u64 << 63,
+    )
 }
 
 fn shl_limbs(mag: &[u64], shift: u32) -> Vec<u64> {
@@ -2738,7 +2753,11 @@ fn bit_limbs(mag: &[u64], bit: u32) -> bool {
 fn bits64_limbs(mag: &[u64], start: u32, width: u32) -> u64 {
     let limb = (start / 64) as usize;
     let bits = start % 64;
-    let mut value = if limb < mag.len() { mag[limb] >> bits } else { 0 };
+    let mut value = if limb < mag.len() {
+        mag[limb] >> bits
+    } else {
+        0
+    };
     if bits != 0 && limb + 1 < mag.len() {
         value |= mag[limb + 1] << (64 - bits);
     }
@@ -3083,11 +3102,7 @@ mod tests {
                 continue;
             }
             for (neg_p, neg_c) in [(false, false), (false, true), (true, false), (true, true)] {
-                let (aa, bb, cc) = (
-                    if neg_p { -a } else { a },
-                    b,
-                    if neg_c { -c } else { c },
-                );
+                let (aa, bb, cc) = (if neg_p { -a } else { a }, b, if neg_c { -c } else { c });
                 let expect = aa.mul_add(bb, cc).to_bits();
                 let got = Binary64::fma_raw_result(
                     Binary64::from_bits(a.to_bits()),
@@ -3099,7 +3114,10 @@ mod tests {
                 )
                 .value()
                 .to_bits();
-                assert_eq!(got, expect, "f64 a={a:?} b={b:?} c={c:?} neg=({neg_p},{neg_c})");
+                assert_eq!(
+                    got, expect,
+                    "f64 a={a:?} b={b:?} c={c:?} neg=({neg_p},{neg_c})"
+                );
                 let (a32, b32, c32) = (a as f32, b as f32, c as f32);
                 if [a32, b32, c32].iter().all(|v| v.is_finite()) {
                     let expect32 = (if neg_p { -a32 } else { a32 })

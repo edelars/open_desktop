@@ -2153,6 +2153,14 @@ impl<'a> Cpl0ProfileSet<'a> {
         self.cpuid.map_or(0, |selection| selection.query(1, 0).edx)
     }
 
+    /// CPUID count-instruction features for Turbo: bit 0 TZCNT, bit 1 LZCNT.
+    pub fn turbo_count_features(&self) -> u64 {
+        self.cpuid.map_or(0, |p| {
+            u64::from(p.supports_count(BitScanKind::Forward))
+                | (u64::from(p.supports_count(BitScanKind::Reverse)) << 1)
+        })
+    }
+
     /// TURBO_GEEKBENCH T7: whether the set owns CR3 ([`Self::with_cpu_owned_cr3`]), the gate of
     /// the `MOV CR3` turbo helper (the general step commits it only then).
     pub const fn turbo_cpu_owned_cr3(&self) -> bool {
@@ -3054,6 +3062,13 @@ impl<'a> CpuidSelection<'a> {
             profile,
             apic_id: 0,
             cpu_count: 1,
+        }
+    }
+
+    fn supports_count(self, kind: BitScanKind) -> bool {
+        match kind {
+            BitScanKind::Forward => self.query(7, 0).ebx & (1 << 3) != 0,
+            BitScanKind::Reverse => self.query(0x8000_0001, 0).ecx & (1 << 5) != 0,
         }
     }
 
@@ -20729,7 +20744,7 @@ fn step_paged_probe_mode<P: crate::PortIo>(
                     ..Prefixes::default()
                 }) =>
         {
-            commit_bit_scan(state, BitScanKind::Forward, dst, state.read(src), true);
+            commit_bit_scan(state, BitScanKind::Forward, dst, state.read(src), false);
             state.rip = next_rip;
             return PagedProbeResult {
                 exit: PagedProbeExit::Retired,
@@ -50331,8 +50346,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                     && cpu_owned_cr3.is_none()
             }
         }
-        // TURBO_NEON_DIRECT N1: BMI forms admitted exactly like POPCNT (their only gate is
-        // OSXSAVE, checked in `step_bmi`).
+        // BMI GPR forms have no AVX/OSXSAVE state gate.
         Operation::Bmi { .. } => {
             if control_policy.is_some() {
                 set_cpl
@@ -50559,10 +50573,10 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 ..Prefixes::default()
                             })))
         }
-        // BSF/BSR. S4-38L4g: the decoder also yields BSF for `F3 0F BC` (REP ignored, no
-        // BMI1 in the profile); that REP form executes only inside the CPL0 profile set.
+        // F3 bit scans require an execution or CPUID profile; its CPUID selection determines
+        // whether the prefix selects a count instruction or is ignored.
         Operation::BitScan { .. } => {
-            instruction.prefixes.group1.is_none() || control_policy.is_some()
+            instruction.prefixes.group1.is_none() || control_policy.is_some() || cpuid_profile.is_some()
         }
         // S2-48: ENDBR64 is a NOP (no CET_IBT) and executes only inside the CPL0 profile set.
         Operation::Endbr64Nop => control_policy.is_some(),
@@ -51553,13 +51567,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         immediate,
     } = instruction.operation
     {
-        return step_pclmulqdq(
-            state,
-            memory,
-            context,
-            (dst, src, immediate),
-            next_rip,
-        );
+        return step_pclmulqdq(state, memory, context, (dst, src, immediate), next_rip);
     }
     // TURBO_NEON_DIRECT N3: F16C conversions (legacy and VEX).
     if let Operation::F16c {
@@ -51644,6 +51652,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 zeroing,
                 broadcast,
             ),
+            instruction.vex.is_none(),
             next_rip,
         );
     }
@@ -65797,7 +65806,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 kind,
                 dst,
                 source,
-                instruction.prefixes.group1 == Some(0xf3),
+                instruction.prefixes.group1 == Some(0xf3)
+                    && cpuid_profile.is_some_and(|profile| profile.supports_count(kind)),
             );
         }
         Operation::Xadd {
@@ -66261,7 +66271,14 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             unreachable!("XSAVE-family operations commit in their own steps")
         }
     }
-    *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
+    let count_scan = matches!(instruction.operation, Operation::BitScan { kind, .. }
+        if instruction.prefixes.group1 == Some(0xf3)
+            && cpuid_profile.is_some_and(|profile| profile.supports_count(kind)));
+    if count_scan {
+        *rflags_defined = (*rflags_defined & !crate::ARITHMETIC_FLAGS) | crate::CF | crate::ZF;
+    } else {
+        *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
+    }
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
 }
@@ -66282,8 +66299,8 @@ fn commit_bit_scan(
     let zero = source == 0;
     if count {
         // TURBO_NEON_DIRECT N1: TZCNT/LZCNT (the F3 forms). The result is always written;
-        // a zero source yields the operand width. Flags per SDM: CF and ZF are set when the
-        // source is zero (SF/AF/PF/OF undefined there — this model clears them; Turbo matches).
+        // a zero source yields the operand width. CF indicates zero input and ZF zero result.
+        // SF/AF/PF/OF are undefined (this model clears them).
         let index = if zero {
             width
         } else {
@@ -66293,7 +66310,7 @@ fn commit_bit_scan(
             }
         };
         state.write(dst, u64::from(index));
-        let flags = if zero { crate::ZF | crate::CF } else { 0 };
+        let flags = if zero { crate::CF } else { 0 } | if index == 0 { crate::ZF } else { 0 };
         state.rflags = (state.rflags & !crate::ARITHMETIC_FLAGS) | flags;
         return;
     }
@@ -73782,6 +73799,13 @@ fn step_fma(
         fault_acc |= outcome.fault;
         results.push(outcome.result);
     }
+    // A pre-computation exception in either 128-bit half suppresses
+    // post-computation flags across the whole 256-bit instruction.
+    let pre_mask = crate::sse_fp::MXCSR_IE | crate::sse_fp::MXCSR_DE;
+    let unmasked = !(mxcsr >> 7);
+    if flags_acc & pre_mask & unmasked != 0 {
+        flags_acc &= pre_mask;
+    }
     if fault_acc {
         let Some(cr4) = state.cr4 else {
             return Ok(StepOutcome::Unsupported { opcode });
@@ -73821,8 +73845,8 @@ fn clmul64(lhs: u64, rhs: u64) -> u128 {
 
 /// TURBO_NEON_DIRECT N6: `PCLMULQDQ xmm, xmm/m128, imm8` (legacy SSE gate; no MXCSR
 /// interaction, no flags). The qwords selected by imm8[0] (SRC1/destination) and
-/// imm8[4] (SRC2/source) multiply carrylessly into DEST[63:0]; DEST[127:64] := 0
-/// and bits 255:128 are preserved (legacy form). The memory operand is read whole
+/// imm8[4] (SRC2/source) multiply carrylessly into DEST[127:0];
+/// bits 255:128 are preserved (legacy form). The memory operand is read whole
 /// before the write (fault leaves state intact).
 fn step_pclmulqdq(
     state: &mut LongModeState,
@@ -73840,13 +73864,11 @@ fn step_pclmulqdq(
         .expect("PCLMULQDQ state was prevalidated")
         .xmm[usize::from(destination)];
     let src_bytes = match source {
-        Sse3Source::Register(index) => state
-            .sse
-            .as_ref()
-            .expect("checked above")
-            .xmm[usize::from(index)],
+        Sse3Source::Register(index) => {
+            state.sse.as_ref().expect("checked above").xmm[usize::from(index)]
+        }
         Sse3Source::Memory(operand) => {
-            match read_sse_fp_memory(state, memory, context, operand, (16, false), next_rip) {
+            match read_sse_fp_memory(state, memory, context, operand, (16, true), next_rip) {
                 Ok(raw) => raw,
                 Err(done) => return done,
             }
@@ -73861,10 +73883,7 @@ fn step_pclmulqdq(
         qword(&src_bytes, immediate & 16 != 0),
     );
     let sse = state.sse.as_mut().expect("checked above");
-    // PCLMULQDQ writes only the low qword of the product; DEST[127:64] := 0.
-    let mut bytes = product.to_le_bytes();
-    bytes[8..].fill(0);
-    sse.xmm[usize::from(destination)] = bytes;
+    sse.xmm[usize::from(destination)] = product.to_le_bytes();
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
 }
@@ -73977,11 +73996,7 @@ fn aes_mix_columns(state: &mut [u8; 16], inverse: bool) {
 /// as loaded). KEYGENASSIST follows the SDM pseudocode (X1/X3 = SRC[63:32]/[127:96]):
 /// DEST[31:0] = SubWord(X1), DEST[63:32] = RotWord(SubWord(X1)) ^ imm8,
 /// DEST[95:64] = SubWord(X3), DEST[127:96] = RotWord(SubWord(X3)) ^ imm8.
-fn aes_round_lane(
-    kind: crate::long_decode::AesKind,
-    state: [u8; 16],
-    key: [u8; 16],
-) -> [u8; 16] {
+fn aes_round_lane(kind: crate::long_decode::AesKind, state: [u8; 16], key: [u8; 16]) -> [u8; 16] {
     use crate::long_decode::AesKind as K;
     let mut s = state;
     match kind {
@@ -74019,8 +74034,13 @@ fn aes_round_lane(
 }
 
 fn aes_keygenassist_lane(src: [u8; 16], immediate: u8) -> [u8; 16] {
-    let subword = |word: &[u8] | -> [u8; 4] {
-        [AES_SBOX[word[0] as usize], AES_SBOX[word[1] as usize], AES_SBOX[word[2] as usize], AES_SBOX[word[3] as usize]]
+    let subword = |word: &[u8]| -> [u8; 4] {
+        [
+            AES_SBOX[word[0] as usize],
+            AES_SBOX[word[1] as usize],
+            AES_SBOX[word[2] as usize],
+            AES_SBOX[word[3] as usize],
+        ]
     };
     let rotword_sub = |word: &[u8]| -> [u8; 4] {
         let s = subword(word);
@@ -74086,7 +74106,7 @@ fn step_aes(
                 if lane == 1 {
                     op.displacement = op.displacement.wrapping_add(16);
                 }
-                match read_sse_fp_memory(state, memory, context, op, (16, false), next_rip) {
+                match read_sse_fp_memory(state, memory, context, op, (16, !vex), next_rip) {
                     Ok(raw) => rm_lanes.push(raw),
                     Err(done) => return done,
                 }
@@ -74181,21 +74201,9 @@ fn sha256_round(state: &mut [u32; 8], wk: u32) {
     let maj = (a & b) ^ (a & c) ^ (b & c);
     let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
     let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-    let t1 = ch
-        .wrapping_add(s1)
-        .wrapping_add(h)
-        .wrapping_add(wk);
+    let t1 = ch.wrapping_add(s1).wrapping_add(h).wrapping_add(wk);
     let t2 = maj.wrapping_add(s0);
-    *state = [
-        t1.wrapping_add(t2),
-        a,
-        b,
-        c,
-        t1.wrapping_add(d),
-        e,
-        f,
-        g,
-    ];
+    *state = [t1.wrapping_add(t2), a, b, c, t1.wrapping_add(d), e, f, g];
 }
 
 /// TURBO_NEON_DIRECT N5: the SHA-NI forms (legacy SSE only). Gates and operand access
@@ -74206,12 +74214,7 @@ fn step_sha(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
     context: AccessContext,
-    (kind, destination, source, immediate): (
-        crate::long_decode::ShaKind,
-        u8,
-        Sse3Source,
-        u8,
-    ),
+    (kind, destination, source, immediate): (crate::long_decode::ShaKind, u8, Sse3Source, u8),
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     use crate::long_decode::ShaKind as K;
@@ -74225,7 +74228,7 @@ fn step_sha(
     let rm = match source {
         Sse3Source::Register(index) => lane_of(index),
         Sse3Source::Memory(operand) => {
-            match read_sse_fp_memory(state, memory, context, operand, (16, false), next_rip) {
+            match read_sse_fp_memory(state, memory, context, operand, (16, true), next_rip) {
                 Ok(raw) => raw,
                 Err(done) => return done,
             }
@@ -74278,8 +74281,7 @@ fn step_sha(
 
 /// TURBO_NEON_DIRECT N2b: an AMD FMA4 form. Gates and operand access mirror
 /// `step_fma` (VL is always 128); the arithmetic reuses the fused kernel as
-/// Form231 with (src1, src2, src3) roles — the addend operand also supplies the
-/// scalar upper bits through `commit`'s destination lane.
+/// Form231 with (src1, src2, src3) roles. Scalar upper elements are cleared.
 fn step_fma4(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
@@ -74343,7 +74345,7 @@ fn step_fma4(
     } else {
         (rm_bytes, imm_bytes)
     };
-    let outcome = crate::sse_fp::fma(
+    let mut outcome = crate::sse_fp::fma(
         kind,
         crate::long_decode::FmaForm::Form231,
         shape,
@@ -74352,6 +74354,10 @@ fn step_fma4(
         src2_bytes,
         mxcsr,
     );
+    if !shape.is_packed() {
+        let element_bytes = shape.memory_bytes() as usize;
+        outcome.result[element_bytes..].fill(0);
+    }
     if outcome.fault {
         let Some(cr4) = state.cr4 else {
             return Ok(StepOutcome::Unsupported { opcode });
@@ -74392,6 +74398,7 @@ fn step_evex(
         bool,
         bool,
     ),
+    evex_encoding: bool,
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     use crate::long_decode::EvexKind as K;
@@ -74401,13 +74408,20 @@ fn step_evex(
     if let Some(outcome) = vex_xcr0_gate(state, bits) {
         return Ok(outcome);
     }
+    if evex_encoding && state.xcr0.is_some_and(|xcr0| xcr0 & 0xe6 != 0xe6) {
+        return Ok(StepOutcome::Fault(ArchitecturalFault {
+            vector: 6,
+            error_code: None,
+            linear_address: None,
+        }));
+    }
     if let Some(outcome) = sse_fp_gate(state) {
         return Ok(outcome);
     }
     let lane_count = if bits == 256 { 2 } else { 1 };
     let elem_bytes: usize = match kind {
         K::Vpopcntq | K::Vpclmulqdq => 8,
-        K::Vpdpbusd | K::Vpdpbusds | K::Vpdpwssd => 4,
+        K::Vpdpbusd | K::Vpdpbusds | K::Vpdpwssd | K::Vpdpwssds => 4,
     };
     let elems_per_lane = 16 / elem_bytes;
     // writemask bit for element `global` (None = unmasked: aaa == 0).
@@ -74416,9 +74430,7 @@ fn step_evex(
     } else {
         Some(state.opmask[usize::from(writemask)])
     };
-    let enabled = |global: usize| -> bool {
-        mask_bits.is_none_or(|m| m >> global & 1 == 1)
-    };
+    let enabled = |global: usize| -> bool { mask_bits.is_none_or(|m| m >> global & 1 == 1) };
     let lane_of = |index: u8, lane: usize| -> [u8; 16] {
         let sse = state.sse.as_ref().expect("EVEX state was prevalidated");
         if lane == 0 {
@@ -74427,7 +74439,9 @@ fn step_evex(
             sse.ymm_hi[usize::from(index)]
         }
     };
-    let dst_before: Vec<[u8; 16]> = (0..lane_count).map(|lane| lane_of(destination, lane)).collect();
+    let dst_before: Vec<[u8; 16]> = (0..lane_count)
+        .map(|lane| lane_of(destination, lane))
+        .collect();
     let src1_lanes: Vec<[u8; 16]> = match src1 {
         Some(index) => (0..lane_count).map(|lane| lane_of(index, lane)).collect(),
         None => vec![[0; 16]; lane_count],
@@ -74444,7 +74458,7 @@ fn step_evex(
             if broadcast {
                 // Fault suppression: with a writemask that enables nothing, the
                 // broadcast element is not accessed at all.
-                let any_enabled = mask_bits.is_none_or(|m| m != 0);
+                let any_enabled = (0..lane_count * elems_per_lane).any(enabled);
                 let raw = if any_enabled {
                     match read_sse_fp_memory(
                         state,
@@ -74475,7 +74489,8 @@ fn step_evex(
                             continue;
                         }
                         let mut op = operand;
-                        op.displacement = op.displacement.wrapping_add((global * elem_bytes) as i64);
+                        op.displacement =
+                            op.displacement.wrapping_add((global * elem_bytes) as i64);
                         match read_sse_fp_memory(
                             state,
                             memory,
@@ -74516,11 +74531,8 @@ fn step_evex(
         match kind {
             K::Vpopcntq => {
                 for e in 0..elems_per_lane {
-                    let q = u64::from_le_bytes(
-                        b_bytes[e * 8..e * 8 + 8].try_into().unwrap(),
-                    );
-                    out[e * 8..e * 8 + 8]
-                        .copy_from_slice(&(q.count_ones() as u64).to_le_bytes());
+                    let q = u64::from_le_bytes(b_bytes[e * 8..e * 8 + 8].try_into().unwrap());
+                    out[e * 8..e * 8 + 8].copy_from_slice(&(q.count_ones() as u64).to_le_bytes());
                 }
             }
             K::Vpdpbusd | K::Vpdpbusds => {
@@ -74540,20 +74552,29 @@ fn step_evex(
                     out[e * 4..e * 4 + 4].copy_from_slice(&value.to_le_bytes());
                 }
             }
-            K::Vpdpwssd => {
+            K::Vpdpwssd | K::Vpdpwssds => {
                 for e in 0..4 {
                     let acc = i32::from_le_bytes(acc_bytes[e * 4..e * 4 + 4].try_into().unwrap());
-                    let mut sum = acc;
+                    let mut sum = i64::from(acc);
                     for j in 0..2 {
                         let a = i16::from_le_bytes(
-                            a_bytes[e * 4 + j * 2..e * 4 + j * 2 + 2].try_into().unwrap(),
+                            a_bytes[e * 4 + j * 2..e * 4 + j * 2 + 2]
+                                .try_into()
+                                .unwrap(),
                         );
                         let b = i16::from_le_bytes(
-                            b_bytes[e * 4 + j * 2..e * 4 + j * 2 + 2].try_into().unwrap(),
+                            b_bytes[e * 4 + j * 2..e * 4 + j * 2 + 2]
+                                .try_into()
+                                .unwrap(),
                         );
-                        sum = sum.wrapping_add(i32::from(a) * i32::from(b));
+                        sum += i64::from(a) * i64::from(b);
                     }
-                    out[e * 4..e * 4 + 4].copy_from_slice(&sum.to_le_bytes());
+                    let value = if kind == K::Vpdpwssds {
+                        sum.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+                    } else {
+                        sum as i32
+                    };
+                    out[e * 4..e * 4 + 4].copy_from_slice(&value.to_le_bytes());
                 }
             }
             K::Vpclmulqdq => {
@@ -74565,7 +74586,7 @@ fn step_evex(
                     qa(&a_bytes, immediate & 1 != 0),
                     qa(&b_bytes, immediate & 16 != 0),
                 );
-                out[..8].copy_from_slice(&product.to_le_bytes()[..8]);
+                out.copy_from_slice(&product.to_le_bytes());
             }
         }
         results.push(out);
@@ -74621,13 +74642,12 @@ fn step_f16c(
             linear_address: None,
         }))
     };
-    if vex {
-        if let Some(outcome) = vex_osxsave_gate(state) {
-            return Ok(outcome);
-        }
-        if let Some(outcome) = vex_xcr0_gate(state, if wide { 256 } else { 128 }) {
-            return Ok(outcome);
-        }
+    debug_assert!(vex);
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_gate(state, if wide { 256 } else { 128 }) {
+        return Ok(outcome);
     }
     if let Some(outcome) = sse_fp_gate(state) {
         return Ok(outcome);
@@ -74640,15 +74660,37 @@ fn step_f16c(
     if mxcsr & crate::sse_fp::MXCSR_RESERVED != 0 {
         return Ok(StepOutcome::Unsupported { opcode });
     }
-    // Source lanes as 128-bit vectors (a 256-bit narrowing source is two lanes; a
-    // 256-bit widening register source likewise: xmm holds halves 0..3, ymm_hi 4..7).
-    let lane_count = if wide && (to_half || matches!(source, Sse3Source::Register(_))) {
-        2
+    // A 256-bit narrowing source is two lanes; widening reads all halves from XMM.
+    let lane_count = if wide && to_half { 2 } else { 1 };
+    let memory_destination = if to_half {
+        if let Sse3Source::Memory(mem) = source {
+            Some(mem)
+        } else {
+            None
+        }
     } else {
-        1
+        None
+    };
+    let store_address = if let Some(mem) = memory_destination {
+        let address = match mem.linear_address_48(state, next_rip) {
+            Ok(address) => address,
+            Err(fault) => return Ok(StepOutcome::Fault(fault)),
+        };
+        if let Err(error) = mem.access_range_address_48(state, next_rip, if wide { 16 } else { 8 })
+        {
+            return report_memory_error(error);
+        }
+        Some(address)
+    } else {
+        None
+    };
+    let read_source = if memory_destination.is_some() {
+        Sse3Source::Register(destination)
+    } else {
+        source
     };
     let mut raw_lanes: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
-    match source {
+    match read_source {
         Sse3Source::Register(index) => {
             let sse = state.sse.as_ref().expect("checked above");
             raw_lanes.push(sse.xmm[usize::from(index)]);
@@ -74657,30 +74699,11 @@ fn step_f16c(
             }
         }
         Sse3Source::Memory(operand) => {
-            // Operand widths: CVTPH2PS reads m64 at 128 and m128 at 256; CVTPS2PH
-            // reads m128 at 128 and m256 at 256. Legacy packed operands keep the
-            // 16-byte alignment rule; VEX operands are unaligned-tolerant.
-            let (bytes, aligned): (u64, bool) = match (to_half, wide) {
-                (false, false) => (8, false),
-                (false, true) => (16, false),
-                (true, false) => (16, !vex),
-                (true, true) => (32, false),
-            };
-            if bytes == 32 {
-                match read_sse_fp_memory_wide(state, memory, context, operand, (32, false), next_rip)
-                {
-                    Ok(raw) => {
-                        raw_lanes.push(raw[..16].try_into().unwrap());
-                        raw_lanes.push(raw[16..].try_into().unwrap());
-                    }
-                    Err(done) => return done,
-                }
-            } else {
-                match read_sse_fp_memory(state, memory, context, operand, (bytes, aligned), next_rip)
-                {
-                    Ok(raw) => raw_lanes.push(raw),
-                    Err(done) => return done,
-                }
+            // Only widening reads memory; narrowing's r/m is its destination.
+            let bytes = if wide { 16 } else { 8 };
+            match read_sse_fp_memory(state, memory, context, operand, (bytes, false), next_rip) {
+                Ok(raw) => raw_lanes.push(raw),
+                Err(done) => return done,
             }
         }
     }
@@ -74688,12 +74711,14 @@ fn step_f16c(
     let mut fault_acc = false;
     let mut results: Vec<[u8; 16]> = Vec::new();
     if to_half {
-        for lane in raw_lanes.iter().take(lane_count) {
-            let outcome = crate::sse_fp::cvt_ps2ph(*lane, immediate, mxcsr);
-            flags_acc |= outcome.flags;
-            fault_acc |= outcome.fault;
-            results.push(outcome.result);
-        }
+        let outcome = if wide {
+            crate::sse_fp::cvt_ps2ph_256(raw_lanes[0], raw_lanes[1], immediate, mxcsr)
+        } else {
+            crate::sse_fp::cvt_ps2ph(raw_lanes[0], immediate, mxcsr)
+        };
+        flags_acc |= outcome.flags;
+        fault_acc |= outcome.fault;
+        results.push(outcome.result);
     } else {
         // The kernel converts the low four halves; the 256-bit form's upper four
         // halves ride in the high 64 bits of the single 128-bit source lane.
@@ -74702,14 +74727,9 @@ fn step_f16c(
         fault_acc |= outcome.fault;
         results.push(outcome.result);
         if wide {
-            // Upper halves: from the second register lane, or the high 64 bits of
-            // the single 128-bit memory lane.
+            // Upper halves occupy the high 64 bits of the 128-bit source.
             let mut hi_src = [0u8; 16];
-            if raw_lanes.len() == 2 {
-                hi_src[..8].copy_from_slice(&raw_lanes[1][..8]);
-            } else {
-                hi_src[..8].copy_from_slice(&raw_lanes[0][8..16]);
-            }
+            hi_src[..8].copy_from_slice(&raw_lanes[0][8..16]);
             let outcome = crate::sse_fp::cvt_ph2ps(hi_src, mxcsr);
             flags_acc |= outcome.flags;
             fault_acc |= outcome.fault;
@@ -74723,6 +74743,20 @@ fn step_f16c(
         state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags_acc;
         return fault(if cr4 & CR4_OSXMMEXCPT != 0 { 19 } else { 6 });
     }
+    if let Some(address) = store_address {
+        let len = if wide { 16 } else { 8 };
+        let mut output = [0u8; 16];
+        output[..8].copy_from_slice(&results[0][..8]);
+        if wide {
+            output[8..].copy_from_slice(&results[0][8..]);
+        }
+        if let Err(error) = memory.write(address, context, &output[..len]) {
+            return report_memory_error(error);
+        }
+        state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags_acc;
+        state.rip = next_rip;
+        return Ok(StepOutcome::Advanced);
+    }
     let sse = state.sse.as_mut().expect("checked above");
     sse.mxcsr = mxcsr | flags_acc;
     let d = usize::from(destination);
@@ -74731,18 +74765,16 @@ fn step_f16c(
         // rest of the destination is zero (VEX zeroing also clears ymm_hi).
         sse.xmm[d][..8].copy_from_slice(&results[0][..8]);
         if wide {
-            sse.xmm[d][8..].copy_from_slice(&results[1][..8]);
+            sse.xmm[d][8..].copy_from_slice(&results[0][8..]);
         } else {
             sse.xmm[d][8..].copy_from_slice(&[0; 8]);
         }
-        if vex {
-            sse.ymm_hi[d] = [0; 16];
-        }
+        sse.ymm_hi[d] = [0; 16];
     } else {
         sse.xmm[d] = results[0];
         if wide {
             sse.ymm_hi[d] = results[1];
-        } else if vex {
+        } else {
             sse.ymm_hi[d] = [0; 16];
         }
     }
@@ -76593,7 +76625,7 @@ fn step_popcnt_crc32(
 /// The source operand and `aux` are read completely before any write, so a memory fault
 /// leaves the state untouched and an aliased MULX destination pair sees the old values in
 /// both halves. Flag writes follow the SDM per instruction (BLS group, ANDN, BEXTR; the
-/// BMI2 forms write none — definedness in `flag_effects`, Turbo matches).
+/// BZHI also writes flags; definedness is in `flag_effects`).
 fn step_bmi(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
@@ -76608,9 +76640,6 @@ fn step_bmi(
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     use crate::long_decode::BmiKind as K;
-    if let Some(outcome) = vex_osxsave_gate(state) {
-        return Ok(outcome);
-    }
     let size = dst.size();
     let width = operand_width(size);
     let mask = size.mask();
@@ -76641,6 +76670,14 @@ fn step_bmi(
                     (1u64 << len) - 1
                 };
                 (source >> index) & len_mask
+            }
+        }
+        K::Bzhi => {
+            let index = aux_value & 0xff;
+            if index >= u64::from(width) {
+                source
+            } else {
+                source & ((1u64 << index) - 1)
             }
         }
         K::Sarx => {
@@ -76724,6 +76761,18 @@ fn step_bmi(
             state.write(dst, value);
             let flags = if value == 0 { crate::ZF } else { 0 }
                 | (value >> (width - 1)) * u64::from(crate::SF);
+            state.rflags = (state.rflags & !crate::ARITHMETIC_FLAGS) | flags;
+        }
+        K::Bzhi => {
+            let value = result & mask;
+            state.write(dst, value);
+            let flags = if value == 0 { crate::ZF } else { 0 }
+                | (value >> (width - 1)) * u64::from(crate::SF)
+                | if (aux_value & 0xff) >= u64::from(width) {
+                    crate::CF
+                } else {
+                    0
+                };
             state.rflags = (state.rflags & !crate::ARITHMETIC_FLAGS) | flags;
         }
         K::Bextr => {
@@ -91822,8 +91871,9 @@ mod tests {
     fn tzcnt_lzcnt_count_semantics_cover_widths_zero_and_flags() {
         // TURBO_NEON_DIRECT N1: the F3 forms execute as TZCNT/LZCNT in the CPL0 set (the bare
         // step admits only the non-F3 BSF/BSR forms): the result is always written, a zero
-        // source yields the operand width and sets ZF|CF (the rest clear).
-        let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1);
+        // source yields the operand width and sets CF; ZF indicates a zero result.
+        let profile = CpuidProfile::OdX8664V2Windows;
+        let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1).with_cpuid(&profile);
         let config = RunConfig {
             instruction_budget: 1,
             stop_rip: None,
@@ -91835,8 +91885,14 @@ mod tests {
         for (code, width, source, expected) in [
             (&[0xf3, 0x0f, 0xbc, 0xc1][..], 32u32, 0u64, 32u64),
             (&[0xf3, 0x0f, 0xbc, 0xc1][..], 32, 0x10, 4),
+            (&[0xf3, 0x0f, 0xbc, 0xc1][..], 32, 1, 0),
             (&[0xf3, 0x48, 0x0f, 0xbc, 0xc1][..], 64, 0, 64),
-            (&[0xf3, 0x48, 0x0f, 0xbc, 0xc1][..], 64, 0x8000_0000_0000_0000, 63),
+            (
+                &[0xf3, 0x48, 0x0f, 0xbc, 0xc1][..],
+                64,
+                0x8000_0000_0000_0000,
+                63,
+            ),
             (&[0x66, 0xf3, 0x0f, 0xbc, 0xc1][..], 16, 0x8000, 15),
             (&[0xf3, 0x0f, 0xbd, 0xc1][..], 32, 0, 32),
             (&[0xf3, 0x0f, 0xbd, 0xc1][..], 32, 0x8000_0000, 0),
@@ -91867,20 +91923,25 @@ mod tests {
             )
             .unwrap();
             assert_eq!(run.instructions_executed, 1, "{code:02x?}");
-            let mask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
             // A word write keeps the upper bits; dword and qword writes replace them.
             let expected_rax = if width == 16 {
                 (0xfeed_face_dead_beef & !mask) | expected
             } else {
                 expected
             };
-            assert_eq!(state.gpr[Register::Rax as usize], expected_rax, "{code:02x?}");
+            assert_eq!(
+                state.gpr[Register::Rax as usize],
+                expected_rax,
+                "{code:02x?}"
+            );
             let expected_flags = (0x0cd7 & !crate::ARITHMETIC_FLAGS)
-                | if source & mask == 0 {
-                    crate::ZF | crate::CF
-                } else {
-                    0
-                };
+                | if source & mask == 0 { crate::CF } else { 0 }
+                | if expected == 0 { crate::ZF } else { 0 };
             assert_eq!(state.rflags, expected_flags, "{code:02x?}");
             assert_eq!(state.rip, code.len() as u64, "{code:02x?}");
         }
@@ -91913,6 +91974,201 @@ mod tests {
     }
 
     #[test]
+    fn f3_bit_scans_use_the_selected_cpuid_profile() {
+        let config = RunConfig {
+            instruction_budget: 1,
+            stop_rip: None,
+            context: AccessContext {
+                privilege: PrivilegeLevel::Ring0,
+                ..AccessContext::default()
+            },
+        };
+        for (profile, count) in [
+            (CpuidProfile::OdX8664V1Neutral, false),
+            (CpuidProfile::OdX8664V2Windows, true),
+        ] {
+            let set =
+                Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1).with_cpuid(&profile);
+            for opcode in [0xbc, 0xbd] {
+                for source in [0u64, 1, 0x8000_0000] {
+                    let mut state = LongModeState {
+                        cr0: Some(Cr0Profile::BASE),
+                        cr4: Some(Cr4Profile::BASE),
+                        sti_shadow: Some(crate::StiShadow::Clear),
+                        activity: Some(crate::CpuActivity::Running),
+                        rflags: 2,
+                        ..LongModeState::default()
+                    };
+                    state.gpr[Register::Rax as usize] = 0xfeed;
+                    state.gpr[Register::Rcx as usize] = source;
+                    let code = [0xf3, 0x0f, opcode, 0xc1];
+                    let result = run_with_cpl0_profile_set(
+                        &mut state,
+                        &mut Memory::new(&code),
+                        config,
+                        crate::INTEGER_FLAGS,
+                        &set,
+                        None,
+                        || false,
+                    )
+                    .unwrap();
+                    assert_eq!(result.instructions_executed, 1);
+                    let expected = if count {
+                        u64::from(if source == 0 {
+                            32
+                        } else if opcode == 0xbc {
+                            source.trailing_zeros()
+                        } else {
+                            (source as u32).leading_zeros()
+                        })
+                    } else if source == 0 {
+                        0xfeed
+                    } else if opcode == 0xbc {
+                        u64::from(source.trailing_zeros())
+                    } else {
+                        31 - u64::from((source as u32).leading_zeros())
+                    };
+                    assert_eq!(
+                        state.gpr[Register::Rax as usize],
+                        expected,
+                        "{profile:?} {opcode:x} {source:x}"
+                    );
+                    if count {
+                        assert_eq!(
+                            result.rflags_defined & crate::ARITHMETIC_FLAGS,
+                            crate::CF | crate::ZF
+                        );
+                        assert_eq!(
+                            state.rflags & (crate::CF | crate::ZF),
+                            (if source == 0 { crate::CF } else { 0 })
+                                | (if expected == 0 { crate::ZF } else { 0 })
+                        );
+                    } else {
+                        assert_eq!(
+                            result.rflags_defined & crate::ARITHMETIC_FLAGS,
+                            crate::ARITHMETIC_FLAGS
+                        );
+                        assert_eq!(state.rflags & crate::ZF != 0, source == 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bzhi_handles_index_width_flags_memory_and_aliases() {
+        let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1);
+        let config = RunConfig {
+            instruction_budget: 1,
+            stop_rip: None,
+            context: AccessContext {
+                privilege: PrivilegeLevel::Ring0,
+                ..AccessContext::default()
+            },
+        };
+        for (wide, index) in [
+            (false, 0u64),
+            (false, 31),
+            (false, 32),
+            (false, 255),
+            (false, 256),
+            (true, 0),
+            (true, 63),
+            (true, 64),
+            (true, 255),
+            (true, 256),
+        ] {
+            for memory_source in [false, true] {
+                let width = if wide { 64 } else { 32 };
+                let source = if wide { u64::MAX } else { u32::MAX as u64 };
+                let mut state = LongModeState {
+                    cr0: Some(Cr0Profile::BASE),
+                    cr4: Some(Cr4Profile::BASE),
+                    xcr0: Some(0),
+                    sti_shadow: Some(crate::StiShadow::Clear),
+                    activity: Some(crate::CpuActivity::Running),
+                    rflags: 0x0cd7,
+                    ..LongModeState::default()
+                };
+                state.gpr[Register::Rax as usize] = u64::MAX;
+                state.gpr[Register::Rcx as usize] = index;
+                state.gpr[Register::Rdx as usize] = if memory_source { 0x1010 } else { source };
+                let code = [
+                    0xc4,
+                    0xe2,
+                    if wide { 0xf0 } else { 0x70 },
+                    0xf5,
+                    if memory_source { 0x02 } else { 0xc2 },
+                ];
+                let mut memory = Memory::new(&code);
+                memory.bytes[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+                let run = run_with_cpl0_profile_set(
+                    &mut state,
+                    &mut memory,
+                    config,
+                    crate::INTEGER_FLAGS,
+                    &set,
+                    None,
+                    || false,
+                )
+                .unwrap();
+                assert_eq!(run.instructions_executed, 1);
+                let low = index & 0xff;
+                let expected = if low >= width {
+                    source
+                } else {
+                    source & ((1u64 << low) - 1)
+                };
+                assert_eq!(
+                    state.gpr[Register::Rax as usize],
+                    expected,
+                    "{wide} {index} {memory_source}"
+                );
+                let flags = if expected == 0 { crate::ZF } else { 0 }
+                    | if low >= width { crate::CF } else { 0 }
+                    | if expected & (1u64 << (width - 1)) != 0 {
+                        crate::SF
+                    } else {
+                        0
+                    };
+                assert_eq!(state.rflags & crate::ARITHMETIC_FLAGS, flags);
+                assert_eq!(
+                    run.rflags_defined & crate::ARITHMETIC_FLAGS,
+                    crate::CF | crate::ZF | crate::SF | crate::OF
+                );
+            }
+        }
+        // Destination aliases the index, then the source: both inputs must be sampled first.
+        for (modrm, rcx, rdx, destination, expected) in [
+            (0xca, 5, u64::MAX, Register::Rcx, 31),
+            (0xd2, 5, u64::MAX, Register::Rdx, 31),
+        ] {
+            let mut state = LongModeState {
+                cr0: Some(Cr0Profile::BASE),
+                cr4: Some(Cr4Profile::BASE),
+                sti_shadow: Some(crate::StiShadow::Clear),
+                activity: Some(crate::CpuActivity::Running),
+                ..LongModeState::default()
+            };
+            state.gpr[Register::Rcx as usize] = rcx;
+            state.gpr[Register::Rdx as usize] = rdx;
+            let code = [0xc4, 0xe2, 0x70, 0xf5, modrm];
+            let run = run_with_cpl0_profile_set(
+                &mut state,
+                &mut Memory::new(&code),
+                config,
+                crate::INTEGER_FLAGS,
+                &set,
+                None,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(run.instructions_executed, 1);
+            assert_eq!(state.gpr[destination as usize], expected);
+        }
+    }
+
+    #[test]
     fn bmi_forms_execute_andn_bls_shifts_mulx_pdep_pext() {
         // TURBO_NEON_DIRECT N1: VEX BMI forms through the CPL0 profile set. Flag writes per
         // SDM (`step_bmi`): BMI2 forms leave RFLAGS at 0x0cd7, BLS/ANDN define CF/ZF/SF/OF,
@@ -91929,15 +92185,43 @@ mod tests {
         let keep = 0x0cd7 & !crate::ARITHMETIC_FLAGS;
         for (code, rcx, rdx, expected_rax, expected_rcx, expected_flags) in [
             // andn eax, ecx, edx: !ecx & edx = !0x0f0f & 0x00ff = 0xf0; SF/ZF=0
-            (&[0xc4, 0xe2, 0x70, 0xf2, 0xc2][..], 0x0f0fu64, 0x00ff, 0x00f0, 0x0f0f, keep),
+            (
+                &[0xc4, 0xe2, 0x70, 0xf2, 0xc2][..],
+                0x0f0fu64,
+                0x00ff,
+                0x00f0,
+                0x0f0f,
+                keep,
+            ),
             // blsi eax, edx: lowbit of 0x18 is 8, CF=1 (source nonzero)
-            (&[0xc4, 0xe2, 0x78, 0xf3, 0xda][..], 0, 0x18, 8, 0, keep | crate::CF),
+            (
+                &[0xc4, 0xe2, 0x78, 0xf3, 0xda][..],
+                0,
+                0x18,
+                8,
+                0,
+                keep | crate::CF,
+            ),
             // blsi eax, edx of 0: result 0, ZF=1, CF=0
-            (&[0xc4, 0xe2, 0x78, 0xf3, 0xda][..], 0, 0, 0, 0, keep | crate::ZF),
+            (
+                &[0xc4, 0xe2, 0x78, 0xf3, 0xda][..],
+                0,
+                0,
+                0,
+                0,
+                keep | crate::ZF,
+            ),
             // blsr eax, edx of 0x0f: 0x0e, CF=0 (source nonzero)
             (&[0xc4, 0xe2, 0x78, 0xf3, 0xca][..], 0, 0x0f, 0x0e, 0, keep),
             // blsr eax, edx of 0: result 0, CF=1, ZF=1
-            (&[0xc4, 0xe2, 0x78, 0xf3, 0xca][..], 0, 0, 0, 0, keep | crate::ZF | crate::CF),
+            (
+                &[0xc4, 0xe2, 0x78, 0xf3, 0xca][..],
+                0,
+                0,
+                0,
+                0,
+                keep | crate::ZF | crate::CF,
+            ),
             // blsmsk eax, edx of 0x18: 0x18 ^ 0x17 = 0x0f, CF=0, ZF forced 0
             (&[0xc4, 0xe2, 0x78, 0xf3, 0xd2][..], 0, 0x18, 0x0f, 0, keep),
             // blsmsk eax, edx of 0: all ones, SF=1, CF=1, ZF cleared
@@ -91950,7 +92234,14 @@ mod tests {
                 keep | crate::SF | crate::CF,
             ),
             // bextr eax, edx, ecx(idx=8,len=8) -> 0x56, ZF=0
-            (&[0xc4, 0xe2, 0x70, 0xf7, 0xc2][..], 0x0808, 0x1234_5678, 0x56, 0x0808, keep),
+            (
+                &[0xc4, 0xe2, 0x70, 0xf7, 0xc2][..],
+                0x0808,
+                0x1234_5678,
+                0x56,
+                0x0808,
+                keep,
+            ),
             // bextr len=0 -> 0, ZF=1 (control = len<<8 | idx = 8)
             (
                 &[0xc4, 0xe2, 0x70, 0xf7, 0xc2][..],
@@ -91988,13 +92279,41 @@ mod tests {
                 keep,
             ),
             // sarx eax, edx, ecx: 0x8000_0000 >>a 4
-            (&[0xc4, 0xe2, 0x72, 0xf7, 0xc2][..], 4, 0x8000_0000, 0xf800_0000, 4, 0x0cd7),
+            (
+                &[0xc4, 0xe2, 0x72, 0xf7, 0xc2][..],
+                4,
+                0x8000_0000,
+                0xf800_0000,
+                4,
+                0x0cd7,
+            ),
             // shlx rax, rdx, rcx: 1 << 63
-            (&[0xc4, 0xe2, 0xf1, 0xf7, 0xc2][..], 63, 1, 0x8000_0000_0000_0000, 63, 0x0cd7),
+            (
+                &[0xc4, 0xe2, 0xf1, 0xf7, 0xc2][..],
+                63,
+                1,
+                0x8000_0000_0000_0000,
+                63,
+                0x0cd7,
+            ),
             // shrx eax, edx, ecx: 0x8000_0000 >> 31
-            (&[0xc4, 0xe2, 0x73, 0xf7, 0xc2][..], 31, 0x8000_0000, 1, 31, 0x0cd7),
+            (
+                &[0xc4, 0xe2, 0x73, 0xf7, 0xc2][..],
+                31,
+                0x8000_0000,
+                1,
+                31,
+                0x0cd7,
+            ),
             // rorx eax, edx, 3: 0x81 -> bit0->29, bit7->4
-            (&[0xc4, 0xe3, 0x7b, 0xf0, 0xc2, 0x03][..], 0, 0x81, 0x2000_0010, 0, 0x0cd7),
+            (
+                &[0xc4, 0xe3, 0x7b, 0xf0, 0xc2, 0x03][..],
+                0,
+                0x81,
+                0x2000_0010,
+                0,
+                0x0cd7,
+            ),
             // mulx eax, ecx, edx: EDX*EDX (implicit EDX = the r/m operand here):
             // low -> ecx = 1, high -> eax = 0xffff_fffe
             (
@@ -92024,7 +92343,14 @@ mod tests {
                 0x0cd7,
             ),
             // pdep eax, ecx, edx: deposit 0b1010 at mask 0x0f0f -> bits 1,3 set -> 0b1010
-            (&[0xc4, 0xe2, 0x73, 0xf5, 0xc2][..], 0b1010, 0x0f0f, 0b1010, 0b1010, 0x0cd7),
+            (
+                &[0xc4, 0xe2, 0x73, 0xf5, 0xc2][..],
+                0b1010,
+                0x0f0f,
+                0b1010,
+                0b1010,
+                0x0cd7,
+            ),
             // pext rax, rcx, rdx: extract mask positions 0..7 of 0x00f0 -> 0xf0 (positions kept)
             (
                 &[0xc4, 0xe2, 0xf2, 0xf5, 0xc2][..],
@@ -92038,8 +92364,8 @@ mod tests {
             let mut state = LongModeState {
                 cr0: Some(Cr0Profile::BASE),
                 xcr0: None,
-                // OSXSAVE: the BMI forms are VEX-encoded (their #UD gate).
-                cr4: Some(Cr4Profile::BASE | (1 << 18)),
+                // BMI GPR forms do not require OSXSAVE.
+                cr4: Some(Cr4Profile::BASE),
                 sti_shadow: Some(crate::StiShadow::Clear),
                 activity: Some(crate::CpuActivity::Running),
                 rflags: 0x0cd7,
@@ -92060,8 +92386,16 @@ mod tests {
             )
             .unwrap();
             assert_eq!(run.instructions_executed, 1, "{code:02x?}");
-            assert_eq!(state.gpr[Register::Rax as usize], expected_rax, "{code:02x?}");
-            assert_eq!(state.gpr[Register::Rcx as usize], expected_rcx, "{code:02x?}");
+            assert_eq!(
+                state.gpr[Register::Rax as usize],
+                expected_rax,
+                "{code:02x?}"
+            );
+            assert_eq!(
+                state.gpr[Register::Rcx as usize],
+                expected_rcx,
+                "{code:02x?}"
+            );
             assert_eq!(state.rflags, expected_flags, "{code:02x?}");
         }
         // Memory source: andn eax, ecx, [rdx] with the dword at offset 16.
@@ -92204,9 +92538,8 @@ mod tests {
         );
         assert_eq!(lane32(&out, 0), 0x7fc0_0001);
         assert_eq!(mxcsr, 0x1f80 | 1);
-        // NaN priority (a, b, c) and no sign flip under negation (the `add_sub`
-        // precedent): these pin the current model — physical-oracle verification of
-        // the priority/sign is ISSUE-864.
+        // NaN priority (a, b, c) and no sign flip under negation follow
+        // Intel SDM revision 090, Volume 1, Table 14-17.
         let qnan = |payload: u32| f32::from_bits(0x7fc0_0000 | payload);
         let (out, _, mxcsr) = run(
             &[0xc4, 0xe2, 0x71, 0x99, 0xc2],
@@ -92271,10 +92604,10 @@ mod tests {
                 }),
                 ..LongModeState::default()
             };
-            state.gpr[Register::Rbx as usize] = 0x1000 + 1;
+            state.gpr[Register::Rbx as usize] = 0x1000 + 16;
             let mut memory = Memory::new(code);
             if let Some(bytes) = mem16 {
-                memory.bytes[1..17].copy_from_slice(&bytes);
+                memory.bytes[16..32].copy_from_slice(&bytes);
             }
             let mut flags_defined = crate::INTEGER_FLAGS;
             let outcome = step_tracked(
@@ -92292,21 +92625,108 @@ mod tests {
         let s: [u8; 16] = src.clone().try_into().unwrap();
         // SDM imm8: bit0 selects the high qword of SRC1 (dst), bit4 of SRC2 (src).
         for (imm, expected) in [
-            (0u8, 0x8123_4567_89ab_cdefu128),
-            (1, 0xfedc_ba98_7654_3210u128),
-            (16, 0xe1dd_0078_e1a5u128),
-            (17, 0x55e1_8800_2de1_f0u128),
+            (0u8, 0x91a2b3c4d5e6f78123456789abcdefu128),
+            (1, 0x7f6e5d4c3b2a1908fedcba9876543210u128),
+            (16, 0xe1dd0078e1a50000e1dd0078e1a5u128),
+            (17, 0x55e188002de1f00055e188002de1f0u128),
         ] {
             let code = [0x66, 0x0f, 0x3a, 0x44, 0xc1, imm];
             let (out, hi, mxcsr) = run(&code, d, s, None);
             assert_eq!(out, expected.to_le_bytes(), "imm={imm}");
+            let mut ignored_bits = code;
+            ignored_bits[5] |= 0xee;
+            assert_eq!(run(&ignored_bits, d, s, None).0, expected.to_le_bytes());
             assert_eq!(hi, [0xa5; 16], "legacy form keeps ymm_hi");
             assert_eq!(mxcsr, 0x1f80);
         }
         // Memory source: pclmulqdq xmm0, [rbx], 16 (low dst x high src).
         let code = [0x66, 0x0f, 0x3a, 0x44, 0x03, 0x10];
         let (out, _, _) = run(&code, d, [0; 16], Some(s));
-        assert_eq!(out, 0xe1dd_0078_e1a5u128.to_le_bytes());
+        assert_eq!(out, 0xe1dd0078e1a50000e1dd0078e1a5u128.to_le_bytes());
+    }
+
+    #[test]
+    fn legacy_crypto_memory_requires_alignment_vex_accepts_unaligned() {
+        let legacy: &[&[u8]] = &[
+            &[0x66, 0x0f, 0x3a, 0x44, 0x03, 0],
+            &[0x66, 0x0f, 0x38, 0xdb, 0x03],
+            &[0x66, 0x0f, 0x38, 0xdc, 0x03],
+            &[0x66, 0x0f, 0x38, 0xdd, 0x03],
+            &[0x66, 0x0f, 0x38, 0xde, 0x03],
+            &[0x66, 0x0f, 0x38, 0xdf, 0x03],
+            &[0x66, 0x0f, 0x3a, 0xdf, 0x03, 0x36],
+            &[0x0f, 0x3a, 0xcc, 0x03, 0],
+            &[0x0f, 0x38, 0xc8, 0x03],
+            &[0x0f, 0x38, 0xc9, 0x03],
+            &[0x0f, 0x38, 0xca, 0x03],
+            &[0x0f, 0x38, 0xcb, 0x03],
+            &[0x0f, 0x38, 0xcc, 0x03],
+            &[0x0f, 0x38, 0xcd, 0x03],
+        ];
+        let vex: &[&[u8]] = &[
+            &[0xc4, 0xe3, 0x71, 0x44, 0x03, 0],
+            &[0xc4, 0xe2, 0x79, 0xdb, 0x03],
+            &[0xc4, 0xe2, 0x71, 0xdc, 0x03],
+            &[0xc4, 0xe3, 0x79, 0xdf, 0x03, 0x36],
+        ];
+        for (code, aligned_required) in legacy
+            .iter()
+            .map(|code| (*code, true))
+            .chain(vex.iter().map(|code| (*code, false)))
+        {
+            for offset in [0u64, 1] {
+                let mut state = LongModeState {
+                    sse: Some(crate::state::SseState {
+                        xmm: [[0x5a; 16]; 16],
+                        ymm_hi: [[0xa5; 16]; 16],
+                        mxcsr: 0x1f80,
+                    }),
+                    ..LongModeState::default()
+                };
+                state.gpr[Register::Rbx as usize] = 0x1000 + offset;
+                let mut memory = Memory::new(code);
+                let mut flags = crate::INTEGER_FLAGS;
+                let outcome = step_tracked(
+                    &mut state,
+                    &mut memory,
+                    AccessContext::default(),
+                    &mut flags,
+                )
+                .unwrap();
+                if aligned_required && offset != 0 {
+                    assert!(
+                        matches!(
+                            outcome,
+                            StepOutcome::Fault(ArchitecturalFault { vector: 13, .. })
+                        ),
+                        "{code:02x?}"
+                    );
+                    assert!(memory.accesses.is_empty(), "{code:02x?}");
+                    assert_eq!(state.rip, 0);
+                    let sse = state.sse.unwrap();
+                    assert_eq!(sse.xmm[0], [0x5a; 16]);
+                    assert_eq!(sse.ymm_hi[0], [0xa5; 16]);
+                } else {
+                    assert_eq!(
+                        outcome,
+                        StepOutcome::Advanced,
+                        "{code:02x?} offset={offset}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sha1rnds4_ignores_high_immediate_bits() {
+        let dst = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+        let src = [1, 2, 3, 4];
+        for selector in 0..4 {
+            assert_eq!(
+                sha1_rounds4(dst, src, selector),
+                sha1_rounds4(dst, src, selector | 0xfc)
+            );
+        }
     }
 
     #[test]
@@ -92314,7 +92734,9 @@ mod tests {
         // TURBO_NEON_DIRECT N4: directed vectors (state = FIPS-197 initial round state,
         // key = round key 1; expected values from the AES round definitions).
         fn hex16(s: &str) -> [u8; 16] {
-            let bytes: Vec<u8> = (0..16).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect();
+            let bytes: Vec<u8> = (0..16)
+                .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+                .collect();
             bytes.try_into().unwrap()
         }
         let state = hex16("00102030405060708090a0b0c0d0e0f0");
@@ -92346,10 +92768,22 @@ mod tests {
             (sse.xmm[0], sse.ymm_hi[0], sse.mxcsr)
         };
         for (code, expected) in [
-            (&[0x66, 0x0f, 0x38, 0xdc, 0xc1][..], "89d810e8855ace682d1843d8cb128fe4"),
-            (&[0x66, 0x0f, 0x38, 0xdd, 0xc1][..], "b5f99471dbcf93fe17d6cfa06c61a619"),
-            (&[0x66, 0x0f, 0x38, 0xde, 0xc1][..], "4e88a83e2db2fbc352f0b4f653e65e0f"),
-            (&[0x66, 0x0f, 0x38, 0xdf, 0xc1][..], "84ca332da0d3d206e0ca2ce6c93de6f6"),
+            (
+                &[0x66, 0x0f, 0x38, 0xdc, 0xc1][..],
+                "89d810e8855ace682d1843d8cb128fe4",
+            ),
+            (
+                &[0x66, 0x0f, 0x38, 0xdd, 0xc1][..],
+                "b5f99471dbcf93fe17d6cfa06c61a619",
+            ),
+            (
+                &[0x66, 0x0f, 0x38, 0xde, 0xc1][..],
+                "4e88a83e2db2fbc352f0b4f653e65e0f",
+            ),
+            (
+                &[0x66, 0x0f, 0x38, 0xdf, 0xc1][..],
+                "84ca332da0d3d206e0ca2ce6c93de6f6",
+            ),
         ] {
             let (out, hi, mxcsr) = run(code, state, key, [0; 16]);
             assert_eq!(out, hex16(expected), "{code:02x?}");
@@ -92364,12 +92798,7 @@ mod tests {
         assert_eq!(out, hex16("b579402d4f402db5f66238bb5438bbf6"));
         // VAESENC 256: both lanes from the same round (hi lane state/key zero-extended
         // by replication in xmm1/xmm2 upper halves here: src1=ymm1 hi = key hi here).
-        let (out, hi, _) = run(
-            &[0xc4, 0xe2, 0x75, 0xdc, 0xc2],
-            [0; 16],
-            state,
-            key,
-        );
+        let (out, hi, _) = run(&[0xc4, 0xe2, 0x75, 0xdc, 0xc2], [0; 16], state, key);
         assert_eq!(out, hex16("89d810e8855ace682d1843d8cb128fe4"));
         // Hi lane runs on the 0xa5 sentinel operands in ymm1/ymm2 upper halves.
         assert_eq!(hi, [0xa3; 16]);
@@ -92503,13 +92932,16 @@ mod tests {
             }
             v
         };
-        let sse = run(&[0x66, 0x0f, 0x38, 0x13, 0xc1], halves, [0xa5; 16]);
+        let sse = run(&[0xc4, 0xe2, 0x79, 0x13, 0xc1], halves, [0xa5; 16]);
         let singles: [u32; 4] = std::array::from_fn(|i| {
             u32::from_le_bytes(sse.xmm[0][i * 4..i * 4 + 4].try_into().unwrap())
         });
-        assert_eq!(singles, [0x3f80_0000, 0x3380_0000, 0x7f80_0000, 0x7fc0_0000]);
-        assert_eq!(sse.mxcsr, 0x1f80 | crate::sse_fp::MXCSR_DE);
-        assert_eq!(sse.ymm_hi[0], [0xa5; 16], "legacy form leaves ymm_hi");
+        assert_eq!(
+            singles,
+            [0x3f80_0000, 0x3380_0000, 0x7f80_0000, 0x7fc0_0000]
+        );
+        assert_eq!(sse.mxcsr, 0x1f80);
+        assert_eq!(sse.ymm_hi[0], [0; 16]);
 
         // VEX.256 CVTPH2PS: the source high halves (elements 4..7) widen into ymm_hi.
         let hi_halves: [u8; 16] = {
@@ -92519,7 +92951,9 @@ mod tests {
             }
             v
         };
-        let sse = run(&[0xc4, 0xe2, 0x7d, 0x13, 0xc1], halves, hi_halves);
+        let mut eight_halves = halves;
+        eight_halves[8..].copy_from_slice(&hi_halves[..8]);
+        let sse = run(&[0xc4, 0xe2, 0x7d, 0x13, 0xc1], eight_halves, [0xa5; 16]);
         let hi: [u32; 4] = std::array::from_fn(|i| {
             u32::from_le_bytes(sse.ymm_hi[0][i * 4..i * 4 + 4].try_into().unwrap())
         });
@@ -92537,7 +92971,11 @@ mod tests {
             }
             v
         };
-        let sse = run(&[0x66, 0x0f, 0x3a, 0x1d, 0xc1, 0x00], singles_in, [0xa5; 16]);
+        let sse = run(
+            &[0xc4, 0xe3, 0x79, 0x1d, 0xc8, 0x00],
+            singles_in,
+            [0xa5; 16],
+        );
         let hs: [u16; 4] = std::array::from_fn(|i| {
             u16::from_le_bytes(sse.xmm[0][i * 2..i * 2 + 2].try_into().unwrap())
         });
@@ -92560,19 +92998,29 @@ mod tests {
             }
             v
         };
-        let sse = run(&[0xc4, 0xe3, 0x7d, 0x1d, 0xc1, 0x02], singles_in, hi_singles);
+        let sse = run(
+            &[0xc4, 0xe3, 0x7d, 0x1d, 0xc8, 0x02],
+            singles_in,
+            hi_singles,
+        );
         let hs8: [u16; 8] = std::array::from_fn(|i| {
             u16::from_le_bytes(sse.xmm[0][i * 2..i * 2 + 2].try_into().unwrap())
         });
         assert_eq!(
             hs8,
-            [0x3c01, 0xbc00, 0x0001, 0x0010, 0x3c00, 0xbc00, 0x4000, 0xc000]
+            [
+                0x3c01, 0xbc00, 0x0001, 0x0010, 0x3c00, 0xbc00, 0x4000, 0xc000
+            ]
         );
         assert_eq!(sse.ymm_hi[0], [0; 16], "VEX ps2ph zeroes ymm_hi");
 
         // imm1 (toward -inf): the positive eps truncates, the negative eps rounds
         // away from zero to the next half.
-        let sse = run(&[0x66, 0x0f, 0x3a, 0x1d, 0xc1, 0x01], singles_in, [0xa5; 16]);
+        let sse = run(
+            &[0xc4, 0xe3, 0x79, 0x1d, 0xc8, 0x01],
+            singles_in,
+            [0xa5; 16],
+        );
         let hs: [u16; 4] = std::array::from_fn(|i| {
             u16::from_le_bytes(sse.xmm[0][i * 2..i * 2 + 2].try_into().unwrap())
         });
@@ -92588,7 +93036,7 @@ mod tests {
             }
             v
         };
-        let sse = run(&[0x66, 0x0f, 0x3a, 0x1d, 0xc1, 0x00], big, [0xa5; 16]);
+        let sse = run(&[0xc4, 0xe3, 0x79, 0x1d, 0xc8, 0x00], big, [0xa5; 16]);
         let hs: [u16; 4] = std::array::from_fn(|i| {
             u16::from_le_bytes(sse.xmm[0][i * 2..i * 2 + 2].try_into().unwrap())
         });
@@ -92603,12 +93051,124 @@ mod tests {
             v[0..2].copy_from_slice(&0x7c01u16.to_le_bytes());
             v
         };
-        let sse = run(&[0x66, 0x0f, 0x38, 0x13, 0xc1], snan, [0xa5; 16]);
+        let sse = run(&[0xc4, 0xe2, 0x79, 0x13, 0xc1], snan, [0xa5; 16]);
         assert_eq!(
             u32::from_le_bytes(sse.xmm[0][0..4].try_into().unwrap()),
             0x7fc0_2000
         );
         assert_eq!(sse.mxcsr, 0x1f80 | crate::sse_fp::MXCSR_IE);
+    }
+
+    #[test]
+    fn fma_wide_pre_exception_suppresses_other_half_flags() {
+        // VFMADD132PS ymm0, ymm1, ymm2: sNaN below, overflow above.
+        let code = [0xc4, 0xe2, 0x75, 0x98, 0xc2];
+        let mut state = LongModeState::default();
+        state.cr0 = Some(Cr0Profile::BASE);
+        state.cr4 = Some(Cr4Profile::BASE | (1 << 18) | (1 << 10) | (1 << 9));
+        let mut sse = crate::state::SseState {
+            xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f00,
+        };
+        sse.xmm[0][..4].copy_from_slice(&0x7f80_0001u32.to_le_bytes());
+        sse.ymm_hi[0][..4].copy_from_slice(&0x7f7f_ffffu32.to_le_bytes());
+        sse.ymm_hi[2][..4].copy_from_slice(&0x4000_0000u32.to_le_bytes());
+        state.sse = Some(sse.clone());
+        let mut memory = Memory::new(&code);
+        let mut flags = crate::INTEGER_FLAGS;
+        let outcome = step_configured(
+            &mut state,
+            &mut memory,
+            AccessContext {
+                privilege: PrivilegeLevel::Ring0,
+                ..AccessContext::default()
+            },
+            &mut flags,
+            ExecutionProfiles {
+                control_policy: Some(ControlRegisterPolicy::Cpl0BaseLong64V1),
+                ..ExecutionProfiles::EMPTY
+            },
+            StepRuntime::new(None, None, false, &mut || false),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                StepOutcome::Fault(ArchitecturalFault { vector: 19, .. })
+            ),
+            "{outcome:?}"
+        );
+        let after = state.sse.unwrap();
+        assert_eq!(after.mxcsr, 0x1f00 | crate::sse_fp::MXCSR_IE);
+        assert_eq!(after.xmm, sse.xmm);
+        assert_eq!(after.ymm_hi, sse.ymm_hi);
+        assert_eq!(state.rip, 0);
+    }
+
+    #[test]
+    fn f16c_memory_destination_and_faults() {
+        // VCVTPS2PH [rbx], xmm1, 0. Source is ModRM.reg and no destination register changes.
+        let code = [0xc4, 0xe3, 0x79, 0x1d, 0x0b, 0x00];
+        let run = |mxcsr: u32, invalid_address: bool, write_fault: bool| {
+            let mut state = LongModeState::default();
+            state.cr0 = Some(Cr0Profile::BASE);
+            state.cr4 = Some(Cr4Profile::BASE | (1 << 18) | (1 << 10) | (1 << 9));
+            state.gpr[Register::Rbx as usize] = if invalid_address { 0x2000 } else { 0x1000 };
+            let mut sse = crate::state::SseState {
+                xmm: [[0; 16]; 16],
+                ymm_hi: [[0xa5; 16]; 16],
+                mxcsr,
+            };
+            for i in 0..4 {
+                sse.xmm[1][i * 4..i * 4 + 4].copy_from_slice(&0x3f80_0001u32.to_le_bytes());
+            }
+            state.sse = Some(sse);
+            let before = state.sse.clone().unwrap();
+            let mut memory = Memory::new(&code);
+            memory.deny_writes = write_fault;
+            let bytes_before = memory.bytes.clone();
+            let mut flags = crate::INTEGER_FLAGS;
+            let outcome = step_configured(
+                &mut state,
+                &mut memory,
+                AccessContext {
+                    privilege: PrivilegeLevel::Ring0,
+                    ..AccessContext::default()
+                },
+                &mut flags,
+                ExecutionProfiles {
+                    control_policy: Some(ControlRegisterPolicy::Cpl0BaseLong64V1),
+                    ..ExecutionProfiles::EMPTY
+                },
+                StepRuntime::new(None, None, false, &mut || false),
+            );
+            (outcome, state, before, memory, bytes_before)
+        };
+        let (out, state, before, memory, _) = run(0x1f80, false, false);
+        assert_eq!(out.unwrap(), StepOutcome::Advanced);
+        assert_eq!(&memory.bytes[..8], &[0, 0x3c, 0, 0x3c, 0, 0x3c, 0, 0x3c]);
+        assert_eq!(state.sse.as_ref().unwrap().xmm, before.xmm);
+        assert_eq!(state.sse.as_ref().unwrap().ymm_hi, before.ymm_hi);
+        assert_eq!(state.sse.as_ref().unwrap().mxcsr, 0x1fa0);
+        for (bad_address, deny) in [(true, false), (false, true)] {
+            let (out, state, before, memory, original) = run(0x1f80, bad_address, deny);
+            assert!(!matches!(out, Ok(StepOutcome::Advanced)));
+            assert_eq!(state.sse.unwrap(), before);
+            assert_eq!(memory.bytes, original);
+            assert_eq!(state.rip, 0);
+        }
+        // Unmasked precision leaves the destination unchanged.
+        let (out, state, _, memory, original) = run(0x0f80, false, false);
+        assert!(
+            matches!(
+                out,
+                Ok(StepOutcome::Fault(ArchitecturalFault { vector: 19, .. }))
+            ),
+            "{out:?}"
+        );
+        assert_eq!(memory.bytes, original);
+        assert_eq!(state.rip, 0);
     }
 
     #[test]
@@ -92665,44 +93225,65 @@ mod tests {
             set(st, 1, s);
         });
         exec(&mut st, &[0x0f, 0x38, 0xc9, 0xc1]); // SHA1MSG1 xmm0, xmm1
-        assert_eq!(get(&st, 0), [0x4567_0123, 0x0123_4567, 0xffff_ffff, 0xffff_ffff]);
+        assert_eq!(
+            get(&st, 0),
+            [0x4567_0123, 0x0123_4567, 0xffff_ffff, 0xffff_ffff]
+        );
         let mut st = fresh(&|st| {
             set(st, 0, d);
             set(st, 1, s);
         });
         exec(&mut st, &[0x0f, 0x38, 0xca, 0xc1]); // SHA1MSG2 xmm0, xmm1
-        assert_eq!(get(&st, 0), [0xca07_539e, 0x3175_b9fd, 0xb9fd_3175, 0x6420_eca8]);
+        assert_eq!(
+            get(&st, 0),
+            [0xca07_539e, 0x3175_b9fd, 0xb9fd_3175, 0x6420_eca8]
+        );
         let mut st = fresh(&|st| {
             set(st, 0, d);
             set(st, 1, s);
         });
         exec(&mut st, &[0x0f, 0x38, 0xc8, 0xc1]); // SHA1NEXTE xmm0, xmm1
-        assert_eq!(get(&st, 0), [0x1111_1111, 0x2222_2222, 0x4444_4444, 0xa61d_950c]);
+        assert_eq!(
+            get(&st, 0),
+            [0x1111_1111, 0x2222_2222, 0x4444_4444, 0xa61d_950c]
+        );
         let mut st = fresh(&|st| {
             set(st, 0, d);
             set(st, 1, s);
         });
         exec(&mut st, &[0x0f, 0x3a, 0xcc, 0xc1, 0x00]); // SHA1RNDS4 xmm0, xmm1, 0
-        assert_eq!(get(&st, 0), [0x8dcf_4487, 0x51d3_0dbe, 0x0d6e_7576, 0x76f6_7496]);
+        assert_eq!(
+            get(&st, 0),
+            [0x8dcf_4487, 0x51d3_0dbe, 0x0d6e_7576, 0x76f6_7496]
+        );
         let mut st = fresh(&|st| {
             set(st, 0, d);
             set(st, 1, s);
         });
         exec(&mut st, &[0x0f, 0x38, 0xcc, 0xc1]); // SHA256MSG1 xmm0, xmm1
-        assert_eq!(get(&st, 0), [0x3e81_11b3, 0x8a2b_df80, 0x217e_ee4b, 0xda98_7654]);
+        assert_eq!(
+            get(&st, 0),
+            [0x3e81_11b3, 0x8a2b_df80, 0x217e_ee4b, 0xda98_7654]
+        );
         let mut st = fresh(&|st| {
             set(st, 0, d);
             set(st, 1, s);
         });
         exec(&mut st, &[0x0f, 0x38, 0xcd, 0xc1]); // SHA256MSG2 xmm0, xmm1
-        assert_eq!(get(&st, 0), [0xabdf_0122, 0xdf23_4566, 0x5f7c_b1ec, 0x407c_aeb4]);
+        assert_eq!(
+            get(&st, 0),
+            [0xabdf_0122, 0xdf23_4566, 0x5f7c_b1ec, 0x407c_aeb4]
+        );
         let mut st = fresh(&|st| {
             set(st, 2, d); // CDGH (destination)
             set(st, 1, s); // ABEF (source)
             set(st, 0, [0x428a_2f98, 0x7137_4491, 0, 0]); // WK0, WK1 in XMM0
         });
         exec(&mut st, &[0x0f, 0x38, 0xcb, 0xd1]); // SHA256RNDS2 xmm2, xmm1
-        assert_eq!(get(&st, 2), [0xa9f1_db41, 0x37d6_a022, 0x339d_64ed, 0xe02c_23fc]);
+        assert_eq!(
+            get(&st, 2),
+            [0xa9f1_db41, 0x37d6_a022, 0x339d_64ed, 0xe02c_23fc]
+        );
         assert_eq!(get(&st, 1), s, "source register unchanged");
         assert_eq!(get(&st, 0), [0x428a_2f98, 0x7137_4491, 0, 0]);
         // dst=xmm0: the implicit WK operand (XMM0[31:0]/[63:32] = H/G here) is
@@ -92712,7 +93293,10 @@ mod tests {
             set(st, 1, s);
         });
         exec(&mut st, &[0x0f, 0x38, 0xcb, 0xc1]); // SHA256RNDS2 xmm0, xmm1
-        assert_eq!(get(&st, 0), [0x688a_f110, 0xe196_a09d, 0xf236_7abc, 0x5bc7_b3ed]);
+        assert_eq!(
+            get(&st, 0),
+            [0x688a_f110, 0xe196_a09d, 0xf236_7abc, 0x5bc7_b3ed]
+        );
         assert_eq!(get(&st, 1), s, "source register unchanged");
 
         // Padded block for "abc".
@@ -92747,12 +93331,7 @@ mod tests {
                 set(
                     &mut st,
                     6,
-                    [
-                        c[1] ^ dv[0],
-                        c[2] ^ dv[1],
-                        c[3] ^ dv[2],
-                        c[0] ^ dv[3],
-                    ],
+                    [c[1] ^ dv[0], c[2] ^ dv[1], c[3] ^ dv[2], c[0] ^ dv[3]],
                 );
                 exec(&mut st, &[0x0f, 0x38, 0xca, 0xde]); // SHA1MSG2 xmm3, xmm6
                 let g = get(&st, 3);
@@ -92762,7 +93341,13 @@ mod tests {
                 w[base + 19] = g[0];
             }
         }
-        let h_init = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
+        let h_init = [
+            0x6745_2301u32,
+            0xefcd_ab89,
+            0x98ba_dcfe,
+            0x1032_5476,
+            0xc3d2_e1f0,
+        ];
         let mut st = fresh(&|st| {
             set(st, 0, [h_init[3], h_init[2], h_init[1], h_init[0]]);
         });
@@ -92773,7 +93358,11 @@ mod tests {
                 set(&mut st, 1, [w[3], w[2], w[1], w[0].wrapping_add(h_init[4])]);
             } else {
                 set(&mut st, 1, [0, 0, 0, a_prev]);
-                set(&mut st, 2, [w[4 * g + 3], w[4 * g + 2], w[4 * g + 1], w[4 * g]]);
+                set(
+                    &mut st,
+                    2,
+                    [w[4 * g + 3], w[4 * g + 2], w[4 * g + 1], w[4 * g]],
+                );
                 exec(&mut st, &[0x0f, 0x38, 0xc8, 0xca]); // SHA1NEXTE xmm1, xmm2
             }
             let imm = [0u8, 1, 2, 3][(g / 5) as usize];
@@ -92791,7 +93380,13 @@ mod tests {
         ];
         assert_eq!(
             digest,
-            [0xa999_3e36, 0x4706_816a, 0xba3e_2571, 0x7850_c26c, 0x9cd0_d89d],
+            [
+                0xa999_3e36,
+                0x4706_816a,
+                0xba3e_2571,
+                0x7850_c26c,
+                0x9cd0_d89d
+            ],
             "SHA1(abc)"
         );
 
@@ -92814,9 +93409,8 @@ mod tests {
         }
         {
             let mut st = fresh(&|_| {});
-            let vec = |base: usize, w2: &[u32; 64]| {
-                [w2[base], w2[base + 1], w2[base + 2], w2[base + 3]]
-            };
+            let vec =
+                |base: usize, w2: &[u32; 64]| [w2[base], w2[base + 1], w2[base + 2], w2[base + 3]];
             for i in (16..64).step_by(4) {
                 set(&mut st, 3, vec(i - 16, &w2));
                 set(&mut st, 4, [w2[i - 12], 0, 0, 0]);
@@ -92836,8 +93430,14 @@ mod tests {
             }
         }
         let mut h = [
-            0x6a09_e667u32, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c,
-            0x1f83_d9ab, 0x5be0_cd19,
+            0x6a09_e667u32,
+            0xbb67_ae85,
+            0x3c6e_f372,
+            0xa54f_f53a,
+            0x510e_527f,
+            0x9b05_688c,
+            0x1f83_d9ab,
+            0x5be0_cd19,
         ];
         let mut vars = h;
         let mut st = fresh(&|_| {});
@@ -92864,11 +93464,151 @@ mod tests {
         assert_eq!(
             h,
             [
-                0xba78_16bf, 0x8f01_cfea, 0x4141_40de, 0x5dae_2223, 0xb003_61a3, 0x9617_7a9c,
-                0xb410_ff61, 0xf200_15ad
+                0xba78_16bf,
+                0x8f01_cfea,
+                0x4141_40de,
+                0x5dae_2223,
+                0xb003_61a3,
+                0x9617_7a9c,
+                0xb410_ff61,
+                0xf200_15ad
             ],
             "SHA256(abc)"
         );
+    }
+
+    #[test]
+    fn evex_xcr0_gate_is_distinct_from_vex_and_precedes_memory() {
+        for (code, xcr0, commits) in [
+            (&[0x62, 0xf3, 0x75, 0x08, 0x44, 0x03, 0][..], Some(7), false),
+            (
+                &[0x62, 0xf3, 0x75, 0x08, 0x44, 0xc2, 0][..],
+                Some(0xe7),
+                true,
+            ),
+            (&[0x62, 0xf3, 0x75, 0x08, 0x44, 0xc2, 0][..], None, true),
+            (&[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0][..], Some(7), true),
+        ] {
+            let mut state = LongModeState {
+                sse: Some(crate::state::SseState {
+                    xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80,
+                }),
+                xcr0,
+                ..LongModeState::default()
+            };
+            state.gpr[Register::Rbx as usize] = 0xffff_ffff_ffff_f000;
+            let mut memory = Memory::new(code);
+            let mut flags = crate::INTEGER_FLAGS;
+            let outcome = step_tracked(
+                &mut state,
+                &mut memory,
+                AccessContext::default(),
+                &mut flags,
+            )
+            .unwrap();
+            if commits {
+                assert_eq!(outcome, StepOutcome::Advanced);
+            } else {
+                assert!(matches!(
+                    outcome,
+                    StepOutcome::Fault(ArchitecturalFault { vector: 6, .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn vex_vnni_saturates_after_complete_dot_product() {
+        for wide in [false, true] {
+            for (opcode, a, b, accumulator, expected) in [
+                (0x51, [255; 16], [127; 16], i32::MAX - 1, i32::MAX),
+                (
+                    0x52,
+                    [
+                        0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128,
+                    ],
+                    [
+                        0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128,
+                    ],
+                    -1,
+                    i32::MAX,
+                ),
+                (
+                    0x53,
+                    [
+                        0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128,
+                    ],
+                    [
+                        0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128,
+                    ],
+                    -1,
+                    i32::MAX,
+                ),
+            ] {
+                let code = [0xc4, 0xe2, if wide { 0x75 } else { 0x71 }, opcode, 0xc2];
+                let mut state = LongModeState {
+                    sse: Some(crate::state::SseState {
+                        xmm: [[0; 16]; 16],
+                        ymm_hi: [[0; 16]; 16],
+                        mxcsr: 0x1f80,
+                    }),
+                    ..LongModeState::default()
+                };
+                let sse = state.sse.as_mut().unwrap();
+                sse.xmm[0] = accumulator.to_le_bytes().repeat(4).try_into().unwrap();
+                sse.ymm_hi[0] = sse.xmm[0];
+                sse.xmm[1] = a;
+                sse.ymm_hi[1] = a;
+                sse.xmm[2] = b;
+                sse.ymm_hi[2] = b;
+                let mut memory = Memory::new(&code);
+                let mut flags = crate::INTEGER_FLAGS;
+                assert_eq!(
+                    step_tracked(
+                        &mut state,
+                        &mut memory,
+                        AccessContext::default(),
+                        &mut flags
+                    )
+                    .unwrap(),
+                    StepOutcome::Advanced
+                );
+                let sse = state.sse.unwrap();
+                let expected_bytes: [u8; 16] = expected.to_le_bytes().repeat(4).try_into().unwrap();
+                assert_eq!(sse.xmm[0], expected_bytes, "opcode {opcode:x}, wide {wide}");
+                assert_eq!(sse.ymm_hi[0], if wide { expected_bytes } else { [0; 16] });
+            }
+        }
+    }
+
+    #[test]
+    fn evex_broadcast_ignores_mask_bits_above_vector_length() {
+        let code = [0x62, 0xf2, 0xfd, 0x19, 0x55, 0x03]; // vpopcntq xmm0{k1}, [rbx]{1to2}
+        let mut state = LongModeState {
+            sse: Some(crate::state::SseState {
+                xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0xa5; 16]; 16],
+                mxcsr: 0x1f80,
+            }),
+            ..LongModeState::default()
+        };
+        state.gpr[Register::Rbx as usize] = 0xffff_ffff_ffff_f000;
+        state.opmask[1] = 1 << 2;
+        let mut memory = Memory::new(&code);
+        let mut flags = crate::INTEGER_FLAGS;
+        assert_eq!(
+            step_tracked(
+                &mut state,
+                &mut memory,
+                AccessContext::default(),
+                &mut flags
+            )
+            .unwrap(),
+            StepOutcome::Advanced
+        );
+        assert_eq!(state.sse.unwrap().xmm[0], [0x5a; 16]);
     }
 
     #[test]
@@ -92941,7 +93681,8 @@ mod tests {
             &[0x62, 0xf2, 0xfd, 0x0b, 0x55, 0xc1],
             &|st| {
                 st.sse.as_mut().unwrap().xmm[1] = pack64(src_q);
-                st.sse.as_mut().unwrap().xmm[0] = pack64([0x1111_2222_3333_4444, 0x5555_6666_7777_8888]);
+                st.sse.as_mut().unwrap().xmm[0] =
+                    pack64([0x1111_2222_3333_4444, 0x5555_6666_7777_8888]);
                 st.opmask[3] = 0b01;
             },
             None,
@@ -92997,7 +93738,7 @@ mod tests {
             pack([0xffff_fe7a, 0xffff_f380, 0xffff_fff7, 0x7fff_ffff])
         );
         // VPCLMULQDQ xmm0, xmm1, xmm2, 0x11: imm[0] selects SRC1 (xmm1) high,
-        // imm[4] selects SRC2 (xmm2) high; the product lands in the low qword.
+        // imm[4] selects SRC2 (xmm2) high; the product spans 128 bits.
         let st = run(
             &[0x62, 0xf3, 0x75, 0x08, 0x44, 0xc2, 0x11],
             &|st| {
@@ -93009,11 +93750,49 @@ mod tests {
         );
         let product: u128 = 0x55e1_8800_2de1_f000_55e1_8800_2de1_f0;
         assert_eq!(
-            st.sse.as_ref().unwrap().xmm[0][..8],
-            product.to_le_bytes()[..8],
-            "clmul low qword of the 128-bit product"
+            st.sse.as_ref().unwrap().xmm[0],
+            product.to_le_bytes(),
+            "full carryless product"
         );
-        assert_eq!(st.sse.as_ref().unwrap().xmm[0][8..], [0; 8]);
+        // VEX.128 is available with the legacy CLMUL and AVX features. High
+        // immediate bits are ignored, and the upper YMM half is cleared.
+        let st = run(
+            &[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0xee],
+            &|st| {
+                st.sse.as_mut().unwrap().xmm[1] = pack64([1 << 63, 0]);
+                st.sse.as_mut().unwrap().xmm[2] = pack64([1 << 63, 0]);
+            },
+            None,
+        );
+        assert_eq!(
+            st.sse.as_ref().unwrap().xmm[0],
+            (1u128 << 126).to_le_bytes()
+        );
+        assert_eq!(st.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+        let st = run(
+            &[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0xff],
+            &|st| {
+                let sse = st.sse.as_mut().unwrap();
+                sse.xmm[1] = pack64([0, 0xfedc_ba98_7654_3210]);
+                sse.xmm[2] = pack64([0, 0x00ff_00ff_00ff_00ff]);
+            },
+            None,
+        );
+        assert_eq!(st.sse.as_ref().unwrap().xmm[0], product.to_le_bytes());
+        let st = run(
+            &[0x62, 0xf3, 0x75, 0x28, 0x44, 0xc2, 0x10],
+            &|st| {
+                let sse = st.sse.as_mut().unwrap();
+                sse.xmm[1] = pack64([1 << 63, 0]);
+                sse.ymm_hi[1] = pack64([1 << 63, 0]);
+                sse.xmm[2] = pack64([0, 1 << 63]);
+                sse.ymm_hi[2] = pack64([0, 1 << 63]);
+            },
+            None,
+        );
+        let expected = (1u128 << 126).to_le_bytes();
+        assert_eq!(st.sse.as_ref().unwrap().xmm[0], expected);
+        assert_eq!(st.sse.as_ref().unwrap().ymm_hi[0], expected);
         // VPDPBUSD (non-saturating): dword 0 wraps past i32::MAX.
         let st = run(
             &[0x62, 0xf2, 0x75, 0x08, 0x50, 0xc2],
@@ -93153,7 +93932,7 @@ mod tests {
             ],
             None,
         );
-        assert_eq!(sse.xmm[1], spack([16.0, 77.0, 78.0, 79.0]));
+        assert_eq!(sse.xmm[1], spack([16.0, 0.0, 0.0, 0.0]));
         // vfnmsubsd xmm1, xmm2, xmm3, xmm4: -(2*3)-10 = -16 scalar double.
         let dpack = |v: [f64; 2]| {
             let mut out = [0u8; 16];
@@ -93171,7 +93950,7 @@ mod tests {
             ],
             None,
         );
-        assert_eq!(sse.xmm[1], dpack([-16.0, 11.0]));
+        assert_eq!(sse.xmm[1], dpack([-16.0, 0.0]));
         // Scalar W=0: r/m is src2, imm reg is src3 (upper bits from src3 reg).
         // vfmaddss xmm1, xmm2, xmm5, xmm4 → lane0 2*3+10=16, upper from xmm4.
         let sse = run(
@@ -93183,7 +93962,7 @@ mod tests {
             ],
             None,
         );
-        assert_eq!(sse.xmm[1], spack([16.0, 77.0, 78.0, 79.0]));
+        assert_eq!(sse.xmm[1], spack([16.0, 0.0, 0.0, 0.0]));
     }
 
     #[test]

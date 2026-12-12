@@ -1,6 +1,7 @@
 # ADR-0023 slice C2a-1: the golden of the legacy CPL3 paths over the reduced sweep of C1-0 (source (a)),
-# recorded on d60e0a233-n1-tzcnt. Regenerated 2026-12-11 for TURBO_NEON_DIRECT N1 (TZCNT/LZCNT decodes;
-# previous divergences from ISSUE-862 remain baked in). Line: group | the
+# Regenerated for new-forms review on da76ed8 plus fixes. Added SHA, AES, PCLMULQDQ
+# and F3 0F BD groups. The legacy F3 0F BC folds match a3d4e6c again (no BMI1).
+# The separate fixed corpus, masks and decision-2 rows match a3d4e6c. Line: group | the
 # FNV-1a 64 fold of the folds of its encodings in byte order (the fold of `c2a_cpl3_legacy_golden.txt`) |
 # the masks of their recorded inputs, run-length coded (`mask*count`).
 0F 00 [47]|c2cbe78f5eab3406|fff*38
@@ -230,20 +231,20 @@
 0F 33 [67]|4a419133a7ceef88|fff*1
 0F 33 []|4a419133a7ceef88|fff*1
 0F 34 []|5fcf0c253cba8971|000*1
-0F 38 [47]|214ad476acc29347|fc0*3
-0F 38 [48]|f9e03c8a7773fb94|fc0*3
-0F 38 [4F]|214ad476acc29347|fc0*3
-0F 38 [66 48]|a8a732f6558695e7|fc0*10
-0F 38 [66]|b7eb9a665e233719|fc0*10
-0F 38 [67]|f9e03c8a7773fb94|fc0*3
+0F 38 [47]|c7fd2eb5e49416e9|fc0*5
+0F 38 [48]|bbcb524240df355f|fc0*5
+0F 38 [4F]|c7fd2eb5e49416e9|fc0*5
+0F 38 [66 48]|c04dda11fcabc4ef|fc0*11
+0F 38 [66]|a173838d4b2191de|fc0*11
+0F 38 [67]|bbcb524240df355f|fc0*5
 0F 38 [F2 48]|134a621afcbeaa93|fff*2
 0F 38 [F2]|747c9abeca7c831d|fff*2
-0F 38 []|7c033af181a75031|fc0*3
+0F 38 []|fc004848f8b1151e|fc0*5
 0F 3A [47]|39da92e910efce92|fc0*1
 0F 3A [48]|384e135b2fb03953|fc0*1
 0F 3A [4F]|39da92e910efce92|fc0*1
-0F 3A [66 48]|4f69e5f0c441a539|fc0*4
-0F 3A [66]|3c14498d788f7c96|fc0*4
+0F 3A [66 48]|167045b0ba3b887b|fc0*6
+0F 3A [66]|4ecec5c68efb5485|fc0*6
 0F 3A [67]|384e135b2fb03953|fc0*1
 0F 3A []|acfa56dec8aff771|fc0*1
 0F 40 [47]|15087c4d63d9787c|fff*56
@@ -1157,8 +1158,8 @@
 0F BC [66 48]|d9ee1e405def360c|fff*56
 0F BC [66]|80a864ad335cf822|fff*56
 0F BC [67]|c460c64bbb771297|fff*56
-0F BC [F3 48]|4d432ca4c5c6482f|fff*56
-0F BC [F3]|0b439960bd847c19|fff*56
+0F BC [F3 48]|d9ee1e405def360c|fff*56
+0F BC [F3]|c460c64bbb771297|fff*56
 0F BC []|eab12fa3c18effbc|fff*56
 0F BD [47]|a3627fffe02cd00b|fff*56
 0F BD [48]|fae1d9f9ac277d97|fff*56
@@ -1168,8 +1169,8 @@
 0F BD [66 48]|728574c441c50d7e|fff*56
 0F BD [66]|d2b0860c9cd40c1a|fff*56
 0F BD [67]|a65a2eb63b6ea610|fff*56
-0F BD [F3 48]|5b6d672b2e23c316|fff*56
-0F BD [F3]|a9459ac579a1c75a|fff*56
+0F BD [F3 48]|728574c441c50d7e|fff*56
+0F BD [F3]|a65a2eb63b6ea610|fff*56
 0F BD []|22f271f5d566862b|fff*56
 0F BE [47]|a6e315157f3b1762|fff*56
 0F BE [48]|9d751a9f7bf274a8|fff*56
@@ -1725,6 +1726,46 @@
 0F38 40 [66]|c3e10543bf9aad88|fc0*56
 0F38 41 [66 48]|85470d26e795b3bc|fc0*56
 0F38 41 [66]|fb1be4ba5c19045f|fc0*56
+0F38 C8 [47]|9479fd3f4f167cb6|fc0*56
+0F38 C8 [48]|fd1dbccca9b9a677|fc0*56
+0F38 C8 [4F]|9479fd3f4f167cb6|fc0*56
+0F38 C8 [67]|fd1dbccca9b9a677|fc0*56
+0F38 C8 []|a0cbbb03b40c9cf0|fc0*56
+0F38 C9 [47]|47c58d558b77300e|fc0*56
+0F38 C9 [48]|bedd846c78e458c6|fc0*56
+0F38 C9 [4F]|47c58d558b77300e|fc0*56
+0F38 C9 [67]|bedd846c78e458c6|fc0*56
+0F38 C9 []|4e18ff8f8ad7dc7d|fc0*56
+0F38 CA [47]|3dea3104a51866a5|fc0*56
+0F38 CA [48]|800a4b20e7fa4f10|fc0*56
+0F38 CA [4F]|3dea3104a51866a5|fc0*56
+0F38 CA [67]|800a4b20e7fa4f10|fc0*56
+0F38 CA []|160f6794129b2ab0|fc0*56
+0F38 CB [47]|d0385cbeea41382b|fc0*56
+0F38 CB [48]|89506da2af8de230|fc0*56
+0F38 CB [4F]|d0385cbeea41382b|fc0*56
+0F38 CB [67]|89506da2af8de230|fc0*56
+0F38 CB []|80b69a1c55fd9f86|fc0*56
+0F38 CC [47]|5fcb5123a8ecf1c1|fc0*56
+0F38 CC [48]|b29d97f35f98e39a|fc0*56
+0F38 CC [4F]|5fcb5123a8ecf1c1|fc0*56
+0F38 CC [67]|b29d97f35f98e39a|fc0*56
+0F38 CC []|7bf1d77bb7814f0a|fc0*56
+0F38 CD [47]|4e2b2893cd7bfc2e|fc0*56
+0F38 CD [48]|f81b04a407d0602a|fc0*56
+0F38 CD [4F]|4e2b2893cd7bfc2e|fc0*56
+0F38 CD [67]|f81b04a407d0602a|fc0*56
+0F38 CD []|9e083310733cea12|fc0*56
+0F38 DB [66 48]|5cf11426a50a0a18|fc0*56
+0F38 DB [66]|2061097c5fdf7c60|fc0*56
+0F38 DC [66 48]|09dd97b9dbb00023|fc0*56
+0F38 DC [66]|65accd531b996dd7|fc0*56
+0F38 DD [66 48]|564a29819811f311|fc0*56
+0F38 DD [66]|77f18bfef532fdf0|fc0*56
+0F38 DE [66 48]|6cb1dd3db30be351|fc0*56
+0F38 DE [66]|d17341a7626202ce|fc0*56
+0F38 DF [66 48]|dcd5caa5dc8d21b4|fc0*56
+0F38 DF [66]|0c3464210988ce94|fc0*56
 0F38 F0 [F2 48]|6bf103da6c8e309b|fff*56
 0F38 F0 [F2]|7f88b57f4b1558da|fff*56
 0F38 F1 [F2 48]|073f709b462644c7|fff*56
@@ -1770,6 +1811,8 @@
 0F3A 41 [66]|1e18d8319885696c|fc0*56
 0F3A 42 [66 48]|7593b6c422fa4c79|fc0*56
 0F3A 42 [66]|e53ca28a4a9deb06|fc0*56
+0F3A 44 [66 48]|39f501b357aa8635|fc0*55
+0F3A 44 [66]|ebb38ca41f6012ec|fc0*55
 0F3A 60 [66 48]|8eb8344f49dd83d2|fc0*56
 0F3A 60 [66]|e2a4cb8aef8cf4d1|fc0*56
 0F3A 61 [66 48]|d8222ca6f039f6ae|fc0*56
@@ -1778,6 +1821,13 @@
 0F3A 62 [66]|e2a4cb8aef8cf4d1|fc0*56
 0F3A 63 [66 48]|d8222ca6f039f6ae|fc0*56
 0F3A 63 [66]|9ab2263eee4ea7e5|fc0*56
+0F3A CC [47]|fa4a68a422b83152|fc0*56
+0F3A CC [48]|55d4f65e648ea2bf|fc0*56
+0F3A CC [4F]|fa4a68a422b83152|fc0*56
+0F3A CC [67]|55d4f65e648ea2bf|fc0*56
+0F3A CC []|a1dcb9941984777f|fc0*56
+0F3A DF [66 48]|59602691f1b5029a|fc0*56
+0F3A DF [66]|ed5ce893e8d78e57|fc0*56
 P 00 [47]|a9081785d76f3189|fff*56
 P 00 [48]|93615685c2cebaec|fff*56
 P 00 [4F]|a9081785d76f3189|fff*56

@@ -1060,7 +1060,11 @@ fn the_definedness_before_a_shift_by_cl_is_applied_first_at_cpl3() {
 
 #[test]
 fn bit_tests_scans_multiplies_and_divides_match_the_general_step_at_cpl3() {
-    check_templates_user_both_orders(&["bit", "bitscan", "mul", "divide"], 4, &[]);
+    check_templates_user_both_orders(
+        &["bit", "bitscan", "mul", "divide"],
+        4,
+        &["bitscan 2", "bitscan 5", "bitscan 8", "bitscan 11"],
+    );
 }
 
 #[test]
@@ -1359,7 +1363,18 @@ fn sse_shifts_by_an_immediate_match_the_general_step_at_cpl3() {
 /// or more).
 #[test]
 fn stage4_forms_match_the_general_step_at_cpl3() {
-    check_templates_user_both_orders(&["sse_int", "sse_int_mem", "popcnt", "bmi", "bmi_slow", "pclmul"], 3, &[]);
+    check_templates_user_both_orders(
+        &[
+            "sse_int",
+            "sse_int_mem",
+            "popcnt",
+            "bmi",
+            "bmi_slow",
+            "pclmul",
+        ],
+        3,
+        &[],
+    );
     let slow = super::shift_any_slow();
     let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
     check_templates_user_both_orders(&["shift_any", "shift_mem", "shld_slow"], 3, &slow);

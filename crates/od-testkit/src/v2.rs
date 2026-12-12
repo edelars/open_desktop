@@ -1238,6 +1238,12 @@ impl TryFrom<&LongModeState> for IntegerState {
     type Error = FormatError;
 
     fn try_from(state: &LongModeState) -> Result<Self, Self::Error> {
+        if state.opmask.iter().any(|&value| value != 0) {
+            return Err(invalid(
+                "state.opmask",
+                "not represented by this snapshot schema",
+            ));
+        }
         if state.syscall.is_some() {
             return Err(invalid(
                 "state.syscall",
@@ -2007,6 +2013,12 @@ impl IntegerState {
     }
 
     pub fn from_cpu_for(state: &LongModeState, profile: Profile) -> Result<Self, FormatError> {
+        if state.opmask.iter().any(|&value| value != 0) {
+            return Err(invalid(
+                "state.opmask",
+                "not represented by this snapshot schema",
+            ));
+        }
         if state.syscall.is_some() {
             return Err(invalid(
                 "state.syscall",

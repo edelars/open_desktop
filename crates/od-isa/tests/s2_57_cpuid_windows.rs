@@ -378,13 +378,14 @@ fn cpuid_in_long64_returns_the_table_byte_for_byte() {
     assert_eq!(cpuid_subleaf(4, 2), [0x0000_0143, 0x02c0_003f, 0x7ff, 0]);
     assert_eq!(cpuid_subleaf(4, 3), [0x0000_0163, 0x03c0_003f, 0xfff, 0x6]);
     assert_eq!(cpuid_subleaf(4, 4), [0, 0, 0, 0]);
-    // TURBO_NEON_DIRECT N9: leaf 7 subleaf 0 (BMI1/BMI2/SHA in EBX, AVX-VNNI in ECX);
-    // higher subleaves stay zero.
+    // BMI1/BMI2/SHA are in subleaf 0; AVX-VNNI is in subleaf 1 EAX.
+    // Subleaf 0 ECX[4] is OSPKE and stays clear.
     assert_eq!(
         cpuid_subleaf(7, 0),
-        [0, (1 << 3) | (1 << 8) | (1 << 29), 1 << 4, 0]
+        [1, (1 << 3) | (1 << 8) | (1 << 29), 0, 0]
     );
-    assert_eq!(cpuid_subleaf(7, 1), [0, 0, 0, 0]);
+    assert_eq!(cpuid_subleaf(7, 1), [1 << 4, 0, 0, 0]);
+    assert_eq!(cpuid_subleaf(7, 2), [0, 0, 0, 0]);
     // Unlisted leaves: four zeros (no serial number, no MONITOR/MWAIT leaf, no leaf
     // above the maximum, no hypervisor leaves, no invariant TSC).
     for leaf in [3, 5, 0xb, 0x15, 0x4000_0000, 0x8000_0007] {

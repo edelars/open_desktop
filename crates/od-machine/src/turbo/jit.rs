@@ -1129,8 +1129,8 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 _ => None,
             }
         }
-        // TURBO_NEON_DIRECT N1: VEX BMI forms (direct subset; PDEP/PEXT have no NEON/scalar
-        // lowering and ride the general step). Flag definedness per SDM below.
+        // VEX BMI direct subset; BZHI, PDEP and PEXT ride the general step.
+        // Flag definedness per SDM below.
         Operation::Bmi {
             kind,
             dst,
@@ -1139,13 +1139,15 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             ..
         } if !matches!(
             kind,
-            od_isa::long_decode::BmiKind::Pdep | od_isa::long_decode::BmiKind::Pext
+            od_isa::long_decode::BmiKind::Pdep
+                | od_isa::long_decode::BmiKind::Pext
+                | od_isa::long_decode::BmiKind::Bzhi
         ) && insn.prefixes.segment.is_none()
             && matches!(dst.size(), OperandSize::Dword | OperandSize::Qword)
             && aux.is_none_or(|view| view.size() == dst.size()) =>
         {
             // SDM definedness: BLS*/ANDN write CF/ZF/SF/OF, BEXTR writes CF/ZF/OF,
-            // the BMI2 forms write no flags.
+            // the directly admitted BMI2 forms write no flags (BZHI uses the general step).
             let flags = match kind {
                 od_isa::long_decode::BmiKind::Blsi
                 | od_isa::long_decode::BmiKind::Blsmsk
@@ -1632,6 +1634,7 @@ enum SseForm {
     Evex {
         kind: od_isa::long_decode::EvexKind,
         bits: u32,
+        evex_encoding: bool,
         dst: u8,
         src1: Option<u8>,
         src: Sse3Source,
@@ -3356,6 +3359,12 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             src1,
             source,
         } => {
+            if matches!(
+                kind,
+                od_isa::long_decode::FmaKind::Fmaddsub | od_isa::long_decode::FmaKind::Fmsubadd
+            ) {
+                return None;
+            }
             if let Sse3Source::Memory(mem) = source
                 && !mem_ok(&mem)
             {
@@ -3943,7 +3952,7 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             writemask,
             broadcast,
             ..
-        } if writemask == 0 && !broadcast => {
+        } if writemask == 0 && !broadcast && kind != od_isa::long_decode::EvexKind::Vpdpwssds => {
             if let Sse3Source::Memory(mem) = source
                 && !mem_ok(&mem)
             {
@@ -3952,6 +3961,7 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             Some(SseForm::Evex {
                 kind,
                 bits,
+                evex_encoding: insn.vex.is_none(),
                 dst: destination,
                 src1,
                 src: source,
@@ -3967,6 +3977,9 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             source,
             immediate,
         } => {
+            if to_half && matches!(source, Sse3Source::Memory(_)) {
+                return None;
+            }
             if let Sse3Source::Memory(mem) = source
                 && !mem_ok(&mem)
             {
@@ -5759,6 +5772,12 @@ fn shift_by_cl_wide(insn: &Instruction) -> bool {
 
 fn effects_of(insn: &Instruction) -> long_decode::FlagEffects {
     match insn.operation {
+        Operation::BitScan { .. } if insn.prefixes.group1 == Some(0xf3) => {
+            long_decode::FlagEffects {
+                defined: (1 << 0) | (1 << 6),
+                undefined: od_isa::ARITHMETIC_FLAGS & !((1 << 0) | (1 << 6)),
+            }
+        }
         Operation::Shift {
             count: Operand::Immediate(count),
             ..
@@ -9788,12 +9807,18 @@ impl<'e> Ctx<'e> {
             SseForm::Evex {
                 kind,
                 bits,
+                evex_encoding,
                 dst,
                 src1,
                 src,
                 immediate,
             } => {
                 self.vex_gate();
+                if evex_encoding {
+                    let exit = self.exit_before();
+                    self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XCR0_EVEX));
+                    self.asm.cbz_to(true, 16, exit);
+                }
                 if bits == 256 {
                     self.vex256_gate();
                     self.evex256(kind, dst, src1, src, immediate);
@@ -12023,7 +12048,7 @@ impl<'e> Ctx<'e> {
 
     /// TURBO_NEON_DIRECT N2b: the 128-bit FMA4 template: like `fp_fma` but the
     /// destination is a pure output (seeded from the addend operand by
-    /// `fp_fma_word`), and the scalar upper bits come from the addend register.
+    /// `fp_fma_word`); scalar upper bits are zero.
     /// A NaN in any lane bails to the general step (payload priority not trusted).
     #[allow(clippy::too_many_arguments)]
     fn fp_fma4(
@@ -12039,9 +12064,7 @@ impl<'e> Ctx<'e> {
         self.xmm_gate();
         let exit = self.exit_before();
         self.fp_mxcsr_gate(exit);
-        // Loads mirror `fp_fma`: scalar memory operands read only their element
-        // (the scalar upper bits then come from the load's zero pad, as in the
-        // general step).
+        // Scalar memory operands read only their element.
         let (dreg, freg, sreg) = self.fp_load_binary_src1(shape, dst, src1, src);
         self.xmm_ensure(imm_reg);
         let ireg = Self::xmm_home(imm_reg);
@@ -12063,10 +12086,8 @@ impl<'e> Ctx<'e> {
         let scalar = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64);
         if scalar {
             Self::fp_fma_word(&mut self.asm, kind, shape, 2, freg, src2reg, src3reg);
-            // Scalar upper bits come from the addend operand (src3).
-            if src3reg != dreg {
-                self.asm.emit(a64::vorr(dreg, src3reg, src3reg));
-            }
+            // Scalar FMA4 clears the remaining XMM elements.
+            self.asm.emit(a64::fmov_d_x(dreg, 31));
             if matches!(shape, SseFpShape::Scalar32) {
                 self.asm.emit(a64::ins_s0(dreg, 2));
             } else {
@@ -12120,7 +12141,11 @@ impl<'e> Ctx<'e> {
         // holds rm low), and v6 (rm hi). The hi lane computes first into v0 and moves
         // to v6, freeing the alias-copy scratches v4/v5 for the low lane.
         let hi_rm = 6;
-        let hi_src1 = if matches!(src, Sse3Source::Memory(_)) { 2 } else { 1 };
+        let hi_src1 = if matches!(src, Sse3Source::Memory(_)) {
+            2
+        } else {
+            1
+        };
         self.fp_preserve_home(dst);
         self.asm.emit(a64::mrs_fpcr(14));
         self.asm.emit(a64::mrs_fpsr(15));
@@ -12176,9 +12201,6 @@ impl<'e> Ctx<'e> {
             sreg
         };
         asm.emit(a64::pmull1q(dreg, a_reg, b_reg));
-        // PCLMULQDQ zeroes DEST[127:64] (PMULL.1Q leaves the product's high half).
-        asm.emit(a64::veor(3, 3, 3));
-        asm.emit(a64::ins_d(dreg, 3, 1));
         self.xmm_mark_dirty(dst);
     }
 
@@ -12342,8 +12364,7 @@ impl<'e> Ctx<'e> {
     /// TURBO_NEON_DIRECT N7: the 128-bit VPDPBUSD template.
     fn vnni128(&mut self, dst: u8, src1: u8, src: Sse3Source) {
         self.xmm_gate();
-        let (dreg, freg, sreg) =
-            self.fp_load_binary_src1(SseFpShape::Packed32, dst, src1, src);
+        let (dreg, freg, sreg) = self.fp_load_binary_src1(SseFpShape::Packed32, dst, src1, src);
         self.asm.emit(a64::movi16b(2, 0x80));
         Self::vnni_lane(&mut self.asm, dreg, freg, sreg, 2);
         self.xmm_mark_dirty(dst);
@@ -12448,6 +12469,7 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::vec3(a64::VecOp::Add, 2, dreg, dreg, 4));
                 self.xmm_mark_dirty(dst);
             }
+            K::Vpdpwssds => unreachable!("saturating word dot product uses the general step"),
             K::Vpclmulqdq => {
                 self.xmm_gate();
                 let (dreg, freg, sreg) =
@@ -12466,8 +12488,6 @@ impl<'e> Ctx<'e> {
                     sreg
                 };
                 asm.emit(a64::pmull1q(dreg, a_reg, b_reg));
-                asm.emit(a64::veor(3, 3, 3));
-                asm.emit(a64::ins_d(dreg, 3, 1));
                 self.xmm_mark_dirty(dst);
             }
         }
@@ -12621,6 +12641,7 @@ impl<'e> Ctx<'e> {
                 self.vex_store_hi(7, dst);
                 self.xmm_mark_dirty(dst);
             }
+            K::Vpdpwssds => unreachable!("saturating word dot product uses the general step"),
             K::Vpclmulqdq => {
                 self.xmm_gate();
                 let (dreg, freg, sreg) = match src {
@@ -12664,8 +12685,6 @@ impl<'e> Ctx<'e> {
                     sreg
                 };
                 asm.emit(a64::pmull1q(dreg, a_lo, b_lo));
-                asm.emit(a64::veor(3, 3, 3));
-                asm.emit(a64::ins_d(dreg, 3, 1));
                 let a_hi = if immediate & 1 != 0 {
                     asm.emit(a64::ext16b(2, 0, 0, 8));
                     2
@@ -12679,8 +12698,6 @@ impl<'e> Ctx<'e> {
                     6
                 };
                 asm.emit(a64::pmull1q(1, a_hi, b_hi));
-                asm.emit(a64::veor(3, 3, 3));
-                asm.emit(a64::ins_d(1, 3, 1));
                 self.vex_store_hi(1, dst);
                 self.xmm_mark_dirty(dst);
             }
@@ -12941,8 +12958,16 @@ impl<'e> Ctx<'e> {
     /// (CVTPS2PH) bails through `fp_finish` to the general step, which owns the exact
     /// payload/exception rules; an inexact narrowing commits as MXCSR.PE and a
     /// denormal operand as MXCSR.DE. CVTPS2PH's imm8 rounding (not MXCSR.RC) drives
-    /// FPCR.RMode (x86 01->ARM 10, 10->ARM 01).
-    fn f16c(&mut self, to_half: bool, wide: bool, vex: bool, dst: u8, src: Sse3Source, immediate: u8) {
+    /// FPCR.RMode, or MXCSR.RC when immediate bit 2 is set.
+    fn f16c(
+        &mut self,
+        to_half: bool,
+        wide: bool,
+        vex: bool,
+        dst: u8,
+        src: Sse3Source,
+        immediate: u8,
+    ) {
         self.xmm_gate();
         let exit = self.exit_before();
         self.fp_mxcsr_gate(exit);
@@ -12953,41 +12978,20 @@ impl<'e> Ctx<'e> {
             Sse3Source::Register(r) => {
                 self.xmm_ensure(r);
                 if to_half {
-                    if wide { self.vex_load_hi(6, r); }
+                    if wide {
+                        self.vex_load_hi(6, r);
+                    }
                     (Self::xmm_home(r), if wide { Some(6) } else { None })
                 } else if wide {
-                    // v6 := xmm[r].low64 ++ ymm_hi[r].low64 (the eight source halves).
-                    self.asm.emit(a64::vorr(6, Self::xmm_home(r), Self::xmm_home(r)));
-                    self.vex_load_hi(0, r);
-                    self.asm.emit(a64::fmov_x_d(9, 0));
-                    self.asm.emit(a64::fmov_d_x(2, 9));
-                    self.asm.emit(a64::ins_d(6, 2, 1));
-                    (6, None)
+                    // The eight source halves are all in the XMM register.
+                    (Self::xmm_home(r), None)
                 } else {
                     (Self::xmm_home(r), None)
                 }
             }
-            Sse3Source::Memory(mem) => {
-                if to_half && wide {
-                    self.address(&mem, false);
-                    let exit = self.exit_before();
-                    self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
-                    self.asm.cbnz_to(true, 15, exit);
-                    self.m128_source(&mem);
-                    self.asm.emit(a64::ldr_q(1, 13, 0));
-                    if self.memory_order == super::MemoryOrder::Tso {
-                        self.asm.emit(0xD503_39BF); // DMB ISHLD
-                    }
-                    self.asm.emit(a64::ldr_q(6, 13, 16));
-                    if self.memory_order == super::MemoryOrder::Tso {
-                        self.asm.emit(0xD503_39BF); // DMB ISHLD
-                    }
-                    (1, Some(6))
-                } else if !to_half && !wide {
-                    (self.fp_load_source(src, 8), None)
-                } else {
-                    (self.fp_load_source(src, 16), None)
-                }
+            Sse3Source::Memory(_) => {
+                debug_assert!(!to_half);
+                (self.fp_load_source(src, if wide { 16 } else { 8 }), None)
             }
         };
         self.fp_preserve_home(dst);
@@ -13011,9 +13015,13 @@ impl<'e> Ctx<'e> {
             self.fp_reduce_flags(SseFpShape::Packed32);
         } else {
             self.f16c_half_flags(lo);
+            // Half subnormals are exact inputs and do not raise x86 DE.
+            self.asm.emit(a64::movz(false, 17, 0, 0));
         }
         self.asm.emit(a64::msr_fpsr(31));
-        if to_half {
+        if to_half && immediate & 4 != 0 {
+            self.fp_set_rounding();
+        } else if to_half {
             let arm_mode = [0u32, 2, 1, 3][usize::from(immediate & 3)];
             self.asm.emit(a64::movz(true, 13, arm_mode << 6, 1));
             self.asm.emit(a64::msr_fpcr(13));
@@ -13028,10 +13036,12 @@ impl<'e> Ctx<'e> {
                 self.asm.emit(a64::fcvtn2_8h(home, hi));
             }
         } else {
-            self.asm.emit(a64::fcvtl4s(home, lo));
+            // The source may be the destination home. Widen the upper halves
+            // before the low conversion overwrites that register.
             if wide {
                 self.asm.emit(a64::fcvtl2_4s(0, lo));
             }
+            self.asm.emit(a64::fcvtl4s(home, lo));
         }
         if to_half {
             self.f16c_ps_finish(dst);
@@ -17014,8 +17024,7 @@ impl<'e> Ctx<'e> {
                 self.store_reg(T0, dst, true);
                 true
             }
-            // TURBO_NEON_DIRECT N1: VEX BMI forms. `vex_gate` first (OSXSAVE/XCR0 bail to the
-            // general step, whose own gate is OSXSAVE only — bailing is always safe). The
+            // TURBO_NEON_DIRECT N1: VEX BMI GPR forms do not require AVX state. The
             // source lands in T1, aux (count/control/src1; low-dest for MULX, where the load
             // is dead) in T0.
             Operation::Bmi {
@@ -17026,7 +17035,6 @@ impl<'e> Ctx<'e> {
                 immediate,
             } => {
                 use od_isa::long_decode::BmiKind as BK;
-                self.vex_gate();
                 let x64 = dst.size() == OperandSize::Qword;
                 self.source_value(src, T1, dst.size(), &[]);
                 if let Some(view) = aux {
@@ -17181,15 +17189,28 @@ impl<'e> Ctx<'e> {
                         asm.emit(a64::rmif(14, 0, 0b0011));
                         self.store_reg(T1, dst, true);
                     }
-                    BK::Pdep | BK::Pext => unreachable!("PDEP/PEXT are not admitted"),
+                    BK::Pdep | BK::Pext | BK::Bzhi => {
+                        unreachable!("general-step BMI forms are not admitted")
+                    }
                 }
                 true
             }
             Operation::BitScan { kind, dst, src } => {
-                // TURBO_NEON_DIRECT N1: the F3 forms are TZCNT/LZCNT in both engines (see
-                // `commit_bit_scan`): the result is always written (zero source -> width)
-                // and PF clears instead of carrying the source parity.
+                // The F3 direct path uses count semantics only when the matching CPUID bit is
+                // set; otherwise the general step executes the legacy BSF/BSR interpretation.
                 let count = insn.prefixes.group1 == Some(0xf3);
+                if count {
+                    // Unsupported count features retain BSF/BSR semantics in the general step.
+                    let exit = self.exit_before();
+                    self.asm
+                        .emit(a64::ldr_imm(8, 16, 21, super::CTX_COUNT_FEATURES));
+                    let mask = match kind {
+                        od_isa::long_decode::BitScanKind::Forward => 1,
+                        od_isa::long_decode::BitScanKind::Reverse => 2,
+                    };
+                    self.asm.emit(a64::and_imm(false, 16, 16, mask).unwrap());
+                    self.asm.cbz_to(true, 16, exit);
+                }
                 self.source_value(src, T1, dst.size(), &[]);
                 self.load_gpr64(T0, dst.register());
                 let asm = &mut self.asm;
@@ -17243,10 +17264,11 @@ impl<'e> Ctx<'e> {
                 if count {
                     // SDM: CF is set when the source is zero. Host C (inverted by
                     // `flags_image`) must be !zero, from the tst Z above; the cset/eor/lsl
-                    // chain sets no flags, so Z survives to the rmif.
+                    // chain sets no flags. Set Z from the result before merging C.
                     asm.emit(a64::cset(true, 14, Cond::Eq));
                     asm.emit(a64::eor_imm(false, 14, 14, 1).unwrap());
                     asm.emit(a64::lsl_imm(false, 14, 14, 1));
+                    asm.emit(a64::tst_reg(true, 13, 13));
                 } else {
                     // N = 0, C = 1 (CF = 0), V = 0; Z from the tst above.
                     asm.emit(a64::movz(false, 14, 2, 0));

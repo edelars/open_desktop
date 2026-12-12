@@ -3665,6 +3665,7 @@ fn run_cpl0_set_loop_impl<
                     privileged: Some(crate::turbo::PrivilegedEnv {
                         policy: set.turbo_control_policy(),
                         leaf1_edx: set.turbo_leaf1_edx(),
+                        count_features: set.turbo_count_features(),
                         cpu_owned_cr3: set.turbo_cpu_owned_cr3(),
                         popf_cpl0: set.turbo_popf_cpl0(),
                         efer,

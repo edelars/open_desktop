@@ -525,6 +525,9 @@ pub(crate) struct TurboCtx {
     /// retire, 0 for a refusal or an unaccounted partial; the iteration count for a
     /// CPL3 budgeted form). The rep template folds it into the x20 budget register.
     pub rep_consumed: u64, // 544
+    /// CPUID TZCNT/LZCNT feature bits for this run.
+    pub count_features: u64, // 552
+    pub xcr0_evex: u64, // 560
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -588,6 +591,11 @@ pub(crate) const CTX_FS_LIMIT: u32 = 520;
 pub(crate) const CTX_GS_BASE: u32 = 528;
 pub(crate) const CTX_GS_LIMIT: u32 = 536;
 pub(crate) const CTX_REP_CONSUMED: u32 = 544;
+pub(crate) const CTX_COUNT_FEATURES: u32 = 552;
+pub(crate) const CTX_XCR0_EVEX: u32 = 560;
+const _: () = assert!(std::mem::offset_of!(TurboCtx, xcr0_evex) == CTX_XCR0_EVEX as usize);
+const _: () =
+    assert!(std::mem::offset_of!(TurboCtx, count_features) == CTX_COUNT_FEATURES as usize);
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -769,6 +777,7 @@ pub(crate) struct PrivilegedEnv {
     pub policy: od_isa::execute::ControlRegisterPolicy,
     /// CPUID.01H:EDX of the set's CPUID member (0 without one): the CR4.DE/MCE gate.
     pub leaf1_edx: u32,
+    pub count_features: u64,
     /// Whether the set owns CR3: the `MOV CR3` helper's gate.
     pub cpu_owned_cr3: bool,
     /// Whether the set carries `with_popf_cpl0`: the gate of the `POPFQ` turbo helper (the
@@ -1706,6 +1715,8 @@ impl TurboEngine {
             gs_base: 1,
             gs_limit: 0,
             rep_consumed: 0,
+            count_features: 0,
+            xcr0_evex: 1,
             privileged: 0,
             ss_base: 1,
             ss_limit: 0,
@@ -3458,9 +3469,11 @@ impl TurboEngine {
             Some(fp) if sse_gate_open(state) => unsafe { (*fp).sse.ymm_hi.as_mut_ptr() as usize },
             _ => 0,
         };
+        self.ctx.count_features = env.privileged.as_ref().map_or(0, |p| p.count_features);
         self.ctx.osxsave = u64::from(state.cr4.is_some_and(|cr4| cr4 & (1 << 18) != 0));
         self.ctx.xcr0_yumm = u64::from(state.xcr0.is_none_or(|xcr0| xcr0 & 0b100 != 0));
         self.ctx.xcr0_sse = u64::from(state.xcr0.is_none_or(|xcr0| xcr0 & 0b010 != 0));
+        self.ctx.xcr0_evex = u64::from(state.xcr0.is_none_or(|xcr0| xcr0 & 0xe6 == 0xe6));
         self.ctx.x87 = match env.fp {
             // SAFETY: as for XMM above.
             Some(fp) if sse_gate_open(state) => unsafe {

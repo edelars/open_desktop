@@ -721,6 +721,9 @@ fn fma_lane32(kind: FmaKind, a: u32, b: u32, c: u32, mxcsr: u32) -> Lane {
         FmaKind::Fmsub => (false, true),
         FmaKind::Fnmadd => (true, false),
         FmaKind::Fnmsub => (true, true),
+        FmaKind::Fmaddsub | FmaKind::Fmsubadd => {
+            unreachable!("alternating forms are selected per lane")
+        }
     };
     let result = Binary32::fma_raw_result(fa, fb, fc, mode, neg_product, neg_addend);
     let nan = |value: Binary32| {
@@ -738,8 +741,11 @@ fn fma_lane32(kind: FmaKind, a: u32, b: u32, c: u32, mxcsr: u32) -> Lane {
             .any(|value| value.class() == BinaryClass::Subnormal);
     Lane {
         bits: u64::from(result.value().to_bits()),
-        pre: if result.invalid_operation() { MXCSR_IE } else { 0 }
-            | if denormal { MXCSR_DE } else { 0 },
+        pre: if result.invalid_operation() {
+            MXCSR_IE
+        } else {
+            0
+        } | if denormal { MXCSR_DE } else { 0 },
         overflow: result.overflow(),
         inexact: result.inexact(),
         unbounded_inexact: result.unbounded_inexact(),
@@ -768,6 +774,9 @@ fn fma_lane64(kind: FmaKind, a: u64, b: u64, c: u64, mxcsr: u32) -> Lane {
         FmaKind::Fmsub => (false, true),
         FmaKind::Fnmadd => (true, false),
         FmaKind::Fnmsub => (true, true),
+        FmaKind::Fmaddsub | FmaKind::Fmsubadd => {
+            unreachable!("alternating forms are selected per lane")
+        }
     };
     let result = Binary64::fma_raw_result(fa, fb, fc, mode, neg_product, neg_addend);
     let nan = |value: Binary64| {
@@ -785,8 +794,11 @@ fn fma_lane64(kind: FmaKind, a: u64, b: u64, c: u64, mxcsr: u32) -> Lane {
             .any(|value| value.class() == BinaryClass::Subnormal);
     Lane {
         bits: result.value().to_bits(),
-        pre: if result.invalid_operation() { MXCSR_IE } else { 0 }
-            | if denormal { MXCSR_DE } else { 0 },
+        pre: if result.invalid_operation() {
+            MXCSR_IE
+        } else {
+            0
+        } | if denormal { MXCSR_DE } else { 0 },
         overflow: result.overflow(),
         inexact: result.inexact(),
         unbounded_inexact: result.unbounded_inexact(),
@@ -830,31 +842,34 @@ pub(crate) fn fma(
             FmaForm::Form213 => (s1, dst, src),
             FmaForm::Form231 => (s1, src, dst),
         };
+        let lane_kind = match kind {
+            FmaKind::Fmaddsub if index % 2 == 0 => FmaKind::Fmsub,
+            FmaKind::Fmaddsub => FmaKind::Fmadd,
+            FmaKind::Fmsubadd if index % 2 == 0 => FmaKind::Fmadd,
+            FmaKind::Fmsubadd => FmaKind::Fmsub,
+            kind => kind,
+        };
         *slot = Some(if shape.is_double() {
-            fma_lane64(kind, a, b, c, mxcsr)
+            fma_lane64(lane_kind, a, b, c, mxcsr)
         } else {
-            fma_lane32(kind, a as u32, b as u32, c as u32, mxcsr)
+            fma_lane32(lane_kind, a as u32, b as u32, c as u32, mxcsr)
         });
     }
     commit(lanes, width, shape.is_double(), destination, mxcsr)
 }
 
-/// TURBO_NEON_DIRECT N3: one exact half→single lane (CVTPH2PS). DAZ zeroes a denormal
-/// half operand first (mirroring the arithmetic lanes); a signaling NaN is invalid and
-/// quieted, a denormal operand raises DE. The conversion itself is exact.
-fn cvt_ph2ps_lane(half: u16, mxcsr: u32) -> Lane {
+/// VCVTPH2PS widens half subnormals exactly, ignoring DAZ and without DE;
+/// signaling NaNs raise invalid and are quieted.
+fn cvt_ph2ps_lane(half: u16, _mxcsr: u32) -> Lane {
     let sign = u32::from(half >> 15) << 31;
     let exp = (half >> 10) & 0x1f;
-    let mut frac = u32::from(half & 0x3ff);
-    if mxcsr & MXCSR_DAZ != 0 && exp == 0 {
-        frac = 0;
-    }
+    let frac = u32::from(half & 0x3ff);
     let is_nan = exp == 31 && frac != 0;
     let pre = if is_nan && frac >> 9 == 0 {
         MXCSR_IE
     } else {
         0
-    } | if exp == 0 && frac != 0 { MXCSR_DE } else { 0 };
+    };
     let bits = if exp == 31 {
         if frac == 0 {
             sign | (0xff << 23)
@@ -953,6 +968,11 @@ fn cvt_ps2ph_lane(single: u32, imm: u8, mxcsr: u32) -> Lane {
         let cmp = rem.cmp(&tie);
         (kept, rem != 0, cmp)
     };
+    let imm = if imm & 4 != 0 {
+        ((mxcsr >> 13) & 3) as u8
+    } else {
+        imm & 3
+    };
     let increment = match imm {
         0 => {
             rem_cmp_half == core::cmp::Ordering::Greater
@@ -1003,13 +1023,17 @@ fn cvt_ps2ph_lane(single: u32, imm: u8, mxcsr: u32) -> Lane {
             overflow: false,
             inexact,
             unbounded_inexact: inexact,
-            tiny: kept < 0x400 && inexact,
+            tiny: kept < 0x400,
         }
     }
 }
 
 /// TURBO_NEON_DIRECT N3: `commit` at half element width (sign mask is bit 15).
-fn commit16(lanes: [Option<Lane>; 4], destination: [u8; 16], mxcsr: u32) -> FpOutcome {
+fn commit16<const N: usize>(
+    lanes: [Option<Lane>; N],
+    destination: [u8; 16],
+    mxcsr: u32,
+) -> FpOutcome {
     let masks = mxcsr >> MXCSR_MASK_SHIFT & 0x3f;
     let pre = lanes
         .iter()
@@ -1027,14 +1051,14 @@ fn commit16(lanes: [Option<Lane>; 4], destination: [u8; 16], mxcsr: u32) -> FpOu
     let mut result = destination;
     for (index, lane) in lanes.iter().enumerate() {
         let Some(lane) = lane else { break };
-        let settled = settle(lane, masks, mxcsr, 1 << 15);
+        // VCVTPS2PH ignores MXCSR.FTZ, including for inexact subnormals.
+        let settled = settle(lane, masks, mxcsr & !MXCSR_FTZ, 1 << 15);
         flags |= settled.flags;
         if settled.fault {
             fault = true;
             continue;
         }
-        result[index * 2..(index + 1) * 2]
-            .copy_from_slice(&(settled.bits as u16).to_le_bytes());
+        result[index * 2..(index + 1) * 2].copy_from_slice(&(settled.bits as u16).to_le_bytes());
     }
     let fault = fault || flags & MXCSR_PE != 0 && masks & MXCSR_PE == 0;
     FpOutcome {
@@ -1062,6 +1086,19 @@ pub(crate) fn cvt_ps2ph(source: [u8; 16], imm: u8, mxcsr: u32) -> FpOutcome {
     let mut lanes = [None; 4];
     for (index, slot) in lanes.iter_mut().enumerate() {
         let single = u32::from_le_bytes(source[index * 4..index * 4 + 4].try_into().unwrap());
+        *slot = Some(cvt_ps2ph_lane(single, imm, mxcsr));
+    }
+    commit16(lanes, [0; 16], mxcsr)
+}
+
+/// Convert both halves together so unmasked pre-computation exceptions suppress
+/// later flags from all eight elements, including the other 128-bit lane.
+pub(crate) fn cvt_ps2ph_256(low: [u8; 16], high: [u8; 16], imm: u8, mxcsr: u32) -> FpOutcome {
+    let mut lanes = [None; 8];
+    for (index, slot) in lanes.iter_mut().enumerate() {
+        let source = if index < 4 { &low } else { &high };
+        let offset = (index % 4) * 4;
+        let single = u32::from_le_bytes(source[offset..offset + 4].try_into().unwrap());
         *slot = Some(cvt_ps2ph_lane(single, imm, mxcsr));
     }
     commit16(lanes, [0; 16], mxcsr)
@@ -1974,6 +2011,126 @@ pub(crate) fn dot_product(
 mod tests {
     use super::*;
     use crate::binary_float::{Binary32, BinaryClass, RationalRoundingMode};
+
+    #[test]
+    fn f16c_rounding_and_subnormal_inputs() {
+        let input = [0x3f80_0001u32.to_le_bytes(); 4]
+            .concat()
+            .try_into()
+            .unwrap();
+        let toward_positive = 0x1f80 | (2 << 13);
+        let expected = [0x3c01u16.to_le_bytes(); 4].concat();
+        for imm in [4, 7, 0xfc, 0xff] {
+            let result = cvt_ps2ph(input, imm, toward_positive);
+            assert_eq!(&result.result[..8], &expected);
+        }
+        let tiny = [0x3380_0001u32.to_le_bytes(); 4]
+            .concat()
+            .try_into()
+            .unwrap();
+        let result = cvt_ps2ph(tiny, 0, 0x1f80 | MXCSR_FTZ);
+        assert_eq!(&result.result[..2], &1u16.to_le_bytes());
+        assert_eq!(result.flags & (MXCSR_UE | MXCSR_PE), MXCSR_UE | MXCSR_PE);
+        let exact_tiny = [0x3380_0000u32.to_le_bytes(); 4]
+            .concat()
+            .try_into()
+            .unwrap();
+        let result = cvt_ps2ph(exact_tiny, 0, 0x1f80 & !(MXCSR_UE << MXCSR_MASK_SHIFT));
+        assert!(result.fault);
+        assert_eq!(result.flags & MXCSR_UE, MXCSR_UE);
+        let mut half = [0u8; 16];
+        half[..2].copy_from_slice(&1u16.to_le_bytes());
+        for mxcsr in [0x1f80, 0x1fc0, 0x1e80] {
+            let result = cvt_ph2ps(half, mxcsr);
+            assert!(!result.fault);
+            assert_eq!(result.flags, 0);
+            assert_eq!(&result.result[..4], &0x3380_0000u32.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn f16c_wide_pre_exception_suppresses_other_lane_post_flags() {
+        let mut low = [0u8; 16];
+        let mut high = [0u8; 16];
+        low[..4].copy_from_slice(&0x7f80_0001u32.to_le_bytes()); // signaling NaN
+        high[..4].copy_from_slice(&0x4788_b800u32.to_le_bytes()); // overflow
+        let result = cvt_ps2ph_256(low, high, 0, 0x1f00); // invalid unmasked
+        assert!(result.fault);
+        assert_eq!(result.flags, MXCSR_IE);
+    }
+
+    #[test]
+    fn fma_nan_payload_priority_all_forms_and_signs() {
+        use crate::long_decode::{FmaForm as F, FmaKind as K};
+        for shape in [SseFpShape::Scalar32, SseFpShape::Scalar64] {
+            let width = if shape.is_double() { 8 } else { 4 };
+            let (q, sn, inf, quiet) = if width == 8 {
+                (
+                    0x7ff8_0000_0000_0011u64,
+                    0x7ff0_0000_0000_0022,
+                    0x7ff0_0000_0000_0000,
+                    1u64 << 51,
+                )
+            } else {
+                (0x7fc0_0011u64, 0x7f80_0022, 0x7f80_0000, 1u64 << 22)
+            };
+            let lane = |value: u64| {
+                let mut out = [0u8; 16];
+                out[..width].copy_from_slice(&value.to_le_bytes()[..width]);
+                out
+            };
+            for form in [F::Form132, F::Form213, F::Form231] {
+                for kind in [K::Fmadd, K::Fmsub, K::Fnmadd, K::Fnmsub] {
+                    // Arithmetic operands x, y, z in SDM Table 14-17 order.
+                    for (x, y, z, expected, flags) in [
+                        (q, sn, 0, q, MXCSR_IE),
+                        (sn, q, 0, sn | quiet, MXCSR_IE),
+                        (0, q, sn, q, MXCSR_IE),
+                        (0, 0, q, q, 0),
+                        (inf, 0, q, q, 0),
+                    ] {
+                        let (d, s1, rm) = match form {
+                            F::Form132 => (x, z, y),
+                            F::Form213 => (y, x, z),
+                            F::Form231 => (z, x, y),
+                        };
+                        let result = fma(kind, form, shape, lane(d), lane(s1), lane(rm), 0x1f80);
+                        let mut bits = [0u8; 8];
+                        bits[..width].copy_from_slice(&result.result[..width]);
+                        assert_eq!(
+                            u64::from_le_bytes(bits),
+                            expected,
+                            "{shape:?} {form:?} {kind:?}"
+                        );
+                        assert_eq!(result.flags, flags, "{shape:?} {form:?} {kind:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fma_alternating_lanes() {
+        let pack = |v: f32| [v.to_bits().to_le_bytes(); 4].concat().try_into().unwrap();
+        for (kind, expected) in [
+            (FmaKind::Fmaddsub, [5.0f32, 7.0, 5.0, 7.0]),
+            (FmaKind::Fmsubadd, [7.0f32, 5.0, 7.0, 5.0]),
+        ] {
+            let result = fma(
+                kind,
+                FmaForm::Form132,
+                SseFpShape::Packed32,
+                pack(2.0),
+                pack(1.0),
+                pack(3.0),
+                0x1f80,
+            );
+            let words: [f32; 4] = std::array::from_fn(|i| {
+                f32::from_le_bytes(result.result[i * 4..i * 4 + 4].try_into().unwrap())
+            });
+            assert_eq!(words, expected);
+        }
+    }
 
     /// Rebuilds the lane the model path produces (the body of `arith_lane32_slow` without the
     /// fast shortcut) for the differential comparison.

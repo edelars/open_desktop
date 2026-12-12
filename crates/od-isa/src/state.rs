@@ -594,6 +594,7 @@ pub enum FragmentAdapterError {
     UnsupportedGsCache(FsDescriptorCache),
     UnsupportedX87,
     UnsupportedSse,
+    UnsupportedOpmask,
     UnsupportedStiShadow(StiShadow),
     UnsupportedActivity(CpuActivity),
     InstructionPointerOutOfRange(u64),
@@ -615,6 +616,9 @@ impl TryFrom<&LongModeState> for FragmentState {
     type Error = FragmentAdapterError;
 
     fn try_from(state: &LongModeState) -> Result<Self, Self::Error> {
+        if state.opmask.iter().any(|&value| value != 0) {
+            return Err(FragmentAdapterError::UnsupportedOpmask);
+        }
         if state.syscall.is_some() {
             return Err(FragmentAdapterError::UnsupportedSyscallState);
         }
@@ -802,6 +806,18 @@ mod tests {
             FragmentState::try_from(&state),
             Err(FragmentAdapterError::UnsupportedX87)
         ));
+    }
+
+    #[test]
+    fn fragment_adapter_rejects_nonzero_opmask() {
+        for index in 0..8 {
+            let mut state = LongModeState::default();
+            state.opmask[index] = 1;
+            assert_eq!(
+                FragmentState::try_from(&state),
+                Err(FragmentAdapterError::UnsupportedOpmask)
+            );
+        }
     }
 
     #[test]

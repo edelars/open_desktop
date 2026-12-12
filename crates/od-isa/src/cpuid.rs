@@ -194,11 +194,11 @@ const WINDOWS_LEAF1_EBX: u32 = 8 << 8;
 /// TURBO_NEON_DIRECT N9 (owner decision 2026-12-11): LZCNT [5] joins the word.
 const WINDOWS_EXT1_ECX: u32 = (1 << 0) | (1 << 5) | (1 << 8);
 /// CPUID.07H subleaf 0 of the Windows profile (TURBO_NEON_DIRECT N9, owner decision
-/// 2026-12-11): EBX BMI1 [3], BMI2 [8], SHA [29]; ECX AVX-VNNI [4]. EAX (the maximum
-/// subleaf) and EDX stay 0, as do subleaves above 0. Bit numbers from the Intel SDM
+/// 2026-12-11): EBX BMI1 [3], BMI2 [8], SHA [29]; subleaf 1 EAX AVX-VNNI [4].
+/// Subleaf 0 EAX reports 1; other feature bits and subleaves above 1 stay 0. Bit numbers from the Intel SDM
 /// (Vol. 1, "Leaf 07H"). The maximum basic leaf already covers 7 (0xD, XSAVE).
 const WINDOWS_LEAF7_EBX: u32 = (1 << 3) | (1 << 8) | (1 << 29);
-const WINDOWS_LEAF7_ECX: u32 = 1 << 4;
+const WINDOWS_LEAF7_1_EAX: u32 = 1 << 4;
 /// CPUID.80000001H:EDX of the Windows profile: SYSCALL [11], NX [20] and LM [29] (`0x20100800`, the
 /// target table's; bit numbers from the Intel SDM rev. 093, Vol. 1, Table 21-90). NX was deferred by
 /// the owner until S4-10 was accepted (2026-11-21), and S4-10 was accepted by the owner on
@@ -313,14 +313,14 @@ const WINDOWS_SHARED_CACHE_LEVEL: u32 = 2;
 /// the identity reports EAX `0x00178FF7`, EBX 2, ECX 9.
 const WINDOWS_LEAF6_EAX: u32 = 1 << 2;
 
-/// CPUID of `OdX8664V2Windows`: leaves 0..=6, 7 (subleaf 0 only, since TURBO_NEON_DIRECT
+/// CPUID of `OdX8664V2Windows`: leaves 0..=6, 7 (subleaves 0 and 1, since TURBO_NEON_DIRECT
 /// N9), 0xD, 0x80000000, 0x80000001, 0x80000002..=0x80000004
 /// and 0x80000008; every other leaf is four zeros. The maximum basic leaf is
 /// [`WINDOWS_MAX_BASIC_LEAF`] (S7-32 slice O; before it 1), the maximum extended leaf is
 /// 0x80000008. Leaf 1 EBX is [`WINDOWS_LEAF1_EBX`] (topology per vCPU by
 /// [`CpuidProfile::query_for_vcpu`], S6-18); leaf 2 is [`WINDOWS_LEAF2_EAX`]; leaf 3 is zero (no
 /// processor serial number: SDM Vol. 1 Table 21-13, Pentium III only); leaf 4 is
-/// [`WINDOWS_CACHES`] by `subleaf` (the only leaf that reads ECX); leaf 5 is zero because MONITOR
+/// [`WINDOWS_CACHES`] by `subleaf`; leaf 7 also reads ECX; leaf 5 is zero because MONITOR
 /// (leaf 1 ECX[3]) is not declared; leaf 6 is [`WINDOWS_LEAF6_EAX`]; leaf 0x80000008 EAX is the
 /// Linux target's `0x3024` (48-bit linear, 36-bit physical).
 ///
@@ -329,7 +329,7 @@ const WINDOWS_LEAF6_EAX: u32 = 1 << 2;
 /// highest basic information leaf" there and that software "should not rely on the values"; zeros
 /// are kept so that a guest that reads leaf 0xB, 0x15, ... without checking the maximum
 /// sees no feature, exactly as before the maximum was raised. (Leaf 7 itself is defined
-/// since TURBO_NEON_DIRECT N9: subleaf 0 only, maximum subleaf EAX = 0.)
+/// since TURBO_NEON_DIRECT N9: maximum subleaf EAX = 1.)
 const fn windows_query(leaf: u32, subleaf: u32) -> CpuidResult {
     match leaf {
         0 => CpuidResult {
@@ -358,9 +358,15 @@ const fn windows_query(leaf: u32, subleaf: u32) -> CpuidResult {
             edx: 0,
         },
         7 if subleaf == 0 => CpuidResult {
-            eax: 0,
+            eax: 1,
             ebx: WINDOWS_LEAF7_EBX,
-            ecx: WINDOWS_LEAF7_ECX,
+            ecx: 0,
+            edx: 0,
+        },
+        7 if subleaf == 1 => CpuidResult {
+            eax: WINDOWS_LEAF7_1_EAX,
+            ebx: 0,
+            ecx: 0,
             edx: 0,
         },
         0x8000_0000 => CpuidResult {
@@ -1252,19 +1258,30 @@ mod tests {
             0x800 + 0x10_0000 + 0x2000_0000,
             "SYSCALL, NX and LM"
         );
-        assert_eq!(ext1.ecx, 0x1 + 0x20 + 0x100, "LAHF/SAHF, LZCNT (N9), PREFETCHW");
+        assert_eq!(
+            ext1.ecx,
+            0x1 + 0x20 + 0x100,
+            "LAHF/SAHF, LZCNT (N9), PREFETCHW"
+        );
         // TURBO_NEON_DIRECT N9: leaf 7 subleaf 0 declares BMI1/BMI2/SHA (EBX) and
-        // AVX-VNNI (ECX); EAX (maximum subleaf) and higher subleaves stay zero.
+        // AVX-VNNI in subleaf 1 EAX; subleaf 0 ECX[4] (OSPKE) stays clear.
         assert_eq!(
             p.query(7, 0),
             CpuidResult {
-                eax: 0,
+                eax: 1,
                 ebx: (1 << 3) | (1 << 8) | (1 << 29),
-                ecx: 1 << 4,
+                ecx: 0,
                 edx: 0,
             }
         );
-        assert_eq!(p.query(7, 1), CpuidResult::default());
+        assert_eq!(
+            p.query(7, 1),
+            CpuidResult {
+                eax: 1 << 4,
+                ..CpuidResult::default()
+            }
+        );
+        assert_eq!(p.query(7, 2), CpuidResult::default());
         let widths = p.query(0x8000_0008, 0);
         assert_eq!(widths.eax, 0x0000_3024);
         assert_eq!((widths.ebx, widths.ecx, widths.edx), (0, 0, 0));

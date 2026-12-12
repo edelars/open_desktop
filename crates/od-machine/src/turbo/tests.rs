@@ -290,6 +290,7 @@ struct Machine {
     /// the set has no FP member.
     fp: Option<GuestFpState>,
     fp_sse_declared: bool,
+    count_cpuid: bool,
     /// ADR-0023 slice C5a: the set has the user-mode member (the CPL3 entry), see
     /// [`Machine::user`].
     user: bool,
@@ -619,6 +620,7 @@ impl Machine {
             device_accesses,
             fp: None,
             fp_sse_declared: false,
+            count_cpuid: false,
             user: false,
             msrs: None,
             lapic: None,
@@ -795,7 +797,7 @@ const FP_CPUID: od_isa::cpuid::CpuidProfile = od_isa::cpuid::CpuidProfile::X8664
 /// member over `fp` when given, with `user` the user-mode member (the CPL3 entry, ADR-0023 slice
 /// C5a), with `msrs` the SYSCALL member and its cells (slice C5b).
 fn with_set<R>(
-    fp: Option<&RefCell<GuestFpState>>,
+    fp: Option<(&RefCell<GuestFpState>, bool)>,
     fp_sse_declared: bool,
     user: bool,
     msrs: Option<&MsrCells>,
@@ -816,8 +818,10 @@ fn with_set<R>(
         .with_rdtsc()
         .with_popf_cpl0();
     let set = match fp {
-        Some(cell) => set
-            .with_cpuid(if fp_sse_declared {
+        Some((cell, count_cpuid)) => set
+            .with_cpuid(if count_cpuid {
+                &od_isa::cpuid::CpuidProfile::OdX8664V2Windows
+            } else if fp_sse_declared {
                 &od_isa::cpuid::CpuidProfile::X8664V1Stage4AExt2
             } else {
                 &FP_CPUID
@@ -901,7 +905,7 @@ fn run_reference(machine: &mut Machine, budget: u64) -> PagedCpl0SetReport {
     let link = cr8_link(machine, &cell);
     let cr8 = link.as_ref().map(|_| &cell);
     let report = with_set(
-        fp.as_ref(),
+        fp.as_ref().map(|cell| (cell, machine.count_cpuid)),
         machine.fp_sse_declared,
         machine.user,
         msrs.as_ref(),
@@ -975,7 +979,7 @@ fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> Pa
     };
     let fast_quantum = machine.fast_quantum;
     let mut report = with_set(
-        fp.as_ref(),
+        fp.as_ref().map(|cell| (cell, machine.count_cpuid)),
         machine.fp_sse_declared,
         machine.user,
         msrs.as_ref(),
@@ -2991,6 +2995,7 @@ fn defined_after(instructions: &[od_isa::long_decode::Instruction], mut defined:
     use od_isa::long_decode::{Operand, Operation};
     for instruction in instructions {
         defined = match instruction.operation {
+            Operation::BitScan { .. } if instruction.prefixes.group1 == Some(0xf3) => CF | ZF,
             Operation::Shift {
                 count: Operand::Immediate(count),
                 ..
@@ -5453,7 +5458,11 @@ fn bmi(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let w = size == 8;
     let dst = free(rng);
     let aux = free(rng);
-    let src = if v >= 20 { mem(rng, size) } else { Rm::R(free(rng)) };
+    let src = if v >= 20 {
+        mem(rng, size)
+    } else {
+        Rm::R(free(rng))
+    };
     match v % 10 {
         0 => asm.enc_vex3w(2, 0, w, 0xf2, dst, aux, src, &[]),
         1 => asm.enc_vex3w(2, 0, w, 0xf3, 3, dst, src, &[]),
@@ -5479,7 +5488,11 @@ fn bmi_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let w = size == 8;
     let dst = free(rng);
     let aux = free(rng);
-    let src = if v >= 4 { mem(rng, size) } else { Rm::R(free(rng)) };
+    let src = if v >= 4 {
+        mem(rng, size)
+    } else {
+        Rm::R(free(rng))
+    };
     if v % 2 == 0 {
         asm.enc_vex3w(2, 3, w, 0xf5, dst, aux, src, &[]);
     } else {
@@ -5534,7 +5547,15 @@ fn pclmul(asm: &mut Asm, rng: &mut Rng, v: u64) {
     } else {
         Rm::R(rng.below(16) as u8)
     };
-    asm.enc(&[0x66], false, false, &[0x0F, 0x3A, 0x44], dst, src, &[[0u8, 1, 16, 17][(v % 4) as usize]]);
+    asm.enc(
+        &[0x66],
+        false,
+        false,
+        &[0x0F, 0x3A, 0x44],
+        dst,
+        src,
+        &[[0u8, 1, 16, 17][(v % 4) as usize]],
+    );
 }
 
 /// TURBO_NEON_DIRECT N4: AES Enc-family forms: kind = v % 4 (ENC/ENCLAST/DEC/DECLAST),
@@ -5544,13 +5565,21 @@ fn aes(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let dst = rng.below(16) as u8;
     match (v / 4) % 3 {
         0 => {
-            let src = if v >= 12 { mem(rng, 16) } else { Rm::R(rng.below(16) as u8) };
+            let src = if v >= 12 {
+                mem(rng, 16)
+            } else {
+                Rm::R(rng.below(16) as u8)
+            };
             asm.enc(&[0x66], false, false, &[0x0F, 0x38, opcode], dst, src, &[]);
         }
         form => {
             let src1 = rng.below(16) as u8;
             let src = if v >= 12 {
-                if form == 2 { mem128(rng, true) } else { mem(rng, 16) }
+                if form == 2 {
+                    mem128(rng, true)
+                } else {
+                    mem(rng, 16)
+                }
             } else {
                 Rm::R(rng.below(16) as u8)
             };
@@ -5562,7 +5591,11 @@ fn aes(asm: &mut Asm, rng: &mut Rng, v: u64) {
 /// TURBO_NEON_DIRECT N4: AESIMC forms (legacy and VEX-128): memory for v >= 2.
 fn aesimc(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let dst = rng.below(16) as u8;
-    let src = if v >= 2 { mem(rng, 16) } else { Rm::R(rng.below(16) as u8) };
+    let src = if v >= 2 {
+        mem(rng, 16)
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
     if v % 2 == 0 {
         asm.enc(&[0x66], false, false, &[0x0F, 0x38, 0xdb], dst, src, &[]);
     } else {
@@ -5574,9 +5607,21 @@ fn aesimc(asm: &mut Asm, rng: &mut Rng, v: u64) {
 /// legacy/VEX register and memory forms.
 fn aes_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let dst = rng.below(16) as u8;
-    let src = if v >= 2 { mem(rng, 16) } else { Rm::R(rng.below(16) as u8) };
+    let src = if v >= 2 {
+        mem(rng, 16)
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
     if v % 2 == 0 {
-        asm.enc(&[0x66], false, false, &[0x0F, 0x3A, 0xdf], dst, src, &[0x36]);
+        asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0xdf],
+            dst,
+            src,
+            &[0x36],
+        );
     } else {
         asm.enc_vex3wl(3, 1, false, false, 0xdf, dst, 0, src, &[0x36]);
     }
@@ -5591,11 +5636,7 @@ fn evex(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let src1 = rng.below(16) as u8;
     let l256 = (v / 5) % 2 == 1;
     let src = if (v / 10) % 2 == 1 {
-        if l256 {
-            mem256(rng)
-        } else {
-            mem(rng, 16)
-        }
+        if l256 { mem256(rng) } else { mem(rng, 16) }
     } else {
         Rm::R(rng.below(16) as u8)
     };
@@ -5671,39 +5712,40 @@ fn sha(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
-/// TURBO_NEON_DIRECT N3: F16C forms: v % 16 (legacy ph2ps reg/mem, legacy ps2ph
-/// reg/mem, VEX.128 ph2ps reg/mem, VEX.256 ph2ps reg/mem, VEX.128 ps2ph reg/mem,
-/// VEX.256 ps2ph reg/mem, then ph2ps reg at 128/256 and ps2ph reg at 128/256 again
-/// with the next imm8 rounding selector); ps2ph imm8 cycles 0,1,2,3 over the
-/// ps2ph variants (2,3 -> 0; 8,9 -> 1; 10,11 -> 2; 14,15 -> 3).
+/// F16C register and memory forms across both vector lengths and rounding modes.
 fn f16c(asm: &mut Asm, rng: &mut Rng, v: u64) {
-    let dst = rng.below(16) as u8;
-    let reg = Rm::R(rng.below(16) as u8);
-    let imm = match v % 16 {
-        2 | 3 => 0,
-        8 | 9 => 1,
-        10 | 11 => 2,
-        14 | 15 => 3,
-        _ => 0,
+    let reg_field = rng.below(16) as u8;
+    let wide = v & 2 != 0;
+    let narrow = v & 4 != 0;
+    let rm = if v & 1 == 0 || narrow {
+        Rm::R(rng.below(16) as u8)
+    } else {
+        mem(rng, if wide { 16 } else { 8 })
     };
-    match v % 16 {
-        0 => asm.enc(&[0x66], false, false, &[0x0F, 0x38, 0x13], dst, reg, &[]),
-        1 => asm.enc(&[0x66], false, false, &[0x0F, 0x38, 0x13], dst, mem(rng, 8), &[]),
-        2 => asm.enc(&[0x66], false, false, &[0x0F, 0x3A, 0x1D], dst, reg, &[imm]),
-        3 => asm.enc(&[0x66], false, false, &[0x0F, 0x3A, 0x1D], dst, mem128(rng, true), &[imm]),
-        4 => asm.enc_vex3wl(2, 1, false, false, 0x13, dst, 0, reg, &[]),
-        5 => asm.enc_vex3wl(2, 1, false, false, 0x13, dst, 0, mem(rng, 8), &[]),
-        6 => asm.enc_vex3wl(2, 1, false, true, 0x13, dst, 0, reg, &[]),
-        7 => asm.enc_vex3wl(2, 1, false, true, 0x13, dst, 0, mem128(rng, true), &[]),
-        8 => asm.enc_vex3wl(3, 1, false, false, 0x1d, dst, 0, reg, &[imm]),
-        9 => asm.enc_vex3wl(3, 1, false, false, 0x1d, dst, 0, mem(rng, 16), &[imm]),
-        10 => asm.enc_vex3wl(3, 1, false, true, 0x1d, dst, 0, reg, &[imm]),
-        11 => asm.enc_vex3wl(3, 1, false, true, 0x1d, dst, 0, mem256(rng), &[imm]),
-        12 => asm.enc_vex3wl(2, 1, false, false, 0x13, dst, 0, reg, &[]),
-        13 => asm.enc_vex3wl(2, 1, false, true, 0x13, dst, 0, reg, &[]),
-        14 => asm.enc_vex3wl(3, 1, false, false, 0x1d, dst, 0, reg, &[imm]),
-        _ => asm.enc_vex3wl(3, 1, false, true, 0x1d, dst, 0, reg, &[imm]),
+    let imm = ((v / 8) & 7) as u8;
+    if narrow {
+        asm.enc_vex3wl(3, 1, false, wide, 0x1d, reg_field, 0, rm, &[imm]);
+    } else {
+        asm.enc_vex3wl(2, 1, false, wide, 0x13, reg_field, 0, rm, &[]);
     }
+}
+
+/// F16C narrowing memory destinations use the general executor.
+fn f16c_store(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let wide = v & 1 != 0;
+    let source = rng.below(16) as u8;
+    let dst = mem(rng, if wide { 16 } else { 8 });
+    asm.enc_vex3wl(
+        3,
+        1,
+        false,
+        wide,
+        0x1d,
+        source,
+        0,
+        dst,
+        &[((v / 2) & 7) as u8],
+    );
 }
 
 /// TURBO_NEON_DIRECT N7: VPDPBUSD forms: form = v % 4 (VEX-128 reg, VEX-256 reg,
@@ -5713,7 +5755,11 @@ fn vnni(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let src1 = rng.below(16) as u8;
     let l256 = v % 4 >= 2;
     let src = if v % 4 % 2 == 1 {
-        if l256 { mem128(rng, true) } else { mem(rng, 16) }
+        if l256 {
+            mem128(rng, true)
+        } else {
+            mem(rng, 16)
+        }
     } else {
         Rm::R(rng.below(16) as u8)
     };
@@ -7305,9 +7351,15 @@ const TEMPLATES: &[Template] = &[
     // TURBO_NEON_DIRECT N3: F16C conversions.
     Template {
         name: "f16c",
-        variants: 16,
+        variants: 64,
         jit: yes,
         emit: f16c,
+    },
+    Template {
+        name: "f16c_store",
+        variants: 16,
+        jit: no,
+        emit: f16c_store,
     },
     // TURBO_NEON_DIRECT N5: SHA-NI forms.
     Template {
@@ -7612,12 +7664,24 @@ fn run_program_at_order(
     budget: u64,
     order: super::MemoryOrder,
 ) -> Result<Outcome, String> {
+    run_program_at_order_count(name, seed, rip, program, budget, order, false)
+}
+
+fn run_program_at_order_count(
+    name: &str,
+    seed: u64,
+    rip: u64,
+    program: &[u8],
+    budget: u64,
+    order: super::MemoryOrder,
+    count_cpuid: bool,
+) -> Result<Outcome, String> {
     let prepare = |machine: &mut Machine| {
         machine.code(CODE + (rip & 0x7FFF), program);
         machine.state.rip = rip;
         randomize(machine, &mut Rng::new(seed ^ 0x5EED));
-        // The set of the board's Windows run: with the FP member (S7-32).
         machine.sse(seed);
+        machine.count_cpuid = count_cpuid;
     };
     Case::new(name, seed, &prepare)
         .program(program)
@@ -7809,6 +7873,17 @@ fn check_templates_at_order(
     user: bool,
     order: super::MemoryOrder,
 ) {
+    check_templates_at_order_count(names, seeds, slow, user, order, false);
+}
+
+fn check_templates_at_order_count(
+    names: &[&str],
+    seeds: u64,
+    slow: &[&str],
+    user: bool,
+    order: super::MemoryOrder,
+    count_cpuid: bool,
+) {
     let mut failures = Vec::new();
     let mut never_generated = Vec::new();
     // At CPL3: whether any run of the families retired a CPL3 instruction in generated code (also
@@ -7828,7 +7903,15 @@ fn check_templates_at_order(
                         &case, seed, CODE, &program, 100_000, iopl, order,
                     )
                 } else {
-                    run_program_at_order(&case, seed, CODE, &program, 100_000, order)
+                    run_program_at_order_count(
+                        &case,
+                        seed,
+                        CODE,
+                        &program,
+                        100_000,
+                        order,
+                        count_cpuid,
+                    )
                 };
                 match result {
                     // At CPL3: to the `#GP(0)` of the final HLT, whose handler HLT ends the call,
@@ -8071,7 +8154,13 @@ fn the_definedness_before_a_shift_by_cl_is_applied_first() {
 
 #[test]
 fn bit_tests_scans_multiplies_and_divides_match_the_general_step() {
-    check_templates(&["bit", "bitscan", "mul", "divide"], 4);
+    // REP BSF in this neutral profile leaves Turbo before the instruction; its
+    // Windows-profile count path is checked by tzcnt_lzcnt_matches_the_general_step.
+    check_templates_except(
+        &["bit", "bitscan", "mul", "divide"],
+        4,
+        &["bitscan 2", "bitscan 5", "bitscan 8", "bitscan 11"],
+    );
 }
 
 #[test]

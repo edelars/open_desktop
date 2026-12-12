@@ -608,8 +608,8 @@ fn neighbouring_encodings_stay_unsupported_without_change() {
             }
         }
     }
-    // Neighbouring opcodes of the same maps that are no SSE4.1 form of this slice.
-    for opcode in [0x13u8, 0x1a, 0x1b, 0x43, 0x44, 0x4a] {
+    // PCLMULQDQ (3A/44) is implemented separately; keep only unsupported neighbours.
+    for opcode in [0x13u8, 0x1a, 0x1b, 0x43, 0x4a] {
         refused.push((
             vec![0x66, 0x0f, 0x3a, opcode, 0x00, 0x01],
             format!("66 0F 3A {opcode:02x}"),

@@ -2773,7 +2773,8 @@ fn neighbouring_encodings_stay_unsupported_without_change() {
             format!("66 0F 38 {opcode:02x}"),
         ));
     }
-    for opcode in [0x43u8, 0x44] {
+    // 3A/44 is PCLMULQDQ, implemented and tested separately.
+    for opcode in [0x43u8] {
         refused.push((
             vec![0x66, 0x0f, 0x3a, opcode, 0x00, 0x01],
             format!("66 0F 3A {opcode:02x}"),
