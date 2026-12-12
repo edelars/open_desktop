@@ -73820,9 +73820,10 @@ fn clmul64(lhs: u64, rhs: u64) -> u128 {
 }
 
 /// TURBO_NEON_DIRECT N6: `PCLMULQDQ xmm, xmm/m128, imm8` (legacy SSE gate; no MXCSR
-/// interaction, no flags). The destination and source qwords selected by imm8[1:0]
-/// multiply carrylessly into the full destination; bits 255:128 are preserved (legacy
-/// form). The memory operand is read whole before the write (fault leaves state intact).
+/// interaction, no flags). The qwords selected by imm8[0] (SRC1/destination) and
+/// imm8[4] (SRC2/source) multiply carrylessly into DEST[63:0]; DEST[127:64] := 0
+/// and bits 255:128 are preserved (legacy form). The memory operand is read whole
+/// before the write (fault leaves state intact).
 fn step_pclmulqdq(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
@@ -73860,7 +73861,10 @@ fn step_pclmulqdq(
         qword(&src_bytes, immediate & 16 != 0),
     );
     let sse = state.sse.as_mut().expect("checked above");
-    sse.xmm[usize::from(destination)] = product.to_le_bytes();
+    // PCLMULQDQ writes only the low qword of the product; DEST[127:64] := 0.
+    let mut bytes = product.to_le_bytes();
+    bytes[8..].fill(0);
+    sse.xmm[usize::from(destination)] = bytes;
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
 }
@@ -92288,10 +92292,10 @@ mod tests {
         let s: [u8; 16] = src.clone().try_into().unwrap();
         // SDM imm8: bit0 selects the high qword of SRC1 (dst), bit4 of SRC2 (src).
         for (imm, expected) in [
-            (0u8, 0x91a2_b3c4_d5e6_f781_2345_6789_abcde_fu128),
-            (1, 0x7f6e_5d4c_3b2a_1908_fedc_ba98_7654_3210u128),
-            (16, 0xe1dd_0078_e1a5_0000_e1dd_0078_e1a5u128),
-            (17, 0x55e1_8800_2de1_f000_55e1_8800_2de1_f0u128),
+            (0u8, 0x8123_4567_89ab_cdefu128),
+            (1, 0xfedc_ba98_7654_3210u128),
+            (16, 0xe1dd_0078_e1a5u128),
+            (17, 0x55e1_8800_2de1_f0u128),
         ] {
             let code = [0x66, 0x0f, 0x3a, 0x44, 0xc1, imm];
             let (out, hi, mxcsr) = run(&code, d, s, None);
@@ -92302,7 +92306,7 @@ mod tests {
         // Memory source: pclmulqdq xmm0, [rbx], 16 (low dst x high src).
         let code = [0x66, 0x0f, 0x3a, 0x44, 0x03, 0x10];
         let (out, _, _) = run(&code, d, [0; 16], Some(s));
-        assert_eq!(out, 0xe1dd_0078_e1a5_0000_e1dd_0078_e1a5u128.to_le_bytes());
+        assert_eq!(out, 0xe1dd_0078_e1a5u128.to_le_bytes());
     }
 
     #[test]

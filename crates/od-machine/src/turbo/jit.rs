@@ -1626,6 +1626,17 @@ enum SseForm {
         imm_reg: u8,
         imm_is_src2: bool,
     },
+    /// TURBO_EVEX E2: an unmasked, non-broadcast EVEX form (masked/broadcast
+    /// forms stay on the general step): CNT/UADDLP, UDOT chains, SQADD
+    /// saturation and PMULL templates per kind.
+    Evex {
+        kind: od_isa::long_decode::EvexKind,
+        bits: u32,
+        dst: u8,
+        src1: Option<u8>,
+        src: Sse3Source,
+        immediate: u8,
+    },
     /// TURBO_NEON_DIRECT N3: an F16C conversion (legacy or VEX): FCVTL/FCVTL2 widen
     /// halves to singles, FCVTN/FCVTN2 narrow singles to halves under the imm8
     /// rounding mode. NaN inputs and host overflow/underflow bail to the general step.
@@ -2721,6 +2732,7 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::Vnni { .. }
             | SseForm::Sha { .. }
             | SseForm::Fma4 { .. }
+            | SseForm::Evex { .. }
             | SseForm::F16c { .. }
             | SseForm::VexFpArith128 { .. }
             | SseForm::VexFpCmp128 { .. }
@@ -3915,6 +3927,33 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             Some(SseForm::Sha {
                 kind,
                 dst: destination,
+                src: source,
+                immediate,
+            })
+        }
+        // TURBO_EVEX E2: unmasked, non-broadcast EVEX forms get templates;
+        // masked or broadcast forms stay on the general step.
+        Operation::Evex {
+            kind,
+            bits,
+            destination,
+            src1,
+            source,
+            immediate,
+            writemask,
+            broadcast,
+            ..
+        } if writemask == 0 && !broadcast => {
+            if let Sse3Source::Memory(mem) = source
+                && !mem_ok(&mem)
+            {
+                return None;
+            }
+            Some(SseForm::Evex {
+                kind,
+                bits,
+                dst: destination,
+                src1,
                 src: source,
                 immediate,
             })
@@ -9746,6 +9785,23 @@ impl<'e> Ctx<'e> {
             } => {
                 self.sha(kind, dst, src, immediate);
             }
+            SseForm::Evex {
+                kind,
+                bits,
+                dst,
+                src1,
+                src,
+                immediate,
+            } => {
+                self.vex_gate();
+                if bits == 256 {
+                    self.vex256_gate();
+                    self.evex256(kind, dst, src1, src, immediate);
+                } else {
+                    self.evex128(kind, dst, src1, src, immediate);
+                    self.vex_zero_upper(dst);
+                }
+            }
             SseForm::F16c {
                 to_half,
                 wide,
@@ -12120,6 +12176,9 @@ impl<'e> Ctx<'e> {
             sreg
         };
         asm.emit(a64::pmull1q(dreg, a_reg, b_reg));
+        // PCLMULQDQ zeroes DEST[127:64] (PMULL.1Q leaves the product's high half).
+        asm.emit(a64::veor(3, 3, 3));
+        asm.emit(a64::ins_d(dreg, 3, 1));
         self.xmm_mark_dirty(dst);
     }
 
@@ -12327,6 +12386,305 @@ impl<'e> Ctx<'e> {
         Self::vnni_lane(&mut self.asm, 0, 3, 6, 2);
         self.vex_store_hi(0, dst);
         self.xmm_mark_dirty(dst);
+    }
+
+    /// TURBO_EVEX E2: one 128-bit lane of VPOPCNTQ in place on `reg`
+    /// (CNT + UADDLP chain; prototype verified on hardware in N8).
+    fn evex_popcnt_lane(asm: &mut Asm, reg: u32) {
+        asm.emit(a64::cnt16b(reg, reg));
+        asm.emit(a64::uaddlp8h(reg, reg));
+        asm.emit(a64::uaddlp4s(reg, reg));
+        asm.emit(a64::uaddlp2d(reg, reg));
+    }
+
+    /// TURBO_EVEX E2: the 128-bit EVEX templates (unmasked, non-broadcast forms
+    /// only — admission keeps the rest on the general step).
+    fn evex128(
+        &mut self,
+        kind: od_isa::long_decode::EvexKind,
+        dst: u8,
+        src1: Option<u8>,
+        src: Sse3Source,
+        immediate: u8,
+    ) {
+        use od_isa::long_decode::EvexKind as K;
+        match kind {
+            K::Vpopcntq => {
+                self.xmm_gate();
+                let sreg = self.fp_load_source(src, 16);
+                self.xmm_ensure(dst);
+                self.asm.emit(a64::vorr(0, sreg, sreg));
+                Self::evex_popcnt_lane(&mut self.asm, 0);
+                self.asm.emit(a64::vorr(Self::xmm_home(dst), 0, 0));
+                self.xmm_mark_dirty(dst);
+            }
+            K::Vpdpbusd => self.vnni128(dst, src1.unwrap(), src),
+            K::Vpdpbusds => {
+                self.xmm_gate();
+                let (dreg, freg, sreg) =
+                    self.fp_load_binary_src1(SseFpShape::Packed32, dst, src1.unwrap(), src);
+                self.asm.emit(a64::movi16b(2, 0x80));
+                self.asm.emit(a64::veor(0, 0, 0));
+                Self::vnni_lane(&mut self.asm, 0, freg, sreg, 2);
+                self.asm.emit(a64::sqadd4s(dreg, dreg, 0));
+                self.xmm_mark_dirty(dst);
+            }
+            K::Vpdpwssd => {
+                self.xmm_gate();
+                let (dreg, freg, sreg) =
+                    self.fp_load_binary_src1(SseFpShape::Packed32, dst, src1.unwrap(), src);
+                let asm = &mut self.asm;
+                // Products p0..p3 in v0, p4..p7 in v5; t = p + ext(p,4) folds
+                // adjacent pairs, UZP1 then packs the even lanes [t0,t2,u0,u2].
+                asm.emit(a64::smull4s(0, freg, sreg));
+                asm.emit(a64::ext16b(3, freg, freg, 8));
+                asm.emit(a64::ext16b(4, sreg, sreg, 8));
+                asm.emit(a64::smull4s(5, 3, 4));
+                asm.emit(a64::ext16b(6, 0, 0, 4));
+                asm.emit(a64::vec3(a64::VecOp::Add, 2, 6, 6, 0));
+                asm.emit(a64::ext16b(7, 5, 5, 4));
+                asm.emit(a64::vec3(a64::VecOp::Add, 2, 7, 7, 5));
+                asm.emit(a64::uzp1_4s(4, 6, 7));
+                asm.emit(a64::vec3(a64::VecOp::Add, 2, dreg, dreg, 4));
+                self.xmm_mark_dirty(dst);
+            }
+            K::Vpclmulqdq => {
+                self.xmm_gate();
+                let (dreg, freg, sreg) =
+                    self.fp_load_binary_src1(SseFpShape::Packed32, dst, src1.unwrap(), src);
+                let asm = &mut self.asm;
+                let a_reg = if immediate & 1 != 0 {
+                    asm.emit(a64::ext16b(2, freg, freg, 8));
+                    2
+                } else {
+                    freg
+                };
+                let b_reg = if immediate & 16 != 0 {
+                    asm.emit(a64::ext16b(3, sreg, sreg, 8));
+                    3
+                } else {
+                    sreg
+                };
+                asm.emit(a64::pmull1q(dreg, a_reg, b_reg));
+                asm.emit(a64::veor(3, 3, 3));
+                asm.emit(a64::ins_d(dreg, 3, 1));
+                self.xmm_mark_dirty(dst);
+            }
+        }
+    }
+
+    /// TURBO_EVEX E2: the 256-bit EVEX templates (two 128-bit lanes; the high
+    /// lane runs in scratch like `vex_vnni256`).
+    fn evex256(
+        &mut self,
+        kind: od_isa::long_decode::EvexKind,
+        dst: u8,
+        src1: Option<u8>,
+        src: Sse3Source,
+        immediate: u8,
+    ) {
+        use od_isa::long_decode::EvexKind as K;
+        match kind {
+            K::Vpdpbusd => self.vex_vnni256(dst, src1.unwrap(), src),
+            K::Vpopcntq => {
+                self.xmm_gate();
+                let (dreg, sreg) = match src {
+                    Sse3Source::Register(r) => {
+                        self.xmm_ensure(r);
+                        self.xmm_ensure(dst);
+                        (Self::xmm_home(dst), Self::xmm_home(r))
+                    }
+                    Sse3Source::Memory(mem) => {
+                        self.address(&mem, false);
+                        let exit = self.exit_before();
+                        self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                        self.asm.cbnz_to(true, 15, exit);
+                        self.m128_source(&mem);
+                        self.asm.emit(a64::ldr_q(1, 13, 0));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                        self.asm.emit(a64::ldr_q(6, 13, 16));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                        self.xmm_ensure(dst);
+                        (Self::xmm_home(dst), 1)
+                    }
+                };
+                if let Sse3Source::Register(r) = src {
+                    self.vex_load_hi(6, r);
+                }
+                self.asm.emit(a64::vorr(0, sreg, sreg));
+                Self::evex_popcnt_lane(&mut self.asm, 0);
+                self.asm.emit(a64::vorr(dreg, 0, 0));
+                Self::evex_popcnt_lane(&mut self.asm, 6);
+                self.vex_store_hi(6, dst);
+                self.xmm_mark_dirty(dst);
+            }
+            K::Vpdpbusds => {
+                self.xmm_gate();
+                let (dreg, freg, sreg) = match src {
+                    Sse3Source::Register(_) => {
+                        self.fp_load_binary_src1(SseFpShape::Packed32, dst, src1.unwrap(), src)
+                    }
+                    Sse3Source::Memory(mem) => {
+                        self.address(&mem, false);
+                        let exit = self.exit_before();
+                        self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                        self.asm.cbnz_to(true, 15, exit);
+                        self.m128_source(&mem);
+                        self.asm.emit(a64::ldr_q(1, 13, 0));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                        self.asm.emit(a64::ldr_q(6, 13, 16));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                        self.xmm_ensure(src1.unwrap());
+                        self.xmm_ensure(dst);
+                        (Self::xmm_home(dst), Self::xmm_home(src1.unwrap()), 1)
+                    }
+                };
+                self.vex_load_hi(0, dst);
+                self.vex_load_hi(3, src1.unwrap());
+                if let Sse3Source::Register(r) = src {
+                    self.vex_load_hi(6, r);
+                }
+                self.asm.emit(a64::movi16b(2, 0x80));
+                // Dot accumulator in v7 (v1 may hold the low memory operand).
+                self.asm.emit(a64::veor(7, 7, 7));
+                Self::vnni_lane(&mut self.asm, 7, freg, sreg, 2);
+                self.asm.emit(a64::sqadd4s(dreg, dreg, 7));
+                self.asm.emit(a64::veor(7, 7, 7));
+                Self::vnni_lane(&mut self.asm, 7, 3, 6, 2);
+                self.asm.emit(a64::sqadd4s(0, 0, 7));
+                self.vex_store_hi(0, dst);
+                self.xmm_mark_dirty(dst);
+            }
+            K::Vpdpwssd => {
+                self.xmm_gate();
+                let (dreg, freg, sreg) = match src {
+                    Sse3Source::Register(_) => {
+                        self.fp_load_binary_src1(SseFpShape::Packed32, dst, src1.unwrap(), src)
+                    }
+                    Sse3Source::Memory(mem) => {
+                        self.address(&mem, false);
+                        let exit = self.exit_before();
+                        self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                        self.asm.cbnz_to(true, 15, exit);
+                        self.m128_source(&mem);
+                        self.asm.emit(a64::ldr_q(1, 13, 0));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                        self.asm.emit(a64::ldr_q(6, 13, 16));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                        self.xmm_ensure(src1.unwrap());
+                        self.xmm_ensure(dst);
+                        (Self::xmm_home(dst), Self::xmm_home(src1.unwrap()), 1)
+                    }
+                };
+                self.vex_load_hi(0, src1.unwrap());
+                if let Sse3Source::Register(r) = src {
+                    self.vex_load_hi(6, r);
+                }
+                self.vex_load_hi(7, dst);
+                let asm = &mut self.asm;
+                // High lane first (v0/v6 operands): products folded into v5,
+                // accumulated into v7 (the hi accumulator).
+                asm.emit(a64::smull4s(5, 0, 6));
+                asm.emit(a64::ext16b(3, 0, 0, 8));
+                asm.emit(a64::ext16b(4, 6, 6, 8));
+                asm.emit(a64::smull4s(2, 3, 4));
+                asm.emit(a64::ext16b(3, 5, 5, 4));
+                asm.emit(a64::vec3(a64::VecOp::Add, 2, 3, 3, 5));
+                asm.emit(a64::ext16b(4, 2, 2, 4));
+                asm.emit(a64::vec3(a64::VecOp::Add, 2, 4, 4, 2));
+                asm.emit(a64::uzp1_4s(5, 3, 4));
+                asm.emit(a64::vec3(a64::VecOp::Add, 2, 7, 7, 5));
+                // Low lane into the home.
+                asm.emit(a64::smull4s(0, freg, sreg));
+                asm.emit(a64::ext16b(3, freg, freg, 8));
+                asm.emit(a64::ext16b(4, sreg, sreg, 8));
+                asm.emit(a64::smull4s(5, 3, 4));
+                asm.emit(a64::ext16b(6, 0, 0, 4));
+                asm.emit(a64::vec3(a64::VecOp::Add, 2, 6, 6, 0));
+                asm.emit(a64::ext16b(1, 5, 5, 4));
+                asm.emit(a64::vec3(a64::VecOp::Add, 2, 1, 1, 5));
+                asm.emit(a64::uzp1_4s(0, 6, 1));
+                asm.emit(a64::vec3(a64::VecOp::Add, 2, dreg, dreg, 0));
+                let _ = asm;
+                self.vex_store_hi(7, dst);
+                self.xmm_mark_dirty(dst);
+            }
+            K::Vpclmulqdq => {
+                self.xmm_gate();
+                let (dreg, freg, sreg) = match src {
+                    Sse3Source::Register(_) => {
+                        self.fp_load_binary_src1(SseFpShape::Packed32, dst, src1.unwrap(), src)
+                    }
+                    Sse3Source::Memory(mem) => {
+                        self.address(&mem, false);
+                        let exit = self.exit_before();
+                        self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                        self.asm.cbnz_to(true, 15, exit);
+                        self.m128_source(&mem);
+                        self.asm.emit(a64::ldr_q(1, 13, 0));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                        self.asm.emit(a64::ldr_q(6, 13, 16));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                        self.xmm_ensure(src1.unwrap());
+                        self.xmm_ensure(dst);
+                        (Self::xmm_home(dst), Self::xmm_home(src1.unwrap()), 1)
+                    }
+                };
+                self.vex_load_hi(0, src1.unwrap());
+                if let Sse3Source::Register(r) = src {
+                    self.vex_load_hi(6, r);
+                }
+                let asm = &mut self.asm;
+                let a_lo = if immediate & 1 != 0 {
+                    asm.emit(a64::ext16b(2, freg, freg, 8));
+                    2
+                } else {
+                    freg
+                };
+                let b_lo = if immediate & 16 != 0 {
+                    asm.emit(a64::ext16b(3, sreg, sreg, 8));
+                    3
+                } else {
+                    sreg
+                };
+                asm.emit(a64::pmull1q(dreg, a_lo, b_lo));
+                asm.emit(a64::veor(3, 3, 3));
+                asm.emit(a64::ins_d(dreg, 3, 1));
+                let a_hi = if immediate & 1 != 0 {
+                    asm.emit(a64::ext16b(2, 0, 0, 8));
+                    2
+                } else {
+                    0
+                };
+                let b_hi = if immediate & 16 != 0 {
+                    asm.emit(a64::ext16b(3, 6, 6, 8));
+                    3
+                } else {
+                    6
+                };
+                asm.emit(a64::pmull1q(1, a_hi, b_hi));
+                asm.emit(a64::veor(3, 3, 3));
+                asm.emit(a64::ins_d(1, 3, 1));
+                self.vex_store_hi(1, dst);
+                self.xmm_mark_dirty(dst);
+            }
+        }
     }
 
     /// TURBO_NEON_DIRECT N5: reverse the dwords of `rn` into `rd` (rd != rn;

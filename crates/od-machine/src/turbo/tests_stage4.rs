@@ -516,6 +516,59 @@ fn vcvtps2ph_commits_in_generated_code() {
     }
 }
 
+/// TURBO_EVEX E2: VPDPWSSD 256 in generated code on simple exact values
+/// (the family failure that prompted this: lo-lane lanes 2/3).
+#[test]
+fn vpdpwssd256_commits_in_generated_code() {
+    // vpdpwssd ymm1, ymm2, ymm3 (EVEX.256.66.0F38.W0 52): dst=1, src1=2, rm=3.
+    let code: &[u8] = &[0x62, 0xf2, 0x6d, 0x28, 0x52, 0xcb];
+    let placed = code.to_vec();
+    let words = |v: [i16; 8]| {
+        let mut out = [0u8; 16];
+        for (i, w) in v.iter().enumerate() {
+            out[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    };
+    let dpack = |v: [i32; 4]| {
+        let mut out = [0u8; 16];
+        for (i, w) in v.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    };
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[1] = dpack([10, 20, 30, 40]);
+        fp.sse.ymm_hi[1] = dpack([50, 60, 70, 80]);
+        fp.sse.xmm[2] = words([100, -200, 300, -400, 32767, -32768, 1, -1]);
+        fp.sse.ymm_hi[2] = words([1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000]);
+        fp.sse.xmm[3] = words([2, 3, -4, 5, 2, 2, 100, 100]);
+        fp.sse.ymm_hi[3] = words([1, 1, 1, 1, 1, 1, 1, 1]);
+    };
+    let out = Case::new("vpdpwssd256 commit", 1, &prepare)
+        .program(code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 1);
+    assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+    let sse = &out.turbo.fp.as_ref().unwrap().sse;
+    // lo: 10+200-600=-390, 20-1200-2000=-3180, 30+65534-65536=28, 40+100-100=40
+    assert_eq!(sse.xmm[1], dpack([-390, -3180, 28, 40]));
+    // hi: 50+1000+2000=3050, 60+3000+4000=7060, 70+5000+6000=11070, 80+7000+8000=15080
+    assert_eq!(sse.ymm_hi[1], dpack([3050, 7060, 11070, 15080]));
+}
+
+#[test]
+fn evex_forms_match_the_general_step() {
+    check_templates(&["evex"], 12);
+}
+
 #[test]
 fn fma4_forms_match_the_general_step() {
     check_templates(&["fma4"], 32);

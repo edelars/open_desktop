@@ -782,6 +782,24 @@ pub fn dup8h(rd: u32, rn: u32) -> u32 {
     0x4E02_0C00 | (rn << 5) | rd
 }
 
+/// TURBO_EVEX E2: `SMULL Vd.4S, Vn.4H, Vm.4H` (signed widening multiplies of the
+/// low four halves; VPDPWSSD template).
+pub fn smull4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x0E60_C000 | (rm << 16) | (rn << 5) | rd
+}
+
+/// TURBO_EVEX E2: `UZP1 Vd.4S, Vn.4S, Vm.4S` (even-lane deinterleave; VPDPWSSD
+/// pairwise product folding).
+pub fn uzp1_4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E80_1800 | (rm << 16) | (rn << 5) | rd
+}
+
+/// TURBO_EVEX E2: `SQADD Vd.4S, Vn.4S, Vm.4S` (signed saturating dword adds;
+/// VPDPBUSDS accumulation).
+pub fn sqadd4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4EA0_0C00 | (rm << 16) | (rn << 5) | rd
+}
+
 /// TURBO_NEON_DIRECT N5: the three-register crypto forms `OP Vd.4S, Vn.4S, Vm.4S`
 /// (`opcode` in bits 14:12: SHA1C 0, SHA1P 1, SHA1M 2, SHA1SU0 3, SHA256H 4,
 /// SHA256H2 5, SHA256SU1 6; semantics verified on hardware).
@@ -1794,6 +1812,9 @@ mod tests {
             (fmov_d_x(0, 9), 0x9e670120, "fmov d0, x9"),
             (cnt8b(0, 0), 0x0e205800, "cnt v0.8b, v0.8b"),
             (cnt16b(0, 1), 0x4e205820, "cnt v0.16b, v1.16b"),
+            (smull4s(0, 1, 2), 0x0e62c020, "smull v0.4s, v1.4h, v2.4h"),
+            (uzp1_4s(0, 1, 2), 0x4e821820, "uzp1 v0.4s, v1.4s, v2.4s"),
+            (sqadd4s(0, 1, 2), 0x4ea20c20, "sqadd v0.4s, v1.4s, v2.4s"),
             (uaddlp2d(0, 1), 0x6ea02820, "uaddlp v0.2d, v1.4s"),
             (addv8b(0, 0), 0x0e31b800, "addv b0, v0.8b"),
             (fmov_w_s(9, 0), 0x1e260009, "fmov w9, s0"),

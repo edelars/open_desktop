@@ -41,7 +41,7 @@ VEX `0xC4`, в compatibility-32 это BOUND и EVEX не распознаётс
 | ID | Содержание | Приёмка |
 |---|---|---|
 | E1 | EVEX-префикс (0x62, P0/P1/P2, mm/W/vvvv/L'L/b/V'/aaa/z), декодер пяти форм (128/256, регистры 0–15), `Operation::Evex`, состояние opmask, интерпретатор `step_evex` (маски+zeroing+merge, broadcast), directed-тесты декодера и исполнения | семейство `evex_*` в directed нет (Turbo нет); unit-векторы на форму + маскированные/memory/broadcast кейсы |
-| E2 | Turbo-шаблоны `SseForm::Evex` (UDOT-цепочки N7, PMULL для CLMUL, CNT/UADDLP для POPCNTQ; маскированные и broadcast формы сначала bail в общий шаг) | семейство `evex` в Turbo-тестах |
+| E2 | Turbo-шаблоны `SseForm::Evex` (UDOT-цепочки N7, PMULL для CLMUL, CNT/UADDLP для POPCNTQ; маскированные и broadcast формы сначала bail в общий шаг) | семейство `evex` в Turbo-тестах. **Выполнен 2026-12-11**: шаблоны 128/256 для всех пяти форм (VPDPBUSDS — dot в scratch + SQADD); masked/broadcast — общий шаг. Попутно: PMULL-шаблоны и legacy `step_pclmulqdq` зануляют DEST[127:64] по SDM (PMULL.1Q оставляет старшую половину произведения) |
 | E3 | 512-бит (zmm-состояние + ymm_hi расширение), регистры 16–31, CPUID-биты AVX512 — только решением владельца по ADR-0013 | отдельный дизайн |
 
 ## Негативные кодировки (E1)

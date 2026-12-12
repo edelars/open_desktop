@@ -2739,6 +2739,81 @@ impl Asm {
         self.bytes.extend(out);
     }
 
+    /// TURBO_EVEX E2: an EVEX-encoded instruction (aaa=0, no broadcast): the
+    /// ModRM/SIB/disp encoding mirrors `enc_vex3wl`, with `disp8` pre-divided by
+    /// the EVEX displacement factor where it fits (the decoder scales it back);
+    /// a small disp that is not divisible passes through and is scaled by the
+    /// decoder anyway — both engines see the same bytes, so the comparison is
+    /// unaffected, only the effective address differs from `mem()`'s intent.
+    #[allow(clippy::too_many_arguments)]
+    fn enc_evex(
+        &mut self,
+        map: u8,
+        pp: u8,
+        w: bool,
+        l256: bool,
+        opcode: u8,
+        reg: u8,
+        src1: u8,
+        rm: Rm,
+        imm: &[u8],
+    ) {
+        let (b, x) = match rm {
+            Rm::R(r) | Rm::M(r, _) => (r >> 3, 0),
+            Rm::Sib(base, index, _, _) => (base >> 3, index >> 3),
+            Rm::Abs(_) | Rm::Rip(_) => (0, 0),
+        };
+        let re = if reg >= 8 { 0 } else { 0x80 };
+        let xe = if x == 0 { 0x40 } else { 0 };
+        let be = if b == 0 { 0x20 } else { 0 };
+        let factor: i32 = if l256 { 32 } else { 16 };
+        let scale_disp = |disp: i32| -> i32 {
+            if disp % factor == 0 && (-128..128).contains(&(disp / factor)) {
+                disp / factor
+            } else {
+                disp
+            }
+        };
+        let mut out = vec![
+            0x62,
+            re | xe | be | 0x10 | map,
+            (u8::from(w) << 7) | ((!src1 & 0xf) << 3) | 0x04 | pp,
+            (u8::from(l256) << 5) | 0x08,
+            opcode,
+        ];
+        let reg3 = (reg & 7) << 3;
+        match rm {
+            Rm::R(r) => out.push(0xC0 | reg3 | (r & 7)),
+            Rm::M(base, disp) => {
+                let _ = x;
+                let (mode, bytes) = disp_mode(scale_disp(disp), base);
+                out.push(mode << 6 | reg3 | if base & 7 == 4 { 4 } else { base & 7 });
+                if base & 7 == 4 {
+                    out.push(0x24);
+                }
+                out.extend(bytes);
+            }
+            Rm::Sib(base, index, scale, disp) => {
+                let (mode, bytes) = disp_mode(scale_disp(disp), base);
+                out.push(mode << 6 | reg3 | 4);
+                out.push(scale << 6 | (index & 7) << 3 | (base & 7));
+                out.extend(bytes);
+            }
+            Rm::Abs(disp) => {
+                out.push(reg3 | 4);
+                out.push(0x25);
+                out.extend(disp.to_le_bytes());
+            }
+            Rm::Rip(target) => {
+                out.push(reg3 | 5);
+                let end = self.pc() + out.len() as u64 + 4 + imm.len() as u64;
+                out.extend((target.wrapping_sub(end) as i32).to_le_bytes());
+            }
+        }
+        out.extend_from_slice(imm);
+        self.bytes.extend(out);
+    }
+
     /// An operation of `size` bytes: `extra` prefixes, then 66 for a word; REX.W for a qword.
     fn op(&mut self, extra: &[u8], size: u8, opcode: &[u8], reg: u8, rm: Rm, imm: &[u8]) {
         let mut prefixes = extra.to_vec();
@@ -5507,6 +5582,42 @@ fn aes_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// TURBO_EVEX E2: EVEX forms (unmasked only — masked/broadcast stay general):
+/// v % 80 (kind = v % 5 in the order VPOPCNTQ/VPDPBUSD/VPDPBUSDS/VPDPWSSD/
+/// VPCLMULQDQ, 256-bit when (v / 5) % 2 == 1, memory r/m when (v / 10) % 2 == 1;
+/// VPCLMULQDQ imm cycles {0, 1, 16, 17} by (v / 20) % 4).
+fn evex(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let dst = rng.below(16) as u8;
+    let src1 = rng.below(16) as u8;
+    let l256 = (v / 5) % 2 == 1;
+    let src = if (v / 10) % 2 == 1 {
+        if l256 {
+            mem256(rng)
+        } else {
+            mem(rng, 16)
+        }
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    match v % 5 {
+        0 => asm.enc_evex(2, 1, true, l256, 0x55, dst, 0, src, &[]),
+        1 => asm.enc_evex(2, 1, false, l256, 0x50, dst, src1, src, &[]),
+        2 => asm.enc_evex(2, 1, false, l256, 0x51, dst, src1, src, &[]),
+        3 => asm.enc_evex(2, 1, false, l256, 0x52, dst, src1, src, &[]),
+        _ => asm.enc_evex(
+            3,
+            1,
+            false,
+            l256,
+            0x44,
+            dst,
+            src1,
+            src,
+            &[[0u8, 1, 16, 17][((v / 20) % 4) as usize]],
+        ),
+    }
+}
+
 /// TURBO_NEON_DIRECT N2b: AMD FMA4 forms: v % 64 (kind = v % 4 in the order
 /// FMADD/FMSUB/FNMADD/FNMSUB, shape = (v / 4) % 4 as PS/PD/SS/SD, VEX.W (imm reg
 /// is src2, r/m is src3) when (v / 16) % 2 == 1, memory r/m when (v / 32) % 2
@@ -7211,6 +7322,13 @@ const TEMPLATES: &[Template] = &[
         variants: 64,
         jit: yes,
         emit: fma4,
+    },
+    // TURBO_EVEX E2: unmasked EVEX forms.
+    Template {
+        name: "evex",
+        variants: 80,
+        jit: yes,
+        emit: evex,
     },
     Template {
         name: "movntdqa",
