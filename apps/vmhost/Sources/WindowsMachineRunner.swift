@@ -259,6 +259,10 @@ struct WindowsRunExit {
     var exit: HelperProcess.Exit
     var result: WindowsHelperResult?
     var stderrTail: String
+
+    var nvmeFlushFailed: Bool {
+        result?.outcome == "nvme_flush_failed" || result?.errorCode == "nvme_flush"
+    }
 }
 
 /// What `Lifecycle` needs of the helper. `WindowsMachineRunner` is the real one.

@@ -59,8 +59,8 @@ pub enum Topology {
     ManualInstall,
     /// Two NVMe: [payload, target], as the S8-24 `launch-boot` does.
     Installed,
-    /// One NVMe: the target alone. This is the installed system of the
-    /// product (it deletes the payload disk after the installation), but it is
+    /// One to four NVMe: the target followed by up to three data disks. This is the installed
+    /// system of the product (it deletes the payload disk after installation), but it is
     /// not verified (ISSUE-782): a start without the payload disk has not been
     /// shown to boot Windows. [`Topology::Installed`] stays for the
     /// verification pipeline.
@@ -119,7 +119,7 @@ pub struct ManualInstallPaths {
 /// The files of a launch of an installed system.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BootPaths {
-    /// The payload disk to attach first; `None` starts with the target alone
+    /// The payload disk to attach first; `None` starts with the target and optional data disks
     /// ([`Topology::InstalledTargetOnly`]).
     pub payload: Option<PathBuf>,
     pub target: PathBuf,
@@ -274,7 +274,7 @@ pub struct LaunchOptions {
     pub ram_mib: u32,
     /// The bounded native Compat32 diagnostic with statistics.
     pub turbo_compat32: bool,
-    /// The experimental NVMe write cache on the target (installation only).
+    /// Opt-in NVMe target write cache during installation; installed product disks are cached independently.
     pub target_write_cache: bool,
     /// Wire the guest RAM into physical memory (`--lock-memory`): the host then neither swaps nor
     /// compresses it. On by default for the Windows machine; a host that cannot wire a range
@@ -535,8 +535,9 @@ pub fn plan_manual_install(
 }
 
 /// An installed system: [payload, target] when there is a payload disk
-/// (`Topology::Installed`), the target alone otherwise
-/// (`Topology::InstalledTargetOnly`, unverified), with the saved TPM state.
+/// (`Topology::Installed`), the target and optional data disks otherwise
+/// (`Topology::InstalledTargetOnly`, unverified), with the saved TPM state. Product disks all use
+/// write cache by default; changing that policy requires an explicit decision by the owner.
 pub fn plan_installed(
     tools: Tools<'_>,
     paths: &BootPaths,
@@ -609,6 +610,14 @@ pub fn plan_installed(
         Some(&paths.tpm_state_in),
     )?;
     push_turbo(&mut argv, options);
+    if paths.payload.is_none() {
+        // Product policy: every installed NVMe uses write cache. Only an explicit owner decision
+        // may change this default; the payload-based verification topology remains unchanged.
+        for disk in &disks {
+            argv.push("--disk-write-cache".to_owned());
+            argv.push(text(&disk.path)?);
+        }
+    }
     Ok(LaunchPlan {
         topology,
         disks,

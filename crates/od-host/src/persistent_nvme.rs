@@ -1,7 +1,9 @@
 //! Persistent host-side NVMe backend over a locked RAW file.
 //!
-//! Each successful guest write is followed by a file-data durable flush before
-//! this backend returns success. A runtime flush/write failure makes this
+//! With the default write-through policy, each successful guest write is followed by a
+//! file-data durable flush before this backend returns success. The opt-in volatile write
+//! cache acknowledges cached writes before durability and relies on an explicit flush.
+//! A runtime flush/write failure makes this
 //! adapter terminal for its VM. Indeterminate durability failures retain the
 //! checked storage and its writer lock until the adapter is dropped; no retry,
 //! reopen, or recovery is attempted here.
@@ -89,6 +91,15 @@ impl PersistentNvmeBackend {
         })
     }
 
+    /// Enables the volatile cache on the already-locked storage without reopening its path.
+    pub fn from_storage_with_write_cache(
+        file: HostFileStorage,
+    ) -> Result<Self, PersistentNvmeOpenError> {
+        let mut backend = Self::from_storage(file)?;
+        backend.write_cache = true;
+        Ok(backend)
+    }
+
     /// Whether a runtime error has permanently failed this adapter instance.
     pub fn is_terminal_failed(&self) -> bool {
         self.inner.is_terminal_failed()
@@ -129,6 +140,17 @@ pub fn attach_persistent_nvme_storage(
 ) -> Result<(), AttachPersistentNvmeError> {
     let backend =
         PersistentNvmeBackend::from_storage(file).map_err(AttachPersistentNvmeError::Open)?;
+    attach_persistent_nvme_backend(handle, backend)
+}
+
+/// Attaches the supplied locked file with volatile write caching enabled. The exact
+/// supplied storage and its writer lock remain owned by the controller; no path is reopened.
+pub fn attach_persistent_nvme_storage_with_write_cache(
+    handle: &NvmeHandle,
+    file: HostFileStorage,
+) -> Result<(), AttachPersistentNvmeError> {
+    let backend = PersistentNvmeBackend::from_storage_with_write_cache(file)
+        .map_err(AttachPersistentNvmeError::Open)?;
     attach_persistent_nvme_backend(handle, backend)
 }
 
@@ -752,6 +774,103 @@ mod tests {
             backend.write_sectors_cached(1, &[0x44; SECTOR_BYTES]),
             Err(BackendError::Io)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cached_backend_from_existing_storage_keeps_lock_and_flushes() {
+        let _serial = crate::storage_io::process_spawn_guard();
+        let file = TempFile::new(&[0x17; SECTOR_BYTES * 2]);
+        let storage = HostFileStorage::open_read_write_exclusive(&file.path).unwrap();
+        let mut backend = PersistentNvmeBackend::from_storage_with_write_cache(storage).unwrap();
+        assert!(backend.supports_write_cache());
+        assert!(matches!(
+            HostFileStorage::open_read_write_exclusive(&file.path),
+            Err(WriterOpenError::WriterBusy)
+        ));
+        backend
+            .write_sectors_cached(1, &[0x91; SECTOR_BYTES])
+            .unwrap();
+        let mut read = [0; SECTOR_BYTES];
+        backend.read_sectors(1, &mut read).unwrap();
+        assert_eq!(read, [0x91; SECTOR_BYTES]);
+        backend.flush().unwrap();
+        drop(backend);
+        let mut reopened = PersistentNvmeBackend::open(&file.path).unwrap();
+        reopened.read_sectors(1, &mut read).unwrap();
+        assert_eq!(read, [0x91; SECTOR_BYTES]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cached_attach_keeps_protected_descriptor_and_refuses_replacement_on_flush() {
+        use od_machine::{NvmeConfig, NvmeDevice};
+        use std::os::unix::fs::PermissionsExt;
+
+        let _serial = crate::storage_io::process_spawn_guard();
+        let temp = TempFile::new(&[]);
+        let root = temp.path.with_extension("bundle");
+        let disks = root.join("disks");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&disks).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&disks, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(disks.join("system.raw"), [0; SECTOR_BYTES]).unwrap();
+        let path = disks.join("data-test.raw");
+        let moved = disks.join("data-old.raw");
+        let raw = fs::File::create(&path).unwrap();
+        raw.set_len(1_073_741_824).unwrap();
+        drop(raw);
+        let storage = HostFileStorage::open_bundle_data_disk(&path).unwrap();
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, [0x42; SECTOR_BYTES]).unwrap();
+        let (device, handle) = NvmeDevice::new_with_handle(NvmeConfig::default()).unwrap();
+        attach_persistent_nvme_storage_with_write_cache(&handle, storage).unwrap();
+        assert_eq!(handle.flush_backend(), Err(BackendError::Io));
+        assert!(matches!(
+            HostFileStorage::open_read_write_exclusive(&moved),
+            Err(WriterOpenError::WriterBusy)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), [0x42; SECTOR_BYTES]);
+        drop(handle);
+        drop(device);
+        HostFileStorage::open_read_write_exclusive(&moved).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cached_attach_refuses_enabled_controller_and_releases_rejected_storage() {
+        use od_machine::{AccessWidth, BusDevice, DeviceAccess, IoSpace, NvmeConfig, NvmeDevice};
+
+        let _serial = crate::storage_io::process_spawn_guard();
+        let file = TempFile::new(&[0x22; SECTOR_BYTES]);
+        let (mut device, handle) = NvmeDevice::new_with_handle(NvmeConfig::default()).unwrap();
+        for (offset, width, value) in [
+            (0x24, AccessWidth::Dword, 15 | (15 << 16)),
+            (0x28, AccessWidth::Qword, 0x10000),
+            (0x30, AccessWidth::Qword, 0x20000),
+            (0x14, AccessWidth::Dword, 1 | (6 << 16) | (4 << 20)),
+        ] {
+            device
+                .write(
+                    DeviceAccess {
+                        space: IoSpace::Mmio,
+                        offset,
+                        width,
+                    },
+                    value,
+                )
+                .unwrap();
+        }
+        let storage = HostFileStorage::open_read_write_exclusive(&file.path).unwrap();
+        assert!(matches!(
+            attach_persistent_nvme_storage_with_write_cache(&handle, storage),
+            Err(AttachPersistentNvmeError::Attach(
+                NvmeAttachError::ControllerEnabled
+            ))
+        ));
+        HostFileStorage::open_read_write_exclusive(&file.path).unwrap();
     }
 
     #[cfg(target_os = "macos")]

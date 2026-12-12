@@ -725,6 +725,7 @@ enum Outcome {
     Sigterm,
     BudgetExhausted,
     ResetLimitExhausted,
+    NvmeFlushFailure,
     /// The machine stopped for another reason, or the child left no report.
     RunnerError {
         report: bool,
@@ -742,7 +743,9 @@ impl Outcome {
         } else {
             report
         };
-        if boot["host_stop"] == true || report["host_stop"] == true {
+        if report["error"]["kind"] == "nvme_flush" || boot["error"]["kind"] == "nvme_flush" {
+            Self::NvmeFlushFailure
+        } else if boot["host_stop"] == true || report["host_stop"] == true {
             Self::Sigterm
         } else if report["status"] == "reset_limit_exhausted" {
             Self::ResetLimitExhausted
@@ -765,6 +768,7 @@ impl Outcome {
             Self::Sigterm => "sigterm",
             Self::BudgetExhausted => "budget_exhausted",
             Self::ResetLimitExhausted => "reset_limit_exhausted",
+            Self::NvmeFlushFailure => "nvme_flush_failed",
             Self::RunnerError { .. } => "runner_error",
         }
     }
@@ -775,7 +779,7 @@ impl Outcome {
             Self::Sigterm => FailureCode::HostStop,
             Self::BudgetExhausted => FailureCode::BudgetExhausted,
             Self::ResetLimitExhausted => FailureCode::ResetLimitExhausted,
-            Self::RunnerError { report: true } | Self::GuestShutdown => {
+            Self::RunnerError { report: true } | Self::GuestShutdown | Self::NvmeFlushFailure => {
                 FailureCode::StopNotShutdown
             }
             Self::RunnerError { report: false } => FailureCode::RunnerExited,
@@ -792,10 +796,23 @@ fn finish_run(
     restarts: u64,
     report: Option<&Value>,
 ) -> Result<ExitCode, Failure> {
-    let _ = report;
+    let (result, code) = finish_run_result(request, layout, state, outcome, restarts, report)?;
+    emit(result);
+    Ok(ExitCode::from(code))
+}
+
+fn finish_run_result(
+    request: &Request,
+    layout: &BundleLayout,
+    state: Option<InstallState>,
+    outcome: Outcome,
+    restarts: u64,
+    _report: Option<&Value>,
+) -> Result<(Value, u8), Failure> {
     let mut phase_name = "none";
     let mut failure: Option<(&'static str, String)> = None;
     if let Some(mut state) = state {
+        let mut recorded = true;
         for _ in 0..restarts.min(u64::from(MAX_RESET_RESTARTS)) {
             if state.record_restart(unix_now()).is_err() {
                 break;
@@ -810,8 +827,9 @@ fn finish_run(
                         failure = Some((code, message));
                     }
                     Settled::Unrecorded(message) => {
-                        // Nothing new reached the disk: the file still says `installing`.
-                        phase_name = "installing";
+                        // A failed atomic replacement may have taken effect; do not assert a phase.
+                        phase_name = "unknown";
+                        recorded = false;
                         failure = Some(("io_error", message));
                     }
                 }
@@ -819,17 +837,24 @@ fn finish_run(
             InstallMode::Manual => {
                 // The phase stays `installing`: the user may continue (or finish).
                 phase_name = "installing";
-                state
-                    .write(&layout.install_state())
-                    .map_err(|error| state_failure(&error))?;
+                if let Err(error) = state.write(&layout.install_state()) {
+                    if outcome != Outcome::NvmeFlushFailure {
+                        return Err(state_failure(&error));
+                    }
+                    diag(format_args!(
+                        "the installation state could not be written after NVMe flush failure: {error}"
+                    ));
+                    phase_name = "unknown";
+                    recorded = false;
+                }
             }
         }
-        emit_phase(phase_name, 0, state.attempt, state.restarts, &[]);
-        sync_dir(&layout.install_dir());
+        if recorded {
+            emit_phase(phase_name, 0, state.attempt, state.restarts, &[]);
+            sync_dir(&layout.install_dir());
+        }
     }
-    let (result, code) = result_line(outcome, failure, phase_name, restarts);
-    emit(result);
-    Ok(ExitCode::from(code))
+    Ok(result_line(outcome, failure, phase_name, restarts))
 }
 
 /// The `result` line of a `run` that started the machine and its exit code: 0 for a guest `Shutdown`
@@ -841,6 +866,14 @@ fn result_line(
     restarts: u64,
 ) -> (Value, u8) {
     let (ok, code, error) = match (outcome, failure) {
+        (Outcome::NvmeFlushFailure, _) => (
+            false,
+            EXIT_FAILED,
+            Some((
+                "nvme_flush",
+                "a cached disk could not be synchronized".to_owned(),
+            )),
+        ),
         (Outcome::Sigterm, _) => (
             false,
             EXIT_STOPPED,
@@ -884,7 +917,7 @@ fn result_line(
 enum Settled {
     Completed,
     Failed(&'static str, String),
-    /// The guest's evidence is good but the new state could not be written (`io_error`).
+    /// The state transition could not be recorded; the persisted phase is unknown.
     Unrecorded(String),
 }
 
@@ -936,17 +969,17 @@ fn settle_unattended(
         None => (outcome.failure_code(), failure_message(outcome).to_owned()),
     };
     let record = StateFailure::new(code, &message);
-    match state.fail(record, now) {
-        Ok(()) => {
-            if let Err(error) = state.write(&layout.install_state()) {
-                diag(format_args!(
-                    "the failed state could not be written: {error}"
-                ));
-            }
-        }
-        Err(error) => diag(format_args!(
+    if let Err(error) = state.fail(record, now) {
+        diag(format_args!(
             "the failed state could not be recorded: {error}"
-        )),
+        ));
+        return Settled::Unrecorded(format!("the failed state could not be recorded: {error}"));
+    }
+    if let Err(error) = state.write(&layout.install_state()) {
+        diag(format_args!(
+            "the failed state could not be written: {error}"
+        ));
+        return Settled::Unrecorded(format!("the failed state could not be written: {error}"));
     }
     Settled::Failed(code.as_str(), message)
 }
@@ -956,6 +989,7 @@ fn failure_message(outcome: Outcome) -> &'static str {
         Outcome::Sigterm => "stopped by the host",
         Outcome::BudgetExhausted => "the instruction budget ended before the guest shut down",
         Outcome::ResetLimitExhausted => "the guest reset more often than allowed",
+        Outcome::NvmeFlushFailure => "a cached disk could not be synchronized",
         Outcome::RunnerError { report: true } | Outcome::GuestShutdown => {
             "the machine stopped for a reason other than a shutdown"
         }
@@ -1198,6 +1232,20 @@ mod tests {
     }
 
     #[test]
+    fn nvme_flush_failure_takes_priority_over_host_stop() {
+        for report in [
+            json!({"host_stop": true, "error": {"kind":"nvme_flush"}}),
+            json!({"host_stop": true, "terminal_boot": {"host_stop":true, "error":{"kind":"nvme_flush"}}}),
+        ] {
+            let outcome = Outcome::classify(Some(&report), status());
+            assert_eq!(outcome, Outcome::NvmeFlushFailure);
+            let (result, code) = result_line(outcome, None, "none", 0);
+            assert_eq!(code, EXIT_FAILED);
+            assert_eq!(result["error"]["code"], "nvme_flush");
+        }
+    }
+
+    #[test]
     fn the_report_decides_the_outcome() {
         let outcome = |report: Value| Outcome::classify(Some(&report), status());
         assert_eq!(
@@ -1340,6 +1388,33 @@ mod tests {
                 clean_install: true
             })
         ));
+    }
+
+    #[test]
+    fn nvme_flush_failure_survives_state_write_failure_in_both_install_modes() {
+        for mut state in [manual_state(), unattended_state()] {
+            let scratch = Scratch::new();
+            let layout = private_bundle(&scratch);
+            // A directory at the state-file path makes atomic replacement fail even as root.
+            fs::create_dir(layout.install_state()).unwrap();
+            state.begin_attempt(1_001).unwrap();
+            let bundle = layout.root().to_string_lossy().into_owned();
+            let request = parse(&["--bundle".into(), bundle]).unwrap();
+            let (result, code) = finish_run_result(
+                &request,
+                &layout,
+                Some(state),
+                Outcome::NvmeFlushFailure,
+                1,
+                None,
+            )
+            .unwrap();
+            assert_eq!(code, EXIT_FAILED);
+            assert_eq!(result["error"]["code"], "nvme_flush");
+            assert_eq!(result["outcome"], "nvme_flush_failed");
+            assert_eq!(result["phase"], "unknown");
+            assert!(layout.install_state().is_dir());
+        }
     }
 
     #[test]

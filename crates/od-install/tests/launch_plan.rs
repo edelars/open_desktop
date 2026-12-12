@@ -183,10 +183,14 @@ fn target_only_start_is_a_separate_unverified_state() {
     );
     assert_eq!(alone.disks.len(), 1);
     assert_eq!(alone.disks[0].path, layout.system_disk());
-    // The only difference is the missing payload disk.
+    // Product startup omits the payload and enables the target cache; the legacy fixture does neither.
     let mut expected = with_payload.argv.clone();
     let at = expected.iter().position(|a| a == "/V/payload.raw").unwrap();
     expected.drain(at - 1..=at);
+    expected.extend([
+        "--disk-write-cache".to_owned(),
+        "/V/Win.odvm/disks/system.raw".to_owned(),
+    ]);
     assert_eq!(alone.argv, expected);
     assert!(
         alone
@@ -653,7 +657,7 @@ fn fast_install_storage_changes_only_media_mode_and_target_cache() {
 }
 
 #[test]
-fn the_write_cache_is_for_the_installation_only_and_every_plan_runs_in_the_parallel_loop() {
+fn installation_cache_option_is_install_only_and_every_plan_runs_in_the_parallel_loop() {
     let layout = BundleLayout::new("/V/Win.odvm");
     let files = RunFiles::in_bundle(&layout);
     let options = LaunchOptions::new(1);
@@ -837,7 +841,21 @@ fn additional_data_disks_follow_the_system_and_are_installed_only() {
                 .iter()
                 .all(|disk| disk.role == DiskRole::Data && !disk.read_only)
         );
-        assert!(!plan.argv.iter().any(|arg| arg == "--disk-write-cache"));
+        let cached: Vec<&str> = plan
+            .argv
+            .windows(2)
+            .filter(|pair| pair[0] == "--disk-write-cache")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        let expected: Vec<&str> = plan
+            .disks
+            .iter()
+            .map(|disk| disk.path.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            cached, expected,
+            "all installed disks are cached in controller order"
+        );
     }
     paths
         .data_disks

@@ -133,6 +133,26 @@ final class WindowsRunnerXCTests: XCTestCase {
         }
     }
 
+    func testStopRunPreservesFinalFlushFailureResult() throws {
+        let ready = directory.appendingPathComponent("flush-ready").path
+        try #"{"event":"result","ok":false,"exit_code":1,"outcome":"nvme_flush_failed","error":{"code":"nvme_flush"}}"#
+            .write(toFile: ready + ".json", atomically: true, encoding: .utf8)
+        let helper = try script("""
+        trap 'cat "\(ready).json"; exit 1' TERM
+        echo ready > "\(ready)"
+        while :; do sleep 0.05; done
+        """)
+        let runner = makeRunner(helper)
+        try runner.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: nil))
+        waitFor("helper ready") { FileManager.default.fileExists(atPath: ready) }
+        let end = runner.stopRun()
+        XCTAssertEqual(end.exit.code, 1)
+        XCTAssertEqual(end.result?.outcome, "nvme_flush_failed")
+        XCTAssertEqual(end.result?.errorCode, "nvme_flush")
+        XCTAssertTrue(end.nvmeFlushFailed)
+        XCTAssertFalse(runner.isRunActive)
+    }
+
     func testRunPassesWindowsSetupEnvironmentForBothVcpuCounts() throws {
         let defaults = [
             ("OD_WINDOWS_2P_QUANTUM", "65536"),
