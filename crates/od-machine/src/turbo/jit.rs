@@ -11297,20 +11297,51 @@ impl<'e> Ctx<'e> {
         self.fp_mxcsr_gate(exit);
         let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
         self.fp_preserve_home(dst);
-        // FPCR and FPSR are the thread's: saved for the one operation, which runs with the guest
-        // rounding and a cleared status, and restored before any exit or the commit.
+        // Save host FP state for restoration before any exit or commit. The operation normally
+        // starts with cleared FPSR; the packed fast path may reuse IXC if guest PE is already set.
         self.asm.emit(a64::mrs_fpcr(14));
         self.asm.emit(a64::mrs_fpsr(15));
-        self.asm.emit(a64::msr_fpsr(31));
+        let packed_fast_fp = matches!(shape, SseFpShape::Packed32)
+            && matches!(
+                kind,
+                SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
+            );
+        // Packed Add/Mul/Sub classification does not read FPSR, so its clear can be deferred.
+        if !packed_fast_fp {
+            self.asm.emit(a64::msr_fpsr(31));
+        }
         // The pre-computation flags: v4 the denormal elements of the two operands, v5 the NaN
-        // ones (which suppress the denormal flag of their lane). FCMEQ may have raised invalid on
-        // a signaling NaN: that case exits on the operation's own flags, and the status starts
-        // clean here.
+        // ones (which suppress the denormal flag of their lane). FCMEQ may raise invalid on a
+        // signaling NaN; the slow path clears it before the operation detects it again.
         self.fp_operand_flags(shape, dreg, true);
         self.fp_operand_flags(shape, sreg, false);
         self.fp_reduce_flags(shape);
-        self.asm.emit(a64::msr_fpsr(31));
-        self.fp_set_rounding();
+        if packed_fast_fp {
+            // With default host FPCR and no NaN, operand classification leaves FPSR alone.
+            // QC does not affect FP exceptions; existing IXC is harmless only with guest PE set.
+            let slow = self.asm.label();
+            let ready = self.asm.label();
+            self.asm.cbnz_to(true, 14, slow);
+            self.asm.cbnz_to(true, 10, slow);
+            self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
+            self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
+            self.asm.tbnz_to(12, 13, slow);
+            self.asm.tbnz_to(12, 14, slow);
+            self.asm
+                .emit(a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap());
+            self.asm.cbz_to(true, 13, ready);
+            self.asm.emit(a64::eor_imm(true, 13, 13, 0x10).unwrap());
+            self.asm.cbnz_to(true, 13, slow);
+            self.asm.tbz_to(12, 5, slow);
+            self.asm.b_to(ready);
+            self.asm.bind(slow);
+            self.asm.emit(a64::msr_fpsr(31));
+            self.fp_set_rounding();
+            self.asm.bind(ready);
+        } else {
+            self.asm.emit(a64::msr_fpsr(31));
+            self.fp_set_rounding();
+        }
         let scalar = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64);
         if matches!(kind, SseFpArithKind::Min | SseFpArithKind::Max) {
             // The equal-operand select (x86 MIN/MAX take the second source where the operands
