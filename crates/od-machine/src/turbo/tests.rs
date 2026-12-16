@@ -950,6 +950,15 @@ fn run_reference(machine: &mut Machine, budget: u64) -> PagedCpl0SetReport {
 /// ends a quantum and the next one gets the rest of the call's budget, so the call retires what the
 /// reference's one quantum retires; the report counts every quantum of the call).
 fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> PagedCpl0SetReport {
+    run_turbo_with_stop(machine, engine, budget, None)
+}
+
+fn run_turbo_with_stop(
+    machine: &mut Machine,
+    engine: &mut TurboEngine,
+    budget: u64,
+    native_stop: Option<&std::sync::atomic::AtomicU8>,
+) -> PagedCpl0SetReport {
     let mut tsc = machine.rdtsc;
     let fp = machine.fp.take().map(RefCell::new);
     let msrs = machine.msrs.map(MsrCells::new);
@@ -1010,7 +1019,7 @@ fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> Pa
                     short_quantum: false,
                     tick: None,
                     fast_quantum: if fast_quantum { Some(&mut fast) } else { None },
-                    native_stop: None,
+                    native_stop,
                     kick_peer: None,
                 },
                 None,
@@ -1231,6 +1240,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
     // and write pinned registers in place. The build with feature `turbo-frame-pointer` leaves R9
     // unpinned and has baselines of its own (the second pair). On a change, the failure message
     // lists the signatures of the build under test in the order of the cases.
+    // Deferred FPSR adds six stub words (entry clear and exit restore), plus five
+    // before each helper BLR; arena commits round each generated region to 16 bytes.
     let cases: [(&str, &[u8], bool, (usize, u64), (usize, u64)); 4] = [
         (
             "scalar",
@@ -1242,8 +1253,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            (224, 0xe8f7_6744_b279_c16d),
-            (220, 0xb5ed_9b88_f643_72fa),
+            (244, 0x2089_cac5_7da6_abbd),
+            (236, 0x3c96_38ef_9df8_4034),
         ),
         (
             "sse",
@@ -1254,8 +1265,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             true,
-            (284, 0xd3e0_fb71_1552_900e),
-            (276, 0xce1f_4046_8ca6_1339),
+            (312, 0x211b_576e_9eff_a700),
+            (300, 0xc32e_bad6_0273_9a1c),
         ),
         (
             "locked",
@@ -1267,15 +1278,15 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            (228, 0x5aff_660a_dcbf_1211),
-            (224, 0x2264_e42c_4317_5eda),
+            (244, 0x6771_659b_8bfd_4176),
+            (236, 0x9d64_c7e3_c140_208d),
         ),
         (
             "branch",
             &[0xb9, 0x02, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xf4],
             false,
-            (132, 0xe7cf_8720_90c5_ff49),
-            (132, 0x14d2_3dff_a5c7_d6e8),
+            (140, 0x6aff_803c_2bed_15c5),
+            (136, 0x47d1_d86a_1aa5_57e6),
         ),
     ];
     let mut actual = Vec::new();
@@ -9511,6 +9522,393 @@ fn packed_pair_dependent_underflow_and_alias_match_general() {
                     assert_eq!(out.stats.general_steps, 1);
                     assert_eq!(out.state.rip, CODE + 6);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+thread_local! {
+    static DEFERRED_HELPER_FPSR: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+unsafe extern "C" fn observe_deferred_mem_helper(
+    ctx: *mut super::TurboCtx,
+    address: u64,
+    op: u64,
+    value: u64,
+    rip: u64,
+) -> super::HelperResult {
+    let observed: u64;
+    // SAFETY: reading the current host thread's FPSR does not change it.
+    unsafe {
+        std::arch::asm!("mrs {0}, fpsr", out(reg) observed, options(nostack));
+    }
+    DEFERRED_HELPER_FPSR.with(|cell| cell.set(observed));
+    // SAFETY: this wrapper receives the exact arguments of the original generated-code helper.
+    let result = unsafe { super::mem_helper(ctx, address, op, value, rip) };
+    let changed = (1u64 << 27) | 8;
+    // SAFETY: setting sticky flags cannot enable traps; the test restores the host FP state.
+    unsafe {
+        std::arch::asm!("msr fpsr, {0}", in(reg) changed, options(nostack));
+    }
+    result
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn deferred_fpsr_restored_on_warm_block_budget_and_halt() {
+    let _restore = PackedHostFpRestore::capture();
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for budget in [1, 3, 4] {
+            let code = [0x0f, 0x58, 0xc1, 0xeb, 0x00, 0x0f, 0x58, 0xd3, 0xf4];
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &code);
+                machine.sse(29);
+                machine.fp_sse_declared = true;
+                let fp = machine.fp.as_mut().unwrap();
+                fp.sse.mxcsr = 0x1fa0;
+                for (r, bits) in [0x3f80_0000u32, 0x3440_0000, 0x3f80_0000, 0x3440_0000]
+                    .into_iter()
+                    .enumerate()
+                {
+                    fp.sse.xmm[r] = bits.to_le_bytes().repeat(4).try_into().unwrap();
+                }
+            };
+            let mut reference = Machine::new(0xb44);
+            let mut turbo = Machine::new(0xb44);
+            prepare(&mut reference);
+            prepare(&mut turbo);
+            let mut engine = Engine::fresh(&turbo, order);
+            let initial_state = turbo.state.clone();
+            let initial_fp = turbo.fp.clone();
+            let initial_defined = turbo.defined;
+            for phase in 0..2 {
+                reference.state = initial_state.clone();
+                reference.fp = initial_fp.clone();
+                reference.defined = initial_defined;
+                turbo.state = initial_state.clone();
+                turbo.fp = initial_fp.clone();
+                turbo.defined = initial_defined;
+                engine.get().stats = super::TurboStats::default();
+                let left = run_reference(&mut reference, budget);
+                packed_pair_host_state(1 << 27, true);
+                let right = run_turbo(&mut turbo, engine.get(), budget);
+                packed_pair_host_state(1 << 27, false);
+                assert_eq!(engine.get().ctx.deferred_fpsr, 0);
+                assert_eq!(
+                    difference(&reference, &turbo, &view(&left), &view(&right)),
+                    None,
+                    "{order:?} budget={budget} phase={phase}"
+                );
+                let stats = &engine.get().stats;
+                assert_eq!(stats.retired, if budget == 1 { 1 } else { 3 });
+                assert_eq!(stats.general_steps, u64::from(budget == 4));
+                if phase == 0 {
+                    assert!(stats.compiled_blocks > 0);
+                } else {
+                    assert_eq!(stats.compiled_blocks, 0, "warm run compiled a block");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn deferred_fpsr_then_ldmxcsr_clear_pe_and_rounding() {
+    let _restore = PackedHostFpRestore::capture();
+    for mxcsr in [0x1f80u32, 0x3f80] {
+        for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+            let code = [0x0f, 0x58, 0xc1, 0x0f, 0xae, 0x13, 0x0f, 0x58, 0xd3]; // ADDPS; LDMXCSR [RBX]; ADDPS
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &code);
+                machine.sse(29);
+                machine.fp_sse_declared = true;
+                machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
+                put(&machine.bus, DATA_PTR, &mxcsr.to_le_bytes());
+                let fp = machine.fp.as_mut().unwrap();
+                fp.sse.mxcsr = 0x1fa0;
+                for (r, bits) in [0x3f80_0000u32, 0x3440_0000, 0x3f80_0000, 0x3440_0000]
+                    .into_iter()
+                    .enumerate()
+                {
+                    fp.sse.xmm[r] = bits.to_le_bytes().repeat(4).try_into().unwrap();
+                }
+            };
+            let mut reference = Machine::new(0xb46);
+            let mut turbo = Machine::new(0xb46);
+            prepare(&mut reference);
+            prepare(&mut turbo);
+            let mut engine = Engine::fresh(&turbo, order);
+            let state = turbo.state.clone();
+            let fp = turbo.fp.clone();
+            let defined = turbo.defined;
+            for phase in 0..2 {
+                reference.state = state.clone();
+                reference.fp = fp.clone();
+                reference.defined = defined;
+                turbo.state = state.clone();
+                turbo.fp = fp.clone();
+                turbo.defined = defined;
+                engine.get().stats = super::TurboStats::default();
+                let left = run_reference(&mut reference, 3);
+                packed_pair_host_state(1 << 27, true);
+                let right = run_turbo(&mut turbo, engine.get(), 3);
+                packed_pair_host_state(1 << 27, false);
+                assert_eq!(engine.get().ctx.deferred_fpsr, 0);
+                assert_eq!(
+                    difference(&reference, &turbo, &view(&left), &view(&right)),
+                    None,
+                    "{order:?} mxcsr={mxcsr:#x} phase={phase}"
+                );
+                assert_eq!(engine.get().stats.retired, 3);
+                assert_eq!(engine.get().stats.general_steps, 0);
+                if phase == 1 {
+                    assert_eq!(engine.get().stats.compiled_blocks, 0);
+                    assert_eq!(engine.get().stats.helper_reads, 0);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn deferred_fpsr_restored_on_tso_stop() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let _restore = PackedHostFpRestore::capture();
+    // In the second run the guest stores the stop byte after the inexact ADDPS.
+    // The TSO self-link sees the byte and exits while FPSR is still deferred.
+    let code = [0x0f, 0x58, 0xc1, 0xc6, 0x03, 0x01, 0xeb, 0xf8];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(29);
+        machine.fp_sse_declared = true;
+        machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
+        put(&machine.bus, DATA_PTR, &[0]);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1fa0;
+        fp.sse.xmm[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+        fp.sse.xmm[1] = 0x3440_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+    };
+    let mut reference = Machine::new(0xb47);
+    let mut turbo = Machine::new(0xb47);
+    prepare(&mut reference);
+    prepare(&mut turbo);
+    let window = turbo
+        .bus
+        .physical_memory()
+        .atomic_operand_window(at(DATA_PTR), 1)
+        .expect("stop byte in RAM");
+    // SAFETY: this RAM byte outlives the reference and generated code uses the same byte as
+    // a TSO store, exactly as in the existing stop tests; no conflicting non-atomic host access.
+    let stop: &AtomicU8 = unsafe { &*window.host_ptr().cast::<AtomicU8>() };
+    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
+    let state = turbo.state.clone();
+    let fp = turbo.fp.clone();
+    let defined = turbo.defined;
+    packed_pair_host_state(1 << 27, true);
+    run_turbo(&mut turbo, engine.get(), 3);
+    packed_pair_host_state(1 << 27, false);
+    assert!(engine.get().stats.compiled_blocks > 0);
+    stop.store(0, Ordering::SeqCst);
+    turbo.state = state;
+    turbo.fp = fp;
+    turbo.defined = defined;
+    engine.get().stats = super::TurboStats::default();
+    let expected = run_reference(&mut reference, 3);
+    packed_pair_host_state(1 << 27, true);
+    let actual = run_turbo_with_stop(&mut turbo, engine.get(), 100, Some(stop));
+    packed_pair_host_state(1 << 27, false);
+    assert_eq!(actual.exit, PagedCpl0SetExit::Run(RunExit::StopRequested));
+    assert_eq!(actual.instructions_executed, 3);
+    assert_eq!(engine.get().stats.retired, 3);
+    assert_eq!(engine.get().stats.general_steps, 0);
+    assert_eq!(engine.get().stats.compiled_blocks, 0);
+    assert_eq!(engine.get().stats.helper_writes, 0);
+    assert_eq!(engine.get().ctx.deferred_fpsr, 0);
+    assert_eq!(turbo.state, reference.state);
+    assert_eq!(turbo.fp, reference.fp);
+    assert_eq!(turbo.defined, reference.defined);
+    assert_eq!(expected.instructions_executed, 3);
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn deferred_fpsr_repeated_sse_preserves_qc_and_results() {
+    let _restore = PackedHostFpRestore::capture();
+    // First ADD opens the slot; XOR restores it; PACKSSWB raises QC without a
+    // second restore; the final ADD may open the slot again and must retain QC.
+    let code = [
+        0x0f, 0x58, 0xc1, 0x0f, 0x57, 0xe5, 0x66, 0x0f, 0x63, 0xd3, 0x0f, 0x58, 0xc1,
+    ];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.sse(29);
+            machine.fp_sse_declared = true;
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1fa0;
+            fp.sse.xmm[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+            fp.sse.xmm[1] = 0x3440_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+            for reg in [2, 3] {
+                fp.sse.xmm[reg] = 0x7fffu16.to_le_bytes().repeat(8).try_into().unwrap();
+            }
+        };
+        let mut reference = Machine::new(0xb49);
+        let mut turbo = Machine::new(0xb49);
+        prepare(&mut reference);
+        prepare(&mut turbo);
+        let mut engine = Engine::fresh(&turbo, order);
+        let left = run_reference(&mut reference, 4);
+        packed_pair_host_state(0, true);
+        let right = run_turbo(&mut turbo, engine.get(), 4);
+        let fpsr: u64;
+        // SAFETY: reading the current thread's FPSR does not change it.
+        unsafe {
+            std::arch::asm!("mrs {0}, fpsr", out(reg) fpsr, options(nostack));
+        }
+        assert_eq!(fpsr, 1 << 27);
+        assert_eq!(engine.get().ctx.deferred_fpsr, 0);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None
+        );
+        assert_eq!(engine.get().stats.retired, 4);
+        assert_eq!(engine.get().stats.general_steps, 0);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn deferred_fpsr_conditional_memory_helper_keeps_host_state() {
+    let _restore = PackedHostFpRestore::capture();
+    let code = [
+        0x0f, 0x58, 0xc1, 0x0f, 0x57, 0xe5, 0x48, 0x8b, 0x03, 0x0f, 0x57, 0xe5, 0x0f, 0x58, 0xd3,
+    ];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.sse(29);
+            machine.fp_sse_declared = true;
+            machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
+            put(&machine.bus, DATA_PTR, &0x1234_5678u64.to_le_bytes());
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1fa0;
+            for (reg, bits) in [0x3f80_0000u32, 0x3440_0000, 0x3f80_0000, 0x3440_0000]
+                .into_iter()
+                .enumerate()
+            {
+                fp.sse.xmm[reg] = bits.to_le_bytes().repeat(4).try_into().unwrap();
+            }
+        };
+        let mut reference = Machine::new(0xb4a);
+        let mut turbo = Machine::new(0xb4a);
+        prepare(&mut reference);
+        prepare(&mut turbo);
+        let mut engine = Engine::fresh(&turbo, order);
+        engine.get().ctx.mem_helper = observe_deferred_mem_helper as *const () as usize;
+        let initial_state = turbo.state.clone();
+        let initial_fp = turbo.fp.clone();
+        let initial_defined = turbo.defined;
+        for phase in 0..2 {
+            reference.state = initial_state.clone();
+            reference.fp = initial_fp.clone();
+            reference.defined = initial_defined;
+            turbo.state = initial_state.clone();
+            turbo.fp = initial_fp.clone();
+            turbo.defined = initial_defined;
+            engine.get().stats = super::TurboStats::default();
+            let left = run_reference(&mut reference, 5);
+            DEFERRED_HELPER_FPSR.with(|cell| cell.set(u64::MAX));
+            packed_pair_host_state(1 << 27, true);
+            let right = run_turbo(&mut turbo, engine.get(), 5);
+            let fpsr: u64;
+            // SAFETY: reading the current thread's FPSR has no side effects.
+            unsafe {
+                std::arch::asm!("mrs {0}, fpsr", out(reg) fpsr, options(nostack));
+            }
+            if phase == 0 {
+                assert_eq!(DEFERRED_HELPER_FPSR.with(|cell| cell.get()), 1 << 27);
+                assert_eq!(fpsr, (1 << 27) | 8);
+                assert!(engine.get().stats.helper_reads > 0);
+                assert!(engine.get().stats.compiled_blocks > 0);
+            } else {
+                assert_eq!(DEFERRED_HELPER_FPSR.with(|cell| cell.get()), u64::MAX);
+                assert_eq!(fpsr, 1 << 27);
+                assert_eq!(engine.get().stats.helper_reads, 0);
+                assert_eq!(engine.get().stats.compiled_blocks, 0);
+            }
+            assert_eq!(engine.get().ctx.deferred_fpsr, 0);
+            assert_eq!(engine.get().stats.retired, 5);
+            assert_eq!(engine.get().stats.general_steps, 0);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None,
+                "phase={phase}"
+            );
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn deferred_fpsr_warm_memory_hit_then_saturation() {
+    let _restore = PackedHostFpRestore::capture();
+    // ADDPS opens the deferred slot; the warm MOV hits the TLB without a helper;
+    // PACKSSWB must restore first and leave its newly raised QC intact.
+    let code = [0x0f, 0x58, 0xc1, 0x48, 0x8b, 0x03, 0x66, 0x0f, 0x63, 0xd3];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.sse(29);
+            machine.fp_sse_declared = true;
+            machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
+            put(&machine.bus, DATA_PTR, &0x1234_5678u64.to_le_bytes());
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1fa0;
+            fp.sse.xmm[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+            fp.sse.xmm[1] = 0x3440_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+            for reg in [2, 3] {
+                fp.sse.xmm[reg] = 0x7fffu16.to_le_bytes().repeat(8).try_into().unwrap();
+            }
+        };
+        let mut reference = Machine::new(0xb4b);
+        let mut turbo = Machine::new(0xb4b);
+        prepare(&mut reference);
+        prepare(&mut turbo);
+        let mut engine = Engine::fresh(&turbo, order);
+        let initial_state = turbo.state.clone();
+        let initial_fp = turbo.fp.clone();
+        let initial_defined = turbo.defined;
+        for phase in 0..2 {
+            reference.state = initial_state.clone();
+            reference.fp = initial_fp.clone();
+            reference.defined = initial_defined;
+            turbo.state = initial_state.clone();
+            turbo.fp = initial_fp.clone();
+            turbo.defined = initial_defined;
+            engine.get().stats = super::TurboStats::default();
+            let left = run_reference(&mut reference, 3);
+            packed_pair_host_state(0, true);
+            let right = run_turbo(&mut turbo, engine.get(), 3);
+            packed_pair_host_state(1 << 27, false);
+            assert_eq!(engine.get().ctx.deferred_fpsr, 0);
+            assert_eq!(engine.get().stats.retired, 3);
+            assert_eq!(engine.get().stats.general_steps, 0);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None,
+                "{order:?} phase={phase}"
+            );
+            if phase == 0 {
+                assert!(engine.get().stats.compiled_blocks > 0);
+                assert!(engine.get().stats.helper_reads > 0);
+            } else {
+                assert_eq!(engine.get().stats.compiled_blocks, 0);
+                assert_eq!(engine.get().stats.helper_reads, 0);
             }
         }
     }

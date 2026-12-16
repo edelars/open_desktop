@@ -525,7 +525,11 @@ pub(crate) struct TurboCtx {
     /// retire, 0 for a refusal or an unaccounted partial; the iteration count for a
     /// CPL3 budgeted form). The rep template folds it into the x20 budget register.
     pub rep_consumed: u64, // 544
+    /// FPSR captured before a deferred packed inexact; bit 63 marks a live save.
+    pub deferred_fpsr: u64,
 }
+
+pub(crate) const CTX_DEFERRED_FPSR: u32 = std::mem::offset_of!(TurboCtx, deferred_fpsr) as u32;
 
 pub(crate) const CTX_BUDGET: u32 = 0;
 pub(crate) const CTX_NZCV: u32 = 8;
@@ -1706,6 +1710,7 @@ impl TurboEngine {
             gs_base: 1,
             gs_limit: 0,
             rep_consumed: 0,
+            deferred_fpsr: 0,
             privileged: 0,
             ss_base: 1,
             ss_limit: 0,
@@ -1810,6 +1815,7 @@ impl TurboEngine {
         asm.emit(mov_sp(29, SP));
         asm.emit(mov_reg(true, 19, 0));
         asm.emit(mov_reg(true, 21, 1));
+        asm.emit(str_imm(8, 31, 21, CTX_DEFERRED_FPSR));
         asm.emit(ldr_imm(8, 20, 21, CTX_BUDGET));
         asm.emit(ldr_imm(8, 22, 21, CTX_RTLB));
         asm.emit(ldr_imm(8, 23, 21, CTX_WTLB));
@@ -1836,6 +1842,7 @@ impl TurboEngine {
         asm.emit(stp(26, 27, 21, CTX_PF as i32));
         asm.emit(mrs_nzcv(9));
         asm.emit(str_imm(8, 9, 21, CTX_NZCV));
+        jit::emit_restore_deferred_fpsr(&mut asm);
         asm.emit(ldp(27, 28, SP, 80));
         asm.emit(ldp(25, 26, SP, 64));
         asm.emit(ldp(23, 24, SP, 48));

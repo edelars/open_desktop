@@ -1,0 +1,63 @@
+"""Recreate BG51 from the BG39 measurement and guest inputs."""
+from pathlib import Path
+import hashlib
+import subprocess
+import sys
+
+HERE=Path(__file__).resolve().parent
+OLD=HERE.parent/'bg39-lab'
+BUILD=HERE.parent/'bg50'
+
+
+def clone(src,dst):
+    if dst.exists():
+        raise ValueError(str(dst))
+    subprocess.run(['/bin/cp','-c',str(src),str(dst)],check=True)
+
+
+def transform(text):
+    return (text.replace('BG39','BG51').replace('bg39','bg51')
+            .replace('390','510').replace('391','511')
+            .replace("LAB.parent/'bg36'","LAB.parent/'bg50'").replace('BG36','BG48'))
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main():
+    if HERE != Path('/private/tmp/od-iret-1214/bg51-lab'):
+        raise ValueError('unexpected lab directory')
+    if sha(OLD/'setup.sha256')!='1d157c444a280dae88aecd35d6b212d8eac92fe0395713fdc8364094635a834b':
+        raise ValueError('unrecognized BG39')
+    subprocess.run(['shasum','-a','256','-c',str(OLD/'setup.sha256')],check=True)
+    files=['audit-series.py','audit-reverse.py','verify-inputs.py','seal-runners.py','series.sh','reverse.sh']
+    files += [f'{group}/long-scale-BG39{arm}.py' for group in ('short','long') for arm in 'AB']
+    if sys.argv[1:]==['prepare']:
+        clone(OLD/'input-manifest.json',HERE/'input-manifest.json')
+        for group in ('short','long'):
+            for mode in ('longpages','longonepage'):
+                dst=HERE/group/mode
+                dst.mkdir(parents=True)
+                for f in ('init','init.c','initrd.img','esp.raw','seed.nv','prepare.py'):
+                    clone(OLD/group/mode/f,dst/f)
+                clone(Path('work/debian-bench/out/rootfs.raw'),dst/'working.raw')
+        for name in files:
+            with (HERE/transform(name)).open('x') as f:
+                f.write(transform((OLD/name).read_text()))
+    elif sys.argv[1:]==['seal']:
+        if sha(BUILD/'runner-A')!='f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8':
+            raise ValueError('baseline runner')
+        for group in ('short','long'):
+            for arm in 'AB':
+                clone(BUILD/f'runner-{arm}', HERE/group/f'runner-BG51{arm}')
+        subprocess.run([sys.executable,str(HERE/'seal-runners.py')],check=True)
+        with (HERE/'setup.sha256').open('x') as f:
+            for name in [transform(n) for n in files]+['input-manifest.json','runner-seal.json','generate.py']:
+                f.write(f'{sha(HERE/name)}  {HERE/name}\n')
+    else:
+        raise SystemExit('prepare | seal')
+
+
+if __name__=='__main__':
+    main()

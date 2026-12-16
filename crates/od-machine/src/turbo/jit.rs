@@ -5572,7 +5572,10 @@ struct Ctx<'e> {
     rip: u64,
     next_rip: u64,
     /// Only the immediately following instruction at this RIP may reuse x14/x15.
-    fp_env_next: Option<(usize, u64, Option<usize>)>,
+    fp_env_next: Option<(usize, u64)>,
+    /// Conservative per-block state: a predecessor may have left a deferred FPSR.
+    /// Conditional helper calls cannot clear this compile-time flag; exits do not rejoin.
+    deferred_fpsr_may_be_live: bool,
     k: usize,
     len: usize,
     defined: Defined,
@@ -5616,6 +5619,18 @@ pub(crate) const PIN: [u32; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 30, 0, 28, 25, 0, 0, 
 /// The register that carries the guest RIP of an exit to `exit_common` (x1 holds guest RAX, see
 /// [`PIN`]; x16, the intra-procedure scratch, is free at every exit).
 pub(crate) const EXIT_RIP: u32 = 16;
+
+/// Restore a deferred thread FPSR before crossing into host code or another FP template.
+/// x13 is caller-saved at host calls and scratch at template boundaries; NZCV is unchanged.
+pub(crate) fn emit_restore_deferred_fpsr(asm: &mut Asm) {
+    let clean = asm.label();
+    asm.emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
+    asm.tbz_to(13, 63, clean);
+    asm.emit(a64::and_imm(true, 13, 13, 0xffff_ffff).unwrap());
+    asm.emit(a64::msr_fpsr(13));
+    asm.emit(a64::str_imm(8, 31, 21, super::CTX_DEFERRED_FPSR));
+    asm.bind(clean);
+}
 
 /// The words of [`pin_words`] into `asm`.
 pub(crate) fn emit_pins(asm: &mut Asm, gpr: u32, load: bool) {
@@ -5834,6 +5849,7 @@ impl<'e> Ctx<'e> {
         }
         asm.mov_imm64(5, rip);
         asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_PRIV_HELPER));
+        emit_restore_deferred_fpsr(asm);
         asm.emit(a64::blr(16));
         emit_pins(asm, self.gpr, true);
         asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -7870,6 +7886,7 @@ impl<'e> Ctx<'e> {
             asm.mov_imm64(2, u64::from(store));
             asm.emit(a64::mov_reg(true, 3, ADDR));
             asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CROSS128_HELPER));
+            emit_restore_deferred_fpsr(asm);
             asm.emit(a64::blr(16));
             emit_pins(asm, self.gpr, true);
             asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -7879,6 +7896,23 @@ impl<'e> Ctx<'e> {
     }
 
     fn emit_sse(&mut self, form: SseForm) -> bool {
+        let bounded_packed = matches!(
+            form,
+            SseForm::FpArith {
+                kind: SseFpArithKind::Add | SseFpArithKind::Mul,
+                shape: SseFpShape::Packed32,
+                ..
+            }
+        );
+        if bounded_packed {
+            // The fast path may open the slot; all other paths are conservatively covered.
+            self.deferred_fpsr_may_be_live = true;
+        } else if !matches!(form, SseForm::Copy { .. } | SseForm::Move128 { .. })
+            && self.deferred_fpsr_may_be_live
+        {
+            emit_restore_deferred_fpsr(&mut self.asm);
+            self.deferred_fpsr_may_be_live = false;
+        }
         let at = |xmm: u8| 16 * i32::from(xmm);
         self.xmm_gate();
         // TURBO_SSE S3: the homed forms keep their XMM operands in the per-block file;
@@ -7908,6 +7942,7 @@ impl<'e> Ctx<'e> {
                     asm.mov_imm64(3, u64::from(src));
                     asm.mov_imm64(4, u64::from(immediate));
                     asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_PCMPISTRI_HELPER));
+                    emit_restore_deferred_fpsr(asm);
                     asm.emit(a64::blr(16));
                     emit_pins(asm, self.gpr, true);
                     asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -7950,6 +7985,7 @@ impl<'e> Ctx<'e> {
                     asm.emit(a64::mov_reg(true, 3, ADDR));
                     asm.mov_imm64(4, u64::from(immediate));
                     asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_PCMPISTRI_MEMORY_HELPER));
+                    emit_restore_deferred_fpsr(asm);
                     asm.emit(a64::blr(16));
                     emit_pins(asm, self.gpr, true);
                     asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -9950,6 +9986,7 @@ impl<'e> Ctx<'e> {
                             super::CTX_PCMPSTRX_HELPER
                         },
                     ));
+                    emit_restore_deferred_fpsr(asm);
                     asm.emit(a64::blr(16));
                     emit_pins(asm, self.gpr, true);
                     asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -10127,6 +10164,7 @@ impl<'e> Ctx<'e> {
                     asm.mov_imm64(3, u64::from(mask));
                     asm.emit(a64::mov_reg(true, 4, ADDR));
                     asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_MASKMOV_HELPER));
+                    emit_restore_deferred_fpsr(asm);
                     asm.emit(a64::blr(16));
                     emit_pins(asm, self.gpr, true);
                     asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -11384,28 +11422,12 @@ impl<'e> Ctx<'e> {
         let exit = self.exit_before();
         let bounded_packed = matches!(shape, SseFpShape::Packed32)
             && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
-        let next = self.fp_env_next.take();
         let reuse_env = bounded_packed
             && matches!(src, Sse3Source::Register(_))
-            && next.is_some_and(|(k, rip, _)| (k, rip) == (self.k, self.rip));
+            && self.fp_env_next == Some((self.k, self.rip));
+        self.fp_env_next = None;
         if !reuse_env {
             self.fp_mxcsr_gate(exit);
-        }
-        // A dirty-FPSR predecessor may bypass the now-redundant XMM gate and enter
-        // here. Only patch a complete, adjacent producer; a truncated prefix keeps MSR.
-        let mut dirty_entry = false;
-        if reuse_env {
-            if let Some(site) = next.and_then(|(_, _, site)| site) {
-                let delta = self.asm.words.len().checked_sub(site);
-                if let Some(delta) = delta.filter(|&delta| {
-                    delta > 0
-                        && delta < (1 << 25)
-                        && self.asm.words.get(site) == Some(&a64::msr_fpsr(15))
-                }) {
-                    self.asm.words[site] = a64::b(delta as i32);
-                    dirty_entry = true;
-                }
-            }
         }
         let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
         if !bounded_packed {
@@ -11417,20 +11439,17 @@ impl<'e> Ctx<'e> {
             self.asm.emit(a64::mrs_fpcr(14));
             self.asm.emit(a64::mrs_fpsr(15));
         }
-        let mut bounded_restore_site = None;
         let bounded_done = if bounded_packed {
             let slow = self.asm.label();
-            let slow_restore = if dirty_entry { self.asm.label() } else { slow };
             let done = self.asm.label();
             // Bounded inputs cannot set DE, overflow, underflow, or invalid. With guest PE
             // already set, restore the host FPSR only when its original IXC was clear.
             self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
             self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
-            // A dirty predecessor required PE=1 and cannot clear it.
             self.asm.tbz_to(12, 5, slow);
-            self.asm.cbnz_to(true, 14, slow_restore);
-            self.asm.tbnz_to(12, 13, slow_restore);
-            self.asm.tbnz_to(12, 14, slow_restore);
+            self.asm.cbnz_to(true, 14, slow);
+            self.asm.tbnz_to(12, 13, slow);
+            self.asm.tbnz_to(12, 14, slow);
             // Shift away signs; zero lanes are exempt. For other lanes, unsigned wrapping
             // subtraction accepts biased exponents 64..=190 exactly when the result is
             // less than 0x7f000000. Reduce across both operands without changing NZCV.
@@ -11452,17 +11471,19 @@ impl<'e> Ctx<'e> {
             self.asm.emit(a64::fmov_w_s(13, 5));
             self.asm.emit(a64::movz(false, 12, 0x7f00, 1));
             self.asm.emit(a64::sub_reg(true, 13, 13, 12, LSL, 0));
-            self.asm.tbz_to(13, 63, slow_restore);
+            self.asm.tbz_to(13, 63, slow);
             self.asm
                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
             self.asm.tbnz_to(15, 4, done);
-            bounded_restore_site = Some(self.asm.words.len());
-            self.asm.emit(a64::msr_fpsr(15));
+            // Record the original status once; later bounded operations may retain IXC.
+            self.asm
+                .emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
+            self.asm.cbnz_to(true, 13, done);
+            self.asm
+                .emit(a64::orr_imm(true, 13, 15, 1u64 << 63).unwrap());
+            self.asm
+                .emit(a64::str_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
             self.asm.b_to(done);
-            if dirty_entry {
-                self.asm.bind(slow_restore);
-                self.asm.emit(a64::msr_fpsr(15));
-            }
             self.asm.bind(slow);
             self.fp_preserve_home(dst);
             Some(done)
@@ -11575,17 +11596,9 @@ impl<'e> Ctx<'e> {
             self.asm.bind(done);
         }
         if bounded_packed {
-            // Successful paths preserve FPCR and guest control bits. FPSR is restored unless
-            // the next eligible instruction patches the bounded-path restore into a branch.
-            self.fp_env_next = Some((
-                self.k + 1,
-                self.next_rip,
-                if dirty_entry {
-                    None
-                } else {
-                    bounded_restore_site
-                },
-            ));
+            // FPCR and guest control bits stay unchanged; FPSR may carry deferred IXC.
+            // Only the immediately following instruction may reuse x14/x15.
+            self.fp_env_next = Some((self.k + 1, self.next_rip));
         }
     }
 
@@ -14399,6 +14412,7 @@ impl<'e> Ctx<'e> {
                                 asm.mov_imm64(4, self.rip);
                                 asm.mov_imm64(5, params);
                                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_COMPAT_STRING_HELPER));
+                                emit_restore_deferred_fpsr(asm);
                                 asm.emit(a64::blr(16));
                                 emit_pins(asm, self.gpr, true);
                                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -14443,6 +14457,7 @@ impl<'e> Ctx<'e> {
                                 asm.mov_imm64(4, self.rip);
                                 asm.mov_imm64(5, params);
                                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_COMPAT_STRING_HELPER));
+                                emit_restore_deferred_fpsr(asm);
                                 asm.emit(a64::blr(16));
                                 emit_pins(asm, self.gpr, true);
                                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -14594,6 +14609,7 @@ impl<'e> Ctx<'e> {
                 asm.mov_imm64(2, self.rip);
                 asm.emit(a64::add_imm(true, 3, 20, here, false));
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_RDTSC_HELPER));
+                emit_restore_deferred_fpsr(asm);
                 asm.emit(a64::blr(16));
                 emit_pins(asm, self.gpr, true);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -14709,6 +14725,7 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::mov_reg(true, 2, T0));
                 asm.emit(a64::add_imm(true, 3, 20, here, false));
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CR8_HELPER));
+                emit_restore_deferred_fpsr(asm);
                 asm.emit(a64::blr(16));
                 emit_pins(asm, self.gpr, true);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -14792,6 +14809,7 @@ impl<'e> Ctx<'e> {
                     asm.mov_imm64(5, 0);
                 }
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_REP_HELPER));
+                emit_restore_deferred_fpsr(asm);
                 asm.emit(a64::blr(16));
                 emit_pins(asm, self.gpr, true);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -14885,6 +14903,7 @@ impl<'e> Ctx<'e> {
                 let address32 = u64::from(matches!(insn.address_size, OperandSize::Dword));
                 asm.mov_imm64(6, address32);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMPS_HELPER));
+                emit_restore_deferred_fpsr(asm);
                 asm.emit(a64::blr(16));
                 emit_pins(asm, self.gpr, true);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -14947,6 +14966,7 @@ impl<'e> Ctx<'e> {
                 asm.mov_imm64(5, address32);
                 asm.mov_imm64(6, repeat_while_zf);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_SCAS_HELPER));
+                emit_restore_deferred_fpsr(asm);
                 asm.emit(a64::blr(16));
                 emit_pins(asm, self.gpr, true);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -15553,6 +15573,7 @@ impl<'e> Ctx<'e> {
                     u64::from(size_bytes(size)) | if signed { 0x100 } else { 0 },
                 );
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_DIV_HELPER));
+                emit_restore_deferred_fpsr(asm);
                 asm.emit(a64::blr(16));
                 emit_pins(asm, self.gpr, true);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -15984,6 +16005,7 @@ impl<'e> Ctx<'e> {
                     }
                 }
                 asm.emit(a64::ldr_imm(8, 16, 21, CTX_PORT_HELPER));
+                emit_restore_deferred_fpsr(asm);
                 asm.emit(a64::blr(16));
                 emit_pins(asm, self.gpr, true);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -16738,6 +16760,7 @@ impl<'e> Ctx<'e> {
                 // The budget before the STI (the block took its instructions at its start).
                 asm.emit(a64::add_imm(true, 2, 20, here, false));
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_STI_HELPER));
+                emit_restore_deferred_fpsr(asm);
                 asm.emit(a64::blr(16));
                 emit_pins(asm, self.gpr, true);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
@@ -16943,6 +16966,7 @@ fn emit_decoded_prefix(
         rip,
         next_rip: rip,
         fp_env_next: None,
+        deferred_fpsr_may_be_live: true,
         k: 0,
         len,
         defined: Defined::IDENTITY,
@@ -17034,6 +17058,7 @@ fn emit_decoded_prefix(
         asm.mov_imm64(2, stub.op);
         asm.mov_imm64(4, stub.rip);
         asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_MEM_HELPER));
+        emit_restore_deferred_fpsr(asm);
         asm.emit(a64::blr(16));
         // The status out of x1 (a pinned register) before the pinned registers come back; x16
         // held the helper's address and is free.
