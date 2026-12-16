@@ -11308,13 +11308,12 @@ impl<'e> Ctx<'e> {
         let bounded_done = if bounded_packed {
             let slow = self.asm.label();
             let done = self.asm.label();
-            // The admitted inputs cannot set DE, overflow, underflow, or invalid. Guest PE and
-            // host IXC are already sticky, so an inexact result changes neither state.
-            self.asm.cbnz_to(true, 14, slow);
-            self.asm.tbz_to(15, 4, slow);
+            // Bounded inputs cannot set DE, overflow, underflow, or invalid. With guest PE
+            // already set, restore the host FPSR only when its original IXC was clear.
             self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
             self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
             self.asm.tbz_to(12, 5, slow);
+            self.asm.cbnz_to(true, 14, slow);
             self.asm.tbnz_to(12, 13, slow);
             self.asm.tbnz_to(12, 14, slow);
             // Shift away signs; zero lanes are exempt. For other lanes, unsigned wrapping
@@ -11341,6 +11340,8 @@ impl<'e> Ctx<'e> {
             self.asm.tbz_to(13, 63, slow);
             self.asm
                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
+            self.asm.tbnz_to(15, 4, done);
+            self.asm.emit(a64::msr_fpsr(15));
             self.asm.b_to(done);
             self.asm.bind(slow);
             self.fp_preserve_home(dst);

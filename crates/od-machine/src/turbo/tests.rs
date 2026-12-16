@@ -9123,6 +9123,14 @@ fn packed32_fast_fp_environment_matches_general_and_restores_host() {
         ("small denormal", 1, 0x3f80_0000),
     ];
     let mut cases = cases.to_vec();
+    for fpsr in [0u64, 1 << 27, 1, 8, 0x80, (1 << 27) | 0x89] {
+        for (name, rhs) in [
+            ("guest PE set exact", 0x4000_0000u32),
+            ("guest PE set inexact", 0x3380_0000),
+        ] {
+            cases.push((name, 0, fpsr, 0x1fa0, 0x3f80_0000, rhs, true));
+        }
+    }
     for (name, lhs, rhs) in boundary_cases {
         cases.push((name, 0, (1 << 27) | 0x10, 0x1fa0, lhs, rhs, true));
     }
@@ -9186,12 +9194,12 @@ fn packed32_fast_fp_environment_matches_general_and_restores_host() {
                 assert_eq!(
                     (before_fpcr, before_fpsr),
                     (after_fpcr, after_fpsr),
-                    "{name}"
+                    "{name}, host_fpsr={host_fpsr:#x}, opcode={opcode:x}, memory={memory}"
                 );
                 assert_eq!(
                     difference(&reference, &turbo, &view(&left), &view(&right)),
                     None,
-                    "{name}, opcode={opcode:x}, memory={memory}"
+                    "{name}, host_fpsr={host_fpsr:#x}, opcode={opcode:x}, memory={memory}"
                 );
                 let native = if name == "overflow" {
                     opcode == 0x5c
