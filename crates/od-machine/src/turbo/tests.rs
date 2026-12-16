@@ -9333,6 +9333,189 @@ fn packed32_fast_fp_environment_matches_general_and_restores_host() {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn packed_pair_host_state(fpsr: u64, seed: bool) -> (u64, u64) {
+    if seed {
+        // SAFETY: trap enables are clear, and the caller restores the saved thread state.
+        unsafe {
+            std::arch::asm!("msr fpcr, xzr", "msr fpsr, {0}", in(reg) fpsr, options(nostack));
+        }
+    }
+    let (fpcr, actual): (u64, u64);
+    // SAFETY: reading thread-local FP registers has no side effects.
+    unsafe {
+        std::arch::asm!("mrs {0}, fpcr", "mrs {1}, fpsr", out(reg) fpcr, out(reg) actual, options(nostack));
+    }
+    assert_eq!(
+        (fpcr, actual),
+        (0, fpsr),
+        "host FPSR seed/readback mismatch"
+    );
+    (fpcr, actual)
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn packed_pairs_preserve_host_and_match_general() {
+    let _restore = PackedHostFpRestore::capture();
+    for length in 1..=6 {
+        for memory_first in [false, true] {
+            for alias in [false, true] {
+                for fpsr in [1u64 << 27, (1u64 << 27) | 0x10, 0x8f] {
+                    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+                        let mut code = Vec::new();
+                        for i in 0..length {
+                            code.extend_from_slice(&[
+                                0x0f,
+                                0x58,
+                                if i == 0 && memory_first {
+                                    0x03
+                                } else if alias {
+                                    0xc0
+                                } else {
+                                    0xc1
+                                },
+                            ]);
+                        }
+                        let prepare = |machine: &mut Machine| {
+                            machine.code(CODE, &code);
+                            machine.sse(29);
+                            machine.fp_sse_declared = true;
+                            machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
+                            let fp = machine.fp.as_mut().unwrap();
+                            fp.sse.mxcsr = 0x1fa0;
+                            fp.sse.xmm[0] =
+                                0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+                            fp.sse.xmm[1] =
+                                0x3440_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+                            put(&machine.bus, DATA_PTR, &fp.sse.xmm[1]);
+                        };
+                        let mut reference = Machine::new(0xb40);
+                        let mut turbo = Machine::new(0xb40);
+                        prepare(&mut reference);
+                        prepare(&mut turbo);
+                        let mut engine = Engine::fresh(&turbo, order);
+                        let left = run_reference(&mut reference, length as u64);
+                        let before = packed_pair_host_state(fpsr, true);
+                        let right = run_turbo(&mut turbo, engine.get(), length as u64);
+                        let after = packed_pair_host_state(fpsr, false);
+                        assert_eq!(before, after);
+                        assert_eq!(
+                            difference(&reference, &turbo, &view(&left), &view(&right)),
+                            None,
+                            "length={length} memory={memory_first} alias={alias} fpsr={fpsr:#x} order={order:?}"
+                        );
+                        assert_eq!(engine.get().stats.retired, length as u64);
+                        assert_eq!(engine.get().stats.general_steps, 0);
+                        if length == 2 && memory_first && alias {
+                            let fp = &turbo.fp.as_ref().unwrap().sse;
+                            assert_eq!(fp.mxcsr, 0x1fa0);
+                            for lane in 0..4 {
+                                assert_eq!(
+                                    &fp.xmm[0][lane * 4..lane * 4 + 4],
+                                    &0x4000_0002u32.to_le_bytes()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn packed_pair_second_replay_restores_dirty_host_fpsr() {
+    let _restore = PackedHostFpRestore::capture();
+    for fpsr in [1u64 << 27, (1u64 << 27) | 0x10, 0x8f] {
+        for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+            let code = [0x0f, 0x58, 0xc1, 0x0f, 0x59, 0xd3];
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &code);
+                machine.sse(29);
+                machine.fp_sse_declared = true;
+                let fp = machine.fp.as_mut().unwrap();
+                fp.sse.mxcsr = 0x1fa0;
+                for (reg, bits) in [0x3f80_0000u32, 0x3440_0000, 0x7f80_0000, 0]
+                    .into_iter()
+                    .enumerate()
+                {
+                    fp.sse.xmm[reg] = bits.to_le_bytes().repeat(4).try_into().unwrap();
+                }
+            };
+            let mut reference = Machine::new(0xb41);
+            let mut turbo = Machine::new(0xb41);
+            prepare(&mut reference);
+            prepare(&mut turbo);
+            let mut engine = Engine::fresh(&turbo, order);
+            let left = run_reference(&mut reference, 2);
+            let before = packed_pair_host_state(fpsr, true);
+            let right = run_turbo(&mut turbo, engine.get(), 2);
+            let after = packed_pair_host_state(fpsr, false);
+            assert_eq!(before, after);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None
+            );
+            assert_eq!(engine.get().stats.retired, 1);
+            assert_eq!(engine.get().stats.general_steps, 1);
+            assert_eq!(turbo.state.rip, CODE + 6);
+            let fp = &turbo.fp.as_ref().unwrap().sse;
+            assert_eq!(&fp.xmm[0][..4], &0x3f80_0002u32.to_le_bytes());
+            assert_ne!(fp.mxcsr & 1, 0);
+        }
+    }
+}
+
+#[test]
+fn packed_pair_dependent_underflow_and_alias_match_general() {
+    // 2^-63 * 2^-63 = 2^-126, then *2^-63 underflows with PE already sticky.
+    // The alias case squares the first result and also underflows on the second operation.
+    for alias in [false, true] {
+        for budget in [1u64, 2] {
+            let code = [
+                0x0f,
+                0x59,
+                if alias { 0xc0 } else { 0xc1 },
+                0x0f,
+                0x59,
+                if alias { 0xc0 } else { 0xc1 },
+            ];
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &code);
+                machine.sse(29);
+                machine.fp_sse_declared = true;
+                let fp = machine.fp.as_mut().unwrap();
+                fp.sse.mxcsr = 0x1fa0;
+                for reg in [0, 1] {
+                    fp.sse.xmm[reg] = 0x2000_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+                }
+            };
+            for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+                let out = Case::new("packed pair dependent underflow", 0xb37, &prepare)
+                    .program(&code)
+                    .budget(budget)
+                    .calls(1)
+                    .fresh()
+                    .memory_order(order)
+                    .check();
+                let fp = &out.turbo.fp.as_ref().unwrap().sse;
+                let expected = if budget == 1 { 0x0080_0000u32 } else { 0u32 };
+                for lane in 0..4 {
+                    assert_eq!(&fp.xmm[0][lane * 4..lane * 4 + 4], &expected.to_le_bytes());
+                }
+                if budget == 2 {
+                    assert_eq!(fp.mxcsr & 0x30, 0x30, "UE and PE must be set");
+                    assert_eq!(out.stats.retired, 1);
+                    assert_eq!(out.stats.general_steps, 1);
+                    assert_eq!(out.state.rip, CODE + 6);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn packed32_fast_fp_replay_preserves_dirty_home_and_flags() {
     for opcode in [0x58, 0x59, 0x5c] {

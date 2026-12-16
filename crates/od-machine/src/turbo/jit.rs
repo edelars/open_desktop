@@ -5571,6 +5571,8 @@ struct Ctx<'e> {
     defined_dead: bool,
     rip: u64,
     next_rip: u64,
+    /// Only the immediately following instruction at this RIP may reuse x14/x15.
+    fp_env_next: Option<(usize, u64, Option<usize>)>,
     k: usize,
     len: usize,
     defined: Defined,
@@ -10921,6 +10923,17 @@ impl<'e> Ctx<'e> {
     /// the low quadword of v0 into the home and zeroes its high quadword (CVTPD2PS).
     /// The exit label is the current epoch's (see `xmm_flush_invalidate`).
     fn fp_finish(&mut self, dst: u8, nan_bail: bool, zero_high: bool, in_place: bool) {
+        self.fp_finish_preserving(dst, nan_bail, zero_high, in_place, false);
+    }
+
+    fn fp_finish_preserving(
+        &mut self,
+        dst: u8,
+        nan_bail: bool,
+        zero_high: bool,
+        in_place: bool,
+        preserve_fpcr: bool,
+    ) {
         let exit = self.exit_before();
         let home = Self::xmm_home(dst);
         let asm = &mut self.asm;
@@ -10983,10 +10996,11 @@ impl<'e> Ctx<'e> {
         asm.emit(a64::orr_reg(false, 13, 13, 17));
         let no_pe = asm.label();
         asm.cbz_to(false, 13, no_pe);
-        asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
-        asm.emit(a64::ldr_imm(4, 17, 14, 0));
+        let mxcsr_ptr = if preserve_fpcr { 12 } else { 14 };
+        asm.emit(a64::ldr_imm(8, mxcsr_ptr, 21, super::CTX_MXCSR));
+        asm.emit(a64::ldr_imm(4, 17, mxcsr_ptr, 0));
         asm.emit(a64::orr_reg(false, 17, 17, 13));
-        asm.emit(a64::str_imm(4, 17, 14, 0));
+        asm.emit(a64::str_imm(4, 17, mxcsr_ptr, 0));
         asm.bind(no_pe);
         if !in_place {
             if zero_high {
@@ -11368,28 +11382,55 @@ impl<'e> Ctx<'e> {
     fn fp_arith(&mut self, kind: SseFpArithKind, shape: SseFpShape, dst: u8, src: Sse3Source) {
         self.xmm_gate();
         let exit = self.exit_before();
-        self.fp_mxcsr_gate(exit);
-        let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
         let bounded_packed = matches!(shape, SseFpShape::Packed32)
             && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
+        let next = self.fp_env_next.take();
+        let reuse_env = bounded_packed
+            && matches!(src, Sse3Source::Register(_))
+            && next.is_some_and(|(k, rip, _)| (k, rip) == (self.k, self.rip));
+        if !reuse_env {
+            self.fp_mxcsr_gate(exit);
+        }
+        // A dirty-FPSR predecessor may bypass the now-redundant XMM gate and enter
+        // here. Only patch a complete, adjacent producer; a truncated prefix keeps MSR.
+        let mut dirty_entry = false;
+        if reuse_env {
+            if let Some(site) = next.and_then(|(_, _, site)| site) {
+                let delta = self.asm.words.len().checked_sub(site);
+                if let Some(delta) = delta.filter(|&delta| {
+                    delta > 0
+                        && delta < (1 << 25)
+                        && self.asm.words.get(site) == Some(&a64::msr_fpsr(15))
+                }) {
+                    self.asm.words[site] = a64::b(delta as i32);
+                    dirty_entry = true;
+                }
+            }
+        }
+        let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
         if !bounded_packed {
             self.fp_preserve_home(dst);
         }
         // Save host FP state for restoration before any exit or commit. The operation normally
         // starts with cleared FPSR; the packed fast path may reuse IXC if guest PE is already set.
-        self.asm.emit(a64::mrs_fpcr(14));
-        self.asm.emit(a64::mrs_fpsr(15));
+        if !reuse_env {
+            self.asm.emit(a64::mrs_fpcr(14));
+            self.asm.emit(a64::mrs_fpsr(15));
+        }
+        let mut bounded_restore_site = None;
         let bounded_done = if bounded_packed {
             let slow = self.asm.label();
+            let slow_restore = if dirty_entry { self.asm.label() } else { slow };
             let done = self.asm.label();
             // Bounded inputs cannot set DE, overflow, underflow, or invalid. With guest PE
             // already set, restore the host FPSR only when its original IXC was clear.
             self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
             self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
+            // A dirty predecessor required PE=1 and cannot clear it.
             self.asm.tbz_to(12, 5, slow);
-            self.asm.cbnz_to(true, 14, slow);
-            self.asm.tbnz_to(12, 13, slow);
-            self.asm.tbnz_to(12, 14, slow);
+            self.asm.cbnz_to(true, 14, slow_restore);
+            self.asm.tbnz_to(12, 13, slow_restore);
+            self.asm.tbnz_to(12, 14, slow_restore);
             // Shift away signs; zero lanes are exempt. For other lanes, unsigned wrapping
             // subtraction accepts biased exponents 64..=190 exactly when the result is
             // less than 0x7f000000. Reduce across both operands without changing NZCV.
@@ -11411,12 +11452,17 @@ impl<'e> Ctx<'e> {
             self.asm.emit(a64::fmov_w_s(13, 5));
             self.asm.emit(a64::movz(false, 12, 0x7f00, 1));
             self.asm.emit(a64::sub_reg(true, 13, 13, 12, LSL, 0));
-            self.asm.tbz_to(13, 63, slow);
+            self.asm.tbz_to(13, 63, slow_restore);
             self.asm
                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
             self.asm.tbnz_to(15, 4, done);
+            bounded_restore_site = Some(self.asm.words.len());
             self.asm.emit(a64::msr_fpsr(15));
             self.asm.b_to(done);
+            if dirty_entry {
+                self.asm.bind(slow_restore);
+                self.asm.emit(a64::msr_fpsr(15));
+            }
             self.asm.bind(slow);
             self.fp_preserve_home(dst);
             Some(done)
@@ -11524,9 +11570,22 @@ impl<'e> Ctx<'e> {
             }
         }
         let nan_bail = matches!(kind, SseFpArithKind::Min | SseFpArithKind::Max);
-        self.fp_finish(dst, nan_bail, false, true);
+        self.fp_finish_preserving(dst, nan_bail, false, true, bounded_packed);
         if let Some(done) = bounded_done {
             self.asm.bind(done);
+        }
+        if bounded_packed {
+            // Successful paths preserve FPCR and guest control bits. FPSR is restored unless
+            // the next eligible instruction patches the bounded-path restore into a branch.
+            self.fp_env_next = Some((
+                self.k + 1,
+                self.next_rip,
+                if dirty_entry {
+                    None
+                } else {
+                    bounded_restore_site
+                },
+            ));
         }
     }
 
@@ -16883,6 +16942,7 @@ fn emit_decoded_prefix(
         defined_dead: false,
         rip,
         next_rip: rip,
+        fp_env_next: None,
         k: 0,
         len,
         defined: Defined::IDENTITY,

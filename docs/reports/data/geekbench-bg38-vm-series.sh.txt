@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+p=/private/tmp/od-iret-1214/bg38
+ids=''
+count=0
+for label in A1 B1 B2 A2;do
+    count=$((count+1))
+    arm=${label%?}
+    test ! -e "$p/$label.log"
+    test ! -e "$p/$label.preflight"
+    df -h . > "$p/$label.preflight"
+    shasum -a256 -c "$p/inputs.sha256" >> "$p/$label.preflight"
+    cat "$p/inputs.sha256" >> "$p/$label.preflight"
+    date -u >> "$p/$label.preflight"
+    ps -axo pid,uid,ni,%cpu,comm | grep -E 'fseventsd|/cargo$|/rustc$|/od-runner$|/runner-[A-Z]' >> "$p/$label.preflight" || :
+    run="env -i PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/Users/senya OD_BACKGROUND_LF_SECTION=background OD_BACKGROUND_LF_CAP=600 OD_SECTION_RUNNER=$p/runner-$arm python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 1174802168280 --com1-live"
+    echo "sudo -n nice -n -5 su senya -c '$run'" >> "$p/$label.preflight"
+    echo "$label start";date -u
+    rc=0
+    sudo -n nice -n -5 su senya -c "$run" > "$p/$label.log" 2>&1 || rc=$?
+    echo "$rc" > "$p/$label.rc"
+    if test "$rc" != 1;then tail -6 "$p/$label.log";exit 1;fi
+    id=$(python3 -c "import re,sys;print(re.search(r'/runs/([0-9]{8}-[0-9]{6})-firmware-geekbench-1vcpu/',open(sys.argv[1]).readline())[1])" "$p/$label.log")
+    ids="$ids $id"
+    python3 "$p/audit.py" --seal $ids > "$p/seal-$count.json"
+    python3 "$p/audit.py" $ids > "$p/audit-$count.json"
+    python3 -c "import json,sys;a=json.load(open(sys.argv[1]));print(a['decision'],[(r['variant'],r['run_id'],r['section_elapsed_ns']) for r in a['runs']],a['gate'])" "$p/audit-$count.json"
+    date -u
+done
