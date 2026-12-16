@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""BG59 series with parent-side child-process user/system accounting."""
+import hashlib
+import json
+from pathlib import Path
+import resource
+import runpy
+import subprocess
+import sys
+
+LAB = Path(__file__).resolve().parent
+DRIVER = LAB / 'driver59.py'
+DRIVER_SHA = '35472508d8b0f673774cf5a196fa970cd60dd14bd10db54d75c0486d9693b3a6'
+EXPECTED = {'base': '8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00',
+            'candidate': '29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c'}
+CPU = LAB / 'runs' / 'cpu.json'
+
+def require(value, message):
+    if not value: raise ValueError(message)
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''): h.update(chunk)
+    return h.hexdigest()
+
+def snapshot():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return {'user': usage.ru_utime, 'system': usage.ru_stime}
+
+def audit_cpu(rows, evidence, schedule, hashes):
+    require(len(rows) == len(evidence) == len(schedule) == 64, 'point count')
+    previous = None
+    for spec, row, sample in zip(schedule, rows, evidence):
+        mode, series, position, label = spec
+        identity = (mode, series, position, label)
+        require(tuple(sample[k] for k in ('mode', 'series', 'position', 'label')) == identity, 'CPU schedule')
+        require(tuple(row[k] for k in ('mode', 'series', 'position', 'label')) == identity, 'row schedule')
+        require(sample['pid'] == row['pid'] and type(row['pid']) is int and row['pid'] > 0, 'CPU PID')
+        require(sample['sha256'] == row['sha_before'] == row['sha_after'] == hashes[label], 'CPU SHA')
+        require(sample['children'] == 1, 'expected one child')
+        for key in ('elapsed_ns', 'cold_ns', 'warm_ns'):
+            require(type(row[key]) is int and row[key] > 0 and sample[key] == row[key], 'CPU timing join: ' + key)
+        before, after = sample['before'], sample['after']
+        require(set(before) == set(after) == {'user', 'system'}, 'CPU fields')
+        for key in ('user', 'system'):
+            require(type(before[key]) in (int, float) and type(after[key]) in (int, float)
+                    and 0 <= before[key] <= after[key] < float('inf'), 'CPU counters')
+        require(sum(after.values()) > sum(before.values()), 'nonpositive CPU delta')
+        if previous is not None: require(before == previous, 'child CPU discontinuity')
+        previous = after
+    print('verified CPU accounting for 64 single-child points', flush=True)
+
+def main():
+    require(Path.cwd().resolve() == Path('/Users/senya/projects/open_desktop'), 'run from project root')
+    require(sha(DRIVER) == DRIVER_SHA, 'BG59 driver SHA')
+    for arm, expected in EXPECTED.items(): require(sha(LAB / ('test-' + arm)) == expected, 'binary SHA: ' + arm)
+    bg = runpy.run_path(str(DRIVER))
+    worker = bg['worker']
+    original = worker['measure']
+    original.__globals__.update(BINS=bg['bins'], OUT=bg['out'], parse=bg['parse'], EXEC_WRAPPER=bg['wrapper'])
+    bg['driver']['main'].__globals__.update(__file__=str(DRIVER), bins=bg['bins'], out=bg['out'],
+                                              parse=bg['parse'], schedule=bg['schedule'], summarize=bg['summarize'])
+    is_audit = '--audit' in sys.argv[1:]
+    require(is_audit or not CPU.exists(), 'CPU output exists')
+    evidence = []
+    def measured(mode, series, label, position, expected):
+        calls = []
+        popen = subprocess.Popen
+        def counted(*args, **kwargs):
+            calls.append(1)
+            require(len(calls) == 1, 'multiple child processes in one measure')
+            return popen(*args, **kwargs)
+        subprocess.Popen = counted
+        try:
+            before = snapshot()
+            original(mode, series, label, position, expected)
+            after = snapshot()
+        finally:
+            subprocess.Popen = popen
+        require(len(calls) == 1, 'missing child process')
+        stem = f'{mode}-{series}-{position}-{label}'
+        row = json.loads((bg['out'] / (stem + '.json')).read_text())
+        evidence.append(dict(mode=mode, series=series, position=position, label=label,
+                             pid=row['pid'], sha256=expected, children=len(calls), before=before, after=after,
+                             elapsed_ns=row['elapsed_ns'], cold_ns=row['cold_ns'], warm_ns=row['warm_ns']))
+    if not is_audit: worker['measure'] = measured
+    bg['driver']['main']()
+    report = json.loads((bg['out'] / 'audit.json').read_text())
+    require(report['manifest']['hashes'] == EXPECTED, 'manifest expected hashes')
+    if is_audit:
+        data = json.loads(CPU.read_text())
+        require(data['driver60_sha256'] == sha(Path(__file__)) and data['driver59_sha256'] == DRIVER_SHA, 'driver SHA')
+        evidence = data['rows']
+    audit_cpu(report['rows'], evidence, bg['schedule'], EXPECTED)
+    if not is_audit:
+        with CPU.open('x') as f:
+            json.dump({'driver60_sha256': sha(Path(__file__)), 'driver59_sha256': DRIVER_SHA,
+                       'rows': evidence}, f, indent=2)
+            f.write('\n')
+        print('wrote', CPU, flush=True)
+
+if __name__ == '__main__': main()

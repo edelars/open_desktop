@@ -1,0 +1,1286 @@
+{
+  "driver60_sha256": "3051897e3a51bb709b52adde88ab0e47a9d7aa061ea36a3ef5927ba8b0ede5a0",
+  "driver59_sha256": "35472508d8b0f673774cf5a196fa970cd60dd14bd10db54d75c0486d9693b3a6",
+  "rows": [
+    {
+      "mode": "memory_relaxed",
+      "series": 1,
+      "position": 1,
+      "label": "base",
+      "pid": 37563,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 0.0,
+        "system": 0.0
+      },
+      "after": {
+        "user": 0.287773,
+        "system": 0.011559999999999999
+      },
+      "elapsed_ns": 900003250,
+      "cold_ns": 155655583,
+      "warm_ns": 120647917
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 1,
+      "position": 2,
+      "label": "candidate",
+      "pid": 37566,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 0.287773,
+        "system": 0.011559999999999999
+      },
+      "after": {
+        "user": 0.537697,
+        "system": 0.023327999999999998
+      },
+      "elapsed_ns": 712202292,
+      "cold_ns": 135647959,
+      "warm_ns": 102708375
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 1,
+      "position": 3,
+      "label": "candidate",
+      "pid": 37595,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 0.537697,
+        "system": 0.023327999999999998
+      },
+      "after": {
+        "user": 0.741058,
+        "system": 0.028043
+      },
+      "elapsed_ns": 210896834,
+      "cold_ns": 96528083,
+      "warm_ns": 97153083
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 1,
+      "position": 4,
+      "label": "base",
+      "pid": 37597,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 0.741058,
+        "system": 0.028043
+      },
+      "after": {
+        "user": 1.003368,
+        "system": 0.03333
+      },
+      "elapsed_ns": 270476917,
+      "cold_ns": 126341708,
+      "warm_ns": 126339792
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 1,
+      "position": 1,
+      "label": "base",
+      "pid": 37598,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 1.003368,
+        "system": 0.03333
+      },
+      "after": {
+        "user": 1.233269,
+        "system": 0.038083
+      },
+      "elapsed_ns": 237409041,
+      "cold_ns": 110469292,
+      "warm_ns": 110070917
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 1,
+      "position": 2,
+      "label": "candidate",
+      "pid": 37600,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 1.233269,
+        "system": 0.038083
+      },
+      "after": {
+        "user": 1.406365,
+        "system": 0.042925
+      },
+      "elapsed_ns": 181072167,
+      "cold_ns": 82000292,
+      "warm_ns": 81450875
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 1,
+      "position": 3,
+      "label": "candidate",
+      "pid": 37602,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 1.406365,
+        "system": 0.042925
+      },
+      "after": {
+        "user": 1.581152,
+        "system": 0.04772
+      },
+      "elapsed_ns": 184754166,
+      "cold_ns": 82503667,
+      "warm_ns": 82581958
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 1,
+      "position": 4,
+      "label": "base",
+      "pid": 37603,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 1.581152,
+        "system": 0.04772
+      },
+      "after": {
+        "user": 1.995993,
+        "system": 0.052828
+      },
+      "elapsed_ns": 422926000,
+      "cold_ns": 202390709,
+      "warm_ns": 203195458
+    },
+    {
+      "mode": "memory_tso",
+      "series": 1,
+      "position": 1,
+      "label": "base",
+      "pid": 37604,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 1.995993,
+        "system": 0.052828
+      },
+      "after": {
+        "user": 2.429377,
+        "system": 0.057954
+      },
+      "elapsed_ns": 441291167,
+      "cold_ns": 212059458,
+      "warm_ns": 212251875
+    },
+    {
+      "mode": "memory_tso",
+      "series": 1,
+      "position": 2,
+      "label": "candidate",
+      "pid": 37605,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 2.429377,
+        "system": 0.057954
+      },
+      "after": {
+        "user": 2.679437,
+        "system": 0.06279799999999999
+      },
+      "elapsed_ns": 257921916,
+      "cold_ns": 120263583,
+      "warm_ns": 120269167
+    },
+    {
+      "mode": "memory_tso",
+      "series": 1,
+      "position": 3,
+      "label": "candidate",
+      "pid": 37607,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 2.679437,
+        "system": 0.06279799999999999
+      },
+      "after": {
+        "user": 2.929503,
+        "system": 0.06765399999999999
+      },
+      "elapsed_ns": 261168541,
+      "cold_ns": 120083041,
+      "warm_ns": 120348458
+    },
+    {
+      "mode": "memory_tso",
+      "series": 1,
+      "position": 4,
+      "label": "base",
+      "pid": 37608,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 2.929503,
+        "system": 0.06765399999999999
+      },
+      "after": {
+        "user": 3.232055,
+        "system": 0.072643
+      },
+      "elapsed_ns": 310486667,
+      "cold_ns": 145876666,
+      "warm_ns": 147201541
+    },
+    {
+      "mode": "register_tso",
+      "series": 1,
+      "position": 1,
+      "label": "base",
+      "pid": 37611,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 3.232055,
+        "system": 0.072643
+      },
+      "after": {
+        "user": 3.47051,
+        "system": 0.077502
+      },
+      "elapsed_ns": 246225125,
+      "cold_ns": 114385209,
+      "warm_ns": 114545125
+    },
+    {
+      "mode": "register_tso",
+      "series": 1,
+      "position": 2,
+      "label": "candidate",
+      "pid": 37612,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 3.47051,
+        "system": 0.077502
+      },
+      "after": {
+        "user": 3.658807,
+        "system": 0.08231899999999999
+      },
+      "elapsed_ns": 196293750,
+      "cold_ns": 89294292,
+      "warm_ns": 89408791
+    },
+    {
+      "mode": "register_tso",
+      "series": 1,
+      "position": 3,
+      "label": "candidate",
+      "pid": 37613,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 3.658807,
+        "system": 0.08231899999999999
+      },
+      "after": {
+        "user": 3.845873,
+        "system": 0.087194
+      },
+      "elapsed_ns": 194867375,
+      "cold_ns": 88561292,
+      "warm_ns": 88860417
+    },
+    {
+      "mode": "register_tso",
+      "series": 1,
+      "position": 4,
+      "label": "base",
+      "pid": 37614,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 3.845873,
+        "system": 0.087194
+      },
+      "after": {
+        "user": 4.082302,
+        "system": 0.09200499999999999
+      },
+      "elapsed_ns": 244210208,
+      "cold_ns": 113410958,
+      "warm_ns": 113502083
+    },
+    {
+      "mode": "register_tso",
+      "series": 2,
+      "position": 1,
+      "label": "base",
+      "pid": 37615,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 4.082302,
+        "system": 0.09200499999999999
+      },
+      "after": {
+        "user": 4.325171,
+        "system": 0.097234
+      },
+      "elapsed_ns": 250865500,
+      "cold_ns": 116410250,
+      "warm_ns": 116818042
+    },
+    {
+      "mode": "register_tso",
+      "series": 2,
+      "position": 2,
+      "label": "candidate",
+      "pid": 37617,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 4.325171,
+        "system": 0.097234
+      },
+      "after": {
+        "user": 4.516257,
+        "system": 0.102189
+      },
+      "elapsed_ns": 198998042,
+      "cold_ns": 90541834,
+      "warm_ns": 90654792
+    },
+    {
+      "mode": "register_tso",
+      "series": 2,
+      "position": 3,
+      "label": "candidate",
+      "pid": 37618,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 4.516257,
+        "system": 0.102189
+      },
+      "after": {
+        "user": 4.70316,
+        "system": 0.106914
+      },
+      "elapsed_ns": 194430208,
+      "cold_ns": 88739500,
+      "warm_ns": 88532125
+    },
+    {
+      "mode": "register_tso",
+      "series": 2,
+      "position": 4,
+      "label": "base",
+      "pid": 37619,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 4.70316,
+        "system": 0.106914
+      },
+      "after": {
+        "user": 4.948512,
+        "system": 0.11172499999999999
+      },
+      "elapsed_ns": 253075458,
+      "cold_ns": 118555709,
+      "warm_ns": 117172708
+    },
+    {
+      "mode": "memory_tso",
+      "series": 2,
+      "position": 1,
+      "label": "base",
+      "pid": 37650,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 4.948512,
+        "system": 0.11172499999999999
+      },
+      "after": {
+        "user": 5.376567,
+        "system": 0.116867
+      },
+      "elapsed_ns": 435984542,
+      "cold_ns": 209255958,
+      "warm_ns": 209652167
+    },
+    {
+      "mode": "memory_tso",
+      "series": 2,
+      "position": 2,
+      "label": "candidate",
+      "pid": 37651,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 5.376567,
+        "system": 0.116867
+      },
+      "after": {
+        "user": 5.627373,
+        "system": 0.121946
+      },
+      "elapsed_ns": 258786291,
+      "cold_ns": 120411875,
+      "warm_ns": 120618541
+    },
+    {
+      "mode": "memory_tso",
+      "series": 2,
+      "position": 3,
+      "label": "candidate",
+      "pid": 37652,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 5.627373,
+        "system": 0.121946
+      },
+      "after": {
+        "user": 5.878833,
+        "system": 0.12685
+      },
+      "elapsed_ns": 259159917,
+      "cold_ns": 120815708,
+      "warm_ns": 121185916
+    },
+    {
+      "mode": "memory_tso",
+      "series": 2,
+      "position": 4,
+      "label": "base",
+      "pid": 37653,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 5.878833,
+        "system": 0.12685
+      },
+      "after": {
+        "user": 6.180349,
+        "system": 0.131819
+      },
+      "elapsed_ns": 309296875,
+      "cold_ns": 145736791,
+      "warm_ns": 146286834
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 2,
+      "position": 1,
+      "label": "base",
+      "pid": 37655,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 6.180349,
+        "system": 0.131819
+      },
+      "after": {
+        "user": 6.595441,
+        "system": 0.136685
+      },
+      "elapsed_ns": 422751583,
+      "cold_ns": 202979875,
+      "warm_ns": 202686375
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 2,
+      "position": 2,
+      "label": "candidate",
+      "pid": 37656,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 6.595441,
+        "system": 0.136685
+      },
+      "after": {
+        "user": 6.772138,
+        "system": 0.141447
+      },
+      "elapsed_ns": 184342916,
+      "cold_ns": 83382250,
+      "warm_ns": 83497916
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 2,
+      "position": 3,
+      "label": "candidate",
+      "pid": 37659,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 6.772138,
+        "system": 0.141447
+      },
+      "after": {
+        "user": 6.946912,
+        "system": 0.146291
+      },
+      "elapsed_ns": 182441875,
+      "cold_ns": 82541750,
+      "warm_ns": 82714584
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 2,
+      "position": 4,
+      "label": "base",
+      "pid": 37660,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 6.946912,
+        "system": 0.146291
+      },
+      "after": {
+        "user": 7.175089,
+        "system": 0.151065
+      },
+      "elapsed_ns": 235839500,
+      "cold_ns": 108937333,
+      "warm_ns": 109601584
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 2,
+      "position": 1,
+      "label": "base",
+      "pid": 37661,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 7.175089,
+        "system": 0.151065
+      },
+      "after": {
+        "user": 7.437626,
+        "system": 0.15609399999999998
+      },
+      "elapsed_ns": 270473750,
+      "cold_ns": 126721458,
+      "warm_ns": 126444500
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 2,
+      "position": 2,
+      "label": "candidate",
+      "pid": 37662,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 7.437626,
+        "system": 0.15609399999999998
+      },
+      "after": {
+        "user": 7.650779,
+        "system": 0.160889
+      },
+      "elapsed_ns": 220876000,
+      "cold_ns": 101505292,
+      "warm_ns": 101910375
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 2,
+      "position": 3,
+      "label": "candidate",
+      "pid": 37663,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 7.650779,
+        "system": 0.160889
+      },
+      "after": {
+        "user": 7.853582,
+        "system": 0.165599
+      },
+      "elapsed_ns": 214384208,
+      "cold_ns": 96253209,
+      "warm_ns": 96959791
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 2,
+      "position": 4,
+      "label": "base",
+      "pid": 37666,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 7.853582,
+        "system": 0.165599
+      },
+      "after": {
+        "user": 8.104269,
+        "system": 0.17048
+      },
+      "elapsed_ns": 262121583,
+      "cold_ns": 120438250,
+      "warm_ns": 120471541
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 3,
+      "position": 1,
+      "label": "candidate",
+      "pid": 37668,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 8.104269,
+        "system": 0.17048
+      },
+      "after": {
+        "user": 8.454463,
+        "system": 0.175695
+      },
+      "elapsed_ns": 358394084,
+      "cold_ns": 200626834,
+      "warm_ns": 140233791
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 3,
+      "position": 2,
+      "label": "base",
+      "pid": 37670,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 8.454463,
+        "system": 0.175695
+      },
+      "after": {
+        "user": 8.702643,
+        "system": 0.180341
+      },
+      "elapsed_ns": 255673000,
+      "cold_ns": 119355500,
+      "warm_ns": 119269958
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 3,
+      "position": 3,
+      "label": "base",
+      "pid": 37672,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 8.702643,
+        "system": 0.180341
+      },
+      "after": {
+        "user": 8.950572,
+        "system": 0.185021
+      },
+      "elapsed_ns": 255425000,
+      "cold_ns": 119242833,
+      "warm_ns": 119347333
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 3,
+      "position": 4,
+      "label": "candidate",
+      "pid": 37673,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 8.950572,
+        "system": 0.185021
+      },
+      "after": {
+        "user": 9.153938,
+        "system": 0.19012199999999999
+      },
+      "elapsed_ns": 211613500,
+      "cold_ns": 97112667,
+      "warm_ns": 96669250
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 3,
+      "position": 1,
+      "label": "candidate",
+      "pid": 37674,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 9.153938,
+        "system": 0.19012199999999999
+      },
+      "after": {
+        "user": 9.330949,
+        "system": 0.19480899999999998
+      },
+      "elapsed_ns": 184531542,
+      "cold_ns": 84307625,
+      "warm_ns": 83032208
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 3,
+      "position": 2,
+      "label": "base",
+      "pid": 37703,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 9.330949,
+        "system": 0.19480899999999998
+      },
+      "after": {
+        "user": 9.560416,
+        "system": 0.199672
+      },
+      "elapsed_ns": 237145000,
+      "cold_ns": 110013208,
+      "warm_ns": 110019875
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 3,
+      "position": 3,
+      "label": "base",
+      "pid": 37704,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 9.560416,
+        "system": 0.199672
+      },
+      "after": {
+        "user": 9.789171,
+        "system": 0.204533
+      },
+      "elapsed_ns": 236641834,
+      "cold_ns": 109421125,
+      "warm_ns": 109606250
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 3,
+      "position": 4,
+      "label": "candidate",
+      "pid": 37706,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 9.789171,
+        "system": 0.204533
+      },
+      "after": {
+        "user": 9.963856,
+        "system": 0.20929699999999998
+      },
+      "elapsed_ns": 182335250,
+      "cold_ns": 82256583,
+      "warm_ns": 82660917
+    },
+    {
+      "mode": "memory_tso",
+      "series": 3,
+      "position": 1,
+      "label": "candidate",
+      "pid": 37707,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 9.963856,
+        "system": 0.20929699999999998
+      },
+      "after": {
+        "user": 10.215365,
+        "system": 0.213856
+      },
+      "elapsed_ns": 258823250,
+      "cold_ns": 120536833,
+      "warm_ns": 121576875
+    },
+    {
+      "mode": "memory_tso",
+      "series": 3,
+      "position": 2,
+      "label": "base",
+      "pid": 37708,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 10.215365,
+        "system": 0.213856
+      },
+      "after": {
+        "user": 10.518595,
+        "system": 0.21856799999999998
+      },
+      "elapsed_ns": 310793708,
+      "cold_ns": 146634084,
+      "warm_ns": 147096667
+    },
+    {
+      "mode": "memory_tso",
+      "series": 3,
+      "position": 3,
+      "label": "base",
+      "pid": 37711,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 10.518595,
+        "system": 0.21856799999999998
+      },
+      "after": {
+        "user": 10.951201,
+        "system": 0.223874
+      },
+      "elapsed_ns": 440950292,
+      "cold_ns": 211457041,
+      "warm_ns": 211587000
+    },
+    {
+      "mode": "memory_tso",
+      "series": 3,
+      "position": 4,
+      "label": "candidate",
+      "pid": 37712,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 10.951201,
+        "system": 0.223874
+      },
+      "after": {
+        "user": 11.372851,
+        "system": 0.229101
+      },
+      "elapsed_ns": 429814125,
+      "cold_ns": 205828125,
+      "warm_ns": 206054042
+    },
+    {
+      "mode": "register_tso",
+      "series": 3,
+      "position": 1,
+      "label": "candidate",
+      "pid": 37713,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 11.372851,
+        "system": 0.229101
+      },
+      "after": {
+        "user": 11.557415,
+        "system": 0.23388299999999998
+      },
+      "elapsed_ns": 192332083,
+      "cold_ns": 87594333,
+      "warm_ns": 87383375
+    },
+    {
+      "mode": "register_tso",
+      "series": 3,
+      "position": 2,
+      "label": "base",
+      "pid": 37714,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 11.557415,
+        "system": 0.23388299999999998
+      },
+      "after": {
+        "user": 11.794092,
+        "system": 0.238703
+      },
+      "elapsed_ns": 244391292,
+      "cold_ns": 113621958,
+      "warm_ns": 113549792
+    },
+    {
+      "mode": "register_tso",
+      "series": 3,
+      "position": 3,
+      "label": "base",
+      "pid": 37716,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 11.794092,
+        "system": 0.238703
+      },
+      "after": {
+        "user": 12.030753,
+        "system": 0.24348399999999998
+      },
+      "elapsed_ns": 244318208,
+      "cold_ns": 113560959,
+      "warm_ns": 113681875
+    },
+    {
+      "mode": "register_tso",
+      "series": 3,
+      "position": 4,
+      "label": "candidate",
+      "pid": 37717,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 12.030753,
+        "system": 0.24348399999999998
+      },
+      "after": {
+        "user": 12.221292,
+        "system": 0.248135
+      },
+      "elapsed_ns": 198012833,
+      "cold_ns": 90565958,
+      "warm_ns": 90328542
+    },
+    {
+      "mode": "register_tso",
+      "series": 4,
+      "position": 1,
+      "label": "candidate",
+      "pid": 37720,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 12.221292,
+        "system": 0.248135
+      },
+      "after": {
+        "user": 12.410111,
+        "system": 0.253008
+      },
+      "elapsed_ns": 196531792,
+      "cold_ns": 89306334,
+      "warm_ns": 90048291
+    },
+    {
+      "mode": "register_tso",
+      "series": 4,
+      "position": 2,
+      "label": "base",
+      "pid": 37721,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 12.410111,
+        "system": 0.253008
+      },
+      "after": {
+        "user": 12.646786,
+        "system": 0.258006
+      },
+      "elapsed_ns": 244628042,
+      "cold_ns": 112967042,
+      "warm_ns": 114221583
+    },
+    {
+      "mode": "register_tso",
+      "series": 4,
+      "position": 3,
+      "label": "base",
+      "pid": 37722,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 12.646786,
+        "system": 0.258006
+      },
+      "after": {
+        "user": 12.906688,
+        "system": 0.262808
+      },
+      "elapsed_ns": 267561292,
+      "cold_ns": 132827000,
+      "warm_ns": 117551834
+    },
+    {
+      "mode": "register_tso",
+      "series": 4,
+      "position": 4,
+      "label": "candidate",
+      "pid": 37723,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 12.906688,
+        "system": 0.262808
+      },
+      "after": {
+        "user": 13.092452,
+        "system": 0.267615
+      },
+      "elapsed_ns": 193523458,
+      "cold_ns": 87938208,
+      "warm_ns": 88190417
+    },
+    {
+      "mode": "memory_tso",
+      "series": 4,
+      "position": 1,
+      "label": "candidate",
+      "pid": 37724,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 13.092452,
+        "system": 0.267615
+      },
+      "after": {
+        "user": 13.342433,
+        "system": 0.272476
+      },
+      "elapsed_ns": 257641209,
+      "cold_ns": 120365584,
+      "warm_ns": 120287000
+    },
+    {
+      "mode": "memory_tso",
+      "series": 4,
+      "position": 2,
+      "label": "base",
+      "pid": 37725,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 13.342433,
+        "system": 0.272476
+      },
+      "after": {
+        "user": 13.777163,
+        "system": 0.27733399999999997
+      },
+      "elapsed_ns": 442491750,
+      "cold_ns": 211878375,
+      "warm_ns": 213266292
+    },
+    {
+      "mode": "memory_tso",
+      "series": 4,
+      "position": 3,
+      "label": "base",
+      "pid": 37755,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 13.777163,
+        "system": 0.27733399999999997
+      },
+      "after": {
+        "user": 14.210453,
+        "system": 0.282539
+      },
+      "elapsed_ns": 441184083,
+      "cold_ns": 212154875,
+      "warm_ns": 211689416
+    },
+    {
+      "mode": "memory_tso",
+      "series": 4,
+      "position": 4,
+      "label": "candidate",
+      "pid": 37759,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 14.210453,
+        "system": 0.282539
+      },
+      "after": {
+        "user": 14.460687,
+        "system": 0.287383
+      },
+      "elapsed_ns": 258068542,
+      "cold_ns": 120261584,
+      "warm_ns": 120338541
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 4,
+      "position": 1,
+      "label": "candidate",
+      "pid": 37760,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 14.460687,
+        "system": 0.287383
+      },
+      "after": {
+        "user": 14.636818,
+        "system": 0.292113
+      },
+      "elapsed_ns": 183828792,
+      "cold_ns": 83161375,
+      "warm_ns": 83278500
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 4,
+      "position": 2,
+      "label": "base",
+      "pid": 37761,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 14.636818,
+        "system": 0.292113
+      },
+      "after": {
+        "user": 14.866079,
+        "system": 0.29684699999999997
+      },
+      "elapsed_ns": 236743459,
+      "cold_ns": 109738500,
+      "warm_ns": 109952917
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 4,
+      "position": 3,
+      "label": "base",
+      "pid": 37762,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 14.866079,
+        "system": 0.29684699999999997
+      },
+      "after": {
+        "user": 15.0957,
+        "system": 0.301794
+      },
+      "elapsed_ns": 237606458,
+      "cold_ns": 110024708,
+      "warm_ns": 110094750
+    },
+    {
+      "mode": "register_relaxed",
+      "series": 4,
+      "position": 4,
+      "label": "candidate",
+      "pid": 37763,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 15.0957,
+        "system": 0.301794
+      },
+      "after": {
+        "user": 15.269852,
+        "system": 0.30677299999999996
+      },
+      "elapsed_ns": 181929333,
+      "cold_ns": 81979542,
+      "warm_ns": 82476500
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 4,
+      "position": 1,
+      "label": "candidate",
+      "pid": 37765,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 15.269852,
+        "system": 0.30677299999999996
+      },
+      "after": {
+        "user": 15.472107,
+        "system": 0.311539
+      },
+      "elapsed_ns": 209688250,
+      "cold_ns": 96229750,
+      "warm_ns": 96548458
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 4,
+      "position": 2,
+      "label": "base",
+      "pid": 37766,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 15.472107,
+        "system": 0.311539
+      },
+      "after": {
+        "user": 15.739576,
+        "system": 0.31640999999999997
+      },
+      "elapsed_ns": 275229500,
+      "cold_ns": 128704583,
+      "warm_ns": 129187292
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 4,
+      "position": 3,
+      "label": "base",
+      "pid": 37768,
+      "sha256": "8e17e1234ecef429b9e99563a608bae6fded35f1505998b57778dadfe5f63e00",
+      "children": 1,
+      "before": {
+        "user": 15.739576,
+        "system": 0.31640999999999997
+      },
+      "after": {
+        "user": 15.989069,
+        "system": 0.321134
+      },
+      "elapsed_ns": 257108417,
+      "cold_ns": 119410625,
+      "warm_ns": 120323292
+    },
+    {
+      "mode": "memory_relaxed",
+      "series": 4,
+      "position": 4,
+      "label": "candidate",
+      "pid": 37770,
+      "sha256": "29a748f9ea8ddee976fe1bd247948edb936be0173fe8476692163fbe0d77d16c",
+      "children": 1,
+      "before": {
+        "user": 15.989069,
+        "system": 0.321134
+      },
+      "after": {
+        "user": 16.209754,
+        "system": 0.325963
+      },
+      "elapsed_ns": 228423417,
+      "cold_ns": 105085292,
+      "warm_ns": 105917125
+    }
+  ]
+}
