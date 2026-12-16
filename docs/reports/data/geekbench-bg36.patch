@@ -1,0 +1,97 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5679,5 +5679,5 @@
+     len: usize,
+     /// Only the immediately following instruction at this RIP may reuse x14/x15.
+-    fp_env_next: Option<(usize, u64)>,
++    fp_env_next: Option<(usize, u64, Option<usize>)>,
+     defined: Defined,
+     /// The linear page of the block (its instructions start on it).
+@@ -11582,11 +11582,27 @@
+         let bounded_packed = matches!(shape, SseFpShape::Packed32)
+             && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
++        let next = self.fp_env_next.take();
+         let reuse_env = bounded_packed
+             && matches!(src, Sse3Source::Register(_))
+-            && self.fp_env_next == Some((self.k, self.rip));
+-        self.fp_env_next = None;
++            && next.is_some_and(|(k, rip, _)| (k, rip) == (self.k, self.rip));
+         if !reuse_env {
+             self.fp_mxcsr_gate_impl(exit, scalar_ftz);
+         }
++        // A dirty-FPSR predecessor may bypass the now-redundant XMM gate and enter
++        // here. Only patch a complete, adjacent producer; a truncated prefix keeps MSR.
++        let mut dirty_entry = false;
++        if reuse_env {
++            if let Some(site) = next.and_then(|(_, _, site)| site) {
++                let delta = self.asm.words.len().checked_sub(site);
++                if let Some(delta) = delta.filter(|&delta| {
++                    delta > 0
++                        && delta < (1 << 25)
++                        && self.asm.words.get(site) == Some(&a64::msr_fpsr(15))
++                }) {
++                    self.asm.words[site] = a64::b(delta as i32);
++                    dirty_entry = true;
++                }
++            }
++        }
+         let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
+         if kind == SseFpArithKind::Div {
+@@ -11602,6 +11618,8 @@
+             self.asm.emit(a64::mrs_fpsr(15));
+         }
++        let mut bounded_restore_site = None;
+         let bounded_done = if bounded_packed {
+             let slow = self.asm.label();
++            let slow_restore = if dirty_entry { self.asm.label() } else { slow };
+             let done = self.asm.label();
+             // Bounded inputs cannot set DE, overflow, underflow, or invalid. With guest PE
+@@ -11609,8 +11627,9 @@
+             self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
+             self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
++            // A dirty predecessor required PE=1 and cannot clear it.
+             self.asm.tbz_to(12, 5, slow);
+-            self.asm.cbnz_to(true, 14, slow);
+-            self.asm.tbnz_to(12, 13, slow);
+-            self.asm.tbnz_to(12, 14, slow);
++            self.asm.cbnz_to(true, 14, slow_restore);
++            self.asm.tbnz_to(12, 13, slow_restore);
++            self.asm.tbnz_to(12, 14, slow_restore);
+             // Shift away signs; zero lanes are exempt. For other lanes, unsigned wrapping
+             // subtraction accepts biased exponents 64..=190 exactly when the result is
+@@ -11634,10 +11653,15 @@
+             self.asm.emit(a64::movz(false, 12, 0x7f00, 1));
+             self.asm.emit(a64::sub_reg(true, 13, 13, 12, LSL, 0));
+-            self.asm.tbz_to(13, 63, slow);
++            self.asm.tbz_to(13, 63, slow_restore);
+             self.asm
+                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
+             self.asm.tbnz_to(15, 4, done);
++            bounded_restore_site = Some(self.asm.words.len());
+             self.asm.emit(a64::msr_fpsr(15));
+             self.asm.b_to(done);
++            if dirty_entry {
++                self.asm.bind(slow_restore);
++                self.asm.emit(a64::msr_fpsr(15));
++            }
+             self.asm.bind(slow);
+             self.fp_preserve_home(dst);
+@@ -11762,7 +11786,15 @@
+         }
+         if bounded_packed {
+-            // On either successful path the original FPCR/FPSR are restored; control bits
+-            // of guest MXCSR did not change. No intervening instruction may reuse this.
+-            self.fp_env_next = Some((self.k + 1, self.next_rip));
++            // Successful paths preserve FPCR and guest control bits. FPSR is restored unless
++            // the next eligible instruction patches the bounded-path restore into a branch.
++            self.fp_env_next = Some((
++                self.k + 1,
++                self.next_rip,
++                if dirty_entry {
++                    None
++                } else {
++                    bounded_restore_site
++                },
++            ));
+         }
+     }

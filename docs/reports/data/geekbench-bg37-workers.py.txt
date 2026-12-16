@@ -1,0 +1,71 @@
+"""Describe completion timestamps in validated BG37 serial traces, without changing the gate."""
+import hashlib
+import json
+from pathlib import Path
+import re
+from statistics import median
+import sys
+
+
+def check(ok):
+    if not ok:
+        raise ValueError("inconsistent BG37 markers")
+
+
+def collect(root):
+    result = []
+    for name, order in (("results", "ABBA"), ("reverse", "BAAB")):
+        audit = json.loads((root / "sticky" / (name + ".json")).read_text())
+        check(len(audit["runs"]) == 32)
+        for row in audit["runs"]:
+            path = root / row["group"] / ("scale-" + row["point"]) / "data.json"
+            data = path.read_bytes()
+            check(hashlib.sha256(data).hexdigest() == row["data_sha256"])
+            markers = json.loads(data)["markers"]
+            begin, = [t for t, label in markers if label == "OD-SMP warm-start"]
+            finishes = [t for t, label in markers
+                        if re.fullmatch(r"OD-SMP worker=\d+ phase=D status=0", label)]
+            ids = [int(label.split("worker=")[1].split()[0]) for t, label in markers
+                   if re.fullmatch(r"OD-SMP worker=\d+ phase=D status=0", label)]
+            check(sorted(ids) == list(range(len(finishes))))
+            check(len(finishes) == (1 if row["mode"] == "S" else 4))
+            check(begin <= finishes[0] and finishes == sorted(finishes))
+            check(finishes[-1] - begin == row["warm_s"])
+            check(order[row["step"] % 4] == row["arm"])
+            result.append([order, row["group"], row["mode"], row["arm"], row["point"],
+                           [round((t - begin) * 1e6) for t in finishes], ids])
+    return result
+
+
+def describe(rows):
+    check(len(rows) == 64 and len({(r[1], r[4]) for r in rows}) == 64)
+    for group in ("sticky", "exact"):
+        for order in ("ABBA", "BAAB", "both"):
+            for arm in ("A", "B"):
+                def times(mode):
+                    values = [r[5] for r in rows if (r[0] == order or order == "both")
+                              and r[1:4] == [group, mode, arm]]
+                    check(len(values) == (8 if order == "both" else 4))
+                    return values
+
+                single = median(x[0] for x in times("S"))
+                procs = times("P")
+                first = median(x[0] for x in procs)
+                last = median(x[-1] for x in procs)
+                span = median(x[-1] - x[0] for x in procs)
+                print(group, order, arm, "S, P first, P last, P span (us):",
+                      single, first, last, span)
+                print("last D by worker", [r[6][-1] for r in rows
+                      if (r[0] == order or order == "both") and r[1:4] == [group, "P", arm]])
+
+
+if __name__ == "__main__":
+    path = Path(sys.argv[1])
+    if path.is_dir():
+        rows = collect(path)
+        with (path / "workers-by-id.json").open("x") as out:
+            json.dump(rows, out, separators=(",", ":"))
+            out.write("\n")
+    else:
+        rows = json.loads(path.read_text())
+    describe(rows)
