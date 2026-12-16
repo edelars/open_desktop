@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Recheck PM24 run artifacts and summarize warm intervals."""
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import statistics
+import sys
+
+lab = Path(__file__).resolve().parent / sys.argv[1]
+root = Path.cwd()
+scale = lab / 'long-scale-PM24.py'
+runner = lab / 'runner-PM24'
+bench = runpy.run_path(str(scale))
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+def verify(point):
+    folder = lab / ('scale-' + point)
+    workers = 4 if point[0] == 'P' else 1
+    guest = lab / ('longpages' if workers == 4 else 'longonepage')
+    record = json.loads((folder / 'data.json').read_bytes())
+    check(record['point'] == point and record['mode'] == point[0], point)
+    check(record['validation'] == 'passed' and record['returncode'] == 0, point)
+    check(record['pid_uid_nice'][1:] == [501, -5] and record['pid_uid_nice'][0] > 0, point)
+    check(record['parallel'] and not record['tso_explicit'] and record['vcpus_requested'] == 4 and record['workers_expected'] == workers, point)
+    working = guest / 'working.raw'
+    cmd = [runner, 'boot-firmware', '--image', root/'work/debian-bench/firmware.bin', '--disk', folder/'esp.raw', '--disk', working,
+           '--disk-write-cache', working, '--nvme-pci', '--nvram-in', guest/'seed.nv', '--nvram-out', folder/'nvram.out',
+           '--com1-out', folder/'com1.bin', '--com1-live', folder/'com1-live.txt', '--budget', 20000000000,
+           '--ram-mib', 2048, '--cpu-loop', 'unified', '--guest', 'windows', '--msr-unknown', 'gp', '--parallel', '--vcpus', 4]
+    check(record['cmd'] == list(map(str, cmd)), point + ' command')
+    paths = dict(runner=runner, firmware=root/'work/debian-bench/firmware.bin', kernel=root/'work/debian-bench/out/vmlinuz',
+                 guest_init=guest/'init', guest_source=guest/'init.c', initrd=guest/'initrd.img', seed=guest/'seed.nv', esp=folder/'esp.raw')
+    digests = record['sha256']
+    for k, path in paths.items():
+        check(sha(path) == digests[k], point + ' ' + k)
+    check(digests['esp'] == sha(guest/'esp.raw'), point)
+    check(digests['working_size_before'] == digests['working_size_after'] == working.stat().st_size, point)
+    raw = (folder/'com1.bin').read_bytes()
+    check(raw == (folder/'com1-live.txt').read_bytes(), point + ' COM1')
+    marks = record['markers']
+    check(bench['validate'](raw, marks, bench['parse_report'](folder/'log'), 4, workers, True) == record['counters'], point + ' counters')
+    times = [t for t, name in marks]
+    check(times == sorted(times) and 0 <= times[0] <= times[-1] <= record['wall_seconds'] + .01, point)
+    warm = next(t for t, name in marks if name == 'OD-SMP warm-start')
+    done = [next(t for t, name in marks if name == f'OD-SMP worker={i} phase=D status=0') for i in range(workers)]
+    elapsed = [t-warm for t in done]
+    check(min(elapsed) > 0, point + ' duration')
+    row = dict(point=point, identity=record['pid_uid_nice'], sha256=digests, counters=record['counters'], markers=marks,
+               evidence={k:sha(folder/k) for k in ['data.json', 'log', 'com1.bin']})
+    row.update(per_worker_s=elapsed, first_s=min(elapsed), last_s=max(elapsed), tail_s=max(elapsed)-min(elapsed))
+    return row
+
+def main():
+    n = int(sys.argv[1])
+    check(n in (512,2048,8192), 'pages')
+    source = (lab/'longpages/init.c').read_text()
+    check('#define HOT_PAGES '+str(n)+'UL' in source and '#define ROUNDS '+str(536870912//n)+'UL' in source, 'iterations')
+    plain = [verify(k) for k in 'S2400 P2401 P2402 S2403 P2404 S2405 S2406 P2407'.split()]
+    summary = {}
+    for m in 'SP':
+        rows = [x for x in plain if x['point'][0]==m]
+        summary[m] = {k:statistics.median(x[k] for x in rows) for k in ('first_s','last_s','tail_s')}
+        print(n,m,summary[m],[round(x['last_s'],4) for x in rows])
+    print('S/P',summary['S']['last_s']/summary['P']['last_s'])
+    with (lab/'results.json').open('x') as out:
+        json.dump(dict(hot=n,plain=plain,summary=summary,scale=sha(scale)),out,indent=2)
+        out.write('\n')
+
+if __name__ == '__main__':
+    main()

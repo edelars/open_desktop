@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+q=/private/tmp/od-iret-1214/pm26-host
+test ! -e "$q/runs.jsonl"
+shasum -a256 "$q/host.c" "$q/host"
+ps -axo pid,uid,ni,%cpu,comm | grep -E 'fseventsd|/cargo$|/rustc$|/od-runner$|/runner-[A-Z]' || :
+date -u
+for i in 0 1 2 3 4 5 6 7;do
+  case "$i" in 0|3|4|7) arm=A;;*) arm=B;;esac
+  case "$i" in 0|2|5|7) modes="P S";;*) modes="S P";;esac
+  for m in $modes; do
+    echo "$m $arm"
+    "$q/host" "$m" "$arm" >> "$q/runs.jsonl"
+  done
+done
+date -u
+shasum -a256 "$q/host.c" "$q/host"

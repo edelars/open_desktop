@@ -1,0 +1,711 @@
+{
+  "arm": "B",
+  "hot": 2048,
+  "plain": [
+    {
+      "point": "S2501",
+      "identity": [
+        14677,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "e2be03b74ca1d37e2aef53f4f904bd11368fc5263e6a4b48d53aa39466fef03f",
+        "guest_source": "4c03bc735f16352756ac6d70311b1dc18e4ca2f3853dc1abc90a421dd3e27f6d",
+        "initrd": "56766e3bf47b8fd0fbec421f5fcb6c2308a2dc2ae2f9009daf0e84ebaecc85dd",
+        "esp": "eed341745798fb896004104239257095ba05c83f7044f1d6be2139711c5c46ad",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 8208,
+        "exceptions_delivered": 8218,
+        "retired": 4658776394,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.560895,
+          "OD-SMP boot"
+        ],
+        [
+          2.573142,
+          "OD-SMP start"
+        ],
+        [
+          2.575702,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.698206,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.698236,
+          "OD-SMP warm-start"
+        ],
+        [
+          3.867148,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          3.876929,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "6c0211b6ca1d1a7ee4eb5e41b0e5738bb10d12035853fbeedaf389b138626665",
+        "log": "f9baff293e17b82e10e467fc107a67d0d275bca92d90a2002e490bcb49071403",
+        "com1.bin": "01c1536ef9b830661ac6ba6e4dad67db03d5ce47af90aced88f8ca6bb5583c76"
+      },
+      "per_worker_s": [
+        1.1689119999999997
+      ],
+      "first_s": 1.1689119999999997,
+      "last_s": 1.1689119999999997,
+      "tail_s": 0.0
+    },
+    {
+      "point": "P2501",
+      "identity": [
+        14986,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "0149539768e63d6139a30bd45bd45205243c4846458a42805deb47478cbcd907",
+        "guest_source": "e3aef4bbc2e2728e4b39a4c59f49db2c0ee11854eb0e0381aea4128a64ae8654",
+        "initrd": "138766c22ec71a5d4da5eb12e551acc1fff3b01932b933a956fbbec9149ac09c",
+        "esp": "a02265a13bce9db0a11627800dab4ed533095446d5fb5d228d01868a94d4012f",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 32799,
+        "exceptions_delivered": 32809,
+        "retired": 7391028491,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.178508,
+          "OD-SMP boot"
+        ],
+        [
+          2.204003,
+          "OD-SMP start"
+        ],
+        [
+          2.204033,
+          "OD-SMP worker=1 phase=S status=0"
+        ],
+        [
+          2.206199,
+          "OD-SMP worker=2 phase=S status=0"
+        ],
+        [
+          2.208777,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.211046,
+          "OD-SMP worker=3 phase=S status=0"
+        ],
+        [
+          2.797272,
+          "OD-SMP worker=1 phase=F status=0"
+        ],
+        [
+          2.810474,
+          "OD-SMP worker=2 phase=F status=0"
+        ],
+        [
+          2.814909,
+          "OD-SMP worker=3 phase=F status=0"
+        ],
+        [
+          2.864693,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.864713,
+          "OD-SMP warm-start"
+        ],
+        [
+          4.123046,
+          "OD-SMP worker=3 phase=D status=0"
+        ],
+        [
+          4.14327,
+          "OD-SMP worker=1 phase=D status=0"
+        ],
+        [
+          4.150889,
+          "OD-SMP worker=2 phase=D status=0"
+        ],
+        [
+          4.239357,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          4.246952,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "9461e9ab0d94d3c059574f12f8b949da107ad66f6ad45e3a4bc0a08107b9f656",
+        "log": "5f4e861c73bd70b56c799df9e2937740df0475e2346d5353a831f837e532d404",
+        "com1.bin": "1cf066bc135a8ec920cd1b1758b884ae511e90a6532c1700bb227d35451307c4"
+      },
+      "per_worker_s": [
+        1.374644,
+        1.2785570000000002,
+        1.2861760000000002,
+        1.2583330000000004
+      ],
+      "first_s": 1.2583330000000004,
+      "last_s": 1.374644,
+      "tail_s": 0.11631099999999961
+    },
+    {
+      "point": "P2502",
+      "identity": [
+        15295,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "0149539768e63d6139a30bd45bd45205243c4846458a42805deb47478cbcd907",
+        "guest_source": "e3aef4bbc2e2728e4b39a4c59f49db2c0ee11854eb0e0381aea4128a64ae8654",
+        "initrd": "138766c22ec71a5d4da5eb12e551acc1fff3b01932b933a956fbbec9149ac09c",
+        "esp": "a02265a13bce9db0a11627800dab4ed533095446d5fb5d228d01868a94d4012f",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 32799,
+        "exceptions_delivered": 32809,
+        "retired": 7367747735,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.102857,
+          "OD-SMP boot"
+        ],
+        [
+          2.119903,
+          "OD-SMP start"
+        ],
+        [
+          2.12227,
+          "OD-SMP worker=3 phase=S status=0"
+        ],
+        [
+          2.122296,
+          "OD-SMP worker=1 phase=S status=0"
+        ],
+        [
+          2.122305,
+          "OD-SMP worker=2 phase=S status=0"
+        ],
+        [
+          2.124611,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.710917,
+          "OD-SMP worker=2 phase=F status=0"
+        ],
+        [
+          2.713084,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.733975,
+          "OD-SMP worker=3 phase=F status=0"
+        ],
+        [
+          2.747847,
+          "OD-SMP worker=1 phase=F status=0"
+        ],
+        [
+          2.747868,
+          "OD-SMP warm-start"
+        ],
+        [
+          4.011667,
+          "OD-SMP worker=2 phase=D status=0"
+        ],
+        [
+          4.023996,
+          "OD-SMP worker=1 phase=D status=0"
+        ],
+        [
+          4.039232,
+          "OD-SMP worker=3 phase=D status=0"
+        ],
+        [
+          4.114427,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          4.121775,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "7f787a50c510f10b3e7f1d7a25ff760adf2537ef879e2a4b6df7257e3479e0cb",
+        "log": "02680ff60f6da7da86579c39a0c44c8cc80d0814d9d3ed87fa248053d4cc94b9",
+        "com1.bin": "be18c79cd812b9cdc47dc4a6b0edd960c6e87299e497b10297d518d92ee8e4f0"
+      },
+      "per_worker_s": [
+        1.366559,
+        1.2761280000000004,
+        1.2637990000000001,
+        1.2913640000000002
+      ],
+      "first_s": 1.2637990000000001,
+      "last_s": 1.366559,
+      "tail_s": 0.10275999999999996
+    },
+    {
+      "point": "S2502",
+      "identity": [
+        15391,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "e2be03b74ca1d37e2aef53f4f904bd11368fc5263e6a4b48d53aa39466fef03f",
+        "guest_source": "4c03bc735f16352756ac6d70311b1dc18e4ca2f3853dc1abc90a421dd3e27f6d",
+        "initrd": "56766e3bf47b8fd0fbec421f5fcb6c2308a2dc2ae2f9009daf0e84ebaecc85dd",
+        "esp": "eed341745798fb896004104239257095ba05c83f7044f1d6be2139711c5c46ad",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 8208,
+        "exceptions_delivered": 8218,
+        "retired": 4413106333,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.105268,
+          "OD-SMP boot"
+        ],
+        [
+          2.117372,
+          "OD-SMP start"
+        ],
+        [
+          2.117395,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.259017,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.259054,
+          "OD-SMP warm-start"
+        ],
+        [
+          3.461904,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          3.469577,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "ea5067d9217b7ac6ad69b1292d6e6f1f443578ee0690f86aa6bc5832a2b13acf",
+        "log": "fb23b48579f6d9a01e8156787d6930741073321eaac91c629f5868e3d7cc5e61",
+        "com1.bin": "e16a7def7225839bd69bd3890fbe31574ffe2707a35b947a7fea89142626baec"
+      },
+      "per_worker_s": [
+        1.2028500000000002
+      ],
+      "first_s": 1.2028500000000002,
+      "last_s": 1.2028500000000002,
+      "tail_s": 0.0
+    },
+    {
+      "point": "P2505",
+      "identity": [
+        16119,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "0149539768e63d6139a30bd45bd45205243c4846458a42805deb47478cbcd907",
+        "guest_source": "e3aef4bbc2e2728e4b39a4c59f49db2c0ee11854eb0e0381aea4128a64ae8654",
+        "initrd": "138766c22ec71a5d4da5eb12e551acc1fff3b01932b933a956fbbec9149ac09c",
+        "esp": "a02265a13bce9db0a11627800dab4ed533095446d5fb5d228d01868a94d4012f",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 32799,
+        "exceptions_delivered": 32809,
+        "retired": 7365988466,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.108943,
+          "OD-SMP boot"
+        ],
+        [
+          2.126651,
+          "OD-SMP start"
+        ],
+        [
+          2.128879,
+          "OD-SMP worker=1 phase=S status=0"
+        ],
+        [
+          2.128911,
+          "OD-SMP worker=2 phase=S status=0"
+        ],
+        [
+          2.131089,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.133363,
+          "OD-SMP worker=3 phase=S status=0"
+        ],
+        [
+          2.712149,
+          "OD-SMP worker=1 phase=F status=0"
+        ],
+        [
+          2.714721,
+          "OD-SMP worker=2 phase=F status=0"
+        ],
+        [
+          2.747288,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.754577,
+          "OD-SMP worker=3 phase=F status=0"
+        ],
+        [
+          2.754588,
+          "OD-SMP warm-start"
+        ],
+        [
+          4.052813,
+          "OD-SMP worker=2 phase=D status=0"
+        ],
+        [
+          4.130805,
+          "OD-SMP worker=1 phase=D status=0"
+        ],
+        [
+          4.158614,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          4.191351,
+          "OD-SMP worker=3 phase=D status=0"
+        ],
+        [
+          4.198792,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "01d01d3c6baeb76c8ce8c7a79c88bf58e29825ad034f941cb1235bdb4dc71174",
+        "log": "e9f9ddf0898fd21e7c66a5b6d21ba592f0cf4d5a26287466638cb51dbe0e7c26",
+        "com1.bin": "623d37811241048b5f94fc35286611e0213d872dd2da85a4b0f17a420cbbec36"
+      },
+      "per_worker_s": [
+        1.404026,
+        1.3762169999999996,
+        1.2982250000000004,
+        1.436763
+      ],
+      "first_s": 1.2982250000000004,
+      "last_s": 1.436763,
+      "tail_s": 0.1385379999999996
+    },
+    {
+      "point": "S2505",
+      "identity": [
+        16192,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "e2be03b74ca1d37e2aef53f4f904bd11368fc5263e6a4b48d53aa39466fef03f",
+        "guest_source": "4c03bc735f16352756ac6d70311b1dc18e4ca2f3853dc1abc90a421dd3e27f6d",
+        "initrd": "56766e3bf47b8fd0fbec421f5fcb6c2308a2dc2ae2f9009daf0e84ebaecc85dd",
+        "esp": "eed341745798fb896004104239257095ba05c83f7044f1d6be2139711c5c46ad",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 8208,
+        "exceptions_delivered": 8218,
+        "retired": 4416269106,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.097951,
+          "OD-SMP boot"
+        ],
+        [
+          2.112681,
+          "OD-SMP start"
+        ],
+        [
+          2.112705,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.246397,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.246426,
+          "OD-SMP warm-start"
+        ],
+        [
+          3.409069,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          3.416686,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "32af559b8aafc3df1ecb5442a7b705efe3b39e0ff74a366ef1b5a3d38e6736d8",
+        "log": "1872beeefe9ed8a88e3fcd9382dfee40819b38781f011f7be40fa41a53bc1106",
+        "com1.bin": "54ffb2631f88705f04d32640bca1a4db79438c22d6b5446cd45d609bc854eaca"
+      },
+      "per_worker_s": [
+        1.162643
+      ],
+      "first_s": 1.162643,
+      "last_s": 1.162643,
+      "tail_s": 0.0
+    },
+    {
+      "point": "S2506",
+      "identity": [
+        16356,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "e2be03b74ca1d37e2aef53f4f904bd11368fc5263e6a4b48d53aa39466fef03f",
+        "guest_source": "4c03bc735f16352756ac6d70311b1dc18e4ca2f3853dc1abc90a421dd3e27f6d",
+        "initrd": "56766e3bf47b8fd0fbec421f5fcb6c2308a2dc2ae2f9009daf0e84ebaecc85dd",
+        "esp": "eed341745798fb896004104239257095ba05c83f7044f1d6be2139711c5c46ad",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 8208,
+        "exceptions_delivered": 8218,
+        "retired": 4427217785,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.1779,
+          "OD-SMP boot"
+        ],
+        [
+          2.189754,
+          "OD-SMP start"
+        ],
+        [
+          2.192332,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.31525,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.315283,
+          "OD-SMP warm-start"
+        ],
+        [
+          3.556275,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          3.563716,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "1a451b1a722949147f116dfa06bf6953043e8471690df21051de2955b07e551f",
+        "log": "a6e6cfa511525fbe41f147fd306b8b084ddbae79908925e809c71e419032e64b",
+        "com1.bin": "625bce79f570276712cad6de5549e14baa96ba9eef4365dc8e9fb9b0aeb9b5c7"
+      },
+      "per_worker_s": [
+        1.2409919999999999
+      ],
+      "first_s": 1.2409919999999999,
+      "last_s": 1.2409919999999999,
+      "tail_s": 0.0
+    },
+    {
+      "point": "P2506",
+      "identity": [
+        16609,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "0149539768e63d6139a30bd45bd45205243c4846458a42805deb47478cbcd907",
+        "guest_source": "e3aef4bbc2e2728e4b39a4c59f49db2c0ee11854eb0e0381aea4128a64ae8654",
+        "initrd": "138766c22ec71a5d4da5eb12e551acc1fff3b01932b933a956fbbec9149ac09c",
+        "esp": "a02265a13bce9db0a11627800dab4ed533095446d5fb5d228d01868a94d4012f",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 32798,
+        "exceptions_delivered": 32808,
+        "retired": 7675171685,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.164033,
+          "OD-SMP boot"
+        ],
+        [
+          2.178897,
+          "OD-SMP start"
+        ],
+        [
+          2.181464,
+          "OD-SMP worker=2 phase=S status=0"
+        ],
+        [
+          2.181476,
+          "OD-SMP worker=3 phase=S status=0"
+        ],
+        [
+          2.183887,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.18643,
+          "OD-SMP worker=1 phase=S status=0"
+        ],
+        [
+          2.761815,
+          "OD-SMP worker=3 phase=F status=0"
+        ],
+        [
+          2.768364,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.790579,
+          "OD-SMP worker=2 phase=F status=0"
+        ],
+        [
+          2.807078,
+          "OD-SMP worker=1 phase=F status=0"
+        ],
+        [
+          2.807092,
+          "OD-SMP warm-start"
+        ],
+        [
+          4.148233,
+          "OD-SMP worker=1 phase=D status=0"
+        ],
+        [
+          4.150812,
+          "OD-SMP worker=2 phase=D status=0"
+        ],
+        [
+          4.177945,
+          "OD-SMP worker=3 phase=D status=0"
+        ],
+        [
+          4.261499,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          4.269099,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "d83b20687f9a850f3ce9d55819b4c69882b2aebe772f8a324715f037df44a57e",
+        "log": "e4d8dd0759316960b939a3a2788305cdafe8ca850aa8f55fa74a31be172b03d5",
+        "com1.bin": "6cddb6e2a7ceb96e1e13beb54594ef56cc92932845d1d4fc97942f080e9675b4"
+      },
+      "per_worker_s": [
+        1.4544069999999998,
+        1.3411410000000004,
+        1.3437200000000002,
+        1.3708530000000003
+      ],
+      "first_s": 1.3411410000000004,
+      "last_s": 1.4544069999999998,
+      "tail_s": 0.11326599999999942
+    }
+  ],
+  "summary": {
+    "S": {
+      "first_s": 1.185881,
+      "last_s": 1.185881,
+      "tail_s": 0.0
+    },
+    "P": {
+      "first_s": 1.2810120000000003,
+      "last_s": 1.4057035,
+      "tail_s": 0.11478849999999952
+    }
+  },
+  "scale": "83aaa5c63906e2c09e17cf9f11db97ff2798dbf564c15b39a6b767d7c4e1e7d3"
+}

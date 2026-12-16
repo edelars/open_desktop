@@ -1,0 +1,1920 @@
+{
+  "plain": [
+    {
+      "point": "S2300",
+      "identity": [
+        2332,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "22527dfc80df956d2d3be9e4752cc0961be2ec51d314c7a82f9ea42ef0dc33df",
+        "guest_source": "24f3a248a00bbb19872b0b9b5469634edd90af5f8345ace0627a815aa23b7ba0",
+        "initrd": "94da27d2a68ef18be67d14d29c2a4cfe6e97258eef8380e6387e3bef4265aa67",
+        "esp": "2754f1062170bcd40ef68f6e19667eb4674ac0883c005ad49a8b19b8253dfe58",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 8208,
+        "exceptions_delivered": 8218,
+        "retired": 4520520408,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.681288,
+          "OD-SMP boot"
+        ],
+        [
+          2.695245,
+          "OD-SMP start"
+        ],
+        [
+          2.695269,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.829666,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.829691,
+          "OD-SMP warm-start"
+        ],
+        [
+          5.148798,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          5.157906,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "73f058281ac0aa2d613f204c57e85fec9383fa30b2d293e1ed588ba5ea3de1e0",
+        "log": "8f82be7fe6a4adb63ba184dce6352685fccdf156241c16a2864dc622ae201109",
+        "com1.bin": "c4d19aff088ff919693109a15d496c05962776be32fa89642dd813e460dcd7ad"
+      },
+      "per_worker_s": [
+        2.3191070000000003
+      ],
+      "first_s": 2.3191070000000003,
+      "last_s": 2.3191070000000003,
+      "tail_s": 0.0
+    },
+    {
+      "point": "P2301",
+      "identity": [
+        2374,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "8e3c17069313fc379d996de72f8f6aaa198a43e481878973ee31643b1cc3e62d",
+        "guest_source": "6d24b7fa5d41b4593f7507b2584030e7b3f9c93b8bec5d0ddecb2b192fd514b6",
+        "initrd": "07f677c3a89412a4d028000e25f2afdeb78313ba03293feccf9c5e42b090d3cb",
+        "esp": "9ab0733f12371be2d1c13af3807804bb4c20cfb1c87b366ed852784c30cf7b4b",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 32798,
+        "exceptions_delivered": 32808,
+        "retired": 7524723162,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.105219,
+          "OD-SMP boot"
+        ],
+        [
+          2.123135,
+          "OD-SMP start"
+        ],
+        [
+          2.123157,
+          "OD-SMP worker=3 phase=S status=0"
+        ],
+        [
+          2.123164,
+          "OD-SMP worker=1 phase=S status=0"
+        ],
+        [
+          2.12754,
+          "OD-SMP worker=2 phase=S status=0"
+        ],
+        [
+          2.129887,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.712045,
+          "OD-SMP worker=3 phase=F status=0"
+        ],
+        [
+          2.716692,
+          "OD-SMP worker=1 phase=F status=0"
+        ],
+        [
+          2.73263,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.768052,
+          "OD-SMP worker=2 phase=F status=0"
+        ],
+        [
+          2.768069,
+          "OD-SMP warm-start"
+        ],
+        [
+          6.326391,
+          "OD-SMP worker=1 phase=D status=0"
+        ],
+        [
+          7.379792,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          8.525978,
+          "OD-SMP worker=2 phase=D status=0"
+        ],
+        [
+          8.528409,
+          "OD-SMP worker=3 phase=D status=0"
+        ],
+        [
+          8.537563,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "8c4e0be4bffc95d895e3150e8276631736c6266a042a49d42a1d3d5d1950b20d",
+        "log": "26c79ba6a5bf838a94ae6d0d52aaf67ca395373f56a5fea7e92c8599cfa19812",
+        "com1.bin": "64a955cd4c346f810358692bcf83947b5f2903ba007d7fd71c9436b2c4e3dfd9"
+      },
+      "per_worker_s": [
+        4.611723,
+        3.558322,
+        5.757909,
+        5.760339999999999
+      ],
+      "first_s": 3.558322,
+      "last_s": 5.760339999999999,
+      "tail_s": 2.2020179999999994
+    },
+    {
+      "point": "P2302",
+      "identity": [
+        2448,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "8e3c17069313fc379d996de72f8f6aaa198a43e481878973ee31643b1cc3e62d",
+        "guest_source": "6d24b7fa5d41b4593f7507b2584030e7b3f9c93b8bec5d0ddecb2b192fd514b6",
+        "initrd": "07f677c3a89412a4d028000e25f2afdeb78313ba03293feccf9c5e42b090d3cb",
+        "esp": "9ab0733f12371be2d1c13af3807804bb4c20cfb1c87b366ed852784c30cf7b4b",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 32798,
+        "exceptions_delivered": 32808,
+        "retired": 7523471431,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.130821,
+          "OD-SMP boot"
+        ],
+        [
+          2.148326,
+          "OD-SMP start"
+        ],
+        [
+          2.151462,
+          "OD-SMP worker=2 phase=S status=0"
+        ],
+        [
+          2.151496,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.151511,
+          "OD-SMP worker=1 phase=S status=0"
+        ],
+        [
+          2.157645,
+          "OD-SMP worker=3 phase=S status=0"
+        ],
+        [
+          2.758926,
+          "OD-SMP worker=1 phase=F status=0"
+        ],
+        [
+          2.769591,
+          "OD-SMP worker=2 phase=F status=0"
+        ],
+        [
+          2.811943,
+          "OD-SMP worker=3 phase=F status=0"
+        ],
+        [
+          2.819471,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.819485,
+          "OD-SMP warm-start"
+        ],
+        [
+          6.469324,
+          "OD-SMP worker=3 phase=D status=0"
+        ],
+        [
+          7.465118,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          8.617326,
+          "OD-SMP worker=1 phase=D status=0"
+        ],
+        [
+          8.622916,
+          "OD-SMP worker=2 phase=D status=0"
+        ],
+        [
+          8.632013,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "718d04785fd341a8a0356edb8e9f0ec79cd8736e3a21b226bc89641da4968142",
+        "log": "f02b8baa66d178981b98c4dae5807d837edf6f3ed75ca594d8c9b7159af9f324",
+        "com1.bin": "f81897321b7350f444788bf039a051b6fb6180b54d3ed594ceda8dc160ffc113"
+      },
+      "per_worker_s": [
+        4.645633,
+        5.797841,
+        5.803431,
+        3.6498390000000005
+      ],
+      "first_s": 3.6498390000000005,
+      "last_s": 5.803431,
+      "tail_s": 2.1535919999999993
+    },
+    {
+      "point": "S2303",
+      "identity": [
+        2521,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "22527dfc80df956d2d3be9e4752cc0961be2ec51d314c7a82f9ea42ef0dc33df",
+        "guest_source": "24f3a248a00bbb19872b0b9b5469634edd90af5f8345ace0627a815aa23b7ba0",
+        "initrd": "94da27d2a68ef18be67d14d29c2a4cfe6e97258eef8380e6387e3bef4265aa67",
+        "esp": "2754f1062170bcd40ef68f6e19667eb4674ac0883c005ad49a8b19b8253dfe58",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 8208,
+        "exceptions_delivered": 8218,
+        "retired": 4415160095,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.10038,
+          "OD-SMP boot"
+        ],
+        [
+          2.111776,
+          "OD-SMP start"
+        ],
+        [
+          2.111798,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.210454,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.210482,
+          "OD-SMP warm-start"
+        ],
+        [
+          4.571172,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          4.58029,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "bbb070669365077a363af6c58a9e09ac946e2db40abf3d4371b6ddf12c26d3c1",
+        "log": "bf7afc748f2a9d906e60fe0c0f14fdd8285e00d5f9c3a6821de03a8dbaa3b049",
+        "com1.bin": "ef8e78a6e9da6c17fe34fb5ab1cdeac34cfd94ab321b9c6d1157c8a461f7f48e"
+      },
+      "per_worker_s": [
+        2.36069
+      ],
+      "first_s": 2.36069,
+      "last_s": 2.36069,
+      "tail_s": 0.0
+    },
+    {
+      "point": "P2304",
+      "identity": [
+        2560,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "8e3c17069313fc379d996de72f8f6aaa198a43e481878973ee31643b1cc3e62d",
+        "guest_source": "6d24b7fa5d41b4593f7507b2584030e7b3f9c93b8bec5d0ddecb2b192fd514b6",
+        "initrd": "07f677c3a89412a4d028000e25f2afdeb78313ba03293feccf9c5e42b090d3cb",
+        "esp": "9ab0733f12371be2d1c13af3807804bb4c20cfb1c87b366ed852784c30cf7b4b",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 32798,
+        "exceptions_delivered": 32808,
+        "retired": 7454964141,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.106877,
+          "OD-SMP boot"
+        ],
+        [
+          2.122098,
+          "OD-SMP start"
+        ],
+        [
+          2.124286,
+          "OD-SMP worker=2 phase=S status=0"
+        ],
+        [
+          2.124301,
+          "OD-SMP worker=1 phase=S status=0"
+        ],
+        [
+          2.132318,
+          "OD-SMP worker=3 phase=S status=0"
+        ],
+        [
+          2.132338,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.713728,
+          "OD-SMP worker=1 phase=F status=0"
+        ],
+        [
+          2.720076,
+          "OD-SMP worker=3 phase=F status=0"
+        ],
+        [
+          2.724924,
+          "OD-SMP worker=2 phase=F status=0"
+        ],
+        [
+          2.764122,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.764139,
+          "OD-SMP warm-start"
+        ],
+        [
+          6.824018,
+          "OD-SMP worker=3 phase=D status=0"
+        ],
+        [
+          7.786049,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          8.801666,
+          "OD-SMP worker=2 phase=D status=0"
+        ],
+        [
+          8.813168,
+          "OD-SMP worker=1 phase=D status=0"
+        ],
+        [
+          8.825345,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "6588a0e8419a3f811b8a917ee32edc678466b849ef8d68d9d6e513b4a1211524",
+        "log": "567eeca5649de9542df241b4ce81779eff36b7cc0e9518deb9dec746dffd2641",
+        "com1.bin": "c5645acae4f1ee5eb8335e3e7d0660daf0dd4ef8f678c62aa5728a1ae4172074"
+      },
+      "per_worker_s": [
+        5.02191,
+        6.049028999999999,
+        6.037527000000001,
+        4.059879
+      ],
+      "first_s": 4.059879,
+      "last_s": 6.049028999999999,
+      "tail_s": 1.9891499999999995
+    },
+    {
+      "point": "S2305",
+      "identity": [
+        2631,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "22527dfc80df956d2d3be9e4752cc0961be2ec51d314c7a82f9ea42ef0dc33df",
+        "guest_source": "24f3a248a00bbb19872b0b9b5469634edd90af5f8345ace0627a815aa23b7ba0",
+        "initrd": "94da27d2a68ef18be67d14d29c2a4cfe6e97258eef8380e6387e3bef4265aa67",
+        "esp": "2754f1062170bcd40ef68f6e19667eb4674ac0883c005ad49a8b19b8253dfe58",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 8209,
+        "exceptions_delivered": 8219,
+        "retired": 4530204655,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.094833,
+          "OD-SMP boot"
+        ],
+        [
+          2.110183,
+          "OD-SMP start"
+        ],
+        [
+          2.11021,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.245088,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.245116,
+          "OD-SMP warm-start"
+        ],
+        [
+          4.627482,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          4.633589,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "533a9562e3d57b263338f5c5e37d31403e289395a253240e9344542688e22c8c",
+        "log": "269ecdb06214a417dd4d10b7b197f4787206f57e6434defbf58d659a35be720a",
+        "com1.bin": "01271f4fbb19795306e9a36cd63fe49a74aa768681a70f0ac529e4724dd711f1"
+      },
+      "per_worker_s": [
+        2.3823659999999998
+      ],
+      "first_s": 2.3823659999999998,
+      "last_s": 2.3823659999999998,
+      "tail_s": 0.0
+    },
+    {
+      "point": "S2306",
+      "identity": [
+        2672,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "22527dfc80df956d2d3be9e4752cc0961be2ec51d314c7a82f9ea42ef0dc33df",
+        "guest_source": "24f3a248a00bbb19872b0b9b5469634edd90af5f8345ace0627a815aa23b7ba0",
+        "initrd": "94da27d2a68ef18be67d14d29c2a4cfe6e97258eef8380e6387e3bef4265aa67",
+        "esp": "2754f1062170bcd40ef68f6e19667eb4674ac0883c005ad49a8b19b8253dfe58",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 8208,
+        "exceptions_delivered": 8218,
+        "retired": 4411020190,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.084908,
+          "OD-SMP boot"
+        ],
+        [
+          2.095853,
+          "OD-SMP start"
+        ],
+        [
+          2.095867,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.21538,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.215401,
+          "OD-SMP warm-start"
+        ],
+        [
+          4.568527,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          4.577636,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "299ff86d490ec6dd208d213937573666fabc402b05de271a9a8e40fda678704b",
+        "log": "ee616cbb219a30e7682b019b00b67a9dbde175e6691858ed83e27d3b4a16d417",
+        "com1.bin": "99b01c806757c6f8d2615f0a62dec7b0a2c05cffe4c7091194c3809cf9d9f599"
+      },
+      "per_worker_s": [
+        2.3531259999999996
+      ],
+      "first_s": 2.3531259999999996,
+      "last_s": 2.3531259999999996,
+      "tail_s": 0.0
+    },
+    {
+      "point": "P2307",
+      "identity": [
+        2710,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "8e3c17069313fc379d996de72f8f6aaa198a43e481878973ee31643b1cc3e62d",
+        "guest_source": "6d24b7fa5d41b4593f7507b2584030e7b3f9c93b8bec5d0ddecb2b192fd514b6",
+        "initrd": "07f677c3a89412a4d028000e25f2afdeb78313ba03293feccf9c5e42b090d3cb",
+        "esp": "9ab0733f12371be2d1c13af3807804bb4c20cfb1c87b366ed852784c30cf7b4b",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 32799,
+        "exceptions_delivered": 32809,
+        "retired": 7538355349,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.108893,
+          "OD-SMP boot"
+        ],
+        [
+          2.123995,
+          "OD-SMP start"
+        ],
+        [
+          2.124019,
+          "OD-SMP worker=2 phase=S status=0"
+        ],
+        [
+          2.124027,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.129018,
+          "OD-SMP worker=1 phase=S status=0"
+        ],
+        [
+          2.131943,
+          "OD-SMP worker=3 phase=S status=0"
+        ],
+        [
+          2.706709,
+          "OD-SMP worker=2 phase=F status=0"
+        ],
+        [
+          2.725466,
+          "OD-SMP worker=1 phase=F status=0"
+        ],
+        [
+          2.727533,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.755629,
+          "OD-SMP worker=3 phase=F status=0"
+        ],
+        [
+          2.755644,
+          "OD-SMP warm-start"
+        ],
+        [
+          7.12912,
+          "OD-SMP worker=3 phase=D status=0"
+        ],
+        [
+          7.881073,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          8.895405,
+          "OD-SMP worker=2 phase=D status=0"
+        ],
+        [
+          8.907597,
+          "OD-SMP worker=1 phase=D status=0"
+        ],
+        [
+          8.916681,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "0bd850f31f9214518f4e54d5aefe6b94e26d9e759a830cb4bf855f80cf5b27d2",
+        "log": "ba80905de481e3c3b9f7b69f8173f293ad7bf8e5302a1fa216fc6f249af32b16",
+        "com1.bin": "612fba332e3023b1e59520e88ad26928ffe7a28d17ea3b720e12b45e5b5829db"
+      },
+      "per_worker_s": [
+        5.125429,
+        6.151953000000001,
+        6.139761,
+        4.373476
+      ],
+      "first_s": 4.373476,
+      "last_s": 6.151953000000001,
+      "tail_s": 1.7784770000000005
+    }
+  ],
+  "samples": [
+    {
+      "point": "P2310",
+      "identity": [
+        2758,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "8e3c17069313fc379d996de72f8f6aaa198a43e481878973ee31643b1cc3e62d",
+        "guest_source": "6d24b7fa5d41b4593f7507b2584030e7b3f9c93b8bec5d0ddecb2b192fd514b6",
+        "initrd": "07f677c3a89412a4d028000e25f2afdeb78313ba03293feccf9c5e42b090d3cb",
+        "esp": "9ab0733f12371be2d1c13af3807804bb4c20cfb1c87b366ed852784c30cf7b4b",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 32799,
+        "exceptions_delivered": 32809,
+        "retired": 7450365860,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.117619,
+          "OD-SMP boot"
+        ],
+        [
+          2.130364,
+          "OD-SMP start"
+        ],
+        [
+          2.132874,
+          "OD-SMP worker=1 phase=S status=0"
+        ],
+        [
+          2.13289,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.137294,
+          "OD-SMP worker=3 phase=S status=0"
+        ],
+        [
+          2.139564,
+          "OD-SMP worker=2 phase=S status=0"
+        ],
+        [
+          2.735659,
+          "OD-SMP worker=1 phase=F status=0"
+        ],
+        [
+          2.744846,
+          "OD-SMP worker=3 phase=F status=0"
+        ],
+        [
+          2.754189,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.795579,
+          "OD-SMP worker=2 phase=F status=0"
+        ],
+        [
+          2.795595,
+          "OD-SMP warm-start"
+        ],
+        [
+          7.180476,
+          "OD-SMP worker=1 phase=D status=0"
+        ],
+        [
+          7.890343,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          8.918037,
+          "OD-SMP worker=3 phase=D status=0"
+        ],
+        [
+          8.95363,
+          "OD-SMP worker=2 phase=D status=0"
+        ],
+        [
+          8.959629,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "ac349b3f7892858d2f8c91d0e380d7953c60ca2480f4d4f3fbf9dbda0d2fea27",
+        "log": "d544e749090b0c03b3240eb856e6a59dffe5d4a30258b68e465f328dcf9f83a0",
+        "com1.bin": "99e4d31ae06b7d3ad2ca5b66774946f63b00f1d5cfaaf0854baaaffb080b8f90"
+      },
+      "sample_sha": "4e3d4f42d844436e50025fec11408c2e81007b150ba103daeee4c18bd5392cfc",
+      "elapsed_ns": 1280489375,
+      "left_ns": 83642417,
+      "right_ns": 2928511458,
+      "threads": [
+        {
+          "vcpu": 0,
+          "total": 744,
+          "anonymous": 720,
+          "categories": {
+            "other": 729,
+            "mutexdrop": 3,
+            "mutexwait": 6,
+            "mutexlock": 2,
+            "clock": 1,
+            "semaphore_wait": 3
+          },
+          "top_named": [
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              6
+            ],
+            [
+              "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+              3
+            ],
+            [
+              "_RNvMNtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB2_5Inner8catch_up  (in od_runner-runner-PM23)",
+              2
+            ],
+            [
+              "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+              2
+            ]
+          ]
+        },
+        {
+          "vcpu": 1,
+          "total": 744,
+          "anonymous": 729,
+          "categories": {
+            "other": 734,
+            "semaphore_wait": 4,
+            "clock": 1,
+            "mutexwait": 3,
+            "mutexlock": 1,
+            "mutexdrop": 1
+          },
+          "top_named": [
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              3
+            ],
+            [
+              "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+              2
+            ],
+            [
+              "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner-runner-PM23)",
+              2
+            ],
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              2
+            ]
+          ]
+        },
+        {
+          "vcpu": 2,
+          "total": 744,
+          "anonymous": 727,
+          "categories": {
+            "other": 733,
+            "clock": 1,
+            "semaphore_wait": 2,
+            "mutexdrop": 4,
+            "mutexwait": 3,
+            "mutexlock": 1
+          },
+          "top_named": [
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              3
+            ],
+            [
+              "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+              2
+            ],
+            [
+              "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+              2
+            ],
+            [
+              "mach_timebase_info  (in libsystem_kernel.dylib)",
+              1
+            ]
+          ]
+        },
+        {
+          "vcpu": 3,
+          "total": 744,
+          "anonymous": 733,
+          "categories": {
+            "other": 737,
+            "mutexwait": 4,
+            "mutexdrop": 1,
+            "semaphore_wait": 2
+          },
+          "top_named": [
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              4
+            ],
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              2
+            ],
+            [
+              "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive  (in od_runner-runner-PM23)",
+              1
+            ],
+            [
+              "_RNvNtCs9ROs9QW5bsZ_10od_machine9page_walk26walk_long64_4k_with_writer  (in od_runner-runner-PM23)",
+              1
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "point": "S2311",
+      "identity": [
+        2838,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "22527dfc80df956d2d3be9e4752cc0961be2ec51d314c7a82f9ea42ef0dc33df",
+        "guest_source": "24f3a248a00bbb19872b0b9b5469634edd90af5f8345ace0627a815aa23b7ba0",
+        "initrd": "94da27d2a68ef18be67d14d29c2a4cfe6e97258eef8380e6387e3bef4265aa67",
+        "esp": "2754f1062170bcd40ef68f6e19667eb4674ac0883c005ad49a8b19b8253dfe58",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 8208,
+        "exceptions_delivered": 8218,
+        "retired": 4475569347,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.07714,
+          "OD-SMP boot"
+        ],
+        [
+          2.092779,
+          "OD-SMP start"
+        ],
+        [
+          2.092795,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.248784,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.248811,
+          "OD-SMP warm-start"
+        ],
+        [
+          4.687899,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          4.696565,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "d00318e9b8d9acd69eb25f9995b91c5a22b8fffd1d9df3c19f82d97060d8255b",
+        "log": "8e8e62daa21d79317ef00d986844a3855821781f5f3d0430511d644de7226f24",
+        "com1.bin": "8c584c552990c6d9031e2ef3b8c10a2f553531ba847761aea437e6d8d443ba0d"
+      },
+      "sample_sha": "10fbae95c4cb7a116f2c59ed3acb46f05af51dad361c856a9b57cfd78ad58d72",
+      "elapsed_ns": 1113205250,
+      "left_ns": 87055042,
+      "right_ns": 1145793791,
+      "threads": [
+        {
+          "vcpu": 0,
+          "total": 780,
+          "anonymous": 758,
+          "categories": {
+            "other": 774,
+            "mutexlock": 5,
+            "mutexdrop": 1
+          },
+          "top_named": [
+            [
+              "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+              4
+            ],
+            [
+              "_RNCINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1h_KB1h_NCNvNtNtB6_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1w_s4_0Est_0B6_  (in od_runner-runner-PM23)",
+              2
+            ],
+            [
+              "_RNvMNtCs9ROs9QW5bsZ_10od_machine22uart_ioapic_irq_sourceNtB2_19UartIoapicIrqSource6sample  (in od_runner-runner-PM23)",
+              1
+            ],
+            [
+              "pthread_mutex_trylock  (in libsystem_pthread.dylib)",
+              1
+            ]
+          ]
+        },
+        {
+          "vcpu": 1,
+          "total": 780,
+          "anonymous": 0,
+          "categories": {
+            "semaphore_wait": 754,
+            "sleep": 23,
+            "clock": 2,
+            "other": 1
+          },
+          "top_named": [
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              754
+            ],
+            [
+              "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner-runner-PM23)",
+              23
+            ],
+            [
+              "mach_absolute_time  (in libsystem_kernel.dylib)",
+              1
+            ],
+            [
+              "clock_gettime  (in libsystem_c.dylib)",
+              1
+            ]
+          ]
+        },
+        {
+          "vcpu": 2,
+          "total": 780,
+          "anonymous": 0,
+          "categories": {
+            "semaphore_wait": 740,
+            "sleep": 22,
+            "clock": 17,
+            "other": 1
+          },
+          "top_named": [
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              740
+            ],
+            [
+              "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner-runner-PM23)",
+              22
+            ],
+            [
+              "mach_absolute_time  (in libsystem_kernel.dylib)",
+              17
+            ],
+            [
+              "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner-runner-PM23)",
+              1
+            ]
+          ]
+        },
+        {
+          "vcpu": 3,
+          "total": 780,
+          "anonymous": 1,
+          "categories": {
+            "semaphore_wait": 727,
+            "sleep": 33,
+            "clock": 19,
+            "other": 1
+          },
+          "top_named": [
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              727
+            ],
+            [
+              "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner-runner-PM23)",
+              33
+            ],
+            [
+              "clock_gettime  (in libsystem_c.dylib)",
+              9
+            ],
+            [
+              "mach_absolute_time  (in libsystem_kernel.dylib)",
+              8
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "point": "S2312",
+      "identity": [
+        2881,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "22527dfc80df956d2d3be9e4752cc0961be2ec51d314c7a82f9ea42ef0dc33df",
+        "guest_source": "24f3a248a00bbb19872b0b9b5469634edd90af5f8345ace0627a815aa23b7ba0",
+        "initrd": "94da27d2a68ef18be67d14d29c2a4cfe6e97258eef8380e6387e3bef4265aa67",
+        "esp": "2754f1062170bcd40ef68f6e19667eb4674ac0883c005ad49a8b19b8253dfe58",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 8208,
+        "exceptions_delivered": 8218,
+        "retired": 4406682008,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.096457,
+          "OD-SMP boot"
+        ],
+        [
+          2.109273,
+          "OD-SMP start"
+        ],
+        [
+          2.112333,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.221246,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.221273,
+          "OD-SMP warm-start"
+        ],
+        [
+          4.641384,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          4.648531,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "5979a07c78d01c7282662cabc9a764b7d7f8b58ebcc1b645e2c00f8e33a520fd",
+        "log": "8d5832f7ebf1fe9edb80ccacbaf837a9f4bc2c7e27d4c3f8ec1cd0d10b38fc6d",
+        "com1.bin": "ecebb79fa31194bccb27fea4f8ff45db3a1bc6c0e377661ac8b884dd221b8001"
+      },
+      "sample_sha": "91de5bf2fd814e546e7b94bbb21f582b66f10c6d184140dd1dbcc7f1366c144f",
+      "elapsed_ns": 1109563292,
+      "left_ns": 82114041,
+      "right_ns": 1136951500,
+      "threads": [
+        {
+          "vcpu": 0,
+          "total": 775,
+          "anonymous": 748,
+          "categories": {
+            "other": 767,
+            "mutexlock": 6,
+            "mutexdrop": 2
+          },
+          "top_named": [
+            [
+              "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+              4
+            ],
+            [
+              "pthread_mutex_trylock  (in libsystem_pthread.dylib)",
+              2
+            ],
+            [
+              "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+              2
+            ],
+            [
+              "_RNvMs9_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner-runner-PM23)",
+              2
+            ]
+          ]
+        },
+        {
+          "vcpu": 1,
+          "total": 775,
+          "anonymous": 1,
+          "categories": {
+            "semaphore_wait": 772,
+            "clock": 1,
+            "other": 2
+          },
+          "top_named": [
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              772
+            ],
+            [
+              "mach_absolute_time  (in libsystem_kernel.dylib)",
+              1
+            ],
+            [
+              "xzm_malloc_zone_size  (in libsystem_malloc.dylib)",
+              1
+            ]
+          ]
+        },
+        {
+          "vcpu": 2,
+          "total": 775,
+          "anonymous": 0,
+          "categories": {
+            "semaphore_wait": 773,
+            "other": 1,
+            "sleep": 1
+          },
+          "top_named": [
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              773
+            ],
+            [
+              "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner-runner-PM23)",
+              1
+            ],
+            [
+              "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner-runner-PM23)",
+              1
+            ]
+          ]
+        },
+        {
+          "vcpu": 3,
+          "total": 775,
+          "anonymous": 0,
+          "categories": {
+            "semaphore_wait": 774,
+            "sleep": 1
+          },
+          "top_named": [
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              774
+            ],
+            [
+              "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner-runner-PM23)",
+              1
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "point": "P2313",
+      "identity": [
+        2928,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "8e3c17069313fc379d996de72f8f6aaa198a43e481878973ee31643b1cc3e62d",
+        "guest_source": "6d24b7fa5d41b4593f7507b2584030e7b3f9c93b8bec5d0ddecb2b192fd514b6",
+        "initrd": "07f677c3a89412a4d028000e25f2afdeb78313ba03293feccf9c5e42b090d3cb",
+        "esp": "9ab0733f12371be2d1c13af3807804bb4c20cfb1c87b366ed852784c30cf7b4b",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 32799,
+        "exceptions_delivered": 32809,
+        "retired": 7477344621,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.068705,
+          "OD-SMP boot"
+        ],
+        [
+          2.086946,
+          "OD-SMP start"
+        ],
+        [
+          2.092732,
+          "OD-SMP worker=3 phase=S status=0"
+        ],
+        [
+          2.092751,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.092756,
+          "OD-SMP worker=2 phase=S status=0"
+        ],
+        [
+          2.095214,
+          "OD-SMP worker=1 phase=S status=0"
+        ],
+        [
+          2.670355,
+          "OD-SMP worker=3 phase=F status=0"
+        ],
+        [
+          2.686618,
+          "OD-SMP worker=1 phase=F status=0"
+        ],
+        [
+          2.693648,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.727483,
+          "OD-SMP worker=2 phase=F status=0"
+        ],
+        [
+          2.727497,
+          "OD-SMP warm-start"
+        ],
+        [
+          6.248834,
+          "OD-SMP worker=3 phase=D status=0"
+        ],
+        [
+          7.541288,
+          "OD-SMP worker=1 phase=D status=0"
+        ],
+        [
+          8.588958,
+          "OD-SMP worker=2 phase=D status=0"
+        ],
+        [
+          8.68211,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          8.691091,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "336f2c10788630824a6e487d8f994318d1055765f52ca7d78c8863b7bcf9e240",
+        "log": "f8b89a9a53f0a91d0fea001b94d292cbad8520d4c005d161d13e8cf7f99f0e55",
+        "com1.bin": "d01fb5b2e78552ac746485a41af0bc4f0bfcae6200c1912e805c236402297c9d"
+      },
+      "sample_sha": "ea134af66e9f44ce0d6398a0d2758fcf2db38e0fc4e9972e7178c06e6473c872",
+      "elapsed_ns": 1124236250,
+      "left_ns": 80974708,
+      "right_ns": 2223502167,
+      "threads": [
+        {
+          "vcpu": 0,
+          "total": 757,
+          "anonymous": 700,
+          "categories": {
+            "other": 718,
+            "mutexlock": 5,
+            "mutexdrop": 10,
+            "mutexwait": 18,
+            "clock": 1,
+            "semaphore_wait": 4,
+            "semaphore_signal": 1
+          },
+          "top_named": [
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              17
+            ],
+            [
+              "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+              8
+            ],
+            [
+              "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+              3
+            ],
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              3
+            ]
+          ]
+        },
+        {
+          "vcpu": 1,
+          "total": 757,
+          "anonymous": 722,
+          "categories": {
+            "other": 727,
+            "semaphore_wait": 4,
+            "clock": 1,
+            "semaphore_signal": 1,
+            "mutexwait": 12,
+            "mutexdrop": 9,
+            "mutexlock": 3
+          },
+          "top_named": [
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              12
+            ],
+            [
+              "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+              9
+            ],
+            [
+              "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+              4
+            ],
+            [
+              "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+              2
+            ]
+          ]
+        },
+        {
+          "vcpu": 2,
+          "total": 757,
+          "anonymous": 719,
+          "categories": {
+            "other": 731,
+            "semaphore_wait": 3,
+            "mutexlock": 2,
+            "mutexwait": 18,
+            "mutexdrop": 3
+          },
+          "top_named": [
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              18
+            ],
+            [
+              "_RNvMs9_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner-runner-PM23)",
+              3
+            ],
+            [
+              "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+              3
+            ],
+            [
+              "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+              2
+            ]
+          ]
+        },
+        {
+          "vcpu": 3,
+          "total": 757,
+          "anonymous": 703,
+          "categories": {
+            "other": 719,
+            "semaphore_wait": 4,
+            "semaphore_signal": 1,
+            "mutexdrop": 7,
+            "mutexwait": 24,
+            "mutexlock": 2
+          },
+          "top_named": [
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              24
+            ],
+            [
+              "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+              4
+            ],
+            [
+              "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+              3
+            ],
+            [
+              "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+              3
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "point": "P2314",
+      "identity": [
+        3063,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "8e3c17069313fc379d996de72f8f6aaa198a43e481878973ee31643b1cc3e62d",
+        "guest_source": "6d24b7fa5d41b4593f7507b2584030e7b3f9c93b8bec5d0ddecb2b192fd514b6",
+        "initrd": "07f677c3a89412a4d028000e25f2afdeb78313ba03293feccf9c5e42b090d3cb",
+        "esp": "9ab0733f12371be2d1c13af3807804bb4c20cfb1c87b366ed852784c30cf7b4b",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 32800,
+        "exceptions_delivered": 32810,
+        "retired": 7432486290,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.07419,
+          "OD-SMP boot"
+        ],
+        [
+          2.08988,
+          "OD-SMP start"
+        ],
+        [
+          2.091998,
+          "OD-SMP worker=2 phase=S status=0"
+        ],
+        [
+          2.092011,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.096658,
+          "OD-SMP worker=3 phase=S status=0"
+        ],
+        [
+          2.098735,
+          "OD-SMP worker=1 phase=S status=0"
+        ],
+        [
+          2.718539,
+          "OD-SMP worker=2 phase=F status=0"
+        ],
+        [
+          2.729677,
+          "OD-SMP worker=3 phase=F status=0"
+        ],
+        [
+          2.77888,
+          "OD-SMP worker=1 phase=F status=0"
+        ],
+        [
+          2.781952,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.781962,
+          "OD-SMP warm-start"
+        ],
+        [
+          6.055001,
+          "OD-SMP worker=3 phase=D status=0"
+        ],
+        [
+          7.818828,
+          "OD-SMP worker=1 phase=D status=0"
+        ],
+        [
+          8.771083,
+          "OD-SMP worker=2 phase=D status=0"
+        ],
+        [
+          8.827186,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          8.836299,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "fe1ee8df20dce5f9c80e5e13a069db795696a8f252b69c0bba163156ad64de68",
+        "log": "e70b17afc5d86455f326519cd3a2916c7e25d3548660f518df42aaca1cba0504",
+        "com1.bin": "97f468e19c4f3d93599c5654879fa374362501c446de3b587c8a79f70bc3a422"
+      },
+      "sample_sha": "06ce9f26336e593ecd5e184f93e46e3b5934673fe29bb49b6ab1bcc98ceabc4e",
+      "elapsed_ns": 1123405166,
+      "left_ns": 79996834,
+      "right_ns": 1977318542,
+      "threads": [
+        {
+          "vcpu": 0,
+          "total": 759,
+          "anonymous": 711,
+          "categories": {
+            "other": 726,
+            "mutexlock": 6,
+            "mutexwait": 14,
+            "mutexdrop": 6,
+            "semaphore_wait": 7
+          },
+          "top_named": [
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              14
+            ],
+            [
+              "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+              5
+            ],
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              5
+            ],
+            [
+              "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+              4
+            ]
+          ]
+        },
+        {
+          "vcpu": 1,
+          "total": 759,
+          "anonymous": 728,
+          "categories": {
+            "other": 732,
+            "semaphore_wait": 8,
+            "clock": 1,
+            "semaphore_signal": 1,
+            "mutexwait": 10,
+            "mutexdrop": 6,
+            "mutexlock": 1
+          },
+          "top_named": [
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              10
+            ],
+            [
+              "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+              5
+            ],
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              5
+            ],
+            [
+              "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+              3
+            ]
+          ]
+        },
+        {
+          "vcpu": 2,
+          "total": 759,
+          "anonymous": 720,
+          "categories": {
+            "other": 737,
+            "semaphore_wait": 6,
+            "clock": 1,
+            "mutexwait": 11,
+            "mutexdrop": 3,
+            "mutexlock": 1
+          },
+          "top_named": [
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              11
+            ],
+            [
+              "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+              4
+            ],
+            [
+              "_RNvMNtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB2_5Inner8catch_up  (in od_runner-runner-PM23)",
+              3
+            ],
+            [
+              "_RNvMs9_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner-runner-PM23)",
+              3
+            ]
+          ]
+        },
+        {
+          "vcpu": 3,
+          "total": 759,
+          "anonymous": 715,
+          "categories": {
+            "other": 727,
+            "clock": 2,
+            "mutexwait": 16,
+            "mutexdrop": 5,
+            "mutexlock": 2,
+            "semaphore_wait": 7
+          },
+          "top_named": [
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              16
+            ],
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              7
+            ],
+            [
+              "mach_absolute_time  (in libsystem_kernel.dylib)",
+              2
+            ],
+            [
+              "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loop  (in od_runner-runner-PM23)",
+              2
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "point": "S2315",
+      "identity": [
+        3141,
+        501,
+        -5
+      ],
+      "sha256": {
+        "runner": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "22527dfc80df956d2d3be9e4752cc0961be2ec51d314c7a82f9ea42ef0dc33df",
+        "guest_source": "24f3a248a00bbb19872b0b9b5469634edd90af5f8345ace0627a815aa23b7ba0",
+        "initrd": "94da27d2a68ef18be67d14d29c2a4cfe6e97258eef8380e6387e3bef4265aa67",
+        "esp": "2754f1062170bcd40ef68f6e19667eb4674ac0883c005ad49a8b19b8253dfe58",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      },
+      "counters": {
+        "page_faults_delivered": 8208,
+        "exceptions_delivered": 8218,
+        "retired": 4651207499,
+        "online_cpus": 4
+      },
+      "markers": [
+        [
+          2.062484,
+          "OD-SMP boot"
+        ],
+        [
+          2.074248,
+          "OD-SMP start"
+        ],
+        [
+          2.076867,
+          "OD-SMP worker=0 phase=S status=0"
+        ],
+        [
+          2.208045,
+          "OD-SMP worker=0 phase=F status=0"
+        ],
+        [
+          2.208076,
+          "OD-SMP warm-start"
+        ],
+        [
+          4.615258,
+          "OD-SMP worker=0 phase=D status=0"
+        ],
+        [
+          4.621368,
+          "OD-SMP PASS"
+        ]
+      ],
+      "evidence": {
+        "data.json": "36643fcb14776087d21a66ce01a1ea3d12316760d3816f7ebc1416a111872268",
+        "log": "02e45adfa0c1c19b35bf1737e5f1abfdcf2a98dd392fbbcf11af12bb06776be2",
+        "com1.bin": "5de1e9729e76242cd287d563b6791a4d89b85ead5481ec9c47858508bd8b4ef1"
+      },
+      "sample_sha": "08c36c0a340fbed58f36af68c50bf0ce87131cbb2fdcd88a7dc3bbfd92479e4c",
+      "elapsed_ns": 1108966083,
+      "left_ns": 80642083,
+      "right_ns": 1124927792,
+      "threads": [
+        {
+          "vcpu": 0,
+          "total": 777,
+          "anonymous": 755,
+          "categories": {
+            "other": 771,
+            "mutexlock": 3,
+            "mutexdrop": 2,
+            "semaphore_signal": 1
+          },
+          "top_named": [
+            [
+              "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+              3
+            ],
+            [
+              "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB4_5State8eligible  (in od_runner-runner-PM23)",
+              2
+            ],
+            [
+              "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loop  (in od_runner-runner-PM23)",
+              2
+            ],
+            [
+              "_RNvMNtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB2_5Inner8catch_up  (in od_runner-runner-PM23)",
+              1
+            ]
+          ]
+        },
+        {
+          "vcpu": 1,
+          "total": 777,
+          "anonymous": 0,
+          "categories": {
+            "semaphore_wait": 765,
+            "sleep": 10,
+            "clock": 1,
+            "mutexwait": 1
+          },
+          "top_named": [
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              765
+            ],
+            [
+              "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner-runner-PM23)",
+              10
+            ],
+            [
+              "mach_absolute_time  (in libsystem_kernel.dylib)",
+              1
+            ],
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              1
+            ]
+          ]
+        },
+        {
+          "vcpu": 2,
+          "total": 777,
+          "anonymous": 0,
+          "categories": {
+            "semaphore_wait": 772,
+            "sleep": 3,
+            "clock": 1,
+            "mutexwait": 1
+          },
+          "top_named": [
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              772
+            ],
+            [
+              "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner-runner-PM23)",
+              3
+            ],
+            [
+              "mach_absolute_time  (in libsystem_kernel.dylib)",
+              1
+            ],
+            [
+              "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+              1
+            ]
+          ]
+        },
+        {
+          "vcpu": 3,
+          "total": 777,
+          "anonymous": 0,
+          "categories": {
+            "semaphore_wait": 764,
+            "sleep": 9,
+            "clock": 3,
+            "mutexlock": 1
+          },
+          "top_named": [
+            [
+              "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+              764
+            ],
+            [
+              "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner-runner-PM23)",
+              9
+            ],
+            [
+              "mach_absolute_time  (in libsystem_kernel.dylib)",
+              3
+            ],
+            [
+              "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+              1
+            ]
+          ]
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "S": {
+      "first_s": 2.356908,
+      "last_s": 2.356908,
+      "tail_s": 0.0
+    },
+    "P": {
+      "first_s": 3.8548590000000003,
+      "last_s": 5.926229999999999,
+      "tail_s": 2.071370999999999
+    }
+  },
+  "scale": "2f666e72d9b1dc40a37cc8dbf5728064114bea9bbcd17af0aafc89e31b1e38df",
+  "parser": "8d4ed6ecb12a1b8beb2b9d2dd9cc2cfc935289cbff3e8f5b3f130490efd8b5ed",
+  "profile": "a48dd9bc20b60950282ded8c8903421fc6ec0fb48a706db3a391bc0fca575078"
+}

@@ -1,0 +1,11 @@
+set -eu
+q=/private/tmp/od-iret-1214/pm25-offset
+for k in A B;do cmp "$q/$k/runner-PM25" "$q/../pm23/runner-PM23";done
+ps -axo pid,uid,ni,%cpu,comm| grep -E 'fseventsd|/cargo$|/rustc$|/od-runner$|/runner-[A-Z]'|| :
+date -u
+for i in 0 1 2 3 4 5 6 7;do
+ case "$i" in 0|3|4|7) arm=A;;*) arm=B;;esac
+ case "$i" in 0|2|5|7) modes="P S";;*) modes="S P";;esac
+ for m in $modes;do echo "$arm $m$i";python3 "$q/$arm/long-scale-PM25.py" "${m}250${i}";done
+done
+date -u

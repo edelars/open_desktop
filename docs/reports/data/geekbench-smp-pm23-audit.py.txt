@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Recheck PM23 run artifacts and summarize only exclusive thread samples."""
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import re
+import runpy
+import statistics
+import sys
+
+lab = Path(__file__).resolve().parent
+root = Path.cwd()
+parser = root / 'docs/reports/data/geekbench-smp-analyze-vcpu-sample.py.txt'
+scale = lab / 'long-scale-PM23.py'
+runner = lab / 'runner-PM23'
+bench = runpy.run_path(str(scale))
+parse = runpy.run_path(str(parser))['parse']
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+def verify(point, sampled):
+    folder = lab / ('scale-' + point)
+    workers = 4 if point[0] == 'P' else 1
+    guest = lab / ('longpages' if workers == 4 else 'longonepage')
+    record = json.loads((folder / 'data.json').read_bytes())
+    check(record['point'] == point and record['mode'] == point[0], point)
+    check(record['validation'] == 'passed' and record['returncode'] == 0, point)
+    check(record['pid_uid_nice'][1:] == [501, -5] and record['pid_uid_nice'][0] > 0, point)
+    check(record['parallel'] and not record['tso_explicit'] and record['vcpus_requested'] == 4 and record['workers_expected'] == workers, point)
+    working = guest / 'working.raw'
+    cmd = [runner, 'boot-firmware', '--image', root/'work/debian-bench/firmware.bin', '--disk', folder/'esp.raw', '--disk', working,
+           '--disk-write-cache', working, '--nvme-pci', '--nvram-in', guest/'seed.nv', '--nvram-out', folder/'nvram.out',
+           '--com1-out', folder/'com1.bin', '--com1-live', folder/'com1-live.txt', '--budget', 20000000000,
+           '--ram-mib', 2048, '--cpu-loop', 'unified', '--guest', 'windows', '--msr-unknown', 'gp', '--parallel', '--vcpus', 4]
+    check(record['cmd'] == list(map(str, cmd)), point + ' command')
+    paths = dict(runner=runner, firmware=root/'work/debian-bench/firmware.bin', kernel=root/'work/debian-bench/out/vmlinuz',
+                 guest_init=guest/'init', guest_source=guest/'init.c', initrd=guest/'initrd.img', seed=guest/'seed.nv', esp=folder/'esp.raw')
+    digests = record['sha256']
+    for k, path in paths.items():
+        check(sha(path) == digests[k], point + ' ' + k)
+    check(digests['esp'] == sha(guest/'esp.raw'), point)
+    check(digests['working_size_before'] == digests['working_size_after'] == working.stat().st_size, point)
+    raw = (folder/'com1.bin').read_bytes()
+    check(raw == (folder/'com1-live.txt').read_bytes(), point + ' COM1')
+    marks = record['markers']
+    check(bench['validate'](raw, marks, bench['parse_report'](folder/'log'), 4, workers, True) == record['counters'], point + ' counters')
+    times = [t for t, name in marks]
+    check(times == sorted(times) and 0 <= times[0] <= times[-1] <= record['wall_seconds'] + .01, point)
+    warm = next(t for t, name in marks if name == 'OD-SMP warm-start')
+    done = [next(t for t, name in marks if name == f'OD-SMP worker={i} phase=D status=0') for i in range(workers)]
+    elapsed = [t-warm for t in done]
+    check(min(elapsed) > 0, point + ' duration')
+    row = dict(point=point, identity=record['pid_uid_nice'], sha256=digests, counters=record['counters'], markers=marks,
+               evidence={k:sha(folder/k) for k in ['data.json', 'log', 'com1.bin']})
+    if not sampled:
+        row.update(per_worker_s=elapsed, first_s=min(elapsed), last_s=max(elapsed), tail_s=max(elapsed)-min(elapsed))
+        return row
+    folder = lab / ('profile-' + point)
+    proof = json.loads((folder/'result.json').read_bytes())
+    check(proof['accepted'] and proof['point']==point and proof['pid_uid_nice']==row['identity'], point + ' profile status')
+    check(proof['scale_sha256']==sha(scale) and proof['runner_sha256']==sha(runner) and proof['parser_sha256']==sha(parser), point + ' binaries')
+    sample = proof['sample']
+    check(sha(folder/'sample.txt')==sample['sha256'] and sample['returncode']==0, point + ' sample')
+    check([(m['relative_ns'], m['text']) for m in proof['markers']]==[(round(t*1e9),s) for t,s in marks], point + ' marker times')
+    left = sample['start_ns']-min(m['received_ns']-m['relative_ns']+1000 for m in proof['markers'])-round(warm*1e9)-1000
+    right = proof['scale_spawn_before_ns']+round(min(done)*1e9)-1000-sample['end_ns']
+    check(min(left,right) >= 50000000 and left==proof['clock_bounds']['left_margin_ns'] and right==proof['clock_bounds']['right_margin_ns'], point + ' clock')
+    text = (folder/'sample.txt').read_text().replace('(in runner-PM23', '(in od_runner-runner-PM23')
+    threads = []
+    for v,total,anon,named,categories in parse(text):
+        counts = Counter()
+        for (category, owner), count in categories.items():
+            counts[category] += count
+        threads.append(dict(vcpu=v,total=total,anonymous=anon,categories=dict(counts),top_named=named.most_common(4)))
+    check(len(threads)==4 and [v['vcpu'] for v in threads]==list(range(4)), point)
+    row.update(sample_sha=sample['sha256'], elapsed_ns=sample['end_ns']-sample['start_ns'], left_ns=left, right_ns=right, threads=threads)
+    return row
+
+def main():
+    plain = [verify(k,False) for k in 'S2300 P2301 P2302 S2303 P2304 S2305 S2306 P2307'.split()]
+    samples = [verify(k,True) for k in 'P2310 S2311 S2312 P2313 P2314 S2315'.split()]
+    summary = {}
+    for m in 'SP':
+        rows = [x for x in plain if x['point'][0]==m]
+        times = {k:statistics.median(x[k] for x in rows) for k in ('first_s','last_s','tail_s')}
+        summary[m] = times
+        print(m,times)
+        for r in rows:
+            print(r['point'],*[round(z,4) for z in r['per_worker_s']])
+        for r in samples:
+            if r['point'][0]!=m:
+                continue
+            print(r['point'],*(round(r[k]/1e6,2) for k in ('elapsed_ns','left_ns','right_ns')))
+            for t in r['threads']:
+                print(t['vcpu'],t['total'],t['anonymous'],t['categories'],[(z[0][:60],z[1]) for z in t['top_named'][:2]])
+    print('S/P',summary['S']['last_s']/summary['P']['last_s'])
+    with Path(sys.argv[1]).open('x') as out:
+        json.dump(dict(plain=plain,samples=samples,summary=summary,scale=sha(scale),parser=sha(parser),profile=sha(lab/'profile.py')),out,indent=2)
+        out.write('\n')
+
+if __name__ == '__main__':
+    main()

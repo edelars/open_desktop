@@ -1,0 +1,120 @@
+// PM26: native host control. Compile and run separately; this file performs no VM work.
+#include <errno.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+
+#define PAGES 8192u
+#define HOT_PAGES 2048u
+#define ROUNDS 262144u
+#define STRIDE_WORDS 512u
+#define MAP_BYTES ((size_t)PAGES * 4096u)
+
+typedef struct {
+    _Alignas(128) uint64_t start_ns, finish_ns, checksum;
+    unsigned id;
+    int offset, bad;
+} Slot;
+
+static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+static unsigned ready;
+static int go;
+
+static void fail(const char *message) {
+    fprintf(stderr, "PM26: %s\n", message);
+    exit(1);
+}
+static void check_thread(int error) {
+    if (error) { fprintf(stderr, "PM26: pthread: %s\n", strerror(error)); exit(1); }
+}
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) fail("clock_gettime failed");
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+static int priority(void) {
+    errno = 0;
+    int n = getpriority(PRIO_PROCESS, 0);
+    if (errno) fail("getpriority failed");
+    return n;
+}
+
+static void *worker(void *arg) {
+    Slot *slot = arg;
+    void *base = mmap(NULL, MAP_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (base == MAP_FAILED) fail("mmap failed");
+    if ((uintptr_t)base % 4096u != 0) fail("mapping is not 4096-byte aligned");
+    volatile uint64_t *p = base;
+    volatile uint64_t word_stride = slot->offset ? 16 : 0;
+    p += (uint64_t)slot->id * word_stride;
+    for (uint64_t i = 0; i < PAGES; ++i) p[i * STRIDE_WORDS] = i + slot->id;
+    check_thread(pthread_mutex_lock(&mutex));
+    ++ready;
+    check_thread(pthread_cond_broadcast(&cond));
+    while (!go) check_thread(pthread_cond_wait(&cond, &mutex));
+    check_thread(pthread_mutex_unlock(&mutex));
+    slot->start_ns = now_ns();
+    for (uint64_t r = 0; r < ROUNDS; ++r) {
+        for (uint64_t i = 0; i < HOT_PAGES; i += 4) {
+            p[(i + 0) * STRIDE_WORDS] += 1;
+            p[(i + 1) * STRIDE_WORDS] += 1;
+            p[(i + 2) * STRIDE_WORDS] += 1;
+            p[(i + 3) * STRIDE_WORDS] += 1;
+        }
+    }
+    uint64_t sum = 0;
+    int bad = 0;
+    for (uint64_t i = 0; i < PAGES; ++i) {
+        uint64_t value = p[i * STRIDE_WORDS];
+        sum += value;
+        if (value != i + slot->id + (i < HOT_PAGES ? ROUNDS : 0)) bad = 1;
+    }
+    uint64_t expected = ((uint64_t)PAGES * (PAGES - 1)) / 2 + (uint64_t)PAGES * slot->id + (uint64_t)HOT_PAGES * ROUNDS;
+    slot->checksum = sum;
+    slot->bad = bad || sum != expected;
+    slot->finish_ns = now_ns();
+    if (munmap(base, MAP_BYTES) != 0) fail("munmap failed");
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3 || (strcmp(argv[1], "S") && strcmp(argv[1], "P")) ||
+        (strcmp(argv[2], "A") && strcmp(argv[2], "B"))) fail("usage: host S|P A|B");
+    if (getuid() != 501 || geteuid() != 501 || priority() != -5) fail("UID/EUID 501 and nice -5 required");
+    unsigned count = argv[1][0] == 'S' ? 1 : 4;
+    Slot slots[4] = {0};
+    pthread_t threads[4];
+    for (unsigned i = 0; i < count; ++i) {
+        slots[i].id = i;
+        slots[i].offset = argv[2][0] == 'B';
+        check_thread(pthread_create(&threads[i], NULL, worker, &slots[i]));
+    }
+    check_thread(pthread_mutex_lock(&mutex));
+    while (ready != count) check_thread(pthread_cond_wait(&cond, &mutex));
+    uint64_t start = now_ns();
+    go = 1;
+    check_thread(pthread_cond_broadcast(&cond));
+    check_thread(pthread_mutex_unlock(&mutex));
+    uint64_t finish = start;
+    int bad = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        check_thread(pthread_join(threads[i], NULL));
+        if (slots[i].finish_ns > finish) finish = slots[i].finish_ns;
+        if (slots[i].bad || slots[i].start_ns < start || slots[i].finish_ns < slots[i].start_ns) bad = 1;
+    }
+    if (getuid() != 501 || geteuid() != 501 || priority() != -5) fail("UID or priority changed");
+    printf("{\"mode\":\"%s\",\"variant\":\"%s\",\"pid\":%ld,\"uid\":%lu,\"nice\":-5,\"start_ns\":%" PRIu64 ",\"finish_ns\":%" PRIu64 ",\"elapsed_ns\":%" PRIu64 ",\"valid\":%s,\"workers\":[", argv[1], argv[2], (long)getpid(), (unsigned long)getuid(), start, finish, finish - start, bad ? "false" : "true");
+    for (unsigned i = 0; i < count; ++i) {
+        printf("%s{\"id\":%u,\"start_ns\":%" PRIu64 ",\"finish_ns\":%" PRIu64 ",\"elapsed_ns\":%" PRIu64 ",\"checksum\":%" PRIu64 ",\"valid\":%s}", i ? "," : "", i, slots[i].start_ns, slots[i].finish_ns, slots[i].finish_ns - slots[i].start_ns, slots[i].checksum, slots[i].bad ? "false" : "true");
+    }
+    puts("]}");
+    return bad ? 1 : 0;
+}

@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Generate PM24 sources and scale scripts; does not build or run a guest."""
+from pathlib import Path
+import shutil
+
+BASE = Path('/private/tmp/od-iret-1214/pm23')
+DEST = Path(__file__).resolve().parent
+VARIANTS = {512: 1048576, 2048: 262144, 8192: 65536}
+
+
+def replace_once(text, old, new):
+    if text.count(old) != 1:
+        raise ValueError(f'expected one occurrence: {old!r}')
+    return text.replace(old, new, 1)
+
+
+def main():
+    source4 = (BASE / 'longpages/init.c').read_text()
+    source1 = (BASE / 'longonepage/init.c').read_text()
+    to_one = lambda s: replace_once(replace_once(s, '#define N 4', '#define N 1'),
+        'sh->result[0]==0 && sh->result[1]==0 && sh->result[2]==0 && sh->result[3]==0',
+        'sh->result[0]==0')
+    if source1 != to_one(source4):
+        raise ValueError('PM23 guest source parity mismatch')
+    scale = (BASE / 'long-scale-PM23.py').read_text()
+    for name in ('longpages', 'longonepage'):
+        if not (BASE / name / 'prepare.py').is_file():
+            raise FileNotFoundError(BASE / name / 'prepare.py')
+    for hot, rounds in VARIANTS.items():
+        if hot * rounds != 536870912 or not 0 < hot <= 8192:
+            raise ValueError('invalid workload')
+        if (DEST / str(hot)).exists():
+            raise FileExistsError(DEST / str(hot))
+
+    # Build everything in memory before creating output directories.
+    outputs = {}
+    for hot, rounds in VARIANTS.items():
+        guest = replace_once(source4, '#define ROUNDS 65536UL',
+            f'#define HOT_PAGES {hot}UL\n#define ROUNDS {rounds}UL')
+        guest = replace_once(guest,
+            'for(u64 r=0;r<ROUNDS;r++) for(u64 i=0;i<PAGES;i++) p[i*512]+=1;',
+            'for(u64 r=0;r<ROUNDS;r++) for(u64 i=0;i<HOT_PAGES;i++) p[i*512]+=1;')
+        guest = replace_once(guest,
+            'u64 sum=0; for(u64 i=0;i<PAGES;i++) sum+=p[i*512];\n u64 expected=(PAGES*(PAGES-1))/2+PAGES*((u64)id+ROUNDS);\n int bad=(sum!=expected || io_error || aborted(sh));',
+            'u64 sum=0; int mismatch=0; for(u64 i=0;i<PAGES;i++) { u64 value=p[i*512]; sum+=value; if(value!=i+(u64)id+(i<HOT_PAGES?ROUNDS:0)) mismatch=1; }\n u64 expected=(PAGES*(PAGES-1))/2+PAGES*(u64)id+HOT_PAGES*ROUNDS;\n int bad=(mismatch || sum!=expected || io_error || aborted(sh));')
+        if scale.count('runner-PM23') != 2:
+            raise ValueError('unexpected PM23 runner references')
+        generated_scale = scale.replace('runner-PM23', 'runner-PM24')
+        generated_scale = replace_once(generated_scale,
+            "if source1 != expected1 or '#define PAGES 8192UL' not in source1 or '#define ROUNDS 65536UL' not in source1:",
+            f"if source1 != expected1 or re.findall(r'^#define (?:N|PAGES|HOT_PAGES|ROUNDS)\\b[^\\n]*', source1, re.M) != ['#define N 1', '#define PAGES 8192UL', '#define HOT_PAGES {hot}UL', '#define ROUNDS {rounds}UL'] or {hot} * {rounds} != 536870912:")
+        outputs[hot] = (guest, to_one(guest), generated_scale)
+    for hot, (guest4, guest1, generated_scale) in outputs.items():
+        directory = DEST / str(hot)
+        directory.mkdir()
+        for name, source in (('longpages', guest4), ('longonepage', guest1)):
+            guest_dir = directory / name
+            guest_dir.mkdir()
+            (guest_dir / 'init.c').write_text(source)
+            shutil.copyfile(BASE / name / 'prepare.py', guest_dir / 'prepare.py')
+        (directory / 'long-scale-PM24.py').write_text(generated_scale)
+
+
+if __name__ == '__main__':
+    main()

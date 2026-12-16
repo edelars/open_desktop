@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Generate PM25 diagnostic sources without building or running guests."""
+from pathlib import Path
+import shutil
+
+BASE = Path('/private/tmp/od-iret-1214/pm24/2048')
+DEST = Path(__file__).resolve().parent
+
+
+def replace_once(text, old, new):
+    if text.count(old) != 1:
+        raise ValueError(f'expected exactly one occurrence: {old!r}')
+    return text.replace(old, new, 1)
+
+
+def one_worker(source):
+    source = replace_once(source, '#define N 4', '#define N 1')
+    return replace_once(source,
+        'sh->result[0]==0 && sh->result[1]==0 && sh->result[2]==0 && sh->result[3]==0',
+        'sh->result[0]==0')
+
+
+def main():
+    source4 = (BASE / 'longpages/init.c').read_text()
+    source1 = (BASE / 'longonepage/init.c').read_text()
+    if source1 != one_worker(source4):
+        raise ValueError('PM24 guest source parity mismatch')
+    for name in ('longpages', 'longonepage'):
+        if not (BASE / name / 'prepare.py').is_file():
+            raise FileNotFoundError(BASE / name / 'prepare.py')
+    scale = (BASE / 'long-scale-PM24.py').read_text()
+    if scale.count('runner-PM24') != 2:
+        raise ValueError('unexpected runner references in PM24 scale')
+    anchor = ' if (SC(28,p,PAGES*4096,15,0,0,0)<0) { marker(id,\'H\',1); abort_all(sh); end(1); }\n'
+    guest_a = replace_once(source4, anchor, anchor + ' volatile u64 word_stride=0; p+=(u64)id*word_stride;\n')
+    guest_b = replace_once(guest_a, 'volatile u64 word_stride=0;', 'volatile u64 word_stride=16;')
+    a1, b1 = one_worker(guest_a), one_worker(guest_b)
+    if replace_once(guest_a, 'word_stride=0;', 'word_stride=16;') != guest_b or replace_once(a1, 'word_stride=0;', 'word_stride=16;') != b1:
+        raise ValueError('A/B sources differ beyond stride')
+    outputs = {}
+    for name, stride, guest4, guest1 in [('A', 0, guest_a, a1), ('B', 16, guest_b, b1)]:
+        directory = DEST / name
+        if directory.exists():
+            raise FileExistsError(directory)
+        modified_scale = scale.replace('runner-PM24', 'runner-PM25')
+        marker = "    reference = {'runner': sha(RUNNER), 'firmware': sha(FIRMWARE),\n"
+        check = (f"    if source4.count(' volatile u64 word_stride={stride}; p+=(u64)id*word_stride;\\n') != 1:\n"
+                 "        raise SystemExit('unexpected worker stride')\n")
+        modified_scale = replace_once(modified_scale, marker, check + marker)
+        outputs[name] = (guest4, guest1, modified_scale)
+    for name, (guest4, guest1, modified_scale) in outputs.items():
+        directory = DEST / name
+        directory.mkdir()
+        for guest_name, source in [('longpages', guest4), ('longonepage', guest1)]:
+            guest_dir = directory / guest_name
+            guest_dir.mkdir()
+            (guest_dir / 'init.c').write_text(source)
+            shutil.copyfile(BASE / guest_name / 'prepare.py', guest_dir / 'prepare.py')
+        (directory / 'long-scale-PM25.py').write_text(modified_scale)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+q=/private/tmp/od-iret-1214/pm23
+date -u
+shasum -a256 "$q/runner-PM23" "$q/profile.py" "$q/long-scale-PM23.py"
+ps -axo pid,uid,ni,%cpu,comm | grep -E 'fseventsd|/cargo$|/rustc$|/od-runner$|/runner-[A-Z]' || :
+python3 "$q/long-scale-PM23.py" S2300 P2301 P2302 S2303 P2304 S2305 S2306 P2307
+date -u
+failed=0
+for point in P2310 S2311 S2312 P2313 P2314 S2315;do
+    python3 "$q/profile.py" "$point" || failed=1
+done
+date -u
+exit "$failed"

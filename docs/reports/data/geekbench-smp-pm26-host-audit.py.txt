@@ -1,0 +1,43 @@
+"""Verify PM26 workload, identities, checksums, intervals and order."""
+from pathlib import Path
+from statistics import median
+import hashlib
+import json
+
+lab = Path(__file__).resolve().parent
+
+def check(ok, what):
+    if not ok:
+        raise ValueError(what)
+
+def digest(file):
+    return hashlib.sha256((lab / file).read_bytes()).hexdigest()
+
+log = (lab / 'series.log').read_text().splitlines()
+for file in ('host.c', 'host'):
+    check(log.count(f'{digest(file)}  {lab / file}') == 2, file)
+order = [(mode, variant) for i, variant in enumerate('ABBAABBA')
+         for mode in ('PS' if i in (0, 2, 5, 7) else 'SP')]
+check(log[-19:-3] == [' '.join(x) for x in order], 'order')
+raw = [json.loads(line) for line in (lab/'runs.jsonl').read_text().splitlines()]
+check(len(raw) == len(order), 'count')
+last = 0
+for (mode, variant), row in zip(order, raw):
+    check((row['mode'], row['variant']) == (mode, variant), 'label')
+    check(row['uid'] == 501 and row['nice'] == -5 and row['pid'] > 0 and row['valid'], 'identity')
+    start, finish = row['start_ns'], row['finish_ns']
+    check(last < start < finish and finish - start == row['elapsed_ns'], 'interval')
+    last = finish
+    workers = row['workers']
+    check(len(workers) == (4 if mode == 'P' else 1), 'workers')
+    check(max(w['finish_ns'] for w in workers) == finish, 'last')
+    for i, w in enumerate(workers):
+        check(w['id'] == i and w['valid'] and w['checksum'] == 570421248 + i*8192, 'checksum')
+        check(start <= w['start_ns'] < w['finish_ns'] <= finish, 'worker')
+        check(w['elapsed_ns'] == w['finish_ns'] - w['start_ns'], 'duration')
+for mode in 'SP':
+    a, b = [[r['elapsed_ns']/1e9 for r in raw if r['mode']==mode and r['variant']==v] for v in 'AB']
+    for v, seq in zip('AB', (a,b)):
+        print(mode, v, seq, 'median', median(seq), 'range', max(seq)-min(seq))
+    print('ABBA %', [(median(b[i:i+2])/median(a[i:i+2])-1)*100 for i in (0,2)])
+    print('pairs %', [(y/x-1)*100 for x,y in zip(a,b)], 'overall %', (median(b)/median(a)-1)*100)

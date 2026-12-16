@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+q=/private/tmp/od-iret-1214/pm24
+for n in 512 2048 8192;do cmp "$q/$n/runner-PM24" "$q/../pm23/runner-PM23";done
+ps -axo pid,uid,ni,%cpu,comm | grep -E 'fseventsd|/cargo$|/rustc$|/od-runner$|/runner-[A-Z]' || :
+date -u
+for point in S2400 P2401 P2402 S2403 P2404 S2405 S2406 P2407;do
+  case "$point" in
+    S2400|P2404) sizes="512 2048 8192";;
+    P2401|S2405) sizes="8192 2048 512";;
+    P2402|S2406) sizes="2048 512 8192";;
+    S2403|P2407) sizes="8192 512 2048";;
+  esac
+  for n in $sizes;do
+    echo "$n $point"
+    python3 "$q/$n/long-scale-PM24.py" "$point"
+  done
+done
+date -u
