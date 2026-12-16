@@ -16685,10 +16685,32 @@ pub(crate) fn compile_limited(
     if insns.is_empty() {
         return Compiled::Slow;
     }
+    // Decode and plan once. A failed fixup never commits the arena or publishes a block;
+    // retry with a prefix of the same immutable decoded instructions.
+    let mut prefix_len = insns.len();
+    loop {
+        match emit_decoded_prefix(engine, rip, mode, &insns[..prefix_len], next_host.is_none()) {
+            Ok(result) => return result,
+            Err(()) if prefix_len > 1 => prefix_len /= 2,
+            Err(()) => return Compiled::Slow,
+        }
+    }
+}
+
+/// Emit one prefix without fetching or decoding guest memory again.
+/// `Err(())` is reserved for the recoverable local B14 range failure.
+fn emit_decoded_prefix(
+    engine: &mut TurboEngine,
+    rip: u64,
+    mode: CodeMode,
+    insns: &[(u64, Instruction, Plan)],
+    chain: bool,
+) -> Result<Compiled, ()> {
     let terminated = insns
         .last()
         .is_some_and(|(_, _, plan)| plan.role == Role::Terminator);
-    let end_rip = at;
+    let (last_rip, last_insn, _) = insns.last().expect("nonempty decoded prefix");
+    let end_rip = last_rip.wrapping_add(u64::from(last_insn.length));
     // Flag liveness (backward): everything is live at the end and at every possible exit.
     // The same for the definedness of the flags: needed after an instruction until the static
     // effects of the instructions after it set or clear every one of them.
@@ -16741,7 +16763,7 @@ pub(crate) fn compile_limited(
         defined: Defined::IDENTITY,
         block_page: rip >> 12,
         // A crossing instruction depends on the translation of the next page as well.
-        chain: next_host.is_none(),
+        chain,
         links: Vec::new(),
         home_valid: [false; 16],
         home_dirty: [false; 16],
@@ -16769,7 +16791,7 @@ pub(crate) fn compile_limited(
         };
         if !ok {
             // Should not happen (plan and emitter agree); give the block up.
-            return Compiled::Slow;
+            return Ok(Compiled::Slow);
         }
     }
     if !terminated {
@@ -16965,10 +16987,12 @@ pub(crate) fn compile_limited(
     }
     let words = ctx.asm.words.len();
     let Some(base) = ctx.engine.arena.reserve(words) else {
-        return Compiled::NoSpace;
+        return Ok(Compiled::NoSpace);
     };
-    if ctx.asm.finish(base).is_err() {
-        return Compiled::Slow;
+    match ctx.asm.finish(base) {
+        Ok(()) => {}
+        Err("b14 out of range") => return Err(()),
+        Err(_) => return Ok(Compiled::Slow),
     }
     let code = std::mem::take(&mut ctx.asm.words);
     let links = std::mem::take(&mut ctx.links);
@@ -16982,5 +17006,5 @@ pub(crate) fn compile_limited(
         .iter()
         .map(|(insn_rip, insn, _)| ((insn_rip & 0xfff) as u16, insn.length))
         .collect();
-    Compiled::Block(base, len, ranges)
+    Ok(Compiled::Block(base, len, ranges))
 }

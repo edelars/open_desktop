@@ -1,0 +1,67 @@
+// Append to turbo/tests.rs in both A and B; this is not a timing benchmark.
+#[test]
+fn bg26_long_packed_blocks_size_and_correctness() {
+    let lengths = [32usize, 40, 48, 52, 56, 60, 62, 63, 64];
+    let mut failures = Vec::new();
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for form in ["reg", "mem", "mixed"] {
+            for length in lengths {
+                let mut code = Vec::new();
+                for i in 0..length {
+                    if form == "mixed" && i % 2 == 0 {
+                        code.extend_from_slice(&[0x0f, 0x10, 0x0b]); // MOVUPS xmm1,[rbx]
+                    } else {
+                        let opcode = if (i / if form == "mixed" { 2 } else { 1 }) % 2 == 0 {
+                            0x58 // ADDPS
+                        } else {
+                            0x59 // MULPS
+                        };
+                        code.extend_from_slice(&[
+                            0x0f,
+                            opcode,
+                            if form == "mem" { 0x03 } else { 0xc1 },
+                        ]);
+                    }
+                }
+                code.push(0xf4); // HLT terminates without making the budget truncate the block.
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &code);
+                    machine.sse(29);
+                    machine.fp_sse_declared = true;
+                    machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
+                    let fp = machine.fp.as_mut().unwrap();
+                    fp.sse.mxcsr = 0x1fa0;
+                    let one: [u8; 16] = 1.0f32.to_le_bytes().repeat(4).try_into().unwrap();
+                    fp.sse.xmm[0] = one;
+                    fp.sse.xmm[1] = one;
+                    put(&machine.bus, DATA_PTR, &one);
+                };
+                let mut reference = Machine::new(0xb26);
+                let mut turbo = Machine::new(0xb26);
+                prepare(&mut reference);
+                prepare(&mut turbo);
+                let mut engine = Engine::fresh(&turbo, order);
+                let budget = length as u64 + 64;
+                let left = run_reference(&mut reference, budget);
+                let right = run_turbo(&mut turbo, engine.get(), budget);
+                let diff = difference(&reference, &turbo, &view(&left), &view(&right));
+                let stats = &engine.get().stats;
+                let native = stats.retired;
+                let general = stats.general_steps;
+                let blocks = stats.compiled_blocks;
+                let compiled = stats.compiled_instructions;
+                let words = engine.get().generated_words_for_test().len();
+                eprintln!(
+                    "BG26_SIZE order={order:?} form={form} length={length} budget={budget} reference_retired={} total_retired={} native_retired={native} general_steps={general} compiled_blocks={blocks} compiled_instructions={compiled} generated_words={words} parity={}",
+                    left.instructions_executed,
+                    right.instructions_executed,
+                    diff.is_none()
+                );
+                if let Some(detail) = diff {
+                    failures.push(format!("{order:?} {form} {length}: {detail}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "differential failures: {failures:#?}");
+}

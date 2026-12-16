@@ -1,0 +1,192 @@
+BG26_SIZE order=Relaxed form=reg length=32 budget=96 reference_retired=33 total_retired=33 native_retired=32 general_steps=1 compiled_blocks=1 compiled_instructions=32 generated_words=3724 parity=true
+BG26_SIZE order=Relaxed form=reg length=40 budget=104 reference_retired=41 total_retired=41 native_retired=40 general_steps=1 compiled_blocks=1 compiled_instructions=40 generated_words=4652 parity=true
+BG26_SIZE order=Relaxed form=reg length=48 budget=112 reference_retired=49 total_retired=49 native_retired=48 general_steps=1 compiled_blocks=1 compiled_instructions=48 generated_words=5580 parity=true
+BG26_SIZE order=Relaxed form=reg length=52 budget=116 reference_retired=53 total_retired=53 native_retired=52 general_steps=1 compiled_blocks=1 compiled_instructions=52 generated_words=6044 parity=true
+BG26_SIZE order=Relaxed form=reg length=56 budget=120 reference_retired=57 total_retired=57 native_retired=56 general_steps=1 compiled_blocks=1 compiled_instructions=56 generated_words=6508 parity=true
+BG26_SIZE order=Relaxed form=reg length=60 budget=124 reference_retired=61 total_retired=61 native_retired=60 general_steps=1 compiled_blocks=1 compiled_instructions=60 generated_words=6972 parity=true
+BG26_SIZE order=Relaxed form=reg length=62 budget=126 reference_retired=63 total_retired=63 native_retired=62 general_steps=1 compiled_blocks=1 compiled_instructions=62 generated_words=7204 parity=true
+BG26_SIZE order=Relaxed form=reg length=63 budget=127 reference_retired=64 total_retired=64 native_retired=63 general_steps=1 compiled_blocks=1 compiled_instructions=63 generated_words=7320 parity=true
+BG26_SIZE order=Relaxed form=reg length=64 budget=128 reference_retired=65 total_retired=65 native_retired=64 general_steps=1 compiled_blocks=1 compiled_instructions=64 generated_words=7436 parity=true
+BG26_SIZE order=Relaxed form=mem length=32 budget=96 reference_retired=33 total_retired=33 native_retired=32 general_steps=1 compiled_blocks=1 compiled_instructions=32 generated_words=5760 parity=true
+BG26_SIZE order=Relaxed form=mem length=40 budget=104 reference_retired=41 total_retired=41 native_retired=40 general_steps=1 compiled_blocks=1 compiled_instructions=40 generated_words=7200 parity=true
+BG26_SIZE order=Relaxed form=mem length=48 budget=112 reference_retired=49 total_retired=49 native_retired=48 general_steps=1 compiled_blocks=1 compiled_instructions=48 generated_words=8640 parity=true
+BG26_FAIL rip=10000 len=52 words=9360 error=b14 out of range
+BG26_FAIL rip=10003 len=51 words=9183 error=b14 out of range
+BG26_FAIL rip=10006 len=50 words=9003 error=b14 out of range
+BG26_FAIL rip=10009 len=49 words=8823 error=b14 out of range
+BG26_SIZE order=Relaxed form=mem length=52 budget=116 reference_retired=53 total_retired=53 native_retired=48 general_steps=5 compiled_blocks=1 compiled_instructions=48 generated_words=8644 parity=true
+BG26_FAIL rip=10000 len=56 words=10080 error=b14 out of range
+BG26_FAIL rip=10003 len=55 words=9903 error=b14 out of range
+BG26_FAIL rip=10006 len=54 words=9723 error=b14 out of range
+BG26_FAIL rip=10009 len=53 words=9543 error=b14 out of range
+BG26_FAIL rip=1000c len=52 words=9363 error=b14 out of range
+BG26_FAIL rip=1000f len=51 words=9183 error=b14 out of range
+BG26_FAIL rip=10012 len=50 words=9003 error=b14 out of range
+BG26_FAIL rip=10015 len=49 words=8823 error=b14 out of range
+BG26_SIZE order=Relaxed form=mem length=56 budget=120 reference_retired=57 total_retired=57 native_retired=48 general_steps=9 compiled_blocks=1 compiled_instructions=48 generated_words=8644 parity=true
+BG26_FAIL rip=10000 len=60 words=10800 error=b14 out of range
+BG26_FAIL rip=10003 len=59 words=10623 error=b14 out of range
+BG26_FAIL rip=10006 len=58 words=10443 error=b14 out of range
+BG26_FAIL rip=10009 len=57 words=10263 error=b14 out of range
+BG26_FAIL rip=1000c len=56 words=10083 error=b14 out of range
+BG26_FAIL rip=1000f len=55 words=9903 error=b14 out of range
+BG26_FAIL rip=10012 len=54 words=9723 error=b14 out of range
+BG26_FAIL rip=10015 len=53 words=9543 error=b14 out of range
+BG26_FAIL rip=10018 len=52 words=9363 error=b14 out of range
+BG26_FAIL rip=1001b len=51 words=9183 error=b14 out of range
+BG26_FAIL rip=1001e len=50 words=9003 error=b14 out of range
+BG26_FAIL rip=10021 len=49 words=8823 error=b14 out of range
+BG26_SIZE order=Relaxed form=mem length=60 budget=124 reference_retired=61 total_retired=61 native_retired=48 general_steps=13 compiled_blocks=1 compiled_instructions=48 generated_words=8644 parity=true
+BG26_FAIL rip=10000 len=62 words=11160 error=b14 out of range
+BG26_FAIL rip=10003 len=61 words=10983 error=b14 out of range
+BG26_FAIL rip=10006 len=60 words=10803 error=b14 out of range
+BG26_FAIL rip=10009 len=59 words=10623 error=b14 out of range
+BG26_FAIL rip=1000c len=58 words=10443 error=b14 out of range
+BG26_FAIL rip=1000f len=57 words=10263 error=b14 out of range
+BG26_FAIL rip=10012 len=56 words=10083 error=b14 out of range
+BG26_FAIL rip=10015 len=55 words=9903 error=b14 out of range
+BG26_FAIL rip=10018 len=54 words=9723 error=b14 out of range
+BG26_FAIL rip=1001b len=53 words=9543 error=b14 out of range
+BG26_FAIL rip=1001e len=52 words=9363 error=b14 out of range
+BG26_FAIL rip=10021 len=51 words=9183 error=b14 out of range
+BG26_FAIL rip=10024 len=50 words=9003 error=b14 out of range
+BG26_FAIL rip=10027 len=49 words=8823 error=b14 out of range
+BG26_SIZE order=Relaxed form=mem length=62 budget=126 reference_retired=63 total_retired=63 native_retired=48 general_steps=15 compiled_blocks=1 compiled_instructions=48 generated_words=8644 parity=true
+BG26_FAIL rip=10000 len=63 words=11340 error=b14 out of range
+BG26_FAIL rip=10003 len=62 words=11163 error=b14 out of range
+BG26_FAIL rip=10006 len=61 words=10983 error=b14 out of range
+BG26_FAIL rip=10009 len=60 words=10803 error=b14 out of range
+BG26_FAIL rip=1000c len=59 words=10623 error=b14 out of range
+BG26_FAIL rip=1000f len=58 words=10443 error=b14 out of range
+BG26_FAIL rip=10012 len=57 words=10263 error=b14 out of range
+BG26_FAIL rip=10015 len=56 words=10083 error=b14 out of range
+BG26_FAIL rip=10018 len=55 words=9903 error=b14 out of range
+BG26_FAIL rip=1001b len=54 words=9723 error=b14 out of range
+BG26_FAIL rip=1001e len=53 words=9543 error=b14 out of range
+BG26_FAIL rip=10021 len=52 words=9363 error=b14 out of range
+BG26_FAIL rip=10024 len=51 words=9183 error=b14 out of range
+BG26_FAIL rip=10027 len=50 words=9003 error=b14 out of range
+BG26_FAIL rip=1002a len=49 words=8823 error=b14 out of range
+BG26_SIZE order=Relaxed form=mem length=63 budget=127 reference_retired=64 total_retired=64 native_retired=48 general_steps=16 compiled_blocks=1 compiled_instructions=48 generated_words=8644 parity=true
+BG26_FAIL rip=10000 len=64 words=11520 error=b14 out of range
+BG26_FAIL rip=10003 len=63 words=11343 error=b14 out of range
+BG26_FAIL rip=10006 len=62 words=11163 error=b14 out of range
+BG26_FAIL rip=10009 len=61 words=10983 error=b14 out of range
+BG26_FAIL rip=1000c len=60 words=10803 error=b14 out of range
+BG26_FAIL rip=1000f len=59 words=10623 error=b14 out of range
+BG26_FAIL rip=10012 len=58 words=10443 error=b14 out of range
+BG26_FAIL rip=10015 len=57 words=10263 error=b14 out of range
+BG26_FAIL rip=10018 len=56 words=10083 error=b14 out of range
+BG26_FAIL rip=1001b len=55 words=9903 error=b14 out of range
+BG26_FAIL rip=1001e len=54 words=9723 error=b14 out of range
+BG26_FAIL rip=10021 len=53 words=9543 error=b14 out of range
+BG26_FAIL rip=10024 len=52 words=9363 error=b14 out of range
+BG26_FAIL rip=10027 len=51 words=9183 error=b14 out of range
+BG26_FAIL rip=1002a len=50 words=9003 error=b14 out of range
+BG26_FAIL rip=1002d len=49 words=8823 error=b14 out of range
+BG26_SIZE order=Relaxed form=mem length=64 budget=128 reference_retired=65 total_retired=65 native_retired=48 general_steps=17 compiled_blocks=1 compiled_instructions=48 generated_words=8644 parity=true
+BG26_SIZE order=Relaxed form=mixed length=32 budget=96 reference_retired=33 total_retired=33 native_retired=32 general_steps=1 compiled_blocks=1 compiled_instructions=32 generated_words=3616 parity=true
+BG26_SIZE order=Relaxed form=mixed length=40 budget=104 reference_retired=41 total_retired=41 native_retired=40 general_steps=1 compiled_blocks=1 compiled_instructions=40 generated_words=4520 parity=true
+BG26_SIZE order=Relaxed form=mixed length=48 budget=112 reference_retired=49 total_retired=49 native_retired=48 general_steps=1 compiled_blocks=1 compiled_instructions=48 generated_words=5424 parity=true
+BG26_SIZE order=Relaxed form=mixed length=52 budget=116 reference_retired=53 total_retired=53 native_retired=52 general_steps=1 compiled_blocks=1 compiled_instructions=52 generated_words=5876 parity=true
+BG26_SIZE order=Relaxed form=mixed length=56 budget=120 reference_retired=57 total_retired=57 native_retired=56 general_steps=1 compiled_blocks=1 compiled_instructions=56 generated_words=6328 parity=true
+BG26_SIZE order=Relaxed form=mixed length=60 budget=124 reference_retired=61 total_retired=61 native_retired=60 general_steps=1 compiled_blocks=1 compiled_instructions=60 generated_words=6780 parity=true
+BG26_SIZE order=Relaxed form=mixed length=62 budget=126 reference_retired=63 total_retired=63 native_retired=62 general_steps=1 compiled_blocks=1 compiled_instructions=62 generated_words=7008 parity=true
+BG26_SIZE order=Relaxed form=mixed length=63 budget=127 reference_retired=64 total_retired=64 native_retired=63 general_steps=1 compiled_blocks=1 compiled_instructions=63 generated_words=7112 parity=true
+BG26_SIZE order=Relaxed form=mixed length=64 budget=128 reference_retired=65 total_retired=65 native_retired=64 general_steps=1 compiled_blocks=1 compiled_instructions=64 generated_words=7232 parity=true
+BG26_SIZE order=Tso form=reg length=32 budget=96 reference_retired=33 total_retired=33 native_retired=32 general_steps=1 compiled_blocks=1 compiled_instructions=32 generated_words=3732 parity=true
+BG26_SIZE order=Tso form=reg length=40 budget=104 reference_retired=41 total_retired=41 native_retired=40 general_steps=1 compiled_blocks=1 compiled_instructions=40 generated_words=4660 parity=true
+BG26_SIZE order=Tso form=reg length=48 budget=112 reference_retired=49 total_retired=49 native_retired=48 general_steps=1 compiled_blocks=1 compiled_instructions=48 generated_words=5588 parity=true
+BG26_SIZE order=Tso form=reg length=52 budget=116 reference_retired=53 total_retired=53 native_retired=52 general_steps=1 compiled_blocks=1 compiled_instructions=52 generated_words=6052 parity=true
+BG26_SIZE order=Tso form=reg length=56 budget=120 reference_retired=57 total_retired=57 native_retired=56 general_steps=1 compiled_blocks=1 compiled_instructions=56 generated_words=6516 parity=true
+BG26_SIZE order=Tso form=reg length=60 budget=124 reference_retired=61 total_retired=61 native_retired=60 general_steps=1 compiled_blocks=1 compiled_instructions=60 generated_words=6980 parity=true
+BG26_SIZE order=Tso form=reg length=62 budget=126 reference_retired=63 total_retired=63 native_retired=62 general_steps=1 compiled_blocks=1 compiled_instructions=62 generated_words=7212 parity=true
+BG26_SIZE order=Tso form=reg length=63 budget=127 reference_retired=64 total_retired=64 native_retired=63 general_steps=1 compiled_blocks=1 compiled_instructions=63 generated_words=7328 parity=true
+BG26_SIZE order=Tso form=reg length=64 budget=128 reference_retired=65 total_retired=65 native_retired=64 general_steps=1 compiled_blocks=1 compiled_instructions=64 generated_words=7444 parity=true
+BG26_SIZE order=Tso form=mem length=32 budget=96 reference_retired=33 total_retired=33 native_retired=32 general_steps=1 compiled_blocks=1 compiled_instructions=32 generated_words=5800 parity=true
+BG26_SIZE order=Tso form=mem length=40 budget=104 reference_retired=41 total_retired=41 native_retired=40 general_steps=1 compiled_blocks=1 compiled_instructions=40 generated_words=7248 parity=true
+BG26_SIZE order=Tso form=mem length=48 budget=112 reference_retired=49 total_retired=49 native_retired=48 general_steps=1 compiled_blocks=1 compiled_instructions=48 generated_words=8696 parity=true
+BG26_FAIL rip=10000 len=52 words=9419 error=b14 out of range
+BG26_FAIL rip=10003 len=51 words=9241 error=b14 out of range
+BG26_FAIL rip=10006 len=50 words=9060 error=b14 out of range
+BG26_FAIL rip=10009 len=49 words=8879 error=b14 out of range
+BG26_SIZE order=Tso form=mem length=52 budget=116 reference_retired=53 total_retired=53 native_retired=48 general_steps=5 compiled_blocks=1 compiled_instructions=48 generated_words=8700 parity=true
+BG26_FAIL rip=10000 len=56 words=10143 error=b14 out of range
+BG26_FAIL rip=10003 len=55 words=9965 error=b14 out of range
+BG26_FAIL rip=10006 len=54 words=9784 error=b14 out of range
+BG26_FAIL rip=10009 len=53 words=9603 error=b14 out of range
+BG26_FAIL rip=1000c len=52 words=9422 error=b14 out of range
+BG26_FAIL rip=1000f len=51 words=9241 error=b14 out of range
+BG26_FAIL rip=10012 len=50 words=9060 error=b14 out of range
+BG26_FAIL rip=10015 len=49 words=8879 error=b14 out of range
+BG26_SIZE order=Tso form=mem length=56 budget=120 reference_retired=57 total_retired=57 native_retired=48 general_steps=9 compiled_blocks=1 compiled_instructions=48 generated_words=8700 parity=true
+BG26_FAIL rip=10000 len=60 words=10867 error=b14 out of range
+BG26_FAIL rip=10003 len=59 words=10689 error=b14 out of range
+BG26_FAIL rip=10006 len=58 words=10508 error=b14 out of range
+BG26_FAIL rip=10009 len=57 words=10327 error=b14 out of range
+BG26_FAIL rip=1000c len=56 words=10146 error=b14 out of range
+BG26_FAIL rip=1000f len=55 words=9965 error=b14 out of range
+BG26_FAIL rip=10012 len=54 words=9784 error=b14 out of range
+BG26_FAIL rip=10015 len=53 words=9603 error=b14 out of range
+BG26_FAIL rip=10018 len=52 words=9422 error=b14 out of range
+BG26_FAIL rip=1001b len=51 words=9241 error=b14 out of range
+BG26_FAIL rip=1001e len=50 words=9060 error=b14 out of range
+BG26_FAIL rip=10021 len=49 words=8879 error=b14 out of range
+BG26_SIZE order=Tso form=mem length=60 budget=124 reference_retired=61 total_retired=61 native_retired=48 general_steps=13 compiled_blocks=1 compiled_instructions=48 generated_words=8700 parity=true
+BG26_FAIL rip=10000 len=62 words=11229 error=b14 out of range
+BG26_FAIL rip=10003 len=61 words=11051 error=b14 out of range
+BG26_FAIL rip=10006 len=60 words=10870 error=b14 out of range
+BG26_FAIL rip=10009 len=59 words=10689 error=b14 out of range
+BG26_FAIL rip=1000c len=58 words=10508 error=b14 out of range
+BG26_FAIL rip=1000f len=57 words=10327 error=b14 out of range
+BG26_FAIL rip=10012 len=56 words=10146 error=b14 out of range
+BG26_FAIL rip=10015 len=55 words=9965 error=b14 out of range
+BG26_FAIL rip=10018 len=54 words=9784 error=b14 out of range
+BG26_FAIL rip=1001b len=53 words=9603 error=b14 out of range
+BG26_FAIL rip=1001e len=52 words=9422 error=b14 out of range
+BG26_FAIL rip=10021 len=51 words=9241 error=b14 out of range
+BG26_FAIL rip=10024 len=50 words=9060 error=b14 out of range
+BG26_FAIL rip=10027 len=49 words=8879 error=b14 out of range
+BG26_SIZE order=Tso form=mem length=62 budget=126 reference_retired=63 total_retired=63 native_retired=48 general_steps=15 compiled_blocks=1 compiled_instructions=48 generated_words=8700 parity=true
+BG26_FAIL rip=10000 len=63 words=11410 error=b14 out of range
+BG26_FAIL rip=10003 len=62 words=11232 error=b14 out of range
+BG26_FAIL rip=10006 len=61 words=11051 error=b14 out of range
+BG26_FAIL rip=10009 len=60 words=10870 error=b14 out of range
+BG26_FAIL rip=1000c len=59 words=10689 error=b14 out of range
+BG26_FAIL rip=1000f len=58 words=10508 error=b14 out of range
+BG26_FAIL rip=10012 len=57 words=10327 error=b14 out of range
+BG26_FAIL rip=10015 len=56 words=10146 error=b14 out of range
+BG26_FAIL rip=10018 len=55 words=9965 error=b14 out of range
+BG26_FAIL rip=1001b len=54 words=9784 error=b14 out of range
+BG26_FAIL rip=1001e len=53 words=9603 error=b14 out of range
+BG26_FAIL rip=10021 len=52 words=9422 error=b14 out of range
+BG26_FAIL rip=10024 len=51 words=9241 error=b14 out of range
+BG26_FAIL rip=10027 len=50 words=9060 error=b14 out of range
+BG26_FAIL rip=1002a len=49 words=8879 error=b14 out of range
+BG26_SIZE order=Tso form=mem length=63 budget=127 reference_retired=64 total_retired=64 native_retired=48 general_steps=16 compiled_blocks=1 compiled_instructions=48 generated_words=8700 parity=true
+BG26_FAIL rip=10000 len=64 words=11591 error=b14 out of range
+BG26_FAIL rip=10003 len=63 words=11413 error=b14 out of range
+BG26_FAIL rip=10006 len=62 words=11232 error=b14 out of range
+BG26_FAIL rip=10009 len=61 words=11051 error=b14 out of range
+BG26_FAIL rip=1000c len=60 words=10870 error=b14 out of range
+BG26_FAIL rip=1000f len=59 words=10689 error=b14 out of range
+BG26_FAIL rip=10012 len=58 words=10508 error=b14 out of range
+BG26_FAIL rip=10015 len=57 words=10327 error=b14 out of range
+BG26_FAIL rip=10018 len=56 words=10146 error=b14 out of range
+BG26_FAIL rip=1001b len=55 words=9965 error=b14 out of range
+BG26_FAIL rip=1001e len=54 words=9784 error=b14 out of range
+BG26_FAIL rip=10021 len=53 words=9603 error=b14 out of range
+BG26_FAIL rip=10024 len=52 words=9422 error=b14 out of range
+BG26_FAIL rip=10027 len=51 words=9241 error=b14 out of range
+BG26_FAIL rip=1002a len=50 words=9060 error=b14 out of range
+BG26_FAIL rip=1002d len=49 words=8879 error=b14 out of range
+BG26_SIZE order=Tso form=mem length=64 budget=128 reference_retired=65 total_retired=65 native_retired=48 general_steps=17 compiled_blocks=1 compiled_instructions=48 generated_words=8700 parity=true
+BG26_SIZE order=Tso form=mixed length=32 budget=96 reference_retired=33 total_retired=33 native_retired=32 general_steps=1 compiled_blocks=1 compiled_instructions=32 generated_words=3640 parity=true
+BG26_SIZE order=Tso form=mixed length=40 budget=104 reference_retired=41 total_retired=41 native_retired=40 general_steps=1 compiled_blocks=1 compiled_instructions=40 generated_words=4548 parity=true
+BG26_SIZE order=Tso form=mixed length=48 budget=112 reference_retired=49 total_retired=49 native_retired=48 general_steps=1 compiled_blocks=1 compiled_instructions=48 generated_words=5456 parity=true
+BG26_SIZE order=Tso form=mixed length=52 budget=116 reference_retired=53 total_retired=53 native_retired=52 general_steps=1 compiled_blocks=1 compiled_instructions=52 generated_words=5912 parity=true
+BG26_SIZE order=Tso form=mixed length=56 budget=120 reference_retired=57 total_retired=57 native_retired=56 general_steps=1 compiled_blocks=1 compiled_instructions=56 generated_words=6364 parity=true
+BG26_SIZE order=Tso form=mixed length=60 budget=124 reference_retired=61 total_retired=61 native_retired=60 general_steps=1 compiled_blocks=1 compiled_instructions=60 generated_words=6820 parity=true
+BG26_SIZE order=Tso form=mixed length=62 budget=126 reference_retired=63 total_retired=63 native_retired=62 general_steps=1 compiled_blocks=1 compiled_instructions=62 generated_words=7044 parity=true
+BG26_SIZE order=Tso form=mixed length=63 budget=127 reference_retired=64 total_retired=64 native_retired=63 general_steps=1 compiled_blocks=1 compiled_instructions=63 generated_words=7152 parity=true
+BG26_SIZE order=Tso form=mixed length=64 budget=128 reference_retired=65 total_retired=65 native_retired=64 general_steps=1 compiled_blocks=1 compiled_instructions=64 generated_words=7272 parity=true

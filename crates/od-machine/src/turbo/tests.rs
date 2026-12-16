@@ -16844,6 +16844,9 @@ mod cr8;
 #[path = "tests_smp.rs"]
 mod smp;
 
+#[path = "tests_long_blocks.rs"]
+mod long_blocks;
+
 // The fast paths of branch `perf-exp` (chaining, the first-way probe, shifts by CL, the write TLB
 // index, upper table shadows, the device translation cache): a child module, as the CPL3 tests.
 #[path = "tests_fast_paths.rs"]

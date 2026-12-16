@@ -1,0 +1,265 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -11323,6 +11323,15 @@
+             true,
+         ),
+         (
++            "QC+IXC+IDC",
++            0,
++            (1 << 27) | 0x90,
++            0x1fa0,
++            0x3f80_0000,
++            0x4000_0000,
++            true,
++        ),
++        (
+             "QC+IXC+UFC",
+             0,
+             (1 << 27) | 0x18,
+@@ -11415,6 +11424,24 @@
+             false,
+         ),
+     ];
++    let boundary_cases = [
++        ("plus zero", 0x0000_0000u32, 0x3f80_0000u32),
++        ("minus zero", 0x8000_0000, 0x3f80_0000),
++        ("exp63", 0x1fff_ffff, 0x3f80_0000),
++        ("exp64", 0x207f_ffff, 0x3f80_0000),
++        ("exp190", 0x5f7f_ffff, 0x3f80_0000),
++        ("exp191", 0x5fff_ffff, 0x3f80_0000),
++        ("cancellation", 0x3f80_0000, 0xbf80_0000),
++        ("overflow", 0x7f7f_ffff, 0x7f7f_ffff),
++        ("min product", 0x2000_0000, 0x2000_0000),
++        ("max product", 0x5f7f_ffff, 0x5f7f_ffff),
++        ("product overflow", 0x5fff_ffff, 0x5fff_ffff),
++        ("small denormal", 1, 0x3f80_0000),
++    ];
++    let mut cases = cases.to_vec();
++    for (name, lhs, rhs) in boundary_cases {
++        cases.push((name, 0, (1 << 27) | 0x10, 0x1fa0, lhs, rhs, true));
++    }
+     for opcode in [0x58, 0x59, 0x5c] {
+         for memory in [false, true] {
+             for &(name, host_fpcr, host_fpsr, mxcsr, lhs, rhs, native) in &cases {
+@@ -11482,6 +11509,13 @@
+                     None,
+                     "{name}, opcode={opcode:x}, memory={memory}"
+                 );
++                let native = if name == "overflow" {
++                    opcode == 0x5c
++                } else if name == "product overflow" && opcode == 0x59 {
++                    false
++                } else {
++                    native
++                };
+                 assert_eq!(engine.stats.retired, u64::from(native), "{name}");
+                 if name == "guest rounding" && opcode == 0x5c {
+                     let fp = &turbo.fp.as_ref().unwrap().sse;
+@@ -11641,6 +11675,76 @@
+     }
+ }
+
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[test]
++fn packed32_sticky_mixed_and_alias_match_general() {
++    use std::arch::asm;
++    let _restore = PackedHostFpRestore::capture();
++    for opcode in [0x58, 0x59] {
++        for mode in [0, 1, 2] {
++            for safe in [false, true] {
++                for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++                    let code = [0x0f, opcode, [0xc1, 0xc0, 0x03][mode]];
++                    let prepare = |machine: &mut Machine| {
++                        machine.code(CODE, &code);
++                        machine.sse(29);
++                        machine.fp_sse_declared = true;
++                        machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
++                        let fp = machine.fp.as_mut().unwrap();
++                        fp.sse.mxcsr = 0x1fa0;
++                        let lhs = if safe {
++                            [0x3f80_0001u32, 0x4000_0000, 0x3f80_0000, 0x8000_0000]
++                        } else {
++                            [0x3f80_0001u32, 0x7f80_0000, 0x0080_0000, 0x8000_0000]
++                        };
++                        for (lane, value) in lhs.into_iter().enumerate() {
++                            fp.sse.xmm[0][lane * 4..lane * 4 + 4]
++                                .copy_from_slice(&value.to_le_bytes());
++                            fp.sse.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(
++                                &if safe {
++                                    [0x3f7f_fffeu32, 0x3f80_0000, 0x3f80_0000, 0x3f80_0000]
++                                } else {
++                                    [0x3f7f_fffeu32, 0, 0x0080_0000, 0x3f80_0000]
++                                }[lane]
++                                    .to_le_bytes(),
++                            );
++                        }
++                        put(&machine.bus, DATA_PTR, &fp.sse.xmm[1]);
++                    };
++                    let mut reference = Machine::new(0xa74);
++                    let mut turbo = Machine::new(0xa74);
++                    prepare(&mut reference);
++                    prepare(&mut turbo);
++                    let mut engine = TurboEngine::new_for_vcpu_order(
++                        0,
++                        order,
++                        super::test_arena().expect("test arena"),
++                    )
++                    .expect("engine");
++                    let left = run_reference(&mut reference, 1);
++                    let seed = (1u64 << 27) | 0x10;
++                    // SAFETY: the guard restores the thread state and traps are disabled.
++                    unsafe {
++                        asm!("msr fpcr, xzr", "msr fpsr, {0}", in(reg) seed, options(nostack));
++                    }
++                    let right = run_turbo(&mut turbo, &mut engine, 1);
++                    let (fpcr, fpsr): (u64, u64);
++                    // SAFETY: reading thread-local FP registers has no side effects.
++                    unsafe {
++                        asm!("mrs {0}, fpcr", "mrs {1}, fpsr", out(reg) fpcr, out(reg) fpsr, options(nostack));
++                    }
++                    assert_eq!((fpcr, fpsr), (0, seed));
++                    assert_eq!(
++                        difference(&reference, &turbo, &view(&left), &view(&right)),
++                        None,
++                        "opcode={opcode:x}, mode={mode}"
++                    );
++                }
++            }
++        }
++    }
++}
++
+ #[test]
+ fn vex256_fp_arithmetic_retains_two_fpsr_clears() {
+     for (prefix, opcode, expected) in [
+@@ -11753,16 +11857,44 @@
+ #[test]
+ #[ignore = "synthetic performance screening; run under nice -5"]
+ fn legacy_sse_background_row_microbench() {
+-    legacy_sse_background_row_microbench_body(false);
++    legacy_sse_background_row_microbench_body(false, false);
+ }
+
+ #[test]
+ #[ignore = "synthetic performance screening; run under nice -5"]
+ fn legacy_sse_background_row_subnormal_microbench() {
+-    legacy_sse_background_row_microbench_body(true);
++    legacy_sse_background_row_microbench_body(true, false);
++}
++
++#[test]
++#[ignore = "synthetic performance screening; run under nice -5"]
++fn legacy_sse_background_row_sticky_microbench() {
++    legacy_sse_background_row_microbench_body(false, true);
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++fn seed_sticky_host_fp() {
++    let fpsr = (1u64 << 27) | 0x10;
++    // SAFETY: traps are disabled and the caller's guard restores the thread state.
++    unsafe {
++        std::arch::asm!("msr fpcr, xzr", "msr fpsr, {0}", in(reg) fpsr, options(nostack));
++    }
++    assert_sticky_host_fp();
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++fn assert_sticky_host_fp() {
++    let (fpcr, fpsr): (u64, u64);
++    // SAFETY: reading these thread-local registers has no side effects.
++    unsafe {
++        std::arch::asm!("mrs {0}, fpcr", "mrs {1}, fpsr", out(reg) fpcr, out(reg) fpsr, options(nostack));
++    }
++    assert_eq!((fpcr, fpsr), (0, (1 << 27) | 0x10));
+ }
+
+-fn legacy_sse_background_row_microbench_body(subnormal: bool) {
++fn legacy_sse_background_row_microbench_body(subnormal: bool, sticky: bool) {
++    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++    let _restore = sticky.then(PackedHostFpRestore::capture);
+     use std::time::Instant;
+     let iters = if subnormal {
+         30_000
+@@ -11852,23 +11984,47 @@
+     machine.state.gpr[RBX as usize] = DATA;
+     let one = 1.0f32.to_bits().to_le_bytes();
+     let input = if subnormal { 1u32.to_le_bytes() } else { one };
++    let stream_input = if sticky {
++        0x3f80_0001u32.to_le_bytes()
++    } else {
++        input
++    };
+     // Sixteen independent output vectors and four immutable input streams.
+     put(&machine.bus, DATA, &input.repeat(16 * 4));
+     for stream in 1..=4 {
+-        put(&machine.bus, DATA + stream * 0x100, &input.repeat(16 * 4));
++        put(
++            &machine.bus,
++            DATA + stream * 0x100,
++            &stream_input.repeat(16 * 4),
++        );
+     }
+     let fp = machine.fp.as_mut().unwrap();
+     fp.sse.mxcsr = 0x1f80;
+     for reg in 0..4 {
+-        fp.sse.xmm[reg] = one.repeat(4).try_into().unwrap();
++        fp.sse.xmm[reg] = if sticky {
++            0x3f7f_fffeu32.to_le_bytes()
++        } else {
++            one
++        }
++        .repeat(4)
++        .try_into()
++        .unwrap();
+     }
+     let initial_state = machine.state.clone();
+     let initial_fp = machine.fp.clone();
+     let initial_defined = machine.defined;
+     let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++    if sticky {
++        seed_sticky_host_fp();
++    }
+     let t = Instant::now();
+     let cold = run_turbo(&mut machine, engine.get(), iters * 212 + 10);
+     let cold_elapsed = t.elapsed();
++    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++    if sticky {
++        assert_sticky_host_fp();
++    }
+     let cold_stats = engine.get().stats.clone();
+     let cold_state = machine.state.clone();
+     let cold_fp = machine.fp.clone();
+@@ -11887,9 +12043,17 @@
+     machine.fp = initial_fp;
+     machine.defined = initial_defined;
+     engine.get().stats = super::TurboStats::default();
++    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++    if sticky {
++        seed_sticky_host_fp();
++    }
+     let t = Instant::now();
+     let warm = run_turbo(&mut machine, engine.get(), iters * 212 + 10);
+     let warm_elapsed = t.elapsed();
++    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++    if sticky {
++        assert_sticky_host_fp();
++    }
+     let warm_stats = engine.get().stats.clone();
+     assert_eq!(cold.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+     assert_eq!(warm.exit, cold.exit);
+@@ -11907,7 +12071,13 @@
+     assert_eq!(machine.state.gpr[R11 as usize], iters * 256);
+     assert_eq!(
+         machine.fp.as_ref().unwrap().sse.mxcsr,
+-        if subnormal { 0x1f82 } else { 0x1f80 }
++        if subnormal {
++            0x1f82
++        } else if sticky {
++            0x1fa0
++        } else {
++            0x1f80
++        }
+     );
+     assert!(cold_stats.compiled_blocks > 0 && warm_stats.compiled_blocks == 0);
+     assert_eq!(cold_stats.general_steps, 1, "cold={cold_stats:?}");

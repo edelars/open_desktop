@@ -1,0 +1,103 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -16914,10 +16914,45 @@
+     if insns.is_empty() {
+         return Compiled::Slow;
+     }
++    // Decode and plan once. A failed fixup never commits the arena or publishes a block;
++    // retry with a prefix of the same immutable decoded instructions.
++    let mut prefix_len = insns.len();
++    loop {
++        match emit_decoded_prefix(
++            engine,
++            rip,
++            page,
++            mode,
++            &insns[..prefix_len],
++            capture_detail,
++            fetch.detail_fetches.as_deref(),
++            next_host.is_none(),
++        ) {
++            Ok(result) => return result,
++            Err(()) if prefix_len > 1 => prefix_len /= 2,
++            Err(()) => return Compiled::Slow,
++        }
++    }
++}
++
++/// Emit one prefix without fetching or decoding guest memory again.
++/// `Err(())` is reserved for the recoverable local B14 range failure.
++#[allow(clippy::too_many_arguments)]
++fn emit_decoded_prefix(
++    engine: &mut TurboEngine,
++    rip: u64,
++    page: u64,
++    mode: CodeMode,
++    insns: &[(u64, Instruction, Plan)],
++    capture_detail: bool,
++    detail_fetches: Option<&[(u64, u8)]>,
++    chain: bool,
++) -> Result<Compiled, ()> {
+     let terminated = insns
+         .last()
+         .is_some_and(|(_, _, plan)| plan.role == Role::Terminator);
+-    let end_rip = at;
++    let (last_rip, last_insn, _) = insns.last().expect("nonempty decoded prefix");
++    let end_rip = last_rip.wrapping_add(u64::from(last_insn.length));
+     // Flag liveness (backward): everything is live at the end and at every possible exit.
+     // The same for the definedness of the flags: needed after an instruction until the static
+     // effects of the instructions after it set or clear every one of them.
+@@ -16944,10 +16979,8 @@
+         live = before;
+     }
+     let len = insns.len();
+-    let detail_guest_bytes = fetch
+-        .detail_fetches
+-        .as_ref()
+-        .and_then(|fetches| detail_fetch_bytes(fetches, rip, end_rip));
++    let detail_guest_bytes =
++        detail_fetches.and_then(|fetches| detail_fetch_bytes(fetches, rip, end_rip));
+     let mut detail_regions = Vec::new();
+     let offsets = engine.offsets;
+     let mut ctx = Ctx {
+@@ -16975,7 +17008,7 @@
+         defined: Defined::IDENTITY,
+         block_page: rip >> 12,
+         // A crossing instruction depends on the translation of the next page as well.
+-        chain: next_host.is_none(),
++        chain,
+         links: Vec::new(),
+         home_valid: [false; 16],
+         home_dirty: [false; 16],
+@@ -17007,7 +17040,7 @@
+         }
+         if !ok {
+             // Should not happen (plan and emitter agree); give the block up.
+-            return Compiled::Slow;
++            return Ok(Compiled::Slow);
+         }
+     }
+     if !terminated {
+@@ -17208,10 +17241,12 @@
+     }
+     let words = ctx.asm.words.len();
+     let Some(base) = ctx.engine.arena.reserve(words) else {
+-        return Compiled::NoSpace;
++        return Ok(Compiled::NoSpace);
+     };
+-    if ctx.asm.finish(base).is_err() {
+-        return Compiled::Slow;
++    match ctx.asm.finish(base) {
++        Ok(()) => {}
++        Err("b14 out of range") => return Err(()),
++        Err(_) => return Ok(Compiled::Slow),
+     }
+     let code = std::mem::take(&mut ctx.asm.words);
+     let links = std::mem::take(&mut ctx.links);
+@@ -17238,5 +17273,5 @@
+         .iter()
+         .map(|(insn_rip, insn, _)| ((insn_rip & 0xfff) as u16, insn.length))
+         .collect();
+-    Compiled::Block(base, len, ranges)
++    Ok(Compiled::Block(base, len, ranges))
+ }

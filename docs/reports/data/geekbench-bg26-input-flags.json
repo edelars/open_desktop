@@ -1,0 +1,28 @@
+{
+  "run_id": "20261214-221018-firmware-geekbench-1vcpu",
+  "accepted_for_timing": false,
+  "trace_complete": false,
+  "samples": [
+    "BGPROBE phase=sample retired=1161838389340 total=8278954175 fast_zero=0 fast_ixc_pe=10240 slow_fpcr=0 slow_nan=154702 slow_rc=0 slow_fpsr=8278789233 slow_ixc_no_pe=0 fpcr_or=0x0 fpsr_or=0x8000010 fpcr_last=0x0 fpsr_last=0x8000010 mxcsr_last=0x1fa0 fpsr_ioc=0 fpsr_ufc=0 fpsr_ofc=0 fpsr_idc=0 fpsr_dzc=0 fpsr_qc=8278789233 fpsr_ixc=8278789233",
+    "BGPROBE phase=sample retired=1163842297715 total=8513412004 fast_zero=0 fast_ixc_pe=10240 slow_fpcr=0 slow_nan=154702 slow_rc=0 slow_fpsr=8513247062 slow_ixc_no_pe=0 fpcr_or=0x0 fpsr_or=0x8000010 fpcr_last=0x0 fpsr_last=0x8000010 mxcsr_last=0x1fa0 fpsr_ioc=0 fpsr_ufc=0 fpsr_ofc=0 fpsr_idc=0 fpsr_dzc=0 fpsr_qc=8513247062 fpsr_ixc=8513247062"
+  ],
+  "delta": {
+    "retired": 2003908375,
+    "total": 234457829,
+    "fast_zero": 0,
+    "fast_ixc_pe": 0,
+    "slow_fpcr": 0,
+    "slow_nan": 0,
+    "slow_rc": 0,
+    "slow_fpsr": 234457829,
+    "slow_ixc_no_pe": 0,
+    "fpsr_ioc": 0,
+    "fpsr_ufc": 0,
+    "fpsr_ofc": 0,
+    "fpsr_idc": 0,
+    "fpsr_dzc": 0,
+    "fpsr_qc": 234457829,
+    "fpsr_ixc": 234457829
+  },
+  "source_sha256": "f53cb314b906af08ea1c66ba639ec2e3b60813f2bd7a9b7533ab46dda18475f4"
+}
