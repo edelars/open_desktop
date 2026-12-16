@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Prepare BG53 once from BG52 repeat; no benchmark or VM is launched."""
+from pathlib import Path
+import hashlib,json,os,shutil,subprocess
+LAB=Path('/private/tmp/od-iret-1214/bg53-lab');OLD=LAB.parent/'bg52-lab';ROOT=Path('/Users/senya/projects/open_desktop')
+RUNNER=LAB.parent/'bg50/runner-B';RUNNER_SHA='030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca'
+def sha(p):
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for b in iter(lambda:f.read(4*1024*1024),b''):h.update(b)
+ return h.hexdigest()
+def clone(a,b):subprocess.run(['/bin/cp','-c',str(a),str(b)],check=True)
+def main():
+ if Path.cwd().resolve()!=ROOT:raise SystemExit('run from project root')
+ if any((LAB/n).exists() for n in ('repeat','probe.py','series.sh','input-manifest.json','verify.py','setup.sha256')):raise SystemExit('outputs already exist')
+ old=json.loads((OLD/'input-manifest.json').read_text());root=ROOT/'work/debian-bench/out/rootfs.raw'
+ if sha(RUNNER)!=RUNNER_SHA or old['runner_sha256']!=RUNNER_SHA:raise ValueError('unexpected runner SHA')
+ if sha(OLD/'probe.py')!=old['probe_sha256'] or sha(OLD/'repeat/scale.py')!=old['launchers']['repeat']:raise ValueError('BG52 launcher/probe SHA mismatch')
+ root_hash=sha(root)
+ if root_hash!=old['rootfs_original_sha256'] or root.stat().st_size!=old['rootfs_original_size']:raise ValueError('pristine rootfs differs')
+ for rel,digest in old['host'].items():
+  if sha(ROOT/rel)!=digest:raise ValueError('host input changed: '+rel)
+ (LAB/'repeat').mkdir();shutil.copy2(OLD/'probe.py',LAB/'probe.py');clone(RUNNER,LAB/'repeat/runner-BG53')
+ for guest in ('longpages','longonepage'):
+  src=OLD/'repeat'/guest;dst=LAB/'repeat'/guest;dst.mkdir()
+  for name,digest in old['guests'][f'repeat/{guest}'].items():
+   if sha(src/name)!=digest:raise ValueError(f'BG52 changed: {guest}/{name}')
+   clone(src/name,dst/name)
+  clone(root,dst/'working.raw')
+  if sha(dst/'working.raw')!=root_hash:raise ValueError('fresh rootfs differs: '+guest)
+  print('prepared',guest,flush=True)
+ source=(OLD/'repeat/scale.py').read_text()
+ for arm,poll in [('A',4096),('B',16384)]:
+  s=source.replace("RUNNER = L / 'runner-BG52'","RUNNER = L / 'runner-BG53'").replace('runner-BG52 and Debian firmware','runner-BG53 and Debian firmware')
+  s=s.replace('TIMEOUT = 360\n',f'TIMEOUT = 360\nPOLL_SEGMENT = {poll}\n',1)
+  old_line="""            'cmd': cmd, 'sha256': digest, 'markers': [], 'validation': 'not_completed'}"""
+  new_line="""            'cmd': cmd, 'poll_segment_requested': POLL_SEGMENT, 'quantum_requested': 65536,
+            'env_overrides': {'OD_TURBO_POLL_SEGMENT': str(POLL_SEGMENT), 'OD_WINDOWS_2P_QUANTUM': '65536'},
+            'sha256': digest, 'markers': [], 'validation': 'not_completed'}"""
+  assert old_line in s;s=s.replace(old_line,new_line,1)
+  old_line="""            proc = sp.Popen(cmd, stdout=log, stderr=sp.STDOUT, cwd=ROOT)"""
+  new_line="""            child_env = os.environ.copy()
+            if any(k.startswith('OD_') for k in child_env):
+                raise ValueError('ambient OD_ variables are forbidden')
+            child_env.update(data['env_overrides'])
+            if (child_env['OD_TURBO_POLL_SEGMENT'] != str(POLL_SEGMENT)
+                    or child_env['OD_WINDOWS_2P_QUANTUM'] != '65536'
+                    or data['poll_segment_requested'] != POLL_SEGMENT
+                    or data['quantum_requested'] != 65536):
+                raise ValueError('requested environment mismatch before Popen')
+            proc = sp.Popen(cmd, stdout=log, stderr=sp.STDOUT, cwd=ROOT, env=child_env)"""
+  assert old_line in s;s=s.replace(old_line,new_line,1)
+  (LAB/'repeat'/f'scale-{arm}.py').write_text(s)
+ schedule=[]
+ for pair,arm in enumerate('ABBABAAB'):
+  for mode in (('S','P') if pair in (0,2,5,7) else ('P','S')):
+   i=len(schedule);schedule.append({'index':i,'pair':pair,'block':pair//4+1,'arm':arm,'mode':mode,'point':f'{mode}53{i:02d}','poll_segment':4096 if arm=='A' else 16384})
+ m={'runner_sha256':RUNNER_SHA,'rootfs_original_sha256':root_hash,'rootfs_original_size':root.stat().st_size,'host':old['host'],
+    'source_bg52_manifest_sha256':sha(OLD/'input-manifest.json'),'probe_sha256':sha(LAB/'probe.py'),'schedule':schedule,
+    'guests':{},'launchers':{arm:sha(LAB/'repeat'/f'scale-{arm}.py') for arm in 'AB'}}
+ for guest in ('longpages','longonepage'):
+  d=LAB/'repeat'/guest;m['guests'][f'repeat/{guest}']={name:sha(d/name) for name in old['guests'][f'repeat/{guest}']}
+ (LAB/'input-manifest.json').write_text(json.dumps(m,indent=2)+'\n')
+ verify='''#!/usr/bin/env python3
+from pathlib import Path
+import hashlib,json,os
+LAB=Path('/private/tmp/od-iret-1214/bg53-lab');ROOT=Path('/Users/senya/projects/open_desktop')
+def sha(path):
+ h=hashlib.sha256()
+ with path.open('rb') as f:
+  for b in iter(lambda:f.read(4*1024*1024),b''):h.update(b)
+ return h.hexdigest()
+def main():
+ if Path.cwd().resolve()!=ROOT or (os.getuid(),os.geteuid(),os.getpriority(os.PRIO_PROCESS,0))!=(501,501,-5):raise ValueError('project root, UID/EUID 501 and nice -5 required')
+ if any(k.startswith('OD_') for k in os.environ):raise ValueError('ambient OD_ variables are forbidden')
+ m=json.loads((LAB/'input-manifest.json').read_text())
+ if sha(LAB/'repeat/runner-BG53')!=m['runner_sha256']:raise ValueError('runner mismatch')
+ if sha(LAB/'probe.py')!=m['probe_sha256']:raise ValueError('probe mismatch')
+ for arm,digest in m['launchers'].items():
+  if sha(LAB/'repeat'/f'scale-{arm}.py')!=digest:raise ValueError('launcher mismatch: '+arm)
+ for path,digest in m['host'].items():
+  if sha(ROOT/path)!=digest:raise ValueError('host mismatch: '+path)
+ for guest,files in m['guests'].items():
+  for name,digest in files.items():
+   if sha(LAB/guest/name)!=digest:raise ValueError(f'guest mismatch: {guest}/{name}')
+  disk=LAB/guest/'working.raw'
+  if disk.stat().st_size!=m['rootfs_original_size'] or sha(disk)!=m['rootfs_original_sha256']:raise ValueError('disk is not pristine: '+guest)
+ for row in m['schedule']:
+  if (LAB/'repeat'/('scale-'+row['point'])).exists():raise ValueError('run already exists: '+str(row))
+ print('BG53 manifest, inputs and empty destinations verified',flush=True)
+if __name__=='__main__':main()
+'''
+ (LAB/'verify.py').write_text(verify)
+ lines=['set -eu','L=/private/tmp/od-iret-1214/bg53-lab','test "$(id -u)" = 501','shasum -a 256 -c "$L/setup.sha256"','python3 "$L/verify.py"','date -u']
+ for row in schedule:lines.append(f'python3 "$L/repeat/scale-{row["arm"]}.py" {row["point"]}')
+ lines.append('date -u');(LAB/'series.sh').write_text('\n'.join(lines)+'\n')
+ names=['prepare.py','probe.py','verify.py','input-manifest.json','series.sh','repeat/scale-A.py','repeat/scale-B.py']
+ with (LAB/'setup.sha256').open('x') as f:
+  for name in names:f.write(sha(LAB/name)+'  '+str(LAB/name)+'\n')
+ print('BG53 prepared runner',RUNNER_SHA,'rootfs',root_hash,flush=True)
+if __name__=='__main__':main()

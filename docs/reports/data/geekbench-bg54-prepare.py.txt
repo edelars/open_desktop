@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Prepare BG54 from verified BG52 inputs. Run once from project root."""
+from pathlib import Path
+import hashlib,json,os,shutil,subprocess,sys
+L=Path(__file__).resolve().parent
+ROOT=Path('/Users/senya/projects/open_desktop')
+OLD=Path('/private/tmp/od-iret-1214/bg52-lab')
+PM=Path('/private/tmp/od-iret-1214/pm23/profile.py')
+RUNNER=Path('/private/tmp/od-iret-1214/bg50/runner-B')
+POINTS=['S5400','P5401','P5402','S5403','S5404','P5405']
+def sha(p):
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for b in iter(lambda:f.read(4*1024*1024),b''):h.update(b)
+ return h.hexdigest()
+def replace(s,a,b):
+ if s.count(a)!=1:raise ValueError('unexpected source: '+a[:80])
+ return s.replace(a,b,1)
+def main():
+ if Path.cwd().resolve()!=ROOT:raise ValueError('run from project root')
+ if os.environ.get('OD_TURBO_POLL_SEGMENT') is not None:raise ValueError('unset OD_TURBO_POLL_SEGMENT')
+ names=['repeat','probe.py','profile.py','input-manifest.json','series.sh','setup.sha256','summary.json']
+ for n in ('verify.py','analyze.py'):
+  if not (L/n).is_file():raise ValueError('missing input '+n)
+ if any((L/n).exists() for n in names) or any((L/('profile-'+p)).exists() for p in POINTS):raise ValueError('output exists')
+ m=json.loads((OLD/'input-manifest.json').read_text())
+ if sha(RUNNER)!=m['runner_sha256'] or sha(OLD/'probe.py')!=m['probe_sha256'] or sha(OLD/'repeat/scale.py')!=m['launchers']['repeat']:raise ValueError('BG52 input mismatch')
+ for p,h in m['host'].items():
+  if sha(ROOT/p)!=h:raise ValueError('host mismatch '+p)
+ root=ROOT/'work/debian-bench/out/rootfs.raw'
+ if root.stat().st_size!=m['rootfs_original_size'] or sha(root)!=m['rootfs_original_sha256']:raise ValueError('rootfs mismatch')
+ for g in ('longpages','longonepage'):
+  for n,h in m['guests']['repeat/'+g].items():
+   if sha(OLD/'repeat'/g/n)!=h:raise ValueError('guest mismatch '+g+'/'+n)
+ (L/'repeat').mkdir();shutil.copy2(OLD/'probe.py',L/'probe.py')
+ subprocess.run(['/bin/cp','-c',str(RUNNER),str(L/'repeat/runner-BG52')],check=True)
+ for g in ('longpages','longonepage'):
+  d=L/'repeat'/g;d.mkdir()
+  s=(OLD/'repeat'/g/'init.c').read_text();s=replace(s,'repeat<8;repeat++','repeat<32;repeat++')
+  (d/'init.c').write_text(s);shutil.copy2(OLD/'repeat'/g/'prepare.py',d/'prepare.py')
+  subprocess.run([sys.executable,str(d/'prepare.py')],cwd=ROOT,env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1'),check=True)
+  if sha(d/'working.raw')!=m['rootfs_original_sha256']:raise ValueError('disk mismatch')
+ s=(OLD/'repeat/scale.py').read_text();s=replace(s,'5 * ITERATIONS * workers * 8','5 * ITERATIONS * workers * 32')
+ needle="    elif report.get('vcpus') is not None:"
+ insert="""        counts = {v['vcpu']: v['cpl3_retired'] for v in vcpus}
+        threshold = 32 * 83886080
+        if (len(counts) != 4 or set(counts) != set(range(4)) or
+                any(type(n) is not int or n < 0 for n in counts.values()) or
+                sum(n >= threshold for n in counts.values()) != workers):
+            raise ValueError(f'CPL3 instruction counts mismatch: {counts!r}')
+"""
+ s=replace(s,needle,insert+needle)
+ (L/'repeat/scale.py').write_text(s)
+ s=PM.read_text();s=replace(s,"r'[SP]23[0-9]{2}'","r'[SP]54[0-9]{2}'")
+ s=replace(s,"runner=(LAB/'runner-PM23').resolve(); scale=LAB/'long-scale-PM23.py'","runner=(LAB/'repeat/runner-BG52').resolve(); scale=LAB/'repeat/scale.py'")
+ old_path="LAB/('scale-'+point)"
+ if s.count(old_path)!=2:raise ValueError('unexpected PM23 scale paths')
+ s=s.replace(old_path,"LAB/'repeat'/('scale-'+point)")
+ s=replace(s,'point must be S23xx or P23xx','point must be S54xx or P54xx')
+ s=replace(s,'time.sleep(0.065)','time.sleep(0.4)')
+ s=replace(s,"require(Path.cwd().resolve()==ROOT,'run from project root')","require(Path.cwd().resolve()==ROOT,'run from project root')\n    require('OD_TURBO_POLL_SEGMENT' not in os.environ,'unset OD_TURBO_POLL_SEGMENT')")
+ (L/'profile.py').write_text(s)
+ manifest={'runner':m['runner_sha256'],'rootfs_sha256':m['rootfs_original_sha256'],'rootfs_size':m['rootfs_original_size'],'host':m['host'],'points':POINTS,'files':{}}
+ for n in ['probe.py','profile.py','repeat/scale.py']+[f'repeat/{g}/{n}' for g in ('longpages','longonepage') for n in ('init.c','init','initrd.img','esp.raw','seed.nv','prepare.py')]:manifest['files'][n]=sha(L/n)
+ (L/'input-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+ lines=['#!/bin/sh','set -eu','test "$(pwd -P)" = /Users/senya/projects/open_desktop','test "$(id -u)" = 501','test "${OD_TURBO_POLL_SEGMENT+x}" != x','shasum -a 256 -c /private/tmp/od-iret-1214/bg54-lab/setup.sha256','python3 /private/tmp/od-iret-1214/bg54-lab/verify.py']
+ lines += ['python3 /private/tmp/od-iret-1214/bg54-lab/profile.py '+p for p in POINTS]
+ (L/'series.sh').write_text('\n'.join(lines)+'\n')
+ with (L/'setup.sha256').open('x') as f:
+  for n in ('prepare.py','verify.py','analyze.py','series.sh','input-manifest.json'):f.write(sha(L/n)+'  '+str(L/n)+'\n')
+ print('prepared BG54',flush=True)
+if __name__=='__main__':main()

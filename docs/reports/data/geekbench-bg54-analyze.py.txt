@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Write compact, reproducible exclusive-hit evidence for accepted BG54 profiles."""
+from pathlib import Path
+from collections import Counter
+import hashlib,json,re,runpy
+L=Path(__file__).resolve().parent
+ROOT=Path('/Users/senya/projects/open_desktop')
+PARSER=ROOT/'docs/reports/data/geekbench-smp-analyze-vcpu-sample.py.txt'
+POINTS=['S5400','P5401','P5402','S5403','S5404','P5405']
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def clean(s):
+ s=re.sub(r'0x[0-9a-fA-F]+','<address>',s)
+ s=re.sub(r'(?<![\w])/(?:[^\s:()]+/)*[^\s:()]+','<path>',s)
+ return s
+def main():
+ output=L/'summary.json'
+ if output.exists():raise ValueError('summary already exists')
+ parse=runpy.run_path(str(PARSER))['parse'];rows=[]
+ for point in POINTS:
+  d=L/('profile-'+point);sd=L/'repeat'/('scale-'+point)
+  r=json.loads((d/'result.json').read_text());datafile=sd/'data.json';data=json.loads(datafile.read_text());sample=d/'sample.txt'
+  if not r['accepted'] or r['point']!=point or sha(sample)!=r['sample']['sha256'] or sha(PARSER)!=r['parser_sha256'] or data['validation']!='passed' or data['returncode']!=0 or data['pid_uid_nice']!=r['pid_uid_nice']:raise ValueError('invalid evidence '+point)
+  reports=[]
+  for line in (sd/'log').read_text().splitlines():
+   try: x=json.loads(line)
+   except json.JSONDecodeError:continue
+   if isinstance(x,dict) and 'activity' in x and 'status' in x:reports.append(x)
+  if len(reports)!=1:raise ValueError('report count '+point)
+  vcpus=reports[0]['vcpus'];counts={v['vcpu']:v['cpl3_retired'] for v in vcpus};threshold=32*83886080;workers=1 if point[0]=='S' else 4
+  if len(vcpus)!=4 or set(counts)!=set(range(4)) or any(type(n) is not int or n<0 for n in counts.values()) or sum(n>=threshold for n in counts.values())!=workers:raise ValueError('CPL3 counts '+point)
+  markers=data['markers'];warm=next(t for t,s in markers if s=='OD-SMP warm-start');done=[t for t,s in markers if ' phase=D ' in s]
+  text=sample.read_text().replace('(in runner-BG52','(in od_runner-runner-BG52');threads=[]
+  for v,total,anon,named,cats in parse(text):
+   clean_names=Counter()
+   for name,n in named.items():clean_names[clean(name)]+=n
+   top=clean_names.most_common(10);mutex=Counter();categories=Counter()
+   for (kind,owner),n in cats.items():
+    categories[(kind,clean(owner))]+=n
+    if kind.startswith('mutex'):mutex[(kind,clean(owner))]+=n
+   def entries(c):return [{'category':k[0],'owner':k[1],'hits':n} for k,n in c.most_common()]
+   threads.append({'vcpu':v,'total':total,'unknown_exclusive':anon,'top_named':[{'name':name,'hits':n} for name,n in top], 'other_named':sum(clean_names.values())-sum(n for _,n in top),'categories':entries(categories),'mutex':entries(mutex),'mutex_total':sum(mutex.values())})
+  rows.append({'point':point,'sample_sha256':sha(sample),'data_sha256':sha(datafile),'checks':{'profile_accepted':True,'scale_validation':True,'cpl3_counts':True,'sample_hash':True,'parser_hash':True},'pid_uid_nice':r['pid_uid_nice'],'cpl3_retired':counts,'warm_to_done_seconds':[round(t-warm,6) for t in done],'sample_elapsed_ns':r['sample']['end_ns']-r['sample']['start_ns'],'left_margin_ns':r['clock_bounds']['left_margin_ns'],'right_margin_ns':r['clock_bounds']['right_margin_ns'],'threads':threads})
+ with output.open('x') as f:json.dump({'schema':1,'threshold':threshold,'points':rows},f,indent=2);f.write('\n')
+ print('wrote',output.name)
+if __name__=='__main__':main()

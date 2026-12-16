@@ -1,0 +1,34 @@
+{
+  "runner": "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca",
+  "rootfs_sha256": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d",
+  "rootfs_size": 8589934592,
+  "host": {
+    "work/debian-bench/firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "work/debian-bench/out/vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed"
+  },
+  "points": [
+    "S5400",
+    "P5401",
+    "P5402",
+    "S5403",
+    "S5404",
+    "P5405"
+  ],
+  "files": {
+    "probe.py": "eaa63afd16fc3e29d719dc30095b8fb9c2f584fed3dd1d478d3683c89ab2640b",
+    "profile.py": "69cf3afeaae56b6075856d2e8e8c6065e8468513ce5a70c997dfcca5a36ef563",
+    "repeat/scale.py": "6f1b6c4548f2a05787b3cef48541dbe4d2b93d86ee9f4634a9a00f95c36178f7",
+    "repeat/longpages/init.c": "1108372d6100dde1b7cb20894d57371e237c04b009d031388ac01a76fd776312",
+    "repeat/longpages/init": "d9e538a4824da8575ed63f5829b4175b814fb942c3b5cbe9e6864a278af2b0c9",
+    "repeat/longpages/initrd.img": "ab9b516c88f3901efb3d8d5f23fce7e6839b6210777402e945e59a2c48ce3a82",
+    "repeat/longpages/esp.raw": "4ecf503871645561c180f6c46baa15f022febfa2993a99079669a3c3ea16dc78",
+    "repeat/longpages/seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+    "repeat/longpages/prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+    "repeat/longonepage/init.c": "d817b2cfd84865525a267f25ff57f93508355d2c4587a61bfdb739787ab59070",
+    "repeat/longonepage/init": "f095f831f90baf6609b59e4beeb24d1362903a71617fe9e557f7c86b79cf36b5",
+    "repeat/longonepage/initrd.img": "df3194cb21c62ed8031484e50d18a0c9b44fbdbf0b3abbc6b48f5ed7c8c703fb",
+    "repeat/longonepage/esp.raw": "510eb92ddd10ff7e3e93b6fb3defde263c55d901dfa3fe99714164e5d3d4a5c6",
+    "repeat/longonepage/seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+    "repeat/longonepage/prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+  }
+}

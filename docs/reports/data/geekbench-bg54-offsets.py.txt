@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Recount exclusive mutex hits below publish_parallel_deadline from BG54 samples."""
+from collections import Counter
+import hashlib,json,re,runpy
+from pathlib import Path
+LAB=Path('/private/tmp/od-iret-1214/bg54-lab')
+PARSER=Path('/Users/senya/projects/open_desktop/docs/reports/data/geekbench-smp-analyze-vcpu-sample.py.txt')
+POINTS=('P5401','P5402','P5405')
+TARGET='6Worker25publish_parallel_deadline'
+OFFSETS=(60,100,132,152,340)
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def main():
+ summary=json.loads((LAB/'summary.json').read_text());rows=summary['points']
+ bypoint={r['point']:r for r in rows}
+ if len(bypoint)!=len(rows):raise ValueError('duplicate summary points')
+ ns=runpy.run_path(str(PARSER));parse=ns['parse'];original_kind=ns['kind'];owner=ns['vm_owner']
+ for point in POINTS:
+  row=bypoint[point];sample=LAB/('profile-'+point)/'sample.txt';data=LAB/'repeat'/('scale-'+point)/'data.json'
+  if sha(sample)!=row['sample_sha256'] or sha(data)!=row['data_sha256']:raise ValueError('raw SHA mismatch '+point)
+  if not all(row['checks'].values()):raise ValueError('unaccepted summary '+point)
+  text=sample.read_text().replace('(in runner-BG52','(in od_runner-runner-BG52')
+  counts=Counter()
+  def classify(chain):
+   kind=original_kind(chain)
+   if kind not in ('mutexwait','mutexlock','mutexdrop'):return kind
+   matches=[n for n in chain if TARGET in n['text'] and '(in od_runner' in n['text']]
+   if not matches:return kind
+   if len(matches)!=1:raise ValueError('ambiguous deadline frame')
+   m=re.search(r'\s\+\s(\d+)\s+\[',matches[0]['text'])
+   if not m:raise ValueError('missing return PC offset')
+   offset=int(m.group(1));nearest=owner(chain)
+   group='deadline' if TARGET in nearest else 'closer VM owner'
+   counts[(offset,group,kind)]+=chain[-1]['count']-chain[-1]['child']
+   return kind
+  parse.__globals__['kind']=classify
+  parsed=parse(text)
+  if len(parsed)!=4:raise ValueError('thread names mismatch')
+  print(point)
+  for (offset,group,kind),n in sorted(counts.items()):
+   print(f'  offset=+{offset} owner={group} kind={kind} hits={n}')
+  for offset in OFFSETS:
+   for group in ('deadline','closer VM owner'):
+    parts=[sum(n for (o,g,k),n in counts.items() if o==offset and g==group and k==kind) for kind in ('mutexwait','mutexlock','mutexdrop')]
+    print(f'  total offset=+{offset} owner={group} wait={parts[0]} lock={parts[1]} drop={parts[2]}')
+  other=sum(n for (o,_,_),n in counts.items() if o not in OFFSETS)
+  print(f'  other offsets total={other}')
+if __name__=='__main__':main()
