@@ -1,0 +1,45 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -525,7 +525,7 @@
+
+ impl BoardIrqSource for ScopedBoardSource<'_, '_> {
+     fn stable_between_device_accesses(&self) -> bool {
+-        lock(self.0).stable_between_device_accesses()
++        lock_irq_bounded(self.0).stable_between_device_accesses()
+     }
+
+     fn pending_vector(&self) -> Option<u8> {
+@@ -715,6 +715,24 @@
+     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+
++// Briefly retry a contended IRQ lock before blocking.
++fn lock_irq_bounded<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
++    match mutex.try_lock() {
++        Ok(guard) => return guard,
++        Err(std::sync::TryLockError::Poisoned(error)) => return error.into_inner(),
++        Err(std::sync::TryLockError::WouldBlock) => {}
++    }
++    for _ in 0..8 {
++        std::hint::spin_loop();
++        match mutex.try_lock() {
++            Ok(guard) => return guard,
++            Err(std::sync::TryLockError::Poisoned(error)) => return error.into_inner(),
++            Err(std::sync::TryLockError::WouldBlock) => {}
++        }
++    }
++    lock(mutex)
++}
++
+ impl SharedState<'_> {
+     fn frame_deadline(&self) -> Option<u64> {
+         self.frame_observer
+@@ -1667,7 +1685,7 @@
+
+     fn publish_parallel_deadline(&self) {
+         if let Some(domain) = &self.env.parallel_time {
+-            let board_deadline = lock(&self.shared.irq).next_deadline_ns();
++            let board_deadline = lock_irq_bounded(&self.shared.irq).next_deadline_ns();
+             let pit_deadline = self
+                 .shared
+                 .pit_ioapic_source
