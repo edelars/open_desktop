@@ -1,0 +1,75 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -521,35 +521,55 @@
+
+ /// The host quantum borrows the board source through this adapter. The source lock ends at
+ /// each method return, before the guest interrupt frame or an instruction can run.
+-struct ScopedBoardSource<'a, 'board>(&'a Mutex<&'board mut dyn BoardIrqSource>);
++struct ScopedBoardSource<'a, 'board> {
++    source: &'a Mutex<&'board mut dyn BoardIrqSource>,
++    unstable: std::cell::Cell<bool>,
++}
++
++impl<'a, 'board> ScopedBoardSource<'a, 'board> {
++    fn new(source: &'a Mutex<&'board mut dyn BoardIrqSource>) -> Self {
++        Self {
++            source,
++            unstable: std::cell::Cell::new(false),
++        }
++    }
++}
+
+ impl BoardIrqSource for ScopedBoardSource<'_, '_> {
+     fn stable_between_device_accesses(&self) -> bool {
+-        lock(self.0).stable_between_device_accesses()
++        if self.unstable.get() {
++            return false;
++        }
++        let stable = lock(self.source).stable_between_device_accesses();
++        // A negative answer is conservative for the rest of this call; never cache true.
++        if !stable {
++            self.unstable.set(true);
++        }
++        stable
+     }
+
+     fn pending_vector(&self) -> Option<u8> {
+-        lock(self.0).pending_vector()
++        lock(self.source).pending_vector()
+     }
+
+     fn acknowledge(&mut self, vector: u8) {
+-        lock(self.0).acknowledge(vector);
++        lock(self.source).acknowledge(vector);
+     }
+
+     fn next_deadline_ns(&self) -> Option<u64> {
+-        lock(self.0).next_deadline_ns()
++        lock(self.source).next_deadline_ns()
+     }
+
+     fn pit_write_ends_quantum(&self) -> bool {
+-        lock(self.0).pit_write_ends_quantum()
++        lock(self.source).pit_write_ends_quantum()
+     }
+
+     fn irq0_edges(&self) -> u64 {
+-        lock(self.0).irq0_edges()
++        lock(self.source).irq0_edges()
+     }
+
+     fn wake_ns(&self) -> Option<u64> {
+-        lock(self.0).wake_ns()
++        lock(self.source).wake_ns()
+     }
+ }
+
+@@ -1747,7 +1767,7 @@
+                     .min();
+                 owner.step_budget(left, deadline)
+             };
+-            let mut source = ScopedBoardSource(&sh.irq);
++            let mut source = ScopedBoardSource::new(&sh.irq);
+             self.dispatch(
+                 vcpu,
+                 engine,

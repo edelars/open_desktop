@@ -1,0 +1,88 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -2643,6 +2643,76 @@
+     use od_isa::{CpuActivity, Register};
+     use std::sync::atomic::AtomicBool;
+
++    #[test]
++    fn scoped_board_source_caches_only_negative_stability_per_call() {
++        struct Probe {
++            stable: Arc<AtomicBool>,
++            stable_calls: Arc<AtomicUsize>,
++            pending: Arc<AtomicUsize>,
++            deadline: Arc<AtomicUsize>,
++            acknowledged: Arc<AtomicUsize>,
++        }
++        impl BoardIrqSource for Probe {
++            fn stable_between_device_accesses(&self) -> bool {
++                self.stable_calls.fetch_add(1, Ordering::Relaxed);
++                self.stable.load(Ordering::Relaxed)
++            }
++            fn pending_vector(&self) -> Option<u8> {
++                Some(self.pending.load(Ordering::Relaxed) as u8)
++            }
++            fn acknowledge(&mut self, vector: u8) {
++                self.acknowledged.store(vector as usize, Ordering::Relaxed);
++            }
++            fn next_deadline_ns(&self) -> Option<u64> {
++                Some(self.deadline.load(Ordering::Relaxed) as u64)
++            }
++        }
++        fn assert_send<T: Send>() {}
++        assert_send::<ScopedBoardSource<'_, '_>>();
++        let stable = Arc::new(AtomicBool::new(true));
++        let stable_calls = Arc::new(AtomicUsize::new(0));
++        let pending = Arc::new(AtomicUsize::new(0x31));
++        let deadline = Arc::new(AtomicUsize::new(100));
++        let acknowledged = Arc::new(AtomicUsize::new(0));
++        let mut probe = Probe {
++            stable: stable.clone(),
++            stable_calls: stable_calls.clone(),
++            pending: pending.clone(),
++            deadline: deadline.clone(),
++            acknowledged: acknowledged.clone(),
++        };
++        let source: &mut dyn BoardIrqSource = &mut probe;
++        let locked = Mutex::new(source);
++        {
++            let mut scoped = ScopedBoardSource::new(&locked);
++            assert_eq!(stable_calls.load(Ordering::Relaxed), 0);
++            assert!(scoped.stable_between_device_accesses());
++            assert!(scoped.stable_between_device_accesses());
++            assert_eq!(stable_calls.load(Ordering::Relaxed), 2);
++            stable.store(false, Ordering::Relaxed);
++            assert!(!scoped.stable_between_device_accesses());
++            assert_eq!(stable_calls.load(Ordering::Relaxed), 3);
++            stable.store(true, Ordering::Relaxed);
++            assert!(!scoped.stable_between_device_accesses());
++            assert_eq!(stable_calls.load(Ordering::Relaxed), 3);
++            assert_eq!(scoped.pending_vector(), Some(0x31));
++            assert_eq!(scoped.next_deadline_ns(), Some(100));
++            pending.store(0x42, Ordering::Relaxed);
++            deadline.store(200, Ordering::Relaxed);
++            assert_eq!(scoped.pending_vector(), Some(0x42));
++            assert_eq!(scoped.next_deadline_ns(), Some(200));
++            scoped.acknowledge(0x42);
++            assert_eq!(acknowledged.load(Ordering::Relaxed), 0x42);
++            assert_eq!(scoped.pending_vector_epoch(), None);
++        }
++        let scoped = ScopedBoardSource::new(&locked);
++        assert!(scoped.stable_between_device_accesses());
++        assert_eq!(stable_calls.load(Ordering::Relaxed), 4);
++        stable.store(false, Ordering::Relaxed);
++        assert!(!scoped.stable_between_device_accesses());
++        assert_eq!(stable_calls.load(Ordering::Relaxed), 5);
++    }
++
+     /// The quantum of the fixture guests on a vCPU thread: the CPL0 set of the S6-16d tests.
+     fn fixture_quantum(
+         call: QuantumCall<'_, '_>,
+@@ -4973,7 +5043,7 @@
+         let mut inert = NoIrqSource;
+         let source_ref: &mut dyn BoardIrqSource = &mut inert;
+         let locked = Mutex::new(source_ref);
+-        let mut scoped = ScopedBoardSource(&locked);
++        let mut scoped = ScopedBoardSource::new(&locked);
+         assert!(scoped.stable_between_device_accesses());
+         let mut source = BootProcessorSource::new(
+             &mut scoped,
