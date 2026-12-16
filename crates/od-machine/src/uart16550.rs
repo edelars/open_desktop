@@ -79,6 +79,7 @@
 
 use crate::HostWake;
 use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const UART_REGISTER_COUNT: u64 = 8;
@@ -155,7 +156,7 @@ impl UartPortSpec {
 /// a single injected byte; there is no FIFO, interrupt delivery, or timing.
 #[derive(Clone, Debug)]
 pub struct Uart16550PollingTx {
-    state: Arc<Mutex<UartState>>,
+    state: Arc<UartShared>,
     spec: UartPortSpec,
 }
 
@@ -165,7 +166,7 @@ pub struct Uart16550PollingTx {
 /// independent transmitter.
 #[derive(Clone, Debug)]
 pub struct Uart16550Handle {
-    state: Arc<Mutex<UartState>>,
+    state: Arc<UartShared>,
     spec: UartPortSpec,
 }
 
@@ -202,6 +203,35 @@ struct UartState {
     line_errors: u8,
 }
 
+#[derive(Debug)]
+struct UartShared {
+    state: Mutex<UartState>,
+    holding_occupied: AtomicBool,
+}
+
+impl UartShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(UartState::new()),
+            holding_occupied: AtomicBool::new(false),
+        }
+    }
+
+    fn with_state<R>(&self, operation: impl FnOnce(&mut UartState) -> R) -> R {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = state.holding.is_some();
+        let result = operation(&mut state);
+        let after = state.holding.is_some();
+        if before != after {
+            self.holding_occupied.store(after, Ordering::Release);
+        }
+        result
+    }
+}
+
 impl Uart16550PollingTx {
     /// Creates a reset transmitter placed at COM1.
     pub fn new() -> Self {
@@ -216,7 +246,7 @@ impl Uart16550PollingTx {
     /// Creates a transmitter placed at `spec` and a handle that aliases its state (S4-24f). The
     /// register behaviour does not depend on the placement.
     pub fn new_with_handle_at(spec: UartPortSpec) -> (Self, Uart16550Handle) {
-        let state = Arc::new(Mutex::new(UartState::new()));
+        let state = Arc::new(UartShared::new());
         (
             Self {
                 state: Arc::clone(&state),
@@ -241,50 +271,44 @@ impl Uart16550PollingTx {
 
     fn with_shared_state(spec: UartPortSpec) -> Self {
         Self {
-            state: Arc::new(Mutex::new(UartState::new())),
+            state: Arc::new(UartShared::new()),
             spec,
         }
     }
 
-    fn with_state<R>(&self, operation: impl FnOnce(&mut UartState) -> R) -> R {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        operation(&mut state)
-    }
-
     fn snapshot(&self) -> UartState {
-        self.with_state(|state| state.clone())
+        self.state.with_state(|state| state.clone())
     }
 
     /// Moves the holding byte into an empty shift register.
     ///
     /// Returns `true` only when a byte was moved.
     pub fn transfer_holding_to_shift(&mut self) -> bool {
-        self.with_state(UartState::transfer_holding_to_shift)
+        self.state.with_state(UartState::transfer_holding_to_shift)
     }
 
     /// Completes the current shift-register byte and returns it unchanged.
     pub fn complete_transmission(&mut self) -> Option<u8> {
-        self.with_state(UartState::complete_transmission)
+        self.state.with_state(UartState::complete_transmission)
     }
 
     /// Resets registers and discards any unfinished transmission.
     pub fn reset(&mut self) {
-        self.with_state(UartState::reset);
+        self.state.with_state(UartState::reset);
     }
 
     /// Supplies one byte to the receive register. A full register is preserved
     /// and reports `Busy` until the guest reads the current byte.
     pub fn inject_received_byte(&mut self, value: u8) -> Result<(), DeviceError> {
-        self.with_state(|state| state.inject_received_byte(value))
+        self.state
+            .with_state(|state| state.inject_received_byte(value))
     }
 
     /// Delivers one byte from the line with overrun and receive-error semantics;
     /// see [`Uart16550Handle::deliver_received_byte`].
     pub fn deliver_received_byte(&mut self, value: u8, errors: u8) -> Result<bool, DeviceError> {
-        self.with_state(|state| state.deliver_received_byte(value, errors))
+        self.state
+            .with_state(|state| state.deliver_received_byte(value, errors))
     }
 }
 
@@ -308,72 +332,66 @@ impl Uart16550Handle {
         self.spec
     }
 
-    fn with_state<R>(&self, operation: impl FnOnce(&mut UartState) -> R) -> R {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        operation(&mut state)
-    }
-
     /// Moves the shared device's holding byte into its shift register.
     pub fn transfer_holding_to_shift(&self) -> bool {
-        self.with_state(UartState::transfer_holding_to_shift)
+        self.state.with_state(UartState::transfer_holding_to_shift)
     }
 
     /// Whether the transmit holding register is occupied. A caller-side STOP
     /// predicate uses this to end a quantum right after a THR write
     /// (FIRMWARE_BOOT.md section 11).
     pub fn holding_occupied(&self) -> bool {
-        self.with_state(|state| state.holding.is_some())
+        self.state.holding_occupied.load(Ordering::Acquire)
     }
 
     /// Completes and returns the shared device's current byte.
     pub fn complete_transmission(&self) -> Option<u8> {
-        self.with_state(UartState::complete_transmission)
+        self.state.with_state(UartState::complete_transmission)
     }
 
     /// Resets the shared device and discards unfinished transmission state.
     pub fn reset(&self) {
-        self.with_state(UartState::reset);
+        self.state.with_state(UartState::reset);
     }
 
     /// The UART interrupt output after the MCR OUT2 gate: a pending enabled
     /// condition (RDA or THRE) and OUT2 set. It has no side effects.
     pub fn interrupt_line(&self) -> bool {
-        self.with_state(|state| state.interrupt_line())
+        self.state.with_state(|state| state.interrupt_line())
     }
 
     /// LSR error bits (OE, PE, FE, BI) pending until an LSR read, without clearing them.
     pub fn line_errors(&self) -> u8 {
-        self.with_state(|state| state.line_errors)
+        self.state.with_state(|state| state.line_errors)
     }
 
     /// The IIR value a guest read would return now, without clearing anything.
     pub fn peek_iir(&self) -> u8 {
-        self.with_state(|state| state.iir())
+        self.state.with_state(|state| state.iir())
     }
 
     /// The byte waiting in the receive register, without consuming it.
     pub fn received_byte(&self) -> Option<u8> {
-        self.with_state(|state| state.received)
+        self.state.with_state(|state| state.received)
     }
 
     /// The FCR value as last written (bits 2..1 are self-clearing and read as
     /// 0). The guest cannot read it: offset 2 reads IIR.
     pub fn fcr(&self) -> u8 {
-        self.with_state(|state| state.fcr)
+        self.state.with_state(|state| state.fcr)
     }
 
     /// Wake `wake` whenever a byte arrives from the line (a host thread feeding a sleeping guest
     /// under [`crate::IdlePacing::Realtime`]). Kept across a reset.
     pub fn set_host_wake(&self, wake: Arc<HostWake>) {
-        self.with_state(|state| state.wake = WakeSlot(Some(wake)));
+        self.state
+            .with_state(|state| state.wake = WakeSlot(Some(wake)));
     }
 
     /// Supplies one byte to the receive register shared with the bus device.
     pub fn inject_received_byte(&self, value: u8) -> Result<(), DeviceError> {
-        self.with_state(|state| state.inject_received_byte(value))
+        self.state
+            .with_state(|state| state.inject_received_byte(value))
     }
 
     /// Delivers one byte from the line (S4-24f). Unlike
@@ -386,7 +404,8 @@ impl Uart16550Handle {
     /// Limitation (not fixed): a real 16550 puts RBR = 0x00 on BREAK, while the
     /// model stores the supplied `value` as given.
     pub fn deliver_received_byte(&self, value: u8, errors: u8) -> Result<bool, DeviceError> {
-        self.with_state(|state| state.deliver_received_byte(value, errors))
+        self.state
+            .with_state(|state| state.deliver_received_byte(value, errors))
     }
 }
 
@@ -615,11 +634,11 @@ impl UartState {
 
 impl BusDevice for Uart16550PollingTx {
     fn read(&mut self, access: DeviceAccess) -> Result<u64, DeviceError> {
-        self.with_state(|state| state.read(access))
+        self.state.with_state(|state| state.read(access))
     }
 
     fn write(&mut self, access: DeviceAccess, value: u64) -> Result<(), DeviceError> {
-        self.with_state(|state| state.write(access, value))
+        self.state.with_state(|state| state.write(access, value))
     }
 }
 
@@ -663,6 +682,32 @@ mod tests {
         write(device, 0, 0x34);
         write(device, 1, 0x12);
         write(device, 3, 0x03);
+    }
+
+    #[test]
+    fn holding_poll_follows_clones_transfer_and_both_reset_paths() {
+        let (mut device, handle) = Uart16550PollingTx::new_with_handle();
+        let other = handle.clone();
+        setup_8n1_divisor(&mut device);
+        assert!(!other.holding_occupied());
+        write(&mut device, 0, b'a');
+        assert!(handle.holding_occupied());
+        assert!(other.transfer_holding_to_shift());
+        assert!(!handle.holding_occupied());
+        assert_eq!(other.complete_transmission(), Some(b'a'));
+        write(&mut device, 0, b'b');
+        assert!(other.holding_occupied());
+        device.reset();
+        assert!(!handle.holding_occupied());
+        setup_8n1_divisor(&mut device);
+        write(&mut device, 0, b'c');
+        assert!(other.holding_occupied());
+        handle.reset();
+        assert!(!other.holding_occupied());
+        setup_8n1_divisor(&mut device);
+        write(&mut device, 0, b'd');
+        assert!(device.transfer_holding_to_shift());
+        assert!(!other.holding_occupied());
     }
 
     #[test]

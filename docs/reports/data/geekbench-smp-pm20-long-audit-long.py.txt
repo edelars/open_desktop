@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Audit the 32 PM20 long memory runs and compute reproducible summaries."""
+import argparse, ast, hashlib, json, math, re, runpy, statistics, sys
+from pathlib import Path
+
+ROOT=Path('/Users/senya/projects/open_desktop')
+LAB=Path('/private/tmp/od-iret-1214/pm20-long')
+ARMS='ABBABAAB'*4
+PIN={
+ 'runner-PM20A':'ab48a1ff8351def3fdbd09ecb45e6ccc468599cbd732246d5235ad3979b4fb5d',
+ 'runner-PM20B':'c645008f8556c03c45c96e93f31c47350adfffa0a98ae92ab20764f0a84afbc2',
+ 'long-scale-PM20A.py':'533c2df8ea89dc08cc7d98f0b3232b2d25a0aaa38b0b10eba9fb18f617148512',
+ 'long-scale-PM20B.py':'57dfa94d577a5db7804c1a4b12f67f91ddfee50403fcac6137e0d048beeb2ee3',
+ 'control.sh':'28d7e55d8b597b48af527c5f47b97ef9ee47a64408ff03778dc9587f4d48366f',
+ 'longpages/init.c':'82eac7aa6c364aa09c8fd20b1f98c8ee3877e630d68059edf5bac99da5ed7e76',
+ 'longonepage/init.c':'be26cfba945266cba4156df74267772f91b276ef0a0328b317107c5e815a7441',
+ 'longpages/init':'7ed376c7c734823730572526567a4417d5aebd4d465df89dc3f06e225b0f79b0',
+ 'longonepage/init':'6b641d320acf39a224ecb6783c594b16e3cc8b5952656fc5474378dff7fcfcdb'}
+METRICS=('first_s','warm_s','full_s','cpu_s','vm_wall_s','cpu_per_vm','first_share','warm_share')
+def require(ok,msg):
+    if not ok:raise ValueError(msg)
+def sha(path):
+    h=hashlib.sha256()
+    with path.open('rb') as f:
+        for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
+    return h.hexdigest()
+def number(x):return type(x) in (int,float) and math.isfinite(x) and x>=0
+
+def audit():
+    require(Path.cwd().resolve()==ROOT,'run from project root')
+    for name,expected in PIN.items():require(sha(LAB/name)==expected,f'input changed: {name}')
+    scale=runpy.run_path(str(LAB/'long-scale-PM20A.py'))
+    require(scale['MODES']['P']==(4,4,True,False),'unexpected P profile')
+    log_path=LAB/'control.log';rawlog=log_path.read_bytes();require(rawlog.endswith(b'\n'),'incomplete control log')
+    records=[];current=None
+    for line in rawlog.decode('utf-8','strict').splitlines():
+        m=re.fullmatch(r'pages ([AB]) (P20\d\d)',line)
+        if m:
+            require(current is None or current['validated'] is not None,'previous run incomplete')
+            current={'arm':m[1],'point':m[2],'pid':None,'markers':[],'validated':None};records.append(current);continue
+        if line.startswith('pages '):raise ValueError('malformed control header')
+        m=re.fullmatch(r'(P20\d\d) \[(\d+), (\d+), (-?\d+)\]',line)
+        if m:
+            require(current is not None and current['point']==m[1] and current['pid'] is None,'PID ordering mismatch')
+            current['pid']=[int(m[2]),int(m[3]),int(m[4])];continue
+        m=re.fullmatch(r'(P20\d\d) ([0-9]+(?:\.[0-9]+)?) (OD-SMP .+)',line)
+        if m:
+            require(current is not None and current['point']==m[1] and current['pid'] is not None and current['validated'] is None,'marker ordering mismatch')
+            current['markers'].append([float(m[2]),m[3]]);continue
+        m=re.fullmatch(r'(P20\d\d) validated (\{.*\})',line)
+        if m:
+            require(current is not None and current['point']==m[1] and current['validated'] is None,'validation ordering mismatch')
+            current['validated']=ast.literal_eval(m[2]);continue
+        if re.match(r'^P20\d\d(?:\s|$)',line):raise ValueError('unrecognised control output')
+    require(len(records)==32 and current is not None and current['validated'] is not None,'control log incomplete')
+    guest=LAB/'longpages';firmware=ROOT/'work/debian-bench/firmware.bin';kernel=ROOT/'work/debian-bench/out/vmlinuz'
+    common={'firmware':sha(firmware),'kernel':sha(kernel),'guest_init':sha(guest/'init'),
+            'guest_source':sha(guest/'init.c'),'initrd':sha(guest/'initrd.img'),'seed':sha(guest/'seed.nv')}
+    esp_sha=sha(guest/'esp.raw');disk_size=(guest/'working.raw').stat().st_size
+    rows=[]
+    for i,(rec,arm) in enumerate(zip(records,ARMS)):
+        point=f'P{2050+i}';dest=LAB/f'scale-{point}'
+        require((rec['point'],rec['arm'])==(point,arm),'run order or arm mismatch')
+        data_path=dest/'data.json';data=json.loads(data_path.read_bytes())
+        require(data.get('point')==point and data.get('mode')=='P' and data.get('vcpus_requested')==4 and data.get('workers_expected')==4 and data.get('parallel') is True and data.get('tso_explicit') is False,'profile mismatch')
+        require(data.get('validation')=='passed' and data.get('returncode')==0 and 'error' not in data,'run failed')
+        pid=data['pid_uid_nice'];require(isinstance(pid,list) and len(pid)==3 and type(pid[0]) is int and pid[0]>0 and pid[1:]==[501,-5] and rec['pid']==pid,'PID/UID/nice mismatch')
+        runner=LAB/f'runner-PM20{arm}'
+        command=list(map(str,[runner,'boot-firmware','--image',firmware,'--disk',dest/'esp.raw','--disk',guest/'working.raw','--disk-write-cache',guest/'working.raw','--nvme-pci','--nvram-in',guest/'seed.nv','--nvram-out',dest/'nvram.out','--com1-out',dest/'com1.bin','--com1-live',dest/'com1-live.txt','--budget',20_000_000_000,'--ram-mib',2048,'--cpu-loop','unified','--guest','windows','--msr-unknown','gp','--parallel','--vcpus',4]))
+        require(data.get('cmd')==command,'runner command mismatch')
+        dig=data['sha256'];require(all(dig.get(k)==v for k,v in common.items()) and dig.get('runner')==PIN[runner.name] and dig.get('esp')==esp_sha and sha(dest/'esp.raw')==esp_sha,'input SHA mismatch')
+        require(dig.get('working_size_before')==disk_size and dig.get('working_size_after')==disk_size,'working disk size mismatch')
+        serial=(dest/'com1-live.txt').read_bytes();require(serial==(dest/'com1.bin').read_bytes(),'serial mismatch')
+        marks=data['markers'];require(marks==rec['markers'] and isinstance(marks,list) and all(isinstance(x,list) and len(x)==2 and number(x[0]) and isinstance(x[1],str) for x in marks),'marker evidence mismatch')
+        require(all(marks[j][0]<=marks[j+1][0] for j in range(len(marks)-1)),'marker time order')
+        counters=scale['validate'](serial,marks,scale['parse_report'](dest/'log'),4,4,True)
+        require(counters==data['counters']==rec['validated'],'counter evidence mismatch')
+        vals={name:t for t,name in marks};start=vals['OD-SMP start'];warm=vals['OD-SMP warm-start'];passed=vals['OD-SMP PASS']
+        f=max(t for t,n in marks if re.fullmatch(r'OD-SMP worker=\d+ phase=F status=0',n));d=max(t for t,n in marks if re.fullmatch(r'OD-SMP worker=\d+ phase=D status=0',n))
+        first=f-start;warm_s=d-warm;full=passed-start;wall=data['wall_seconds'];u=data['user_seconds'];system=data['system_seconds']
+        require(all(number(x) for x in (first,warm_s,full,wall,u,system)) and wall>0 and full>0 and start<=f<=warm<=d<=passed<=wall+.01,'invalid timing')
+        rows.append({'point':point,'arm':arm,'pid':pid[0],'quartet':i//4+1,'first_s':first,'warm_s':warm_s,'full_s':full,
+                     'cpu_s':u+system,'vm_wall_s':wall,'cpu_per_vm':(u+system)/wall,'first_share':first/full,'warm_share':warm_s/full,
+                     'data_sha256':sha(data_path),'com1_sha256':hashlib.sha256(serial).hexdigest(),'runner_log_sha256':sha(dest/'log')})
+    def stats(items):
+        require(items,'empty sample')
+        return {k:{'median':statistics.median(v),'mean':statistics.mean(v),'min':min(v),'max':max(v)} for k in METRICS for v in [[r[k] for r in items]]}
+    summaries=[]
+    for label,items in [(f'quartet-{j+1}',rows[4*j:4*j+4]) for j in range(8)]+[('all',rows)]:
+        a=[r for r in items if r['arm']=='A'];b=[r for r in items if r['arm']=='B'];require(len(a)==len(b)>0,'unbalanced arm count')
+        aa=stats(a);bb=stats(b)
+        comparison={k:{'median_B_minus_A':bb[k]['median']-aa[k]['median'],'median_B_over_A':bb[k]['median']/aa[k]['median'] if aa[k]['median'] else None,
+                       'mean_B_minus_A':bb[k]['mean']-aa[k]['mean'],'mean_B_over_A':bb[k]['mean']/aa[k]['mean'] if aa[k]['mean'] else None} for k in METRICS}
+        summaries.append({'set':label,'A_n':len(a),'B_n':len(b),'A':aa,'B':bb,'comparison':comparison})
+    return {'run_count':len(rows),'inputs':PIN,'control_log_sha256':hashlib.sha256(rawlog).hexdigest(),'common_inputs':common,'esp_sha256':esp_sha,
+            'runs':rows,'summaries':summaries,'limitation':'marker times are host observations; CPU is user+system and CPU/VM uses runner wall time; mutable working disk is checked by size only'}
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--out',type=Path,required=True);a=ap.parse_args()
+    require(a.out.resolve().is_relative_to(LAB),'output must be in pm20-long')
+    result=audit()
+    with a.out.open('x') as f:json.dump(result,f,separators=(',',':'));f.write('\n')
+    print(f"audited {result['run_count']} runs: {a.out}")
+if __name__=='__main__':
+    try:main()
+    except (OSError,ValueError,KeyError,TypeError,SyntaxError,json.JSONDecodeError) as e:
+        print(f'audit failed: {type(e).__name__}: {e}',file=sys.stderr);sys.exit(1)

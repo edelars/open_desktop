@@ -21,7 +21,8 @@
 //! `AcpiPmHandle::take_timer_tick_ns`.
 
 use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace, VirtualClockHandle};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// First port of the PM block.
 pub const ACPI_PM_BASE_PORT: u16 = 0x0600;
@@ -170,59 +171,78 @@ struct PmState {
     timer_tick_pending_ns: u64,
 }
 
+const PM_TICK_PENDING: u8 = 1;
+const PM_STOP_PENDING: u8 = 2;
+
+#[derive(Debug, Default)]
+struct PmShared {
+    state: Mutex<PmState>,
+    pending: AtomicU8,
+}
+
+impl PmShared {
+    fn lock(&self) -> MutexGuard<'_, PmState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Caller holds the state lock, serializing every publication with the payload change.
+    fn publish(&self, state: &PmState) {
+        let flags = u8::from(state.timer_tick_pending_ns != 0) * PM_TICK_PENDING
+            | u8::from(state.stop.is_some()) * PM_STOP_PENDING;
+        self.pending.store(flags, Ordering::Release);
+    }
+}
+
 /// Cloneable observer of the PM device, held by the board's run loop.
 #[derive(Clone, Debug)]
 pub struct AcpiPmHandle {
-    state: Arc<Mutex<PmState>>,
+    state: Arc<PmShared>,
 }
 
 impl AcpiPmHandle {
     /// Successful reads of the PM timer register (any width) since construction.
     pub fn timer_reads(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .timer_reads
+        self.state.lock().timer_reads
     }
 
     /// Whether a PM timer read has queued time that nobody has taken yet.
     pub(crate) fn timer_tick_pending(&self) -> bool {
         self.quantum_boundary_pending(false)
     }
-    /// Observe the timer tick and, on paths that can publish it, the machine stop in one lock.
+    /// Observe pending work without taking the payload lock.
     pub(crate) fn quantum_boundary_pending(&self, check_stop: bool) -> bool {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.timer_tick_pending_ns != 0 || (check_stop && state.stop.is_some())
+        let flags = self.state.pending.load(Ordering::Acquire);
+        flags & (PM_TICK_PENDING | if check_stop { PM_STOP_PENDING } else { 0 }) != 0
     }
 
     /// Takes the virtual time queued by PM timer reads (the port tick,
     /// ISSUE-067), leaving zero. The clock owner advances its clock by the
     /// returned amount; the device never moves the clock itself.
     pub(crate) fn take_timer_tick_ns(&self) -> u64 {
-        std::mem::take(
-            &mut self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .timer_tick_pending_ns,
-        )
+        let mut state = self.state.lock();
+        let tick = std::mem::take(&mut state.timer_tick_pending_ns);
+        if tick != 0 {
+            self.state.publish(&state);
+        }
+        tick
     }
 
     /// The first stop the guest asked for, if any. It stays latched: only
     /// [`Self::platform_reset`] (S7-26) clears it.
     pub fn stop_request(&self) -> Option<MachineStopReason> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).stop
+        self.state.lock().stop
     }
 
     /// Acknowledge the latched stop and return it (S4-21e): the board's restart of the processors
     /// ([`crate::LoadedFirmwareBoard::restart_vcpus`]) is the only caller. Nothing else of the
     /// PM block changes; resetting its registers is [`Self::platform_reset`] (S7-26).
     pub(crate) fn take_stop_request(&self) -> Option<MachineStopReason> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stop
-            .take()
+        let mut state = self.state.lock();
+        let stop = state.stop.take();
+        if stop.is_some() {
+            self.state.publish(&state);
+        }
+        stop
     }
 
     /// The PM block after a platform reset (S7-26): `PM1_STS`, `PM1_EN` and `PM1_CNT` go back
@@ -231,17 +251,18 @@ impl AcpiPmHandle {
     /// board clock, which keeps running across a reset, and `timer_reads` stays a count since
     /// construction.
     pub(crate) fn platform_reset(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock();
         *state = PmState {
             timer_reads: state.timer_reads,
             ..PmState::default()
         };
+        self.state.publish(&state);
     }
 }
 
 /// The PM block device. Offsets are relative to [`ACPI_PM_BASE_PORT`].
 pub struct AcpiPm {
-    state: Arc<Mutex<PmState>>,
+    state: Arc<PmShared>,
     clock: VirtualClockHandle,
 }
 
@@ -265,7 +286,7 @@ const REGISTERS: [(Register, u64, u64); 5] = [
 
 impl AcpiPm {
     pub fn new_with_handle(clock: VirtualClockHandle) -> (Self, AcpiPmHandle) {
-        let state = Arc::new(Mutex::new(PmState::default()));
+        let state = Arc::new(PmShared::default());
         (
             Self {
                 state: Arc::clone(&state),
@@ -319,7 +340,7 @@ fn extract(image: u32, shift: u64, len: u64) -> u64 {
 impl BusDevice for AcpiPm {
     fn read(&mut self, access: DeviceAccess) -> Result<u64, DeviceError> {
         let (register, shift, len) = Self::locate(access)?;
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock();
         let image = match register {
             Register::Sts => u32::from(state.sts),
             Register::En => u32::from(state.en),
@@ -332,6 +353,7 @@ impl BusDevice for AcpiPm {
                 state.timer_tick_pending_ns = state
                     .timer_tick_pending_ns
                     .saturating_add(ACPI_PM_TMR_READ_TICK_NS);
+                self.state.publish(&state);
                 drop(state);
                 self.timer_value()
             }
@@ -350,7 +372,7 @@ impl BusDevice for AcpiPm {
         let byte_mask = (1u32 << (len * 8)) - 1;
         let mask = (byte_mask << (shift * 8)) as u16;
         let value = ((value as u32 & byte_mask) << (shift * 8)) as u16;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock();
         match register {
             // Write-one-to-clear; no event source ever sets a bit.
             Register::Sts => state.sts &= !(value & mask),
@@ -366,6 +388,7 @@ impl BusDevice for AcpiPm {
                     // sleep: the command is dropped and `SLP_EN` reads as zero.
                     if slp_typ == u16::from(ACPI_SLP_TYP_S5) && state.stop.is_none() {
                         state.stop = Some(MachineStopReason::Shutdown);
+                        self.state.publish(&state);
                     }
                 }
             }
@@ -375,6 +398,7 @@ impl BusDevice for AcpiPm {
                 // Any other value is not the reset command and is ignored.
                 if value & mask == u16::from(ACPI_RESET_VALUE) && state.stop.is_none() {
                     state.stop = Some(MachineStopReason::Reset);
+                    self.state.publish(&state);
                 }
             }
         }
@@ -439,6 +463,67 @@ mod tests {
     }
 
     #[test]
+    fn pending_flags_follow_payload_across_clones_and_drains() {
+        for tick in [false, true] {
+            for stop in [false, true] {
+                let (mut pm, handle, _) = device();
+                let other = handle.clone();
+                if tick {
+                    pm.read(acc(8, DWORD)).unwrap();
+                }
+                if stop {
+                    pm.write(acc(12, BYTE), u64::from(ACPI_RESET_VALUE))
+                        .unwrap();
+                    // A later S5 must not replace the first latch.
+                    pm.write(
+                        acc(4, WORD),
+                        u64::from(
+                            ACPI_PM1_CNT_SLP_EN
+                                | (u16::from(ACPI_SLP_TYP_S5) << ACPI_PM1_CNT_SLP_TYP_SHIFT),
+                        ),
+                    )
+                    .unwrap();
+                    assert_eq!(other.stop_request(), Some(MachineStopReason::Reset));
+                }
+                assert_eq!(other.quantum_boundary_pending(false), tick);
+                assert_eq!(other.quantum_boundary_pending(true), tick || stop);
+                assert_eq!(
+                    other.take_timer_tick_ns(),
+                    if tick { ACPI_PM_TMR_READ_TICK_NS } else { 0 }
+                );
+                assert!(!handle.quantum_boundary_pending(false));
+                assert_eq!(handle.quantum_boundary_pending(true), stop);
+                assert_eq!(
+                    handle.take_stop_request(),
+                    if stop {
+                        Some(MachineStopReason::Reset)
+                    } else {
+                        None
+                    }
+                );
+                assert!(!other.quantum_boundary_pending(true));
+            }
+        }
+    }
+
+    #[test]
+    fn taking_stop_preserves_tick_and_reset_clears_both() {
+        let (mut pm, handle, _) = device();
+        let other = handle.clone();
+        pm.read(acc(8, DWORD)).unwrap();
+        pm.write(acc(12, BYTE), u64::from(ACPI_RESET_VALUE))
+            .unwrap();
+        assert_eq!(other.take_stop_request(), Some(MachineStopReason::Reset));
+        assert!(handle.quantum_boundary_pending(false));
+        pm.write(acc(12, BYTE), u64::from(ACPI_RESET_VALUE))
+            .unwrap();
+        other.platform_reset();
+        assert!(!handle.quantum_boundary_pending(true));
+        assert_eq!(handle.take_timer_tick_ns(), 0);
+        assert_eq!(handle.stop_request(), None);
+    }
+
+    #[test]
     fn sci_en_is_set_from_reset_and_cannot_be_cleared() {
         let (mut pm, _, _) = device();
         assert_eq!(pm.read(acc(4, WORD)), Ok(0x0001));
@@ -480,8 +565,12 @@ mod tests {
     fn s5_with_slp_en_stops_with_shutdown() {
         let (mut pm, handle, _) = device();
         assert_eq!(handle.stop_request(), None);
+        assert!(!handle.quantum_boundary_pending(false));
+        assert!(!handle.quantum_boundary_pending(true));
         let command = u64::from(ACPI_PM1_CNT_SLP_EN | (5 << 10));
         pm.write(acc(4, WORD), command).unwrap();
+        assert!(!handle.quantum_boundary_pending(false));
+        assert!(handle.quantum_boundary_pending(true));
         assert_eq!(handle.stop_request(), Some(MachineStopReason::Shutdown));
         // SLP_EN is write-only; SLP_TYP stays.
         assert_eq!(pm.read(acc(4, WORD)), Ok(1u64 | (5 << 10)));
@@ -571,7 +660,7 @@ mod tests {
     #[test]
     fn pm1_status_clears_only_the_written_ones() {
         let (mut pm, _, _) = device();
-        pm.state.lock().unwrap().sts = 0x8721;
+        pm.state.lock().sts = 0x8721;
         pm.write(acc(0, WORD), 0x0021).unwrap();
         assert_eq!(pm.read(acc(0, WORD)), Ok(0x8700));
         pm.write(acc(1, BYTE), 0x07).unwrap();

@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Audit unprofiled I4/BM14 controls: navigation with 8 IDs, clang with 4 IDs."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import statistics
+import sys
+
+BASE = Path(__file__).resolve().parent
+RUNS = Path('work/debian-bench/runs')
+WRAPPER = Path('work/debian-bench/smp_order_control_runner.py')
+STEPS = ('File Compression', 'Navigation', 'HTML5 Browser', 'PDF Renderer', 'Photo Library', 'Clang')
+ORDER = ('I4', 'BM14', 'BM14', 'I4')
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def read_run(timestamp, variant, endpoint, release_hashes, wrapper_hash):
+    if not re.fullmatch(r'\d{6}', timestamp) or int(timestamp[:2]) > 23 or int(timestamp[2:4]) > 59 or int(timestamp[4:]) > 59:
+        raise ValueError(f'invalid HHMMSS: {timestamp}')
+    path = RUNS / f'20261214-{timestamp}-firmware-geekbench-4vcpu'
+    proof_raw = (path / 'smp-order-proof.json').read_bytes()
+    proof = json.loads(proof_raw)
+    log = (path / 'smp-order-events.jsonl').read_bytes()
+    assert log.endswith(b'\n'), f'{path}: incomplete events'
+    events = [json.loads(line) for line in log.splitlines()]
+    raw = (path / 'com1-live.txt').read_bytes()
+    summary_raw = (path / 'summary.json').read_bytes()
+    summary = json.loads(summary_raw)
+    names = STEPS[:2 if endpoint == 'navigation' else 6]
+    assert [e['event'] for e in events] == ['launch', 'heading'] + ['marker'] * len(names) + ['stop']
+    launch, stop = events[0], events[-1]
+    markers = events[1:-1]
+    assert proof['run_id'] == path.name and proof['uid'] == 501 and proof['nice'] == -5
+    assert isinstance(proof['pid'], int) and proof['pid'] > 0
+    assert proof['control'] == 'parallel' and proof['endpoint'] == endpoint
+    assert proof['quantum'] is None and proof['quantum_source'] == 'native_default' and proof['watch_all_hit'] is False
+    for key in ('runner_sha256', 'run_id', 'pid', 'uid', 'nice', 'control', 'endpoint', 'quantum', 'quantum_source', 'watch_all_hit'):
+        assert proof[key] == launch[key]
+    assert proof['runner_sha256'] == release_hashes[variant] == stop['runner_sha256_after']
+    assert proof['events_sha256'] == sha(log) and proof['com1_sha256'] == sha(raw)
+    assert [e['name'] for e in markers] == ['Single-Core', *names]
+    previous = 0
+    for event in markers:
+        n = event['complete_bytes']
+        assert isinstance(n, int) and previous < n <= len(raw)
+        prefix = raw[:n]
+        assert prefix.endswith(b'\n') and event['complete_sha256'] == sha(prefix)
+        expected = event['name'] if event['event'] == 'heading' else 'Running ' + event['name']
+        assert prefix.splitlines()[-1].strip().decode('ascii') == expected
+        previous = n
+    assert raw.endswith(b'\n')
+    headings = [line.strip() for line in raw.splitlines() if line.strip() in (b'Single-Core', b'Multi-Core')]
+    running = [m.group(1).decode('ascii', 'replace') for line in raw.splitlines() if (m := re.match(rb'^\s*Running ([^\r\n]+)$', line))]
+    assert headings == [b'Single-Core'] and running == list(names)
+    assert not re.search(rb'segfault|kernel panic|\boops:|^\s*ODBENCH-END\b', raw, re.IGNORECASE | re.MULTILINE)
+    times = [e['observed_mono_ns'] for e in markers]
+    assert launch['launch_mono_ns'] <= times[0] <= times[1] and all(a < b for a, b in zip(times[1:], times[2:]))
+    assert times[-1] <= stop['stop_mono_ns']
+    assert all(0 <= b-a < 300_000_000_000 for a, b in zip([launch['launch_mono_ns']] + times, times))
+    assert stop['valid'] is True and stop['reason'] == 'endpoint' and stop['runner_exit'] == -15
+    assert stop['com1_sha256'] == sha(raw) and stop['com1_bytes'] == len(raw)
+    assert summary['path'] == 'firmware' and summary['mode'] == 'geekbench' and summary['vcpus'] == 4
+    assert summary['exit'] == 143 and summary['completed'] is False
+    assert summary['runner']['sha256'] == wrapper_hash
+    assert Path(summary['runner']['path']).resolve() == WRAPPER.resolve()
+    assert summary.get('page_fault_signature') is None
+    assert summary['budget'] == 1200000000000
+    assert all(re.fullmatch(r'[0-9a-f]{64}', summary[key]) for key in ('kernel_sha256', 'initrd_sha256'))
+    intervals = {names[i]: times[i+2]-times[i+1] for i in range(len(names)-1)}
+    return {'id': timestamp, 'variant': variant, 'release_sha256': release_hashes[variant],
+            'pid': proof['pid'], 'uid': proof['uid'], 'nice': proof['nice'],
+            'summary_sha256': sha(summary_raw), 'proof_sha256': sha(proof_raw),
+            'interval_ns': intervals, 'total_ns': times[-1]-times[1],
+            'inputs': {key: summary[key] for key in ('kernel_sha256', 'initrd_sha256', 'budget', 'runner')},
+            'events_sha256': sha(log), 'com1_sha256': sha(raw)}
+
+def compare(rows, key):
+    a = [key(row) for row in rows if row['variant'] == 'I4']
+    b = [key(row) for row in rows if row['variant'] == 'BM14']
+    ma, mb = statistics.median(a), statistics.median(b)
+    assert ma > 0 and mb > 0
+    return {'i4_ns': a, 'bm14_ns': b, 'i4_median_ns': ma, 'bm14_median_ns': mb,
+            'change_percent': (mb / ma - 1) * 100,
+            'i4_range_ns': [min(a), max(a)], 'bm14_range_ns': [min(b), max(b)],
+            'nonoverlap': max(b) < min(a),
+            'difference_exceeds_each_span': ma-mb > max(max(a)-min(a), max(b)-min(b))}
+
+def gate(group):
+    c = compare(group, lambda r: r['total_ns'])
+    c['direct_pairs_improve'] = group[1]['total_ns'] < group[0]['total_ns'] and group[2]['total_ns'] < group[3]['total_ns']
+    c['pass'] = c['change_percent'] <= -5 and c['nonoverlap'] and c['difference_exceeds_each_span'] and c['direct_pairs_improve']
+    return c
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] not in ('navigation', 'clang') or len(args) != (9 if args[0] == 'navigation' else 5):
+        raise ValueError('usage: audit-bm14.py navigation I4 BM14 BM14 I4 I4 BM14 BM14 I4 | clang I4 BM14 BM14 I4 (HHMMSS)')
+    endpoint, ids = args[0], args[1:]
+    assert len(set(ids)) == len(ids) and ids == sorted(ids), 'IDs must be unique and chronological'
+    release_hashes = {name: sha((BASE / ('runner-' + name)).read_bytes()) for name in ORDER}
+    assert release_hashes['I4'] != release_hashes['BM14']
+    wrapper_hash = sha(WRAPPER.read_bytes())
+    rows = [read_run(t, variant, endpoint, release_hashes, wrapper_hash) for t, variant in zip(ids, ORDER * (2 if endpoint == 'navigation' else 1))]
+    assert all(r['inputs'] == rows[0]['inputs'] for r in rows)
+    result = {'endpoint': endpoint, 'runs': rows, 'release_sha256': release_hashes, 'wrapper_sha256': wrapper_hash}
+    if endpoint == 'navigation':
+        result['series'] = [gate(rows[:4]), gate(rows[4:])]
+        pooled = compare(rows, lambda r: r['total_ns'])
+        pooled['pass'] = pooled['change_percent'] <= -5 and pooled['nonoverlap'] and pooled['difference_exceeds_each_span']
+        result['pooled'] = pooled
+        result['pass'] = all(x['pass'] for x in result['series']) and pooled['pass']
+    else:
+        result['total'] = gate(rows)
+        result['sections'] = {name: compare(rows, lambda r, n=name: r['interval_ns'][n]) for name in STEPS[:5]}
+        result['pass'] = result['total']['pass'] and all(c['change_percent'] <= 5 for c in result['sections'].values())
+    output = BASE / ('bm14-' + endpoint + '.json')
+    output.write_text(json.dumps(result, indent=2) + '\n')
+    print(json.dumps({'endpoint': endpoint, 'pass': result['pass'], 'output': str(output)}))
+    if not result['pass']:
+        sys.exit(2)
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (AssertionError, ValueError, OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        print(f'audit-bm14: invalid: {exc}', file=sys.stderr)
+        sys.exit(1)

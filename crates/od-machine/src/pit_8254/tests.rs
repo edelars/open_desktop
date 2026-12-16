@@ -1663,3 +1663,30 @@ fn mode4_read_back_status_and_latch() {
     out(&mut dev.pit, 3, 0x00).unwrap();
     assert_eq!((inb(&mut dev.pit, 0), inb(&mut dev.pit, 0)), (0xFF, 0xFF));
 }
+
+#[test]
+fn both_time_ports_publish_to_clones_and_drain_and_reset_clear() {
+    let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
+    let mut dev = Pit8254Devices::new_with_counter_tick(clock);
+    let other = dev.handle.clone();
+    assert!(!other.port_tick_pending());
+    dev.port_b.read(acc(0, BYTE)).unwrap();
+    assert!(other.port_tick_pending());
+    assert_eq!(dev.handle.take_port_tick_ns(), PIT_PORT_B_READ_TICK_NS);
+    assert!(!other.port_tick_pending());
+    assert_eq!(other.take_port_tick_ns(), 0);
+    dev.port_b.write(acc(0, BYTE), 1).unwrap();
+    dev.pit.write(acc(3, BYTE), 0xb0).unwrap();
+    dev.pit.write(acc(2, BYTE), 100).unwrap();
+    dev.pit.write(acc(2, BYTE), 0).unwrap();
+    dev.pit.read(acc(2, BYTE)).unwrap();
+    assert!(other.port_tick_pending());
+    assert_eq!(other.take_port_tick_ns(), PIT_PORT_B_READ_TICK_NS);
+    assert!(!dev.handle.port_tick_pending());
+    dev.port_b.read(acc(0, BYTE)).unwrap();
+    dev.pit.read(acc(2, BYTE)).unwrap();
+    assert!(other.port_tick_pending());
+    other.reset();
+    assert!(!dev.handle.port_tick_pending());
+    assert_eq!(dev.handle.take_port_tick_ns(), 0);
+}

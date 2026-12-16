@@ -1,0 +1,16 @@
+set -eu
+L=/private/tmp/od-iret-1214/pm20-long
+date -u
+for arm in A B; do
+  sha256sum "$L/runner-PM20$arm"
+done
+ps -axo pid,uid,ni,%cpu,comm | grep -E "fseventsd|/cargo$|/rustc$|/od-runner$|/runner-[A-Z]" || true
+i=2050
+for block in 1 2 3 4; do
+  for v in A B B A B A A B; do
+    echo "pages $v P$i"
+    python3 "$L/long-scale-PM20$v.py" "P$i"
+    i=$((i+1))
+  done
+done
+date -u

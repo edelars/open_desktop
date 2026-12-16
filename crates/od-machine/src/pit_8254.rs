@@ -646,6 +646,7 @@ struct PortTick {
 struct Shared {
     state: Mutex<PitSnapshot>,
     port_tick: Mutex<PortTick>,
+    port_tick_pending: AtomicBool,
     /// Whether a channel 2 counter read queues a port tick (S4-37a3).
     counter_tick: AtomicBool,
     /// Whether a channel 0 control word for mode 4 is accepted (S4-39g2). Off unless the
@@ -665,6 +666,22 @@ impl Shared {
 
     fn lock_port_tick(&self) -> std::sync::MutexGuard<'_, PortTick> {
         self.port_tick.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn queue_port_tick(&self, counter_read: bool) {
+        let mut tick = self.lock_port_tick();
+        if counter_read {
+            tick.counter_reads += 1;
+        } else {
+            tick.reads += 1;
+        }
+        let was_pending = tick.pending_ns != 0;
+        tick.pending_ns += PIT_PORT_B_READ_TICK_NS;
+        let is_pending = tick.pending_ns != 0;
+        // Publish before unlocking; the tick payload remains protected by the mutex.
+        if was_pending != is_pending {
+            self.port_tick_pending.store(is_pending, Ordering::Release);
+        }
     }
 }
 
@@ -706,7 +723,7 @@ impl Pit8254Handle {
 
     /// Whether a time-port read has queued time that nobody has taken yet.
     pub fn port_tick_pending(&self) -> bool {
-        self.shared.lock_port_tick().pending_ns != 0
+        self.shared.port_tick_pending.load(Ordering::Acquire)
     }
 
     /// Test injection (S4-37a3): switches the `0x42` tick on or off. Never
@@ -728,7 +745,14 @@ impl Pit8254Handle {
     /// channel 2 counter reads (the port tick), leaving zero. The clock owner
     /// advances its clock by the returned amount.
     pub fn take_port_tick_ns(&self) -> u64 {
-        std::mem::take(&mut self.shared.lock_port_tick().pending_ns)
+        let mut tick = self.shared.lock_port_tick();
+        let pending = std::mem::take(&mut tick.pending_ns);
+        if pending != 0 {
+            self.shared
+                .port_tick_pending
+                .store(false, Ordering::Release);
+        }
+        pending
     }
 
     /// Machine reset: channel 2 uninitialised, channel 0 loaded with the fixed
@@ -738,7 +762,14 @@ impl Pit8254Handle {
     /// tick dropped.
     pub fn reset(&self) {
         *self.shared.lock() = PitSnapshot::default();
-        *self.shared.lock_port_tick() = PortTick::default();
+        let mut tick = self.shared.lock_port_tick();
+        let had_pending = tick.pending_ns != 0;
+        *tick = PortTick::default();
+        if had_pending {
+            self.shared
+                .port_tick_pending
+                .store(false, Ordering::Release);
+        }
     }
 }
 
@@ -776,6 +807,7 @@ impl Pit8254Devices {
         let shared = Arc::new(Shared {
             state: Mutex::new(PitSnapshot::default()),
             port_tick: Mutex::new(PortTick::default()),
+            port_tick_pending: AtomicBool::new(false),
             counter_tick: AtomicBool::new(counter_tick),
             software_strobe: AtomicBool::new(false),
             clock,
@@ -825,9 +857,7 @@ impl BusDevice for Pit8254 {
         drop(state);
         // The byte is sampled; a channel 2 read then costs one port tick (S4-37a3).
         if channel == PitChannel::Channel2 && self.shared.counter_tick.load(Ordering::Relaxed) {
-            let mut port_tick = self.shared.lock_port_tick();
-            port_tick.counter_reads += 1;
-            port_tick.pending_ns += PIT_PORT_B_READ_TICK_NS;
+            self.shared.queue_port_tick(true);
         }
         Ok(u64::from(byte))
     }
@@ -875,9 +905,7 @@ impl BusDevice for PitPortB {
             state.port_b(tick)
         };
         // The value is sampled; the read then costs one port tick.
-        let mut port_tick = self.shared.lock_port_tick();
-        port_tick.reads += 1;
-        port_tick.pending_ns += PIT_PORT_B_READ_TICK_NS;
+        self.shared.queue_port_tick(false);
         Ok(u64::from(value))
     }
 

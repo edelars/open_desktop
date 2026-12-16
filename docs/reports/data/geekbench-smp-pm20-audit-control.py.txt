@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Audit 32 PM20 control runs and compare with the independently rechecked baseline."""
+import argparse, ast, hashlib, json, re, statistics, sys
+from pathlib import Path
+
+LAB=Path('/private/tmp/od-iret-1214')
+PM=LAB/'pm20'
+AUDIT=PM/'audit-series.py'
+AUDIT_SHA='897f980d987775398113ff791898fb24fb7e713c222fc8465f8c310c42dfce8e'
+BASE_SHA='03ca8a52ce0c79749fa471ec91db1694f952a5e3cac0bf77b584b44ec71f9ac6'
+CONTROL_SHA='29b81ee7563523a6db77e4f74a5239240b425a147cb85fa371b52aa4d36f3565'
+ARMS='ABBABAAB'*4
+METRICS=('first_s','warm_s','full_s','cpu_s','vm_wall_s','cpu_per_vm')
+
+def sha(data):return hashlib.sha256(data).hexdigest()
+def require(ok,msg):
+    if not ok:raise ValueError(msg)
+def replace_once(s,old,new):
+    require(s.count(old)==1,f'audit adaptation anchor mismatch: {old}')
+    return s.replace(old,new,1)
+def load_module(source):
+    ns={'__name__':'control_reuse','__file__':str(AUDIT)}
+    exec(compile(source,str(AUDIT),'exec'),ns)
+    return ns
+
+def metrics(rows):
+    require(rows,'empty summary')
+    return {k:{'median':statistics.median([r[k] for r in rows]),'min':min(r[k] for r in rows),'max':max(r[k] for r in rows)} for k in METRICS}
+
+def audit():
+    audit_raw=AUDIT.read_bytes();baseline_raw=(PM/'results.json').read_bytes();control_raw=(PM/'control.sh').read_bytes()
+    require(sha(audit_raw)==AUDIT_SHA and sha(baseline_raw)==BASE_SHA and sha(control_raw)==CONTROL_SHA,'pinned input changed')
+    source=audit_raw.decode();baseline_module=load_module(source)
+    baseline_current=baseline_module['audit']()
+    baseline_file=json.loads(baseline_raw)
+    require(baseline_current==baseline_file,'baseline no longer matches independently audited raw inputs')
+    # Preserve the original per-run verification exactly; replace only its series aggregation.
+    cut=source.index('    summaries=[]')
+    adapted=source[:cut]+"    return {'runs':results,'runner_sha256':runners,'scale_sha256':inputs}\n"
+    for old,new in [("ARMS=('A','B','B','A','A','B','B','A')",f'ARMS={tuple(ARMS)!r}'),
+                    ("for group,base in (('pages',LAB),('simd',PM)):","for group,base in (('pages',LAB),):"),
+                    ("for mode in ('S','P'):","for mode in ('P',):"),
+                    ("point=f'{mode}200{step}'", "point=f'{mode}{2010+step}'")]:
+        adapted=replace_once(adapted,old,new)
+    checked=load_module(adapted)['audit']()
+    rows=checked['runs'];require(len(rows)==32,'control run count')
+    require([r['point'] for r in rows]==[f'P{i}' for i in range(2010,2042)] and [r['arm'] for r in rows]==list(ARMS),'control order')
+    log_raw=(PM/'control.log').read_bytes();require(log_raw.endswith(b'\n'),'control log incomplete')
+    lines=log_raw.decode('utf-8','strict').splitlines();records=[];current=None
+    for line in lines:
+        m=re.fullmatch(r'pages ([AB]) (P20\d\d)',line)
+        if m:
+            require(current is None or current['validated'] is not None,'previous run lacks validation')
+            current={'arm':m[1],'point':m[2],'pid':None,'markers':[],'validated':None};records.append(current);continue
+        if re.match(r'^pages\s',line):raise ValueError('invalid control header')
+        m=re.fullmatch(r'(P20\d\d) \[(\d+), (\d+), (-?\d+)\]',line)
+        if m:
+            require(current is not None and current['point']==m[1] and current['pid'] is None,'PID ordering mismatch')
+            current['pid']=[int(m[2]),int(m[3]),int(m[4])];continue
+        m=re.fullmatch(r'(P20\d\d) ([0-9]+(?:\.[0-9]+)?) (OD-SMP .+)',line)
+        if m:
+            require(current is not None and current['point']==m[1] and current['pid'] is not None and current['validated'] is None,'marker ordering mismatch')
+            current['markers'].append([float(m[2]),m[3]]);continue
+        m=re.fullmatch(r'(P20\d\d) validated (\{.*\})',line)
+        if m:
+            require(current is not None and current['point']==m[1] and current['validated'] is None,'validation ordering mismatch')
+            current['validated']=ast.literal_eval(m[2]);continue
+        if re.match(r'^P20\d\d(?:\s|$)',line):raise ValueError('unrecognised control output')
+    require(len(records)==32 and current is not None and current['validated'] is not None,'incomplete control log')
+    for rec,row in zip(records,rows):
+        require((rec['point'],rec['arm'])==(row['point'],row['arm']),'control log sequence mismatch')
+        data=json.loads((LAB/('scale-'+row['point'])/'data.json').read_bytes())
+        require(rec['pid']==data['pid_uid_nice']==[row['pid'],501,-5] and rec['markers']==data['markers'] and rec['validated']==data['counters'],f"{row['point']}: log evidence mismatch")
+    baseline=[r for r in baseline_file['runs'] if r['group']=='pages' and r['mode']=='P']
+    require(len(baseline)==8 and {r['point'] for r in baseline}=={f'P200{i}' for i in range(8)},'baseline pages P missing')
+    summaries=[]
+    sets=[(f'quartet-{i+1}',rows[i*4:(i+1)*4]) for i in range(8)] + [('control',rows),('baseline',baseline),('combined',baseline+rows)]
+    for label, subset in sets:
+        group={arm:[r for r in subset if r['arm']==arm] for arm in ('A','B')}
+        require(len(group['A'])==len(group['B']) and len(group['A'])>0,f'{label} arm count')
+        ma,mb=metrics(group['A']),metrics(group['B'])
+        comparison={}
+        for k in METRICS:
+            a,b=ma[k]['median'],mb[k]['median']
+            comparison[k]={'B_minus_A':b-a,'B_over_A':b/a if a else None}
+        summaries.append({'set':label,'A_n':len(group['A']),'B_n':len(group['B']),'A':ma,'B':mb,'comparison':comparison})
+    return {'diagnostic':'PM20 pages P control','audit_series_sha256':AUDIT_SHA,'baseline_sha256':BASE_SHA,
+            'control_script_sha256':CONTROL_SHA,'control_log_sha256':sha(log_raw),'runner_sha256':checked['runner_sha256'],
+            'control_runs':rows,'baseline_runs':baseline,'summaries':summaries,
+            'limitation':'marker times are host observations; CPU is user+system of runner and CPU/VM divides by runner wall time'}
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--out',type=Path,required=True);args=ap.parse_args()
+    require(args.out.resolve().is_relative_to(PM),'output must be in pm20')
+    result=audit()
+    with args.out.open('x') as f:json.dump(result,f,separators=(',',':'));f.write('\n')
+    print(f"audited {len(result['control_runs'])} control runs: {args.out}")
+if __name__=='__main__':
+    try:main()
+    except (OSError,ValueError,KeyError,TypeError,SyntaxError,json.JSONDecodeError) as e:
+        print(f'audit failed: {type(e).__name__}: {e}',file=sys.stderr);sys.exit(1)
