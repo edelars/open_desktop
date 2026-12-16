@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Audit the BG29 32-run series and summarize each half and both halves."""
+import argparse, hashlib, json, math, os, re, runpy, statistics, sys
+from pathlib import Path
+
+ROOT=Path('/Users/senya/projects/open_desktop')
+LAB=Path('/private/tmp/od-iret-1214/bg29-lab/exact')
+PM=LAB.parent/'sticky'
+ARMS=('A','B','B','A','A','B','B','A')
+def require(ok, message):
+    if not ok: raise ValueError(message)
+def sha(path):
+    h=hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
+    return h.hexdigest()
+def number(x): return type(x) in (int,float) and math.isfinite(x) and x>=0
+
+def audit():
+    require(Path.cwd().resolve()==ROOT,'run from project root')
+    runners={}
+    for arm in ('A','B'):
+        p=LAB/f'runner-BG29{arm}';q=PM/f'runner-BG29{arm}'
+        require(p.is_file() and q.is_file() and sha(p)==sha(q),f'{arm} runner copies differ or missing')
+        runners[arm]=sha(p)
+    require(runners['A']!=runners['B'],'runner hashes are identical')
+    results=[]; inputs={}
+    for group,base in (('exact',LAB),('sticky',PM)):
+        for arm in ('A','B'):
+            path=base/f'long-scale-BG29{arm}.py'
+            inputs[str(path)]=sha(path)
+        scale_sources=[(base/f'long-scale-BG29{arm}.py').read_text() for arm in ('A','B')]
+        require(scale_sources[0].replace('runner-BG29A','runner-BG29B')==scale_sources[1],'scale A/B source mismatch')
+        scale=runpy.run_path(str(base/'long-scale-BG29A.py'))
+        source4=(base/'longpages/init.c').read_text()
+        source1=(base/'longonepage/init.c').read_text()
+        expected1=source4.replace('#define N 4','#define N 1',1).replace(
+            'sh->result[0]==0 && sh->result[1]==0 && sh->result[2]==0 && sh->result[3]==0',
+            'sh->result[0]==0',1)
+        guard='#define ITERATIONS 8388608UL'
+        require(source1==expected1 and '#define PAGES 8192UL' in source1 and guard in source1,
+                f'{group}: guest sources or workload guard mismatch')
+        for mode in ('S','P'):
+            cpus,workers,parallel,tso=scale['MODES'][mode]
+            require((cpus,workers,parallel,tso)==((4,1,True,False) if mode=='S' else (4,4,True,False)),'scale mode changed')
+            guest=base/('longonepage' if workers==1 else 'longpages')
+            for step,arm in enumerate(ARMS):
+                point=f'{mode}290{step}';dest=base/f'scale-{point}'
+                data_path=dest/'data.json';data=json.loads(data_path.read_bytes())
+                require(data.get('point')==point and data.get('mode')==mode and data.get('vcpus_requested')==cpus and data.get('workers_expected')==workers and data.get('parallel') is True and data.get('tso_explicit') is False, f'{group} {point}: profile mismatch')
+                pid=data.get('pid_uid_nice');require(isinstance(pid,list) and len(pid)==3 and type(pid[0]) is int and pid[0]>0 and pid[1:]==[501,-5],f'{group} {point}: PID/UID/nice')
+                require(data.get('returncode')==0 and data.get('validation')=='passed' and 'error' not in data,f'{group} {point}: incomplete')
+                runner=base/f'runner-BG29{arm}'
+                cmd=list(map(str,[runner,'boot-firmware','--image',ROOT/'work/debian-bench/firmware.bin','--disk',dest/'esp.raw','--disk',guest/'working.raw','--disk-write-cache',guest/'working.raw','--nvme-pci','--nvram-in',guest/'seed.nv','--nvram-out',dest/'nvram.out','--com1-out',dest/'com1.bin','--com1-live',dest/'com1-live.txt','--budget',20_000_000_000,'--ram-mib',2048,'--cpu-loop','unified','--guest','windows','--msr-unknown','gp','--parallel','--vcpus',4]))
+                require(data.get('cmd')==cmd,f'{group} {point}: command/arm mismatch')
+                paths={'runner':runner,'firmware':ROOT/'work/debian-bench/firmware.bin','kernel':ROOT/'work/debian-bench/out/vmlinuz','guest_init':guest/'init','guest_source':guest/'init.c','initrd':guest/'initrd.img','esp':dest/'esp.raw','seed':guest/'seed.nv'}
+                dig=data['sha256']
+                for key,path in paths.items():require(dig.get(key)==sha(path),f'{group} {point}: {key} SHA mismatch')
+                require(dig['runner']==runners[arm] and dig['esp']==sha(guest/'esp.raw'),f'{group} {point}: runner or ESP mismatch')
+                size=(guest/'working.raw').stat().st_size
+                require(dig.get('working_size_before')==size and dig.get('working_size_after')==size,f'{group} {point}: disk size mismatch')
+                raw=(dest/'com1-live.txt').read_bytes();require(raw==(dest/'com1.bin').read_bytes(),f'{group} {point}: serial mismatch')
+                marks=data['markers'];require(isinstance(marks,list) and all(isinstance(x,list) and len(x)==2 and number(x[0]) and isinstance(x[1],str) for x in marks),f'{group} {point}: marker shape')
+                require(all(marks[i][0]<=marks[i+1][0] for i in range(len(marks)-1)),f'{group} {point}: marker time order')
+                report=scale['parse_report'](dest/'log');counters=scale['validate'](raw,marks,report,cpus,workers,True)
+                require(counters==data.get('counters'),f'{group} {point}: counters mismatch')
+                vals={text:t for t,text in marks};start=vals['OD-SMP start'];warm=vals['OD-SMP warm-start'];passed=vals['OD-SMP PASS']
+                f=max(t for t,text in marks if re.fullmatch(r'OD-SMP worker=\d+ phase=F status=0',text));d=max(t for t,text in marks if re.fullmatch(r'OD-SMP worker=\d+ phase=D status=0',text))
+                first=f-start;warm_time=d-warm;full=passed-start
+                wall=data['wall_seconds'];u=data['user_seconds'];s=data['system_seconds']
+                require(all(number(x) for x in (first,warm_time,full,wall,u,s)) and wall>0 and start<=f<=warm<=d<=passed<=wall+.01,f'{group} {point}: invalid timings')
+                results.append({'group':group,'mode':mode,'step':step,'series':1 if step<4 else 2,'arm':arm,'point':point,'pid':pid[0],
+                  'first_s':first,'warm_s':warm_time,'full_s':full,'vm_wall_s':wall,'cpu_s':u+s,'cpu_per_vm':(u+s)/wall,
+                  'data_sha256':sha(data_path),'com1_sha256':hashlib.sha256(raw).hexdigest(),'log_sha256':sha(dest/'log')})
+    require(len(results)==32,'incomplete series')
+    summaries=[]
+    metrics=('first_s','warm_s','full_s','vm_wall_s','cpu_s','cpu_per_vm')
+    for group in ('exact','sticky'):
+        for mode in ('S','P'):
+            for arm in ('A','B'):
+                for series in (1,2,'combined'):
+                    selected=[r for r in results if r['group']==group and r['mode']==mode and r['arm']==arm and (series=='combined' or r['series']==series)]
+                    require(len(selected)==(4 if series=='combined' else 2),'unexpected series count')
+                    values={}
+                    for key in metrics:
+                        v=[r[key] for r in selected];values[key]={'median':statistics.median(v),'min':min(v),'max':max(v)}
+                    summaries.append({'group':group,'mode':mode,'arm':arm,'series':series,'n':len(selected),'metrics':values})
+    return {'run_count':len(results),'runner_sha256':runners,'scale_sha256':inputs,'series_sha256':sha(PM.parent/'series.sh'),'runs':results,'summaries':summaries,'limitation':'CPU/VM is child user+system CPU seconds divided by runner wall seconds; marker times are host observations'}
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--out',type=Path,required=True);a=ap.parse_args()
+    require(a.out.resolve().is_relative_to(PM),'output must be in bg29 lab')
+    result=audit()
+    with a.out.open('x') as f:json.dump(result,f,separators=(',',':'));f.write('\n')
+    print(f"audited {result['run_count']} runs: {a.out}")
+if __name__=='__main__':
+    try:main()
+    except (OSError,ValueError,KeyError,TypeError,json.JSONDecodeError) as exc:
+        print(f'audit failed: {type(exc).__name__}: {exc}',file=sys.stderr);sys.exit(1)

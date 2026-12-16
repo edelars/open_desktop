@@ -1,0 +1,30 @@
+set -eu
+L=/private/tmp/od-iret-1214/bg29-lab
+date -u
+for arm in A B; do
+  cmp "$L/exact/runner-BG29$arm" "$L/sticky/runner-BG29$arm"
+  sha256sum "$L/exact/runner-BG29$arm"
+done
+ps -axo pid,uid,ni,%cpu,comm | grep -E "fseventsd|/cargo$|/rustc$|/od-runner$|/runner-[A-Z]" || true
+for step in 0 1 2 3 4 5 6 7; do
+  case "$step" in
+    0|3|4|7) variant=A ;;
+    *) variant=B ;;
+  esac
+  case "$step" in
+    0|2|5|7) modes="P S" ;;
+    *) modes="S P" ;;
+  esac
+  case "$step" in
+    0|2|5|7) groups="sticky exact" ;;
+    *) groups="exact sticky" ;;
+  esac
+  for group in $groups; do
+    if test "$group" = sticky; then dir="$L/sticky"; else dir="$L/exact"; fi
+    for mode in $modes; do
+      echo "$group $variant $mode$step"
+      python3 "$dir/long-scale-BG29$variant.py" "${mode}290${step}"
+    done
+  done
+done
+date -u

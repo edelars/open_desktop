@@ -1,0 +1,50 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -7223,12 +7223,9 @@
+     }
+ }
+
+-/// The hot atomics of the shared state sit where they sat before the idle pacing was added
+-/// (measured at 0aeb2d4): the host side of the idle arbiter lives in [`Kicks`], not here, because
+-/// a new field moved every offset after it by 8 bytes and a measured +1.7% in the parallel hot
+-/// loop was not ruled out as a cache-line effect. The numbers are those of the pinned toolchain's
+-/// field order; if a compiler update reorders the fields, re-measure the parallel hot loop (A/B
+-/// against the previous layout) before changing them.
++/// Pins the measured test-build layout (ISSUE-874); test-only ParallelConfig hooks make it
++/// different from the ordinary production layout. Before changing these expectations, remeasure
++/// both layouts and compare the parallel workload as in PM22, including the production build.
+ #[cfg(test)]
+ mod shared_state_layout {
+     use super::*;
+@@ -7237,16 +7234,22 @@
+     #[test]
+     fn shared_state_layout_is_pinned() {
+         type S = SharedState<'static>;
+-        assert_eq!(size_of::<S>(), 504);
++        assert_eq!(size_of::<S>(), 528);
++        assert_eq!(size_of::<ParallelConfig>(), 112);
+         let fields = [
+-            ("frame_retired", offset_of!(S, frame_retired), 208),
+-            ("stop_all", offset_of!(S, stop_all), 499),
+-            ("finish", offset_of!(S, finish), 500),
+-            ("split_owner", offset_of!(S, split_owner), 352),
+-            ("owner", offset_of!(S, owner), 376),
+-            ("accounted_retired", offset_of!(S, accounted_retired), 400),
+-            ("irq", offset_of!(S, irq), 408),
+-            ("remaining", offset_of!(S, remaining), 448),
++            ("frame_retired", offset_of!(S, frame_retired), 224),
++            ("stop_all", offset_of!(S, stop_all), 523),
++            ("finish", offset_of!(S, finish), 524),
++            ("split_owner", offset_of!(S, split_owner), 368),
++            (
++                "last_descriptor_request",
++                offset_of!(S, last_descriptor_request),
++                376,
++            ),
++            ("owner", offset_of!(S, owner), 400),
++            ("accounted_retired", offset_of!(S, accounted_retired), 424),
++            ("irq", offset_of!(S, irq), 432),
++            ("remaining", offset_of!(S, remaining), 472),
+         ];
+         for (name, actual, expected) in fields {
+             assert_eq!(actual, expected, "SharedState::{name} moved");

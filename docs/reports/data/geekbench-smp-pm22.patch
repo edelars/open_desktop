@@ -1,0 +1,123 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -300,6 +300,8 @@
+ /// holds it.
+ struct Kicks {
+     cells: Vec<KickCell>,
++    /// Scheduling hint only: the last eligible descriptor requester.
++    last_descriptor_request: AtomicUsize,
+     /// Wakes the idle arbiter that waits in real time ([`crate::IdlePacing::Realtime`]); `None`
+     /// (nothing to do on a kick) in the default mode.
+     wake: Option<Arc<crate::HostWake>>,
+@@ -321,6 +323,7 @@
+                 })
+                 .collect(),
+             wake: None,
++            last_descriptor_request: AtomicUsize::new(NO_OWNER),
+             idle: IdleHost {
+                 pacing: crate::IdlePacing::Instant,
+                 poll: crate::DEFAULT_IDLE_POLL,
+@@ -678,8 +681,6 @@
+     reason: Mutex<Option<ParallelFinish>>,
+     /// The vCPU that holds the split-lock gate, or [`NO_OWNER`].
+     split_owner: AtomicUsize,
+-    /// Scheduling hint only: the last eligible descriptor requester.
+-    last_descriptor_request: AtomicUsize,
+     controller: OnceLock<Thread>,
+     /// The single clock owner (D7): the lock is above the APIC lock in the order (a charge takes
+     /// the APIC lock under it); nothing takes it under the APIC lock.
+@@ -993,7 +994,9 @@
+         let deadline = Instant::now() + self.config.split_timeout;
+         let eligible = !count_split_lock && !preserve_owner_kick && self.source_free;
+         let previous = if eligible {
+-            self.last_descriptor_request.swap(cpu, Ordering::Relaxed)
++            self.kicks
++                .last_descriptor_request
++                .swap(cpu, Ordering::Relaxed)
+         } else {
+             NO_OWNER
+         };
+@@ -2452,7 +2455,6 @@
+         finish: AtomicBool::new(false),
+         reason: Mutex::new(None),
+         split_owner: AtomicUsize::new(NO_OWNER),
+-        last_descriptor_request: AtomicUsize::new(NO_OWNER),
+         controller: OnceLock::new(),
+         owner: Mutex::new(owner),
+         accounted_retired: AtomicU64::new(0),
+@@ -5891,6 +5893,7 @@
+                 // A previous eligible request from CPU1 gives CPU0 the gathering hint.
+                 control
+                     .shared
++                    .kicks
+                     .last_descriptor_request
+                     .store(1, Ordering::Relaxed);
+                 start_zero.store(true, SEQ);
+@@ -5953,22 +5956,37 @@
+                 wait_for_sleep(control, 1);
+                 let shared = control.shared;
+                 assert_eq!(
+-                    shared.last_descriptor_request.load(Ordering::Relaxed),
++                    shared.kicks.last_descriptor_request.load(Ordering::Relaxed),
+                     NO_OWNER
+                 );
+                 shared.acquire_exclusive(0, false, false).unwrap();
+                 shared.split_release(0, false);
+-                assert_eq!(shared.last_descriptor_request.load(Ordering::Relaxed), 0);
++                assert_eq!(
++                    shared.kicks.last_descriptor_request.load(Ordering::Relaxed),
++                    0
++                );
+                 shared.acquire_exclusive(0, false, false).unwrap();
+                 shared.split_release(0, false);
+-                assert_eq!(shared.last_descriptor_request.load(Ordering::Relaxed), 0);
+-                shared.last_descriptor_request.store(1, Ordering::Relaxed);
++                assert_eq!(
++                    shared.kicks.last_descriptor_request.load(Ordering::Relaxed),
++                    0
++                );
++                shared
++                    .kicks
++                    .last_descriptor_request
++                    .store(1, Ordering::Relaxed);
+                 shared.acquire_exclusive(0, false, true).unwrap();
+                 shared.split_release(0, true);
+-                assert_eq!(shared.last_descriptor_request.load(Ordering::Relaxed), 1);
++                assert_eq!(
++                    shared.kicks.last_descriptor_request.load(Ordering::Relaxed),
++                    1
++                );
+                 shared.acquire_exclusive(0, true, false).unwrap();
+                 shared.split_release(0, false);
+-                assert_eq!(shared.last_descriptor_request.load(Ordering::Relaxed), 1);
++                assert_eq!(
++                    shared.kicks.last_descriptor_request.load(Ordering::Relaxed),
++                    1
++                );
+             },
+         )
+         .unwrap();
+@@ -6085,6 +6103,7 @@
+                 assert!(control.wait_until(WAIT, || ready.load(SEQ) == 3));
+                 control
+                     .shared
++                    .kicks
+                     .last_descriptor_request
+                     .store(1, Ordering::Relaxed);
+                 begin[0].store(true, SEQ);
+@@ -6183,6 +6202,7 @@
+                 );
+                 control
+                     .shared
++                    .kicks
+                     .last_descriptor_request
+                     .store(0, Ordering::Relaxed);
+                 begin.store(1, SEQ);
+@@ -6203,6 +6223,7 @@
+                 assert!(!control.shared.cells[1].quiet.load(SEQ));
+                 control
+                     .shared
++                    .kicks
+                     .last_descriptor_request
+                     .store(1, Ordering::Relaxed);
+                 begin.store(2, SEQ);
