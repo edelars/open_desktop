@@ -1,0 +1,158 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5724 +5724,9 @@
+-/// The words of [`pin_words`] into `asm`.
++// Indices 0..3 count checks (exit, SSE, helper), 3..6 count their restores;
++// index 6 counts bounded successes and index 7 counts deferred-slot openings.
++fn emit_bg47_increment(asm: &mut Asm, index: u32) {
++    let offset = super::CTX_BG47_COUNTERS + index * 8;
++    asm.emit(a64::ldr_imm(8, 13, 21, offset));
++    asm.emit(a64::add_imm(true, 13, 13, 1, false));
++    asm.emit(a64::str_imm(8, 13, 21, offset));
++}
++
+@@ -5727 +5735,2 @@
+-pub(crate) fn emit_restore_deferred_fpsr(asm: &mut Asm) {
++pub(crate) fn emit_restore_deferred_fpsr(asm: &mut Asm, category: u32) {
++    emit_bg47_increment(asm, category);
+@@ -5733,0 +5743 @@
++    emit_bg47_increment(asm, category + 3);
+@@ -5736,0 +5747 @@
++/// The words of [`pin_words`] into `asm`.
+@@ -5954 +5965 @@
+-        emit_restore_deferred_fpsr(asm);
++        emit_restore_deferred_fpsr(asm, 2);
+@@ -7998 +8009 @@
+-            emit_restore_deferred_fpsr(asm);
++            emit_restore_deferred_fpsr(asm, 2);
+@@ -8019 +8030 @@
+-            emit_restore_deferred_fpsr(&mut self.asm);
++            emit_restore_deferred_fpsr(&mut self.asm, 1);
+@@ -8050 +8061 @@
+-                    emit_restore_deferred_fpsr(asm);
++                    emit_restore_deferred_fpsr(asm, 2);
+@@ -8093 +8104 @@
+-                    emit_restore_deferred_fpsr(asm);
++                    emit_restore_deferred_fpsr(asm, 2);
+@@ -10110 +10121 @@
+-                    emit_restore_deferred_fpsr(asm);
++                    emit_restore_deferred_fpsr(asm, 2);
+@@ -10288 +10299 @@
+-                    emit_restore_deferred_fpsr(asm);
++                    emit_restore_deferred_fpsr(asm, 2);
+@@ -11669,0 +11681 @@
++            emit_bg47_increment(&mut self.asm, 6);
+@@ -11678,0 +11691 @@
++            emit_bg47_increment(&mut self.asm, 7);
+@@ -14635 +14648 @@
+-                                emit_restore_deferred_fpsr(asm);
++                                emit_restore_deferred_fpsr(asm, 2);
+@@ -14680 +14693 @@
+-                                emit_restore_deferred_fpsr(asm);
++                                emit_restore_deferred_fpsr(asm, 2);
+@@ -14832 +14845 @@
+-                emit_restore_deferred_fpsr(asm);
++                emit_restore_deferred_fpsr(asm, 2);
+@@ -14948 +14961 @@
+-                emit_restore_deferred_fpsr(asm);
++                emit_restore_deferred_fpsr(asm, 2);
+@@ -15032 +15045 @@
+-                emit_restore_deferred_fpsr(asm);
++                emit_restore_deferred_fpsr(asm, 2);
+@@ -15126 +15139 @@
+-                emit_restore_deferred_fpsr(asm);
++                emit_restore_deferred_fpsr(asm, 2);
+@@ -15189 +15202 @@
+-                emit_restore_deferred_fpsr(asm);
++                emit_restore_deferred_fpsr(asm, 2);
+@@ -15796 +15809 @@
+-                emit_restore_deferred_fpsr(asm);
++                emit_restore_deferred_fpsr(asm, 2);
+@@ -16228 +16241 @@
+-                emit_restore_deferred_fpsr(asm);
++                emit_restore_deferred_fpsr(asm, 2);
+@@ -16980 +16993 @@
+-                emit_restore_deferred_fpsr(asm);
++                emit_restore_deferred_fpsr(asm, 2);
+@@ -17302 +17315 @@
+-        emit_restore_deferred_fpsr(asm);
++        emit_restore_deferred_fpsr(asm, 2);
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -587,0 +588 @@
++    pub bg47_counters: [u64; 8],
+@@ -590,0 +592 @@
++pub(crate) const CTX_BG47_COUNTERS: u32 = std::mem::offset_of!(TurboCtx, bg47_counters) as u32;
+@@ -1639,0 +1642,14 @@
++    /// Diagnostic counters are read only while this engine is outside generated code.
++    pub(crate) fn bg47_snapshot(&self) -> ([u64; 8], bool, [u64; 4]) {
++        (
++            self.ctx.bg47_counters,
++            self.ctx.deferred_fpsr & (1u64 << 63) != 0,
++            [
++                self.stats.retired,
++                self.stats.general_steps,
++                self.stats.compiled_blocks,
++                self.stats.helper_reads,
++            ],
++        )
++    }
++
+@@ -1787,0 +1804 @@
++            bg47_counters: [0; 8],
+@@ -1925 +1942 @@
+-        jit::emit_restore_deferred_fpsr(&mut asm);
++        jit::emit_restore_deferred_fpsr(&mut asm, 0);
+--- a/crates/od-machine/src/firmware_board.rs
++++ b/crates/od-machine/src/firmware_board.rs
+@@ -1933,0 +1934,20 @@
++}
++
++fn bg47_trace(kind: &str, offset: u64, retired: u64, snapshot: ([u64; 8], bool, [u64; 4])) {
++    let (c, live, s) = snapshot;
++    eprintln!(
++        "BG47 kind={kind} offset={offset} retired={retired} checks_exit={} checks_sse={} checks_helper={} restores_exit={} restores_sse={} restores_helper={} bounded_success={} slot_open={} slot_live={} turbo_retired={} general_steps={} compiled_blocks={} helper_reads={}",
++        c[0],
++        c[1],
++        c[2],
++        c[3],
++        c[4],
++        c[5],
++        c[6],
++        c[7],
++        u8::from(live),
++        s[0],
++        s[1],
++        s[2],
++        s[3]
++    );
+@@ -4578,0 +4599,8 @@
++        let bg47_snapshot = if self.vcpu_count() == 1 && self.com1_log.lf_trace.is_some() {
++            self.turbo
++                .first()
++                .and_then(Option::as_deref)
++                .map(|engine| engine.bg47_snapshot())
++        } else {
++            None
++        };
+@@ -4594,0 +4623,3 @@
++                    if let Some(snapshot) = bg47_snapshot {
++                        bg47_trace("line", offset, retired, snapshot);
++                    }
+@@ -6303,0 +6335,9 @@
++            let bg47_snapshot = if board.vcpu_count() == 1 && board.com1_log.lf_trace.is_some() {
++                board
++                    .turbo
++                    .first()
++                    .and_then(Option::as_deref)
++                    .map(|engine| engine.bg47_snapshot())
++            } else {
++                None
++            };
+@@ -6305 +6345,5 @@
+-                trace.finish(retired, &exit, board.com1_log.bytes.len() as u64);
++                let offset = board.com1_log.bytes.len() as u64;
++                trace.finish(retired, &exit, offset);
++                if let Some(snapshot) = bg47_snapshot {
++                    bg47_trace("finish", offset, retired, snapshot);
++                }

@@ -1,0 +1,125 @@
+"""Audit the BG47 diagnostic snapshots. Timing from this run is not an A/B result."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import runpy
+import sys
+
+DATA = Path('docs/reports/data')
+Q = Path('/private/tmp/od-iret-1214/bg47-lab')
+REF = json.loads((DATA / 'geekbench-bg45-vm.json').read_bytes())['evidence']['B1']
+KEYS = ('checks_exit checks_sse checks_helper restores_exit restores_sse restores_helper '
+        'bounded_success slot_open slot_live turbo_retired general_steps compiled_blocks helper_reads').split()
+NAMES = list(REF['sections'])
+
+
+def require(value, reason):
+    if not value:
+        raise ValueError(reason)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def points(trace):
+    lines = trace.decode().splitlines()
+    require(lines[0] == 'com1-lf-v1 dropped=0 clock_error=false', 'trace overflow')
+    out = []
+    for line in lines[1:-1]:
+        mark, offset, retired, clock = line.split()
+        require(mark == 'lf' and clock.isdigit(), 'LF record')
+        out.append(('line', int(offset), int(retired)))
+    end, retired, clock, reason, offset = lines[-1].split()
+    require(end == 'end' and reason == 'BudgetExhausted' and clock.isdigit(), 'trace end')
+    out.append(('finish', int(offset), int(retired)))
+    return out
+
+
+def analyze(raw, trace):
+    original = (DATA / 'geekbench-bg45-b1-com1-lf-trace.txt').read_bytes()
+    require(sha(original) == REF['seal']['artifacts']['com1-lf-trace.txt'], 'reference trace')
+    marks = points(trace)
+    require(marks == points(original) and len(marks) == 466, 'guest work differs from BG45')
+    lines = raw.decode().splitlines()
+    require(len(lines) == len(marks), 'counter record count')
+    previous = dict.fromkeys(KEYS, 0)
+    snapshots = []
+    for line, (kind, offset, retired) in zip(lines, marks):
+        prefix = f'BG47 kind={kind} offset={offset} retired={retired} '
+        require(line.startswith(prefix), 'counter point ' + prefix)
+        tokens = line[len(prefix):].split()
+        require(len(tokens) == len(KEYS), 'counter count')
+        row = {}
+        for key, token in zip(KEYS, tokens):
+            k, v = token.split('=')
+            require(k == key and v.isascii() and v.isdigit(), token)
+            row[k] = int(v)
+        require(row['turbo_retired'] <= retired, 'excess native instructions')
+        require(row['slot_live'] == 0, 'live slot')
+        diff = {k:row[k]-previous[k] for k in KEYS}
+        require(min(diff.values()) >= 0, 'counter decreased')
+        require(sum(diff['restores_'+k] for k in ('exit','sse','helper')) ==
+                diff['slot_open'] <= diff['bounded_success'], 'unbalanced slots')
+        for k in ('exit','sse','helper'):
+            require(diff['checks_'+k] >= diff['restores_'+k], 'restore exceeds checks')
+        previous = row
+        snapshots.append(row)
+    require(previous['checks_exit'] > 0 and previous['turbo_retired'] > 0,
+            'absent Turbo counters')
+    result = {}
+    for idx, name in enumerate(NAMES, start=len(marks)-len(NAMES)-1):
+        guest = marks[idx+1][2]-marks[idx][2]
+        require(guest == REF['sections'][name]['retired'], name)
+        result[name] = dict(retired=guest, **{k:snapshots[idx+1][k]-snapshots[idx][k] for k in KEYS})
+    return result
+
+def audit(run_id):
+    require(bool(re.fullmatch(r'[0-9]{8}-[0-9]{6}-firmware-geekbench-1vcpu',run_id)), 'run id')
+    d = Path('work/debian-bench/runs') / run_id
+    runner_sha = sha((Q/'runner-D').read_bytes())
+    expected_inputs = (DATA/'geekbench-bg45-inputs.sha256').read_text().splitlines()[:-2]
+    expected_inputs.append(f'{runner_sha}  {Q}/runner-D')
+    require((Q/'inputs.sha256').read_text().splitlines() == expected_inputs, 'manifest')
+    preflight = (Q/'D1.preflight').read_text().splitlines()
+    checks = [s.split('  ',1)[1]+': OK' for s in expected_inputs]
+    require(preflight[:len(checks)*2] == checks + expected_inputs, 'preflight')
+    require((Q/'D1.rc').read_text() == '1\n', 'outer exit')
+    lf = runpy.run_path('tools/bench/com1_lf_interval.py')
+    result, hashes = lf['load_run'](d,runner_sha,1174802168280,1174802167103,
+                                    '  Running Background Blur',verify_manifest=False)
+    require(result['section_retired'] == 12963777763, 'target instructions')
+    require(result['section_elapsed_ns'] < 600_000_000_000, 'Background Blur cap')
+    obs = (d/'section-observation.txt').read_text()
+    proof = json.loads((d/'runner-proof.json').read_bytes())
+    require(' uid=501 nice=-5 ' in obs and proof['runner_path']==str(Q/'runner-D'), 'identity')
+    require('background_cap=600 section=background' in obs and 'background_start=' in obs, 'window')
+    summary = json.loads((d/'summary.json').read_bytes())
+    require(summary['exit']==5 and summary['completed'] is False and summary['vcpus']==1
+            and summary['mode']=='geekbench' and summary['path']=='firmware', 'summary')
+    out = json.loads((d/'stdout.txt').read_bytes())
+    require(out['cpu_loop']=='unified' and out['ram_bytes']==4294967296, 'configuration')
+    live = (d/'com1-live.txt').read_bytes()
+    require((d/'console.txt').read_bytes()==(d/'com1.bin').read_bytes()==live and
+            sha(live)==REF['proof']['transcript_sha256'], 'COM1 parity')
+    require(live.splitlines()[-len(NAMES):]==[('  Running '+n).encode() for n in NAMES],'section names')
+    raw = (d/'stderr.txt').read_bytes()
+    trace = (d/'com1-lf-trace.txt').read_bytes()
+    rows = analyze(raw, trace)
+    return dict(run=run_id,preflight=preflight,observation=obs.splitlines(),proof=proof,
+                hashes=hashes,stderr_sha256=sha(raw),sections=rows)
+
+
+if __name__ == '__main__':
+    if len(sys.argv)==2:
+        print(json.dumps(audit(sys.argv[1]),indent=2))
+    else:
+        require(len(sys.argv)==1, 'pass an optional run id')
+        data = json.loads((DATA/'geekbench-bg47-profile.json').read_bytes())
+        raw = (DATA/'geekbench-bg47-counts.txt').read_bytes()
+        trace = (DATA/'geekbench-bg47-com1-lf-trace.txt').read_bytes()
+        require(sha(raw)==data['stderr_sha256'] and
+                sha(trace)==data['hashes']['com1-lf-trace.txt'], 'archive hashes')
+        require(analyze(raw,trace)==data['sections'], 'archive rows')
+        print('verified',len(data['sections']),'intervals')
