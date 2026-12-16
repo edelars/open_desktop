@@ -1,0 +1,73 @@
+"""Audit archived BG43 thresholds and rebind raw REP files when run in the lab."""
+from pathlib import Path
+import hashlib
+import json
+import runpy
+from statistics import median
+import sys
+
+A='c51720698e16baca4ad901e3fc9fd1b998075146824ad1a01d7a4734e8aa54b2'
+B='2ec55e68d4486227d514094649080d14b8ce9ba7476d6612c7f5191bcce2fad3'
+
+
+def check(ok,label):
+    if not ok:
+        raise ValueError(label)
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load(root):
+    if (root/'test-base').exists():
+        rep=runpy.run_path(str(root/'rep43.py'))
+        folder=root/'rep'
+        rows=json.loads((folder/'results.json').read_bytes())
+        for r in rows:
+            name=f"rep-{r['series']}-{r['position']}-{r['label']}"
+            log=folder/(name+'.log')
+            check(r==json.loads((folder/(name+'.json')).read_bytes()),'REP row')
+            check(r['log']==log.name and sha(log)==r['log_sha256'],'REP log')
+            check(sha(root/('test-'+r['label']))==r['sha_before'],'REP binary')
+            result=rep['parse'](log.read_bytes(),'rep',r['label'],r['pid'])
+            check(all(r[k]==v for k,v in result.items()),'REP metrics')
+        rep['analyze'](rows)
+        return [json.loads((root/t/'audit.json').read_bytes()) for t in ('runs','controls')],rows
+    def get(name):
+        return json.loads((root/f'geekbench-bg43-{name}.json').read_bytes())
+    return [get('runs'),get('controls')],get('rep')
+
+
+def analyze(archives,rep):
+    rows=[r for a in archives for r in a['rows']]+rep
+    check(len(rows)==112,'row count')
+    for r in rows:
+        check((r['uid'],r['euid'],r['nice'],r['exit'])==(501,501,-5,0),'identity')
+        check(r['sha_before']==r['sha_after']=={'base':A,'candidate':B}[r['label']],'SHA')
+        check(r['series'] in range(1,5) and r['position'] in range(1,5),'schedule')
+        before='ABBA' if r['series']<=2 else 'BAAB'
+        check(('A' if r['label']=='base' else 'B')==before[r['position']-1],'arm')
+        if r['mode']=='rep':
+            check(r['median_ms']==median(r['ms']) and len(r['ms'])==5,'REP')
+    passed=True
+    for mode in ('row0','pair0','row1','pair1','normal','subnormal','rep'):
+        for label,series in [('ABBA',(1,2)),('BAAB',(3,4)),('all',(1,2,3,4))]:
+            grid={(r['series'],r['position']):r for r in rows if r['mode']==mode}
+            check(len(grid)==16,'grid')
+            group=[grid[i,j] for i in series for j in range(1,5)]
+            metric='median_ms' if mode=='rep' else 'warm_ns'
+            a,b=[[r[metric] for r in group if r['label']==arm] for arm in ('base','candidate')]
+            x,y=median(a),median(b)
+            delta=100*(y/x-1)
+            ok=delta<=5
+            if mode in ('row0','pair0'):
+                ok=(delta<=-5 and max(b)<min(a) and x-y>max(max(a)-min(a),max(b)-min(b))
+                    and all(v<u for u,v in zip(a,b)))
+            passed &= ok
+            print(mode,label,'%.3f%%'%delta,ok)
+    return passed
+
+
+if __name__=='__main__':
+    raise SystemExit(0 if analyze(*load(Path(sys.argv[1]))) else 1)

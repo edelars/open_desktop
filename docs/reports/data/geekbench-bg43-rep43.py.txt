@@ -1,0 +1,68 @@
+"""REP control with BG30 worker and test-internal five-round medians."""
+import ast
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import sys
+
+LAB = Path(__file__).resolve().parent
+OUT = LAB/'rep'
+SRC = Path('docs/reports/data/geekbench-bg30-series.py.txt')
+if hashlib.sha256(SRC.read_bytes()).hexdigest()!='4f9647d0bda960104a73b8b3b92e2c89d50893648c70b923df8fdd72c19952e5':
+    raise ValueError('unexpected worker')
+worker = runpy.run_path(str(SRC))
+wrapper = worker['EXEC_WRAPPER'].split('os.execve(')[0] + """os.execve(binary,
+    [binary,'--exact','turbo::tests::rep_strings_synthetic_bench','--ignored',
+    '--test-threads=1','--nocapture'],env)
+"""
+bins = {k:LAB/('test-'+k) for k in ('base','candidate')}
+
+
+def parse(blob,mode,label,pid):
+    text=blob.decode()
+    if worker['IDENT'].findall(text)!=[(str(pid),'501','501','-5')] or 'test result: ok. 1 passed; 0 failed;' not in text:
+        raise ValueError('identity or test failure')
+    values,=re.findall(r'rep strings synthetic \(50000 iterations x 9 guest instr\): turbo median [\d.]+ ms (\[[^\]]+\])',text)
+    times=ast.literal_eval(values)
+    if len(times)!=5 or min(times)<=0 or times!=sorted(times):
+        raise ValueError('durations')
+    return dict(ms=times,median_ms=times[2])
+
+
+def analyze(rows):
+    if len(rows)!=16:
+        raise ValueError('incomplete')
+    for i,r in enumerate(rows):
+        label='base' if 'ABBAABBABAABBAAB'[i]=='A' else 'candidate'
+        if (r['series'],r['position'],r['label'],r['uid'],r['euid'],r['nice'],r['exit'])!=(i//4+1,i%4+1,label,501,501,-5,0):
+            raise ValueError('launch')
+        if r['median_ms']!=sorted(r['ms'])[2] or r['sha_before']!=r['sha_after']:
+            raise ValueError('metrics')
+    for desc,group in [('ABBA',rows[:8]),('BAAB',rows[8:]),('both',rows)]:
+        s=worker['summarize'](group,'median_ms')
+        print(desc,s,'pass',s['change_percent']<=5)
+
+
+if __name__=='__main__':
+    if len(sys.argv)==2:
+        analyze(json.loads(Path(sys.argv[1]).read_bytes()))
+    else:
+        if len(sys.argv)!=3 or sys.argv[1]==sys.argv[2] or (os.getuid(),os.geteuid(),os.getpriority(os.PRIO_PROCESS,0))!=(501,501,-5):
+            raise ValueError('hashes or priority')
+        worker['measure'].__globals__.update(BINS=bins,OUT=OUT,EXEC_WRAPPER=wrapper,parse=parse)
+        OUT.mkdir()
+        rows=[]
+        for i,arm in enumerate('ABBAABBABAABBAAB'):
+            k='AB'.index(arm)
+            label=('base','candidate')[k]
+            worker['regular_binary'](bins[label])
+            worker['measure']('rep',i//4+1,label,i%4+1,sys.argv[k+1])
+            row=json.loads((OUT/f'rep-{i//4+1}-{i%4+1}-{label}.json').read_bytes())
+            rows.append(row)
+        analyze(rows)
+        with (OUT/'results.json').open('x') as f:
+            json.dump(rows,f)
+            f.write('\n')

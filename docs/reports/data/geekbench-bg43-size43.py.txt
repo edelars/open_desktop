@@ -1,0 +1,27 @@
+"""Use the BG32 correctness matrix, report size deltas without assuming their sign."""
+from pathlib import Path
+import sys
+def load(path):
+    out = {}
+    for line in Path(path).read_text().splitlines():
+        if 'BG32_SIZE ' not in line:
+            continue
+        row = dict(item.split('=') for item in line.split('BG32_SIZE ')[1].split())
+        n = int(row['length'])
+        key = row['order'],row['form'],n
+        if key in out or not (row['parity']=='true' and
+                int(row['reference_retired'])==int(row['total_retired'])==n+1 and
+                int(row['native_retired'])==int(row['compiled_instructions'])==n and
+                int(row['general_steps'])==1 and int(row['generated_words'])>0):
+            raise ValueError(line)
+        out[key] = int(row['compiled_blocks']),int(row['generated_words'])
+    if set(out) != {(m,f,n) for m in ['Relaxed','Tso'] for f in ['reg','mem','mixed']
+                    for n in [32,40,48,52,56,60,62,63,64]}:
+        raise ValueError('size matrix')
+    return out
+
+a,b = map(load,sys.argv[1:])
+for k in sorted(a):
+    if k[2]==64 or b[k][0]!=a[k][0]:
+        print(k,a[k],b[k],round((b[k][1]/a[k][1]-1)*100,3))
+print(len(a),'cases, splits:',sum(v[0]>1 for v in a.values()),sum(v[0]>1 for v in b.values()))

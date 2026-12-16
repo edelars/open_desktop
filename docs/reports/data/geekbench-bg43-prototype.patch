@@ -1,0 +1,151 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -586 +586,5 @@
+-}
++    /// FPSR captured before a deferred packed inexact; bit 63 marks a live save.
++    pub deferred_fpsr: u64,
++}
++
++pub(crate) const CTX_DEFERRED_FPSR: u32 = std::mem::offset_of!(TurboCtx, deferred_fpsr) as u32;
+@@ -1782,0 +1787 @@
++            deferred_fpsr: 0,
+@@ -1892,0 +1898 @@
++        asm.emit(str_imm(8, 31, 21, CTX_DEFERRED_FPSR));
+@@ -1918,0 +1925 @@
++        jit::emit_restore_deferred_fpsr(&mut asm);
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5681 +5681 @@
+-    fp_env_next: Option<(usize, u64, Option<usize>)>,
++    fp_env_next: Option<(usize, u64)>,
+@@ -5724,0 +5725,12 @@
++/// Restore a deferred thread FPSR before crossing into host code or another FP template.
++/// x13 is caller-saved at host calls and scratch at template boundaries; NZCV is unchanged.
++pub(crate) fn emit_restore_deferred_fpsr(asm: &mut Asm) {
++    let clean = asm.label();
++    asm.emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
++    asm.tbz_to(13, 63, clean);
++    asm.emit(a64::and_imm(true, 13, 13, 0xffff_ffff).unwrap());
++    asm.emit(a64::msr_fpsr(13));
++    asm.emit(a64::str_imm(8, 31, 21, super::CTX_DEFERRED_FPSR));
++    asm.bind(clean);
++}
++
+@@ -5941,0 +5954 @@
++        emit_restore_deferred_fpsr(asm);
+@@ -7984,0 +7998 @@
++            emit_restore_deferred_fpsr(asm);
+@@ -7993,0 +8008,13 @@
++        // Only raw copies and the bounded packed templates are FPSR-independent.
++        if !matches!(
++            form,
++            SseForm::Copy { .. }
++                | SseForm::Move128 { .. }
++                | SseForm::FpArith {
++                    kind: SseFpArithKind::Add | SseFpArithKind::Mul,
++                    shape: SseFpShape::Packed32,
++                    ..
++                }
++        ) {
++            emit_restore_deferred_fpsr(&mut self.asm);
++        }
+@@ -8022,0 +8050 @@
++                    emit_restore_deferred_fpsr(asm);
+@@ -8064,0 +8093 @@
++                    emit_restore_deferred_fpsr(asm);
+@@ -10080,0 +10110 @@
++                    emit_restore_deferred_fpsr(asm);
+@@ -10257,0 +10288 @@
++                    emit_restore_deferred_fpsr(asm);
+@@ -11584 +11614,0 @@
+-        let next = self.fp_env_next.take();
+@@ -11587 +11617,2 @@
+-            && next.is_some_and(|(k, rip, _)| (k, rip) == (self.k, self.rip));
++            && self.fp_env_next == Some((self.k, self.rip));
++        self.fp_env_next = None;
+@@ -11590,16 +11620,0 @@
+-        }
+-        // A dirty-FPSR predecessor may bypass the now-redundant XMM gate and enter
+-        // here. Only patch a complete, adjacent producer; a truncated prefix keeps MSR.
+-        let mut dirty_entry = false;
+-        if reuse_env {
+-            if let Some(site) = next.and_then(|(_, _, site)| site) {
+-                let delta = self.asm.words.len().checked_sub(site);
+-                if let Some(delta) = delta.filter(|&delta| {
+-                    delta > 0
+-                        && delta < (1 << 25)
+-                        && self.asm.words.get(site) == Some(&a64::msr_fpsr(15))
+-                }) {
+-                    self.asm.words[site] = a64::b(delta as i32);
+-                    dirty_entry = true;
+-                }
+-            }
+@@ -11620 +11634,0 @@
+-        let mut bounded_restore_site = None;
+@@ -11623 +11636,0 @@
+-            let slow_restore = if dirty_entry { self.asm.label() } else { slow };
+@@ -11629 +11641,0 @@
+-            // A dirty predecessor required PE=1 and cannot clear it.
+@@ -11631,3 +11643,3 @@
+-            self.asm.cbnz_to(true, 14, slow_restore);
+-            self.asm.tbnz_to(12, 13, slow_restore);
+-            self.asm.tbnz_to(12, 14, slow_restore);
++            self.asm.cbnz_to(true, 14, slow);
++            self.asm.tbnz_to(12, 13, slow);
++            self.asm.tbnz_to(12, 14, slow);
+@@ -11655 +11667 @@
+-            self.asm.tbz_to(13, 63, slow_restore);
++            self.asm.tbz_to(13, 63, slow);
+@@ -11659,2 +11671,8 @@
+-            bounded_restore_site = Some(self.asm.words.len());
+-            self.asm.emit(a64::msr_fpsr(15));
++            // Record the original status once; later bounded operations may retain IXC.
++            self.asm
++                .emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
++            self.asm.cbnz_to(true, 13, done);
++            self.asm
++                .emit(a64::orr_imm(true, 13, 15, 1u64 << 63).unwrap());
++            self.asm
++                .emit(a64::str_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
+@@ -11662,4 +11679,0 @@
+-            if dirty_entry {
+-                self.asm.bind(slow_restore);
+-                self.asm.emit(a64::msr_fpsr(15));
+-            }
+@@ -11788,11 +11802,3 @@
+-            // Successful paths preserve FPCR and guest control bits. FPSR is restored unless
+-            // the next eligible instruction patches the bounded-path restore into a branch.
+-            self.fp_env_next = Some((
+-                self.k + 1,
+-                self.next_rip,
+-                if dirty_entry {
+-                    None
+-                } else {
+-                    bounded_restore_site
+-                },
+-            ));
++            // On either successful path the original FPCR/FPSR are restored; control bits
++            // of guest MXCSR did not change. No intervening instruction may reuse this.
++            self.fp_env_next = Some((self.k + 1, self.next_rip));
+@@ -14628,0 +14635 @@
++                                emit_restore_deferred_fpsr(asm);
+@@ -14672,0 +14680 @@
++                                emit_restore_deferred_fpsr(asm);
+@@ -14823,0 +14832 @@
++                emit_restore_deferred_fpsr(asm);
+@@ -14938,0 +14948 @@
++                emit_restore_deferred_fpsr(asm);
+@@ -15021,0 +15032 @@
++                emit_restore_deferred_fpsr(asm);
+@@ -15114,0 +15126 @@
++                emit_restore_deferred_fpsr(asm);
+@@ -15176,0 +15189 @@
++                emit_restore_deferred_fpsr(asm);
+@@ -15782,0 +15796 @@
++                emit_restore_deferred_fpsr(asm);
+@@ -16213,0 +16228 @@
++                emit_restore_deferred_fpsr(asm);
+@@ -16964,0 +16980 @@
++                emit_restore_deferred_fpsr(asm);
+@@ -17285,0 +17302 @@
++        emit_restore_deferred_fpsr(asm);
