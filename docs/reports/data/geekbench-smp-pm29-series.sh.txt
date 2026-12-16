@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+q=/private/tmp/od-iret-1214/pm29-rmw
+for k in XA XB YA YB;do
+  case "$k" in X*) r=A;;Y*) r=B;;esac
+  cmp "$q/runner-$r" "$q/$k/runner-PM29"
+done
+ps -axo pid,uid,ni,%cpu,comm | grep -E 'fseventsd|/cargo$|/rustc$|/od-runner$|/runner-[A-Z]' || :
+shasum -a256 "$q/runner-A" "$q/runner-B"
+date -u
+for i in 0 1 2 3 4 5 6 7;do
+  case "$i" in 0|3|4|7) build=X;;*) build=Y;;esac
+  case "$i" in
+    0|6) order="PA SB PB SA";;
+    1|7) order="SB SA PA PB";;
+    2|4) order="SA PB SB PA";;
+    3|5) order="PB PA SA SB";;
+  esac
+  for pt in $order;do
+    mode=${pt%?}
+    arm=${pt#?}
+    echo "$build $pt $i"
+    python3 "$q/$build$arm/long-scale-PM29.py" "${mode}290$i"
+  done
+done
+date -u

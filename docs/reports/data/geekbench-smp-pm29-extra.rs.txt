@@ -1,0 +1,92 @@
+// Append to turbo/tests.rs; TSO non-LOCK INC/DEC, with general execution as oracle.
+#[test]
+fn pm29_extra_inc_dec_tso_directed() {
+    for (bytes, prefix) in [
+        (1usize, &[][..]),
+        (2, &[0x66][..]),
+        (4, &[][..]),
+        (8, &[0x48][..]),
+    ] {
+        for decrement in [false, true] {
+            for (overflow, cf) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+                let sign = 1u64 << (bytes * 8 - 1);
+                let initial = if overflow {
+                    if decrement { sign } else { sign - 1 }
+                } else if decrement {
+                    2
+                } else {
+                    1
+                };
+                let expected = if decrement { initial - 1 } else { initial + 1 };
+                let mask = if bytes == 8 {
+                    u64::MAX
+                } else {
+                    (1u64 << (bytes * 8)) - 1
+                };
+                let flags = cf | if overflow { (1 << 4) | (1 << 11) } else { 0 };
+                for (scenario, address, warm) in [
+                    ("dirty", DATA_PTR, true),
+                    ("dead", DATA_PTR, true),
+                    ("read_hit", DATA_PTR, false),
+                    ("unaligned", DATA_PTR + 1, true),
+                    ("cross", DATA + 0xfff, true),
+                ] {
+                    if bytes == 1 && (scenario == "unaligned" || scenario == "cross") {
+                        continue;
+                    }
+                    let mut code = vec![0x8a, 0x03]; // Preload the read translation.
+                    if warm {
+                        code.extend_from_slice(&[0x88, 0x03]); // Populate the write translation.
+                    }
+                    code.extend_from_slice(&[0x0f, 0x57, 0xc0]); // Dirty XMM just before RMW.
+                    code.extend_from_slice(prefix);
+                    code.push(if bytes == 1 { 0xfe } else { 0xff });
+                    code.push(if decrement { 0x0b } else { 0x03 }); // dec/inc [rbx]
+                    let dead = scenario == "dead";
+                    if dead {
+                        code.extend_from_slice(&[0x31, 0xc0]);
+                    }
+                    let prepare = |machine: &mut Machine| {
+                        machine.code(CODE, &code);
+                        machine.sse(29);
+                        machine.fp_sse_declared = true;
+                        machine.fp.as_mut().unwrap().sse.xmm[0] = [0xa5; 16];
+                        machine.state.gpr[Register::Rbx as usize] = address;
+                        machine.state.rflags = (machine.state.rflags & !1) | cf; // INC/DEC must preserve CF
+                        put(&machine.bus, address, &initial.to_le_bytes());
+                    };
+                    let count = if warm { 4 } else { 3 } + u64::from(dead);
+                    let out = Case::new("pm29 inc/dec", 0x291, &prepare)
+                        .program(&code)
+                        .budget(count)
+                        .calls(1)
+                        .fresh()
+                        .memory_order(super::MemoryOrder::Tso)
+                        .check();
+                    assert_eq!(
+                        out.stats.retired, count,
+                        "{scenario} width={bytes} dec={decrement}"
+                    );
+                    assert_eq!(
+                        out.stats.general_steps, 0,
+                        "{scenario} width={bytes} dec={decrement}"
+                    );
+                    assert!(out.stats.tlb_fills > 0, "{scenario}");
+                    assert_eq!(
+                        get_qword(&out.turbo.bus, address) & mask,
+                        expected & mask,
+                        "{scenario}"
+                    );
+                    if !dead {
+                        assert_eq!(
+                            out.state.rflags & (1 | (1 << 4) | (1 << 11)),
+                            flags,
+                            "{scenario} width={bytes} dec={decrement}"
+                        );
+                    }
+                    assert_eq!(out.turbo.fp.as_ref().unwrap().sse.xmm[0], [0; 16]);
+                }
+            }
+        }
+    }
+}

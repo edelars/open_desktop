@@ -1,0 +1,20 @@
+import hashlib
+from pathlib import Path
+q=Path(__file__).resolve().parent
+def load(key):
+    rows={}
+    for line in (q/f'parity-{key}.log').read_text().splitlines():
+        if 'PM32_CODE ' not in line:continue
+        name,words=line.split('PM32_CODE ')[1].split(' [')
+        if name in rows:raise ValueError(name)
+        rows[name]=b''.join(int(w,16).to_bytes(4,'little') for w in words.rstrip(']').split(', '))
+    if len(rows)!=160:raise ValueError(len(rows))
+    return rows
+x,y=map(load,'YZ')
+if x!=y:
+    for name,data in x.items():
+        if data!=y[name]:
+            print(name,len(data),len(y[name]),[i for i in range(0,min(len(data),len(y[name])),4) if data[i:i+4]!=y[name][i:i+4]][:16])
+            break
+    raise ValueError("Code mismatch")
+print(len(x),sum(map(len,x.values())),hashlib.sha256(b''.join(x[k] for k in sorted(x))).hexdigest())

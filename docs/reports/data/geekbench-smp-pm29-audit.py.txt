@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Verify PM29 with the PM25 command, marker and identity checks."""
+from pathlib import Path
+from statistics import median
+import hashlib
+import json
+import re
+import runpy
+import sys
+
+q=Path(__file__).resolve().parent
+src=q.parent/'pm25-offset'
+pm25=(src/'audit.py').read_text()
+order=['PA SB PB SA','SB SA PA PB','SA PB SB PA','PB PA SA SB',
+       'SA PB SB PA','PB PA SA SB','PA SB PB SA','SB SA PA PB']
+arms='XYYXXYYX'
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def verify(k):
+    build,arm=k
+    lab=q/k
+    scale=lab/'long-scale-PM29.py'
+    original=src/arm
+    check(scale.read_text()==(original/'long-scale-PM25.py').read_text().replace('runner-PM25','runner-PM29'),'scale parity')
+    runner=q/('runner-A' if build=='X' else 'runner-B')
+    check(sha(lab/'runner-PM29')==sha(runner),'runner parity')
+    for name in ('longpages','longonepage'):
+        for f in ('init.c','init','initrd.img','seed.nv','esp.raw'):
+            check(sha(lab/name/f)==sha(original/name/f),'guest parity')
+    namespace=dict(__file__=str(q/'audit.py'),__name__='pm29_checks')
+    script=pm25[:pm25.index('def main():')].replace('PM25','PM29').replace(' / sys.argv[1]', ' / '+repr(k))
+    exec(compile(script,'PM25-verify','exec'),namespace)
+    rows=[namespace['verify'](f'{pt[0]}290{i}') for i,b in enumerate(arms) if b==build for pt in order[i].split() if pt[1]==arm]
+    return dict(variant=k,rows=rows,scale=sha(scale))
+
+def compare(a,b):
+    delta=lambda x,y: (median(y)/median(x)-1)*100
+    def separated(x,y):
+        return max(y)<min(x) and median(x)-median(y)>max(max(w)-min(w) for w in (x,y))
+    diffs=[(y/x-1)*100 for x,y in zip(a,b)]
+    parts=[delta(a[i:i+2],b[i:i+2]) for i in (0,2)]
+    passed=(max(parts+[delta(a,b)])<=-5 and max(diffs)<0 and separated(a,b)
+            and all(separated(a[i:i+2],b[i:i+2]) for i in (0,2)))
+    return dict(X=a,Y=b,medians=[median(a),median(b)],change=delta(a,b),series=parts,pairs=diffs,passed=passed)
+
+def main():
+    log=(q/'series.log').read_text().splitlines()
+    check([s for s in log if re.fullmatch('[XY] [SP][AB] [0-7]',s)]==
+          [f'{v} {pt} {i}' for i,v in enumerate(arms) for pt in order[i].split()],'order')
+    for name in ('runner-A','runner-B'):
+        check(f'{sha(q/name)}  {q/name}' in log,'binary')
+    check(sha(q/'runner-A')==sha(src/'A/runner-PM25')!=sha(q/'runner-B'),'baseline')
+    data={k:verify(k) for k in ('XA','XB','YA','YB')}
+    check(len({r['identity'][0] for d in data.values() for r in d['rows']})==32,'PIDs')
+    results={}
+    for mode in ('PA','PB','SA','SB'):
+        a,b=[[r['last_s'] for r in data[k+mode[1]]['rows'] if r['point'][0]==mode[0]] for k in 'XY']
+        results[mode]=compare(a,b)
+        print(mode,results[mode])
+    print('gate',results['PA']['passed'] and all(results[k]['change']<=5 for k in ('PB','SA','SB')))
+    with Path(sys.argv[1]).open('x') as f:
+        json.dump(dict(data=data,results=results,pm25_sha=sha(src/'audit.py')),f,indent=2)
+        f.write('\n')
+
+if __name__=='__main__':
+    main()

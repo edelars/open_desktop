@@ -1826,6 +1826,115 @@ fn tso_narrow_locked_atomic_results_survive_and_match_general_step() {
 }
 
 #[test]
+fn tso_inc_dec_memory_matches_general_and_preserves_dirty_xmm() {
+    for (bytes, prefix) in [
+        (1usize, &[][..]),
+        (2, &[0x66][..]),
+        (4, &[][..]),
+        (8, &[0x48][..]),
+    ] {
+        let mask = if bytes == 8 {
+            u64::MAX
+        } else {
+            (1u64 << (8 * bytes)) - 1
+        };
+        let sign = 1u64 << (8 * bytes - 1);
+        for decrement in [false, true] {
+            for wrap in [false, true] {
+                for carry in [0u64, 1] {
+                    let initial = match (decrement, wrap) {
+                        (false, false) => sign - 1,
+                        (true, false) => sign,
+                        (false, true) => mask,
+                        (true, true) => 0,
+                    };
+                    let expected = if decrement {
+                        initial.wrapping_sub(1)
+                    } else {
+                        initial.wrapping_add(1)
+                    } & mask;
+                    let flags = carry
+                        | (1 << 4)
+                        | if wrap {
+                            if decrement { 0 } else { 1 << 6 }
+                        } else {
+                            1 << 11
+                        };
+                    for address in [DATA_PTR, DATA_PTR + 1] {
+                        if bytes == 1 && address != DATA_PTR {
+                            continue;
+                        }
+                        let mut code = vec![0x8a, 0x03, 0x88, 0x03, 0x0f, 0x57, 0xc0];
+                        // Warm read and write translations, then dirty xmm0 immediately before RMW.
+                        code.extend_from_slice(prefix);
+                        code.push(if bytes == 1 { 0xfe } else { 0xff });
+                        code.push(if decrement { 0x0b } else { 0x03 });
+                        let prepare = |machine: &mut Machine| {
+                            machine.code(CODE, &code);
+                            machine.sse(29);
+                            machine.fp_sse_declared = true;
+                            machine.fp.as_mut().unwrap().sse.xmm[0] = [0xa5; 16];
+                            machine.state.gpr[Register::Rbx as usize] = address;
+                            machine.state.rflags = (machine.state.rflags & !1) | carry;
+                            put_qword(&machine.bus, address, initial);
+                        };
+                        let out = Case::new("TSO INC/DEC", 0x291, &prepare)
+                            .program(&code)
+                            .budget(4)
+                            .calls(1)
+                            .fresh()
+                            .memory_order(super::MemoryOrder::Tso)
+                            .check();
+                        assert_eq!(
+                            get_qword(&out.turbo.bus, address) & mask,
+                            expected,
+                            "width={bytes} dec={decrement} wrap={wrap} addr={address:#x}"
+                        );
+                        assert_eq!(
+                            out.state.rflags & (1 | (1 << 4) | (1 << 6) | (1 << 11)),
+                            flags
+                        );
+                        assert_eq!(out.turbo.fp.as_ref().unwrap().sse.xmm[0], [0; 16]);
+                        assert_eq!(out.stats.retired, 4);
+                        assert_eq!(out.stats.general_steps, 0);
+                    }
+                }
+            }
+            let mut code = vec![0x0f, 0x57, 0xc0];
+            code.extend_from_slice(prefix);
+            code.push(if bytes == 1 { 0xfe } else { 0xff });
+            code.push(if decrement { 0x0b } else { 0x03 });
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &code);
+                machine.sse(29);
+                machine.fp_sse_declared = true;
+                machine.fp.as_mut().unwrap().sse.xmm[0] = [0xa5; 16];
+                machine.idt();
+                machine.state.gpr[Register::Rbx as usize] = READ_ONLY + 0x20;
+                put_qword(&machine.bus, ALT + 0x9020, 0x1122_3344_5566_7788);
+            };
+            let out = Case::new("TSO INC/DEC read-only", 0x292, &prepare)
+                .program(&code)
+                .budget(100)
+                .calls(1)
+                .fresh()
+                .memory_order(super::MemoryOrder::Tso)
+                .check();
+            assert_eq!(out.report.delivered.1, 1);
+            assert_eq!(
+                delivered_page_fault(&out),
+                (3, CODE + 3, Some(READ_ONLY + 0x20))
+            );
+            assert_eq!(
+                get_qword(&out.turbo.bus, ALT + 0x9020),
+                0x1122_3344_5566_7788
+            );
+            assert_eq!(out.turbo.fp.as_ref().unwrap().sse.xmm[0], [0; 16]);
+        }
+    }
+}
+
+#[test]
 fn warmed_tso_unaligned_scalar_accesses_preserve_flags_and_match_general_step() {
     let mut asm = Asm::new(CODE);
     asm.mov_imm(RSI, DATA + 15); // 16-byte boundary; every 2/4/8-byte access is unaligned.

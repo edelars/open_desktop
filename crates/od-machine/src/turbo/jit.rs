@@ -6350,6 +6350,19 @@ impl<'e> Ctx<'e> {
         });
     }
 
+    /// Ordered aligned access through the host address in x13.
+    #[cfg(not(feature = "turbo-weak-order"))]
+    fn emit_tso_aligned_load(&mut self, size: u32, dst: u32) {
+        self.asm
+            .emit(0x38BF_C000 | (access_size_bits(size) << 30) | (13 << 5) | dst);
+    }
+
+    #[cfg(not(feature = "turbo-weak-order"))]
+    fn emit_tso_aligned_store(&mut self, size: u32, value: u32) {
+        self.asm
+            .emit(0x089F_FC00 | (access_size_bits(size) << 30) | (13 << 5) | value);
+    }
+
     /// Emit the TLB-hit load. The RCpc load requires a single base register, so TSO materializes
     /// the host address in x13; unaligned 2/4/8-byte loads use an ordinary host LDR followed by
     /// ISHLD, preserving x86's permitted split-access behavior. x15 is a non-flag-setting
@@ -6370,10 +6383,8 @@ impl<'e> Ctx<'e> {
             }
 
             self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
-            let size_bits = access_size_bits(size);
             if size == 1 {
-                self.asm
-                    .emit(0x38BF_C000 | (size_bits << 30) | (13 << 5) | dst);
+                self.emit_tso_aligned_load(size, dst);
                 return;
             }
             let unaligned = self.asm.label();
@@ -6381,8 +6392,7 @@ impl<'e> Ctx<'e> {
             self.asm
                 .emit(a64::and_imm(true, 15, 13, u64::from(size - 1)).unwrap());
             self.asm.cbnz_to(true, 15, unaligned);
-            self.asm
-                .emit(0x38BF_C000 | (size_bits << 30) | (13 << 5) | dst);
+            self.emit_tso_aligned_load(size, dst);
             self.asm.b_to(done);
             self.asm.bind(unaligned);
             self.asm.emit(a64::ldr_reg(size, dst, ADDR, 14));
@@ -6409,10 +6419,8 @@ impl<'e> Ctx<'e> {
             }
 
             self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
-            let size_bits = access_size_bits(size);
             if size == 1 {
-                self.asm
-                    .emit(0x089F_FC00 | (size_bits << 30) | (13 << 5) | value);
+                self.emit_tso_aligned_store(size, value);
                 return;
             }
             let unaligned = self.asm.label();
@@ -6420,8 +6428,7 @@ impl<'e> Ctx<'e> {
             self.asm
                 .emit(a64::and_imm(true, 15, 13, u64::from(size - 1)).unwrap());
             self.asm.cbnz_to(true, 15, unaligned);
-            self.asm
-                .emit(0x089F_FC00 | (size_bits << 30) | (13 << 5) | value);
+            self.emit_tso_aligned_store(size, value);
             self.asm.b_to(done);
             self.asm.bind(unaligned);
             self.asm.emit(0xD503_3ABF); // DMB ISHST
@@ -7076,6 +7083,57 @@ impl<'e> Ctx<'e> {
         });
     }
 
+    /// Emit the fast TSO path for a non-LOCK INC/DEC with an immediate source.
+    /// T1 is scratch (the read addend), not an operand: INC/DEC compute ignores it.
+    /// On failure the emitted code falls through before any data access; the returned label
+    /// joins after the caller's original slow path. ADDR and NZCV remain intact on failure.
+    #[cfg(not(feature = "turbo-weak-order"))]
+    fn tso_inc_dec_dual_tlb(
+        &mut self,
+        kind: AluKind,
+        size: OperandSize,
+        bytes: u32,
+        live: bool,
+    ) -> Label {
+        // Both TLB hits must describe the same aligned host access. All tests
+        // preserve ADDR and NZCV; a miss resumes the original path before access.
+        self.xmm_flush_invalidate();
+        let fallback = self.asm.label();
+        let done = self.asm.label();
+        self.asm.emit(a64::ubfx(true, 13, ADDR, 12, TLB_BITS));
+        self.asm.emit(a64::add_reg(true, 14, 22, 13, LSL, 5));
+        self.asm.emit(a64::add_reg(true, 15, 23, 13, LSL, 5));
+        self.asm.emit(a64::ldp(T0, T1, 14, 0));
+        self.asm.emit(a64::ldp(16, 17, 15, 0));
+        self.asm.emit(a64::lsr_imm(true, 13, ADDR, 12));
+        self.asm.emit(a64::eor_reg(true, T0, T0, 13));
+        self.asm.emit(a64::eor_reg(true, 16, 16, 13));
+        self.asm.emit(a64::eor_reg(true, 17, 17, T1));
+        self.asm.cbnz_to(true, T0, fallback);
+        self.asm.cbnz_to(true, 16, fallback);
+        self.asm.cbnz_to(true, 17, fallback);
+        if bytes > 1 {
+            self.asm
+                .emit(a64::and_imm(true, 15, ADDR, u64::from(bytes - 1)).unwrap());
+            self.asm.cbnz_to(true, 15, fallback);
+        }
+        self.asm.emit(a64::add_reg(true, 13, ADDR, T1, LSL, 0));
+        if bytes > 1 {
+            self.asm
+                .emit(a64::and_imm(true, 15, 13, u64::from(bytes - 1)).unwrap());
+            self.asm.cbnz_to(true, 15, fallback);
+        }
+        self.emit_tso_aligned_load(bytes, T0);
+        self.compute(kind, size, T0, T1, false, Some(T2));
+        self.emit_tso_aligned_store(bytes, T2);
+        if live {
+            self.compute(kind, size, T0, T1, true, None);
+        }
+        self.asm.b_to(done);
+        self.asm.bind(fallback);
+        done
+    }
+
     /// An ALU operation on `dst` and `src` of `size` (memory through the GS base with `gs`; a
     /// memory destination through the locked walk with `atomic`).
     fn alu(
@@ -7170,6 +7228,8 @@ impl<'e> Ctx<'e> {
                     return false;
                 }
                 let bytes = size_bytes(size);
+                #[cfg(not(feature = "turbo-weak-order"))]
+                let mut fast_done = None;
                 if atomic {
                     let start = self.asm.label();
                     self.asm.bind(start);
@@ -7206,6 +7266,16 @@ impl<'e> Ctx<'e> {
                                 | od_isa::long_decode::MemorySegment::Gs
                         ),
                     );
+                    #[cfg(not(feature = "turbo-weak-order"))]
+                    if self.memory_order == super::MemoryOrder::Tso
+                        && matches!(
+                            kind,
+                            AluKind::Arith(ArithmeticKind::Inc | ArithmeticKind::Dec)
+                        )
+                        && matches!(src, Operand::Immediate(_))
+                    {
+                        fast_done = Some(self.tso_inc_dec_dual_tlb(kind, size, bytes, live));
+                    }
                     self.load_mem(bytes, T0, &[]);
                 }
                 let mut b = T1;
@@ -7228,6 +7298,10 @@ impl<'e> Ctx<'e> {
                     }
                 } else if live {
                     self.compute(kind, size, T0, b, true, None);
+                }
+                #[cfg(not(feature = "turbo-weak-order"))]
+                if let Some(done) = fast_done {
+                    self.asm.bind(done);
                 }
                 true
             }

@@ -1,0 +1,91 @@
+// Append to turbo/tests.rs in both PM29 variants.
+#[test]
+fn pm29_inc_dec_wrap_tso_matches_general() {
+    for (bytes, prefix) in [
+        (1usize, &[][..]),
+        (2, &[0x66][..]),
+        (4, &[][..]),
+        (8, &[0x48][..]),
+    ] {
+        let mask = if bytes == 8 {
+            u64::MAX
+        } else {
+            (1u64 << (bytes * 8)) - 1
+        };
+        for decrement in [false, true] {
+            for carry in [0u64, 1] {
+                let initial = if decrement { 0 } else { mask };
+                let mut code = vec![0x8a, 0x03, 0x88, 0x03]; // read and write warm both translations
+                code.extend_from_slice(prefix);
+                code.push(if bytes == 1 { 0xfe } else { 0xff });
+                code.push(if decrement { 0x0b } else { 0x03 });
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &code);
+                    machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
+                    machine.state.rflags = (machine.state.rflags & !1) | carry;
+                    put_qword(&machine.bus, DATA_PTR, initial);
+                };
+                let out = Case::new("pm29 wrap", 0x293, &prepare)
+                    .program(&code)
+                    .budget(3)
+                    .calls(1)
+                    .fresh()
+                    .memory_order(super::MemoryOrder::Tso)
+                    .check();
+                let expected = if decrement { mask } else { 0 };
+                let expected_flags = carry | (1 << 4) | if decrement { 0 } else { 1 << 6 };
+                assert_eq!(get_qword(&out.turbo.bus, DATA_PTR) & mask, expected);
+                assert_eq!(
+                    out.state.rflags & (1 | (1 << 4) | (1 << 6) | (1 << 11)),
+                    expected_flags
+                );
+                assert_eq!(out.stats.retired, 3, "width={bytes}, dec={decrement}");
+                assert_eq!(out.stats.general_steps, 0);
+                assert!(out.stats.tlb_fills > 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn pm29_inc_dec_mmio_refusal_and_effects_match_general() {
+    for (bytes, prefix) in [
+        (1usize, &[][..]),
+        (2, &[0x66][..]),
+        (4, &[][..]),
+        (8, &[0x48][..]),
+    ] {
+        for decrement in [false, true] {
+            for offset in [0x40u64, 0xfe0] {
+                let mut code = prefix.to_vec();
+                code.push(if bytes == 1 { 0xfe } else { 0xff });
+                code.push(if decrement { 0x0b } else { 0x03 });
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &code);
+                    machine.state.gpr[Register::Rbx as usize] = MMIO_LINEAR + offset;
+                    machine.state.rflags |= 1;
+                };
+                let mut reference = Machine::new(0x294);
+                let mut turbo = Machine::new(0x294);
+                prepare(&mut reference);
+                prepare(&mut turbo);
+                let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
+                let left = run_reference(&mut reference, 1);
+                let right = run_turbo(&mut turbo, engine.get(), 1);
+                assert_eq!(
+                    difference(&reference, &turbo, &view(&left), &view(&right)),
+                    None,
+                    "width={bytes}, dec={decrement}, offset={offset:#x}"
+                );
+                // difference compares the complete device bytes, ordered access log and report.
+                assert_eq!(*reference.mmio.lock().unwrap(), *turbo.mmio.lock().unwrap());
+                assert_eq!(
+                    engine.get().stats.retired,
+                    0,
+                    "MMIO RMW must leave the native path"
+                );
+                assert!(engine.get().stats.general_steps >= 1);
+            }
+        }
+    }
+}

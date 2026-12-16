@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Prepare isolated PM25 workloads for two runners, preserving guest bytes."""
+from pathlib import Path
+import hashlib
+import shutil
+import subprocess
+
+q = Path(__file__).resolve().parent
+src = q.parent/'pm25-offset'
+runners = {'X':q/'runner-A','Y':q/'runner-B'}
+baseline = 'a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9'
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def check(condition):
+    if not condition:
+        raise ValueError('unexpected PM25 or runner input')
+
+def main():
+    check(sha(runners['X'])==baseline!=sha(runners['Y']))
+    for arm in 'AB':
+        guest = src/arm
+        check(sha(guest/'runner-PM25')==baseline)
+        script = (guest/'long-scale-PM25.py').read_text()
+        check(script.count('runner-PM25')==2)
+        for build in 'XY':
+            dst = q/(build+arm)
+            dst.mkdir()
+            shutil.copy2(runners[build],dst/'runner-PM29')
+            (dst/'long-scale-PM29.py').write_text(script.replace('runner-PM25','runner-PM29'))
+            for name in ['longpages','longonepage']:
+                folder = dst/name
+                folder.mkdir()
+                for f in ['init.c','init','initrd.img','seed.nv','esp.raw','working.raw']:
+                    origin = guest/name/f
+                    subprocess.run(['cp','-c',origin,folder/f], check=True)
+                    if f!='working.raw':
+                        check(sha(origin)==sha(folder/f))
+                    else:
+                        check(origin.stat().st_size==(folder/f).stat().st_size)
+
+if __name__=='__main__':
+    main()

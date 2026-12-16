@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Derive PM30 scripts from the PM29 matrix, substituting the two PM24 sizes."""
+from pathlib import Path
+q = Path(__file__).resolve().parent
+for file in ('prepare.py','audit.py','series.sh'):
+    src = (q.parent/'pm29-rmw'/file).read_text()
+    out = (src.replace('pm29-rmw','pm30-rmw').replace('PM29','PM30')
+           .replace('PM25','PM24').replace('pm25-offset','pm24').replace('pm25','pm24')
+           .replace('}290','}300').replace("src/'A/runner-PM24'","src/'512/runner-PM24'")
+           .replace('src/arm',"src/('512' if arm=='A' else '8192')")
+           .replace("results['PA']['passed'] and all(results[k]['change']<=5 for k in ('PB','SA','SB'))",
+                    "all(results[k]['change']<=5 for k in results)"))
+    with (q/file).open('x') as f:
+        f.write(out)

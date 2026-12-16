@@ -1,0 +1,78 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -7283,6 +7283,8 @@
+                     return false;
+                 }
+                 let bytes = size_bytes(size);
++                #[cfg(not(feature = "turbo-weak-order"))]
++                let mut fast_done = None;
+                 if atomic {
+                     let start = self.begin_rmw();
+                     self.address(
+@@ -7318,6 +7320,55 @@
+                                 | od_isa::long_decode::MemorySegment::Gs
+                         ),
+                     );
++                    #[cfg(not(feature = "turbo-weak-order"))]
++                    if self.memory_order == super::MemoryOrder::Tso
++                        && matches!(
++                            kind,
++                            AluKind::Arith(ArithmeticKind::Inc | ArithmeticKind::Dec)
++                        )
++                        && matches!(src, Operand::Immediate(_))
++                    {
++                        // Both TLB hits must describe the same aligned host access. All tests
++                        // preserve ADDR and NZCV; a miss resumes the original path before access.
++                        self.xmm_flush_invalidate();
++                        let fallback = self.asm.label();
++                        let done = self.asm.label();
++                        self.asm.emit(a64::ubfx(true, 13, ADDR, 12, TLB_BITS));
++                        self.asm.emit(a64::add_reg(true, 14, 22, 13, LSL, 5));
++                        self.asm.emit(a64::add_reg(true, 15, 23, 13, LSL, 5));
++                        self.asm.emit(a64::ldp(T0, T1, 14, 0));
++                        self.asm.emit(a64::ldp(16, 17, 15, 0));
++                        self.asm.emit(a64::lsr_imm(true, 13, ADDR, 12));
++                        self.asm.emit(a64::eor_reg(true, T0, T0, 13));
++                        self.asm.emit(a64::eor_reg(true, 16, 16, 13));
++                        self.asm.emit(a64::eor_reg(true, 17, 17, T1));
++                        self.asm.cbnz_to(true, T0, fallback);
++                        self.asm.cbnz_to(true, 16, fallback);
++                        self.asm.cbnz_to(true, 17, fallback);
++                        if bytes > 1 {
++                            self.asm
++                                .emit(a64::and_imm(true, 15, ADDR, u64::from(bytes - 1)).unwrap());
++                            self.asm.cbnz_to(true, 15, fallback);
++                        }
++                        self.asm.emit(a64::add_reg(true, 13, ADDR, T1, LSL, 0));
++                        if bytes > 1 {
++                            self.asm
++                                .emit(a64::and_imm(true, 15, 13, u64::from(bytes - 1)).unwrap());
++                            self.asm.cbnz_to(true, 15, fallback);
++                        }
++                        let size_bits = access_size_bits(bytes);
++                        self.asm
++                            .emit(0x38BF_C000 | (size_bits << 30) | (13 << 5) | T0); // LDAPR
++                        self.compute(kind, size, T0, T1, false, Some(T2));
++                        self.asm
++                            .emit(0x089F_FC00 | (size_bits << 30) | (13 << 5) | T2); // STLR
++                        if live {
++                            self.compute(kind, size, T0, T1, true, None);
++                        }
++                        self.asm.b_to(done);
++                        self.asm.bind(fallback);
++                        fast_done = Some(done);
++                    }
+                     self.load_mem(bytes, T0, &[]);
+                 }
+                 let mut b = T1;
+@@ -7341,6 +7392,10 @@
+                 } else if live {
+                     self.compute(kind, size, T0, b, true, None);
+                 }
++                #[cfg(not(feature = "turbo-weak-order"))]
++                if let Some(done) = fast_done {
++                    self.asm.bind(done);
++                }
+                 true
+             }
+             Operand::Immediate(_) => false,
