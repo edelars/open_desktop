@@ -1,0 +1,256 @@
+--- a/crates/od-machine/src/virtual_clock.rs
++++ b/crates/od-machine/src/virtual_clock.rs
+@@ -1,6 +1,9 @@
+ //! Explicit caller-driven virtual time and its deterministic TSC conversion.
+
+-use std::sync::{Arc, Mutex};
++use std::sync::{
++    Arc, Mutex,
++    atomic::{AtomicU64, Ordering},
++};
+
+ const NANOS_PER_SECOND: u128 = 1_000_000_000;
+
+@@ -72,12 +75,31 @@
+     dispatch_allowed: bool,
+ }
+
++#[derive(Debug)]
++struct SharedVirtualClock {
++    state: Mutex<VirtualClockState>,
++    now_ns: AtomicU64,
++}
++
++impl SharedVirtualClock {
++    // Publish while the state lock is still held, after a successful commit.
++    fn advance(
++        &self,
++        state: &mut VirtualClockState,
++        delta_ns: u64,
++    ) -> Result<(), VirtualClockError> {
++        state.clock.advance_time_ns(delta_ns)?;
++        self.now_ns.store(state.clock.now_ns(), Ordering::Release);
++        Ok(())
++    }
++}
++
+ #[derive(Clone, Debug)]
+-pub struct VirtualClockHandle(Arc<Mutex<VirtualClockState>>);
++pub struct VirtualClockHandle(Arc<SharedVirtualClock>);
+
+ /// Unique advancement capability claimed by one vCPU session.
+ #[derive(Debug)]
+-pub(crate) struct VirtualClockAdvancer(Arc<Mutex<VirtualClockState>>);
++pub(crate) struct VirtualClockAdvancer(Arc<SharedVirtualClock>);
+
+ impl PartialEq for VirtualClockHandle {
+     fn eq(&self, other: &Self) -> bool {
+@@ -88,29 +110,33 @@
+ impl Eq for VirtualClockHandle {}
+
+ impl VirtualClockHandle {
++    pub(crate) fn now_ns(&self) -> u64 {
++        self.0.now_ns.load(Ordering::Acquire)
++    }
++
+     pub fn new(tsc_hz: u64) -> Result<Self, VirtualClockError> {
+         Ok(VirtualClock::new(tsc_hz)?.into())
+     }
+
+     pub fn snapshot(&self) -> VirtualClock {
+-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clock
++        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).clock
+     }
+
+     pub(crate) fn with_dispatch_guard<R>(&self, f: impl FnOnce(VirtualClock, bool) -> R) -> R {
+-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+         f(state.clock, state.dispatch_allowed)
+     }
+
+     pub(crate) fn advance_standalone(&self, delta_ns: u64) -> Result<(), VirtualClockError> {
+-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+         if state.advancer_claimed {
+             return Err(VirtualClockError::ClockAlreadyOwned);
+         }
+-        state.clock.advance_time_ns(delta_ns)
++        self.0.advance(&mut state, delta_ns)
+     }
+
+     pub(crate) fn claim_advancer(&self) -> Result<VirtualClockAdvancer, VirtualClockError> {
+-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+         if state.advancer_claimed {
+             return Err(VirtualClockError::ClockAlreadyOwned);
+         }
+@@ -121,39 +147,44 @@
+ }
+
+ impl VirtualClockAdvancer {
++    pub(crate) fn now_ns(&self) -> u64 {
++        self.0.now_ns.load(Ordering::Acquire)
++    }
++
+     pub(crate) fn snapshot(&self) -> VirtualClock {
+-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clock
++        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).clock
+     }
+
+     pub(crate) fn set_dispatch_allowed(&self, allowed: bool) {
+         self.0
++            .state
+             .lock()
+             .unwrap_or_else(|e| e.into_inner())
+             .dispatch_allowed = allowed;
+     }
+
+     pub(crate) fn advance_time_ns(&self, delta_ns: u64) -> Result<(), VirtualClockError> {
+-        self.0
+-            .lock()
+-            .unwrap_or_else(|e| e.into_inner())
+-            .clock
+-            .advance_time_ns(delta_ns)
++        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
++        self.0.advance(&mut state, delta_ns)
+     }
+ }
+
+ impl From<VirtualClock> for VirtualClockHandle {
+     fn from(clock: VirtualClock) -> Self {
+-        Self(Arc::new(Mutex::new(VirtualClockState {
+-            clock,
+-            advancer_claimed: false,
+-            dispatch_allowed: true,
+-        })))
++        Self(Arc::new(SharedVirtualClock {
++            state: Mutex::new(VirtualClockState {
++                clock,
++                advancer_claimed: false,
++                dispatch_allowed: true,
++            }),
++            now_ns: AtomicU64::new(clock.now_ns()),
++        }))
+     }
+ }
+
+ impl Drop for VirtualClockAdvancer {
+     fn drop(&mut self) {
+-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+         state.dispatch_allowed = false;
+     }
+ }
+@@ -163,6 +194,54 @@
+     use super::*;
+
+     #[test]
++    fn published_time_tracks_both_advance_paths_and_errors() {
++        let mut initial = VirtualClock::new(1).unwrap();
++        initial.advance_time_ns(123).unwrap();
++        let clock = VirtualClockHandle::from(initial);
++        assert_eq!(clock.now_ns(), 123);
++        clock.advance_standalone(7).unwrap();
++        assert_eq!(clock.now_ns(), 130);
++        assert_eq!(clock.snapshot().now_ns(), 130);
++        let owner = clock.claim_advancer().unwrap();
++        assert_eq!(owner.now_ns(), 130);
++        assert_eq!(
++            clock.advance_standalone(1),
++            Err(VirtualClockError::ClockAlreadyOwned)
++        );
++        owner.advance_time_ns(11).unwrap();
++        assert_eq!(clock.now_ns(), 141);
++        assert_eq!(owner.now_ns(), 141);
++        assert_eq!(owner.snapshot().now_ns(), 141);
++        assert_eq!(
++            owner.advance_time_ns(u64::MAX),
++            Err(VirtualClockError::TimeOverflow)
++        );
++        assert_eq!(clock.now_ns(), 141);
++        assert_eq!(owner.snapshot().now_ns(), 141);
++
++        let high = VirtualClockHandle::new(u64::MAX).unwrap();
++        assert_eq!(
++            high.advance_standalone(1_000_000_001),
++            Err(VirtualClockError::TscOverflow)
++        );
++        assert_eq!(high.now_ns(), 0);
++        assert_eq!(high.snapshot().now_ns(), 0);
++    }
++
++    #[test]
++    fn published_time_survives_poisoned_dispatch_guard() {
++        let clock = VirtualClockHandle::new(1).unwrap();
++        clock.advance_standalone(17).unwrap();
++        let result =
++            std::panic::catch_unwind(|| clock.with_dispatch_guard(|_, _| panic!("poison")));
++        assert!(result.is_err());
++        assert_eq!(clock.now_ns(), 17);
++        clock.advance_standalone(1).unwrap();
++        assert_eq!(clock.now_ns(), 18);
++        assert_eq!(clock.snapshot().now_ns(), 18);
++    }
++
++    #[test]
+     fn zero_and_fractional_conversion_round_down() {
+         let mut clock = VirtualClock::new(3).unwrap();
+         assert_eq!(clock.now_ns(), 0);
+--- a/crates/od-machine/src/clock_owner.rs
++++ b/crates/od-machine/src/clock_owner.rs
+@@ -320,7 +320,7 @@
+     }
+
+     pub(crate) fn now_ns(&self) -> u64 {
+-        self.advancer.snapshot().now_ns()
++        self.advancer.now_ns()
+     }
+
+     /// Earliest virtual-time deadline of the owner's LAPIC timers, merged with one optional
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -125,7 +125,7 @@
+             &target
+         };
+         if lapic.eligible().is_some() {
+-            return Some(self.clock.snapshot().now_ns());
++            return Some(self.clock.now_ns());
+         }
+         let (destination, vector) = self.io_apic.intin2_route()?;
+         if destination & (1 << cpu) == 0
+@@ -134,7 +134,7 @@
+         {
+             return None;
+         }
+-        let now = self.clock.snapshot().now_ns();
++        let now = self.clock.now_ns();
+         self.queue
+             .next_deadline()
+             .filter(|deadline| *deadline > now)
+@@ -210,7 +210,7 @@
+         if self.stats.queue_faults != 0 {
+             return;
+         }
+-        let now = self.clock.snapshot().now_ns();
++        let now = self.clock.now_ns();
+         self.sync_generation();
+         if self.stats.queue_faults != 0 {
+             // The old generation could not be dropped: its edges must not be applied.
+@@ -247,7 +247,7 @@
+         lapic: LocalApicHandle,
+         clock: VirtualClockHandle,
+     ) -> Self {
+-        let now = clock.snapshot().now_ns();
++        let now = clock.now_ns();
+         Self(Arc::new(Mutex::new(Inner {
+             pit,
+             io_apic,
+@@ -306,7 +306,7 @@
+         if inner.stats.queue_faults != 0 {
+             return None;
+         }
+-        let now = inner.clock.snapshot().now_ns();
++        let now = inner.clock.now_ns();
+         inner
+             .queue
+             .next_deadline()

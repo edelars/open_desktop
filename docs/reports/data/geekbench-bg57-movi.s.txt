@@ -1,0 +1,7 @@
+.text
+.globl _bg57_movi
+_bg57_movi:
+    movi v0.4s, #0x40, lsl #24
+    movi v4.4s, #0x40, lsl #24
+    movi v17.4s, #0x40, lsl #24
+    movi v31.4s, #0x40, lsl #24

@@ -1,0 +1,42 @@
+--- a/crates/od-machine/src/virtual_clock.rs
++++ b/crates/od-machine/src/virtual_clock.rs
+@@ -229,6 +229,39 @@
+     }
+
+     #[test]
++    fn cloned_handle_observes_completed_advances_across_threads() {
++        let mut initial = VirtualClock::new(1).unwrap();
++        initial.advance_time_ns(11).unwrap();
++        let clock = VirtualClockHandle::from(initial);
++        clock.advance_standalone(0).unwrap();
++        assert_eq!(clock.now_ns(), 11);
++        let observer = clock.clone();
++        let owner = clock.claim_advancer().unwrap();
++        let (completed_tx, completed_rx) = std::sync::mpsc::channel();
++        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
++        let writer = std::thread::spawn(move || {
++            for delta in [0, 1, 0, 9, 100] {
++                owner.advance_time_ns(delta).unwrap();
++                if completed_tx.send(()).is_err() || ack_rx.recv().is_err() {
++                    return;
++                }
++            }
++        });
++        let mut previous = observer.now_ns();
++        assert_eq!(previous, 11);
++        for expected in [11, 12, 12, 21, 121] {
++            completed_rx.recv().unwrap();
++            let now = observer.now_ns();
++            assert!(now >= previous);
++            assert_eq!(now, expected);
++            assert_eq!(observer.snapshot().now_ns(), expected);
++            previous = now;
++            ack_tx.send(()).unwrap();
++        }
++        writer.join().unwrap();
++    }
++
++    #[test]
+     fn published_time_survives_poisoned_dispatch_guard() {
+         let clock = VirtualClockHandle::new(1).unwrap();
+         clock.advance_standalone(17).unwrap();

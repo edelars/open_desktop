@@ -1,0 +1,3424 @@
+{
+  "manifest": {
+    "hashes": {
+      "base": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "candidate": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa"
+    },
+    "worker": "4f9647d0bda960104a73b8b3b92e2c89d50893648c70b923df8fdd72c19952e5",
+    "driver": "a2ef8bee7d3ead54e650b18ee8a7a2f3ba792736ac867db84d9528fccf295f9b",
+    "schedule": [
+      [
+        "row0",
+        1,
+        1,
+        "base"
+      ],
+      [
+        "row0",
+        1,
+        2,
+        "candidate"
+      ],
+      [
+        "row0",
+        1,
+        3,
+        "candidate"
+      ],
+      [
+        "row0",
+        1,
+        4,
+        "base"
+      ],
+      [
+        "row1",
+        1,
+        1,
+        "base"
+      ],
+      [
+        "row1",
+        1,
+        2,
+        "candidate"
+      ],
+      [
+        "row1",
+        1,
+        3,
+        "candidate"
+      ],
+      [
+        "row1",
+        1,
+        4,
+        "base"
+      ],
+      [
+        "pair0",
+        1,
+        1,
+        "base"
+      ],
+      [
+        "pair0",
+        1,
+        2,
+        "candidate"
+      ],
+      [
+        "pair0",
+        1,
+        3,
+        "candidate"
+      ],
+      [
+        "pair0",
+        1,
+        4,
+        "base"
+      ],
+      [
+        "pair1",
+        1,
+        1,
+        "base"
+      ],
+      [
+        "pair1",
+        1,
+        2,
+        "candidate"
+      ],
+      [
+        "pair1",
+        1,
+        3,
+        "candidate"
+      ],
+      [
+        "pair1",
+        1,
+        4,
+        "base"
+      ],
+      [
+        "pair1",
+        2,
+        1,
+        "base"
+      ],
+      [
+        "pair1",
+        2,
+        2,
+        "candidate"
+      ],
+      [
+        "pair1",
+        2,
+        3,
+        "candidate"
+      ],
+      [
+        "pair1",
+        2,
+        4,
+        "base"
+      ],
+      [
+        "pair0",
+        2,
+        1,
+        "base"
+      ],
+      [
+        "pair0",
+        2,
+        2,
+        "candidate"
+      ],
+      [
+        "pair0",
+        2,
+        3,
+        "candidate"
+      ],
+      [
+        "pair0",
+        2,
+        4,
+        "base"
+      ],
+      [
+        "row1",
+        2,
+        1,
+        "base"
+      ],
+      [
+        "row1",
+        2,
+        2,
+        "candidate"
+      ],
+      [
+        "row1",
+        2,
+        3,
+        "candidate"
+      ],
+      [
+        "row1",
+        2,
+        4,
+        "base"
+      ],
+      [
+        "row0",
+        2,
+        1,
+        "base"
+      ],
+      [
+        "row0",
+        2,
+        2,
+        "candidate"
+      ],
+      [
+        "row0",
+        2,
+        3,
+        "candidate"
+      ],
+      [
+        "row0",
+        2,
+        4,
+        "base"
+      ],
+      [
+        "row0",
+        3,
+        1,
+        "candidate"
+      ],
+      [
+        "row0",
+        3,
+        2,
+        "base"
+      ],
+      [
+        "row0",
+        3,
+        3,
+        "base"
+      ],
+      [
+        "row0",
+        3,
+        4,
+        "candidate"
+      ],
+      [
+        "row1",
+        3,
+        1,
+        "candidate"
+      ],
+      [
+        "row1",
+        3,
+        2,
+        "base"
+      ],
+      [
+        "row1",
+        3,
+        3,
+        "base"
+      ],
+      [
+        "row1",
+        3,
+        4,
+        "candidate"
+      ],
+      [
+        "pair0",
+        3,
+        1,
+        "candidate"
+      ],
+      [
+        "pair0",
+        3,
+        2,
+        "base"
+      ],
+      [
+        "pair0",
+        3,
+        3,
+        "base"
+      ],
+      [
+        "pair0",
+        3,
+        4,
+        "candidate"
+      ],
+      [
+        "pair1",
+        3,
+        1,
+        "candidate"
+      ],
+      [
+        "pair1",
+        3,
+        2,
+        "base"
+      ],
+      [
+        "pair1",
+        3,
+        3,
+        "base"
+      ],
+      [
+        "pair1",
+        3,
+        4,
+        "candidate"
+      ],
+      [
+        "pair1",
+        4,
+        1,
+        "candidate"
+      ],
+      [
+        "pair1",
+        4,
+        2,
+        "base"
+      ],
+      [
+        "pair1",
+        4,
+        3,
+        "base"
+      ],
+      [
+        "pair1",
+        4,
+        4,
+        "candidate"
+      ],
+      [
+        "pair0",
+        4,
+        1,
+        "candidate"
+      ],
+      [
+        "pair0",
+        4,
+        2,
+        "base"
+      ],
+      [
+        "pair0",
+        4,
+        3,
+        "base"
+      ],
+      [
+        "pair0",
+        4,
+        4,
+        "candidate"
+      ],
+      [
+        "row1",
+        4,
+        1,
+        "candidate"
+      ],
+      [
+        "row1",
+        4,
+        2,
+        "base"
+      ],
+      [
+        "row1",
+        4,
+        3,
+        "base"
+      ],
+      [
+        "row1",
+        4,
+        4,
+        "candidate"
+      ],
+      [
+        "row0",
+        4,
+        1,
+        "candidate"
+      ],
+      [
+        "row0",
+        4,
+        2,
+        "base"
+      ],
+      [
+        "row0",
+        4,
+        3,
+        "base"
+      ],
+      [
+        "row0",
+        4,
+        4,
+        "candidate"
+      ]
+    ]
+  },
+  "rows": [
+    {
+      "mode": "row0",
+      "series": 1,
+      "position": 1,
+      "label": "base",
+      "pid": 10192,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row0-1-1-base.log",
+      "log_sha256": "3bbf4f195fd623ae14ea3a10948e019519b4e38c28a825c0e3c58ee4648f4e3f",
+      "exit": 0,
+      "elapsed_ns": 279668584,
+      "cold_ns": 131257750,
+      "warm_ns": 129454209,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 1,
+      "position": 2,
+      "label": "candidate",
+      "pid": 10194,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row0-1-2-candidate.log",
+      "log_sha256": "e78a810df286bb2b79069471587d2925b4ee5aada6bef22c8d90c6b24cac645a",
+      "exit": 0,
+      "elapsed_ns": 283479500,
+      "cold_ns": 131189458,
+      "warm_ns": 129338416,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 1,
+      "position": 3,
+      "label": "candidate",
+      "pid": 10197,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row0-1-3-candidate.log",
+      "log_sha256": "5ea378ead2fc235fe4c0de09b79c1a1e59a5a20a886459b043f24cee0abe17ee",
+      "exit": 0,
+      "elapsed_ns": 280914792,
+      "cold_ns": 130173625,
+      "warm_ns": 133254666,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 1,
+      "position": 4,
+      "label": "base",
+      "pid": 10226,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row0-1-4-base.log",
+      "log_sha256": "602f1cc9fd568c38d9ff6addfee65489e7f41e0eeacc4500e6fa2ab0e520727e",
+      "exit": 0,
+      "elapsed_ns": 282159708,
+      "cold_ns": 132737916,
+      "warm_ns": 130258291,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 1,
+      "position": 1,
+      "label": "base",
+      "pid": 10227,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row1-1-1-base.log",
+      "log_sha256": "c5f1d3115de87df7ad413633eba5c01036c2d5243ed8821751d10693c6b459f0",
+      "exit": 0,
+      "elapsed_ns": 276790334,
+      "cold_ns": 129900625,
+      "warm_ns": 129151542,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 1,
+      "position": 2,
+      "label": "candidate",
+      "pid": 10228,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row1-1-2-candidate.log",
+      "log_sha256": "c1401b52bcb57ac63cbca6ba098a37e274441bb4c1aadb334fd8c2eda1a5a1d6",
+      "exit": 0,
+      "elapsed_ns": 277076708,
+      "cold_ns": 129926583,
+      "warm_ns": 129666000,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 1,
+      "position": 3,
+      "label": "candidate",
+      "pid": 10229,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row1-1-3-candidate.log",
+      "log_sha256": "558c91b1c3045b714c528df2d268dc91630f5f02890070206770b3112a3cf1aa",
+      "exit": 0,
+      "elapsed_ns": 277186125,
+      "cold_ns": 130220959,
+      "warm_ns": 129570000,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 1,
+      "position": 4,
+      "label": "base",
+      "pid": 10230,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row1-1-4-base.log",
+      "log_sha256": "83d6a4d68f2818afeb446aa40ca8c669132b3134317d445c27aff42cff4e4175",
+      "exit": 0,
+      "elapsed_ns": 276982750,
+      "cold_ns": 129873958,
+      "warm_ns": 129545417,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 1,
+      "position": 1,
+      "label": "base",
+      "pid": 10232,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair0-1-1-base.log",
+      "log_sha256": "3e04a9b0b1d4576cad8d41f65a0b0e5c16e125a9faf8a539370b2f2b40fcaf7b",
+      "exit": 0,
+      "elapsed_ns": 107208042,
+      "cold_ns": 45437958,
+      "warm_ns": 45025250,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 1,
+      "position": 2,
+      "label": "candidate",
+      "pid": 10234,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair0-1-2-candidate.log",
+      "log_sha256": "254d1f61a41a772515dd5358946ba3a7c679c800e7f3e530610688385ab54ab4",
+      "exit": 0,
+      "elapsed_ns": 107520250,
+      "cold_ns": 45338792,
+      "warm_ns": 44738000,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 1,
+      "position": 3,
+      "label": "candidate",
+      "pid": 10236,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair0-1-3-candidate.log",
+      "log_sha256": "c6b21c52f98cc518c5c639f4f3563bcba7d027bd5789456cf39587ea86f30115",
+      "exit": 0,
+      "elapsed_ns": 107087833,
+      "cold_ns": 45346708,
+      "warm_ns": 44652458,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 1,
+      "position": 4,
+      "label": "base",
+      "pid": 10237,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair0-1-4-base.log",
+      "log_sha256": "22d6fe787e84efacbbcd1ab604f9bba9c30553c12eafa53df02302014e50b4f0",
+      "exit": 0,
+      "elapsed_ns": 106546042,
+      "cold_ns": 44870250,
+      "warm_ns": 44639208,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 1,
+      "position": 1,
+      "label": "base",
+      "pid": 10238,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair1-1-1-base.log",
+      "log_sha256": "d70f04eea83d3d38d33338e9aebcc67da01311ba8e0f6edfed29d853a2c2d6b5",
+      "exit": 0,
+      "elapsed_ns": 107980500,
+      "cold_ns": 45341333,
+      "warm_ns": 45323500,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 1,
+      "position": 2,
+      "label": "candidate",
+      "pid": 10239,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair1-1-2-candidate.log",
+      "log_sha256": "f11c9ea053b9256cf2632e41d61d5d93da25ecde36cbfb2c211640d408f11dfd",
+      "exit": 0,
+      "elapsed_ns": 108149917,
+      "cold_ns": 45517125,
+      "warm_ns": 45375542,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 1,
+      "position": 3,
+      "label": "candidate",
+      "pid": 10240,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair1-1-3-candidate.log",
+      "log_sha256": "0a1a7c4030cf994f92b93ff0b3dd8aefa98156eb4161b55c073a26e1a61d94e4",
+      "exit": 0,
+      "elapsed_ns": 107721125,
+      "cold_ns": 45565417,
+      "warm_ns": 45134541,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 1,
+      "position": 4,
+      "label": "base",
+      "pid": 10241,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair1-1-4-base.log",
+      "log_sha256": "08389705e2de23d454c5be2ad8bdbe761c6b29de29a77e27640032d2c3ad46f0",
+      "exit": 0,
+      "elapsed_ns": 107214084,
+      "cold_ns": 45383583,
+      "warm_ns": 45129500,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 2,
+      "position": 1,
+      "label": "base",
+      "pid": 10242,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair1-2-1-base.log",
+      "log_sha256": "d9a6ddb94e0338a4fd3c13b78c60fdcb9c72f3ca8d61d103ef2b7f19bb696b39",
+      "exit": 0,
+      "elapsed_ns": 108034875,
+      "cold_ns": 45315959,
+      "warm_ns": 45024500,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 2,
+      "position": 2,
+      "label": "candidate",
+      "pid": 10243,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair1-2-2-candidate.log",
+      "log_sha256": "562dc71df85f0ac2abe89e03117f8ca8c0a93bc64c80db130faeca3b68d36f79",
+      "exit": 0,
+      "elapsed_ns": 107704833,
+      "cold_ns": 45354667,
+      "warm_ns": 45039291,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 2,
+      "position": 3,
+      "label": "candidate",
+      "pid": 10244,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair1-2-3-candidate.log",
+      "log_sha256": "617c64827339077329b90ea34892867476a971ee2d0eb04b562c0c80e40eb6aa",
+      "exit": 0,
+      "elapsed_ns": 107564875,
+      "cold_ns": 45355084,
+      "warm_ns": 45347666,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 2,
+      "position": 4,
+      "label": "base",
+      "pid": 10245,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair1-2-4-base.log",
+      "log_sha256": "13597be85c1c92206e45df18de3096f87f765c3b0a54fe1de908dea8e76ba697",
+      "exit": 0,
+      "elapsed_ns": 108281750,
+      "cold_ns": 45385375,
+      "warm_ns": 45161208,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 2,
+      "position": 1,
+      "label": "base",
+      "pid": 10246,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair0-2-1-base.log",
+      "log_sha256": "e58f78efc5bec7820a10df9ae520de7eeb0bf7da7189a6a00b560994e496a0d0",
+      "exit": 0,
+      "elapsed_ns": 107733875,
+      "cold_ns": 45344542,
+      "warm_ns": 45211417,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 2,
+      "position": 2,
+      "label": "candidate",
+      "pid": 10247,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair0-2-2-candidate.log",
+      "log_sha256": "8769de8e88ac22c1bb892e383071e343f9182b55990399d5d8068b1bfa3a2144",
+      "exit": 0,
+      "elapsed_ns": 109575208,
+      "cold_ns": 45393917,
+      "warm_ns": 45174375,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 2,
+      "position": 3,
+      "label": "candidate",
+      "pid": 10249,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair0-2-3-candidate.log",
+      "log_sha256": "b4b086db8dc567accbd40a97528e5a6d601feda66e6e2a797b54a3126812c860",
+      "exit": 0,
+      "elapsed_ns": 107455917,
+      "cold_ns": 45304375,
+      "warm_ns": 44977708,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 2,
+      "position": 4,
+      "label": "base",
+      "pid": 10250,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair0-2-4-base.log",
+      "log_sha256": "ef68578ddafb70a82803607c40210c7d9d31895a4418e5730b815c879260a805",
+      "exit": 0,
+      "elapsed_ns": 108428834,
+      "cold_ns": 45492917,
+      "warm_ns": 45185666,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 2,
+      "position": 1,
+      "label": "base",
+      "pid": 10252,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row1-2-1-base.log",
+      "log_sha256": "8e7d16d04066eaafb2c6f576d343992afb708ec76313051274f56a23ee3a9ba5",
+      "exit": 0,
+      "elapsed_ns": 278131375,
+      "cold_ns": 130349792,
+      "warm_ns": 129505416,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 2,
+      "position": 2,
+      "label": "candidate",
+      "pid": 10254,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row1-2-2-candidate.log",
+      "log_sha256": "3a7332a51243228739641df5f55e3757db28e4e1fee4383a429eab94f3b7466e",
+      "exit": 0,
+      "elapsed_ns": 277879750,
+      "cold_ns": 129963417,
+      "warm_ns": 130099458,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 2,
+      "position": 3,
+      "label": "candidate",
+      "pid": 10255,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row1-2-3-candidate.log",
+      "log_sha256": "ef684f13061348a3beac64fbd51418793bcf5ad73317cd15a30e99886baaa194",
+      "exit": 0,
+      "elapsed_ns": 279166333,
+      "cold_ns": 131278708,
+      "warm_ns": 130429917,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 2,
+      "position": 4,
+      "label": "base",
+      "pid": 10256,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row1-2-4-base.log",
+      "log_sha256": "4d66e52eba0759949303893755427dd2a6373fc3a7ccfd8f8aaa20f1d670813c",
+      "exit": 0,
+      "elapsed_ns": 276964166,
+      "cold_ns": 130150000,
+      "warm_ns": 128917791,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 2,
+      "position": 1,
+      "label": "base",
+      "pid": 10257,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row0-2-1-base.log",
+      "log_sha256": "751bdd5ba7c92e8dcf7c5ab7b4c341a0ad5def67b80cb4cb8053cae75f24395c",
+      "exit": 0,
+      "elapsed_ns": 278237291,
+      "cold_ns": 130799792,
+      "warm_ns": 129033792,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 2,
+      "position": 2,
+      "label": "candidate",
+      "pid": 10286,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row0-2-2-candidate.log",
+      "log_sha256": "b019be905228ab2db8be522a3cac4ac37ef5b8cf4a7d99e712c310bb985f1f80",
+      "exit": 0,
+      "elapsed_ns": 277347833,
+      "cold_ns": 129966334,
+      "warm_ns": 129858083,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 2,
+      "position": 3,
+      "label": "candidate",
+      "pid": 10288,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row0-2-3-candidate.log",
+      "log_sha256": "d358eddb556af3bd3cba079d0e75a8fd64f77e0cfb65ad20e5d8bc3c5b7390f8",
+      "exit": 0,
+      "elapsed_ns": 276986958,
+      "cold_ns": 130036792,
+      "warm_ns": 129659875,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 2,
+      "position": 4,
+      "label": "base",
+      "pid": 10290,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row0-2-4-base.log",
+      "log_sha256": "fc5399fab84d4e9de14e2f620ce39b524691faaecae159699c91e00a8f37d84f",
+      "exit": 0,
+      "elapsed_ns": 277185084,
+      "cold_ns": 130140750,
+      "warm_ns": 129657625,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 3,
+      "position": 1,
+      "label": "candidate",
+      "pid": 10292,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row0-3-1-candidate.log",
+      "log_sha256": "607d1011d06e178deeb3689b5e9df1984f98f60534ad699321bf627b5882f4ab",
+      "exit": 0,
+      "elapsed_ns": 277217375,
+      "cold_ns": 129788042,
+      "warm_ns": 129850500,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 3,
+      "position": 2,
+      "label": "base",
+      "pid": 10293,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row0-3-2-base.log",
+      "log_sha256": "729bfce9a4def14af9bd320875c26fda728b3600a82c09bb1bcb58f3793b18a5",
+      "exit": 0,
+      "elapsed_ns": 277257292,
+      "cold_ns": 130022541,
+      "warm_ns": 129583292,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 3,
+      "position": 3,
+      "label": "base",
+      "pid": 10294,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row0-3-3-base.log",
+      "log_sha256": "47b48d0e230e789a88f0ec1e9df5a25698626b8ada47e728f1645d4ac8cc1c42",
+      "exit": 0,
+      "elapsed_ns": 277142792,
+      "cold_ns": 130474250,
+      "warm_ns": 129102958,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 3,
+      "position": 4,
+      "label": "candidate",
+      "pid": 10296,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row0-3-4-candidate.log",
+      "log_sha256": "a83a4c7898a1d286b6bff16883b196abd100d2a5a61c9c0d2feb1635f5adeef4",
+      "exit": 0,
+      "elapsed_ns": 277199417,
+      "cold_ns": 130349167,
+      "warm_ns": 129422292,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 3,
+      "position": 1,
+      "label": "candidate",
+      "pid": 10297,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row1-3-1-candidate.log",
+      "log_sha256": "b6873656a92b8ad20db009db814401adeff005b8a4773cf74023768c051b75b0",
+      "exit": 0,
+      "elapsed_ns": 278363958,
+      "cold_ns": 130915958,
+      "warm_ns": 129884250,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 3,
+      "position": 2,
+      "label": "base",
+      "pid": 10299,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row1-3-2-base.log",
+      "log_sha256": "4b64f2d108f02bb88077b14456d3183c2e4733b2e886a99f4418e0d4bfdb06f6",
+      "exit": 0,
+      "elapsed_ns": 277391583,
+      "cold_ns": 129924166,
+      "warm_ns": 129980875,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 3,
+      "position": 3,
+      "label": "base",
+      "pid": 10302,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row1-3-3-base.log",
+      "log_sha256": "2682a5cd3e4b4f31315690e2783ee05b9537d0ca19ce922706486af1d737dea5",
+      "exit": 0,
+      "elapsed_ns": 278040584,
+      "cold_ns": 130116167,
+      "warm_ns": 129826958,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 3,
+      "position": 4,
+      "label": "candidate",
+      "pid": 10303,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row1-3-4-candidate.log",
+      "log_sha256": "65ea3c0f9733a7467c595174b99b73e4d1d090a936ff40324f28d1c4af2ddaec",
+      "exit": 0,
+      "elapsed_ns": 278309750,
+      "cold_ns": 130708083,
+      "warm_ns": 130022375,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 3,
+      "position": 1,
+      "label": "candidate",
+      "pid": 10304,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair0-3-1-candidate.log",
+      "log_sha256": "2dd283509201ad3eff192221cfed6911cad57598a9ed937003d4b30e790b19b9",
+      "exit": 0,
+      "elapsed_ns": 107705875,
+      "cold_ns": 45264041,
+      "warm_ns": 45209750,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 3,
+      "position": 2,
+      "label": "base",
+      "pid": 10305,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair0-3-2-base.log",
+      "log_sha256": "a843a892f8618f0aa445f5ff66a8c56c61fd271f8a1dafe063141749539a1f1e",
+      "exit": 0,
+      "elapsed_ns": 107773458,
+      "cold_ns": 45508958,
+      "warm_ns": 45068458,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 3,
+      "position": 3,
+      "label": "base",
+      "pid": 10306,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair0-3-3-base.log",
+      "log_sha256": "8f5a49b3e474bec4da620d0c951f2a1d5704633ef98a2987750aa8b29f986747",
+      "exit": 0,
+      "elapsed_ns": 108120542,
+      "cold_ns": 45702459,
+      "warm_ns": 45392250,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 3,
+      "position": 4,
+      "label": "candidate",
+      "pid": 10307,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair0-3-4-candidate.log",
+      "log_sha256": "a8f43afbd6fd0b980869e8e48ef90eb4ec93674d98fcfb490348477ae40eb092",
+      "exit": 0,
+      "elapsed_ns": 108122250,
+      "cold_ns": 45514250,
+      "warm_ns": 45282500,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 3,
+      "position": 1,
+      "label": "candidate",
+      "pid": 10308,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair1-3-1-candidate.log",
+      "log_sha256": "9ef11627227054f79948afdde849e8fed06e481249443d4fe03b31b8ff8f011e",
+      "exit": 0,
+      "elapsed_ns": 108156916,
+      "cold_ns": 45769875,
+      "warm_ns": 45234000,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 3,
+      "position": 2,
+      "label": "base",
+      "pid": 10309,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair1-3-2-base.log",
+      "log_sha256": "050bd28d8aef8e6c479f9c335cef58b8c0ace486dce464328e8865282765cccd",
+      "exit": 0,
+      "elapsed_ns": 108137334,
+      "cold_ns": 45676250,
+      "warm_ns": 45212125,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 3,
+      "position": 3,
+      "label": "base",
+      "pid": 10310,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair1-3-3-base.log",
+      "log_sha256": "57451d9ca1360b35a0df7aafeb347fb7869306c71331db6cb98f6f1b0f359c6b",
+      "exit": 0,
+      "elapsed_ns": 107822750,
+      "cold_ns": 45561791,
+      "warm_ns": 45286667,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 3,
+      "position": 4,
+      "label": "candidate",
+      "pid": 10311,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair1-3-4-candidate.log",
+      "log_sha256": "71a5706887e80ee78fad8700bfc7bf05cd5b1cfd0c96a01e840214f713c5363b",
+      "exit": 0,
+      "elapsed_ns": 108715291,
+      "cold_ns": 45703958,
+      "warm_ns": 45580708,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 4,
+      "position": 1,
+      "label": "candidate",
+      "pid": 10313,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair1-4-1-candidate.log",
+      "log_sha256": "f85c58a03aeb76823277db72dea4d5c3c308b0ed145985d7db30bc6600500a84",
+      "exit": 0,
+      "elapsed_ns": 108879917,
+      "cold_ns": 45557792,
+      "warm_ns": 45244583,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 4,
+      "position": 2,
+      "label": "base",
+      "pid": 10314,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair1-4-2-base.log",
+      "log_sha256": "3289d4cd6c6ab9a7c4fd669468ba6af8ddc757eba0a555da4c05b5b112775177",
+      "exit": 0,
+      "elapsed_ns": 109183625,
+      "cold_ns": 45347167,
+      "warm_ns": 45524375,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 4,
+      "position": 3,
+      "label": "base",
+      "pid": 10316,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair1-4-3-base.log",
+      "log_sha256": "6f3133bad7744887dd46dd9e79f46113b341bb39b9d9241e161c4af52f0509e2",
+      "exit": 0,
+      "elapsed_ns": 109992750,
+      "cold_ns": 45681459,
+      "warm_ns": 45307166,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair1",
+      "series": 4,
+      "position": 4,
+      "label": "candidate",
+      "pid": 10318,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair1-4-4-candidate.log",
+      "log_sha256": "1a7264244d4e29ae546fbc5fc48536f5869efdcaead634fc670d570f228262ea",
+      "exit": 0,
+      "elapsed_ns": 108856417,
+      "cold_ns": 46490791,
+      "warm_ns": 45328292,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 4,
+      "position": 1,
+      "label": "candidate",
+      "pid": 10347,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair0-4-1-candidate.log",
+      "log_sha256": "196a95c5392dbc9df29b3c2e847a0b6869ee1620e294c6e6e82fad43de3d3cd6",
+      "exit": 0,
+      "elapsed_ns": 107367292,
+      "cold_ns": 45260166,
+      "warm_ns": 45094083,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 4,
+      "position": 2,
+      "label": "base",
+      "pid": 10348,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair0-4-2-base.log",
+      "log_sha256": "34640f2e07b6888e9a4e05827b8403fe4d6ae82492af7cf185a4426500bc250a",
+      "exit": 0,
+      "elapsed_ns": 107700917,
+      "cold_ns": 45418417,
+      "warm_ns": 45246833,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 4,
+      "position": 3,
+      "label": "base",
+      "pid": 10349,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "pair0-4-3-base.log",
+      "log_sha256": "4bf3721e1cefb7738bae214f25acf568993dba6bac584651dea778453254004b",
+      "exit": 0,
+      "elapsed_ns": 108108584,
+      "cold_ns": 45668375,
+      "warm_ns": 45217083,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "pair0",
+      "series": 4,
+      "position": 4,
+      "label": "candidate",
+      "pid": 10350,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "pair0-4-4-candidate.log",
+      "log_sha256": "cfaba8a6ab73f2ec79731d519915d2848fca802cb07c6d4797da39096a62befb",
+      "exit": 0,
+      "elapsed_ns": 107862625,
+      "cold_ns": 45443750,
+      "warm_ns": 45259959,
+      "iterations": 8388608,
+      "instructions": 41943041,
+      "native": 41943040,
+      "compiled_cold": 1,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 4,
+      "position": 1,
+      "label": "candidate",
+      "pid": 10351,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row1-4-1-candidate.log",
+      "log_sha256": "7f7a08f3cfa2b2da5a44ae35d5f3857557a007f4ae4802d5b83603c5564ba297",
+      "exit": 0,
+      "elapsed_ns": 277404500,
+      "cold_ns": 130220125,
+      "warm_ns": 129931000,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 4,
+      "position": 2,
+      "label": "base",
+      "pid": 10352,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row1-4-2-base.log",
+      "log_sha256": "a6ef047649a9453241522cd30a9a46b5b70cdc4aa5de8b2922e29d37ad8d953b",
+      "exit": 0,
+      "elapsed_ns": 277899042,
+      "cold_ns": 130153750,
+      "warm_ns": 129521875,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 4,
+      "position": 3,
+      "label": "base",
+      "pid": 10353,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row1-4-3-base.log",
+      "log_sha256": "f4503d6dd01281dcb1ef5ab516b835441eefd927aa0115e7678290d933a78e5b",
+      "exit": 0,
+      "elapsed_ns": 278848708,
+      "cold_ns": 130657458,
+      "warm_ns": 129894125,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row1",
+      "series": 4,
+      "position": 4,
+      "label": "candidate",
+      "pid": 10355,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row1-4-4-candidate.log",
+      "log_sha256": "31859b1d3a6628ca5516e630ee9a17fa779cda39f84abcbb8add4c4f13ebe82b",
+      "exit": 0,
+      "elapsed_ns": 277464333,
+      "cold_ns": 130510584,
+      "warm_ns": 129851833,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217744,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217744,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217744,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217744
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 4,
+      "position": 1,
+      "label": "candidate",
+      "pid": 10357,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row0-4-1-candidate.log",
+      "log_sha256": "b098ec2d3a9d2cada43fb821a3a92bae25b82dbfc9cb8f8a80cc243d8c58dd05",
+      "exit": 0,
+      "elapsed_ns": 277593375,
+      "cold_ns": 130827083,
+      "warm_ns": 129723584,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 4,
+      "position": 2,
+      "label": "base",
+      "pid": 10359,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row0-4-2-base.log",
+      "log_sha256": "bb9d2f8ad038b7ca1407970b40e04775bd33d20cb65d6b6519cf808e1c24d679",
+      "exit": 0,
+      "elapsed_ns": 277397583,
+      "cold_ns": 130110625,
+      "warm_ns": 129690000,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 4,
+      "position": 3,
+      "label": "base",
+      "pid": 10360,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "sha_after": "2d18d9e56211c5664976e813b9f32c64f0127df077540532cad8980ce6a2e47f",
+      "log": "row0-4-3-base.log",
+      "log_sha256": "ca38102aaad636023a9612d9003074fd653f2b8b51e25cb324590c1e5544c3cd",
+      "exit": 0,
+      "elapsed_ns": 276792792,
+      "cold_ns": 129193792,
+      "warm_ns": 128655917,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    },
+    {
+      "mode": "row0",
+      "series": 4,
+      "position": 4,
+      "label": "candidate",
+      "pid": 10361,
+      "uid": 501,
+      "euid": 501,
+      "nice": -5,
+      "sha_before": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "sha_after": "7e7bf448fbc692f65858fd093605a9cd43e0919a224361b9dcd7b0a689dd5faa",
+      "log": "row0-4-4-candidate.log",
+      "log_sha256": "205d95491d2af188dcc9233acec3427746ba3bccb04701949b5df49cf4aecc48",
+      "exit": 0,
+      "elapsed_ns": 277946459,
+      "cold_ns": 130297667,
+      "warm_ns": 130038541,
+      "iterations": 300000,
+      "instructions": 63600004,
+      "native": 63600003,
+      "compiled_cold": 8,
+      "compiled_warm": 0,
+      "general": [
+        1,
+        1
+      ],
+      "mxcsr": "0x1fa0",
+      "fp": {
+        "cold_fpcr_before": 0,
+        "cold_fpsr_before": 134217728,
+        "cold_fpcr_after": 0,
+        "cold_fpsr_after": 134217728,
+        "warm_fpcr_before": 0,
+        "warm_fpsr_before": 134217728,
+        "warm_fpcr_after": 0,
+        "warm_fpsr_after": 134217728
+      }
+    }
+  ],
+  "comparisons": {
+    "row0-ABBA": {
+      "cold": {
+        "base": [
+          131257750,
+          132737916,
+          130799792,
+          130140750
+        ],
+        "candidate": [
+          131189458,
+          130173625,
+          129966334,
+          130036792
+        ],
+        "base_median": 131028771.0,
+        "candidate_median": 130105208.5,
+        "change_percent": -0.7048547375904213,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "warm": {
+        "base": [
+          129454209,
+          130258291,
+          129033792,
+          129657625
+        ],
+        "candidate": [
+          129338416,
+          133254666,
+          129858083,
+          129659875
+        ],
+        "base_median": 129555917.0,
+        "candidate_median": 129758979.0,
+        "change_percent": 0.15673695551858824,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "wins": 1,
+      "gain": false
+    },
+    "row1-ABBA": {
+      "cold": {
+        "base": [
+          129900625,
+          129873958,
+          130349792,
+          130150000
+        ],
+        "candidate": [
+          129926583,
+          130220959,
+          129963417,
+          131278708
+        ],
+        "base_median": 130025312.5,
+        "candidate_median": 130092188.0,
+        "change_percent": 0.051432677771878765,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "warm": {
+        "base": [
+          129151542,
+          129545417,
+          129505416,
+          128917791
+        ],
+        "candidate": [
+          129666000,
+          129570000,
+          130099458,
+          130429917
+        ],
+        "base_median": 129328479.0,
+        "candidate_median": 129882729.0,
+        "change_percent": 0.42855989978820563,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "wins": 0,
+      "gain": false
+    },
+    "pair0-ABBA": {
+      "cold": {
+        "base": [
+          45437958,
+          44870250,
+          45344542,
+          45492917
+        ],
+        "candidate": [
+          45338792,
+          45346708,
+          45393917,
+          45304375
+        ],
+        "base_median": 45391250.0,
+        "candidate_median": 45342750.0,
+        "change_percent": -0.10684878693580924,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "warm": {
+        "base": [
+          45025250,
+          44639208,
+          45211417,
+          45185666
+        ],
+        "candidate": [
+          44738000,
+          44652458,
+          45174375,
+          44977708
+        ],
+        "base_median": 45105458.0,
+        "candidate_median": 44857854.0,
+        "change_percent": -0.5489446532169096,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "wins": 3,
+      "gain": false
+    },
+    "pair1-ABBA": {
+      "cold": {
+        "base": [
+          45341333,
+          45383583,
+          45315959,
+          45385375
+        ],
+        "candidate": [
+          45517125,
+          45565417,
+          45354667,
+          45355084
+        ],
+        "base_median": 45362458.0,
+        "candidate_median": 45436104.5,
+        "change_percent": 0.1623512112152392,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "warm": {
+        "base": [
+          45323500,
+          45129500,
+          45024500,
+          45161208
+        ],
+        "candidate": [
+          45375542,
+          45134541,
+          45039291,
+          45347666
+        ],
+        "base_median": 45145354.0,
+        "candidate_median": 45241103.5,
+        "change_percent": 0.212091591972019,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "wins": 0,
+      "gain": false
+    },
+    "row-ixc1-vs-0-ABBA": {
+      "base": -0.17555199736650762,
+      "candidate": 0.09536912277954279
+    },
+    "pair-ixc1-vs-0-ABBA": {
+      "base": 0.08845049306449582,
+      "candidate": 0.8543643215745522
+    },
+    "row0-BAAB": {
+      "cold": {
+        "base": [
+          130022541,
+          130474250,
+          130110625,
+          129193792
+        ],
+        "candidate": [
+          129788042,
+          130349167,
+          130827083,
+          130297667
+        ],
+        "base_median": 130066583.0,
+        "candidate_median": 130323417.0,
+        "change_percent": 0.19746347914744167,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "warm": {
+        "base": [
+          129583292,
+          129102958,
+          129690000,
+          128655917
+        ],
+        "candidate": [
+          129850500,
+          129422292,
+          129723584,
+          130038541
+        ],
+        "base_median": 129343125.0,
+        "candidate_median": 129787042.0,
+        "change_percent": 0.3432088099000197,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "wins": 0,
+      "gain": false
+    },
+    "row1-BAAB": {
+      "cold": {
+        "base": [
+          129924166,
+          130116167,
+          130153750,
+          130657458
+        ],
+        "candidate": [
+          130915958,
+          130708083,
+          130220125,
+          130510584
+        ],
+        "base_median": 130134958.5,
+        "candidate_median": 130609333.5,
+        "change_percent": 0.364525416896333,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "warm": {
+        "base": [
+          129980875,
+          129826958,
+          129521875,
+          129894125
+        ],
+        "candidate": [
+          129884250,
+          130022375,
+          129931000,
+          129851833
+        ],
+        "base_median": 129860541.5,
+        "candidate_median": 129907625.0,
+        "change_percent": 0.03625697186855348,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "wins": 2,
+      "gain": false
+    },
+    "pair0-BAAB": {
+      "cold": {
+        "base": [
+          45508958,
+          45702459,
+          45418417,
+          45668375
+        ],
+        "candidate": [
+          45264041,
+          45514250,
+          45260166,
+          45443750
+        ],
+        "base_median": 45588666.5,
+        "candidate_median": 45353895.5,
+        "change_percent": -0.5149766773722142,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "warm": {
+        "base": [
+          45068458,
+          45392250,
+          45246833,
+          45217083
+        ],
+        "candidate": [
+          45209750,
+          45282500,
+          45094083,
+          45259959
+        ],
+        "base_median": 45231958.0,
+        "candidate_median": 45234854.5,
+        "change_percent": 0.006403658227660536,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "wins": 2,
+      "gain": false
+    },
+    "pair1-BAAB": {
+      "cold": {
+        "base": [
+          45676250,
+          45561791,
+          45347167,
+          45681459
+        ],
+        "candidate": [
+          45769875,
+          45703958,
+          45557792,
+          46490791
+        ],
+        "base_median": 45619020.5,
+        "candidate_median": 45736916.5,
+        "change_percent": 0.2584360617738479,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "warm": {
+        "base": [
+          45212125,
+          45286667,
+          45524375,
+          45307166
+        ],
+        "candidate": [
+          45234000,
+          45580708,
+          45244583,
+          45328292
+        ],
+        "base_median": 45296916.5,
+        "candidate_median": 45286437.5,
+        "change_percent": -0.023134025027948812,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "wins": 1,
+      "gain": false
+    },
+    "row-ixc1-vs-0-BAAB": {
+      "base": 0.4000340180430939,
+      "candidate": 0.09290835058866076
+    },
+    "pair-ixc1-vs-0-BAAB": {
+      "base": 0.1436119568381189,
+      "candidate": 0.11403374802498867
+    },
+    "row0-both": {
+      "cold": {
+        "base": [
+          131257750,
+          132737916,
+          130799792,
+          130140750,
+          130022541,
+          130474250,
+          130110625,
+          129193792
+        ],
+        "candidate": [
+          131189458,
+          130173625,
+          129966334,
+          130036792,
+          129788042,
+          130349167,
+          130827083,
+          130297667
+        ],
+        "base_median": 130307500.0,
+        "candidate_median": 130235646.0,
+        "change_percent": -0.05514187594727327,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "warm": {
+        "base": [
+          129454209,
+          130258291,
+          129033792,
+          129657625,
+          129583292,
+          129102958,
+          129690000,
+          128655917
+        ],
+        "candidate": [
+          129338416,
+          133254666,
+          129858083,
+          129659875,
+          129850500,
+          129422292,
+          129723584,
+          130038541
+        ],
+        "base_median": 129518750.5,
+        "candidate_median": 129787042.0,
+        "change_percent": 0.20714491065136897,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "wins": 1,
+      "gain": false
+    },
+    "row1-both": {
+      "cold": {
+        "base": [
+          129900625,
+          129873958,
+          130349792,
+          130150000,
+          129924166,
+          130116167,
+          130153750,
+          130657458
+        ],
+        "candidate": [
+          129926583,
+          130220959,
+          129963417,
+          131278708,
+          130915958,
+          130708083,
+          130220125,
+          130510584
+        ],
+        "base_median": 130133083.5,
+        "candidate_median": 130365771.5,
+        "change_percent": 0.17880772032885517,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "warm": {
+        "base": [
+          129151542,
+          129545417,
+          129505416,
+          128917791,
+          129980875,
+          129826958,
+          129521875,
+          129894125
+        ],
+        "candidate": [
+          129666000,
+          129570000,
+          130099458,
+          130429917,
+          129884250,
+          130022375,
+          129931000,
+          129851833
+        ],
+        "base_median": 129533646.0,
+        "candidate_median": 129907625.0,
+        "change_percent": 0.2887118610094497,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "wins": 2,
+      "gain": false
+    },
+    "pair0-both": {
+      "cold": {
+        "base": [
+          45437958,
+          44870250,
+          45344542,
+          45492917,
+          45508958,
+          45702459,
+          45418417,
+          45668375
+        ],
+        "candidate": [
+          45338792,
+          45346708,
+          45393917,
+          45304375,
+          45264041,
+          45514250,
+          45260166,
+          45443750
+        ],
+        "base_median": 45465437.5,
+        "candidate_median": 45342750.0,
+        "change_percent": -0.2698478377118896,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "warm": {
+        "base": [
+          45025250,
+          44639208,
+          45211417,
+          45185666,
+          45068458,
+          45392250,
+          45246833,
+          45217083
+        ],
+        "candidate": [
+          44738000,
+          44652458,
+          45174375,
+          44977708,
+          45209750,
+          45282500,
+          45094083,
+          45259959
+        ],
+        "base_median": 45198541.5,
+        "candidate_median": 45134229.0,
+        "change_percent": -0.14228888337027845,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "wins": 5,
+      "gain": false
+    },
+    "pair1-both": {
+      "cold": {
+        "base": [
+          45341333,
+          45383583,
+          45315959,
+          45385375,
+          45676250,
+          45561791,
+          45347167,
+          45681459
+        ],
+        "candidate": [
+          45517125,
+          45565417,
+          45354667,
+          45355084,
+          45769875,
+          45703958,
+          45557792,
+          46490791
+        ],
+        "base_median": 45384479.0,
+        "candidate_median": 45561604.5,
+        "change_percent": 0.39027769824129255,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "warm": {
+        "base": [
+          45323500,
+          45129500,
+          45024500,
+          45161208,
+          45212125,
+          45286667,
+          45524375,
+          45307166
+        ],
+        "candidate": [
+          45375542,
+          45134541,
+          45039291,
+          45347666,
+          45234000,
+          45580708,
+          45244583,
+          45328292
+        ],
+        "base_median": 45249396.0,
+        "candidate_median": 45286437.5,
+        "change_percent": 0.08186076119116592,
+        "nonoverlap": false,
+        "difference_exceeds_spans": false
+      },
+      "wins": 1,
+      "gain": false
+    },
+    "row-ixc1-vs-0-both": {
+      "base": 0.01150065140567147,
+      "candidate": 0.09290835058866076
+    },
+    "pair-ixc1-vs-0-both": {
+      "base": 0.11251358630677277,
+      "candidate": 0.33723518352335446
+    }
+  }
+}

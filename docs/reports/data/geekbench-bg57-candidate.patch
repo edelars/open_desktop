@@ -1,0 +1,48 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -921,6 +921,11 @@
+     0x4E00_0000 | (rm << 16) | (rn << 5) | rd
+ }
+
++/// `MOVI Vd.4S, #0x40, LSL #24`: every lane is 0x40000000.
++pub fn movi40_lsl24_4s(rd: u32) -> u32 {
++    0x4F02_6400 | rd
++}
++
+ /// `MOVI Vd.16B, #0x0F`: every byte is 15 (the low-nibble mask of the PSHUFB index transform).
+ pub fn movi0f16b(rd: u32) -> u32 {
+     0x4F00_E5E0 | rd
+@@ -1420,6 +1425,10 @@
+
+     #[test]
+     fn enc_simd() {
++        assert_eq!(movi40_lsl24_4s(0), 0x4f02_6400);
++        assert_eq!(movi40_lsl24_4s(4), 0x4f02_6404);
++        assert_eq!(movi40_lsl24_4s(17), 0x4f02_6411);
++        assert_eq!(movi40_lsl24_4s(31), 0x4f02_641f);
+         assert_eq!(sshr8h(16, 16, 8), 0x4f18_0610);
+         assert_eq!(sshr4s(31, 31, 31), 0x4f21_07ff);
+         assert_eq!(fdiv_s(0, 0, 0), 0x1e20_1800);
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -11653,17 +11653,15 @@
+             // Shift away signs; zero lanes are exempt. For other lanes, unsigned wrapping
+             // subtraction accepts biased exponents 64..=190 exactly when the result is
+             // less than 0x7f000000. Reduce across both operands without changing NZCV.
+-            self.asm.emit(a64::movz(false, 13, 0x4000, 1));
+-            self.asm.emit(a64::fmov_s_w(4, 13));
+-            self.asm.emit(a64::dup4s(4, 4));
++            self.asm.emit(a64::movi40_lsl24_4s(4));
+             for (index, vector) in [dreg, sreg].into_iter().enumerate() {
+                 self.asm.emit(a64::shl4s(2, vector, 1));
+                 self.asm.emit(a64::cmeq_zero4s(3, 2));
+                 self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, 2, 4));
+-                self.asm.emit(a64::vbic(2, 2, 3));
+                 if index == 0 {
+-                    self.asm.emit(a64::vorr(5, 2, 2));
++                    self.asm.emit(a64::vbic(5, 2, 3));
+                 } else {
++                    self.asm.emit(a64::vbic(2, 2, 3));
+                     self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 5, 2));
+                 }
+             }
