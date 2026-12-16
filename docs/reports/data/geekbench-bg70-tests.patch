@@ -1,0 +1,116 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -2650,6 +2650,72 @@
+     use od_isa::{CpuActivity, Register};
+     use std::sync::atomic::AtomicBool;
+
++    #[test]
++    fn deadline_reader_selection_and_fallback_do_not_confuse_none() {
++        struct Source {
++            offered: Arc<AtomicUsize>,
++            locked_calls: Arc<AtomicUsize>,
++            reader_calls: Arc<AtomicUsize>,
++            opted: bool,
++        }
++        impl BoardIrqSource for Source {
++            fn pending_vector(&self) -> Option<u8> {
++                None
++            }
++            fn acknowledge(&mut self, _: u8) {}
++            fn next_deadline_ns(&self) -> Option<u64> {
++                self.locked_calls.fetch_add(1, Ordering::Relaxed);
++                Some(17)
++            }
++            fn deadline_reader(&self) -> Option<crate::irq_source::DeadlineReader> {
++                self.offered.fetch_add(1, Ordering::Relaxed);
++                if !self.opted {
++                    return None;
++                }
++                let calls = self.reader_calls.clone();
++                Some(Box::new(move || {
++                    calls.fetch_add(1, Ordering::Relaxed);
++                    None
++                }))
++            }
++        }
++        let offered = Arc::new(AtomicUsize::new(0));
++        let locked_calls = Arc::new(AtomicUsize::new(0));
++        let reader_calls = Arc::new(AtomicUsize::new(0));
++        let mut source = Source {
++            offered: offered.clone(),
++            locked_calls: locked_calls.clone(),
++            reader_calls: reader_calls.clone(),
++            opted: true,
++        };
++        assert!(select_deadline_reader(&source, false, false).is_none());
++        assert!(select_deadline_reader(&source, true, false).is_none());
++        assert!(select_deadline_reader(&source, false, true).is_none());
++        assert_eq!(offered.load(Ordering::Relaxed), 0);
++        let reader = select_deadline_reader(&source, true, true).unwrap();
++        assert_eq!(offered.load(Ordering::Relaxed), 1);
++        let locked = Mutex::new(&mut source as &mut dyn BoardIrqSource);
++        // A broken implementation can wait for the held lock; release it before asserting.
++        std::thread::scope(|scope| {
++            let guard = lock(&locked);
++            let (send, recv) = std::sync::mpsc::sync_channel(1);
++            let irq = &locked;
++            let reader = &reader;
++            scope.spawn(move || {
++                let _ = send.send(board_deadline(irq, Some(reader)));
++            });
++            let result = recv.recv_timeout(Duration::from_secs(2));
++            drop(guard);
++            assert_eq!(result.unwrap(), None);
++        });
++        assert_eq!(reader_calls.load(Ordering::Relaxed), 1);
++        assert_eq!(locked_calls.load(Ordering::Relaxed), 0);
++        assert_eq!(board_deadline(&locked, None), Some(17));
++        assert_eq!(locked_calls.load(Ordering::Relaxed), 1);
++        let none = NoIrqSource;
++        assert!(select_deadline_reader(&none, true, true).is_none());
++    }
++
+     /// The quantum of the fixture guests on a vCPU thread: the CPL0 set of the S6-16d tests.
+     fn fixture_quantum(
+         call: QuantumCall<'_, '_>,
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -474,6 +474,38 @@
+     }
+
+     #[test]
++    fn owned_deadline_reader_tracks_real_pit_through_uart_nvme_nic_chain() {
++        use crate::irq_source::BoardIrqSource;
++        use crate::nic_e1000::irq_source::NicIoapicIrqSource;
++        use crate::nic_e1000::{NicConfig, NicDevice};
++        use crate::nvme::irq_source::NvmeIoapicIrqSource;
++        use crate::uart_ioapic_irq_source::UartIoapicIrqSource;
++        let mut rig = Rig::new();
++        let (_uart_device, uart) = crate::Uart16550PollingTx::new_with_handle();
++        let io = rig.io_device.handle();
++        let uart_source = UartIoapicIrqSource::new(rig.source.clone(), uart, io.clone());
++        let (_, nvme, _) =
++            crate::NvmeDevice::new_pci(crate::NvmeConfig::default(), rig.lapic.clone()).unwrap();
++        let nvme_source = NvmeIoapicIrqSource::new(Box::new(uart_source), nvme, io.clone());
++        let (_, nic, _) = NicDevice::new_pci(NicConfig {
++            mac: [0x02, 0, 0, 0, 0, 1],
++        })
++        .unwrap();
++        let chain = NicIoapicIrqSource::new(Box::new(nvme_source), nic, io);
++        let reader = chain.deadline_reader().expect("PIT-backed chain opts in");
++        drop(chain);
++        assert_eq!(reader(), None);
++        rig.program(0x34, 100);
++        let first = reader().expect("PIT schedules an edge");
++        assert_eq!(rig.source.next_deadline_ns(), Some(first));
++        rig.advance_to(first);
++        let second = reader().expect("periodic PIT schedules another edge");
++        assert!(second > first);
++        assert_eq!(rig.source.next_deadline_ns(), Some(second));
++        assert_eq!(rig.source.irq0_edges(), 1);
++    }
++
++    #[test]
+     fn the_source_asks_for_the_pit_writes_and_starts_empty() {
+         let rig = Rig::new();
+         assert!(rig.source.pit_write_ends_quantum());
