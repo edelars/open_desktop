@@ -1,0 +1,113 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5677,6 +5677,8 @@
+     next_rip: u64,
+     k: usize,
+     len: usize,
++    /// Only the immediately following instruction at this RIP may reuse x14/x15.
++    fp_env_next: Option<(usize, u64)>,
+     defined: Defined,
+     /// The linear page of the block (its instructions start on it).
+     block_page: u64,
+@@ -11082,7 +11084,7 @@
+     /// the low quadword of v0 into the home and zeroes its high quadword (CVTPD2PS).
+     /// The exit label is the current epoch's (see `xmm_flush_invalidate`).
+     fn fp_finish(&mut self, dst: u8, nan_bail: bool, zero_high: bool, in_place: bool) {
+-        self.fp_finish_impl(dst, nan_bail, zero_high, in_place, None);
++        self.fp_finish_impl(dst, nan_bail, zero_high, in_place, None, false);
+     }
+
+     fn fp_finish_impl(
+@@ -11092,7 +11094,9 @@
+         zero_high: bool,
+         in_place: bool,
+         scalar_ftz: Option<SseFpShape>,
++        preserve_fpcr: bool,
+     ) {
++        debug_assert!(!preserve_fpcr || scalar_ftz.is_none());
+         let exit = self.exit_before();
+         let home = Self::xmm_home(dst);
+         let asm = &mut self.asm;
+@@ -11182,10 +11186,13 @@
+         asm.emit(a64::orr_reg(false, 13, 13, 17));
+         let no_pe = asm.label();
+         asm.cbz_to(false, 13, no_pe);
+-        asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+-        asm.emit(a64::ldr_imm(4, 17, 14, 0));
++        // x12 is dead after the exception checks; keep saved FPCR in x14 for a
++        // consecutive packed operation when requested by fp_arith.
++        let mxcsr_ptr = if preserve_fpcr { 12 } else { 14 };
++        asm.emit(a64::ldr_imm(8, mxcsr_ptr, 21, super::CTX_MXCSR));
++        asm.emit(a64::ldr_imm(4, 17, mxcsr_ptr, 0));
+         asm.emit(a64::orr_reg(false, 17, 17, 13));
+-        asm.emit(a64::str_imm(4, 17, 14, 0));
++        asm.emit(a64::str_imm(4, 17, mxcsr_ptr, 0));
+         asm.bind(no_pe);
+         if !in_place {
+             if zero_high {
+@@ -11572,20 +11579,28 @@
+                 kind,
+                 SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
+             );
+-        self.fp_mxcsr_gate_impl(exit, scalar_ftz);
++        let bounded_packed = matches!(shape, SseFpShape::Packed32)
++            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
++        let reuse_env = bounded_packed
++            && matches!(src, Sse3Source::Register(_))
++            && self.fp_env_next == Some((self.k, self.rip));
++        self.fp_env_next = None;
++        if !reuse_env {
++            self.fp_mxcsr_gate_impl(exit, scalar_ftz);
++        }
+         let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
+         if kind == SseFpArithKind::Div {
+             self.fp_div_normal_gate(shape, dreg, sreg, exit);
+         }
+-        let bounded_packed = matches!(shape, SseFpShape::Packed32)
+-            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
+         if !bounded_packed {
+             self.fp_preserve_home(dst);
+         }
+         // Save host FP state for restoration before any exit or commit. The operation normally
+         // starts with cleared FPSR; the packed fast path may reuse IXC if guest PE is already set.
+-        self.asm.emit(a64::mrs_fpcr(14));
+-        self.asm.emit(a64::mrs_fpsr(15));
++        if !reuse_env {
++            self.asm.emit(a64::mrs_fpcr(14));
++            self.asm.emit(a64::mrs_fpsr(15));
++        }
+         let bounded_done = if bounded_packed {
+             let slow = self.asm.label();
+             let done = self.asm.label();
+@@ -11734,10 +11749,22 @@
+             kind,
+             SseFpArithKind::Min | SseFpArithKind::Max | SseFpArithKind::Div
+         );
+-        self.fp_finish_impl(dst, nan_bail, false, true, scalar_ftz.then_some(shape));
++        self.fp_finish_impl(
++            dst,
++            nan_bail,
++            false,
++            true,
++            scalar_ftz.then_some(shape),
++            bounded_packed,
++        );
+         if let Some(done) = bounded_done {
+             self.asm.bind(done);
+         }
++        if bounded_packed {
++            // On either successful path the original FPCR/FPSR are restored; control bits
++            // of guest MXCSR did not change. No intervening instruction may reuse this.
++            self.fp_env_next = Some((self.k + 1, self.next_rip));
++        }
+     }
+
+     fn fp_arith_src1(
+@@ -17130,6 +17157,7 @@
+         next_rip: rip,
+         k: 0,
+         len,
++        fp_env_next: None,
+         defined: Defined::IDENTITY,
+         block_page: rip >> 12,
+         // A crossing instruction depends on the translation of the next page as well.
