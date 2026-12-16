@@ -19184,3 +19184,234 @@ fn compatibility_mode_translates_only_the_register_forms() {
         assert!(!admitted(bytes), "{bytes:02x?}");
     }
 }
+
+#[test]
+fn psra_immediate_homed_matches_general_step() {
+    for &(bits, opcode) in &[(16u32, 0x71u8), (32, 0x72)] {
+        for count in [0u8, 1, 15, 16, 17, 31, 32, 33, 255] {
+            for reg in [0u8, 8, 15] {
+                let mut code = vec![0x66];
+                if reg >= 8 {
+                    code.push(0x41);
+                }
+                code.extend_from_slice(&[0x0f, opcode, 0xe0 | (reg & 7), count]);
+                let decoded = decode_all(CODE, &code).unwrap()[0];
+                assert!(matches!(
+                    decoded.operation,
+                    od_isa::long_decode::Operation::PsrawImmediateRegister { .. }
+                        | od_isa::long_decode::Operation::PsradImmediateRegister { .. }
+                ));
+                for user in [false, true] {
+                    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+                        let prepare = |machine: &mut Machine| {
+                            machine.code(CODE, &code);
+                            machine.sse(47);
+                            machine.fp_sse_declared = true;
+                            let fp = machine.fp.as_mut().unwrap();
+                            fp.sse.mxcsr = 0xffc5;
+                            fp.sse.xmm[usize::from(reg)] = [
+                                0x00, 0x80, 0xff, 0x7f, 0xff, 0xff, 0x01, 0x00, 0, 0, 0, 0x80,
+                                0xfe, 0xff, 0xff, 0x7f,
+                            ];
+                        };
+                        let mut case = Case::new("psra imm", 47, &prepare)
+                            .program(&code)
+                            .budget(1)
+                            .calls(1)
+                            .fresh()
+                            .memory_order(order);
+                        if user {
+                            case = case.user();
+                        }
+                        let out = case.check();
+                        assert_eq!(
+                            out.retired, 1,
+                            "bits={bits} count={count} reg={reg} user={user} {order:?}"
+                        );
+                        assert_eq!(
+                            out.stats.retired, 1,
+                            "bits={bits} count={count} reg={reg} user={user} {order:?}"
+                        );
+                        assert_eq!(out.turbo.fp.as_ref().unwrap().sse.mxcsr, 0xffc5);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn psra_immediate_dirty_home_and_gate_match_general_step() {
+    // PADDD leaves xmm0 dirty; PSRAW consumes it and MOVAPS observes it.
+    let code = [
+        0x66, 0x0f, 0xfe, 0xc1, 0x66, 0x0f, 0x71, 0xe0, 0x10, 0x0f, 0x28, 0xd0,
+    ];
+    for user in [false, true] {
+        for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &code);
+                machine.sse(49);
+                machine.fp_sse_declared = true;
+            };
+            let mut case = Case::new("dirty psra", 49, &prepare)
+                .program(&code)
+                .budget(3)
+                .calls(1)
+                .fresh()
+                .memory_order(order);
+            if user {
+                case = case.user();
+            }
+            let out = case.check();
+            assert_eq!(out.retired, 3);
+            assert_eq!(out.stats.retired, 3);
+        }
+    }
+    for gate in ["ts", "em", "osfxsr"] {
+        for count in [0, 1] {
+            let code = [0x90, 0x66, 0x0f, 0x71, 0xe0, count, 0xf4];
+            for user in [false, true] {
+                for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+                    let prepare = |machine: &mut Machine| {
+                        machine.code(CODE, &code);
+                        machine.sse(51);
+                        machine.fp_sse_declared = true;
+                        match gate {
+                            "ts" => machine.state.cr0 = machine.state.cr0.map(|cr0| cr0 | 1 << 3),
+                            "em" => machine.state.cr0 = machine.state.cr0.map(|cr0| cr0 | 1 << 2),
+                            _ => machine.state.cr4 = machine.state.cr4.map(|cr4| cr4 & !CR4_OSFXSR),
+                        }
+                        if !user {
+                            machine.idt();
+                        }
+                    };
+                    let mut case = Case::new(gate, 51, &prepare)
+                        .program(&code)
+                        .fresh()
+                        .memory_order(order);
+                    if user {
+                        case = case.user();
+                    }
+                    let out = case.check();
+                    assert!(
+                        out.report.delivered.0 > 0 || out.report.exit != "Run(Halted)",
+                        "{gate} count={count} user={user} {order:?}: {:?}",
+                        out.report
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paddd_narrow_register_vector_matches_general_step() {
+    let cases: &[(&str, &[u8], usize, usize, u64)] = &[
+        ("distinct", &[0x66, 0x0f, 0xfe, 0xc1], 0, 1, 1),
+        ("alias", &[0x66, 0x0f, 0xfe, 0xc0], 0, 0, 1),
+        ("high", &[0x66, 0x45, 0x0f, 0xfe, 0xc1], 8, 9, 1),
+        (
+            "dirty consumer",
+            &[0x66, 0x0f, 0xfe, 0xc1, 0x66, 0x0f, 0xfe, 0xc0],
+            0,
+            1,
+            2,
+        ),
+    ];
+    for &(name, code, dst, src, count) in cases {
+        let decoded = decode_all(CODE, code).unwrap();
+        assert!(matches!(
+            decoded[0].operation,
+            od_isa::long_decode::Operation::PadddRegister { .. }
+        ));
+        for user in [false, true] {
+            for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, code);
+                    machine.sse(23);
+                    machine.fp_sse_declared = true;
+                    let fp = machine.fp.as_mut().unwrap();
+                    fp.sse.mxcsr = 0xffc5;
+                    for (reg, values) in [
+                        (dst, [u32::MAX, 0x7fff_ffff, 0x8000_0000, 1]),
+                        (src, [1, 1, 0x8000_0000, u32::MAX]),
+                    ] {
+                        if dst == src && values[0] == 1 {
+                            continue;
+                        }
+                        for (i, value) in values.into_iter().enumerate() {
+                            fp.sse.xmm[reg][4 * i..4 * i + 4].copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                };
+                let mut case = Case::new(name, 23, &prepare)
+                    .program(code)
+                    .budget(count)
+                    .calls(1)
+                    .fresh()
+                    .memory_order(order);
+                if user {
+                    case = case.user();
+                }
+                let out = case.check();
+                assert_eq!(out.retired, count, "{name}, user={user}, {order:?}");
+                assert_eq!(
+                    out.stats.retired, count,
+                    "{name}, user={user}, {order:?}: {:?}",
+                    out.stats
+                );
+                assert_eq!(out.turbo.fp.as_ref().unwrap().sse.mxcsr, 0xffc5);
+                let expected = match name {
+                    "alias" => [0xffff_fffe, 0xffff_fffe, 0, 2],
+                    "dirty consumer" => [0, 0, 0, 0],
+                    _ => [0, 0x8000_0000, 0, 0],
+                };
+                let xmm = &out.turbo.fp.as_ref().unwrap().sse.xmm[dst];
+                for (i, value) in expected.into_iter().enumerate() {
+                    assert_eq!(
+                        u32::from_le_bytes(xmm[4 * i..4 * i + 4].try_into().unwrap()),
+                        value,
+                        "{name} lane {i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paddd_narrow_register_unavailable_sse_matches_general_step() {
+    let code = [0x90, 0x66, 0x0f, 0xfe, 0xc1, 0xf4];
+    for gate in ["ts", "em", "osfxsr"] {
+        for user in [false, true] {
+            for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &code);
+                    machine.sse(41);
+                    machine.fp_sse_declared = true;
+                    match gate {
+                        "ts" => machine.state.cr0 = machine.state.cr0.map(|cr0| cr0 | 1 << 3),
+                        "em" => machine.state.cr0 = machine.state.cr0.map(|cr0| cr0 | 1 << 2),
+                        _ => machine.state.cr4 = machine.state.cr4.map(|cr4| cr4 & !CR4_OSFXSR),
+                    }
+                    if !user {
+                        machine.idt();
+                    }
+                };
+                let mut case = Case::new(gate, 41, &prepare)
+                    .program(&code)
+                    .fresh()
+                    .memory_order(order);
+                if user {
+                    case = case.user();
+                }
+                let out = case.check();
+                assert!(
+                    out.report.delivered.0 > 0 || out.report.exit != "Run(Halted)",
+                    "{gate}, user={user}, {order:?}: {:?}",
+                    out.report
+                );
+            }
+        }
+    }
+}

@@ -1373,8 +1373,6 @@ enum SseForm {
         dst: u8,
         src: Sse3Source,
     },
-    /// PADDD, dword-wise wrapping addition.
-    Paddd { dst: u8, src: u8 },
     /// PADDQ, qword-wise wrapping addition.
     Paddq { dst: u8, src: u8 },
     /// PUNPCKLDQ: DEST := DEST[31:0], SRC[31:0], DEST[63:32], SRC[63:32] (dwords, low first).
@@ -2588,7 +2586,6 @@ fn sse_form_homed(form: &SseForm) -> bool {
         SseForm::Copy { .. }
             | SseForm::FromInteger { .. }
             | SseForm::Logic { .. }
-            | SseForm::Paddd { .. }
             | SseForm::Paddq { .. }
             | SseForm::Punpckldq { .. }
             | SseForm::Punpcklqdq { .. }
@@ -2600,6 +2597,10 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::LowMove { .. }
             | SseForm::Pinsrw { .. }
             | SseForm::Vector { .. }
+            | SseForm::ShiftImm {
+                kind: XmmShift::Arith { bits: 16 | 32 },
+                ..
+            }
             | SseForm::MoveMask { .. }
             | SseForm::MovmskFp { .. }
             | SseForm::Permute128 { .. }
@@ -2924,9 +2925,10 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
         Operation::PadddRegister {
             destination,
             source,
-        } => Some(SseForm::Paddd {
+        } => Some(SseForm::Vector {
+            op: VecKind::Op(a64::VecOp::Add, 2),
             dst: destination,
-            src: source,
+            src: Sse3Source::Register(source),
         }),
         // TURBO_SSE S4: the narrow register forms of the scalar SSE2 forms (the fallback
         // Sse2Int forms are classified in `sse2_int_form`).
@@ -8931,22 +8933,6 @@ impl<'e> Ctx<'e> {
                 }
                 self.xmm_store_pair_home(dst, T0, T1);
             }
-            SseForm::Paddd { dst, src } => {
-                self.xmm_ensure(dst);
-                self.xmm_pair_gpr(T0, T1, dst);
-                self.xmm_ensure(src);
-                self.xmm_pair_gpr(14, 15, src);
-                for (d, s) in [(T0, 14), (T1, 15)] {
-                    let asm = &mut self.asm;
-                    // The low dword (a W operation zero-extends), then the high one above it.
-                    asm.emit(a64::add_reg(false, 13, d, s, LSL, 0));
-                    asm.emit(a64::lsr_imm(true, d, d, 32));
-                    asm.emit(a64::lsr_imm(true, s, s, 32));
-                    asm.emit(a64::add_reg(false, d, d, s, LSL, 0));
-                    asm.emit(a64::orr_reg_shift(true, d, 13, d, LSL, 32));
-                }
-                self.xmm_store_pair_home(dst, T0, T1);
-            }
             SseForm::Paddq { dst, src } => {
                 self.xmm_ensure(dst);
                 self.xmm_pair_gpr(T0, T1, dst);
@@ -9103,6 +9089,26 @@ impl<'e> Ctx<'e> {
                     }
                 }
                 self.xmm_mark_dirty(dst);
+            }
+            SseForm::ShiftImm {
+                kind:
+                    XmmShift::Arith {
+                        bits: bits @ (16 | 32),
+                    },
+                dst,
+                count,
+            } => {
+                if count != 0 {
+                    self.xmm_ensure(dst);
+                    let home = Self::xmm_home(dst);
+                    let shift = u32::from(count).min(bits - 1);
+                    self.asm.emit(if bits == 16 {
+                        a64::sshr8h(home, home, shift)
+                    } else {
+                        a64::sshr4s(home, home, shift)
+                    });
+                    self.xmm_mark_dirty(dst);
+                }
             }
             SseForm::ShiftImm { kind, dst, count } => {
                 self.xmm_shift(kind, at(dst), u32::from(count));
