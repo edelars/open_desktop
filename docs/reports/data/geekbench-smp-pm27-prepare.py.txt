@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Generate isolated PM27 map/profile inputs; never build or run them."""
+import ast
+import hashlib
+import os
+from pathlib import Path
+
+BASE = Path('/private/tmp/od-iret-1214/pm25-offset')
+PROFILE = Path('/private/tmp/od-iret-1214/pm23/profile.py')
+DEST = Path(__file__).resolve().parent
+
+
+def replace(text, old, new, count=1):
+    if text.count(old) != count:
+        raise ValueError(f'expected {count} occurrences of {old!r}, got {text.count(old)}')
+    return text.replace(old, new)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def one_worker(text):
+    text = replace(text, '#define N 4', '#define N 1')
+    return replace(text, 'sh->result[0]==0 && sh->result[1]==0 && sh->result[2]==0 && sh->result[3]==0', 'sh->result[0]==0')
+
+
+def main():
+    profile = PROFILE.read_text()
+    profile = replace(profile, "r'[SP]23[0-9]{2}'", "r'P27[0-9]{2}'")
+    profile = replace(profile, 'point must be S23xx or P23xx', 'point must be P27xx')
+    profile = replace(profile, "point=args.point; workers=1 if point[0]=='S' else 4", "point=args.point; workers=4")
+    profile = replace(profile, 'runner-PM23', 'runner-PM27')
+    profile = replace(profile, 'long-scale-PM23.py', 'long-scale-PM27.py')
+    profile = replace(profile, '            time.sleep(0.065)',
+        "            sample['anchor_wall_ns']=time.time_ns()\n            sample['anchor_mono_ns']=time.monotonic_ns()\n            time.sleep(0.25)")
+    profile = replace(profile, "            sample['start_ns']=time.monotonic_ns()", "            sample['start_wall_ns']=time.time_ns()\n            sample['start_ns']=time.monotonic_ns()")
+    profile = replace(profile, "            sample['end_ns']=time.monotonic_ns()", "            sample['end_ns']=time.monotonic_ns()\n            sample['end_wall_ns']=time.time_ns()")
+    ast.parse(profile, filename='profile.py')
+    outputs = {}
+    for variant, stride in [('A', 0), ('B', 16)]:
+        src = BASE / variant
+        if (DEST / variant).exists():
+            raise FileExistsError(DEST / variant)
+        guest4 = (src / 'longpages/init.c').read_text()
+        guest1 = (src / 'longonepage/init.c').read_text()
+        if guest1 != one_worker(guest4):
+            raise ValueError(f'{variant}: guest parity mismatch')
+        for text in (guest4, guest1):
+            if text.count(f'volatile u64 word_stride={stride};') != 1:
+                raise ValueError(f'{variant}: bad stride')
+        guest4 = replace(guest4, '#define ROUNDS 262144UL', '#define ROUNDS 524288UL')
+        guest1 = replace(guest1, '#define ROUNDS 262144UL', '#define ROUNDS 524288UL')
+        if guest1 != one_worker(guest4):
+            raise ValueError(f'{variant}: transformed guest parity mismatch')
+        scale = (src / 'long-scale-PM25.py').read_text()
+        scale = replace(scale, 'runner-PM25', 'runner-PM27', count=2)
+        scale = replace(scale, '262144', '524288', count=2)
+        scale = replace(scale, '536870912', '1073741824')
+        scale = replace(scale, "    if parallel:\n        cmd += ['--parallel', '--vcpus', str(cpus)]",
+                        "    cmd += ['--turbo-profile']\n    if parallel:\n        cmd += ['--parallel', '--vcpus', str(cpus)]")
+        scale = replace(scale, '            proc = sp.Popen(cmd, stdout=log, stderr=sp.STDOUT, cwd=ROOT)',
+            "            env = os.environ.copy()\n"
+            "            env.update(OD_TURBO_PC_MAP_OUT=str(dest / 'pc'),\n"
+            "                       OD_TURBO_PC_MAP_RUNNER_SHA256=digest['runner'],\n"
+            "                       OD_TURBO_PC_DETAIL_RIP='0x201b9d',\n"
+            "                       OD_TURBO_PC_MAP_SOURCE_SHA256=sha(Path(__file__)))\n"
+            "            proc = sp.Popen(cmd, stdout=log, stderr=sp.STDOUT, cwd=ROOT, env=env)")
+        ast.parse(scale, filename='long-scale-PM27.py')
+        runner = (src / 'runner-PM25').read_bytes()
+        prepares = {name: (src / name / 'prepare.py').read_bytes() for name in ('longpages', 'longonepage')}
+        for name, code in prepares.items():
+            ast.parse(code, filename=name + '/prepare.py')
+        outputs[variant] = (guest4, guest1, scale, runner, prepares)
+    if digest(outputs['A'][3]) != digest(outputs['B'][3]):
+        raise ValueError('runner A/B hashes differ')
+    for n in (0, 1):
+        if replace(outputs['A'][n], 'word_stride=0;', 'word_stride=16;') != outputs['B'][n]:
+            raise ValueError('A/B guest sources differ beyond stride')
+    for variant, (guest4, guest1, scale, runner, prepares) in outputs.items():
+        directory = DEST / variant
+        directory.mkdir()
+        for name, source in [('longpages', guest4), ('longonepage', guest1)]:
+            guest_dir = directory / name
+            guest_dir.mkdir()
+            with (guest_dir / 'init.c').open('x') as f:
+                f.write(source)
+            with (guest_dir / 'prepare.py').open('xb') as f:
+                f.write(prepares[name])
+        with (directory / 'long-scale-PM27.py').open('x') as f:
+            f.write(scale)
+        with (directory / 'profile.py').open('x') as f:
+            f.write(profile)
+        with (directory / 'runner-PM27').open('xb') as f:
+            f.write(runner)
+        os.chmod(directory / 'runner-PM27', (BASE / variant / 'runner-PM25').stat().st_mode & 0o777)
+
+
+if __name__ == '__main__':
+    main()

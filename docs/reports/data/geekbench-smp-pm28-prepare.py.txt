@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Create PM28 ARM64 host sources without compiling or executing them."""
+from pathlib import Path
+
+SOURCE = Path('/private/tmp/od-iret-1214/pm26-host/host.c')
+DEST = Path(__file__).resolve().parent
+OLD = '''            p[(i + 0) * STRIDE_WORDS] += 1;
+            p[(i + 1) * STRIDE_WORDS] += 1;
+            p[(i + 2) * STRIDE_WORDS] += 1;
+            p[(i + 3) * STRIDE_WORDS] += 1;'''
+
+
+def block(load, store):
+    instructions = [
+        'add x9, %[base], #0',
+        'add x10, %[base], #1, lsl #12',
+        'add x11, %[base], #2, lsl #12',
+        'add x12, %[base], #3, lsl #12',
+    ]
+    for address in ('x9', 'x10', 'x11', 'x12'):
+        instructions += [f'{load} x13, [{address}]', 'add x13, x13, #1',
+                         f'{store} x13, [{address}]']
+    lines = '\n'.join(f'                "{instruction}\\n\\t"' for instruction in instructions)
+    return (f'            __asm__ volatile(\n{lines}\n'
+            '                : : [base] "r"(p + i * STRIDE_WORDS)\n'
+            '                : "x9", "x10", "x11", "x12", "x13", "memory");')
+
+
+def main():
+    original = SOURCE.read_text()
+    if original.count(OLD) != 1:
+        raise ValueError('PM26 loop did not match exactly')
+    variants = {'U': ('ldr', 'str'), 'T': ('ldapr', 'stlr'),
+                'L': ('ldapr', 'str'), 'R': ('ldr', 'stlr')}
+    outputs = {name: original.replace(OLD, block(*ops), 1) for name, ops in variants.items()}
+    for name in variants:
+        if (DEST / name).exists():
+            raise FileExistsError(DEST / name)
+    for name, output in outputs.items():
+        directory = DEST / name
+        directory.mkdir()
+        with (directory / 'host.c').open('x') as f:
+            f.write(output)
+
+
+if __name__ == '__main__':
+    main()

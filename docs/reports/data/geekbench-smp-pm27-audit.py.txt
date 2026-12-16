@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Count exclusive PC samples for PM27. Run from the project root."""
+import datetime, json, hashlib, re, runpy, sys
+from pathlib import Path
+from collections import Counter
+
+lab = Path(__file__).resolve().parent
+parser = Path('docs/reports/data/geekbench-smp-analyze-vcpu-sample.py.txt')
+parse = runpy.run_path(str(parser))['parse']
+correlator = lab / 'correlate.py'
+api = runpy.run_path(str(correlator))
+target = 0x201b9d
+guest = '49ff840d00d0ffff49ff840d00e0ffff49ff840d00f0ffff49ff440d004881c1004000004881f90000800075d3'
+runner_sha = 'a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9'
+
+def sha(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+def check(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+def read(file):
+    return json.loads(file.read_bytes())
+
+def addresses(text):
+    # Feed anonymous PCs back as synthetic names through the identical exclusive parser.
+    raw = parse(text)
+    check('PM27-PC-' not in text, 'PC marker clash')
+    named = parse(re.sub(r'\?\?\?\s+\(in <unknown binary>\)\s+\[(0x[0-9a-fA-F]+)\]', r'PM27-PC-\1', text))
+    for (v,total,anon,names,_),(v2,t2,a2,n2,_) in zip(raw,named):
+        pcs = Counter({int(k[8:],16):n for k,n in n2.items() if k.startswith('PM27-PC-')})
+        check((v,total)==(v2,t2) and names == Counter({k:n for k,n in n2.items() if not k.startswith('PM27-PC-')}), 'parse')
+        check(sum(pcs.values()) + a2 == anon, 'PC sum')
+        yield v,total,anon,pcs
+
+def verify(arm,point):
+    directory = lab/arm
+    d = directory/('scale-'+point)
+    profile = directory/('profile-'+point)
+    scale = directory/'long-scale-PM27.py'
+    runner = directory/'runner-PM27'
+    r = read(profile/'result.json')
+    data = read(d/'data.json')
+    pid,uid,nice = r['pid_uid_nice']
+    check(r['point']==data['point']==point and r['accepted'] and not r['errors'] and r['scale_exit']==0,'profile')
+    check(data['pid_uid_nice']==[pid,501,-5] and (uid,nice)==(501,-5) and pid>0,'identity')
+    check(data['validation']=='passed' and data['returncode']==0 and data['parallel'] and not data['tso_explicit'],'validation')
+    check(data['vcpus_requested']==data['workers_expected']==4 and data['mode']=='P','config')
+    check(r['runner_sha256']==sha(runner)==runner_sha and r['scale_sha256']==sha(scale) and r['parser_sha256']==sha(parser),'sha')
+    check(data['cmd'][0]==str(runner) and '--turbo-profile' in data['cmd'],'runner')
+    mod = runpy.run_path(str(scale))
+    raw = (d/'com1.bin').read_bytes()
+    check(raw==(d/'com1-live.txt').read_bytes() and data['counters']==mod['validate'](raw,data['markers'],mod['parse_report'](d/'log'),4,4,True),'COM1')
+    g = directory/'longpages'
+    for k,p in dict(runner=runner,guest_source=g/'init.c',guest_init=g/'init',initrd=g/'initrd.img',esp=d/'esp.raw',seed=g/'seed.nv',
+                    firmware=Path('work/debian-bench/firmware.bin'),kernel=Path('work/debian-bench/out/vmlinuz')).items():
+        check(sha(p)==data['sha256'][k],k)
+    check((g/'init').read_bytes().count(bytes.fromhex(guest))==1,'guest code')
+    check((g/'init.c').read_text()==(lab.parent/'pm25-offset'/arm/'longpages/init.c').read_text().replace('ROUNDS 262144UL','ROUNDS 524288UL'),'guest source')
+    s = r['sample']
+    check(s['returncode']==0 and s['sha256']==sha(profile/'sample.txt'),'sample')
+    text = (profile/'sample.txt').read_text()
+    check(re.search(r'^Process:\s+runner-PM27 \['+str(pid)+r'\]\s*$',text,re.M),'sample PID')
+    def stamp(label):
+        value = re.findall('^'+label+r':\s+(.+)$',text,re.M)
+        check(len(value)==1,'timestamp')
+        return int(datetime.datetime.strptime(value[0],'%Y-%m-%d %H:%M:%S.%f %z').timestamp()*1e9)
+    wall_offset = s['anchor_wall_ns'] - s['anchor_mono_ns']
+    launch = stamp('Launch Time')
+    check(r['scale_spawn_before_ns']+wall_offset-2_000_000<=launch<=s['anchor_wall_ns'],'launch')
+    check(s['start_wall_ns']-2_000_000<=stamp('Date/Time')<=s['end_wall_ns']+2_000_000,'date')
+    markers = r['markers']
+    check([(m['relative_ns'],m['text']) for m in markers]==[(round(t*1e9),name) for t,name in data['markers']],'markers')
+    upper = min(m['received_ns']-m['relative_ns']+1000 for m in markers)
+    lower = r['scale_spawn_before_ns']
+    warm = next(m['relative_ns'] for m in markers if m['text']=='OD-SMP warm-start')
+    done = min(m['relative_ns'] for m in markers if 'phase=D' in m['text'])
+    left = s['start_ns']-upper-warm-1000
+    right = lower+done-1000-s['end_ns']
+    check(lower<=upper and min(left,right)>=50_000_000,'warm interval')
+    row = dict(arm=arm,point=point,pid_uid_nice=[pid,uid,nice],guest=data['sha256'],counters=data['counters'],
+               left_ns=left,right_ns=right,sample_ns=s['end_ns']-s['start_ns'],sample_sha=s['sha256'],scale_sha=sha(scale),
+               profile_sha=sha(profile/'result.json'),data_sha=sha(d/'data.json'),threads=[])
+    arenas = []
+    for v,total,anon,pcs in addresses(text):
+        mp = d/f'pc.{pid}.{v}.map'
+        dp = d/f'pc.{pid}.{v}.map.detail'
+        lines,detail = mp.read_text().splitlines(),dp.read_text().splitlines()
+        meta = dict(item.split('=',1) for item in lines[0].split()[1:])
+        check(int(meta['engine'])==v and meta['arch']=='aarch64','engine')
+        arena = int(meta['arena_base'],16)
+        arenas.append((arena,arena+int(meta['arena_size'])))
+        owners = api['correlate'](lines,pcs,s['start_wall_ns'],s['end_wall_ns'],pid,runner_sha,s['anchor_wall_ns'],
+            s['start_ns']-s['anchor_mono_ns'],s['end_ns']-s['anchor_mono_ns'],sha(scale))
+        identity = dict(pid=pid,runner_sha256=runner_sha,source_sha256=sha(scale),
+            post=dict(engine=str(v),anchor_wall=meta['anchor_wall_ns'],detail_target=hex(target)))
+        regions = api['correlate_detail'](detail,lines,owners,identity)
+        hits,excluded,other = Counter(),Counter(),Counter()
+        seqs = set()
+        for pc,n in pcs.items():
+            owner = owners[pc]
+            if owner[0]!='block':
+                other[owner[0]] += n
+            elif owner[3]!=target:
+                other['other_block'] += n
+            else:
+                check(owner[4]-owner[3]==len(bytes.fromhex(guest)) and owner[-2]>=0, 'length')
+                seqs.add(owner[-2])
+                index = (pc-owner[1])//4
+                if regions[pc][0]=='region':
+                    hits[index]+=n
+                elif regions[pc][0]=='excluded':
+                    excluded[index]+=n
+                else:
+                    raise ValueError('no detail for target')
+        check(len(seqs)==1 and sum(hits.values())>0,'single active capture')
+        seq = next(iter(seqs))
+        event = next(line.split() for line in lines if line.startswith(f'block {seq} '))
+        # Reject reuse even across generations outside the time window.
+        base,limit = int(event[5],16),int(event[6],16)
+        check(int(meta['dropped'])==0 and ' dropped=0 ' in detail[0],'history truncated')
+        occupied = [line.split()[1] for line in lines if line.startswith('block ') and
+                    int(line.split()[5],16)<limit and int(line.split()[6],16)>base]
+        check(occupied==[str(seq)],'non-unique interval across generations')
+        check(int(event[3])<s['start_wall_ns']-100_000_000,'publication too late')
+        check(all(int(line.split()[1])<seq for line in lines if line.startswith('reset ')), 'later reset')
+        i = next(i for i,line in enumerate(detail) if line.startswith(f'capture {seq} '))
+        capture = detail[i:detail.index('end-capture',i)]
+        check('guest-bytes '+guest in capture,'runtime bytes')
+        words = [int(line.split()[2],16) for line in capture if line.startswith('word ')]
+        links = [int(line.split()[1]) for line in capture if line.startswith('mutable-link ')]
+        check(links==[160,170] and event[-1]=='Tso' and len(words)==553,'shape')
+        for opcode, positions in [(0xa94039cf,(9,47,85,122,25,63,101,138)),
+                                  (0xf8bfc1a9,(15,53,91,128)), (0xc89ffdab,(31,69,107,144))]:
+            check(all(words[i]==opcode for i in positions),'opcode')
+        check(not set(links).intersection(hits),'mutable')
+        check(sum(hits.values())+sum(excluded.values())+sum(other.values())==anon,'balance')
+        row['threads'].append(dict(vcpu=v,total=total,anonymous=anon,other=other,region_hits=hits,excluded=excluded,
+            prefix=[hex(w) for w in words[:160]],seq=seq,generation=int(event[2]),order=event[-1],dropped=int(meta['dropped']),resets=sum(line.startswith('reset ') for line in lines),
+            map_sha=sha(mp),detail_sha=sha(dp),links=links,regions=[line for line in capture if line.startswith('region ')],
+            code=hashlib.sha256(b''.join(w.to_bytes(4,'little') for w in words)).hexdigest()))
+    check(len(arenas)==4 and all(a[1]<=b[0] for a,b in zip(sorted(arenas),sorted(arenas)[1:])), 'arenas')
+    return row
+
+if __name__=='__main__':
+    rows=[]
+    for i,arm in enumerate('ABBAAB'):
+        row = verify(arm,f'P270{i}')
+        rows.append(row)
+        print(row['point'],arm,[(t['total'],sum(t['region_hits'].values()),sum(t['excluded'].values()),t['other'],t['resets']) for t in row['threads']])
+    prefix=rows[0]['threads'][0]['prefix']
+    for row in rows:
+        for t in row['threads']:
+            check(t.pop('prefix')==prefix, 'different code before branch links')
+    with Path(sys.argv[1]).open('x') as f:
+        json.dump(dict(rows=rows,prefix=prefix,runner_sha=runner_sha,parser_sha=sha(parser),correlator_sha=sha(correlator),guest=guest),f,indent=2)
+        f.write('\n')

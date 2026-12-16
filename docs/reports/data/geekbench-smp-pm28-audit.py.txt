@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Recheck the PM28 host controls from the raw measurements and assembly."""
+from pathlib import Path
+from statistics import median
+from collections import defaultdict
+import hashlib
+import json
+import re
+
+lab = Path(__file__).resolve().parent
+variants = 'ULRT'
+pattern = ('ULTR', 'LRUT', 'RTLU', 'TURL')
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+def digest(file):
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+
+def instructions(k):
+    lines = (lab/k/'asm.txt').read_text().splitlines()
+    return [line for line in lines if re.match(r'^[0-9a-f]+:\s+[0-9a-f]{8}\s+',line)]
+
+def check_code():
+    reference = instructions('U')
+    check(len(reference)>100,'missing asm')
+    for k in variants:
+        candidate = instructions(k)
+        check(len(reference)==len(candidate),'assembly length')
+        changed = [(x.split(),y.split()) for x,y in zip(reference,candidate) if x!=y]
+        expected = []
+        for reg in range(9,13):
+            if k in 'LT': expected.append(('ldr','ldapr',f'[x{reg}]'))
+            if k in 'RT': expected.append(('str','stlr',f'[x{reg}]'))
+        check(len(changed)==len(expected),'instruction count')
+        for (x,y),(before,after,address) in zip(changed,expected):
+            check(x[0]==y[0] and x[2:]==[before,'x13,',address] and y[2:]==[after,'x13,',address],'instructions')
+
+def validate():
+    check_code()
+    log = (lab/'series.log').read_text().splitlines()
+    runs = {}
+    for k in variants:
+        for f in ('host','host.c'):
+            p=lab/k/f
+            check(log.count(f'{digest(p)}  {p}')==2,'host hash')
+        records = [json.loads(line) for line in (lab/k/'runs.jsonl').read_text().splitlines()]
+        check(len(records)==16,'count')
+        runs[k] = iter(records)
+    order = [(k,m,a) for i,a in enumerate('ABBAABBA') for m in ('PS' if i in (0,2,5,7) else 'SP') for k in pattern[i//2]]
+    check(log[-73:-9]==[' '.join(x) for x in order],'order')
+    last=0
+    buckets=defaultdict(list)
+    for k,m,a in order:
+        r=next(runs[k])
+        check((r['mode'],r['variant'])==(m,a),'point')
+        check(r['pid']>0 and r['uid']==501 and r['nice']==-5 and r['valid'],'identity')
+        start,finish=r['start_ns'],r['finish_ns']
+        check(last<start<finish and r['elapsed_ns']==finish-start,'interval')
+        last=finish
+        workers=r['workers']
+        check(len(workers)==(1 if m=='S' else 4) and max(w['finish_ns'] for w in workers)==finish,'workers')
+        for i,w in enumerate(workers):
+            check(w['id']==i and w['valid'] and w['checksum']==570421248+i*8192,'checksum')
+            check(start<=w['start_ns']<w['finish_ns']<=finish and w['elapsed_ns']==w['finish_ns']-w['start_ns'],'worker')
+        buckets[k+m+a].append((finish-start)/1e9)
+    return buckets
+
+def compare(a,b):
+    diffs=[(y/x-1)*100 for x,y in zip(a,b)]
+    delta=(median(b)/median(a)-1)*100
+    parts=[(median(b[i:i+2])/median(a[i:i+2])-1)*100 for i in (0,2)]
+    def separated(x,y):
+        return max(y)<min(x) and median(x)-median(y)>max(max(z)-min(z) for z in (x,y))
+    passed=(max(parts+[delta])<=-5 and max(diffs)<0 and separated(a,b)
+            and all(separated(a[i:i+2],b[i:i+2]) for i in (0,2)))
+    return dict(change=delta,series=parts,pairs=diffs,passed=passed)
+
+if __name__=='__main__':
+    data=validate()
+    for k in variants:
+        for m in 'SP':
+            a,b=data[k+m+'A'],data[k+m+'B']
+            result=compare(a,b)
+            print(k+m, *(f'{median(x):.6f} [{min(x):.5f},{max(x):.5f}]' for x in (a,b)),
+                  f"{result['change']:.3f}%",*(f'{v:.2f}%' for v in result['series']),f'{median(a)/median(b):.4f}',result['passed'])
+    for mode in ('PA','PB','SA','SB'):
+        for u,v in ('UL','RT','UR','LT'):
+            a,b=data[u+mode],data[v+mode]
+            print(mode,u+'->'+v,round(compare(a,b)['change'],3),max(a)<min(b) or max(b)<min(a))

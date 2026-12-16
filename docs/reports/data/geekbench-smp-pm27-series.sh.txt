@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+q=/private/tmp/od-iret-1214/pm27-map
+date -u
+for v in A B;do cmp "$q/$v/runner-PM27" "$q/../pm23/runner-PM23";done
+ps -axo pid,uid,ni,%cpu,comm | grep -E 'fseventsd|/cargo$|/rustc$|/od-runner$|/runner-[A-Z]' || :
+for i in "$@";do
+  case "$i" in 0|3|4) v=A;;1|2|5) v=B;;*) exit 2;;esac
+  python3 "$q/$v/profile.py" "P270$i"
+  for cpu in 0 1 2 3;do
+    grep -q '^capture ' "$q/$v/scale-P270$i"/pc.*."$cpu".map.detail
+  done
+done
+date -u

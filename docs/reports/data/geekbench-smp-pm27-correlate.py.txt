@@ -1,0 +1,153 @@
+"""PM27 uses the project correlators from tools/bench/turbo_pc_map.py."""
+import bisect
+
+def correlate(lines, pcs, start, end, expected_pid, expected_sha, sample_anchor_wall, sample_start_delta, sample_end_delta, expected_source_sha=None):
+    header = dict(item.split('=', 1) for item in lines[0].split()[1:])
+    if not lines[0].startswith('pc-map-v1 ') or int(header['pid']) != expected_pid or header['runner_sha256'] != expected_sha:
+        raise ValueError('map process or runner hash does not match sample')
+    if expected_source_sha is not None and header.get('source_sha256') != expected_source_sha:
+        raise ValueError('map source hash does not match sample')
+    tolerance = 50_000_000
+    margin = 2 * tolerance
+    if (start >= end or sample_start_delta >= sample_end_delta
+            or abs(start - sample_anchor_wall - sample_start_delta) > tolerance
+            or abs(end - sample_anchor_wall - sample_end_delta) > tolerance):
+        raise ValueError('sample wall/monotonic clocks disagree')
+    window_start, window_end = start - margin, end + margin
+    anchor = int(header['anchor_wall_ns'])
+    arena = int(header['arena_base'], 16)
+    arena_end = arena + int(header['arena_size'])
+    stubs_end = int(header['stubs_end'], 16)
+    events = []
+    footer = None
+    for line in lines[1:]:
+        parts = line.split()
+        if not parts:
+            continue
+        if footer is not None:
+            raise ValueError('data after map footer')
+        if parts[0] == 'end':
+            footer = dict(item.split('=', 1) for item in parts[1:]); continue
+        if parts[0] not in ('reset', 'block'):
+            raise ValueError('invalid event')
+        seq, gen, wall, mono = map(int, parts[1:5])
+        if wall == 0 or abs((wall - anchor) - mono) > 50_000_000:
+            raise ValueError('map wall/monotonic clocks disagree')
+        if not events:
+            if seq != int(header['dropped']) or (seq == 0 and gen != (1 if parts[0] == 'reset' else 0)):
+                raise ValueError('map history starts at the wrong sequence or generation')
+        else:
+            prev_seq, prev_gen, prev_wall, prev_mono, _ = events[-1]
+            if (seq != prev_seq + 1 or wall < prev_wall or mono < prev_mono
+                    or gen != prev_gen + (1 if parts[0] == 'reset' else 0)):
+                raise ValueError('map history is not ordered')
+        if parts[0] == 'reset':
+            events.append((seq, gen, wall, mono, None)); continue
+        if len(parts) != 12:
+            raise ValueError('invalid block event')
+        base, limit, rip, guest_end, page = (int(x, 16) for x in parts[5:10])
+        if not (stubs_end <= base < limit <= arena_end):
+            raise ValueError('block outside executable arena')
+        events.append((seq, gen, wall, mono, (base, limit, rip, guest_end, page, parts[10], parts[11])))
+    if footer is None or abs((int(footer['wall_ns']) - anchor) - int(footer['mono_ns'])) > 50_000_000:
+        raise ValueError('missing footer or clock discontinuity')
+    if (int(footer['wall_ns']) < window_end
+            or (events and (int(footer['wall_ns']) < events[-1][2]
+                            or int(footer['mono_ns']) < events[-1][3]))):
+        raise ValueError('sample or map history extends past map snapshot')
+    if not events or (int(header['dropped']) and window_start <= events[0][2]):
+        return {pc: ('unknown',) for pc in pcs}
+    sample_reset = any(block is None and window_start <= wall <= window_end for _, _, wall, _, block in events)
+    active_generation = max((gen for _, gen, wall, _, _ in events if wall < window_start), default=None)
+    sorted_pcs = sorted(pcs)
+    prior = {pc: [] for pc in pcs}
+    overlap = set()
+    for seq, gen, wall, _, block in events:
+        if block is None or wall > window_end:
+            continue
+        base, limit, *_ = block
+        lo, hi = bisect.bisect_left(sorted_pcs, base), bisect.bisect_left(sorted_pcs, limit)
+        for pc in sorted_pcs[lo:hi]:
+            if wall < window_start and gen == active_generation:
+                prior[pc].append((seq, block))
+            if window_start <= wall <= window_end:
+                overlap.add(pc)
+    result = {}
+    for pc in pcs:
+        if pc < arena or pc >= arena_end or arena <= pc < stubs_end:
+            result[pc] = ('unknown',)
+        elif sample_reset or pc in overlap or len(prior[pc]) > 1:
+            result[pc] = ('ambiguous',)
+        elif prior[pc]:
+            result[pc] = ('block', *prior[pc][0][1], prior[pc][0][0], active_generation)
+        else:
+            result[pc] = ('unknown',)
+    return result
+
+
+def correlate_detail(lines, map_lines, owners, bounds):
+    """Classify PCs only through a retained, causally stable exact capture."""
+    if not lines or not lines[0].startswith('pc-detail-v1 '): raise ValueError('invalid detail header')
+    header = dict(item.split('=', 1) for item in lines[0].split()[1:])
+    post = bounds['post']; target = int(post['detail_target'], 16)
+    if (int(header['pid']) != bounds['pid'] or header['engine'] != post['engine']
+        or int(header['target'], 16) != target or header['anchor_wall_ns'] != post['anchor_wall']
+        or header['runner_sha256'] != bounds['runner_sha256'] or header['source_sha256'] != bounds['source_sha256']):
+        raise ValueError('detail identity mismatch')
+    events = {}
+    for line in map_lines[1:]:
+        parts = line.split()
+        if parts and parts[0] == 'block': events[int(parts[1])] = parts
+    captures = {}; current = None; ended = False
+    for line in lines[1:]:
+        parts = line.split()
+        if not parts: continue
+        if ended: raise ValueError('data after detail footer')
+        if parts[0] == 'end-detail' and current is None: ended = True; continue
+        if parts[0] == 'capture' and current is None and len(parts) == 6:
+            seq, gen, base, rip, words = int(parts[1]), int(parts[2]), int(parts[3],16), int(parts[4],16), int(parts[5])
+            if seq in captures or words <= 0: raise ValueError('invalid capture')
+            current = {'seq':seq, 'gen':gen, 'base':base, 'rip':rip, 'words':words, 'regions':[], 'links':set(), 'code':{}, 'bytes':None}
+        elif current is not None and parts[0] == 'region' and len(parts) == 4:
+            current['regions'].append((int(parts[1],16), int(parts[2]), int(parts[3])))
+        elif current is not None and parts[0] == 'mutable-link' and len(parts) == 2:
+            index = int(parts[1]);
+            if index in current['links']: raise ValueError('duplicate mutable link')
+            current['links'].add(index)
+        elif current is not None and parts[0] == 'guest-bytes' and len(parts) == 2:
+            if current['bytes'] is not None: raise ValueError('duplicate guest bytes')
+            current['bytes'] = bytes.fromhex(parts[1]) if parts[1] != 'invalid' else b''
+        elif current is not None and parts[0] == 'word' and len(parts) == 3:
+            index = int(parts[1]); word = int(parts[2],16)
+            if index in current['code'] or not 0 <= word <= 0xffffffff: raise ValueError('invalid detail word')
+            current['code'][index] = word
+        elif current is not None and parts[0] == 'end-capture' and len(parts) == 1:
+            seq = current['seq']; event = events.get(seq)
+            if event is None:
+                current = None; continue
+            if (int(event[2]) != current['gen'] or int(event[5],16) != current['base']
+                or int(event[7],16) != current['rip'] or current['rip'] != target
+                or int(event[6],16) - current['base'] != 4 * current['words']
+                or current['bytes'] is None or len(current['bytes']) != int(event[8],16) - target
+                or set(current['code']) != set(range(current['words']))
+                or any(i < 0 or i >= current['words'] for i in current['links'])):
+                raise ValueError('detail capture does not match retained block')
+            prev_end = 0; previous_rip = target - 1
+            for rip, start, end in current['regions']:
+                if not (previous_rip < rip < int(event[8],16) and prev_end <= start <= end <= current['words']):
+                    raise ValueError('invalid detail regions')
+                previous_rip, prev_end = rip, end
+            captures[seq] = current; current = None
+        else: raise ValueError('invalid detail record')
+    if not ended or current is not None: raise ValueError('incomplete detail')
+    result = {}
+    for pc, owner in owners.items():
+        if owner[0] != 'block' or owner[-2] not in captures:
+            result[pc] = ('unknown',); continue
+        capture = captures[owner[-2]]
+        if owner[-1] != capture['gen'] or owner[1] != capture['base'] or pc < capture['base'] or (pc - capture['base']) % 4:
+            result[pc] = ('unknown',); continue
+        word = (pc - capture['base']) // 4
+        matches = [rip for rip, start, end in capture['regions'] if start <= word < end]
+        result[pc] = ('region', matches[0]) if len(matches) == 1 and word not in capture['links'] else ('excluded',)
+    return result
