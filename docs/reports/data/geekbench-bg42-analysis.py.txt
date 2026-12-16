@@ -1,0 +1,115 @@
+"""BG42: validate the guest work per vCPU and compare the two quantum limits."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+from statistics import median
+
+RUNNER = 'f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8'
+
+
+def check(ok,msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def digest(blob):
+    return hashlib.sha256(blob).hexdigest()
+
+
+def load_point(root,order,step,mode):
+    arm = order[step%4]
+    expected = 4096 if arm=='A' else 65536
+    point = mode + ('420' if order=='ABBA' else '421') + str(step)
+    folder = root/'long'/('scale-'+point)
+    raw = (folder/'data.json').read_bytes()
+    rec = json.loads(raw)
+    log = (folder/'log').read_bytes()
+    reports = [json.loads(x) for x in log.splitlines() if x.startswith(b'{"activity"')]
+    report, = reports
+    check(rec['point']==point and rec['validation']=='passed' and rec['returncode']==0,'incomplete')
+    check(rec['pid_uid_nice'][1:]==[501,-5],'identity')
+    check(rec['sha256']['runner']==RUNNER and rec['quantum_requested']==expected and
+          rec['env_overrides']=={'OD_WINDOWS_2P_QUANTUM':str(expected)},'configuration')
+    check(report['stop_reason']=='Shutdown' and report['quantum_instructions']==expected,'quantum')
+    cpus = sorted(report['vcpus'],key=lambda r:r['vcpu'])
+    check([x['vcpu'] for x in cpus]==list(range(4)),'cpu set')
+    marks=rec['markers']
+    start,=[t for t,s in marks if s=='OD-SMP start']
+    warm,=[t for t,s in marks if s=='OD-SMP warm-start']
+    passed,=[t for t,s in marks if s=='OD-SMP PASS']
+    done=[t for t,s in marks if re.fullmatch(r'OD-SMP worker=\d phase=D status=0',s)]
+    check(len(done)==(1 if mode=='S' else 4),'D count')
+    return dict(point=point,order=order,step=step,mode=mode,arm=arm,quantum=expected,
+                first=round(1000*(done[0]-warm),3),last=round(1000*(done[-1]-warm),3),
+                full=round(1000*(passed-start),3),cpl3=[x['cpl3_retired'] for x in cpus],
+                quanta=report['quanta'],pid_uid_nice=rec['pid_uid_nice'],
+                data_sha256=digest(raw),log_sha256=digest(log))
+
+
+def compare(rows):
+    tab = {(r['order'], r['step'], r['mode']):r for r in rows}
+    check(len(tab) == len(rows) == 32, 'grid size')
+    for r in rows:
+        check(r['arm'] == r['order'][r['step']%4], 'arm')
+        check(r['quantum'] == (4096 if r['arm']=='A' else 65536), 'quantum')
+        check(0 < r['first'] <= r['last'] < r['full'], 'intervals')
+    more = []
+    passes = {mode:[] for mode in 'SP'}
+    for orders in [('ABBA',),('BAAB',),('ABBA','BAAB')]:
+        print('+'.join(orders))
+        times = {}
+        for mode in 'SP':
+            group = [tab[o,i,mode] for o in orders for i in range(8)]
+            def split(metric):
+                return tuple([r[metric] for r in group if r['arm'] == arm] for arm in 'AB')
+            a,b = split('last')
+            sa,sb = max(a)-min(a), max(b)-min(b)
+            x,y = median(a),median(b)
+            times[mode] = (x,y)
+            win = sum(i > j for i,j in zip(a,b))
+            separated = min(a) > max(b)
+            passed = y <= .95*x and win == len(a) and separated and x-y > max(sa,sb)
+            passes[mode].append(passed)
+            print(mode, 'Q4 Q64 ms')
+            for k in ('first','last','full'):
+                u,v = map(median,split(k))
+                print(k,'%.3f %.3f %+.2f%%' % (u,v,100*(v/u-1)))
+            print('span %.3f %.3f' % (sa,sb), 'wins',win,'/',len(a),
+                  'disjoint',separated,'pass',passed)
+        eff = [100*s/p for s,p in zip(times['S'],times['P'])]
+        gap = [p-s for s,p in zip(times['S'],times['P'])]
+        more.append(eff[1]>eff[0] and gap[1]<gap[0])
+        print('eff %.2f %.2f gap %.3f %.3f' % (*eff,*gap))
+    print('Duration thresholds', {k:all(v) for k,v in passes.items()},'additional P sensitivity', all(more))
+
+if __name__ == '__main__':
+    path=Path(sys.argv[1])
+    if path.is_dir():
+        rows=[load_point(path,o,i,m) for o in ('ABBA','BAAB') for i in range(8) for m in 'SP']
+        for order,filename in [('ABBA','results'),('BAAB','reverse')]:
+            names = [filename+'.json', ('series' if order=='ABBA' else 'reverse')+'-results.json']
+            blobs = {(path/name).read_bytes() for name in names if (path/name).exists()}
+            check(len(blobs)==1, 'missing or inconsistent audit files')
+            report=json.loads(blobs.pop())
+            check(report['runner_sha256']==RUNNER and len(report['runs'])==16,'audit')
+            ref={r['point']:r for r in report['runs']}
+            for r in rows:
+                if r['order']!=order:
+                    continue
+                t=ref[r['point']]
+                check(all(r[k]==t[k] for k in ('arm','mode','step','quantum','log_sha256','data_sha256')),
+                      'audit mismatch')
+                check(r['pid_uid_nice'][0]==t['pid'] and r['last']==round(1000*t['warm_s'],3)
+                      and r['full']==round(1000*t['full_s'],3),'audit time or PID')
+    else:
+        rows=json.loads(path.read_bytes())
+    for r in rows:
+        busy = [i for i,n in enumerate(r['cpl3']) if n >= 5*16777216]
+        check(busy==([0] if r['mode']=='S' else [0,1,2,3]),'CPL3 work')
+    compare(rows)
+    if path.is_dir():
+        with (path/'points.json').open('x') as f:
+            json.dump(rows,f,separators=(',',':'))
+            f.write('\n')

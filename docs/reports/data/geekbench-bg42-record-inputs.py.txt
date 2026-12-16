@@ -1,0 +1,26 @@
+from pathlib import Path
+import hashlib,json
+LAB=Path('/private/tmp/od-iret-1214/bg42-lab');OLD=LAB.parent/'bg39-lab';ROOT=Path('/Users/senya/projects/open_desktop')
+def sha(p):
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for c in iter(lambda:f.read(4*1024*1024),b''):h.update(c)
+ return h.hexdigest()
+old=json.loads((OLD/'input-manifest.json').read_text());root=ROOT/'work/debian-bench/out/rootfs.raw';root_hash=sha(root)
+assert root_hash==old['rootfs_original_sha256'] and root.stat().st_size==old['rootfs_original_size']
+m={'rootfs_original_sha256':root_hash,'rootfs_original_size':root.stat().st_size,'guests':{},'host':{}}
+for rel,digest in old['host'].items():
+ assert sha(ROOT/rel)==digest;m['host'][rel]=digest
+for guest in ('longpages','longonepage'):
+ d=LAB/'long'/guest;src=OLD/'long'/guest
+ assert sha(d/'working.raw')==root_hash and (d/'working.raw').stat().st_size==root.stat().st_size
+ files=('init.c','init','init.o','initrd.img','esp.raw','seed.nv','prepare.py')
+ for name in files:assert sha(d/name)==sha(src/name)
+ assert all(sha(d/name)==expected for name,expected in old['guests'][f'long/{guest}'].items())
+ m['guests'][f'long/{guest}']={name:sha(d/name) for name in files}
+ print('verified',guest,flush=True)
+runner=LAB/'long/runner-BG42';digest=sha(runner)
+assert digest==sha(OLD/'long/runner-BG39B')==sha(LAB.parent/'bg36/runner-B')=='f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8'
+(LAB/'input-manifest.json').write_text(json.dumps(m,indent=2)+'\n')
+seal={'runner':digest,'input_manifest_sha256':sha(LAB/'input-manifest.json')}
+(LAB/'runner-seal.json').write_text(json.dumps(seal,indent=2)+'\n')

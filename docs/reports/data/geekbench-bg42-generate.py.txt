@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Generate BG42 scale and series scripts once from the BG39 long fixture."""
+from pathlib import Path
+LAB=Path('/private/tmp/od-iret-1214/bg42-lab')
+BASE=Path('/private/tmp/od-iret-1214/bg39-lab/long/long-scale-BG39B.py').read_text()
+for arm,quantum in [('A',4096),('B',65536)]:
+ s=BASE.replace("RUNNER = L / 'runner-BG39B'", "RUNNER = L / 'runner-BG42'")
+ s=s.replace('TIMEOUT = 360\n',f'TIMEOUT = 360\nQUANTUM = {quantum}\n',1)
+ s=s.replace("report.get('quantum_instructions') != 65_536", "report.get('quantum_instructions') != QUANTUM")
+ s=s.replace("'cmd': cmd, 'sha256': digest, 'markers': [], 'validation': 'not_completed'}", "'cmd': cmd, 'quantum_requested': QUANTUM, 'env_overrides': {'OD_WINDOWS_2P_QUANTUM': str(QUANTUM)}, 'sha256': digest, 'markers': [], 'validation': 'not_completed'}")
+ old="""            proc = sp.Popen(cmd, stdout=log, stderr=sp.STDOUT, cwd=ROOT)"""
+ new="""            child_env = os.environ.copy()
+            if any(key.startswith('OD_') for key in child_env):
+                raise ValueError('ambient OD_ variables are forbidden')
+            child_env['OD_WINDOWS_2P_QUANTUM'] = str(QUANTUM)
+            proc = sp.Popen(cmd, stdout=log, stderr=sp.STDOUT, cwd=ROOT, env=child_env)"""
+ assert old in s;s=s.replace(old,new,1)
+ s=s.replace('runner-BG39B and Debian firmware', 'runner-BG42 and Debian firmware')
+ (LAB/'long'/f'long-scale-BG42{arm}.py').open('x').write(s)
+for name,order,prefix,check in [('series.sh','0|3|4|7) variant=A ;;','420','--initial'),('reverse.sh','0|3|4|7) variant=B ;;','421','--runtime')]:
+ other='B' if 'variant=A' in order else 'A'
+ text=f'''set -eu
+L=/private/tmp/od-iret-1214/bg42-lab
+test "$(id -u)" = 501
+shasum -a 256 -c "$L/setup.sha256"
+python3 "$L/verify-inputs.py" {check}
+date -u
+ps -axo pid,uid,ni,%cpu,comm | grep -E "fseventsd|/cargo$|/rustc$|/od-runner$|/runner-[A-Z]" || true
+for step in 0 1 2 3 4 5 6 7; do
+  case "$step" in
+    {order}
+    *) variant={other} ;;
+  esac
+  case "$step" in
+    0|2|5|7) modes="P S" ;;
+    *) modes="S P" ;;
+  esac
+  for mode in $modes; do
+    echo "$variant $mode$step"
+    python3 "$L/long/long-scale-BG42$variant.py" "${{mode}}{prefix}${{step}}"
+  done
+done
+date -u
+'''
+ (LAB/name).open('x').write(text)

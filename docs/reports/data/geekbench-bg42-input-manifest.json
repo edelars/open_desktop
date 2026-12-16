@@ -1,0 +1,28 @@
+{
+  "rootfs_original_sha256": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d",
+  "rootfs_original_size": 8589934592,
+  "guests": {
+    "long/longpages": {
+      "init.c": "493e1dba9b4fac9e75930b38510d9212db6197de52710bd09eb3368a9b823aa8",
+      "init": "ae75d895fd1ed8c8bd6cc6c10a4dae520fc53983b9deff58daf900e7d732a25b",
+      "init.o": "ab7ea0cb559001e472a968b751685eb52d604ed462e0084dd8bda32011badaaa",
+      "initrd.img": "f65a628357ea88b7696b172d3307b9925306dc755db4008203b398c59b37c4aa",
+      "esp.raw": "163c2f82113291cf6f419977681846fb02d87fc2534f12453af67bdced3b21ba",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+    },
+    "long/longonepage": {
+      "init.c": "771b6e2928111d0fb02360532fa8f51dfbf5c667faa04f3d9dcec9136b8b73b8",
+      "init": "e6861c3c96684a5fd03fa69a2c73ff5d0a4883508f36c6adb63fb9a3e97828ab",
+      "init.o": "412ce02667c25349d4ddd9ad2d4cfa465504680b5eba34843f6005446bbd7857",
+      "initrd.img": "f72d6f13c5791474625251e44ea9b5697ba016275250efb999ba21f48de0b4c9",
+      "esp.raw": "a96ca8a2eb75db3de2f9af07602d047087f6cbfa288a09e22abed6b64be8558d",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+    }
+  },
+  "host": {
+    "work/debian-bench/firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "work/debian-bench/out/vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed"
+  }
+}
