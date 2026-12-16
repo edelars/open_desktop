@@ -9007,6 +9007,15 @@ fn packed32_fast_fp_environment_matches_general_and_restores_host() {
             true,
         ),
         (
+            "QC+IXC+IDC",
+            0,
+            (1 << 27) | 0x90,
+            0x1fa0,
+            0x3f80_0000,
+            0x4000_0000,
+            true,
+        ),
+        (
             "QC+IXC+UFC",
             0,
             (1 << 27) | 0x18,
@@ -9099,6 +9108,24 @@ fn packed32_fast_fp_environment_matches_general_and_restores_host() {
             false,
         ),
     ];
+    let boundary_cases = [
+        ("plus zero", 0x0000_0000u32, 0x3f80_0000u32),
+        ("minus zero", 0x8000_0000, 0x3f80_0000),
+        ("exp63", 0x1fff_ffff, 0x3f80_0000),
+        ("exp64", 0x207f_ffff, 0x3f80_0000),
+        ("exp190", 0x5f7f_ffff, 0x3f80_0000),
+        ("exp191", 0x5fff_ffff, 0x3f80_0000),
+        ("cancellation", 0x3f80_0000, 0xbf80_0000),
+        ("overflow", 0x7f7f_ffff, 0x7f7f_ffff),
+        ("min product", 0x2000_0000, 0x2000_0000),
+        ("max product", 0x5f7f_ffff, 0x5f7f_ffff),
+        ("product overflow", 0x5fff_ffff, 0x5fff_ffff),
+        ("small denormal", 1, 0x3f80_0000),
+    ];
+    let mut cases = cases.to_vec();
+    for (name, lhs, rhs) in boundary_cases {
+        cases.push((name, 0, (1 << 27) | 0x10, 0x1fa0, lhs, rhs, true));
+    }
     for opcode in [0x58, 0x59, 0x5c] {
         for memory in [false, true] {
             for &(name, host_fpcr, host_fpsr, mxcsr, lhs, rhs, native) in &cases {
@@ -9166,6 +9193,13 @@ fn packed32_fast_fp_environment_matches_general_and_restores_host() {
                     None,
                     "{name}, opcode={opcode:x}, memory={memory}"
                 );
+                let native = if name == "overflow" {
+                    opcode == 0x5c
+                } else if name == "product overflow" && opcode == 0x59 {
+                    false
+                } else {
+                    native
+                };
                 assert_eq!(engine.stats.retired, u64::from(native), "{name}");
                 if name == "guest rounding" && opcode == 0x5c {
                     let fp = &turbo.fp.as_ref().unwrap().sse;
@@ -9308,6 +9342,76 @@ fn packed32_zero_host_mixed_lane_denormal_nan_parity() {
                         turbo.fp.as_ref().unwrap().sse.mxcsr & 2 != 0,
                         de,
                         "{name}, opcode={opcode:x}, memory={memory}, order={order:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn packed32_sticky_mixed_and_alias_match_general() {
+    use std::arch::asm;
+    let _restore = PackedHostFpRestore::capture();
+    for opcode in [0x58, 0x59] {
+        for mode in [0, 1, 2] {
+            for safe in [false, true] {
+                for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+                    let code = [0x0f, opcode, [0xc1, 0xc0, 0x03][mode]];
+                    let prepare = |machine: &mut Machine| {
+                        machine.code(CODE, &code);
+                        machine.sse(29);
+                        machine.fp_sse_declared = true;
+                        machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
+                        let fp = machine.fp.as_mut().unwrap();
+                        fp.sse.mxcsr = 0x1fa0;
+                        let lhs = if safe {
+                            [0x3f80_0001u32, 0x4000_0000, 0x3f80_0000, 0x8000_0000]
+                        } else {
+                            [0x3f80_0001u32, 0x7f80_0000, 0x0080_0000, 0x8000_0000]
+                        };
+                        for (lane, value) in lhs.into_iter().enumerate() {
+                            fp.sse.xmm[0][lane * 4..lane * 4 + 4]
+                                .copy_from_slice(&value.to_le_bytes());
+                            fp.sse.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(
+                                &if safe {
+                                    [0x3f7f_fffeu32, 0x3f80_0000, 0x3f80_0000, 0x3f80_0000]
+                                } else {
+                                    [0x3f7f_fffeu32, 0, 0x0080_0000, 0x3f80_0000]
+                                }[lane]
+                                    .to_le_bytes(),
+                            );
+                        }
+                        put(&machine.bus, DATA_PTR, &fp.sse.xmm[1]);
+                    };
+                    let mut reference = Machine::new(0xa74);
+                    let mut turbo = Machine::new(0xa74);
+                    prepare(&mut reference);
+                    prepare(&mut turbo);
+                    let mut engine = TurboEngine::new_for_vcpu_order(
+                        0,
+                        order,
+                        super::test_arena().expect("test arena"),
+                    )
+                    .expect("engine");
+                    let left = run_reference(&mut reference, 1);
+                    let seed = (1u64 << 27) | 0x10;
+                    // SAFETY: the guard restores the thread state and traps are disabled.
+                    unsafe {
+                        asm!("msr fpcr, xzr", "msr fpsr, {0}", in(reg) seed, options(nostack));
+                    }
+                    let right = run_turbo(&mut turbo, &mut engine, 1);
+                    let (fpcr, fpsr): (u64, u64);
+                    // SAFETY: reading thread-local FP registers has no side effects.
+                    unsafe {
+                        asm!("mrs {0}, fpcr", "mrs {1}, fpsr", out(reg) fpcr, out(reg) fpsr, options(nostack));
+                    }
+                    assert_eq!((fpcr, fpsr), (0, seed));
+                    assert_eq!(
+                        difference(&reference, &turbo, &view(&left), &view(&right)),
+                        None,
+                        "opcode={opcode:x}, mode={mode}"
                     );
                 }
             }

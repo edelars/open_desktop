@@ -11296,11 +11296,58 @@ impl<'e> Ctx<'e> {
         let exit = self.exit_before();
         self.fp_mxcsr_gate(exit);
         let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
-        self.fp_preserve_home(dst);
+        let bounded_packed = matches!(shape, SseFpShape::Packed32)
+            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
+        if !bounded_packed {
+            self.fp_preserve_home(dst);
+        }
         // Save host FP state for restoration before any exit or commit. The operation normally
         // starts with cleared FPSR; the packed fast path may reuse IXC if guest PE is already set.
         self.asm.emit(a64::mrs_fpcr(14));
         self.asm.emit(a64::mrs_fpsr(15));
+        let bounded_done = if bounded_packed {
+            let slow = self.asm.label();
+            let done = self.asm.label();
+            // The admitted inputs cannot set DE, overflow, underflow, or invalid. Guest PE and
+            // host IXC are already sticky, so an inexact result changes neither state.
+            self.asm.cbnz_to(true, 14, slow);
+            self.asm.tbz_to(15, 4, slow);
+            self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
+            self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
+            self.asm.tbz_to(12, 5, slow);
+            self.asm.tbnz_to(12, 13, slow);
+            self.asm.tbnz_to(12, 14, slow);
+            // Shift away signs; zero lanes are exempt. For other lanes, unsigned wrapping
+            // subtraction accepts biased exponents 64..=190 exactly when the result is
+            // less than 0x7f000000. Reduce across both operands without changing NZCV.
+            self.asm.emit(a64::movz(false, 13, 0x4000, 1));
+            self.asm.emit(a64::fmov_s_w(4, 13));
+            self.asm.emit(a64::dup4s(4, 4));
+            for (index, vector) in [dreg, sreg].into_iter().enumerate() {
+                self.asm.emit(a64::shl4s(2, vector, 1));
+                self.asm.emit(a64::cmeq_zero4s(3, 2));
+                self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, 2, 4));
+                self.asm.emit(a64::vbic(2, 2, 3));
+                if index == 0 {
+                    self.asm.emit(a64::vorr(5, 2, 2));
+                } else {
+                    self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 5, 2));
+                }
+            }
+            self.asm.emit(a64::umaxv4s(5, 5));
+            self.asm.emit(a64::fmov_w_s(13, 5));
+            self.asm.emit(a64::movz(false, 12, 0x7f00, 1));
+            self.asm.emit(a64::sub_reg(true, 13, 13, 12, LSL, 0));
+            self.asm.tbz_to(13, 63, slow);
+            self.asm
+                .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
+            self.asm.b_to(done);
+            self.asm.bind(slow);
+            self.fp_preserve_home(dst);
+            Some(done)
+        } else {
+            None
+        };
         let packed_fast_fp = matches!(shape, SseFpShape::Packed32)
             && matches!(
                 kind,
@@ -11403,6 +11450,9 @@ impl<'e> Ctx<'e> {
         }
         let nan_bail = matches!(kind, SseFpArithKind::Min | SseFpArithKind::Max);
         self.fp_finish(dst, nan_bail, false, true);
+        if let Some(done) = bounded_done {
+            self.asm.bind(done);
+        }
     }
 
     fn fp_arith_src1(
