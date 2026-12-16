@@ -1,0 +1,2 @@
+background-pc-pre-v1
+run_id=20261216-133358-firmware-geekbench-1vcpu pid=14677 marker_offset=31389 marker_retired=1161838389340 pre_retired=1174039417883 pre_ns=59319419042 pre_mono=897613433750 pre_seq=6766203 pre_gen=47 anchor_wall=1797428039205153000 engine=0 arena_base=0x106a20000 runner_sha256=d655f21344fdf8ef893a803e0e19b7dd57815801e0587975e33d484f3f6a57ef source_sha256=45435e75551bb1a8307cb5d801a962f0cda50297d75c5c96153647ff5eb9a55b trigger=retired target_delta=12200000000 max_overshoot=10000000 post_limit=13100000000 pre_overshoot=1028543

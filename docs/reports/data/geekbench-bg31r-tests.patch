@@ -1,0 +1,58 @@
+--- a/tools/bench/test_background_pc_snapshot_runner.py
++++ b/tools/bench/test_background_pc_snapshot_runner.py
+@@ -50,7 +50,7 @@
+             state['time']+=advance; state['step']+=1
+             if fault == 'miss_sample' and state['time'] == wall: state['time'] = wall + 4
+             if state['step']==1: com.write_bytes(marker)
+-            if state['sample'] and not interrupted and fault != 'hung_sample' and state['time'] >= (14 if retired else wall + 5 if wall else 320): state['sample'].returncode=0
++            if state['sample'] and not interrupted and fault != 'hung_sample' and state['time'] >= (11 if retired and fault == 'fast_sample' else 11.25 if retired and fault == 'below_bound' else 11.5 if retired and fault == 'lower_bound' else 14 if retired and fault == 'upper_bound' else 14.25 if retired and fault == 'above_bound' else 15 if retired and fault == 'slow_sample' else 12 if retired else wall + 5 if wall else 320): state['sample'].returncode=0
+             if interrupted and state['time'] >= (wall + 3 if horizon else 317): com.write_bytes(NEXT + b'  Running Object Remover\r\n' if horizon else NEXT)
+             if marker == (REMOVER if remover else NEXT if horizon else BG) and fault != 'no_pre' and state['time'] >= (10 if retired else wall - 4 if wall else 311) and not (root/'background-pc.pre').exists():
+                 data=com.read_bytes(); offset=data.index(target_line)+len(target_line+b'\r\n')-1
+@@ -93,6 +93,7 @@
+                 (root/'background-pc.ready').write_text(text)
+         def spawn(cmd, **kwargs):
+             if cmd[0]!='/usr/bin/sample': return process
++            assert cmd[2] == ('2' if retired else '4'), cmd
+             child=Process(); state['sample']=child
+             state['sample_start'] = state['time']
+             if real:
+@@ -153,6 +154,8 @@
+                 assert map_clock['sample_start_wall_minus_mono_ns'] == 0
+                 assert map_clock['sample_end_wall_minus_mono_ns'] == 0
+         if state['sample']: assert state['sample'].returncode is not None
++        if retired and fault == 'hung_sample': assert state['time'] == 15
++        if retired and expected == 'post_timeout': assert state['time'] == 24
+         if retired:
+             assert state['sample_start'] == 10
+             assert 'sample_start=10.0' in log
+@@ -181,6 +184,14 @@
+ case(BG,'invalid_snapshot',ready='bad_detail',real=True,detail=True)
+ case(BG,'snapshot_ready',ready='mutate_detail',real=True,detail=True)
+ case(BG,'snapshot_ready',ready='good',real=True,detail=True,retired=True)
++case(BG,'invalid_sample',retired=True,detail=True,fault='fast_sample')
++case(BG,'invalid_sample',retired=True,detail=True,fault='slow_sample')
++case(BG,'invalid_sample',retired=True,detail=True,fault='below_bound',advance=.25)
++case(BG,'invalid_sample',retired=True,detail=True,fault='above_bound',advance=.25)
++case(BG,'snapshot_ready',ready='good',retired=True,detail=True,real=True,fault='lower_bound',advance=.5)
++case(BG,'snapshot_ready',ready='good',retired=True,detail=True,real=True,fault='upper_bound',advance=.5)
++case(BG,'sample_timeout',retired=True,detail=True,fault='hung_sample')
++case(BG,'post_timeout',retired=True,detail=True)
+ case(BG,'snapshot_ready',ready='good',wall180=True)
+ case(BG,'snapshot_ready',ready='good',wall180=True,advance=.25,skew=True)
+ case(BG,'pre_timeout',wall180=True,fault='no_pre')
+--- a/tools/bench/test_turbo_pc_map.py
++++ b/tools/bench/test_turbo_pc_map.py
+@@ -166,5 +166,12 @@
+                       map_sha256='map', pre_seen_mono_ns=1, start_mono_ns=2, end_mono_ns=3,
+                       request_sent_mono_ns=100_000_003, post_seen_mono_ns=100_000_004)
+         validate_causal_bounds(bounds)
++        # Retired causal validation does not impose wall mode's 3.5-second minimum.
++        for duration in (1_500_000_000, 2_000_000_000, 4_000_000_000):
++            sample_bounds = dict(bounds, pre_seen_mono_ns=1, start_mono_ns=2,
++                                 end_mono_ns=2 + duration,
++                                 request_sent_mono_ns=100_000_002 + duration,
++                                 post_seen_mono_ns=100_000_003 + duration)
++            validate_causal_bounds(sample_bounds)
+         for change in (dict(snapshot_retired='13100000011'), dict(trigger='wall'), dict(snapshot_ns='0')):
+             with self.assertRaises(ValueError): validate_causal_bounds(dict(bounds, post=dict(post, **change)))

@@ -1,0 +1,48 @@
+--- a/tools/bench/background_pc_snapshot_runner.py
++++ b/tools/bench/background_pc_snapshot_runner.py
+@@ -133,7 +133,7 @@
+                 if bounds['sample_spawn_end_mono_ns'] > target_seen_ns + (wall_offset + 2) * 1_000_000_000:
+                     reason = 'missed_sample'; print(f'stop_reason={reason}', file=log); break
+             print(f'sample_start={bounds["start_mono_ns"] / 1_000_000_000}', file=log)
+-        if wall_offset in (60, 180, 450) and trigger is None and sample is not None and not sample_done and sample.poll() is None and time.monotonic_ns() - bounds['start_mono_ns'] > 8_000_000_000:
++        if (trigger == 'retired' or (wall_offset in (60, 180, 450) and trigger is None)) and sample is not None and not sample_done and sample.poll() is None and time.monotonic_ns() - bounds['start_mono_ns'] > 8_000_000_000:
+             reason = 'sample_timeout'; print(f'stop_reason={reason}', file=log); break
+         if sample is not None and not sample_done and sample.poll() is not None:
+             bounds['end_wall_ns'] = time.time_ns(); bounds['end_mono_ns'] = time.monotonic_ns()
+@@ -158,7 +158,7 @@
+             request_sent_ns = time.monotonic_ns()
+             print(f'request_sent_mono_ns={request_sent_ns}', file=log)
+         ready_path, map_path = base.with_suffix('.ready'), base.with_suffix('.map')
+-        if wall_offset in (60, 180, 450) and trigger is None and request_sent_ns is not None and time.monotonic_ns() - request_sent_ns > 10_000_000_000 and not ready_path.exists():
++        if (trigger == 'retired' or (wall_offset in (60, 180, 450) and trigger is None)) and request_sent_ns is not None and time.monotonic_ns() - request_sent_ns > 10_000_000_000 and not ready_path.exists():
+             reason = 'post_timeout'; print(f'stop_reason={reason}', file=log); break
+         if ready_path.exists():
+             try:
+--- a/tools/bench/test_background_pc_snapshot_runner.py
++++ b/tools/bench/test_background_pc_snapshot_runner.py
+@@ -93,6 +93,7 @@
+                 (root/'background-pc.ready').write_text(text)
+         def spawn(cmd, **kwargs):
+             if cmd[0]!='/usr/bin/sample': return process
++            assert cmd[2] == '4', cmd
+             child=Process(); state['sample']=child
+             state['sample_start'] = state['time']
+             if real:
+@@ -153,6 +154,8 @@
+                 assert map_clock['sample_start_wall_minus_mono_ns'] == 0
+                 assert map_clock['sample_end_wall_minus_mono_ns'] == 0
+         if state['sample']: assert state['sample'].returncode is not None
++        if retired and fault == 'hung_sample': assert state['time'] == 19
++        if retired and expected == 'post_timeout': assert state['time'] == 26
+         if retired:
+             assert state['sample_start'] == 10
+             assert 'sample_start=10.0' in log
+@@ -181,6 +184,8 @@
+ case(BG,'invalid_snapshot',ready='bad_detail',real=True,detail=True)
+ case(BG,'snapshot_ready',ready='mutate_detail',real=True,detail=True)
+ case(BG,'snapshot_ready',ready='good',real=True,detail=True,retired=True)
++case(BG,'sample_timeout',retired=True,detail=True,fault='hung_sample')
++case(BG,'post_timeout',retired=True,detail=True)
+ case(BG,'snapshot_ready',ready='good',wall180=True)
+ case(BG,'snapshot_ready',ready='good',wall180=True,advance=.25,skew=True)
+ case(BG,'pre_timeout',wall180=True,fault='no_pre')

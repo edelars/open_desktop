@@ -1,0 +1,35 @@
+--- a/tools/bench/background_pc_snapshot_runner.py
++++ b/tools/bench/background_pc_snapshot_runner.py
+@@ -127,20 +127,20 @@
+             bounds = {'pid': p.pid, 'runner_sha256': runner_sha, 'source_sha256': source_sha,
+                       'runner_launch_wall_ns': launch_wall, 'anchor_wall_ns': anchor_wall,
+                       'anchor_mono_ns': anchor_mono, 'start_wall_ns': time.time_ns(), 'start_mono_ns': time.monotonic_ns()}
+-            sample = subprocess.Popen(['/usr/bin/sample', str(p.pid), '4', '-file', str(sample_path)], stdout=log, stderr=log)
++            sample = subprocess.Popen(['/usr/bin/sample', str(p.pid), '2' if trigger == 'retired' else '4', '-file', str(sample_path)], stdout=log, stderr=log)
+             if wall_offset in (60, 180, 450) and trigger is None:
+                 bounds['sample_spawn_end_mono_ns'] = time.monotonic_ns()
+                 if bounds['sample_spawn_end_mono_ns'] > target_seen_ns + (wall_offset + 2) * 1_000_000_000:
+                     reason = 'missed_sample'; print(f'stop_reason={reason}', file=log); break
+             print(f'sample_start={bounds["start_mono_ns"] / 1_000_000_000}', file=log)
+-        if wall_offset in (60, 180, 450) and trigger is None and sample is not None and not sample_done and sample.poll() is None and time.monotonic_ns() - bounds['start_mono_ns'] > 8_000_000_000:
++        if (trigger == 'retired' or (wall_offset in (60, 180, 450) and trigger is None)) and sample is not None and not sample_done and sample.poll() is None and time.monotonic_ns() - bounds['start_mono_ns'] > (4_000_000_000 if trigger == 'retired' else 8_000_000_000):
+             reason = 'sample_timeout'; print(f'stop_reason={reason}', file=log); break
+         if sample is not None and not sample_done and sample.poll() is not None:
+             bounds['end_wall_ns'] = time.time_ns(); bounds['end_mono_ns'] = time.monotonic_ns()
+             _, fresh = markers()
+             if (sample.returncode != 0 or not sample_path.exists() or p.poll() is not None or
+                 not valid_order(fresh) or not fresh or fresh[-1] != target_name or
+-                not 3_500_000_000 <= bounds['end_mono_ns'] - bounds['start_mono_ns'] <= 8_000_000_000):
++                not (1_500_000_000 if trigger == 'retired' else 3_500_000_000) <= bounds['end_mono_ns'] - bounds['start_mono_ns'] <= (4_000_000_000 if trigger == 'retired' else 8_000_000_000)):
+                 reason = 'invalid_sample'; print(f'stop_reason={reason}', file=log); break
+             sample_bytes = sample_path.read_bytes()
+             bounds['sample_sha256'] = hashlib.sha256(sample_bytes).hexdigest()
+@@ -158,7 +158,7 @@
+             request_sent_ns = time.monotonic_ns()
+             print(f'request_sent_mono_ns={request_sent_ns}', file=log)
+         ready_path, map_path = base.with_suffix('.ready'), base.with_suffix('.map')
+-        if wall_offset in (60, 180, 450) and trigger is None and request_sent_ns is not None and time.monotonic_ns() - request_sent_ns > 10_000_000_000 and not ready_path.exists():
++        if (trigger == 'retired' or (wall_offset in (60, 180, 450) and trigger is None)) and request_sent_ns is not None and time.monotonic_ns() - request_sent_ns > 10_000_000_000 and not ready_path.exists():
+             reason = 'post_timeout'; print(f'stop_reason={reason}', file=log); break
+         if ready_path.exists():
+             try:

@@ -1,0 +1,13 @@
+runner=/private/tmp/od-iret-1214/bg31/runner-bg31r pid=14677 uid=501 nice=-5 runner_sha256=d655f21344fdf8ef893a803e0e19b7dd57815801e0587975e33d484f3f6a57ef source_sha256=45435e75551bb1a8307cb5d801a962f0cda50297d75c5c96153647ff5eb9a55b launch=0.055771208
+object_start=677.924630541
+background_start=838.612754875
+pre_seen=897.948470958 pre_sha256=94669b58e3078f3bf7591d54917c0000376af9a305b3e15a45707620a5ab220e
+sample_start=897.948500041
+Sampling process 14677 for 2 seconds with 1 millisecond of run time between samples
+Sampling completed, processing symbols...
+Sample analysis of process 14677 written to file /Users/senya/projects/open_desktop/work/debian-bench/runs/20261216-133358-firmware-geekbench-1vcpu/background-pc-sample.txt
+sample_done=900.225844125 main_total=1527 anonymous_pcs=621
+request_sent_mono_ns=900335020958
+stop_reason=snapshot_pending_seal stop_time=901.2185315
+runner_exit=-15 runner_sha256_after=d655f21344fdf8ef893a803e0e19b7dd57815801e0587975e33d484f3f6a57ef source_sha256_after=45435e75551bb1a8307cb5d801a962f0cda50297d75c5c96153647ff5eb9a55b
+stop_reason=snapshot_ready
