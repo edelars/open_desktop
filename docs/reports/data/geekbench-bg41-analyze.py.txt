@@ -1,0 +1,117 @@
+"""BG41 group overlap verification and duration medians."""
+from pathlib import Path
+from statistics import median
+import hashlib
+import json
+import runpy
+import sys
+
+DRIVER = 'a2ef8bee7d3ead54e650b18ee8a7a2f3ba792736ac867db84d9528fccf295f9b'
+SCRIPT = 'fb79cb3f67a1f5428dff3f2928c2d0f98119294323fcf8ca7ec438afa7cf7115'
+
+
+def require(value, what):
+    if not value:
+        raise ValueError(what)
+
+
+def collect(root):
+    def sha(p):
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+    script = root/'series.py'
+    require(sha(script) == SCRIPT, 'launcher hash')
+    series = runpy.run_path(str(script))
+    require(sha(series['DRIVER']) == DRIVER, 'driver hash')
+    driver = runpy.run_path(str(series['DRIVER']))
+    out = root/'runs'
+    data = json.loads((out/'results.json').read_bytes())
+    manifest = data['manifest']
+    require(manifest == json.loads((out/'manifest.json').read_bytes()), 'manifest')
+    require((manifest['script_sha256'],manifest['driver_sha256'],manifest['worker_sha256']) ==
+            (SCRIPT, DRIVER, driver['SHA']), 'sources')
+    require(manifest['binary_sha256'] == series['EXPECTED'], 'binaries')
+    require([g['spec'] for g in data['groups']] == series['schedule'](), 'schedule')
+    compact = []
+    for group in data['groups']:
+        s = group['spec']
+        ps = group['processes']
+        a = s['arm']
+        tag = f"{s['series']}-{s['slot']}-{s['mode']}{s['ixc']}-{a}"
+        require(group == json.loads((out/(tag+'.json')).read_bytes()), 'group')
+        require(group['binary_sha256'] == series['EXPECTED'][a] == sha(series['BINS'][a]), 'SHA')
+        require(group['binary'] == str(series['BINS'][a]), 'binary')
+        require(group['overlap'] == series['overlaps'](ps), 'bounds')
+        require(group['ready_pids'] == [p['pid'] for p in ps], 'ready')
+        require(group['mode'] == 'pair'+str(s['ixc']), 'mode')
+        rows = []
+        for i,p in enumerate(ps):
+            require(p['index'] == i and p['log'] == f'{tag}-{i}.log', 'index')
+            path = out/p['log']
+            require(sha(path) == p['log_sha256'], 'log')
+            metrics = driver['parse'](path.read_bytes(), group['mode'],
+                                      'base' if a == 'A' else 'candidate', p['pid'])
+            require(p['exec_env'] == dict(series['ENV'], OD_BG35_IXC=str(s['ixc'])), 'env')
+            require(p['exec_argv'] == [group['binary'], '--exact', manifest['test'], '--ignored',
+                                       '--test-threads=1','--nocapture'], 'command')
+            require(metrics == p['metrics'] and metrics['compiled_cold'] == 1, 'metrics')
+            require(p['exit'] == 0 and p['pid_uid_nice'] == [p['pid'],501,-5], 'identity')
+            rows.append([p['pid'],p['exit_observed_ns'],metrics['cold_ns'],metrics['warm_ns'],
+                         p['log_sha256']])
+        require(len({(p['release_before_ns'],p['release_after_ns']) for p in ps}) == 1, 'barrier')
+        compact.append(dict(**s,release=ps[0]['release_before_ns'],released=ps[0]['release_after_ns'],
+                            workers=rows))
+    return dict(manifest=manifest,groups=compact)
+
+
+def analyze(data):
+    m = data['manifest']
+    require((m['script_sha256'],m['driver_sha256']) == (SCRIPT,DRIVER), 'archive')
+    groups = data['groups']
+    require([dict(series=g['series'],slot=g['slot'],arm=g['arm'],mode=g['mode'],ixc=g['ixc'])
+             for g in groups] == m['schedule'], 'manifest order')
+    table = {}
+    bounds = []
+    for g in groups:
+        n,k,mode,ixc = [g[t] for t in ['series','slot','mode','ixc']]
+        require(1<=n<=4 and 1<=k<=4 and g['arm']==('ABBA' if n<=2 else 'BAAB')[k-1], 'order')
+        ps = g['workers']
+        require(len(ps) == len({r[0] for r in ps}) == (1 if mode=='S' else 4), 'count')
+        t = g['release']
+        for pid,exit_ns,c,w,h in ps:
+            require(t <= g['released'] <= exit_ns and c+w<=exit_ns-t and min(pid,c,w)>0, 'times')
+        if mode == 'P':
+            cold = min(t+r[2] for r in ps)-max(r[1]-r[2]-r[3] for r in ps)
+            warm = min(t+r[2]+r[3] for r in ps)-max(r[1]-r[3] for r in ps)
+            require(min(cold,warm)>0,'unproven phase overlap')
+            bounds.append((cold,warm))
+        table[n,k,mode,ixc] = ps
+    require(len(table) == len(groups) == 64, 'grid')
+    print('P groups',len(bounds),'minimum proven overlap cold/warm ms',
+          [round(min(x)/1e6,3) for x in zip(*bounds)])
+    for phase,col in [('cold',2),('warm',3)]:
+        for ixc in (0,1):
+            for arm in 'AB':
+                for name,ns in [('ABBA',[1,2]),('BAAB',[3,4]),('all',[1,2,3,4])]:
+                    keys=[(n,k) for n in ns for k in range(1,5) if ('ABBA' if n<=2 else 'BAAB')[k-1]==arm]
+                    s = [table[n,k,'S',ixc][0][col] for n,k in keys]
+                    p = [[r[col] for r in table[n,k,'P',ixc]] for n,k in keys]
+                    base = median(s)
+                    fast,slow = [[func(v) for v in p] for func in (min,max)]
+                    lo,hi = median(fast),median(slow)
+                    print(phase,ixc,arm,name,'ms %.3f %.3f %.3f' % (base/1e6,lo/1e6,hi/1e6),
+                          'S/P %.2f %.2f' % (100*base/lo,100*base/hi),
+                          'delta %.2f %.2f' % (100*(lo/base-1),100*(hi/base-1)),
+                          'slower',sum(y>x for x,y in zip(s,fast)),sum(y>x for x,y in zip(s,slow)),
+                          'n',len(keys))
+
+
+if __name__ == '__main__':
+    path = Path(sys.argv[1])
+    if path.is_dir():
+        data = collect(path)
+        analyze(data)
+        with (path/'compact.json').open('x') as f:
+            json.dump(data,f,separators=(',',':'))
+            f.write('\n')
+    else:
+        analyze(json.loads(path.read_bytes()))

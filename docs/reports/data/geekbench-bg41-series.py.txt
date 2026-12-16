@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""BG41: independent Turbo processes, coordinated before exec; no VM.
+
+Run from the project root as UID/EUID 501 and nice -5. Results are created in
+an explicitly named new output directory, with the BG36 parser and fixed hashes.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import select
+import subprocess
+import sys
+import time
+
+ROOT = Path('/Users/senya/projects/open_desktop')
+BG36 = Path('/private/tmp/od-iret-1214/bg36')
+DRIVER = BG36 / 'driver35.py'
+BINS = {'A': BG36/'test-base', 'B': BG36/'test-candidate'}
+EXPECTED = {'A': '574f1f14a2fda0ae5c0e0e8aa0641ebe035cddf48a41b28667d746bd5cd0c8ef',
+            'B': 'c51720698e16baca4ad901e3fc9fd1b998075146824ad1a01d7a4734e8aa54b2'}
+TIMEOUT = 180
+READY_TIMEOUT = 30
+ENV = {'PATH':'/usr/bin:/bin', 'HOME':'/Users/senya', 'OD_FPSR_MICRO_ITERS':'300000'}
+
+
+def sha(path):
+    h=hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda:f.read(1024*1024), b''): h.update(chunk)
+    return h.hexdigest()
+
+
+def schedule():
+    conditions = [('S',0), ('P',1), ('S',1), ('P',0)]
+    rows=[]
+    for series, order in enumerate(('ABBA','ABBA','BAAB','BAAB'), 1):
+        for slot, arm in enumerate(order, 1):
+            shift=(series+slot-2)%4
+            for mode,ixc in conditions[shift:]+conditions[:shift]:
+                rows.append({'series':series,'slot':slot,'arm':arm,'mode':mode,'ixc':ixc})
+    return rows
+
+
+def overlaps(rows):
+    """Bounds use only release/exit observation and sequential phase durations.
+
+    They cannot identify exact phase timestamps; possible != demonstrated.
+    """
+    ranges={}
+    for phase in ('cold','warm'):
+        earliest_start=[]; latest_start=[]; earliest_end=[]; latest_end=[]
+        for r in rows:
+            lo,hi=r['release_before_ns'],r['exit_observed_ns']
+            c,w=r['metrics']['cold_ns'],r['metrics']['warm_ns']
+            if c+w > hi-lo:
+                raise ValueError('fixture phase durations exceed process interval')
+            if phase == 'cold':
+                earliest_start.append(lo);latest_start.append(hi-c-w)
+                earliest_end.append(lo+c);latest_end.append(hi-w)
+            else:
+                earliest_start.append(lo+c);latest_start.append(hi-w)
+                earliest_end.append(lo+c+w);latest_end.append(hi)
+        guaranteed=max(0,min(earliest_end)-max(latest_start))
+        possible=max(0,min(latest_end)-max(earliest_start))
+        ranges[phase]={'guaranteed_ns':guaranteed,'possible_ns':possible,
+                       'status':'proven' if guaranteed else 'indeterminate' if possible else 'impossible'}
+    return ranges
+
+
+def run_group(spec, out, driver):
+    n=1 if spec['mode']=='S' else 4
+    mode='pair'+str(spec['ixc']); arm=spec['arm']; binary=BINS[arm]
+    if sha(binary)!=EXPECTED[arm]: raise ValueError('binary hash before group')
+    tag=f"{spec['series']}-{spec['slot']}-{spec['mode']}{spec['ixc']}-{arm}"
+    result_path=out/(tag+'.json')
+    rfd,wfd=os.pipe(); ready_r,ready_w=os.pipe()
+    child_prefix = '''import os,sys\nrfd=int(sys.argv[3]); ready=int(sys.argv[4])\nos.write(ready,(str(os.getpid())+"\\n").encode()); os.close(ready)\nif os.read(rfd,1)!=b"G": sys.exit(126)\nos.close(rfd)\nsys.argv=[sys.argv[0],sys.argv[1],sys.argv[2]]\n'''
+    wrapper=child_prefix+driver['wrapper']
+    children=[]; files=[]; pids=[]; group_start=time.monotonic_ns()
+    try:
+        for i in range(n):
+            log_path=out/f'{tag}-{i}.log';f=log_path.open('xb');files.append(f)
+            cmd=[sys.executable,'-c',wrapper,str(binary),mode,str(rfd),str(ready_w)]
+            p=subprocess.Popen(cmd,stdout=f,stderr=subprocess.STDOUT,cwd=ROOT,
+                               env={'PATH':'/usr/bin:/bin','HOME':'/Users/senya'},pass_fds=(rfd,ready_w))
+            children.append({'proc':p,'log':log_path,'command':cmd});pids.append(p.pid)
+        os.close(ready_w);ready_w=-1
+        ready=b'';deadline=time.monotonic()+READY_TIMEOUT
+        while len(ready.splitlines()) < n:
+            wait=deadline-time.monotonic()
+            if wait<=0 or not select.select([ready_r],[],[],wait)[0]:raise TimeoutError('barrier readiness')
+            data=os.read(ready_r,4096)
+            if not data:raise RuntimeError('barrier pipe closed')
+            ready+=data
+        if sorted(map(int,ready.splitlines())) != sorted(pids):raise ValueError('barrier PID mismatch')
+        identities=[]
+        for pid in pids:
+            fields=list(map(int,subprocess.check_output(['ps','-o','pid=,uid=,ni=','-p',str(pid)]).split()))
+            if fields != [pid,501,-5]:raise ValueError(f'child PID/UID/nice: {fields}')
+            identities.append(fields)
+        release_before=time.monotonic_ns()
+        if os.write(wfd,b'G'*n)!=n:raise RuntimeError('short barrier release')
+        release_after=time.monotonic_ns()
+        os.close(wfd);wfd=-1
+        pending=set(range(n));end_by_index={}; deadline=time.monotonic()+TIMEOUT
+        while pending:
+            for i in tuple(pending):
+                if children[i]['proc'].poll() is not None:
+                    end_by_index[i]=time.monotonic_ns();pending.remove(i)
+            if pending:
+                if time.monotonic()>deadline:raise TimeoutError('measurement timeout')
+                time.sleep(0.001)
+        for f in files:f.close()
+        rows=[]
+        for i,item in enumerate(children):
+            p=item['proc'];log=item['log']
+            if p.returncode != 0:raise RuntimeError(f'{tag}/{i}: exit {p.returncode}')
+            m=driver['parse'](log.read_bytes(),mode,'base' if arm=='A' else 'candidate',p.pid)
+            rows.append({'index':i,'pid':p.pid,'pid_uid_nice':identities[i],
+                         'release_before_ns':release_before,'release_after_ns':release_after,
+                         'exit_observed_ns':end_by_index[i], 'exit':p.returncode,
+                         'command':item['command'],
+                         'exec_argv':[str(binary),'--exact','turbo::tests::bg35_pair_sticky_microbench',
+                                      '--ignored','--test-threads=1','--nocapture'],
+                         'exec_env':dict(ENV,OD_BG35_IXC=str(spec['ixc'])),
+                         'log':log.name,'log_sha256':sha(log),'metrics':m})
+        if sha(binary)!=EXPECTED[arm]:raise ValueError('binary hash after group')
+        overlap=overlaps(rows)
+        if n==4 and any(v['status']=='impossible' for v in overlap.values()):
+            raise ValueError(f'phase intervals cannot overlap: {overlap}')
+        group={'spec':spec,'mode':mode,'binary':str(binary),'binary_sha256':EXPECTED[arm],
+               'group_start_ns':group_start,'ready_pids':pids,'processes':rows,'overlap':overlap}
+        with result_path.open('x') as f:json.dump(group,f,indent=2);f.write('\n')
+        print(tag,overlap,flush=True)
+        return group
+    finally:
+        for fd in (rfd,wfd,ready_r,ready_w):
+            if fd>=0:
+                try:os.close(fd)
+                except OSError:pass
+        for item in children:
+            p=item['proc']
+            if p.poll() is None:
+                p.terminate()
+                try:p.wait(timeout=2)
+                except subprocess.TimeoutExpired:p.kill();p.wait()
+        for f in files:
+            if not f.closed:f.close()
+
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--out',type=Path,required=True,help='new directory under bg41-lab')
+    args=ap.parse_args()
+    lab=Path('/private/tmp/od-iret-1214/bg41-lab')
+    out=args.out.resolve()
+    if not out.is_relative_to(lab) or out==lab:raise ValueError('output must be a new directory inside bg41-lab')
+    if Path.cwd().resolve()!=ROOT:raise ValueError('run from project root')
+    if (os.getuid(),os.geteuid(),os.getpriority(os.PRIO_PROCESS,0))!=(501,501,-5):raise ValueError('requires UID/EUID 501 and nice -5')
+    driver=runpy.run_path(str(DRIVER))  # BG36 reads its worker relative to cwd.
+    if sha(BINS['A'])!=EXPECTED['A'] or sha(BINS['B'])!=EXPECTED['B']:raise ValueError('binary SHA mismatch')
+    for binary in BINS.values():driver['worker']['regular_binary'](binary)
+    specs=schedule();out.mkdir()
+    manifest={'schedule':specs,'binary_sha256':EXPECTED,'driver_sha256':sha(DRIVER),
+              'worker_sha256':driver['SHA'],'script_sha256':sha(Path(__file__)),
+              'environment':ENV,'test':'turbo::tests::bg35_pair_sticky_microbench',
+              'phase_bounds':'release/exit and sequential in-process durations; indeterminate is not proof'}
+    with (out/'manifest.json').open('x') as f:json.dump(manifest,f,indent=2);f.write('\n')
+    rows=[run_group(spec,out,driver) for spec in specs]
+    if any(sha(BINS[a])!=EXPECTED[a] for a in BINS):raise ValueError('final binary SHA mismatch')
+    with (out/'results.json').open('x') as f:json.dump({'manifest':manifest,'groups':rows},f,indent=2);f.write('\n')
+    print('verified groups',len(rows),'processes',sum(len(x['processes']) for x in rows),flush=True)
+
+
+if __name__ == '__main__':
+    main()
