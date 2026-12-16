@@ -1,0 +1,76 @@
+"""Compare audited BG34 runs. Pass the forward and reverse JSON files in order."""
+import json
+import math
+import sys
+from pathlib import Path
+from statistics import median
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("inconsistent BG34 data")
+
+
+def collect(files):
+    require(len(files) == 2)
+    records = {}
+    signatures = []
+    for prefix, order, file in zip(("340", "341"), ("ABBA", "BAAB"), files):
+        data = json.loads(Path(file).read_text())
+        signatures.append((data["runner_sha256"], data["scale_sha256"]))
+        require(len(data["runs"]) == data["run_count"] == 32)
+        for r in data["runs"]:
+            step = r["step"]
+            require(0 <= step < 8 and r["arm"] == order[step % 4])
+            require(r["point"] == r["mode"] + prefix + str(step))
+            key = (r["group"], r["mode"], order, step)
+            require(key not in records)
+            records[key] = r
+    require(signatures[0] == signatures[1])
+    require(len(set(signatures[0][0].values())) == 2)
+    return records
+
+
+def compare(rows, field, sticky):
+    def values(arm):
+        return [r[field] for r in rows if r["arm"] == arm]
+
+    a, b = values("A"), values("B")
+    require(len(a) == len(b) == len(rows) // 2)
+    require(all(math.isfinite(x) and x > 0 for x in a + b))
+    am, bm = median(a), median(b)
+    change = (bm / am - 1) * 100
+    # A and B have identical ordering by adjacent pair within each schedule.
+    wins = sum(y < x for x, y in zip(a, b))
+    separated = max(b) < min(a)
+    spread = am - bm > max(max(a) - min(a), max(b) - min(b))
+    passed = (change <= -5 and wins == len(a) and separated and spread
+              if sticky else change <= 5)
+    return dict(a=am, b=bm, pct=change, wins=wins, separated=separated,
+                exceeds_spans=spread, passed=passed)
+
+
+def main(files):
+    records = collect(files)
+    passed = True
+    for group in ("sticky", "exact"):
+        for orders in (["ABBA"], ["BAAB"], ["ABBA", "BAAB"]):
+            times = []
+            for mode in ("S", "P"):
+                rows = [records[group, mode, order, step]
+                        for order in orders for step in range(8)]
+                result = compare(rows, "warm_s", group == "sticky")
+                times.append(result)
+                passed &= result["passed"]
+                print(group, "+".join(orders), mode, "warm", json.dumps(result))
+                if len(orders) == 2:
+                    for field in ("first_s", "full_s"):
+                        x = compare(rows, field, False)
+                        print(field, "%.6f %.6f %+.3f%%" % (x["a"], x["b"], x["pct"]))
+            print("S/P", [round(times[0][k] / times[1][k] * 100, 3) for k in ("a", "b")])
+    print("overall", passed)
+    return 0 if passed else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

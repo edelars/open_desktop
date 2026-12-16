@@ -1,0 +1,11 @@
+4a2ed315ccd718d46b14730244b2d8c3339fa0ed9b4ebf43eadaee922c076c71  /private/tmp/od-iret-1214/bg34-lab/input-manifest.json
+81f5c260e7aebb3e83be5984caf31eb883e80da30d484f9519b7ab91c962f05e  /private/tmp/od-iret-1214/bg34-lab/series.sh
+01b11b6bc9723837b816b1bf62d429cc437d22220f5986ed2172c1a0938e65d8  /private/tmp/od-iret-1214/bg34-lab/reverse.sh
+61acc65356ffc2390496d6255744a5faa507ab56facdfcb3469d474266c0006a  /private/tmp/od-iret-1214/bg34-lab/audit-series.py
+c0422bd0c2c2ce1105cacc8b9afa48eb2db9ab4370d55e5b47bb33961445b3ae  /private/tmp/od-iret-1214/bg34-lab/audit-reverse.py
+b148320cefbcf8066efb3905619aaff569feb27680b861c046bd2e25d2f9a3d6  /private/tmp/od-iret-1214/bg34-lab/seal-runners.py
+709f9475650549c8caabe8e3133d91fc3fedb810ede5cb49d494d6bc214024a6  /private/tmp/od-iret-1214/bg34-lab/verify-inputs.py
+f1e9226bebc4af63e11f350aea00cbcf5383ed396d3f9b219cb5b55715b5920c  /private/tmp/od-iret-1214/bg34-lab/sticky/long-scale-BG34A.py
+4a1d347577476c495181727fd34d2e405661b298cf31e1429346876713af19b6  /private/tmp/od-iret-1214/bg34-lab/sticky/long-scale-BG34B.py
+f1e9226bebc4af63e11f350aea00cbcf5383ed396d3f9b219cb5b55715b5920c  /private/tmp/od-iret-1214/bg34-lab/exact/long-scale-BG34A.py
+4a1d347577476c495181727fd34d2e405661b298cf31e1429346876713af19b6  /private/tmp/od-iret-1214/bg34-lab/exact/long-scale-BG34B.py
