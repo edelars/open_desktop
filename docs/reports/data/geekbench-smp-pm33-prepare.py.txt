@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Prepare PM33 inputs from PM22; no VM is started."""
+import hashlib, json, os, shutil, subprocess
+from pathlib import Path
+
+LAB = Path(__file__).resolve().parent
+SOURCE = LAB.parent / 'pm22-lab'
+RUNNERS = LAB.parent / 'pm29-rmw'
+EXPECTED = {'X':'a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9','Y':'7977b9cbe4995d7f93db6f1744f873d8ea2be7c204527dabb25865ebde9c6c54'}
+FILES = ('init.c', 'init', 'initrd.img', 'seed.nv', 'esp.raw', 'working.raw')
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1024*1024), b''): h.update(chunk)
+    return h.hexdigest()
+
+def main():
+    if any((LAB / x).exists() for x in ('X', 'Y', 'manifest.json')):
+        raise FileExistsError('PM33 already prepared; use a new directory')
+    source4 = (SOURCE/'longpages/init.c').read_text()
+    source1 = (SOURCE/'longonepage/init.c').read_text()
+    expected = source4.replace('#define N 4', '#define N 1', 1).replace('sh->result[0]==0 && sh->result[1]==0 && sh->result[2]==0 && sh->result[3]==0', 'sh->result[0]==0', 1)
+    if source1 != expected or '#define PAGES 8192UL\n' not in source1 or '#define ROUNDS 2048UL\n' not in source1:
+        raise ValueError('PM22 source parity/workload mismatch')
+    if 'for(u64 r=0;r<ROUNDS;r++) for(u64 i=0;i<PAGES;i++) p[i*512]+=1;' not in source4:
+        raise ValueError('PM22 warm loop differs')
+    template = (SOURCE/'long-scale-PM22A.py').read_text()
+    if template.count('runner-PM22A') != 2: raise ValueError('scale runner references')
+    scale = template.replace('runner-PM22A', 'runner-PM33')
+    inputs = {name: {f: sha(SOURCE/name/f) for f in FILES} for name in ('longonepage','longpages')}
+    runners = {'X': sha(RUNNERS/'runner-A'), 'Y': sha(RUNNERS/'runner-B')}
+    if runners != EXPECTED: raise ValueError('runner SHA differs from PM29 evidence')
+    pm29 = json.loads((RUNNERS/'results.json').read_bytes())
+    for name in ('XA','XB','YA','YB'):
+        rows=pm29['data'][name]['rows']
+        if not rows or any(r['sha256']['runner'] != EXPECTED[name[0]] for r in rows):
+            raise ValueError(f'PM29 result digest mismatch: {name}')
+    manifest = {'runners':runners, 'pm29_results_sha256':sha(RUNNERS/'results.json'), 'guests':inputs, 'scale_template_sha256':sha(SOURCE/'long-scale-PM22A.py'), 'scale_sha256':hashlib.sha256(scale.encode()).hexdigest()}
+    for arm in ('X','Y'):
+        dest=LAB/arm; dest.mkdir()
+        shutil.copy2(RUNNERS/('runner-A' if arm=='X' else 'runner-B'), dest/'runner-PM33')
+        with (dest/'long-scale-PM33.py').open('x') as f: f.write(scale)
+        for name in ('longonepage','longpages'):
+            target=dest/name;target.mkdir()
+            for f in FILES:
+                src=SOURCE/name/f; dst=target/f
+                # Clone-on-write when supported; full copy otherwise, always a private disk.
+                if subprocess.run(['/bin/cp','-c',str(src),str(dst)],capture_output=True).returncode:
+                    if dst.exists(): dst.unlink()
+                    shutil.copyfile(src,dst)
+                if sha(dst) != inputs[name][f]: raise ValueError(f'copy changed: {dst}')
+        if sha(dest/'runner-PM33') != runners[arm]: raise ValueError('runner copy changed')
+    with (LAB/'manifest.json').open('x') as f: json.dump(manifest,f,indent=2);f.write('\n')
+    print('Prepared PM33; guest disks are private copies. No VM was started.')
+
+if __name__ == '__main__': main()

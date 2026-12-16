@@ -1,0 +1,40 @@
+import sys,json
+from pathlib import Path
+from statistics import median
+base=Path(__file__).resolve().parent
+def read(tag,order):
+    data=json.loads((base/f'geekbench-smp-pm{tag}-results.json').read_text())['runs']
+    assert len(data)==16
+    for mode in 'SP':
+        rows=sorted((r for r in data if r['point'][0]==mode),key=lambda r:r['point'])
+        assert [r['point'] for r in rows]==[f'{mode}{tag}{i:02d}' for i in range(8)]
+        assert ''.join(r['arm'] for r in rows)==order*2
+        for left,right in zip(rows[::2],rows[1::2]):
+            yield mode,sorted((left,right),key=lambda r:r['arm'])
+def compare(pairs,key):
+    x,y=([pair[i][key]*1000 for pair in pairs] for i in range(2))
+    a,b=median(x),median(y)
+    delta=(b/a-1)*100
+    strict=abs(delta)>=5 and (max(x)<min(y) or max(y)<min(x)) and abs(a-b)>max(max(x)-min(x),max(y)-min(y))
+    return a,b,delta,strict,(min(x),max(x),min(y),max(y)),[(v/u-1)*100 for u,v in zip(x,y)]
+def main():
+    rows=list(read(33,'XYYX'))+list(read(34,'YXXY'))
+    for name,subset in [('PM33',rows[:8]),('PM34',rows[8:]),('both',rows)]:
+        warm={}
+        for mode in 'SP':
+            pairs=[p for m,p in subset if m==mode]
+            for field in ['first_touch_s','warm_last_s','full_s']:
+                a,b,delta,strict,limits,changes=compare(pairs,field)
+                series=[compare(pairs[i:i+2],field) for i in range(0,len(pairs),2)]
+                ok=strict and all(r[3] and delta*r[2]>0 for r in series)
+                if name=='both':
+                    for half in (pairs[:4],pairs[4:]):
+                        t=compare(half,field)
+                        ok=ok and t[3] and delta*t[2]>0
+                if field=='warm_last_s':warm[mode]=(a,b)
+                print(name,mode,field,f'{a:.3f} {b:.3f} {delta:+.3f}% strict={ok}',
+                      'series',*[f'{r[2]:+.3f}%/{r[3]}' for r in series],
+                      'ranges',*[f'{v:.3f}' for v in limits],
+                      'pairs',*[f'{v:+.2f}%' for v in changes])
+        print(name,'S/P',*[f'{100*s/p:.3f}%' for s,p in zip(warm['S'],warm['P'])])
+if __name__=='__main__':main()

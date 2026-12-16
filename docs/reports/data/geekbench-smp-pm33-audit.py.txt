@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Revalidate PM33 artifacts and summarize first/warm/tail timings."""
+import hashlib, json, math, re, runpy, statistics
+from pathlib import Path
+
+LAB=Path(__file__).resolve().parent
+ROOT=Path('/Users/senya/projects/open_desktop')
+ARMS='XYYXXYYX'
+EXPECTED={'X':'a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9','Y':'7977b9cbe4995d7f93db6f1744f873d8ea2be7c204527dabb25865ebde9c6c54'}
+
+def sha(path):
+    h=hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda:f.read(1024*1024),b''): h.update(chunk)
+    return h.hexdigest()
+def require(ok,msg):
+    if not ok: raise ValueError(msg)
+
+def main():
+    require(Path.cwd().resolve()==ROOT,'run from project root')
+    manifest=json.loads((LAB/'manifest.json').read_bytes())
+    require(manifest['runners']==EXPECTED and sha(LAB.parent/'pm29-rmw/results.json')==manifest['pm29_results_sha256'],'PM29 provenance')
+    order=[json.loads(line) for line in (LAB/'order.jsonl').read_text().splitlines()]
+    expected=[]
+    for i,arm in enumerate(ARMS):
+        for mode in ('PS' if i in (0,2,5,7) else 'SP'):
+            record={'step':i,'arm':arm,'point':f'{mode}33{i:02d}'}
+            expected += [{'start':record},{'finish':record,'returncode':0}]
+    require(order==expected,'series order or exit failure')
+    require(manifest['runners']['X']!=manifest['runners']['Y'],'identical runners')
+    rows=[]; pids=set()
+    for arm in 'XY':
+        lab=LAB/arm; runner=lab/'runner-PM33'; scale=lab/'long-scale-PM33.py'
+        require(sha(runner)==manifest['runners'][arm] and sha(scale)==manifest['scale_sha256'],f'{arm}: input digest')
+        bench=runpy.run_path(str(scale))
+        for name,files in manifest['guests'].items():
+            for filename,expected_sha in files.items():
+                if filename!='working.raw': require(sha(lab/name/filename)==expected_sha,f'{arm}/{name}/{filename}')
+        for i,assigned in enumerate(ARMS):
+            if assigned!=arm: continue
+            for mode in 'SP':
+                point=f'{mode}33{i:02d}'; workers=1 if mode=='S' else 4
+                folder=lab/('scale-'+point); guest=lab/('longonepage' if workers==1 else 'longpages')
+                record=json.loads((folder/'data.json').read_bytes()); ident=record.get('pid_uid_nice')
+                require(record.get('point')==point and record.get('mode')==mode and record.get('vcpus_requested')==4 and record.get('workers_expected')==workers and record.get('parallel') is True and record.get('tso_explicit') is False,point+' configuration')
+                require(isinstance(ident,list) and len(ident)==3 and type(ident[0]) is int and ident[0]>0 and ident[1:]==[501,-5],point+' identity')
+                require(ident[0] not in pids,point+' duplicate PID');pids.add(ident[0])
+                require(record.get('validation')=='passed' and record.get('returncode')==0 and 'error' not in record,point+' status')
+                cmd=[runner,'boot-firmware','--image',ROOT/'work/debian-bench/firmware.bin','--disk',folder/'esp.raw','--disk',guest/'working.raw','--disk-write-cache',guest/'working.raw','--nvme-pci','--nvram-in',guest/'seed.nv','--nvram-out',folder/'nvram.out','--com1-out',folder/'com1.bin','--com1-live',folder/'com1-live.txt','--budget',20000000000,'--ram-mib',2048,'--cpu-loop','unified','--guest','windows','--msr-unknown','gp','--parallel','--vcpus',4]
+                require(record.get('cmd')==list(map(str,cmd)),point+' command')
+                paths={'runner':runner,'firmware':ROOT/'work/debian-bench/firmware.bin','kernel':ROOT/'work/debian-bench/out/vmlinuz','guest_init':guest/'init','guest_source':guest/'init.c','initrd':guest/'initrd.img','seed':guest/'seed.nv','esp':folder/'esp.raw'}
+                for key,path in paths.items():require(record['sha256'].get(key)==sha(path),point+' '+key)
+                require(record['sha256']['esp']==sha(guest/'esp.raw'),point+' ESP clone')
+                size=(guest/'working.raw').stat().st_size
+                require(record['sha256']['working_size_before']==record['sha256']['working_size_after']==size,point+' disk size')
+                raw=(folder/'com1.bin').read_bytes()
+                require(raw==(folder/'com1-live.txt').read_bytes(),point+' COM1 mismatch')
+                marks=record['markers'];report=bench['parse_report'](folder/'log')
+                require(bench['validate'](raw,marks,report,4,workers,True)==record['counters'],point+' report/markers')
+                times=[t for t,_ in marks]; wall=record['wall_seconds']
+                require(all(type(t) in (int,float) and math.isfinite(t) for t in times) and times==sorted(times) and 0<=times[0]<=times[-1]<=wall+.01,point+' clock')
+                warm=next(t for t,name in marks if name=='OD-SMP warm-start')
+                first=min(t for t,name in marks if re.fullmatch(r'OD-SMP worker=\d+ phase=D status=0',name))
+                last=max(t for t,name in marks if re.fullmatch(r'OD-SMP worker=\d+ phase=D status=0',name))
+                start=next(t for t,name in marks if name=='OD-SMP start')
+                filled=max(t for t,name in marks if re.fullmatch(r'OD-SMP worker=\d+ phase=F status=0',name))
+                passed=next(t for t,name in marks if name=='OD-SMP PASS')
+                require(start<=filled<=warm<first<=last<=passed,point+' phase times')
+                rows.append({'point':point,'arm':arm,'series':1 if i<4 else 2,'pid':ident[0], 'first_touch_s':filled-start,'full_s':passed-start,'warm_first_s':first-warm,'warm_last_s':last-warm,'tail_s':last-first,'wall_s':wall,'data_sha256':sha(folder/'data.json'),'com1_sha256':hashlib.sha256(raw).hexdigest(),'log_sha256':sha(folder/'log')})
+    require(len(rows)==16,'not 16 runs')
+    summaries=[]
+    for mode in 'SP':
+        for series in (1,2,'combined'):
+            selected=[r for r in rows if r['point'][0]==mode and (series=='combined' or r['series']==series)]
+            values={arm:[r['warm_last_s'] for r in selected if r['arm']==arm] for arm in 'XY'}
+            require(all(len(v)==(4 if series=='combined' else 2) for v in values.values()),'wrong arm count')
+            med={arm:statistics.median(v) for arm,v in values.items()}
+            full={arm:[r['full_s'] for r in selected if r['arm']==arm] for arm in 'XY'}
+            summaries.append({'mode':mode,'series':series,'warm_last_s':values,'median_s':med,'Y_vs_X_pct':(med['Y']/med['X']-1)*100,'full_s':full,'full_median_s':{arm:statistics.median(v) for arm,v in full.items()}})
+    result={'runs':rows,'summaries':summaries,'manifest_sha256':sha(LAB/'manifest.json'),'order_sha256':sha(LAB/'order.jsonl'),'caveat':'Host-observed COM1 timing; disk contents after guest execution are mutable; disk clone hashes were checked before the series.'}
+    with (LAB/'results.json').open('x') as f:json.dump(result,f,indent=2);f.write('\n')
+    print(json.dumps(summaries,indent=2))
+if __name__=='__main__': main()

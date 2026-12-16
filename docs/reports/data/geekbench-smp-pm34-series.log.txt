@@ -1,0 +1,233 @@
+Y P3400
+P3400 [77900, 501, -5]
+P3400 2.685984 OD-SMP boot
+P3400 2.701042 OD-SMP start
+P3400 2.701062 OD-SMP worker=1 phase=S status=0
+P3400 2.703223 OD-SMP worker=2 phase=S status=0
+P3400 2.707904 OD-SMP worker=0 phase=S status=0
+P3400 2.712341 OD-SMP worker=3 phase=S status=0
+P3400 3.28745 OD-SMP worker=1 phase=F status=0
+P3400 3.301054 OD-SMP worker=2 phase=F status=0
+P3400 3.317732 OD-SMP worker=0 phase=F status=0
+P3400 3.343811 OD-SMP worker=3 phase=F status=0
+P3400 3.343824 OD-SMP warm-start
+P3400 3.487161 OD-SMP worker=2 phase=D status=0
+P3400 3.490239 OD-SMP worker=1 phase=D status=0
+P3400 3.493288 OD-SMP worker=0 phase=D status=0
+P3400 3.493297 OD-SMP worker=3 phase=D status=0
+P3400 3.506615 OD-SMP PASS
+P3400 validated {'page_faults_delivered': 32798, 'exceptions_delivered': 32808, 'retired': 3719258545, 'online_cpus': 4}
+Y S3400
+S3400 [77951, 501, -5]
+S3400 2.098751 OD-SMP boot
+S3400 2.113726 OD-SMP start
+S3400 2.115842 OD-SMP worker=0 phase=S status=0
+S3400 2.223533 OD-SMP worker=0 phase=F status=0
+S3400 2.223559 OD-SMP warm-start
+S3400 2.297737 OD-SMP worker=0 phase=D status=0
+S3400 2.306604 OD-SMP PASS
+S3400 validated {'page_faults_delivered': 8208, 'exceptions_delivered': 8218, 'retired': 3490706965, 'online_cpus': 4}
+X S3401
+S3401 [77964, 501, -5]
+S3401 2.545512 OD-SMP boot
+S3401 2.559007 OD-SMP start
+S3401 2.559036 OD-SMP worker=0 phase=S status=0
+S3401 2.701949 OD-SMP worker=0 phase=F status=0
+S3401 2.701976 OD-SMP warm-start
+S3401 2.780277 OD-SMP worker=0 phase=D status=0
+S3401 2.786391 OD-SMP PASS
+S3401 validated {'page_faults_delivered': 8208, 'exceptions_delivered': 8218, 'retired': 3505987919, 'online_cpus': 4}
+X P3401
+P3401 [77996, 501, -5]
+P3401 2.098914 OD-SMP boot
+P3401 2.114674 OD-SMP start
+P3401 2.117753 OD-SMP worker=1 phase=S status=0
+P3401 2.120883 OD-SMP worker=2 phase=S status=0
+P3401 2.12092 OD-SMP worker=0 phase=S status=0
+P3401 2.125285 OD-SMP worker=3 phase=S status=0
+P3401 2.70172 OD-SMP worker=1 phase=F status=0
+P3401 2.718339 OD-SMP worker=0 phase=F status=0
+P3401 2.73406 OD-SMP worker=2 phase=F status=0
+P3401 2.756166 OD-SMP worker=3 phase=F status=0
+P3401 2.756188 OD-SMP warm-start
+P3401 2.992781 OD-SMP worker=1 phase=D status=0
+P3401 2.99282 OD-SMP worker=3 phase=D status=0
+P3401 3.003181 OD-SMP worker=2 phase=D status=0
+P3401 3.015313 OD-SMP worker=0 phase=D status=0
+P3401 3.024449 OD-SMP PASS
+P3401 validated {'page_faults_delivered': 32803, 'exceptions_delivered': 32813, 'retired': 3860309810, 'online_cpus': 4}
+X P3402
+P3402 [78036, 501, -5]
+P3402 2.139537 OD-SMP boot
+P3402 2.154829 OD-SMP start
+P3402 2.15486 OD-SMP worker=2 phase=S status=0
+P3402 2.15793 OD-SMP worker=0 phase=S status=0
+P3402 2.16015 OD-SMP worker=1 phase=S status=0
+P3402 2.16241 OD-SMP worker=3 phase=S status=0
+P3402 2.731419 OD-SMP worker=2 phase=F status=0
+P3402 2.739131 OD-SMP worker=0 phase=F status=0
+P3402 2.741905 OD-SMP worker=1 phase=F status=0
+P3402 2.782288 OD-SMP worker=3 phase=F status=0
+P3402 2.782301 OD-SMP warm-start
+P3402 3.011227 OD-SMP worker=3 phase=D status=0
+P3402 3.0234 OD-SMP worker=2 phase=D status=0
+P3402 3.041026 OD-SMP worker=1 phase=D status=0
+P3402 3.044082 OD-SMP worker=0 phase=D status=0
+P3402 3.052974 OD-SMP PASS
+P3402 validated {'page_faults_delivered': 32798, 'exceptions_delivered': 32808, 'retired': 3806053324, 'online_cpus': 4}
+X S3402
+S3402 [78112, 501, -5]
+S3402 2.130931 OD-SMP boot
+S3402 2.145638 OD-SMP start
+S3402 2.148684 OD-SMP worker=0 phase=S status=0
+S3402 2.286229 OD-SMP worker=0 phase=F status=0
+S3402 2.286256 OD-SMP warm-start
+S3402 2.363992 OD-SMP worker=0 phase=D status=0
+S3402 2.369667 OD-SMP PASS
+S3402 validated {'page_faults_delivered': 8207, 'exceptions_delivered': 8217, 'retired': 3734601643, 'online_cpus': 4}
+Y S3403
+S3403 [78150, 501, -5]
+S3403 2.116085 OD-SMP boot
+S3403 2.131389 OD-SMP start
+S3403 2.13142 OD-SMP worker=0 phase=S status=0
+S3403 2.273051 OD-SMP worker=0 phase=F status=0
+S3403 2.273077 OD-SMP warm-start
+S3403 2.345177 OD-SMP worker=0 phase=D status=0
+S3403 2.354286 OD-SMP PASS
+S3403 validated {'page_faults_delivered': 8207, 'exceptions_delivered': 8217, 'retired': 3637841794, 'online_cpus': 4}
+Y P3403
+P3403 [78230, 501, -5]
+P3403 2.087975 OD-SMP boot
+P3403 2.101445 OD-SMP start
+P3403 2.1038 OD-SMP worker=1 phase=S status=0
+P3403 2.103817 OD-SMP worker=0 phase=S status=0
+P3403 2.106285 OD-SMP worker=2 phase=S status=0
+P3403 2.106315 OD-SMP worker=3 phase=S status=0
+P3403 2.710104 OD-SMP worker=1 phase=F status=0
+P3403 2.718389 OD-SMP worker=3 phase=F status=0
+P3403 2.730253 OD-SMP worker=0 phase=F status=0
+P3403 2.762963 OD-SMP worker=2 phase=F status=0
+P3403 2.762982 OD-SMP warm-start
+P3403 2.905416 OD-SMP worker=2 phase=D status=0
+P3403 2.923687 OD-SMP worker=3 phase=D status=0
+P3403 2.923708 OD-SMP worker=1 phase=D status=0
+P3403 2.923714 OD-SMP worker=0 phase=D status=0
+P3403 2.940141 OD-SMP PASS
+P3403 validated {'page_faults_delivered': 32799, 'exceptions_delivered': 32809, 'retired': 3728659448, 'online_cpus': 4}
+Y S3404
+S3404 [78327, 501, -5]
+S3404 2.096892 OD-SMP boot
+S3404 2.108355 OD-SMP start
+S3404 2.108371 OD-SMP worker=0 phase=S status=0
+S3404 2.246852 OD-SMP worker=0 phase=F status=0
+S3404 2.246875 OD-SMP warm-start
+S3404 2.32445 OD-SMP worker=0 phase=D status=0
+S3404 2.330492 OD-SMP PASS
+S3404 validated {'page_faults_delivered': 8207, 'exceptions_delivered': 8217, 'retired': 3734997830, 'online_cpus': 4}
+Y P3404
+P3404 [78363, 501, -5]
+P3404 2.083326 OD-SMP boot
+P3404 2.097258 OD-SMP start
+P3404 2.100196 OD-SMP worker=3 phase=S status=0
+P3404 2.100211 OD-SMP worker=2 phase=S status=0
+P3404 2.100226 OD-SMP worker=0 phase=S status=0
+P3404 2.105065 OD-SMP worker=1 phase=S status=0
+P3404 2.684076 OD-SMP worker=3 phase=F status=0
+P3404 2.689942 OD-SMP worker=2 phase=F status=0
+P3404 2.692985 OD-SMP worker=0 phase=F status=0
+P3404 2.730172 OD-SMP worker=1 phase=F status=0
+P3404 2.730183 OD-SMP warm-start
+P3404 2.871965 OD-SMP worker=1 phase=D status=0
+P3404 2.885563 OD-SMP worker=2 phase=D status=0
+P3404 2.888643 OD-SMP worker=3 phase=D status=0
+P3404 2.88866 OD-SMP worker=0 phase=D status=0
+P3404 2.900518 OD-SMP PASS
+P3404 validated {'page_faults_delivered': 32799, 'exceptions_delivered': 32809, 'retired': 3846373421, 'online_cpus': 4}
+X P3405
+P3405 [78370, 501, -5]
+P3405 2.093073 OD-SMP boot
+P3405 2.112051 OD-SMP start
+P3405 2.112078 OD-SMP worker=3 phase=S status=0
+P3405 2.115138 OD-SMP worker=0 phase=S status=0
+P3405 2.11722 OD-SMP worker=1 phase=S status=0
+P3405 2.119653 OD-SMP worker=2 phase=S status=0
+P3405 2.706806 OD-SMP worker=3 phase=F status=0
+P3405 2.716101 OD-SMP worker=2 phase=F status=0
+P3405 2.719861 OD-SMP worker=0 phase=F status=0
+P3405 2.755474 OD-SMP worker=1 phase=F status=0
+P3405 2.755489 OD-SMP warm-start
+P3405 3.00586 OD-SMP worker=1 phase=D status=0
+P3405 3.008959 OD-SMP worker=3 phase=D status=0
+P3405 3.008969 OD-SMP worker=2 phase=D status=0
+P3405 3.014828 OD-SMP worker=0 phase=D status=0
+P3405 3.023993 OD-SMP PASS
+P3405 validated {'page_faults_delivered': 32799, 'exceptions_delivered': 32809, 'retired': 3771949142, 'online_cpus': 4}
+X S3405
+S3405 [78408, 501, -5]
+S3405 2.123243 OD-SMP boot
+S3405 2.13121 OD-SMP start
+S3405 2.134276 OD-SMP worker=0 phase=S status=0
+S3405 2.265507 OD-SMP worker=0 phase=F status=0
+S3405 2.265535 OD-SMP warm-start
+S3405 2.341632 OD-SMP worker=0 phase=D status=0
+S3405 2.348837 OD-SMP PASS
+S3405 validated {'page_faults_delivered': 8207, 'exceptions_delivered': 8217, 'retired': 3735976217, 'online_cpus': 4}
+X S3406
+S3406 [78415, 501, -5]
+S3406 2.089662 OD-SMP boot
+S3406 2.103211 OD-SMP start
+S3406 2.106282 OD-SMP worker=0 phase=S status=0
+S3406 2.261959 OD-SMP worker=0 phase=F status=0
+S3406 2.261982 OD-SMP warm-start
+S3406 2.338981 OD-SMP worker=0 phase=D status=0
+S3406 2.348089 OD-SMP PASS
+S3406 validated {'page_faults_delivered': 8208, 'exceptions_delivered': 8218, 'retired': 3580625418, 'online_cpus': 4}
+X P3406
+P3406 [78450, 501, -5]
+P3406 2.102744 OD-SMP boot
+P3406 2.117323 OD-SMP start
+P3406 2.117352 OD-SMP worker=2 phase=S status=0
+P3406 2.119708 OD-SMP worker=0 phase=S status=0
+P3406 2.1219 OD-SMP worker=3 phase=S status=0
+P3406 2.124969 OD-SMP worker=1 phase=S status=0
+P3406 2.690783 OD-SMP worker=2 phase=F status=0
+P3406 2.707404 OD-SMP worker=3 phase=F status=0
+P3406 2.738915 OD-SMP worker=0 phase=F status=0
+P3406 2.741767 OD-SMP worker=1 phase=F status=0
+P3406 2.741779 OD-SMP warm-start
+P3406 2.993981 OD-SMP worker=2 phase=D status=0
+P3406 3.01001 OD-SMP worker=1 phase=D status=0
+P3406 3.01003 OD-SMP worker=0 phase=D status=0
+P3406 3.012132 OD-SMP worker=3 phase=D status=0
+P3406 3.0239 OD-SMP PASS
+P3406 validated {'page_faults_delivered': 32799, 'exceptions_delivered': 32809, 'retired': 3921284417, 'online_cpus': 4}
+Y P3407
+P3407 [78460, 501, -5]
+P3407 2.09625 OD-SMP boot
+P3407 2.118326 OD-SMP start
+P3407 2.118349 OD-SMP worker=1 phase=S status=0
+P3407 2.120761 OD-SMP worker=3 phase=S status=0
+P3407 2.123138 OD-SMP worker=2 phase=S status=0
+P3407 2.126135 OD-SMP worker=0 phase=S status=0
+P3407 2.723948 OD-SMP worker=3 phase=F status=0
+P3407 2.72609 OD-SMP worker=2 phase=F status=0
+P3407 2.736474 OD-SMP worker=1 phase=F status=0
+P3407 2.767042 OD-SMP worker=0 phase=F status=0
+P3407 2.767056 OD-SMP warm-start
+P3407 2.914419 OD-SMP worker=1 phase=D status=0
+P3407 2.919748 OD-SMP worker=0 phase=D status=0
+P3407 2.919758 OD-SMP worker=2 phase=D status=0
+P3407 2.948283 OD-SMP worker=3 phase=D status=0
+P3407 2.957369 OD-SMP PASS
+P3407 validated {'page_faults_delivered': 32799, 'exceptions_delivered': 32809, 'retired': 3958116516, 'online_cpus': 4}
+Y S3407
+S3407 [78495, 501, -5]
+S3407 2.099317 OD-SMP boot
+S3407 2.114558 OD-SMP start
+S3407 2.114581 OD-SMP worker=0 phase=S status=0
+S3407 2.245535 OD-SMP worker=0 phase=F status=0
+S3407 2.245568 OD-SMP warm-start
+S3407 2.321772 OD-SMP worker=0 phase=D status=0
+S3407 2.330873 OD-SMP PASS
+S3407 validated {'page_faults_delivered': 8208, 'exceptions_delivered': 8218, 'retired': 3664724674, 'online_cpus': 4}
+PM34 complete; run audit.py

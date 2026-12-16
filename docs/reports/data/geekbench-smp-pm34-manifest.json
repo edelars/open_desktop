@@ -1,0 +1,27 @@
+{
+  "runners": {
+    "X": "a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9",
+    "Y": "7977b9cbe4995d7f93db6f1744f873d8ea2be7c204527dabb25865ebde9c6c54"
+  },
+  "pm29_results_sha256": "74d41075ebcd5943730c5eeb96811311e6fab13a4bb01858f164e8b027e85471",
+  "guests": {
+    "longonepage": {
+      "init.c": "58f023ec547ec48b0c94d28998ff5784b888f4c20bd1e12d4ecc1599805bd667",
+      "init": "10eb6a5059898508262de702bb6d414dd76ea2e02d3c82f55c369773f14c2753",
+      "initrd.img": "4c6fec1c9c6e8961c1d6d2cbf71d9dcc4a3bd9b42a6114ab808e523c15746a0e",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "esp.raw": "3bb491c53511bc5c037297a07fc9bfb1a67b644e418c60b1fa7f482067f1e820",
+      "working.raw": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d"
+    },
+    "longpages": {
+      "init.c": "0fd172cc3f62cd8ec7a4e62abb87366601ae59ca437d8eb3511928ba0286b509",
+      "init": "a323919f2c96030a7c7bfb41e0501cf7de9c9c16342ae8a3521170b8fab29bb7",
+      "initrd.img": "1081e015491f62fb01ba658b1f1f352bb7cb87d4df9312cd9f469fb168316f11",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "esp.raw": "d0f059051c01e15e80deab4f54533398838d20c5d0d5a4bdbd2bc2cce122a2d6",
+      "working.raw": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d"
+    }
+  },
+  "scale_template_sha256": "da09dbef175511a39aed4109fa1a6dd9b4bf8910eff7a0976bcacbdd0f6ce056",
+  "scale_sha256": "8cbe4f5ae0b86d77398917f575f424d95b765f3bf69907b7d17581763601504c"
+}

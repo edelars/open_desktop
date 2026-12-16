@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Run exactly two XYYX series per S/P with each VM at UID 501, nice -5."""
+import hashlib, json, os, subprocess, sys
+from pathlib import Path
+
+LAB=Path(__file__).resolve().parent
+ROOT=Path('/Users/senya/projects/open_desktop')
+ARMS='XYYXXYYX'
+EXPECTED={'X':'a82e2f2affcb4a1c690da27fea31c517700395a7e9c4201fcf8cedc47dadfff9','Y':'7977b9cbe4995d7f93db6f1744f873d8ea2be7c204527dabb25865ebde9c6c54'}
+
+def sha(p):
+    h=hashlib.sha256()
+    with p.open('rb') as f:
+        for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
+    return h.hexdigest()
+
+def main():
+    if Path.cwd().resolve()!=ROOT or os.getuid()!=501 or os.geteuid()!=501 or os.getpriority(os.PRIO_PROCESS,0)!=-5:
+        raise SystemExit('run from project root as UID/EUID 501 with nice -5')
+    manifest=json.loads((LAB/'manifest.json').read_bytes())
+    if manifest['runners'] != EXPECTED or sha(LAB.parent/'pm29-rmw/results.json') != manifest['pm29_results_sha256']:
+        raise SystemExit('PM29 evidence changed')
+    for arm in 'XY':
+        if sha(LAB.parent/'pm29-rmw'/('runner-A' if arm=='X' else 'runner-B')) != EXPECTED[arm]:
+            raise SystemExit('PM29 runner changed')
+        if sha(LAB/arm/'runner-PM33')!=manifest['runners'][arm] or sha(LAB/arm/'long-scale-PM33.py')!=manifest['scale_sha256']:
+            raise SystemExit('runner/scale digest mismatch')
+        for guest, files in manifest['guests'].items():
+            for name, expected in files.items():
+                if sha(LAB/arm/guest/name)!=expected: raise SystemExit(f'input changed: {arm}/{guest}/{name}')
+    with (LAB/'order.jsonl').open('x',buffering=1) as log:
+        for i,arm in enumerate(ARMS):
+            for mode in ('PS' if i in (0,2,5,7) else 'SP'):
+                point=f'{mode}33{i:02d}'
+                script=LAB/arm/'long-scale-PM33.py'
+                if (LAB/arm/('scale-'+point)).exists(): raise FileExistsError(point)
+                record={'step':i,'arm':arm,'point':point}
+                log.write(json.dumps({'start':record})+'\n')
+                print(f'{arm} {point}',flush=True)
+                p=subprocess.run([sys.executable,str(script),point],cwd=ROOT)
+                log.write(json.dumps({'finish':record,'returncode':p.returncode})+'\n')
+                if p.returncode: raise SystemExit(f'{point} failed: {p.returncode}')
+    print('PM33 complete; run audit.py')
+if __name__=='__main__':main()

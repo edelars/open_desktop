@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Generate PM34 scripts from the executed PM33 scripts; no VM is started."""
+import ast, hashlib, json
+from pathlib import Path
+
+SRC = Path('/private/tmp/od-iret-1214/pm33-short')
+DST = Path(__file__).resolve().parent
+EXPECTED = {
+    'prepare.py': 'dd1ede3caf9c6359c8eefd0c796e4a1af5b101306afb22d2b576afb2e106683f',
+    'series.py': 'd6d7a1c82fe03d507336f5cc6f9bfce21859af6c2b8333004b4f938d96a78a6c',
+    'audit.py': '1e64347f1af390ecd44c3e62a801b450b16a1e8578ba479c4ddc2ddf57a39f97',
+}
+
+
+def main():
+    rows=json.loads((SRC/'results.json').read_text())['runs']
+    if len(rows)!=16 or len({r['point'] for r in rows})!=16:
+        raise ValueError('PM33 audit does not contain 16 unique points')
+    output={}
+    for name, expected in EXPECTED.items():
+        path=SRC/name
+        data=path.read_bytes()
+        if hashlib.sha256(data).hexdigest()!=expected:
+            raise ValueError(f'PM33 script changed: {name}')
+        text=data.decode('utf-8')
+        changed=text.replace('PM33','PM34')
+        if name in ('series.py','audit.py'):
+            if changed.count('XYYXXYYX') != 1 or changed.count("{mode}33{i:02d}") != (1 if name=='series.py' else 2):
+                raise ValueError(f'unexpected order/point template: {name}')
+            changed=changed.replace('XYYXXYYX','YXXYYXXY').replace('{mode}33{i:02d}','{mode}34{i:02d}')
+            changed=changed.replace('two XYYX series','two YXXY series')
+        ast.parse(changed,filename=name)
+        if (DST/name).exists(): raise FileExistsError(DST/name)
+        output[name]=changed
+    for name,text in output.items():
+        with (DST/name).open('x') as f: f.write(text)
+    print('Generated PM34 scripts from the audited PM33 versions; no VM was started.')
+
+if __name__=='__main__': main()

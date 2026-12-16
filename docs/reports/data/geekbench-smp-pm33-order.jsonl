@@ -1,0 +1,32 @@
+{"start": {"step": 0, "arm": "X", "point": "P3300"}}
+{"finish": {"step": 0, "arm": "X", "point": "P3300"}, "returncode": 0}
+{"start": {"step": 0, "arm": "X", "point": "S3300"}}
+{"finish": {"step": 0, "arm": "X", "point": "S3300"}, "returncode": 0}
+{"start": {"step": 1, "arm": "Y", "point": "S3301"}}
+{"finish": {"step": 1, "arm": "Y", "point": "S3301"}, "returncode": 0}
+{"start": {"step": 1, "arm": "Y", "point": "P3301"}}
+{"finish": {"step": 1, "arm": "Y", "point": "P3301"}, "returncode": 0}
+{"start": {"step": 2, "arm": "Y", "point": "P3302"}}
+{"finish": {"step": 2, "arm": "Y", "point": "P3302"}, "returncode": 0}
+{"start": {"step": 2, "arm": "Y", "point": "S3302"}}
+{"finish": {"step": 2, "arm": "Y", "point": "S3302"}, "returncode": 0}
+{"start": {"step": 3, "arm": "X", "point": "S3303"}}
+{"finish": {"step": 3, "arm": "X", "point": "S3303"}, "returncode": 0}
+{"start": {"step": 3, "arm": "X", "point": "P3303"}}
+{"finish": {"step": 3, "arm": "X", "point": "P3303"}, "returncode": 0}
+{"start": {"step": 4, "arm": "X", "point": "S3304"}}
+{"finish": {"step": 4, "arm": "X", "point": "S3304"}, "returncode": 0}
+{"start": {"step": 4, "arm": "X", "point": "P3304"}}
+{"finish": {"step": 4, "arm": "X", "point": "P3304"}, "returncode": 0}
+{"start": {"step": 5, "arm": "Y", "point": "P3305"}}
+{"finish": {"step": 5, "arm": "Y", "point": "P3305"}, "returncode": 0}
+{"start": {"step": 5, "arm": "Y", "point": "S3305"}}
+{"finish": {"step": 5, "arm": "Y", "point": "S3305"}, "returncode": 0}
+{"start": {"step": 6, "arm": "Y", "point": "S3306"}}
+{"finish": {"step": 6, "arm": "Y", "point": "S3306"}, "returncode": 0}
+{"start": {"step": 6, "arm": "Y", "point": "P3306"}}
+{"finish": {"step": 6, "arm": "Y", "point": "P3306"}, "returncode": 0}
+{"start": {"step": 7, "arm": "X", "point": "P3307"}}
+{"finish": {"step": 7, "arm": "X", "point": "P3307"}, "returncode": 0}
+{"start": {"step": 7, "arm": "X", "point": "S3307"}}
+{"finish": {"step": 7, "arm": "X", "point": "S3307"}, "returncode": 0}
