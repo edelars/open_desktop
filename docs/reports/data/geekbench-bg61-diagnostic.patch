@@ -1,0 +1,263 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5642,6 +5642,11 @@
+         .fold(0u16, |mask, (i, d)| if *d { mask | (1 << i) } else { mask })
+ }
+
++#[cfg(test)]
++std::thread_local! {
++    pub(super) static BG61_REUSE_GATE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
++}
++
+ struct Ctx<'e> {
+     asm: Asm,
+     engine: &'e TurboEngine,
+@@ -8042,6 +8047,8 @@
+                 | SseForm::Punpckldq { .. }
+                 | SseForm::Punpcklqdq { .. }
+         ) && self.home_valid.iter().any(|&valid| valid);
++        #[cfg(test)]
++        let can_reuse_gate = can_reuse_gate && BG61_REUSE_GATE.with(|enabled| enabled.get());
+         if !can_reuse_gate {
+             self.xmm_gate();
+         }
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -23151,16 +23151,19 @@
+
+ #[test]
+ #[ignore = "synthetic performance screening; run under nice -5"]
++#[cfg(target_os = "macos")]
+ fn bg58_sse2_memory_microbench() {
+     bg58_sse2_microbench(true);
+ }
+
+ #[test]
+ #[ignore = "synthetic performance screening; run under nice -5"]
++#[cfg(target_os = "macos")]
+ fn bg58_sse2_register_microbench() {
+     bg58_sse2_microbench(false);
+ }
+
++#[cfg(target_os = "macos")]
+ fn bg58_sse2_microbench(memory: bool) {
+     use std::time::Instant;
+     let order = match std::env::var("OD_BG58_ORDER").as_deref() {
+@@ -23208,60 +23211,163 @@
+         fp.sse.xmm[3] = [0; 16];
+         m
+     };
+-    let mut reference = setup(2);
+-    let left = run_reference(&mut reference, 28);
+-    let mut short = setup(2);
+-    let mut short_engine = Engine::fresh(&short, order);
+-    let right = run_turbo(&mut short, short_engine.get(), 28);
+-    assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+-    assert_eq!(
+-        difference(&reference, &short, &view(&left), &view(&right)),
+-        None
++    // Validate each compiler configuration on the same short program before timing.
++    for reuse in [false, true] {
++        super::jit::BG61_REUSE_GATE.with(|enabled| enabled.set(reuse));
++        let mut reference = setup(2);
++        let left = run_reference(&mut reference, 28);
++        let mut short = setup(2);
++        let mut short_engine = Engine::fresh(&short, order);
++        let right = run_turbo(&mut short, short_engine.get(), 28);
++        assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++        assert_eq!(
++            difference(&reference, &short, &view(&left), &view(&right)),
++            None
++        );
++    }
++    let first = match std::env::var("OD_BG61_FIRST").as_deref() {
++        Ok("A") => 0,
++        Ok("B") => 1,
++        _ => panic!("OD_BG61_FIRST must be A or B"),
++    };
++    let mut machines = [setup(iters), setup(iters)];
++    let initial_states = [machines[0].state.clone(), machines[1].state.clone()];
++    let initial_fps = [machines[0].fp.clone(), machines[1].fp.clone()];
++    let initial_defined = [machines[0].defined, machines[1].defined];
++    assert_eq!(initial_states[0], initial_states[1]);
++    assert_eq!(initial_fps[0], initial_fps[1]);
++    assert_eq!(initial_defined[0], initial_defined[1]);
++    let mut engines = [
++        Engine::fresh(&machines[0], order),
++        Engine::fresh(&machines[1], order),
++    ];
++    let arena = [
++        engines[0].get().arena_base_for_test(),
++        engines[1].get().arena_base_for_test(),
++    ];
++    assert!(arena[0] != 0 && arena[1] != 0 && arena[0] != arena[1]);
++    let sequence = if first == 0 {
++        [0, 1, 1, 0, 1, 0, 0, 1]
++    } else {
++        [1, 0, 0, 1, 0, 1, 1, 0]
++    };
++    let mut phases = Vec::new();
++    let mut words = [Vec::new(), Vec::new()];
++    let mut cold_state = None;
++    let mut cold_fp = None;
++    let mut cold_defined = None;
++    for (phase, arm) in [first, 1 - first].into_iter().chain(sequence).enumerate() {
++        let warm = phase >= 2;
++        let machine = &mut machines[arm];
++        let engine = engines[arm].get();
++        machine.state = initial_states[arm].clone();
++        machine.fp = initial_fps[arm].clone();
++        machine.defined = initial_defined[arm];
++        engine.stats = super::TurboStats::default();
++        super::jit::BG61_REUSE_GATE.with(|enabled| enabled.set(arm == 1));
++        assert_eq!(engine.arena_base_for_test(), arena[arm]);
++        if warm {
++            assert_eq!(engine.generated_words_for_test(), words[arm]);
++        }
++        let before_cpu = bg61_thread_cpu_ns();
++        let started = Instant::now();
++        let report = run_turbo(machine, engine, iters * 9 + 10);
++        let wall_ns = started.elapsed().as_nanos();
++        let cpu_ns = bg61_thread_cpu_ns()
++            .checked_sub(before_cpu)
++            .expect("thread CPU reversed");
++        assert!(wall_ns > 0 && cpu_ns > 0);
++        assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++        assert_eq!(report.instructions_executed, iters * 9 + 1);
++        assert_eq!(engine.stats.retired, iters * 9);
++        assert_eq!(engine.stats.general_steps, 1);
++        assert_eq!(engine.arena_base_for_test(), arena[arm]);
++        let current_words = engine.generated_words_for_test();
++        if warm {
++            assert_eq!(engine.stats.compiled_blocks, 0);
++            assert_eq!(current_words, words[arm]);
++        } else {
++            assert!(engine.stats.compiled_blocks > 0);
++            assert!(!current_words.is_empty());
++            words[arm] = current_words;
++        }
++        let fp = machine.fp.as_ref().unwrap();
++        assert_eq!(fp.sse.mxcsr, 0x1f80);
++        assert_eq!(
++            fp.sse.xmm[3],
++            (iters as u32 * 8).to_le_bytes().repeat(4).as_slice()
++        );
++        if phase == 0 {
++            cold_state = Some(machine.state.clone());
++            cold_fp = Some(machine.fp.clone());
++            cold_defined = Some(machine.defined);
++        } else {
++            assert_eq!(Some(&machine.state), cold_state.as_ref());
++            assert_eq!(Some(&machine.fp), cold_fp.as_ref());
++            assert_eq!(Some(machine.defined), cold_defined);
++        }
++        let fingerprint = words[arm].iter().fold(0xcbf29ce484222325u64, |h, w| {
++            w.to_le_bytes()
++                .into_iter()
++                .fold(h, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3))
++        });
++        let gate_word = od_jit::arm64::a64::ldr_imm(8, 16, 21, super::CTX_XMM);
++        let gates = words[arm]
++            .windows(2)
++            .filter(|pair| pair[0] == gate_word && pair[1] & 0xff00_001f == 0xb400_0010)
++            .count();
++        phases.push((
++            phase,
++            arm,
++            warm,
++            wall_ns,
++            cpu_ns,
++            engine.stats.compiled_blocks,
++            engine.stats.retired,
++            engine.stats.general_steps,
++            words[arm].len(),
++            gates,
++            fingerprint,
++        ));
++    }
++    assert_ne!(words[0], words[1], "A and B must compile different code");
++    let gate_word = od_jit::arm64::a64::ldr_imm(8, 16, 21, super::CTX_XMM);
++    let gate_count = |w: &[u32]| {
++        w.windows(2)
++            .filter(|pair| pair[0] == gate_word && pair[1] & 0xff00_001f == 0xb400_0010)
++            .count()
++    };
++    assert!(
++        gate_count(&words[0]) > gate_count(&words[1]),
++        "missing gate reduction"
+     );
++    // Only print after every measured interval has finished.
++    println!();
++    for (phase, arm, warm, wall, cpu, compiled, retired, general, count, gates, fingerprint) in
++        phases
++    {
++        println!(
++            "BG61_PHASE index={phase} arm={} phase={} mode={} order={} wall_ns={wall} cpu_ns={cpu} compiled={compiled} retired={retired} general={general} mxcsr=0x1f80 result={} words={count} gates={gates} fingerprint={fingerprint:016x}",
++            if arm == 0 { "A" } else { "B" },
++            if warm { "warm" } else { "cold" },
++            if memory { "memory" } else { "register" },
++            if order == super::MemoryOrder::Tso {
++                "tso"
++            } else {
++                "relaxed"
++            },
++            iters * 8
++        );
++    }
++}
+
+-    let mut machine = setup(iters);
+-    let initial_state = machine.state.clone();
+-    let initial_fp = machine.fp.clone();
+-    let initial_defined = machine.defined;
+-    let mut engine = Engine::fresh(&machine, order);
+-    let t = Instant::now();
+-    let cold = run_turbo(&mut machine, engine.get(), iters * 9 + 10);
+-    let cold_ns = t.elapsed().as_nanos();
+-    let cold_stats = engine.get().stats.clone();
+-    let cold_state = machine.state.clone();
+-    let cold_fp = machine.fp.clone();
+-    machine.state = initial_state;
+-    machine.fp = initial_fp;
+-    machine.defined = initial_defined;
+-    engine.get().stats = super::TurboStats::default();
+-    let t = Instant::now();
+-    let warm = run_turbo(&mut machine, engine.get(), iters * 9 + 10);
+-    let warm_ns = t.elapsed().as_nanos();
+-    let warm_stats = engine.get().stats.clone();
+-    assert_eq!(cold.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+-    assert_eq!(warm.exit, cold.exit);
+-    assert_eq!(cold.instructions_executed, iters * 9 + 1);
+-    assert_eq!(warm.instructions_executed, cold.instructions_executed);
+-    assert_eq!(cold_stats.retired, iters * 9);
+-    assert_eq!(warm_stats.retired, cold_stats.retired);
+-    assert!(cold_stats.compiled_blocks > 0);
+-    assert_eq!(warm_stats.compiled_blocks, 0);
+-    assert_eq!(machine.state, cold_state);
+-    assert_eq!(machine.fp, cold_fp);
+-    let fp = machine.fp.as_ref().unwrap();
+-    assert_eq!(fp.sse.mxcsr, 0x1f80);
+-    assert_eq!(
+-        fp.sse.xmm[3],
+-        (iters as u32 * 8).to_le_bytes().repeat(4).as_slice()
+-    );
+-    println!(
+-        "cold_ns={cold_ns} warm_ns={warm_ns} instructions_executed={} iterations={iters} compiled_cold={} compiled_warm={} general_cold={} general_warm={} mxcsr={:#x} result={}",
+-        cold.instructions_executed,
+-        cold_stats.compiled_blocks,
+-        warm_stats.compiled_blocks,
+-        cold_stats.general_steps,
+-        warm_stats.general_steps,
+-        fp.sse.mxcsr,
+-        iters * 8
+-    );
++#[cfg(target_os = "macos")]
++fn bg61_thread_cpu_ns() -> u64 {
++    unsafe extern "C" {
++        fn clock_gettime_nsec_np(clock_id: i32) -> u64;
++    }
++    // SAFETY: CLOCK_THREAD_CPUTIME_ID (16) names the calling thread's CPU clock.
++    let value = unsafe { clock_gettime_nsec_np(16) };
++    assert_ne!(value, 0, "thread CPU clock failed");
++    value
+ }

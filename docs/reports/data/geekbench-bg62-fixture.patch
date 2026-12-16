@@ -1,0 +1,186 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -23265,3 +23265,183 @@
+         iters * 8
+     );
+ }
++
++/// Four independent integer streams; screening only, not a guest-workload model.
++#[test]
++#[ignore = "synthetic performance screening; run under nice -5"]
++fn bg62_sse2_four_stream_microbench() {
++    use std::time::Instant;
++    let order = match std::env::var("OD_BG58_ORDER").as_deref() {
++        Ok("relaxed") => super::MemoryOrder::Relaxed,
++        Ok("tso") => super::MemoryOrder::Tso,
++        _ => panic!("OD_BG58_ORDER must be relaxed or tso"),
++    };
++    let iterations = 16_000_000u64;
++    let inputs: [[u8; 4]; 4] = [
++        [0x10, 0x23, 0x80, 0xfb],
++        [0x35, 0x71, 0xc2, 0x0a],
++        [0x4d, 0x92, 0xe1, 0x6f],
++        [0x7e, 0x81, 0x02, 0xd3],
++    ];
++    let factors = [3u16, 5, 7, 9];
++    let mut asm = Asm::new(CODE);
++    let start = asm.bytes.len();
++    for reg in 0..4u8 {
++        let same = 0xc0 | (reg << 3) | reg;
++        for op in [
++            vec![0x66, 0x0f, 0x6e, 0x43 | (reg << 3), reg * 4], // movd xmmN,[rbx+disp8]
++            vec![0x66, 0x0f, 0x60, same],                       // punpcklbw xmmN,xmmN
++            vec![0x66, 0x0f, 0x71, 0xe0 | reg, 3],              // psraw xmmN,3
++            vec![0x66, 0x41, 0x0f, 0xd5, same],                 // pmullw xmmN,xmm(8+N)
++            vec![0x66, 0x0f, 0x61, same],                       // punpcklwd xmmN,xmmN
++            vec![0x66, 0x0f, 0x72, 0xe0 | reg, 4],              // psrad xmmN,4
++            vec![0x66, 0x0f, 0xfe, 0xe0 | (reg << 3) | reg],    // paddd xmm(4+N),xmmN
++        ] {
++            let decoded = decode_all(CODE, &op).unwrap();
++            assert_eq!(decoded.len(), 1, "{op:02x?}");
++            assert!(
++                super::jit::admitted(&decoded[0], super::CodeMode::User),
++                "{op:02x?}"
++            );
++            asm.raw(&op);
++        }
++    }
++    asm.raw(&[0x49, 0xff, 0xc1, 0x49, 0x39, 0xf9]); // inc r9; cmp r9,rdi
++    let disp = start as i32 - (asm.bytes.len() as i32 + 6);
++    asm.raw(&[0x0f, 0x85]);
++    asm.raw(&disp.to_le_bytes());
++    asm.hlt();
++    let code = asm.bytes;
++    let setup = |n| {
++        let mut machine = Machine::new(0xb62);
++        machine.code(CODE, &code);
++        machine.sse(29);
++        machine.state.gpr[RBX as usize] = DATA;
++        machine.state.gpr[R9 as usize] = 0;
++        machine.state.gpr[RDI as usize] = n;
++        for group in 0..4 {
++            put(&machine.bus, DATA + group as u64 * 4, &inputs[group]);
++            let fp = machine.fp.as_mut().unwrap();
++            fp.sse.mxcsr = 0x1f80;
++            fp.sse.xmm[4 + group] = [0; 16];
++            fp.sse.xmm[8 + group] = factors[group].to_le_bytes().repeat(8).try_into().unwrap();
++        }
++        machine
++    };
++    let mut reference = setup(2);
++    let left = run_reference(&mut reference, 70);
++    let mut short = setup(2);
++    let mut short_engine = Engine::fresh(&short, order);
++    let right = run_turbo(&mut short, short_engine.get(), 70);
++    assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++    assert_eq!(
++        difference(&reference, &short, &view(&left), &view(&right)),
++        None
++    );
++    let expected: [[u32; 4]; 4] = std::array::from_fn(|group| {
++        std::array::from_fn(|lane| {
++            let b = inputs[group][lane];
++            let shifted = i16::from_le_bytes([b, b]) >> 3;
++            let product = (shifted as u16).wrapping_mul(factors[group]);
++            let paired = u32::from(product) | (u32::from(product) << 16);
++            ((paired as i32 >> 4) as u32).wrapping_mul(iterations as u32)
++        })
++    });
++    let mut machine = setup(iterations);
++    let initial_state = machine.state.clone();
++    let initial_fp = machine.fp.clone();
++    let initial_defined = machine.defined;
++    let mut engine = Engine::fresh(&machine, order);
++    let arena = engine.get().arena_base_for_test();
++    assert_ne!(arena, 0);
++    let mut code_words = Vec::new();
++    let mut final_state = None;
++    let mut final_fp = None;
++    let mut final_defined = None;
++    let mut phases = Vec::new();
++    for phase in 0..5 {
++        machine.state = initial_state.clone();
++        machine.fp = initial_fp.clone();
++        machine.defined = initial_defined;
++        engine.get().stats = super::TurboStats::default();
++        assert_eq!(engine.get().arena_base_for_test(), arena);
++        if phase > 0 {
++            assert_eq!(engine.get().generated_words_for_test(), code_words);
++        }
++        let start = Instant::now();
++        let report = run_turbo(&mut machine, engine.get(), iterations * 31 + 10);
++        let wall_ns = start.elapsed().as_nanos();
++        let stats = engine.get().stats.clone();
++        assert!(wall_ns > 0);
++        assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++        assert_eq!(report.instructions_executed, iterations * 31 + 1);
++        assert_eq!(stats.retired, iterations * 31);
++        assert_eq!(stats.general_steps, 1);
++        assert_eq!(engine.get().arena_base_for_test(), arena);
++        let words = engine.get().generated_words_for_test();
++        if phase == 0 {
++            assert!(stats.compiled_blocks > 0 && !words.is_empty());
++            code_words = words;
++            final_state = Some(machine.state.clone());
++            final_fp = Some(machine.fp.clone());
++            final_defined = Some(machine.defined);
++        } else {
++            assert_eq!(stats.compiled_blocks, 0);
++            assert_eq!(words, code_words);
++            assert_eq!(Some(&machine.state), final_state.as_ref());
++            assert_eq!(Some(&machine.fp), final_fp.as_ref());
++            assert_eq!(Some(machine.defined), final_defined);
++        }
++        let fp = machine.fp.as_ref().unwrap();
++        assert_eq!(fp.sse.mxcsr, 0x1f80);
++        for group in 0..4 {
++            for lane in 0..4 {
++                let bytes: [u8; 4] = fp.sse.xmm[4 + group][4 * lane..4 * lane + 4]
++                    .try_into()
++                    .unwrap();
++                assert_eq!(
++                    u32::from_le_bytes(bytes),
++                    expected[group][lane],
++                    "group={group} lane={lane}"
++                );
++            }
++        }
++        phases.push((
++            phase,
++            wall_ns,
++            stats.compiled_blocks,
++            stats.retired,
++            stats.general_steps,
++        ));
++    }
++    let gate = od_jit::arm64::a64::ldr_imm(8, 16, 21, super::CTX_XMM);
++    let gates = code_words
++        .windows(2)
++        .filter(|pair| pair[0] == gate && pair[1] & 0xff00_001f == 0xb400_0010)
++        .count();
++    let fingerprint = code_words.iter().fold(0xcbf29ce484222325u64, |h, word| {
++        word.to_le_bytes().into_iter().fold(h, |h, byte| {
++            (h ^ u64::from(byte)).wrapping_mul(0x100000001b3)
++        })
++    });
++    let result = expected
++        .iter()
++        .flat_map(|group| group.iter())
++        .map(|v| format!("{v:08x}"))
++        .collect::<Vec<_>>()
++        .join(",");
++    println!();
++    for (index, wall_ns, compiled, retired, general) in phases {
++        println!(
++            "BG62_PHASE index={index} phase={} mode=four_stream order={} wall_ns={wall_ns} iterations={iterations} instructions={} compiled={compiled} retired={retired} general={general} mxcsr=0x1f80 result={result} words={} gates={gates} fingerprint={fingerprint:016x}",
++            if index == 0 { "cold" } else { "warm" },
++            if order == super::MemoryOrder::Tso {
++                "tso"
++            } else {
++                "relaxed"
++            },
++            iterations * 31 + 1,
++            code_words.len()
++        );
++    }
++}

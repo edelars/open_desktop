@@ -1,0 +1,120 @@
+"""Paired JIT engines on one thread. Run from the workspace root."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+
+lab = Path(__file__).resolve().parent
+source = Path("docs/reports/data/geekbench-bg30-series.py.txt")
+if hashlib.sha256(source.read_bytes()).hexdigest() != "4f9647d0bda960104a73b8b3b92e2c89d50893648c70b923df8fdd72c19952e5":
+    raise ValueError("worker SHA")
+worker = runpy.run_path(str(source))
+sha = worker["sha"]
+binary = lab / "test-paired"
+out = lab / "runs"
+wrapper = r'''import os, sys
+path, mode = sys.argv[1:]
+uid, euid, nice = os.getuid(), os.geteuid(), os.getpriority(os.PRIO_PROCESS, 0)
+os.write(1, f"SSE-IDENTITY pid={os.getpid()} uid={uid} euid={euid} nice={nice}\n".encode())
+if (uid, euid, nice) != (501, 501, -5): sys.exit(125)
+kind, order, first = mode.split("_")
+name = f"turbo::tests::bg58_sse2_{kind}_microbench"
+env = {"PATH": "/usr/bin:/bin", "HOME": "/Users/senya", "OD_BG58_ORDER": order,
+       "OD_BG61_FIRST": first}
+os.execve(path, [path, "--exact", name, "--ignored", "--test-threads=1", "--nocapture"], env)
+'''
+modes = ["memory_relaxed", "register_relaxed", "memory_tso", "register_tso"]
+schedule = [[mode + "_" + first, series, slot, "paired"]
+            for series, first in enumerate("ABBABAAB", 1)
+            for slot, mode in enumerate(modes if series % 2 else modes[::-1], 1)]
+
+
+def require(ok, what):
+    if not ok:
+        raise ValueError(what)
+
+
+def parse(log, mode, label, pid):
+    text = log.decode()
+    kind, order, first = mode.split("_")
+    require(worker["IDENT"].findall(text) == [(str(pid), "501", "501", "-5")], "identity")
+    require(text.count(f"test turbo::tests::bg58_sse2_{kind}_microbench ...") == 1 and
+            re.search(r"^test result: ok\. 1 passed; 0 failed;", text, re.M), "test result")
+    arms = "ABABBABAAB" if first == "A" else "BABAABABBA"
+    phases = []
+    for line in text.splitlines():
+        if not line.startswith("BG61_PHASE "):
+            continue
+        fields = line.split()[1:]
+        p = dict(item.split("=") for item in fields)
+        keys = ("index arm phase mode order wall_ns cpu_ns compiled retired general mxcsr "
+                "result words gates fingerprint").split()
+        require(list(p) == keys and len(fields) == len(keys), "fields")
+        for key in "index wall_ns cpu_ns compiled retired general result words gates".split():
+            p[key] = int(p[key])
+        i = len(phases)
+        require(i < 10 and p["index"] == i and p["mode"] == kind and p["order"] == order
+                and p["arm"] == arms[i] and p["phase"] == ("cold" if i < 2 else "warm"), "order")
+        require(min(p["wall_ns"], p["cpu_ns"], p["words"], p["gates"]) > 0
+                and (p["compiled"] > 0 if i < 2 else p["compiled"] == 0)
+                and (p["retired"], p["general"], p["result"], p["mxcsr"]) ==
+                (576000000, 1, 512000000, "0x1f80"), "guest work")
+        require(re.fullmatch("[0-9a-f]{16}", p["fingerprint"]), "fingerprint")
+        phases.append(p)
+    require(len(phases) == 10, "phase count")
+    for arm in "AB":
+        require(len({(p["fingerprint"], p["words"], p["gates"])
+                     for p in phases if p["arm"] == arm}) == 1, "code changed")
+    by_arm = {p["arm"]: p for p in phases}
+    require(by_arm["A"]["gates"] > by_arm["B"]["gates"], "gates")
+    return dict(phases=phases)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sha", required=True)
+    parser.add_argument("--audit", action="store_true")
+    args = parser.parse_args()
+    worker["regular_binary"](binary)
+    require(sha(binary) == args.sha, "binary")
+    worker["measure"].__globals__.update(BINS={"paired": binary}, OUT=out, parse=parse,
+                                         EXEC_WRAPPER=wrapper)
+    manifest = dict(driver=sha(Path(__file__)), binary=args.sha, schedule=schedule)
+    if not args.audit:
+        require((os.getuid(), os.geteuid(), os.getpriority(os.PRIO_PROCESS, 0)) == (501, 501, -5),
+                "launcher")
+        out.mkdir()
+        with (out / "manifest.json").open("x") as f:
+            json.dump(manifest, f)
+        for mode, series, slot, arm in schedule:
+            worker["measure"](mode, series, arm, slot, args.sha)
+    require(json.loads((out / "manifest.json").read_text()) == manifest, "manifest")
+    rows = []
+    for mode, series, slot, arm in schedule:
+        stem = f"{mode}-{series}-{slot}-{arm}"
+        r = json.loads((out / (stem + ".json")).read_text())
+        log = out / (stem + ".log")
+        require((r["mode"], r["series"], r["position"], r["label"]) ==
+                (mode, series, slot, arm), stem)
+        require(r["sha_before"] == args.sha == r["sha_after"] and r["exit"] == 0
+                and r["log"] == log.name and r["log_sha256"] == sha(log)
+                and (r["uid"], r["euid"], r["nice"]) == (501, 501, -5), stem)
+        metrics = parse(log.read_bytes(), mode, arm, r["pid"])
+        require(all(r[k] == v for k, v in metrics.items()), stem)
+        rows.append(r)
+    require(sha(binary) == args.sha and len(rows) == 32, "final")
+    report = dict(manifest=manifest, rows=rows)
+    if args.audit:
+        require(json.loads((out / "audit.json").read_text()) == report, "audit mismatch")
+    else:
+        with (out / "audit.json").open("x") as f:
+            json.dump(report, f, separators=(",", ":"))
+            f.write("\n")
+    print("verified", len(rows))
+
+
+if __name__ == "__main__":
+    main()
