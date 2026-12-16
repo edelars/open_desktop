@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Audit late samples after a fully certified mblur run; preserve raw observations."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import runpy
+import sys
+
+LAB = Path('/private/tmp/od-iret-1214')
+ROOT = Path.cwd().resolve()
+TARGETS = ('Horizon Detection', 'Object Remover', 'HDR', 'Photo Filter', 'Ray Tracer', 'Structure from Motion')
+DELAYS = (30, 90)
+
+
+def audit(run, runner_sha):
+    core = runpy.run_path(str(LAB / 'msfm-audit.py'))
+    require, sha, boundary = core['require'], core['sha'], core['boundary']
+    main = core['audit'](run, runner_sha)
+    require(main['reason'] == 'natural_exit' and main['natural_exit'] is True and main['runner_exit'] == 0
+            and main['expected_samples'] == 32 and main['sample_count'] == 32
+            and not main['missing'] and main['timing_assurance'] == 'bridge_bounded'
+            and main['timing_certified_samples'] == 32, 'main run not fully certified')
+    bridge = main['clock_bridge']
+    raw = (run / 'com1-live.txt').read_bytes()
+    events = core['jsonlines'](run / 'multicore-asset-events.jsonl')
+    running = [e for e in events if e.get('event') == 'marker' and e.get('kind') == 'running']
+    boundaries = [e for e in events if e.get('event') in ('marker', 'drain')]
+    watch = core['jsonlines'](run / 'fullwatch-events.jsonl')
+    observed = {e['stage_index']: e for e in watch if e.get('event') == 'observed'}
+    stages = core['STAGES']; target_idx = {i: name for i, name in enumerate(stages) if i >= 16 and name in TARGETS}
+    require(len(target_idx) == 6 and len(running) == 32, 'unexpected target stages')
+    points = {(idx, delay): None for idx in target_idx for delay in DELAYS}
+    records = core['jsonlines'](run / 'late-events.jsonl')
+    errors = []
+    if not records or records[-1].get('event') != 'stop' or records[-1].get('reason') != 'runner_terminal':
+        errors.append('late observer did not report runner_terminal')
+    if sum(e.get('event') == 'stop' for e in records) != 1:
+        errors.append('missing or duplicate late stop event')
+    parser = runpy.run_path(str(ROOT / 'docs/reports/data/geekbench-smp-analyze-vcpu-sample.py.txt'))['parse']
+    for event in records:
+        if event.get('event') == 'stop':
+            continue
+        key = (event.get('stage_index'), event.get('delay_s'))
+        if key not in points:
+            errors.append(f'unexpected point {key!r}')
+            continue
+        if points[key] is not None:
+            errors.append(f'duplicate point {key!r}')
+            continue
+        idx, delay = key
+        name = target_idx[idx]
+        point = {'stage_index': idx, 'phase': 'multi', 'stage': name, 'delay_s': delay}
+        points[key] = point
+        try:
+            require(event.get('stage') == name and idx in observed, 'stage or observation mismatch')
+            ob = observed[idx]
+            require(ob.get('phase') == 'multi' and ob.get('stage') == name, 'main observation mismatch')
+            marker = running[idx]
+            later = next(e for e in boundaries if e['complete_bytes'] > marker['complete_bytes'])
+            require(marker['name'] == name, 'wrong running marker')
+            ob_time = ob['local_mono_ns']
+            due = ob_time + delay * 1_000_000_000
+            point['observed_local_mono_ns'] = ob_time
+            point['due_local_mono_ns'] = due
+            point['stage_end_runner_mono_ns'] = later['observed_mono_ns']
+            if event.get('event') == 'skip':
+                require(event.get('reason') in ('stage_ended', 'missed_deadline'), 'invalid skip reason')
+                point['reason'] = event['reason']
+                require(type(event.get('local_mono_ns')) is int and event['local_mono_ns'] >= ob_time, 'invalid skip timestamp')
+                point['local_mono_ns'] = event['local_mono_ns']
+                point['end_before_due_certified'] = later['observed_mono_ns'] + bridge['upper_ns'] <= due
+                if event['reason'] == 'stage_ended':
+                    require(point['end_before_due_certified'], 'stage end not certified before deadline')
+                    require(event['local_mono_ns'] - bridge['upper_ns'] >= later['observed_mono_ns'],
+                            'skip timestamp not certified after stage end')
+                    point['status'] = 'skipped'
+                else:
+                    point['status'] = 'error'
+                    errors.append(f'{key}: missed_deadline')
+                continue
+            require(event.get('event') == 'sample' and event.get('phase') == 'multi', 'invalid point event')
+            if event.get('usable') is not True:
+                point.update(status='error', reason=event.get('reason', 'unusable'))
+                errors.append(f'{key}: unusable sample')
+                continue
+            require(event.get('observed_local_mono_ns') == ob_time and event.get('due_local_mono_ns') == due,
+                    'due/observation mismatch')
+            start, end = event['start_local_mono_ns'], event['end_local_mono_ns']
+            require(type(start) is int and type(end) is int and due <= start <= due + 1_000_000_000 and end > start,
+                    'sample local timing mismatch')
+            require(start - bridge['upper_ns'] >= marker['observed_mono_ns']
+                    and end - bridge['lower_ns'] <= later['observed_mono_ns'], 'sample outside phase at bridge bounds')
+            before, after = event['before'], event['after']
+            boundary(raw, ob['boundary']); boundary(raw, before); boundary(raw, after)
+            require(ob['boundary']['last_running'] == name and before['last_running'] == name and after['last_running'] == name
+                    and marker['complete_bytes'] <= ob['boundary']['complete_bytes'] <= before['complete_bytes']
+                    <= after['complete_bytes'] < later['complete_bytes'], 'sample prefix outside phase')
+            stem = f"late-{idx + 1}-" + re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-') + f'-{delay}s'
+            pre = (run / (stem + '-ps-before.txt')).read_bytes()
+            post = (run / (stem + '-ps-after.txt')).read_bytes()
+            sample = (run / (stem + '.txt')).read_bytes()
+            require(sha(pre) == event['ps_before_sha256'] and sha(post) == event['ps_after_sha256']
+                    and sha(sample) == event['sample_sha256'], 'sample/ps hash mismatch')
+            text = sample.decode('utf-8', 'strict')
+            match = re.search(r'^Process:\s+(\S+) \[(\d+)\]\s*$', text, re.M)
+            require(match is not None and int(match.group(2)) == main['launch_pid'], 'sample PID mismatch')
+            basename = match.group(1)
+            core['ps_check'](pre, main['launch_pid'], basename); core['ps_check'](post, main['launch_pid'], basename)
+            if not basename.startswith('od_runner'):
+                text = text.replace('(in ' + basename, '(in od_runner-' + basename)
+            parsed = parser(text); categories = Counter(); owners = {'mutexwait': Counter(), 'semaphore_wait': Counter()}
+            vcpus = []
+            for vcpu, total, anonymous, named, cats in parsed:
+                require(total > 0 and sum(cats.values()) == total, 'exclusive accounting mismatch')
+                for (kind, owner), count in cats.items():
+                    categories[kind] += count
+                    if kind in owners:
+                        owners[kind][owner] += count
+                vcpus.append({'vcpu': vcpu, 'total': total, 'anonymous_exclusive': anonymous})
+            point.update(status='valid', start_local_mono_ns=start, end_local_mono_ns=end,
+                         sample_sha256=event['sample_sha256'], ps_before_sha256=event['ps_before_sha256'],
+                         ps_after_sha256=event['ps_after_sha256'], vcpus=vcpus,
+                         total=sum(v['total'] for v in vcpus), categories=dict(sorted(categories.items())),
+                         wait_by_nearest_vm_frame={k: dict(sorted(v.items())) for k, v in owners.items()})
+        except (OSError, ValueError, KeyError, TypeError, StopIteration, UnicodeError) as exc:
+            point.update(status='error', reason=f'{type(exc).__name__}: {exc}')
+            errors.append(f'{key}: {point["reason"]}')
+    for key, point in points.items():
+        if point is None:
+            idx, delay = key
+            points[key] = {'stage_index': idx, 'phase': 'multi', 'stage': target_idx[idx],
+                           'delay_s': delay, 'status': 'error', 'reason': 'missing event'}
+            errors.append(f'{key}: missing event')
+    main_summary = {key: main[key] for key in ('reason', 'terminal', 'sample_count',
+                    'expected_samples', 'timing_assurance', 'timing_certified_samples',
+                    'events_sha256', 'com1_sha256', 'summary_sha256', 'clock_bridge_sha256')}
+    return {'run_id': run.name, 'runner_sha256': runner_sha, 'main': main_summary,
+            'late_events_sha256': sha((run / 'late-events.jsonl').read_bytes()),
+            'points': list(points.values()), 'errors': errors,
+            'limitation': 'exclusive host stack samples, not CPU time'}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('run_dir', type=Path); ap.add_argument('runner_sha256'); ap.add_argument('--out', type=Path, required=True)
+    args = ap.parse_args()
+    if not args.out.resolve().is_relative_to(LAB):
+        raise ValueError('output must be in lab')
+    result = audit(args.run_dir.resolve(), args.runner_sha256)
+    with args.out.open('x') as f:
+        json.dump(result, f, indent=2); f.write('\n')
+    counts = Counter(p['status'] for p in result['points'])
+    print(f"audited {result['run_id']}: {dict(counts)}, errors={len(result['errors'])}; output={args.out}")
+    if result['errors']:
+        sys.exit(2)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+        print(f'msfm-late-audit: {type(error).__name__}: {error}', file=sys.stderr)
+        sys.exit(1)

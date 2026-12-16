@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Diagnose the one offline upload failure; this does not certify a benchmark."""
+import argparse, hashlib, json, re, runpy, sys, types
+from pathlib import Path
+
+LAB = Path('/private/tmp/od-iret-1214')
+ROOT = Path('/Users/senya/projects/open_desktop')
+RUN = ROOT / 'work/debian-bench/runs/20261216-022419-firmware-geekbench-4vcpu'
+CORE_SHA = '786eafb17eedd6baf5cef609ee79a3c0abc2b9a80b7307e955818335fb331a8f'
+LATE_SHA = 'ad56bb77991070b2ccca4e0d0607e5cabdb67adbb6bca4e677fa59da766f3a37'
+
+def sha(b): return hashlib.sha256(b).hexdigest()
+def require(ok, message):
+    if not ok: raise ValueError(message)
+def load_pinned(path, expected):
+    b = path.read_bytes(); require(sha(b)==expected, f'{path.name} SHA mismatch'); return b.decode()
+def replace_once(s, old, new):
+    require(s.count(old)==1, f'adaptation anchor mismatch: {old}')
+    return s.replace(old, new, 1)
+def module(source, path):
+    ns={'__name__':'diagnostic_adaptation','__file__':str(path)}
+    exec(compile(source, str(path), 'exec'), ns)
+    ns['ROOT']=ROOT
+    return ns
+
+def diagnose(runner_sha):
+    core_path=LAB/'msfm-audit.py'; late_path=LAB/'msfm-late-audit.py'
+    core_source=load_pinned(core_path,CORE_SHA); late_source=load_pinned(late_path,LATE_SHA)
+    original=module(core_source,core_path)
+    try: original['audit'](RUN,runner_sha)
+    except ValueError as exc: require(str(exc)=='invalid stop', f'unexpected strict audit failure: {exc}')
+    else: raise ValueError('strict audit unexpectedly accepted the run')
+    raw=(RUN/'com1-live.txt').read_bytes()
+    require(not re.search(rb'segfault|\boops\b|\bpanic\b',raw,re.I),'visible crash indicator')
+    patterns=[rb'^Uploading results to the Geekbench Browser\.[^\r\n]*\r?\n',
+              rb'^ unable to resolve host browser\.geekbench\.com\r?\n',
+              rb'^ODBENCH-END mode=geekbench seconds=[0-9]+ status=255\r?\n']
+    matches=[]
+    for pat in patterns:
+        found=list(re.finditer(pat,raw,re.M));require(len(found)==1,'missing or duplicate upload, DNS, or END line');matches.append(found[0])
+    require(matches[0].end()<=matches[1].start()<matches[1].end()<=matches[2].start(),'upload/DNS/END order')
+    require(len(re.findall(rb'^ODBENCH-END\b',raw,re.M))==1,'duplicate END')
+    # These exact, SHA-pinned in-memory substitutions change only failure acceptance.
+    replacements=[("stop.get('final_valid') is True", "stop.get('final_valid') is False"),
+      ("stop.get('trigger_reason')==stop.get('reason') and stop.get('reason')=='natural_exit'", "stop.get('trigger_reason')=='natural_exit' and stop.get('reason')=='invalid_final_transcript'"),
+      ('status=0\\r?$', 'status=255\\r?$'),
+      ("summary.get('completed') is True and summary.get('stop_exit_kind')=='shutdown' and summary.get('exit')==0", "summary.get('completed') is False and summary.get('stop_exit_kind')=='shutdown' and summary.get('exit')==1"),
+      ('final_valid=True(?!\\S)', 'final_valid=False(?!\\S)'),
+      ('status=0\\r?\\n', 'status=255\\r?\\n')]
+    adapted=core_source
+    for old,new in replacements: adapted=replace_once(adapted,old,new)
+    core=module(adapted,core_path)
+    late_source=replace_once(late_source,"main['reason'] == 'natural_exit'", "main['reason'] == 'invalid_final_transcript'")
+    late=module(late_source,late_path)
+    original_run_path=runpy.run_path
+    late['runpy']=types.SimpleNamespace(run_path=lambda path: core if Path(path)==core_path else original_run_path(path))
+    result=late['audit'](RUN,runner_sha)
+    require(not result['errors'] and len(result['points'])==12 and all(p['status']=='valid' for p in result['points']),'late samples not fully validated')
+    core_result=core['audit'](RUN,runner_sha)
+    require(core_result['sample_count']==32 and core_result['timing_certified_samples']==32,'main samples not fully validated')
+    final_marker=[e for e in original['jsonlines'](RUN/'multicore-asset-events.jsonl') if e.get('event')=='marker'][-1]
+    require(final_marker['complete_bytes']<=matches[0].start(),'upload before final section')
+    slices=[{'kind':kind,'start':m.start(),'end':m.end(),'sha256':sha(m.group()),'text':m.group().decode('ascii').rstrip('\r\n')} for kind,m in zip(('upload','dns','end'),matches)]
+    return {'diagnosis_only':True,'benchmark_valid':False,'run_id':RUN.name,'strict_audit':'rejected: invalid stop',
+            'diagnosis':'upload DNS resolution failed; END status=255','core_audit_sha256':CORE_SHA,'late_audit_sha256':LATE_SHA,
+            'adaptation':'in-memory failure-only substitutions; original strict audit unchanged',
+            'slices':slices,'final_marker':final_marker,'core':core_result,'late':result,
+            'raw_events':{name:original['jsonlines'](RUN/name) for name in ('multicore-asset-events.jsonl','fullwatch-events.jsonl','late-events.jsonl')}}
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('runner_sha256');ap.add_argument('--out',type=Path,required=True);a=ap.parse_args()
+    require(re.fullmatch(r'[0-9a-f]{64}',a.runner_sha256) is not None,'invalid runner SHA')
+    require(a.out.resolve().is_relative_to(LAB),'output must be in lab')
+    result=diagnose(a.runner_sha256)
+    with a.out.open('x') as f: json.dump(result,f,indent=2);f.write('\n')
+    print(f"diagnosis only; benchmark_valid=false; 32 primary and 12 late samples; output={a.out}")
+if __name__=='__main__':
+    try:main()
+    except (OSError,ValueError,KeyError,TypeError,json.JSONDecodeError) as e:
+        print(f'diagnosis failed: {type(e).__name__}: {e}',file=sys.stderr);sys.exit(1)

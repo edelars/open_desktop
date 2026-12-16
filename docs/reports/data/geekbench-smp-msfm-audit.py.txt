@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Audit one multicore-asset run and all available fullwatch samples without copying raw data."""
+import argparse
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import re
+import runpy
+import sys
+
+ROOT=Path.cwd().resolve()
+SINGLE=('File Compression','Navigation','HTML5 Browser','PDF Renderer','Photo Library','Clang',
+        'Text Processing','Asset Compression','Object Detection','Background Blur','Horizon Detection',
+        'Object Remover','HDR','Photo Filter','Ray Tracer','Structure from Motion')
+STAGES=SINGLE+SINGLE
+EXPECTED=[('heading','Single-Core')]+[('running',x) for x in SINGLE]+[('heading','Multi-Core')]+[('running',x) for x in SINGLE]
+
+def require(ok,message):
+    if not ok:raise ValueError(message)
+
+def sha(data):return hashlib.sha256(data).hexdigest()
+
+def jsonlines(path):
+    data=path.read_bytes();require(data.endswith(b'\n'),f'{path.name}: incomplete JSONL')
+    return [json.loads(line) for line in data.splitlines()]
+
+def boundary(raw,b,expected=None):
+    n=b['complete_bytes'];require(type(n) is int and 0<n<=len(raw),'invalid prefix length')
+    prefix=raw[:n];require(prefix.endswith(b'\n') and sha(prefix)==b['complete_sha256'],'prefix hash mismatch')
+    if expected is not None:
+        line=prefix.split(b'\n')[-2].removesuffix(b'\r').strip(b' \t').decode('ascii')
+        require(line==expected,'prefix ends at wrong marker')
+
+def ps_check(raw,pid,basename):
+    text=raw.decode('utf-8','strict');lines=text.splitlines()
+    require(len(lines)>=2 and re.search(r'\bPID\b.*\bUID\b.*\bNI\b',lines[0]) is not None,'invalid ps header')
+    rows=[line for line in lines[1:] if line.strip()]
+    require(rows and all(re.search(rf'\b{pid}\s+501\s+-5\s+[0-9.]+(?:\s|$)',line) for line in rows),'ps PID/UID/nice mismatch')
+    require(any(line.rstrip().endswith('/'+basename) for line in rows),'ps runner path mismatch')
+
+def audit(run,expected_sha):
+    require(re.fullmatch('[0-9a-f]{64}',expected_sha) is not None,'invalid runner SHA')
+    require(re.fullmatch(r'\d{8}-\d{6}-firmware-geekbench-4vcpu',run.name) is not None,'invalid run directory')
+    raw=(run/'com1-live.txt').read_bytes();require(raw.endswith(b'\n'),'incomplete COM1 line')
+    events=jsonlines(run/'multicore-asset-events.jsonl');require(len(events)>=2,'missing runner events')
+    launch=events[0];stop=events[-1]
+    require(launch.get('event')=='launch' and launch.get('run_id')==run.name and type(launch.get('pid')) is int and launch['pid']>0,'invalid launch')
+    pid=launch['pid'];require(launch.get('uid')==501 and launch.get('nice')==-5 and launch.get('runner_sha256')==expected_sha,'launch identity mismatch')
+    require(stop.get('event')=='stop' and stop.get('final_valid') is True and stop.get('runner_sha256_after')==expected_sha,'invalid stop')
+    require(stop.get('trigger_reason')==stop.get('reason') and stop.get('reason')=='natural_exit' and stop.get('natural_exit') is True and stop.get('runner_exit')==0,'run did not exit naturally and successfully')
+    require(len(re.findall(rb'^ODBENCH-END mode=geekbench seconds=[0-9]+ status=0\r?$',raw,re.M))==1 and len(re.findall(rb'^ODBENCH-END\b',raw,re.M))==1 and b'segfault' not in raw.lower(),'invalid completion line or crash')
+    kinds=[event.get('event') for event in events]
+    require(kinds.count('launch')==1 and kinds.count('stop')==1,'duplicate launch or stop')
+    previous_time=launch['launch_mono_ns'];previous_bytes=0;drained=False;terminated=False
+    for event in events[1:-1]:
+        kind=event.get('event')
+        require(kind in ('marker','drain','terminal_marker'),'unexpected intermediate event')
+        when=event.get('observed_mono_ns');size=event.get('complete_bytes')
+        require(type(when) is int and when>=previous_time and type(size) is int and size>previous_bytes,'event time/prefix order mismatch')
+        require(not terminated,'event after terminal marker')
+        if kind=='drain':
+            require(not drained,'duplicate drain');drained=True
+        if kind=='marker':require(not drained,'marker after drain')
+        if kind=='terminal_marker':terminated=True
+        previous_time=when;previous_bytes=size
+    require(stop.get('observed_mono_ns',-1)>=previous_time,'stop precedes observed event')
+    require(stop.get('com1_bytes')==len(raw) and stop.get('com1_sha256')==sha(raw),'final COM1 hash mismatch')
+    summary=json.loads((run/'summary.json').read_bytes());require(summary.get('path')=='firmware' and summary.get('mode')=='geekbench' and summary.get('vcpus')==4,'invalid summary profile')
+    require(summary.get('completed') is True and summary.get('stop_exit_kind')=='shutdown' and summary.get('exit')==0,'guest did not shut down successfully')
+    require(summary.get('budget')==12000000000000 and summary.get('page_fault_signature')=='410fb64610a8010f85f9feffff','budget or fault signature mismatch')
+    observation=(run/'multicore-asset-observation.txt').read_text()
+    require(re.search(rf'(?<!\S)pid={pid}(?!\S).*?(?<!\S)uid=501(?!\S).*?(?<!\S)nice=-5(?!\S)', observation) is not None,'observation identity mismatch')
+    require(re.search(rf'(?<!\S)runner_sha256={expected_sha}(?!\S)', observation) is not None,'observation runner mismatch')
+    code=stop.get('runner_exit');require(type(code) is int,'missing runner exit')
+    require(re.search(rf'(?<!\S)stop_reason={re.escape(stop["reason"])}(?!\S).*?(?<!\S)runner_exit={code}(?!\S).*?(?<!\S)final_valid=True(?!\S)',observation) is not None,'observation stop mismatch')
+    console=(run/'console.txt').read_bytes()
+    require(summary.get('console_sha256')==sha(console),'console summary hash mismatch')
+    binary=(run/'com1.bin').read_bytes()
+    require(binary==raw and console==raw.decode('utf-8','replace').encode(),'COM1 binary/console mismatch')
+    stdout=(run/'stdout.txt').read_bytes()
+    report=None
+    for line in reversed(stdout.decode('utf-8','replace').splitlines()):
+        if line.strip().startswith('{'):
+            try:
+                report=json.loads(line);break
+            except json.JSONDecodeError:
+                continue
+    require(isinstance(report,dict) and report.get('stop_reason')=='Shutdown' and report.get('exit')=='stopped', 'invalid runner shutdown report')
+    require(report.get('budget')==12000000000000 and type(report.get('retired')) is int and report['retired']>0 and report['retired']==summary.get('retired'),'invalid runner budget or retired count')
+    wrapper=summary.get('runner',{});require(Path(wrapper.get('path','')).resolve()==Path('/private/tmp/od-iret-1214/msfm-runner.py').resolve(),'unexpected wrapper')
+    require(wrapper.get('sha256')==sha(Path('/private/tmp/od-iret-1214/msfm-runner.py').read_bytes()),'wrapper hash mismatch')
+    marks=[e for e in events if e.get('event')=='marker'];terminal=[e for e in events if e.get('event')=='terminal_marker'];drains=[e for e in events if e.get('event')=='drain']
+    require(not terminal and len(drains)==1,'unexpected terminal marker or drain count')
+    require([(e.get('kind'),e.get('name')) for e in marks]==EXPECTED,'marker order mismatch')
+    require(len(drains)==1 and drains[0].get('trigger')=='odbench_end' and drains[0]['complete_bytes']>marks[-1]['complete_bytes'],'missing final END boundary')
+    prev_size=0;prev_time=launch['launch_mono_ns']
+    for i,e in enumerate(marks):
+        require(e.get('ordinal')==i+1 and type(e.get('observed_mono_ns')) is int and e['observed_mono_ns']>=prev_time and e['complete_bytes']>prev_size,'marker sequence mismatch')
+        expected=e['name'] if e['kind']=='heading' else 'Running '+e['name'];boundary(raw,e,expected)
+        prev_size=e['complete_bytes'];prev_time=e['observed_mono_ns']
+    e=drains[0]
+    boundary(raw,e)
+    ends=[m for m in re.finditer(rb'^ODBENCH-END mode=geekbench seconds=[0-9]+ status=0\r?\n',raw,re.M)]
+    require(len(ends)==1 and e['complete_bytes']==ends[0].end(),'drain does not end at exact END line')
+    require(type(stop.get('observed_mono_ns')) is int and stop['observed_mono_ns']>=e['observed_mono_ns'],'stop time mismatch')
+    actual=[]
+    for line in raw.split(b'\n')[:-1]:
+        line=line.removesuffix(b'\r')
+        stripped=line.strip(b' \t')
+        if stripped in (b'Single-Core',b'Multi-Core'):actual.append(('heading',stripped.decode()))
+        elif (match:=re.fullmatch(rb'[ \t]*Running ([^\r\n]+)',line)):actual.append(('running',match.group(1).decode('ascii')))
+    require(actual==[(e['kind'],e['name']) for e in marks+terminal],'COM1 marker/event mismatch')
+    durations=[]
+    running=[e for e in marks if e['kind']=='running']
+    for i,event in enumerate(running):
+        later=next((e for e in marks+terminal if e['complete_bytes']>event['complete_bytes'] and (e['kind']=='running' or e['name']=='Multi-Core')),None)
+        if later is None and i == len(running)-1 and drains: later=drains[0]
+        if later:
+            durations.append({'section_index':i,'phase':'single' if i<16 else 'multi','name':event['name'],
+                              'to':later.get('name','ODBENCH-END'),'duration_ns':later['observed_mono_ns']-event['observed_mono_ns']})
+    bridge_path=run/'clock-bridge.json';bridge=None
+    if bridge_path.exists():
+        bridge=json.loads(bridge_path.read_bytes())
+        require(isinstance(bridge,dict) and set(bridge)=={'lower_ns','upper_ns'} and
+                type(bridge['lower_ns']) is int and type(bridge['upper_ns']) is int and
+                bridge['lower_ns']<=bridge['upper_ns'],'invalid clock bridge')
+    sample_parser=runpy.run_path(str(ROOT/'docs/reports/data/geekbench-smp-analyze-vcpu-sample.py.txt'))['parse']
+    watch_path=run/'fullwatch-events.jsonl';watch=jsonlines(watch_path) if watch_path.is_file() else []
+    observed={};sample_events={}
+    for event in watch:
+        kind=event.get('event')
+        require(kind in ('attach','observed','sample','skipped','stop'),'unknown fullwatch event')
+        if kind not in ('observed','sample'):continue
+        idx=event.get('stage_index');require(type(idx) is int and 0<=idx<len(STAGES),'invalid sample index')
+        require(event.get('stage')==STAGES[idx] and event.get('phase')==('single' if idx<16 else 'multi'),'sample phase/index mismatch')
+        bucket=observed if kind=='observed' else sample_events
+        require(idx not in bucket,'duplicate fullwatch event');bucket[idx]=event
+    samples=[];missing=[]
+    for idx,stage in enumerate(STAGES):
+        item=sample_events.get(idx);phase='single' if idx<16 else 'multi'
+        if item is None or item.get('usable') is not True:
+            missing.append({'stage_index':idx,'phase':phase,'stage':stage,'reason':'missing event' if item is None else item.get('reason','unusable')});continue
+        try:
+            require(idx in observed,'missing corresponding fullwatch observation')
+            ob=observed[idx];boundary(raw,ob['boundary'])
+            require(ob['boundary'].get('last_running')==stage,'observed stage mismatch')
+            before=item['before'];after=item['after'];boundary(raw,before);boundary(raw,after)
+            require(before.get('last_running')==stage and after.get('last_running')==stage
+                    and before['complete_bytes']<=after['complete_bytes'],'before/after stage changed')
+            require(before['complete_bytes']>=ob['boundary']['complete_bytes'],'sample before observation')
+            require(idx<len(running),'sample stage has no launch marker')
+            marker=running[idx]
+            next_marker=next((e for e in marks+terminal if e['complete_bytes']>marker['complete_bytes']),None)
+            end_prefix = next_marker['complete_bytes'] if next_marker else len(raw) + 1
+            for event in drains:
+                if event['complete_bytes'] > marker['complete_bytes']:
+                    end_prefix = min(end_prefix, event['complete_bytes'])
+            require(marker['name']==stage and ob['boundary']['complete_bytes']>=marker['complete_bytes']
+                    and before['complete_bytes']>=marker['complete_bytes']
+                    and ob['boundary']['complete_bytes']<end_prefix
+                    and after['complete_bytes']<end_prefix,
+                    'observation or sample boundary outside matching phase or past drain')
+            due=item['due_local_mono_ns'];start=item['observed_local_mono_ns'];end=item['end_local_mono_ns'];ot=ob['local_mono_ns']
+            require(4_990_000_000<=due-ot<=5_010_000_000 and due<=start<=due+1_000_000_000 and end>start,'sample timing invalid')
+            if bridge is not None:
+                # offset = fullwatch clock - runner clock. Both extremes must fit the phase.
+                upper_boundary=next_marker['observed_mono_ns'] if next_marker else stop['observed_mono_ns']
+                for event in drains:
+                    if event['complete_bytes']>marker['complete_bytes']:
+                        upper_boundary=min(upper_boundary,event['observed_mono_ns'])
+                require(start-bridge['upper_ns']>=marker['observed_mono_ns'] and
+                        end-bridge['lower_ns']<=upper_boundary,
+                        'fullwatch timing not contained within phase at both bridge bounds')
+            stem=f"fullwatch-{idx+1}-"+re.sub(r'[^a-z0-9]+','-',stage.lower()).strip('-')
+            pre=(run/(stem+'-ps-before.txt')).read_bytes();post=(run/(stem+'-ps-after.txt')).read_bytes();sample=(run/(stem+'.txt')).read_bytes()
+            require(sha(pre)==item['ps_before_sha256'] and sha(post)==item['ps_after_sha256'] and sha(sample)==item['sample_sha256'],'sample/ps SHA mismatch')
+            text=sample.decode('utf-8','strict');match=re.search(r'^Process:\s+(\S+) \[(\d+)\]\s*$',text,re.M)
+            require(match is not None and int(match.group(2))==pid,'sample process mismatch')
+            basename=match.group(1);ps_check(pre,pid,basename);ps_check(post,pid,basename)
+            # Exactly the documented normalization, applied in memory; raw bytes and hashes stay untouched.
+            if not basename.startswith('od_runner'):
+                text=text.replace('(in '+basename,'(in od_runner-'+basename)
+            parsed=sample_parser(text);totals=Counter();vcpus=[]
+            for v,total,anonymous,named,categories in parsed:
+                counts=Counter()
+                for (kind,_owner),value in categories.items():counts[kind]+=value
+                require(total>0 and sum(counts.values())==total,'exclusive accounting mismatch');totals.update(counts)
+                vcpus.append({'vcpu':v,'total':total,'anonymous_exclusive':anonymous,'categories':dict(sorted(counts.items()))})
+            samples.append({'stage_index':idx,'phase':phase,'stage':stage,'sample_sha256':item['sample_sha256'],
+                            'ps_before_sha256':item['ps_before_sha256'],'ps_after_sha256':item['ps_after_sha256'],
+                            'vcpus':vcpus,'exclusive_categories':dict(sorted(totals.items())),
+                            'total':sum(v['total'] for v in vcpus)})
+        except (OSError,ValueError,KeyError,TypeError,UnicodeError) as exc:
+            missing.append({'stage_index':idx,'phase':phase,'stage':stage,'reason':f'invalid or unavailable ({type(exc).__name__})'})
+    require(bridge is not None and len(samples)==len(STAGES) and not missing,'32 bridge-bounded samples required')
+    return {'run_id':run.name,'runner_sha256':expected_sha,'uid':501,'nice':-5,'vcpus':4,
+            'launch_pid':pid,'reason':stop['reason'],'natural_exit':stop['natural_exit'],'runner_exit':code,
+            'drain':drains[0]['trigger'] if drains else None,'terminal':terminal[0]['name'] if terminal else None,
+            'events_sha256':sha((run/'multicore-asset-events.jsonl').read_bytes()),'com1_sha256':sha(raw),
+            'summary_sha256':sha((run/'summary.json').read_bytes()),
+            'observation_sha256':sha((run/'multicore-asset-observation.txt').read_bytes()),
+            'stderr_sha256':sha((run/'stderr.txt').read_bytes()), 'stdout_sha256':sha(stdout),
+            'fullwatch_sha256':sha(watch_path.read_bytes()) if watch else None,'durations':durations,
+            'samples':samples,'missing':missing,'sample_count':len(samples),'expected_samples':len(STAGES),
+            'clock_bridge':bridge,'clock_bridge_sha256':sha(bridge_path.read_bytes()) if bridge is not None else None,
+            'timing_assurance':'bridge_bounded' if bridge is not None else 'uncalibrated_local_clock_only',
+            'timing_certified_samples':len(samples) if bridge is not None else 0,
+            'fullwatch_stop':next((e.get('reason') for e in reversed(watch) if e.get('event')=='stop'),None),
+            'limitation':'host exclusive stack observations, not CPU time or guest instruction attribution'}
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('run_dir',type=Path);ap.add_argument('runner_sha256');ap.add_argument('--out',type=Path,required=True);args=ap.parse_args()
+    require(args.out.resolve().is_relative_to(Path('/private/tmp/od-iret-1214')),'output must be in lab')
+    result=audit(args.run_dir.resolve(),args.runner_sha256)
+    with args.out.open('x') as f:json.dump(result,f,indent=2);f.write('\n')
+    print(f"audited {result['run_id']}: {result['sample_count']}/{len(STAGES)} samples; {len(result['missing'])} missing; output={args.out}")
+
+if __name__=='__main__':
+    try:main()
+    except (OSError,ValueError,KeyError,TypeError,json.JSONDecodeError) as e:
+        print(f'msfm-audit: {type(e).__name__}: {e}',file=sys.stderr);sys.exit(1)

@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Take additional in-phase samples relative to mblur-watch observations."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import time
+
+WATCH = Path('/private/tmp/od-iret-1214/msfm-watch.py')
+TARGETS = ('Horizon Detection', 'Object Remover', 'HDR', 'Photo Filter', 'Ray Tracer', 'Structure from Motion')
+DELAYS = (30, 90)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('run_dir', type=Path)
+    ap.add_argument('--pid', type=int, required=True)
+    ap.add_argument('--runner', type=Path, required=True)
+    ap.add_argument('--runner-sha256', required=True)
+    args = ap.parse_args()
+    run = args.run_dir.resolve()
+    watch = runpy.run_path(str(WATCH))
+    state = watch['current'].__globals__
+    state['RUNNER'] = str(args.runner.resolve())
+    state['SHA'] = args.runner_sha256
+    if not re.fullmatch(r'[0-9a-f]{64}', args.runner_sha256):
+        raise ValueError('invalid runner SHA')
+    stages = watch['STAGES']
+    targets = {i: name for i, name in enumerate(stages) if i >= len(watch['SINGLE']) and name in TARGETS}
+    if len(targets) != len(TARGETS):
+        raise ValueError('unexpected watch stages')
+    watch['verify_process'](args.pid)
+    start = time.monotonic()
+    observations = {}
+    done = set()
+    with (run / 'late-events.jsonl').open('x', buffering=1) as log:
+        def record(event):
+            log.write(json.dumps(event, sort_keys=True) + '\n')
+            log.flush()
+            os.fsync(log.fileno())
+
+        while time.monotonic() - start < 36000:
+            try:
+                stage, _ = watch['current'](run, args.pid)
+                events = watch['events_read'](run / 'fullwatch-events.jsonl')
+                for event in events:
+                    if event.get('event') != 'observed':
+                        continue
+                    idx = event.get('stage_index')
+                    if idx not in targets:
+                        continue
+                    if (event.get('stage') != targets[idx] or event.get('phase') != 'multi'
+                            or type(event.get('local_mono_ns')) is not int):
+                        raise ValueError('invalid main observation')
+                    if idx in observations and observations[idx] != event:
+                        raise ValueError('duplicate main observation')
+                    observations[idx] = event
+                if stage == 'terminal':
+                    for idx in observations:
+                        for delay in DELAYS:
+                            if (idx, delay) not in done:
+                                record({'event': 'skip', 'stage_index': idx, 'stage': targets[idx],
+                                        'delay_s': delay, 'reason': 'stage_ended', 'local_mono_ns': time.monotonic_ns()})
+                    record({'event': 'stop', 'reason': 'runner_terminal'})
+                    return
+                for idx, ob in observations.items():
+                    for delay in DELAYS:
+                        key = (idx, delay)
+                        if key in done:
+                            continue
+                        due = ob['local_mono_ns'] + delay * 1_000_000_000
+                        now = time.monotonic_ns()
+                        if isinstance(stage, int) and stage > idx:
+                            done.add(key)
+                            record({'event': 'skip', 'stage_index': idx, 'stage': targets[idx],
+                                    'delay_s': delay, 'reason': 'stage_ended', 'local_mono_ns': time.monotonic_ns()})
+                            continue
+                        if now < due or stage != idx:
+                            continue
+                        done.add(key)
+                        if now > due + 1_000_000_000:
+                            record({'event': 'skip', 'stage_index': idx, 'stage': targets[idx],
+                                    'delay_s': delay, 'reason': 'missed_deadline', 'local_mono_ns': time.monotonic_ns()})
+                            continue
+                        stem = f"late-{idx + 1}-{re.sub(r'[^a-z0-9]+', '-', targets[idx].lower()).strip('-')}-{delay}s"
+                        sample = run / (stem + '.txt')
+                        pre = run / (stem + '-ps-before.txt')
+                        post = run / (stem + '-ps-after.txt')
+                        if any(p.exists() or p.is_symlink() for p in (sample, pre, post)):
+                            raise ValueError('late output exists')
+                        base = {'stage_index': idx, 'stage': targets[idx], 'phase': 'multi',
+                                'delay_s': delay, 'observed_local_mono_ns': ob['local_mono_ns'],
+                                'due_local_mono_ns': due}
+                        try:
+                            watch['verify_process'](args.pid)
+                            fresh, before = watch['current'](run, args.pid)
+                            if fresh != idx:
+                                raise ValueError('stage changed before ps')
+                            pre.write_text(watch['ps_threads'](args.pid))
+                            watch['verify_process'](args.pid)
+                            fresh, before = watch['current'](run, args.pid)
+                            if fresh != idx:
+                                raise ValueError('stage changed before sample')
+                            sample_start = time.monotonic_ns()
+                            if sample_start > due + 1_000_000_000:
+                                raise ValueError('missed sampling deadline')
+                            result = subprocess.run(['/usr/bin/sample', str(args.pid), '3', '-file', str(sample)],
+                                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                            sample_end = time.monotonic_ns()
+                            fresh, after = watch['current'](run, args.pid)
+                            if fresh != idx:
+                                raise ValueError('stage changed during sample')
+                            watch['verify_process'](args.pid)
+                            post.write_text(watch['ps_threads'](args.pid))
+                            fresh, after = watch['current'](run, args.pid)
+                            transcript = (run / 'com1-live.txt').read_bytes()
+                            if (fresh != idx or watch['digest'](transcript[:before['complete_bytes']]) != before['complete_sha256']
+                                    or result.returncode != 0 or not sample.exists()):
+                                raise ValueError('sample invalid or stage changed')
+                            record(dict(base, event='sample', usable=True, start_local_mono_ns=sample_start,
+                                        end_local_mono_ns=sample_end, before=before, after=after,
+                                        sample_sha256=watch['digest'](sample.read_bytes()),
+                                        ps_before_sha256=watch['digest'](pre.read_bytes()),
+                                        ps_after_sha256=watch['digest'](post.read_bytes())))
+                        except (OSError, ValueError, subprocess.SubprocessError) as error:
+                            record(dict(base, event='sample', usable=False, reason=str(error)))
+                time.sleep(.05)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                record({'event': 'stop', 'reason': str(error)})
+                return
+        record({'event': 'stop', 'reason': 'monitor_timeout'})
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Observe one existing run; never signal or otherwise control the runner."""
+import argparse, hashlib, json, os, re, subprocess, time
+from pathlib import Path
+
+SINGLE=('File Compression','Navigation','HTML5 Browser','PDF Renderer','Photo Library','Clang','Text Processing','Asset Compression','Object Detection','Background Blur','Horizon Detection','Object Remover','HDR','Photo Filter','Ray Tracer','Structure from Motion')
+MULTI=SINGLE
+STAGES=SINGLE+MULTI
+EXPECTED=[('heading','Single-Core')]+[('running',x) for x in SINGLE]+[('heading','Multi-Core')]+[('running',x) for x in MULTI]
+RUNNER=None
+SHA=None
+LAST_COMPLETE=b''
+def digest(data): return hashlib.sha256(data).hexdigest()
+class StageChanged(ValueError):
+    def __init__(self,index): self.index=index; super().__init__('transcript advanced')
+
+def event_state(events,run_id,pid):
+    if not events:return None
+    launch=events[0]
+    if (launch.get('event')!='launch' or launch.get('run_id')!=run_id or launch.get('pid')!=pid
+        or launch.get('uid')!=501 or launch.get('nice')!=-5 or launch.get('runner_sha256')!=SHA):raise ValueError('launch identity mismatch')
+    if any(e.get('event') in ('stop','drain','terminal_marker') for e in events):return 'terminal'
+    return events
+
+def transcript_boundary(data,events):
+    global LAST_COMPLETE
+    end=data.rfind(b'\n')+1;complete=data[:end];lines=complete.split(b'\n')[:-1];markers=[];ends=[];cursor=0
+    if not complete.startswith(LAST_COMPLETE):raise ValueError('transcript prefix changed')
+    for line in lines:
+        cursor+=len(line)+1;line=line.removesuffix(b'\r');item=line.strip(b' \t')
+        if b'segfault' in line.lower() or item.startswith(b'ODBENCH-END'):return 'terminal',None
+        if item in (b'Single-Core',b'Multi-Core'):markers.append(('heading',item.decode()));ends.append(cursor)
+        elif (m:=re.fullmatch(rb'[ \t]*Running ([^\r\n]+)',line)):markers.append(('running',m.group(1).decode('ascii','strict')));ends.append(cursor)
+        elif item.startswith(b'Running '):raise ValueError('malformed Running line')
+    if len(markers)>len(EXPECTED):
+        if markers[:len(EXPECTED)]!=EXPECTED:raise ValueError('invalid transcript order')
+        return 'terminal',None
+    if markers!=EXPECTED[:len(markers)]:raise ValueError('invalid transcript order')
+    recorded=[e for e in events if e.get('event')=='marker']
+    if len(recorded)>len(markers):raise ValueError('event ahead of transcript')
+    for i,e in enumerate(recorded):
+        n=e.get('complete_bytes')
+        if (e.get('ordinal')!=i+1 or (e.get('kind'),e.get('name'))!=markers[i] or not isinstance(n,int)
+            or n!=ends[i] or digest(complete[:n])!=e.get('complete_sha256')):raise ValueError('event prefix mismatch')
+    LAST_COMPLETE=complete
+    if not markers or markers[-1][0]!='running':return None,None
+    stage=sum(kind=='running' for kind,_ in markers)-1
+    return stage,{'complete_bytes':end,'complete_sha256':digest(complete),'last_running':STAGES[stage]}
+
+def verify_process(pid):
+    os.kill(pid,0)
+    result=subprocess.run(['/bin/ps','-p',str(pid),'-o','uid=,nice=,comm='],capture_output=True,text=True,timeout=2,check=True)
+    fields=result.stdout.strip().split(None,2)
+    if len(fields)!=3 or fields[:2]!=['501','-5'] or fields[2]!=RUNNER or os.getpriority(os.PRIO_PROCESS,pid)!=-5:
+        raise ValueError('process UID, priority or path mismatch')
+    if digest(Path(RUNNER).read_bytes())!=SHA: raise ValueError('runner hash mismatch')
+
+def events_read(path):
+    return [json.loads(x) for x in path.read_bytes().splitlines(keepends=True) if x.endswith(b'\n')]
+
+def current(run,pid):
+    events=events_read(run/'multicore-asset-events.jsonl');checked=event_state(events,run.name,pid)
+    if checked=='terminal':return 'terminal',None
+    if checked is None:return None,None
+    return transcript_boundary((run/'com1-live.txt').read_bytes(),events)
+
+def ps_threads(pid):
+    return subprocess.run(['/bin/ps','-M','-p',str(pid),'-o','pid,uid,nice,%cpu,comm'],capture_output=True,text=True,timeout=3,check=True).stdout
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('run_dir',type=Path);ap.add_argument('--pid',type=int,required=True);ap.add_argument('--runner',type=Path,required=True);ap.add_argument('--runner-sha256',required=True);a=ap.parse_args()
+    global RUNNER,SHA
+    RUNNER=str(a.runner.resolve());SHA=a.runner_sha256
+    if not re.fullmatch(r'[0-9a-f]{64}',SHA):raise SystemExit('invalid runner SHA')
+    run=a.run_dir.resolve()
+    if not (run/'com1-live.txt').is_file():raise SystemExit('com1-live must exist before attach')
+    event_path=run/'multicore-asset-events.jsonl';log_path=run/'fullwatch-events.jsonl'
+    initial=event_state(events_read(event_path),run.name,a.pid)
+    if initial == 'terminal': raise SystemExit('runner already terminal')
+    verify_process(a.pid)
+    with log_path.open('x',buffering=1) as log:
+        def record(e): log.write(json.dumps(e,sort_keys=True)+'\n'); log.flush();os.fsync(log.fileno())
+        begin=time.monotonic(); seen=-1; deadline=None; first_sync=True
+        while time.monotonic()-begin<36000:
+            try:
+                os.kill(a.pid,0)
+                stage,before=current(run,a.pid)
+            except StageChanged:
+                # COM1 is ahead of its event: wait for the event before advancing.
+                time.sleep(.05);continue
+            except (OSError,ValueError,subprocess.SubprocessError) as error:
+                record({'event':'stop','reason':str(error)});return
+            if stage=='terminal':record({'event':'stop','reason':'runner_terminal'});return
+            if stage is None or stage<0:time.sleep(.05);continue
+            if first_sync:
+                record({'event':'attach','stage':STAGES[stage],'stage_index':stage,'phase':'single' if stage<16 else 'multi','local_mono_ns':time.monotonic_ns(),'boundary':before,'delay_from_local_observation':True})
+
+                if stage>0:record({'event':'skipped','stages':list(STAGES[:stage]),'reason':'attached_late'})
+                seen=stage-1;first_sync=False
+            if stage!=seen:
+                if deadline is not None and seen>=0:record({'event':'skipped','stages':[STAGES[seen]],'reason':'transition_before_due'})
+                if stage>seen+1:
+                    record({'event':'skipped','stages':list(STAGES[seen+1:stage]),'reason':'observed_late'})
+                    seen=stage-1;deadline=None
+                seen=stage;deadline=time.monotonic()+5.0
+                record({'event':'observed','stage':STAGES[stage],'stage_index':stage,'phase':'single' if stage<16 else 'multi','local_mono_ns':time.monotonic_ns(),'boundary':before})
+            if deadline is None or time.monotonic()<deadline:time.sleep(.05);continue
+            due=deadline;deadline=None
+            stem='fullwatch-'+str(stage+1)+'-'+re.sub(r'[^a-z0-9]+','-',STAGES[stage].lower()).strip('-')
+            sample=run/(stem+'.txt');pre=run/(stem+'-ps-before.txt');post=run/(stem+'-ps-after.txt')
+            if any(p.exists() or p.is_symlink() for p in (sample,pre,post)):
+                record({'event':'stop','reason':'output exists'});return
+            try:
+                verify_process(a.pid)
+                fresh,before=current(run,a.pid)
+                if fresh!=stage:raise ValueError('stage changed before ps')
+                pre.write_text(ps_threads(a.pid))
+                verify_process(a.pid)
+                fresh,before=current(run,a.pid)
+                if fresh!=stage:raise ValueError('stage changed before sample')
+                start=time.monotonic_ns()
+                if start>int((due+1)*10**9):raise ValueError('missed sampling deadline')
+                result=subprocess.run(['/usr/bin/sample',str(a.pid),'3','-file',str(sample)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10)
+                end=time.monotonic_ns()
+                fresh,after=current(run,a.pid)
+                if fresh!=stage:raise ValueError('stage changed during sample')
+                verify_process(a.pid)
+                fresh,after=current(run,a.pid)
+                if fresh!=stage:raise ValueError('stage changed before final ps')
+                post.write_text(ps_threads(a.pid))
+                fresh,after=current(run,a.pid)
+                transcript=(run/'com1-live.txt').read_bytes()
+                if (fresh!=stage or digest(transcript[:before['complete_bytes']])!=before['complete_sha256']
+                    or result.returncode!=0 or not sample.exists()):raise ValueError('sample invalid or stage changed')
+                record({'event':'sample','stage':STAGES[stage],'stage_index':stage,'phase':'single' if stage<16 else 'multi','usable':True,'observed_local_mono_ns':start,
+                        'due_local_mono_ns':int(due*10**9),
+                        'end_local_mono_ns':end,'before':before,'after':after,'sample_sha256':digest(sample.read_bytes()),
+                        'ps_before_sha256':digest(pre.read_bytes()),'ps_after_sha256':digest(post.read_bytes())})
+            except (OSError,ValueError,subprocess.SubprocessError) as error:
+                record({'event':'sample','stage':STAGES[stage],'stage_index':stage,'phase':'single' if stage<16 else 'multi','usable':False,'reason':str(error)})
+                try: fresh,_=current(run,a.pid)
+                except StageChanged:
+                    # Do not mark a future stage until its event is present.
+                    time.sleep(.05);continue
+                except (OSError,ValueError,subprocess.SubprocessError):return
+                if fresh=='terminal':return
+                if isinstance(fresh,int) and fresh>stage:
+                    if fresh>stage+1: record({'event':'skipped','stages':list(STAGES[stage+1:fresh]),'reason':'transition_during_sample'})
+                    seen=fresh-1;deadline=None
+        record({'event':'stop','reason':'monitor_timeout'})
+
+if __name__=='__main__':main()

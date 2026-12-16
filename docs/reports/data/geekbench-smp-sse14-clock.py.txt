@@ -1,0 +1,31 @@
+import time,sys,json
+from pathlib import Path
+base=Path('work/debian-bench/runs')
+def new():
+ return [d for d in base.glob('*-firmware-geekbench-4vcpu') if d.name>sys.argv[2]]
+d=None
+lower=time.monotonic_ns()
+print('waiting',flush=True)
+for _ in range(6000):
+ t=time.monotonic_ns()
+ if d is None:
+  dirs=new()
+  if dirs:d,=dirs
+ if d is None or not (d/'multicore-asset-events.jsonl').exists():
+  lower=t
+ else:
+  raw=(d/'multicore-asset-events.jsonl').read_bytes()
+  upper=time.monotonic_ns()
+  if b'\n' in raw:
+   info=json.loads(raw.splitlines()[0])
+   assert info['runner_sha256']==sys.argv[1] and info['event']=='launch' and info['nice']==-5 and info['uid']==501 and info['run_id']==d.name
+   with (d/'clock-bridge.json').open('x') as f:
+    json.dump({'lower_ns':lower-info['launch_mono_ns'],'upper_ns':upper-info['launch_mono_ns']},f)
+    f.write('\n')
+   for _ in range(250):
+    if (d/'com1-live.txt').is_file():print(d,info['pid']);break
+    time.sleep(.05)
+   else:raise SystemExit('missing COM1')
+   break
+ time.sleep(.01)
+else:raise SystemExit('no runner')

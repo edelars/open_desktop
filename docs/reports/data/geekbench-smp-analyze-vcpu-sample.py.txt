@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Exclusive macOS sample counts for each od-vcpu thread; never sum nested inclusive frames."""
+import re,sys,hashlib
+from collections import Counter
+from pathlib import Path
+
+HEADER=re.compile(r'^\s*(\d+) Thread_\d+: od-vcpu-(\d+)\s*$')
+NODE=re.compile(r'^((?:[!:|+] |  )*)(\d+) (.+)$')
+
+def normal(text):
+    return re.sub(r'\s+\+\s+[0-9, .]+\s+\[.*$', '', text)
+
+def vm_owner(stack):
+    for node in reversed(stack):
+        text=node['text']
+        if '(in od_runner' not in text or 'od_machine' not in text: continue
+        symbol=normal(text).split('  (in ',1)[0]
+        for marker,label in [('6Worker4call','Worker::call'),('11SharedState5sleep','SharedState::sleep'),('11SharedState6charge','SharedState::charge'),('6Worker3run','Worker::run'),('10ClockOwner15account_retired','ClockOwner::account_retired'),('10ClockOwner11step_budget','ClockOwner::step_budget'),('10ClockOwner12dispatch_all','ClockOwner::dispatch_all'),('20VirtualClockAdvancer15advance_time_ns','VirtualClockAdvancer::advance_time_ns')]:
+            if marker in symbol: return label
+        if 'turbo' in symbol: return 'turbo: '+symbol
+        return symbol
+    return '<no named VM parent>'
+
+def kind(stack):
+    path=' '.join(x['text'] for x in stack).lower()
+    if 'mutexwait' in path or 'mutex_firstfit_lock_wait' in path: return 'mutexwait'
+    if 'mutexdrop' in path or 'mutex_firstfit_wake' in path or 'mutex_firstfit_unlock' in path or 'pthread_mutex_unlock' in path: return 'mutexdrop'
+    if 'mutex' in path and ('lock' in path): return 'mutexlock'
+    if 'semaphore_signal' in path or 'sema4_signal' in path: return 'semaphore_signal'
+    if 'semaphore_wait' in path or 'sema4_wait' in path: return 'semaphore_wait'
+    if any(x in path for x in ('clock_gettime','mach_absolute_time','mach_timebase_info')): return 'clock'
+    if any(x in path for x in ('nanosleep','usleep','thread_sleep','sharedstate5sleep')): return 'sleep'
+    return 'other'
+
+def parse(sample):
+    lines=sample.splitlines(); headers=[(i,HEADER.match(line)) for i,line in enumerate(lines)];headers=[(i,m) for i,m in headers if m]
+    if len(headers)!=4 or {int(m[2]) for _,m in headers}!=set(range(4)):raise ValueError('need exactly od-vcpu-0..3')
+    result=[]
+    for index,h in headers:
+        total=int(h[1]);vcpu=int(h[2]);nodes=[];stack=[];prefix=None
+        for line in lines[index+1:]:
+            if re.match(r'^\s*\d+ Thread_',line) or line.startswith('Total number in stack') or line.startswith('Binary Images:'): break
+            if not line.strip(): continue
+            if prefix is None:
+                if line.startswith('    + '):prefix='    + '
+                elif line.startswith('      '):prefix='      '
+                else:raise ValueError(f'vcpu {vcpu}: bad root prefix {line!r}')
+            if not line.startswith(prefix):raise ValueError(f'vcpu {vcpu}: bad stack line {line!r}')
+            m=NODE.match(line[len(prefix):])
+            if not m:raise ValueError(f'vcpu {vcpu}: bad node {line!r}')
+            indent,count,text=m[1],int(m[2]),m[3]; depth=len(indent)//2
+            if len(indent)%2 or count<=0 or depth>len(stack):raise ValueError(f'vcpu {vcpu}: bad depth/count')
+            stack=stack[:depth]; node={'count':count,'child':0,'text':text,'depth':depth,'parent':stack[-1] if stack else None}
+            if stack:stack[-1]['child']+=count
+            nodes.append(node);stack.append(node)
+        if sum(n['count'] for n in nodes if n['depth']==0)!=total:raise ValueError(f'vcpu {vcpu}: root total mismatch')
+        if any(n['child']>n['count'] for n in nodes):raise ValueError(f'vcpu {vcpu}: children exceed parent')
+        named=Counter();categories=Counter();anon=0
+        for node in nodes:
+            exclusive=node['count']-node['child']
+            if not exclusive:continue
+            chain=[];p=node
+            while p is not None:chain.append(p);p=p['parent']
+            chain.reverse();text=node['text']
+            if text.startswith('???') or '(in <unknown binary>)' in text: anon+=exclusive
+            else:named[normal(text)]+=exclusive
+            categories[(kind(chain),vm_owner(chain))]+=exclusive
+        if anon+sum(named.values())!=total or sum(categories.values())!=total:raise ValueError(f'vcpu {vcpu}: exclusive total mismatch')
+        result.append((vcpu,total,anon,named,categories))
+    return sorted(result)
+
+def main():
+    if len(sys.argv)<2:raise SystemExit('usage: analyze_vcpu_sample.py SAMPLE [SAMPLE ...]')
+    for arg in sys.argv[1:]:
+        p=Path(arg);data=p.read_bytes();print(f'\n{p.name} sha256={hashlib.sha256(data).hexdigest()}')
+        for v,total,anon,named,categories in parse(data.decode('utf-8')):
+            print(f'vcpu={v} main_total={total} anonymous_exclusive={anon} ({100*anon/total:.2f}%) named_exclusive={sum(named.values())} sum=PASS')
+            print(' named exclusive:')
+            for label,count in named.most_common(10):print(f'  {count:5} {100*count/total:6.2f}% {label}')
+            print(' categories by nearest VM frame:')
+            for (category,owner),count in categories.most_common():
+                if category!='other' or count>=20:print(f'  {count:5} {100*count/total:6.2f}% {category} | {owner}')
+if __name__=='__main__':main()
