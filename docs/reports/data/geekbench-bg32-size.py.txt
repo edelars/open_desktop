@@ -1,0 +1,20 @@
+from pathlib import Path
+import sys
+def load(p):
+    cases={}
+    for line in Path(p).read_text().splitlines():
+        if 'BG32_SIZE ' not in line: continue
+        fields=dict(x.split('=') for x in line.split('BG32_SIZE ')[1].split())
+        n=int(fields['length'])
+        key=(fields['order'],fields['form'],n)
+        if key in cases or not (fields['parity']=='true' and int(fields['reference_retired'])==int(fields['total_retired'])==n+1 and int(fields['native_retired'])==int(fields['compiled_instructions'])==n and int(fields['general_steps'])==1):
+            raise ValueError(line)
+        cases[key]=(int(fields['compiled_blocks']),int(fields['generated_words']))
+    if set(cases)!={(m,f,n) for m in ['Relaxed','Tso'] for f in ['reg','mem','mixed'] for n in [32,40,48,52,56,60,62,63,64]}:raise ValueError('size matrix')
+    return cases
+a,b=map(load,sys.argv[1:])
+for k in sorted(a):
+    blocks,words=a[k]
+    if not (blocks==1+int(k[1]=='mem' and k[2]>=52) and 1<=b[k][0]<=blocks and 0<b[k][1]<=words):raise ValueError((k,a[k],b[k]))
+    if k[2]==64:print(k,a[k],b[k],round((b[k][1]/words-1)*100,3))
+print(len(a),'cases, splits:',sum(v[0]>1 for v in a.values()),sum(v[0]>1 for v in b.values()))

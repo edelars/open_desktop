@@ -1,0 +1,33 @@
+{
+  "run_id": "20261216-072242-firmware-geekbench-1vcpu",
+  "capture": [
+    6755570,
+    47,
+    4444141200,
+    94715261380768
+  ],
+  "guest_sha256": "e5a19b09cdd59f3d5037744272902e269b9d20b20e2d91bbca43d4e7c44c2d9f",
+  "guest_bytes": 366,
+  "generated_words": 6517,
+  "region_counts": {
+    "movups-mem": 20,
+    "mulps-reg": 20,
+    "addps-reg": 15,
+    "addps-mem": 5,
+    "movaps-mem": 4
+  },
+  "static_sites": {
+    "duplicate_xmm_checks": 40
+  },
+  "region_samples": {
+    "move_region": 14,
+    "xmm_checks": 10,
+    "mxcsr_gate": 1,
+    "operand_or_home": 13,
+    "save_fpcr": 3,
+    "save_fpsr": 137,
+    "general_sequence": 666
+  },
+  "all_target_samples": 844,
+  "limitation": "Samples describe host PCs, not execution counts, branch hit ratios or instruction latency."
+}

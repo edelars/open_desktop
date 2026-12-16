@@ -1,0 +1,93 @@
+"""BG32 fixed-work screening. Reuse the archived BG30 worker and validate both run orders."""
+import argparse
+import hashlib
+import json
+import os
+import runpy
+from pathlib import Path
+
+LAB=Path(__file__).resolve().parent
+WORKER=Path('docs/reports/data/geekbench-bg30-series.py.txt')
+SOURCE_SHA='4f9647d0bda960104a73b8b3b92e2c89d50893648c70b923df8fdd72c19952e5'
+if hashlib.sha256(WORKER.read_bytes()).hexdigest()!=SOURCE_SHA:
+    raise ValueError('BG30 worker changed')
+worker=runpy.run_path(str(WORKER))
+OUT=LAB/'runs'
+BINS={'base':LAB/'test-base','candidate':LAB/'test-candidate'}
+worker['measure'].__globals__.update(BINS=BINS, OUT=OUT)
+MODES=('sticky','normal','subnormal')
+ORDERS=('ABBA','BAAB')
+labels={'A':'base','B':'candidate'}
+schedule=[(mode,series,slot,labels[label]) for order_index,order in enumerate(ORDERS)
+          for mode in MODES for series in (2*order_index+1,2*order_index+2)
+          for slot,label in enumerate(order,1)]
+sha=worker['sha']
+
+def check(ok, label):
+    if not ok: raise ValueError(label)
+
+def audit(hashes):
+    manifest=json.loads((OUT/'manifest.json').read_text())
+    check(manifest['hashes']==hashes and manifest['worker']==SOURCE_SHA and
+          manifest['driver']==sha(Path(__file__)) and
+          [tuple(v) for v in manifest['schedule']]==schedule,'schedule or hashes changed')
+    for label,path in BINS.items():
+        check(sha(path)==hashes[label],'binary changed')
+    rows=[]
+    for mode,series,position,label in schedule:
+        stem=f'{mode}-{series}-{position}-{label}'
+        r=json.loads((OUT/(stem+'.json')).read_text())
+        check((r['mode'],r['series'],r['position'],r['label'])==(mode,series,position,label),stem)
+        check(r['sha_before']==hashes[label]==r['sha_after'] and r['exit']==0,stem)
+        log=OUT/(stem+'.log')
+        check(r['log']==log.name and r['log_sha256']==sha(log),stem)
+        metrics=worker['parse'](log.read_bytes(),mode,label,r['pid'])
+        check(all(r[k]==v for k,v in metrics.items()) and (r['uid'],r['euid'],r['nice'])==(501,501,-5),stem)
+        rows.append(r)
+    result={}
+    for mode in MODES:
+        for key,series_ids in [('ABBA',(1,2)),('BAAB',(3,4)),('both',(1,2,3,4))]:
+            group=[r for r in rows if r['mode']==mode and r['series'] in series_ids]
+            cold=worker['summarize'](group,'cold_ns')
+            warm=worker['summarize'](group,'warm_ns')
+            pairs=[]
+            for x,y in zip(group[::2],group[1::2]):
+                a,b=sorted((x,y),key=lambda r:r['label'])
+                check((a['label'],b['label'])==('base','candidate'),'invalid pair')
+                pairs.append((b['warm_ns']/a['warm_ns']-1)*100)
+            win=(warm['change_percent']<=-5 and max(pairs)<0 and warm['nonoverlap']
+                 and warm['difference_exceeds_spans'])
+            passed=win if mode=='sticky' else warm['change_percent']<=5
+            result[mode+'-'+key]=dict(cold=cold,warm=warm,pairs_percent=pairs,passed=passed)
+            print(mode,key,'warm %.3f%% cold %.3f%%'%(warm['change_percent'],cold['change_percent']),passed)
+    return dict(manifest=manifest,rows=rows,comparisons=result,all_pass=all(r['passed'] for r in result.values()))
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--base-sha',required=True)
+    parser.add_argument('--candidate-sha',required=True)
+    parser.add_argument('--audit',action='store_true')
+    args=parser.parse_args()
+    hashes=dict(base=args.base_sha,candidate=args.candidate_sha)
+    check(len(set(hashes.values()))==2,'identical binaries')
+    for name,path in BINS.items():
+        worker['regular_binary'](path)
+        check(sha(path)==hashes[name],'unexpected SHA')
+    if not args.audit:
+        check((os.getuid(),os.geteuid(),os.getpriority(os.PRIO_PROCESS,0))==(501,501,-5),'identity')
+        OUT.mkdir()
+        with (OUT/'manifest.json').open('x') as f:
+            json.dump(dict(hashes=hashes,worker=SOURCE_SHA,driver=sha(Path(__file__)),schedule=schedule),f,indent=2)
+        for mode,series,slot,label in schedule:
+            worker['measure'](mode,series,label,slot,hashes[label])
+    report=audit(hashes)
+    if args.audit:
+        check(report==json.loads((OUT/'audit.json').read_text()),'audit mismatch')
+    else:
+        with (OUT/'audit.json').open('x') as f:
+            json.dump(report,f,indent=2)
+            f.write('\n')
+    print('verified',len(report['rows']),'pass',report['all_pass'])
+    if not report['all_pass']:
+        raise SystemExit(2)
+if __name__=='__main__':main()

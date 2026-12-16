@@ -1,0 +1,76 @@
+"""Classify emitted sites in the same guest block as BG22 after strict map verification."""
+from collections import Counter
+from pathlib import Path
+import json
+import sys
+from analysis31 import analyze, disassemble, pcdetail, require, sha
+
+GUEST = 'e5a19b09cdd59f3d5037744272902e269b9d20b20e2d91bbca43d4e7c44c2d9f'
+
+def sites(run):
+    result = analyze(run)
+    rows = result['words']
+    keys = {(r['capture_seq'],r['generation'],int(r['host_base'],16)) for r in rows}
+    require(len(keys)==1,'need one sampled target publication')
+    key = (*next(iter(keys)), int(result['target_guest_rip'],16))
+    raw=(run/'background-pc.detail').read_bytes()
+    require(sha(raw)==result['detail_sha256'],'changed detail')
+    header=dict(v.split('=',1) for v in (run/'background-pc.map').open().readline().split()[1:])
+    capture=pcdetail.parse_detail(raw.decode().splitlines(),header)[key]
+    guest=capture['guest_bytes']
+    require(len(guest)==366 and sha(guest)==GUEST,'different guest instructions')
+    asm=disassemble(capture['words'])
+    regions=capture['regions']
+    require(len(regions)==64,'different region count')
+    weights=Counter()
+    for r in rows:
+        i=r['word_index']
+        require(asm[i]==r['instruction'] and i not in capture['links'],'site mismatch')
+        weights[i]+=r['samples']
+    by_site=Counter()
+    stats=Counter()
+    counts=Counter()
+    for n,(rip,start,end) in enumerate(regions):
+        next_rip=regions[n+1][0] if n+1<len(regions) else key[3]+len(guest)
+        part=guest[rip-key[3]:next_rip-key[3]]
+        if 0x40<=part[0]<=0x4f:part=part[1:]
+        require(part[0]==15 and part[1] in (0x10,0x29,0x58,0x59),'unexpected BG22 instruction')
+        name={0x10:'movups',0x29:'movaps',0x58:'addps',0x59:'mulps'}[part[1]]
+        name+='-reg' if part[2]>=192 else '-mem'
+        counts[name]+=1
+        if part[1] in (0x10,0x29):
+            by_site['move_region']+=sum(weights[i] for i in range(start,end))
+            continue
+        words=[asm[i].lower() for i in range(start,end)]
+        require(words[:2]==words[2:4] and words[0].startswith('ldr x16, [x21,') and words[1].startswith('cbz x16,'),'different XMM gate')
+        stats['duplicate_xmm_checks']+=1
+        require(words[4].startswith('ldr x14, [x21,') and words[5]=='ldr w14, [x14]','different initial MXCSR load')
+        fp=words.index('mrs x14, fpcr')
+        require(words[fp+1]=='mrs x15, fpsr','missing FPSR save')
+        op='fadd.4s ' if part[1]==0x58 else 'fmul.4s '
+        arith=[i for i,v in enumerate(words) if v.startswith(op)]
+        require(len(arith) in (1,2),'unexpected arithmetic')
+        if len(arith)==2:
+            first=arith[0]
+            require(words[fp+2].replace('x12','x14')==words[4] and words[fp+3]=='ldr w12, [x12]','different repeated MXCSR load')
+            require(words[first+1].startswith('tbnz w15, #0x4,') and words[first+2]=='msr fpsr, x15' and words[first+3].startswith('b '),'different fast tail')
+            stats['repeated_mxcsr_for_'+name]+=1
+        for j,w in enumerate(words):
+            if j<4: area='xmm_checks'
+            elif j<13: area='mxcsr_gate'
+            elif j<fp: area='operand_or_home'
+            elif j<=fp+1: area='save_fpcr' if j==fp else 'save_fpsr'
+            elif len(arith)==1 or j>first+3: area='general_sequence'
+            elif j<fp+8: area='mxcsr_and_fpcr_for_bounds'
+            elif j<first: area='operand_bounds'
+            elif j==first: area='bounded_arithmetic'
+            elif j==first+2: area='bounded_fpsr_restore'
+            else: area='bounded_tail_branch'
+            by_site[area]+=weights[start+j]
+    require(sum(by_site.values())==result['target_region_samples'],'incomplete accounting')
+    return dict(run_id=run.name,capture=key,guest_sha256=sha(guest),guest_bytes=len(guest),
+                generated_words=capture['size'],region_counts=counts,static_sites=stats,
+                region_samples=by_site,all_target_samples=sum(by_site.values()),
+                limitation='Samples describe host PCs, not execution counts, branch hit ratios or instruction latency.')
+
+if __name__=='__main__':print(json.dumps(sites(Path(sys.argv[1]).resolve()),indent=2))

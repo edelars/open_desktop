@@ -1,0 +1,86 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -10756,28 +10756,30 @@
+     /// unmasked exception, FTZ and DAZ have x86 responses the host FP unit does not reproduce, so
+     /// the general step runs the instruction.
+     fn fp_mxcsr_gate(&mut self, exit: Label) {
+-        self.fp_mxcsr_gate_impl(exit, false);
++        self.fp_mxcsr_gate_impl(exit, false, 14);
+     }
+
+-    fn fp_mxcsr_gate_impl(&mut self, exit: Label, allow_both: bool) {
++    fn fp_mxcsr_gate_impl(&mut self, exit: Label, allow_both: bool, mxcsr: u32) {
+         let asm = &mut self.asm;
+-        asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+-        asm.emit(a64::ldr_imm(4, 14, 14, 0));
+-        // Bits 31:16 are reserved (an architectural MXCSR has them clear).
+-        asm.emit(a64::lsr_imm(false, 15, 14, 16));
+-        asm.cbnz_to(false, 15, exit);
+-        // The scalar Add/Mul/Sub prototype admits equal DAZ and FTZ bits only.
++        asm.emit(a64::ldr_imm(8, mxcsr, 21, super::CTX_MXCSR));
++        asm.emit(a64::ldr_imm(4, mxcsr, mxcsr, 0));
+         if allow_both {
+-            asm.emit(a64::eor_reg_shift(false, 15, 14, 14, a64::LSR, 9));
++            // The scalar Add/Mul/Sub prototype admits equal DAZ and FTZ bits only.
++            asm.emit(a64::lsr_imm(false, 15, mxcsr, 16));
++            asm.cbnz_to(false, 15, exit);
++            asm.emit(a64::eor_reg_shift(false, 15, mxcsr, mxcsr, a64::LSR, 9));
+             asm.tbnz_to(15, 6, exit);
++            asm.emit(a64::and_imm(false, 15, mxcsr, 0x1f80).unwrap());
++            asm.emit(a64::eor_imm(false, 15, 15, 0x1f80).unwrap());
++            asm.cbnz_to(false, 15, exit);
+         } else {
+-            asm.tbnz_to(14, 15, exit);
+-            asm.tbnz_to(14, 6, exit);
++            // Ignore sticky status and rounding; require masked exceptions, DAZ/FTZ clear,
++            // and reserved bits clear in the original guest value.
++            asm.emit(a64::eor_imm(false, 15, mxcsr, 0x1f80).unwrap());
++            asm.emit(a64::and_imm(false, 15, 15, 0xffff_9fff).unwrap());
++            asm.emit(a64::lsr_imm(false, 15, 15, 6));
++            asm.cbnz_to(false, 15, exit);
+         }
+-        // The six exception masks all set.
+-        asm.emit(a64::and_imm(false, 15, 14, 0x1f80).unwrap());
+-        asm.emit(a64::eor_imm(false, 15, 15, 0x1f80).unwrap());
+-        asm.cbnz_to(false, 15, exit);
+     }
+
+     /// DIV admits normal finite operands in active lanes only: four for DIVPS, one for DIVSS.
+@@ -11565,20 +11567,20 @@
+     /// before the instruction with the XMM register and MXCSR untouched; the general step
+     /// then runs it with its exact semantics.
+     fn fp_arith(&mut self, kind: SseFpArithKind, shape: SseFpShape, dst: u8, src: Sse3Source) {
+-        self.xmm_gate();
+         let exit = self.exit_before();
+         let scalar_ftz = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64)
+             && matches!(
+                 kind,
+                 SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
+             );
+-        self.fp_mxcsr_gate_impl(exit, scalar_ftz);
++        let bounded_packed = matches!(shape, SseFpShape::Packed32)
++            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
++        let reuse_mxcsr = bounded_packed && matches!(src, Sse3Source::Register(_));
++        self.fp_mxcsr_gate_impl(exit, scalar_ftz, if reuse_mxcsr { 12 } else { 14 });
+         let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
+         if kind == SseFpArithKind::Div {
+             self.fp_div_normal_gate(shape, dreg, sreg, exit);
+         }
+-        let bounded_packed = matches!(shape, SseFpShape::Packed32)
+-            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
+         if !bounded_packed {
+             self.fp_preserve_home(dst);
+         }
+@@ -11591,8 +11593,10 @@
+             let done = self.asm.label();
+             // Bounded inputs cannot set DE, overflow, underflow, or invalid. With guest PE
+             // already set, restore the host FPSR only when its original IXC was clear.
+-            self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
+-            self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
++            if !reuse_mxcsr {
++                self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
++                self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
++            }
+             self.asm.tbz_to(12, 5, slow);
+             self.asm.cbnz_to(true, 14, slow);
+             self.asm.tbnz_to(12, 13, slow);

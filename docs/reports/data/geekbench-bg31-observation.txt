@@ -1,0 +1,11 @@
+runner=/private/tmp/od-iret-1214/bg31/runner-bg31r pid=93857 uid=501 nice=-5 runner_sha256=d655f21344fdf8ef893a803e0e19b7dd57815801e0587975e33d484f3f6a57ef source_sha256=45435e75551bb1a8307cb5d801a962f0cda50297d75c5c96153647ff5eb9a55b launch=0.059894333
+object_start=704.12540425
+background_start=865.770418
+pre_seen=924.238538375 pre_sha256=eab8dd9860761cea53450535419558c0b61089549bf080ffc46e92b859f5fcfe
+sample_start=924.238566416
+Sampling process 93857 for 4 seconds with 1 millisecond of run time between samples
+Sampling completed, processing symbols...
+Sample analysis of process 93857 written to file /Users/senya/projects/open_desktop/work/debian-bench/runs/20261216-131208-firmware-geekbench-1vcpu/background-pc-sample.txt
+sample_done=928.524370458 main_total=3051 anonymous_pcs=1026
+request_sent_mono_ns=928626871166
+runner_exit=-15 runner_sha256_after=d655f21344fdf8ef893a803e0e19b7dd57815801e0587975e33d484f3f6a57ef source_sha256_after=45435e75551bb1a8307cb5d801a962f0cda50297d75c5c96153647ff5eb9a55b

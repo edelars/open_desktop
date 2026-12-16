@@ -1,0 +1,13 @@
+{
+  "pid": 93857,
+  "runner_sha256": "d655f21344fdf8ef893a803e0e19b7dd57815801e0587975e33d484f3f6a57ef",
+  "source_sha256": "45435e75551bb1a8307cb5d801a962f0cda50297d75c5c96153647ff5eb9a55b",
+  "runner_launch_wall_ns": 1797426729014954000,
+  "anchor_wall_ns": 1797426729014953000,
+  "anchor_mono_ns": 59893583,
+  "start_wall_ns": 1797427653204673000,
+  "start_mono_ns": 924238566416,
+  "end_wall_ns": 1797427657480841000,
+  "end_mono_ns": 928514670916,
+  "sample_sha256": "49b09e471eadd8e14b04d05de59dfce3adbabfc193e07bedab782e955a832e8a"
+}
