@@ -1,0 +1,224 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -11990,28 +11990,63 @@
+ }
+
+ #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+-fn seed_sticky_host_fp() {
+-    let fpsr = (1u64 << 27) | 0x10;
++fn bg35_ixc() -> u64 {
++    match std::env::var("OD_BG35_IXC").as_deref() {
++        Ok("0") => 0,
++        Ok("1") => 0x10,
++        _ => panic!("OD_BG35_IXC must be exactly 0 or 1"),
++    }
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++fn seed_sticky_host_fp(ixc: u64) -> (u64, u64) {
++    let fpsr = (1u64 << 27) | ixc;
+     // SAFETY: traps are disabled and the caller's guard restores the thread state.
+     unsafe {
+         std::arch::asm!("msr fpcr, xzr", "msr fpsr, {0}", in(reg) fpsr, options(nostack));
+     }
+-    assert_sticky_host_fp();
++    assert_sticky_host_fp(ixc)
+ }
+
+ #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+-fn assert_sticky_host_fp() {
++fn assert_sticky_host_fp(ixc: u64) -> (u64, u64) {
+     let (fpcr, fpsr): (u64, u64);
+     // SAFETY: reading these thread-local registers has no side effects.
+     unsafe {
+         std::arch::asm!("mrs {0}, fpcr", "mrs {1}, fpsr", out(reg) fpcr, out(reg) fpsr, options(nostack));
+     }
+-    assert_eq!((fpcr, fpsr), (0, (1 << 27) | 0x10));
++    assert_eq!((fpcr, fpsr), (0, (1 << 27) | ixc));
++    (fpcr, fpsr)
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++fn bg35_print_state(
++    name: &str,
++    ixc: u64,
++    cb: (u64, u64),
++    ca: (u64, u64),
++    wb: (u64, u64),
++    wa: (u64, u64),
++) {
++    println!(
++        "BG35_FP_STATE test={name} ixc={} cold_fpcr_before={:#x} cold_fpsr_before={:#x} cold_fpcr_after={:#x} cold_fpsr_after={:#x} warm_fpcr_before={:#x} warm_fpsr_before={:#x} warm_fpcr_after={:#x} warm_fpsr_after={:#x}",
++        ixc >> 4,
++        cb.0,
++        cb.1,
++        ca.0,
++        ca.1,
++        wb.0,
++        wb.1,
++        wa.0,
++        wa.1
++    );
+ }
+
+ fn legacy_sse_background_row_microbench_body(subnormal: bool, sticky: bool) {
+     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+     let _restore = sticky.then(PackedHostFpRestore::capture);
++    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++    let ixc = sticky.then(bg35_ixc);
+     use std::time::Instant;
+     let iters = if subnormal {
+         30_000
+@@ -12132,16 +12167,12 @@
+     let initial_defined = machine.defined;
+     let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
+     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+-    if sticky {
+-        seed_sticky_host_fp();
+-    }
++    let cold_before = ixc.map(seed_sticky_host_fp);
+     let t = Instant::now();
+     let cold = run_turbo(&mut machine, engine.get(), iters * 212 + 10);
+     let cold_elapsed = t.elapsed();
+     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+-    if sticky {
+-        assert_sticky_host_fp();
+-    }
++    let cold_after = ixc.map(assert_sticky_host_fp);
+     let cold_stats = engine.get().stats.clone();
+     let cold_state = machine.state.clone();
+     let cold_fp = machine.fp.clone();
+@@ -12161,16 +12192,12 @@
+     machine.defined = initial_defined;
+     engine.get().stats = super::TurboStats::default();
+     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+-    if sticky {
+-        seed_sticky_host_fp();
+-    }
++    let warm_before = ixc.map(seed_sticky_host_fp);
+     let t = Instant::now();
+     let warm = run_turbo(&mut machine, engine.get(), iters * 212 + 10);
+     let warm_elapsed = t.elapsed();
+     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+-    if sticky {
+-        assert_sticky_host_fp();
+-    }
++    let warm_after = ixc.map(assert_sticky_host_fp);
+     let warm_stats = engine.get().stats.clone();
+     assert_eq!(cold.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+     assert_eq!(warm.exit, cold.exit);
+@@ -12212,6 +12239,17 @@
+         warm_stats.general_steps,
+         machine.fp.as_ref().unwrap().sse.mxcsr
+     );
++    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++    if let Some(ixc) = ixc {
++        bg35_print_state(
++            "row",
++            ixc,
++            cold_before.unwrap(),
++            cold_after.unwrap(),
++            warm_before.unwrap(),
++            warm_after.unwrap(),
++        );
++    }
+ }
+
+ #[cfg(unix)]
+@@ -22791,3 +22829,96 @@
+     }
+     assert!(failures.is_empty(), "differential failures: {failures:#?}");
+ }
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[test]
++#[ignore = "synthetic performance screening; run under nice -5"]
++fn bg35_pair_sticky_microbench() {
++    use std::time::Instant;
++    const ITERS: u64 = 8_388_608;
++    let _restore = PackedHostFpRestore::capture();
++    let ixc = bg35_ixc();
++    // movaps xmm0,xmm1; mulps xmm0,xmm2; addps xmm3,xmm0; dec rcx; jnz loop; hlt
++    let code = [
++        0x0f, 0x28, 0xc1, 0x0f, 0x59, 0xc2, 0x0f, 0x58, 0xd8, 0x48, 0xff, 0xc9, 0x75, 0xf2, 0xf4,
++    ];
++    let mut machine = Machine::new(0xa77);
++    machine.code(CODE, &code);
++    machine.sse(29);
++    machine.state.gpr[RCX as usize] = ITERS;
++    let fp = machine.fp.as_mut().unwrap();
++    fp.sse.mxcsr = 0x1f80;
++    for (lane, bits) in [0x3f80_0001u32, 0xbf80_0001, 0x4000_0001, 0xc000_0001]
++        .into_iter()
++        .enumerate()
++    {
++        fp.sse.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(&bits.to_le_bytes());
++        fp.sse.xmm[2][lane * 4..lane * 4 + 4].copy_from_slice(&0x3f7f_fffeu32.to_le_bytes());
++        fp.sse.xmm[3][lane * 4..lane * 4 + 4].copy_from_slice(&0u32.to_le_bytes());
++    }
++    let initial_state = machine.state.clone();
++    let initial_fp = machine.fp.clone();
++    let initial_defined = machine.defined;
++    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++    let cold_before = seed_sticky_host_fp(ixc);
++    let t = Instant::now();
++    let cold = run_turbo(&mut machine, engine.get(), ITERS * 5 + 10);
++    let cold_elapsed = t.elapsed();
++    let cold_after = assert_sticky_host_fp(ixc);
++    let cold_stats = engine.get().stats.clone();
++    let cold_state = machine.state.clone();
++    let cold_fp = machine.fp.clone();
++    machine.state = initial_state;
++    machine.fp = initial_fp;
++    machine.defined = initial_defined;
++    engine.get().stats = super::TurboStats::default();
++    let warm_before = seed_sticky_host_fp(ixc);
++    let t = Instant::now();
++    let warm = run_turbo(&mut machine, engine.get(), ITERS * 5 + 10);
++    let warm_elapsed = t.elapsed();
++    let warm_after = assert_sticky_host_fp(ixc);
++    let warm_stats = engine.get().stats.clone();
++    assert_eq!(cold.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++    assert_eq!(warm.exit, cold.exit);
++    assert_eq!(cold.instructions_executed, ITERS * 5 + 1);
++    assert_eq!(warm.instructions_executed, cold.instructions_executed);
++    assert_eq!(cold_stats.retired, ITERS * 5);
++    assert_eq!(warm_stats.retired, cold_stats.retired);
++    assert_eq!(cold_stats.general_steps, 1);
++    assert_eq!(warm_stats.general_steps, 1);
++    assert!(cold_stats.compiled_blocks > 0 && cold_stats.compiled_instructions > 0);
++    assert_eq!(warm_stats.compiled_blocks, 0);
++    assert_eq!(warm_stats.compiled_instructions, 0);
++    assert_eq!(machine.state, cold_state);
++    assert_eq!(machine.fp, cold_fp);
++    assert_eq!(machine.state.gpr[RCX as usize], 0);
++    let fp = machine.fp.as_ref().unwrap();
++    assert_eq!(fp.sse.mxcsr, 0x1fa0);
++    for (lane, bits) in [0x4b00_0000u32, 0xcb00_0000, 0x4b80_0000, 0xcb80_0000]
++        .into_iter()
++        .enumerate()
++    {
++        assert_eq!(&fp.sse.xmm[3][lane * 4..lane * 4 + 4], &bits.to_le_bytes());
++    }
++    println!(
++        "cold_ns={} warm_ns={} turbo_retired={} instructions_executed={} iterations={} compiled_cold={} compiled_warm={} general_cold={} general_warm={} mxcsr={:#x}",
++        cold_elapsed.as_nanos(),
++        warm_elapsed.as_nanos(),
++        cold_stats.retired,
++        cold.instructions_executed,
++        ITERS,
++        cold_stats.compiled_blocks,
++        warm_stats.compiled_blocks,
++        cold_stats.general_steps,
++        warm_stats.general_steps,
++        fp.sse.mxcsr
++    );
++    bg35_print_state(
++        "pair",
++        ixc,
++        cold_before,
++        cold_after,
++        warm_before,
++        warm_after,
++    );
++}

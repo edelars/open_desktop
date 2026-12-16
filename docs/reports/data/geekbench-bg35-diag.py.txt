@@ -1,0 +1,128 @@
+"""Check whole-engine SSE counters on the four unmodified BG34 guest images."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+
+LAB = Path(__file__).resolve().parent
+ROOT = Path.cwd()
+manifest = json.loads((LAB / "input-manifest.json").read_text())
+pattern = re.compile(r"^BG35_COUNTS engine=(\d+) visits=(\d+) reuse=(\d+) "
+                     r"ixc0=(\d+) ixc1=(\d+) reuse_ixc0_pair=(\d+)$", re.M)
+keys = ("visits", "reuse", "ixc0", "ixc1", "reuse_ixc0_pair")
+scale = runpy.run_path(str(LAB / "sticky/scale.py"))
+sha = scale["sha"]
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def preflight(expected, initial):
+    check(sha(LAB / "input-manifest.json") ==
+          "4a2ed315ccd718d46b14730244b2d8c3339fa0ed9b4ebf43eadaee922c076c71", "inputs")
+    check(sha(LAB / "sticky/scale.py") == sha(LAB / "exact/scale.py"), "scripts")
+    for group in ("sticky", "exact"):
+        check(sha(LAB / group / "runner-BG35D") == expected, "runner")
+    for file, digest in manifest["host"].items():
+        check(sha(ROOT / file) == digest, file)
+    for name, files in manifest["guests"].items():
+        folder = LAB / name
+        for f, digest in files.items():
+            check(sha(folder / f) == digest, name + "/" + f)
+        disk = folder / "working.raw"
+        check(disk.stat().st_size == manifest["rootfs_original_size"], "rootfs size")
+        if initial:
+            check(sha(disk) == manifest["rootfs_original_sha256"], "initial rootfs")
+
+
+def read(group, point, expected):
+    dest = LAB / group / ("scale-" + point)
+    data = json.loads((dest / "data.json").read_text())
+    workers = 1 if point[0] == "S" else 4
+    check(data["validation"] == "passed" and data["returncode"] == 0
+          and data["pid_uid_nice"][1:] == [501, -5] and data["pid_uid_nice"][0] > 0
+          and data["point"] == point and data["workers_expected"] == workers
+          and data["vcpus_requested"] == 4 and data["parallel"] and not data["tso_explicit"]
+          and data["sha256"]["runner"] == expected, point)
+    guest = LAB / group / ("longonepage" if workers == 1 else "longpages")
+    expected_files = manifest["guests"][str(guest.relative_to(LAB))]
+    for key, file in [("guest_init", "init"), ("guest_source", "init.c"), ("esp", "esp.raw"),
+                      ("initrd", "initrd.img"), ("seed", "seed.nv")]:
+        check(data["sha256"][key] == expected_files[file], key)
+    check(sha(dest / "esp.raw") == expected_files["esp.raw"], "ESP")
+    for key, file in [("firmware", "firmware.bin"), ("kernel", "out/vmlinuz")]:
+        check(data["sha256"][key] == manifest["host"]["work/debian-bench/" + file], key)
+    check(data["sha256"]["working_size_before"] == data["sha256"]["working_size_after"] ==
+          manifest["rootfs_original_size"], "disk")
+    expected_command = [
+        LAB / group / "runner-BG35D", "boot-firmware",
+        "--image", ROOT / "work/debian-bench/firmware.bin",
+        "--disk", dest / "esp.raw", "--disk", guest / "working.raw",
+        "--disk-write-cache", guest / "working.raw", "--nvme-pci",
+        "--nvram-in", guest / "seed.nv", "--nvram-out", dest / "nvram.out",
+        "--com1-out", dest / "com1.bin", "--com1-live", dest / "com1-live.txt",
+        "--budget", 20_000_000_000, "--ram-mib", 2048, "--cpu-loop", "unified",
+        "--guest", "windows", "--msr-unknown", "gp", "--parallel", "--vcpus", 4,
+    ]
+    check(data["cmd"] == list(map(str, expected_command)), "runner command")
+    raw = (dest / "com1.bin").read_bytes()
+    check(raw == (dest / "com1-live.txt").read_bytes(), "serial")
+    counters = scale["validate"](raw, data["markers"], scale["parse_report"](dest / "log"),
+                                 4, workers, True)
+    check(counters == data["counters"], "completion")
+    text = (dest / "log").read_text(errors="replace")
+    rows = pattern.findall(text)
+    check(len(rows) == text.count("BG35_COUNTS") == 4, f"{point} engines: {rows}")
+    engines = {}
+    for row in rows:
+        engine, visits, reuse, zero, one, pairs = map(int, row)
+        check(reuse <= visits and zero + one <= visits and pairs <= min(reuse, zero),
+              "inconsistent counts")
+        engines[engine] = dict(zip(keys, [visits, reuse, zero, one, pairs]))
+    check(set(engines) == set(range(4)), "engine IDs")
+    totals = {k: sum(x[k] for x in engines.values()) for k in keys}
+    print(group, point, totals, flush=True)
+    return dict(group=group, point=point, iterations=workers * 8388608,
+                pid_uid_nice=data["pid_uid_nice"], engines={str(k): v for k, v in engines.items()},
+                totals=totals, counters=counters, data_sha=sha(dest / "data.json"),
+                log_sha=sha(dest / "log"), serial_sha=sha(dest / "com1.bin"))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sha", required=True)
+    parser.add_argument("--audit", action="store_true")
+    args = parser.parse_args()
+    if not args.audit:
+        check((os.getuid(), os.geteuid(), os.getpriority(os.PRIO_PROCESS, 0)) ==
+              (501, 501, -5), "identity")
+    preflight(args.sha, not args.audit)
+    results = []
+    for i, groups in enumerate([("sticky", "exact"), ("exact", "sticky")]):
+        for group in groups:
+            for mode in ("SP" if i == 0 else "PS"):
+                point = mode + "350" + str(i)
+                if not args.audit:
+                    subprocess.run([sys.executable, str(LAB / group / "scale.py"), point],
+                                   check=True)
+                results.append(read(group, point, args.sha))
+    preflight(args.sha, False)
+    report = dict(runner=args.sha, script=sha(Path(__file__)), scale=sha(LAB / "sticky/scale.py"),
+                  runs=results)
+    dest = LAB / "counts.json"
+    if args.audit:
+        check(json.loads(dest.read_text()) == report, "counts mismatch")
+    else:
+        with dest.open("x") as f:
+            json.dump(report, f, indent=2)
+            f.write("\n")
+
+
+if __name__ == "__main__":
+    main()

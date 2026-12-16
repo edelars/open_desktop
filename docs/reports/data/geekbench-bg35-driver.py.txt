@@ -1,0 +1,142 @@
+"""BG35 IXC sensitivity. Reuse the fixed BG30 process, hash and timing checks."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+
+LAB = Path(__file__).resolve().parent
+SOURCE = Path("docs/reports/data/geekbench-bg30-series.py.txt")
+SHA = "4f9647d0bda960104a73b8b3b92e2c89d50893648c70b923df8fdd72c19952e5"
+if hashlib.sha256(SOURCE.read_bytes()).hexdigest() != SHA:
+    raise ValueError("unexpected worker")
+worker = runpy.run_path(str(SOURCE))
+sha = worker["sha"]
+out = LAB / "runs"
+bins = {arm: LAB / ("test-" + arm) for arm in ("base", "candidate")}
+tests = {"row": "legacy_sse_background_row_sticky_microbench",
+         "pair": "bg35_pair_sticky_microbench"}
+wrapper = r'''import os, sys
+path, mode = sys.argv[1:]
+uid, euid, nice = os.getuid(), os.geteuid(), os.getpriority(os.PRIO_PROCESS, 0)
+os.write(1, f"SSE-IDENTITY pid={os.getpid()} uid={uid} euid={euid} nice={nice}\n".encode())
+if (uid, euid, nice) != (501, 501, -5): sys.exit(125)
+env = {"PATH": "/usr/bin:/bin", "HOME": "/Users/senya", "OD_FPSR_MICRO_ITERS": "300000",
+       "OD_BG35_IXC": mode[-1]}
+test = "turbo::tests::" + %r[mode[:-1]]
+os.execve(path, [path, "--exact", test, "--ignored", "--test-threads=1", "--nocapture"], env)
+''' % tests
+
+
+def require(condition, name):
+    if not condition:
+        raise ValueError(name)
+
+
+def parse(log, mode, label, pid):
+    text = log.decode()
+    kind, ixc = mode[:-1], int(mode[-1])
+    require(worker["IDENT"].findall(text) == [(str(pid), "501", "501", "-5")], "identity")
+    rows = re.findall(r"^test turbo::tests::(\w+) \.\.\. cold_ns=(\d+) warm_ns=(\d+) "
+                      r"turbo_retired=(\d+) instructions_executed=(\d+) iterations=(\d+) "
+                      r"compiled_cold=(\d+) compiled_warm=(\d+) general_cold=(\d+) "
+                      r"general_warm=(\d+) mxcsr=(0x[0-9a-f]+)$", text, re.M)
+    require(len(rows) == 1 and rows[0][0] == tests[kind], "test or metrics")
+    cold, warm, native, total, n, jit, new, g1, g2 = map(int, rows[0][1:-1])
+    expected = (300000, 63600004) if kind == "row" else (8388608, 41943041)
+    require((n, total) == expected and native + 1 == total and min(cold, warm, jit) > 0
+            and (new, g1, g2) == (0, 1, 1) and rows[0][-1] == "0x1fa0", "work")
+    states = re.findall(r"^BG35_FP_STATE (.*)$", text, re.M)
+    require(len(states) == 1, "missing state")
+    fields = states[0].split()
+    require(len(fields) == 10 and fields[:2] == ["test=" + kind, f"ixc={ixc}"], "state label")
+    actual = {}
+    for field in fields[2:]:
+        key, value = field.split("=")
+        actual[key] = int(value, 16)
+    expected_fp = {f"{phase}_{reg}_{at}": v
+                   for phase in ("cold", "warm") for at in ("before", "after")
+                   for reg, v in (("fpcr", 0), ("fpsr", 1 << 27 | ixc << 4))}
+    require(actual == expected_fp, "FP state")
+    require(re.search(r"^test result: ok\. 1 passed; 0 failed;", text, re.M), "result")
+    return dict(cold_ns=cold, warm_ns=warm, iterations=n, instructions=total, native=native,
+                compiled_cold=jit, compiled_warm=new, general=[g1, g2], mxcsr=rows[0][-1], fp=actual)
+
+
+worker["measure"].__globals__.update(BINS=bins, OUT=out, parse=parse, EXEC_WRAPPER=wrapper)
+modes = ["row0", "row1", "pair0", "pair1"]
+schedule = [[mode, series, slot, "base" if arm == "A" else "candidate"]
+            for series, order in enumerate(("ABBA", "ABBA", "BAAB", "BAAB"), 1)
+            for mode in (modes if series % 2 else modes[::-1])
+            for slot, arm in enumerate(order, 1)]
+
+
+def summarize(rows):
+    result = {}
+    for key, ids in [("ABBA", (1, 2)), ("BAAB", (3, 4)), ("both", (1, 2, 3, 4))]:
+        for mode in modes:
+            group = [r for r in rows if r["mode"] == mode and r["series"] in ids]
+            cold = worker["summarize"](group, "cold_ns")
+            warm = worker["summarize"](group, "warm_ns")
+            wins = sum(b < a for a, b in zip(warm["base"], warm["candidate"]))
+            gain = (warm["change_percent"] <= -5 and wins == len(group) // 2
+                    and warm["nonoverlap"] and warm["difference_exceeds_spans"])
+            result[f"{mode}-{key}"] = dict(cold=cold, warm=warm, wins=wins, gain=gain)
+            print(mode, key, "warm %.3f%% cold %.3f%%" %
+                  (warm["change_percent"], cold["change_percent"]), wins, gain)
+        for kind in tests:
+            zero, one = [result[f"{kind}{ixc}-{key}"]["warm"] for ixc in (0, 1)]
+            result[f"{kind}-ixc1-vs-0-{key}"] = {
+                arm: (one[arm + "_median"] / zero[arm + "_median"] - 1) * 100 for arm in bins}
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    for arm in bins:
+        parser.add_argument(f"--{arm}-sha", required=True)
+    parser.add_argument("--audit", action="store_true")
+    args = parser.parse_args()
+    hashes = dict(base=args.base_sha, candidate=args.candidate_sha)
+    require(len(set(hashes.values())) == 2, "identical binaries")
+    for arm, path in bins.items():
+        worker["regular_binary"](path)
+        require(sha(path) == hashes[arm], "unexpected binary")
+    manifest = dict(hashes=hashes, worker=SHA, driver=sha(Path(__file__)), schedule=schedule)
+    if not args.audit:
+        require((os.getuid(), os.geteuid(), os.getpriority(os.PRIO_PROCESS, 0)) == (501, 501, -5),
+                "identity")
+        out.mkdir()
+        with (out / "manifest.json").open("x") as f:
+            json.dump(manifest, f)
+        for mode, series, slot, arm in schedule:
+            worker["measure"](mode, series, arm, slot, hashes[arm])
+    require(json.loads((out / "manifest.json").read_text()) == manifest, "manifest")
+    rows = []
+    for mode, series, slot, arm in schedule:
+        stem = f"{mode}-{series}-{slot}-{arm}"
+        r = json.loads((out / (stem + ".json")).read_text())
+        log = out / (stem + ".log")
+        require((r["mode"], r["series"], r["position"], r["label"]) ==
+                (mode, series, slot, arm), stem)
+        require(r["sha_before"] == hashes[arm] == r["sha_after"] and r["exit"] == 0
+                and r["log"] == log.name and r["log_sha256"] == sha(log)
+                and (r["uid"], r["euid"], r["nice"]) == (501, 501, -5), stem)
+        metrics = parse(log.read_bytes(), mode, arm, r["pid"])
+        require(all(r[k] == v for k, v in metrics.items()), stem)
+        rows.append(r)
+    require(all(sha(path) == hashes[arm] for arm, path in bins.items()), "final SHA")
+    report = dict(manifest=manifest, rows=rows, comparisons=summarize(rows))
+    if args.audit:
+        require(json.loads((out / "audit.json").read_text()) == report, "audit mismatch")
+    else:
+        with (out / "audit.json").open("x") as f:
+            json.dump(report, f, indent=2)
+            f.write("\n")
+    print("verified", len(rows))
+
+
+if __name__ == "__main__":
+    main()

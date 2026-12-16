@@ -1,0 +1,455 @@
+{
+  "runner": "b7b1eb0f4d6a070c7c8efe1e84046ed936628116d41dd9190727ff2481165355",
+  "script": "08fb96174203577c3feaa2e150f55faa655662cfc617a2be3214d0dcdf0c65d6",
+  "scale": "e7bf98fa1dd7a152501527529492eb935d06dc81a901f3a1b620db75341f151e",
+  "runs": [
+    {
+      "group": "sticky",
+      "point": "S3500",
+      "iterations": 8388608,
+      "pid_uid_nice": [
+        74525,
+        501,
+        -5
+      ],
+      "engines": {
+        "0": {
+          "visits": 16777216,
+          "reuse": 8388602,
+          "ixc0": 16777215,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 8388601
+        },
+        "1": {
+          "visits": 0,
+          "reuse": 0,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "2": {
+          "visits": 0,
+          "reuse": 0,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "3": {
+          "visits": 0,
+          "reuse": 0,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        }
+      },
+      "totals": {
+        "visits": 16777216,
+        "reuse": 8388602,
+        "ixc0": 16777215,
+        "ixc1": 0,
+        "reuse_ixc0_pair": 8388601
+      },
+      "counters": {
+        "page_faults_delivered": 8207,
+        "exceptions_delivered": 8217,
+        "retired": 3605581070,
+        "online_cpus": 4
+      },
+      "data_sha": "7ee2f904c788ea6d6b993bb8e7ad06b41b9a121e12f812e5128794b474da02f1",
+      "log_sha": "1afc9ffc0ea034a6662f849a3fc40d2d47009c0d602409ac2ba625fe9dd94ae9",
+      "serial_sha": "ee59b24a670a9b2b932d698e3e99316a56185ad57996ec62f149327b27b2876e"
+    },
+    {
+      "group": "sticky",
+      "point": "P3500",
+      "iterations": 33554432,
+      "pid_uid_nice": [
+        74540,
+        501,
+        -5
+      ],
+      "engines": {
+        "0": {
+          "visits": 16777216,
+          "reuse": 8388603,
+          "ixc0": 16777215,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 8388602
+        },
+        "1": {
+          "visits": 16777216,
+          "reuse": 8388608,
+          "ixc0": 16777215,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 8388607
+        },
+        "2": {
+          "visits": 16777216,
+          "reuse": 8388606,
+          "ixc0": 16777215,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 8388605
+        },
+        "3": {
+          "visits": 16777216,
+          "reuse": 8388608,
+          "ixc0": 16777215,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 8388607
+        }
+      },
+      "totals": {
+        "visits": 67108864,
+        "reuse": 33554425,
+        "ixc0": 67108860,
+        "ixc1": 0,
+        "reuse_ixc0_pair": 33554421
+      },
+      "counters": {
+        "page_faults_delivered": 32799,
+        "exceptions_delivered": 32809,
+        "retired": 3952378012,
+        "online_cpus": 4
+      },
+      "data_sha": "534d19216c84c449e5aa42294f40390014672b55c10837ec17e6fac092976635",
+      "log_sha": "b0ac1ca9b5eef29e77fdf90e7a96438ca88c1364ae0053650999876107f592bc",
+      "serial_sha": "058d392d15e3431b5f629e696b9cca2370d6ff9523e5a3c13b28462cfe370521"
+    },
+    {
+      "group": "exact",
+      "point": "S3500",
+      "iterations": 8388608,
+      "pid_uid_nice": [
+        74584,
+        501,
+        -5
+      ],
+      "engines": {
+        "0": {
+          "visits": 16777216,
+          "reuse": 8388599,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "1": {
+          "visits": 0,
+          "reuse": 0,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "2": {
+          "visits": 0,
+          "reuse": 0,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "3": {
+          "visits": 0,
+          "reuse": 0,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        }
+      },
+      "totals": {
+        "visits": 16777216,
+        "reuse": 8388599,
+        "ixc0": 0,
+        "ixc1": 0,
+        "reuse_ixc0_pair": 0
+      },
+      "counters": {
+        "page_faults_delivered": 8208,
+        "exceptions_delivered": 8218,
+        "retired": 3911771100,
+        "online_cpus": 4
+      },
+      "data_sha": "704b4cfe0e398bb9fb9050843ee4f30d4ee0fb20d92dd42a8540a92643fa549f",
+      "log_sha": "3e49f8d92246c8864fcf060f4ad846abd380f6d1e06f9aa41b6c60454ebdf08f",
+      "serial_sha": "20b26aeb3d624b5a34ede6bb1b58721a7f7a8e2c1bede8249a253fd9bf1fda43"
+    },
+    {
+      "group": "exact",
+      "point": "P3500",
+      "iterations": 33554432,
+      "pid_uid_nice": [
+        74623,
+        501,
+        -5
+      ],
+      "engines": {
+        "0": {
+          "visits": 16777216,
+          "reuse": 8388605,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "1": {
+          "visits": 16777216,
+          "reuse": 8388608,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "2": {
+          "visits": 16777216,
+          "reuse": 8388608,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "3": {
+          "visits": 16777216,
+          "reuse": 8388604,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        }
+      },
+      "totals": {
+        "visits": 67108864,
+        "reuse": 33554425,
+        "ixc0": 0,
+        "ixc1": 0,
+        "reuse_ixc0_pair": 0
+      },
+      "counters": {
+        "page_faults_delivered": 32798,
+        "exceptions_delivered": 32808,
+        "retired": 4149374362,
+        "online_cpus": 4
+      },
+      "data_sha": "7c91ad92e5bf460b634aaf2407f3ae2859bd850cbc093fcf1a48f7e90f3c8477",
+      "log_sha": "e8396975ca572d60f57b760189a7a6ad15f0535eca0dc8ab2d4bd833ce8e0474",
+      "serial_sha": "ea9e6d18834d9bf8880830d97385c82cf4c1d5a143e2125d82b9f79475f2c7d4"
+    },
+    {
+      "group": "exact",
+      "point": "P3501",
+      "iterations": 33554432,
+      "pid_uid_nice": [
+        74635,
+        501,
+        -5
+      ],
+      "engines": {
+        "0": {
+          "visits": 16777216,
+          "reuse": 8388608,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "1": {
+          "visits": 16777216,
+          "reuse": 8388608,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "2": {
+          "visits": 16777216,
+          "reuse": 8388607,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "3": {
+          "visits": 16777216,
+          "reuse": 8388607,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        }
+      },
+      "totals": {
+        "visits": 67108864,
+        "reuse": 33554430,
+        "ixc0": 0,
+        "ixc1": 0,
+        "reuse_ixc0_pair": 0
+      },
+      "counters": {
+        "page_faults_delivered": 32798,
+        "exceptions_delivered": 32808,
+        "retired": 4200313681,
+        "online_cpus": 4
+      },
+      "data_sha": "a9fc0d77ca528e2e59aff520c3e52a8eee3d95d90966d65527542ffa5757b3e6",
+      "log_sha": "daf52d565681d2a96e376b6b18b2512c2a91b8eeddf6a09a4a5458442ba9ab34",
+      "serial_sha": "0fa39023b13a7b4ca1cff3a19bda5cda3a6f058ac3529429b37678a327372bab"
+    },
+    {
+      "group": "exact",
+      "point": "S3501",
+      "iterations": 8388608,
+      "pid_uid_nice": [
+        74679,
+        501,
+        -5
+      ],
+      "engines": {
+        "0": {
+          "visits": 16777216,
+          "reuse": 8388599,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "1": {
+          "visits": 0,
+          "reuse": 0,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "2": {
+          "visits": 0,
+          "reuse": 0,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "3": {
+          "visits": 0,
+          "reuse": 0,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        }
+      },
+      "totals": {
+        "visits": 16777216,
+        "reuse": 8388599,
+        "ixc0": 0,
+        "ixc1": 0,
+        "reuse_ixc0_pair": 0
+      },
+      "counters": {
+        "page_faults_delivered": 8207,
+        "exceptions_delivered": 8217,
+        "retired": 3517855359,
+        "online_cpus": 4
+      },
+      "data_sha": "2afdaf2b2d607a78684b9a9d6f2ce1406fbdaea69cad6e2551fc5633bae84ab1",
+      "log_sha": "a1ab34dcfaa2725f366451b7bc603940bb89c2fae18e71713f37d23bea38ce18",
+      "serial_sha": "fb38944187b3fc923405d297afa232b5ffebd7996351cab074d35b32488a4696"
+    },
+    {
+      "group": "sticky",
+      "point": "P3501",
+      "iterations": 33554432,
+      "pid_uid_nice": [
+        74714,
+        501,
+        -5
+      ],
+      "engines": {
+        "0": {
+          "visits": 16777216,
+          "reuse": 8388607,
+          "ixc0": 16777215,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 8388606
+        },
+        "1": {
+          "visits": 16777216,
+          "reuse": 8388606,
+          "ixc0": 16777215,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 8388605
+        },
+        "2": {
+          "visits": 16777216,
+          "reuse": 8388608,
+          "ixc0": 16777215,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 8388607
+        },
+        "3": {
+          "visits": 16777216,
+          "reuse": 8388608,
+          "ixc0": 16777215,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 8388607
+        }
+      },
+      "totals": {
+        "visits": 67108864,
+        "reuse": 33554429,
+        "ixc0": 67108860,
+        "ixc1": 0,
+        "reuse_ixc0_pair": 33554425
+      },
+      "counters": {
+        "page_faults_delivered": 32800,
+        "exceptions_delivered": 32810,
+        "retired": 4005315338,
+        "online_cpus": 4
+      },
+      "data_sha": "db870873248aac8fef020c7bbfb5616faa72a0c74ee26913f40bef1cf688612e",
+      "log_sha": "41ae1d7f14ccfe1be05530b1fcafb1e21803bf7284a249a94dd08036e75da4e8",
+      "serial_sha": "857c8e775e5be27befb5de300168a28a6669e3e86a182088905932e26c0d01e4"
+    },
+    {
+      "group": "sticky",
+      "point": "S3501",
+      "iterations": 8388608,
+      "pid_uid_nice": [
+        74724,
+        501,
+        -5
+      ],
+      "engines": {
+        "0": {
+          "visits": 16777216,
+          "reuse": 8388597,
+          "ixc0": 16777215,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 8388596
+        },
+        "1": {
+          "visits": 0,
+          "reuse": 0,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "2": {
+          "visits": 0,
+          "reuse": 0,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        },
+        "3": {
+          "visits": 0,
+          "reuse": 0,
+          "ixc0": 0,
+          "ixc1": 0,
+          "reuse_ixc0_pair": 0
+        }
+      },
+      "totals": {
+        "visits": 16777216,
+        "reuse": 8388597,
+        "ixc0": 16777215,
+        "ixc1": 0,
+        "reuse_ixc0_pair": 8388596
+      },
+      "counters": {
+        "page_faults_delivered": 8207,
+        "exceptions_delivered": 8217,
+        "retired": 3778291633,
+        "online_cpus": 4
+      },
+      "data_sha": "51e5551d18ed0a6b527bab62b0ca43514d3cb4a8b6a3ad7b2437ed5c4f115db1",
+      "log_sha": "7a17546d2c1101f7007fbcfeed9603a1a982f42fcee2d0fec54083b444f7fe39",
+      "serial_sha": "4fbc9085718a4ae64c9282ac48a4bf6972a3a21efd3d3ca4ddb0a32cc1963e60"
+    }
+  ]
+}

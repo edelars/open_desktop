@@ -1,0 +1,109 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5804,6 +5804,12 @@
+ }
+
+ impl<'e> Ctx<'e> {
++    fn bg35_increment(&mut self, offset: u32) {
++        self.asm.emit(a64::ldr_imm(8, 12, 21, offset));
++        self.asm.emit(a64::add_imm(true, 12, 12, 1, false));
++        self.asm.emit(a64::str_imm(8, 12, 21, offset));
++    }
++
+     fn exit_before(&mut self) -> Label {
+         if let Some(label) = self.exit_here {
+             return label;
+@@ -11602,6 +11608,10 @@
+             self.asm.emit(a64::mrs_fpsr(15));
+         }
+         let bounded_done = if bounded_packed {
++            self.bg35_increment(super::CTX_BG35_VISITS);
++            if reuse_env {
++                self.bg35_increment(super::CTX_BG35_REUSE);
++            }
+             let slow = self.asm.label();
+             let done = self.asm.label();
+             // Bounded inputs cannot set DE, overflow, underflow, or invalid. With guest PE
+@@ -11636,10 +11646,29 @@
+             self.asm.tbz_to(13, 63, slow);
+             self.asm
+                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
++            let ixc1 = self.asm.label();
++            let counted = self.asm.label();
++            self.asm.tbnz_to(15, 4, ixc1);
++            self.bg35_increment(super::CTX_BG35_IXC0);
++            if reuse_env {
++                let no_pair = self.asm.label();
++                self.asm.emit(a64::ldr_imm(8, 13, 21, super::CTX_BG35_LAST));
++                self.asm.cbz_to(true, 13, no_pair);
++                self.bg35_increment(super::CTX_BG35_PAIR);
++                self.asm.bind(no_pair);
++            }
++            self.asm.emit(a64::movz(true, 12, 1, 0));
++            self.asm.emit(a64::str_imm(8, 12, 21, super::CTX_BG35_LAST));
++            self.asm.b_to(counted);
++            self.asm.bind(ixc1);
++            self.bg35_increment(super::CTX_BG35_IXC1);
++            self.asm.emit(a64::str_imm(8, 31, 21, super::CTX_BG35_LAST));
++            self.asm.bind(counted);
+             self.asm.tbnz_to(15, 4, done);
+             self.asm.emit(a64::msr_fpsr(15));
+             self.asm.b_to(done);
+             self.asm.bind(slow);
++            self.asm.emit(a64::str_imm(8, 31, 21, super::CTX_BG35_LAST));
+             self.fp_preserve_home(dst);
+             Some(done)
+         } else {
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -583,8 +583,36 @@
+     /// retire, 0 for a refusal or an unaccounted partial; the iteration count for a
+     /// CPL3 budgeted form). The rep template folds it into the x20 budget register.
+     pub rep_consumed: u64, // 544
++    pub bg35_engine: usize,
++    pub bg35_visits: u64,
++    pub bg35_reuse: u64,
++    pub bg35_ixc0: u64,
++    pub bg35_ixc1: u64,
++    pub bg35_reuse_ixc0_pair: u64,
++    pub bg35_last_ixc0: u64,
++}
++
++impl Drop for TurboCtx {
++    fn drop(&mut self) {
++        eprintln!(
++            "BG35_COUNTS engine={} visits={} reuse={} ixc0={} ixc1={} reuse_ixc0_pair={}",
++            self.bg35_engine,
++            self.bg35_visits,
++            self.bg35_reuse,
++            self.bg35_ixc0,
++            self.bg35_ixc1,
++            self.bg35_reuse_ixc0_pair
++        );
++    }
+ }
+
++pub(crate) const CTX_BG35_VISITS: u32 = std::mem::offset_of!(TurboCtx, bg35_visits) as u32;
++pub(crate) const CTX_BG35_REUSE: u32 = std::mem::offset_of!(TurboCtx, bg35_reuse) as u32;
++pub(crate) const CTX_BG35_IXC0: u32 = std::mem::offset_of!(TurboCtx, bg35_ixc0) as u32;
++pub(crate) const CTX_BG35_IXC1: u32 = std::mem::offset_of!(TurboCtx, bg35_ixc1) as u32;
++pub(crate) const CTX_BG35_PAIR: u32 = std::mem::offset_of!(TurboCtx, bg35_reuse_ixc0_pair) as u32;
++pub(crate) const CTX_BG35_LAST: u32 = std::mem::offset_of!(TurboCtx, bg35_last_ixc0) as u32;
++
+ pub(crate) const CTX_BUDGET: u32 = 0;
+ pub(crate) const CTX_NZCV: u32 = 8;
+ pub(crate) const CTX_PF: u32 = 16;
+@@ -1780,6 +1808,13 @@
+             gs_base: 1,
+             gs_limit: 0,
+             rep_consumed: 0,
++            bg35_engine: engine_index,
++            bg35_visits: 0,
++            bg35_reuse: 0,
++            bg35_ixc0: 0,
++            bg35_ixc1: 0,
++            bg35_reuse_ixc0_pair: 0,
++            bg35_last_ixc0: 0,
+             privileged: 0,
+             ss_base: 1,
+             ss_limit: 0,
