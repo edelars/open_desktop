@@ -1,0 +1,103 @@
+"""Compute BG39 completion medians from two audited series and their COM1 observations."""
+import hashlib
+import json
+from pathlib import Path
+import re
+from statistics import median
+import sys
+
+LENGTHS = {"short": 4194304, "long": 16777216}
+ARMS = {"A": "a6616e8d6bbd1297f6b90b477cffa0109024ba0ef1c90d53e48a9bd2aca922c0",
+        "B": "f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8"}
+
+
+def check(value):
+    if not value:
+        raise ValueError("inconsistent BG39 data")
+
+
+def collect(root, files):
+    records = []
+    scales = None
+    for path, prefix, order in zip(files, ("390", "391"), ("ABBA", "BAAB")):
+        audit = json.loads(Path(path).read_text())
+        check(audit["runner_sha256"] == ARMS and len(audit["runs"]) == 32)
+        if scales is None:
+            scales = audit["scale_sha256"]
+        check(len(scales) == 4 and audit["scale_sha256"] == scales)
+        for r in audit["runs"]:
+            group, mode, step = r["group"], r["mode"], r["step"]
+            check(group in LENGTHS and mode in ("P", "S") and 0 <= step < 8)
+            check(r["arm"] == order[step % 4] and r["point"] == mode + prefix + str(step))
+            path = root / group / ("scale-" + r["point"]) / "data.json"
+            raw = path.read_bytes()
+            check(hashlib.sha256(raw).hexdigest() == r["data_sha256"])
+            data = json.loads(raw)
+            check(data["sha256"]["runner"] == ARMS[r["arm"]])
+            marks = data["markers"]
+            start, = [t for t, m in marks if m == "OD-SMP warm-start"]
+            workers = [(int(m.split("worker=")[1].split()[0]), t)
+                       for t, m in marks if re.fullmatch(r"OD-SMP worker=\d+ phase=D status=0", m)]
+            check(sorted(i for i, _ in workers) == list(range(1 if mode == "S" else 4)))
+            check(workers[-1][1] - start == r["warm_s"])
+            records.append(dict(group=group, mode=mode, order=order, step=step, arm=r["arm"],
+                                times_us=[round((t - start) * 1e6) for _, t in workers],
+                                ids=[i for i, _ in workers], data_sha256=r["data_sha256"]))
+    return records
+
+
+def analyze(records):
+    table = {(r["group"], r["mode"], r["order"], r["step"]): r for r in records}
+    check(len(records) == len(table) == 64)
+    success = True
+    for orders in [("ABBA",), ("BAAB",), ("ABBA", "BAAB")]:
+        print("+".join(orders))
+        elapsed = {}
+        for group in LENGTHS:
+            for mode in ("S", "P"):
+                rows = [table[group, mode, order, step] for order in orders for step in range(8)]
+                for r in rows:
+                    check(r["arm"] == r["order"][r["step"] % 4])
+                    times = r["times_us"]
+                    check(times == sorted(times) and times[0] > 0)
+                    check(len(times) == (1 if mode == "S" else 4))
+                    check(sorted(r["ids"]) == list(range(len(times))))
+                a, b = [[r["times_us"] for r in rows if r["arm"] == arm] for arm in ("A", "B")]
+                first = [median(x[0] for x in v) for v in (a, b)]
+                span = [median(x[-1] - x[0] for x in v) for v in (a, b)]
+                last_a, last_b = [[x[-1] for x in v] for v in (a, b)]
+                am, bm = median(last_a), median(last_b)
+                elapsed[group, mode] = [am, bm]
+                pct = 100 * (bm / am - 1)
+                wins = sum(y < x for x, y in zip(last_a, last_b))
+                separated = max(last_b) < min(last_a)
+                above = am - bm > max(max(v) - min(v) for v in (last_a, last_b))
+                passed = pct <= -5 and wins == len(a) and separated and above
+                success &= passed
+                print(group, mode, "first_us", first, "last_us", [am, bm], "span_us", span,
+                      "pct %.3f" % pct, "wins", wins, "separated", separated,
+                      "above_spans", above, "pass", passed)
+            eff = [100 * s / p for s, p in zip(elapsed[group, "S"], elapsed[group, "P"])]
+            print(group, "efficiency %.3f %.3f delta_pp %.3f" % (*eff, eff[1] - eff[0]))
+        for mode in ("S", "P"):
+            delta = [1000 * (b - a) / (LENGTHS["long"] - LENGTHS["short"])
+                     for a, b in zip(elapsed["short", mode], elapsed["long", mode])]
+            print(mode, "increment_ns %.4f %.4f" % tuple(delta))
+    print("all_time_thresholds_met", success)
+    return success
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4:
+        root = Path(sys.argv[1])
+        rows = collect(root, sys.argv[2:])
+        success = analyze(rows)
+        with (root / "workers.json").open("x") as f:
+            json.dump(rows, f, indent=2)
+            f.write("\n")
+    elif len(sys.argv) == 2:
+        rows = json.loads(Path(sys.argv[1]).read_text())
+        success = analyze(rows)
+    else:
+        raise SystemExit("pass LAB FORWARD REVERSE or exported workers.json")
+    raise SystemExit(0 if success else 1)

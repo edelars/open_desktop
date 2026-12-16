@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Bind the copied BG39 runners to the BG36 build, before any measurement."""
+from pathlib import Path
+import hashlib,json
+LAB=Path(__file__).resolve().parent
+BG36=LAB.parent/'bg36'
+def sha(path):
+ h=hashlib.sha256()
+ with path.open('rb') as f:
+  for data in iter(lambda:f.read(1024*1024),b''):h.update(data)
+ return h.hexdigest()
+def main():
+ result={}
+ for arm in 'AB':
+  original=BG36/f'runner-{arm}';expected=sha(original)
+  for group in ('short','long'):
+   path=LAB/group/f'runner-BG39{arm}'
+   if sha(path)!=expected:raise ValueError(f'runner differs from BG36: {path}')
+  result[arm]=expected
+ if result['A']==result['B']:raise ValueError('runner A and B are identical')
+ with (LAB/'runner-seal.json').open('x') as f:json.dump({'runners':result,'input_manifest_sha256':sha(LAB/'input-manifest.json')},f,indent=2);f.write('\n')
+ print('Runner SHA verified against BG36:',result)
+if __name__=='__main__':main()

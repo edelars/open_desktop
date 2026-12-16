@@ -1,0 +1,46 @@
+{
+  "rootfs_original_sha256": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d",
+  "rootfs_original_size": 8589934592,
+  "guests": {
+    "short/longpages": {
+      "init.c": "8e3f9afb1e4e3cf24e9b8be258b8fea9109ec3e57fbcd3c33e870580b072e801",
+      "init": "3609e3596730042e2736a6223d3d33c54cf9992ac819f7704a1ba68a87bb50f3",
+      "initrd.img": "6ad88dd33a5505cb7c204f42b844dabff3d4c20b0c707a2cdd6baaab1f1e9e29",
+      "esp.raw": "d94c78e2f98ef82959d77af03e89ecc4058bc63fbf8b7057cbe3c5e1ac666218",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+    },
+    "short/longonepage": {
+      "init.c": "fc54565e0b6c063302a10614387bd7578866b7806dea56aeb85d3ae63a843586",
+      "init": "f2c580e2836599c4936ec20b6ee0b89204db5c229d87d32a402a3ff7bb7a26e9",
+      "initrd.img": "7402a2fa0088b02fa94be0122d139f00395e8ac6f0cee4ea7004729fb2197a7f",
+      "esp.raw": "30ca2a8fcb27afbe1fbb5b1dd16b8e664a9fbdf003bd0740ca0016d9dbb8b521",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+    },
+    "long/longpages": {
+      "init.c": "493e1dba9b4fac9e75930b38510d9212db6197de52710bd09eb3368a9b823aa8",
+      "init": "ae75d895fd1ed8c8bd6cc6c10a4dae520fc53983b9deff58daf900e7d732a25b",
+      "initrd.img": "f65a628357ea88b7696b172d3307b9925306dc755db4008203b398c59b37c4aa",
+      "esp.raw": "163c2f82113291cf6f419977681846fb02d87fc2534f12453af67bdced3b21ba",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+    },
+    "long/longonepage": {
+      "init.c": "771b6e2928111d0fb02360532fa8f51dfbf5c667faa04f3d9dcec9136b8b73b8",
+      "init": "e6861c3c96684a5fd03fa69a2c73ff5d0a4883508f36c6adb63fb9a3e97828ab",
+      "initrd.img": "f72d6f13c5791474625251e44ea9b5697ba016275250efb999ba21f48de0b4c9",
+      "esp.raw": "a96ca8a2eb75db3de2f9af07602d047087f6cbfa288a09e22abed6b64be8558d",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+    }
+  },
+  "host": {
+    "work/debian-bench/firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "work/debian-bench/out/vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed"
+  },
+  "source_bg37_sha256": {
+    "longpages": "fa90504fee26afb7fd7fb87cbf1adfffae4b59e36299cd24209ec51539b310ba",
+    "longonepage": "8bc4c7951a8fd1e13d9d55c9ab6d3990da8372eef6fbc7788ad40dfe3ba3175e"
+  }
+}

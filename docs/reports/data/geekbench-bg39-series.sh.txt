@@ -1,0 +1,33 @@
+set -eu
+L=/private/tmp/od-iret-1214/bg39-lab
+test "$(id -u)" = 501
+shasum -a 256 -c "$L/setup.sha256"
+python3 "$L/verify-inputs.py" --initial
+date -u
+for arm in A B; do
+  cmp "$L/long/runner-BG39$arm" "$L/short/runner-BG39$arm"
+  sha256sum "$L/long/runner-BG39$arm"
+done
+ps -axo pid,uid,ni,%cpu,comm | grep -E "fseventsd|/cargo$|/rustc$|/od-runner$|/runner-[A-Z]" || true
+for step in 0 1 2 3 4 5 6 7; do
+  case "$step" in
+    0|3|4|7) variant=A ;;
+    *) variant=B ;;
+  esac
+  case "$step" in
+    0|2|5|7) modes="P S" ;;
+    *) modes="S P" ;;
+  esac
+  case "$step" in
+    0|2|5|7) groups="short long" ;;
+    *) groups="long short" ;;
+  esac
+  for group in $groups; do
+    if test "$group" = short; then dir="$L/short"; else dir="$L/long"; fi
+    for mode in $modes; do
+      echo "$group $variant $mode$step"
+      python3 "$dir/long-scale-BG39$variant.py" "${mode}390${step}"
+    done
+  done
+done
+date -u

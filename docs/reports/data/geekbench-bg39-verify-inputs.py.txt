@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Preflight BG39 immutable inputs, sealed runners and optional initial disk contents."""
+from pathlib import Path
+import hashlib,json,os,sys
+LAB=Path(__file__).resolve().parent
+ROOT=Path('/Users/senya/projects/open_desktop')
+def sha(path):
+ h=hashlib.sha256()
+ with path.open('rb') as f:
+  for data in iter(lambda:f.read(4*1024*1024),b''):h.update(data)
+ return h.hexdigest()
+def main():
+ if len(sys.argv)!=2 or sys.argv[1] not in ('--initial','--runtime'):raise SystemExit('usage: verify-inputs.py --initial|--runtime')
+ if Path.cwd().resolve()!=ROOT or os.getuid()!=501 or os.geteuid()!=501 or os.getpriority(os.PRIO_PROCESS,0)!=-5:raise SystemExit('project root, UID/EUID 501 and nice -5 required')
+ m=json.loads((LAB/'input-manifest.json').read_text());record=json.loads((LAB/'runner-seal.json').read_text());seal=record['runners']
+ if sha(LAB/'input-manifest.json')!=record['input_manifest_sha256']:raise ValueError('input manifest changed')
+ if set(seal)!={'A','B'} or seal['A']==seal['B']:raise ValueError('invalid runner seal')
+ for arm in 'AB':
+  for group in ('short','long'):
+   if sha(LAB/group/f'runner-BG39{arm}')!=seal[arm]:raise ValueError(f'runner changed: {group}/{arm}')
+ for rel,expected in m['host'].items():
+  if sha(ROOT/rel)!=expected:raise ValueError(f'host input changed: {rel}')
+ for guest,files in m['guests'].items():
+  for name,expected in files.items():
+   if sha(LAB/guest/name)!=expected:raise ValueError(f'guest input changed: {guest}/{name}')
+  disk=LAB/guest/'working.raw'
+  if disk.stat().st_size!=m['rootfs_original_size']:raise ValueError(f'disk size changed: {guest}')
+  if sys.argv[1]=='--initial' and sha(disk)!=m['rootfs_original_sha256']:raise ValueError(f'disk contents differ from pristine rootfs: {guest}')
+ print('BG39 inputs and runner seal verified',sys.argv[1],flush=True)
+if __name__=='__main__':main()

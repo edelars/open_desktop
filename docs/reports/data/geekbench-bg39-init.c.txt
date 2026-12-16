@@ -1,0 +1,77 @@
+typedef unsigned long u64;
+typedef unsigned int u32;
+#define N 4
+#define PAGES 8192UL
+#define ITERATIONS 4194304UL
+static inline long sc6(long n,long a,long b,long c,long d,long e,long f) { register long r10 __asm__("r10")=d, r8 __asm__("r8")=e, r9 __asm__("r9")=f; long r; __asm__ volatile("syscall":"=a"(r):"a"(n),"D"(a),"S"(b),"d"(c),"r"(r10),"r"(r8),"r"(r9):"rcx","r11","memory"); return r; }
+#define SC(n,a,b,c,d,e,f) sc6(n,(long)(a),(long)(b),(long)(c),(long)(d),(long)(e),(long)(f))
+struct shared { u32 ready, go, warm_ready, warm_go, abort; int result[N]; };
+static int io_error;
+static void out(const char *s, unsigned n) { if (SC(1,1,s,n,0,0,0)!=(long)n) io_error=1; }
+#define SAY(s) out(s,sizeof(s)-1)
+static void end(int s) { SC(60,s,0,0,0,0,0); for (;;) {} }
+static void marker(int id, char phase, int ok) { char s[]="OD-SMP worker=0 phase=X status=0\n"; s[14]='0'+id; s[22]=phase; s[31]='0'+ok; out(s,sizeof(s)-1); }
+static void abort_all(struct shared *sh) { __atomic_store_n(&sh->abort,1,__ATOMIC_RELEASE); }
+static int aborted(struct shared *sh) { return __atomic_load_n(&sh->abort,__ATOMIC_ACQUIRE)!=0; }
+static void worker(struct shared *sh, int id) {
+ u64 mask=1UL<<id; if(SC(203,0,sizeof(mask),&mask,0,0,0)<0) { marker(id,'A',1); abort_all(sh); end(1); }
+ volatile u64 *p=(volatile u64 *)SC(9,0,PAGES*4096,3,0x22,-1,0);
+ if ((long)p<0) { marker(id,'M',1); abort_all(sh); end(1); }
+ /* madvise(MADV_NOHUGEPAGE) applies only to this anonymous mapping. */
+ if (SC(28,p,PAGES*4096,15,0,0,0)<0) { marker(id,'H',1); abort_all(sh); end(1); }
+ __atomic_fetch_add(&sh->ready,1,__ATOMIC_SEQ_CST);
+ while (!__atomic_load_n(&sh->go,__ATOMIC_ACQUIRE)) { if(aborted(sh)) end(1); SC(24,0,0,0,0,0,0); }
+ if(aborted(sh)) end(1);
+ marker(id,'S',0); if(io_error) { abort_all(sh); end(1); }
+ for(u64 i=0;i<PAGES;i++) p[i*512]=i+(u64)id;
+ marker(id,'F',0); if(io_error || aborted(sh)) { abort_all(sh); end(1); }
+ if (__atomic_fetch_add(&sh->warm_ready,1,__ATOMIC_ACQ_REL)==N-1) {
+  SAY("OD-SMP warm-start\n");
+  if(io_error) { abort_all(sh); end(1); }
+  __atomic_store_n(&sh->warm_go,1,__ATOMIC_RELEASE);
+ } else while (!__atomic_load_n(&sh->warm_go,__ATOMIC_ACQUIRE)) { if(aborted(sh)) end(1); SC(24,0,0,0,0,0,0); }
+ if(aborted(sh)) end(1);
+ /* Integer bit patterns keep setup and result checks outside FP arithmetic. */
+ const u32 numerator[4] __attribute__((aligned(16)))={0x3f800001,0xbf800001,0x40000001,0xc0000001};
+ const u32 denominator[4] __attribute__((aligned(16)))={0x3f7ffffe,0x3f7ffffe,0x3f7ffffe,0x3f7ffffe};
+ u32 totals[4] __attribute__((aligned(16)));
+ u32 initial_mxcsr=0x1f80, observed_initial, observed_final;
+ u64 iterations=ITERATIONS;
+ __asm__ volatile("ldmxcsr %[initial]\n\tstmxcsr %[before]\n\t"
+                  "movaps %[numerator], %%xmm1\n\tmovaps %[denominator], %%xmm2\n\tpxor %%xmm3, %%xmm3\n\t"
+                  "1: movaps %%xmm1, %%xmm0\n\tmulps %%xmm2, %%xmm0\n\taddps %%xmm0, %%xmm3\n\tdecq %[iterations]\n\tjnz 1b\n\t"
+                  "stmxcsr %[after]\n\tmovaps %%xmm3, %[totals]"
+                  : [iterations] "+&r"(iterations), [before] "=&m"(observed_initial), [after] "=m"(observed_final), [totals] "=m"(totals)
+                  : [initial] "m"(initial_mxcsr), [numerator] "m"(numerator), [denominator] "m"(denominator)
+                  : "xmm0", "xmm1", "xmm2", "xmm3", "cc", "memory");
+ union { float f; u32 bits; } expected_one, expected_two;
+ expected_one.f=(float)ITERATIONS; expected_two.f=(float)(2UL*ITERATIONS);
+ u64 sum=0; for(u64 i=0;i<PAGES;i++) sum+=p[i*512];
+ u64 expected=(PAGES*(PAGES-1))/2+PAGES*(u64)id;
+ int bad=(sum!=expected || observed_initial!=0x1f80 || observed_final!=0x1fa0 || totals[0]!=expected_one.bits || totals[1]!=(expected_one.bits ^ 0x80000000U) || totals[2]!=expected_two.bits || totals[3]!=(expected_two.bits ^ 0x80000000U) || io_error || aborted(sh)); marker(id,'D',bad); bad |= io_error; sh->result[id]=bad ? 1 : 0; if(bad) abort_all(sh); end(bad);
+}
+__asm__(".global _start\n_start:\n andq $-16, %rsp\n call init_main\n ud2\n");
+__attribute__((noreturn, used)) void init_main(void) {
+ long fd=SC(2,"/dev/console",2,0,0,0,0);
+ if (fd<0 || SC(33,fd,1,0,0,0,0)<0 || SC(33,fd,2,0,0,0,0)<0) goto poweroff;
+ SAY("OD-SMP boot\n");
+ struct shared *sh=(struct shared *)SC(9,0,4096,3,0x21,-1,0);
+ if((long)sh<0) { SAY("OD-SMP shared-error\n"); goto poweroff; }
+ for(int i=0;i<N;i++) sh->result[i]=-1;
+ int launched=0, reaped=0, bad_wait=0; for(int i=0;i<N;i++) { long pid=SC(57,0,0,0,0,0,0); if(pid==0) worker(sh,i); if(pid<0) break; launched++; }
+ if(launched!=N) { SAY("OD-SMP fork-error\n"); abort_all(sh); goto join; }
+ /* Check children do not die before reaching the barrier. */
+ while(__atomic_load_n(&sh->ready,__ATOMIC_ACQUIRE)!=N) {
+  if(aborted(sh)) { bad_wait=1; goto join; }
+  int status; long p=SC(61,-1,&status,1,0,0,0);
+  if(p==-4) continue;
+  if(p!=0) { if(p>0) reaped++; bad_wait=1; SAY("OD-SMP setup-error\n"); abort_all(sh); goto join; }
+  SC(24,0,0,0,0,0,0);
+ }
+ SAY("OD-SMP start\n"); if(io_error) { abort_all(sh); bad_wait=1; goto join; } __atomic_store_n(&sh->go,1,__ATOMIC_RELEASE);
+join:
+ while (reaped<launched) { int status=0; long p=SC(61,-1,&status,0,0,0,0); if(p==-4) continue; if(p<0) { bad_wait=1; abort_all(sh); break; } reaped++; if(status!=0) { bad_wait=1; abort_all(sh); } }
+ if(launched==N && reaped==N && !bad_wait && !io_error && sh->result[0]==0 && sh->result[1]==0 && sh->result[2]==0 && sh->result[3]==0) SAY("OD-SMP PASS\n"); else SAY("OD-SMP FAIL\n");
+poweroff:
+ SC(162,0,0,0,0,0,0); SC(169,0xfee1dead,672274793,0x4321fedc,0,0,0); for(;;) SC(24,0,0,0,0,0,0);
+}

@@ -1,0 +1,22 @@
+from pathlib import Path
+import hashlib,json
+LAB=Path('/private/tmp/od-iret-1214/bg39-lab'); OLD=LAB.parent/'bg37-lab'; ROOT=Path('/Users/senya/projects/open_desktop')
+def sha(p):
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for b in iter(lambda:f.read(4*1024*1024),b''):h.update(b)
+ return h.hexdigest()
+old=json.loads((OLD/'input-manifest.json').read_text()); root=ROOT/'work/debian-bench/out/rootfs.raw'; root_hash=sha(root)
+assert root_hash==old['rootfs_original_sha256'] and root.stat().st_size==old['rootfs_original_size']
+m={'rootfs_original_sha256':root_hash,'rootfs_original_size':root.stat().st_size,'guests':{},'host':{},'source_bg37_sha256':{}}
+for rel,expected in old['host'].items():
+ actual=sha(ROOT/rel);assert actual==expected,(rel,actual,expected);m['host'][rel]=actual
+for group,iters in [('short',4194304),('long',16777216)]:
+ for guest in ('longpages','longonepage'):
+  d=LAB/group/guest; original=OLD/'sticky'/guest/'init.c';source=original.read_bytes();old_token=b'#define ITERATIONS 8388608UL';new_token=f'#define ITERATIONS {iters}UL'.encode();assert source.count(old_token)==1 and (d/'init.c').read_bytes()==source.replace(old_token,new_token)
+  assert sha(original)==old['guests'][f'sticky/{guest}']['init.c']
+  assert (d/'working.raw').stat().st_size==root.stat().st_size and sha(d/'working.raw')==root_hash
+  m['source_bg37_sha256'][guest]=sha(original)
+  m['guests'][f'{group}/{guest}']={name:sha(d/name) for name in ('init.c','init','initrd.img','esp.raw','seed.nv','prepare.py')}
+  print('verified',group,guest,flush=True)
+(LAB/'input-manifest.json').write_text(json.dumps(m,indent=2)+'\n')
