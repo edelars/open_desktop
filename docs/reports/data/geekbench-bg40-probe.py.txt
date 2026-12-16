@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Read macOS libproc counters for live od-vcpu threads.
+
+The tid is the opaque thread address supplied by PROC_PIDLISTTHREADS, stable
+for that thread's lifetime; it is not a Mach thread-id or pthread identifier.
+Counters are returned unscaled. Sampling a changing thread list can fail: the
+caller must not treat a failed sample as zero CPU time.
+"""
+import ctypes
+import json
+import os
+import sys
+import time
+
+_PROC_PIDLISTTHREADS = 6
+_PROC_PIDTHREADINFO = 5
+
+
+class _ThreadInfo(ctypes.Structure):
+    _fields_ = [
+        ('user', ctypes.c_uint64), ('system', ctypes.c_uint64),
+        ('cpu_usage', ctypes.c_int32), ('policy', ctypes.c_int32),
+        ('state', ctypes.c_int32), ('flags', ctypes.c_int32),
+        ('sleep_time', ctypes.c_int32), ('curpri', ctypes.c_int32),
+        ('priority', ctypes.c_int32), ('maxpriority', ctypes.c_int32),
+        ('name', ctypes.c_char * 64),
+    ]
+
+
+_lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+_pidinfo = _lib.proc_pidinfo
+_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                     ctypes.c_void_p, ctypes.c_int]
+_pidinfo.restype = ctypes.c_int
+
+
+def _error(what, pid):
+    error = ctypes.get_errno()
+    raise OSError(error, f'{what} for PID {pid}: {os.strerror(error) if error else "no libproc error detail"}')
+
+
+def _addresses(pid):
+    # Retry with a bigger buffer whenever the returned list might be truncated.
+    count = 64
+    while count <= 65536:
+        buf = (ctypes.c_uint64 * count)()
+        ctypes.set_errno(0)
+        n = _pidinfo(pid, _PROC_PIDLISTTHREADS, 0, buf, ctypes.sizeof(buf))
+        if n <= 0:
+            _error('PROC_PIDLISTTHREADS', pid)
+        if n % ctypes.sizeof(ctypes.c_uint64):
+            raise RuntimeError(f'malformed thread list: {n} bytes')
+        if n < ctypes.sizeof(buf):
+            result = list(buf[:n // ctypes.sizeof(ctypes.c_uint64)])
+            if not all(result) or len(set(result)) != len(result):
+                raise RuntimeError('invalid or duplicate thread addresses')
+            return result
+        count *= 2
+    raise RuntimeError('thread list exceeds 65536 entries')
+
+
+def snapshot(pid):
+    """Return per-thread counters, with individual monotonic query intervals."""
+    if type(pid) is not int or not 0 < pid < 2**31:
+        raise ValueError('pid must be a positive signed 32-bit integer')
+    result = []
+    for tid in _addresses(pid):
+        info = _ThreadInfo()
+        ctypes.set_errno(0)
+        before = time.monotonic_ns()
+        n = _pidinfo(pid, _PROC_PIDTHREADINFO, tid, ctypes.byref(info), ctypes.sizeof(info))
+        after = time.monotonic_ns()
+        if n != ctypes.sizeof(info):
+            # A vanished thread or permission failure invalidates the whole sample.
+            if n <= 0:
+                _error('PROC_PIDTHREADINFO', pid)
+            raise RuntimeError(f'short PROC_PIDTHREADINFO result: {n} bytes')
+        name = bytes(info.name).decode('utf-8', 'strict')
+        if name.startswith('od-vcpu-'):
+            result.append({'name': name, 'tid': tid, 'user': info.user,
+                           'system': info.system, 'before_ns': before,
+                           'after_ns': after, 'state': info.state})
+    return result
+
+
+def _self_test():
+    # Standalone process: changing its own name cannot affect the launcher.
+    libsystem = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    setname = libsystem.pthread_setname_np
+    setname.argtypes = [ctypes.c_char_p]
+    setname.restype = ctypes.c_int
+    name = 'od-vcpu-selftest'
+    err = setname(name.encode())
+    if err:
+        raise OSError(err, f'pthread_setname_np: {os.strerror(err)}')
+    def one():
+        found = [x for x in snapshot(os.getpid()) if x['name'] == name]
+        if len(found) != 1:
+            raise AssertionError(f'expected one named self thread, found {found!r}')
+        return found[0]
+    start = one()
+    cpu_start = time.thread_time_ns()
+    while time.thread_time_ns() - cpu_start < 200_000_000:
+        pass
+    cpu_end = time.thread_time_ns()
+    end = one()
+    assert start['tid'] == end['tid']
+    raw_delta = end['user'] + end['system'] - start['user'] - start['system']
+    cpu_delta = cpu_end - cpu_start
+    if abs(raw_delta - cpu_delta) > max(5_000_000, cpu_delta // 10):
+        raise AssertionError(f'raw units do not match thread_time_ns: raw={raw_delta} ns={cpu_delta}')
+    print(json.dumps({'pid': os.getpid(), 'uid': os.getuid(),
+                      'nice': os.getpriority(os.PRIO_PROCESS, 0),
+                      'thread': name, 'tid': start['tid'],
+                      'raw_delta': raw_delta, 'thread_time_ns_delta': cpu_delta,
+                      'difference_ns': raw_delta - cpu_delta,
+                      'start': start, 'end': end}, sort_keys=True))
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] != ['--self-test']:
+        raise SystemExit('usage: python3 probe.py --self-test')
+    _self_test()

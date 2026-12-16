@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Bracket the child thread's CPU clock with two external libproc reads.
+
+Run only after the VM has stopped. Emits one JSON object; the C executable is
+built in a temporary directory. probe.py and the workspace are not changed.
+"""
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from probe import snapshot
+
+HERE = Path(__file__).resolve().parent
+
+
+def main():
+    if os.getuid() != 501 or os.geteuid() != 501 or os.getpriority(os.PRIO_PROCESS, 0) != -5:
+        raise SystemExit('ordinary UID/EUID 501 and nice -5 are required')
+    with tempfile.TemporaryDirectory(prefix='bg40-calibrate-') as tmp:
+        binary = str(Path(tmp) / 'worker')
+        subprocess.run(['clang', '-O2', '-std=c11', '-pthread', str(HERE / 'calibrate.c'), '-o', binary], check=True)
+        p = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             text=True, bufsize=1)
+        try:
+            if p.stdout.readline().strip() != 'READY':
+                raise RuntimeError('worker failed to start')
+            fields = list(map(int, subprocess.check_output(
+                ['ps', '-o', 'pid=,uid=,ni=', '-p', str(p.pid)], text=True).split()))
+            if fields != [p.pid, 501, -5]:
+                raise RuntimeError(f'child PID/UID/nice mismatch: {fields!r}')
+            def inner():
+                p.stdin.write('S\n'); p.stdin.flush()
+                values = p.stdout.readline().split()
+                if len(values) != 4:
+                    raise RuntimeError('worker sampling response missing')
+                seq, before, cpu, after = map(int, values)
+                if not before <= after:
+                    raise RuntimeError('internal monotonic clock reversed')
+                return {'seq': seq, 'before_ns': before, 'cpu_ns': cpu, 'after_ns': after}
+            def outer():
+                rows = [x for x in snapshot(p.pid) if x['name'] == 'od-vcpu-0']
+                if len(rows) != 1:
+                    raise RuntimeError(f'expected one od-vcpu-0, found {rows!r}')
+                return rows[0]
+            samples = []
+            deadline = time.monotonic_ns() + 1_500_000_000
+            while time.monotonic_ns() < deadline:
+                # No worker CPU-clock read since the previous sample: libproc goes first.
+                time.sleep(0.02)
+                first = outer()
+                inside = inner()
+                last = outer()
+                if not (first['after_ns'] <= inside['before_ns'] <= inside['after_ns'] <= last['before_ns']):
+                    raise RuntimeError('internal read not bracketed by external queries')
+                if first['tid'] != last['tid'] or (samples and first['tid'] != samples[0]['external_before']['tid']):
+                    raise RuntimeError('worker thread identity changed')
+                samples.append({'external_before': first, 'internal': inside, 'external_after': last})
+            p.stdin.write('Q\n'); p.stdin.flush()
+            if p.wait(timeout=5) != 0:
+                raise RuntimeError('worker exited unsuccessfully')
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                try: p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    p.kill(); p.wait()
+        if len(samples) < 10:
+            raise RuntimeError('too few observations')
+        def midpoint(s):
+            e=s['external_before']; return (e['before_ns'] + e['after_ns']) // 2
+        def raw(e):
+            return e['user'] + e['system']
+        first_steps = [raw(b['external_before'])-raw(a['external_before']) for a,b in zip(samples,samples[1:])]
+        if any(x < 0 for x in first_steps):
+            raise RuntimeError('libproc CPU counter decreased')
+        for a,b in zip(samples,samples[1:]):
+            if b['internal']['cpu_ns'] < a['internal']['cpu_ns']:
+                raise RuntimeError('internal CPU counter decreased')
+        for s in samples:
+            if raw(s['external_after']) < raw(s['external_before']):
+                raise RuntimeError('libproc counter decreased across internal read')
+        windows=[]
+        for target_ms in (80, 160, 250, 500):
+            for end in range(1,len(samples)):
+                start=min(range(end),key=lambda i:abs(midpoint(samples[end])-midpoint(samples[i])-target_ms*1_000_000))
+                a,b=samples[start],samples[end]
+                wall=midpoint(b)-midpoint(a)
+                if not target_ms*800_000 <= wall <= target_ms*1_200_000:
+                    continue
+                internal=b['internal']['cpu_ns']-a['internal']['cpu_ns']
+                first_delta=raw(b['external_before'])-raw(a['external_before'])
+                last_delta=raw(b['external_after'])-raw(a['external_after'])
+                external_min=raw(b['external_before'])-raw(a['external_after'])
+                external_max=raw(b['external_after'])-raw(a['external_before'])
+                windows.append({'target_ms':target_ms,'start':start,'end':end,'wall_ns':wall,
+                    'internal_delta_ns':internal,'external_first_delta':first_delta,
+                    'external_last_delta':last_delta,'external_delta_min':external_min,
+                    'external_delta_max':external_max,
+                    'external_minus_internal_min_ns':external_min-internal,
+                    'external_minus_internal_max_ns':external_max-internal})
+        if any(not any(w['target_ms']==target for w in windows) for target in (80,160,250,500)):
+            raise RuntimeError('missing a requested window size')
+        changes=[midpoint(samples[i]) for i in range(1,len(samples)) if first_steps[i-1] > 0]
+        change_intervals=[b-a for a,b in zip(changes,changes[1:])]
+        quantum=0
+        for step in first_steps:
+            quantum=math.gcd(quantum,step)
+        result={'uid':os.getuid(),'nice':os.getpriority(os.PRIO_PROCESS,0),
+                'child_pid_uid_nice':fields,
+                'unit_assumption':'raw counters interpreted as nanoseconds; compare with internal clock',
+                'order':'external_before, internal, external_after',
+                'samples':samples,'windows':windows,
+                'update_observations':{'unchanged_steps':sum(x==0 for x in first_steps),
+                    'changed_steps':sum(x>0 for x in first_steps), 'raw_step_gcd':quantum,
+                    'observed_change_intervals_ns':change_intervals}}
+        print(json.dumps(result,separators=(',',':')))
+
+
+if __name__ == '__main__':
+    main()

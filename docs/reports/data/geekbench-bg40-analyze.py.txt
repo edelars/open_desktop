@@ -1,0 +1,179 @@
+"""Audit BG40 snapshots and compare per-worker CPU time for matched runs."""
+from pathlib import Path
+import hashlib
+import json
+import re
+from statistics import mean, median
+import sys
+
+ARMS = {"A":"a6616e8d6bbd1297f6b90b477cffa0109024ba0ef1c90d53e48a9bd2aca922c0","B":"f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8"}
+NAMES = [f'od-vcpu-{i}' for i in range(4)]
+
+
+def check(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def extract(root):
+    rows = []
+    launchers = None
+    for filename, prefix, order in [('results', '400', 'ABBA'), ('reverse', '401', 'BAAB')]:
+        audit = json.loads((root / 'short' / (filename + '.json')).read_bytes())
+        check(len(audit['runs']) == 32 and audit['runner_sha256'] == ARMS, 'wrong audit')
+        if launchers is None:
+            launchers = audit['scale_sha256']
+        check(len(launchers) == 4 and audit['scale_sha256'] == launchers, 'changed launchers')
+        for r in audit['runs']:
+            group, point, mode = r['group'], r['point'], r['mode']
+            check(point == mode + prefix + str(r['step']), 'point mismatch')
+            raw = (root / group / ('scale-' + point) / 'data.json').read_bytes()
+            check(hashlib.sha256(raw).hexdigest() == r['data_sha256'], 'data mismatch')
+            data = json.loads(raw)
+            check(data['sha256']['runner'] == ARMS[r['arm']], 'runner')
+            check(data['pid_uid_nice'] == [r['pid'],501,-5], 'pid/uid/nice')
+            start = data['started_ns']
+            observed = data['observations']
+            marks = [(t, line) for t, line in data['markers']
+                     if line == 'OD-SMP warm-start' or ' phase=D ' in line]
+            check(marks[-1][0] - marks[0][0] == r['warm_s'], 'time mismatch')
+            check([x['label'] for x in observed] ==
+                  ['start', 'inside'] + [line for _, line in marks[1:]], 'wrong sample sequence')
+            for (t, _), x in zip(marks, [observed[0]] + observed[2:]):
+                check(t == round(x['now_ns']/1e9 - start/1e9, 6), 'marker time')
+            # Replace opaque addresses by per-run ordinals before export.
+            ids = {}
+            samples = []
+            for obs in observed:
+                threads = sorted(obs['threads'], key=lambda x: x['name'])
+                check([t['name'] for t in threads] == NAMES, 'thread names')
+                for t in threads:
+                    check(t['tid'] > 0, 'invalid address')
+                    t['tid'] = ids.setdefault(t['tid'], len(ids))
+                samples.append([obs['previous_read_ns'] - start, obs['now_ns'] - start,
+                                obs['end_ns'] - start,
+                                [[t['tid'], t['before_ns']-start, t['after_ns']-start,
+                                  t['user'], t['system'], t['state']] for t in threads]])
+            workers = [int(re.fullmatch(r'OD-SMP worker=(\d) phase=D status=0', line)[1])
+                       for _, line in marks[1:]]
+            rows.append(dict(group=group, order=order, mode=mode, step=r['step'], arm=r['arm'],
+                             data_sha256=r['data_sha256'], workers=workers, samples=samples))
+    return rows
+
+
+def summarize(r):
+    workers, samples = r['workers'], r['samples']
+    active = 1 if r['mode'] == 'S' else 4
+    check(sorted(workers) == list(range(active)), 'worker set')
+    check(len(samples) == 2 + active, 'snapshot count')
+    prev = 0
+    costs = []
+    for j, (last_read, now, end, threads) in enumerate(samples):
+        check(0 < last_read <= now <= end and prev <= now, 'snapshot boundaries')
+        check([t[0] for t in threads] == list(range(4)), 'thread identity')
+        for i, (_, begin, finish, user, system, _) in enumerate(threads):
+            check(now <= begin <= finish <= end, 'thread query timing')
+            check(min(user, system) >= 0, 'negative counters')
+            if j:
+                older = samples[j-1][3][i]
+                check(user >= older[3] and system >= older[4], 'decreasing counters')
+        prev = end
+        costs.append((end-now)/1e6)
+    check(samples[0][2] < samples[1][1], 'inside sample before start')
+    check(all(b[0] >= a[0] for a,b in zip(samples[2:], samples[3:])), 'reversed read')
+    check(samples[1][2] < samples[2][0], 'inside sample must precede last read before D')
+    def elapsed(j):
+        return (samples[j][1]-samples[0][1])/1e6
+    def cpu(j, i):
+        def total(t):
+            return sum(t[3:5])
+        return (total(samples[j][3][i])-total(samples[0][3][i]))/1e6
+
+    # Each successful COM1 read advances previous_read_ns exactly once.
+    # Collapse D observations in one batch back to its first timestamp.
+    starts = {}
+    offsets = []
+    for last_read, now, _, _ in samples[2:]:
+        offsets.append((now - starts.setdefault(last_read, now)) / 1e6)
+    each = [cpu(j, i) for j, i in enumerate(workers, 2)]
+    gaps = [elapsed(j)-v for j,v in enumerate(each, 2)]
+    # For AP workers also bound attribution under any permutation of guest APs.
+    choices = [cpu(-1, i) for i in ([0] if workers[-1] == 0 else [1,2,3])]
+    return dict(start_lag=costs[0], end_lag=costs[-1], wall=elapsed(-1), cpu=each[-1], residual=gaps[-1],
+                first=elapsed(2), spread=elapsed(-1)-elapsed(2),
+                low=min(choices), high=max(choices), min_gap=min(gaps), max_gap=max(gaps),
+                mid=elapsed(1), mid_cpu=[cpu(1,i) for i in range(4)],
+                first_cpu=[cpu(2,i) for i in range(4)],
+                per_worker=[each[workers.index(i)] for i in range(active)],
+                poll=max((x[1]-x[0])/1e6 for x in samples),
+                cost=max(costs), last=workers[-1], duplicates=len(workers)-len(starts),
+                batch_delay=max(offsets), collapsed=elapsed(-1)-offsets[-1])
+
+
+def sensitivity(s,p):
+    # For each observed marker interval wall, true thread CPU lies in [0, wall].
+    # Query skew: subtract the late end, add the late start. Include 10 ms
+    # per delta as a sensitivity scenario from separate calibration, not a bound.
+    def limits(row):
+        lo = max(0, row['low'] - row['end_lag'] - 10)
+        hi = min(row['wall'], row['high'] + row['start_lag'] + 10)
+        check(lo <= hi, 'inconsistent CPU sensitivity interval')
+        return lo, hi
+    lo = mean(limits(x)[0] - limits(y)[1] for x,y in zip(p,s))
+    hi = mean(limits(x)[1] - limits(y)[0] for x,y in zip(p,s))
+    return lo,hi
+
+
+def analyze(rows):
+    table = {(r['group'],r['order'],r['mode'],r['step']):r for r in rows}
+    check(len(table) == len(rows) == 64, 'grid')
+    for r in rows:
+        check(r['arm'] == r['order'][r['step']%4], 'arm')
+    samples = {key:summarize(r) for key,r in table.items()}
+    print('All times in ms. Max sample time %.3f, max read interval %.3f.' %
+          tuple(max(d[key] for d in samples.values()) for key in ['cost','poll']))
+    print('D merged',sum(d['duplicates'] for d in samples.values()),
+          'max batch delay %.3f' % max(d['batch_delay'] for d in samples.values()))
+    print('Assuming identity AP mapping: own D residual min %.3f max %.3f' %
+          (min(d['min_gap'] for d in samples.values()),max(d['max_gap'] for d in samples.values())))
+    for group in ('short','long'):
+        for orders in [('ABBA',), ('BAAB',), ('ABBA','BAAB')]:
+            for arm in 'AB':
+                def records(mode):
+                    return [samples[group,o,mode,j] for o in orders for j in range(8) if o[j%4] == arm]
+                s,p = records('S'),records('P')
+                def avg(rs,k):
+                    return mean(x[k] for x in rs)
+                def med(rs,k):
+                    return median(x[k] for x in rs)
+                wall = avg(p,'wall') - avg(s,'wall')
+                extra = avg(p,'cpu') - avg(s,'cpu')
+                low, high = [avg(p,k) - avg(s,'cpu') for k in ('low','high')]
+                print(group, '+'.join(orders), arm,
+                      'med S P eff %.3f %.3f %.2f' % (med(s,'wall'),med(p,'wall'),
+                                                      100*med(s,'wall')/med(p,'wall')),
+                      'mean diff wall cpu residual (identity) %.3f %.3f %.3f' % (wall,extra,wall-extra),
+                      'cpu range (AP mapping only) %.3f %.3f' % (low,high),
+                      'cpu sensitivity %.3f %.3f' % sensitivity(s,p),
+                      'first diff %.3f' % (avg(p,'first')-avg(s,'first')),
+                      'collapsed diff %.3f' % (avg(p,'collapsed')-avg(s,'collapsed')))
+                if len(orders) == 2:
+                    for mode,rs in [('S',s),('P',p)]:
+                        print(' ',mode, 'mean wall cpu residual first %.3f %.3f %.3f %.3f' %
+                              tuple(avg(rs,k) for k in ['wall','cpu','residual','first']),
+                              'mean CPU to D assuming identity', [round(mean(v),3) for v in zip(*(x['per_worker'] for x in rs))])
+                        print(' ',mode, 'mean CPU to first D',
+                              [round(mean(v),3) for v in zip(*(x['first_cpu'] for x in rs))],
+                              'inside CPU %', [round(mean(100*x['mid_cpu'][i]/x['mid'] for x in rs),2) for i in range(4)])
+
+
+if __name__ == '__main__':
+    path = Path(sys.argv[1])
+    if path.is_dir():
+        rows = extract(path)
+        analyze(rows)
+        with (path/'snapshots.json').open('x') as f:
+            json.dump(rows, f, separators=(',', ':'))
+            f.write('\n')
+    else:
+        analyze(json.loads(path.read_bytes()))

@@ -1,0 +1,61 @@
+#define _DARWIN_C_SOURCE 1
+/* A busy worker answers rare sampling requests from its controller thread. */
+#include <pthread.h>
+#include <mach/mach_time.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <sched.h>
+
+static _Atomic unsigned request, completed, ready, stop;
+static uint64_t cpu_ns, before_ns, after_ns;
+static mach_timebase_info_data_t timebase;
+static uint64_t monotonic_ns(void) {
+    return (uint64_t)((__uint128_t)mach_absolute_time() * timebase.numer / timebase.denom);
+}
+static uint64_t now_ns(clockid_t clock_id) {
+    struct timespec t;
+    if (clock_gettime(clock_id, &t)) abort();
+    return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;
+}
+static void *worker(void *unused) {
+    (void)unused;
+    if (pthread_setname_np("od-vcpu-0")) abort();
+    atomic_store_explicit(&ready, 1, memory_order_release);
+    uint64_t value = 1;
+    while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
+        /* No time or I/O calls in the hot loop unless the controller asks. */
+        for (unsigned i = 0; i < 4096; ++i) value = value * 6364136223846793005ULL + 1;
+        unsigned n = atomic_load_explicit(&request, memory_order_acquire);
+        if (n != atomic_load_explicit(&completed, memory_order_relaxed)) {
+            before_ns = monotonic_ns();
+            cpu_ns = now_ns(CLOCK_THREAD_CPUTIME_ID);
+            after_ns = monotonic_ns();
+            atomic_store_explicit(&completed, n, memory_order_release);
+        }
+    }
+    return (void *)(uintptr_t)(value & 1);
+}
+int main(void) {
+    if (mach_timebase_info(&timebase) || !timebase.denom) return 1;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, worker, NULL)) return 2;
+    while (!atomic_load_explicit(&ready, memory_order_acquire)) sched_yield();
+    puts("READY"); fflush(stdout);
+    char command[16];
+    unsigned n = 0;
+    while (fgets(command, sizeof(command), stdin)) {
+        if (command[0] == 'Q') break;
+        if (command[0] != 'S') return 3;
+        atomic_store_explicit(&request, ++n, memory_order_release);
+        while (atomic_load_explicit(&completed, memory_order_acquire) != n) sched_yield();
+        printf("%u %llu %llu %llu\n", n, (unsigned long long)before_ns,
+               (unsigned long long)cpu_ns, (unsigned long long)after_ns);
+        fflush(stdout);
+    }
+    atomic_store_explicit(&stop, 1, memory_order_relaxed);
+    if (pthread_join(thread, NULL)) return 4;
+    return 0;
+}

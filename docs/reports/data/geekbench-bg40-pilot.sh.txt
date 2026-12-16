@@ -1,0 +1,11 @@
+set -eu
+L=/private/tmp/od-iret-1214/bg40-lab
+test "$(id -u)" = 501
+shasum -a 256 -c "$L/setup.sha256"
+python3 "$L/verify-inputs.py" --initial
+python3 "$L/probe.py" --self-test > "$L/self-test.json"
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert (r["uid"], r["nice"]) == (501,-5);print(r["raw_delta"],r["thread_time_ns_delta"])' "$L/self-test.json"
+date -u
+python3 "$L/short/long-scale-BG40B.py" S4090
+python3 "$L/long/long-scale-BG40A.py" P4090
+date -u

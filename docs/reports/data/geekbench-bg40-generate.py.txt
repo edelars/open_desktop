@@ -1,0 +1,54 @@
+"""Create BG40 measurement scripts from the matching BG39 files."""
+from pathlib import Path
+import hashlib
+
+here = Path(__file__).resolve().parent
+old = here.parent / 'bg39-lab'
+for line in (old / 'setup.sha256').read_text().splitlines():
+    digest, filename = line.split()
+    if hashlib.sha256(Path(filename).read_bytes()).hexdigest() != digest:
+        raise ValueError('BG39 scripts changed')
+
+def adapted(name):
+    return (old / name).read_text().replace('bg39','bg40').replace('BG39','BG40').replace('390','400').replace('391','401')
+
+for file in ['audit-series.py', 'audit-reverse.py', 'series.sh', 'reverse.sh', 'verify-inputs.py']:
+    value = adapted(file)
+    if file.endswith('.sh'):
+        value = value.replace('--initial', '--runtime')
+    (here/file).write_text(value)
+
+for group in ('short','long'):
+    for arm in ('A','B'):
+        src = adapted(f'{group}/long-scale-BG39{arm}.py')
+        src = src.replace('ROOT = Path.cwd().resolve()', '''ROOT = Path.cwd().resolve()
+sys.path.insert(0, str(L.parent))
+from probe import snapshot''')
+        src = src.replace('    def collect():', '''    observations = data['observations'] = []
+    previous_read_ns = None
+    mid_at = None
+
+    def observe(label, now):
+        observations.append(dict(label=label, now_ns=now, previous_read_ns=previous_read_ns,
+                                 threads=snapshot(proc.pid), end_ns=time.monotonic_ns()))
+
+    def collect():
+        nonlocal previous_read_ns, mid_at
+        read_ns = time.monotonic_ns()''')
+        src = src.replace('                item = [round(time.monotonic() - started, 6)', '''                now = time.monotonic_ns()
+                item = [round(now / 1e9 - started, 6)''')
+        src = src.replace('                print(point, *item, flush=True)', '''                if item[1] == "OD-SMP warm-start":
+                    observe("start", now)
+                    mid_at = now + (40_000_000 if ITERATIONS == 4194304 else 200_000_000)
+                elif " phase=D " in item[1]:
+                    observe(item[1], now)
+                print(point, *item, flush=True)
+        if mid_at is not None and time.monotonic_ns() >= mid_at:
+            observe("inside", time.monotonic_ns())
+            mid_at = None
+        previous_read_ns = read_ns''')
+        src = src.replace('            started = time.monotonic()', '''            data['started_ns'] = time.monotonic_ns()
+            started = data['started_ns'] / 1e9''')
+        if src.count('observe(') != 4 or src.count('snapshot(proc.pid)') != 1:
+            raise ValueError('launcher transformation failed')
+        (here/group/f'long-scale-BG40{arm}.py').write_text(src)
