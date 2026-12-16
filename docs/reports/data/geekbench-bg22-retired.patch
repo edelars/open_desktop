@@ -1,0 +1,100 @@
+--- a/crates/od-machine/src/firmware_board.rs
++++ b/crates/od-machine/src/firmware_board.rs
+@@ -1720,9 +1720,9 @@
+     pre_elapsed_ns: Option<u128>,
+ }
+
+-const PC_RETIRED_TARGET: u64 = 20_750_000_000;
++const PC_RETIRED_TARGET: u64 = 12_200_000_000;
+ const PC_RETIRED_OVERSHOOT: u64 = 10_000_000;
+-const PC_RETIRED_POST_LIMIT: u64 = 21_089_273_976;
++const PC_RETIRED_POST_LIMIT: u64 = 13_100_000_000;
+
+ fn pc_wall_pre_in_window(elapsed: std::time::Duration, offset: u64) -> bool {
+     elapsed >= std::time::Duration::from_secs(offset - 5)
+@@ -12509,7 +12509,7 @@
+             50,
+         ));
+         let pre_retired = if retired_mode {
+-            11 + 20_750_000_000
++            11 + 12_200_000_000
+         } else {
+             20
+         };
+@@ -12545,7 +12545,7 @@
+             "marker_offset=50 marker_retired=11 snapshot_retired={post_retired}"
+         )));
+         if retired_mode {
+-            assert!(ready.contains("trigger=retired target_delta=20750000000 max_overshoot=10000000 post_limit=21089273976"));
++            assert!(ready.contains("trigger=retired target_delta=12200000000 max_overshoot=10000000 post_limit=13100000000"));
+             assert!(
+                 std::fs::read_to_string(base.with_extension("pre"))
+                     .unwrap()
+--- a/tools/bench/turbo_pc_map.py
++++ b/tools/bench/turbo_pc_map.py
+@@ -104,11 +104,11 @@
+
+
+ def validate_retired_pre(pre):
+-    if (pre.get('trigger') != 'retired' or int(pre['target_delta']) != 20_750_000_000
+-        or int(pre['max_overshoot']) != 10_000_000 or int(pre['post_limit']) != 21_089_273_976):
++    if (pre.get('trigger') != 'retired' or int(pre['target_delta']) != 12_200_000_000
++        or int(pre['max_overshoot']) != 10_000_000 or int(pre['post_limit']) != 13_100_000_000):
+         raise ValueError('invalid retired trigger')
+     delta = int(pre['pre_retired']) - int(pre['marker_retired'])
+-    if not (20_750_000_000 <= delta <= 20_760_000_000 and int(pre['pre_overshoot']) == delta - 20_750_000_000):
++    if not (12_200_000_000 <= delta <= 12_210_000_000 and int(pre['pre_overshoot']) == delta - 12_200_000_000):
+         raise ValueError('retired trigger overshoot')
+
+
+--- a/tools/bench/test_turbo_pc_map.py
++++ b/tools/bench/test_turbo_pc_map.py
+@@ -153,20 +153,20 @@
+         with self.assertRaises(ValueError): validate_causal_bounds(sealed, pre_bytes, ready_bytes + b' ')
+
+     def test_retired_trigger_exact_and_overshoot(self):
+-        pre = dict(trigger='retired', target_delta='20750000000', max_overshoot='10000000', post_limit='21089273976', marker_retired='10', pre_retired='20750000010', pre_overshoot='0')
++        pre = dict(trigger='retired', target_delta='12200000000', max_overshoot='10000000', post_limit='13100000000', marker_retired='10', pre_retired='12200000010', pre_overshoot='0')
+         validate_retired_pre(pre)
+-        for change in (dict(pre_retired='20750000009'), dict(pre_retired='20760000011', pre_overshoot='10000001'),
++        for change in (dict(pre_retired='12200000009'), dict(pre_retired='12210000011', pre_overshoot='10000001'),
+                        dict(pre_overshoot='1'), dict(trigger='wall')):
+             with self.assertRaises(ValueError): validate_retired_pre(dict(pre, **change))
+         pre.update(run_id='run', pid='42', runner_sha256='runner', source_sha256='source',
+                    marker_offset='1', anchor_wall='3', engine='0', arena_base='0x1000',
+                    pre_mono='4', pre_seq='5', pre_gen='0', pre_ns='1')
+-        post = dict(pre, snapshot_retired='20800000010', snapshot_ns='2', map_sha256='map')
++        post = dict(pre, snapshot_retired='12250000010', snapshot_ns='2', map_sha256='map')
+         bounds = dict(pre=pre, post=post, run_id='run', pid=42, runner_sha256='runner', source_sha256='source',
+                       map_sha256='map', pre_seen_mono_ns=1, start_mono_ns=2, end_mono_ns=3,
+                       request_sent_mono_ns=100_000_003, post_seen_mono_ns=100_000_004)
+         validate_causal_bounds(bounds)
+-        for change in (dict(snapshot_retired='21089273987'), dict(trigger='wall'), dict(snapshot_ns='0')):
++        for change in (dict(snapshot_retired='13100000011'), dict(trigger='wall'), dict(snapshot_ns='0')):
+             with self.assertRaises(ValueError): validate_causal_bounds(dict(bounds, post=dict(post, **change)))
+
+     def test_detail_join_excludes_mutable_and_unowned_words(self):
+--- a/tools/bench/test_background_pc_snapshot_runner.py
++++ b/tools/bench/test_background_pc_snapshot_runner.py
+@@ -54,8 +54,8 @@
+             if interrupted and state['time'] >= (wall + 3 if horizon else 317): com.write_bytes(NEXT + b'  Running Object Remover\r\n' if horizon else NEXT)
+             if marker == (REMOVER if remover else NEXT if horizon else BG) and fault != 'no_pre' and state['time'] >= (10 if retired else wall - 4 if wall else 311) and not (root/'background-pc.pre').exists():
+                 data=com.read_bytes(); offset=data.index(target_line)+len(target_line+b'\r\n')-1
+-                pre_retired = 20_750_000_010 if retired else 15
+-                trigger_fields = ' trigger=retired target_delta=20750000000 max_overshoot=10000000 post_limit=21089273976 pre_overshoot=0' if retired else f' trigger=wall sample_offset={wall} pre_offset={wall-5}{" section=object_remover" if remover else " section=horizon" if horizon else ""}' if wall else ''
++                pre_retired = 12_200_000_010 if retired else 15
++                trigger_fields = ' trigger=retired target_delta=12200000000 max_overshoot=10000000 post_limit=13100000000 pre_overshoot=0' if retired else f' trigger=wall sample_offset={wall} pre_offset={wall-5}{" section=object_remover" if remover else " section=horizon" if horizon else ""}' if wall else ''
+                 text=(f'background-pc-pre-v1\nrun_id={root.name} pid=123 marker_offset={offset} marker_retired=10 '
+                       f'pre_retired={pre_retired} pre_ns={wall-5 if wall else 310}000000000 pre_mono=311000000000 pre_seq=1 pre_gen=0 '
+                       f'anchor_wall=1000000000000 engine=0 arena_base=0x1000 runner_sha256={rs} source_sha256={ss}{trigger_fields}\n')
+@@ -83,8 +83,8 @@
+                     detail_fields = f' detail_target=0x4000 detail_sha256={digest}'
+                 pid=999 if ready=='bad_pid' else 123
+                 src='0'*64 if ready=='bad_source' else ss
+-                snap_retired = 20_800_000_010 if retired else 20
+-                trigger_fields = ' trigger=retired target_delta=20750000000 max_overshoot=10000000 post_limit=21089273976' if retired else f' trigger=wall sample_offset={wall} pre_offset={wall-5} pre_ns={wall-5}000000000{" section=object_remover" if remover else " section=horizon" if horizon else ""}' if wall else ''
++                snap_retired = 12_250_000_010 if retired else 20
++                trigger_fields = ' trigger=retired target_delta=12200000000 max_overshoot=10000000 post_limit=13100000000' if retired else f' trigger=wall sample_offset={wall} pre_offset={wall-5} pre_ns={wall-5}000000000{" section=object_remover" if remover else " section=horizon" if horizon else ""}' if wall else ''
+                 text=(f'background-pc-snapshot-v2\nrun_id={root.name} pid={pid} marker_offset={offset} '
+                       f'marker_retired=10 snapshot_retired={snap_retired} snapshot_ns={wall+5 if wall else 326}000000000 '
+                       f'pre_mono=311000000000 pre_seq=1 pre_gen=0 post_mono=326000000000 post_seq=1 post_gen=0 '

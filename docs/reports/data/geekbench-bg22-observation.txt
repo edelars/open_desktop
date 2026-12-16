@@ -1,0 +1,13 @@
+runner=/private/tmp/od-iret-1214/bg22/runner-bg22r pid=78360 uid=501 nice=-5 runner_sha256=386ab67930d57c9b6b307cccc66cf008b0e1ef4ab97d54029d374071eaecc027 source_sha256=03060b75eedc4b7dbfc6c122142ad5630ef599816070716f05ebf95e2461c4d0 launch=0.062038958
+object_start=712.724160208
+background_start=874.131038875
+pre_seen=963.685840708 pre_sha256=384f70234302ca95b2de414110c759a8c0f2feb94ef5272027c4748232b6169d
+sample_start=963.685863833
+Sampling process 78360 for 4 seconds with 1 millisecond of run time between samples
+Sampling completed, processing symbols...
+Sample analysis of process 78360 written to file /Users/senya/projects/open_desktop/work/debian-bench/runs/20261216-072242-firmware-geekbench-1vcpu/background-pc-sample.txt
+sample_done=968.020781 main_total=3087 anonymous_pcs=1151
+request_sent_mono_ns=968123378916
+stop_reason=snapshot_pending_seal stop_time=969.035109958
+runner_exit=-15 runner_sha256_after=386ab67930d57c9b6b307cccc66cf008b0e1ef4ab97d54029d374071eaecc027 source_sha256_after=03060b75eedc4b7dbfc6c122142ad5630ef599816070716f05ebf95e2461c4d0
+stop_reason=snapshot_ready

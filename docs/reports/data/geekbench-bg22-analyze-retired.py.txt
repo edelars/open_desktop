@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Strict causal PC/detail analysis of a captured Background Blur run."""
+import argparse, collections, hashlib, json, re, struct, subprocess, sys, tempfile
+from pathlib import Path
+
+ROOT=Path('/private/tmp/od-iret-1214/bg22/retired')
+sys.path.insert(0,str(ROOT/'tools/bench'))
+import turbo_pc_map as pcmap
+import turbo_pc_detail as pcdetail
+
+def sha(data):return hashlib.sha256(data).hexdigest()
+def require(ok,msg):
+    if not ok:raise ValueError(msg)
+def disassemble(words):
+    # A temporary Mach-O object only wraps captured words; no code is executed.
+    code=b''.join(struct.pack('<I',x) for x in words);off=184
+    hdr=struct.pack('<IiiIIIII',0xfeedfacf,0x100000c,0,1,1,152,0,0)
+    seg=struct.pack('<II16sQQQQiiII',0x19,152,b'\0'*16,0,len(code),off,len(code),7,7,1,0)
+    sec=struct.pack('<16s16sQQIIIIIIII',b'__text',b'__TEXT',0,len(code),off,2,0,0,0x80000400,0,0,0)
+    with tempfile.TemporaryDirectory(prefix='bg22-disasm-') as tmp:
+        path=Path(tmp)/'captured.o';path.write_bytes(hdr+seg+sec+code)
+        output=subprocess.run(['/usr/bin/objdump','-d',str(path)],capture_output=True,text=True,check=True,timeout=30).stdout
+    decoded={}
+    for line in output.splitlines():
+        m=re.match(r'^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+(.+?)\s*$',line)
+        if m:
+            addr=int(m[1],16);word=int(m[2],16)
+            if addr%4 or addr//4>=len(words) or words[addr//4]!=word or addr//4 in decoded:raise ValueError('disassembler output mismatch')
+            decoded[addr//4]=' '.join(m[3].split())
+    require(len(decoded)==len(words),'disassembler omitted captured words')
+    return decoded
+
+def analyze(run):
+    bounds_path=run/'background-pc-bounds.json';bounds_bytes=bounds_path.read_bytes();bounds=json.loads(bounds_bytes)
+    require(bounds.get('run_id')==run.name and bounds.get('mode')=='causal-v1','run identity or causal mode mismatch')
+    pcmap.validate_bounds_mode(bounds)
+    require('map_sha256' in bounds and 'source_sha256' in bounds,'strict provenance missing')
+    pcmap.validate_causal_bounds(bounds,(run/'background-pc.pre').read_bytes(),(run/'background-pc.ready').read_bytes())
+    map_raw=(run/'background-pc.map').read_bytes();detail_raw=(run/'background-pc.detail').read_bytes();sample_raw=(run/'background-pc-sample.txt').read_bytes()
+    require(sha(map_raw)==bounds['map_sha256'] and sha(detail_raw)==bounds['detail_sha256'],'map/detail SHA mismatch')
+    require(bounds['post']['detail_target']==bounds['detail_target'] and bounds['post']['detail_sha256']==bounds['detail_sha256'],'detail target or SHA binding mismatch')
+    sample=pcmap.validate_sample(sample_raw,bounds);total,pcs=pcmap.main_thread_pcs(sample)
+    ml=map_raw.decode('utf-8','strict').splitlines();dl=detail_raw.decode('utf-8','strict').splitlines()
+    owners=pcmap.correlate_causal(ml,pcs,bounds['pre'],bounds['post'],bounds['pid'],bounds['runner_sha256'],bounds['source_sha256'])
+    details=pcmap.correlate_detail(dl,ml,owners,bounds)
+    header=dict(x.split('=',1) for x in ml[0].split()[1:]);captures=pcdetail.parse_detail(dl,header)
+    target=int(bounds['detail_target'],16);target_counts=collections.Counter();per_capture={};other=collections.Counter()
+    for pc,count in pcs.items():
+        owner=owners[pc]
+        if owner[0]!='block':other[owner[0]]+=count;continue
+        if owner[3]!=target:other['other_block']+=count;continue
+        if details[pc][0]!='region':other['target_'+details[pc][0]]+=count;continue
+        key=(owner[-2],owner[-1],owner[1],owner[3]);capture=captures.get(key)
+        require(capture is not None,'strict detail capture missing')
+        idx=(pc-owner[1])//4;guest=details[pc][1]
+        regions=[r for r in capture['regions'] if r[0]==guest and r[1]<=idx<r[2]]
+        require(len(regions)==1 and idx not in capture['links'],'invalid target emission region')
+        target_counts[(key,idx,guest,regions[0][1],regions[0][2])]+=count;per_capture[key]=capture
+    rows=[];by_category=collections.Counter();decoded_by_capture={key:disassemble(c['words']) for key,c in per_capture.items()}
+    for (key,idx,guest,start,end),count in target_counts.items():
+        capture=per_capture[key];word=capture['words'][idx];asm=decoded_by_capture[key][idx];lower=asm.lower();mnemonic=lower.split()[0]
+        if re.fullmatch(r'msr fpsr, xzr',lower):
+            rank=1+sum(capture['words'][i]==word for i in range(start,idx))
+            category=f'fpsr_clear_{rank}'
+        elif re.fullmatch(r'(?:mrs x\d+, fpsr|msr fpsr, x\d+)',lower):category='fpsr_'+lower.replace(' ','_').replace(',','')
+        elif re.fullmatch(r'(?:mrs x\d+, fpcr|msr fpcr, x\d+)',lower):category='fpcr_read_write'
+        elif mnemonic.startswith(('fcmeq','fcmge','fcmgt','fcmle','fcmlt')):category='operand_check_fp_compare_candidate'
+        elif re.match(r'^f(?:add|sub|mul|div|sqrt|mla|mls|max|min|cmp|cvt|neg|abs)\b',mnemonic):category='floating_point'
+        elif mnemonic.startswith(('shl','ushr','sshr','sli','sri')):category='operand_check_shift_candidate'
+        elif mnemonic.startswith(('ldr','ldur','and')):category='load_or_mask_context'
+        elif mnemonic in ('.long','.word','<unknown>') or '<unknown>' in lower:category='unknown_instruction'
+        else:category='other_decoded'
+        by_category[category]+=count
+        rows.append({'capture_seq':key[0],'generation':key[1],'host_base':hex(key[2]),'word_index':idx,'region_guest_rip':hex(guest),
+                     'region_start':start,'region_end':end,'position_in_region':idx-start,'word':f'0x{word:08x}','instruction':asm,'category':category,'samples':count})
+    target_total=sum(r['samples'] for r in rows);anonymous=sum(pcs.values());named=total-anonymous
+    require(target_total+sum(other.values())+named==total,'sample accounting mismatch')
+    rows.sort(key=lambda r:(-r['samples'],r['capture_seq'],r['word_index']))
+    return {'run_id':run.name,'pid':bounds['pid'],'runner_sha256':bounds['runner_sha256'],'source_sha256':bounds['source_sha256'],
+            'pcmap_tool_sha256':sha(Path(pcmap.__file__).read_bytes()),'detail_tool_sha256':sha(Path(pcdetail.__file__).read_bytes()),
+            'objdump_sha256':sha(Path('/usr/bin/objdump').read_bytes()),'bounds_sha256':sha(bounds_bytes),'sample_sha256':sha(sample_raw),'map_sha256':sha(map_raw),'detail_sha256':sha(detail_raw),
+            'target_guest_rip':hex(target),'main_samples':total,'target_region_samples':target_total,'named_samples':named,
+            'other_samples':dict(sorted(other.items())),'categories':dict(sorted(by_category.items())),'words':rows,
+            'limitations':['exclusive main-thread stack samples, not CPU time or instruction retirements',
+                           'emission region ownership is not a guest instruction attribution',
+                           'shift, FP comparison and load/mask classes are instruction patterns, not proven operand-check purpose',
+                           'FPSR clear rank is relative to its captured emission region',
+                           'unknown, mutable-link and other blocks are not assigned to target instructions']}
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('run_dir',type=Path);args=ap.parse_args()
+    print(json.dumps(analyze(args.run_dir.resolve()),indent=2))
+if __name__=='__main__':
+    try:main()
+    except (OSError,ValueError,KeyError,TypeError,UnicodeError,subprocess.SubprocessError) as e:
+        print(f'analysis failed: {type(e).__name__}: {e}',file=sys.stderr);sys.exit(1)
