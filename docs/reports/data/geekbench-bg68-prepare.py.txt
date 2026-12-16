@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Prepare BG68 once from verified BG64; no VM is launched here."""
+from pathlib import Path
+import hashlib,json,os,runpy,shutil,subprocess,sys
+LAB=Path('/private/tmp/od-iret-1214/bg68-prep')
+ROOT=Path('/Users/senya/projects/open_desktop')
+OLD=LAB.parent/'bg64-lab'
+RUNNER_SHA='35c08413423137aecad2257d0501430fccec10e8f13ae03dcdcac292e5d6a774'
+INIT_SHA={'A/longpages':'a01743602c338d8b3ddc58809590828db43da8a7ebb9d04b2fb4615b3a747a2a','A/longonepage':'ada9f97f9e9a92bda9b32111f467163855bfbec4046611f6c3a0e7da645d8e19','B/longpages':'a2660fffd007dfdd9e7506bce1782f82765faf1fa9008ec92c9e8d7ed5a36cd0','B/longonepage':'2c6fc0648ab335949760150e8252c38c0392e9c3471a22a80b854b9406490ccb'}
+def sha(p):
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for b in iter(lambda:f.read(4*1024*1024),b''):h.update(b)
+ return h.hexdigest()
+def clone(a,b):subprocess.run(['/bin/cp','-c',str(a),str(b)],check=True)
+def schedule():
+ rows=[]
+ for pair,arm in enumerate('ABBABAAB'):
+  for mode in (('S','P') if pair in (0,2,5,7) else ('P','S')):
+   i=len(rows);rows.append({'index':i,'pair':pair,'block':pair//4+1,'arm':arm,'mode':mode,'point':f'{mode}68{i:02d}'})
+ return rows
+def register_guest(source):
+ def rep(s,a,b):
+  if s.count(a)!=1:raise ValueError('unexpected guest source: '+a)
+  return s.replace(a,b,1)
+ source=rep(source,'  u64 count=0, limit=ITERATIONS-1+2*(repeat&1);','  register u64 count __asm__("r10")=0;\n  register u64 limit __asm__("r9")=ITERATIONS-1+2*(repeat&1);')
+ source=rep(source,'"1: movd 0(%[inputs]), %%xmm0\\n\\t"',
+  '"movl 0(%[inputs]), %%r8d\\n\\t"\n                  "movl 4(%[inputs]), %%r11d\\n\\t"\n                  "movl 8(%[inputs]), %%r12d\\n\\t"\n                  "movl 12(%[inputs]), %%r13d\\n\\t"\n                  "1: movd %%r8d, %%xmm0\\n\\t"')
+ for i,reg in enumerate((11,12,13),1):source=rep(source,f'"movd {4*i}(%[inputs]), %%xmm{i}\\n\\t"',f'"movd %%r{reg}d, %%xmm{i}\\n\\t"')
+ return rep(source,'"xmm10", "xmm11", "cc", "memory");','"xmm10", "xmm11", "r8", "r11", "r12", "r13", "cc", "memory");')
+def validate_sources(a,b):
+ if register_guest(a)!=b:raise ValueError('guest variants differ beyond MOVD preloads/registers')
+ if not all(s in a for s in ('#define PAGES 8192UL','#define ITERATIONS 16777216UL','repeat<4','limit=ITERATIONS-1+2*(repeat&1)','(count!=limit)','value*(u32)limit')):raise ValueError('guest loop/oracle mismatch')
+def verify():
+ if Path.cwd().resolve()!=ROOT or (os.getuid(),os.geteuid(),os.getpriority(os.PRIO_PROCESS,0))!=(501,501,-5):raise ValueError('root, UID/EUID 501 and nice -5 required')
+ if any(k.startswith('OD_') for k in os.environ):raise ValueError('ambient OD_ variables forbidden')
+ m=json.loads((LAB/'input-manifest.json').read_text())
+ if m['schedule']!=schedule() or m['runner_sha256']!=RUNNER_SHA:raise ValueError('manifest mismatch')
+ for line in (LAB/'setup.sha256').read_text().splitlines():
+  digest,name=line.split('  ',1)
+  if sha(LAB/name)!=digest:raise ValueError('setup mismatch: '+name)
+ for arm in 'AB':
+  if sha(LAB/'runs'/arm/'runner-B')!=RUNNER_SHA:raise ValueError('runner mismatch: '+arm)
+  if sha(LAB/'runs'/arm/'scale.py')!=m['launchers'][arm]:raise ValueError('launcher mismatch')
+ for path,digest in m['host'].items():
+  if sha(ROOT/path)!=digest:raise ValueError('host mismatch: '+path)
+ for guest,files in m['guests'].items():
+  for name,digest in files.items():
+   if sha(LAB/'runs'/guest/name)!=digest:raise ValueError(f'guest mismatch: {guest}/{name}')
+  disk=LAB/'runs'/guest/'working.raw'
+  if disk.stat().st_size!=m['rootfs_size'] or sha(disk)!=m['rootfs_sha256']:raise ValueError('rootfs mismatch: '+guest)
+ for mode in ('longpages','longonepage'):
+  validate_sources((LAB/'runs/A'/mode/'init.c').read_text(),(LAB/'runs/B'/mode/'init.c').read_text())
+ for row in m['schedule']:
+  if (LAB/'runs'/row['arm']/('scale-'+row['point'])).exists():raise ValueError('output exists: '+row['point'])
+ print('BG68 inputs verified',flush=True)
+def main():
+ if sys.argv[1:]==['--verify']:verify();return
+ if sys.argv[1:]:raise SystemExit('usage: prepare.py [--verify]')
+ if Path.cwd().resolve()!=ROOT:raise SystemExit('run from project root')
+ if any((LAB/x).exists() for x in ('runs','series.sh','input-manifest.json','setup.sha256')):raise SystemExit('outputs exist')
+ old=json.loads((OLD/'input-manifest.json').read_text());root=ROOT/'work/debian-bench/out/rootfs.raw'
+ if old['runners']['B']!=RUNNER_SHA or sha(OLD/'repeat/runner-B')!=RUNNER_SHA:raise ValueError('runner mismatch')
+ if sha(root)!=old['rootfs_sha256'] or root.stat().st_size!=old['rootfs_size']:raise ValueError('rootfs mismatch')
+ if sha(OLD/'repeat/scale-B.py')!=old['launchers']['B']:raise ValueError('scale mismatch')
+ for path,digest in old['host'].items():
+  if sha(ROOT/path)!=digest:raise ValueError('host mismatch: '+path)
+ for mode in ('longpages','longonepage'):
+  for name,digest in old['guests']['repeat/'+mode].items():
+   if sha(OLD/'repeat'/mode/name)!=digest:raise ValueError(f'BG64 guest mismatch: {mode}/{name}')
+  a=(LAB/'A'/mode/'init.c').read_text();b=(LAB/'B'/mode/'init.c').read_text()
+  for arm in 'AB':
+   if sha(LAB/arm/mode/'prepare.py')!=old['guests']['repeat/'+mode]['prepare.py']:raise ValueError('guest builder mismatch')
+  if sha(LAB/'A'/mode/'init.c')!=old['guests']['repeat/'+mode]['init.c']:raise ValueError('A source mismatch')
+  validate_sources(a,b)
+ for arm in 'AB':
+  four=(LAB/arm/'longpages/init.c').read_text();one=(LAB/arm/'longonepage/init.c').read_text()
+  expected=four.replace('#define N 4','#define N 1',1).replace('sh->result[0]==0 && sh->result[1]==0 && sh->result[2]==0 && sh->result[3]==0','sh->result[0]==0',1)
+  if one!=expected:raise ValueError('S/P source mismatch '+arm)
+ (LAB/'runs').mkdir();guests={};launchers={}
+ for arm in 'AB':
+  d=LAB/'runs'/arm;d.mkdir();clone(OLD/'repeat/runner-B',d/'runner-B')
+  shutil.copy2(OLD/'repeat/scale-B.py',d/'scale.py');launchers[arm]=sha(d/'scale.py')
+  for mode in ('longpages','longonepage'):
+   dst=d/mode;dst.mkdir()
+   for n in ('init.c','prepare.py'):shutil.copy2(LAB/arm/mode/n,dst/n)
+   if arm=='A':
+    for n in ('init','initrd.img','esp.raw','seed.nv'):clone(OLD/'repeat'/mode/n,dst/n)
+    clone(root,dst/'working.raw')
+   else:subprocess.run([sys.executable,str(dst/'prepare.py')],cwd=ROOT,env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1'),check=True)
+   if sha(dst/'working.raw')!=old['rootfs_sha256']:raise ValueError('rootfs clone mismatch')
+   if sha(dst/'init')!=INIT_SHA[arm+'/'+mode]:raise ValueError('guest executable differs from reviewed disassembly')
+   guests[arm+'/'+mode]={n:sha(dst/n) for n in ('init.c','prepare.py','init','initrd.img','esp.raw','seed.nv')}
+ m={'runner_sha256':RUNNER_SHA,'rootfs_sha256':old['rootfs_sha256'],'rootfs_size':old['rootfs_size'],
+    'host':old['host'],'guests':guests,'launchers':launchers,'schedule':schedule(),'bg64_manifest_sha256':sha(OLD/'input-manifest.json')}
+ (LAB/'input-manifest.json').write_text(json.dumps(m,indent=2)+'\n')
+ lines=['#!/bin/sh','set -eu',f'python3 -B {LAB}/prepare.py --verify','date -u']
+ for row in m['schedule']:lines.append(f"python3 -B {LAB}/runs/{row['arm']}/scale.py {row['point']}")
+ lines.append('date -u');(LAB/'series.sh').write_text('\n'.join(lines)+'\n')
+ names=['prepare.py','analyze.py','check-disassembly.py','input-manifest.json','series.sh']+[f'{arm}/{mode}/{name}' for arm in 'AB' for mode in ('longpages','longonepage') for name in ('init.c','prepare.py')]+[f'runs/{arm}/scale.py' for arm in 'AB']
+ with (LAB/'setup.sha256').open('x') as f:
+  for name in names:f.write(sha(LAB/name)+'  '+name+'\n')
+ print('BG68 prepared; inspect generated disassembly before series',flush=True)
+if __name__=='__main__':main()

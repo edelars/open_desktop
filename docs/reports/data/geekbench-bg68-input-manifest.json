@@ -1,0 +1,178 @@
+{
+  "runner_sha256": "35c08413423137aecad2257d0501430fccec10e8f13ae03dcdcac292e5d6a774",
+  "rootfs_sha256": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d",
+  "rootfs_size": 8589934592,
+  "host": {
+    "work/debian-bench/firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "work/debian-bench/out/vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed"
+  },
+  "guests": {
+    "A/longpages": {
+      "init.c": "14921227f061412014c5d119f3eedac398525b7a674bb407bcaa9a06527c1034",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+      "init": "a01743602c338d8b3ddc58809590828db43da8a7ebb9d04b2fb4615b3a747a2a",
+      "initrd.img": "4662304bd03dee0d9faa9c2e8d6ae85b6d828e95cc4569f548941c0e7f678b08",
+      "esp.raw": "23e10fab635d6570956652edad833efe0256748b249d77ffb685fdc1cb381c64",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+    },
+    "A/longonepage": {
+      "init.c": "4cff8293041199dddc66e081f9cbc88c3e52b734c3a9f5291213c96714a223b9",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+      "init": "ada9f97f9e9a92bda9b32111f467163855bfbec4046611f6c3a0e7da645d8e19",
+      "initrd.img": "4965426429488c956a79d9bcb30edd628a132a5f151b203ddb6e99701cf66863",
+      "esp.raw": "8454931d38b8d82cd6ea31fcb127de0d7a6bb42f86efb6577f86de6e54d6da4e",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+    },
+    "B/longpages": {
+      "init.c": "235d175c74a00919087acea63b1523124eedccbb1b507efdd21356c110d88a7f",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+      "init": "a2660fffd007dfdd9e7506bce1782f82765faf1fa9008ec92c9e8d7ed5a36cd0",
+      "initrd.img": "dcf9bcfc8c30b6f09375efc0a9fe9b1b35315d0136556e2ffd8b0090c218f67a",
+      "esp.raw": "be9b5fab94eca39fb9262a91efd6c5c5bb5e024b416d59580e6c010bb77f7518",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+    },
+    "B/longonepage": {
+      "init.c": "d0c520bad2b9f881edc4e37b01108fdcdae2ce761641c0cc676631de48052c8b",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+      "init": "2c6fc0648ab335949760150e8252c38c0392e9c3471a22a80b854b9406490ccb",
+      "initrd.img": "61d222b1952bb63e6060303b466671a7b242df6907169ea8f690035a199be00d",
+      "esp.raw": "f318627b21993be9083117c9a784938d6299173ecb38f861b79b9ef44d5c2466",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+    }
+  },
+  "launchers": {
+    "A": "f3b8d7b25c038305d596bef8832189674afbf70faa4c49c6ac2a255509f2e909",
+    "B": "f3b8d7b25c038305d596bef8832189674afbf70faa4c49c6ac2a255509f2e909"
+  },
+  "schedule": [
+    {
+      "index": 0,
+      "pair": 0,
+      "block": 1,
+      "arm": "A",
+      "mode": "S",
+      "point": "S6800"
+    },
+    {
+      "index": 1,
+      "pair": 0,
+      "block": 1,
+      "arm": "A",
+      "mode": "P",
+      "point": "P6801"
+    },
+    {
+      "index": 2,
+      "pair": 1,
+      "block": 1,
+      "arm": "B",
+      "mode": "P",
+      "point": "P6802"
+    },
+    {
+      "index": 3,
+      "pair": 1,
+      "block": 1,
+      "arm": "B",
+      "mode": "S",
+      "point": "S6803"
+    },
+    {
+      "index": 4,
+      "pair": 2,
+      "block": 1,
+      "arm": "B",
+      "mode": "S",
+      "point": "S6804"
+    },
+    {
+      "index": 5,
+      "pair": 2,
+      "block": 1,
+      "arm": "B",
+      "mode": "P",
+      "point": "P6805"
+    },
+    {
+      "index": 6,
+      "pair": 3,
+      "block": 1,
+      "arm": "A",
+      "mode": "P",
+      "point": "P6806"
+    },
+    {
+      "index": 7,
+      "pair": 3,
+      "block": 1,
+      "arm": "A",
+      "mode": "S",
+      "point": "S6807"
+    },
+    {
+      "index": 8,
+      "pair": 4,
+      "block": 2,
+      "arm": "B",
+      "mode": "P",
+      "point": "P6808"
+    },
+    {
+      "index": 9,
+      "pair": 4,
+      "block": 2,
+      "arm": "B",
+      "mode": "S",
+      "point": "S6809"
+    },
+    {
+      "index": 10,
+      "pair": 5,
+      "block": 2,
+      "arm": "A",
+      "mode": "S",
+      "point": "S6810"
+    },
+    {
+      "index": 11,
+      "pair": 5,
+      "block": 2,
+      "arm": "A",
+      "mode": "P",
+      "point": "P6811"
+    },
+    {
+      "index": 12,
+      "pair": 6,
+      "block": 2,
+      "arm": "A",
+      "mode": "P",
+      "point": "P6812"
+    },
+    {
+      "index": 13,
+      "pair": 6,
+      "block": 2,
+      "arm": "A",
+      "mode": "S",
+      "point": "S6813"
+    },
+    {
+      "index": 14,
+      "pair": 7,
+      "block": 2,
+      "arm": "B",
+      "mode": "S",
+      "point": "S6814"
+    },
+    {
+      "index": 15,
+      "pair": 7,
+      "block": 2,
+      "arm": "B",
+      "mode": "P",
+      "point": "P6815"
+    }
+  ],
+  "bg64_manifest_sha256": "a5fbf70fbaac8720e0b516655fcc1c05ed59e2aa42a6daedc53dbec9dfb4f951"
+}
