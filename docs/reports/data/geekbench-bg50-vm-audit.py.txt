@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Seal or audit one to four Background Blur runs without writing into the run tree."""
+import argparse
+import copy
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import re
+import statistics
+import sys
+
+ROOT=Path.cwd().resolve()
+LAB=Path('/private/tmp/od-iret-1214')
+RUNS=ROOT/'work/debian-bench/runs'
+SEALS=LAB/'bg50/seals'
+BUDGET=1174802168280
+HASHES={'BG50A':'f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8',
+        'BG50B':'030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca'}
+MARKER='  Running Background Blur'
+EXTRA=('com1.bin','console.txt','stderr.txt','seed.nv')
+NORMALIZED_PATHS=(('com1_out','com1.bin'),('nvme_candidate.disks.0.path','esp.raw'),('nvme_candidate.disks.1.path','working.raw'))
+
+def require(condition,message):
+    if not condition:raise ValueError(message)
+
+def digest(data):return hashlib.sha256(data).hexdigest()
+
+def module():
+    source=ROOT/'tools/bench/com1_lf_interval.py'
+    require(source.is_file(),'run from project root')
+    spec=importlib.util.spec_from_file_location('background_lf_interval',source)
+    obj=importlib.util.module_from_spec(spec);spec.loader.exec_module(obj);return obj
+
+def run_path(value):
+    if re.fullmatch(r'\d{6}',value):value='20261216-'+value+'-firmware-geekbench-1vcpu'
+    elif re.fullmatch(r'\d{8}-\d{6}',value):value+='-firmware-geekbench-1vcpu'
+    require(bool(re.fullmatch(r'\d{8}-\d{6}-firmware-geekbench-1vcpu',value)),'invalid run ID')
+    return RUNS/value
+
+def normalize(stdout,path):
+    result=copy.deepcopy(stdout)
+    for dotted,name in NORMALIZED_PATHS:
+        parts=dotted.split('.');obj=result
+        for part in parts[:-1]:obj=obj[int(part)] if part.isdigit() else obj[part]
+        key=parts[-1];value=obj[int(key)] if key.isdigit() else obj[key]
+        require(Path(value).resolve()==(path/name).resolve(),f'{dotted}: unexpected run path')
+        if key.isdigit():obj[int(key)]='<RUN>/'+name
+        else:obj[key]='<RUN>/'+name
+    return result
+
+def inspect(path,lf):
+    proof=json.loads((path/'runner-proof.json').read_bytes())
+    summary=json.loads((path/'summary.json').read_bytes())
+    stdout=json.loads((path/'stdout.txt').read_bytes())
+    sha=proof.get('runner_sha256_before')
+    labels=[label for label,h in HASHES.items() if h==sha]
+    require(len(labels)==1,'unrecognised runner SHA')
+    retired=summary.get('retired')
+    require(type(retired) is int and retired>0,'missing final retired')
+    result,hashes=lf.load_run(path,sha,BUDGET,retired,MARKER,verify_manifest=False)
+    observation=(path/'section-observation.txt').read_text()
+    require(bool(re.search(r'(?<!\S)uid=501(?!\S)',observation)),'UID 501 missing')
+    require(bool(re.search(r'(?<!\S)nice=-5(?!\S)',observation)),'nice -5 missing')
+    require(bool(re.search(r'(?<!\S)background_cap=600 section=background(?!\S)',observation)),'not Background Blur wrapper')
+    require(bool(re.search(r'^background_start=[0-9.]+$',observation,re.M)),'Background Blur start observation missing')
+    require(summary.get('path')=='firmware' and summary.get('mode')=='geekbench' and summary.get('vcpus')==1,'invalid summary profile')
+    require(summary.get('exit')==5 and summary.get('completed') is False,'not natural budget exit')
+    require(stdout.get('status')=='error' and stdout.get('command')=='boot-firmware' and stdout.get('cpu_loop')=='unified' and stdout.get('guest')=='windows','unexpected runner output')
+    require(stdout.get('ram_bytes')==4294967296 and stdout.get('vcpus') is None,'not 1-vCPU 4-GiB profile')
+    require(result['section_elapsed_ns']<600_000_000_000,'Background Blur cap exceeded')
+    live=(path/'com1-live.txt').read_bytes()
+    require(live.endswith(b'\n') and (path/'com1.bin').read_bytes()==live and (path/'console.txt').read_bytes()==live,'COM1 live/bin/console mismatch')
+    require((path/'stderr.txt').read_bytes()==b'','stderr not empty')
+    require(not re.search(rb'segfault|kernel panic|\boops:|general protection fault|ODBENCH-END',live,re.I),'guest failure marker')
+    markers=[m.group(1).decode('ascii','replace') for line in live.splitlines() if (m:=re.match(rb'^\s*Running ([^\r\n]+)$',line))]
+    expected=['File Compression','Navigation','HTML5 Browser','PDF Renderer','Photo Library','Clang',
+              'Text Processing','Asset Compression','Object Detection','Background Blur']
+    headings=[line.strip() for line in live.splitlines() if line.strip() in (b'Single-Core',b'Multi-Core')]
+    require(headings==[b'Single-Core'] and markers==expected,'invalid 10 Single-Core section names or order')
+    trace=(path/'com1-lf-trace.txt').read_text().splitlines()
+    lf_offsets_retired=[tuple(map(int,line.split()[1:3])) for line in trace if line.startswith('lf ')]
+    extra={name:digest((path/name).read_bytes()) for name in EXTRA}
+    seal={'version':1,'run_id':path.name,'runner_sha256':sha,'budget':BUDGET,'final_retired':retired,'artifacts':hashes,'extra':extra}
+    inputs={'kernel_sha256':summary.get('kernel_sha256'),'initrd_sha256':summary.get('initrd_sha256'),
+            'firmware_sha256':stdout.get('image_sha256'),'seed_sha256':extra['seed.nv'],
+            'wrapper':summary.get('runner'),'ram_bytes':stdout.get('ram_bytes')}
+    for key in ('kernel_sha256','initrd_sha256','firmware_sha256','seed_sha256'):
+        require(isinstance(inputs[key],str) and bool(re.fullmatch('[0-9a-f]{64}',inputs[key])),f'invalid {key}')
+    files={'kernel_sha256':ROOT/'work/debian-bench/out/vmlinuz',
+           'initrd_sha256':ROOT/'work/debian-bench/out/initrd.img',
+           'firmware_sha256':ROOT/'work/debian-bench/firmware.bin'}
+    for key,file in files.items():
+        require(inputs[key]==digest(file.read_bytes()),f'{key} differs from current input')
+    wrapper=summary.get('runner')
+    require(isinstance(wrapper,dict) and Path(wrapper.get('path','')).resolve()==(ROOT/'tools/bench/background_lf_runner.py').resolve(),'unexpected wrapper path')
+    require(wrapper.get('sha256')==digest((ROOT/'tools/bench/background_lf_runner.py').read_bytes()),'wrapper SHA mismatch')
+    return {'path':path,'label':labels[0],'result':result,'seal':seal,'stdout':normalize(stdout,path),
+            'lf':lf_offsets_retired,'live':live,'inputs':inputs}
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--seal',action='store_true',help='write new immutable seals to lab, never the run tree');ap.add_argument('run_ids',nargs='+');a=ap.parse_args()
+    require(len(a.run_ids) in (1,2,3,4) and len(set(a.run_ids))==len(a.run_ids),'need 1, 2, 3, or 4 distinct IDs')
+    paths=[run_path(x) for x in a.run_ids]
+    require(len(set(paths))==len(paths) and paths==sorted(paths),'IDs must be distinct and chronological')
+    lf=module();rows=[inspect(p,lf) for p in paths]
+    require([r['label'] for r in rows]==['BG50A','BG50B','BG50B','BG50A'][:len(rows)],'expected BG50A/BG50B/BG50B/BG50A')
+    first=rows[0]
+    for row in rows[1:]:
+        require(row['inputs']==first['inputs'],'guest inputs/wrapper mismatch')
+        require(row['live']==first['live'],'COM1 parity mismatch')
+        require(row['lf']==first['lf'],'LF offset/retired parity mismatch')
+        require(row['stdout']==first['stdout'],'normalized stdout mismatch')
+        require(row['result']['final_retired']==first['result']['final_retired'] and row['result']['section_retired']==first['result']['section_retired'],'retired parity mismatch')
+    times=[r['result']['section_elapsed_ns'] for r in rows]
+    if a.seal:
+        SEALS.mkdir(exist_ok=True)
+        for row in rows:
+            path=SEALS/(row['path'].name+'.json')
+            if path.exists():require(json.loads(path.read_bytes())==row['seal'],'existing seal mismatch')
+        for row in rows:
+            path=SEALS/(row['path'].name+'.json')
+            if not path.exists():
+                with path.open('x') as f:json.dump(row['seal'],f,indent=2);f.write('\n')
+    for row in rows:
+        seal=json.loads((SEALS/(row['path'].name+'.json')).read_bytes())
+        require(seal==row['seal'],'seal mismatch')
+        # Reload after seal verification; load_run independently rechecks proof and all LFs.
+        fresh,hashes=lf.load_run(row['path'],seal['runner_sha256'],BUDGET,seal['final_retired'],MARKER,verify_manifest=False)
+        require(fresh==row['result'] and hashes==seal['artifacts'],'post-seal validation mismatch')
+    decision='NEED_B1' if len(rows)==1 else 'NEED_B2_A2' if len(rows)==2 else 'NEED_A2' if len(rows)==3 else 'CONTINUE'
+    gate=None
+    if len(rows)==4:
+        aa=[times[0],times[3]];bb=[times[1],times[2]];am=statistics.median(aa);bm=statistics.median(bb)
+        gate={'change_percent':(bm/am-1)*100,'direct_pairs':times[1]<times[0] and times[2]<times[3],
+              'nonoverlap':max(bb)<min(aa),'difference_exceeds_spans':am-bm>max(max(aa)-min(aa),max(bb)-min(bb))}
+        gate['speedup']=gate['change_percent']<=-5 and gate['direct_pairs'] and gate['nonoverlap'] and gate['difference_exceeds_spans']
+        full=[]
+        for row in rows:
+            trace=(row['path']/'com1-lf-trace.txt').read_text().splitlines()
+            offset=row['live'].index(b'\n',row['live'].index(b'  Running File Compression'))
+            begin,=[int(line.split()[3]) for line in trace if line.startswith(f'lf {offset} ')]
+            full.append(int(trace[-1].split()[2])-begin)
+        gate['file_to_budget_ns']=full
+        gate['file_change_percent']=(statistics.median(full[1:3])/statistics.median(full[::3])-1)*100
+        gate['pass']=gate['change_percent']<=5 and gate['file_change_percent']<=5
+        decision='PASS' if gate['pass'] else 'STOP'
+    result={'sealed':a.seal,'normalized_stdout_exceptions':[x[0] for x in NORMALIZED_PATHS],
+            'runs':[{'run_id':r['path'].name,'variant':r['label'],**r['result'],'seal_sha256':digest((SEALS/(r['path'].name+'.json')).read_bytes())} for r in rows],
+            'decision':decision,'gate':gate,'limitations':'preflight SHA records for the guest inputs are kept separately'}
+    print(json.dumps(result,indent=2))
+    if decision=='STOP':sys.exit(2)
+
+if __name__=='__main__':
+    try:main()
+    except (OSError,ValueError,KeyError,TypeError,json.JSONDecodeError) as e:
+        print(f'bg50-audit: {type(e).__name__}: {e}',file=sys.stderr);sys.exit(1)

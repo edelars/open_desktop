@@ -1,0 +1,92 @@
+"""Export BG50 timing evidence after audit.py validates the original logs and seals."""
+import hashlib
+import json
+from pathlib import Path
+import re
+from statistics import median
+import sys
+
+LAB = Path("/private/tmp/od-iret-1214/bg50")
+RUNS = Path("work/debian-bench/runs")
+OUT = Path(sys.argv[1])
+audit = json.loads((LAB / "audit-4.json").read_text())
+names = ["File Compression", "Navigation", "HTML5 Browser", "PDF Renderer",
+         "Photo Library", "Clang", "Text Processing", "Asset Compression",
+         "Object Detection", "Background Blur"]
+labels = ["A1", "B1", "B2", "A2"]
+
+
+def check(ok):
+    if not ok:
+        raise ValueError("inconsistent BG50 data")
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+check(audit["decision"] == "PASS" and len(audit["runs"]) == 4)
+evidence = {}
+for label, run in zip(labels, audit["runs"]):
+    rid = run["run_id"]
+    d = RUNS / rid
+    pf = LAB / (label + ".preflight")
+    seal_path = LAB / "seals" / (rid + ".json")
+    check(sha(seal_path) == run["seal_sha256"])
+    seal = json.loads(seal_path.read_text())
+    trace = d / "com1-lf-trace.txt"
+    check(sha(trace) == seal["artifacts"][trace.name])
+    serial = (d / "com1-live.txt").read_bytes()
+    lines = trace.read_text().splitlines()
+    check(lines[0] == "com1-lf-v1 dropped=0 clock_error=false")
+    mapping = {}
+    for line in lines[1:-1]:
+        marker, offset, count, time = line.split()
+        check(marker == "lf" and int(offset) not in mapping)
+        mapping[int(offset)] = (int(count), int(time))
+    check(list(mapping) == [i for i, b in enumerate(serial) if b == 10])
+    points = []
+    for name in names:
+        marker = b"  Running " + name.encode() + b"\r\n"
+        check(serial.count(marker) == 1)
+        points.append(mapping[serial.index(marker) + len(marker) - 1])
+    end, count, time, reason, length = lines[-1].split()
+    check(end == "end" and reason == "BudgetExhausted" and int(length) == len(serial))
+    points.append((int(count), int(time)))
+    sections = {}
+    for name, (rc, tc), (rn, tn) in zip(names, points, points[1:]):
+        check(rn > rc and tn > tc)
+        sections[name] = dict(elapsed_ns=tn - tc, retired=rn - rc)
+    check(sections[names[-1]] == dict(elapsed_ns=run["section_elapsed_ns"],
+                                     retired=run["section_retired"]))
+    obs = (d / "section-observation.txt").read_text().splitlines()
+    check("uid=501 nice=-5 " in obs[0] and obs[-1].startswith("runner_exit=5 "))
+    proof = json.loads((d / "runner-proof.json").read_text())
+    check(proof["nice"] == -5 and proof["run_id"] == rid and
+          proof["runner_sha256_before"] == seal["runner_sha256"] ==
+          proof["runner_sha256_after"] and proof["runner_path"].endswith("runner-" + label[0]))
+    evidence[label] = dict(run_id=rid, preflight=pf.read_text().splitlines(),
+                           preflight_sha256=sha(pf), observation=obs, proof=proof, seal=seal,
+                           lf_count=len(mapping), sections=sections)
+    (OUT / f"geekbench-bg50-{label.lower()}-com1-lf-trace.txt").write_bytes(trace.read_bytes())
+
+intervals = {}
+for name in names + ["File to budget"]:
+    if name in names:
+        rows = [evidence[k]["sections"][name] for k in labels]
+        check(len(set(r["retired"] for r in rows)) == 1)
+        ns = [r["elapsed_ns"] for r in rows]
+    else:
+        ns = [sum(x["elapsed_ns"] for x in evidence[k]["sections"].values()) for k in labels]
+        check(ns == audit["gate"]["file_to_budget_ns"])
+    a = median(ns[::3])
+    b = median(ns[1:3])
+    change = (b / a - 1) * 100
+    seconds = [t / 1e9 for t in ns]
+    intervals[name] = dict(seconds=seconds, base_median_s=a / 1e9, candidate_median_s=b / 1e9,
+                           change_pct=change, speedup=a / b)
+    print("|", name, "|", " | ".join(f"{x:.3f}".replace(".", ",") for x in
+          seconds + [a / 1e9, b / 1e9]), "|", f"{change:+.2f}%".replace(".", ",").replace("-", "−"), "|")
+with (OUT / "geekbench-bg50-vm.json").open("w") as f:
+    json.dump(dict(audit=audit, evidence=evidence, intervals=intervals), f, indent=2)
+    f.write("\n")
