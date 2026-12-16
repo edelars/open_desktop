@@ -1,0 +1,64 @@
+release, turbo:: and acknowledging_an_old_snapshot_leaves_a_new_revocation_pending, one test thread
+test result: ok. 508 passed; 0 failed; 16 ignored; 0 measured; 3183 filtered out; finished in 27.31s
+release, turbo::tests::smp::turbo_litmus::, two test threads
+run 1
+TSO handoff [retired,helper_reads,helper_writes,slow_exits]: total=[[29888, 1, 2, 0], [41600, 2, 1, 0]], first_round=[[128, 1, 2, 0], [3392, 2, 1, 0]]
+test result: ok. 23 passed; 0 failed; 1 ignored; 0 measured; 3683 filtered out; finished in 2.68s
+run 2
+TSO handoff [retired,helper_reads,helper_writes,slow_exits]: total=[[53312, 1, 2, 0], [44096, 2, 1, 0]], first_round=[[128, 1, 2, 0], [3264, 2, 1, 0]]
+test result: ok. 23 passed; 0 failed; 1 ignored; 0 measured; 3683 filtered out; finished in 2.64s
+run 3
+TSO handoff [retired,helper_reads,helper_writes,slow_exits]: total=[[51456, 1, 2, 0], [38720, 2, 1, 0]], first_round=[[64, 1, 2, 0], [3136, 2, 1, 0]]
+test result: ok. 23 passed; 0 failed; 1 ignored; 0 measured; 3683 filtered out; finished in 2.85s
+run 4
+TSO handoff [retired,helper_reads,helper_writes,slow_exits]: total=[[36608, 1, 2, 0], [42560, 2, 1, 0]], first_round=[[128, 1, 2, 0], [512, 2, 1, 0]]
+test result: ok. 23 passed; 0 failed; 1 ignored; 0 measured; 3683 filtered out; finished in 2.67s
+run 5
+TSO handoff [retired,helper_reads,helper_writes,slow_exits]: total=[[41344, 1, 2, 0], [37568, 2, 1, 0]], first_round=[[128, 1, 2, 0], [1344, 2, 1, 0]]
+test result: ok. 23 passed; 0 failed; 1 ignored; 0 measured; 3683 filtered out; finished in 2.78s
+run 6
+TSO handoff [retired,helper_reads,helper_writes,slow_exits]: total=[[47552, 1, 2, 0], [47168, 2, 1, 0]], first_round=[[128, 1, 2, 0], [576, 2, 1, 0]]
+test result: ok. 23 passed; 0 failed; 1 ignored; 0 measured; 3683 filtered out; finished in 2.68s
+run 7
+TSO handoff [retired,helper_reads,helper_writes,slow_exits]: total=[[42752, 1, 2, 0], [44352, 2, 1, 0]], first_round=[[128, 1, 2, 0], [3328, 2, 1, 0]]
+test result: ok. 23 passed; 0 failed; 1 ignored; 0 measured; 3683 filtered out; finished in 2.68s
+run 8
+TSO handoff [retired,helper_reads,helper_writes,slow_exits]: total=[[47808, 1, 2, 0], [35520, 2, 1, 0]], first_round=[[128, 1, 2, 0], [3456, 2, 1, 0]]
+test result: ok. 23 passed; 0 failed; 1 ignored; 0 measured; 3683 filtered out; finished in 3.08s
+run 9
+TSO handoff [retired,helper_reads,helper_writes,slow_exits]: total=[[51008, 1, 2, 0], [41536, 2, 1, 0]], first_round=[[128, 1, 2, 0], [576, 2, 1, 0]]
+test result: ok. 23 passed; 0 failed; 1 ignored; 0 measured; 3683 filtered out; finished in 2.91s
+run 10
+TSO handoff [retired,helper_reads,helper_writes,slow_exits]: total=[[41792, 1, 2, 0], [31232, 2, 1, 0]], first_round=[[128, 1, 2, 0], [128, 2, 1, 0]]
+test result: ok. 23 passed; 0 failed; 1 ignored; 0 measured; 3683 filtered out; finished in 2.71s
+run 11
+TSO handoff [retired,helper_reads,helper_writes,slow_exits]: total=[[46272, 1, 2, 0], [41600, 2, 1, 0]], first_round=[[2048, 1, 2, 0], [64, 2, 1, 0]]
+test result: ok. 23 passed; 0 failed; 1 ignored; 0 measured; 3683 filtered out; finished in 2.67s
+run 12
+TSO handoff [retired,helper_reads,helper_writes,slow_exits]: total=[[46144, 1, 2, 0], [47232, 2, 1, 0]], first_round=[[128, 1, 2, 0], [12352, 2, 1, 0]]
+test result: ok. 23 passed; 0 failed; 1 ignored; 0 measured; 3683 filtered out; finished in 2.67s
+debug, with the final test fixture, one test thread
+head
+test turbo::tests_issue869::issue869_read_fill128_keeps_existing_revocation_refusal ... ok
+test turbo::tests_issue869::issue869_write_fill128_refuses_overflowed_journal_with_revocation ... ok
+test turbo::tests_issue869::issue869_write_fill128_refuses_real_code_and_table_journals_with_revocation ... ok
+test turbo::tests_issue869::issue869_write_fill128_services_clean_revocation_and_publishes_after_full_flush ... ok
+test turbo::tests_issue869::issue869_write_fill128_still_refuses_peer_watched_destination ... ok
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 3557 filtered out; finished in 5.35s
+base
+test turbo::tests_issue869::issue869_read_fill128_keeps_existing_revocation_refusal ... ok
+test turbo::tests_issue869::issue869_write_fill128_refuses_overflowed_journal_with_revocation ... ok
+test turbo::tests_issue869::issue869_write_fill128_refuses_real_code_and_table_journals_with_revocation ... ok
+test turbo::tests_issue869::issue869_write_fill128_services_clean_revocation_and_publishes_after_full_flush ... FAILED
+test turbo::tests_issue869::issue869_write_fill128_still_refuses_peer_watched_destination ... ok
+assertion `left == right` failed: a revocation alone permits a stable write fill
+  left: 1
+ right: 0
+test result: FAILED. 14 passed; 1 failed; 0 ignored; 0 measured; 3693 filtered out; finished in 5.22s
+candidate
+test turbo::tests_issue869::issue869_read_fill128_keeps_existing_revocation_refusal ... ok
+test turbo::tests_issue869::issue869_write_fill128_refuses_overflowed_journal_with_revocation ... ok
+test turbo::tests_issue869::issue869_write_fill128_refuses_real_code_and_table_journals_with_revocation ... ok
+test turbo::tests_issue869::issue869_write_fill128_services_clean_revocation_and_publishes_after_full_flush ... ok
+test turbo::tests_issue869::issue869_write_fill128_still_refuses_peer_watched_destination ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 3693 filtered out; finished in 5.17s

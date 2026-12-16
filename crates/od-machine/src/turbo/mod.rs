@@ -2567,19 +2567,26 @@ impl TurboEngine {
         );
     }
 
+    /// Flush write translations before acknowledging a captured code-watch revocation.
+    fn drain_code_watch_revocation(&mut self, ram: &PhysicalMemory) -> bool {
+        let Some(sequence) = ram.code_watch_revocation_snapshot(self.engine_index) else {
+            return false;
+        };
+        let _ = ram.take_code_watch_revocations(self.engine_index);
+        self.stats.revocations_drained += 1;
+        // A peer began watching a page after this engine may have installed a stale write
+        // translation. A full write-TLB flush covers the active and every inactive slot;
+        // acknowledge only after those arrays are empty.
+        self.flush_write_tlb(WtlbFlush::Code);
+        ram.acknowledge_code_watch_revocation(self.engine_index, sequence);
+        true
+    }
+
     /// Writes `PhysicalMemory` logged to watched pages since the last call (by the general step,
     /// devices, DMA, any run without the engine): drop the translations through written table
     /// frames and the blocks of written code.
     pub(crate) fn drain_code_watch(&mut self, ram: &PhysicalMemory) {
-        if let Some(sequence) = ram.code_watch_revocation_snapshot(self.engine_index) {
-            let _ = ram.take_code_watch_revocations(self.engine_index);
-            self.stats.revocations_drained += 1;
-            // A peer began watching a page after this engine may have installed a stale write
-            // translation. A full write-TLB flush covers the active and every inactive slot;
-            // acknowledge only after those arrays are empty.
-            self.flush_write_tlb(WtlbFlush::Code);
-            ram.acknowledge_code_watch_revocation(self.engine_index, sequence);
-        }
+        self.drain_code_watch_revocation(ram);
         if let Some((ranges, overflowed)) = ram.take_code_watch_hits_for(self.engine_index) {
             if overflowed {
                 // More writes than the log keeps: what they changed is unknown, start over.
@@ -3960,7 +3967,18 @@ impl TurboEngine {
     /// known to be the one whose bits are set. `false` is not "published": a write entry for a
     /// watched page (a table frame, translated code) is not made either, and a caller that
     /// needs the entry looks for its tag.
+    #[inline]
     fn fill_fast(
+        &mut self,
+        env: &mut RunEnv<'_>,
+        address: u64,
+        walk: &FastWalk,
+        write: bool,
+    ) -> bool {
+        self.fill_fast_impl::<false>(env, address, walk, write)
+    }
+
+    fn fill_fast_impl<const CLEAN_WRITE128: bool>(
         &mut self,
         env: &mut RunEnv<'_>,
         address: u64,
@@ -3978,15 +3996,19 @@ impl TurboEngine {
             }
         }
         if ram.watch_pending_for(self.engine_index) {
-            // A peer wrote a watched page since the caller walked and set the accessed and dirty
-            // bits of `walk`: the write may have cleared those bits (the write is logged, and the
-            // drain takes it from the log). An entry published now would stand for a walk that
-            // did not set them again, and nothing would be left in the log to drop it: the next
-            // access through the entry would leave the bits clear, as no processor does after
-            // the INVLPG that follows such a write. Nothing is published: the next access walks,
-            // sets its bits and fills the entry.
-            self.drain_code_watch(ram);
-            return true;
+            // A journal hit can mean the walk's accessed/dirty bits were cleared after the
+            // walk. Only a serviced revocation with no pending journal or later revocation may
+            // retain the walk; all other cases drain and require a new walk before publication.
+            let clean_revocation = CLEAN_WRITE128
+                && write
+                && self.drain_code_watch_revocation(ram)
+                && !ram.watch_pending_for(self.engine_index);
+            if !clean_revocation {
+                self.drain_code_watch(ram);
+                return true;
+            }
+            // Only a clean revocation was serviced: no journal was consumed and the walk's
+            // accessed/dirty bits remain valid. The normal watch checks still gate publication.
         }
         let page = walk.physical >> 12;
         #[cfg(test)]
@@ -5277,7 +5299,7 @@ fn fill128(
         engine.refuse(Refusal::Walk, address);
         return fallback;
     }
-    engine.fill_fast(env, address, &walk, write);
+    engine.fill_fast_impl::<true>(env, address, &walk, write);
     let linear_page = address >> 12;
     let tlb = if write { &engine.wtlb } else { &engine.rtlb };
     if tlb[(linear_page as usize) & (TLB_SIZE - 1)].tag == linear_page {
@@ -9713,3 +9735,6 @@ mod rep_helper_tests {
         assert_eq!(fast_chunks(), chunks);
     }
 }
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+mod tests_issue869;
