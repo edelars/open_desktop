@@ -1,0 +1,26 @@
+import json,statistics,sys
+from pathlib import Path
+payload=json.loads(Path(sys.argv[1]).read_bytes())
+t=payload['intervals']
+failures=[]
+for name,v in t.items():
+ a,b,c,d=v['seconds']
+ x=statistics.median([a,d])
+ y=statistics.median([b,c])
+ pct=100*(y/x-1)
+ assert abs(v['change_pct']-pct)<1e-8
+ if name=='Object Detection':
+  passed=pct<=-5 and b<a and c<d and max(b,c)<min(a,d) and x-y>max(abs(a-d),abs(b-c))
+ elif name in ('Photo Library','Background Blur','File to budget'):
+  passed=pct<=5
+ else:
+  passed=min(b/a,c/d)<=1.05
+ print(name,round(pct,3),round(100*(b/a-1),3),round(100*(c/d-1),3),passed)
+ if not passed: failures.append(name)
+expected={'File Compression','Navigation','HTML5 Browser','PDF Renderer','Photo Library',
+          'Clang','Text Processing','Asset Compression','Object Detection',
+          'Background Blur','File to budget'}
+if set(t)!=expected:
+ raise SystemExit('Unexpected intervals: '+str(sorted(expected.symmetric_difference(t))))
+print('FAIL '+', '.join(failures) if failures else 'PASS')
+if failures: sys.exit(2)

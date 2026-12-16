@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+import os, pathlib, shutil, stat, struct, subprocess, sys
+HERE=pathlib.Path(__file__).resolve().parent
+ROOT=pathlib.Path.cwd().resolve()
+ART=ROOT/'work/debian-bench/out'
+# Refuse before making any output; never overwrite another run's inputs.
+outputs=('init.o','init','initrd.img','esp.raw','seed.nv','working.raw')
+existing=[str(HERE/name) for name in outputs if (HERE/name).exists()]
+if existing:
+    raise SystemExit('output already exists; use a fresh directory: '+', '.join(existing))
+for required in (ART/'vmlinuz', ART/'rootfs.raw', ROOT/'tools/build/make_test_disk.py'):
+    if not required.is_file(): raise SystemExit(f'missing {required}; run from project root')
+sysroot=pathlib.Path(subprocess.check_output(['rustc','--print','sysroot'],text=True).strip())
+version=subprocess.check_output(['rustc','-vV'],text=True)
+host=next(line.split(': ',1)[1] for line in version.splitlines() if line.startswith('host: '))
+lld=sysroot/'lib/rustlib'/host/'bin/rust-lld'
+subprocess.run(['clang','-target','x86_64-unknown-linux-gnu','-O2','-ffreestanding',
+                '-fno-stack-protector','-fno-pic','-fno-builtin','-c',str(HERE/'init.c'),
+                '-o',str(HERE/'init.o')],check=True)
+subprocess.run([str(lld),'-flavor','gnu','-static','-e','_start','-o',str(HERE/'init'),
+                str(HERE/'init.o')],check=True)
+def pad(data): return data + b'\0' * (-len(data) % 4)
+def entry(name, mode, data=b'', major=0, minor=0, ino=1, nlink=1):
+    encoded=name.encode()+b'\0'
+    fields=(ino,mode,0,0,nlink,0,len(data),0,0,major,minor,len(encoded),0)
+    return pad(b'070701'+b''.join(f'{x:08x}'.encode() for x in fields)+encoded)+pad(data)
+archive=entry('.',stat.S_IFDIR|0o755, nlink=2)+entry('dev',stat.S_IFDIR|0o755,nlink=2,ino=2)+entry('dev/console',stat.S_IFCHR|0o600,major=5,minor=1,ino=3)+entry('init',stat.S_IFREG|0o755,(HERE/'init').read_bytes(),ino=4)+entry('TRAILER!!!',0,ino=5)
+(HERE/'initrd.img').write_bytes(archive)
+esp=HERE/'esp.raw'
+subprocess.run([sys.executable,str(ROOT/'tools/build/make_test_disk.py'),'--esp-fat32','--bootx64',str(ART/'vmlinuz'),'--boot-file',f'INITRD.IMG={HERE / "initrd.img"}','--out',str(esp)],check=True)
+sys.path.insert(0,str(ROOT/'tests/system'))
+import firmware_linux_uefi_efivars_acpi as efi
+cmdline='console=ttyS0,115200 earlycon=uart8250,io,0x3f8 8250.nr_uarts=1 initrd=\\EFI\\BOOT\\INITRD.IMG rdinit=/init nokaslr'
+option=efi.esp_smoke.load_option(efi.esp_smoke.hard_drive_node(esp)+efi.esp_smoke.file_node('BOOTX64.EFI'),(cmdline+'\0').encode('utf-16le'))
+(HERE/'seed.nv').write_bytes(efi.snapshot([('Boot0001',efi.esp_smoke.GLOBAL,option),('BootOrder',efi.esp_smoke.GLOBAL,struct.pack('<H',1)),('ODBootCount',efi.OD_VENDOR,struct.pack('<I',efi.ODBOOTCOUNT))]))
+target=HERE/'working.raw'
+if subprocess.run(['cp','-c',str(ART/'rootfs.raw'),str(target)],capture_output=True).returncode: shutil.copyfile(ART/'rootfs.raw',target)
+print('Prepared initrd, ESP, seed and private rootfs copy in',HERE)

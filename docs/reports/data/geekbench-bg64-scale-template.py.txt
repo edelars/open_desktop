@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Run named 1-/4-vCPU guest phases; invoke from project root as the ordinary UID at nice -5."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import subprocess as sp
+import sys
+import time
+
+L = Path(__file__).resolve().parent
+ROOT = Path.cwd().resolve()
+RUNNER = L / 'runner-A'
+FIRMWARE = ROOT / 'work/debian-bench/firmware.bin'
+TIMEOUT = 360
+ITERATIONS = 16777216
+MODES = {'D': (1, 1, False, False), 'T': (1, 1, False, True),
+         'S': (4, 1, True, False), 'P': (4, 4, True, False)}
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def clone(source, dest):
+    if sp.run(['cp', '-c', str(source), str(dest)], capture_output=True).returncode:
+        shutil.copyfile(source, dest)
+
+
+def parse_report(path):
+    reports = []
+    for line in path.read_text(errors='replace').splitlines():
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict) and 'activity' in value and 'status' in value:
+            reports.append(value)
+    if len(reports) != 1:
+        raise ValueError(f'expected one final runner report; got {len(reports)}')
+    return reports[0]
+
+
+def validate(raw, markers, report, cpus, workers, parallel):
+    if report.get('status') != 'completed' or report.get('stop_reason') != 'Shutdown':
+        raise ValueError('runner did not report completed guest Shutdown')
+    if report.get('cpu_loop') != 'unified' or report.get('guest') != 'windows':
+        raise ValueError('unexpected CPU loop or guest profile')
+    if parallel:
+        vcpus = report.get('vcpus')
+        if not isinstance(vcpus, list) or len(vcpus) != cpus or report.get('quantum_instructions') != 65_536:
+            raise ValueError('parallel vCPU count or quantum differs from requested configuration')
+    elif report.get('vcpus') is not None:
+        raise ValueError('single-vCPU run unexpectedly returned an SMP report')
+    console = raw.decode('utf-8', 'replace')
+    matches = re.findall(r'smp: Brought up\s+\d+\s+nodes?,\s+(\d+)\s+CPUs?\b', console)
+    if len(matches) != 1 or int(matches[0]) != cpus:
+        raise ValueError(f'guest online CPU count mismatch: {matches!r}, expected {cpus}')
+    if any(s in console.lower() for s in ('general protection fault', 'segfault', 'od-smp fail', 'bug:', 'oops:')):
+        raise ValueError('guest console contains a failure marker')
+    lines = [line.strip() for line in console.splitlines() if 'OD-SMP' in line]
+    observed = [entry[1] for entry in markers]
+    if lines != observed:
+        raise ValueError('streamed marker list does not match final transcript')
+    expected = 4 + 3 * workers
+    if len(lines) != expected or lines[:2] != ['OD-SMP boot', 'OD-SMP start'] or lines[-1] != 'OD-SMP PASS':
+        raise ValueError(f'wrong marker count/start/end: {lines!r}')
+    def phase(ch, start):
+        return sorted(lines[start:start + workers]) == [
+            f'OD-SMP worker={i} phase={ch} status=0' for i in range(workers)]
+    if (not phase('S', 2) or not phase('F', 2 + workers)
+            or lines[2 + 2 * workers] != 'OD-SMP warm-start'
+            or not phase('D', 3 + 2 * workers)):
+        raise ValueError(f'incorrect worker phase markers: {lines!r}')
+    unified = report.get('unified')
+    if not isinstance(unified, dict):
+        raise ValueError('unified counters missing')
+    faults = unified.get('page_faults_delivered')
+    exceptions = unified.get('exceptions_delivered')
+    if not isinstance(faults, int) or not isinstance(exceptions, int) or faults < 8192 * workers or exceptions < faults:
+        raise ValueError(f'page-fault or exception counter invalid: faults={faults!r} exceptions={exceptions!r}')
+    retired = report.get('retired')
+    if type(retired) is not int or retired < 31 * ITERATIONS * workers * 4:
+        raise ValueError(f'retired counter too small for the guest loop: {retired!r}')
+    if parallel:
+        byid = {v['vcpu']: v for v in vcpus}
+        if len(byid) != cpus or set(byid) != set(range(cpus)):
+            raise ValueError('invalid vCPU ids')
+        for i in range(cpus):
+            n = byid[i]['cpl3_retired']
+            if type(n) is not int or n < 0 or (n >= 2080374784) != (i < workers):
+                raise ValueError('vCPU CPL3 retired mismatch')
+    return {'page_faults_delivered': faults, 'exceptions_delivered': exceptions,
+            'retired': retired, 'online_cpus': int(matches[0])}
+
+
+def run(point, reference):
+    cpus, workers, parallel, tso = MODES[point[0]]
+    guest = L / ('longpages' if workers == 4 else 'longonepage')
+    dest = L / f'scale-{point}'
+    dest.mkdir()  # never overwrite an earlier run
+    esp = dest / 'esp.raw'
+    working = guest / 'working.raw'
+    seed = guest / 'seed.nv'
+    for src in (guest / 'esp.raw', guest / 'working.raw', seed):
+        if not src.is_file():
+            raise FileNotFoundError(f'missing prepared guest artifact: {src}')
+    clone(guest / 'esp.raw', esp)
+    digest = {'runner': sha(RUNNER), 'firmware': sha(FIRMWARE),
+              'kernel': sha(ROOT / 'work/debian-bench/out/vmlinuz'),
+              'guest_init': sha(guest / 'init'), 'guest_source': sha(guest / 'init.c'),
+              'initrd': sha(guest / 'initrd.img'), 'esp': sha(esp), 'seed': sha(seed),
+              'working_size_before': working.stat().st_size}
+    if digest['esp'] != sha(guest / 'esp.raw'):
+        raise ValueError('ESP clone hash mismatch')
+    if any(digest[name] != reference[name] for name in ('runner', 'firmware', 'kernel')):
+        raise ValueError('runner, firmware, or kernel differs from the first point')
+    if digest['working_size_before'] != reference['rootfs_size']:
+        raise ValueError('rootfs size differs between points')
+    com = dest / 'com1-live.txt'
+    cmd = list(map(str, [RUNNER, 'boot-firmware', '--image', FIRMWARE,
+        '--disk', esp, '--disk', working, '--disk-write-cache', working, '--nvme-pci',
+        '--nvram-in', seed, '--nvram-out', dest / 'nvram.out',
+        '--com1-out', dest / 'com1.bin', '--com1-live', com,
+        '--budget', 20_000_000_000, '--ram-mib', 2048,
+        '--cpu-loop', 'unified', '--guest', 'windows', '--msr-unknown', 'gp']))
+    if parallel:
+        cmd += ['--parallel', '--vcpus', str(cpus)]
+    if tso:
+        cmd += ['--turbo-order', 'tso']
+    data = {'point': point, 'mode': point[0], 'vcpus_requested': cpus,
+            'workers_expected': workers, 'parallel': parallel, 'tso_explicit': tso,
+            'cmd': cmd, 'sha256': digest, 'markers': [], 'validation': 'not_completed'}
+    proc = None
+    started = None
+    ended = None
+    child0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    pos = 0
+    pending = b''
+    previous_read_ns = None
+    def collect():
+        nonlocal pos, pending, previous_read_ns
+        read_ns = time.monotonic_ns()
+        if not com.exists():
+            return
+        with com.open('rb') as f:
+            f.seek(pos)
+            new = f.read()
+            pos += len(new)
+        pending += new
+        while b'\n' in pending:
+            line, pending = pending.split(b'\n', 1)
+            if b'OD-SMP' in line:
+                now = time.monotonic_ns()
+                item = [round(now / 1e9 - started, 6), line.strip().decode('utf-8', 'replace')]
+                data['markers'].append(item)
+                print(point, *item, flush=True)
+        previous_read_ns = read_ns
+    try:
+        with (dest / 'log').open('wb') as log:
+            data['started_ns'] = time.monotonic_ns()
+            started = data['started_ns'] / 1e9
+            proc = sp.Popen(cmd, stdout=log, stderr=sp.STDOUT, cwd=ROOT)
+            fields = list(map(int, sp.check_output(['ps', '-o', 'pid=,uid=,ni=', '-p', str(proc.pid)]).split()))
+            data['pid_uid_nice'] = fields
+            print(point, fields, flush=True)
+            if os.getuid() != 501 or os.geteuid() != 501 or fields != [proc.pid, 501, -5]:
+                raise RuntimeError(f'runner must use ordinary UID {os.getuid()} and nice -5: {fields}')
+            while proc.poll() is None:
+                collect()
+                if time.monotonic() - started > TIMEOUT:
+                    raise TimeoutError(f'run exceeded {TIMEOUT}s')
+                time.sleep(0.002)
+            ended = time.monotonic()
+            collect()  # capture lines written immediately before process exit
+            if proc.returncode != 0:
+                raise RuntimeError(f'runner exited {proc.returncode}')
+        raw = com.read_bytes()
+        if raw != (dest / 'com1.bin').read_bytes():
+            raise ValueError('live and final serial transcripts differ')
+        report = parse_report(dest / 'log')
+        data['counters'] = validate(raw, data['markers'], report, cpus, workers, parallel)
+        for name, path in [('runner', RUNNER), ('firmware', FIRMWARE), ('kernel', ROOT / 'work/debian-bench/out/vmlinuz'),
+                           ('guest_init', guest / 'init'), ('guest_source', guest / 'init.c'),
+                           ('initrd', guest / 'initrd.img'), ('esp', esp), ('seed', seed)]:
+            if sha(path) != digest[name]:
+                raise ValueError(f'{name} changed during run')
+        data['sha256']['working_size_after'] = working.stat().st_size
+        if data['sha256']['working_size_after'] != digest['working_size_before']:
+            raise ValueError('working disk size changed during run')
+        data['validation'] = 'passed'
+        print(point, 'validated', data['counters'], flush=True)
+    except BaseException as error:
+        data['error'] = f'{type(error).__name__}: {error}'
+        raise
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except sp.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        if started is not None:
+            data['wall_seconds'] = (ended if ended is not None else time.monotonic()) - started
+        child1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+        data['user_seconds'] = child1.ru_utime - child0.ru_utime
+        data['system_seconds'] = child1.ru_stime - child0.ru_stime
+        data['returncode'] = None if proc is None else proc.returncode
+        (dest / 'data.json').write_text(json.dumps(data, indent=2) + '\n')
+
+
+def main():
+    points = sys.argv[1:]
+    if not points or len(points) != len(set(points)) or any(not re.fullmatch(r'[DTSP][0-9]+', p) for p in points):
+        raise SystemExit('usage: python3 scale.py D0 T0 S0 P0 ... (unique point names)')
+    if not RUNNER.is_file() or not FIRMWARE.is_file() or not (ROOT / 'work/debian-bench/out/vmlinuz').is_file():
+        raise SystemExit('run from the project root; runner-BG52 and Debian firmware must exist')
+    for point in points:
+        if (L / f'scale-{point}').exists():
+            raise SystemExit(f'output already exists: {L / ("scale-" + point)}')
+        guest = L / ('longpages' if MODES[point[0]][1] == 4 else 'longonepage')
+        for name in ('init.c', 'init', 'initrd.img', 'esp.raw', 'seed.nv', 'working.raw'):
+            if not (guest / name).is_file():
+                raise SystemExit(f'missing {guest / name}; prepare the guest first')
+    source4 = (L / 'longpages/init.c').read_text()
+    source1 = (L / 'longonepage/init.c').read_text()
+    expected1 = source4.replace('#define N 4', '#define N 1', 1).replace(
+        'sh->result[0]==0 && sh->result[1]==0 && sh->result[2]==0 && sh->result[3]==0',
+        'sh->result[0]==0', 1)
+    if source1 != expected1 or '#define PAGES 8192UL' not in source1 or '#define ITERATIONS 16777216UL' not in source1:
+        raise SystemExit('guest sources differ beyond the single-worker configuration')
+    reference = {'runner': sha(RUNNER), 'firmware': sha(FIRMWARE),
+                 'kernel': sha(ROOT / 'work/debian-bench/out/vmlinuz'),
+                 'rootfs_size': (L / 'longonepage/working.raw').stat().st_size}
+    for point in points:
+        run(point, reference)
+
+
+if __name__ == '__main__':
+    main()
