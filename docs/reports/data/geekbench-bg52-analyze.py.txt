@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Audit BG52 and summarize bounded libproc snapshots (times in ms).
+
+Run from the project root with a completed lab directory; creates snapshots.json
+exclusively. Passing that JSON instead reprints the tables without reading a VM.
+"""
+from pathlib import Path
+import hashlib,json,math,re,runpy,statistics,sys
+ROOT=Path('/Users/senya/projects/open_desktop')
+RUNNER_SHA='030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca'
+NAMES=[f'od-vcpu-{i}' for i in range(4)]
+ORDER=[('base','S'),('base','P'),('base','P'),('base','S'),
+       ('repeat','P'),('repeat','S'),('repeat','S'),('repeat','P'),
+       ('repeat','S'),('repeat','P'),('repeat','P'),('repeat','S'),
+       ('base','P'),('base','S'),('base','S'),('base','P')]
+
+def require(ok,message):
+ if not ok:raise ValueError(message)
+def sha(p):
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for x in iter(lambda:f.read(1024*1024),b''):h.update(x)
+ return h.hexdigest()
+def number(x):return type(x) in (int,float) and math.isfinite(x) and x>=0
+
+def extract(lab):
+ require(Path.cwd().resolve()==ROOT,'run from project root')
+ for line in (lab/'setup.sha256').read_text().splitlines():
+  digest,path=line.split('  ',1);require(sha(Path(path))==digest,'setup SHA mismatch: '+path)
+ m=json.loads((lab/'input-manifest.json').read_text());require(m['runner_sha256']==RUNNER_SHA,'manifest runner')
+ expected=[{'index':i,'group':g,'mode':v,'point':f'{v}52{i:02d}'} for i,(g,v) in enumerate(ORDER)]
+ require(m['schedule']==expected,'schedule differs')
+ require(sha(lab/'probe.py')==m['probe_sha256'],'probe SHA')
+ for rel,digest in m['host'].items():require(sha(ROOT/rel)==digest,'host SHA: '+rel)
+ for guest,files in m['guests'].items():
+  for name,digest in files.items():require(sha(lab/guest/name)==digest,f'guest SHA: {guest}/{name}')
+ for g in ('base','repeat'):
+  require(sha(lab/g/'runner-BG52')==RUNNER_SHA,'runner SHA: '+g)
+  require(sha(lab/g/'scale.py')==m['launchers'][g],'launcher SHA: '+g)
+  s4=(lab/g/'longpages/init.c').read_text();s1=(lab/g/'longonepage/init.c').read_text()
+  expected1=s4.replace('#define N 4','#define N 1',1).replace('sh->result[0]==0 && sh->result[1]==0 && sh->result[2]==0 && sh->result[3]==0','sh->result[0]==0',1)
+  require(s1==expected1 and '#define PAGES 8192UL' in s1 and '#define ITERATIONS 16777216UL' in s1,'guest source guard: '+g)
+ # Import only definitions; the main guard of each launcher does not execute.
+ scale={g:runpy.run_path(str(lab/g/'scale.py')) for g in ('base','repeat')}
+ require(scale['base']['ITERATIONS']==scale['repeat']['ITERATIONS']==16777216,'iterations')
+ rows=[]
+ for spec in expected:
+  i=spec['index'];g=spec['group'];mode=spec['mode'];point=spec['point'];workers=1 if mode=='S' else 4;mult=1 if g=='base' else 8
+  dest=lab/g/('scale-'+point);data_path=dest/'data.json';data=json.loads(data_path.read_bytes())
+  require(data.get('point')==point and data.get('mode')==mode and data.get('vcpus_requested')==4 and data.get('workers_expected')==workers and data.get('parallel') is True and data.get('tso_explicit') is False,point+': profile')
+  pid=data.get('pid_uid_nice');require(isinstance(pid,list) and len(pid)==3 and type(pid[0]) is int and pid[0]>0 and pid[1:]==[501,-5],point+': PID/UID/nice')
+  require(data.get('returncode')==0 and data.get('validation')=='passed' and 'error' not in data,point+': failed')
+  guest=lab/g/('longonepage' if workers==1 else 'longpages');runner=lab/g/'runner-BG52'
+  cmd=list(map(str,[runner,'boot-firmware','--image',ROOT/'work/debian-bench/firmware.bin','--disk',dest/'esp.raw','--disk',guest/'working.raw','--disk-write-cache',guest/'working.raw','--nvme-pci','--nvram-in',guest/'seed.nv','--nvram-out',dest/'nvram.out','--com1-out',dest/'com1.bin','--com1-live',dest/'com1-live.txt','--budget',20_000_000_000,'--ram-mib',2048,'--cpu-loop','unified','--guest','windows','--msr-unknown','gp','--parallel','--vcpus',4]))
+  require(data.get('cmd')==cmd,point+': command')
+  paths={'runner':runner,'firmware':ROOT/'work/debian-bench/firmware.bin','kernel':ROOT/'work/debian-bench/out/vmlinuz','guest_init':guest/'init','guest_source':guest/'init.c','initrd':guest/'initrd.img','esp':dest/'esp.raw','seed':guest/'seed.nv'};dig=data['sha256']
+  for k,path in paths.items():require(dig.get(k)==sha(path),f'{point}: SHA {k}')
+  require(dig['runner']==RUNNER_SHA and dig['esp']==sha(guest/'esp.raw'),point+': runner or ESP SHA')
+  disk_size=(guest/'working.raw').stat().st_size;require(disk_size==m['rootfs_original_size'] and dig['working_size_before']==dig['working_size_after']==disk_size,point+': rootfs size')
+  raw=(dest/'com1-live.txt').read_bytes();require(raw==(dest/'com1.bin').read_bytes(),point+': COM1 mismatch')
+  marks=data['markers'];require(isinstance(marks,list) and all(isinstance(x,list) and len(x)==2 and number(x[0]) and isinstance(x[1],str) for x in marks),point+': markers')
+  require(all(marks[j][0]<=marks[j+1][0] for j in range(len(marks)-1)),point+': marker ordering')
+  report=scale[g]['parse_report'](dest/'log');counters=scale[g]['validate'](raw,marks,report,4,workers,True)
+  require(counters==data.get('counters'),point+': counters mismatch')
+  vcpus=report.get('vcpus');require(isinstance(vcpus,list) and len(vcpus)==4,point+': vcpus')
+  byid={v['vcpu']:v for v in vcpus};require(set(byid)==set(range(4)),point+': vCPU identifiers')
+  retired=[byid[j]['cpl3_retired'] for j in range(4)];quanta=[byid[j]['quanta'] for j in range(4)];threshold=83886080*mult
+  require(all(type(x) is int and x>=0 for x in retired+quanta),point+': vCPU counters')
+  require(all(retired[j]>=threshold if j<workers else retired[j]<threshold for j in range(4)),point+': CPL3 workload per CPU')
+  irq=report['unified']['interrupts']['irqs_delivered'];require(type(irq) is int and irq>=0,point+': IRQ counter')
+  require('quanta' in report,point+': aggregate quanta missing')
+  start=data['started_ns'];require(type(start) is int and start>0,point+': missing monotonic origin')
+  selected=[(t,line) for t,line in marks if line=='OD-SMP warm-start' or ' phase=D ' in line]
+  obs=data['observations'];require(len(selected)==1+workers and [o['label'] for o in obs]==['start']+[line for _,line in selected[1:]],point+': observation labels')
+  ids=None;samples=[];prior=None
+  for (marker_time,_),o in zip(selected,obs):
+   require(marker_time==round(o['now_ns']/1e9-start/1e9,6),point+': marker clock mismatch')
+   prev,now,end=o['previous_read_ns'],o['now_ns'],o['end_ns'];require(all(type(x) is int for x in (prev,now,end)) and start<=prev<=now<=end,point+': poll bounds')
+   threads=sorted(o['threads'],key=lambda t:t['name']);require([t['name'] for t in threads]==NAMES,point+': thread names')
+   current=[t['tid'] for t in threads];require(all(type(t) is int and t>0 for t in current) and len(set(current))==4,point+': thread IDs')
+   if ids is None:ids=current
+   require(current==ids,point+': thread IDs changed')
+   clean=[]
+   for j,t in enumerate(threads):
+    require(now<=t['before_ns']<=t['after_ns']<=end and all(type(t[x]) is int and t[x]>=0 for x in ('user','system','state')),point+': thread query')
+    if prior is not None:require(t['user']>=prior[j][0] and t['system']>=prior[j][1],point+': CPU counter reversed')
+    clean.append({'name':t['name'],'ordinal':j,'before_ns':t['before_ns']-start,'after_ns':t['after_ns']-start,'user':t['user'],'system':t['system'],'state':t['state']})
+   if samples:require(samples[-1]['end_ns']<=now-start,point+': observation order')
+   prior=[(t['user'],t['system']) for t in threads]
+   samples.append({'label':o['label'],'previous_read_ns':prev-start,'now_ns':now-start,'end_ns':end-start,'threads':clean})
+  worker_ids=[]
+  for _,line in selected[1:]:
+   match=re.fullmatch(r'OD-SMP worker=(\d+) phase=D status=0',line);require(match is not None,point+': D marker');worker_ids.append(int(match[1]))
+  require(sorted(worker_ids)==list(range(workers)),point+': D worker IDs')
+  fullmarks={text:t for t,text in marks};f=max(t for t,text in marks if re.fullmatch(r'OD-SMP worker=\d+ phase=F status=0',text));d=max(t for t,text in marks if re.fullmatch(r'OD-SMP worker=\d+ phase=D status=0',text));wall=data['wall_seconds'];u=data['user_seconds'];system=data['system_seconds'];start_mark=fullmarks['OD-SMP start'];warm=fullmarks['OD-SMP warm-start'];passed=fullmarks['OD-SMP PASS']
+  require(all(number(x) for x in (wall,u,system)) and wall>0 and start_mark<=f<=warm<=d<=passed<=wall+.01,point+': marker/time bounds')
+  rows.append({'index':i,'block':i//8+1,'group':g,'mode':mode,'point':point,'pid':pid[0],
+      'runner_sha256':RUNNER_SHA,'data_sha256':sha(data_path),'log_sha256':sha(dest/'log'),'com1_sha256':hashlib.sha256(raw).hexdigest(),
+      'guest_source_sha256':dig['guest_source'],'guest_init_sha256':dig['guest_init'],'counters':counters,
+      'cpl3_retired':retired,'vcpu_quanta':quanta,'quanta':report['quanta'],'irqs_delivered':irq,
+      'workers':worker_ids,'observations':samples})
+ return rows
+
+
+def summarize(row):
+ obs=row['observations'];ids=row['workers'];n=1 if row['mode']=='S' else 4
+ require(len(obs)==n+1 and sorted(ids)==list(range(n)),'bad compact record')
+ def total(o,i):t=o['threads'][i];return t['user']+t['system']
+ def elapsed(j):return (obs[j]['now_ns']-obs[0]['now_ns'])/1e6
+ def cpu(a,b,i):return (total(obs[b],i)-total(obs[a],i))/1e6
+ def skew(a,b):return ((obs[a]['end_ns']-obs[a]['now_ns'])+(obs[b]['end_ns']-obs[b]['now_ns']))/1e6
+ first,last=1,len(obs)-1;first_wall=elapsed(first);last_wall=elapsed(last)
+ first_cpu=cpu(0,first,0) if n==1 else statistics.mean(cpu(0,first,i) for i in range(4))
+ last_worker=ids[-1];last_cpu=cpu(0,last,last_worker)
+ choices=[0] if last_worker==0 else [1,2,3]
+ full_ap=[cpu(0,last,i) for i in choices]
+ tail_wall=last_wall-first_wall;tail_cpu=cpu(first,last,last_worker);tail_ap=[cpu(first,last,i) for i in choices]
+ d_prev=[x['previous_read_ns'] for x in obs[1:]];duplicates=len(d_prev)-len(set(d_prev));batch={};batch_delay=0
+ for x in obs[1:]:
+  start=batch.setdefault(x['previous_read_ns'],x['now_ns']);batch_delay=max(batch_delay,(x['now_ns']-start)/1e6)
+ return {'first_wall':first_wall,'last_wall':last_wall,'first_cpu':first_cpu,'first_residual':first_wall-first_cpu,
+         'last_cpu':last_cpu,'last_residual':last_wall-last_cpu,'last_low':min(full_ap),'last_high':max(full_ap),
+         'tail_wall':tail_wall,'tail_cpu':tail_cpu,'tail_low':min(tail_ap),'tail_high':max(tail_ap),
+         'first_skew':skew(0,first),'last_skew':skew(0,last),'tail_skew':skew(first,last),
+         'poll':max((x['now_ns']-x['previous_read_ns'])/1e6 for x in obs),
+         'query_lag':max((x['end_ns']-x['now_ns'])/1e6 for x in obs),
+         'duplicates':duplicates,'batch_delay':batch_delay,'last_worker':last_worker}
+
+
+def show(rows):
+ require(len(rows)==16,'expected 16 rows')
+ for i,row in enumerate(rows):require((row['index'],row['group'],row['mode'],row['point'])==(i,*ORDER[i],f'{ORDER[i][1]}52{i:02d}'),'compact schedule')
+ vals={r['index']:summarize(r) for r in rows};avg=lambda xs,k:statistics.mean(x[k] for x in xs)
+ print('All times ms; CPU assumes guest worker N runs on od-vcpu-N; sensitivity is ±10 ms per CPU interval plus full query lags, not a statistical CI.')
+ print('max poll %.3f ms; max query lag %.3f ms; batched D %d; max within-batch delay %.3f ms' % (max(v['poll'] for v in vals.values()),max(v['query_lag'] for v in vals.values()),sum(v['duplicates'] for v in vals.values()),max(v['batch_delay'] for v in vals.values())))
+ for group in ('base','repeat'):
+  for block in (1,2,'both'):
+   select=lambda mode:[vals[r['index']] for r in rows if r['group']==group and r['mode']==mode and (block=='both' or r['block']==block)]
+   s,p=select('S'),select('P');require(len(s)==len(p)==(4 if block=='both' else 2),'grid cell')
+   def summary(xs,key):
+    x=[v[key] for v in xs];return statistics.median(x),min(x),max(x)
+   sm,slo,shi=summary(s,'last_wall');pm,plo,phi=summary(p,'last_wall')
+   print(f'{group} block={block} last-D wall S median/min/max {sm:.3f}/{slo:.3f}/{shi:.3f} P {pm:.3f}/{plo:.3f}/{phi:.3f} S/P {100*sm/pm:.2f}%')
+   for mode,xs in [('S',s),('P',p)]:
+    print(' ',mode,'first-D mean wall/cpu/residual %.3f %.3f %.3f; last-D mean wall/cpu/residual %.3f %.3f %.3f' % tuple(avg(xs,k) for k in ('first_wall','first_cpu','first_residual','last_wall','last_cpu','last_residual')))
+   d_wall=avg(p,'first_wall')-avg(s,'first_wall');d_cpu=avg(p,'first_cpu')-avg(s,'first_cpu');sensitivity=20+avg(p,'first_skew')+avg(s,'first_skew')
+   print('  first-D P-S wall %.3f cpu %.3f residual %.3f cpu sensitivity [%.3f, %.3f]'%(d_wall,d_cpu,d_wall-d_cpu,d_cpu-sensitivity,d_cpu+sensitivity))
+   ap_lo=avg(p,'tail_low')-10-avg(p,'tail_skew');ap_hi=avg(p,'tail_high')+10+avg(p,'tail_skew')
+   print('  P first-to-last tail mean wall/cpu(last) %.3f %.3f; AP CPU sensitivity [%.3f, %.3f]'%(avg(p,'tail_wall'),avg(p,'tail_cpu'),ap_lo,ap_hi))
+   full_wall=avg(p,'last_wall')-avg(s,'last_wall');full_cpu=avg(p,'last_cpu')-avg(s,'last_cpu')
+   full_lo=avg(p,'last_low')-avg(s,'last_cpu')-20-avg(p,'last_skew')-avg(s,'last_skew');full_hi=avg(p,'last_high')-avg(s,'last_cpu')+20+avg(p,'last_skew')+avg(s,'last_skew')
+   print('  last-D P-S wall/cpu(last)/residual %.3f %.3f %.3f; AP CPU sensitivity [%.3f, %.3f]'%(full_wall,full_cpu,full_wall-full_cpu,full_lo,full_hi))
+
+
+def main():
+ if len(sys.argv)!=2:raise SystemExit('usage: bg52-analysis.py LAB_DIRECTORY|snapshots.json')
+ path=Path(sys.argv[1]).resolve()
+ if path.is_dir():
+  rows=extract(path);show(rows)
+  with (path/'snapshots.json').open('x') as f:json.dump(rows,f,separators=(',',':'));f.write('\n')
+ else:show(json.loads(path.read_bytes()))
+if __name__=='__main__':main()

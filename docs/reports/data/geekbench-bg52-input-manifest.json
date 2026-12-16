@@ -1,0 +1,147 @@
+{
+  "runner_sha256": "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca",
+  "rootfs_original_sha256": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d",
+  "rootfs_original_size": 8589934592,
+  "host": {
+    "work/debian-bench/firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "work/debian-bench/out/vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed"
+  },
+  "source_bg51_manifest_sha256": "a0f4f9a7f8c1546e97886d2725ea6f342313ddb658d1dc03bb1dbb9b85a3b6eb",
+  "probe_sha256": "eaa63afd16fc3e29d719dc30095b8fb9c2f584fed3dd1d478d3683c89ab2640b",
+  "schedule": [
+    {
+      "index": 0,
+      "group": "base",
+      "mode": "S",
+      "point": "S5200"
+    },
+    {
+      "index": 1,
+      "group": "base",
+      "mode": "P",
+      "point": "P5201"
+    },
+    {
+      "index": 2,
+      "group": "base",
+      "mode": "P",
+      "point": "P5202"
+    },
+    {
+      "index": 3,
+      "group": "base",
+      "mode": "S",
+      "point": "S5203"
+    },
+    {
+      "index": 4,
+      "group": "repeat",
+      "mode": "P",
+      "point": "P5204"
+    },
+    {
+      "index": 5,
+      "group": "repeat",
+      "mode": "S",
+      "point": "S5205"
+    },
+    {
+      "index": 6,
+      "group": "repeat",
+      "mode": "S",
+      "point": "S5206"
+    },
+    {
+      "index": 7,
+      "group": "repeat",
+      "mode": "P",
+      "point": "P5207"
+    },
+    {
+      "index": 8,
+      "group": "repeat",
+      "mode": "S",
+      "point": "S5208"
+    },
+    {
+      "index": 9,
+      "group": "repeat",
+      "mode": "P",
+      "point": "P5209"
+    },
+    {
+      "index": 10,
+      "group": "repeat",
+      "mode": "P",
+      "point": "P5210"
+    },
+    {
+      "index": 11,
+      "group": "repeat",
+      "mode": "S",
+      "point": "S5211"
+    },
+    {
+      "index": 12,
+      "group": "base",
+      "mode": "P",
+      "point": "P5212"
+    },
+    {
+      "index": 13,
+      "group": "base",
+      "mode": "S",
+      "point": "S5213"
+    },
+    {
+      "index": 14,
+      "group": "base",
+      "mode": "S",
+      "point": "S5214"
+    },
+    {
+      "index": 15,
+      "group": "base",
+      "mode": "P",
+      "point": "P5215"
+    }
+  ],
+  "guests": {
+    "base/longpages": {
+      "init.c": "493e1dba9b4fac9e75930b38510d9212db6197de52710bd09eb3368a9b823aa8",
+      "init": "ae75d895fd1ed8c8bd6cc6c10a4dae520fc53983b9deff58daf900e7d732a25b",
+      "initrd.img": "f65a628357ea88b7696b172d3307b9925306dc755db4008203b398c59b37c4aa",
+      "esp.raw": "163c2f82113291cf6f419977681846fb02d87fc2534f12453af67bdced3b21ba",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+    },
+    "base/longonepage": {
+      "init.c": "771b6e2928111d0fb02360532fa8f51dfbf5c667faa04f3d9dcec9136b8b73b8",
+      "init": "e6861c3c96684a5fd03fa69a2c73ff5d0a4883508f36c6adb63fb9a3e97828ab",
+      "initrd.img": "f72d6f13c5791474625251e44ea9b5697ba016275250efb999ba21f48de0b4c9",
+      "esp.raw": "a96ca8a2eb75db3de2f9af07602d047087f6cbfa288a09e22abed6b64be8558d",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+    },
+    "repeat/longpages": {
+      "init.c": "9517e41820d7446ac36bbef29d0058f08a55839eb6636eab8c989c4c07cd918d",
+      "init": "4e70f30b843d615e355672306ef92b310e8ae093018d4aedd9ae9e44b1c0fbe6",
+      "initrd.img": "332e4e39d3aa5d8d1724c27645a988f5d0f671f320ff00402c97e79395c40115",
+      "esp.raw": "f2c9a4bb9d734ad5660828ddac72c7f6c04b3a107d1b2be990cce07d64c4cf06",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+    },
+    "repeat/longonepage": {
+      "init.c": "17af364b7a69d7f1f2756ab286b219dc825d87dda3f6c89d3e89dcd75d37b631",
+      "init": "c592154a6f4dd1020fef97ea979a433c7dc2819781fdd80851c846a6d0e614b0",
+      "initrd.img": "8e6e184d1551f15d186f1768dbfb41186825a6e6ab692dbf18220c980421d22c",
+      "esp.raw": "b6b4a4a0c623fe63c1acdd3db4555f11c8fb61d8c568f1a552a755b0b616317b",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+    }
+  },
+  "launchers": {
+    "base": "1216a3d8dfb949ce809d229ed23bfb2598e05f1f710b3521615a4c052be51690",
+    "repeat": "89d610b36e688a40bd48c818fad98f35ef680d5cba0dc2010b301a6f1af4f2b8"
+  }
+}

@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Prepare BG52 once from BG51 long; no benchmark or VM is launched."""
+from pathlib import Path
+import hashlib,json,os,shutil,subprocess,sys
+LAB=Path(__file__).resolve().parent
+ROOT=Path('/Users/senya/projects/open_desktop')
+OLD=Path('/private/tmp/od-iret-1214/bg51-lab')
+RUNNER=Path('/private/tmp/od-iret-1214/bg50/runner-B')
+RUNNER_SHA='030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca'
+SCHEDULE=[('base','S'),('base','P'),('base','P'),('base','S'),
+          ('repeat','P'),('repeat','S'),('repeat','S'),('repeat','P'),
+          ('repeat','S'),('repeat','P'),('repeat','P'),('repeat','S'),
+          ('base','P'),('base','S'),('base','S'),('base','P')]
+def sha(p):
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for b in iter(lambda:f.read(4*1024*1024),b''):h.update(b)
+ return h.hexdigest()
+def clone(a,b): subprocess.run(['/bin/cp','-c',str(a),str(b)],check=True)
+def repeat_source(s):
+ a=s.index(' u64 iterations=ITERATIONS;');b=s.index(' u64 sum=0;',a)
+ fragment=s[a:b]; k=fragment.index(' union { float f; u32 bits; } expected_one, expected_two;')
+ asm=fragment[:k];expected=fragment[k:];assert expected.count('expected_one.f=')==1
+ verify='''  bad_fp |= (observed_initial!=0x1f80) | (observed_final!=0x1fa0) |
+            (totals[0]!=expected_one.bits) | (totals[1]!=(expected_one.bits ^ 0x80000000U)) |
+            (totals[2]!=expected_two.bits) | (totals[3]!=(expected_two.bits ^ 0x80000000U));
+'''
+ out=s[:a]+expected+' u32 bad_fp=0;\n for (u64 repeat=0;repeat<8;repeat++) {\n'+asm+verify+' }\n'+s[b:]
+ original='observed_initial!=0x1f80 || observed_final!=0x1fa0 || totals[0]!=expected_one.bits || totals[1]!=(expected_one.bits ^ 0x80000000U) || totals[2]!=expected_two.bits || totals[3]!=(expected_two.bits ^ 0x80000000U)'
+ assert out.count(original)==1;return out.replace(original,'bad_fp!=0',1)
+def main():
+ if Path.cwd().resolve()!=ROOT:raise SystemExit('run generator from project root')
+ if any((LAB/x).exists() for x in ('base','repeat','input-manifest.json','series.sh','probe.py')):raise SystemExit('existing output: use a fresh lab')
+ if sha(RUNNER)!=RUNNER_SHA:raise SystemExit('unexpected runner SHA')
+ old=json.loads((OLD/'input-manifest.json').read_text());root=ROOT/'work/debian-bench/out/rootfs.raw'
+ root_hash=sha(root);assert root_hash==old['rootfs_original_sha256'] and root.stat().st_size==old['rootfs_original_size']
+ for path,digest in old['host'].items():assert sha(ROOT/path)==digest,path
+ shutil.copy2('/private/tmp/od-iret-1214/bg40-lab/probe.py',LAB/'probe.py')
+ for group in ('base','repeat'):
+  (LAB/group).mkdir();clone(RUNNER,LAB/group/'runner-BG52')
+  for guest in ('longpages','longonepage'):
+   src=OLD/'long'/guest;dst=LAB/group/guest;dst.mkdir()
+   for name,digest in old['guests'][f'long/{guest}'].items():assert sha(src/name)==digest,(guest,name)
+   source=(src/'init.c').read_text();assert source.count('#define ITERATIONS 16777216UL')==1
+   if group=='base':
+    for name in ('init.c','init','initrd.img','esp.raw','seed.nv','prepare.py'):clone(src/name,dst/name)
+    clone(root,dst/'working.raw')
+   else:
+    (dst/'init.c').write_text(repeat_source(source));shutil.copy2(src/'prepare.py',dst/'prepare.py')
+    env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1')
+    subprocess.run([sys.executable,str(dst/'prepare.py')],cwd=ROOT,env=env,check=True)
+   assert sha(dst/'working.raw')==root_hash
+   print('prepared',group,guest,flush=True)
+ # Generate launchers by adapting the actual BG51 script without altering its validation.
+ base=(OLD/'long/long-scale-BG51B.py').read_text()
+ for group,multiple in [('base',1),('repeat',8)]:
+  s=base.replace("L = Path(__file__).resolve().parent\n", "L = Path(__file__).resolve().parent\nsys.path.insert(0, str(L.parent))\nfrom probe import snapshot\n",1)
+  s=s.replace("RUNNER = L / 'runner-BG51B'", "RUNNER = L / 'runner-BG52'").replace('runner-BG51B and Debian firmware','runner-BG52 and Debian firmware')
+  s=s.replace('5 * ITERATIONS * workers',f'5 * ITERATIONS * workers * {multiple}',1)
+  s=s.replace('            started = time.monotonic()\n', "            data['started_ns'] = time.monotonic_ns()\n            started = data['started_ns'] / 1e9\n", 1)
+  needle="""    pending = b''
+    def collect():
+        nonlocal pos, pending
+        if not com.exists():
+            return
+        with com.open('rb') as f:"""
+  repl="""    pending = b''
+    observations = data['observations'] = []
+    previous_read_ns = None
+    def collect():
+        nonlocal pos, pending, previous_read_ns
+        read_ns = time.monotonic_ns()
+        if not com.exists():
+            return
+        with com.open('rb') as f:"""
+  assert needle in s;s=s.replace(needle,repl,1)
+  needle="""                item = [round(time.monotonic() - started, 6), line.strip().decode('utf-8', 'replace')]
+                data['markers'].append(item)
+                print(point, *item, flush=True)"""
+  repl="""                now = time.monotonic_ns()
+                item = [round(now / 1e9 - started, 6), line.strip().decode('utf-8', 'replace')]
+                data['markers'].append(item)
+                if item[1] == 'OD-SMP warm-start' or ' phase=D ' in item[1]:
+                    label = 'start' if item[1] == 'OD-SMP warm-start' else item[1]
+                    observations.append({'label':label,'previous_read_ns':previous_read_ns,
+                        'now_ns':now,'threads':snapshot(proc.pid),'end_ns':time.monotonic_ns()})
+                print(point, *item, flush=True)
+        previous_read_ns = read_ns"""
+  assert needle in s;s=s.replace(needle,repl,1)
+  needle="""        data['counters'] = validate(raw, data['markers'], report, cpus, workers, parallel)
+"""
+  repl=needle+"""        expected_labels = ['start'] + [text for _, text in data['markers'] if ' phase=D ' in text]
+        if [o['label'] for o in observations] != expected_labels:
+            raise ValueError('missing or extra thread observations')
+        names = {f'od-vcpu-{i}' for i in range(cpus)}
+        ids = None
+        for obs in observations:
+            threads=obs['threads']
+            current={t['name']:t['tid'] for t in threads}
+            if len(threads)!=cpus or set(current)!=names or len(set(current.values()))!=cpus:
+                raise ValueError('vCPU thread identities missing or duplicated')
+            if ids is not None and current != ids:
+                raise ValueError('vCPU thread identity changed')
+            ids=current
+            if obs['previous_read_ns'] is None or not obs['previous_read_ns'] <= obs['now_ns'] <= obs['end_ns']:
+                raise ValueError('invalid thread observation boundaries')
+            if any(not obs['now_ns'] <= t['before_ns'] <= t['after_ns'] <= obs['end_ns'] for t in threads):
+                raise ValueError('thread query outside observation boundaries')
+"""
+  assert needle in s;s=s.replace(needle,repl,1)
+  (LAB/group/'scale.py').write_text(s)
+ # Guest, launcher, host and runner hashes are fixed before any run.
+ manifest={'runner_sha256':RUNNER_SHA,'rootfs_original_sha256':root_hash,'rootfs_original_size':root.stat().st_size,
+           'host':old['host'],'source_bg51_manifest_sha256':sha(OLD/'input-manifest.json'),
+           'probe_sha256':sha(LAB/'probe.py'),'schedule':[], 'guests':{}}
+ for i,(group,mode) in enumerate(SCHEDULE):manifest['schedule'].append({'index':i,'group':group,'mode':mode,'point':f'{mode}52{i:02d}'})
+ for group in ('base','repeat'):
+  for guest in ('longpages','longonepage'):
+   d=LAB/group/guest;manifest['guests'][f'{group}/{guest}']={n:sha(d/n) for n in ('init.c','init','initrd.img','esp.raw','seed.nv','prepare.py')}
+ manifest['launchers']={g:sha(LAB/g/'scale.py') for g in ('base','repeat')}
+ (LAB/'input-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+ lines=['set -eu','L=/private/tmp/od-iret-1214/bg52-lab','test "$(id -u)" = 501','shasum -a 256 -c "$L/setup.sha256"','python3 "$L/verify.py"','date -u']
+ for x in manifest['schedule']:lines.append(f'python3 "$L/{x["group"]}/scale.py" {x["point"]}')
+ lines.append('date -u');(LAB/'series.sh').write_text('\n'.join(lines)+'\n')
+ names=['generate.py','probe.py','verify.py','input-manifest.json','series.sh','base/scale.py','repeat/scale.py']
+ with (LAB/'setup.sha256').open('x') as f:
+  for n in names:f.write(sha(LAB/n)+'  '+str(LAB/n)+'\n')
+ print('BG52 prepared, runner',RUNNER_SHA,'rootfs',root_hash,flush=True)
+if __name__=='__main__':main()
