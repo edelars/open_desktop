@@ -1596,6 +1596,14 @@ impl TurboEngine {
     }
 
     #[cfg(test)]
+    pub(crate) fn generated_words_for_test(&self) -> Vec<u32> {
+        let start = self.arena.base + self.stubs_end;
+        let count = (self.arena.used - self.stubs_end) / 4;
+        // SAFETY: this live arena owns all initialized bytes between the stubs and used.
+        unsafe { std::slice::from_raw_parts(start as *const u32, count) }.to_vec()
+    }
+
+    #[cfg(test)]
     pub(crate) fn arena_base_for_test(&self) -> usize {
         self.arena.base
     }

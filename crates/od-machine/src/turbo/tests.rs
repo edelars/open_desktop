@@ -19415,3 +19415,189 @@ fn paddd_narrow_register_unavailable_sse_matches_general_step() {
         }
     }
 }
+
+#[test]
+fn bg58_register_gate_reuse_matches_general() {
+    // Copy establishes a dirty home; aliases, arithmetic and the HLT exit must retain it.
+    let code = [
+        0x66, 0x0f, 0x6f, 0xc1, // movdqa xmm0,xmm1
+        0x66, 0x0f, 0x62, 0xc0, // punpckldq xmm0,xmm0
+        0x66, 0x0f, 0x6c, 0xc0, // punpcklqdq xmm0,xmm0
+        0x66, 0x0f, 0x72, 0xe0, 1, // psrad xmm0,1
+        0x66, 0x0f, 0xd5, 0xc2, // pmullw xmm0,xmm2
+        0x66, 0x0f, 0xfe, 0xd8, // paddd xmm3,xmm0
+        0xf4,
+    ];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for closed in [false, true] {
+            for budget in 1..=7 {
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(29);
+                    if closed {
+                        m.state.cr0 = m.state.cr0.map(|cr0| cr0 | (1 << 3));
+                    }
+                    m.fp.as_mut().unwrap().sse.xmm[1] = [0x37; 16];
+                };
+                Case::new("reused gate and dirty exits", 0xb58, &prepare)
+                    .program(&code)
+                    .memory_order(order)
+                    .budget(budget)
+                    .calls(1)
+                    .fresh()
+                    .check();
+            }
+        }
+    }
+}
+
+#[test]
+fn bg58_register_gate_codegen_is_scoped() {
+    use od_jit::arm64::a64;
+    for (second, expected) in [
+        (&[0x66, 0x0f, 0x6f, 0xc1][..], 1), // copy
+        (&[0x66, 0x0f, 0xfe, 0xc1], 1),     // register paddd
+        (&[0x66, 0x0f, 0x72, 0xe0, 1], 1),  // psrad
+        (&[0x66, 0x0f, 0x72, 0xd0, 1], 2),  // psrld, not whitelisted
+        (&[0x66, 0x0f, 0xfe, 0x03], 2),     // paddd xmm0,[rbx]
+    ] {
+        let mut code = vec![0x66, 0x0f, 0x6f, 0xc1];
+        code.extend_from_slice(second);
+        code.push(0xf4);
+        let mut m = Machine::new(0xb59);
+        m.code(CODE, &code);
+        m.sse(29);
+        m.state.gpr[RBX as usize] = DATA;
+        put(&m.bus, DATA, &[0; 16]);
+        let mut engine = Engine::fresh(&m, super::MemoryOrder::Relaxed);
+        let _ = run_turbo(&mut m, engine.get(), 2);
+        let words = engine.get().generated_words_for_test();
+        let gate = a64::ldr_imm(8, 16, 21, super::CTX_XMM);
+        let count = words
+            .windows(2)
+            .filter(|w| w[0] == gate && w[1] & 0xff00_001f == 0xb400_0010)
+            .count();
+        assert_eq!(count, expected, "second={second:02x?}");
+    }
+}
+
+#[test]
+fn bg58_gate_at_separate_block_entry_matches_general() {
+    let code = [
+        0x66, 0x0f, 0x6f, 0xc1, // movdqa xmm0,xmm1
+        0xeb, 0x00, // jump to the next block
+        0x66, 0x0f, 0xfe, 0xc0, // paddd xmm0,xmm0
+        0xf4,
+    ];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for budget in 1..=4 {
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.sse(29);
+                m.fp.as_mut().unwrap().sse.xmm[1] = [0x73; 16];
+            };
+            Case::new("gate at block boundary", 0xb5a, &prepare)
+                .program(&code)
+                .memory_order(order)
+                .budget(budget)
+                .calls(1)
+                .fresh()
+                .check();
+        }
+    }
+}
+
+#[test]
+fn bg58_cached_block_rechecks_closed_gate() {
+    let code = [
+        0x48, 0xff, 0xc0, // inc rax before the first SSE instruction
+        0x66, 0x0f, 0x6f, 0xc1, // movdqa xmm0,xmm1
+        0x66, 0x0f, 0xfe, 0xc2, // paddd xmm0,xmm2
+        0xf4,
+    ];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(29);
+            m.state.gpr[RAX as usize] = 41;
+            m.fp.as_mut().unwrap().sse.xmm[1] = [0x19; 16];
+        };
+        let mut turbo = Machine::new(0xb5b);
+        let mut reference = Machine::new(0xb5b);
+        prepare(&mut turbo);
+        prepare(&mut reference);
+        let initial_state = turbo.state.clone();
+        let initial_fp = turbo.fp.clone();
+        let initial_defined = turbo.defined;
+        let mut engine = Engine::fresh(&turbo, order);
+        let warmup = run_turbo(&mut turbo, engine.get(), 4);
+        assert_eq!(warmup.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+        assert!(engine.get().stats.compiled_blocks > 0);
+        assert_eq!(engine.get().stats.retired, 3);
+        turbo.state = initial_state;
+        turbo.fp = initial_fp;
+        turbo.defined = initial_defined;
+        for m in [&mut turbo, &mut reference] {
+            m.state.cr0 = m.state.cr0.map(|cr0| cr0 | (1 << 3));
+            m.state.idtr = None;
+        }
+        engine.get().stats = super::TurboStats::default();
+        let left = run_reference(&mut reference, 4);
+        let right = run_turbo(&mut turbo, engine.get(), 4);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None
+        );
+        assert_eq!(turbo.state.gpr[RAX as usize], 42);
+        assert_eq!(
+            turbo.fp.as_ref().unwrap().sse.xmm[0],
+            reference.fp.as_ref().unwrap().sse.xmm[0]
+        );
+        assert_eq!(engine.get().stats.compiled_blocks, 0);
+        assert_eq!(engine.get().stats.retired, 1);
+    }
+}
+
+#[test]
+fn bg58_lazy_home_after_memory_helper_and_fault_matches_general() {
+    let code = [
+        0x66, 0x0f, 0x6f, 0xc1, // movdqa xmm0,xmm1: dirty home
+        0x48, 0x8b, 0x03, // mov rax,[rbx]: cold TLB slow helper
+        0x66, 0x0f, 0x6f, 0xc1, // re-establish a home after helper
+        0x66, 0x0f, 0xfe, 0xc2, // paddd xmm0,xmm2: lazy-load a new home
+        0xf4,
+    ];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for fault in [false, true] {
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.sse(29);
+                m.state.gpr[RBX as usize] = if fault { UNMAPPED } else { DATA_PTR };
+                put(&m.bus, DATA_PTR, &0x1234_5678u64.to_le_bytes());
+                let fp = m.fp.as_mut().unwrap();
+                fp.sse.xmm[1] = [0x21; 16];
+                fp.sse.xmm[2] = [0x13; 16];
+                m.state.idtr = None;
+            };
+            let mut reference = Machine::new(0xb5c);
+            let mut turbo = Machine::new(0xb5c);
+            prepare(&mut reference);
+            prepare(&mut turbo);
+            let mut engine = Engine::fresh(&turbo, order);
+            let left = run_reference(&mut reference, 5);
+            let right = run_turbo(&mut turbo, engine.get(), 5);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None,
+                "fault={fault}"
+            );
+            assert!(engine.get().stats.helper_reads > 0, "fault={fault}");
+            assert_eq!(engine.get().stats.retired, if fault { 1 } else { 4 });
+            if fault {
+                assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[0], [0x21; 16]);
+            } else {
+                assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[0], [0x34; 16]);
+            }
+        }
+    }
+}
