@@ -1,0 +1,44 @@
+// Temporary diagnostic: append to parallel_run.rs in each laboratory copy.
+#[used]
+static LAYOUT874: [u64; 34] = [
+    std::mem::size_of::<SharedState<'static>>() as u64, // shared_size
+    std::mem::align_of::<SharedState<'static>>() as u64, // shared_align
+    std::mem::size_of::<ParallelConfig>() as u64, // config_size
+    std::mem::align_of::<ParallelConfig>() as u64, // config_align
+    std::mem::offset_of!(SharedState<'static>, count) as u64, // count
+    std::mem::offset_of!(SharedState<'static>, config) as u64, // config
+    std::mem::offset_of!(SharedState<'static>, source_free) as u64, // source_free
+    std::mem::offset_of!(SharedState<'static>, windows) as u64, // windows
+    std::mem::offset_of!(SharedState<'static>, refresh_device_lines) as u64, // refresh_device_lines
+    std::mem::offset_of!(SharedState<'static>, frame_observer) as u64, // frame_observer
+    std::mem::offset_of!(SharedState<'static>, frame_retired) as u64, // frame_retired
+    std::mem::offset_of!(SharedState<'static>, frame_bus) as u64, // frame_bus
+    std::mem::offset_of!(SharedState<'static>, frame_display) as u64, // frame_display
+    std::mem::offset_of!(SharedState<'static>, xhci) as u64, // xhci
+    std::mem::offset_of!(SharedState<'static>, kicks) as u64, // kicks
+    std::mem::offset_of!(SharedState<'static>, cells) as u64, // cells
+    std::mem::offset_of!(SharedState<'static>, stop_all) as u64, // stop_all
+    std::mem::offset_of!(SharedState<'static>, finish) as u64, // finish
+    std::mem::offset_of!(SharedState<'static>, reason) as u64, // reason
+    std::mem::offset_of!(SharedState<'static>, split_owner) as u64, // split_owner
+    std::mem::offset_of!(SharedState<'static>, controller) as u64, // controller
+    std::mem::offset_of!(SharedState<'static>, owner) as u64, // owner
+    std::mem::offset_of!(SharedState<'static>, accounted_retired) as u64, // accounted_retired
+    std::mem::offset_of!(SharedState<'static>, irq) as u64, // irq
+    std::mem::offset_of!(SharedState<'static>, pit_ioapic_source) as u64, // pit_ioapic_source
+    std::mem::offset_of!(SharedState<'static>, remaining) as u64, // remaining
+    std::mem::offset_of!(SharedState<'static>, idle_ns) as u64, // idle_ns
+    std::mem::offset_of!(SharedState<'static>, idle_jumps) as u64, // idle_jumps
+    std::mem::offset_of!(SharedState<'static>, idle_heals) as u64, // idle_heals
+    std::mem::offset_of!(SharedState<'static>, started) as u64, // started
+    std::mem::offset_of!(SharedState<'static>, exited) as u64, // exited
+    std::mem::offset_of!(SharedState<'static>, lapics) as u64, // lapics
+    std::mem::offset_of!(SharedState<'static>, vcpus) as u64, // vcpus
+    std::mem::offset_of!(SharedState<'static>, last_descriptor_request) as u64, // last_descriptor_request
+];
+
+#[cfg(test)]
+#[test]
+fn layout874_print() {
+    println!("LAYOUT874={:?}", LAYOUT874);
+}
