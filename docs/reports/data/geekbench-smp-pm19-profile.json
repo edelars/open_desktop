@@ -1,0 +1,339 @@
+{
+  "series_log_sha256": "96d49b9d28a38590c49377f3b622825e4806e6199f7a3340fc6e817f4f206aa5",
+  "profiles": [
+    {
+      "point": "P1908",
+      "variant": "A",
+      "runner_sha256": "ab48a1ff8351def3fdbd09ecb45e6ccc468599cbd732246d5235ad3979b4fb5d",
+      "scale_sha256": "36b65ce3c3c8da390d279785e8b371cac82ffb240c961a2ab238516c53a45f31",
+      "parser_sha256": "8d4ed6ecb12a1b8beb2b9d2dd9cc2cfc935289cbff3e8f5b3f130490efd8b5ed",
+      "accepted": true,
+      "sample": {
+        "start_ns": 3134291492979875,
+        "end_ns": 3134292618450750,
+        "returncode": 0,
+        "sha256": "e98123d28ad3208bb8adb5ace84670dbb8fe0e4fad824600230a5b8f8952d031",
+        "vcpu": [
+          {
+            "id": 0,
+            "total": 712
+          },
+          {
+            "id": 1,
+            "total": 712
+          },
+          {
+            "id": 2,
+            "total": 712
+          },
+          {
+            "id": 3,
+            "total": 712
+          }
+        ]
+      },
+      "markers": [
+        {
+          "relative_ns": 2461761000,
+          "received_ns": 3134290714182083,
+          "text": "OD-SMP boot"
+        },
+        {
+          "relative_ns": 2480434000,
+          "received_ns": 3134290732816500,
+          "text": "OD-SMP start"
+        },
+        {
+          "relative_ns": 2483038000,
+          "received_ns": 3134290735436000,
+          "text": "OD-SMP worker=2 phase=S status=0"
+        },
+        {
+          "relative_ns": 2483056000,
+          "received_ns": 3134290735500625,
+          "text": "OD-SMP worker=1 phase=S status=0"
+        },
+        {
+          "relative_ns": 2486181000,
+          "received_ns": 3134290738554666,
+          "text": "OD-SMP worker=0 phase=S status=0"
+        },
+        {
+          "relative_ns": 2490789000,
+          "received_ns": 3134290743161333,
+          "text": "OD-SMP worker=3 phase=S status=0"
+        },
+        {
+          "relative_ns": 3086015000,
+          "received_ns": 3134291338396291,
+          "text": "OD-SMP worker=2 phase=F status=0"
+        },
+        {
+          "relative_ns": 3106752000,
+          "received_ns": 3134291359116958,
+          "text": "OD-SMP worker=1 phase=F status=0"
+        },
+        {
+          "relative_ns": 3109757000,
+          "received_ns": 3134291362118166,
+          "text": "OD-SMP worker=0 phase=F status=0"
+        },
+        {
+          "relative_ns": 3154268000,
+          "received_ns": 3134291406640458,
+          "text": "OD-SMP worker=3 phase=F status=0"
+        },
+        {
+          "relative_ns": 3154283000,
+          "received_ns": 3134291406668000,
+          "text": "OD-SMP warm-start"
+        },
+        {
+          "relative_ns": 6640668000,
+          "received_ns": 3134294893070000,
+          "text": "OD-SMP worker=3 phase=D status=0"
+        },
+        {
+          "relative_ns": 6643052000,
+          "received_ns": 3134294895417500,
+          "text": "OD-SMP worker=2 phase=D status=0"
+        },
+        {
+          "relative_ns": 6654483000,
+          "received_ns": 3134294906847500,
+          "text": "OD-SMP worker=1 phase=D status=0"
+        },
+        {
+          "relative_ns": 7296397000,
+          "received_ns": 3134295548775750,
+          "text": "OD-SMP worker=0 phase=D status=0"
+        },
+        {
+          "relative_ns": 7304777000,
+          "received_ns": 3134295557149791,
+          "text": "OD-SMP PASS"
+        }
+      ],
+      "margin_ns": 50000000,
+      "scale_spawn_before_ns": 3134288160674541,
+      "pid_uid_nice": [
+        13650,
+        501,
+        -5
+      ],
+      "scale_exit": 0,
+      "clock_bounds": {
+        "origin_lower_ns": 3134288160674541,
+        "origin_upper_ns": 3134288252362166,
+        "warm_upper_ns": 3134291406646166,
+        "first_done_lower_ns": 3134294801341541,
+        "left_margin_ns": 86333709,
+        "right_margin_ns": 2182890791
+      },
+      "errors": [],
+      "result_sha256": "3460828cbbd0f1e2f306689b41af8a5fc0d49ab51f9eac6b0a0f4e8837975adc",
+      "inputs": {
+        "runner": "ab48a1ff8351def3fdbd09ecb45e6ccc468599cbd732246d5235ad3979b4fb5d",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "479203155602df12df8ce89c06243de739845b2fbfa1d21794689769793348c5",
+        "guest_source": "eef24984ef78f3a325bc0dd8beda1671da7a66eb089a1a03d3696c96e3d82b55",
+        "initrd": "7742b1efd17d5b1e5384523032f11d1c690533361f19cf9fc3d729e043f066db",
+        "esp": "4222bf754ac6e09abff6a06e786b9b74e2fdacdd53f54410d2d6b7392119547a",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      }
+    },
+    {
+      "point": "P1909",
+      "variant": "B",
+      "runner_sha256": "64995d3c6eb3ae753b9acd62d57275b9fe9e8e17f3e44f9d5cefeeb40e9bf394",
+      "scale_sha256": "ac86de0e46580436bec31e88661587ca3d86e1cf50cc9bb42854b4f65ffd5bca",
+      "parser_sha256": "8d4ed6ecb12a1b8beb2b9d2dd9cc2cfc935289cbff3e8f5b3f130490efd8b5ed",
+      "accepted": true,
+      "sample": {
+        "start_ns": 3134304543444625,
+        "end_ns": 3134305668985625,
+        "returncode": 0,
+        "sha256": "506eac5ef74ff60162e9cfd2014bf1511eaae57e30531a6e2506eccf3748d543",
+        "vcpu": [
+          {
+            "id": 0,
+            "total": 715
+          },
+          {
+            "id": 1,
+            "total": 715
+          },
+          {
+            "id": 2,
+            "total": 715
+          },
+          {
+            "id": 3,
+            "total": 715
+          }
+        ]
+      },
+      "markers": [
+        {
+          "relative_ns": 2506483000,
+          "received_ns": 3134303784637125,
+          "text": "OD-SMP boot"
+        },
+        {
+          "relative_ns": 2520748000,
+          "received_ns": 3134303798869458,
+          "text": "OD-SMP start"
+        },
+        {
+          "relative_ns": 2522867000,
+          "received_ns": 3134303800973833,
+          "text": "OD-SMP worker=1 phase=S status=0"
+        },
+        {
+          "relative_ns": 2522874000,
+          "received_ns": 3134303800998833,
+          "text": "OD-SMP worker=2 phase=S status=0"
+        },
+        {
+          "relative_ns": 2525981000,
+          "received_ns": 3134303804099750,
+          "text": "OD-SMP worker=0 phase=S status=0"
+        },
+        {
+          "relative_ns": 2530809000,
+          "received_ns": 3134303808919083,
+          "text": "OD-SMP worker=3 phase=S status=0"
+        },
+        {
+          "relative_ns": 3126320000,
+          "received_ns": 3134304404459666,
+          "text": "OD-SMP worker=1 phase=F status=0"
+        },
+        {
+          "relative_ns": 3143240000,
+          "received_ns": 3134304421349333,
+          "text": "OD-SMP worker=0 phase=F status=0"
+        },
+        {
+          "relative_ns": 3143251000,
+          "received_ns": 3134304421375791,
+          "text": "OD-SMP worker=2 phase=F status=0"
+        },
+        {
+          "relative_ns": 3178137000,
+          "received_ns": 3134304456254958,
+          "text": "OD-SMP worker=3 phase=F status=0"
+        },
+        {
+          "relative_ns": 3178150000,
+          "received_ns": 3134304456275291,
+          "text": "OD-SMP warm-start"
+        },
+        {
+          "relative_ns": 6578465000,
+          "received_ns": 3134307856661958,
+          "text": "OD-SMP worker=1 phase=D status=0"
+        },
+        {
+          "relative_ns": 6578490000,
+          "received_ns": 3134307856718958,
+          "text": "OD-SMP worker=3 phase=D status=0"
+        },
+        {
+          "relative_ns": 6598518000,
+          "received_ns": 3134307876643166,
+          "text": "OD-SMP worker=2 phase=D status=0"
+        },
+        {
+          "relative_ns": 7201072000,
+          "received_ns": 3134308479201916,
+          "text": "OD-SMP worker=0 phase=D status=0"
+        },
+        {
+          "relative_ns": 7209565000,
+          "received_ns": 3134308487701041,
+          "text": "OD-SMP PASS"
+        }
+      ],
+      "margin_ns": 50000000,
+      "scale_spawn_before_ns": 3134301187149166,
+      "pid_uid_nice": [
+        13796,
+        501,
+        -5
+      ],
+      "scale_exit": 0,
+      "clock_bounds": {
+        "origin_lower_ns": 3134301187149166,
+        "origin_upper_ns": 3134301278107833,
+        "warm_upper_ns": 3134304456258833,
+        "first_done_lower_ns": 3134307765613166,
+        "left_margin_ns": 87185792,
+        "right_margin_ns": 2096627541
+      },
+      "errors": [],
+      "result_sha256": "8860b4effaed81c59824584e1feeae8f26d9b48ec038c32b238dfe727e7975ab",
+      "inputs": {
+        "runner": "64995d3c6eb3ae753b9acd62d57275b9fe9e8e17f3e44f9d5cefeeb40e9bf394",
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "guest_init": "479203155602df12df8ce89c06243de739845b2fbfa1d21794689769793348c5",
+        "guest_source": "eef24984ef78f3a325bc0dd8beda1671da7a66eb089a1a03d3696c96e3d82b55",
+        "initrd": "7742b1efd17d5b1e5384523032f11d1c690533361f19cf9fc3d729e043f066db",
+        "esp": "4222bf754ac6e09abff6a06e786b9b74e2fdacdd53f54410d2d6b7392119547a",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+        "working_size_before": 8589934592,
+        "working_size_after": 8589934592
+      }
+    }
+  ],
+  "input_digests": {
+    "pages_S": {
+      "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+      "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "guest_init": "10eb6a5059898508262de702bb6d414dd76ea2e02d3c82f55c369773f14c2753",
+      "guest_source": "58f023ec547ec48b0c94d28998ff5784b888f4c20bd1e12d4ecc1599805bd667",
+      "initrd": "4c6fec1c9c6e8961c1d6d2cbf71d9dcc4a3bd9b42a6114ab808e523c15746a0e",
+      "esp": "3bb491c53511bc5c037297a07fc9bfb1a67b644e418c60b1fa7f482067f1e820",
+      "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "working_size_before": 8589934592,
+      "working_size_after": 8589934592
+    },
+    "pages_P": {
+      "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+      "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "guest_init": "a323919f2c96030a7c7bfb41e0501cf7de9c9c16342ae8a3521170b8fab29bb7",
+      "guest_source": "0fd172cc3f62cd8ec7a4e62abb87366601ae59ca437d8eb3511928ba0286b509",
+      "initrd": "1081e015491f62fb01ba658b1f1f352bb7cb87d4df9312cd9f469fb168316f11",
+      "esp": "d0f059051c01e15e80deab4f54533398838d20c5d0d5a4bdbd2bc2cce122a2d6",
+      "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "working_size_before": 8589934592,
+      "working_size_after": 8589934592
+    },
+    "simd_S": {
+      "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+      "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "guest_init": "a3deabe4969a822dbed307a9a06c73f9a2b060059c86c07b7894bdb93aa0c381",
+      "guest_source": "f72012c00d3ceb4b5d5d525303bee568062979da29f7836cb57f4def2a492016",
+      "initrd": "7a6c7800fc64ba7da220a2355d2a86c6246548950a3eb36b558fac709147bacf",
+      "esp": "ae128e3b47c4251464bdb6363fdc0a3d073441e68679bd3a5e4072c030cff27d",
+      "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "working_size_before": 8589934592,
+      "working_size_after": 8589934592
+    },
+    "simd_P": {
+      "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+      "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "guest_init": "94c31a5be60f680a06b7c848f317b76f5b480e3e1541b7acce6a9aa2095b074b",
+      "guest_source": "49d51f02d05d063e7f9c6deceda615d6ec293d9392d3c1b1235f6e11b4ee441a",
+      "initrd": "22e9d97883c4d1d2db0bd4c47ad3309368e8eebdd766172610390de3480b0503",
+      "esp": "f5a26af43bb6ca089c8bf21fcd43626aa36bcc9f1ff495ee7c1ac2606845d54f",
+      "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "working_size_before": 8589934592,
+      "working_size_after": 8589934592
+    }
+  }
+}
