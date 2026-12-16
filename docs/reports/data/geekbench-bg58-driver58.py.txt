@@ -1,0 +1,75 @@
+"""BG58. Two independent integer SSE2 loops in Relaxed and TSO."""
+import hashlib
+from pathlib import Path
+import re
+import runpy
+
+source = Path("docs/reports/data/geekbench-bg35-driver.py.txt")
+if hashlib.sha256(source.read_bytes()).hexdigest() != "a2ef8bee7d3ead54e650b18ee8a7a2f3ba792736ac867db84d9528fccf295f9b":
+    raise ValueError("unexpected driver")
+driver = runpy.run_path(str(source))
+require, worker = driver["require"], driver["worker"]
+folder = Path(__file__).resolve().parent
+bins = {arm: folder / ("test-" + arm) for arm in ("base", "candidate")}
+out = folder / "runs"
+wrapper = r'''import os, sys
+path, mode = sys.argv[1:]
+uid, euid, nice = os.getuid(), os.geteuid(), os.getpriority(os.PRIO_PROCESS, 0)
+os.write(1, f"SSE-IDENTITY pid={os.getpid()} uid={uid} euid={euid} nice={nice}\n".encode())
+if (uid, euid, nice) != (501, 501, -5): sys.exit(125)
+kind, order = mode.split("_")
+test = f"turbo::tests::bg58_sse2_{kind}_microbench"
+env = {"PATH": "/usr/bin:/bin", "HOME": "/Users/senya", "OD_BG58_ORDER": order}
+os.execve(path, [path, "--exact", test, "--ignored", "--test-threads=1", "--nocapture"], env)
+'''
+
+
+def parse(log, mode, label, pid):
+    text = log.decode()
+    kind, order = mode.split("_")
+    require(worker["IDENT"].findall(text) == [(str(pid), "501", "501", "-5")], "identity")
+    rows = re.findall(r"^test turbo::tests::bg58_sse2_(memory|register)_microbench \.\.\. "
+                      r"cold_ns=(\d+) warm_ns=(\d+) instructions_executed=(\d+) iterations=(\d+) "
+                      r"compiled_cold=(\d+) compiled_warm=(\d+) general_cold=(\d+) "
+                      r"general_warm=(\d+) mxcsr=(0x[0-9a-f]+) result=(\d+)$", text, re.M)
+    require(len(rows) == 1 and rows[0][0] == kind and order in ("tso", "relaxed"), "test")
+    cold, warm, total, count, jit, new, g1, g2 = map(int, rows[0][1:9])
+    require(min(cold, warm, jit) > 0 and (total, count, new, g1, g2) == (18000001, 2000000, 0, 1, 1)
+            and rows[0][-2:] == ("0x1f80", "16000000"), "work")
+    require(re.search(r"^test result: ok\. 1 passed; 0 failed;", text, re.M), "result")
+    return dict(cold_ns=cold, warm_ns=warm, iterations=count, instructions=total,
+                compiled_cold=jit, compiled_warm=new, general=[g1, g2], mxcsr=rows[0][-2],
+                result=int(rows[0][-1]))
+
+
+modes = ["memory_relaxed", "register_relaxed", "memory_tso", "register_tso"]
+schedule = [[mode, series, slot, "base" if arm == "A" else "candidate"]
+            for series, seq in enumerate(("ABBA", "ABBA", "BAAB", "BAAB"), 1)
+            for mode in (modes if series % 2 else modes[::-1])
+            for slot, arm in enumerate(seq, 1)]
+
+
+def summarize(rows):
+    results = {}
+    for key, ids in [("ABBA", (1, 2)), ("BAAB", (3, 4)), ("both", (1, 2, 3, 4))]:
+        for mode in modes:
+            group = [r for r in rows if r["mode"] == mode and r["series"] in ids]
+            cold = worker["summarize"](group, "cold_ns")
+            warm = worker["summarize"](group, "warm_ns")
+            wins = sum(b < a for a, b in zip(warm["base"], warm["candidate"]))
+            if mode.startswith("memory_"):
+                passed = (warm["change_percent"] <= -5 and wins == len(group) // 2
+                          and warm["nonoverlap"] and warm["difference_exceeds_spans"])
+            else:
+                passed = warm["change_percent"] <= 5
+            results[f"{mode}-{key}"] = dict(cold=cold, warm=warm, wins=wins, passed=passed)
+            print(mode, key, "warm %.3f%% cold %.3f%%" %
+                  (warm["change_percent"], cold["change_percent"]), wins, passed)
+    return results
+
+
+if __name__ == "__main__":
+    worker["measure"].__globals__.update(BINS=bins, OUT=out, parse=parse, EXEC_WRAPPER=wrapper)
+    driver["main"].__globals__.update(__file__=__file__, bins=bins, out=out, parse=parse,
+                                      schedule=schedule, summarize=summarize)
+    driver["main"]()

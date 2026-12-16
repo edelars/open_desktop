@@ -1,0 +1,29 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -8026,7 +8026,25 @@
+             self.deferred_fpsr_may_be_live = false;
+         }
+         let at = |xmm: u8| 16 * i32::from(xmm);
+-        self.xmm_gate();
++        // A resident home proves a previous gate on this linear block. These register-only
++        // forms reload x16 themselves when needed and never consume the gate's pointer.
++        let can_reuse_gate = matches!(
++            form,
++            SseForm::Vector {
++                src: Sse3Source::Register(_),
++                ..
++            } | SseForm::Copy { .. }
++                | SseForm::ShiftImm {
++                    kind: XmmShift::Arith { bits: 16 | 32 },
++                    ..
++                }
++                | SseForm::Paddq { .. }
++                | SseForm::Punpckldq { .. }
++                | SseForm::Punpcklqdq { .. }
++        ) && self.home_valid.iter().any(|&valid| valid);
++        if !can_reuse_gate {
++            self.xmm_gate();
++        }
+         // TURBO_SSE S3: the homed forms keep their XMM operands in the per-block file;
+         // every other SSE form is memory-backed and reads/writes the context array
+         // directly, so the file is flushed and invalidated before it runs.

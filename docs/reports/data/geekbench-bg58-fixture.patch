@@ -1,0 +1,123 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -23148,3 +23148,120 @@
+         );
+     }
+ }
++
++#[test]
++#[ignore = "synthetic performance screening; run under nice -5"]
++fn bg58_sse2_memory_microbench() {
++    bg58_sse2_microbench(true);
++}
++
++#[test]
++#[ignore = "synthetic performance screening; run under nice -5"]
++fn bg58_sse2_register_microbench() {
++    bg58_sse2_microbench(false);
++}
++
++fn bg58_sse2_microbench(memory: bool) {
++    use std::time::Instant;
++    let order = match std::env::var("OD_BG58_ORDER").as_deref() {
++        Ok("relaxed") => super::MemoryOrder::Relaxed,
++        Ok("tso") => super::MemoryOrder::Tso,
++        _ => panic!("OD_BG58_ORDER must be relaxed or tso"),
++    };
++    let iters = 2_000_000u64;
++    let mut asm = Asm::new(CODE);
++    let start = asm.bytes.len();
++    if memory {
++        asm.raw(&[0x66, 0x0f, 0x6e, 0x03]); // movd xmm0, [rbx]
++    } else {
++        asm.raw(&[0x66, 0x0f, 0x6f, 0xc1]); // movdqa xmm0, xmm1
++    }
++    for op in [
++        &[0x66, 0x0f, 0x62, 0xc0][..],   // punpckldq xmm0, xmm0
++        &[0x66, 0x0f, 0x6c, 0xc0],       // punpcklqdq xmm0, xmm0
++        &[0x66, 0x0f, 0x72, 0xe0, 0x01], // psrad xmm0, 1
++        &[0x66, 0x0f, 0xd5, 0xc2],       // pmullw xmm0, xmm2
++        &[0x66, 0x0f, 0xfe, 0xd8],       // paddd xmm3, xmm0
++        &[0x49, 0xff, 0xc1],             // inc r9
++        &[0x49, 0x39, 0xf9],             // cmp r9, rdi
++    ] {
++        asm.raw(op);
++    }
++    let disp = start as i32 - (asm.bytes.len() as i32 + 6);
++    asm.raw(&[0x0f, 0x85]);
++    asm.raw(&disp.to_le_bytes());
++    asm.hlt();
++    let code = asm.bytes;
++    let setup = |n| {
++        let mut m = Machine::new(0xa76);
++        m.code(CODE, &code);
++        m.sse(29);
++        m.state.gpr[RBX as usize] = DATA;
++        m.state.gpr[R9 as usize] = 0;
++        m.state.gpr[RDI as usize] = n;
++        put(&m.bus, DATA, &8u32.to_le_bytes());
++        let fp = m.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x1f80;
++        fp.sse.xmm[1] = [0; 16];
++        fp.sse.xmm[1][..4].copy_from_slice(&8u32.to_le_bytes());
++        fp.sse.xmm[2] = 2u16.to_le_bytes().repeat(8).try_into().unwrap();
++        fp.sse.xmm[3] = [0; 16];
++        m
++    };
++    let mut reference = setup(2);
++    let left = run_reference(&mut reference, 28);
++    let mut short = setup(2);
++    let mut short_engine = Engine::fresh(&short, order);
++    let right = run_turbo(&mut short, short_engine.get(), 28);
++    assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++    assert_eq!(
++        difference(&reference, &short, &view(&left), &view(&right)),
++        None
++    );
++
++    let mut machine = setup(iters);
++    let initial_state = machine.state.clone();
++    let initial_fp = machine.fp.clone();
++    let initial_defined = machine.defined;
++    let mut engine = Engine::fresh(&machine, order);
++    let t = Instant::now();
++    let cold = run_turbo(&mut machine, engine.get(), iters * 9 + 10);
++    let cold_ns = t.elapsed().as_nanos();
++    let cold_stats = engine.get().stats.clone();
++    let cold_state = machine.state.clone();
++    let cold_fp = machine.fp.clone();
++    machine.state = initial_state;
++    machine.fp = initial_fp;
++    machine.defined = initial_defined;
++    engine.get().stats = super::TurboStats::default();
++    let t = Instant::now();
++    let warm = run_turbo(&mut machine, engine.get(), iters * 9 + 10);
++    let warm_ns = t.elapsed().as_nanos();
++    let warm_stats = engine.get().stats.clone();
++    assert_eq!(cold.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++    assert_eq!(warm.exit, cold.exit);
++    assert_eq!(cold.instructions_executed, iters * 9 + 1);
++    assert_eq!(warm.instructions_executed, cold.instructions_executed);
++    assert_eq!(cold_stats.retired, iters * 9);
++    assert_eq!(warm_stats.retired, cold_stats.retired);
++    assert!(cold_stats.compiled_blocks > 0);
++    assert_eq!(warm_stats.compiled_blocks, 0);
++    assert_eq!(machine.state, cold_state);
++    assert_eq!(machine.fp, cold_fp);
++    let fp = machine.fp.as_ref().unwrap();
++    assert_eq!(fp.sse.mxcsr, 0x1f80);
++    assert_eq!(
++        fp.sse.xmm[3],
++        (iters as u32 * 8).to_le_bytes().repeat(4).as_slice()
++    );
++    println!(
++        "cold_ns={cold_ns} warm_ns={warm_ns} instructions_executed={} iterations={iters} compiled_cold={} compiled_warm={} general_cold={} general_warm={} mxcsr={:#x} result={}",
++        cold.instructions_executed,
++        cold_stats.compiled_blocks,
++        warm_stats.compiled_blocks,
++        cold_stats.general_steps,
++        warm_stats.general_steps,
++        fp.sse.mxcsr,
++        iters * 8
++    );
++}
