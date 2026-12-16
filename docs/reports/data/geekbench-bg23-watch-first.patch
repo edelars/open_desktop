@@ -1,0 +1,88 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -1317,6 +1317,10 @@
+ pub(crate) struct TurboEngine {
+     /// The vCPU whose page-watch bits and write journal this engine owns.
+     engine_index: usize,
++    #[cfg(test)]
++    test_issue869_round: Option<usize>,
++    #[cfg(test)]
++    test_issue869_first: Option<String>,
+     /// Experimental bounded retention of detached upper-table physical watches. Enabled only
+     /// by OD_TURBO_RETAIN_UPPER_WATCHES=1; translation state is still fully flushed.
+     retain_upper_watches: bool,
+@@ -1790,6 +1794,10 @@
+         });
+         let mut engine = Box::new(Self {
+             engine_index,
++            #[cfg(test)]
++            test_issue869_round: None,
++            #[cfg(test)]
++            test_issue869_first: None,
+             retain_upper_watches: std::env::var_os("OD_TURBO_RETAIN_UPPER_WATCHES")
+                 .is_some_and(|value| value == "1"),
+             detached_upper_watches: StdVecDeque::new(),
+@@ -4074,6 +4082,20 @@
+         {
+             stop.store(0, Ordering::SeqCst);
+         }
++        // Capture before the normal drain; a later snapshot can already be different.
++        #[cfg(test)]
++        let issue869_watch = if exit == TurboExit::Slow
++            && self.test_issue869_round.is_some()
++            && self.test_issue869_first.is_none()
++        {
++            Some((
++                env.ram.watch_pending_for(self.engine_index),
++                env.ram.code_watch_revocation_snapshot(self.engine_index),
++                env.ram.code_watch_revocation_peer_state(self.engine_index),
++            ))
++        } else {
++            None
++        };
+         self.drain_code_watch(env.ram);
+         // Host flags back into RFLAGS.
+         let nzcv = self.ctx.nzcv;
+@@ -4144,6 +4166,22 @@
+                 .map(|instruction| (rip, instruction))
+             };
+         }
++        #[cfg(test)]
++        if exit == TurboExit::Slow
++            && env.mode != CodeMode::Compatibility32
++            && let Some((pending, revocation, (ack, epoch))) = issue869_watch
++        {
++            // slow_site consumes the refusal; restore it so profiling semantics are unchanged.
++            let refusal = self.refusal;
++            let (reason, instruction) = self.slow_site(env, state.rip, no_code);
++            self.refusal = refusal;
++            self.test_issue869_first = Some(format!(
++                "ISSUE-869 vcpu={} round={} rip={:#x} reason={reason:?} refusal={refusal:?} no_code={no_code} instruction={instruction:?} watch_pending_before_drain={pending} revocation_before_drain={revocation:?} ack_before_drain={ack} epoch_before_drain={epoch}",
++                self.engine_index,
++                self.test_issue869_round.expect("diagnostic enabled"),
++                state.rip,
++            ));
++        }
+         if self.profile.is_some() {
+             let slow = (exit == TurboExit::Slow).then(|| {
+                 let (reason, instruction) = self.slow_site(env, state.rip, no_code);
+--- a/crates/od-machine/src/turbo/tests_smp.rs
++++ b/crates/od-machine/src/turbo/tests_smp.rs
+@@ -492,6 +492,7 @@
+                             kick_peer: None,
+                             privileged: None,
+                         };
++                        engine.test_issue869_round = Some(round);
+                         let deadline = Instant::now() + Duration::from_secs(5);
+                         let completion = if cpu == 0 { ACK + 4 } else { ACK };
+                         while memory.load_u32(address(completion)).unwrap() == 0 {
+@@ -521,6 +522,9 @@
+                         }
+                         finished.wait();
+                     }
++                    if let Some(first) = &engine.test_issue869_first {
++                        eprintln!("{first}");
++                    }
+                     for (i, value) in [
+                         engine.stats.retired,
+                         engine.stats.helper_reads,

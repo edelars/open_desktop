@@ -1,0 +1,283 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -1317,6 +1317,14 @@
+ pub(crate) struct TurboEngine {
+     /// The vCPU whose page-watch bits and write journal this engine owns.
+     engine_index: usize,
++    #[cfg(test)]
++    test_issue869_round: Option<usize>,
++    #[cfg(test)]
++    test_issue869_first: Option<String>,
++    #[cfg(test)]
++    test_issue869_fill_active: bool,
++    #[cfg(test)]
++    test_issue869_fill_trace: Vec<String>,
+     /// Experimental bounded retention of detached upper-table physical watches. Enabled only
+     /// by OD_TURBO_RETAIN_UPPER_WATCHES=1; translation state is still fully flushed.
+     retain_upper_watches: bool,
+@@ -1790,6 +1798,14 @@
+         });
+         let mut engine = Box::new(Self {
+             engine_index,
++            #[cfg(test)]
++            test_issue869_round: None,
++            #[cfg(test)]
++            test_issue869_first: None,
++            #[cfg(test)]
++            test_issue869_fill_active: false,
++            #[cfg(test)]
++            test_issue869_fill_trace: Vec::new(),
+             retain_upper_watches: std::env::var_os("OD_TURBO_RETAIN_UPPER_WATCHES")
+                 .is_some_and(|value| value == "1"),
+             detached_upper_watches: StdVecDeque::new(),
+@@ -4074,6 +4090,20 @@
+         {
+             stop.store(0, Ordering::SeqCst);
+         }
++        // Capture before the normal drain; a later snapshot can already be different.
++        #[cfg(test)]
++        let issue869_watch = if exit == TurboExit::Slow
++            && self.test_issue869_round.is_some()
++            && self.test_issue869_first.is_none()
++        {
++            Some((
++                env.ram.watch_pending_for(self.engine_index),
++                env.ram.code_watch_revocation_snapshot(self.engine_index),
++                env.ram.code_watch_revocation_peer_state(self.engine_index),
++            ))
++        } else {
++            None
++        };
+         self.drain_code_watch(env.ram);
+         // Host flags back into RFLAGS.
+         let nzcv = self.ctx.nzcv;
+@@ -4144,6 +4174,23 @@
+                 .map(|instruction| (rip, instruction))
+             };
+         }
++        #[cfg(test)]
++        if exit == TurboExit::Slow
++            && env.mode != CodeMode::Compatibility32
++            && let Some((pending, revocation, (ack, epoch))) = issue869_watch
++        {
++            // slow_site consumes the refusal; restore it so profiling semantics are unchanged.
++            let refusal = self.refusal;
++            let (reason, instruction) = self.slow_site(env, state.rip, no_code);
++            self.refusal = refusal;
++            self.test_issue869_first = Some(format!(
++                "ISSUE-869 vcpu={} round={} rip={:#x} reason={reason:?} refusal={refusal:?} no_code={no_code} instruction={instruction:?} watch_pending_before_drain={pending} revocation_before_drain={revocation:?} ack_before_drain={ack} epoch_before_drain={epoch} fill_trace={:?}",
++                self.engine_index,
++                self.test_issue869_round.expect("diagnostic enabled"),
++                state.rip,
++                self.test_issue869_fill_trace,
++            ));
++        }
+         if self.profile.is_some() {
+             let slow = (exit == TurboExit::Slow).then(|| {
+                 let (reason, instruction) = self.slow_site(env, state.rip, no_code);
+@@ -4184,6 +4231,13 @@
+         }
+     }
+
++    #[cfg(test)]
++    fn test_issue869_fill_note(&mut self, message: std::fmt::Arguments<'_>) {
++        if self.test_issue869_fill_active {
++            self.test_issue869_fill_trace.push(message.to_string());
++        }
++    }
++
+     /// Fill a TLB entry from the caller's stabilized fast walk of `address`, whose accessed and
+     /// dirty bits the caller has set. `true`: nothing was published, because this engine's log
+     /// had to be drained or a table frame had to be watched first; the walk is then no longer
+@@ -4201,13 +4255,31 @@
+         if write {
+             let physical = GuestPhysicalAddress::new(walk.physical);
+             let Some(writable_host) = ram.ram_only_page_host_ptr(physical) else {
++                #[cfg(test)]
++                self.test_issue869_fill_note(format_args!(
++                    "fill_fast no_ram linear_page={:#x} physical_page={:#x}",
++                    address >> 12,
++                    walk.physical >> 12
++                ));
+                 return false;
+             };
+             if writable_host != walk.host_page {
++                #[cfg(test)]
++                self.test_issue869_fill_note(format_args!(
++                    "fill_fast host_mismatch linear_page={:#x} physical_page={:#x}",
++                    address >> 12,
++                    walk.physical >> 12
++                ));
+                 return false;
+             }
+         }
+         if ram.watch_pending_for(self.engine_index) {
++            #[cfg(test)]
++            if self.test_issue869_fill_active {
++                let pending_sequence = ram.code_watch_revocation_snapshot(self.engine_index);
++                let (ack, epoch) = ram.code_watch_revocation_peer_state(self.engine_index);
++                self.test_issue869_fill_note(format_args!("fill_fast pending_before_drain=true linear_page={:#x} physical_page={:#x} pending_sequence={pending_sequence:?} ack={ack} epoch={epoch}", address >> 12, walk.physical >> 12));
++            }
+             // A peer wrote a watched page since the caller walked and set the accessed and dirty
+             // bits of `walk`: the write may have cleared those bits (the write is logged, and the
+             // drain takes it from the log). An entry published now would stand for a walk that
+@@ -4241,6 +4313,8 @@
+             (leaf, sequence)
+         };
+         if sequence != 0 {
++            #[cfg(test)]
++            self.test_issue869_fill_note(format_args!("fill_fast new_watch sequence={sequence} linear_page={:#x} physical_page={page:#x} leaf={leaf:#x}", address >> 12));
+             // A table frame of `walk` was not watched: a peer may have written it, unlogged,
+             // since the caller set the bits of `walk` (and the wait drains this engine's log).
+             // The peers are waited for, so that the watch holds from here on, and nothing is
+@@ -4254,6 +4328,12 @@
+                 || self.code_bytes.contains_key(&page)
+                 || ram.code_watch_any(GuestPhysicalAddress::new(page << 12)))
+         {
++            #[cfg(test)]
++            {
++                let pt = self.pt_frames.contains_key(&page);
++                let code = self.code_bytes.contains_key(&page);
++                self.test_issue869_fill_note(format_args!("fill_fast watched linear_page={:#x} physical_page={page:#x} pt={pt} code={code} code_watch_decisive={}", address >> 12, !pt && !code));
++            }
+             return false;
+         }
+         let linear_page = address >> 12;
+@@ -4276,6 +4356,8 @@
+             LeafRef::Tlb(&mut self.rtlb[index])
+         };
+         self.note_leaf_ref(entry.leaf, reference);
++        #[cfg(test)]
++        self.test_issue869_fill_note(format_args!("fill_fast published linear_page={linear_page:#x} physical_page={page:#x} leaf={leaf:#x}"));
+         false
+     }
+
+@@ -5447,11 +5529,25 @@
+     write: bool,
+     rip: u64,
+ ) -> HelperResult {
++    #[cfg(test)]
++    if engine.test_issue869_round.is_some() && engine.test_issue869_first.is_none() {
++        engine.test_issue869_fill_trace.clear();
++        engine.test_issue869_fill_active = true;
++        engine.test_issue869_fill_note(format_args!(
++            "fill128 rip={rip:#x} linear_address={address:#x} linear_page={:#x} write={write}",
++            address >> 12
++        ));
++    }
+     let fallback = HelperResult {
+         value: 0,
+         status: 1,
+     };
+     if (address & 0xfff) + 16 > 0x1000 {
++        #[cfg(test)]
++        {
++            engine.test_issue869_fill_note(format_args!("fill128 cross_page"));
++            engine.test_issue869_fill_active = false;
++        }
+         engine.stats.tlb_fallbacks += 1;
+         engine.refuse(Refusal::CrossPage, address);
+         return fallback;
+@@ -5463,6 +5559,11 @@
+     };
+     let Some(walk) = engine.stabilize_walk(env, address, kind) else {
+         if engine.revocation_wait_error.is_some() {
++            #[cfg(test)]
++            {
++                engine.test_issue869_fill_note(format_args!("fill128 stabilize_revocation_error"));
++                engine.test_issue869_fill_active = false;
++            }
+             return fallback;
+         }
+         engine.stats.tlb_fallbacks += 1;
+@@ -5489,6 +5590,13 @@
+         } else {
+             Refusal::Walk
+         };
++        #[cfg(test)]
++        {
++            engine.test_issue869_fill_note(format_args!(
++                "fill128 stabilize_failed refusal={refusal:?}"
++            ));
++            engine.test_issue869_fill_active = false;
++        }
+         engine.refuse(refusal, address);
+         return fallback;
+     };
+@@ -5502,24 +5610,55 @@
+                 .flatten()
+                 .any(|table| table.get() >> 12 == page))
+     {
++        #[cfg(test)]
++        {
++            let pt = engine.pt_frames.contains_key(&page);
++            let code = engine.code_bytes.contains_key(&page);
++            let table = walk
++                .tables
++                .iter()
++                .flatten()
++                .any(|table| table.get() >> 12 == page);
++            engine.test_issue869_fill_note(format_args!("fill128 watched linear_page={:#x} physical_page={page:#x} pt={pt} code={code} table={table}", address >> 12));
++            engine.test_issue869_fill_active = false;
++        }
+         engine.stats.tlb_fallbacks += 1;
+         engine.refuse(Refusal::Watched, address);
+         return fallback;
+     }
+     if !apply_ad(&walk, write) {
++        #[cfg(test)]
++        {
++            engine.test_issue869_fill_note(format_args!(
++                "fill128 apply_ad_failed linear_page={:#x} physical_page={page:#x}",
++                address >> 12
++            ));
++            engine.test_issue869_fill_active = false;
++        }
+         engine.stats.tlb_fallbacks += 1;
+         engine.refuse(Refusal::Walk, address);
+         return fallback;
+     }
+-    engine.fill_fast(env, address, &walk, write);
++    let _fill_retry = engine.fill_fast(env, address, &walk, write);
+     let linear_page = address >> 12;
+     let tlb = if write { &engine.wtlb } else { &engine.rtlb };
+     if tlb[(linear_page as usize) & (TLB_SIZE - 1)].tag == linear_page {
++        #[cfg(test)]
++        {
++            engine.test_issue869_fill_trace.clear();
++            engine.test_issue869_fill_active = false;
++        }
+         HelperResult {
+             value: 0,
+             status: 0,
+         }
+     } else {
++        #[cfg(test)]
++        {
++            let tag = tlb[(linear_page as usize) & (TLB_SIZE - 1)].tag;
++            engine.test_issue869_fill_note(format_args!("fill128 tag_mismatch linear_page={linear_page:#x} physical_page={page:#x} tag={tag:#x} fill_retry={_fill_retry}"));
++            engine.test_issue869_fill_active = false;
++        }
+         engine.stats.tlb_fallbacks += 1;
+         engine.refuse(Refusal::Watched, address);
+         fallback
+--- a/crates/od-machine/src/turbo/tests_smp.rs
++++ b/crates/od-machine/src/turbo/tests_smp.rs
+@@ -492,6 +492,7 @@
+                             kick_peer: None,
+                             privileged: None,
+                         };
++                        engine.test_issue869_round = Some(round);
+                         let deadline = Instant::now() + Duration::from_secs(5);
+                         let completion = if cpu == 0 { ACK + 4 } else { ACK };
+                         while memory.load_u32(address(completion)).unwrap() == 0 {
+@@ -521,6 +522,9 @@
+                         }
+                         finished.wait();
+                     }
++                    if let Some(first) = &engine.test_issue869_first {
++                        eprintln!("{first}");
++                    }
+                     for (i, value) in [
+                         engine.stats.retired,
+                         engine.stats.helper_reads,

@@ -1,0 +1,135 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -9330,6 +9330,60 @@
+     }
+ }
+
++// Candidate-only emission inspection; do not include in the identical A/B suite.
++#[test]
++fn packed32_add_mul_commit_from_scratch_after_fp_checks() {
++    use od_jit::arm64::a64;
++    for opcode in [0x58, 0x59, 0x5c] {
++        for memory in [false, true] {
++            let mut code = vec![0x0f, opcode];
++            if memory {
++                code.extend_from_slice(&[0x05, 0, 0, 0, 0]);
++                let n = code.len();
++                code[n - 4..].copy_from_slice(
++                    &((DATA_PTR as i64 - (CODE + n as u64) as i64) as i32).to_le_bytes(),
++                );
++            } else {
++                code.push(0xc0); // alias XMM0 with itself
++            }
++            code.push(0xf4);
++            let mut machine = Machine::new(0xa74);
++            machine.code(CODE, &code);
++            machine.sse(29);
++            machine.fp.as_mut().unwrap().sse.mxcsr = 0x1f80;
++            put(&machine.bus, DATA_PTR, &[0; 16]);
++            let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++            let _ = run_turbo(&mut machine, engine.get(), 1);
++            let words = engine.get().generated_words_for_test();
++            let find = |word| words.iter().position(|&w| w == word).expect("instruction");
++            let src = if memory { 1 } else { 16 };
++            if opcode == 0x5c {
++                let preserve = find(a64::vorr(7, 16, 16));
++                let operation = find(a64::fsub4s(16, 16, src));
++                assert!(preserve < operation);
++                assert!(words.contains(&a64::vorr(16, 7, 7)));
++            } else {
++                let operation = find(if opcode == 0x58 {
++                    a64::fadd4s(0, 16, src)
++                } else {
++                    a64::fmul4s(0, 16, src)
++                });
++                let fpsr = words
++                    .iter()
++                    .enumerate()
++                    .skip(operation + 1)
++                    .find(|entry| *entry.1 == a64::mrs_fpsr(13))
++                    .map(|(i, _)| i)
++                    .expect("FPSR read");
++                let commit = find(a64::vorr(16, 0, 0));
++                assert!(operation < fpsr && fpsr < commit);
++                assert!(!words.contains(&a64::vorr(7, 16, 16)));
++                assert!(!words.contains(&a64::vorr(16, 7, 7)));
++            }
++        }
++    }
++}
++
+ #[test]
+ fn legacy_packed32_add_mul_denormal_lane_flags_match_general() {
+     // Each exceptional pair is isolated in one lane; sticky PE must survive.
+@@ -11506,6 +11560,71 @@
+             }
+         }
+     }
++}
++
++#[test]
++fn packed32_overflow_replay_preserves_dirty_alias_and_memory_inputs() {
++    const MAX: u32 = 0x7f7f_ffff;
++    const INFINITY: u32 = 0x7f80_0000;
++    for opcode in [0x58, 0x59] {
++        for memory in [false, true] {
++            for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++                for equal in [false, true] {
++                    // CMP sets ZF, MOVAPS dirties XMM0, then the overflowing
++                    // ADDPS/MULPS must replay before SETZ consumes the same flags.
++                    let mut code = vec![0x48, 0x39, 0xd8, 0x0f, 0x28, 0xc2, 0x0f, opcode];
++                    if memory {
++                        code.extend_from_slice(&[0x05, 0, 0, 0, 0]);
++                        let end = code.len();
++                        code[end - 4..].copy_from_slice(
++                            &((DATA_PTR as i64 - (CODE + end as u64) as i64) as i32).to_le_bytes(),
++                        );
++                    } else {
++                        code.push(0xc0); // XMM0 and XMM0 alias.
++                    }
++                    code.extend_from_slice(&[0x0f, 0x94, 0xc2]); // SETZ DL
++                    let prepare = |machine: &mut Machine| {
++                        machine.code(CODE, &code);
++                        machine.sse(29);
++                        machine.fp_sse_declared = true;
++                        machine.state.gpr[Register::Rax as usize] = 1;
++                        machine.state.gpr[Register::Rbx as usize] = if equal { 1 } else { 2 };
++                        let fp = machine.fp.as_mut().unwrap();
++                        fp.sse.mxcsr = 0x1f80;
++                        fp.sse.xmm[2] = MAX.to_le_bytes().repeat(4).try_into().unwrap();
++                        fp.sse.ymm_hi[0] = [0xa5; 16];
++                        put(&machine.bus, DATA_PTR, &MAX.to_le_bytes().repeat(4));
++                    };
++                    let out = Case::new("packed32 overflow replay", 0xa74, &prepare)
++                        .program(&code)
++                        .budget(4)
++                        .calls(1)
++                        .fresh()
++                        .memory_order(order)
++                        .check();
++                    assert_eq!(out.stats.retired, 3, "CMP, MOVAPS and SETZ are native");
++                    assert_eq!(out.stats.general_steps, 1, "overflow must replay once");
++                    if memory {
++                        assert!(
++                            out.stats.helper_reads > 0,
++                            "cold m128 must use the memory helper"
++                        );
++                    }
++                    assert_eq!(
++                        out.turbo.state.gpr[Register::Rdx as usize] & 0xff,
++                        u64::from(equal)
++                    );
++                    let fp = &out.turbo.fp.as_ref().unwrap().sse;
++                    assert_eq!(
++                        fp.xmm[0].as_slice(),
++                        INFINITY.to_le_bytes().repeat(4).as_slice()
++                    );
++                    assert_eq!(fp.ymm_hi[0], [0xa5; 16]);
++                    assert_eq!(fp.mxcsr & 0x28, 0x28, "overflow and precision flags");
++                }
++            }
++        }
++    }
+ }
+
+ #[test]

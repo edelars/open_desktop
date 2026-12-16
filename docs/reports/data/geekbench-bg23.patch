@@ -1,0 +1,85 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -10960,31 +10960,46 @@
+     /// general step would set into MXCSR, x10 := 1 when any participating operand element is a
+     /// NaN (the templates that cannot mirror the host NaN rules bail on it).
+     fn fp_reduce_flags(&mut self, shape: SseFpShape) {
+-        let asm = &mut self.asm;
++        self.fp_reduce_flags_impl(shape, false);
++    }
++
++    fn fp_reduce_packed32_de(&mut self) {
++        self.asm.emit(a64::umaxv4s(4, 4));
++        self.asm.emit(a64::fmov_w_s(17, 4));
++    }
++
++    fn fp_mask_de(&mut self) {
++        self.asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
++    }
++
++    fn fp_reduce_flags_impl(&mut self, shape: SseFpShape, defer_packed32_de: bool) {
+         match shape {
+             SseFpShape::Packed32 => {
+-                asm.emit(a64::vbic(4, 4, 5));
+-                asm.emit(a64::umaxv4s(4, 4));
+-                asm.emit(a64::fmov_w_s(17, 4));
+-                asm.emit(a64::umaxv4s(5, 5));
+-                asm.emit(a64::fmov_w_s(10, 5));
++                self.asm.emit(a64::vbic(4, 4, 5));
++                if !defer_packed32_de {
++                    self.fp_reduce_packed32_de();
++                }
++                self.asm.emit(a64::umaxv4s(5, 5));
++                self.asm.emit(a64::fmov_w_s(10, 5));
+             }
+             SseFpShape::Packed64 => {
+-                asm.emit(a64::vbic(4, 4, 5));
+-                asm.emit(a64::addp2d(4, 4));
+-                asm.emit(a64::fmov_x_d(17, 4));
+-                asm.emit(a64::addp2d(5, 5));
+-                asm.emit(a64::fmov_x_d(10, 5));
++                self.asm.emit(a64::vbic(4, 4, 5));
++                self.asm.emit(a64::addp2d(4, 4));
++                self.asm.emit(a64::fmov_x_d(17, 4));
++                self.asm.emit(a64::addp2d(5, 5));
++                self.asm.emit(a64::fmov_x_d(10, 5));
+             }
+             SseFpShape::Scalar32 | SseFpShape::Scalar64 => {
+-                asm.emit(a64::bic_reg(true, 17, 11, 12));
++                self.asm.emit(a64::bic_reg(true, 17, 11, 12));
+                 // No flag-setting test here: the host NZCV pair survives the template (the
+                 // block exit would sync it into the guest flags), so x10 keeps the raw NaN
+                 // accumulator and the bail tests it for zero.
+-                asm.emit(a64::mov_reg(true, 10, 12));
++                self.asm.emit(a64::mov_reg(true, 10, 12));
+             }
+         }
+-        asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
++        if !defer_packed32_de {
++            self.fp_mask_de();
++        }
+     }
+
+     /// TURBO_SSE S3: snapshot the home of `dst` into v7 before an in-place template
+@@ -11522,7 +11537,9 @@
+         // signaling NaN; the slow path clears it before the operation detects it again.
+         self.fp_operand_flags(shape, dreg, true);
+         self.fp_operand_flags(shape, sreg, false);
+-        self.fp_reduce_flags(shape);
++        let defer_de = matches!(shape, SseFpShape::Packed32)
++            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
++        self.fp_reduce_flags_impl(shape, defer_de);
+         if packed_fast_fp {
+             // With default host FPCR and no NaN, operand classification leaves FPSR alone.
+             // QC does not affect FP exceptions; existing IXC is harmless only with guest PE set.
+@@ -11608,6 +11625,10 @@
+                     .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
+             }
+         }
++        if defer_de {
++            self.fp_reduce_packed32_de();
++            self.fp_mask_de();
++        }
+         let nan_bail = matches!(
+             kind,
+             SseFpArithKind::Min | SseFpArithKind::Max | SseFpArithKind::Div

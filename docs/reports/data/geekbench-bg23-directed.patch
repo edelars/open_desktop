@@ -1,0 +1,68 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -9330,6 +9330,65 @@
+     }
+ }
+
++// Candidate-only emission ordering inspection; keep outside the A/B test suite.
++#[test]
++fn packed32_add_mul_de_reduction_follows_fp_operation() {
++    use od_jit::arm64::a64;
++    for opcode in [0x58, 0x59, 0x5c] {
++        for memory in [false, true] {
++            let mut code = vec![0x0f, opcode];
++            if memory {
++                code.extend_from_slice(&[0x05, 0, 0, 0, 0]);
++                let n = code.len();
++                code[n - 4..].copy_from_slice(
++                    &((DATA_PTR as i64 - (CODE + n as u64) as i64) as i32).to_le_bytes(),
++                );
++            } else {
++                code.push(0xc1);
++            }
++            code.push(0xf4);
++            let mut machine = Machine::new(0xa74);
++            machine.code(CODE, &code);
++            machine.sse(29);
++            machine.fp.as_mut().unwrap().sse.mxcsr = 0x1f80;
++            put(&machine.bus, DATA_PTR, &[0; 16]);
++            let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++            let _ = run_turbo(&mut machine, engine.get(), 1);
++            let words = engine.get().generated_words_for_test();
++            let find = |word| {
++                words
++                    .iter()
++                    .position(|&w| w == word)
++                    .expect("expected instruction")
++            };
++            let bic = find(a64::vbic(4, 4, 5));
++            let nan = find(a64::umaxv4s(5, 5));
++            let de = find(a64::umaxv4s(4, 4));
++            let src = if memory { 1 } else { 17 };
++            let operation = find(match opcode {
++                0x58 => a64::fadd4s(16, 16, src),
++                0x59 => a64::fmul4s(16, 16, src),
++                _ => a64::fsub4s(16, 16, src),
++            });
++            let finish = words
++                .iter()
++                .enumerate()
++                .skip(operation + 1)
++                .find(|entry| *entry.1 == a64::mrs_fpsr(13))
++                .map(|(i, _)| i)
++                .expect("finish FPSR read");
++            assert!(bic < nan && nan < operation);
++            if opcode == 0x5c {
++                assert!(bic < de && de < nan, "SUBPS must retain its order");
++            } else {
++                assert!(operation < de && de + 3 == finish);
++                assert_eq!(words[de + 1], a64::fmov_w_s(17, 4));
++                assert_eq!(words[de + 2], a64::and_imm(false, 17, 17, 2).unwrap());
++            }
++        }
++    }
++}
++
+ #[test]
+ fn legacy_packed32_add_mul_denormal_lane_flags_match_general() {
+     // Each exceptional pair is isolated in one lane; sticky PE must survive.

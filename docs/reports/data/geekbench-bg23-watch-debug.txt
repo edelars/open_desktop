@@ -1,0 +1,6 @@
+ISSUE-869 vcpu=0 round=0 rip=0x10003 reason=Refused(Watched) refusal=Some(Watched) no_code=false instruction=Some(Instruction { length: 4, opcode: Opcode { map: Escape0f, byte: 17 }, prefixes: Prefixes { group1: None, segment: None, operand_override: false, address_override: false, rex: None }, vex: None, operand_size: Dword, address_size: Qword, operation: MovupsStoreMemory { destination: MemoryOperand { base: Register(Rdi), index: None, scale: 1, displacement: 56, address_size: Qword, size: Qword, segment: Flat }, source: 0 } }) watch_pending_before_drain=false revocation_before_drain=None ack_before_drain=5 epoch_before_drain=1 fill_trace=["fill128 rip=0x10003 linear_address=0x40038 linear_page=0x40 write=true", "fill_fast pending_before_drain=true linear_page=0x40 physical_page=0x40 pending_sequence=Some(5) ack=3 epoch=1", "fill128 tag_mismatch linear_page=0x40 physical_page=0x40 tag=0xffffffffffffffff fill_retry=true"]
+assertion `left == right` failed: no instruction may fall back to general execution
+  left: (1, 0)
+ right: (0, 0)
+test turbo::tests::smp::turbo_litmus::tso_movups_zero_then_pointer_handoff_is_visible_before_reuse ... FAILED
+test result: FAILED. 22 passed; 1 failed; 1 ignored; 0 measured; 3679 filtered out; finished in 15.62s

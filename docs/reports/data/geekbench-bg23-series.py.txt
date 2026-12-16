@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Run/audit two ABBA series per legacy packed row mode, with predeclared executable hashes."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import statistics
+import subprocess
+import sys
+import time
+
+LAB = Path('/private/tmp/od-iret-1214/bg23')
+OUT = LAB / 'runs'
+BINS = {'base': LAB/'test-base', 'candidate': LAB/'test-candidate'}
+ORDER = ('base', 'candidate', 'candidate', 'base')
+IDENT = re.compile(r'^SSE-IDENTITY pid=(\d+) uid=(\d+) euid=(\d+) nice=(-?\d+)$', re.M)
+METRIC = re.compile(r'^test turbo::tests::legacy_sse_background_row(_subnormal)?_microbench \.\.\. cold_ns=(\d+) warm_ns=(\d+) turbo_retired=(\d+) instructions_executed=(\d+) iterations=(\d+) compiled_cold=(\d+) compiled_warm=(\d+) general_cold=(\d+) general_warm=(\d+) mxcsr=(0x[0-9a-f]+)$', re.M)
+EXEC_WRAPPER = r'''import os,sys
+binary,mode=sys.argv[1:]
+pid=os.getpid(); uid=os.getuid(); euid=os.geteuid(); nice=os.getpriority(os.PRIO_PROCESS,0)
+os.write(1, f"SSE-IDENTITY pid={pid} uid={uid} euid={euid} nice={nice}\n".encode())
+if uid!=501 or euid!=501 or nice!=-5: sys.exit(125)
+env={'PATH':'/usr/bin:/bin','HOME':'/Users/senya','OD_FPSR_MICRO_ITERS':'300000'}
+os.execve(binary,[binary,'--exact','turbo::tests::legacy_sse_background_row'+('_subnormal' if mode=='subnormal' else '')+'_microbench','--ignored','--test-threads=1','--nocapture'],env)
+'''
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1024*1024), b''): h.update(chunk)
+    return h.hexdigest()
+
+def parse(log, mode, label, pid):
+    text = log.decode('utf-8', 'strict')
+    ids = IDENT.findall(text); metrics = METRIC.findall(text)
+    if len(ids) != 1 or tuple(map(int, ids[0])) != (pid, 501, 501, -5):
+        raise ValueError('missing or incorrect native PID identity')
+    if len(metrics) != 1: raise ValueError('expected exactly one metric row')
+    subnormal, *numbers, mxcsr = metrics[0]
+    cold, warm, retired, instructions, n, cold_jit, warm_jit, slow_c, slow_w = map(int, numbers)
+    sub = mode == 'subnormal'
+    if (bool(subnormal) != sub or n != (30000 if sub else 300000) or min(cold,warm,cold_jit) <= 0 or
+        instructions != n*212+4 or retired+1 != instructions or warm_jit or (slow_c,slow_w) != (1,1)
+        or int(mxcsr,16) != (0x1f82 if sub else 0x1f80)):
+        raise ValueError('fixture metrics do not match fixed-work oracle')
+    if not re.search(r'^test result: ok\. 1 passed; 0 failed;', text, re.M):
+        raise ValueError('test harness did not report a single passing test')
+    return dict(cold_ns=cold, warm_ns=warm, instructions=instructions,
+                turbo_retired=retired, general_steps=slow_c,compiled_cold=cold_jit,compiled_warm=warm_jit,mxcsr=mxcsr,iterations=n)
+
+def regular_binary(path):
+    if path.is_symlink(): raise ValueError(f'{path}: symlink is not allowed')
+    st = path.stat()
+    if not stat.S_ISREG(st.st_mode) or st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+        raise ValueError(f'{path}: expected a regular non-setuid binary')
+
+def measure(mode, series, label, position, expected):
+    path = BINS[label]
+    if sha(path) != expected: raise ValueError(f'{label}: hash differs before launch')
+    stem = f'{mode}-{series}-{position}-{label}'
+    log_path = OUT / (stem + '.log'); row_path = OUT / (stem + '.json')
+    with log_path.open('xb') as log:
+        started = time.monotonic_ns()
+        child = subprocess.Popen([sys.executable, '-c', EXEC_WRAPPER, str(path), mode],
+                                 stdout=log, stderr=subprocess.STDOUT,
+                                 env={'PATH':'/usr/bin:/bin','HOME':'/Users/senya'})
+        try:
+            code = child.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            child.kill(); child.wait(); raise ValueError(f'{stem}: timeout')
+        ended = time.monotonic_ns()
+    after = sha(path)
+    if code != 0 or after != expected: raise ValueError(f'{stem}: exit={code}, binary hash changed={after != expected}')
+    metrics = parse(log_path.read_bytes(), mode, label, child.pid)
+    row = dict(mode=mode, series=series, position=position, label=label, pid=child.pid,
+               uid=501, euid=501, nice=-5, sha_before=expected, sha_after=after,
+               log=log_path.name, log_sha256=sha(log_path), exit=code,
+               elapsed_ns=ended-started, **metrics)
+    with row_path.open('x') as f: json.dump(row, f, indent=2); f.write('\n')
+    print(stem, metrics, flush=True)
+
+def summarize(rows, metric):
+    a = [r[metric] for r in rows if r['label']=='base']; b = [r[metric] for r in rows if r['label']=='candidate']
+    am, bm = statistics.median(a), statistics.median(b)
+    return dict(base=a, candidate=b, base_median=am, candidate_median=bm,
+                change_percent=(bm/am-1)*100, nonoverlap=max(b)<min(a),
+                difference_exceeds_spans=am-bm>max(max(a)-min(a), max(b)-min(b)))
+
+def audit(manifest):
+    if sha(BINS['base']) != manifest['hashes']['base'] or sha(BINS['candidate']) != manifest['hashes']['candidate']:
+        raise ValueError('a binary differs from the frozen manifest')
+    rows = []
+    for mode in ('normal','subnormal'):
+        for series in (1,2):
+            for position,label in enumerate(ORDER,1):
+                stem=f'{mode}-{series}-{position}-{label}'
+                row=json.loads((OUT/(stem+'.json')).read_text())
+                if (row['mode'],row['series'],row['position'],row['label']) != (mode,series,position,label):
+                    raise ValueError(f'{stem}: row mismatch')
+                if row['sha_before'] != manifest['hashes'][label] or row['sha_after'] != manifest['hashes'][label] or row['exit'] != 0:
+                    raise ValueError(f'{stem}: hash or exit mismatch')
+                log=OUT/(stem+'.log')
+                if row['log'] != log.name or row['log_sha256'] != sha(log): raise ValueError(f'{stem}: log mismatch')
+                metrics=parse(log.read_bytes(),mode,label,row['pid'])
+                if any(row[k] != v for k,v in metrics.items()) or (row['uid'],row['euid'],row['nice']) != (501,501,-5):
+                    raise ValueError(f'{stem}: evidence mismatch')
+                rows.append(row)
+    comparisons = {}
+    for mode in ('normal','subnormal'):
+        for series in (1,2):
+            group=[r for r in rows if r['mode']==mode and r['series']==series]
+            cold=summarize(group,'cold_ns'); warm=summarize(group,'warm_ns')
+            pairs=group[1]['warm_ns']<group[0]['warm_ns'] and group[2]['warm_ns']<group[3]['warm_ns']
+            passed=(warm['change_percent'] <= -5 and warm['nonoverlap'] and warm['difference_exceeds_spans'] and pairs) if mode=='normal' else warm['change_percent'] <= 5
+            comparisons[f'{mode}-{series}']=dict(cold=cold,warm=warm,direct_pairs_improve=pairs,pass_gate=passed)
+    for mode in ('normal','subnormal'):
+        group = [r for r in rows if r['mode'] == mode]
+        cold = summarize(group, 'cold_ns')
+        warm = summarize(group, 'warm_ns')
+        pairs = all(group[i+1]['warm_ns'] < group[i]['warm_ns']
+                    and group[i+2]['warm_ns'] < group[i+3]['warm_ns'] for i in (0, 4))
+        passed = (warm['change_percent'] <= -5 and warm['nonoverlap']
+                  and warm['difference_exceeds_spans'] and pairs) if mode == 'normal' else warm['change_percent'] <= 5
+        comparisons[f'{mode}-pooled'] = dict(cold=cold, warm=warm, direct_pairs_improve=pairs, pass_gate=passed)
+    all_pass = all(value['pass_gate'] for value in comparisons.values())
+    output=OUT/'audit.json'
+    with output.open('x') as f: json.dump(dict(manifest=manifest,rows=rows,comparisons=comparisons,all_pass=all_pass),f,indent=2); f.write('\n')
+    print(f'audited {len(rows)} runs: {output}; all_pass={all_pass}', flush=True)
+    if not all_pass:
+        sys.exit(2)
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--base-sha', required=True); parser.add_argument('--candidate-sha', required=True)
+    args=parser.parse_args(); hashes={'base':args.base_sha,'candidate':args.candidate_sha}
+    if any(not re.fullmatch('[0-9a-f]{64}', h) for h in hashes.values()) or hashes['base']==hashes['candidate']:
+        raise ValueError('expected distinct lowercase 64-digit SHA-256 values')
+    if os.getuid()!=501 or os.geteuid()!=501 or os.getpriority(os.PRIO_PROCESS,0)!=-5:
+        raise ValueError('series requires UID/eUID 501 and nice -5')
+    for label,path in BINS.items():
+        regular_binary(path)
+        if sha(path)!=hashes[label]: raise ValueError(f'{label}: predeclared SHA mismatch')
+    OUT.mkdir()  # no overwrite of previous evidence
+    manifest=dict(hashes=hashes, schedule=[(mode,series,*p) for mode in ('normal','subnormal')
+                                         for series in (1,2) for p in enumerate(ORDER,1)])
+    with (OUT/'manifest.json').open('x') as f: json.dump(manifest,f,indent=2); f.write('\n')
+    for mode in ('normal','subnormal'):
+        for series in (1,2):
+            for position,label in enumerate(ORDER,1): measure(mode,series,label,position,hashes[label])
+    audit(manifest)
+
+if __name__ == '__main__':
+    try: main()
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        print(f'bg16-series: {type(exc).__name__}: {exc}', file=sys.stderr)
+        sys.exit(1)

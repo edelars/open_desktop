@@ -1,0 +1,40 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -11503,7 +11503,11 @@
+         if kind == SseFpArithKind::Div {
+             self.fp_div_normal_gate(shape, dreg, sreg, exit);
+         }
+-        self.fp_preserve_home(dst);
++        let scratch_result = matches!(shape, SseFpShape::Packed32)
++            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
++        if !scratch_result {
++            self.fp_preserve_home(dst);
++        }
+         // Save host FP state for restoration before any exit or commit. The operation normally
+         // starts with cleared FPSR; the packed fast path may reuse IXC if guest PE is already set.
+         self.asm.emit(a64::mrs_fpcr(14));
+@@ -11604,15 +11608,22 @@
+                     self.asm.emit(a64::ins_d0(dreg, 2));
+                 }
+             } else {
++                let result = if scratch_result { 0 } else { dreg };
+                 self.asm
+-                    .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
++                    .emit(Self::fp_arith_word(kind, shape, result, dreg, sreg));
+             }
+         }
+         let nan_bail = matches!(
+             kind,
+             SseFpArithKind::Min | SseFpArithKind::Max | SseFpArithKind::Div
+         );
+-        self.fp_finish_impl(dst, nan_bail, false, true, scalar_ftz.then_some(shape));
++        self.fp_finish_impl(
++            dst,
++            nan_bail,
++            false,
++            !scratch_result,
++            scalar_ftz.then_some(shape),
++        );
+     }
+
+     fn fp_arith_src1(
