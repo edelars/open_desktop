@@ -1,0 +1,187 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -586 +586,5 @@
+-}
++    /// FPSR captured before a deferred packed inexact; bit 63 marks a live save.
++    pub deferred_fpsr: u64,
++}
++
++pub(crate) const CTX_DEFERRED_FPSR: u32 = std::mem::offset_of!(TurboCtx, deferred_fpsr) as u32;
+@@ -1364,0 +1369 @@
++    deferred_helper_stub: usize,
+@@ -1782,0 +1788 @@
++            deferred_fpsr: 0,
+@@ -1818,0 +1825 @@
++            deferred_helper_stub: 0,
+@@ -1892,0 +1900 @@
++        asm.emit(str_imm(8, 31, 21, CTX_DEFERRED_FPSR));
+@@ -1918,0 +1927 @@
++        jit::emit_restore_deferred_fpsr(&mut asm);
+@@ -1995,0 +2005,4 @@
++        // BL from a block supplies LR; the helper itself returns to that block.
++        let deferred_helper_at = asm.words.len();
++        jit::emit_restore_deferred_fpsr(&mut asm);
++        asm.emit(br(16));
+@@ -2000,0 +2014 @@
++        self.deferred_helper_stub = base + deferred_helper_at * 4;
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5681 +5681 @@
+-    fp_env_next: Option<(usize, u64, Option<usize>)>,
++    fp_env_next: Option<(usize, u64)>,
+@@ -5724,0 +5725,20 @@
++/// Restore a deferred thread FPSR before crossing into host code or another FP template.
++/// x13 is caller-saved at host calls and scratch at template boundaries; NZCV is unchanged.
++pub(crate) fn emit_restore_deferred_fpsr(asm: &mut Asm) {
++    let clean = asm.label();
++    asm.emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
++    asm.tbz_to(13, 63, clean);
++    asm.emit(a64::and_imm(true, 13, 13, 0xffff_ffff).unwrap());
++    asm.emit(a64::msr_fpsr(13));
++    asm.emit(a64::str_imm(8, 31, 21, super::CTX_DEFERRED_FPSR));
++    asm.bind(clean);
++}
++
++/// Call a helper through the common FPSR restore stub. Every call site has already
++/// spilled pinned guest registers (including R8 in x30) and loaded the target in x16.
++fn emit_deferred_helper_call(asm: &mut Asm, stub: usize) {
++    // The ordinary external B26 fixup applies equally to BL: its immediate field is identical.
++    asm.externals.push((asm.words.len(), stub));
++    asm.emit(a64::bl(0));
++}
++
+@@ -5942 +5962 @@
+-        asm.emit(a64::blr(16));
++        emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -7985 +8005 @@
+-            asm.emit(a64::blr(16));
++            emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -7993,0 +8014,13 @@
++        // Only raw copies and the bounded packed templates are FPSR-independent.
++        if !matches!(
++            form,
++            SseForm::Copy { .. }
++                | SseForm::Move128 { .. }
++                | SseForm::FpArith {
++                    kind: SseFpArithKind::Add | SseFpArithKind::Mul,
++                    shape: SseFpShape::Packed32,
++                    ..
++                }
++        ) {
++            emit_restore_deferred_fpsr(&mut self.asm);
++        }
+@@ -8023 +8056 @@
+-                    asm.emit(a64::blr(16));
++                    emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -8065 +8098 @@
+-                    asm.emit(a64::blr(16));
++                    emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -10081 +10114 @@
+-                    asm.emit(a64::blr(16));
++                    emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -10258 +10291 @@
+-                    asm.emit(a64::blr(16));
++                    emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -11584 +11616,0 @@
+-        let next = self.fp_env_next.take();
+@@ -11587 +11619,2 @@
+-            && next.is_some_and(|(k, rip, _)| (k, rip) == (self.k, self.rip));
++            && self.fp_env_next == Some((self.k, self.rip));
++        self.fp_env_next = None;
+@@ -11590,16 +11622,0 @@
+-        }
+-        // A dirty-FPSR predecessor may bypass the now-redundant XMM gate and enter
+-        // here. Only patch a complete, adjacent producer; a truncated prefix keeps MSR.
+-        let mut dirty_entry = false;
+-        if reuse_env {
+-            if let Some(site) = next.and_then(|(_, _, site)| site) {
+-                let delta = self.asm.words.len().checked_sub(site);
+-                if let Some(delta) = delta.filter(|&delta| {
+-                    delta > 0
+-                        && delta < (1 << 25)
+-                        && self.asm.words.get(site) == Some(&a64::msr_fpsr(15))
+-                }) {
+-                    self.asm.words[site] = a64::b(delta as i32);
+-                    dirty_entry = true;
+-                }
+-            }
+@@ -11620 +11636,0 @@
+-        let mut bounded_restore_site = None;
+@@ -11623 +11638,0 @@
+-            let slow_restore = if dirty_entry { self.asm.label() } else { slow };
+@@ -11629 +11643,0 @@
+-            // A dirty predecessor required PE=1 and cannot clear it.
+@@ -11631,3 +11645,3 @@
+-            self.asm.cbnz_to(true, 14, slow_restore);
+-            self.asm.tbnz_to(12, 13, slow_restore);
+-            self.asm.tbnz_to(12, 14, slow_restore);
++            self.asm.cbnz_to(true, 14, slow);
++            self.asm.tbnz_to(12, 13, slow);
++            self.asm.tbnz_to(12, 14, slow);
+@@ -11655 +11669 @@
+-            self.asm.tbz_to(13, 63, slow_restore);
++            self.asm.tbz_to(13, 63, slow);
+@@ -11659,2 +11673,8 @@
+-            bounded_restore_site = Some(self.asm.words.len());
+-            self.asm.emit(a64::msr_fpsr(15));
++            // Record the original status once; later bounded operations may retain IXC.
++            self.asm
++                .emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
++            self.asm.cbnz_to(true, 13, done);
++            self.asm
++                .emit(a64::orr_imm(true, 13, 15, 1u64 << 63).unwrap());
++            self.asm
++                .emit(a64::str_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
+@@ -11662,4 +11681,0 @@
+-            if dirty_entry {
+-                self.asm.bind(slow_restore);
+-                self.asm.emit(a64::msr_fpsr(15));
+-            }
+@@ -11788,11 +11804,3 @@
+-            // Successful paths preserve FPCR and guest control bits. FPSR is restored unless
+-            // the next eligible instruction patches the bounded-path restore into a branch.
+-            self.fp_env_next = Some((
+-                self.k + 1,
+-                self.next_rip,
+-                if dirty_entry {
+-                    None
+-                } else {
+-                    bounded_restore_site
+-                },
+-            ));
++            // FPCR and guest control bits stay unchanged; FPSR may carry deferred IXC.
++            // Only the immediately following instruction may reuse x14/x15.
++            self.fp_env_next = Some((self.k + 1, self.next_rip));
+@@ -14629 +14637 @@
+-                                asm.emit(a64::blr(16));
++                                emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -14673 +14681 @@
+-                                asm.emit(a64::blr(16));
++                                emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -14824 +14832 @@
+-                asm.emit(a64::blr(16));
++                emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -14939 +14947 @@
+-                asm.emit(a64::blr(16));
++                emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -15022 +15030 @@
+-                asm.emit(a64::blr(16));
++                emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -15115 +15123 @@
+-                asm.emit(a64::blr(16));
++                emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -15177 +15185 @@
+-                asm.emit(a64::blr(16));
++                emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -15783 +15791 @@
+-                asm.emit(a64::blr(16));
++                emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -16214 +16222 @@
+-                asm.emit(a64::blr(16));
++                emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -16965 +16973 @@
+-                asm.emit(a64::blr(16));
++                emit_deferred_helper_call(asm, self.engine.deferred_helper_stub);
+@@ -17286 +17294 @@
+-        asm.emit(a64::blr(16));
++        emit_deferred_helper_call(asm, ctx.engine.deferred_helper_stub);
