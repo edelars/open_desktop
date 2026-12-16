@@ -1,0 +1,603 @@
+{
+  "names": [
+    "File Compression",
+    "Navigation",
+    "HTML5 Browser",
+    "PDF Renderer",
+    "Photo Library",
+    "File to Clang"
+  ],
+  "runs": [
+    {
+      "label": "A1",
+      "run_id": "20261216-184838-firmware-geekbench-1vcpu",
+      "preflight": [
+        "Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on",
+        "/dev/disk2s5   926Gi   874Gi    15Gi    99%    6.7M  160M    4%   /System/Volumes/Data",
+        "work/debian-bench/firmware.bin: OK",
+        "work/debian-bench/out/rootfs.raw: OK",
+        "work/debian-bench/out/vmlinuz: OK",
+        "work/debian-bench/out/initrd.img: OK",
+        "tools/bench/background_lf_runner.py: OK",
+        "tools/bench/com1_lf_interval.py: OK",
+        "tools/bench/debian_bench.py: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-A: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-B: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-C: OK",
+        "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887  work/debian-bench/firmware.bin",
+        "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d  work/debian-bench/out/rootfs.raw",
+        "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed  work/debian-bench/out/vmlinuz",
+        "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6  work/debian-bench/out/initrd.img",
+        "42d6b0348516074299cdaa236dff760fe2d4041904f6806dd9755791e7132f12  tools/bench/background_lf_runner.py",
+        "a2472ea6ab795d288fa928e5e993ad90f54b1fca8f7ee3b9cc5c4d8d73a11c12  tools/bench/com1_lf_interval.py",
+        "fa2d54b3bba87704daa26fc1ef43a322ba2cd3ee9fe4b9e38d14baa4dfe35b4e  tools/bench/debian_bench.py",
+        "f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8  /private/tmp/od-iret-1214/bg49/runner-A",
+        "a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458  /private/tmp/od-iret-1214/bg49/runner-B",
+        "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca  /private/tmp/od-iret-1214/bg49/runner-C",
+        "Wed Dec 16 18:48:38 UTC 2026",
+        "  325     0  0  99.8 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+        "sudo -n nice -n -5 su senya -c 'env -i PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/Users/senya OD_BACKGROUND_LF_SECTION=background OD_BACKGROUND_LF_CAP=600 OD_SECTION_RUNNER=/private/tmp/od-iret-1214/bg49/runner-A python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 486284299360 --com1-live'"
+      ],
+      "proof": {
+        "run_id": "20261216-184838-firmware-geekbench-1vcpu",
+        "pid": 91934,
+        "runner_path": "/private/tmp/od-iret-1214/bg49/runner-A",
+        "runner_sha256_before": "f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8",
+        "runner_sha256_after": "f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8",
+        "nice": -5,
+        "trace_sha256": "6b3214d1d9f69234212a8a64a32fe9ccbcae45e7d038aed4b55950cb32e9a535",
+        "transcript_sha256": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+        "stdout_sha256": "037185f3f322c6a448c889c86a48cfff7233c9da0667fb487270b1885f5b8bd4"
+      },
+      "seal": {
+        "version": 1,
+        "run_id": "20261216-184838-firmware-geekbench-1vcpu",
+        "runner_sha256": "f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8",
+        "budget": 486284299360,
+        "final_retired": 486284298654,
+        "artifacts": {
+          "com1-lf-trace.txt": "6b3214d1d9f69234212a8a64a32fe9ccbcae45e7d038aed4b55950cb32e9a535",
+          "com1-live.txt": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "stdout.txt": "037185f3f322c6a448c889c86a48cfff7233c9da0667fb487270b1885f5b8bd4",
+          "summary.json": "8737e8ffa0d365489837b19433e07992ff1d56c32fa18a2457225179bf3a78af",
+          "runner-proof.json": "25f9a87956486ee9595a72dcfc6b2681039b318fe0afbcd9875c16b9a21eca4a",
+          "section-observation.txt": "885e4de00795428faa826ec7e237c1b05e507af8baee099ecdb99fbb329f0e6f"
+        },
+        "extra": {
+          "com1.bin": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "console.txt": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "stderr.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "seed.nv": "1697aab36a3843e29e13f5432ed922fa786da1bd43c7297efb7ff8f20ec11281"
+        }
+      },
+      "observation": [
+        "runner=/private/tmp/od-iret-1214/bg49/runner-A sha256_before=f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8 pid=91934 uid=501 nice=-5 launch=0.046914666 background_cap=600 section=background",
+        "runner_exit=5 sha256_after=f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8 maxrss=4745003008"
+      ],
+      "final_retired": 486284298654,
+      "times_ns": [
+        47700778959,
+        38742725583,
+        7673700333,
+        23398462792,
+        77087818500,
+        194603486167
+      ]
+    },
+    {
+      "label": "B1",
+      "run_id": "20261216-185220-firmware-geekbench-1vcpu",
+      "preflight": [
+        "Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on",
+        "/dev/disk2s5   926Gi   874Gi    15Gi    99%    6.7M  160M    4%   /System/Volumes/Data",
+        "work/debian-bench/firmware.bin: OK",
+        "work/debian-bench/out/rootfs.raw: OK",
+        "work/debian-bench/out/vmlinuz: OK",
+        "work/debian-bench/out/initrd.img: OK",
+        "tools/bench/background_lf_runner.py: OK",
+        "tools/bench/com1_lf_interval.py: OK",
+        "tools/bench/debian_bench.py: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-A: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-B: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-C: OK",
+        "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887  work/debian-bench/firmware.bin",
+        "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d  work/debian-bench/out/rootfs.raw",
+        "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed  work/debian-bench/out/vmlinuz",
+        "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6  work/debian-bench/out/initrd.img",
+        "42d6b0348516074299cdaa236dff760fe2d4041904f6806dd9755791e7132f12  tools/bench/background_lf_runner.py",
+        "a2472ea6ab795d288fa928e5e993ad90f54b1fca8f7ee3b9cc5c4d8d73a11c12  tools/bench/com1_lf_interval.py",
+        "fa2d54b3bba87704daa26fc1ef43a322ba2cd3ee9fe4b9e38d14baa4dfe35b4e  tools/bench/debian_bench.py",
+        "f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8  /private/tmp/od-iret-1214/bg49/runner-A",
+        "a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458  /private/tmp/od-iret-1214/bg49/runner-B",
+        "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca  /private/tmp/od-iret-1214/bg49/runner-C",
+        "Wed Dec 16 18:52:20 UTC 2026",
+        "  325     0  0  85.1 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+        "sudo -n nice -n -5 su senya -c 'env -i PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/Users/senya OD_BACKGROUND_LF_SECTION=background OD_BACKGROUND_LF_CAP=600 OD_SECTION_RUNNER=/private/tmp/od-iret-1214/bg49/runner-B python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 486284299360 --com1-live'"
+      ],
+      "proof": {
+        "run_id": "20261216-185220-firmware-geekbench-1vcpu",
+        "pid": 94097,
+        "runner_path": "/private/tmp/od-iret-1214/bg49/runner-B",
+        "runner_sha256_before": "a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458",
+        "runner_sha256_after": "a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458",
+        "nice": -5,
+        "trace_sha256": "33492c32e7ef916f29d55d217d731555b7624518470a32ad27f7ab8cbd4d46fe",
+        "transcript_sha256": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+        "stdout_sha256": "63fff1a4a85ed2d088766a9276000b52338c56f3d3367b829f3719682114d13a"
+      },
+      "seal": {
+        "version": 1,
+        "run_id": "20261216-185220-firmware-geekbench-1vcpu",
+        "runner_sha256": "a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458",
+        "budget": 486284299360,
+        "final_retired": 486284298654,
+        "artifacts": {
+          "com1-lf-trace.txt": "33492c32e7ef916f29d55d217d731555b7624518470a32ad27f7ab8cbd4d46fe",
+          "com1-live.txt": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "stdout.txt": "63fff1a4a85ed2d088766a9276000b52338c56f3d3367b829f3719682114d13a",
+          "summary.json": "954e5fa96ea8abaf233edd309bff9532a49f69a257dced1446252a2f0f13dbee",
+          "runner-proof.json": "06446db8d4c1fd0e9caa325894c0aac7c535c91d7db68fbae6bb1ea28653a2de",
+          "section-observation.txt": "199262efe0a448712f786d1c77db45e9eeb51698b6233cce5fa5e01802b21ca4"
+        },
+        "extra": {
+          "com1.bin": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "console.txt": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "stderr.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "seed.nv": "1697aab36a3843e29e13f5432ed922fa786da1bd43c7297efb7ff8f20ec11281"
+        }
+      },
+      "observation": [
+        "runner=/private/tmp/od-iret-1214/bg49/runner-B sha256_before=a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458 pid=94097 uid=501 nice=-5 launch=0.036345 background_cap=600 section=background",
+        "runner_exit=5 sha256_after=a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458 maxrss=4735713280"
+      ],
+      "final_retired": 486284298654,
+      "times_ns": [
+        47374605958,
+        38646476292,
+        7628402458,
+        23463298458,
+        87419580750,
+        204532363916
+      ]
+    },
+    {
+      "label": "C1",
+      "run_id": "20261216-185612-firmware-geekbench-1vcpu",
+      "preflight": [
+        "Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on",
+        "/dev/disk2s5   926Gi   874Gi    15Gi    99%    6.7M  160M    4%   /System/Volumes/Data",
+        "work/debian-bench/firmware.bin: OK",
+        "work/debian-bench/out/rootfs.raw: OK",
+        "work/debian-bench/out/vmlinuz: OK",
+        "work/debian-bench/out/initrd.img: OK",
+        "tools/bench/background_lf_runner.py: OK",
+        "tools/bench/com1_lf_interval.py: OK",
+        "tools/bench/debian_bench.py: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-A: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-B: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-C: OK",
+        "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887  work/debian-bench/firmware.bin",
+        "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d  work/debian-bench/out/rootfs.raw",
+        "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed  work/debian-bench/out/vmlinuz",
+        "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6  work/debian-bench/out/initrd.img",
+        "42d6b0348516074299cdaa236dff760fe2d4041904f6806dd9755791e7132f12  tools/bench/background_lf_runner.py",
+        "a2472ea6ab795d288fa928e5e993ad90f54b1fca8f7ee3b9cc5c4d8d73a11c12  tools/bench/com1_lf_interval.py",
+        "fa2d54b3bba87704daa26fc1ef43a322ba2cd3ee9fe4b9e38d14baa4dfe35b4e  tools/bench/debian_bench.py",
+        "f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8  /private/tmp/od-iret-1214/bg49/runner-A",
+        "a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458  /private/tmp/od-iret-1214/bg49/runner-B",
+        "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca  /private/tmp/od-iret-1214/bg49/runner-C",
+        "Wed Dec 16 18:56:11 UTC 2026",
+        "  325     0  0  88.8 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+        "sudo -n nice -n -5 su senya -c 'env -i PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/Users/senya OD_BACKGROUND_LF_SECTION=background OD_BACKGROUND_LF_CAP=600 OD_SECTION_RUNNER=/private/tmp/od-iret-1214/bg49/runner-C python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 486284299360 --com1-live'"
+      ],
+      "proof": {
+        "run_id": "20261216-185612-firmware-geekbench-1vcpu",
+        "pid": 96502,
+        "runner_path": "/private/tmp/od-iret-1214/bg49/runner-C",
+        "runner_sha256_before": "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca",
+        "runner_sha256_after": "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca",
+        "nice": -5,
+        "trace_sha256": "2d0b43d4cc01d83497ef31c3003dd04e62bad719190b08c0505790a7e14fd213",
+        "transcript_sha256": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+        "stdout_sha256": "008084226366c073746c424f7e83767fe4c900430a7342e990a4c22aa55db894"
+      },
+      "seal": {
+        "version": 1,
+        "run_id": "20261216-185612-firmware-geekbench-1vcpu",
+        "runner_sha256": "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca",
+        "budget": 486284299360,
+        "final_retired": 486284298654,
+        "artifacts": {
+          "com1-lf-trace.txt": "2d0b43d4cc01d83497ef31c3003dd04e62bad719190b08c0505790a7e14fd213",
+          "com1-live.txt": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "stdout.txt": "008084226366c073746c424f7e83767fe4c900430a7342e990a4c22aa55db894",
+          "summary.json": "b1c0bf41bd6cbb15a2b6b062788b16ede12c16ee84ee22894d7fb3fb29fe14a3",
+          "runner-proof.json": "bdc40b3996dfb3a16e94008bbc961782de6ed02f201b8752b46b262a9a2296f5",
+          "section-observation.txt": "f39fddaf78dff2ff1f1afbdb3e46c7443681a70568e7102485793ac7496191b3"
+        },
+        "extra": {
+          "com1.bin": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "console.txt": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "stderr.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "seed.nv": "1697aab36a3843e29e13f5432ed922fa786da1bd43c7297efb7ff8f20ec11281"
+        }
+      },
+      "observation": [
+        "runner=/private/tmp/od-iret-1214/bg49/runner-C sha256_before=030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca pid=96502 uid=501 nice=-5 launch=0.036152125 background_cap=600 section=background",
+        "runner_exit=5 sha256_after=030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca maxrss=4735844352"
+      ],
+      "final_retired": 486284298654,
+      "times_ns": [
+        47261893375,
+        38771726584,
+        7549116500,
+        23367358791,
+        77949225792,
+        194899321042
+      ]
+    },
+    {
+      "label": "C2",
+      "run_id": "20261216-185954-firmware-geekbench-1vcpu",
+      "preflight": [
+        "Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on",
+        "/dev/disk2s5   926Gi   874Gi    15Gi    99%    6.7M  160M    4%   /System/Volumes/Data",
+        "work/debian-bench/firmware.bin: OK",
+        "work/debian-bench/out/rootfs.raw: OK",
+        "work/debian-bench/out/vmlinuz: OK",
+        "work/debian-bench/out/initrd.img: OK",
+        "tools/bench/background_lf_runner.py: OK",
+        "tools/bench/com1_lf_interval.py: OK",
+        "tools/bench/debian_bench.py: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-A: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-B: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-C: OK",
+        "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887  work/debian-bench/firmware.bin",
+        "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d  work/debian-bench/out/rootfs.raw",
+        "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed  work/debian-bench/out/vmlinuz",
+        "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6  work/debian-bench/out/initrd.img",
+        "42d6b0348516074299cdaa236dff760fe2d4041904f6806dd9755791e7132f12  tools/bench/background_lf_runner.py",
+        "a2472ea6ab795d288fa928e5e993ad90f54b1fca8f7ee3b9cc5c4d8d73a11c12  tools/bench/com1_lf_interval.py",
+        "fa2d54b3bba87704daa26fc1ef43a322ba2cd3ee9fe4b9e38d14baa4dfe35b4e  tools/bench/debian_bench.py",
+        "f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8  /private/tmp/od-iret-1214/bg49/runner-A",
+        "a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458  /private/tmp/od-iret-1214/bg49/runner-B",
+        "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca  /private/tmp/od-iret-1214/bg49/runner-C",
+        "Wed Dec 16 18:59:54 UTC 2026",
+        "  325     0  0  85.8 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+        "sudo -n nice -n -5 su senya -c 'env -i PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/Users/senya OD_BACKGROUND_LF_SECTION=background OD_BACKGROUND_LF_CAP=600 OD_SECTION_RUNNER=/private/tmp/od-iret-1214/bg49/runner-C python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 486284299360 --com1-live'"
+      ],
+      "proof": {
+        "run_id": "20261216-185954-firmware-geekbench-1vcpu",
+        "pid": 98198,
+        "runner_path": "/private/tmp/od-iret-1214/bg49/runner-C",
+        "runner_sha256_before": "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca",
+        "runner_sha256_after": "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca",
+        "nice": -5,
+        "trace_sha256": "6252045bbda6980bb8b516286abd88eb7c72d42b2ef8ae83164002b7129f032c",
+        "transcript_sha256": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+        "stdout_sha256": "52022a0423759db6c1e2e76bf05fd7fa2734a4ad78676d2e94d5b6b81899a4d6"
+      },
+      "seal": {
+        "version": 1,
+        "run_id": "20261216-185954-firmware-geekbench-1vcpu",
+        "runner_sha256": "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca",
+        "budget": 486284299360,
+        "final_retired": 486284298654,
+        "artifacts": {
+          "com1-lf-trace.txt": "6252045bbda6980bb8b516286abd88eb7c72d42b2ef8ae83164002b7129f032c",
+          "com1-live.txt": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "stdout.txt": "52022a0423759db6c1e2e76bf05fd7fa2734a4ad78676d2e94d5b6b81899a4d6",
+          "summary.json": "363b215f18e4c104c1ec621514128ca89c8eaa231ef6f6deace2c86c6a76db31",
+          "runner-proof.json": "dbe3cd47cd5afa8f9d380a663d2f5bcfccb79e344905fb022233e0487280c183",
+          "section-observation.txt": "950fb224725cb63095fa12917e74c9b3ee6d235dd2e5253580d20259579db115"
+        },
+        "extra": {
+          "com1.bin": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "console.txt": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "stderr.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "seed.nv": "1697aab36a3843e29e13f5432ed922fa786da1bd43c7297efb7ff8f20ec11281"
+        }
+      },
+      "observation": [
+        "runner=/private/tmp/od-iret-1214/bg49/runner-C sha256_before=030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca pid=98198 uid=501 nice=-5 launch=0.036218958 background_cap=600 section=background",
+        "runner_exit=5 sha256_after=030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca maxrss=4734844928"
+      ],
+      "final_retired": 486284298654,
+      "times_ns": [
+        46985132125,
+        38609032875,
+        7530720000,
+        23351398875,
+        77970643583,
+        194446927458
+      ]
+    },
+    {
+      "label": "B2",
+      "run_id": "20261216-190335-firmware-geekbench-1vcpu",
+      "preflight": [
+        "Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on",
+        "/dev/disk2s5   926Gi   874Gi    15Gi    99%    6.7M  160M    4%   /System/Volumes/Data",
+        "work/debian-bench/firmware.bin: OK",
+        "work/debian-bench/out/rootfs.raw: OK",
+        "work/debian-bench/out/vmlinuz: OK",
+        "work/debian-bench/out/initrd.img: OK",
+        "tools/bench/background_lf_runner.py: OK",
+        "tools/bench/com1_lf_interval.py: OK",
+        "tools/bench/debian_bench.py: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-A: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-B: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-C: OK",
+        "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887  work/debian-bench/firmware.bin",
+        "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d  work/debian-bench/out/rootfs.raw",
+        "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed  work/debian-bench/out/vmlinuz",
+        "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6  work/debian-bench/out/initrd.img",
+        "42d6b0348516074299cdaa236dff760fe2d4041904f6806dd9755791e7132f12  tools/bench/background_lf_runner.py",
+        "a2472ea6ab795d288fa928e5e993ad90f54b1fca8f7ee3b9cc5c4d8d73a11c12  tools/bench/com1_lf_interval.py",
+        "fa2d54b3bba87704daa26fc1ef43a322ba2cd3ee9fe4b9e38d14baa4dfe35b4e  tools/bench/debian_bench.py",
+        "f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8  /private/tmp/od-iret-1214/bg49/runner-A",
+        "a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458  /private/tmp/od-iret-1214/bg49/runner-B",
+        "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca  /private/tmp/od-iret-1214/bg49/runner-C",
+        "Wed Dec 16 19:03:35 UTC 2026",
+        "  325     0  0  84.1 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+        "sudo -n nice -n -5 su senya -c 'env -i PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/Users/senya OD_BACKGROUND_LF_SECTION=background OD_BACKGROUND_LF_CAP=600 OD_SECTION_RUNNER=/private/tmp/od-iret-1214/bg49/runner-B python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 486284299360 --com1-live'"
+      ],
+      "proof": {
+        "run_id": "20261216-190335-firmware-geekbench-1vcpu",
+        "pid": 99863,
+        "runner_path": "/private/tmp/od-iret-1214/bg49/runner-B",
+        "runner_sha256_before": "a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458",
+        "runner_sha256_after": "a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458",
+        "nice": -5,
+        "trace_sha256": "b60509bcfcc396be6d35f7e689fe3d75ab3d637fce0f5acbb0d890938b2fb1bc",
+        "transcript_sha256": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+        "stdout_sha256": "abbf06410da4ba992bf37477e37ab730d95161658b0964927047ace4a5d03011"
+      },
+      "seal": {
+        "version": 1,
+        "run_id": "20261216-190335-firmware-geekbench-1vcpu",
+        "runner_sha256": "a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458",
+        "budget": 486284299360,
+        "final_retired": 486284298654,
+        "artifacts": {
+          "com1-lf-trace.txt": "b60509bcfcc396be6d35f7e689fe3d75ab3d637fce0f5acbb0d890938b2fb1bc",
+          "com1-live.txt": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "stdout.txt": "abbf06410da4ba992bf37477e37ab730d95161658b0964927047ace4a5d03011",
+          "summary.json": "794f7dba793e596bc3b9ee913366a4614223d3eb844b8a253a510a6701ef2195",
+          "runner-proof.json": "a63c9d5e96afe18eececb1cd8d4ac1d7c00ab7c8b8defd0abbee125bd20adb7a",
+          "section-observation.txt": "64061afea4bc78cb2881708cd919bbfa46b7d8bf4fbf4b2fd560bd373329b97b"
+        },
+        "extra": {
+          "com1.bin": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "console.txt": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "stderr.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "seed.nv": "1697aab36a3843e29e13f5432ed922fa786da1bd43c7297efb7ff8f20ec11281"
+        }
+      },
+      "observation": [
+        "runner=/private/tmp/od-iret-1214/bg49/runner-B sha256_before=a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458 pid=99863 uid=501 nice=-5 launch=0.035900583 background_cap=600 section=background",
+        "runner_exit=5 sha256_after=a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458 maxrss=4734124032"
+      ],
+      "final_retired": 486284298654,
+      "times_ns": [
+        47011492958,
+        38490888833,
+        7605757042,
+        23480506875,
+        87071537167,
+        203660182875
+      ]
+    },
+    {
+      "label": "A2",
+      "run_id": "20261216-190726-firmware-geekbench-1vcpu",
+      "preflight": [
+        "Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on",
+        "/dev/disk2s5   926Gi   874Gi    15Gi    99%    6.7M  160M    4%   /System/Volumes/Data",
+        "work/debian-bench/firmware.bin: OK",
+        "work/debian-bench/out/rootfs.raw: OK",
+        "work/debian-bench/out/vmlinuz: OK",
+        "work/debian-bench/out/initrd.img: OK",
+        "tools/bench/background_lf_runner.py: OK",
+        "tools/bench/com1_lf_interval.py: OK",
+        "tools/bench/debian_bench.py: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-A: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-B: OK",
+        "/private/tmp/od-iret-1214/bg49/runner-C: OK",
+        "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887  work/debian-bench/firmware.bin",
+        "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d  work/debian-bench/out/rootfs.raw",
+        "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed  work/debian-bench/out/vmlinuz",
+        "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6  work/debian-bench/out/initrd.img",
+        "42d6b0348516074299cdaa236dff760fe2d4041904f6806dd9755791e7132f12  tools/bench/background_lf_runner.py",
+        "a2472ea6ab795d288fa928e5e993ad90f54b1fca8f7ee3b9cc5c4d8d73a11c12  tools/bench/com1_lf_interval.py",
+        "fa2d54b3bba87704daa26fc1ef43a322ba2cd3ee9fe4b9e38d14baa4dfe35b4e  tools/bench/debian_bench.py",
+        "f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8  /private/tmp/od-iret-1214/bg49/runner-A",
+        "a10bd7980f662b166e68b38ec30f88b9c7f3edb4b7987b65c328a43d0b1bb458  /private/tmp/od-iret-1214/bg49/runner-B",
+        "030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca  /private/tmp/od-iret-1214/bg49/runner-C",
+        "Wed Dec 16 19:07:25 UTC 2026",
+        "  325     0  0  85.8 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+        "sudo -n nice -n -5 su senya -c 'env -i PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/Users/senya OD_BACKGROUND_LF_SECTION=background OD_BACKGROUND_LF_CAP=600 OD_SECTION_RUNNER=/private/tmp/od-iret-1214/bg49/runner-A python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 486284299360 --com1-live'"
+      ],
+      "proof": {
+        "run_id": "20261216-190726-firmware-geekbench-1vcpu",
+        "pid": 1902,
+        "runner_path": "/private/tmp/od-iret-1214/bg49/runner-A",
+        "runner_sha256_before": "f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8",
+        "runner_sha256_after": "f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8",
+        "nice": -5,
+        "trace_sha256": "463429fadfbb03daf73a6d3b89b36fad1a1253b0f5db043a93a11fd213474d92",
+        "transcript_sha256": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+        "stdout_sha256": "fa477c331d3716214a295dcb0e482c6892a80dbd844bb496731aec5b4088e635"
+      },
+      "seal": {
+        "version": 1,
+        "run_id": "20261216-190726-firmware-geekbench-1vcpu",
+        "runner_sha256": "f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8",
+        "budget": 486284299360,
+        "final_retired": 486284298654,
+        "artifacts": {
+          "com1-lf-trace.txt": "463429fadfbb03daf73a6d3b89b36fad1a1253b0f5db043a93a11fd213474d92",
+          "com1-live.txt": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "stdout.txt": "fa477c331d3716214a295dcb0e482c6892a80dbd844bb496731aec5b4088e635",
+          "summary.json": "982e064497c078f5a2b0e8942eea2d540ecda3913fb63819b83c2ddfb73a506a",
+          "runner-proof.json": "c84a8cc9c2fb6649c674f7079c1c5454e83e2d7ed3de254534be345a1e6755c2",
+          "section-observation.txt": "ee31bed09e5747b5a96135e32d68046e585a92a504de43952d0b5e8bb2afe78b"
+        },
+        "extra": {
+          "com1.bin": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "console.txt": "a7dd6fb26199f54579bd8c24ecf04097686217e55c7accdf363b71fcc229dc86",
+          "stderr.txt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "seed.nv": "1697aab36a3843e29e13f5432ed922fa786da1bd43c7297efb7ff8f20ec11281"
+        }
+      },
+      "observation": [
+        "runner=/private/tmp/od-iret-1214/bg49/runner-A sha256_before=f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8 pid=1902 uid=501 nice=-5 launch=0.037207625 background_cap=600 section=background",
+        "runner_exit=5 sha256_after=f9830c39d7333ddfe69c843092303a28ff975c6416a715f2db740bb4aeea6fd8 maxrss=4739842048"
+      ],
+      "final_retired": 486284298654,
+      "times_ns": [
+        46973922958,
+        38729039833,
+        7600099625,
+        23504506417,
+        76816070000,
+        193623638833
+      ]
+    }
+  ],
+  "intervals": [
+    {
+      "name": "File Compression",
+      "ns": [
+        47700778959,
+        47374605958,
+        47261893375,
+        46985132125,
+        47011492958,
+        46973922958
+      ],
+      "median": [
+        47337350958.5,
+        47193049458.0,
+        47123512750.0
+      ],
+      "b_vs_a": -0.3048364506634704,
+      "c_vs_b": -0.14734523155127688,
+      "c_vs_a": -0.45173252024066635,
+      "faster_than_b": false,
+      "within_a": true,
+      "both_slower": false
+    },
+    {
+      "name": "Navigation",
+      "ns": [
+        38742725583,
+        38646476292,
+        38771726584,
+        38609032875,
+        38490888833,
+        38729039833
+      ],
+      "median": [
+        38735882708.0,
+        38568682562.5,
+        38690379729.5
+      ],
+      "b_vs_a": -0.4316415008801866,
+      "c_vs_b": 0.31553363743443974,
+      "c_vs_a": -0.11746983757414675,
+      "faster_than_b": false,
+      "within_a": true,
+      "both_slower": false
+    },
+    {
+      "name": "HTML5 Browser",
+      "ns": [
+        7673700333,
+        7628402458,
+        7549116500,
+        7530720000,
+        7605757042,
+        7600099625
+      ],
+      "median": [
+        7636899979.0,
+        7617079750.0,
+        7539918250.0
+      ],
+      "b_vs_a": -0.2595323895101642,
+      "c_vs_b": -1.0130063296239,
+      "c_vs_a": -1.2699096396008969,
+      "faster_than_b": false,
+      "within_a": true,
+      "both_slower": false
+    },
+    {
+      "name": "PDF Renderer",
+      "ns": [
+        23398462792,
+        23463298458,
+        23367358791,
+        23351398875,
+        23480506875,
+        23504506417
+      ],
+      "median": [
+        23451484604.5,
+        23471902666.5,
+        23359378833.0
+      ],
+      "b_vs_a": 0.08706511482894363,
+      "c_vs_b": -0.47939800662430976,
+      "c_vs_a": -0.392750280220322,
+      "faster_than_b": false,
+      "within_a": true,
+      "both_slower": false
+    },
+    {
+      "name": "Photo Library",
+      "ns": [
+        77087818500,
+        87419580750,
+        77949225792,
+        77970643583,
+        87071537167,
+        76816070000
+      ],
+      "median": [
+        76951944250.0,
+        87245558958.5,
+        77959934687.5
+      ],
+      "b_vs_a": 13.376679184424889,
+      "c_vs_b": -10.643091043083219,
+      "c_vs_a": 1.3098959972021706,
+      "faster_than_b": true,
+      "within_a": true,
+      "both_slower": false
+    },
+    {
+      "name": "File to Clang",
+      "ns": [
+        194603486167,
+        204532363916,
+        194899321042,
+        194446927458,
+        203660182875,
+        193623638833
+      ],
+      "median": [
+        194113562500.0,
+        204096273395.5,
+        194673124250.0
+      ],
+      "b_vs_a": 5.142716854470186,
+      "c_vs_b": -4.617011858535857,
+      "c_vs_a": 0.2882651489125143,
+      "faster_than_b": false,
+      "within_a": true,
+      "both_slower": false
+    }
+  ],
+  "gate": true
+}
