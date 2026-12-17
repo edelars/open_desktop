@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+l=/private/tmp/od-iret-1214
+for arm in a b
+do
+q="$l/bg107$arm-prep"
+sed -e "s/bg67-prep/bg107$arm-prep/" -e 's/^OFFSETS=.*/OFFSETS=()/' -e "s/6Worker25publish_parallel_deadline/6Worker4callKb1_/g" -e "s/TARGET in nearest/nearest == 'Worker::call'/" -e "s/TARGET in owner(chain)/owner(chain) == 'Worker::call'/" -e "s/'deadline'/'call'/g" docs/reports/data/geekbench-bg67-offsets.py.txt > "$q/calls.py"
+python3 -B "$q/calls.py" > "$q/calls.txt"
+done

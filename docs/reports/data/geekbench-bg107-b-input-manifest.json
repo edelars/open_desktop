@@ -1,0 +1,40 @@
+{
+  "runner": "386349933d593eb8255f8d26c27d89a9ab7020a708288d6d05a1b5b6c1dd7c2a",
+  "rootfs_sha256": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d",
+  "rootfs_size": 8589934592,
+  "host": {
+    "work/debian-bench/firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "work/debian-bench/out/vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed"
+  },
+  "points": [
+    "S6700",
+    "P6701",
+    "P6702",
+    "S6703",
+    "S6704",
+    "P6705"
+  ],
+  "files": {
+    "profile.py": "4e2ed0e7f0f5e8a8f3f463fa682698c87f7a5e4d26b83cae8ac367bb63335247",
+    "verify.py": "33a56e1e841b078c326e8a37fddb7b09e71025acc4248105584756debfb1babd",
+    "analyze.py": "5889f411fcd15857e2d71d06718ebeced07e3f2bee8241e67e1457466e808391",
+    "repeat/scale.py": "c9b32178199519f91bf75e18660cc90c426c981c17f8e40897249107a62afc5b",
+    "repeat/longpages/init.c": "dae171a6424327df6dd35568f3d6bb1e87a8e0c206d8f100505db199fa7a2ec5",
+    "repeat/longpages/init": "b97a503bb5c2bde23c0770001b76065136b02867aa089d346699b03f0e76b7e9",
+    "repeat/longpages/initrd.img": "2f7f4376f73d42b97aa732b714ea4be69c41a6562a430abff9450b34c45b80d5",
+    "repeat/longpages/esp.raw": "15d86a5762452ee41ebd5b51a9644f6f57834f0915533596d80af69b6e7472f7",
+    "repeat/longpages/seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+    "repeat/longpages/prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+    "repeat/longonepage/init.c": "9715d1c657256e34c3302d20dc30cd0f906fa0960af9a1d81b775a5f7f8739da",
+    "repeat/longonepage/init": "830fbe128c4b46a5c1634bdb24d7bfa4b8ac2921fa511a77ce4768e0f7c3abeb",
+    "repeat/longonepage/initrd.img": "5a02e43a05ebb3aab1cf2430db5a4fdc5aa6dea794068e0bff5b96940855f19f",
+    "repeat/longonepage/esp.raw": "896b39a03737e6b7d5661e931e77fec6ff56bcbf6d5f4578600d8f43fde43148",
+    "repeat/longonepage/seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+    "repeat/longonepage/prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+  },
+  "parser_sha256": "8d4ed6ecb12a1b8beb2b9d2dd9cc2cfc935289cbff3e8f5b3f130490efd8b5ed",
+  "source_bg64_manifest_sha256": "6489c71b58738ec4c3bf5d52c0b39cf14dd9b089f353f1e743442c30cca1a80f",
+  "passes": 16,
+  "threshold": 8321499136,
+  "budget": 50000000000
+}
