@@ -1,0 +1,87 @@
+diff --git a/crates/od-machine/src/firmware_board/vcpu_quantum.rs b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+index ab42246..867e10d 100644
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -1410,6 +1410,82 @@ mod tests {
+     use crate::{LOCAL_APIC_MMIO_BASE, firmware_board::FIRMWARE_EFER};
+     use od_isa::{CpuActivity, Register};
+
++    #[test]
++    fn thread_uart_pump_samples_rx_and_drains_tx_after_empty_call() {
++        use crate::pit_ioapic_irq_source::PitIoapicIrqSource;
++        use crate::pit_pic_irq_source::PitPicIrqSource;
++        use crate::{
++            AccessWidth, BusDevice, DeviceAccess, IoApic, IoSpace, LocalApic, Pic8259, Pic8259Role,
++            Pit8254Devices, Uart16550PollingTx, VirtualClockHandle,
++        };
++        let mut board = board(1);
++        board.set_execution_mode(crate::ExecutionMode::Parallel);
++        let parts = board.thread_parts().unwrap();
++        let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
++        let pit = Pit8254Devices::new(clock.clone());
++        let lapic = LocalApic::with_cpus(1).unwrap().handle();
++        let io = IoApic::new(lapic.clone());
++        let (_pic_device, pic) = Pic8259::new_with_handle(Pic8259Role::Master);
++        let (mut uart_device, uart) = Uart16550PollingTx::new_with_handle();
++        let pic_source = UartPicIrqSource::new(
++            PitPicIrqSource::new(pit.handle.clone(), pic.clone(), clock.clone()),
++            uart.clone(),
++            pic,
++        );
++        let io_source = UartIoapicIrqSource::new(
++            PitIoapicIrqSource::new(pit.handle.clone(), io.handle(), lapic, clock),
++            uart.clone(),
++            io.handle(),
++        );
++        let com1 = std::sync::Mutex::new(parts.com1);
++        let env = ThreadQuantumEnv {
++            bus: parts.bus,
++            uart: uart.clone(),
++            acpi_pm: None,
++            pit: None,
++            pit_ioapic_source: None,
++            stop_on_pit_write: false,
++            nvme: Vec::new(),
++            xhci: None,
++            nvme_scalar: false,
++            uart_irq_source: Some(&pic_source),
++            uart_ioapic_source: Some(&io_source),
++            rdtsc_clock: None,
++            parallel_time: None,
++            com1: &com1,
++        };
++        let access = |offset| DeviceAccess {
++            space: IoSpace::Pio,
++            offset,
++            width: AccessWidth::Byte,
++        };
++        uart_device.write(access(3), 0x83).unwrap();
++        uart_device.write(access(0), 1).unwrap();
++        uart_device.write(access(1), 0).unwrap();
++        uart_device.write(access(3), 3).unwrap();
++        uart_device.write(access(4), 8).unwrap();
++        uart_device.write(access(1), 1).unwrap();
++        uart.inject_received_byte(b'R').unwrap();
++        assert!(!uart.holding_occupied());
++        env.pump_uart_transmit();
++        assert_eq!(pic_source.uart_edges(), 1);
++        assert_eq!(io_source.uart_edges(), 1);
++        assert_eq!(uart.received_byte(), Some(b'R'));
++        assert!(com1.lock().unwrap().bytes.is_empty());
++        for (byte, expected) in [(b'A', &b"A"[..]), (b'B', &b"AB"[..])] {
++            uart_device.write(access(0), u64::from(byte)).unwrap();
++            assert!(uart.holding_occupied());
++            env.pump_uart_transmit();
++            assert!(!uart.holding_occupied());
++            assert_eq!(com1.lock().unwrap().bytes.as_slice(), expected);
++            assert_eq!(uart.received_byte(), Some(b'R'));
++        }
++        env.pump_uart_transmit();
++        assert_eq!(com1.lock().unwrap().bytes.as_slice(), b"AB");
++        assert_eq!(pic_source.uart_edges(), 1);
++        assert_eq!(io_source.uart_edges(), 1);
++    }
++
+     fn vector_state(board: &LoadedFirmwareBoard, cpu: usize, vector: u8) -> (bool, bool) {
+         board.local_apic_of(cpu).unwrap().vector_state(vector)
+     }

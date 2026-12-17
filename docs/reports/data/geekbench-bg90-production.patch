@@ -1,0 +1,15 @@
+diff --git a/crates/od-machine/src/firmware_board/vcpu_quantum.rs b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+index 46cc176..ab42246 100644
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -767,7 +767,9 @@ impl ThreadQuantumEnv<'_> {
+         if let Some(source) = self.uart_ioapic_source {
+             source.sample();
+         }
+-        super::pump_uart_bytes(&self.uart, |byte| log.push(byte));
++        if self.uart.holding_occupied() {
++            super::pump_uart_bytes(&self.uart, |byte| log.push(byte));
++        }
+         if let Some(source) = self.uart_irq_source {
+             source.sample();
+         }
