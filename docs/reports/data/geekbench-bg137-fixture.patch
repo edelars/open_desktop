@@ -1,0 +1,66 @@
+diff --git a/crates/od-machine/src/turbo/tests.rs b/crates/od-machine/src/turbo/tests.rs
+index c776b51..560d788 100644
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -23359,12 +23359,28 @@ fn bg62_sse2_four_stream_microbench() {
+     let mut final_fp = None;
+     let mut final_defined = None;
+     let mut phases = Vec::new();
+-    for phase in 0..5 {
++    let stubs_end = engine.get().stubs_end;
++    let generated_start = arena.checked_add(stubs_end).unwrap();
++    let mode = if order == super::MemoryOrder::Tso {
++        "tso"
++    } else {
++        "relaxed"
++    };
++    let mut warm_start = None;
++    for phase in 0..97 {
+         machine.state = initial_state.clone();
+         machine.fp = initial_fp.clone();
+         machine.defined = initial_defined;
+         engine.get().stats = super::TurboStats::default();
+         assert_eq!(engine.get().arena_base_for_test(), arena);
++        assert_eq!(engine.get().stubs_end, stubs_end);
++        assert_eq!(
++            engine
++                .get()
++                .arena_base_for_test()
++                .checked_add(engine.get().stubs_end),
++            Some(generated_start)
++        );
+         if phase > 0 {
+             assert_eq!(engine.get().generated_words_for_test(), code_words);
+         }
+@@ -23413,7 +23429,31 @@ fn bg62_sse2_four_stream_microbench() {
+             stats.retired,
+             stats.general_steps,
+         ));
++        if phase == 0 {
++            let hex = code_words
++                .iter()
++                .map(|word| format!("{word:08x}"))
++                .collect::<Vec<_>>()
++                .join(",");
++            eprintln!(
++                "BG137_READY pid={} mode={mode} generated_start=0x{generated_start:x} generated_words={} generated_bytes={} arena_start=0x{arena:x} stubs_bytes={stubs_end} ctx_xmm={} ctx_reg=21 xmm_stride=16 words_hex={hex}",
++                std::process::id(),
++                code_words.len(),
++                code_words.len() * 4,
++                super::CTX_XMM
++            );
++            warm_start = Some(Instant::now());
++            eprintln!("BG137_WARM pid={} mode={mode}", std::process::id());
++        }
+     }
++    let warm_span_ns = warm_start
++        .expect("cold phase completed")
++        .elapsed()
++        .as_nanos();
++    eprintln!(
++        "BG137_DONE pid={} mode={mode} warm_passes=96 warm_span_ns={warm_span_ns}",
++        std::process::id()
++    );
+     let gate = od_jit::arm64::a64::ldr_imm(8, 16, 21, super::CTX_XMM);
+     let gates = code_words
+         .windows(2)

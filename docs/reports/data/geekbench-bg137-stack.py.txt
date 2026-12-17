@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Exclusive sample histogram for one generated ARM64 code range."""
+import re
+
+HEADER = re.compile(r'^\s*(\d+) Thread_(\d+)(?:\s|:|$)')
+NODE = re.compile(r'^((?:[!:|+] |  )*)(\d+) (.+)$')
+ADDRESS = re.compile(r'0x[0-9a-fA-F]+')
+
+
+def histogram(sample_text, generated_start, generated_words, arena_start):
+    if not (isinstance(sample_text, str) and type(generated_start) is int and
+            type(generated_words) is int and type(arena_start) is int and
+            0 <= arena_start <= generated_start and generated_words > 0 and
+            generated_start % 4 == 0 and arena_start % 4 == 0):
+        raise ValueError('invalid range or sample')
+    end = generated_start + 4 * generated_words
+    lines = sample_text.splitlines()
+    try:
+        start = lines.index('Call graph:') + 1
+    except ValueError as exc:
+        raise ValueError('missing call graph') from exc
+    threads = []; index = start; terminated = False
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith('Total number in stack') or line.startswith('Binary Images:'):
+            terminated = True
+            break
+        header = HEADER.match(line)
+        if not header:
+            if line.strip():
+                raise ValueError('unexpected call graph line')
+            index += 1; continue
+        total = int(header.group(1)); nodes = []; stack = []; prefix = None; index += 1
+        while index < len(lines):
+            line = lines[index]
+            if HEADER.match(line) or line.startswith('Total number in stack') or line.startswith('Binary Images:'):
+                break
+            index += 1
+            if not line.strip():
+                continue
+            if prefix is None:
+                if line.startswith('    + '): prefix = '    + '
+                elif line.startswith('      '): prefix = '      '
+                else: raise ValueError('invalid root prefix')
+            if not line.startswith(prefix): raise ValueError('invalid stack prefix')
+            node = NODE.match(line[len(prefix):])
+            if not node: raise ValueError('invalid stack node')
+            indent, count, text = node[1], int(node[2]), node[3]
+            if len(indent) % 2 or count <= 0 or len(indent)//2 > len(stack): raise ValueError('invalid depth or count')
+            depth = len(indent)//2; stack = stack[:depth]
+            item = {'count':count,'child':0,'text':text,'depth':depth}
+            if stack: stack[-1]['child'] += count
+            stack.append(item); nodes.append(item)
+        if total <= 0 or sum(n['count'] for n in nodes if n['depth'] == 0) != total or any(n['child'] > n['count'] for n in nodes):
+            raise ValueError('inconsistent tree weights')
+        bins = {}; stub = other = 0
+        for node in nodes:
+            weight = node['count'] - node['child']
+            if not weight: continue
+            brackets = re.findall(r'\[([^\]]*)\]',node['text'])
+            token = brackets[-1] if brackets else ''
+            addresses = [int(value,16) for value in ADDRESS.findall(token)]
+            generated = [v for v in addresses if generated_start <= v < end]
+            if generated:
+                if not re.fullmatch(r'0x[0-9a-fA-F]+', token.strip()) or generated[0] % 4:
+                    raise ValueError('ambiguous or misaligned generated leaf PC')
+                word = (generated[0] - generated_start)//4
+                bins[word] = bins.get(word,0) + weight
+            elif addresses and all(arena_start <= address < generated_start for address in addresses) and '...' not in token:
+                stub += weight
+            else:
+                other += weight
+        if sum(bins.values()) + stub + other != total:
+            raise ValueError('exclusive weight mismatch')
+        threads.append({'total':total,'words':dict(sorted(bins.items())),'stubs':stub,'other':other})
+    if not terminated:
+        raise ValueError('unterminated call graph')
+    selected = [thread for thread in threads if thread['words']]
+    if len(selected) != 1:
+        raise ValueError('expected exactly one thread with generated-code leaf PCs')
+    return selected[0]
