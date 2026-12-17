@@ -1,0 +1,117 @@
+#!/usr/bin/python3
+"""Bound an unprofiled Single-Core interval with external completed-LF timestamps."""
+import hashlib, json, os, re, subprocess, sys, time
+from pathlib import Path
+
+STEPS = ('File Compression', 'Navigation', 'HTML5 Browser', 'PDF Renderer', 'Photo Library', 'Clang')
+def digest(data): return hashlib.sha256(data).hexdigest()
+def arguments(args, mode):
+    values = {'--image':1,'--disk':2,'--disk-write-cache':1,'--nvram-in':1,'--nvram-out':1,'--com1-out':1,
+              '--com1-live':1,'--budget':1,'--ram-mib':1,'--cpu-loop':1,'--guest':1,'--msr-unknown':1}
+    if mode == 'parallel': values['--vcpus'] = 1
+    flags = {'--nvme-pci'} | ({'--parallel'} if mode == 'parallel' else set())
+    if not args or args[0] != 'boot-firmware': raise ValueError('boot-firmware required')
+    found = {}; i = 1
+    while i < len(args):
+        key = args[i]
+        if key in flags: found.setdefault(key, []).append(True); i += 1
+        elif key in values and i+1 < len(args) and not args[i+1].startswith('--'):
+            found.setdefault(key, []).append(args[i+1]); i += 2
+        else: raise ValueError('unknown or diagnostic argument')
+    if any(len(found.get(k, [])) != n for k,n in values.items()) or any(len(found.get(k, [])) != 1 for k in flags): raise ValueError('missing or duplicate argument')
+    if (found['--cpu-loop'] != ['unified'] or found['--guest'] != ['windows'] or found['--msr-unknown'] != ['gp']
+        or not re.fullmatch(r'[0-9]+', found['--budget'][0]) or int(found['--budget'][0]) <= 0
+        or mode == 'parallel' and found['--vcpus'] != ['4']): raise ValueError('invalid CPU or budget')
+    com = Path(found['--com1-live'][0]); out = com.parent
+    if (com.name != 'com1-live.txt' or Path(found['--com1-out'][0]) != out/'com1.bin'
+        or Path(found['--nvram-out'][0]) != out/'nvram.out' or Path(found['--nvram-in'][0]) != out/'seed.nv'
+        or [Path(x) for x in found['--disk']] != [out/'esp.raw', out/'working.raw']
+        or Path(found['--disk-write-cache'][0]) != out/'working.raw'): raise ValueError('invalid paths')
+    if any(p.exists() or p.is_symlink() for p in (com,out/'com1.bin',out/'nvram.out',out/'smp-order-events.jsonl',out/'smp-order-proof.json')):
+        raise ValueError('output path is not fresh')
+    return com
+
+def stop(child):
+    if child.poll() is None:
+        try: child.terminate()
+        except ProcessLookupError: pass
+    try: return child.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try: child.kill()
+        except ProcessLookupError: pass
+        return child.wait(timeout=2)
+
+def main():
+    mode = os.environ.get('OD_SMP_CONTROL'); endpoint = os.environ.get('OD_SMP_ENDPOINT', 'navigation')
+    if mode not in ('default','tso','parallel') or endpoint not in ('navigation','clang'): sys.exit('invalid control or endpoint')
+    requested_quantum = os.environ.get('OD_SMP_QUANTUM')
+    if requested_quantum is not None and (mode != 'parallel' or requested_quantum not in ('4096', '65536')):
+        sys.exit('invalid parallel quantum')
+    watch_all_hit = os.environ.get('OD_SMP_WATCH_ALL_HIT')
+    if watch_all_hit is not None and (watch_all_hit != '1' or mode != 'parallel' or requested_quantum != '65536'):
+        sys.exit('invalid watch-all-hit control')
+    quantum = int(requested_quantum) if requested_quantum is not None else None
+    quantum_source = ('explicit_override' if requested_quantum is not None else 'native_default') if mode == 'parallel' else None
+    args = sys.argv[1:]
+    try: com = arguments(args, mode)
+    except ValueError as error: sys.exit(str(error))
+    if os.getuid() != 501 or os.geteuid() != 501: sys.exit('UID 501 required')
+    out = com.parent; runner = Path(os.environ['OD_SECTION_RUNNER']); before = digest(runner.read_bytes())
+    env = {k:v for k,v in os.environ.items() if not k.startswith('OD_')}
+    if requested_quantum is not None: env['OD_WINDOWS_2P_QUANTUM'] = requested_quantum
+    if watch_all_hit is not None: env['OD_TURBO_WATCH_TABLES_ALL_HIT'] = '1'
+    actual = args + (['--turbo-order','tso'] if mode == 'tso' else [])
+    log = (out/'smp-order-events.jsonl').open('x', buffering=1)
+    def record(e): log.write(json.dumps(e, sort_keys=True)+'\n'); log.flush(); os.fsync(log.fileno())
+    launch = time.monotonic_ns(); child = None; reason = None; processed = b''; seen = []; marker_at = None; valid = False; priority = None
+    expected = STEPS[:2 if endpoint == 'navigation' else 6]; heading = False
+    try:
+        child = subprocess.Popen([str(runner), *actual], env=env)
+        priority = os.getpriority(os.PRIO_PROCESS, child.pid)
+        record({'event':'launch','pid':child.pid,'uid':501,'nice':priority,'runner_sha256':before,
+                'control':mode,'endpoint':endpoint,'quantum':quantum,'quantum_source':quantum_source,'watch_all_hit':watch_all_hit == '1','launch_mono_ns':launch,'run_id':out.name})
+        if priority != -5: reason = 'incorrect_priority'
+        while reason is None:
+            data = com.read_bytes() if com.exists() else b''; now = time.monotonic_ns()
+            if not data.startswith(processed): reason = 'transcript_changed'; break
+            complete = data[:data.rfind(b'\n')+1]; cursor = len(processed); fresh = []
+            for line in complete[len(processed):].splitlines(keepends=True):
+                cursor += len(line); text = line.rstrip(b'\r\n'); stripped = text.strip()
+                if stripped in (b'Single-Core', b'Multi-Core'):
+                    if stripped != b'Single-Core' or heading or seen: reason='invalid_order'; break
+                    if now-launch >= 300_000_000_000: reason='phase_cap'; break
+                    heading = True; marker_at = now
+                    record({'event':'heading','name':'Single-Core','observed_mono_ns':now,'complete_bytes':cursor,'complete_sha256':digest(complete[:cursor])})
+                match = re.match(rb'^\s*Running ([^\r\n]+)$', text)
+                if match:
+                    name = match.group(1).decode('ascii','replace'); fresh.append(name)
+                    if not heading or len(seen) >= len(expected) or name != expected[len(seen)]: reason='invalid_order'; break
+                    if len(fresh) > 1: reason='missed_boundary'; break
+                    if marker_at is not None and now-marker_at >= 300_000_000_000: reason='phase_cap'; break
+                    seen.append(name); marker_at = now
+                    record({'event':'marker','name':name,'observed_mono_ns':now,'complete_bytes':cursor,'complete_sha256':digest(complete[:cursor])})
+                    if len(seen) == len(expected): reason='endpoint'; break
+            processed = complete[:cursor] if reason else complete
+            if reason is not None: break
+            if child.poll() is not None: reason='runner_exit'; break
+            if now-(marker_at if marker_at is not None else launch) >= 300_000_000_000: reason='phase_cap'; break
+            time.sleep(.02)
+    finally:
+        if child is not None:
+            code = stop(child); final = com.read_bytes() if com.exists() else b''; after = digest(runner.read_bytes())
+            names = [m.group(1).decode('ascii','replace') for line in final.splitlines(keepends=True) if line.endswith(b'\n') if (m:=re.match(rb'^\s*Running ([^\r\n]+)',line))]
+            headings = [line.strip() for line in final.splitlines(keepends=True) if line.endswith(b'\n') and line.strip() in (b'Single-Core', b'Multi-Core')]
+            valid = (reason=='endpoint' and code==-15 and before==after and final.startswith(processed)
+                     and final.endswith(b'\n') and headings==[b'Single-Core'] and names==seen and seen==list(expected))
+            record({'event':'stop','reason':reason or 'exception','runner_exit':code,'runner_sha256_after':after,
+                    'stop_mono_ns':time.monotonic_ns(),'com1_sha256':digest(final),'com1_bytes':len(final),'valid':valid})
+            if valid:
+                with (out/'smp-order-proof.json').open('x') as f:
+                    json.dump({'run_id':out.name,'pid':child.pid,'uid':501,'nice':priority,'control':mode,'endpoint':endpoint,'quantum':quantum,'quantum_source':quantum_source,'watch_all_hit':watch_all_hit == '1',
+                               'runner_sha256':before,'events_sha256':digest((out/'smp-order-events.jsonl').read_bytes()),
+                               'com1_sha256':digest(final)},f,indent=2); f.write('\n')
+        log.close()
+    if not valid: sys.exit('invalid or incomplete control run')
+    sys.exit(128 + -code if code < 0 else code)
+
+if __name__=='__main__': main()
