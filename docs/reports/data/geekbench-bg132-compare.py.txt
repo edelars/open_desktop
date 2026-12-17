@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Compare audited BG131 INT and BG132 FP compact archives and their manifests."""
+import argparse
+import contextlib
+import io
+import json
+import math
+from pathlib import Path
+import re
+import runpy
+import statistics
+
+HERE = Path(__file__).resolve().parent
+LABS = (HERE.parent / 'bg131-lab', HERE)
+HEX = re.compile(r'[0-9a-f]{64}\Z')
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def validate(manifest, rows, lab):
+    analyzer = runpy.run_path(str(lab / 'analyze.py'))
+    schedule = analyzer['schedule']()
+    require(manifest['schedule'] == schedule, f'{lab.name}: manifest schedule')
+    runners = manifest['runners']
+    require(set(runners) == set('ABCD') and all(isinstance(x, str) and HEX.fullmatch(x) for x in runners.values()), f'{lab.name}: runner hashes')
+    require(isinstance(manifest['rootfs_size'], int) and manifest['rootfs_size'] > 0 and HEX.fullmatch(manifest['rootfs_sha256']), f'{lab.name}: rootfs')
+    require(isinstance(manifest['host'], dict) and manifest['host'] and all(isinstance(x, str) and HEX.fullmatch(x) for x in manifest['host'].values()), f'{lab.name}: host hashes')
+    require(isinstance(rows, list) and len(rows) == len(schedule), f'{lab.name}: row count')
+    # The series analyzer checks the exact compact schedule, timing and non-overlap.
+    with contextlib.redirect_stdout(io.StringIO()):
+        analyzer['show'](rows)
+    for row, spec in zip(rows, schedule):
+        require(all(row.get(k) == v for k, v in spec.items()), f'{lab.name}: schedule row')
+        require(row.get('runner_sha256') == runners[spec['arm']], f"{lab.name}: runner for {spec['point']}")
+        guest = 'repeat/longonepage' if spec['mode'] == 'S' else 'repeat/longpages'
+        files = manifest['guests'][guest]
+        require(row.get('guest_source_sha256') == files['init.c'] and row.get('guest_init_sha256') == files['init'], f"{lab.name}: guest for {spec['point']}")
+        require(isinstance(row.get('pid'), int) and row['pid'] > 0, f"{lab.name}: PID for {spec['point']}")
+        require(all(isinstance(row.get(k), str) and HEX.fullmatch(row[k]) for k in ('data_sha256', 'log_sha256', 'com1_sha256', 'series_log_sha256')), f"{lab.name}: archive hashes for {spec['point']}")
+    return rows
+
+
+def comparison(rows, base, candidate, blocks):
+    def pick(block, arm, mode):
+        found = [r for r in rows if r['block'] == block and r['arm'] == arm and r['mode'] == mode]
+        require(len(found) == 1, 'invalid quartet')
+        return found[0]
+    def median(arm, mode):
+        values = [pick(b, arm, mode)['warm_last_ms'] for b in blocks]
+        require(all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in values), 'invalid timing')
+        return statistics.median(values)
+    s0, s1 = median(base, 'S'), median(candidate, 'S')
+    p0, p1 = median(base, 'P'), median(candidate, 'P')
+    differences = [pick(b, candidate, 'P')['warm_last_ms'] - pick(b, base, 'P')['warm_last_ms'] for b in blocks]
+    return {'s': (s1 / s0 - 1) * 100, 'p': (p1 / p0 - 1) * 100,
+            'ratio': (s1 / p1 - s0 / p0) * 100, 'wins': sum(d < 0 for d in differences)}
+
+
+def evaluate(rows, base, candidate):
+    def position(block, arm):
+        return next(r['position'] for r in rows if r['block'] == block and r['arm'] == arm and r['mode'] == 'P')
+    slices = {}
+    for label, blocks in (
+        ('all', list(range(1, 9))),
+        ('base-first', [b for b in range(1, 9) if position(b, base) < position(b, candidate)]),
+        ('base-last', [b for b in range(1, 9) if position(b, base) > position(b, candidate)]),
+        ('repeat1', list(range(1, 5))), ('repeat2', list(range(5, 9))),
+    ):
+        require(bool(blocks), 'empty comparison slice')
+        slices[label] = comparison(rows, base, candidate, blocks)
+    total = slices['all']
+    positive = (all(slices[k]['p'] <= -5 and slices[k]['ratio'] >= 3 and slices[k]['s'] <= 5 for k in ('all', 'base-first', 'base-last'))
+                and total['wins'] >= 6 and all(slices[k]['p'] < 0 and slices[k]['ratio'] > 0 for k in ('repeat1', 'repeat2')))
+    regression = all(slices[k]['p'] <= 5 and slices[k]['s'] <= 5 for k in ('all', 'base-first', 'base-last'))
+    incremental = total['p'] <= -5 and total['wins'] >= 6 and all(slices[k]['p'] < 0 for k in ('repeat1', 'repeat2'))
+    return slices, positive, regression, incremental
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('int_manifest', 'int_snapshots', 'fp_manifest', 'fp_snapshots'):
+        parser.add_argument(name, type=Path)
+    args = parser.parse_args()
+    manifests = [json.loads(args.int_manifest.read_bytes()), json.loads(args.fp_manifest.read_bytes())]
+    snapshots = [json.loads(args.int_snapshots.read_bytes()), json.loads(args.fp_snapshots.read_bytes())]
+    for m, rows, lab in zip(manifests, snapshots, LABS):
+        validate(m, rows, lab)
+    # Each series is internally ordered; also require INT to finish before FP starts.
+    require(snapshots[0][-1]['started_ns'] < snapshots[1][0]['started_ns'] and
+            snapshots[0][-1]['ended_upper_ns'] < snapshots[1][0]['started_ns'],
+            'INT/FP series out of order or overlapping')
+    for key in ('runners', 'host', 'rootfs_size', 'rootfs_sha256'):
+        require(manifests[0][key] == manifests[1][key], f'INT/FP mismatch: {key}')
+    print('INT/FP manifest runners, host, rootfs hash/size and per-row schedule/runner/guest verified')
+    results = {}
+    for name, rows in zip(('INT', 'FP'), snapshots):
+        print(name)
+        for candidate in 'BCD':
+            slices, positive, regression, _ = evaluate(rows, 'A', candidate)
+            results[name, candidate] = (positive, regression)
+            for label in ('base-first', 'base-last', 'all', 'repeat1', 'repeat2'):
+                x = slices[label]
+                print(f" {candidate}-A {label}: ΔS={x['s']:+.3f}% ΔP={x['p']:+.3f}% ΔS/P={x['ratio']:+.3f}pp wins={x['wins']}")
+            print(f' {candidate}: positive={positive} regression_allowance={regression}')
+    passing = {arm: (any(results[name, arm][0] for name in ('INT', 'FP')) and all(results[name, arm][1] for name in ('INT', 'FP'))) for arm in 'BCD'}
+    print('joint eligibility vs A:', passing)
+    for target, other in (('INT', 'FP'), ('FP', 'INT')):
+        qualified = passing['D'] and results[target, 'D'][0]
+        print(f'D target={target}: positive on target={results[target, "D"][0]}')
+        for base in 'BC':
+            if not passing[base]:
+                print(f' {base}: not eligible; incremental gate not required')
+                continue
+            inc_slices, _, _, inc = evaluate(snapshots[0 if target == 'INT' else 1], base, 'D')
+            other_slices, _, other_reg, _ = evaluate(snapshots[0 if other == 'INT' else 1], base, 'D')
+            x = inc_slices['all']
+            print(f" D-{base}: {target} ΔP={x['p']:+.3f}% wins={x['wins']}/8 incremental={inc}; {other} S/P regression allowance={other_reg}")
+            for label in ('base-first', 'base-last', 'all'):
+                y = other_slices[label]
+                print(f"  {other} {label}: ΔS={y['s']:+.3f}% ΔP={y['p']:+.3f}%")
+            qualified = qualified and inc and other_reg
+        print(f' D incremental qualification on {target}: {qualified}')
+    print('File Compression is a separate mandatory gate; this script does not establish transfer approval.')
+
+
+if __name__ == '__main__':
+    main()
