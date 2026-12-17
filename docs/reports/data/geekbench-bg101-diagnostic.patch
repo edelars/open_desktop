@@ -1,0 +1,168 @@
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index 141eba1..883b9ee 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -662,6 +662,18 @@ pub(crate) mod bg71 {
+
+     const PERIOD: u64 = 16_777_216;
+     #[derive(Clone, Copy, Default)]
++    struct PitProbe {
++        calls: u64,
++        control: u64,
++        detail: u64,
++        control_body_ns: u128,
++        detail_body_ns: u128,
++        catch_ns: u128,
++        pair_lock_ns: u128,
++        eligible_ns: u128,
++        gap_ns: u128,
++    }
++    #[derive(Clone, Copy, Default)]
+     struct Counters {
+         cpl3: u64,
+         retired: u64,
+@@ -709,12 +721,14 @@ pub(crate) mod bg71 {
+         run_exit_kick: u64,
+         run_exit_revoke: u64,
+         run_exit_privileged: u64,
++        pit: PitProbe,
+     }
+     #[derive(Default)]
+     struct State {
+         start: Option<Instant>,
+         cpu: usize,
+         counters: Counters,
++        pit_rng: u64,
+         next: u64,
+         samples: Vec<(u128, u64, Counters)>,
+     }
+@@ -732,11 +746,51 @@ pub(crate) mod bg71 {
+             *s.borrow_mut() = State {
+                 start: Some(start),
+                 cpu,
++                pit_rng: (0xa0761d6478bd642fu64 ^ (cpu as u64).wrapping_mul(0xe7037ed1a0b428db))
++                    .max(1),
+                 next: PERIOD,
+                 ..State::default()
+             }
+         });
+     }
++    // 0: no timing, 1: control, 2: detailed. Borrow ends before taking any device lock.
++    pub(crate) fn pit_sample() -> u8 {
++        LOCAL.with(|state| {
++            let mut state = state.borrow_mut();
++            if state.start.is_none() {
++                return 0;
++            }
++            let mut x = state.pit_rng;
++            x ^= x << 13;
++            x ^= x >> 7;
++            x ^= x << 17;
++            state.pit_rng = x;
++            state.counters.pit.calls += 1;
++            if x & 31 != 0 {
++                0
++            } else if x & 32 == 0 {
++                1
++            } else {
++                2
++            }
++        })
++    }
++    pub(crate) fn pit_control(body: u128) {
++        with(|c| {
++            c.pit.control += 1;
++            c.pit.control_body_ns += body;
++        });
++    }
++    pub(crate) fn pit_detail(body: u128, catch: u128, lock: u128, eligible: u128, gap: u128) {
++        with(|c| {
++            c.pit.detail += 1;
++            c.pit.detail_body_ns += body;
++            c.pit.catch_ns += catch;
++            c.pit.pair_lock_ns += lock;
++            c.pit.eligible_ns += eligible;
++            c.pit.gap_ns += gap;
++        });
++    }
+     pub(crate) fn reserve(n: u64) {
+         with(|c| {
+             c.calls += 1;
+@@ -847,6 +901,8 @@ pub(crate) mod bg71 {
+         for (kind,t,threshold,c) in s.samples.iter().map(|(t,threshold,c)| ("sample",*t,*threshold,*c)).chain(std::iter::once(("final",start.elapsed().as_nanos(),0,s.counters))) {
+             let _=writeln!(out, "BG71 cpu={} kind={} mono_ns={} threshold={} cpl3={} retired={} quanta={} calls={} publications={} reserved={} offered={} cuts={} cut_units={} last_reserved={} last_offered={} last_retired={} runs={} run_budget={} runs_cpl3={} run_budget_cpl3={} native_entries={} native_retired={} native_retired_regress={} exit_lookup={} exit_budget_empty={} exit_budget_partial={} short_quantum={} exit_slow={} exit_rdtsc={} exit_rep={} exit_boundary={} exit_kick={} exit_port={} exit_privileged={} exit_other={} polls={} poll_continue={} poll_stop={} poll_end={} poll_irq={} run_exit_budget={} run_exit_slow={} run_exit_rdtsc={} run_exit_rep={} run_exit_device={} run_exit_port_io={} run_exit_port={} run_exit_kick={} run_exit_revoke={} run_exit_privileged={}",
+                 s.cpu,kind,t,threshold,c.cpl3,c.retired,c.quanta,c.calls,c.publications,c.reserved,c.offered,c.cuts,c.cut_units,c.last_reserved,c.last_offered,c.last_retired,c.runs,c.run_budget,c.runs_cpl3,c.run_budget_cpl3,c.native_entries,c.native_retired,c.native_retired_regress,c.exit_lookup,c.exit_budget_empty,c.exit_budget_partial,c.short_quantum,c.exit_slow,c.exit_rdtsc,c.exit_rep,c.exit_boundary,c.exit_kick,c.exit_port,c.exit_privileged,c.exit_other,c.polls,c.poll_continue,c.poll_stop,c.poll_end,c.poll_irq,c.run_exit_budget,c.run_exit_slow,c.run_exit_rdtsc,c.run_exit_rep,c.run_exit_device,c.run_exit_port_io,c.run_exit_port,c.run_exit_kick,c.run_exit_revoke,c.run_exit_privileged);
++            let p=c.pit;
++            let _=writeln!(out,"BG101 cpu={} kind={} mono_ns={} threshold={} cpl3={} pv_calls={} pv_control={} pv_detail={} pv_control_body_ns={} pv_detail_body_ns={} pv_catch_ns={} pv_pair_lock_ns={} pv_eligible_ns={} pv_gap_ns={}",s.cpu,kind,t,threshold,c.cpl3,p.calls,p.control,p.detail,p.control_body_ns,p.detail_body_ns,p.catch_ns,p.pair_lock_ns,p.eligible_ns,p.gap_ns);
+         }
+         out
+     })
+diff --git a/crates/od-machine/src/local_apic.rs b/crates/od-machine/src/local_apic.rs
+index ade3d69..47a6c97 100644
+--- a/crates/od-machine/src/local_apic.rs
++++ b/crates/od-machine/src/local_apic.rs
+@@ -615,6 +615,24 @@ impl LocalApicHandle {
+     pub fn eligible(&self) -> Option<u8> {
+         self.with_state(|s| s.eligible())
+     }
++    /// Diagnostic split of the same eligible query, with no counters under the pair lock.
++    pub(crate) fn eligible_timed(
++        &self,
++    ) -> (
++        Option<u8>,
++        std::time::Instant,
++        std::time::Instant,
++        std::time::Instant,
++    ) {
++        let before = std::time::Instant::now();
++        let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        let acquired = std::time::Instant::now();
++        let value = pair.cpus[self.1].local.eligible();
++        drop(pair);
++        let released = std::time::Instant::now();
++        (value, before, acquired, released)
++    }
++
+     /// Move one eligible IRR bit to ISR. This does not execute a guest handler.
+     pub fn acknowledge(&self) -> Option<u8> {
+         self.with_state(|s| {
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index 290f416..5bca334 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -283,9 +283,34 @@ impl PitIoapicIrqSource {
+
+ impl BoardIrqSource for PitIoapicIrqSource {
+     fn pending_vector(&self) -> Option<u8> {
++        let sample = crate::parallel_run::bg71::pit_sample();
+         let mut inner = self.inner();
++        if sample == 0 {
++            inner.catch_up();
++            return inner.lapic.eligible();
++        }
++        let start = std::time::Instant::now();
+         inner.catch_up();
+-        inner.lapic.eligible()
++        if sample == 1 {
++            let result = inner.lapic.eligible();
++            let end = std::time::Instant::now();
++            drop(inner);
++            crate::parallel_run::bg71::pit_control(end.duration_since(start).as_nanos());
++            result
++        } else {
++            let caught = std::time::Instant::now();
++            let (result, before, acquired, released) = inner.lapic.eligible_timed();
++            let end = std::time::Instant::now();
++            drop(inner);
++            let body = end.duration_since(start).as_nanos();
++            let catch = caught.duration_since(start).as_nanos();
++            let lock = acquired.duration_since(before).as_nanos();
++            let eligible = released.duration_since(acquired).as_nanos();
++            let gap =
++                before.duration_since(caught).as_nanos() + end.duration_since(released).as_nanos();
++            crate::parallel_run::bg71::pit_detail(body, catch, lock, eligible, gap);
++            result
++        }
+     }
+
+     fn acknowledge(&mut self, vector: u8) {
