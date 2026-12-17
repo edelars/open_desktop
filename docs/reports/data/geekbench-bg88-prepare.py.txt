@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import hashlib,json,os,re,shutil,subprocess,sys
+L=Path('/private/tmp/od-iret-1214/bg88-lab'); ROOT=Path('/Users/senya/projects/open_desktop')
+RUNNER=L.parent/'bg63/runner-B'; EXPECT='35c08413423137aecad2257d0501430fccec10e8f13ae03dcdcac292e5d6a774'
+def sha(p):
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for c in iter(lambda:f.read(4*1024*1024),b''):h.update(c)
+ return h.hexdigest()
+def schedule():
+ rows=[]
+ for pair,arm in enumerate('ABBABAAB'):
+  for mode in (('S','T') if pair in (0,2,5,7) else ('T','S')):
+   i=len(rows); rows.append(dict(index=i,pair=pair,block=pair//4+1,arm=arm,mode=mode,point=f'{mode}88{i:02d}'))
+ return rows
+def loop(path):
+ lines=[]
+ for line in path.read_text().splitlines():
+  m=re.match(r'^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s+)+)\s*([a-z][a-z0-9]*)\b',line)
+  if m:lines.append((m.group(3),bytes.fromhex(m.group(2))))
+ names=(['movd','punpcklbw','psraw','pmullw','punpcklwd','psrad','paddd']*4)+['incq','cmpq','jne']
+ hits=[b''.join(x[1] for x in lines[i:i+31]) for i in range(len(lines)-30) if [x[0] for x in lines[i:i+31]]==names]
+ if len(hits)!=1:raise ValueError(f'expected exactly one 31-instruction loop in {path}: {len(hits)}')
+ return hits[0]
+def verify():
+ if Path.cwd().resolve()!=ROOT or (os.getuid(),os.geteuid(),os.getpriority(os.PRIO_PROCESS,0))!=(501,501,-5):raise ValueError('project root, UID/EUID 501, nice -5 required')
+ if any(k.startswith('OD_') for k in os.environ):raise ValueError('ambient OD_ variables forbidden')
+ m=json.loads((L/'manifest.json').read_text())
+ if m['schedule']!=schedule():raise ValueError('schedule mismatch')
+ for path,digest in m['files'].items():
+  if sha(L/path)!=digest:raise ValueError('file mismatch: '+path)
+ for path,digest in m['host'].items():
+  if sha(ROOT/path)!=digest:raise ValueError('host mismatch: '+path)
+ for d in m['guests']:
+  disk=L/d/'working.raw'
+  if disk.stat().st_size!=m['rootfs_size'] or sha(disk)!=m['rootfs_sha256']:raise ValueError('rootfs mismatch: '+d)
+ for row in m['schedule']:
+  if (L/'repeat'/('scale-'+row['point'])).exists():raise ValueError('output exists')
+ print('BG88 sealed inputs and empty outputs verified',flush=True)
+def once(s, old, new):
+ if s.count(old)!=1:raise ValueError('expected exactly one occurrence: '+old)
+ return s.replace(old,new,1)
+def make_source(base,arm,mode):
+ source=once(base,'u64 mask=1UL<<id;','u64 mask=1UL<<(id == 0 ? '+('0' if arm=='A' else '3')+' : id);')
+ n=1 if mode=='S' else 3
+ source=once(source,'#define N 4',f'#define N {n}')
+ src='sh->result[0]==0 && sh->result[1]==0 && sh->result[2]==0 && sh->result[3]==0'
+ source=once(source,src,' && '.join(f'sh->result[{i}]==0' for i in range(n)))
+ assert source.count(f'#define N {n}')==1 and f'id == 0 ? {0 if arm=="A" else 3} : id' in source
+ assert all(f'sh->result[{i}]==0' in source for i in range(n)) and f'sh->result[{n}]==0' not in source
+ return source
+def make_scale(scale):
+ scale=once(scale,"RUNNER = L / 'runner-A'","RUNNER = L / 'runner-B'")
+ scale=once(scale,"'T': (1, 1, False, True),\n         ","")
+ scale=once(scale,"'S': (4, 1, True, False), 'P': (4, 4, True, False)","'S': (4, 1, True, False), 'T': (4, 3, True, False)")
+ scale=once(scale,"def validate(raw, markers, report, cpus, workers, parallel):","def validate(raw, markers, report, cpus, workers, parallel, active):")
+ scale=once(scale,'(i < workers)', '(i in active)')
+ scale=once(scale,"guest = L / ('longpages' if workers == 4 else 'longonepage')", "arm = os.environ['BG88_ARM']; guest = L / (arm + point[0]); active = ([0] if arm == 'A' else [3]) + ([1, 2] if workers == 3 else [])")
+ scale=once(scale,"validate(raw, data['markers'], report, cpus, workers, parallel)","validate(raw, data['markers'], report, cpus, workers, parallel, active)")
+ scale=once(scale,"'cmd': cmd, 'sha256': digest,", "'cmd': cmd, 'arm': arm, 'active_cpus': active, 'sha256': digest,")
+ a=scale.index("    source4 = (L / 'longpages/init.c').read_text()"); b=scale.index('    for point in points:\n        run(point, reference)',a)
+ scale=scale[:a]+"    reference = {'runner': sha(RUNNER), 'firmware': sha(FIRMWARE), 'kernel': sha(ROOT / 'work/debian-bench/out/vmlinuz'), 'rootfs_size': (L / (os.environ['BG88_ARM'] + 'S') / 'working.raw').stat().st_size}\n"+scale[b:]
+ scale=once(scale,"guest = L / ('longpages' if MODES[point[0]][1] == 4 else 'longonepage')", "guest = L / (os.environ['BG88_ARM'] + point[0])")
+ compile(scale,'BG88 generated scale','exec')
+ return scale
+def main():
+ if sys.argv[1:]==['--verify']:verify();return
+ if sys.argv[1:] or Path.cwd().resolve()!=ROOT:raise SystemExit('run from project root: prepare.py [--verify]')
+ if any((L/n).exists() for n in ('repeat','manifest.json','series.sh')):raise SystemExit('outputs already exist')
+ m0=json.loads((L/'bg64-manifest.json').read_text()); disk=ROOT/'work/debian-bench/out/rootfs.raw'
+ if sha(RUNNER)!=EXPECT or sha(disk)!=m0['rootfs_sha256'] or disk.stat().st_size!=m0['rootfs_size']:raise ValueError('runner or rootfs mismatch')
+ for path,digest in m0['host'].items():
+  if sha(ROOT/path)!=digest:raise ValueError('host mismatch: '+path)
+ base=(L/'bg64-init.c').read_text(); template=(L/'guest-prepare.py').read_bytes(); scale=(L/'bg64-scale.py').read_text()
+ original='u64 mask=1UL<<id;'; assert base.count(original)==1
+ guests=[]; loopref=loop(L/'bg64.disasm')
+ (L/'repeat').mkdir(); shutil.copy2(RUNNER,L/'repeat/runner-B')
+ for arm in 'AB':
+  for mode in 'ST':
+   d=L/'repeat'/f'{arm}{mode}';d.mkdir();guests.append(str(d.relative_to(L)))
+   source=make_source(base,arm,mode)
+   (d/'init.c').write_text(source);(d/'prepare.py').write_bytes(template)
+   subprocess.run([sys.executable,str(d/'prepare.py')],cwd=ROOT,check=True)
+   with (d/'init.disasm').open('wb') as out:subprocess.run(['xcrun','llvm-objdump','-d',str(d/'init')],stdout=out,check=True)
+   if loop(d/'init.disasm')!=loopref:raise ValueError('31-instruction loop bytes differ: '+str(d))
+   if sha(d/'working.raw')!=m0['rootfs_sha256']:raise ValueError('prepared rootfs mismatch')
+ # Preserve the BG64 launcher, with checked substitutions.
+ scale=make_scale(scale)
+ (L/'repeat/scale.py').write_text(scale)
+ lines=['#!/bin/sh','set -eu',f'python3 {L}/prepare.py --verify','date -u']
+ for row in schedule():lines.append(f"BG88_ARM={row['arm']} python3 {L}/repeat/scale.py {row['point']}")
+ lines.append('date -u');(L/'series.sh').write_text('\n'.join(lines)+'\n')
+ files=['prepare.py','analyze.py','bg64-init.c','guest-prepare.py','bg64-scale.py','bg64-manifest.json','bg64.disasm','series.sh','repeat/scale.py','repeat/runner-B']
+ for d in guests:files.extend(f'{d}/{name}' for name in ('init.c','prepare.py','init','initrd.img','esp.raw','seed.nv','init.disasm'))
+ m={'schedule':schedule(),'guests':guests,'host':m0['host'],'rootfs_size':m0['rootfs_size'],'rootfs_sha256':m0['rootfs_sha256'],'loop_sha256':hashlib.sha256(loopref).hexdigest(),'files':{p:sha(L/p) for p in files}}
+ (L/'manifest.json').write_text(json.dumps(m,indent=2)+'\n');print('BG88 prepared; verify at UID 501 nice -5')
+if __name__=='__main__':main()

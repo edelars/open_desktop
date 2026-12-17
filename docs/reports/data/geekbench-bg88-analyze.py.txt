@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import json,hashlib,runpy,re,statistics,sys
+L=Path('/private/tmp/od-iret-1214/bg88-lab');ROOT=Path('/Users/senya/projects/open_desktop')
+def sha(p):
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for c in iter(lambda:f.read(4*1024*1024),b''):h.update(c)
+ return h.hexdigest()
+def main():
+ if Path.cwd().resolve()!=ROOT:raise ValueError('run from project root')
+ m=json.loads((L/'manifest.json').read_text()); prep=runpy.run_path(str(L/'prepare.py')); scale=runpy.run_path(str(L/'repeat/scale.py'))
+ if m['schedule']!=prep['schedule']():raise ValueError('schedule mismatch')
+ for p,h in m['files'].items():
+  if sha(L/p)!=h:raise ValueError('file mismatch: '+p)
+ for p,h in m['host'].items():
+  if sha(ROOT/p)!=h:raise ValueError('host mismatch: '+p)
+ rows=[]
+ for r in m['schedule']:
+  point=r['point'];d=L/'repeat'/('scale-'+point); data=json.loads((d/'data.json').read_text());arm=r['arm'];mode=r['mode'];workers=1 if mode=='S' else 3; active=([0] if arm=='A' else [3])+([1,2] if workers==3 else [])
+  if data.get('arm')!=arm or data.get('point')!=point or data.get('active_cpus')!=active or data.get('validation')!='passed' or data.get('returncode')!=0 or 'error' in data:raise ValueError('run mismatch: '+point)
+  assert data['vcpus_requested']==4 and data['workers_expected']==workers and data['parallel'] is True and data['tso_explicit'] is False
+  pid=data['pid_uid_nice'];assert len(pid)==3 and pid[0]>0 and pid[1:]==[501,-5]
+  guest=L/'repeat'/(arm+mode);dig=data['sha256'];paths={'runner':L/'repeat/runner-B','firmware':ROOT/'work/debian-bench/firmware.bin','kernel':ROOT/'work/debian-bench/out/vmlinuz','guest_init':guest/'init','guest_source':guest/'init.c','initrd':guest/'initrd.img','esp':d/'esp.raw','seed':guest/'seed.nv'}
+  for k,p in paths.items():
+   if dig[k]!=sha(p):raise ValueError(f'{point} hash {k}')
+  if dig['runner']!=prep['EXPECT'] or dig['esp']!=sha(guest/'esp.raw') or dig['working_size_before']!=m['rootfs_size'] or dig['working_size_after']!=m['rootfs_size']:raise ValueError('input mismatch: '+point)
+  raw=(d/'com1-live.txt').read_bytes();assert raw==(d/'com1.bin').read_bytes()
+  marks=data['markers'];assert all(marks[i][0]<=marks[i+1][0] for i in range(len(marks)-1))
+  report=scale['parse_report'](d/'log');assert scale['validate'](raw,marks,report,4,workers,True,active)==data['counters']
+  byid={v['vcpu']:v for v in report['vcpus']};retired=[byid[i]['cpl3_retired'] for i in range(4)]
+  warm=next(t for t,line in marks if line=='OD-SMP warm-start'); ds=[]
+  for t,line in marks:
+   match=re.fullmatch(r'OD-SMP worker=(\d+) phase=D status=0',line)
+   if match:
+    worker=int(match[1]);cpu=active[worker];assert t>=warm;ds.append({'id':worker,'cpu':cpu,'time':t,'warm_ms':(t-warm)*1000})
+  assert sorted(x['id'] for x in ds)==list(range(workers))
+  rows.append({**r,'pid':pid[0], 'pid_uid_nice':pid, 'markers':marks, 'user_seconds':data['user_seconds'], 'system_seconds':data['system_seconds'], 'validation':data['validation'], 'counters':data['counters'], 'returncode':data['returncode'], 'sha256':dig,'retired':retired,'D':ds,'warm_last_ms':max(x['warm_ms'] for x in ds),'warm_first_ms':min(x['warm_ms'] for x in ds),'process_cpu_ms':1000*(data['user_seconds']+data['system_seconds']),'data_sha256':sha(d/'data.json'),'log_sha256':sha(d/'log'),'com_sha256':hashlib.sha256(raw).hexdigest()})
+  print(point,arm,mode,'D=',[(x['id'],x['cpu'],round(x['warm_ms'],3)) for x in ds],'cpl3=',retired)
+ for arm in 'AB':
+  for mode in 'ST':
+   vals=[r['warm_last_ms'] for r in rows if r['arm']==arm and r['mode']==mode];print(arm,mode,'warm-last median/min/max',statistics.median(vals),min(vals),max(vals))
+ out=L/'results.json'
+ with out.open('x') as f:json.dump(rows,f,indent=2);f.write('\n')
+ print('wrote',out)
+if __name__=='__main__':main()

@@ -1,0 +1,185 @@
+{
+  "schedule": [
+    {
+      "index": 0,
+      "pair": 0,
+      "block": 1,
+      "arm": "A",
+      "mode": "S",
+      "point": "S8800"
+    },
+    {
+      "index": 1,
+      "pair": 0,
+      "block": 1,
+      "arm": "A",
+      "mode": "T",
+      "point": "T8801"
+    },
+    {
+      "index": 2,
+      "pair": 1,
+      "block": 1,
+      "arm": "B",
+      "mode": "T",
+      "point": "T8802"
+    },
+    {
+      "index": 3,
+      "pair": 1,
+      "block": 1,
+      "arm": "B",
+      "mode": "S",
+      "point": "S8803"
+    },
+    {
+      "index": 4,
+      "pair": 2,
+      "block": 1,
+      "arm": "B",
+      "mode": "S",
+      "point": "S8804"
+    },
+    {
+      "index": 5,
+      "pair": 2,
+      "block": 1,
+      "arm": "B",
+      "mode": "T",
+      "point": "T8805"
+    },
+    {
+      "index": 6,
+      "pair": 3,
+      "block": 1,
+      "arm": "A",
+      "mode": "T",
+      "point": "T8806"
+    },
+    {
+      "index": 7,
+      "pair": 3,
+      "block": 1,
+      "arm": "A",
+      "mode": "S",
+      "point": "S8807"
+    },
+    {
+      "index": 8,
+      "pair": 4,
+      "block": 2,
+      "arm": "B",
+      "mode": "T",
+      "point": "T8808"
+    },
+    {
+      "index": 9,
+      "pair": 4,
+      "block": 2,
+      "arm": "B",
+      "mode": "S",
+      "point": "S8809"
+    },
+    {
+      "index": 10,
+      "pair": 5,
+      "block": 2,
+      "arm": "A",
+      "mode": "S",
+      "point": "S8810"
+    },
+    {
+      "index": 11,
+      "pair": 5,
+      "block": 2,
+      "arm": "A",
+      "mode": "T",
+      "point": "T8811"
+    },
+    {
+      "index": 12,
+      "pair": 6,
+      "block": 2,
+      "arm": "A",
+      "mode": "T",
+      "point": "T8812"
+    },
+    {
+      "index": 13,
+      "pair": 6,
+      "block": 2,
+      "arm": "A",
+      "mode": "S",
+      "point": "S8813"
+    },
+    {
+      "index": 14,
+      "pair": 7,
+      "block": 2,
+      "arm": "B",
+      "mode": "S",
+      "point": "S8814"
+    },
+    {
+      "index": 15,
+      "pair": 7,
+      "block": 2,
+      "arm": "B",
+      "mode": "T",
+      "point": "T8815"
+    }
+  ],
+  "guests": [
+    "repeat/AS",
+    "repeat/AT",
+    "repeat/BS",
+    "repeat/BT"
+  ],
+  "host": {
+    "work/debian-bench/firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "work/debian-bench/out/vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed"
+  },
+  "rootfs_size": 8589934592,
+  "rootfs_sha256": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d",
+  "loop_sha256": "b6385c4a955fe757ad90c6ddbbfad5e07a7c7bc614151ebcb2490fa2181e2155",
+  "files": {
+    "prepare.py": "97dadc7d4e2218167f00efde1045f5289d39d17cf61944ead2702d767e319cab",
+    "analyze.py": "fdfffbec69d874b0b188fb1ce53f49dbc17664acc5273c5d225934295e13a13d",
+    "bg64-init.c": "14921227f061412014c5d119f3eedac398525b7a674bb407bcaa9a06527c1034",
+    "guest-prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+    "bg64-scale.py": "d87ba24cd29b7454593f15315aa476174c30223b1635363e208c3d615a7f2706",
+    "bg64-manifest.json": "a5fbf70fbaac8720e0b516655fcc1c05ed59e2aa42a6daedc53dbec9dfb4f951",
+    "bg64.disasm": "ca2d52dd022805c5744bdfbbb92f8c2dcd6238aeb0e4a051d95010ffb8291fef",
+    "series.sh": "c892fd86ce59ec33841f4e685d80715bb900b081e5a2bc2c3550834c9a23ac00",
+    "repeat/scale.py": "92029a5b5ffbce4cba8d266e4a2529e7c011a459e6632389e3445933bfaddaaf",
+    "repeat/runner-B": "35c08413423137aecad2257d0501430fccec10e8f13ae03dcdcac292e5d6a774",
+    "repeat/AS/init.c": "4e66ec68d8def1a5bdd5174cec7ec73e17b94fb3adb596ca0bf39cb6c26c29e5",
+    "repeat/AS/prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+    "repeat/AS/init": "ada9f97f9e9a92bda9b32111f467163855bfbec4046611f6c3a0e7da645d8e19",
+    "repeat/AS/initrd.img": "4965426429488c956a79d9bcb30edd628a132a5f151b203ddb6e99701cf66863",
+    "repeat/AS/esp.raw": "8454931d38b8d82cd6ea31fcb127de0d7a6bb42f86efb6577f86de6e54d6da4e",
+    "repeat/AS/seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+    "repeat/AS/init.disasm": "96a291806d5dc51f8c1b7de09f65400af0e779ce03975107f16bb1590954a706",
+    "repeat/AT/init.c": "20169fc89316b0fc7ebe2e61e009d2882d3ff90952d2a0b6631579dc3e826b4a",
+    "repeat/AT/prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+    "repeat/AT/init": "c2ff5e1af708b394b27801f85e15a5a22d6a6ad83a712997bd46669d445b0246",
+    "repeat/AT/initrd.img": "ca1a1a24206861cb5934c798762f6e59c14482e76fa028ac6c45d277573cdb4d",
+    "repeat/AT/esp.raw": "c31720d0b8135099a0cda4dc81c758b320913bf9a813bae75549b31eda7a7368",
+    "repeat/AT/seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+    "repeat/AT/init.disasm": "f947183d0aff12354dec21828820d8a2cf9465a10e8779e24f3787ed366805a9",
+    "repeat/BS/init.c": "f196286dda1e02fefa983585a85a7ee2df33dbacfef00deb9cd25a47ae8edfdd",
+    "repeat/BS/prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+    "repeat/BS/init": "48f08ec0ab13ad3c5b1cbd6fee5ea0ce9e7de57b19ff2cf121af08c6fd0dadee",
+    "repeat/BS/initrd.img": "2e29b3b5cb5ab0651549af453f108eb7b7432d7c00db93bb6622b466561fb6c4",
+    "repeat/BS/esp.raw": "7f48d60b536c404333c566f18c0ff2541692036b4e79908a9aaed4aead8f1ca8",
+    "repeat/BS/seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+    "repeat/BS/init.disasm": "5348c1659be766ad46aaf26b03798a105b4fca42aa34990ef883a61a8b60ad62",
+    "repeat/BT/init.c": "30401c649a6315e2978c5b464d0d169da9b8cef986666be1d4d20e1f276884d4",
+    "repeat/BT/prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+    "repeat/BT/init": "badf9ff38ede3eb1c0fdd2b4d5c7f79b83988e46fea399121609fc6d17d080d6",
+    "repeat/BT/initrd.img": "d496aefacd1fa798b8cc103f942dab1a0f3539f8b0a60efdc05cc4e27dbed74d",
+    "repeat/BT/esp.raw": "b24d083884d20cd47af3874d1dd096e3c8d74bfbae5a3ed4c871e37c50056aeb",
+    "repeat/BT/seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+    "repeat/BT/init.disasm": "35413409f5eab9917b11f4f13a10c2d8e86e0830090c0554df6bcc89cb0bf62b"
+  }
+}
