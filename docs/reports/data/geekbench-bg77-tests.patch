@@ -1,0 +1,94 @@
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -2649,4 +2649,91 @@
+         assert_eq!(scheduler.run(&mut host, 100).unwrap(), Finished::AllIdle);
+         assert_eq!(scheduler.idle(), (0, 0));
+     }
++    #[test]
++    fn epoch_timer_write_stops_before_next_instruction_for_bsp_and_ap() {
++        use std::sync::{Arc, Mutex, atomic::AtomicU64};
++        for cpu in 0..2 {
++            for epoch_present in [false, true] {
++                let mut board = board(2);
++                let cr3 = tables(&mut board, TABLES_1, 0x80_0000, 0);
++                let mut program = enable_lapic();
++                program.extend(mov_eax(0x40));
++                program.extend(store_eax(0x320)); // LVT
++                program.extend(mov_eax(0xb));
++                program.extend(store_eax(0x3e0)); // divide
++                program.extend(mov_eax(1000));
++                program.extend(store_eax(0x380)); // initial count
++                program.extend(mov_eax(1000));
++                program.extend(store_eax(0x380)); // repeat same write
++                program.extend(imm(&[0xb9], 7));
++                program.push(0xf4);
++                patch(&mut board, CODE_1, &program);
++                install(
++                    &mut board,
++                    cpu,
++                    long_state(CODE_1, STACK_1, cr3, false),
++                    0xd01,
++                );
++                board.enable_clock_owner().unwrap();
++                board.set_execution_mode(crate::ExecutionMode::Parallel);
++                let mut parts = board.thread_parts().unwrap();
++                let lapic = parts.lapic.for_cpu(cpu).unwrap();
++                let com1 = Mutex::new(parts.com1);
++                let env = ThreadQuantumEnv {
++                    bus: parts.bus,
++                    uart: parts.uart,
++                    acpi_pm: parts.acpi_pm,
++                    pit: parts.pit,
++                    pit_ioapic_source: parts.pit_ioapic_source.clone(),
++                    stop_on_pit_write: parts.pit_ioapic_source.is_some(),
++                    nvme: parts.nvme,
++                    xhci: parts.xhci,
++                    nvme_scalar: false,
++                    uart_irq_source: parts.uart_irq_source,
++                    uart_ioapic_source: parts.uart_ioapic_source,
++                    rdtsc_clock: parts.rdtsc_clock,
++                    parallel_time: None,
++                    com1: &com1,
++                };
++                let epoch = Arc::new(AtomicU64::new(0));
++                let mut consecutive_faults = 0;
++                let mut machine_stop = None;
++                for expected in [5, 2, 2, 2, 2] {
++                    let result = with_set(|set| {
++                        run_shared_set_quantum(
++                            &env,
++                            &mut parts.vcpus[cpu],
++                            cpu,
++                            &lapic,
++                            &mut *parts.irq_source,
++                            None,
++                            100,
++                            &mut || false,
++                            set,
++                            &mut consecutive_faults,
++                            &mut machine_stop,
++                            None,
++                            None,
++                            None,
++                            None,
++                            None,
++                            None,
++                            epoch_present.then_some(&epoch),
++                            false,
++                            None,
++                            |report, vcpu| quantum_result(report.cpu, cpu, vcpu, report.device_ns),
++                        )
++                    })
++                    .map_err(|failure| failure.into_parts().1)
++                    .unwrap();
++                    assert_eq!(result.retired, expected, "cpu={cpu} epoch={epoch_present}");
++                    if expected != 2 || parts.vcpus[cpu].activity() != CpuActivity::Halted {
++                        assert_ne!(parts.vcpus[cpu].state.gpr[Register::Rcx as usize], 7);
++                    }
++                }
++                assert_eq!(parts.vcpus[cpu].activity(), CpuActivity::Halted);
++                assert_eq!(parts.vcpus[cpu].state.gpr[Register::Rcx as usize], 7);
++            }
++        }
++    }
+ }

@@ -1,0 +1,29 @@
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -306,7 +306,7 @@
+     let cache_ap_boundary = cpu != BOOT_VCPU_INDEX && irq_epoch.is_some();
+     let device_accesses = cache_ap_boundary.then(|| bus.machine().device_access_counter());
+     // Retain the last observation in the serialized Windows path even without an epoch.
+-    // Reuse still requires a cacheable source; the timer stop-check remains AP-only.
++    // Reuse still requires a cacheable source.
+     let irq_device_accesses = if (cpu == BOOT_VCPU_INDEX && source.pending_vector_epoch().is_some())
+         || (windows_interleaved
+             && bus.machine().execution_mode() == crate::ExecutionMode::Interleaved)
+@@ -315,6 +315,8 @@
+     } else {
+         device_accesses.clone()
+     };
++    let timer_device_accesses = (cpu == BOOT_VCPU_INDEX && irq_epoch.is_some())
++        .then(|| bus.machine().device_access_counter());
+     // Timer register writes by this vCPU go through the bus; the first stop check
+     // still reads the APIC. Later checks can skip it until a device access occurs.
+     let timer_devices_seen = Cell::new(None);
+@@ -323,7 +325,7 @@
+             || rdtsc_read.get()
+             || uart.holding_occupied()
+             || {
+-                if let Some(counter) = &device_accesses {
++                if let Some(counter) = timer_device_accesses.as_ref().or(device_accesses.as_ref()) {
+                     let current = counter.load(std::sync::atomic::Ordering::Relaxed);
+                     if timer_devices_seen.replace(Some(current)) == Some(current) {
+                         false

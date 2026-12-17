@@ -1,0 +1,105 @@
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -2736,4 +2736,102 @@
+             }
+         }
+     }
++    #[test]
++    fn native_epoch_timer_write_stops_before_next_instruction() {
++        use std::sync::{Arc, Mutex, atomic::AtomicU64};
++        let cpu = 0;
++        let mut board = board(2);
++        let cr3 = tables(&mut board, TABLES_1, 0x80_0000, 0);
++        let mut program = enable_lapic();
++        program.extend(mov_eax(0x40));
++        program.extend(store_eax(0x320)); // LVT
++        let timer_rip = CODE_1 + program.len() as u64;
++        program.extend(mov_eax(0xb));
++        program.extend(store_eax(0x3e0)); // divide
++        program.extend(mov_eax(1000));
++        program.extend(store_eax(0x380)); // initial count
++        program.extend(mov_eax(1000));
++        program.extend(store_eax(0x380)); // repeat same write
++        program.extend(imm(&[0xb9], 7));
++        program.push(0xf4);
++        patch(&mut board, CODE_1, &program);
++        install(
++            &mut board,
++            cpu,
++            long_state(CODE_1, STACK_1, cr3, false),
++            0xd01,
++        );
++        board.enable_clock_owner().unwrap();
++        board.set_execution_mode(crate::ExecutionMode::Parallel);
++        let mut parts = board.thread_parts().unwrap();
++        let lapic = parts.lapic.for_cpu(cpu).unwrap();
++        let com1 = Mutex::new(parts.com1);
++        let env = ThreadQuantumEnv {
++            bus: parts.bus,
++            uart: parts.uart,
++            acpi_pm: parts.acpi_pm,
++            pit: parts.pit,
++            pit_ioapic_source: parts.pit_ioapic_source.clone(),
++            stop_on_pit_write: parts.pit_ioapic_source.is_some(),
++            nvme: parts.nvme,
++            xhci: parts.xhci,
++            nvme_scalar: false,
++            uart_irq_source: parts.uart_irq_source,
++            uart_ioapic_source: parts.uart_ioapic_source,
++            rdtsc_clock: parts.rdtsc_clock,
++            parallel_time: None,
++            com1: &com1,
++        };
++        let epoch = Arc::new(AtomicU64::new(0));
++        let mut consecutive_faults = 0;
++        let mut machine_stop = None;
++        let arena = crate::turbo::test_arena().expect("native test arena");
++        let mut engine =
++            crate::turbo::TurboEngine::new_for_vcpu_order(0, crate::turbo::MemoryOrder::Tso, arena)
++                .unwrap();
++        let before = lapic.timer_register_writes();
++        let result = with_set(|set| {
++            run_shared_set_quantum(
++                &env,
++                &mut parts.vcpus[cpu],
++                cpu,
++                &lapic,
++                &mut *parts.irq_source,
++                None,
++                100,
++                &mut || false,
++                set,
++                &mut consecutive_faults,
++                &mut machine_stop,
++                None,
++                None,
++                None,
++                None,
++                Some(crate::turbo::TurboHook {
++                    engine: &mut engine,
++                    exact_irq_poll: true,
++                    short_quantum: true,
++                    native_stop: None,
++                    kick_peer: None,
++                    tick: None,
++                    fast_quantum: None,
++                }),
++                None,
++                Some(&epoch),
++                false,
++                None,
++                |report, vcpu| quantum_result(report.cpu, cpu, vcpu, report.device_ns),
++            )
++        })
++        .map_err(|failure| failure.into_parts().1)
++        .unwrap();
++        assert_ne!(lapic.timer_register_writes(), before);
++        assert_eq!(parts.vcpus[cpu].state.rip, timer_rip);
++        assert_ne!(parts.vcpus[cpu].state.gpr[Register::Rcx as usize], 7);
++        assert_eq!(result.retired, 5);
++        assert_eq!(engine.stats.retired, 5);
++        assert_eq!(engine.stats.general_steps, 0);
++        assert_eq!(engine.stats.mmio_accesses, 2);
++        assert_eq!(engine.stats.helper_writes, 2);
++    }
+ }
