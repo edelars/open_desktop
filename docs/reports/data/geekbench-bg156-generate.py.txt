@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Replace only the measured arithmetic section of the frozen BG140 guests."""
+from pathlib import Path
+import hashlib
+
+ROOT = Path('/private/tmp/od-iret-1214')
+SOURCES = {
+    'longonepage': '4cff8293041199dddc66e081f9cbc88c3e52b734c3a9f5291213c96714a223b9',
+    'longpages': '14921227f061412014c5d119f3eedac398525b7a674bb407bcaa9a06527c1034',
+}
+FIXTURE_SHA = '0605f8deef713965d3bd11a35d63590c10f566b3e1a94d7f76feeea13a90c5fd'
+OUT = Path(__file__).resolve().parent
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+fixture = (ROOT / 'sse153/fixture.patch').read_bytes()
+assert digest(fixture) == FIXTURE_SHA, 'fixture patch changed'
+text = fixture.decode()
+for token in ('0x0f, 0x59, 0xc4 | (reg << 3)', '0x0f, 0x58, 0x43 | (reg << 3), reg * 16',
+              '0x0f, 0x58, 0xc5 | (reg << 3)', '0x49, 0xff, 0xc1, 0x49, 0x39, 0xf9'):
+    assert token in text, f'fixture instruction changed: {token}'
+expected = [
+    [0x3ee66667,0x3ee667f7,0x3ee66987,0x3ee66b17],
+    [0x3ee6973b,0x3ee698cb,0x3ee69a5b,0x3ee69beb],
+    [0x3ee6c80f,0x3ee6c99f,0x3ee6cb2f,0x3ee6ccbf],
+    [0x3ee6f8e3,0x3ee6fa73,0x3ee6fc03,0x3ee6fd93],
+]
+for row in expected:
+    for value in row:
+        assert f'0x{value:08x}' in text, 'fixture oracle changed'
+
+# Fix registers and emit the same encodings, including the disp8=0 and near JNE.
+loop = []
+for reg in range(4):
+    for inst in ([0x0f,0x59,0xc4|(reg<<3)],
+                 [0x0f,0x58,0x43|(reg<<3),reg*16],
+                 [0x0f,0x58,0xc5|(reg<<3)]):
+        loop.append('                  ".byte ' + ','.join(f'0x{x:02x}' for x in inst) + '\\n\\t"')
+loop += ['                  ".byte 0x49,0xff,0xc1,0x49,0x39,0xf9\\n\\t"',
+         '                  ".byte 0x0f,0x85\\n\\t"',
+         '                  ".long 1b - . - 4\\n\\t"']
+assert sum(3 for _ in range(4)) + 3 == 15
+
+def rows(f):
+    return ',\n'.join('  {'+','.join(f'{f(g,l):#010x}U' for l in range(4))+'}' for g in range(4))
+inputs = rows(lambda g,l: 0x3dcccccd + g*25000 + l*800)
+initial = rows(lambda g,l: 0x3f000001 + g*1024 + l*91)
+golden = ',\n'.join('  {'+','.join(f'{x:#010x}U' for x in row)+'}' for row in expected)
+section = ''' /* Independent packed FP streams; binary32 oracle is shared with SSE153. */
+ const u32 input[4][4] __attribute__((aligned(16)))={\n@INPUT@\n };
+ const u32 initial[4][4] __attribute__((aligned(16)))={\n@INITIAL@\n };
+ const u32 expected_fp[4][4]={\n@EXPECTED@\n };
+ const u32 factors[2][4] __attribute__((aligned(16)))={
+  {0x3f000000U,0x3f000000U,0x3f000000U,0x3f000000U},
+  {0x3e000000U,0x3e000000U,0x3e000000U,0x3e000000U}
+ };
+ u32 totals[4][4] __attribute__((aligned(16)));
+ u32 initial_mxcsr=0x1f80, observed_initial, observed_final, bad_fp=0;
+ for (u64 repeat=0;repeat<4;repeat++) {
+  register u64 count __asm__("r9")=0;
+  register u64 limit __asm__("rdi")=ITERATIONS;
+  __asm__ volatile(
+                  "ldmxcsr %[initial_mxcsr]\\n\\t"
+                  "stmxcsr %[before]\\n\\t"
+                  "movdqa 0(%[initial]), %%xmm0\\n\\t"
+                  "movdqa 16(%[initial]), %%xmm1\\n\\t"
+                  "movdqa 32(%[initial]), %%xmm2\\n\\t"
+                  "movdqa 48(%[initial]), %%xmm3\\n\\t"
+                  "movdqa 0(%[factors]), %%xmm4\\n\\t"
+                  "movdqa 16(%[factors]), %%xmm5\\n\\t"
+                  "1:\\n\\t"
+@LOOP@
+                  "stmxcsr %[after]\\n\\t"
+                  "movdqa %%xmm0, 0(%[totals])\\n\\t"
+                  "movdqa %%xmm1, 16(%[totals])\\n\\t"
+                  "movdqa %%xmm2, 32(%[totals])\\n\\t"
+                  "movdqa %%xmm3, 48(%[totals])\\n\\t"
+                  : [count] "+&r"(count), [before] "=&m"(observed_initial), [after] "=m"(observed_final)
+                  : [initial_mxcsr] "m"(initial_mxcsr), [limit] "r"(limit), "b"(input), [initial] "r"(initial), [factors] "r"(factors), [totals] "r"(totals)
+                  : "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "cc", "memory");
+  bad_fp |= (observed_initial!=0x1f80U) | (observed_final!=0x1fa0U) | (count!=ITERATIONS);
+  for(u32 g=0;g<4;g++) for(u32 lane=0;lane<4;lane++) {
+   bad_fp |= totals[g][lane] != expected_fp[g][lane];
+   bad_fp |= ((const volatile u32 *)input)[4*g+lane] != 0x3dcccccdU+g*25000U+lane*800U;
+   bad_fp |= ((const volatile u32 *)initial)[4*g+lane] != 0x3f000001U+g*1024U+lane*91U;
+   bad_fp |= ((const volatile u32 *)factors)[lane] != 0x3f000000U;
+   bad_fp |= ((const volatile u32 *)factors)[4+lane] != 0x3e000000U;
+  }
+ }
+'''.replace('@INPUT@',inputs).replace('@INITIAL@',initial).replace('@EXPECTED@',golden).replace('@LOOP@','\n'.join(loop))
+
+outputs={}
+for name, sha in SOURCES.items():
+    raw=(ROOT/'bg140-lab'/name/'init.c').read_bytes()
+    assert digest(raw)==sha, f'{name}: source hash mismatch'
+    original=raw.decode()
+    start=original.index(' /* Independent integer streams;')
+    end=original.index(' u64 sum=0;',start)
+    assert original.count(' /* Independent integer streams;')==1 and original.count(' u64 sum=0;')==1
+    outputs[name]=original[:start]+section+original[end:]
+    assert outputs[name].replace(section, original[start:end], 1)==original
+
+# BG140 variants differ only in CPU count and complete success condition.
+a=outputs['longonepage'].replace('#define N 1','#define N 4',1)
+a=a.replace('sh->result[0]==0)', 'sh->result[0]==0 && sh->result[1]==0 && sh->result[2]==0 && sh->result[3]==0)',1)
+assert a==outputs['longpages'], 'unexpected S/P differences'
+for name, content in outputs.items():
+    path=OUT/name/'init.c'
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(content)
+    print(f'{name} {digest(content.encode())} {path}')

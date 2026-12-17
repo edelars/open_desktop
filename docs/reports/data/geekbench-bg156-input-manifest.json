@@ -1,0 +1,293 @@
+{
+  "runners": {
+    "A": "7318bb4bf5b4ab836392e65287eeed6b64f811f0f710eae603e25b153cd10e53",
+    "B": "74cc7677d5a9eb9aaeae3f7bb9e149129ba65bb2e3f12c06d08cf6c375c6c90e"
+  },
+  "rootfs_sha256": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d",
+  "rootfs_size": 8589934592,
+  "host": {
+    "work/debian-bench/firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "work/debian-bench/out/vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed"
+  },
+  "guests": {
+    "repeat/longpages": {
+      "init.c": "21ff13f6911517ea30c4954a9fab317553ca6f2d40900d930cfaf6f2de663e96",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+      "init": "03a7d9ce480fb6d5d30c64a19eeb8e4b973607c5c49d0cd37ba3e0042df09db1",
+      "initrd.img": "e77242c5fa381c5b806d1593220e26c17f9732d8bd6e25c69d1f912ab11c9e64",
+      "esp.raw": "a7c0c8cfbddd4e2e793f12761904dc8d9c33f875b2cd4435988db37ddb52d770",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+    },
+    "repeat/longonepage": {
+      "init.c": "aba8084d81d828c6f1e51bda79e8e9cee5d92b847ee7758f8eb1794c154622d5",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+      "init": "d029daf6a981753a17bdec9456540f52f539fa2fbacb96bdb22a70fb643c8bf9",
+      "initrd.img": "91ec9c7e394b89058bb89828322122182075f14c73e68d0dbae4f88ec4cce1b9",
+      "esp.raw": "266fe6f80efd0bbdd85b25e8b5823081e9d08d9c70cdf88058866a9a6db08ff1",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+    }
+  },
+  "schedule": [
+    {
+      "index": 0,
+      "pair": 0,
+      "block": 1,
+      "arm": "A",
+      "mode": "S",
+      "point": "S15600"
+    },
+    {
+      "index": 1,
+      "pair": 0,
+      "block": 1,
+      "arm": "A",
+      "mode": "P",
+      "point": "P15601"
+    },
+    {
+      "index": 2,
+      "pair": 1,
+      "block": 1,
+      "arm": "B",
+      "mode": "P",
+      "point": "P15602"
+    },
+    {
+      "index": 3,
+      "pair": 1,
+      "block": 1,
+      "arm": "B",
+      "mode": "S",
+      "point": "S15603"
+    },
+    {
+      "index": 4,
+      "pair": 2,
+      "block": 1,
+      "arm": "B",
+      "mode": "S",
+      "point": "S15604"
+    },
+    {
+      "index": 5,
+      "pair": 2,
+      "block": 1,
+      "arm": "B",
+      "mode": "P",
+      "point": "P15605"
+    },
+    {
+      "index": 6,
+      "pair": 3,
+      "block": 1,
+      "arm": "A",
+      "mode": "P",
+      "point": "P15606"
+    },
+    {
+      "index": 7,
+      "pair": 3,
+      "block": 1,
+      "arm": "A",
+      "mode": "S",
+      "point": "S15607"
+    },
+    {
+      "index": 8,
+      "pair": 4,
+      "block": 2,
+      "arm": "B",
+      "mode": "P",
+      "point": "P15608"
+    },
+    {
+      "index": 9,
+      "pair": 4,
+      "block": 2,
+      "arm": "B",
+      "mode": "S",
+      "point": "S15609"
+    },
+    {
+      "index": 10,
+      "pair": 5,
+      "block": 2,
+      "arm": "A",
+      "mode": "S",
+      "point": "S15610"
+    },
+    {
+      "index": 11,
+      "pair": 5,
+      "block": 2,
+      "arm": "A",
+      "mode": "P",
+      "point": "P15611"
+    },
+    {
+      "index": 12,
+      "pair": 6,
+      "block": 2,
+      "arm": "A",
+      "mode": "P",
+      "point": "P15612"
+    },
+    {
+      "index": 13,
+      "pair": 6,
+      "block": 2,
+      "arm": "A",
+      "mode": "S",
+      "point": "S15613"
+    },
+    {
+      "index": 14,
+      "pair": 7,
+      "block": 2,
+      "arm": "B",
+      "mode": "S",
+      "point": "S15614"
+    },
+    {
+      "index": 15,
+      "pair": 7,
+      "block": 2,
+      "arm": "B",
+      "mode": "P",
+      "point": "P15615"
+    },
+    {
+      "index": 16,
+      "pair": 8,
+      "block": 1,
+      "arm": "A",
+      "mode": "S",
+      "point": "S15616"
+    },
+    {
+      "index": 17,
+      "pair": 8,
+      "block": 1,
+      "arm": "A",
+      "mode": "P",
+      "point": "P15617"
+    },
+    {
+      "index": 18,
+      "pair": 9,
+      "block": 1,
+      "arm": "B",
+      "mode": "P",
+      "point": "P15618"
+    },
+    {
+      "index": 19,
+      "pair": 9,
+      "block": 1,
+      "arm": "B",
+      "mode": "S",
+      "point": "S15619"
+    },
+    {
+      "index": 20,
+      "pair": 10,
+      "block": 1,
+      "arm": "B",
+      "mode": "S",
+      "point": "S15620"
+    },
+    {
+      "index": 21,
+      "pair": 10,
+      "block": 1,
+      "arm": "B",
+      "mode": "P",
+      "point": "P15621"
+    },
+    {
+      "index": 22,
+      "pair": 11,
+      "block": 1,
+      "arm": "A",
+      "mode": "P",
+      "point": "P15622"
+    },
+    {
+      "index": 23,
+      "pair": 11,
+      "block": 1,
+      "arm": "A",
+      "mode": "S",
+      "point": "S15623"
+    },
+    {
+      "index": 24,
+      "pair": 12,
+      "block": 2,
+      "arm": "B",
+      "mode": "P",
+      "point": "P15624"
+    },
+    {
+      "index": 25,
+      "pair": 12,
+      "block": 2,
+      "arm": "B",
+      "mode": "S",
+      "point": "S15625"
+    },
+    {
+      "index": 26,
+      "pair": 13,
+      "block": 2,
+      "arm": "A",
+      "mode": "S",
+      "point": "S15626"
+    },
+    {
+      "index": 27,
+      "pair": 13,
+      "block": 2,
+      "arm": "A",
+      "mode": "P",
+      "point": "P15627"
+    },
+    {
+      "index": 28,
+      "pair": 14,
+      "block": 2,
+      "arm": "A",
+      "mode": "P",
+      "point": "P15628"
+    },
+    {
+      "index": 29,
+      "pair": 14,
+      "block": 2,
+      "arm": "A",
+      "mode": "S",
+      "point": "S15629"
+    },
+    {
+      "index": 30,
+      "pair": 15,
+      "block": 2,
+      "arm": "B",
+      "mode": "S",
+      "point": "S15630"
+    },
+    {
+      "index": 31,
+      "pair": 15,
+      "block": 2,
+      "arm": "B",
+      "mode": "P",
+      "point": "P15631"
+    }
+  ],
+  "launchers": {
+    "A": "82f05130b31715afda2e8beb8eb17dc99fee5e4a832e99305cfaa8eac3330b93",
+    "B": "857d874c11a612d079777e82bc2ec834524b112bb380c0f213eb11067aeb05ca"
+  },
+  "bg52_manifest_sha256": "a37c43c3c8d15e3fa9f6a167846b97232913476231f00c8e7306bab819fb7c6d"
+}
