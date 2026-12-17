@@ -1,0 +1,192 @@
+diff --git a/crates/od-machine/src/uart16550.rs b/crates/od-machine/src/uart16550.rs
+index a92fafa..1f09b91 100644
+--- a/crates/od-machine/src/uart16550.rs
++++ b/crates/od-machine/src/uart16550.rs
+@@ -79,7 +79,7 @@
+
+ use crate::HostWake;
+ use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace};
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex};
+
+ const UART_REGISTER_COUNT: u64 = 8;
+@@ -207,6 +207,7 @@ struct UartState {
+ struct UartShared {
+     state: Mutex<UartState>,
+     holding_occupied: AtomicBool,
++    irq_generation: AtomicU64,
+ }
+
+ impl UartShared {
+@@ -214,16 +215,30 @@ impl UartShared {
+         Self {
+             state: Mutex::new(UartState::new()),
+             holding_occupied: AtomicBool::new(false),
++            irq_generation: AtomicU64::new(0),
+         }
+     }
+
+     fn with_state<R>(&self, operation: impl FnOnce(&mut UartState) -> R) -> R {
++        self.with_state_notify(|state| (operation(state), false))
++    }
++
++    fn with_state_notify<R>(&self, operation: impl FnOnce(&mut UartState) -> (R, bool)) -> R {
+         let mut state = self
+             .state
+             .lock()
+             .unwrap_or_else(|poisoned| poisoned.into_inner());
+         let before = state.holding.is_some();
+-        let result = operation(&mut state);
++        let irq_before = state.interrupt_line();
++        let (result, wake) = operation(&mut state);
++        if irq_before != state.interrupt_line() {
++            let generation = self.irq_generation.load(Ordering::Relaxed);
++            self.irq_generation
++                .store(generation.saturating_add(1), Ordering::Release);
++        }
++        if wake {
++            state.notify_host();
++        }
+         let after = state.holding.is_some();
+         if before != after {
+             self.holding_occupied.store(after, Ordering::Release);
+@@ -300,15 +315,21 @@ impl Uart16550PollingTx {
+     /// Supplies one byte to the receive register. A full register is preserved
+     /// and reports `Busy` until the guest reads the current byte.
+     pub fn inject_received_byte(&mut self, value: u8) -> Result<(), DeviceError> {
+-        self.state
+-            .with_state(|state| state.inject_received_byte(value))
++        self.state.with_state_notify(|state| {
++            let result = state.inject_received_byte(value);
++            let wake = result.is_ok();
++            (result, wake)
++        })
+     }
+
+     /// Delivers one byte from the line with overrun and receive-error semantics;
+     /// see [`Uart16550Handle::deliver_received_byte`].
+     pub fn deliver_received_byte(&mut self, value: u8, errors: u8) -> Result<bool, DeviceError> {
+-        self.state
+-            .with_state(|state| state.deliver_received_byte(value, errors))
++        self.state.with_state_notify(|state| {
++            let result = state.deliver_received_byte(value, errors);
++            let wake = result.is_ok();
++            (result, wake)
++        })
+     }
+ }
+
+@@ -360,6 +381,18 @@ impl Uart16550Handle {
+         self.state.with_state(|state| state.interrupt_line())
+     }
+
++    pub(crate) fn irq_generation(&self) -> u64 {
++        self.state.irq_generation.load(Ordering::Acquire)
++    }
++
++    pub(crate) fn irq_snapshot(&self) -> (bool, u64) {
++        let state = self.state.state.lock().unwrap_or_else(|e| e.into_inner());
++        (
++            state.interrupt_line(),
++            self.state.irq_generation.load(Ordering::Relaxed),
++        )
++    }
++
+     /// LSR error bits (OE, PE, FE, BI) pending until an LSR read, without clearing them.
+     pub fn line_errors(&self) -> u8 {
+         self.state.with_state(|state| state.line_errors)
+@@ -390,8 +423,11 @@ impl Uart16550Handle {
+
+     /// Supplies one byte to the receive register shared with the bus device.
+     pub fn inject_received_byte(&self, value: u8) -> Result<(), DeviceError> {
+-        self.state
+-            .with_state(|state| state.inject_received_byte(value))
++        self.state.with_state_notify(|state| {
++            let result = state.inject_received_byte(value);
++            let wake = result.is_ok();
++            (result, wake)
++        })
+     }
+
+     /// Delivers one byte from the line (S4-24f). Unlike
+@@ -404,8 +440,11 @@ impl Uart16550Handle {
+     /// Limitation (not fixed): a real 16550 puts RBR = 0x00 on BREAK, while the
+     /// model stores the supplied `value` as given.
+     pub fn deliver_received_byte(&self, value: u8, errors: u8) -> Result<bool, DeviceError> {
+-        self.state
+-            .with_state(|state| state.deliver_received_byte(value, errors))
++        self.state.with_state_notify(|state| {
++            let result = state.deliver_received_byte(value, errors);
++            let wake = result.is_ok();
++            (result, wake)
++        })
+     }
+ }
+
+@@ -479,7 +518,6 @@ impl UartState {
+             return Err(DeviceError::Busy);
+         }
+         self.received = Some(value);
+-        self.notify_host();
+         Ok(())
+     }
+
+@@ -493,7 +531,6 @@ impl UartState {
+         if overrun {
+             self.line_errors |= LSR_OE;
+         }
+-        self.notify_host();
+         Ok(overrun)
+     }
+
+diff --git a/crates/od-machine/src/uart_ioapic_irq_source.rs b/crates/od-machine/src/uart_ioapic_irq_source.rs
+index 99a4da6..c660a4c 100644
+--- a/crates/od-machine/src/uart_ioapic_irq_source.rs
++++ b/crates/od-machine/src/uart_ioapic_irq_source.rs
+@@ -36,6 +36,7 @@
+ use crate::irq_source::BoardIrqSource;
+ use crate::pit_ioapic_irq_source::PitIoapicIrqSource;
+ use crate::{IoApicHandle, Uart16550Handle};
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard};
+
+ struct Inner {
+@@ -45,6 +46,7 @@ struct Inner {
+     /// The sample state. Its lock is taken before the UART and APIC locks (MACHINE_CONTRACT.md,
+     /// S6-33 lock order) and is held across the sample.
+     line: Mutex<Line>,
++    accepted_generation: AtomicU64,
+     /// The COM2 agent channel UART on INTIN3 (S11-21), with its own sample state.
+     com2: Option<Com2>,
+ }
+@@ -120,6 +122,7 @@ impl UartIoapicIrqSource {
+             uart,
+             io_apic,
+             line: Mutex::new(Line::default()),
++            accepted_generation: AtomicU64::new(u64::MAX),
+             com2,
+         }))
+     }
+@@ -158,9 +161,18 @@ impl UartIoapicIrqSource {
+     /// INTIN4, the COM2 agent channel (when present) to INTIN3.
+     pub(crate) fn sample(&self) {
+         let inner = &*self.0;
+-        Self::sample_line(&mut self.line(), inner.uart.interrupt_line(), |level| {
+-            inner.io_apic.set_intin4(level)
+-        });
++        let accepted = inner.accepted_generation.load(Ordering::Acquire);
++        let current = inner.uart.irq_generation();
++        if accepted == u64::MAX || accepted != current {
++            let mut state = self.line();
++            let (level, generation) = inner.uart.irq_snapshot();
++            Self::sample_line(&mut state, level, |level| inner.io_apic.set_intin4(level));
++            if state.level == level {
++                inner
++                    .accepted_generation
++                    .store(generation, Ordering::Release);
++            }
++        }
+         if let Some(com2) = &inner.com2 {
+             let mut state = com2.line.lock().unwrap_or_else(|e| e.into_inner());
+             Self::sample_line(&mut state, com2.uart.interrupt_line(), |level| {
