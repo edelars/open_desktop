@@ -1,0 +1,24 @@
+#!/bin/sh
+l=/private/tmp/od-iret-1214
+set -e
+for arm in a b
+do
+q="$l/bg109$arm-prep"
+source=docs/reports/data/geekbench-bg67-offsets.py.txt
+worker='(64,92,176,212,244,380)'
+sed -e "s/bg67-prep/bg109$arm-prep/" -e "s/^OFFSETS=.*/OFFSETS=$worker/" "$source" > "$q/verified.py"
+python3 -B "$q/verified.py" > "$q/offsets-verified.txt"
+pit='(72,164,244)'
+vec='(36,72,80)'
+if test "$arm" = b
+then
+pit='(72,200,284)'
+vec='(36,76,84)'
+fi
+sed -e "s/^OFFSETS=.*/OFFSETS=$pit/" -e 's/6Worker25publish_parallel_deadline/14BoardIrqSource16next_deadline_ns/g' -e "s/if TARGET in n\['text'\]/if '18PitIoapicIrqSource' in n['text'] and TARGET in n['text']/g" -e "s/'deadline'/'next'/g" "$q/verified.py" > "$q/pits.py"
+python3 -B "$q/pits.py" > "$q/pits.txt"
+sed -e "s/^OFFSETS=.*/OFFSETS=$vec/" -e 's/6Worker25publish_parallel_deadline/14BoardIrqSource14pending_vector/g' -e "s/if TARGET in n\['text'\]/if '18PitIoapicIrqSource' in n['text'] and TARGET in n['text']/g" -e "s/TARGET in nearest/TARGET in nearest and '18PitIoapicIrqSource' in nearest/g" -e "s/TARGET in owner(chain)/TARGET in owner(chain) and '18PitIoapicIrqSource' in owner(chain)/g" -e "s/'deadline'/'pit-vector'/g" "$q/verified.py" > "$q/pit-vectors.py"
+python3 -B "$q/pit-vectors.py" > "$q/pit-vectors.txt"
+sed -e 's/^OFFSETS=.*/OFFSETS=(36,76)/' -e 's/6Worker25publish_parallel_deadline/14BoardIrqSource14pending_vector/g' -e "s/if TARGET in n\['text'\]/if '17ScopedBoardSource' in n['text'] and TARGET in n['text']/g" -e "s/TARGET in nearest/TARGET in nearest and '17ScopedBoardSource' in nearest/g" -e "s/TARGET in owner(chain)/TARGET in owner(chain) and '17ScopedBoardSource' in owner(chain)/g" -e "s/'deadline'/'irq'/g" "$q/verified.py" > "$q/irq.py"
+python3 -B "$q/irq.py" > "$q/irq.txt"
+done

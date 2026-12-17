@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+L=/private/tmp/od-iret-1214
+for arm in a b
+do
+    Q="$L/bg109$arm-prep"
+    shasum -a 256 -c "$Q/setup.sha256"
+    python3 -B "$Q/verify.py"
+done
+date -u
+for pair in ab:S6700 ba:P6701 ab:P6702 ba:S6703 ab:S6704 ba:P6705
+do
+    point=${pair#*:}
+    order=${pair%:*}
+    for arm in "${order%?}" "${order#?}"
+    do
+        echo "$arm $point"
+        python3 -B "$L/bg109$arm-prep/profile.py" "$point"
+    done
+done
+date -u
