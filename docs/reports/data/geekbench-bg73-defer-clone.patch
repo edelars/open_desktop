@@ -1,0 +1,21 @@
+--- a/crates/od-machine/src/local_apic.rs
++++ b/crates/od-machine/src/local_apic.rs
+@@ -253,8 +253,8 @@
+     let gated = !timer.can_advance_clock;
+     let generation = timer.queue.generation();
+     let lvt = timer.lvt;
+-    let mut queue = timer.queue.clone();
+-    if queue
++    if timer
++        .queue
+         .peek_due(generation, now_ns)
+         .map_err(|_| DeviceError::UnsupportedConfiguration)?
+         .is_none()
+@@ -264,6 +264,7 @@
+     if gated && !dispatch_allowed {
+         return Err(DeviceError::Busy);
+     }
++    let mut queue = timer.queue.clone();
+     if lvt & PERIODIC != 0 {
+         let deadline = pair.cpus[cpu]
+             .timer
