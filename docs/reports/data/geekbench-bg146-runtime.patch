@@ -1,0 +1,164 @@
+diff --git a/crates/od-machine/src/apic_pair.rs b/crates/od-machine/src/apic_pair.rs
+index 3245664..d8f7afb 100644
+--- a/crates/od-machine/src/apic_pair.rs
++++ b/crates/od-machine/src/apic_pair.rs
+@@ -216,6 +216,17 @@ impl TimerDeadlineSink {
+     }
+ }
+
++/// Conservative lower bound shared by the live pair and retained by its owner.
++/// It is a runtime hint, not part of snapshot equality.
++#[derive(Clone, Debug, Default)]
++pub(crate) struct TimerDeadlineBound(pub(crate) std::sync::Arc<std::sync::atomic::AtomicU64>);
++impl PartialEq for TimerDeadlineBound {
++    fn eq(&self, _: &Self) -> bool {
++        true
++    }
++}
++impl Eq for TimerDeadlineBound {}
++
+ /// All APIC state of the board: one [`CpuApic`] per vCPU (index = APIC ID) and the IOAPIC route.
+ #[derive(Debug, Clone, Eq, PartialEq)]
+ pub(crate) struct PairState {
+@@ -232,6 +243,7 @@ pub(crate) struct PairState {
+     /// The wake sink of the vCPU threads (see [`WakeSink`]).
+     pub wake: WakeSink,
+     pub timer_deadline_sink: TimerDeadlineSink,
++    pub timer_deadline_bound: TimerDeadlineBound,
+ }
+
+ impl Default for PairState {
+@@ -396,6 +408,7 @@ impl PairState {
+             extra_nvme_wired: [false; 3],
+             wake: WakeSink::default(),
+             timer_deadline_sink: TimerDeadlineSink::default(),
++            timer_deadline_bound: TimerDeadlineBound::default(),
+         }
+     }
+
+diff --git a/crates/od-machine/src/local_apic.rs b/crates/od-machine/src/local_apic.rs
+index 79286b4..a395c58 100644
+--- a/crates/od-machine/src/local_apic.rs
++++ b/crates/od-machine/src/local_apic.rs
+@@ -302,6 +302,46 @@ fn dispatch_due_locked(
+ }
+
+ impl LocalApicHandle {
++    /// Certify one pair whose every timer observes the owner's clock. The bound is
++    /// conservative for all of its timers, including masked entries and omitted vCPUs.
++    pub(crate) fn shared_timer_bound(
++        apics: &[Self],
++        clock: &crate::VirtualClockHandle,
++    ) -> Option<Arc<std::sync::atomic::AtomicU64>> {
++        let first = apics.first()?;
++        if apics.iter().any(|apic| !Arc::ptr_eq(&first.0, &apic.0)) {
++            return None;
++        }
++        let pair = first.0.lock().unwrap_or_else(|e| e.into_inner());
++        if apics.iter().any(|apic| apic.1 >= pair.cpus.len())
++            || pair
++                .cpus
++                .iter()
++                .any(|cpu| cpu.timer.as_ref().is_none_or(|timer| &timer.clock != clock))
++        {
++            return None;
++        }
++        Some(Arc::clone(&pair.timer_deadline_bound.0))
++    }
++
++    /// Refresh the pair-wide lower bound under the same lock as timer programming.
++    pub(crate) fn refresh_timer_bound(&self) {
++        let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        let bound = pair
++            .cpus
++            .iter()
++            .filter_map(|cpu| {
++                cpu.timer
++                    .as_ref()
++                    .and_then(|timer| timer.queue.next_deadline())
++            })
++            .min()
++            .unwrap_or(u64::MAX);
++        pair.timer_deadline_bound
++            .0
++            .store(bound, std::sync::atomic::Ordering::Release);
++    }
++
+     /// Handle of the LAPIC of vCPU `cpu` of the same board, or `None` when there is no such vCPU.
+     pub fn for_cpu(&self, cpu: usize) -> Option<LocalApicHandle> {
+         let count = self.0.lock().unwrap_or_else(|e| e.into_inner()).cpus.len();
+@@ -405,7 +445,12 @@ impl LocalApicHandle {
+             pair.audio_wired,
+             pair.extra_nvme_wired,
+         );
++        let timer_deadline_bound = pair.timer_deadline_bound.clone();
++        timer_deadline_bound
++            .0
++            .store(0, std::sync::atomic::Ordering::Release);
+         *pair = state.clone();
++        pair.timer_deadline_bound = timer_deadline_bound;
+         pair.wake = wake;
+         pair.timer_deadline_sink = timer_deadline_sink;
+         pair.com2_wired = com2_wired;
+@@ -1028,6 +1073,12 @@ impl BusDevice for LocalApic {
+                 return Err(DeviceError::UnsupportedConfiguration);
+             }
+             if matches!(offset, 0x320 | 0x380 | 0x390 | 0x3e0) {
++                // Invalidate before reading time: an arm may commit after the owner advances.
++                if matches!(offset, 0x380 | 0x3e0) {
++                    pair.timer_deadline_bound
++                        .0
++                        .store(0, std::sync::atomic::Ordering::Release);
++                }
+                 let (mut now_ns, due, clock) = {
+                     let timer = pair.cpus[cpu]
+                         .timer
+diff --git a/crates/od-machine/src/clock_owner.rs b/crates/od-machine/src/clock_owner.rs
+index 1acdaf5..e80b16f 100644
+--- a/crates/od-machine/src/clock_owner.rs
++++ b/crates/od-machine/src/clock_owner.rs
+@@ -288,6 +288,7 @@ impl IdleStep {
+ pub(crate) struct ClockOwner {
+     advancer: VirtualClockAdvancer,
+     apics: Vec<LocalApicHandle>,
++    timer_bound: Option<Arc<AtomicU64>>,
+     parallel_time: Option<Arc<ParallelTimeDomain>>,
+ }
+
+@@ -298,9 +299,12 @@ impl ClockOwner {
+         clock: &VirtualClockHandle,
+         apics: Vec<LocalApicHandle>,
+     ) -> Result<Self, VirtualClockError> {
++        let advancer = clock.claim_advancer()?;
++        let timer_bound = LocalApicHandle::shared_timer_bound(&apics, clock);
+         Ok(Self {
+-            advancer: clock.claim_advancer()?,
++            advancer,
+             apics,
++            timer_bound,
+             parallel_time: None,
+         })
+     }
+@@ -374,6 +378,13 @@ impl ClockOwner {
+         if let Some(domain) = &self.parallel_time {
+             domain.publish_now(clock.now_ns());
+         }
++        if self
++            .timer_bound
++            .as_ref()
++            .is_some_and(|bound| clock.now_ns() < bound.load(Ordering::Acquire))
++        {
++            return Ok(vec![false; self.apics.len()]);
++        }
+         let mut fired = Vec::with_capacity(self.apics.len());
+         for (cpu, apic) in self.apics.iter().enumerate() {
+             let raised = apic
+@@ -392,5 +403,8 @@ impl ClockOwner {
+             }
+             fired.push(raised);
+         }
++        if self.timer_bound.is_some() {
++            self.apics[0].refresh_timer_bound();
++        }
+         Ok(fired)
+     }
