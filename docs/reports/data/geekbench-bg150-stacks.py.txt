@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Reattribute the six accepted BG150 sample windows by exclusive stack weight."""
+from collections import Counter, defaultdict
+import argparse
+from pathlib import Path
+import hashlib
+import json
+import re
+import runpy
+
+
+ROOT = Path('/Users/senya/projects/open_desktop')
+PARSER = ROOT / 'docs/reports/data/geekbench-smp-analyze-vcpu-sample.py.txt'
+PINNED = {'a': ('25d7b0d4aa704cb9f1d018acee0ae9c3710d95e6d1d4bea0efc36fd4367f6535', '8209eb6e978ef790053cef37f4e90fbd5988dd834405947083af23d1d889c001', '9c46b44dec797f3d6b8eb4cd04a7afc3b8a4e86bbccd09138cbfc304b4f92e6f', 'f022698cf6f5f70bda4ca69309c3990dee703f58b857c3a6347084eb9e9843b1'), 'b': ('8ea6bf6fa487e94ea9301eef542f88881985d48b49e6a370866e174471d3a15e', '88bb4be87e7d0e602ab7ee893438346020375e684dea33541521fd091b66840d', 'c6f27af9f3c79bfb256d53f7c33cf5a2a1e9cda1b4537a700bd3ec4e41ced988', '7318bb4bf5b4ab836392e65287eeed6b64f811f0f710eae603e25b153cd10e53')}
+POINTS = ('S6700', 'P6701', 'P6702', 'S6703', 'S6704', 'P6705')
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def classify(chain, original_kind):
+    names = [node['text'] for node in chain]
+    joined = ' '.join(names).lower()
+    acquire = any('11SharedState17acquire_exclusive' in name for name in names)
+    # Rust symbol lengths avoid confusing an unrelated lock with this barrier.
+    barrier = any('11SharedState7barrier' in name for name in names)
+    if acquire:
+        if 'begin_descriptor_scope' in joined and 'deliver_polled_irq' in joined:
+            group = 'exclusive:descriptor:deliver_polled_irq'
+        elif 'begin_descriptor_scope' in joined and 'iret' in joined:
+            group = 'exclusive:descriptor:iret'
+        elif 'begin_descriptor_scope' in joined:
+            group = 'exclusive:descriptor:other'
+        elif 'iret' in joined:
+            group = 'exclusive:iret'
+        elif any(term in joined for term in ('atomic', 'locked', 'rmw')):
+            group = 'exclusive:atomic'
+        else:
+            group = 'exclusive:other'
+    elif barrier:
+        group = 'barrier'
+    elif names[-1].startswith('???') or '(in <unknown binary>)' in names[-1]:
+        group = 'unknown_leaf'
+    else:
+        group = 'other_named'
+    kind = original_kind(chain)
+    wait = kind if kind in ('semaphore_wait', 'mutexwait') else 'other'
+    hits = [name for name in names if '11SharedState17acquire_exclusive' in name]
+    offset = '-'
+    if acquire and wait == 'semaphore_wait':
+        values = set()
+        for name in hits:
+            match = re.search(r'\s\+\s(\d+)\s+\[', name)
+            values.add(match.group(1) if match else 'missing')
+        offset = next(iter(values)) if len(values) == 1 else 'ambiguous'
+    unknown = names[-1].startswith('???') or '(in <unknown binary>)' in names[-1]
+    return '|'.join((group, wait, offset, str(int(unknown)), str(int(acquire and barrier))))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('arm', choices=sorted(PINNED))
+    parser.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args()
+    require(Path.cwd().resolve() == ROOT, 'run from project root')
+    LAB = Path('/private/tmp/od-iret-1214') / ('bg150' + args.arm + '-prep')
+    summary_bytes = (LAB / 'summary.json').read_bytes()
+    manifest_bytes = (LAB / 'input-manifest.json').read_bytes()
+    summary = json.loads(summary_bytes)
+    manifest = json.loads(manifest_bytes)
+    expected, inputs, analyzer, runner = PINNED[args.arm]
+    require(sha(summary_bytes) == expected and sha(manifest_bytes) == inputs, 'summary or manifest differs')
+    require(manifest['points'] == list(POINTS) and manifest['runner'] == runner, 'manifest identity')
+    require(sha(PARSER.read_bytes()) == manifest['parser_sha256'], 'parser SHA')
+    ns = runpy.run_path(str(PARSER)); parse, original_kind = ns['parse'], ns['kind']
+    require(analyzer == sha((LAB / 'analyze.py').read_bytes()) == manifest['files']['analyze.py'], 'analyzer SHA')
+    clean = runpy.run_path(str(LAB / 'analyze.py'))['clean']
+    rows = {r['point']: r for r in summary['points']}
+    require(set(rows) == set(POINTS) and len(summary['points']) == len(POINTS), 'summary grid')
+    aggregates = defaultdict(Counter); category_aggregates = defaultdict(Counter); output = []; unknown_with_acquire = 0; overlaps = 0
+    for point in POINTS:
+        row = rows[point]
+        sample = (LAB / ('profile-' + point) / 'sample.txt').read_bytes()
+        data = (LAB / 'repeat' / ('scale-' + point) / 'data.json').read_bytes()
+        result = json.loads((LAB / ('profile-' + point) / 'result.json').read_text())
+        require(sha(sample) == row['sample_sha256'] == result['sample']['sha256'] and sha(data) == row['data_sha256'], point + ': evidence SHA')
+        require(all(row['checks'].values()) and result['accepted'] and row['pid_uid_nice'] == result['pid_uid_nice'] == json.loads(data)['pid_uid_nice'], point + ': acceptance')
+        text = sample.decode().replace('(in runner-B', '(in od_runner-runner-B')
+        parse.__globals__['kind'] = original_kind
+        raw = parse(text)
+        parse.__globals__['kind'] = lambda chain: classify(chain, original_kind)
+        tagged = parse(text)
+        require([x[0] for x in raw] == [0, 1, 2, 3] == [x[0] for x in tagged], point + ': vCPUs')
+        archived = {t['vcpu']: t for t in row['threads']}; threads = []
+        for (cpu,total,anon,named,cats), (cpu2,total2,anon2,named2,classified) in zip(raw,tagged):
+            expected = archived[cpu]
+            require((cpu,total,anon,named) == (cpu2,total2,anon2,named2), point + ': parser mismatch')
+            require((total,anon) == (expected['total'],expected['unknown_exclusive']), point + ': archived totals')
+            clean_cats = Counter()
+            for (kind,owner),count in cats.items():clean_cats[(kind,clean(owner))] += count
+            archived_cats = Counter({(x['category'],x['owner']):x['hits'] for x in expected['categories']})
+            require(clean_cats == archived_cats and sum(cats.values()) == total, point + ': category weights')
+            groupkey = point[0] + ('_CPU0' if cpu == 0 else '_AP')
+            category_aggregates[groupkey].update(clean_cats)
+            counts = Counter(); offsets = Counter(); acquire_unknown = 0; overlap = 0
+            for (tag,_owner),count in classified.items():
+                group,wait,offset,unknown,both = tag.split('|')
+                counts[group+'|'+wait] += count
+                if group.startswith('exclusive:') and wait == 'semaphore_wait': offsets[offset] += count
+                if group.startswith('exclusive:') and unknown == '1': acquire_unknown += count
+                if both == '1': overlap += count
+            require(sum(counts.values()) == total, point + ': classification total')
+            require(sum(offsets.values()) == sum(v for k,v in counts.items() if k.startswith('exclusive:') and k.endswith('|semaphore_wait')), point + ': offset sum')
+            require(overlap == 0, point + ': acquire/barrier overlap')
+            require(acquire_unknown <= anon, point + ': unknown acquire exceeds unknown leaf total')
+            unknown_with_acquire += acquire_unknown; overlaps += overlap
+            aggregates[groupkey].update(counts)
+            threads.append({'cpu':cpu, 'total':total, 'unknown_exclusive':anon,
+                            'unknown_leaf_with_acquire':acquire_unknown,
+                            'acquire_barrier_overlap':overlap,
+                            'acquire_semaphore_offsets':dict(sorted(offsets.items())),
+                            'groups':dict(sorted(counts.items()))})
+        output.append({'point':point,'sample_sha256':row['sample_sha256'],'data_sha256':row['data_sha256'],'threads':threads})
+    for key,cats in category_aggregates.items():
+        oldkey = key[0] + ('_vcpu0' if key.endswith('CPU0') else '_other')
+        agg = summary['aggregates'][oldkey]
+        expected = Counter({(x['category'],x['owner']):x['hits'] for x in agg['categories']})
+        require(cats == expected and sum(cats.values()) == agg['total'] == sum(aggregates[key].values()), key + ': aggregate mismatch')
+    document = {'summary_sha256':sha(summary_bytes),'parser_sha256':manifest['parser_sha256'],
+                'unknown_leaf_with_acquire':unknown_with_acquire,'acquire_barrier_overlap':overlaps,
+                'points':output,'aggregates':{key:dict(sorted(value.items())) for key,value in sorted(aggregates.items())}}
+    with args.out.open('x') as f:json.dump(document,f,indent=2,sort_keys=True);f.write('\n')
+    print('wrote',args.out)
+    for key,counts in sorted(aggregates.items()):
+        print(key,'total',sum(counts.values()),' '.join(f'{k}={v}' for k,v in sorted(counts.items())))
+
+
+if __name__ == '__main__':main()
