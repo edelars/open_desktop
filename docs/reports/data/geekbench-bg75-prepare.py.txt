@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Prepare BG71 from archived BG64/BG65 inputs; run from project root."""
+from pathlib import Path
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = Path('/Users/senya/projects/open_desktop')
+LAB = Path('/private/tmp/od-iret-1214/bg75-lab')
+RUNNER = LAB.parent / 'bg75-build/runner-B'
+ARMS = {'int': '64', 'fp': '65'}
+GUESTS = ('longpages', 'longonepage')
+FILES = ('init.c', 'prepare.py', 'init', 'initrd.img', 'esp.raw', 'seed.nv')
+ORDER = 'iS iP iP iS fP fS fS fP fS fP fP fS iP iS iS iP'.split()
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def schedule():
+    return [dict(index=i, block=i // 8 + 1, arm={'i': 'int', 'f': 'fp'}[v[0]],
+                 mode=v[1], point=f'{v[1]}71{i:02d}') for i, v in enumerate(ORDER)]
+
+
+def environment():
+    if Path.cwd().resolve() != ROOT:
+        raise ValueError('run from project root')
+    if any(k.startswith('OD_') for k in os.environ):
+        raise ValueError('ambient OD_ variables forbidden')
+
+
+def check_sources():
+    manifests = {}
+    for arm, number in ARMS.items():
+        source = LAB.parent / f'bg{number}-lab'
+        archive = ROOT / f'docs/reports/data/geekbench-bg{number}-input-manifest.json'
+        original = source / 'input-manifest.json'
+        if sha(original) != sha(archive):
+            raise ValueError(f'archived manifest mismatch: {arm}')
+        m = json.loads(archive.read_text())
+        if sha(source / 'repeat/scale-B.py') != m['launchers']['B']:
+            raise ValueError(f'launcher mismatch: {arm}')
+        for guest in GUESTS:
+            for name in FILES:
+                if sha(source / 'repeat' / guest / name) != m['guests']['repeat/' + guest][name]:
+                    raise ValueError(f'source mismatch: {arm}/{guest}/{name}')
+        manifests[arm] = (m, sha(archive))
+    if manifests['int'][0]['host'] != manifests['fp'][0]['host'] or any(
+        manifests['int'][0][k] != manifests['fp'][0][k] for k in ('rootfs_sha256', 'rootfs_size')):
+        raise ValueError('source host/rootfs manifests differ')
+    m = manifests['int'][0]
+    for path, digest in m['host'].items():
+        if sha(ROOT / path) != digest:
+            raise ValueError('host mismatch: ' + path)
+    rootfs = ROOT / 'work/debian-bench/out/rootfs.raw'
+    if rootfs.stat().st_size != m['rootfs_size'] or sha(rootfs) != m['rootfs_sha256']:
+        raise ValueError('pristine rootfs mismatch')
+    return manifests
+
+
+def verify():
+    environment()
+    if (os.getuid(), os.geteuid(), os.getpriority(os.PRIO_PROCESS, 0)) != (501, 501, -5):
+        raise ValueError('UID/EUID 501 and nice -5 required')
+    m = json.loads((LAB / 'input-manifest.json').read_text())
+    if m['schedule'] != schedule():
+        raise ValueError('schedule mismatch')
+    for line in (LAB / 'setup.sha256').read_text().splitlines():
+        digest, name = line.split('  ', 1)
+        if sha(LAB / name) != digest:
+            raise ValueError('setup mismatch: ' + name)
+    for path, digest in m['host'].items():
+        if sha(ROOT / path) != digest:
+            raise ValueError('host mismatch: ' + path)
+    for arm in ARMS:
+        if sha(LAB / arm / 'runner-B') != m['runner_sha256']:
+            raise ValueError('runner mismatch: ' + arm)
+        for guest in GUESTS:
+            for name, digest in m['guests'][arm][guest].items():
+                if sha(LAB / arm / guest / name) != digest:
+                    raise ValueError(f'guest mismatch: {arm}/{guest}/{name}')
+            disk = LAB / arm / guest / 'working.raw'
+            if disk.stat().st_size != m['rootfs_size'] or sha(disk) != m['rootfs_sha256']:
+                raise ValueError(f'working disk mismatch: {arm}/{guest}')
+        if list((LAB / arm).glob('scale-[SPDT][0-9]*')):
+            raise ValueError('old output exists: ' + arm)
+    print('BG71 inputs and empty outputs verified', flush=True)
+
+
+def main():
+    if sys.argv[1:] == ['--verify']:
+        verify()
+        return
+    if len(sys.argv) != 2 or not re.fullmatch(r'[0-9a-f]{64}', sys.argv[1]):
+        raise SystemExit('usage: prepare.py RUNNER_SHA256 | --verify')
+    environment()
+    if any((LAB / name).exists() for name in ('int', 'fp', 'series.sh', 'input-manifest.json', 'setup.sha256')):
+        raise ValueError('output already exists')
+    runner_hash = sys.argv[1]
+    if sha(RUNNER) != runner_hash:
+        raise ValueError('runner SHA mismatch')
+    manifests = check_sources()
+    rootfs = ROOT / 'work/debian-bench/out/rootfs.raw'
+    guests = {}
+    for arm, number in ARMS.items():
+        source = LAB.parent / f'bg{number}-lab/repeat'
+        target = LAB / arm
+        target.mkdir()
+        shutil.copy2(RUNNER, target / 'runner-B')
+        shutil.copy2(source / 'scale-B.py', target / 'scale-B.py')
+        guests[arm] = {}
+        for guest in GUESTS:
+            dest = target / guest
+            dest.mkdir()
+            for name in FILES:
+                shutil.copy2(source / guest / name, dest / name)
+            subprocess.run(['/bin/cp', '-c', str(rootfs), str(dest / 'working.raw')], check=True)
+            guests[arm][guest] = {name: sha(dest / name) for name in FILES}
+            if guests[arm][guest] != manifests[arm][0]['guests']['repeat/' + guest]:
+                raise ValueError('copied guest mismatch')
+            if sha(dest / 'working.raw') != manifests[arm][0]['rootfs_sha256']:
+                raise ValueError('cloned rootfs mismatch')
+        if sha(target / 'runner-B') != runner_hash or sha(target / 'scale-B.py') != manifests[arm][0]['launchers']['B']:
+            raise ValueError('copied runner or launcher mismatch')
+    base = manifests['int'][0]
+    m = {'runner_sha256': runner_hash, 'source_manifest_sha256': {a: v[1] for a, v in manifests.items()},
+         'rootfs_sha256': base['rootfs_sha256'], 'rootfs_size': base['rootfs_size'],
+         'host': base['host'], 'guests': guests,
+         'launchers': {a: sha(LAB / a / 'scale-B.py') for a in ARMS}, 'schedule': schedule()}
+    (LAB / 'input-manifest.json').write_text(json.dumps(m, indent=2) + '\n')
+    lines = ['#!/bin/sh', 'set -eu', f'python3 {LAB}/prepare.py --verify', 'date -u']
+    lines += [f"python3 {LAB}/{r['arm']}/scale-B.py {r['point']}" for r in schedule()]
+    lines += ['date -u']
+    (LAB / 'series.sh').write_text('\n'.join(lines) + '\n')
+    names = ['prepare.py', 'input-manifest.json', 'series.sh'] + [f'{a}/scale-B.py' for a in ARMS]
+    with (LAB / 'setup.sha256').open('x') as f:
+        for name in names:
+            f.write(sha(LAB / name) + '  ' + name + '\n')
+    print('BG71 prepared; run series.sh from project root with UID 501 nice -5', flush=True)
+
+
+if __name__ == '__main__':
+    main()

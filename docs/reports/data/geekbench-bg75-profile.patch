@@ -1,0 +1,163 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -881,6 +881,16 @@
+         retired: u64,
+         zero: u64,
+     }
++    #[derive(Clone, Copy, Default)]
++    struct Probe {
++        poll_total: u64,
++        poll_sampled: u64,
++        poll_wall_ns: u128,
++        callback_wall_ns: u128,
++        native_total: u64,
++        native_sampled: u64,
++        native_wall_ns: u128,
++    }
+     #[derive(Clone, Default)]
+     struct Counts {
+         call: Timing,
+@@ -896,12 +906,14 @@
+         rip: BTreeMap<u64, Rip>,
+         rip_overflow_runs: u64,
+         rip_overflow_retired: u64,
++        probes: [Probe; 2],
+     }
+     #[derive(Default)]
+     struct State {
+         active: bool,
+         cpu: usize,
+         next: usize,
++        rng: u64,
+         counts: Counts,
+         snapshots: Vec<(u64, u64, Counts)>,
+     }
+@@ -923,6 +935,7 @@
+             *s.borrow_mut() = State {
+                 active: true,
+                 cpu,
++                rng: 0x9e3779b97f4a7c15u64 ^ (cpu as u64).wrapping_mul(0xd1b54a32d192ed03),
+                 ..State::default()
+             }
+         });
+@@ -1018,6 +1031,48 @@
+             }
+         });
+     }
++    /// Per-thread xorshift sampling; totals include every site, timers only selected sites.
++    pub(crate) fn sample(supervisor: bool, poll: bool) -> bool {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if !s.active {
++                return false;
++            }
++            let mut x = s.rng;
++            x ^= x << 13;
++            x ^= x >> 7;
++            x ^= x << 17;
++            s.rng = x;
++            let chosen = x & 31 == 0;
++            let p = &mut s.counts.probes[usize::from(!supervisor)];
++            if poll {
++                p.poll_total += 1;
++                p.poll_sampled += u64::from(chosen);
++            } else {
++                p.native_total += 1;
++                p.native_sampled += u64::from(chosen);
++            }
++            chosen
++        })
++    }
++    pub(crate) fn poll_time(supervisor: bool, outer: u128, callback: u128) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if s.active {
++                let p = &mut s.counts.probes[usize::from(!supervisor)];
++                p.poll_wall_ns += outer;
++                p.callback_wall_ns += callback;
++            }
++        });
++    }
++    pub(crate) fn native_time(supervisor: bool, elapsed: u128) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if s.active {
++                s.counts.probes[usize::from(!supervisor)].native_wall_ns += elapsed;
++            }
++        });
++    }
+     pub(crate) fn events(irq: u64, exceptions: u64, pf: u64, gp: u64) {
+         LOCAL.with(|s| {
+             let mut s = s.borrow_mut();
+@@ -1051,6 +1106,8 @@
+             let _=write!(out,"BG74 cpu={} threshold={} cpl3={} call_n={} call_wall_ns={} call_cpu_ns={} dispatch_n={} dispatch_wall_ns={} dispatch_cpu_ns={} publish_n={} publish_wall_ns={} publish_cpu_ns={} sup_runs={} sup_retired={} sup_zero={} sup_wall_ns={} sup_cpu_ns={} other_runs={} other_retired={} other_zero={} other_wall_ns={} other_cpu_ns={} irq={} exceptions={} pf={} gp={} clock_errors={} rip_overflow_runs={} rip_overflow_retired={}",s.cpu,threshold,cpl3,c.call.n,c.call.wall_ns,c.call.cpu_ns,c.dispatch.n,c.dispatch.wall_ns,c.dispatch.cpu_ns,c.publish.n,c.publish.wall_ns,c.publish.cpu_ns,a.runs,a.retired,a.zero,a.timing.wall_ns,a.timing.cpu_ns,b.runs,b.retired,b.zero,b.timing.wall_ns,b.timing.cpu_ns,c.irq,c.exceptions,c.pf,c.gp,c.clock_errors,c.rip_overflow_runs,c.rip_overflow_retired);
+             for (i,name) in ["budget","slow","rdtsc","rep","device","port_io","port","kick","revoke","privileged"].iter().enumerate() { let _=write!(out," sup_exit_{}={} other_exit_{}={}",name,a.exits[i],name,b.exits[i]); }
+             out.push('\n');
++            let x=c.probes[0];let y=c.probes[1];
++            let _=writeln!(out,"BG75 cpu={} threshold={} cpl3={} sup_poll_total={} sup_poll_sampled={} sup_poll_wall_ns={} sup_callback_wall_ns={} sup_native_total={} sup_native_sampled={} sup_native_wall_ns={} other_poll_total={} other_poll_sampled={} other_poll_wall_ns={} other_callback_wall_ns={} other_native_total={} other_native_sampled={} other_native_wall_ns={}",s.cpu,threshold,cpl3,x.poll_total,x.poll_sampled,x.poll_wall_ns,x.callback_wall_ns,x.native_total,x.native_sampled,x.native_wall_ns,y.poll_total,y.poll_sampled,y.poll_wall_ns,y.callback_wall_ns,y.native_total,y.native_sampled,y.native_wall_ns);
+             for (rip,v) in &c.rip {let _=writeln!(out,"BG74_RIP cpu={} threshold={} rip={:#x} runs={} retired={} zero={}",s.cpu,threshold,rip,v.runs,v.retired,v.zero);}
+         } out
+     })
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -3782,11 +3782,24 @@
+                     let used = (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
+                     let retired = self.ctx.run_retired + used;
+                     if retired < exact_poll_budget {
++                        let bg75_sample = crate::parallel_run::bg74::sample(bg74_supervisor, true);
++                        let bg75_start = bg75_sample.then(std::time::Instant::now);
+                         drop(code_watch_epoch.take());
++                        let bg75_callback_start = bg75_sample.then(std::time::Instant::now);
+                         let observed = callback(state);
++                        let bg75_callback_end = bg75_sample.then(std::time::Instant::now);
+                         crate::parallel_run::bg71::poll(observed);
+                         code_watch_epoch =
+                             Some(env.ram.begin_code_watch_quantum(self.engine_index));
++                        if let (Some(start), Some(callback_start), Some(callback_end)) =
++                            (bg75_start, bg75_callback_start, bg75_callback_end)
++                        {
++                            crate::parallel_run::bg74::poll_time(
++                                bg74_supervisor,
++                                start.elapsed().as_nanos(),
++                                callback_end.duration_since(callback_start).as_nanos(),
++                            );
++                        }
+                         boundary_result = Some(observed);
+                         exit = TurboExit::Budget;
+                         match observed {
+@@ -3859,10 +3872,15 @@
+             // through the TLB, and returns through `exit_common`.
+             let retired_before_entry =
+                 self.ctx.run_retired + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
++            let bg75_start = crate::parallel_run::bg74::sample(bg74_supervisor, false)
++                .then(std::time::Instant::now);
+             let reason = unsafe {
+                 let f: Entry = std::mem::transmute(self.entry);
+                 f(state, &mut *self.ctx, code)
+             };
++            if let Some(start) = bg75_start {
++                crate::parallel_run::bg74::native_time(bg74_supervisor, start.elapsed().as_nanos());
++            }
+             let retired_after_entry =
+                 self.ctx.run_retired + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
+             crate::parallel_run::bg71::entry(
+@@ -3966,10 +3984,19 @@
+                             // SAFETY: as above.
+                             let retired_before_entry = self.ctx.run_retired
+                                 + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
++                            let bg75_start =
++                                crate::parallel_run::bg74::sample(bg74_supervisor, false)
++                                    .then(std::time::Instant::now);
+                             let reason = unsafe {
+                                 let f: Entry = std::mem::transmute(self.entry);
+                                 f(state, &mut *self.ctx, code)
+                             };
++                            if let Some(start) = bg75_start {
++                                crate::parallel_run::bg74::native_time(
++                                    bg74_supervisor,
++                                    start.elapsed().as_nanos(),
++                                );
++                            }
+                             let retired_after_entry = self.ctx.run_retired
+                                 + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
+                             crate::parallel_run::bg71::entry(
