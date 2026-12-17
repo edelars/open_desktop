@@ -1,0 +1,305 @@
+diff --git a/crates/od-machine/src/nvme/irq_source.rs b/crates/od-machine/src/nvme/irq_source.rs
+index c2f1a75..1289be2 100644
+--- a/crates/od-machine/src/nvme/irq_source.rs
++++ b/crates/od-machine/src/nvme/irq_source.rs
+@@ -137,6 +137,52 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn parallel_split_certifies_only_nvme_uart_chain() {
++        use crate::pit_ioapic_irq_source::PitIoapicIrqSource;
++        use crate::uart_ioapic_irq_source::UartIoapicIrqSource;
++        use crate::{Pit8254Devices, Uart16550PollingTx, VirtualClockHandle};
++        let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
++        let pit = Pit8254Devices::new(clock.clone());
++        let lapic = LocalApic::new().handle();
++        let io = crate::IoApic::new(lapic.clone()).handle();
++        let (mut uart_device, uart) = Uart16550PollingTx::new_with_handle();
++        let pit_source =
++            PitIoapicIrqSource::new(pit.handle.clone(), io.clone(), lapic.clone(), clock);
++        let tail = UartIoapicIrqSource::new(pit_source, uart.clone(), io.clone());
++        assert!(tail.parallel_nvme_tail().is_none());
++        let (_, a, _) = NvmeDevice::new_pci(NvmeConfig::default(), lapic.clone()).unwrap();
++        let (_, b, _) =
++            NvmeDevice::new_pci_at(NvmeConfig::default(), lapic.clone(), 0xfc04_0000).unwrap();
++        let first = NvmeIoapicIrqSource::new(Box::new(tail.clone()), a, io.clone());
++        let second = NvmeIoapicIrqSource::new_at(Box::new(first), b, io.clone(), 20).unwrap();
++        let split = second.parallel_nvme_tail().expect("certified NVMe chain");
++        assert_eq!(split.next_deadline_ns(), second.next_deadline_ns());
++        second.sample_parallel_prefix();
++        assert_eq!(split.pending_vector(), second.pending_vector());
++        // The opt-in tail is the same shared UART source, not a reconstructed source.
++        use crate::{AccessWidth, BusDevice, DeviceAccess, IoSpace};
++        let access = |offset| DeviceAccess {
++            space: IoSpace::Pio,
++            offset,
++            width: AccessWidth::Byte,
++        };
++        uart_device.write(access(4), 8).unwrap();
++        uart_device.write(access(1), 1).unwrap();
++        uart.inject_received_byte(b'X').unwrap();
++        split.pending_vector();
++        assert_eq!(split.uart_edges(), 1);
++        assert_eq!(tail.uart_edges(), 1);
++        assert_eq!(uart_device.read(access(0)).unwrap(), u64::from(b'X'));
++        second.pending_vector();
++        assert!(!uart.interrupt_line());
++        assert_eq!(tail.uart_edges(), 1);
++        let (_, c, _) = NvmeDevice::new_pci(NvmeConfig::default(), lapic).unwrap();
++        let unsupported =
++            NvmeIoapicIrqSource::new(Box::new(Inner(Arc::new(AtomicUsize::new(0)))), c, io);
++        assert!(unsupported.parallel_nvme_tail().is_none());
++    }
++
+     #[test]
+     fn refresh_reaches_all_chained_sources() {
+         let lapic = LocalApic::new().handle();
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index 5732312..38b050d 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -855,6 +855,56 @@ mod tests {
+         assert_eq!(rig.source.pending_vector(), Some(VECTOR));
+     }
+
++    #[test]
++    fn paired_deadlines_observe_clock_and_due_edge_between_passes() {
++        let mut rig = Rig::new();
++        rig.program(0x34, 10);
++        let source = rig.source.clone();
++        let mut inner = source.inner();
++        let (first, second) = inner.paired_deadlines(|| {
++            rig.advance_to(deadline(10));
++        });
++        assert_eq!(first, Some(deadline(10)));
++        assert_eq!(second, Some(deadline(20)));
++        assert_eq!(inner.stats.edges, 1);
++        assert_eq!(inner.lapic.pending(), Some(VECTOR));
++    }
++
++    #[test]
++    fn paired_deadlines_observe_reprogram_between_passes() {
++        let mut rig = Rig::new();
++        rig.program(0x34, 100);
++        let source = rig.source.clone();
++        let mut inner = source.inner();
++        let (first, second) = inner.paired_deadlines(|| {
++            rig.advance_to(5000);
++            rig.program(0x34, 10);
++        });
++        assert_eq!(first, Some(deadline(100)));
++        assert_eq!(second, Some(deadline(15)));
++        assert_eq!(
++            (inner.stats.generation_changes, inner.stats.cancelled),
++            (2, 1)
++        );
++    }
++
++    #[test]
++    fn paired_deadlines_preserve_fault_between_passes() {
++        let mut rig = Rig::new();
++        rig.program(0x34, 10);
++        assert_eq!(rig.source.next_deadline_ns(), Some(deadline(10)));
++        let source = rig.source.clone();
++        let mut inner = source.inner();
++        inner.queue.exhaust_generation_for_test();
++        let (first, second) = inner.paired_deadlines(|| {
++            rig.advance_to(20_000);
++            rig.program(0x34, 20);
++        });
++        assert_eq!(first, Some(deadline(10)));
++        assert_eq!(second, None);
++        assert_eq!((inner.stats.queue_faults, inner.stats.edges), (1, 0));
++    }
++
+     #[test]
+     fn after_a_queue_fault_the_deadline_is_none_and_the_old_edge_is_not_applied() {
+         let mut rig = Rig::new();
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index dd5b271..d7e8c52 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -2661,6 +2661,182 @@ mod tests {
+     use od_isa::{CpuActivity, Register};
+     use std::sync::atomic::AtomicBool;
+
++    #[test]
++    fn scoped_real_chain_retries_uart_and_acknowledges_selected_vector() {
++        use crate::nvme::irq_source::NvmeIoapicIrqSource;
++        use crate::pit_ioapic_irq_source::PitIoapicIrqSource;
++        use crate::uart_ioapic_irq_source::UartIoapicIrqSource;
++        use crate::{
++            AccessWidth, BusDevice, DeviceAccess, IoApic, IoSpace, LocalApic, NvmeConfig,
++            NvmeDevice, Pit8254Devices, Uart16550PollingTx, VirtualClockHandle,
++        };
++        let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
++        let mut pit = Pit8254Devices::new(clock.clone());
++        let mut lapic_device = LocalApic::new();
++        let lapic = lapic_device.handle();
++        let mut io_device = IoApic::new(lapic.clone());
++        let io = io_device.handle();
++        let mmio = |offset| DeviceAccess {
++            space: IoSpace::Mmio,
++            offset,
++            width: AccessWidth::Dword,
++        };
++        let pio = |offset| DeviceAccess {
++            space: IoSpace::Pio,
++            offset,
++            width: AccessWidth::Byte,
++        };
++        lapic_device.write(mmio(0xf0), 0x1ff).unwrap();
++        io_device.write(mmio(0), 0x18).unwrap();
++        io_device.write(mmio(0x10), 0x51).unwrap();
++        let pit_source =
++            PitIoapicIrqSource::new(pit.handle.clone(), io.clone(), lapic.clone(), clock);
++        let (mut uart_device, uart) = Uart16550PollingTx::new_with_handle();
++        let tail = UartIoapicIrqSource::new(pit_source.clone(), uart.clone(), io.clone());
++        let (_, first, _) = NvmeDevice::new_pci(NvmeConfig::default(), lapic.clone()).unwrap();
++        let (_, second, _) =
++            NvmeDevice::new_pci_at(NvmeConfig::default(), lapic.clone(), 0xfc04_0000).unwrap();
++        let first = NvmeIoapicIrqSource::new(Box::new(tail.clone()), first, io.clone());
++        let mut chain = NvmeIoapicIrqSource::new_at(Box::new(first), second, io, 20).unwrap();
++        let certified = chain.parallel_nvme_tail().unwrap();
++        let source: &mut dyn BoardIrqSource = &mut chain;
++        let locked = Mutex::new(source);
++        let mut scoped = ScopedBoardSource(&locked, Some(&certified));
++        pit.pit.write(pio(3), 0x34).unwrap();
++        pit.pit.write(pio(0), 100).unwrap();
++        pit.pit.write(pio(0), 0).unwrap();
++        let first_deadline = certified.next_deadline_ns().unwrap();
++        assert_eq!(scoped.next_deadline_ns(), Some(first_deadline));
++        pit.pit.write(pio(3), 0x34).unwrap();
++        pit.pit.write(pio(0), 10).unwrap();
++        pit.pit.write(pio(0), 0).unwrap();
++        let next_deadline = certified.next_deadline_ns().unwrap();
++        assert!(next_deadline < first_deadline);
++        assert_eq!(scoped.next_deadline_ns(), Some(next_deadline));
++        uart_device.write(pio(4), 8).unwrap();
++        uart_device.write(pio(1), 1).unwrap();
++        lapic.set_global_enabled(false).unwrap();
++        uart.inject_received_byte(b'R').unwrap();
++        assert_eq!(scoped.pending_vector(), None);
++        assert_eq!(tail.uart_refused(), 1);
++        assert_eq!(scoped.pending_vector(), None);
++        assert_eq!(tail.uart_refused(), 1);
++        assert!(lock(&locked).try_refresh_device_lines());
++        lapic.set_global_enabled(true).unwrap();
++        lapic_device.write(mmio(0xf0), 0x1ff).unwrap();
++        assert_eq!(scoped.pending_vector(), Some(0x51));
++        lapic.request_fixed_edge(0xe0).unwrap();
++        scoped.acknowledge(0x51);
++        assert_eq!(lapic.vector_state(0x51), (false, true));
++        assert_eq!(lapic.vector_state(0xe0), (true, false));
++        assert_eq!(pit_source.stats().acknowledged, 1);
++        assert_eq!(pit_source.stats().ack_refused, 0);
++    }
++
++    #[test]
++    fn paired_deadline_selection_requires_same_certified_pit() {
++        use crate::pit_ioapic_irq_source::PitIoapicIrqSource;
++        use crate::uart_ioapic_irq_source::UartIoapicIrqSource;
++        use crate::{IoApic, LocalApic, Pit8254Devices, Uart16550PollingTx, VirtualClockHandle};
++        let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
++        let pit = Pit8254Devices::new(clock.clone());
++        let lapic = LocalApic::new().handle();
++        let io = IoApic::new(lapic.clone()).handle();
++        let first =
++            PitIoapicIrqSource::new(pit.handle.clone(), io.clone(), lapic.clone(), clock.clone());
++        let second = PitIoapicIrqSource::new(pit.handle.clone(), io.clone(), lapic, clock);
++        let (_, uart) = Uart16550PollingTx::new_with_handle();
++        let tail = UartIoapicIrqSource::new(first.clone(), uart, io);
++        assert!(first.same_source(&first.clone()));
++        assert!(!first.same_source(&second));
++        assert_eq!(
++            paired_parallel_deadlines(Some(&tail), Some(&first)),
++            Some((None, None))
++        );
++        assert_eq!(paired_parallel_deadlines(Some(&tail), Some(&second)), None);
++        assert_eq!(paired_parallel_deadlines(None, Some(&first)), None);
++        assert_eq!(paired_parallel_deadlines(Some(&tail), None), None);
++    }
++
++    #[test]
++    fn scoped_split_releases_source_before_polling_tail() {
++        use crate::pit_ioapic_irq_source::PitIoapicIrqSource;
++        use crate::uart_ioapic_irq_source::UartIoapicIrqSource;
++        use crate::{IoApic, LocalApic, Pit8254Devices, Uart16550PollingTx, VirtualClockHandle};
++        struct Prefix {
++            started: std::sync::mpsc::Sender<()>,
++            events: Arc<Mutex<Vec<&'static str>>>,
++        }
++        impl BoardIrqSource for Prefix {
++            fn pending_vector(&self) -> Option<u8> {
++                self.events.lock().unwrap().push("fallback");
++                None
++            }
++            fn sample_parallel_prefix(&self) {
++                self.events.lock().unwrap().push("prefix");
++                self.started.send(()).unwrap();
++            }
++            fn acknowledge(&mut self, _: u8) {
++                self.events.lock().unwrap().push("ack");
++            }
++            fn next_deadline_ns(&self) -> Option<u64> {
++                None
++            }
++            fn try_refresh_device_lines(&self) -> bool {
++                self.events.lock().unwrap().push("refresh");
++                true
++            }
++        }
++        let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
++        let pit = Pit8254Devices::new(clock.clone());
++        let lapic = LocalApic::new().handle();
++        let io = IoApic::new(lapic.clone()).handle();
++        let (_, uart) = Uart16550PollingTx::new_with_handle();
++        let tail = UartIoapicIrqSource::new(
++            PitIoapicIrqSource::new(pit.handle.clone(), io, lapic.clone(), clock),
++            uart,
++            IoApic::new(lapic.clone()).handle(),
++        );
++        let (tx, rx) = std::sync::mpsc::channel();
++        let events = Arc::new(Mutex::new(Vec::new()));
++        let mut prefix = Prefix {
++            started: tx,
++            events: events.clone(),
++        };
++        let source: &mut dyn BoardIrqSource = &mut prefix;
++        let source = Mutex::new(source);
++        let apic_guard = lapic.0.lock().unwrap();
++        std::thread::scope(|scope| {
++            let worker = scope.spawn(|| ScopedBoardSource(&source, Some(&tail)).pending_vector());
++            let notice = rx.recv_timeout(Duration::from_secs(5));
++            // A bounded probe guarantees the APIC guard is released on a regression.
++            let deadline = Instant::now() + Duration::from_secs(2);
++            let mut released = false;
++            if notice.is_ok() {
++                while Instant::now() < deadline {
++                    if let Ok(mut guard) = source.try_lock() {
++                        guard.try_refresh_device_lines();
++                        guard.acknowledge(0x51);
++                        released = true;
++                        break;
++                    }
++                    std::thread::yield_now();
++                }
++            }
++            drop(apic_guard);
++            let result = worker.join();
++            assert!(notice.is_ok());
++            assert!(released, "source stayed locked while tail waited on APIC");
++            assert_eq!(result.unwrap(), None);
++        });
++        assert_eq!(*events.lock().unwrap(), ["prefix", "refresh", "ack"]);
++        assert_eq!(ScopedBoardSource(&source, None).pending_vector(), None);
++        assert_eq!(
++            *events.lock().unwrap(),
++            ["prefix", "refresh", "ack", "fallback"]
++        );
++    }
++
+     /// The quantum of the fixture guests on a vCPU thread: the CPL0 set of the S6-16d tests.
+     fn fixture_quantum(
+         call: QuantumCall<'_, '_>,

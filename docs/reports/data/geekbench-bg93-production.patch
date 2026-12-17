@@ -1,0 +1,134 @@
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index 290f416..5732312 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -206,6 +206,24 @@ impl Inner {
+         }
+     }
+
++    fn next_deadline_ns(&mut self) -> Option<u64> {
++        self.catch_up();
++        if self.stats.queue_faults != 0 {
++            return None;
++        }
++        let now = self.clock.snapshot().now_ns();
++        self.queue
++            .next_deadline()
++            .filter(|deadline| *deadline > now)
++    }
++
++    fn paired_deadlines(&mut self, between: impl FnOnce()) -> (Option<u64>, Option<u64>) {
++        let first = self.next_deadline_ns();
++        between();
++        let second = self.next_deadline_ns();
++        (first, second)
++    }
++
+     fn catch_up(&mut self) {
+         if self.stats.queue_faults != 0 {
+             return;
+@@ -229,6 +247,14 @@ impl Inner {
+ pub(crate) struct PitIoapicIrqSource(Arc<Mutex<Inner>>);
+
+ impl PitIoapicIrqSource {
++    pub(crate) fn same_source(&self, other: &Self) -> bool {
++        Arc::ptr_eq(&self.0, &other.0)
++    }
++
++    pub(crate) fn paired_deadlines(&self) -> (Option<u64>, Option<u64>) {
++        self.inner().paired_deadlines(|| {})
++    }
++
+     /// Deadline for the LAPIC of `cpu`, including a PIT edge routed to an AP.
+     pub(crate) fn wake_ns_for(&self, cpu: usize) -> Option<u64> {
+         self.inner().wake_ns_for(cpu)
+@@ -298,19 +324,7 @@ impl BoardIrqSource for PitIoapicIrqSource {
+     }
+
+     fn next_deadline_ns(&self) -> Option<u64> {
+-        let mut inner = self.inner();
+-        inner.catch_up();
+-        // After a queue fault (never expected) the source has stopped: a leftover event may be
+-        // in the past, so no deadline is given. The filter holds the guarantee in the code, not
+-        // only in the invariant of `deliver_due`: the answer is never a time that has passed.
+-        if inner.stats.queue_faults != 0 {
+-            return None;
+-        }
+-        let now = inner.clock.snapshot().now_ns();
+-        inner
+-            .queue
+-            .next_deadline()
+-            .filter(|deadline| *deadline > now)
++        self.inner().next_deadline_ns()
+     }
+
+     fn pit_write_ends_quantum(&self) -> bool {
+diff --git a/crates/od-machine/src/uart_ioapic_irq_source.rs b/crates/od-machine/src/uart_ioapic_irq_source.rs
+index 336e1b6..3e415ae 100644
+--- a/crates/od-machine/src/uart_ioapic_irq_source.rs
++++ b/crates/od-machine/src/uart_ioapic_irq_source.rs
+@@ -140,6 +140,10 @@ impl UartIoapicIrqSource {
+         self.line().refused
+     }
+
++    pub(crate) fn pit_source_ref(&self) -> &PitIoapicIrqSource {
++        &self.0.pit_ioapic
++    }
++
+     /// A second handle on the wrapped PIT -> INTIN2 source (its counters).
+     #[cfg_attr(not(test), allow(dead_code))]
+     pub(crate) fn pit_source(&self) -> PitIoapicIrqSource {
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index 9042350..dd5b271 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -1478,6 +1478,16 @@ struct Worker<'s, 'a, 'e, 'b> {
+     fetch_cache: Option<crate::fetch_translation_cache::FetchTranslationCache>,
+ }
+
++/// Combine only the two reads backed by the identical, certified PIT queue.
++fn paired_parallel_deadlines(
++    tail: Option<&crate::uart_ioapic_irq_source::UartIoapicIrqSource>,
++    pit: Option<&crate::pit_ioapic_irq_source::PitIoapicIrqSource>,
++) -> Option<(Option<u64>, Option<u64>)> {
++    let source = tail?.pit_source_ref();
++    let pit = pit?;
++    source.same_source(pit).then(|| source.paired_deadlines())
++}
++
+ impl Worker<'_, '_, '_, '_> {
+     fn memory(&self) -> &PhysicalMemory {
+         self.env.bus.physical_memory()
+@@ -1676,15 +1686,24 @@ impl Worker<'_, '_, '_, '_> {
+
+     fn publish_parallel_deadline(&self) {
+         if let Some(domain) = &self.env.parallel_time {
+-            let board_deadline = match self.parallel_irq_tail {
+-                Some(tail) => tail.next_deadline_ns(),
+-                None => lock(&self.shared.irq).next_deadline_ns(),
++            let (board_deadline, pit_deadline) = match paired_parallel_deadlines(
++                self.parallel_irq_tail,
++                self.shared.pit_ioapic_source.as_ref(),
++            ) {
++                Some(deadlines) => deadlines,
++                None => {
++                    let board_deadline = match self.parallel_irq_tail {
++                        Some(tail) => tail.next_deadline_ns(),
++                        None => lock(&self.shared.irq).next_deadline_ns(),
++                    };
++                    let pit_deadline = self
++                        .shared
++                        .pit_ioapic_source
++                        .as_ref()
++                        .and_then(BoardIrqSource::next_deadline_ns);
++                    (board_deadline, pit_deadline)
++                }
+             };
+-            let pit_deadline = self
+-                .shared
+-                .pit_ioapic_source
+-                .as_ref()
+-                .and_then(BoardIrqSource::next_deadline_ns);
+             let deadline = board_deadline
+                 .into_iter()
+                 .chain(pit_deadline)
