@@ -1,0 +1,11 @@
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -773,7 +773,7 @@
+         // of the empty holding register must precede the active check: the byte may still be
+         // in the peer's shift register and must be logged before the writer can return (§11).
+         let empty =
+-            || !self.uart.holding_occupied() && !self.uart_pump_active.load(Ordering::Acquire);
++            || !self.uart.holding_occupied();
+         if empty() {
+             self.sample_uart_irqs();
+             #[cfg(test)]

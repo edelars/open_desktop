@@ -1,0 +1,20 @@
+test
+running 504 tests
+test firmware_board::vcpu_quantum::tests::thread_uart_pump_samples_rx_and_drains_tx_after_empty_call ... ok
+test firmware_board::vcpu_quantum::tests::two_overlapping_pumps_deliver_each_thre_rising_edge ... ok
+test result: ok. 492 passed; 0 failed; 12 ignored; 0 measured; 3221 filtered out; finished in 101.92s
+negative
+running 1 test
+test firmware_board::vcpu_quantum::tests::thread_uart_pump_samples_rx_and_drains_tx_after_empty_call ... FAILED
+writer did not reach log lock: Disconnected
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.28s
+extra
+running 2 tests
+test firmware_board::vcpu_quantum::tests::thread_uart_pump_samples_rx_and_drains_tx_after_empty_call ... ok
+test firmware_board::vcpu_quantum::tests::two_overlapping_pumps_deliver_each_thre_rising_edge ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 3723 filtered out; finished in 0.56s
+extra-negative
+running 1 test
+test firmware_board::vcpu_quantum::tests::thread_uart_pump_samples_rx_and_drains_tx_after_empty_call ... FAILED
+writer returned before peer logged byte
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.28s

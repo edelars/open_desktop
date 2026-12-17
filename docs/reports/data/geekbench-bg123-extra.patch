@@ -1,0 +1,76 @@
+diff --git a/crates/od-machine/src/firmware_board/vcpu_quantum.rs b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+index 83afb16..ee22da8 100644
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -1444,7 +1444,7 @@ mod tests {
+         let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
+         let pit = Pit8254Devices::new(clock.clone());
+         let lapic = LocalApic::with_cpus(1).unwrap().handle();
+-        let io = IoApic::new(lapic.clone());
++        let mut io = IoApic::new(lapic.clone());
+         let (_pic_device, pic) = Pic8259::new_with_handle(Pic8259Role::Master);
+         let (mut uart_device, uart) = Uart16550PollingTx::new_with_handle();
+         let pic_source = UartPicIrqSource::new(
+@@ -1453,7 +1453,7 @@ mod tests {
+             pic,
+         );
+         let io_source = UartIoapicIrqSource::new(
+-            PitIoapicIrqSource::new(pit.handle.clone(), io.handle(), lapic, clock),
++            PitIoapicIrqSource::new(pit.handle.clone(), io.handle(), lapic.clone(), clock),
+             uart.clone(),
+             io.handle(),
+         );
+@@ -1595,7 +1595,8 @@ mod tests {
+             let peer_result = peer.join();
+             let writer_result = writer.map(|worker| worker.join());
+             transferred.expect("peer did not transfer byte");
+-            slow_seen.unwrap().expect("writer did not reach log lock");
++            peer_result.unwrap();
++            writer_result.unwrap().unwrap();
+             assert!(
+                 matches!(
+                     early_done.unwrap(),
+@@ -1603,8 +1604,7 @@ mod tests {
+                 ),
+                 "writer returned before peer logged byte"
+             );
+-            peer_result.unwrap();
+-            writer_result.unwrap().unwrap();
++            slow_seen.unwrap().expect("writer did not reach log lock");
+         });
+         assert_eq!(com1.lock().unwrap().bytes.as_slice(), b"ABCD");
+         assert!(
+@@ -1616,6 +1616,33 @@ mod tests {
+         assert!(!uart.interrupt_line());
+         assert_eq!(uart.received_byte(), None);
+         assert_eq!(com1.lock().unwrap().bytes.as_slice(), b"ABCD");
++        let mmio = |offset| DeviceAccess {
++            space: IoSpace::Mmio,
++            offset,
++            width: AccessWidth::Dword,
++        };
++        io.write(mmio(0), 0x18).unwrap();
++        io.write(mmio(0x10), 0x51).unwrap();
++        lapic.set_global_enabled(false).unwrap();
++        uart_device.write(access(4), 8).unwrap();
++        uart_device.write(access(1), 4).unwrap(); // RLS interrupt
++        assert!(!uart.deliver_received_byte(b'X', 0).unwrap());
++        assert!(uart.deliver_received_byte(b'Y', 0).unwrap()); // overrun
++        assert_eq!(uart.peek_iir() & 0x0f, 6);
++        env.pump_uart_transmit();
++        assert_eq!((pic_source.uart_edges(), io_source.uart_edges()), (2, 1));
++        assert_eq!(io_source.uart_refused(), 1);
++        env.pump_uart_transmit();
++        assert_eq!(io_source.uart_refused(), 1);
++        lapic.set_global_enabled(true).unwrap();
++        env.pump_uart_transmit();
++        assert_eq!((pic_source.uart_edges(), io_source.uart_edges()), (2, 2));
++        assert_eq!(io_source.uart_refused(), 1);
++        assert_eq!(uart.received_byte(), Some(b'Y'));
++        assert_ne!(uart_device.read(access(5)).unwrap() & 2, 0); // LSR OE
++        env.pump_uart_transmit();
++        assert_eq!(uart.peek_iir() & 0x0f, 1);
++        assert_eq!(com1.lock().unwrap().bytes.as_slice(), b"ABCD");
+     }
+
+     thread_local! {

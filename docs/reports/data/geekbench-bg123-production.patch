@@ -1,0 +1,120 @@
+diff --git a/crates/od-machine/src/firmware_board/vcpu_quantum.rs b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+index 46cc176..b10a05b 100644
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -660,6 +660,7 @@ pub(crate) struct ThreadQuantumEnv<'a> {
+     /// The COM1 log. The lock is taken for the whole pump (it is above the UART lock: the pump
+     /// takes the UART's lock under it, nothing takes this one under the UART's).
+     pub(crate) com1: &'a Mutex<&'a mut super::Com1Log>,
++    pub(crate) uart_pump_active: std::sync::atomic::AtomicBool,
+ }
+
+ impl ThreadQuantumEnv<'_> {
+@@ -756,24 +757,36 @@ impl ThreadQuantumEnv<'_> {
+         pm_ns.saturating_add(pit_ns)
+     }
+
+-    /// [`LoadedFirmwareBoard::pump_uart_transmit`] of the threads: every byte the guest left in
+-    /// the holding register goes to the log, in the order they complete, with the log's lock held
+-    /// so that two threads never interleave one byte's two steps.
+-    pub(crate) fn pump_uart_transmit(&self) {
+-        let mut log = self.com1.lock().unwrap_or_else(PoisonError::into_inner);
++    fn sample_uart_irqs(&self) {
+         if let Some(source) = self.uart_irq_source {
+             source.sample();
+         }
+         if let Some(source) = self.uart_ioapic_source {
+             source.sample();
+         }
+-        super::pump_uart_bytes(&self.uart, |byte| log.push(byte));
+-        if let Some(source) = self.uart_irq_source {
+-            source.sample();
+-        }
+-        if let Some(source) = self.uart_ioapic_source {
+-            source.sample();
++    }
++
++    /// Transfer and log bytes in order, preserving the completion boundary for all workers.
++    pub(crate) fn pump_uart_transmit(&self) {
++        use std::sync::atomic::Ordering;
++        // A peer publishes active before removing the holding byte. An Acquire observation
++        // of the empty holding register must precede the active check: the byte may still be
++        // in the peer's shift register and must be logged before the writer can return (§11).
++        let empty =
++            || !self.uart.holding_occupied() && !self.uart_pump_active.load(Ordering::Acquire);
++        if empty() {
++            self.sample_uart_irqs();
++            if empty() {
++                self.sample_uart_irqs();
++                return;
++            }
+         }
++        let mut log = self.com1.lock().unwrap_or_else(PoisonError::into_inner);
++        self.uart_pump_active.store(true, Ordering::Release);
++        self.sample_uart_irqs();
++        super::pump_uart_bytes(&self.uart, |byte| log.push(byte));
++        self.sample_uart_irqs();
++        self.uart_pump_active.store(false, Ordering::Release);
+     }
+ }
+
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index e96294d..c5ee282 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -2453,6 +2453,7 @@ fn run_threads_inner<R>(
+         rdtsc_clock,
+         parallel_time,
+         com1: &com1,
++        uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+     };
+     let startup_stop = env.machine_stop_request();
+     if discard_startup_port_ticks && startup_stop.is_none() {
+@@ -3115,6 +3116,7 @@ mod tests {
+                 rdtsc_clock: parts.rdtsc_clock,
+                 parallel_time: None,
+                 com1: &com1,
++                uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+             };
+             assert!(env.service_nvme_until(&mut || true, &mut |_| {}));
+             assert!(first.doorbell_pending() && second.doorbell_pending());
+diff --git a/crates/od-machine/src/firmware_board/windows_quantum.rs b/crates/od-machine/src/firmware_board/windows_quantum.rs
+index 5a7b2aa..ba39490 100644
+--- a/crates/od-machine/src/firmware_board/windows_quantum.rs
++++ b/crates/od-machine/src/firmware_board/windows_quantum.rs
+@@ -453,6 +453,7 @@ pub(crate) fn run_windows_interleaved_with_hook_and_msr_unknown_as_stop(
+                 rdtsc_clock: parts.rdtsc_clock,
+                 parallel_time: None,
+                 com1: &com1,
++                uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+             };
+             let lapic = parts.lapic.for_cpu(cpu).ok_or_else(|| {
+                 RunFailure::after(
+@@ -1149,6 +1150,7 @@ mod tests {
+                 domain
+             }),
+             com1: &com1,
++            uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+         };
+         let apic = lapic.for_cpu(1).unwrap();
+         // Parallel thread parts require TSO engines for every vCPU, even when this
+@@ -2765,6 +2767,7 @@ mod tests {
+                 rdtsc_clock: parts.rdtsc_clock,
+                 parallel_time: None,
+                 com1: &com1,
++                uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+             };
+             let lapic = parts.lapic.for_cpu(1).unwrap();
+             let mut consecutive_faults = 0;
+diff --git a/crates/od-machine/src/firmware_board/tests/xhci_smp.rs b/crates/od-machine/src/firmware_board/tests/xhci_smp.rs
+index 5524686..4d8522a 100644
+--- a/crates/od-machine/src/firmware_board/tests/xhci_smp.rs
++++ b/crates/od-machine/src/firmware_board/tests/xhci_smp.rs
+@@ -236,6 +236,7 @@ fn quantum(board: &mut LoadedFirmwareBoard, cpu: usize, budget: u64) -> u64 {
+         rdtsc_clock: parts.rdtsc_clock,
+         parallel_time: None,
+         com1: &com1,
++        uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+     };
+     let lapic = parts.lapic.for_cpu(cpu).unwrap();
+     let mut faults = 0;
