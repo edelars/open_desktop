@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Audit a completed BG130 lab and export snapshots, or summarize exported JSON."""
+from pathlib import Path
+import argparse
+import hashlib
+import json
+import math
+import re
+import runpy
+import statistics
+
+ROOT = Path('/Users/senya/projects/open_desktop')
+LAB = Path('/private/tmp/od-iret-1214/bg130-lab')
+OUT = LAB.parent / 'bg130-snapshots.json'
+PERIOD = 1 << 24
+QUANTUM = 65536
+ORDER = 'iS iP iP iS fP fS fS fP fS fP fP fS iP iS iS iP'.split()
+FIELDS = ('cpl3 retired quanta calls publications reserved offered cuts cut_units last_reserved last_offered last_retired runs run_budget runs_cpl3 run_budget_cpl3 native_entries native_retired native_retired_regress exit_lookup exit_budget_empty exit_budget_partial short_quantum exit_slow exit_rdtsc exit_rep exit_boundary exit_kick exit_port exit_privileged exit_other polls poll_continue poll_stop poll_end poll_irq run_exit_budget run_exit_slow run_exit_rdtsc run_exit_rep run_exit_device run_exit_port_io run_exit_port run_exit_kick run_exit_revoke run_exit_privileged').split()
+LAST = {'last_reserved', 'last_offered', 'last_retired'}
+EXIT = [k for k in FIELDS if k.startswith('exit_')]
+RUN_EXIT = [k for k in FIELDS if k.startswith('run_exit_')]
+POLL = [k for k in FIELDS if k.startswith('poll_')]
+
+
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1048576), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def end_upper_ns(started, wall):
+    start_seconds = started / 1_000_000_000
+    rounding = math.ceil((math.ulp(start_seconds) + math.ulp(start_seconds + wall)) * 1_000_000_000) + 2
+    return started + math.ceil(wall * 1_000_000_000) + rounding
+
+
+def schedule():
+    return [dict(index=i, block=i // 8 + 1, arm={'i': 'int', 'f': 'fp'}[v[0]],
+                 mode=v[1], point=f'{v[1]}130{i:02d}') for i, v in enumerate(ORDER)]
+
+
+PIT = ('charge_calls charge_control charge_detail charge_control_total_ns charge_detail_total_ns charge_lock_ns charge_body_ns charge_account_ns charge_drop_ns phase_attempts phase_complete phase_account_ns advance_ns publish_ns vec_ns dispatch_ns residual_ns').split()
+FIELDS += PIT
+IDENTITY = {'cpu', 'kind', 'mono_ns', 'threshold', 'cpl3'}
+
+
+def check_pit(row):
+    control = row['charge_control']; detail = row['charge_detail']; calls = row['charge_calls']
+    require(0 <= control + detail <= calls, 'charge sample counts')
+    require(detail or not any(row[k] for k in ('charge_detail_total_ns', 'charge_lock_ns', 'charge_body_ns', 'charge_account_ns', 'charge_drop_ns')), 'detail timing without samples')
+    require(control or not row['charge_control_total_ns'], 'control timing without samples')
+    require(row['charge_detail_total_ns'] == sum(row[k] for k in ('charge_lock_ns', 'charge_body_ns', 'charge_drop_ns')), 'detail timing decomposition')
+    require(row['charge_account_ns'] <= row['charge_body_ns'], 'account exceeds charge body')
+    require(0 <= row['phase_complete'] <= row['phase_attempts'] <= detail, 'phase counts')
+    require(row['phase_account_ns'] <= row['charge_account_ns'], 'completed phase account exceeds total account')
+    require(row['phase_account_ns'] == sum(row[k] for k in ('advance_ns','publish_ns','vec_ns','dispatch_ns','residual_ns')), 'account phase decomposition')
+    require(row['phase_complete'] or not any(row[k] for k in ('phase_account_ns','advance_ns','publish_ns','vec_ns','dispatch_ns','residual_ns')), 'phase time without completed sample')
+
+
+def samples(path):
+    grouped = {i: [] for i in range(4)}
+    pending = {i: None for i in grouped}
+    for line in path.read_text(errors='strict').splitlines():
+        if not line.startswith(('BG71 ', 'BG130 ')):
+            continue
+        parts = line.split()
+        tag = parts.pop(0)
+        require(all('=' in x for x in parts), 'malformed ' + tag)
+        pairs = [x.split('=', 1) for x in parts]
+        d = dict(pairs)
+        expected = set(PIT) if tag == 'BG130' else set(FIELDS) - set(PIT)
+        require(len(pairs) == len(d) and set(d) == expected | IDENTITY, tag + ' record fields')
+        require(d['kind'] in ('sample', 'final'), tag + ' kind')
+        for key in set(d) - {'kind'}:
+            require(re.fullmatch(r'\d+', d[key]) is not None, tag + ' integer ' + key)
+            d[key] = int(d[key])
+        cpu = d['cpu']
+        require(cpu in grouped, tag + ' CPU')
+        if tag == 'BG71':
+            require(pending[cpu] is None, 'missing BG130')
+            pending[cpu] = d
+        else:
+            row = pending[cpu]
+            require(row is not None and all(row[k] == d[k] for k in IDENTITY), 'unmatched BG130')
+            row.update(d)
+            check_pit(row)
+            grouped[cpu].append(row)
+            pending[cpu] = None
+    require(all(x is None for x in pending.values()), 'incomplete BG130')
+    return grouped
+
+
+def audit_records(records, report, workers, arm, point):
+    byid = {v['vcpu']: v for v in report['vcpus']}
+    require(len(report['vcpus']) == 4 and set(byid) == set(range(4)), point + ': CPU IDs')
+    selected = []
+    for cpu in range(4):
+        seq = records[cpu]
+        require(seq and seq[-1]['kind'] == 'final' and all(x['kind'] == 'sample' for x in seq[:-1]), point + ': final records')
+        final = seq[-1]
+        require(final['threshold'] == 0, point + ': final threshold')
+        for field, name in [('cpl3', 'cpl3_retired'), ('retired', 'retired'), ('quanta', 'quanta')]:
+            require(final[field] == byid[cpu][name], f'{point}: final cpu{cpu} {field}')
+        for record in seq:
+            require(sum(record[k] for k in EXIT) == record['native_entries'], point + ': native exits')
+            require(sum(record[k] for k in POLL) == record['polls'], point + ': polls')
+            require(sum(record[k] for k in RUN_EXIT) == record['runs'], point + ': Turbo exits')
+            require(record['native_retired_regress'] == 0, point + ': native retired regression')
+            require(record['offered'] <= record['reserved'] and record['cut_units'] <= record['reserved'] and
+                    record['runs_cpl3'] <= record['runs'] and record['run_budget_cpl3'] <= record['run_budget'] and
+                    record['cuts'] <= record['calls'] and record['last_offered'] <= QUANTUM and
+                    record['last_reserved'] <= QUANTUM and record['last_retired'] <= QUANTUM,
+                    point + ': budget bounds')
+        for a, b in zip(seq, seq[1:]):
+            require(b['mono_ns'] >= a['mono_ns'] and all(b[k] >= a[k] for k in FIELDS if k not in LAST), point + ': nonmonotonic')
+        ss = seq[:-1]
+        require(len(ss) == final['cpl3'] // PERIOD, point + ': incomplete samples')
+        for i, s in enumerate(ss, 1):
+            require(s['threshold'] == i * PERIOD, point + ': sample continuity')
+            require(i * PERIOD <= s['cpl3'] <= i * PERIOD + QUANTUM, point + ': sample threshold or skipped interval')
+        if cpu >= workers:
+            continue
+        lo, hi = (8, 48) if arm == 'int' else (4, 24)
+        require(len(ss) >= hi + 1, point + ': outer sample missing')
+        a, b = ss[lo - 1], ss[hi - 1]
+        delta = {k: b[k] - a[k] for k in FIELDS if k not in LAST}
+        check_pit(delta)
+        calls = delta['charge_calls']; control = delta['charge_control']; detail = delta['charge_detail']
+        label = f'{point}: CPU{cpu} charge'
+        n = control + detail
+        require(calls and control and detail and n >= 128, label + ' insufficient samples')
+        require(calls <= 64 * n and 16 * n <= calls, label + ' invalid sample rate')
+        require(all(delta[k] > 0 for k in ('charge_control_total_ns', 'charge_detail_total_ns', 'charge_lock_ns', 'charge_body_ns')), label + ' zero timing')
+        require(delta['phase_complete'] > 0 and delta['phase_attempts'] == delta['phase_complete'] and delta['phase_account_ns'] == delta['charge_account_ns'], label + ' incomplete or mismatched account phase')
+
+        require(delta['cpl3'] > 0, point + ': zero CPL3')
+        selected.append({'cpu': cpu, 'first': ss[0], 'start': a, 'end': b,
+                         'penultimate': ss[-2], 'final': final, 'delta': delta,
+                         'per_million_cpl3': {k: v * 1_000_000 / delta['cpl3'] for k, v in delta.items()},
+                         'run_exit_minus_runs': sum(delta[k] for k in RUN_EXIT) - delta['runs']})
+    outer_start = max(x['first']['mono_ns'] for x in selected)
+    outer_end = min(x['penultimate']['mono_ns'] for x in selected)
+    require(all(outer_start <= x['start']['mono_ns'] <= x['end']['mono_ns'] <= outer_end for x in selected), point + ': outside common progress corridor')
+    return selected, [outer_start, outer_end], [records[cpu][-1] for cpu in range(4)]
+
+
+def extract():
+    require(Path.cwd().resolve() == ROOT, 'run from project root')
+    for line in (LAB / 'setup.sha256').read_text().splitlines():
+        digest, name = line.split('  ', 1)
+        require(sha(LAB / name) == digest, 'setup SHA: ' + name)
+    m = json.loads((LAB / 'input-manifest.json').read_text())
+    require(m['schedule'] == schedule(), 'schedule')
+    for arm, number in [('int', '64'), ('fp', '65')]:
+        archive = ROOT / f'docs/reports/data/geekbench-bg{number}-input-manifest.json'
+        require(sha(archive) == m['source_manifest_sha256'][arm], 'source manifest SHA')
+        old = json.loads(archive.read_text())
+        require(m['host'] == old['host'] and m['rootfs_sha256'] == old['rootfs_sha256'] and m['rootfs_size'] == old['rootfs_size'], 'host/rootfs manifest')
+        require(m['launchers'][arm] == old['launchers']['B'] == sha(LAB / arm / 'scale-B.py'), 'launcher SHA')
+        require(m['guests'][arm] == {g: old['guests']['repeat/' + g] for g in ('longpages', 'longonepage')}, 'guest manifest')
+        require(sha(LAB / arm / 'runner-B') == m['runner_sha256'], 'runner SHA')
+        for guest, files in m['guests'][arm].items():
+            for name, digest in files.items():
+                require(sha(LAB / arm / guest / name) == digest, 'guest SHA')
+    for path, digest in m['host'].items():
+        require(sha(ROOT / path) == digest, 'host SHA')
+    scales = {arm: runpy.run_path(str(LAB / arm / 'scale-B.py')) for arm in ('int', 'fp')}
+    rows = []
+    for spec in schedule():
+        arm, mode, point = spec['arm'], spec['mode'], spec['point']
+        workers = 1 if mode == 'S' else 4
+        dest = LAB / arm / ('scale-' + point)
+        data = json.loads((dest / 'data.json').read_text())
+        started = data['started_ns']
+        wall = data['wall_seconds']
+        require(type(started) is int and started > 0 and type(wall) in (int, float) and math.isfinite(wall) and wall > 0, point + ': monotonic timing')
+        ended_upper = end_upper_ns(started, wall)
+        require(data['point'] == point and data['mode'] == mode and data['vcpus_requested'] == 4 and data['workers_expected'] == workers and data['parallel'] is True and data['tso_explicit'] is False, point + ': profile')
+        pid = data['pid_uid_nice']
+        require(len(pid) == 3 and type(pid[0]) is int and pid[0] > 0 and pid[1:] == [501, -5], point + ': PID/UID/nice')
+        require(data['returncode'] == 0 and data['validation'] == 'passed' and 'error' not in data, point + ': failed run')
+        guest = LAB / arm / ('longonepage' if workers == 1 else 'longpages')
+        disk = guest / 'working.raw'
+        cmd = list(map(str, [LAB / arm / 'runner-B', 'boot-firmware', '--image', ROOT / 'work/debian-bench/firmware.bin', '--disk', dest / 'esp.raw', '--disk', disk, '--disk-write-cache', disk, '--nvme-pci', '--nvram-in', guest / 'seed.nv', '--nvram-out', dest / 'nvram.out', '--com1-out', dest / 'com1.bin', '--com1-live', dest / 'com1-live.txt', '--budget', 20_000_000_000, '--ram-mib', 2048, '--cpu-loop', 'unified', '--guest', 'windows', '--msr-unknown', 'gp', '--parallel', '--vcpus', 4]))
+        require(data['cmd'] == cmd, point + ': command')
+        paths = {'runner': LAB / arm / 'runner-B', 'firmware': ROOT / 'work/debian-bench/firmware.bin', 'kernel': ROOT / 'work/debian-bench/out/vmlinuz', 'guest_init': guest / 'init', 'guest_source': guest / 'init.c', 'initrd': guest / 'initrd.img', 'esp': dest / 'esp.raw', 'seed': guest / 'seed.nv'}
+        dig = data['sha256']
+        for name, path in paths.items():
+            require(dig[name] == sha(path), point + ': SHA ' + name)
+        require(dig['esp'] == sha(guest / 'esp.raw') and dig['working_size_before'] == dig['working_size_after'] == disk.stat().st_size == m['rootfs_size'], point + ': disk')
+        raw = (dest / 'com1-live.txt').read_bytes()
+        require(raw == (dest / 'com1.bin').read_bytes(), point + ': COM1')
+        report = scales[arm]['parse_report'](dest / 'log')
+        require(scales[arm]['validate'](raw, data['markers'], report, 4, workers, True) == data['counters'], point + ': counters')
+        require(report['quantum_instructions'] == QUANTUM, point + ': quantum')
+        cpus, corridor, finals = audit_records(samples(dest / 'log'), report, workers, arm, point)
+        report_bytes = json.dumps(report, sort_keys=True, separators=(',', ':')).encode()
+        rows.append({**spec, 'pid_uid_nice': pid, 'started_ns': started, 'wall_seconds': wall, 'ended_upper_ns': ended_upper, 'log_sha256': sha(dest / 'log'), 'data_sha256': sha(dest / 'data.json'), 'com1_sha256': hashlib.sha256(raw).hexdigest(), 'report_canonical_sha256': hashlib.sha256(report_bytes).hexdigest(), 'corridor_ns': corridor, 'cpus': cpus, 'finals': finals, 'checks': 'passed'})
+    events = []
+    for line in (LAB / 'series.log').read_text().splitlines():
+        match = re.fullmatch(r'([SP]130\d{2}) \[(\d+), 501, -5\]', line)
+        if match:
+            events.append((match[1], 'launch', int(match[2])))
+        else:
+            match = re.match(r'^([SP]130\d{2}) validated ', line)
+            if match:
+                events.append((match[1], 'validated', None))
+    expected_events = []
+    for row in rows:
+        expected_events.extend([(row['point'], 'launch', row['pid_uid_nice'][0]), (row['point'], 'validated', None)])
+    require(events == expected_events, 'series.log launch/validated chronology')
+    return {'format': 'bg130-snapshots-v1', 'manifest_sha256': sha(LAB / 'input-manifest.json'), 'setup_sha256': sha(LAB / 'setup.sha256'), 'series_log_sha256': sha(LAB / 'series.log'), 'rows': rows}
+
+
+def show(doc):
+    require(doc['format'] == 'bg130-snapshots-v1' and len(doc['rows']) == 16, 'snapshot format')
+    require(isinstance(doc['series_log_sha256'], str) and re.fullmatch(r'[0-9a-f]{64}', doc['series_log_sha256']), 'series log SHA')
+    for row, spec in zip(doc['rows'], schedule()):
+        require(all(row[k] == spec[k] for k in ('index', 'block', 'arm', 'mode', 'point')), 'compact schedule')
+        started, wall = row['started_ns'], row['wall_seconds']
+        require(type(started) is int and started > 0 and type(wall) in (int, float) and math.isfinite(wall) and wall > 0 and row['ended_upper_ns'] == end_upper_ns(started, wall), 'compact monotonic interval')
+        for cpu in row['cpus']:
+            delta = cpu['delta']
+            check_pit(delta)
+            require(delta['phase_complete'] > 0 and delta['phase_attempts'] == delta['phase_complete'] and delta['phase_account_ns'] == delta['charge_account_ns'], 'compact incomplete account phase')
+    for previous, current in zip(doc['rows'], doc['rows'][1:]):
+        require(previous['started_ns'] < current['started_ns'] and previous['ended_upper_ns'] < current['started_ns'], 'overlapping or out-of-order runs')
+
+    def summarize(values):
+        return f'{statistics.median(values):.2f}/{min(values):.2f}/{max(values):.2f}'
+
+    metrics = [('charge_control', 'charge_control_total_ns'), ('charge_detail', 'charge_detail_total_ns'),
+               ('charge_detail', 'charge_lock_ns'), ('charge_detail', 'charge_body_ns'),
+               ('charge_detail', 'charge_account_ns'), ('charge_detail', 'charge_drop_ns'),
+               ('phase_complete', 'phase_account_ns'), ('phase_complete', 'advance_ns'),
+               ('phase_complete', 'publish_ns'), ('phase_complete', 'vec_ns'),
+               ('phase_complete', 'dispatch_ns'), ('phase_complete', 'residual_ns')]
+    for arm in ('int', 'fp'):
+        for mode in ('S', 'P'):
+            rows = [r for r in doc['rows'] if r['arm'] == arm and r['mode'] == mode]
+            require(len(rows) == 4, 'unbalanced summary')
+            for cpu in range(1 if mode == 'S' else 4):
+                records = [r['cpus'][cpu]['delta'] for r in rows]
+                require(all(x['cpl3'] > 0 for x in records), 'zero CPL3 window')
+                rates = [x['charge_calls'] * 1_000_000 / x['cpl3'] for x in records]
+                calls = sum(x['charge_calls'] for x in records)
+                print(arm, mode + str(cpu), 'calls', calls, 'calls/million median/min/max', summarize(rates))
+                if not calls:
+                    continue
+                print('  phase attempts', sum(x['phase_attempts'] for x in records),
+                      'complete', sum(x['phase_complete'] for x in records))
+                for count, metric in metrics:
+                    values = [x[metric] / x[count] for x in records if x[count]]
+                    if values:
+                        print(' ', metric, 'window means median/min/max ns', summarize(values), 'windows', len(values), '/4')
+                paired = [x['charge_detail_total_ns'] / x['charge_detail'] - x['charge_control_total_ns'] / x['charge_control']
+                          for x in records if x['charge_detail'] and x['charge_control']]
+                if paired:
+                    print('  detail-control window mean differences median/min/max ns', summarize(paired), 'windows', len(paired), '/4')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('input', nargs='?', type=Path, default=LAB, help='BG130 lab or exported JSON')
+    args = p.parse_args()
+    if args.input.resolve() == LAB:
+        require(not OUT.exists(), 'snapshot output already exists')
+        doc = extract()
+        show(doc)
+        with OUT.open('x') as f:
+            json.dump(doc, f, separators=(',', ':'))
+            f.write('\n')
+        print('wrote', OUT)
+    else:
+        show(json.loads(args.input.read_text()))
+
+
+if __name__ == '__main__':
+    main()
