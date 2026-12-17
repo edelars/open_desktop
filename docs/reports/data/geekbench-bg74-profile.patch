@@ -1,0 +1,325 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -757,6 +757,9 @@
+             }
+         });
+     }
++    pub(crate) fn current_cpl3() -> u64 {
++        LOCAL.with(|s| s.borrow().counters.cpl3)
++    }
+     pub(crate) fn cpl3(n: u64) {
+         with(|c| c.cpl3 += n);
+     }
+@@ -853,6 +856,207 @@
+     }
+ }
+
++pub(crate) mod bg74 {
++    use crate::turbo::TurboExit;
++    use std::{cell::RefCell, collections::BTreeMap, fmt::Write, time::Instant};
++    const THRESHOLDS: [u64; 4] = [4 << 24, 8 << 24, 24 << 24, 48 << 24];
++    const MAX_RIPS: usize = 256;
++    #[derive(Clone, Copy, Default)]
++    struct Timing {
++        n: u64,
++        wall_ns: u128,
++        cpu_ns: u64,
++    }
++    #[derive(Clone, Default)]
++    struct Mode {
++        runs: u64,
++        retired: u64,
++        zero: u64,
++        timing: Timing,
++        exits: [u64; 10],
++    }
++    #[derive(Clone, Copy, Default)]
++    struct Rip {
++        runs: u64,
++        retired: u64,
++        zero: u64,
++    }
++    #[derive(Clone, Default)]
++    struct Counts {
++        call: Timing,
++        dispatch: Timing,
++        publish: Timing,
++        sup: Mode,
++        other: Mode,
++        irq: u64,
++        exceptions: u64,
++        pf: u64,
++        gp: u64,
++        clock_errors: u64,
++        rip: BTreeMap<u64, Rip>,
++        rip_overflow_runs: u64,
++        rip_overflow_retired: u64,
++    }
++    #[derive(Default)]
++    struct State {
++        active: bool,
++        cpu: usize,
++        next: usize,
++        counts: Counts,
++        snapshots: Vec<(u64, u64, Counts)>,
++    }
++    thread_local! { static LOCAL:RefCell<State>=RefCell::new(State::default()); }
++    #[cfg(target_os = "macos")]
++    fn cpu_ns() -> u64 {
++        unsafe extern "C" {
++            fn clock_gettime_nsec_np(clock_id: i32) -> u64;
++        }
++        // SAFETY: 16 is CLOCK_THREAD_CPUTIME_ID; the function only reads this thread's clock.
++        unsafe { clock_gettime_nsec_np(16) }
++    }
++    #[cfg(not(target_os = "macos"))]
++    fn cpu_ns() -> u64 {
++        0
++    }
++    pub(crate) fn init(cpu: usize) {
++        LOCAL.with(|s| {
++            *s.borrow_mut() = State {
++                active: true,
++                cpu,
++                ..State::default()
++            }
++        });
++    }
++    #[derive(Clone, Copy)]
++    pub(crate) enum Kind {
++        Call,
++        Dispatch,
++        Publish,
++        Supervisor,
++        Other,
++    }
++    pub(crate) struct Guard {
++        kind: Kind,
++        wall: Instant,
++        cpu: u64,
++    }
++    pub(crate) fn guard(kind: Kind) -> Guard {
++        Guard {
++            kind,
++            wall: Instant::now(),
++            cpu: cpu_ns(),
++        }
++    }
++    impl Drop for Guard {
++        fn drop(&mut self) {
++            let wall = self.wall.elapsed().as_nanos();
++            let cpu = cpu_ns();
++            LOCAL.with(|s| {
++                let mut s = s.borrow_mut();
++                if !s.active {
++                    return;
++                }
++                let bad = self.cpu == 0 || cpu == 0 || cpu < self.cpu;
++                if bad {
++                    s.counts.clock_errors += 1;
++                }
++                let t = match self.kind {
++                    Kind::Call => &mut s.counts.call,
++                    Kind::Dispatch => &mut s.counts.dispatch,
++                    Kind::Publish => &mut s.counts.publish,
++                    Kind::Supervisor => &mut s.counts.sup.timing,
++                    Kind::Other => &mut s.counts.other.timing,
++                };
++                t.n += 1;
++                t.wall_ns += wall;
++                if !bad {
++                    t.cpu_ns += cpu - self.cpu;
++                }
++            });
++        }
++    }
++    fn exit_index(exit: TurboExit) -> usize {
++        match exit {
++            TurboExit::Budget => 0,
++            TurboExit::Slow => 1,
++            TurboExit::Rdtsc => 2,
++            TurboExit::RepPartial => 3,
++            TurboExit::DeviceError => 4,
++            TurboExit::PortIo => 5,
++            TurboExit::PortBoundary => 6,
++            TurboExit::Kick => 7,
++            TurboExit::RevocationTimeout => 8,
++            TurboExit::PrivilegedBoundary => 9,
++        }
++    }
++    pub(crate) fn outcome(supervisor: bool, rip: u64, retired: u64, exit: TurboExit) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if !s.active {
++                return;
++            }
++            let m = if supervisor {
++                &mut s.counts.sup
++            } else {
++                &mut s.counts.other
++            };
++            m.runs += 1;
++            m.retired += retired;
++            m.zero += u64::from(retired == 0);
++            m.exits[exit_index(exit)] += 1;
++            // Record RIPs only after the 4 * 2^24 CPL3 boundary snapshot.
++            if supervisor && s.next > 0 {
++                if s.counts.rip.contains_key(&rip) || s.counts.rip.len() < MAX_RIPS {
++                    let slot = s.counts.rip.entry(rip).or_default();
++                    slot.runs += 1;
++                    slot.retired += retired;
++                    slot.zero += u64::from(retired == 0);
++                } else {
++                    s.counts.rip_overflow_runs += 1;
++                    s.counts.rip_overflow_retired += retired;
++                }
++            }
++        });
++    }
++    pub(crate) fn events(irq: u64, exceptions: u64, pf: u64, gp: u64) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if s.active {
++                s.counts.irq += irq;
++                s.counts.exceptions += exceptions;
++                s.counts.pf += pf;
++                s.counts.gp += gp;
++            }
++        });
++    }
++    pub(crate) fn snapshot(cpl3: u64) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if !s.active {
++                return;
++            }
++            while s.next < THRESHOLDS.len() && cpl3 >= THRESHOLDS[s.next] {
++                let threshold = THRESHOLDS[s.next];
++                let counts = s.counts.clone();
++                s.snapshots.push((threshold, cpl3, counts));
++                s.next += 1;
++            }
++        });
++    }
++    pub(crate) fn finish(cpl3: u64) -> String {
++        LOCAL.with(|s| {let mut s=s.borrow_mut();if !s.active{return String::new();}s.active=false;
++        let mut out=String::new(); let final_counts=s.counts.clone();
++        for (threshold,cpl3,c) in s.snapshots.iter().map(|(t,cpl,c)|(*t,*cpl,c)).chain(std::iter::once((0,cpl3,&final_counts))) {
++            let a=&c.sup;let b=&c.other;
++            let _=write!(out,"BG74 cpu={} threshold={} cpl3={} call_n={} call_wall_ns={} call_cpu_ns={} dispatch_n={} dispatch_wall_ns={} dispatch_cpu_ns={} publish_n={} publish_wall_ns={} publish_cpu_ns={} sup_runs={} sup_retired={} sup_zero={} sup_wall_ns={} sup_cpu_ns={} other_runs={} other_retired={} other_zero={} other_wall_ns={} other_cpu_ns={} irq={} exceptions={} pf={} gp={} clock_errors={} rip_overflow_runs={} rip_overflow_retired={}",s.cpu,threshold,cpl3,c.call.n,c.call.wall_ns,c.call.cpu_ns,c.dispatch.n,c.dispatch.wall_ns,c.dispatch.cpu_ns,c.publish.n,c.publish.wall_ns,c.publish.cpu_ns,a.runs,a.retired,a.zero,a.timing.wall_ns,a.timing.cpu_ns,b.runs,b.retired,b.zero,b.timing.wall_ns,b.timing.cpu_ns,c.irq,c.exceptions,c.pf,c.gp,c.clock_errors,c.rip_overflow_runs,c.rip_overflow_retired);
++            for (i,name) in ["budget","slow","rdtsc","rep","device","port_io","port","kick","revoke","privileged"].iter().enumerate() { let _=write!(out," sup_exit_{}={} other_exit_{}={}",name,a.exits[i],name,b.exits[i]); }
++            out.push('\n');
++            for (rip,v) in &c.rip {let _=writeln!(out,"BG74_RIP cpu={} threshold={} rip={:#x} runs={} retired={} zero={}",s.cpu,threshold,rip,v.runs,v.retired,v.zero);}
++        } out
++    })
++    }
++}
++
+ struct SharedState<'a> {
+     count: usize,
+     config: ParallelConfig,
+@@ -1866,6 +2070,7 @@
+
+     fn publish_parallel_deadline(&self) {
+         if let Some(domain) = &self.env.parallel_time {
++            let _bg74 = bg74::guard(bg74::Kind::Publish);
+             bg71::publication();
+             let board_deadline = lock(&self.shared.irq).next_deadline_ns();
+             let pit_deadline = self
+@@ -1892,6 +2097,29 @@
+         nvme_pending: &mut bool,
+         preserve_owner_kick: bool,
+     ) -> Result<bool, FirmwareBoardError> {
++        let guard = bg74::guard(bg74::Kind::Call);
++        let result = self.call_inner::<SERVICE_NVME>(
++            vcpu,
++            engine,
++            apic,
++            consecutive_faults,
++            nvme_pending,
++            preserve_owner_kick,
++        );
++        drop(guard);
++        bg74::snapshot(bg71::current_cpl3());
++        result
++    }
++
++    fn call_inner<const SERVICE_NVME: bool>(
++        &self,
++        vcpu: &mut Vcpu,
++        engine: &mut Option<Box<crate::turbo::TurboEngine>>,
++        apic: &LocalApicHandle,
++        consecutive_faults: &mut u64,
++        nvme_pending: &mut bool,
++        preserve_owner_kick: bool,
++    ) -> Result<bool, FirmwareBoardError> {
+         let sh = self.shared;
+         let cpu = self.cpu;
+         let cell = &sh.cells[cpu];
+@@ -2149,6 +2377,7 @@
+         stop: &mut dyn FnMut() -> bool,
+         mut nvme_pending: Option<&mut bool>,
+     ) -> Result<(Executed, Option<MachineStopReason>, bool), RunFailure<FirmwareBoardError>> {
++        let _bg74 = bg74::guard(bg74::Kind::Dispatch);
+         bg71::offer(budget, deadline_cut);
+         let cpu = self.cpu;
+         let kicks = &self.shared.kicks;
+@@ -2722,6 +2951,7 @@
+                 .name(format!("od-vcpu-{cpu}"))
+                 .spawn_scoped(scope, move || {
+                     bg71::init(cpu, bg71_start);
++                    bg74::init(cpu);
+                     let _ = shared.kicks.cells[cpu].thread.set(thread::current());
+                     shared.started.fetch_add(1, SEQ);
+                     #[cfg(test)]
+@@ -2780,7 +3010,10 @@
+                     if let Some(on_exit) = on_thread_exit {
+                         let _ = catch_unwind(AssertUnwindSafe(|| on_exit(cpu)));
+                     }
+-                    let _ = bg71_tx.send(bg71::finish());
++                    let cpl3 = bg71::current_cpl3();
++                    let mut output = bg71::finish();
++                    output.push_str(&bg74::finish(cpl3));
++                    let _ = bg71_tx.send(output);
+                     shared.exited.fetch_add(1, SEQ);
+                 })
+                 .expect("a thread of the parallel run starts");
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -3607,6 +3607,13 @@
+         masked: bool,
+         mut boundary: Option<&mut dyn FnMut(&mut LongModeState) -> TurboBoundary>,
+     ) -> TurboOutcome {
++        let bg74_supervisor = env.mode == CodeMode::Supervisor;
++        let bg74_rip = state.rip;
++        let _bg74 = crate::parallel_run::bg74::guard(if bg74_supervisor {
++            crate::parallel_run::bg74::Kind::Supervisor
++        } else {
++            crate::parallel_run::bg74::Kind::Other
++        });
+         crate::parallel_run::bg71::run_start(budget, env.mode != CodeMode::Supervisor);
+         // Keep revocation's active epoch scoped to generated execution. The paged set loop can
+         // fall back to the interpreter for a split LOCK, whose gate waits for peers to become
+@@ -4207,6 +4214,7 @@
+             self.stats.cpl3_retired += retired;
+         }
+         crate::parallel_run::bg71::run_end(exit);
++        crate::parallel_run::bg74::outcome(bg74_supervisor, bg74_rip, retired, exit);
+         TurboOutcome {
+             retired,
+             exit,
+--- a/crates/od-machine/src/firmware_board/windows_quantum.rs
++++ b/crates/od-machine/src/firmware_board/windows_quantum.rs
+@@ -312,6 +312,12 @@
+         |mut report, vcpu| {
+             *cpl3_retired += report.cpu.cpl3_retired;
+             crate::parallel_run::bg71::cpl3(report.cpu.cpl3_retired);
++            crate::parallel_run::bg74::events(
++                report.irq.irqs_delivered,
++                report.cpu.delivered_exceptions,
++                report.cpu.delivered_page_faults,
++                report.cpu.delivered_general_protection_faults,
++            );
+             observations.exceptions += report.cpu.delivered_exceptions;
+             observations.page_faults += report.cpu.delivered_page_faults;
+             observations.general_protection_faults +=
