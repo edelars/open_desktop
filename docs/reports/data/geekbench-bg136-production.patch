@@ -1,0 +1,32 @@
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index c5ee282..cfb2ab2 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -910,6 +910,9 @@ impl SharedState<'_> {
+     /// (`SafeFlagTimeout`), not with a false `StaleSafePoint`.
+     fn barrier(&self, cpu: usize) -> bool {
+         let cell = &self.cells[cpu];
++        // One bounded opportunity for the entire barrier call, including wakeups.
++        let mut spin_used = false;
++        let mut spin_until = None;
+         loop {
+             if self.finish.load(SEQ) {
+                 return true;
+@@ -956,6 +959,17 @@ impl SharedState<'_> {
+                 if !stopping_now && !self.other_split(cpu) {
+                     break;
+                 }
++                if !spin_used {
++                    spin_used = true;
++                    if self.source_free && !stopping_now {
++                        spin_until = Some(Instant::now() + Duration::from_micros(2));
++                    }
++                }
++                if !stopping_now && spin_until.is_some_and(|until| Instant::now() < until) {
++                    std::hint::spin_loop();
++                    continue;
++                }
++                spin_until = None;
+                 thread::park();
+             }
+         }

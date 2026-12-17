@@ -1,0 +1,210 @@
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index cfb2ab2..e757180 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -80,6 +80,19 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+ use std::thread::{self, Thread};
+ use std::time::{Duration, Instant};
+
++#[cfg(test)]
++thread_local! {
++    static BARRIER_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&SharedState<'_>, usize, &'static str) -> Option<bool>>>> = std::cell::RefCell::new(None);
++}
++#[cfg(test)]
++fn barrier_test_hook(shared: &SharedState<'_>, cpu: usize, event: &'static str) -> Option<bool> {
++    BARRIER_TEST_HOOK.with(|slot| {
++        slot.borrow_mut()
++            .as_mut()
++            .and_then(|hook| hook(shared, cpu, event))
++    })
++}
++
+ const SEQ: Ordering = Ordering::SeqCst;
+ /// `split_owner` while no vCPU holds the split-lock gate.
+ const NO_OWNER: usize = usize::MAX;
+@@ -914,6 +927,8 @@ impl SharedState<'_> {
+         let mut spin_used = false;
+         let mut spin_until = None;
+         loop {
++            #[cfg(test)]
++            barrier_test_hook(self, cpu, "outer");
+             if self.finish.load(SEQ) {
+                 return true;
+             }
+@@ -929,7 +944,9 @@ impl SharedState<'_> {
+                 cell.quiet.store(false, SEQ);
+                 #[cfg(test)]
+                 if let Some(hook) = self.config.barrier_window {
+-                    hook(cpu);
++                    if barrier_test_hook(self, cpu, "window") != Some(true) {
++                        hook(cpu);
++                    }
+                 }
+                 (self.stop_all.load(SEQ), self.other_split(cpu))
+             };
+@@ -963,13 +980,28 @@ impl SharedState<'_> {
+                     spin_used = true;
+                     if self.source_free && !stopping_now {
+                         spin_until = Some(Instant::now() + Duration::from_micros(2));
++                        #[cfg(test)]
++                        barrier_test_hook(self, cpu, "start");
+                     }
+                 }
+-                if !stopping_now && spin_until.is_some_and(|until| Instant::now() < until) {
++                #[cfg(not(test))]
++                let spinning =
++                    !stopping_now && spin_until.is_some_and(|until| Instant::now() < until);
++                #[cfg(test)]
++                let spinning = !stopping_now
++                    && spin_until.is_some_and(|until| {
++                        barrier_test_hook(self, cpu, "tick")
++                            .unwrap_or_else(|| Instant::now() < until)
++                    });
++                if spinning {
+                     std::hint::spin_loop();
+                     continue;
+                 }
+                 spin_until = None;
++                #[cfg(test)]
++                if barrier_test_hook(self, cpu, "park") == Some(true) {
++                    continue;
++                }
+                 thread::park();
+             }
+         }
+@@ -4596,6 +4628,135 @@ mod tests {
+         run_threads(board, config, &fixture_quantum, controller).expect("the board splits")
+     }
+
++    #[test]
++    fn barrier_single_spin_respects_stop_owner_finish_and_fallback() {
++        use std::{cell::RefCell, rc::Rc};
++        static ARRIVED: AtomicUsize = AtomicUsize::new(0);
++        static RELEASE: AtomicBool = AtomicBool::new(false);
++        fn hold_worker(_cpu: usize) {
++            ARRIVED.fetch_add(1, SEQ);
++            while !RELEASE.load(SEQ) {
++                thread::yield_now();
++            }
++        }
++        struct ReleaseWorkers;
++        impl Drop for ReleaseWorkers {
++            fn drop(&mut self) {
++                RELEASE.store(true, SEQ);
++            }
++        }
++        struct ClearBarrierHook;
++        impl Drop for ClearBarrierHook {
++            fn drop(&mut self) {
++                BARRIER_TEST_HOOK.with(|slot| {
++                    slot.borrow_mut().take();
++                });
++            }
++        }
++        for source_free in [true, false] {
++            ARRIVED.store(0, SEQ);
++            RELEASE.store(false, SEQ);
++            let mut board = board(2);
++            let (_report, ()) = run_threads_with(
++                &mut board,
++                ParallelConfig {
++                    barrier_window: Some(hold_worker),
++                    ..open_config(8)
++                },
++                source_free,
++                &fixture_quantum,
++                None,
++                |control| {
++                    let _release = ReleaseWorkers;
++                    assert!(control.wait_until(Duration::from_secs(5), || ARRIVED.load(SEQ) == 2));
++                    let sh = control.shared;
++                    // The real workers remain held at their first barrier; invoke that same
++                    // method on this thread, with deterministic tick/park actions.
++                    for scenario in 0..5 {
++                        sh.finish.store(false, SEQ);
++                        sh.stop_all.store(scenario == 3, SEQ);
++                        sh.cells[0].safe.store(false, SEQ);
++                        sh.cells[0].quiet.store(false, SEQ);
++                        sh.split_owner
++                            .store(if scenario == 3 { NO_OWNER } else { 1 }, SEQ);
++                        let events = Rc::new(RefCell::new(Vec::new()));
++                        let record = Rc::clone(&events);
++                        let mut outers = 0;
++                        BARRIER_TEST_HOOK.with(|slot| {
++                            *slot.borrow_mut() = Some(Box::new(move |shared, cpu, event| {
++                                let mut recorded = record.borrow_mut();
++                                assert!(recorded.len() < 64, "barrier hook event limit exceeded");
++                                recorded.push(event);
++                                drop(recorded);
++                                if matches!(event, "start" | "tick") {
++                                    assert!(shared.cells[cpu].quiet.load(SEQ));
++                                }
++                                match event {
++                                    "outer" => {
++                                        outers += 1;
++                                        if scenario == 2 && outers == 2 {
++                                            shared.split_owner.store(1, SEQ);
++                                        }
++                                        None
++                                    }
++                                    "window" => Some(true),
++                                    "tick" => {
++                                        match scenario {
++                                            0 => shared.split_owner.store(NO_OWNER, SEQ),
++                                            1 => shared.stop_all.store(true, SEQ),
++                                            4 => shared.finish.store(true, SEQ),
++                                            _ => return Some(false),
++                                        }
++                                        Some(true)
++                                    }
++                                    "park" => {
++                                        if (scenario == 1 && source_free) || scenario == 3 {
++                                            assert!(shared.stop_all.load(SEQ));
++                                            assert!(shared.cells[cpu].safe.load(SEQ));
++                                            assert!(shared.cells[cpu].quiet.load(SEQ));
++                                            shared.stop_all.store(false, SEQ);
++                                        }
++                                        shared.split_owner.store(NO_OWNER, SEQ);
++                                        Some(true)
++                                    }
++                                    _ => None,
++                                }
++                            }));
++                        });
++                        let hook_guard = ClearBarrierHook;
++                        let ended = sh.barrier(0);
++                        drop(hook_guard);
++                        let ev = events.borrow();
++                        let starts = ev.iter().filter(|&&e| e == "start").count();
++                        let ticks = ev.iter().filter(|&&e| e == "tick").count();
++                        let parks = ev.iter().filter(|&&e| e == "park").count();
++                        assert_eq!(starts, usize::from(source_free && scenario != 3));
++                        assert_eq!(ticks, usize::from(source_free && scenario != 3));
++                        if source_free && scenario == 4 {
++                            assert!(ended);
++                        } else {
++                            assert!(!ended);
++                            assert!(!sh.cells[0].quiet.load(SEQ));
++                        }
++                        if source_free && scenario == 0 {
++                            assert_eq!(parks, 0);
++                        }
++                        if scenario == 2 {
++                            assert_eq!(parks, 2);
++                        }
++                        if scenario == 3 {
++                            assert_eq!(parks, 1);
++                        }
++                    }
++                    sh.finish.store(false, SEQ);
++                    sh.stop_all.store(false, SEQ);
++                    sh.split_owner.store(NO_OWNER, SEQ);
++                },
++            )
++            .unwrap();
++        }
++    }
++
+     #[test]
+     fn device_clock_failure_preserves_the_retired_guest_prefix() {
+         let mut board = board(2);
