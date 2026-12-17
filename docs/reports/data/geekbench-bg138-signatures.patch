@@ -1,0 +1,44 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -1244,6 +1244,8 @@
+     // their length or the branch-only program.
+     // Deferred FPSR adds six stub words (entry clear and exit restore), plus five
+     // before each helper BLR; arena commits round each generated region to 16 bytes.
++    // The TLB page comparison uses a shifted EOR; its shorter sequences relocate branches,
++    // while arena commit retains 16-byte alignment.
+     let cases: [(&str, &[u8], bool, (usize, u64), (usize, u64)); 4] = [
+         (
+             "scalar",
+@@ -1255,8 +1257,8 @@
+                 0xf4,
+             ],
+             false,
+-            (244, 0x5190_9474_9de5_57dd),
+-            (236, 0xc366_e8bb_ce2e_5d14),
++            (240, 0xea6e_4c81_fa9e_3192),
++            (232, 0xaf0a_02da_aeb4_8533),
+         ),
+         (
+             "sse",
+@@ -1267,8 +1269,8 @@
+                 0xf4,
+             ],
+             true,
+-            (312, 0x8766_d98d_d9d6_53c0),
+-            (300, 0x5e3d_5135_cc63_9d1c),
++            (312, 0x8f75_682a_92f1_6004),
++            (300, 0xaac8_5e0b_7c51_d2f8),
+         ),
+         (
+             "locked",
+@@ -1280,8 +1282,8 @@
+                 0xf4,
+             ],
+             false,
+-            (244, 0xff3f_5bd4_dc40_afb6),
+-            (236, 0x2bd4_5485_1d5d_d7ed),
++            (244, 0x044a_8f68_9e71_6d6d),
++            (236, 0xff4f_0261_d8e0_e70a),
+         ),
+         (
+             "branch",

@@ -1,0 +1,31 @@
+diff --git a/crates/od-machine/src/turbo/jit.rs b/crates/od-machine/src/turbo/jit.rs
+index 1c6e353..0c644e9 100644
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -6395,12 +6395,6 @@ impl<'e> Ctx<'e> {
+     /// a slow stub on a miss.
+     fn tlb_check(&mut self, size: u32, write: bool, slow: Label) {
+         let asm = &mut self.asm;
+-        if size > 1 {
+-            asm.emit(a64::add_imm(true, 13, ADDR, size - 1, false));
+-            asm.emit(a64::lsr_imm(true, 13, 13, 12));
+-        } else {
+-            asm.emit(a64::lsr_imm(true, 13, ADDR, 12));
+-        }
+         asm.emit(a64::ubfx(true, 14, ADDR, 12, TLB_BITS));
+         asm.emit(a64::add_reg(
+             true,
+@@ -6411,6 +6405,12 @@ impl<'e> Ctx<'e> {
+             5,
+         ));
+         asm.emit(a64::ldp(15, 14, 14, 0));
+-        asm.emit(a64::eor_reg(true, 15, 15, 13));
++        let last = if size > 1 {
++            asm.emit(a64::add_imm(true, 13, ADDR, size - 1, false));
++            13
++        } else {
++            ADDR
++        };
++        asm.emit(a64::eor_reg_shift(true, 15, 15, last, a64::LSR, 12));
+         asm.cbnz_to(true, 15, slow);
+     }

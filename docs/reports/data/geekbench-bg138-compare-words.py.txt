@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Prove BG138 word changes are page-check rewrites, relocated branches or alignment."""
+from functools import lru_cache
+from pathlib import Path
+import argparse
+import re
+
+CASES = ('scalar', 'sse', 'locked', 'branch')
+RX = re.compile(r'BG138_WORDS case=(scalar|sse|locked|branch) explicit=(true|false) words=(\d+) hex=([0-9a-f,]+)')
+
+
+def require(ok, message):
+    if not ok: raise ValueError(message)
+
+
+def read(path):
+    log = path.read_text(); result = {}
+    for m in RX.finditer(log):
+        key = (m[1],m[2]); require(key not in result,'duplicate dump')
+        parts=m[4].split(','); require(all(re.fullmatch('[0-9a-f]{8}',x) for x in parts),'bad word')
+        words=[int(x,16) for x in parts];require(len(words)==int(m[3]),'bad count');result[key]=words
+    require(set(result)=={(case,variant) for case in CASES for variant in ('false','true')},'missing dump')
+    for case in CASES:require(result[(case,'false')]==result[(case,'true')],case+': default/explicit differ')
+    return {case:result[(case,'false')] for case in CASES}
+
+
+def signature(words):
+    h=0xcbf29ce484222325
+    for word in words:
+        for byte in word.to_bytes(4,'little'):h=((h^byte)*0x100000001b3)&0xffffffffffffffff
+    return len(words),h
+
+
+def branch(word,index):
+    if word & 0x7c000000 == 0x14000000: bits,shift,mask=26,0,0x03ffffff
+    elif word & 0xff000010 == 0x54000000: bits,shift,mask=19,5,0x00ffffe0
+    elif word & 0x7e000000 == 0x34000000: bits,shift,mask=19,5,0x00ffffe0
+    elif word & 0x7e000000 == 0x36000000: bits,shift,mask=14,5,0x0007ffe0
+    else:return None
+    imm=(word&mask)>>shift
+    if imm & (1<<(bits-1)):imm-=1<<bits
+    return word & ~mask,index+imm
+
+
+def ubfm(rd,rn,lo,hi):return 0xd3400000|(lo<<16)|(hi<<10)|(rn<<5)|rd
+UBFX=ubfm(14,12,12,25)
+LSR13=ubfm(13,13,12,63)
+LSR12=ubfm(13,12,12,63)
+ADDS={0x8b000000|(14<<16)|(5<<10)|(src<<5)|14 for src in (22,23)}
+LDP=0xa9400000|(14<<10)|(14<<5)|15
+EOR=0xca000000|(13<<16)|(15<<5)|15
+EOR13=0xca000000|(1<<22)|(13<<16)|(12<<10)|(15<<5)|15
+EOR12=0xca000000|(1<<22)|(12<<16)|(12<<10)|(15<<5)|15
+
+
+def rewrite(a,i,b,j):
+    # The only admissible change is exactly the source tlb_check replacement.
+    if i+5<=len(a) and j+4<=len(b) and a[i]==LSR12 and a[i+1]==UBFX and a[i+2] in ADDS and a[i+3]==LDP and a[i+4]==EOR:
+        if b[j:j+4]==[a[i+1],a[i+2],a[i+3],EOR12]:return 5,4
+    if i+6<=len(a) and j+5<=len(b):
+        add=a[i]; immediate=(add>>10)&0xfff
+        expected=0x91000000|(immediate<<10)|(12<<5)|13
+        if 1<=immediate<=15 and add==expected and a[i+1:i+6]==[LSR13,UBFX,a[i+3],LDP,EOR] and a[i+3] in ADDS:
+            if b[j:j+5]==[UBFX,a[i+3],LDP,add,EOR13]:return 6,5
+    return None
+
+
+def compare(a,b):
+    @lru_cache(None)
+    def walk(i,j):
+        if i==len(a) and j==len(b):return ()
+        if i>=len(a) or j>=len(b):
+            if i==len(a) and j<len(b) and j%4 and len(b)%4==0 and len(b)-j<=3 and all(x==0 for x in b[j:]):return (('pad-b',i,j,0,len(b)-j),)
+            if j==len(b) and i<len(a) and i%4 and len(a)%4==0 and len(a)-i<=3 and all(x==0 for x in a[i:]):return (('pad-a',i,j,len(a)-i,0),)
+            return None
+        change=rewrite(a,i,b,j)
+        if change:
+            n,m=change; tail=walk(i+n,j+m)
+            if tail is not None:return (('tlb',i,j,n,m),)+tail
+        ba,bb=branch(a[i],i),branch(b[j],j)
+        if a[i]==b[j] or (ba is not None and bb is not None and ba[0]==bb[0]):
+            tail=walk(i+1,j+1)
+            if tail is not None:return (('word',i,j,1,1),)+tail
+        return None
+    steps=walk(0,0);require(steps is not None,'unexpected instruction change')
+    # Only the final zero-filled commit padding is admissible. Prove the preceding
+    # instruction transfers control unconditionally and no direct branch enters the tail.
+    tails=[]
+    for name,words in (('A',a),('B',b)):
+        end=len(words)
+        while end and words[end-1]==0:end-=1
+        require(len(words)%4 == 0 and len(words)-end <= 3, name+': invalid terminal padding')
+        tails.append((name,words,end))
+    if any(end < len(words) for _,words,end in tails):
+        for name,words,end in tails:
+            require(end>0 and words[end-1]&0xfc000000 == 0x14000000, name+': padding may be reached by fallthrough')
+            for position,word in enumerate(words[:end]):
+                target=branch(word,position)
+                require(target is None or not end <= target[1] < len(words), name+': branch enters padding')
+    mapping={len(a):len(b)}; interior=set(); rewritten=0; padding=[]; branches=[]
+    for kind,i,j,n,m in steps:
+        if kind=='word':mapping[i]=j
+        elif kind=='tlb':
+            rewritten+=1;mapping[i]=j;interior.update(range(i+1,i+n))
+        else:padding.append((kind,i,j,n,m))
+    for kind,i,j,n,m in steps:
+        if kind!='word':continue
+        aa,bb=branch(a[i],i),branch(b[j],j)
+        if aa is None:
+            require(a[i]==b[j],f'nonbranch word differs at {i}/{j}')
+            continue
+        require(bb is not None and aa[0]==bb[0],f'branch opcode differs at {i}/{j}')
+        old,new=aa[1],bb[1]
+        require(old not in interior,f'branch enters middle of rewritten check: {i} -> {old}')
+        require(old in mapping and mapping[old]==new,f'branch target mismatch at {i}/{j}: {old}/{new}')
+        if a[i]!=b[j]:branches.append((i,j,old,new))
+    return rewritten,padding,branches
+
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('a',type=Path);ap.add_argument('b',type=Path);args=ap.parse_args()
+    left,right=read(args.a),read(args.b)
+    for case in CASES:
+        a,b=left[case],right[case];n,padding,branches=compare(a,b)
+        if case=='branch':require(n==0 and a==b,'branch-only program changed')
+        else:require(n>0,case+': no page-check rewrites found')
+        print(f'{case} A={signature(a)[0]}/0x{signature(a)[1]:016x} B={signature(b)[0]}/0x{signature(b)[1]:016x} checks={n} padding={padding} relocated_branches={branches}')
+    print('PASS: all words accounted for; branches retain mapped targets; no branch enters a rewritten check')
+
+
+if __name__=='__main__':main()

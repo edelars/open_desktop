@@ -1,0 +1,76 @@
+diff --git a/crates/od-machine/src/turbo/tests.rs b/crates/od-machine/src/turbo/tests.rs
+index 3655cea..c68188a 100644
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -1410,6 +1410,71 @@ fn tso_lfence_alone_emits_exactly_one_ishld_barrier() {
+     assert!(!words.contains(&0xD503_3BBF));
+ }
+
++#[test]
++fn tlb_page_compare_uses_shifted_eor_after_pair_load() {
++    use od_jit::arm64::a64;
++    // Scalar reads/writes, atomic RMW, and the 128-bit host path use the same page check.
++    let cases: &[(&[u8], u32, bool)] = &[
++        (&[0x8a, 0x03], 1, false),
++        (&[0x66, 0x8b, 0x03], 2, false),
++        (&[0x8b, 0x03], 4, false),
++        (&[0x48, 0x8b, 0x03], 8, false),
++        (&[0x88, 0x03], 1, true),
++        (&[0x66, 0x89, 0x03], 2, true),
++        (&[0x89, 0x03], 4, true),
++        (&[0x48, 0x89, 0x03], 8, true),
++        (&[0x0f, 0x10, 0x03], 16, false),
++        (&[0x0f, 0x11, 0x03], 16, true),
++        (&[0xf0, 0x48, 0x01, 0x0b], 8, true),
++    ];
++    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++        for &(code, size, write) in cases {
++            let mut page = [0u8; 4096];
++            page[..code.len()].copy_from_slice(code);
++            let mut engine =
++                TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("test arena"))
++                    .expect("turbo engine");
++            match super::jit::compile_limited(
++                &mut engine,
++                CODE,
++                CODE >> 12,
++                page.as_ptr(),
++                context(),
++                super::CodeMode::Supervisor,
++                1,
++                None,
++            ) {
++                super::jit::Compiled::Block(_, 1, _) => {}
++                _ => panic!("expected one instruction: {code:02x?}"),
++            }
++            let words = engine.generated_words_for_test();
++            let mut expected = vec![
++                a64::ubfx(true, 14, 12, 12, super::TLB_BITS),
++                a64::add_reg(true, 14, if write { 23 } else { 22 }, 14, a64::LSL, 5),
++                a64::ldp(15, 14, 14, 0),
++            ];
++            if size > 1 {
++                expected.push(a64::add_imm(true, 13, 12, size - 1, false));
++            }
++            expected.push(a64::eor_reg_shift(
++                true,
++                15,
++                15,
++                if size > 1 { 13 } else { 12 },
++                a64::LSR,
++                12,
++            ));
++            assert!(
++                words
++                    .windows(expected.len() + 1)
++                    .any(|w| w[..expected.len()] == expected
++                        && w[expected.len()] & 0xff00_001f == 0xb500_000f),
++                "missing LDP / end address / shifted EOR / CBNZ: {code:02x?}, {order:?}"
++            );
++        }
++    }
++}
++
+ #[test]
+ fn xmm_dirty_home_is_spilled_before_atomic_tlb_retry() {
+     use od_jit::arm64::a64;

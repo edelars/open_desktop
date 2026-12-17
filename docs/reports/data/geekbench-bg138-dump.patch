@@ -1,0 +1,39 @@
+diff --git a/crates/od-machine/src/turbo/tests.rs b/crates/od-machine/src/turbo/tests.rs
+index 3655cea..bca5ef6 100644
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -1189,7 +1189,7 @@ fn case_check_runs_against_both_memory_orders() {
+
+ #[test]
+ fn relaxed_turbo_words_match_two_way_baselines() {
+-    fn signature(program: &[u8], sse: bool, explicit_relaxed: bool) -> (usize, u64) {
++    fn signature(name: &str, program: &[u8], sse: bool, explicit_relaxed: bool) -> (usize, u64) {
+         let mut machine = Machine::new(0x2c);
+         machine.code(CODE, program);
+         if sse {
+@@ -1213,6 +1213,14 @@ fn relaxed_turbo_words_match_two_way_baselines() {
+         // SAFETY: the engine owns this executable mapping and `used` covers initialized words.
+         let words_ref =
+             unsafe { std::slice::from_raw_parts(engine.arena.base as *const u32, words) };
++        eprintln!(
++            "BG138_WORDS case={name} explicit={explicit_relaxed} words={words} hex={}",
++            words_ref
++                .iter()
++                .map(|word| format!("{word:08x}"))
++                .collect::<Vec<_>>()
++                .join(",")
++        );
+         let mut hash = 0xcbf2_9ce4_8422_2325u64;
+         for word in words_ref {
+             for byte in word.to_le_bytes() {
+@@ -1294,8 +1302,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
+     let mut actual = Vec::new();
+     let mut expected = Vec::new();
+     for (name, program, sse, default_build, frame_pointer_build) in cases {
+-        let default = signature(program, sse, false);
+-        let explicit = signature(program, sse, true);
++        let default = signature(name, program, sse, false);
++        let explicit = signature(name, program, sse, true);
+         assert_eq!(default, explicit, "default order differs for {name}");
+         actual.push((name, default.0, format!("{:#018x}", default.1)));
+         let (words, hash) = if cfg!(feature = "turbo-frame-pointer") {
