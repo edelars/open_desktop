@@ -1,0 +1,81 @@
+P6701
+  offset=+48 owner=pump kind=mutexlock hits=5
+  offset=+48 owner=pump kind=mutexwait hits=138
+  offset=+108 owner=closer VM owner kind=mutexdrop hits=30
+  offset=+108 owner=closer VM owner kind=mutexlock hits=3
+  offset=+108 owner=closer VM owner kind=mutexwait hits=14
+  offset=+120 owner=closer VM owner kind=mutexdrop hits=1
+  offset=+120 owner=closer VM owner kind=mutexlock hits=1
+  offset=+236 owner=closer VM owner kind=mutexdrop hits=7
+  offset=+236 owner=closer VM owner kind=mutexlock hits=3
+  offset=+236 owner=closer VM owner kind=mutexwait hits=17
+  total offset=+48 owner=pump wait=138 lock=5 drop=0
+  total offset=+48 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+92 owner=pump wait=0 lock=0 drop=0
+  total offset=+92 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+108 owner=pump wait=0 lock=0 drop=0
+  total offset=+108 owner=closer VM owner wait=14 lock=3 drop=30
+  total offset=+120 owner=pump wait=0 lock=0 drop=0
+  total offset=+120 owner=closer VM owner wait=0 lock=1 drop=1
+  total offset=+132 owner=pump wait=0 lock=0 drop=0
+  total offset=+132 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+224 owner=pump wait=0 lock=0 drop=0
+  total offset=+224 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+236 owner=pump wait=0 lock=0 drop=0
+  total offset=+236 owner=closer VM owner wait=17 lock=3 drop=7
+  total offset=+296 owner=pump wait=0 lock=0 drop=0
+  total offset=+296 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=0
+P6702
+  offset=+48 owner=pump kind=mutexlock hits=2
+  offset=+48 owner=pump kind=mutexwait hits=114
+  offset=+108 owner=closer VM owner kind=mutexdrop hits=33
+  offset=+108 owner=closer VM owner kind=mutexlock hits=5
+  offset=+108 owner=closer VM owner kind=mutexwait hits=3
+  offset=+120 owner=closer VM owner kind=mutexlock hits=1
+  offset=+236 owner=closer VM owner kind=mutexdrop hits=7
+  offset=+236 owner=closer VM owner kind=mutexlock hits=3
+  offset=+236 owner=closer VM owner kind=mutexwait hits=14
+  total offset=+48 owner=pump wait=114 lock=2 drop=0
+  total offset=+48 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+92 owner=pump wait=0 lock=0 drop=0
+  total offset=+92 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+108 owner=pump wait=0 lock=0 drop=0
+  total offset=+108 owner=closer VM owner wait=3 lock=5 drop=33
+  total offset=+120 owner=pump wait=0 lock=0 drop=0
+  total offset=+120 owner=closer VM owner wait=0 lock=1 drop=0
+  total offset=+132 owner=pump wait=0 lock=0 drop=0
+  total offset=+132 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+224 owner=pump wait=0 lock=0 drop=0
+  total offset=+224 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+236 owner=pump wait=0 lock=0 drop=0
+  total offset=+236 owner=closer VM owner wait=14 lock=3 drop=7
+  total offset=+296 owner=pump wait=0 lock=0 drop=0
+  total offset=+296 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=0
+P6705
+  offset=+48 owner=pump kind=mutexlock hits=3
+  offset=+48 owner=pump kind=mutexwait hits=170
+  offset=+108 owner=closer VM owner kind=mutexdrop hits=28
+  offset=+108 owner=closer VM owner kind=mutexlock hits=4
+  offset=+108 owner=closer VM owner kind=mutexwait hits=5
+  offset=+120 owner=closer VM owner kind=mutexlock hits=1
+  offset=+236 owner=closer VM owner kind=mutexdrop hits=13
+  offset=+236 owner=closer VM owner kind=mutexwait hits=11
+  total offset=+48 owner=pump wait=170 lock=3 drop=0
+  total offset=+48 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+92 owner=pump wait=0 lock=0 drop=0
+  total offset=+92 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+108 owner=pump wait=0 lock=0 drop=0
+  total offset=+108 owner=closer VM owner wait=5 lock=4 drop=28
+  total offset=+120 owner=pump wait=0 lock=0 drop=0
+  total offset=+120 owner=closer VM owner wait=0 lock=1 drop=0
+  total offset=+132 owner=pump wait=0 lock=0 drop=0
+  total offset=+132 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+224 owner=pump wait=0 lock=0 drop=0
+  total offset=+224 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+236 owner=pump wait=0 lock=0 drop=0
+  total offset=+236 owner=closer VM owner wait=11 lock=0 drop=13
+  total offset=+296 owner=pump wait=0 lock=0 drop=0
+  total offset=+296 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=0

@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+l=/private/tmp/od-iret-1214
+source=docs/reports/data/geekbench-bg67-offsets.py.txt
+for arm in a b
+do
+q="$l/bg124$arm-prep"
+pump='(48,92,108,120,132,224,236,296)'
+if test "$arm" = b
+then
+    pump='(60,72,108,156,168,180,192,284,296,356,424)'
+fi
+sed -e "s/bg67-prep/bg124$arm-prep/" \
+    -e "s/^OFFSETS=.*/OFFSETS=$pump/" \
+    -e 's/6Worker25publish_parallel_deadline/16ThreadQuantumEnv18pump_uart_transmit/g' \
+    -e "s/'deadline'/'pump'/g" "$source" | python3 -B - > "$q/pump.txt"
+# Include every sample call, including tail calls whose stacks lack the pump frame.
+sed -e "s/bg67-prep/bg124$arm-prep/" \
+    -e 's/^OFFSETS=.*/OFFSETS=(40,76,104,232,264,296)/' \
+    -e 's/6Worker25publish_parallel_deadline/19UartIoapicIrqSource6sample/g' \
+    -e "s/'deadline'/'uart-sample'/g" "$source" | python3 -B - > "$q/sample.txt"
+done
