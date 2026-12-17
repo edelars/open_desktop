@@ -1,0 +1,219 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -1342,6 +1342,9 @@
+     /// Model an ABI-permitted v16 clobber after atomic helpers in a directed test.
+     #[cfg(test)]
+     test_atomic_helper_clobbers_v16: bool,
++    /// Force caller-saved SIMD clobber in directed memory-helper tests.
++    #[cfg(test)]
++    test_bg85_clobber_homes: bool,
+     /// Benchmark-only switch that preserves code-watch registration on an Interleaved cached hit.
+     #[cfg(test)]
+     test_force_code_watch_registration_on_cached_hit: bool,
+@@ -1810,6 +1813,8 @@
+             test_force_duplicate_fast_fill_watch_pass: false,
+             #[cfg(test)]
+             test_atomic_helper_clobbers_v16: false,
++            #[cfg(test)]
++            test_bg85_clobber_homes: false,
+             #[cfg(test)]
+             test_force_code_watch_registration_on_cached_hit: false,
+             #[cfg(test)]
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -17362,6 +17362,12 @@
+         if ctx.engine.test_atomic_helper_clobbers_v16 && stub.op & super::OP_ATOMIC != 0 {
+             asm.emit(a64::veor(16, 16, 16));
+         }
++        #[cfg(test)]
++        if ctx.engine.test_bg85_clobber_homes {
++            for reg in 16..32 {
++                asm.emit(a64::veor(reg, reg, reg));
++            }
++        }
+         // Restore the block's resident homes before any continuation or exit. x17 is scratch;
+         // x0:x1 still contain the helper result and status, and NZCV is restored below.
+         if stub.home_valid != 0 {
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -23265,3 +23265,180 @@
+         iters * 8
+     );
+ }
++
++#[test]
++fn bg85_movd_memory_preserves_other_xmm_homes_on_cold_and_warm_access() {
++    for order in [super::MemoryOrder::Tso, super::MemoryOrder::Relaxed] {
++        for dst in [0u8, 5, 15] {
++            let other = (dst + 3) % 16;
++            let clean = (dst + 7) % 16;
++            let scratch = (dst + 11) % 16;
++            let mut asm = Asm::new(CODE);
++            // Load a clean source home and create dirty homes before the memory load.
++            asm.enc(
++                &[0x66],
++                false,
++                false,
++                &[0x0f, 0x6f],
++                scratch,
++                Rm::R(clean),
++                &[],
++            );
++            asm.enc(
++                &[0x66],
++                false,
++                false,
++                &[0x0f, 0xef],
++                other,
++                Rm::R(clean),
++                &[],
++            );
++            asm.enc(&[0x66], false, false, &[0x0f, 0xef], dst, Rm::R(other), &[]);
++            asm.enc(
++                &[0x66],
++                false,
++                false,
++                &[0x0f, 0x6e],
++                dst,
++                Rm::M(RBX, 0),
++                &[],
++            );
++            asm.enc(&[0x66], false, false, &[0x0f, 0xef], other, Rm::R(dst), &[]);
++            asm.enc(
++                &[0x66],
++                false,
++                false,
++                &[0x0f, 0xef],
++                other,
++                Rm::R(clean),
++                &[],
++            );
++            asm.hlt();
++            let code = asm.bytes;
++            let mut reference = Machine::new(0x2c);
++            let mut turbo = Machine::new(0x2c);
++            for machine in [&mut reference, &mut turbo] {
++                machine.code(CODE, &code);
++                machine.sse(29);
++                machine.fp_sse_declared = true;
++                machine.state.gpr[Register::Rbx as usize] = DATA + 16;
++                machine.state.rflags |= 1 | (1 << 6);
++                for i in 0..16 {
++                    machine.fp.as_mut().unwrap().sse.xmm[i] = [i as u8 + 1; 16];
++                }
++                put_qword(&machine.bus, DATA + 16, 0x1122_3344_89ab_cdef);
++            }
++            let mut engine =
++                TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("arena"))
++                    .expect("engine");
++            engine.test_bg85_clobber_homes = true;
++            for pass in 0..2 {
++                let fills = engine.stats.tlb_fills;
++                let retired = engine.stats.retired;
++                let general = engine.stats.general_steps;
++                let reads = engine.stats.helper_reads;
++                let left = run_reference(&mut reference, 100);
++                let right = run_turbo(&mut turbo, &mut engine, 100);
++                assert_eq!(
++                    difference(&reference, &turbo, &view(&left), &view(&right)),
++                    None,
++                    "dst={dst} pass={pass}"
++                );
++                assert_eq!(left.instructions_executed, 7);
++                assert_eq!(right.instructions_executed, 7);
++                assert_eq!(engine.stats.retired - retired, 6, "native retirement");
++                assert_eq!(engine.stats.general_steps - general, 1);
++                if pass == 0 {
++                    assert!(engine.stats.tlb_fills > fills, "cold access");
++                    assert!(engine.stats.helper_reads > reads, "cold read uses helper");
++                } else {
++                    assert_eq!(engine.stats.tlb_fills, fills, "warm access");
++                    assert_eq!(engine.stats.helper_reads, reads, "warm read avoids helper");
++                }
++                carry(&mut reference, &left);
++                carry(&mut turbo, &right);
++                reference.state.rip = CODE;
++                turbo.state.rip = CODE;
++                reference.state.activity = Some(CpuActivity::Running);
++                turbo.state.activity = Some(CpuActivity::Running);
++            }
++        }
++    }
++}
++
++#[test]
++fn bg85_movd_cross_page_and_fault_preserve_dirty_homes() {
++    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++        for (address, fault) in [
++            (DATA + 0xffe, false),
++            (UNMAPPED - 2, true),
++            (UNMAPPED, true),
++        ] {
++            let mut asm = Asm::new(CODE);
++            asm.enc(&[0x66], false, false, &[0x0f, 0xef], 0, Rm::R(1), &[]);
++            asm.enc(&[0x66], false, false, &[0x0f, 0xef], 5, Rm::R(6), &[]);
++            asm.enc(&[0x66], false, false, &[0x0f, 0x6e], 0, Rm::M(RBX, 0), &[]);
++            asm.hlt();
++            let code = asm.bytes;
++            let mut reference = Machine::new(0x2c);
++            let mut turbo = Machine::new(0x2c);
++            for machine in [&mut reference, &mut turbo] {
++                machine.code(CODE, &code);
++                machine.sse(29);
++                machine.fp_sse_declared = true;
++                machine.idt();
++                machine.state.gpr[Register::Rbx as usize] = address;
++                machine.state.rflags |= 1 | (1 << 6);
++                machine.fp.as_mut().unwrap().sse.xmm[0] = [0xaa; 16];
++                machine.fp.as_mut().unwrap().sse.xmm[5] = [0xbb; 16];
++                machine.fp.as_mut().unwrap().sse.xmm[1] = [0x11; 16];
++                machine.fp.as_mut().unwrap().sse.xmm[6] = [0x66; 16];
++                put_qword(&machine.bus, DATA + 0xff8, 0x0706_0504_0302_0100);
++                put_qword(&machine.bus, DATA + 0x1000, 0x0f0e_0d0c_0b0a_0908);
++            }
++            let mut engine =
++                TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("arena"))
++                    .expect("engine");
++            engine.test_bg85_clobber_homes = true;
++            let left = run_reference(&mut reference, 100);
++            let right = run_turbo(&mut turbo, &mut engine, 100);
++            assert_eq!(
++                difference(&reference, &turbo, &view(&left), &view(&right)),
++                None,
++                "address={address:#x}"
++            );
++            assert!(
++                engine.stats.retired >= 2,
++                "the preceding XMM operations must be native"
++            );
++            assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[5], [0xdd; 16]);
++            assert!(
++                engine.stats.helper_reads > 0,
++                "slow/faulting read uses helper"
++            );
++            if fault {
++                assert_eq!(right.delivered_page_faults, 1);
++                assert_eq!(
++                    turbo.fp.as_ref().unwrap().sse.xmm[0],
++                    [0xbb; 16],
++                    "faulting MOVD must not commit"
++                );
++                let rsp = turbo.state.gpr[Register::Rsp as usize];
++                assert_eq!(
++                    get_qword(&turbo.bus, rsp + 8),
++                    CODE + 8,
++                    "fault must restart at MOVD"
++                );
++            } else {
++                assert_eq!(right.delivered_page_faults, 0);
++                let mut expected = [0; 16];
++                expected[..4].copy_from_slice(&[6, 7, 8, 9]);
++                assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[0], expected);
++                assert!(
++                    engine.stats.helper_reads > 0,
++                    "cross-page load must exercise helper"
++                );
++            }
++        }
++    }
++}

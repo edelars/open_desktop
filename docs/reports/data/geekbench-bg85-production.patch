@@ -1,0 +1,118 @@
+diff --git a/crates/od-machine/src/turbo/jit.rs b/crates/od-machine/src/turbo/jit.rs
+index 1c6e353..6070547 100644
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5606,6 +5606,8 @@ struct SlowStub {
+     rip: u64,
+     /// S7-32 (`OP_MMIO`): where the code goes on after an access through a device (status 2).
+     mmio: Option<Label>,
++    home_valid: u16,
++    home_dirty: u16,
+ }
+
+ /// S7-32: the rest of a plain load or store after its access ([`Ctx::load_end`]): in the main
+@@ -6421,8 +6423,23 @@ impl<'e> Ctx<'e> {
+     }
+
+     fn load_mem_with(&mut self, size: u32, dst: u32, save: &[u32], mmio: Option<MmioRest>) {
+-        // TURBO_SSE S3: a miss calls the memory helper, which clobbers the homes.
+-        self.xmm_flush_invalidate();
++        self.load_mem_with_homes(size, dst, save, mmio, false);
++    }
++
++    fn load_mem_with_homes(
++        &mut self,
++        size: u32,
++        dst: u32,
++        save: &[u32],
++        mmio: Option<MmioRest>,
++        preserve: bool,
++    ) {
++        let (home_valid, home_dirty) = if preserve {
++            (xmm_home_mask(&self.home_valid), self.home_dirty_mask())
++        } else {
++            self.xmm_flush_invalidate();
++            (0, 0)
++        };
+         let slow = self.asm.label();
+         let resume = self.asm.label();
+         self.tlb_check(size, false, slow);
+@@ -6440,6 +6457,8 @@ impl<'e> Ctx<'e> {
+             save: save.to_vec(),
+             rip: self.rip,
+             mmio: tail,
++            home_valid,
++            home_dirty,
+         });
+     }
+
+@@ -6470,6 +6489,8 @@ impl<'e> Ctx<'e> {
+             save: save.to_vec(),
+             rip: self.rip,
+             mmio: tail,
++            home_valid: 0,
++            home_dirty: 0,
+         });
+     }
+
+@@ -7211,6 +7232,8 @@ impl<'e> Ctx<'e> {
+             save: Vec::new(),
+             rip: self.rip,
+             mmio: None,
++            home_valid: 0,
++            home_dirty: 0,
+         });
+     }
+
+@@ -7928,6 +7951,8 @@ impl<'e> Ctx<'e> {
+             save: Vec::new(),
+             rip: self.rip,
+             mmio: None,
++            home_valid: 0,
++            home_dirty: 0,
+         });
+         self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
+     }
+@@ -9035,8 +9060,12 @@ impl<'e> Ctx<'e> {
+                     Operand::Register(view) => self.load_reg(T0, view),
+                     Operand::Memory(mem) => {
+                         self.address(&mem, false);
+-                        self.load_mem(size_bytes(mem.size), T0, &[]);
+-                        self.xmm_reload();
++                        if mem.size == OperandSize::Dword {
++                            self.load_mem_with_homes(4, T0, &[], None, true);
++                        } else {
++                            self.load_mem(size_bytes(mem.size), T0, &[]);
++                            self.xmm_reload();
++                        }
+                     }
+                     Operand::Immediate(_) => return false,
+                 }
+@@ -17287,8 +17316,9 @@ fn emit_decoded_prefix(
+     // Slow stubs.
+     let slow = std::mem::take(&mut ctx.slow);
+     for stub in slow {
++        ctx.asm.bind(stub.entry);
++        ctx.xmm_flush_mask(stub.home_dirty);
+         let asm = &mut ctx.asm;
+-        asm.bind(stub.entry);
+         // NZCV through the context across the call (x16 is the stub's own scratch).
+         asm.emit(a64::mrs_nzcv(16));
+         asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+@@ -17332,6 +17362,16 @@ fn emit_decoded_prefix(
+         if ctx.engine.test_atomic_helper_clobbers_v16 && stub.op & super::OP_ATOMIC != 0 {
+             asm.emit(a64::veor(16, 16, 16));
+         }
++        // Restore the block's resident homes before any continuation or exit. x17 is scratch;
++        // x0:x1 still contain the helper result and status, and NZCV is restored below.
++        if stub.home_valid != 0 {
++            asm.emit(a64::ldr_imm(8, 17, 21, super::CTX_XMM));
++            for i in 0..16u8 {
++                if stub.home_valid & (1 << i) != 0 {
++                    asm.emit(a64::ldr_q(Ctx::xmm_home(i), 17, 16 * u32::from(i)));
++                }
++            }
++        }
+         // The status out of x1 (a pinned register) before the pinned registers come back; x16
+         // held the helper's address and is free.
+         asm.emit(a64::mov_reg(true, 16, 1));
