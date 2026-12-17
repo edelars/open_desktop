@@ -1,0 +1,166 @@
+{
+  "endpoint": "navigation",
+  "date_utc": "20261217",
+  "order": [
+    "B",
+    "A",
+    "A",
+    "B"
+  ],
+  "runner_sha256": {
+    "A": "0dc12d92483613a4a7f57f4ec4f851a3c7380a51298bc70d090b3d5bcceb8822",
+    "B": "cf94a7ad4575b531164bebffbcf0517fdc0cbfe7c022099af5cafe32b8a70c8b"
+  },
+  "wrapper_sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+  "audit_sha256": "a7733fc1026a31e821549ae0711568653048a13427a8644734263d75cea9181b",
+  "bench_sha256": "fa2d54b3bba87704daa26fc1ef43a322ba2cd3ee9fe4b9e38d14baa4dfe35b4e",
+  "firmware_sha256": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+  "rootfs_sha256": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d",
+  "rootfs_identity": [
+    16777234,
+    480059673,
+    8589934592,
+    1796694731566972974
+  ],
+  "runs": [
+    {
+      "id": "071202",
+      "variant": "B",
+      "release_sha256": "cf94a7ad4575b531164bebffbcf0517fdc0cbfe7c022099af5cafe32b8a70c8b",
+      "pid": 74152,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "1c60be40e760b2b8449b1e8e1359b502af7316a65c31dd86d7a4335707bb6557",
+      "proof_sha256": "146cd94ecd4ff76cb7c0ec05b93e34ece8a74334bd8dd7c671be5083487b901c",
+      "interval_ns": {
+        "File Compression": 70161503209
+      },
+      "total_ns": 70161503209,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "/Users/senya/projects/open_desktop/work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "91d166b14525b84b99eb8c46de7db028e4fd240edcdbf2a2338d4f7e52f46fd8",
+      "com1_sha256": "7ee254d5082821db1cde0db1bfeeb8b0b254c5fd4b70da12fd2d04c8717f2535"
+    },
+    {
+      "id": "071320",
+      "variant": "A",
+      "release_sha256": "0dc12d92483613a4a7f57f4ec4f851a3c7380a51298bc70d090b3d5bcceb8822",
+      "pid": 74922,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "f841ead9adafd79625f776f5bc5821dba3abed0d24c892ff51d8f336bbce2f00",
+      "proof_sha256": "10535679bf0ac3d43ac09c7848858625a613b8af649190dd069469f24064902d",
+      "interval_ns": {
+        "File Compression": 66163267125
+      },
+      "total_ns": 66163267125,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "/Users/senya/projects/open_desktop/work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "d339652610278f13980e0ec003db9b24e57979b264b0251b8f75c0d5a4593419",
+      "com1_sha256": "0f6371e178ae1298bfdf663f14af1ff46bbf6b2abd6bbd68a55dfbb18fd6adb3"
+    },
+    {
+      "id": "071434",
+      "variant": "A",
+      "release_sha256": "0dc12d92483613a4a7f57f4ec4f851a3c7380a51298bc70d090b3d5bcceb8822",
+      "pid": 75708,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "d0f0ef6834cff50065909d27345339a5656e58b8bd7ed07b05611f2cc39a4bc2",
+      "proof_sha256": "4d1e42e9fa3cf7b5a75b44c2ed7ae16e1094999f35f3af85a2b2a546bd6f8f76",
+      "interval_ns": {
+        "File Compression": 66569823000
+      },
+      "total_ns": 66569823000,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "/Users/senya/projects/open_desktop/work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "48879566bd7d265c51faee59f825c0504d70f9fd95c79920a039013e2cb854fd",
+      "com1_sha256": "834a56f512e8f72fa2501db038087a4098a836513dea29c2999b52575442ac05"
+    },
+    {
+      "id": "071548",
+      "variant": "B",
+      "release_sha256": "cf94a7ad4575b531164bebffbcf0517fdc0cbfe7c022099af5cafe32b8a70c8b",
+      "pid": 77020,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "7285fcf8d49c60829746cc18ab4f7cca4c50298ecaf8e8bd217b34e53ead1885",
+      "proof_sha256": "b16a6a298e66ea79bf873b2e92b2d1c6df589a00c155803484e367ff98d7247e",
+      "interval_ns": {
+        "File Compression": 65726277666
+      },
+      "total_ns": 65726277666,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "/Users/senya/projects/open_desktop/work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "bbf10de092d3d3029a27a6d39e169a34019719cc4e11d8f6ca1c0b6402b0edc6",
+      "com1_sha256": "2c702defb0b3e2c7c1ca67c109b302e8a544534b8f7f60d8da3b1fdd87f3c9a3"
+    }
+  ],
+  "A_ns": [
+    66163267125,
+    66569823000
+  ],
+  "B_ns": [
+    70161503209,
+    65726277666
+  ],
+  "A_median_ns": 66366545062.5,
+  "B_median_ns": 67943890437.5,
+  "A_range_ns": [
+    66163267125,
+    66569823000
+  ],
+  "B_range_ns": [
+    65726277666,
+    70161503209
+  ],
+  "pairs": [
+    {
+      "A_ns": 66163267125,
+      "B_ns": 70161503209
+    },
+    {
+      "A_ns": 66569823000,
+      "B_ns": 65726277666
+    }
+  ],
+  "median_change_percent": 2.376717627103453,
+  "non_regression_5_percent": true,
+  "B_range_below_A": false,
+  "both_pairs_improved": false,
+  "difference_exceeds_each_span": false,
+  "win_supported": false,
+  "limitation": "completed-LF host observations; intentional endpoint stop, not a completed benchmark"
+}

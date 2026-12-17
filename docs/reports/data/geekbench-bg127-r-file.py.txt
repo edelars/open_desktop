@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""One 4-vCPU file-compression BAAB, stopped at the completed Navigation line."""
+import argparse, hashlib, json, os, signal, statistics, subprocess, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT=Path('/Users/senya/projects/open_desktop')
+LAB=Path('/private/tmp/od-iret-1214/bg127r-prep')
+WRAPPER=ROOT/'work/debian-bench/smp_order_control_runner.py'
+BENCH=ROOT/'tools/bench/debian_bench.py'
+AUDIT=LAB.parent/'audit-bm14.py'
+RUNS=ROOT/'work/debian-bench/runs'
+AUDIT_SHA='a7733fc1026a31e821549ae0711568653048a13427a8644734263d75cea9181b'
+WRAPPER_SHA='d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34'
+BENCH_SHA='fa2d54b3bba87704daa26fc1ef43a322ba2cd3ee9fe4b9e38d14baa4dfe35b4e'
+RUNNERS={'A':LAB.parent/'bg116-build/runner-B','B':LAB.parent/'bg125-build/runner-D'}
+RUNNER_SHA={'A':'0dc12d92483613a4a7f57f4ec4f851a3c7380a51298bc70d090b3d5bcceb8822','B':'cf94a7ad4575b531164bebffbcf0517fdc0cbfe7c022099af5cafe32b8a70c8b'}
+ORDER=('B','A','A','B')
+FIRMWARE=ROOT/'work/debian-bench/firmware.bin'
+ROOTFS=ROOT/'work/debian-bench/out/rootfs.raw'
+FIRMWARE_SHA='3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887'
+ROOTFS_SHA='a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d'
+
+def require(ok,msg):
+    if not ok: raise ValueError(msg)
+def sha(path):
+    h=hashlib.sha256()
+    with path.open('rb') as f:
+        for b in iter(lambda:f.read(1024*1024),b''):h.update(b)
+    return h.hexdigest()
+def file_identity(path):
+    st=path.stat()
+    return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)
+def process_identity(pid, runner, expected):
+    p=subprocess.run(['/bin/ps','-p',str(pid),'-o','pid=,uid=,nice=,comm='],capture_output=True,text=True,check=True,timeout=3)
+    fields=p.stdout.strip().split(None,3)
+    require(len(fields)==4 and fields[:3]==[str(pid),'501','-5'] and fields[3]==str(runner),'runner PID/UID/nice/path mismatch')
+    require(os.getpriority(os.PRIO_PROCESS,pid)==-5 and sha(runner)==expected,'runner priority or SHA mismatch')
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.parse_args()
+    require(not sys.flags.optimize,'Python assertions must be enabled')
+    require(Path.cwd().resolve()==ROOT,'run from project root')
+    require(os.getuid()==501 and os.geteuid()==501 and os.getpriority(os.PRIO_PROCESS,0)==-5,'UID 501 and nice -5 required')
+    out=LAB/'result.json'
+    require(not out.exists() and not out.is_symlink(),'output already exists')
+    progress=out.with_name(out.name+'.progress.jsonl');require(not progress.exists() and not progress.is_symlink(),'progress exists')
+    require(sha(AUDIT)==AUDIT_SHA and sha(WRAPPER)==WRAPPER_SHA,'audit or wrapper SHA mismatch')
+    runners={a:path.resolve() for a,path in RUNNERS.items()}
+    hashes={a:sha(path) for a,path in runners.items()};require(hashes==RUNNER_SHA,'runner SHA mismatch')
+    bench_sha=sha(BENCH);require(bench_sha==BENCH_SHA,'bench SHA mismatch')
+    rootfs_identity=file_identity(ROOTFS)
+    require(sha(FIRMWARE)==FIRMWARE_SHA and sha(ROOTFS)==ROOTFS_SHA and file_identity(ROOTFS)==rootfs_identity,'preflight firmware or rootfs mismatch')
+    source=AUDIT.read_text();needle="f'20261214-{timestamp}-firmware-geekbench-4vcpu'"
+    require(source.count(needle)==1,'audit date anchor mismatch')
+    source=source.replace(needle,"f'20261217-{timestamp}-firmware-geekbench-4vcpu'",1)
+    module={'__name__':'bg78_audit','__file__':str(AUDIT)};exec(compile(source,str(AUDIT),'exec'),module);module['RUNS']=RUNS;module['WRAPPER']=WRAPPER
+    rows=[];ids=[]
+    with progress.open('x',buffering=1) as log:
+        def record(e):
+            log.write(json.dumps(e,sort_keys=True)+'\n');log.flush();os.fsync(log.fileno())
+        record({'event':'preflight','runner_sha256':hashes,'audit_sha256':AUDIT_SHA,'wrapper_sha256':WRAPPER_SHA,'bench_sha256':bench_sha,'firmware_sha256':FIRMWARE_SHA,'rootfs_sha256':ROOTFS_SHA,'rootfs_identity':rootfs_identity})
+        try:
+            for index,variant in enumerate(ORDER):
+                require(file_identity(ROOTFS)==rootfs_identity and sha(FIRMWARE)==FIRMWARE_SHA,'firmware or rootfs changed before run')
+                stamp=datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')
+                require(stamp.startswith('20261217-'),'UTC date must be 2026-12-17')
+                timestamp=stamp[9:];require(not ids or timestamp>ids[-1],'run IDs must be chronological and unique')
+                run=RUNS/f'{stamp}-firmware-geekbench-4vcpu';require(not run.exists() and not run.is_symlink(),'run output already exists')
+                require(sha(runners[variant])==hashes[variant] and sha(WRAPPER)==WRAPPER_SHA and sha(BENCH)==bench_sha and sha(AUDIT)==AUDIT_SHA,'input changed before run')
+                env={k:v for k,v in os.environ.items() if not k.startswith('OD_')}
+                env.update(OD_SMP_CONTROL='parallel',OD_SMP_ENDPOINT='navigation',OD_SECTION_RUNNER=str(runners[variant]))
+                cmd=[sys.executable,str(BENCH),'--path','firmware','--runner',str(WRAPPER),'--vcpus','4','--mode','geekbench','--budget','1200000000000','--com1-live','--out-dir',str(run)]
+                started=time.monotonic_ns();record({'event':'start','index':index,'variant':variant,'run_id':run.name,'start_mono_ns':started,'command':cmd})
+                with (LAB/f'{out.name}.{index}.log').open('x') as runlog:
+                    proc=subprocess.Popen(cmd,cwd=ROOT,env=env,stdout=runlog,stderr=subprocess.STDOUT,start_new_session=True)
+                    try:
+                        require(os.getpriority(os.PRIO_PROCESS,proc.pid)==-5,'bench child priority mismatch')
+                        checked_pid=None
+                        while proc.poll() is None:
+                            events_path=run/'smp-order-events.jsonl'
+                            if checked_pid is None and events_path.exists():
+                                lines=events_path.read_bytes().splitlines(keepends=True)
+                                if lines and lines[0].endswith(b'\n'):
+                                    launch=json.loads(lines[0]);require(launch.get('event')=='launch' and launch.get('uid')==501 and launch.get('nice')==-5 and launch.get('runner_sha256')==hashes[variant],'launch event mismatch')
+                                    checked_pid=launch['pid'];require(type(checked_pid) is int and checked_pid>0,'invalid runner PID')
+                                    process_identity(checked_pid,runners[variant],hashes[variant])
+                                    record({'event':'runner_verified','pid':checked_pid,'observed_mono_ns':time.monotonic_ns()})
+                            time.sleep(.05)
+                        code=proc.wait()
+                    except BaseException:
+                        try: os.killpg(proc.pid,signal.SIGTERM)
+                        except ProcessLookupError: pass
+                        try: proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            try: os.killpg(proc.pid,signal.SIGKILL)
+                            except ProcessLookupError: pass
+                            proc.wait()
+                        raise
+                require(code==1 and checked_pid is not None,'benchmark exit or runner PID invalid')
+                row=module['read_run'](timestamp,variant,'navigation',hashes,WRAPPER_SHA)
+                require(row['pid']==checked_pid,'proof PID mismatch')
+                require(sha(runners[variant])==hashes[variant] and sha(WRAPPER)==WRAPPER_SHA and sha(BENCH)==bench_sha and sha(AUDIT)==AUDIT_SHA,'input changed during run')
+                require(file_identity(ROOTFS)==rootfs_identity and sha(FIRMWARE)==FIRMWARE_SHA,'firmware or rootfs changed during run')
+                require(not rows or row['inputs']==rows[0]['inputs'],'benchmark inputs differ')
+                ids.append(timestamp);rows.append(row)
+                record({'event':'validated','index':index,'variant':variant,'run_id':run.name,'end_mono_ns':time.monotonic_ns(),'row':row})
+            require(file_identity(ROOTFS)==rootfs_identity and sha(ROOTFS)==ROOTFS_SHA and file_identity(ROOTFS)==rootfs_identity and sha(FIRMWARE)==FIRMWARE_SHA,'firmware or rootfs changed by end of series')
+            a=[r['total_ns'] for r in rows if r['variant']=='A'];b=[r['total_ns'] for r in rows if r['variant']=='B'];ma=statistics.median(a);mb=statistics.median(b)
+            require(ma>0 and mb>0,'invalid durations')
+            pairs=[{'A_ns':rows[1]['total_ns'],'B_ns':rows[0]['total_ns']},{'A_ns':rows[2]['total_ns'],'B_ns':rows[3]['total_ns']}]
+            nonoverlap=max(b)<min(a);both_pairs=all(p['B_ns']<p['A_ns'] for p in pairs);change=(mb/ma-1)*100
+            span_separation=ma-mb>max(max(a)-min(a),max(b)-min(b))
+            result={'endpoint':'navigation','date_utc':'20261217','order':ORDER,'runner_sha256':hashes,'wrapper_sha256':WRAPPER_SHA,'audit_sha256':AUDIT_SHA,'bench_sha256':bench_sha,'firmware_sha256':FIRMWARE_SHA,'rootfs_sha256':ROOTFS_SHA,'rootfs_identity':rootfs_identity,
+                    'runs':rows,'A_ns':a,'B_ns':b,'A_median_ns':ma,'B_median_ns':mb,'A_range_ns':[min(a),max(a)],'B_range_ns':[min(b),max(b)],
+                    'pairs':pairs,'median_change_percent':change,'non_regression_5_percent':change<=5,'B_range_below_A':nonoverlap,'both_pairs_improved':both_pairs,
+                    'difference_exceeds_each_span':span_separation,'win_supported':change<=-5 and span_separation and nonoverlap and both_pairs,'limitation':'completed-LF host observations; intentional endpoint stop, not a completed benchmark'}
+            with out.open('x') as f:json.dump(result,f,indent=2);f.write('\n')
+            record({'event':'complete','result':str(out),'sha256':sha(out)})
+            print(f"non_regression={result['non_regression_5_percent']} win_supported={result['win_supported']} output={out}")
+            return 0 if result['non_regression_5_percent'] else 2
+        except (AssertionError,ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError,json.JSONDecodeError) as exc:
+            record({'event':'error','type':type(exc).__name__,'reason':str(exc),'observed_mono_ns':time.monotonic_ns()})
+            raise
+if __name__=='__main__':
+    try:sys.exit(main())
+    except (AssertionError,ValueError,OSError,KeyError,TypeError,subprocess.SubprocessError,json.JSONDecodeError) as exc:
+        print(f'bg78-file: {type(exc).__name__}: {exc}',file=sys.stderr);sys.exit(1)
