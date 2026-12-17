@@ -1284,6 +1284,12 @@ pub(crate) struct TurboEngine {
     /// Model an ABI-permitted v16 clobber after atomic helpers in a directed test.
     #[cfg(test)]
     test_atomic_helper_clobbers_v16: bool,
+    /// Force caller-saved SIMD clobber in directed memory-helper tests.
+    #[cfg(test)]
+    test_clobber_xmm_homes_on_mem_helper: bool,
+    /// Inject a deterministic native stop at the resident loop backedge.
+    #[cfg(test)]
+    test_force_resident_loop_kick: bool,
     /// Benchmark-only switch that preserves code-watch registration on an Interleaved cached hit.
     #[cfg(test)]
     test_force_code_watch_registration_on_cached_hit: bool,
@@ -1747,6 +1753,10 @@ impl TurboEngine {
             test_force_duplicate_fast_fill_watch_pass: false,
             #[cfg(test)]
             test_atomic_helper_clobbers_v16: false,
+            #[cfg(test)]
+            test_clobber_xmm_homes_on_mem_helper: false,
+            #[cfg(test)]
+            test_force_resident_loop_kick: false,
             #[cfg(test)]
             test_force_code_watch_registration_on_cached_hit: false,
             #[cfg(test)]

@@ -19790,3 +19790,835 @@ fn bg58_lazy_home_after_memory_helper_and_fault_matches_general() {
         }
     }
 }
+
+#[test]
+fn movd_preserves_dirty_home_until_fxsave() {
+    let mut code = vec![0x48, 0xb8]; // mov rax, DATA
+    code.extend_from_slice(&DATA.to_le_bytes());
+    code.extend_from_slice(&[0x0f, 0x57, 0xc0]); // xorps xmm0,xmm0
+    code.extend_from_slice(&[0x66, 0x0f, 0x6e, 0x08]); // movd xmm1,[rax]
+    code.extend_from_slice(&[0x48, 0x0f, 0xae, 0x40, 0x40]); // fxsave64 [rax+0x40]
+    code.push(0xf4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0xf6);
+        machine.fp.as_mut().unwrap().sse.xmm[0] = [0x5a; 16];
+        put(&machine.bus, DATA, &[0x12, 0x34, 0x56, 0x78]);
+        put(&machine.bus, DATA + 0x40, &[0; 512]);
+    };
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let outcome = Case::new("movd dirty home before fxsave", 0xc16, &prepare)
+            .program(&code)
+            .budget(16)
+            .calls(1)
+            .fresh()
+            .memory_order(order)
+            .check();
+        assert_eq!(get_qword(&outcome.turbo.bus, DATA + 0x40 + 160), 0);
+        assert_eq!(get_qword(&outcome.turbo.bus, DATA + 0x40 + 168), 0);
+        assert_eq!(
+            get_qword(&outcome.turbo.bus, DATA + 0x40 + 176),
+            0x7856_3412
+        );
+        assert_eq!(get_qword(&outcome.turbo.bus, DATA + 0x40 + 184), 0);
+        assert_eq!(outcome.report.instructions_executed, 5);
+        assert_eq!(outcome.report.exit, "Run(Halted)");
+        assert_eq!(
+            outcome.stats.general_steps, 1,
+            "only HLT uses the general step"
+        );
+    }
+}
+
+#[test]
+fn movd_then_atomic_retry_preserves_dirty_home() {
+    for fault in [false, true] {
+        let cold = if fault { READ_ONLY } else { DATA + 0x6000 };
+        let mut asm = Asm::new(CODE);
+        asm.raw(&[0x0f, 0x57, 0xc1]); // xorps xmm0,xmm1
+        asm.raw(&[0x66, 0x0f, 0x6e, 0x0f]); // movd xmm1,[rdi]
+        asm.raw(&[0x48, 0x87, 0x0b]); // xchg [rbx],rcx
+        asm.hlt();
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &asm.bytes);
+            m.sse(29);
+            m.fp.as_mut().unwrap().sse.xmm[0] = [0x55; 16];
+            m.fp.as_mut().unwrap().sse.xmm[1] = [0xf0; 16];
+            m.state.gpr[Register::Rbx as usize] = cold;
+            m.state.gpr[Register::Rcx as usize] = 1;
+            m.state.gpr[Register::Rdi as usize] = DATA + 0x2000;
+            put(&m.bus, DATA + 0x2000, &[0x12, 0x34, 0x56, 0x78]);
+            if !fault {
+                put_qword(&m.bus, cold, 0x11);
+            }
+        };
+        let mut reference = Machine::new(0x532);
+        let mut turbo = Machine::new(0x532);
+        prepare(&mut reference);
+        prepare(&mut turbo);
+        let mut engine = TurboEngine::new_for_vcpu_order(
+            0,
+            super::MemoryOrder::Tso,
+            super::test_arena().expect("test arena"),
+        )
+        .expect("turbo engine");
+        engine.test_clobber_xmm_homes_on_mem_helper = true;
+        engine.test_atomic_helper_clobbers_v16 = true;
+        let left = run_reference(&mut reference, 4);
+        let right = run_turbo(&mut turbo, &mut engine, 4);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None,
+            "fault={fault}"
+        );
+        assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[0], [0xa5; 16]);
+        assert!(engine.stats.helper_writes > 0);
+        if fault {
+            assert!(left.page_fault.is_some());
+            assert_eq!(engine.stats.retired, 2);
+            assert!(engine.stats.tlb_fallbacks > 0);
+        } else {
+            assert_eq!(engine.stats.retired, 3);
+            assert_eq!(turbo.state.activity, Some(CpuActivity::Halted));
+            assert_eq!(get_qword(&turbo.bus, cold), 1);
+        }
+    }
+}
+
+#[test]
+fn movd_memory_preserves_other_xmm_homes_on_cold_and_warm_access() {
+    for order in [super::MemoryOrder::Tso, super::MemoryOrder::Relaxed] {
+        for dst in [0u8, 5, 15] {
+            let other = (dst + 3) % 16;
+            let clean = (dst + 7) % 16;
+            let scratch = (dst + 11) % 16;
+            let mut asm = Asm::new(CODE);
+            // Load a clean source home and create dirty homes before the memory load.
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0f, 0x6f],
+                scratch,
+                Rm::R(clean),
+                &[],
+            );
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0f, 0xef],
+                other,
+                Rm::R(clean),
+                &[],
+            );
+            asm.enc(&[0x66], false, false, &[0x0f, 0xef], dst, Rm::R(other), &[]);
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0f, 0x6e],
+                dst,
+                Rm::M(RBX, 0),
+                &[],
+            );
+            asm.enc(&[0x66], false, false, &[0x0f, 0xef], other, Rm::R(dst), &[]);
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0f, 0xef],
+                other,
+                Rm::R(clean),
+                &[],
+            );
+            asm.hlt();
+            let code = asm.bytes;
+            let mut reference = Machine::new(0x2c);
+            let mut turbo = Machine::new(0x2c);
+            for machine in [&mut reference, &mut turbo] {
+                machine.code(CODE, &code);
+                machine.sse(29);
+                machine.fp_sse_declared = true;
+                machine.state.gpr[Register::Rbx as usize] = DATA + 16;
+                machine.state.rflags |= 1 | (1 << 6);
+                for i in 0..16 {
+                    machine.fp.as_mut().unwrap().sse.xmm[i] = [i as u8 + 1; 16];
+                }
+                put_qword(&machine.bus, DATA + 16, 0x1122_3344_89ab_cdef);
+            }
+            let mut engine =
+                TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("arena"))
+                    .expect("engine");
+            engine.test_clobber_xmm_homes_on_mem_helper = true;
+            for pass in 0..2 {
+                let fills = engine.stats.tlb_fills;
+                let retired = engine.stats.retired;
+                let general = engine.stats.general_steps;
+                let reads = engine.stats.helper_reads;
+                let left = run_reference(&mut reference, 100);
+                let right = run_turbo(&mut turbo, &mut engine, 100);
+                assert_eq!(
+                    difference(&reference, &turbo, &view(&left), &view(&right)),
+                    None,
+                    "dst={dst} pass={pass}"
+                );
+                assert_eq!(left.instructions_executed, 7);
+                assert_eq!(right.instructions_executed, 7);
+                assert_eq!(engine.stats.retired - retired, 6, "native retirement");
+                assert_eq!(engine.stats.general_steps - general, 1);
+                if pass == 0 {
+                    assert!(engine.stats.tlb_fills > fills, "cold access");
+                    assert!(engine.stats.helper_reads > reads, "cold read uses helper");
+                } else {
+                    assert_eq!(engine.stats.tlb_fills, fills, "warm access");
+                    assert_eq!(engine.stats.helper_reads, reads, "warm read avoids helper");
+                }
+                carry(&mut reference, &left);
+                carry(&mut turbo, &right);
+                reference.state.rip = CODE;
+                turbo.state.rip = CODE;
+                reference.state.activity = Some(CpuActivity::Running);
+                turbo.state.activity = Some(CpuActivity::Running);
+            }
+        }
+    }
+}
+
+#[test]
+fn movd_cross_page_and_fault_preserve_dirty_homes() {
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for (address, fault) in [
+            (DATA + 0xffe, false),
+            (UNMAPPED - 2, true),
+            (UNMAPPED, true),
+        ] {
+            let mut asm = Asm::new(CODE);
+            asm.enc(&[0x66], false, false, &[0x0f, 0xef], 0, Rm::R(1), &[]);
+            asm.enc(&[0x66], false, false, &[0x0f, 0xef], 5, Rm::R(6), &[]);
+            asm.enc(&[0x66], false, false, &[0x0f, 0x6e], 0, Rm::M(RBX, 0), &[]);
+            asm.hlt();
+            let code = asm.bytes;
+            let mut reference = Machine::new(0x2c);
+            let mut turbo = Machine::new(0x2c);
+            for machine in [&mut reference, &mut turbo] {
+                machine.code(CODE, &code);
+                machine.sse(29);
+                machine.fp_sse_declared = true;
+                machine.idt();
+                machine.state.gpr[Register::Rbx as usize] = address;
+                machine.state.rflags |= 1 | (1 << 6);
+                machine.fp.as_mut().unwrap().sse.xmm[0] = [0xaa; 16];
+                machine.fp.as_mut().unwrap().sse.xmm[5] = [0xbb; 16];
+                machine.fp.as_mut().unwrap().sse.xmm[1] = [0x11; 16];
+                machine.fp.as_mut().unwrap().sse.xmm[6] = [0x66; 16];
+                put_qword(&machine.bus, DATA + 0xff8, 0x0706_0504_0302_0100);
+                put_qword(&machine.bus, DATA + 0x1000, 0x0f0e_0d0c_0b0a_0908);
+            }
+            let mut engine =
+                TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("arena"))
+                    .expect("engine");
+            engine.test_clobber_xmm_homes_on_mem_helper = true;
+            let left = run_reference(&mut reference, 100);
+            let right = run_turbo(&mut turbo, &mut engine, 100);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None,
+                "address={address:#x}"
+            );
+            assert!(
+                engine.stats.retired >= 2,
+                "the preceding XMM operations must be native"
+            );
+            assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[5], [0xdd; 16]);
+            assert!(
+                engine.stats.helper_reads > 0,
+                "slow/faulting read uses helper"
+            );
+            if fault {
+                assert_eq!(right.delivered_page_faults, 1);
+                assert_eq!(
+                    turbo.fp.as_ref().unwrap().sse.xmm[0],
+                    [0xbb; 16],
+                    "faulting MOVD must not commit"
+                );
+                let rsp = turbo.state.gpr[Register::Rsp as usize];
+                assert_eq!(
+                    get_qword(&turbo.bus, rsp + 8),
+                    CODE + 8,
+                    "fault must restart at MOVD"
+                );
+            } else {
+                assert_eq!(right.delivered_page_faults, 0);
+                let mut expected = [0; 16];
+                expected[..4].copy_from_slice(&[6, 7, 8, 9]);
+                assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[0], expected);
+                assert!(
+                    engine.stats.helper_reads > 0,
+                    "cross-page load must exercise helper"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn movd_gate_codegen_is_scoped() {
+    use od_jit::arm64::a64;
+    let movd = &[0x66, 0x0f, 0x6e, 0x03][..];
+    let movq = &[0x66, 0x48, 0x0f, 0x6e, 0x03][..];
+    let movd_reg = &[0x66, 0x0f, 0x6e, 0xc3][..];
+    for (prior, second, expected) in [
+        (false, movd, 1),
+        (true, movd, 1),
+        (true, movq, 2),
+        (true, movd_reg, 2),
+    ] {
+        let mut code = Vec::new();
+        if prior {
+            code.extend_from_slice(&[0x66, 0x0f, 0x6f, 0xc1]);
+        }
+        code.extend_from_slice(second);
+        code.push(0xf4);
+        let mut m = Machine::new(0xb87);
+        m.code(CODE, &code);
+        m.sse(29);
+        m.state.gpr[RBX as usize] = DATA;
+        put(&m.bus, DATA, &[0; 16]);
+        let mut engine = Engine::fresh(&m, super::MemoryOrder::Relaxed);
+        let _ = run_turbo(&mut m, engine.get(), if prior { 2 } else { 1 });
+        let words = engine.get().generated_words_for_test();
+        let gate = a64::ldr_imm(8, 16, 21, super::CTX_XMM);
+        let count = words
+            .windows(2)
+            .filter(|w| w[0] == gate && w[1] & 0xff00_001f == 0xb400_0010)
+            .count();
+        assert_eq!(count, expected, "prior={prior} code={second:02x?}");
+    }
+}
+
+#[test]
+fn movd_gate_closed_at_block_entry_matches_general() {
+    let code = [0x66, 0x0f, 0x6e, 0x03, 0xf4];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(29);
+            m.state.cr0 = m.state.cr0.map(|cr0| cr0 | (1 << 3));
+            m.state.gpr[RBX as usize] = DATA;
+            put(&m.bus, DATA, &[0; 4]);
+        };
+        Case::new("closed entry gate", 0xb87, &prepare)
+            .program(&code)
+            .memory_order(order)
+            .budget(2)
+            .calls(1)
+            .fresh()
+            .check();
+    }
+}
+
+// Construct representative loops with resident XMM homes.
+fn resident_sse_loop_program(four_streams: bool, dirty_before: bool) -> Vec<u8> {
+    let mut asm = Asm::new(CODE);
+    for reg in 0..if four_streams { 4u8 } else { 1u8 } {
+        let same = 0xc0 | (reg << 3) | reg;
+        if dirty_before {
+            // Make an XMM home dirty before a load that can miss or fault.
+            asm.raw(&[0x66, 0x0f, 0xfe, 0xe0 | (reg << 3) | reg]);
+        }
+        asm.raw(&[0x66, 0x0f, 0x6e, 0x43 | (reg << 3), reg * 4]);
+        asm.raw(&[0x66, 0x0f, 0x60, same]);
+        asm.raw(&[0x66, 0x0f, 0x71, 0xe0 | reg, 3]);
+        asm.raw(&[0x66, 0x41, 0x0f, 0xd5, same]);
+        asm.raw(&[0x66, 0x0f, 0x61, same]);
+        asm.raw(&[0x66, 0x0f, 0x72, 0xe0 | reg, 4]);
+        asm.raw(&[0x66, 0x0f, 0xfe, 0xe0 | (reg << 3) | reg]);
+    }
+    asm.raw(&[0x49, 0xff, 0xc1, 0x49, 0x39, 0xf9]);
+    let disp = -(asm.bytes.len() as i32 + 6);
+    asm.raw(&[0x0f, 0x85]);
+    asm.raw(&disp.to_le_bytes());
+    asm.hlt();
+    asm.bytes
+}
+
+fn assert_resident_sse_loop_path(words: &[u32]) {
+    use od_jit::arm64::a64;
+    assert!(
+        (0..words.len()).any(|i| {
+            let word = words[i];
+            if word & 0xfc00_0000 != 0x1400_0000 {
+                return false;
+            }
+            let offset = ((word & 0x03ff_ffff) as i32) << 6 >> 6;
+            let target = i as i64 + i64::from(offset);
+            if target <= 0 || target >= i as i64 {
+                return false;
+            }
+            let prev = words[target as usize - 1];
+            prev & 0xffc0_0000 == a64::ldr_q(0, 0, 0) & 0xffc0_0000
+                && (prev >> 5) & 31 == 16
+                && prev & 31 >= 16
+        }),
+        "resident loop must branch back immediately after preloaded XMM homes"
+    );
+}
+
+#[test]
+fn resident_loop_budgets_fallthrough_and_aliases_match_reference() {
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for streams in [false, true] {
+            let code = resident_sse_loop_program(streams, true);
+            for limit in [1u64, 2, 4] {
+                // Include the boundary on either side of the first and later backedges.
+                for budget in 1..=if streams { 110 } else { 38 } {
+                    let prepare = |m: &mut Machine| {
+                        m.code(CODE, &code);
+                        m.sse(29);
+                        m.fp_sse_declared = true;
+                        m.state.gpr[RBX as usize] = DATA;
+                        m.state.gpr[R9 as usize] = 0;
+                        m.state.gpr[RDI as usize] = limit;
+                        put(
+                            &m.bus,
+                            DATA,
+                            &[
+                                0x10, 0x23, 0x80, 0xfb, 0x35, 0x71, 0xc2, 0x0a, 0x4d, 0x92, 0xe1,
+                                0x6f, 0x7e, 0x81, 0x02, 0xd3,
+                            ],
+                        );
+                        for i in 0..16 {
+                            m.fp.as_mut().unwrap().sse.xmm[i] = [i as u8 + 1; 16];
+                        }
+                    };
+                    Case::new("resident loop loop budget", 0xb139, &prepare)
+                        .program(&code)
+                        .memory_order(order)
+                        .budget(budget)
+                        .calls(1)
+                        .fresh()
+                        .check();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn resident_loop_misses_and_faults_preserve_dirty_xmm() {
+    let code = resident_sse_loop_program(false, true);
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for address in [DATA, DATA + 0xffe, UNMAPPED - 2, UNMAPPED] {
+            let mut reference = Machine::new(0xb139);
+            let mut turbo = Machine::new(0xb139);
+            for m in [&mut reference, &mut turbo] {
+                m.code(CODE, &code);
+                m.sse(29);
+                m.fp_sse_declared = true;
+                m.idt();
+                m.state.gpr[RBX as usize] = address;
+                m.state.gpr[R9 as usize] = 0;
+                m.state.gpr[RDI as usize] = 3;
+                for i in 0..16 {
+                    m.fp.as_mut().unwrap().sse.xmm[i] = [i as u8 + 1; 16];
+                }
+                put_qword(&m.bus, DATA + 0xff8, 0x0706_0504_0302_0100);
+                put_qword(&m.bus, DATA + 0x1000, 0x0f0e_0d0c_0b0a_0908);
+            }
+            let mut engine =
+                TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("arena"))
+                    .expect("engine");
+            engine.test_clobber_xmm_homes_on_mem_helper = true;
+            let left = run_reference(&mut reference, 40);
+            let right = run_turbo(&mut turbo, &mut engine, 40);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None,
+                "address={address:#x} order={order:?}"
+            );
+            assert!(engine.stats.helper_reads > 0);
+            if address >= UNMAPPED - 2 {
+                assert_eq!(right.delivered_page_faults, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn resident_loop_closed_xmm_gate_matches_reference() {
+    let code = resident_sse_loop_program(false, true);
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(29);
+            m.state.cr0 = m.state.cr0.map(|cr0| cr0 | (1 << 3));
+            m.state.gpr[RBX as usize] = DATA;
+            m.state.gpr[RDI as usize] = 2;
+            put(&m.bus, DATA, &[0; 16]);
+        };
+        let mut machine = Machine::new(0xb139);
+        prepare(&mut machine);
+        let mut engine = Engine::fresh(&machine, order);
+        let _ = run_turbo(&mut machine, engine.get(), 16);
+        assert_resident_sse_loop_path(&engine.get().generated_words_for_test());
+        assert_eq!(
+            engine.get().stats.retired,
+            0,
+            "closed entry gate retires no native instruction"
+        );
+        assert!(
+            engine.get().stats.general_steps > 0,
+            "closed gate returns to the general step"
+        );
+        Case::new("resident loop closed XMM gate", 0xb139, &prepare)
+            .program(&code)
+            .memory_order(order)
+            .budget(16)
+            .calls(1)
+            .fresh()
+            .check();
+    }
+}
+
+#[test]
+fn resident_four_stream_loop_matches_reference() {
+    let code = resident_sse_loop_program(true, false);
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for budget in [1, 30, 31, 32, 61, 62, 63, 94] {
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.sse(29);
+                m.fp_sse_declared = true;
+                m.state.gpr[RBX as usize] = DATA;
+                m.state.gpr[R9 as usize] = 0;
+                m.state.gpr[RDI as usize] = 3;
+                put(
+                    &m.bus,
+                    DATA,
+                    &[
+                        0x10, 0x23, 0x80, 0xfb, 0x35, 0x71, 0xc2, 0x0a, 0x4d, 0x92, 0xe1, 0x6f,
+                        0x7e, 0x81, 0x02, 0xd3,
+                    ],
+                );
+                for i in 0..16 {
+                    m.fp.as_mut().unwrap().sse.xmm[i] = [i as u8 + 1; 16];
+                }
+            };
+            Case::new("resident four-stream loop", 0xb139, &prepare)
+                .program(&code)
+                .memory_order(order)
+                .budget(budget)
+                .calls(1)
+                .fresh()
+                .check();
+        }
+    }
+}
+
+#[test]
+fn resident_loop_second_iteration_movd_fault_preserves_prior_value_and_flags() {
+    let code = [
+        0x66, 0x41, 0x0f, 0x6e, 0x01, // movd xmm0,[r9]
+        0x49, 0xff, 0xc1, // inc r9
+        0x49, 0x39, 0xf9, // cmp r9,rdi
+        0x0f, 0x85, 0xef, 0xff, 0xff, 0xff, // jne CODE
+        0xf4,
+    ];
+    let boundary = DATA + DATA_PAGES * 0x1000;
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let mut reference = Machine::new(0xb139);
+        let mut turbo = Machine::new(0xb139);
+        for m in [&mut reference, &mut turbo] {
+            m.code(CODE, &code);
+            m.sse(29);
+            m.fp_sse_declared = true;
+            m.idt();
+            m.state.gpr[R9 as usize] = boundary - 4;
+            m.state.gpr[RDI as usize] = boundary + 20;
+            m.state.rflags |= ZF;
+            m.fp.as_mut().unwrap().sse.xmm[0] = [0xaa; 16];
+            put(&m.bus, boundary - 4, &[0x12, 0x34, 0x56, 0x78]);
+        }
+        let mut engine =
+            TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("arena"))
+                .expect("engine");
+        engine.test_clobber_xmm_homes_on_mem_helper = true;
+        let left = run_reference(&mut reference, 20);
+        let right = run_turbo(&mut turbo, &mut engine, 20);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None,
+            "order={order:?}"
+        );
+        assert_resident_sse_loop_path(&engine.generated_words_for_test());
+        assert_eq!(right.delivered_page_faults, 1);
+        assert_eq!(turbo.state.gpr[R9 as usize], boundary - 3);
+        let mut expected = [0u8; 16];
+        expected[..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[0], expected);
+        let rsp = turbo.state.gpr[Register::Rsp as usize];
+        let ref_rsp = reference.state.gpr[Register::Rsp as usize];
+        assert_eq!(get_qword(&turbo.bus, rsp + 8), CODE);
+        let flags = get_qword(&turbo.bus, rsp + 24);
+        assert_eq!(flags, get_qword(&reference.bus, ref_rsp + 24));
+        assert_eq!(flags & ZF, 0);
+        assert!(engine.stats.helper_reads > 0);
+    }
+}
+
+#[test]
+fn resident_loop_codegen_has_backedge_and_tso_stop_check() {
+    use od_jit::arm64::a64;
+    let code = resident_sse_loop_program(true, false);
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let mut machine = Machine::new(0xb139);
+        machine.code(CODE, &code);
+        machine.sse(29);
+        machine.fp_sse_declared = true;
+        machine.state.gpr[RBX as usize] = DATA;
+        machine.state.gpr[R9 as usize] = 0;
+        machine.state.gpr[RDI as usize] = 3;
+        put(&machine.bus, DATA, &[1; 16]);
+        let mut engine = Engine::fresh(&machine, order);
+        let _ = run_turbo(&mut machine, engine.get(), 31);
+        let words = engine.get().generated_words_for_test();
+        let loads: Vec<u32> = (0..12u32).map(|i| a64::ldr_q(16 + i, 16, 16 * i)).collect();
+        let start = words
+            .windows(loads.len())
+            .position(|w| w == loads.as_slice())
+            .expect("all four-stream XMM homes must be preloaded together");
+        let entry = start + loads.len();
+        let backedge = (entry..words.len())
+            .find(|&i| {
+                let w = words[i];
+                if w & 0xfc00_0000 != 0x1400_0000 {
+                    return false;
+                }
+                let offset = ((w & 0x03ff_ffff) as i32) << 6 >> 6;
+                (i as i64 + i64::from(offset)) == entry as i64
+            })
+            .expect("native branch must return directly to the resident loop body");
+        // Retry budget is SUB X20,X20,#31; TBNZ X20,#63,retry; B entry.
+        let sub = backedge - 2;
+        assert_eq!(words[sub], a64::sub_imm(true, 20, 20, 31, false));
+        let retry_branch = words[sub + 1];
+        assert_eq!(retry_branch & 0xfff8_001f, 0xb7f8_0014);
+        let branch_target = |index: usize, bits: u32, shift: u32| -> usize {
+            let raw = (words[index] >> shift) & ((1 << bits) - 1);
+            let offset = (raw as i32) << (32 - bits) >> (32 - bits);
+            usize::try_from(index as i64 + i64::from(offset)).expect("local branch target")
+        };
+        let retry = branch_target(sub + 1, 14, 5);
+        assert!(retry > backedge && retry + 10 < words.len());
+        assert_eq!(words[retry], a64::add_imm(true, 20, 20, 31, false));
+        let flush: Vec<u32> = std::iter::once(a64::ldr_imm(8, 16, 21, super::CTX_XMM))
+            .chain((0..8u32).map(|i| a64::str_q(16 + i, 16, 16 * i)))
+            .collect();
+        assert_eq!(
+            &words[retry + 1..retry + 1 + flush.len()],
+            flush.as_slice(),
+            "budget retry flushes every dirty home"
+        );
+        if order == super::MemoryOrder::Tso {
+            let stop = (entry..sub)
+                .rfind(|&i| words[i] == a64::ldr_imm(8, 10, 21, super::CTX_STOP))
+                .expect("TSO taken path checks stop");
+            assert_eq!(words[stop + 2], 0x3940_014b, "load stop byte");
+            assert_eq!(
+                words[stop + 3] & 0xff00_001f,
+                0x3500_000b,
+                "CBNZ W11, kicked"
+            );
+            assert_eq!(
+                stop + 4,
+                sub,
+                "stop check immediately precedes budget subtraction"
+            );
+            let kicked = branch_target(stop + 3, 19, 5);
+            assert!(kicked > retry && kicked + flush.len() <= words.len());
+            assert_eq!(
+                &words[kicked..kicked + flush.len()],
+                flush.as_slice(),
+                "kick target flushes every dirty home"
+            );
+            let fallthrough_flush = (entry..stop)
+                .rfind(|&i| i + flush.len() <= stop && words[i..i + flush.len()] == flush[..])
+                .expect("fallthrough flush before taken path");
+            let taken = (entry..fallthrough_flush)
+                .rfind(|&i| {
+                    words[i] & 0xff00_0010 == 0x5400_0000 && branch_target(i, 19, 5) == stop
+                })
+                .expect("conditional taken branch targets stop check");
+            assert!(taken < fallthrough_flush);
+            assert!(
+                (fallthrough_flush + flush.len()..stop)
+                    .any(|i| words[i] & 0xfc00_0000 == 0x1400_0000),
+                "fallthrough branches to lookup before taken path"
+            );
+        }
+    }
+}
+
+#[test]
+fn resident_loop_parity_branches_match_reference() {
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for opcode in [0x8a, 0x8b] {
+            // JP and JNP
+            for limit in [1u64, 2, 3, 4] {
+                let code = [
+                    0x66, 0x0f, 0xfe, 0xc1, // paddd xmm0,xmm1
+                    0x49, 0xff, 0xc1, // inc r9
+                    0x49, 0x39, 0xf9, // cmp r9,rdi
+                    0x0f, opcode, 0xf0, 0xff, 0xff, 0xff, // branch to CODE
+                    0xf4,
+                ];
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(29);
+                    m.fp_sse_declared = true;
+                    m.state.gpr[R9 as usize] = 0;
+                    m.state.gpr[RDI as usize] = limit;
+                };
+                let mut compiled = Machine::new(0xb139);
+                prepare(&mut compiled);
+                let mut engine = Engine::fresh(&compiled, order);
+                let _ = run_turbo(&mut compiled, engine.get(), 20);
+                assert_resident_sse_loop_path(&engine.get().generated_words_for_test());
+                Case::new("resident loop parity branch", 0xb139, &prepare)
+                    .program(&code)
+                    .memory_order(order)
+                    .budget(20)
+                    .calls(1)
+                    .fresh()
+                    .check();
+            }
+        }
+    }
+}
+
+#[test]
+fn resident_loop_deterministic_kick_at_resident_backedge() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let code = resident_sse_loop_program(false, true);
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(29);
+        m.fp_sse_declared = true;
+        m.state.gpr[RBX as usize] = DATA;
+        m.state.gpr[R9 as usize] = 0;
+        m.state.gpr[RDI as usize] = 3;
+        put(&m.bus, DATA, &[0x10, 0x23, 0x80, 0xfb]);
+        for i in 0..16 {
+            m.fp.as_mut().unwrap().sse.xmm[i] = [i as u8 + 1; 16];
+        }
+    };
+    let mut reference = Machine::new(0xb139);
+    let mut turbo = Machine::new(0xb139);
+    prepare(&mut reference);
+    prepare(&mut turbo);
+    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
+    engine.get().test_force_resident_loop_kick = true;
+    let state = turbo.state.clone();
+    let fp = turbo.fp.clone();
+    let defined = turbo.defined;
+    // Compile and warm translations without a native stop pointer.
+    let _ = run_turbo(&mut turbo, engine.get(), 11);
+    assert_resident_sse_loop_path(&engine.get().generated_words_for_test());
+    turbo.state = state;
+    turbo.fp = fp;
+    turbo.defined = defined;
+    engine.get().stats = super::TurboStats::default();
+    let stop = AtomicU8::new(0);
+    let expected = run_reference(&mut reference, 11);
+    let actual = run_turbo_with_stop(&mut turbo, engine.get(), 100, Some(&stop));
+    assert_eq!(expected.instructions_executed, 11);
+    assert_eq!(actual.exit, PagedCpl0SetExit::Run(RunExit::StopRequested));
+    assert_eq!(actual.instructions_executed, 11);
+    assert_eq!(engine.get().stats.retired, 11);
+    assert_eq!(engine.get().stats.general_steps, 0);
+    assert_eq!(stop.load(Ordering::SeqCst), 0);
+    assert_eq!(turbo.state.rip, CODE);
+    assert_eq!(turbo.state, reference.state);
+    assert_eq!(turbo.fp, reference.fp);
+    assert_eq!(turbo.defined, reference.defined);
+}
+
+#[test]
+fn resident_loop_legacy_vector_alias_and_fallback_match_reference() {
+    use od_jit::arm64::a64;
+
+    // PMULLD, PCMPEQQ and PCMPGTQ are SSE4.x.
+    // Their register forms currently share the Vector emitter. PXOR and the PS/PD
+    // logical spellings decode through Logic and must use the ordinary path.
+    let cases: &[(&str, &[u8], bool)] = &[
+        ("pmulld", &[0x66, 0x0f, 0x38, 0x40], true),
+        ("pcmpeqq", &[0x66, 0x0f, 0x38, 0x29], true),
+        ("pcmpgtq", &[0x66, 0x0f, 0x38, 0x37], true),
+        ("pxor", &[0x66, 0x0f, 0xef], false),
+        ("andps", &[0x0f, 0x54], false),
+        ("andpd", &[0x66, 0x0f, 0x54], false),
+        ("xorps", &[0x0f, 0x57], false),
+        ("xorpd", &[0x66, 0x0f, 0x57], false),
+    ];
+    for &(name, opcode, resident) in cases {
+        for alias in [false, true] {
+            for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+                let mut asm = Asm::new(CODE);
+                asm.raw(opcode);
+                asm.raw(&[if alias { 0xc0 } else { 0xc1 }]); // xmm0,xmm0/1
+                asm.raw(&[0x49, 0xff, 0xc1]); // inc r9
+                asm.raw(&[0x49, 0x39, 0xf9]); // cmp r9,rdi
+                let disp = -(asm.bytes.len() as i32 + 6);
+                asm.raw(&[0x0f, 0x85]); // jne CODE
+                asm.raw(&disp.to_le_bytes());
+                asm.hlt();
+                let decoded = decode_all(CODE, &asm.bytes).unwrap();
+                assert!(super::jit::admitted(&decoded[0], super::CodeMode::User));
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &asm.bytes);
+                    m.sse(29);
+                    m.fp_sse_declared = true;
+                    m.state.gpr[R9 as usize] = 0;
+                    m.state.gpr[RDI as usize] = 3;
+                    m.fp.as_mut().unwrap().sse.xmm[0] = [0x53; 16];
+                    m.fp.as_mut().unwrap().sse.xmm[1] = [0xa6; 16];
+                };
+                let mut reference = Machine::new(0xb139);
+                let mut turbo = Machine::new(0xb139);
+                prepare(&mut reference);
+                prepare(&mut turbo);
+                let mut engine = Engine::fresh(&turbo, order);
+                let left = run_reference(&mut reference, 13);
+                let right = run_turbo(&mut turbo, engine.get(), 13);
+                assert_eq!(
+                    difference(&reference, &turbo, &view(&left), &view(&right)),
+                    None,
+                    "{name} alias={alias} order={order:?}"
+                );
+                assert_eq!(right.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+                assert_eq!(engine.get().stats.retired, 12);
+                let words = engine.get().generated_words_for_test();
+                let mut preload = vec![a64::ldr_q(16, 16, 0)];
+                if !alias {
+                    preload.push(a64::ldr_q(17, 16, 16));
+                }
+                let selected = words.windows(preload.len()).enumerate().any(|(start, w)| {
+                    if w != preload.as_slice() {
+                        return false;
+                    }
+                    let entry = start + preload.len();
+                    (entry..words.len()).any(|i| {
+                        let word = words[i];
+                        if word & 0xfc00_0000 != 0x1400_0000 {
+                            return false;
+                        }
+                        let offset = ((word & 0x03ff_ffff) as i32) << 6 >> 6;
+                        i as i64 + i64::from(offset) == entry as i64
+                    })
+                });
+                assert_eq!(selected, resident, "{name} alias={alias} order={order:?}");
+            }
+        }
+    }
+}

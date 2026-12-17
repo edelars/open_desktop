@@ -5504,6 +5504,8 @@ struct SlowStub {
     rip: u64,
     /// S7-32 (`OP_MMIO`): where the code goes on after an access through a device (status 2).
     mmio: Option<Label>,
+    home_valid: u16,
+    home_dirty: u16,
 }
 
 /// S7-32: the rest of a plain load or store after its access ([`Ctx::load_end`]): in the main
@@ -6319,8 +6321,23 @@ impl<'e> Ctx<'e> {
     }
 
     fn load_mem_with(&mut self, size: u32, dst: u32, save: &[u32], mmio: Option<MmioRest>) {
-        // TURBO_SSE S3: a miss calls the memory helper, which clobbers the homes.
-        self.xmm_flush_invalidate();
+        self.load_mem_with_homes(size, dst, save, mmio, false);
+    }
+
+    fn load_mem_with_homes(
+        &mut self,
+        size: u32,
+        dst: u32,
+        save: &[u32],
+        mmio: Option<MmioRest>,
+        preserve: bool,
+    ) {
+        let (home_valid, home_dirty) = if preserve {
+            (xmm_home_mask(&self.home_valid), self.home_dirty_mask())
+        } else {
+            self.xmm_flush_invalidate();
+            (0, 0)
+        };
         let slow = self.asm.label();
         let resume = self.asm.label();
         self.tlb_check(size, false, slow);
@@ -6338,6 +6355,8 @@ impl<'e> Ctx<'e> {
             save: save.to_vec(),
             rip: self.rip,
             mmio: tail,
+            home_valid,
+            home_dirty,
         });
     }
 
@@ -6368,6 +6387,8 @@ impl<'e> Ctx<'e> {
             save: save.to_vec(),
             rip: self.rip,
             mmio: tail,
+            home_valid: 0,
+            home_dirty: 0,
         });
     }
 
@@ -6531,6 +6552,16 @@ impl<'e> Ctx<'e> {
         self.asm.b_abs(stub);
     }
 
+    /// Branch to `kicked` when the TSO scheduler's stop byte is set.
+    fn tso_stop_check(&mut self, kicked: Label) {
+        let go = self.asm.label();
+        self.asm.emit(a64::ldr_imm(8, 10, 21, super::CTX_STOP));
+        self.asm.cbz_to(true, 10, go);
+        self.asm.emit(0x3940_0000 | (10 << 5) | 11); // LDRB W11, [X10]
+        self.asm.cbnz_to(false, 11, kicked);
+        self.asm.bind(go);
+    }
+
     /// Jump to the code of guest `target`. A target on the linear page of the block is a link
     /// site: the engine overwrites the first word of its lookup path with a direct branch once
     /// the block of the target on the same physical page exists. The code of the target is then
@@ -6543,14 +6574,8 @@ impl<'e> Ctx<'e> {
             if self.memory_order == super::MemoryOrder::Tso {
                 // The scheduler's stop byte, as the lookup stub reads it: a kicked run takes the
                 // lookup path, which leaves with `EXIT_KICK`.
-                let go = self.asm.label();
                 let kicked = self.asm.label();
-                self.asm.emit(a64::ldr_imm(8, 10, 21, super::CTX_STOP));
-                self.asm.cbz_to(true, 10, go);
-                // LDRB W11, [X10]
-                self.asm.emit(0x3940_0000 | (10 << 5) | 11);
-                self.asm.cbnz_to(false, 11, kicked);
-                self.asm.bind(go);
+                self.tso_stop_check(kicked);
                 self.links.push((self.asm.words.len(), target));
                 self.mov_imm(0, target);
                 self.asm.b_abs(self.engine.lookup_stub);
@@ -6821,6 +6846,20 @@ impl<'e> Ctx<'e> {
         asm.emit(a64::eor_reg_shift(false, rd, 26, 26, a64::LSR, 4));
         asm.emit(a64::eor_reg_shift(false, rd, rd, rd, a64::LSR, 2));
         asm.emit(a64::eor_reg_shift(false, rd, rd, rd, a64::LSR, 1));
+    }
+
+    fn branch_if(&mut self, condition: ConditionCode, taken: Label) {
+        match arm_cond(condition) {
+            Some(cond) => self.asm.b_cond_to(cond, taken),
+            None => {
+                self.parity_bit(13);
+                if condition == ConditionCode::Parity {
+                    self.asm.tbz_to(13, 0, taken);
+                } else {
+                    self.asm.tbnz_to(13, 0, taken);
+                }
+            }
+        }
     }
 
     /// `rd` = 1 when `condition` holds on the guest flags, else 0 (host flags kept).
@@ -7109,6 +7148,8 @@ impl<'e> Ctx<'e> {
             save: Vec::new(),
             rip: self.rip,
             mmio: None,
+            home_valid: 0,
+            home_dirty: 0,
         });
     }
 
@@ -7826,6 +7867,8 @@ impl<'e> Ctx<'e> {
             save: Vec::new(),
             rip: self.rip,
             mmio: None,
+            home_valid: 0,
+            home_dirty: 0,
         });
         self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
     }
@@ -7925,7 +7968,7 @@ impl<'e> Ctx<'e> {
         }
         let at = |xmm: u8| 16 * i32::from(xmm);
         // A resident home proves a previous gate on this linear block. These register-only
-        // forms reload x16 themselves when needed and never consume the gate's pointer.
+        // forms and MOVD m32 reload x16 when needed and never consume the gate's pointer.
         let can_reuse_gate = matches!(
             form,
             SseForm::Vector {
@@ -7939,7 +7982,8 @@ impl<'e> Ctx<'e> {
                 | SseForm::Paddq { .. }
                 | SseForm::Punpckldq { .. }
                 | SseForm::Punpcklqdq { .. }
-        ) && self.home_valid.iter().any(|&valid| valid);
+        ) || matches!(form, SseForm::FromInteger { src: Operand::Memory(mem), .. } if mem.size == OperandSize::Dword);
+        let can_reuse_gate = can_reuse_gate && self.home_valid.iter().any(|&valid| valid);
         if !can_reuse_gate {
             self.xmm_gate();
         }
@@ -8921,8 +8965,12 @@ impl<'e> Ctx<'e> {
                     Operand::Register(view) => self.load_reg(T0, view),
                     Operand::Memory(mem) => {
                         self.address(&mem, false);
-                        self.load_mem(size_bytes(mem.size), T0, &[]);
-                        self.xmm_reload();
+                        if mem.size == OperandSize::Dword {
+                            self.load_mem_with_homes(4, T0, &[], None, true);
+                        } else {
+                            self.load_mem(size_bytes(mem.size), T0, &[]);
+                            self.xmm_reload();
+                        }
                     }
                     Operand::Immediate(_) => return false,
                 }
@@ -16653,22 +16701,7 @@ impl<'e> Ctx<'e> {
                 let defined = self.defined;
                 self.emit_defined(defined);
                 let taken = self.asm.label();
-                match arm_cond(condition) {
-                    Some(cond) => self.asm.b_cond_to(cond, taken),
-                    None => {
-                        // PF: even parity of the low byte of x26.
-                        let asm = &mut self.asm;
-                        asm.emit(a64::eor_reg_shift(false, 13, 26, 26, a64::LSR, 4));
-                        asm.emit(a64::eor_reg_shift(false, 13, 13, 13, a64::LSR, 2));
-                        asm.emit(a64::eor_reg_shift(false, 13, 13, 13, a64::LSR, 1));
-                        // bit 0 of x13 = odd parity
-                        if condition == ConditionCode::Parity {
-                            asm.tbz_to(13, 0, taken);
-                        } else {
-                            asm.tbnz_to(13, 0, taken);
-                        }
-                    }
-                }
+                self.branch_if(condition, taken);
                 self.goto(next);
                 self.asm.bind(taken);
                 self.goto(target);
@@ -16933,6 +16966,79 @@ pub(crate) fn compile_limited(
     }
 }
 
+/// XMM homes may survive a self-loop only when every template keeps them resident.
+fn resident_xmm_loop(
+    rip: u64,
+    mode: CodeMode,
+    chain: bool,
+    insns: &[(u64, Instruction, Plan)],
+) -> Option<(u16, u16)> {
+    if !chain
+        || !canonical(rip)
+        || !matches!(mode, CodeMode::User | CodeMode::Supervisor)
+        || insns.len() < 2
+    {
+        return None;
+    }
+    let (last_rip, last, plan) = insns.last()?;
+    let Operation::Branch { displacement, .. } = last.operation else {
+        return None;
+    };
+    if plan.role != Role::Terminator
+        || last_rip
+            .wrapping_add(u64::from(last.length))
+            .wrapping_add_signed(i64::from(displacement))
+            != rip
+        || insns.iter().any(|(at, insn, _)| {
+            *at >> 12 != rip >> 12 || at.wrapping_add(u64::from(insn.length) - 1) >> 12 != rip >> 12
+        })
+        || sse_form(&insns[0].1).is_none()
+    {
+        return None;
+    }
+    let (mut valid, mut dirty) = (0u16, 0u16);
+    for (_, insn, plan) in &insns[..insns.len() - 1] {
+        if plan.role != Role::Straight || insn.vex.is_some() {
+            return None;
+        }
+        match sse_form(insn) {
+            Some(SseForm::FromInteger {
+                dst,
+                src: Operand::Memory(mem),
+            }) if mem.size == OperandSize::Dword && mem_ok(&mem) => {
+                valid |= 1 << dst;
+                dirty |= 1 << dst;
+            }
+            Some(SseForm::Vector {
+                dst,
+                src: Sse3Source::Register(src),
+                ..
+            }) => {
+                valid |= (1 << dst) | (1 << src);
+                dirty |= 1 << dst;
+            }
+            Some(SseForm::ShiftImm {
+                kind: XmmShift::Arith { bits: 16 | 32 },
+                dst,
+                ..
+            }) => {
+                valid |= 1 << dst;
+                dirty |= 1 << dst;
+            }
+            None if matches!(
+                insn.operation,
+                Operation::Arithmetic {
+                    kind: ArithmeticKind::Inc | ArithmeticKind::Cmp,
+                    dst: Operand::Register(_),
+                    src: Operand::Register(_) | Operand::Immediate(_)
+                }
+            ) => {}
+            _ => return None,
+        }
+    }
+    Some((valid, dirty))
+}
+
 /// Emit one prefix without fetching or decoding guest memory again.
 /// `Err(())` is reserved for the recoverable local B14 range failure.
 fn emit_decoded_prefix(
@@ -16942,6 +17048,7 @@ fn emit_decoded_prefix(
     insns: &[(u64, Instruction, Plan)],
     chain: bool,
 ) -> Result<Compiled, ()> {
+    let resident_loop = resident_xmm_loop(rip, mode, chain, insns);
     let terminated = insns
         .last()
         .is_some_and(|(_, _, plan)| plan.role == Role::Terminator);
@@ -17010,12 +17117,72 @@ fn emit_decoded_prefix(
     let budget_exit = ctx.asm.label();
     ctx.asm.emit(a64::sub_imm(true, 20, 20, len as u32, false));
     ctx.asm.tbnz_to(20, 63, budget_exit);
+    let resident_entry = resident_loop.map(|(valid, dirty)| {
+        // The first gate fails before any homes are live or marked dirty.
+        ctx.xmm_gate();
+        ctx.exit_here = None;
+        for xmm in 0..16u8 {
+            if valid & (1 << xmm) != 0 {
+                ctx.asm
+                    .emit(a64::ldr_q(Ctx::xmm_home(xmm), 16, 16 * u32::from(xmm)));
+                ctx.home_valid[usize::from(xmm)] = true;
+                ctx.home_dirty[usize::from(xmm)] = dirty & (1 << xmm) != 0;
+            }
+        }
+        let entry = ctx.asm.label();
+        ctx.asm.bind(entry);
+        entry
+    });
     for (index, (insn_rip, insn, plan)) in insns.iter().enumerate() {
         ctx.rip = *insn_rip;
         ctx.next_rip = insn_rip.wrapping_add(u64::from(insn.length));
         ctx.k = index;
         ctx.exit_here = None;
-        let ok = if plan.role == Role::Terminator {
+        let ok = if let Some(entry) = resident_entry.filter(|_| plan.role == Role::Terminator) {
+            let Operation::Branch { condition, .. } = insn.operation else {
+                unreachable!()
+            };
+            ctx.defined = ctx.defined.then(effects_of(insn));
+            let defined = ctx.defined;
+            ctx.emit_defined(defined);
+            let taken = ctx.asm.label();
+            ctx.branch_if(condition, taken);
+            let dirty = ctx.home_dirty_mask();
+            ctx.xmm_flush_mask(dirty);
+            ctx.goto(ctx.next_rip);
+            ctx.asm.bind(taken);
+            // Match goto's TSO stop check before re-entering the already validated block.
+            let kicked = (ctx.memory_order == super::MemoryOrder::Tso).then(|| ctx.asm.label());
+            if let Some(kicked) = kicked {
+                #[cfg(test)]
+                if ctx.engine.test_force_resident_loop_kick {
+                    let no_stop = ctx.asm.label();
+                    ctx.asm.emit(a64::ldr_imm(8, 10, 21, super::CTX_STOP));
+                    ctx.asm.cbz_to(true, 10, no_stop);
+                    ctx.asm.emit(a64::movz(false, 11, 1, 0));
+                    ctx.asm.emit(0x3900_014b); // STRB W11, [X10]
+                    ctx.asm.bind(no_stop);
+                }
+                ctx.tso_stop_check(kicked);
+            }
+            let retry_budget = ctx.asm.label();
+            ctx.asm.emit(a64::sub_imm(true, 20, 20, len as u32, false));
+            ctx.asm.tbnz_to(20, 63, retry_budget);
+            ctx.asm.b_to(entry);
+            ctx.asm.bind(retry_budget);
+            ctx.asm.emit(a64::add_imm(true, 20, 20, len as u32, false));
+            ctx.xmm_flush_mask(dirty);
+            ctx.asm.mov_imm64(EXIT_RIP, rip);
+            ctx.asm.emit(a64::movz(true, 0, EXIT_BUDGET as u32, 0));
+            ctx.asm.b_abs(ctx.engine.exit_common);
+            if let Some(kicked) = kicked {
+                ctx.asm.bind(kicked);
+                ctx.xmm_flush_mask(dirty);
+                ctx.mov_imm(0, rip);
+                ctx.asm.b_abs(ctx.engine.lookup_stub);
+            }
+            true
+        } else if plan.role == Role::Terminator {
             // TURBO_SSE S3: the block ends at the terminator; its homes are flushed.
             ctx.xmm_flush();
             // The terminator's definedness is applied before it (none of them change it).
@@ -17049,8 +17216,9 @@ fn emit_decoded_prefix(
     // Slow stubs.
     let slow = std::mem::take(&mut ctx.slow);
     for stub in slow {
+        ctx.asm.bind(stub.entry);
+        ctx.xmm_flush_mask(stub.home_dirty);
         let asm = &mut ctx.asm;
-        asm.bind(stub.entry);
         // NZCV through the context across the call (x16 is the stub's own scratch).
         asm.emit(a64::mrs_nzcv(16));
         asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
@@ -17093,6 +17261,22 @@ fn emit_decoded_prefix(
         #[cfg(test)]
         if ctx.engine.test_atomic_helper_clobbers_v16 && stub.op & super::OP_ATOMIC != 0 {
             asm.emit(a64::veor(16, 16, 16));
+        }
+        #[cfg(test)]
+        if ctx.engine.test_clobber_xmm_homes_on_mem_helper {
+            for reg in 16..32 {
+                asm.emit(a64::veor(reg, reg, reg));
+            }
+        }
+        // Restore the block's resident homes before any continuation or exit. x17 is scratch;
+        // x0:x1 still contain the helper result and status, and NZCV is restored below.
+        if stub.home_valid != 0 {
+            asm.emit(a64::ldr_imm(8, 17, 21, super::CTX_XMM));
+            for i in 0..16u8 {
+                if stub.home_valid & (1 << i) != 0 {
+                    asm.emit(a64::ldr_q(Ctx::xmm_home(i), 17, 16 * u32::from(i)));
+                }
+            }
         }
         // The status out of x1 (a pinned register) before the pinned registers come back; x16
         // held the helper's address and is free.
