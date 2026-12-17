@@ -1,0 +1,46 @@
+diff --git a/crates/od-machine/src/uart16550.rs b/crates/od-machine/src/uart16550.rs
+index a92fafa..e6adb1e 100644
+--- a/crates/od-machine/src/uart16550.rs
++++ b/crates/od-machine/src/uart16550.rs
+@@ -203,17 +203,21 @@ struct UartState {
+     line_errors: u8,
+ }
+
++#[repr(align(128))]
++#[derive(Debug)]
++struct IsolatedHolding(AtomicBool);
++
+ #[derive(Debug)]
+ struct UartShared {
+     state: Mutex<UartState>,
+-    holding_occupied: AtomicBool,
++    holding_occupied: IsolatedHolding,
+ }
+
+ impl UartShared {
+     fn new() -> Self {
+         Self {
+             state: Mutex::new(UartState::new()),
+-            holding_occupied: AtomicBool::new(false),
++            holding_occupied: IsolatedHolding(AtomicBool::new(false)),
+         }
+     }
+
+@@ -226,7 +230,7 @@ impl UartShared {
+         let result = operation(&mut state);
+         let after = state.holding.is_some();
+         if before != after {
+-            self.holding_occupied.store(after, Ordering::Release);
++            self.holding_occupied.0.store(after, Ordering::Release);
+         }
+         result
+     }
+@@ -341,7 +345,7 @@ impl Uart16550Handle {
+     /// predicate uses this to end a quantum right after a THR write
+     /// (FIRMWARE_BOOT.md section 11).
+     pub fn holding_occupied(&self) -> bool {
+-        self.state.holding_occupied.load(Ordering::Acquire)
++        self.state.holding_occupied.0.load(Ordering::Acquire)
+     }
+
+     /// Completes and returns the shared device's current byte.

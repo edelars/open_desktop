@@ -1,0 +1,51 @@
+diff --git a/crates/od-machine/src/uart16550.rs b/crates/od-machine/src/uart16550.rs
+index a92fafa..1215942 100644
+--- a/crates/od-machine/src/uart16550.rs
++++ b/crates/od-machine/src/uart16550.rs
+@@ -646,6 +646,46 @@ impl BusDevice for Uart16550PollingTx {
+ mod tests {
+     use super::*;
+
++    #[test]
++    fn uart_shared_cache_line_layout() {
++        const LINE: usize = 128;
++        let instances: Vec<_> = (0..128).map(|_| Arc::new(UartShared::new())).collect();
++        let first = &*instances[0];
++        let base = first as *const UartShared as usize;
++        let state_offset = (&first.state as *const Mutex<UartState> as usize) - base;
++        let holding_offset = (&first.holding_occupied as *const _ as usize) - base;
++        let mutex_size = std::mem::size_of::<Mutex<UartState>>();
++        let mut overlap_block = 0;
++        let mut overlap_first = 0;
++        for shared in &instances {
++            let state = &shared.state as *const Mutex<UartState> as usize;
++            let holding = &shared.holding_occupied as *const _ as usize;
++            let holding_line = holding / LINE;
++            overlap_block += usize::from(
++                holding_line >= state / LINE && holding_line <= (state + mutex_size - 1) / LINE,
++            );
++            overlap_first += usize::from(holding_line == state / LINE);
++        }
++        println!(
++            "UART_LAYOUT size={} align={} state_offset={} holding_offset={} mutex_size={} instances={} overlap_block={} overlap_first={}",
++            std::mem::size_of::<UartShared>(),
++            std::mem::align_of::<UartShared>(),
++            state_offset,
++            holding_offset,
++            mutex_size,
++            instances.len(),
++            overlap_block,
++            overlap_first
++        );
++        // The isolated variant gives UartShared 128-byte alignment; its entire mutex
++        // must be on different cache lines from the holding flag.
++        if std::env::var_os("BG83_EXPECT_ISOLATED").is_some() {
++            assert!(std::mem::align_of::<UartShared>() >= LINE);
++            assert_eq!(overlap_block, 0);
++            assert_eq!(overlap_first, 0);
++        }
++    }
++
+     fn access(offset: u64) -> DeviceAccess {
+         DeviceAccess {
+             space: IoSpace::Pio,
