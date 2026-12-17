@@ -288,6 +288,7 @@ impl IdleStep {
 pub(crate) struct ClockOwner {
     advancer: VirtualClockAdvancer,
     apics: Vec<LocalApicHandle>,
+    timer_bound: Option<Arc<AtomicU64>>,
     parallel_time: Option<Arc<ParallelTimeDomain>>,
 }
 
@@ -298,9 +299,12 @@ impl ClockOwner {
         clock: &VirtualClockHandle,
         apics: Vec<LocalApicHandle>,
     ) -> Result<Self, VirtualClockError> {
+        let advancer = clock.claim_advancer()?;
+        let timer_bound = LocalApicHandle::shared_timer_bound(&apics, clock);
         Ok(Self {
-            advancer: clock.claim_advancer()?,
+            advancer,
             apics,
+            timer_bound,
             parallel_time: None,
         })
     }
@@ -374,6 +378,13 @@ impl ClockOwner {
         if let Some(domain) = &self.parallel_time {
             domain.publish_now(clock.now_ns());
         }
+        if self
+            .timer_bound
+            .as_ref()
+            .is_some_and(|bound| clock.now_ns() < bound.load(Ordering::Acquire))
+        {
+            return Ok(vec![false; self.apics.len()]);
+        }
         let mut fired = Vec::with_capacity(self.apics.len());
         for (cpu, apic) in self.apics.iter().enumerate() {
             let raised = apic
@@ -391,6 +402,9 @@ impl ClockOwner {
                 }
             }
             fired.push(raised);
+        }
+        if self.timer_bound.is_some() {
+            self.apics[0].refresh_timer_bound();
         }
         Ok(fired)
     }
@@ -456,6 +470,231 @@ mod tests {
     use od_isa::execute::{RunConfig, RunExit, RunResult, run, run_with_halt_profile};
     use od_isa::memory::{AccessContext, AccessKind, GuestMemory, MemoryError, PrivilegeLevel};
     use od_isa::{CpuActivity, HaltProfile, LongModeState, OperandSize, Register, StiShadow};
+
+    #[test]
+    fn pair_deadline_bound_skips_lock_and_observes_masked_due_and_rearm() {
+        let mut h = Harness::new(HZ, HZ);
+        h.arm(0, 5);
+        h.write(1, 0x320, (1 << 16) | PERIODIC_LVT | u64::from(VECTOR));
+        h.write(1, 0x3e0, 0xb);
+        h.write(1, 0x380, 5);
+        let bound = h.owner.timer_bound.as_ref().unwrap().clone();
+        assert_eq!(h.owner.account_retired(4).unwrap(), [false, false]);
+        assert_eq!(bound.load(Ordering::Acquire), 5);
+        let apic = h.apic(0);
+        let guard = apic.0.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (received, joined) = std::thread::scope(|scope| {
+            let owner = &mut h.owner;
+            let worker = scope.spawn(move || {
+                let _ = tx.send(owner.account_device_ns(0));
+            });
+            let received = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(guard);
+            (received, worker.join())
+        });
+        assert_eq!(
+            received.expect("future bound waited for PairState"),
+            Ok(vec![false, false])
+        );
+        joined.unwrap();
+        assert_eq!(h.owner.account_device_ns(1).unwrap(), [true, true]);
+        assert_eq!(h.apic(0).pending(), Some(VECTOR));
+        assert_eq!(h.apic(1).pending(), None);
+        assert_eq!(bound.load(Ordering::Acquire), 10);
+        h.write(1, 0x3e0, 0x3);
+        assert_eq!(bound.load(Ordering::Acquire), 0);
+        assert_eq!(h.owner.account_device_ns(0).unwrap(), [false, false]);
+        let prior = bound.load(Ordering::Acquire);
+        assert!(prior > h.now());
+        let snapshot = h.apic(0).snapshot_pair();
+        h.apic(0).reset_all().unwrap();
+        assert_eq!(bound.load(Ordering::Acquire), prior);
+        assert_eq!(h.owner.account_device_ns(0).unwrap(), [false, false]);
+        assert_eq!(bound.load(Ordering::Acquire), prior);
+        h.apic(0).restore_pair(&snapshot).unwrap();
+        assert_eq!(bound.load(Ordering::Acquire), 0);
+        assert_eq!(h.owner.account_device_ns(0).unwrap(), [false, false]);
+        assert!(bound.load(Ordering::Acquire) > h.now());
+    }
+
+    #[test]
+    fn pair_deadline_bound_rejects_incompatible_pairs_and_clocks() {
+        let clock = VirtualClockHandle::new(HZ).unwrap();
+        let other_clock = VirtualClockHandle::new(HZ).unwrap();
+        let a = LocalApic::with_shared_timers(clock.clone(), HZ, 2).unwrap();
+        let b = LocalApic::with_shared_timers(clock.clone(), HZ, 2).unwrap();
+        let foreign = LocalApic::with_shared_timer(other_clock, HZ).unwrap();
+        let absent = LocalApic::with_cpus(2).unwrap();
+        let handles = [a.handle_for(1).unwrap(), a.handle(), a.handle()];
+        assert!(LocalApicHandle::shared_timer_bound(&handles, &clock).is_some());
+        assert!(LocalApicHandle::shared_timer_bound(&[], &clock).is_none());
+        assert!(LocalApicHandle::shared_timer_bound(&[a.handle(), b.handle()], &clock).is_none());
+        assert!(LocalApicHandle::shared_timer_bound(&[foreign.handle()], &clock).is_none());
+        assert!(LocalApicHandle::shared_timer_bound(&[absent.handle()], &clock).is_none());
+        let mut owner = ClockOwner::new(&clock, vec![a.handle(), b.handle()]).unwrap();
+        assert!(owner.timer_bound.is_none());
+        assert_eq!(owner.account_device_ns(0).unwrap(), [false, false]);
+    }
+
+    #[test]
+    fn pair_deadline_bound_retries_refused_delivery_and_does_not_skip_at_max() {
+        let mut h = Harness::new(HZ, HZ);
+        h.arm(0, 5);
+        assert_eq!(h.owner.account_retired(4).unwrap(), [false, false]);
+        let apic = h.apic(0);
+        apic.0.lock().unwrap().route.low = crate::apic_pair::LEVEL | u32::from(VECTOR);
+        assert!(matches!(
+            h.owner.account_retired(1),
+            Err(ClockOwnerError::Dispatch { cpu: 0, .. })
+        ));
+        assert_eq!(
+            h.owner
+                .timer_bound
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire),
+            5
+        );
+        apic.0.lock().unwrap().route.low = 1 << 16;
+        assert_eq!(h.owner.account_retired(0).unwrap(), [true, false]);
+        let clock = VirtualClockHandle::new(1).unwrap();
+        let mut device = LocalApic::with_shared_timer(clock.clone(), HZ).unwrap();
+        let apic = device.handle();
+        let mut owner = ClockOwner::new(&clock, vec![apic.clone()]).unwrap();
+        assert_eq!(owner.account_device_ns(u64::MAX - 1).unwrap(), [false]);
+        for (offset, value) in [
+            (0xf0, 0x1ff),
+            (0x320, u64::from(VECTOR)),
+            (0x3e0, 0xb),
+            (0x380, 1),
+        ] {
+            device
+                .write_from_cpu(
+                    0,
+                    DeviceAccess {
+                        space: IoSpace::Mmio,
+                        offset,
+                        width: AccessWidth::Dword,
+                    },
+                    value,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            apic.diagnostic_timer_state().next_deadline_ns,
+            Some(u64::MAX)
+        );
+        assert_eq!(owner.account_device_ns(0).unwrap(), [false]);
+        assert_eq!(
+            owner.timer_bound.as_ref().unwrap().load(Ordering::Acquire),
+            u64::MAX
+        );
+        assert_eq!(owner.account_device_ns(1).unwrap(), [true]);
+        assert_eq!(owner.now_ns(), u64::MAX);
+        assert_eq!(apic.pending(), Some(VECTOR));
+    }
+
+    #[test]
+    fn pair_deadline_bound_preserves_periodic_queue_error() {
+        let mut h = Harness::new(HZ, HZ);
+        h.write(0, 0x320, (1 << 16) | PERIODIC_LVT | u64::from(VECTOR));
+        h.write(0, 0x3e0, 0xb);
+        h.write(0, 0x380, 5);
+        h.apic(0).0.lock().unwrap().cpus[0]
+            .timer
+            .as_mut()
+            .unwrap()
+            .queue
+            .exhaust_generation_for_test();
+        assert_eq!(h.owner.account_retired(4).unwrap(), [false, false]);
+        let before = h.apic(0).diagnostic_timer_state();
+        assert!(matches!(
+            h.owner.account_retired(1),
+            Err(ClockOwnerError::Dispatch { cpu: 0, .. })
+        ));
+        assert_eq!(h.apic(0).diagnostic_timer_state(), before);
+        assert_eq!(
+            h.owner
+                .timer_bound
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire),
+            5
+        );
+    }
+
+    #[test]
+    fn timer_arm_capturing_old_time_invalidates_before_concurrent_advance() {
+        use crate::local_apic::TIMER_ARM_TEST_HOOK;
+        use std::time::{Duration, Instant};
+        let mut h = Harness::new(HZ, HZ);
+        h.write(0, 0x320, u64::from(VECTOR));
+        h.write(0, 0x3e0, 0xb);
+        let domain = h.owner.enable_parallel_time();
+        assert_eq!(h.owner.account_device_ns(0).unwrap(), [false, false]);
+        assert_eq!(
+            h.owner
+                .timer_bound
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire),
+            u64::MAX
+        );
+        let mut device = h.device.clone();
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let bound = h.owner.timer_bound.as_ref().unwrap().clone();
+        let (reached, invalidated, advanced, written, dispatched) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || {
+                TIMER_ARM_TEST_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        let _ = reached_tx.send(());
+                        release_rx
+                            .recv_timeout(Duration::from_secs(10))
+                            .expect("writer was not released");
+                    }));
+                });
+                device.write_from_cpu(
+                    0,
+                    DeviceAccess {
+                        space: IoSpace::Mmio,
+                        offset: 0x380,
+                        width: AccessWidth::Dword,
+                    },
+                    1,
+                )
+            });
+            let reached = reached_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            let invalidated = reached && bound.load(Ordering::Acquire) == 0;
+            let mut advanced = false;
+            let mut owner_task = None;
+            if reached {
+                let owner = &mut h.owner;
+                owner_task = Some(scope.spawn(move || owner.account_device_ns(10)));
+                let until = Instant::now() + Duration::from_secs(5);
+                while domain.now_ns() != 10 && Instant::now() < until {
+                    std::thread::yield_now();
+                }
+                advanced = domain.now_ns() == 10;
+            }
+            let _ = release_tx.send(());
+            let written = writer.join();
+            let dispatched = owner_task.map(|task| task.join());
+            (reached, invalidated, advanced, written, dispatched)
+        });
+        assert!(
+            invalidated,
+            "bound must be invalidated before the snapshot hook"
+        );
+        assert!(
+            reached && advanced,
+            "writer snapshot and owner advance must both occur"
+        );
+        written.unwrap().unwrap();
+        assert_eq!(dispatched.unwrap().unwrap().unwrap(), [true, false]);
+        assert_eq!(h.apic(0).pending(), Some(VECTOR));
+    }
 
     #[test]
     fn owned_dispatch_preserves_boundary_mask_periodic_and_zero_charge() {

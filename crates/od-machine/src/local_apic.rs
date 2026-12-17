@@ -18,6 +18,11 @@ use crate::vcpu::{BOOT_VCPU_INDEX, MAX_VCPUS};
 use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace};
 use std::sync::Arc;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TIMER_ARM_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
 pub const LOCAL_APIC_MMIO_BASE: u64 = 0xfee0_0000;
 pub const LOCAL_APIC_MMIO_SIZE: u64 = 0x1000;
 
@@ -302,6 +307,46 @@ fn dispatch_due_locked(
 }
 
 impl LocalApicHandle {
+    /// Certify one pair whose every timer observes the owner's clock. The bound is
+    /// conservative for all of its timers, including masked entries and omitted vCPUs.
+    pub(crate) fn shared_timer_bound(
+        apics: &[Self],
+        clock: &crate::VirtualClockHandle,
+    ) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        let first = apics.first()?;
+        if apics.iter().any(|apic| !Arc::ptr_eq(&first.0, &apic.0)) {
+            return None;
+        }
+        let pair = first.0.lock().unwrap_or_else(|e| e.into_inner());
+        if apics.iter().any(|apic| apic.1 >= pair.cpus.len())
+            || pair
+                .cpus
+                .iter()
+                .any(|cpu| cpu.timer.as_ref().is_none_or(|timer| &timer.clock != clock))
+        {
+            return None;
+        }
+        Some(Arc::clone(&pair.timer_deadline_bound.0))
+    }
+
+    /// Refresh the pair-wide lower bound under the same lock as timer programming.
+    pub(crate) fn refresh_timer_bound(&self) {
+        let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let bound = pair
+            .cpus
+            .iter()
+            .filter_map(|cpu| {
+                cpu.timer
+                    .as_ref()
+                    .and_then(|timer| timer.queue.next_deadline())
+            })
+            .min()
+            .unwrap_or(u64::MAX);
+        pair.timer_deadline_bound
+            .0
+            .store(bound, std::sync::atomic::Ordering::Release);
+    }
+
     /// Handle of the LAPIC of vCPU `cpu` of the same board, or `None` when there is no such vCPU.
     pub fn for_cpu(&self, cpu: usize) -> Option<LocalApicHandle> {
         let count = self.0.lock().unwrap_or_else(|e| e.into_inner()).cpus.len();
@@ -405,7 +450,12 @@ impl LocalApicHandle {
             pair.audio_wired,
             pair.extra_nvme_wired,
         );
+        let timer_deadline_bound = pair.timer_deadline_bound.clone();
+        timer_deadline_bound
+            .0
+            .store(0, std::sync::atomic::Ordering::Release);
         *pair = state.clone();
+        pair.timer_deadline_bound = timer_deadline_bound;
         pair.wake = wake;
         pair.timer_deadline_sink = timer_deadline_sink;
         pair.com2_wired = com2_wired;
@@ -1028,6 +1078,12 @@ impl BusDevice for LocalApic {
                 return Err(DeviceError::UnsupportedConfiguration);
             }
             if matches!(offset, 0x320 | 0x380 | 0x390 | 0x3e0) {
+                // Invalidate before reading time: an arm may commit after the owner advances.
+                if matches!(offset, 0x380 | 0x3e0) {
+                    pair.timer_deadline_bound
+                        .0
+                        .store(0, std::sync::atomic::Ordering::Release);
+                }
                 let (mut now_ns, due, clock) = {
                     let timer = pair.cpus[cpu]
                         .timer
@@ -1036,6 +1092,14 @@ impl BusDevice for LocalApic {
                     let now_ns = timer.clock.snapshot().now_ns();
                     (now_ns, timer.due_at(now_ns), timer.clock.clone())
                 };
+                #[cfg(test)]
+                if offset == 0x380 {
+                    TIMER_ARM_TEST_HOOK.with(|slot| {
+                        if let Some(hook) = slot.borrow_mut().take() {
+                            hook();
+                        }
+                    });
+                }
                 if offset == 0x390 {
                     return Err(DeviceError::ReadOnly);
                 }

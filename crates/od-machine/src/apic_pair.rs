@@ -216,6 +216,17 @@ impl TimerDeadlineSink {
     }
 }
 
+/// Conservative lower bound shared by the live pair and retained by its owner.
+/// It is a runtime hint, not part of snapshot equality.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TimerDeadlineBound(pub(crate) std::sync::Arc<std::sync::atomic::AtomicU64>);
+impl PartialEq for TimerDeadlineBound {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for TimerDeadlineBound {}
+
 /// All APIC state of the board: one [`CpuApic`] per vCPU (index = APIC ID) and the IOAPIC route.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct PairState {
@@ -232,6 +243,7 @@ pub(crate) struct PairState {
     /// The wake sink of the vCPU threads (see [`WakeSink`]).
     pub wake: WakeSink,
     pub timer_deadline_sink: TimerDeadlineSink,
+    pub timer_deadline_bound: TimerDeadlineBound,
 }
 
 impl Default for PairState {
@@ -396,6 +408,7 @@ impl PairState {
             extra_nvme_wired: [false; 3],
             wake: WakeSink::default(),
             timer_deadline_sink: TimerDeadlineSink::default(),
+            timer_deadline_bound: TimerDeadlineBound::default(),
         }
     }
 
