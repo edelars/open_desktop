@@ -1,0 +1,16 @@
+C
+test firmware_board::vcpu_quantum::tests::thread_uart_pump_samples_rx_and_drains_tx_after_empty_call ... ok
+test firmware_board::vcpu_quantum::tests::two_overlapping_pumps_deliver_each_thre_rising_edge ... ok
+test uart16550::tests::irq_generation_tracks_levels_and_saturates ... ok
+test uart_ioapic_irq_source::bg84_tests::independent_sources_clones_stale_generation_and_com2 ... ok
+test uart_ioapic_irq_source::bg84_tests::rejected_level_retries_without_recounting ... ok
+test uart_ioapic_irq_source::bg84_tests::source_retries_refused_rise_at_same_generation ... ok
+test result: ok. 496 passed; 0 failed; 12 ignored; 0 measured; 3221 filtered out; finished in 103.19s
+D
+test firmware_board::vcpu_quantum::tests::thread_uart_pump_samples_rx_and_drains_tx_after_empty_call ... ok
+test firmware_board::vcpu_quantum::tests::two_overlapping_pumps_deliver_each_thre_rising_edge ... ok
+test uart16550::tests::irq_generation_tracks_levels_and_saturates ... ok
+test uart_ioapic_irq_source::bg84_tests::independent_sources_clones_stale_generation_and_com2 ... ok
+test uart_ioapic_irq_source::bg84_tests::rejected_level_retries_without_recounting ... ok
+test uart_ioapic_irq_source::bg84_tests::source_retries_refused_rise_at_same_generation ... ok
+test result: ok. 496 passed; 0 failed; 12 ignored; 0 measured; 3221 filtered out; finished in 101.89s

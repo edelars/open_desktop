@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Prepare BG125 guests and sealed inputs once; run from the project root."""
+from pathlib import Path
+import hashlib,json,os,shutil,subprocess,sys
+LAB=Path('/private/tmp/od-iret-1214/bg125-lab')
+ROOT=Path('/Users/senya/projects/open_desktop')
+OLD=LAB.parent/'bg52-lab/input-manifest.json'
+RUNNERS={'A':LAB.parent/'bg116-build/runner-B','B':LAB.parent/'bg123-build/runner-B','C':LAB.parent/'bg125-build/runner-C','D':LAB.parent/'bg125-build/runner-D'}
+PINNED={'A':'0dc12d92483613a4a7f57f4ec4f851a3c7380a51298bc70d090b3d5bcceb8822','B':'8bb89573dc1472d7c03abb94b8290970742b8cca92dd0268ef700e253c16d3f4'}
+def sha(p):
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for b in iter(lambda:f.read(4*1024*1024),b''):h.update(b)
+ return h.hexdigest()
+def schedule():
+ rows=[]
+ for block,order in enumerate(('ABDC','BCAD','CDBA','DACB')*2):
+  for position,arm in enumerate(order):
+   pair=block*4+position
+   sp=(position in (0,3)) if block<4 else (position in (1,2))
+   for mode in (('S','P') if sp else ('P','S')):
+    i=len(rows);rows.append({'index':i,'pair':pair,'block':block+1,'repeat':block//4+1,'position':position,'arm':arm,'mode':mode,'point':f'{mode}125{i:02d}'})
+ return rows
+def verify():
+ if Path.cwd().resolve()!=ROOT or (os.getuid(),os.geteuid(),os.getpriority(os.PRIO_PROCESS,0))!=(501,501,-5):raise ValueError('project root, UID/EUID 501, nice -5 required')
+ if any(k.startswith('OD_') for k in os.environ):raise ValueError('ambient OD_ variables forbidden')
+ m=json.loads((LAB/'input-manifest.json').read_text());hashes=m['runners']
+ if m['schedule']!=schedule() or set(hashes)!=set('ABCD') or any(hashes[k]!=v for k,v in PINNED.items()) or any(not isinstance(v,str) or len(v)!=64 or any(c not in '0123456789abcdef' for c in v) for v in hashes.values()):raise ValueError('manifest mismatch')
+ for line in (LAB/'setup.sha256').read_text().splitlines():
+  digest,name=line.split('  ',1)
+  if sha(LAB/name)!=digest:raise ValueError('setup SHA mismatch: '+name)
+ for arm in 'ABCD':
+  if sha(LAB/'repeat'/f'runner-{arm}')!=hashes[arm]:raise ValueError('runner mismatch: '+arm)
+ for path,digest in m['host'].items():
+  if sha(ROOT/path)!=digest:raise ValueError('host mismatch: '+path)
+ for guest,files in m['guests'].items():
+  for name,digest in files.items():
+   if sha(LAB/guest/name)!=digest:raise ValueError(f'guest mismatch {guest}/{name}')
+  disk=LAB/guest/'working.raw'
+  if disk.stat().st_size!=m['rootfs_size'] or sha(disk)!=m['rootfs_sha256']:raise ValueError('rootfs mismatch: '+guest)
+ for row in m['schedule']:
+  if (LAB/'repeat'/('scale-'+row['point'])).exists():raise ValueError('output exists: '+row['point'])
+ print('BG125 manifest, inputs and empty outputs verified',flush=True)
+def main():
+ if sys.argv[1:]==['--verify']:verify();return
+ if len(sys.argv)!=3 or any(len(v)!=64 or any(c not in '0123456789abcdef' for c in v) for v in sys.argv[1:]):raise SystemExit('usage: prepare.py SHA256_C SHA256_D | --verify')
+ hashes={**PINNED,'C':sys.argv[1],'D':sys.argv[2]}
+ if Path.cwd().resolve()!=ROOT:raise SystemExit('run from project root')
+ if any((LAB/n).exists() for n in ('repeat','series.sh','input-manifest.json','setup.sha256')):raise SystemExit('output exists')
+ old=json.loads(OLD.read_text());rootfs=ROOT/'work/debian-bench/out/rootfs.raw'
+ if sha(rootfs)!=old['rootfs_original_sha256'] or rootfs.stat().st_size!=old['rootfs_original_size']:raise ValueError('pristine rootfs mismatch')
+ for arm,path in RUNNERS.items():
+  if sha(path)!=hashes[arm]:raise ValueError('source runner mismatch: '+arm)
+ for path,digest in old['host'].items():
+  if sha(ROOT/path)!=digest:raise ValueError('host input mismatch: '+path)
+ four=(LAB/'longpages/init.c').read_text();one=(LAB/'longonepage/init.c').read_text()
+ expected=four.replace('#define N 4','#define N 1',1).replace('sh->result[0]==0 && sh->result[1]==0 && sh->result[2]==0 && sh->result[3]==0','sh->result[0]==0',1)
+ if one!=expected or '#define PAGES 8192UL' not in one or '#define ITERATIONS 16777216UL' not in one or 'repeat<4' not in one or 'limit=ITERATIONS-1+2*(repeat&1)' not in one or '(count!=limit)' not in one or 'value*(u32)limit' not in one:raise ValueError('guest source mismatch')
+ (LAB/'repeat').mkdir()
+ for arm,path in RUNNERS.items():subprocess.run(['/bin/cp','-c',str(path),str(LAB/'repeat'/f'runner-{arm}')],check=True)
+ source=(LAB/'scale-template.py').read_text()
+ if source.count("RUNNER = L / 'runner-A'")!=1:raise ValueError('launcher runner anchor')
+ for arm in 'ABCD':
+  (LAB/'repeat'/f'scale-{arm}.py').write_text(source.replace("RUNNER = L / 'runner-A'",f"RUNNER = L / 'runner-{arm}'"))
+ guests={}
+ for guest in ('longpages','longonepage'):
+  d=LAB/'repeat'/guest;d.mkdir()
+  for name in ('init.c','prepare.py'):shutil.copy2(LAB/guest/name,d/name)
+  subprocess.run([sys.executable,str(d/'prepare.py')],cwd=ROOT,check=True)
+  if sha(d/'working.raw')!=old['rootfs_original_sha256']:raise ValueError('prepared rootfs mismatch: '+guest)
+  guests['repeat/'+guest]={name:sha(d/name) for name in ('init.c','prepare.py','init','initrd.img','esp.raw','seed.nv')}
+ m={'runners':hashes,'rootfs_sha256':old['rootfs_original_sha256'],'rootfs_size':old['rootfs_original_size'],
+    'host':old['host'],'guests':guests,'schedule':schedule(),
+    'launchers':{arm:sha(LAB/'repeat'/f'scale-{arm}.py') for arm in 'ABCD'},'bg52_manifest_sha256':sha(OLD)}
+ (LAB/'input-manifest.json').write_text(json.dumps(m,indent=2)+'\n')
+ lines=['#!/bin/sh','set -eu',f'python3 {LAB}/prepare.py --verify','date -u']
+ for row in m['schedule']:lines.append(f"python3 {LAB}/repeat/scale-{row['arm']}.py {row['point']}")
+ lines.append('date -u');(LAB/'series.sh').write_text('\n'.join(lines)+'\n')
+ names=['prepare.py','analyze.py','scale-template.py','longpages/init.c','longonepage/init.c','longpages/prepare.py','longonepage/prepare.py','input-manifest.json','series.sh','repeat/scale-A.py','repeat/scale-B.py','repeat/scale-C.py','repeat/scale-D.py']
+ with (LAB/'setup.sha256').open('x') as f:
+  for name in names:f.write(sha(LAB/name)+'  '+name+'\n')
+ print('BG125 prepared; run series.sh with UID 501 nice -5',flush=True)
+if __name__=='__main__':main()
