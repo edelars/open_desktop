@@ -1,0 +1,153 @@
+diff --git a/crates/od-machine/src/nvme/controller.rs b/crates/od-machine/src/nvme/controller.rs
+index d3affd4..f5b18ef 100644
+--- a/crates/od-machine/src/nvme/controller.rs
++++ b/crates/od-machine/src/nvme/controller.rs
+@@ -1056,6 +1056,12 @@ impl NvmeHandle {
+         lock(&self.state).platform_reset();
+     }
+
++    #[cfg(test)]
++    pub(crate) fn test_while_locked(&self, f: impl FnOnce()) {
++        let _guard = lock(&self.state);
++        f();
++    }
++
+     /// Samples MSI-X and INTx state without waiting for a worker inside the storage provider.
+     pub(crate) fn try_sample_pci_interrupts(&self) -> Option<bool> {
+         self.try_state()
+diff --git a/crates/od-machine/src/nvme/irq_source.rs b/crates/od-machine/src/nvme/irq_source.rs
+index 1289be2..a73fa4a 100644
+--- a/crates/od-machine/src/nvme/irq_source.rs
++++ b/crates/od-machine/src/nvme/irq_source.rs
+@@ -12,6 +12,11 @@ pub(crate) struct NvmeIoapicIrqSource {
+     io_apic: IoApicHandle,
+     accepted_level: Cell<bool>,
+     pin: usize,
++    #[cfg(test)]
++    test_samples: std::sync::Arc<(
++        std::sync::atomic::AtomicUsize,
++        std::sync::atomic::AtomicUsize,
++    )>,
+ }
+
+ impl NvmeIoapicIrqSource {
+@@ -37,17 +42,37 @@ impl NvmeIoapicIrqSource {
+             io_apic,
+             accepted_level: Cell::new(false),
+             pin,
++            #[cfg(test)]
++            test_samples: Default::default(),
+         })
+     }
+
+     fn sample(&self) -> bool {
++        #[cfg(test)]
++        self.test_samples
++            .0
++            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         let Some(level) = self.nvme.try_sample_pci_interrupts() else {
+             return false;
+         };
++        #[cfg(test)]
++        self.test_samples
++            .1
++            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         self.publish(level);
+         true
+     }
+
++    #[cfg(test)]
++    pub(crate) fn test_sample_counts(
++        &self,
++    ) -> std::sync::Arc<(
++        std::sync::atomic::AtomicUsize,
++        std::sync::atomic::AtomicUsize,
++    )> {
++        self.test_samples.clone()
++    }
++
+     fn publish(&self, level: bool) {
+         // Re-present an asserted level even after it was accepted: a masked
+         // IOAPIC may have been reset since the last sample.
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index cc663fe..2431ff4 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -2642,6 +2642,77 @@ mod tests {
+     use od_isa::{CpuActivity, Register};
+     use std::sync::atomic::AtomicBool;
+
++    #[test]
++    fn scoped_split_polls_second_nvme_and_uart_while_first_is_busy() {
++        use crate::nvme::irq_source::NvmeIoapicIrqSource;
++        use crate::pit_ioapic_irq_source::PitIoapicIrqSource;
++        use crate::uart_ioapic_irq_source::UartIoapicIrqSource;
++        use crate::{
++            AccessWidth, BusDevice, DeviceAccess, IoApic, IoSpace, LocalApic, NvmeConfig,
++            NvmeDevice, Pit8254Devices, Uart16550PollingTx, VirtualClockHandle,
++        };
++        let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
++        let pit = Pit8254Devices::new(clock.clone());
++        let lapic = LocalApic::new().handle();
++        let io = IoApic::new(lapic.clone()).handle();
++        let (mut uart_device, uart) = Uart16550PollingTx::new_with_handle();
++        let access = |offset| DeviceAccess {
++            space: IoSpace::Pio,
++            offset,
++            width: AccessWidth::Byte,
++        };
++        uart_device.write(access(4), 8).unwrap();
++        uart_device.write(access(1), 1).unwrap();
++        uart.inject_received_byte(b'X').unwrap();
++        let tail = UartIoapicIrqSource::new(
++            PitIoapicIrqSource::new(pit.handle.clone(), io.clone(), lapic.clone(), clock),
++            uart.clone(),
++            io.clone(),
++        );
++        let (_, inner_handle, _) =
++            NvmeDevice::new_pci(NvmeConfig::default(), lapic.clone()).unwrap();
++        let (_, outer_handle, _) =
++            NvmeDevice::new_pci_at(NvmeConfig::default(), lapic, 0xfc04_0000).unwrap();
++        let inner = NvmeIoapicIrqSource::new(Box::new(tail.clone()), inner_handle, io.clone());
++        let inner_counts = inner.test_sample_counts();
++        let mut outer =
++            NvmeIoapicIrqSource::new_at(Box::new(inner), outer_handle.clone(), io, 20).unwrap();
++        let outer_counts = outer.test_sample_counts();
++        let split = outer.parallel_nvme_tail().unwrap();
++        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
++        let (release_tx, release_rx) = std::sync::mpsc::channel();
++        let holder = std::thread::spawn(move || {
++            outer_handle.test_while_locked(|| {
++                ready_tx.send(()).unwrap();
++                let _ = release_rx.recv_timeout(Duration::from_secs(10));
++            })
++        });
++        let ready = ready_rx.recv_timeout(Duration::from_secs(5));
++        let (done_tx, done_rx) = std::sync::mpsc::channel();
++        let worker = std::thread::spawn(move || {
++            let source: &mut dyn BoardIrqSource = &mut outer;
++            let locked = Mutex::new(source);
++            let answer = ScopedBoardSource(&locked, Some(&split)).pending_vector();
++            done_tx.send(answer).unwrap();
++        });
++        let completed = if ready.is_ok() {
++            done_rx.recv_timeout(Duration::from_secs(3)).ok()
++        } else {
++            None
++        };
++        let _ = release_tx.send(());
++        let worker_result = worker.join();
++        let holder_result = holder.join();
++        assert!(ready.is_ok());
++        assert!(completed.is_some(), "poll blocked on busy controller");
++        worker_result.unwrap();
++        holder_result.unwrap();
++        assert_eq!((outer_counts.0.load(SEQ), outer_counts.1.load(SEQ)), (1, 0));
++        assert_eq!((inner_counts.0.load(SEQ), inner_counts.1.load(SEQ)), (1, 1));
++        assert_eq!(tail.uart_edges(), 1);
++        assert_eq!(uart.received_byte(), Some(b'X'));
++    }
++
+     #[test]
+     fn scoped_real_chain_retries_uart_and_acknowledges_selected_vector() {
+         use crate::nvme::irq_source::NvmeIoapicIrqSource;

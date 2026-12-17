@@ -1,0 +1,159 @@
+diff --git a/crates/od-machine/src/irq_source.rs b/crates/od-machine/src/irq_source.rs
+index bc2fd89..0a35085 100644
+--- a/crates/od-machine/src/irq_source.rs
++++ b/crates/od-machine/src/irq_source.rs
+@@ -18,6 +18,19 @@ pub(crate) trait BoardIrqSource: Send {
+     /// source. `None` when nothing is pending. The source is not changed by the question.
+     fn pending_vector(&self) -> Option<u8>;
+
++    /// The validated NVMe-prefix / UART-IOAPIC-tail split, if this exact chain supports it.
++    fn parallel_nvme_tail(&self) -> Option<crate::uart_ioapic_irq_source::UartIoapicIrqSource> {
++        None
++    }
++
++    /// Internal recursive certification, used only by an NVMe prefix.
++    fn parallel_poll_tail(&self) -> Option<crate::uart_ioapic_irq_source::UartIoapicIrqSource> {
++        None
++    }
++
++    /// Sample the certified prefix under its original source lock, without polling its tail.
++    fn sample_parallel_prefix(&self) {}
++
+     /// The delivery of `vector` succeeded (`Delivered`): the frame is on the guest stack. Called
+     /// only then, never after a refusal or an abort, and only for the vector `pending_vector`
+     /// gave.
+diff --git a/crates/od-machine/src/nvme/irq_source.rs b/crates/od-machine/src/nvme/irq_source.rs
+index 89223aa..c2f1a75 100644
+--- a/crates/od-machine/src/nvme/irq_source.rs
++++ b/crates/od-machine/src/nvme/irq_source.rs
+@@ -60,6 +60,19 @@ impl NvmeIoapicIrqSource {
+ }
+
+ impl BoardIrqSource for NvmeIoapicIrqSource {
++    fn parallel_nvme_tail(&self) -> Option<crate::uart_ioapic_irq_source::UartIoapicIrqSource> {
++        self.inner.parallel_poll_tail()
++    }
++
++    fn parallel_poll_tail(&self) -> Option<crate::uart_ioapic_irq_source::UartIoapicIrqSource> {
++        self.inner.parallel_poll_tail()
++    }
++
++    fn sample_parallel_prefix(&self) {
++        self.sample();
++        self.inner.sample_parallel_prefix();
++    }
++
+     fn needs_device_line_refresh(&self) -> bool {
+         true
+     }
+diff --git a/crates/od-machine/src/uart_ioapic_irq_source.rs b/crates/od-machine/src/uart_ioapic_irq_source.rs
+index 99a4da6..336e1b6 100644
+--- a/crates/od-machine/src/uart_ioapic_irq_source.rs
++++ b/crates/od-machine/src/uart_ioapic_irq_source.rs
+@@ -199,6 +199,10 @@ impl UartIoapicIrqSource {
+ }
+
+ impl BoardIrqSource for UartIoapicIrqSource {
++    fn parallel_poll_tail(&self) -> Option<UartIoapicIrqSource> {
++        Some(self.clone())
++    }
++
+     fn pending_vector(&self) -> Option<u8> {
+         self.sample();
+         self.0.pit_ioapic.pending_vector()
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index 8d15e77..9042350 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -521,7 +521,10 @@ pub(crate) type ThreadExitFn<'f> = dyn Fn(usize) + Sync + 'f;
+
+ /// The host quantum borrows the board source through this adapter. The source lock ends at
+ /// each method return, before the guest interrupt frame or an instruction can run.
+-struct ScopedBoardSource<'a, 'board>(&'a Mutex<&'board mut dyn BoardIrqSource>);
++struct ScopedBoardSource<'a, 'board>(
++    &'a Mutex<&'board mut dyn BoardIrqSource>,
++    Option<&'a crate::uart_ioapic_irq_source::UartIoapicIrqSource>,
++);
+
+ impl BoardIrqSource for ScopedBoardSource<'_, '_> {
+     fn stable_between_device_accesses(&self) -> bool {
+@@ -529,7 +532,12 @@ impl BoardIrqSource for ScopedBoardSource<'_, '_> {
+     }
+
+     fn pending_vector(&self) -> Option<u8> {
+-        lock(self.0).pending_vector()
++        if let Some(tail) = self.1 {
++            lock(self.0).sample_parallel_prefix();
++            tail.pending_vector()
++        } else {
++            lock(self.0).pending_vector()
++        }
+     }
+
+     fn acknowledge(&mut self, vector: u8) {
+@@ -1456,6 +1464,7 @@ impl SplitLockGate for WorkerGate<'_, '_> {
+ /// What a thread has besides the shared state.
+ struct Worker<'s, 'a, 'e, 'b> {
+     shared: &'s SharedState<'a>,
++    parallel_irq_tail: Option<&'s crate::uart_ioapic_irq_source::UartIoapicIrqSource>,
+     env: &'e ThreadQuantumEnv<'b>,
+     run: &'e QuantumFn<'e>,
+     /// The root an NMI is delivered through for a vCPU without a CR3 of its own: the board's
+@@ -1667,7 +1676,10 @@ impl Worker<'_, '_, '_, '_> {
+
+     fn publish_parallel_deadline(&self) {
+         if let Some(domain) = &self.env.parallel_time {
+-            let board_deadline = lock(&self.shared.irq).next_deadline_ns();
++            let board_deadline = match self.parallel_irq_tail {
++                Some(tail) => tail.next_deadline_ns(),
++                None => lock(&self.shared.irq).next_deadline_ns(),
++            };
+             let pit_deadline = self
+                 .shared
+                 .pit_ioapic_source
+@@ -1747,7 +1759,7 @@ impl Worker<'_, '_, '_, '_> {
+                     .min();
+                 owner.step_budget(left, deadline)
+             };
+-            let mut source = ScopedBoardSource(&sh.irq);
++            let mut source = ScopedBoardSource(&sh.irq, self.parallel_irq_tail);
+             self.dispatch(
+                 vcpu,
+                 engine,
+@@ -2435,6 +2447,11 @@ fn run_threads_inner<R>(
+         // pending tick may belong to any vCPU and must be accounted for.
+         env.take_device_ticks();
+     }
++    let parallel_irq_tail = if source_free && env.parallel_time.is_some() {
++        irq_source.parallel_nvme_tail()
++    } else {
++        None
++    };
+     let shared = SharedState {
+         count,
+         config,
+@@ -2512,6 +2529,7 @@ fn run_threads_inner<R>(
+             };
+             let shared = &shared;
+             let env = &env;
++            let parallel_irq_tail = parallel_irq_tail.as_ref();
+             thread::Builder::new()
+                 .name(format!("od-vcpu-{cpu}"))
+                 .spawn_scoped(scope, move || {
+@@ -2540,6 +2558,7 @@ fn run_threads_inner<R>(
+                         Worker {
+                             shared,
+                             env,
++                            parallel_irq_tail,
+                             run,
+                             page_table_root,
+                             nmi_efer,
+@@ -4953,7 +4972,7 @@ mod tests {
+         let mut inert = NoIrqSource;
+         let source_ref: &mut dyn BoardIrqSource = &mut inert;
+         let locked = Mutex::new(source_ref);
+-        let mut scoped = ScopedBoardSource(&locked);
++        let mut scoped = ScopedBoardSource(&locked, None);
+         assert!(scoped.stable_between_device_accesses());
+         let mut source = BootProcessorSource::new(
+             &mut scoped,
