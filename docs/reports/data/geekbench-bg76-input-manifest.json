@@ -1,0 +1,169 @@
+{
+  "runner_sha256": "0f3ec362a31aab02425c1a46950305547578f510159cd2a16ae086525b75eb63",
+  "source_manifest_sha256": {
+    "int": "a5fbf70fbaac8720e0b516655fcc1c05ed59e2aa42a6daedc53dbec9dfb4f951",
+    "fp": "330a19498d59c788213c44e923d933219629a6d5abb6de380bae58f52da43424"
+  },
+  "rootfs_sha256": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d",
+  "rootfs_size": 8589934592,
+  "host": {
+    "work/debian-bench/firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "work/debian-bench/out/vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed"
+  },
+  "guests": {
+    "int": {
+      "longpages": {
+        "init.c": "14921227f061412014c5d119f3eedac398525b7a674bb407bcaa9a06527c1034",
+        "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+        "init": "a01743602c338d8b3ddc58809590828db43da8a7ebb9d04b2fb4615b3a747a2a",
+        "initrd.img": "4662304bd03dee0d9faa9c2e8d6ae85b6d828e95cc4569f548941c0e7f678b08",
+        "esp.raw": "23e10fab635d6570956652edad833efe0256748b249d77ffb685fdc1cb381c64",
+        "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+      },
+      "longonepage": {
+        "init.c": "4cff8293041199dddc66e081f9cbc88c3e52b734c3a9f5291213c96714a223b9",
+        "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+        "init": "ada9f97f9e9a92bda9b32111f467163855bfbec4046611f6c3a0e7da645d8e19",
+        "initrd.img": "4965426429488c956a79d9bcb30edd628a132a5f151b203ddb6e99701cf66863",
+        "esp.raw": "8454931d38b8d82cd6ea31fcb127de0d7a6bb42f86efb6577f86de6e54d6da4e",
+        "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+      }
+    },
+    "fp": {
+      "longpages": {
+        "init.c": "9517e41820d7446ac36bbef29d0058f08a55839eb6636eab8c989c4c07cd918d",
+        "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+        "init": "4e70f30b843d615e355672306ef92b310e8ae093018d4aedd9ae9e44b1c0fbe6",
+        "initrd.img": "332e4e39d3aa5d8d1724c27645a988f5d0f671f320ff00402c97e79395c40115",
+        "esp.raw": "f2c9a4bb9d734ad5660828ddac72c7f6c04b3a107d1b2be990cce07d64c4cf06",
+        "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+      },
+      "longonepage": {
+        "init.c": "17af364b7a69d7f1f2756ab286b219dc825d87dda3f6c89d3e89dcd75d37b631",
+        "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3",
+        "init": "c592154a6f4dd1020fef97ea979a433c7dc2819781fdd80851c846a6d0e614b0",
+        "initrd.img": "8e6e184d1551f15d186f1768dbfb41186825a6e6ab692dbf18220c980421d22c",
+        "esp.raw": "b6b4a4a0c623fe63c1acdd3db4555f11c8fb61d8c568f1a552a755b0b616317b",
+        "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+      }
+    }
+  },
+  "launchers": {
+    "int": "f3b8d7b25c038305d596bef8832189674afbf70faa4c49c6ac2a255509f2e909",
+    "fp": "7691a16ad093318fd102d578858c910b2e5f13d196bae5a22d924e73d6d260fe"
+  },
+  "schedule": [
+    {
+      "index": 0,
+      "block": 1,
+      "arm": "int",
+      "mode": "S",
+      "point": "S7100"
+    },
+    {
+      "index": 1,
+      "block": 1,
+      "arm": "int",
+      "mode": "P",
+      "point": "P7101"
+    },
+    {
+      "index": 2,
+      "block": 1,
+      "arm": "int",
+      "mode": "P",
+      "point": "P7102"
+    },
+    {
+      "index": 3,
+      "block": 1,
+      "arm": "int",
+      "mode": "S",
+      "point": "S7103"
+    },
+    {
+      "index": 4,
+      "block": 1,
+      "arm": "fp",
+      "mode": "P",
+      "point": "P7104"
+    },
+    {
+      "index": 5,
+      "block": 1,
+      "arm": "fp",
+      "mode": "S",
+      "point": "S7105"
+    },
+    {
+      "index": 6,
+      "block": 1,
+      "arm": "fp",
+      "mode": "S",
+      "point": "S7106"
+    },
+    {
+      "index": 7,
+      "block": 1,
+      "arm": "fp",
+      "mode": "P",
+      "point": "P7107"
+    },
+    {
+      "index": 8,
+      "block": 2,
+      "arm": "fp",
+      "mode": "S",
+      "point": "S7108"
+    },
+    {
+      "index": 9,
+      "block": 2,
+      "arm": "fp",
+      "mode": "P",
+      "point": "P7109"
+    },
+    {
+      "index": 10,
+      "block": 2,
+      "arm": "fp",
+      "mode": "P",
+      "point": "P7110"
+    },
+    {
+      "index": 11,
+      "block": 2,
+      "arm": "fp",
+      "mode": "S",
+      "point": "S7111"
+    },
+    {
+      "index": 12,
+      "block": 2,
+      "arm": "int",
+      "mode": "P",
+      "point": "P7112"
+    },
+    {
+      "index": 13,
+      "block": 2,
+      "arm": "int",
+      "mode": "S",
+      "point": "S7113"
+    },
+    {
+      "index": 14,
+      "block": 2,
+      "arm": "int",
+      "mode": "S",
+      "point": "S7114"
+    },
+    {
+      "index": 15,
+      "block": 2,
+      "arm": "int",
+      "mode": "P",
+      "point": "P7115"
+    }
+  ]
+}

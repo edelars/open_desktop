@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Audit BG76 nested callback timings and export compact window deltas."""
+from pathlib import Path
+import hashlib
+import json
+import re
+import runpy
+import statistics
+import sys
+
+LAB = Path('/private/tmp/od-iret-1214/bg76-lab')
+SNAP = LAB.parent / 'bg76-snapshots.json'
+OUT = LAB.parent / 'bg76-boundary.json'
+PERIOD = 1 << 24
+MIN_SAMPLES = 30
+NAMES = ('stop', 'timer', 'epoch', 'cr8', 'pending', 'stable_wait', 'stable_work', 'board_wait', 'board_work', 'lapic')
+FIELDS = ['callbacks'] + [name + suffix for name in NAMES for suffix in ('_n', '_ns')]
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1048576), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse(path):
+    records = {}
+    for line in path.read_text().splitlines():
+        if not line.startswith('BG76 '):
+            continue
+        pairs = [p.split('=', 1) for p in line.split()[1:]]
+        require(all(len(p) == 2 for p in pairs), 'malformed BG76')
+        row = dict(pairs)
+        require(len(row) == len(pairs) and set(row) == {'cpu', 'threshold', 'cpl3'} | set(FIELDS), 'BG76 fields')
+        for key, value in row.items():
+            require(re.fullmatch(r'[0-9]+', value) is not None, 'BG76 integer')
+            row[key] = int(value)
+        key = row['cpu'], row['threshold']
+        require(key[0] in range(4) and key[1] in (0, 4*PERIOD, 8*PERIOD, 24*PERIOD, 48*PERIOD), 'BG76 key')
+        require(key not in records, 'duplicate BG76')
+        records[key] = row
+    return records
+
+
+def check_parts(d, callback_ns):
+    require(d['stop_n'] == d['callbacks'] and d['timer_n'] <= d['stop_n'] and d['epoch_n'] <= d['callbacks'], 'stop/epoch counts')
+    require(d['cr8_n'] <= d['epoch_n'] and d['pending_n'] <= d['epoch_n'] and d['lapic_n'] <= d['pending_n'], 'branch counts')
+    require(d['stable_wait_n'] == d['stable_work_n'] and d['board_wait_n'] == d['board_work_n'], 'lock counts')
+    require(d['timer_ns'] <= d['stop_ns'] and d['timer_n'] <= d['stop_n'], 'timer nesting')
+    require(all(d[name + '_ns'] <= callback_ns for name in NAMES), 'callback nesting')
+    require(d['stable_wait_ns'] + d['stable_work_ns'] <= d['epoch_ns'], 'epoch nesting')
+    require(d['board_wait_ns'] + d['board_work_ns'] + d['lapic_ns'] <= d['pending_ns'], 'pending nesting')
+
+
+def extract():
+    doc = json.loads(SNAP.read_text())
+    require(doc['format'] == 'bg71-snapshots-v1' and len(doc['rows']) == 16, 'snapshot format')
+    sample = runpy.run_path(str(LAB / 'analyze-sample.py'))
+    windows = []
+    for row in doc['rows']:
+        log = LAB / row['arm'] / ('scale-' + row['point']) / 'log'
+        require(sha(log) == row['log_sha256'], 'log SHA mismatch')
+        records, bg75 = parse(log), sample['parse'](log)
+        require(set(records) == set(bg75), 'BG75 record set')
+        for key, item in records.items():
+            old = bg75[key]
+            require(item['cpl3'] == old['cpl3'] and item['callbacks'] == old['other_poll_sampled'], 'BG75 callback mismatch')
+            check_parts(item, old['other_callback_wall_ns'])
+        for cpu in range(4):
+            final = row['finals'][cpu]
+            expected = {0} | {t*PERIOD for t in (4, 8, 24, 48) if t*PERIOD <= final['cpl3']}
+            require({t for c, t in records if c == cpu} == expected, 'missing BG76 records')
+            require(records[cpu, 0]['cpl3'] == final['cpl3'], 'final CPL3')
+            seq = [records[cpu, t] for t in sorted(expected - {0})] + [records[cpu, 0]]
+            for a, b in zip(seq, seq[1:]):
+                require(b['cpl3'] >= a['cpl3'] and all(b[k] >= a[k] for k in FIELDS), 'counter regression')
+        for bg in row['cpus']:
+            cpu = bg['cpu']; lo = bg['start']['threshold']; hi = bg['end']['threshold']
+            a, b = records[cpu, lo], records[cpu, hi]
+            require(a['cpl3'] == bg['start']['cpl3'] and b['cpl3'] == bg['end']['cpl3'], 'window CPL3')
+            d = {k: b[k] - a[k] for k in FIELDS}
+            old_a, old_b = bg75[cpu, lo], bg75[cpu, hi]
+            require(d['callbacks'] == old_b['other_poll_sampled'] - old_a['other_poll_sampled'], 'window callback count')
+            check_parts(d, old_b['other_callback_wall_ns'] - old_a['other_callback_wall_ns'])
+            estimates = {name: d[name + '_ns'] / d[name + '_n'] if d[name + '_n'] >= MIN_SAMPLES else None for name in NAMES}
+            windows.append({'point': row['point'], 'arm': row['arm'], 'mode': row['mode'], 'cpu': cpu, 'thresholds': [lo, hi], 'cpl3_delta': bg['delta']['cpl3'], 'delta': d, 'estimates_ns_per_call': estimates, 'log_sha256': row['log_sha256']})
+    return {'format': 'bg76-boundary-v1', 'snapshot_sha256': sha(SNAP), 'minimum_samples': MIN_SAMPLES, 'timings': 'inclusive; nested values overlap', 'windows': windows}
+
+
+def show(doc):
+    require(doc['format'] == 'bg76-boundary-v1', 'boundary format')
+    for arm in ('int', 'fp'):
+        for mode in ('S', 'P'):
+            for cpu in range(1 if mode == 'S' else 4):
+                rows = [r for r in doc['windows'] if r['arm'] == arm and r['mode'] == mode and r['cpu'] == cpu]
+                require(len(rows) == 4, 'unbalanced grid')
+                parts = []
+                for name in NAMES:
+                    values = [r['estimates_ns_per_call'][name] for r in rows if r['estimates_ns_per_call'][name] is not None]
+                    parts.append(f'{name}={statistics.median(values):.1f}ns ({len(values)}/4)' if values else name + '=insufficient')
+                print(arm, mode + str(cpu), ', '.join(parts))
+
+
+def main():
+    if len(sys.argv) == 2:
+        show(json.loads(Path(sys.argv[1]).read_text())); return
+    require(len(sys.argv) == 1, 'usage: analyze-boundary.py [bg76-boundary.json]')
+    require(not OUT.exists(), 'output exists')
+    doc = extract(); show(doc)
+    with OUT.open('x') as f:
+        json.dump(doc, f, separators=(',', ':')); f.write('\n')
+    print('wrote', OUT)
+
+
+if __name__ == '__main__':
+    main()
