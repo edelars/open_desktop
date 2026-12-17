@@ -1,0 +1,16 @@
+#!/bin/sh
+l=/private/tmp/od-iret-1214
+set -e
+for arm in a b
+do
+q="$l/bg92$arm-prep"
+ofs='(60,100,132,152,340)'
+if test "$arm" = b
+then
+ofs='(64,92,380)'
+fi
+sed -e "s/bg67-prep/bg92$arm-prep/" -e "s/^OFFSETS=.*/OFFSETS=$ofs/" docs/reports/data/geekbench-bg67-offsets.py.txt > "$q/verified.py"
+python3 -B "$q/verified.py" > "$q/offsets-verified.txt"
+sed -e 's/^OFFSETS=.*/OFFSETS=(40,124)/' -e "s/6Worker25publish_parallel_deadline/14BoardIrqSource16next_deadline_ns/g" -e "s/if TARGET in n\['text'\]/if '18PitIoapicIrqSource' in n['text'] and TARGET in n['text']/g" -e "s/'deadline'/'next'/g" "$q/verified.py" > "$q/pits.py"
+python3 -B "$q/pits.py" > "$q/pits.txt"
+done

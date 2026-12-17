@@ -1,0 +1,45 @@
+P6701
+  offset=+40 owner=next kind=mutexlock hits=6
+  offset=+40 owner=next kind=mutexwait hits=37
+  offset=+76 owner=closer VM owner kind=mutexdrop hits=11
+  offset=+76 owner=closer VM owner kind=mutexlock hits=10
+  offset=+76 owner=closer VM owner kind=mutexwait hits=2
+  offset=+124 owner=next kind=mutexlock hits=6
+  offset=+124 owner=next kind=mutexwait hits=2
+  offset=+172 owner=next kind=mutexdrop hits=8
+  offset=+376 owner=next kind=mutexdrop hits=9
+  total offset=+40 owner=next wait=37 lock=6 drop=0
+  total offset=+40 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+124 owner=next wait=2 lock=6 drop=0
+  total offset=+124 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=40
+P6702
+  offset=+40 owner=next kind=mutexlock hits=5
+  offset=+40 owner=next kind=mutexwait hits=34
+  offset=+76 owner=closer VM owner kind=mutexdrop hits=13
+  offset=+76 owner=closer VM owner kind=mutexlock hits=10
+  offset=+76 owner=closer VM owner kind=mutexwait hits=6
+  offset=+124 owner=next kind=mutexlock hits=1
+  offset=+124 owner=next kind=mutexwait hits=5
+  offset=+172 owner=next kind=mutexdrop hits=3
+  offset=+376 owner=next kind=mutexdrop hits=12
+  total offset=+40 owner=next wait=34 lock=5 drop=0
+  total offset=+40 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+124 owner=next wait=5 lock=1 drop=0
+  total offset=+124 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=44
+P6705
+  offset=+40 owner=next kind=mutexlock hits=2
+  offset=+40 owner=next kind=mutexwait hits=36
+  offset=+76 owner=closer VM owner kind=mutexdrop hits=21
+  offset=+76 owner=closer VM owner kind=mutexlock hits=10
+  offset=+76 owner=closer VM owner kind=mutexwait hits=10
+  offset=+124 owner=next kind=mutexlock hits=3
+  offset=+124 owner=next kind=mutexwait hits=8
+  offset=+172 owner=next kind=mutexdrop hits=5
+  offset=+376 owner=next kind=mutexdrop hits=12
+  total offset=+40 owner=next wait=36 lock=2 drop=0
+  total offset=+40 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+124 owner=next wait=8 lock=3 drop=0
+  total offset=+124 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=58

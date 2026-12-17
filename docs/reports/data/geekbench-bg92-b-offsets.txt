@@ -1,0 +1,47 @@
+P6701
+  offset=ambiguous owner=deadline kind=mutexlock hits=1
+  offset=+64 owner=closer VM owner kind=mutexdrop hits=38
+  offset=+64 owner=closer VM owner kind=mutexlock hits=11
+  offset=+64 owner=closer VM owner kind=mutexwait hits=242
+  offset=+92 owner=closer VM owner kind=mutexdrop hits=11
+  offset=+92 owner=closer VM owner kind=mutexlock hits=9
+  offset=+92 owner=closer VM owner kind=mutexwait hits=7
+  offset=+380 owner=deadline kind=mutexwait hits=44
+  total offset=+64 owner=deadline wait=0 lock=0 drop=0
+  total offset=+64 owner=closer VM owner wait=242 lock=11 drop=38
+  total offset=+92 owner=deadline wait=0 lock=0 drop=0
+  total offset=+92 owner=closer VM owner wait=7 lock=9 drop=11
+  total offset=+380 owner=deadline wait=44 lock=0 drop=0
+  total offset=+380 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=1
+P6702
+  offset=+64 owner=closer VM owner kind=mutexdrop hits=40
+  offset=+64 owner=closer VM owner kind=mutexlock hits=7
+  offset=+64 owner=closer VM owner kind=mutexwait hits=245
+  offset=+92 owner=closer VM owner kind=mutexdrop hits=9
+  offset=+92 owner=closer VM owner kind=mutexlock hits=5
+  offset=+92 owner=closer VM owner kind=mutexwait hits=9
+  offset=+380 owner=deadline kind=mutexwait hits=44
+  total offset=+64 owner=deadline wait=0 lock=0 drop=0
+  total offset=+64 owner=closer VM owner wait=245 lock=7 drop=40
+  total offset=+92 owner=deadline wait=0 lock=0 drop=0
+  total offset=+92 owner=closer VM owner wait=9 lock=5 drop=9
+  total offset=+380 owner=deadline wait=44 lock=0 drop=0
+  total offset=+380 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=0
+P6705
+  offset=ambiguous owner=deadline kind=mutexlock hits=1
+  offset=+64 owner=closer VM owner kind=mutexdrop hits=40
+  offset=+64 owner=closer VM owner kind=mutexlock hits=3
+  offset=+64 owner=closer VM owner kind=mutexwait hits=252
+  offset=+92 owner=closer VM owner kind=mutexdrop hits=11
+  offset=+92 owner=closer VM owner kind=mutexlock hits=10
+  offset=+92 owner=closer VM owner kind=mutexwait hits=9
+  offset=+380 owner=deadline kind=mutexwait hits=40
+  total offset=+64 owner=deadline wait=0 lock=0 drop=0
+  total offset=+64 owner=closer VM owner wait=252 lock=3 drop=40
+  total offset=+92 owner=deadline wait=0 lock=0 drop=0
+  total offset=+92 owner=closer VM owner wait=9 lock=10 drop=11
+  total offset=+380 owner=deadline wait=40 lock=0 drop=0
+  total offset=+380 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=1
