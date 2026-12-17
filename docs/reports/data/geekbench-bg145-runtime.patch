@@ -1,0 +1,169 @@
+diff --git a/crates/od-machine/src/apic_pair.rs b/crates/od-machine/src/apic_pair.rs
+index 3245664..12c0e19 100644
+--- a/crates/od-machine/src/apic_pair.rs
++++ b/crates/od-machine/src/apic_pair.rs
+@@ -216,6 +216,17 @@ impl TimerDeadlineSink {
+     }
+ }
+
++/// Per-vCPU publication of committed timer-write counts; not part of snapshot equality.
++#[derive(Clone, Debug, Default)]
++pub(crate) struct TimerWriteSignals(pub(crate) std::sync::Arc<[std::sync::atomic::AtomicU64]>);
++
++impl PartialEq for TimerWriteSignals {
++    fn eq(&self, _: &Self) -> bool {
++        true
++    }
++}
++impl Eq for TimerWriteSignals {}
++
+ /// All APIC state of the board: one [`CpuApic`] per vCPU (index = APIC ID) and the IOAPIC route.
+ #[derive(Debug, Clone, Eq, PartialEq)]
+ pub(crate) struct PairState {
+@@ -232,6 +243,7 @@ pub(crate) struct PairState {
+     /// The wake sink of the vCPU threads (see [`WakeSink`]).
+     pub wake: WakeSink,
+     pub timer_deadline_sink: TimerDeadlineSink,
++    pub timer_write_signals: TimerWriteSignals,
+ }
+
+ impl Default for PairState {
+@@ -388,6 +400,12 @@ impl Timer {
+ impl PairState {
+     pub fn new(cpus: Vec<CpuApic>) -> Self {
+         let route = Route::for_vcpus(cpus.len());
++        let timer_write_signals = TimerWriteSignals(
++            cpus.iter()
++                .map(|cpu| std::sync::atomic::AtomicU64::new(cpu.timer_writes))
++                .collect::<Vec<_>>()
++                .into(),
++        );
+         Self {
+             cpus,
+             route,
+@@ -396,6 +414,23 @@ impl PairState {
+             extra_nvme_wired: [false; 3],
+             wake: WakeSink::default(),
+             timer_deadline_sink: TimerDeadlineSink::default(),
++            timer_write_signals,
++        }
++    }
++
++    /// Publish only on the live pair after the corresponding transition has committed.
++    pub(crate) fn record_timer_write(&mut self, cpu: usize) {
++        self.cpus[cpu].timer_writes += 1;
++        self.timer_write_signals.0[cpu].store(
++            self.cpus[cpu].timer_writes,
++            std::sync::atomic::Ordering::Release,
++        );
++    }
++
++    /// Publish a committed reset or restore; never call this on a transactional clone.
++    pub(crate) fn publish_timer_writes(&self) {
++        for (cpu, signal) in self.cpus.iter().zip(self.timer_write_signals.0.iter()) {
++            signal.store(cpu.timer_writes, std::sync::atomic::Ordering::Release);
+         }
+     }
+
+diff --git a/crates/od-machine/src/local_apic.rs b/crates/od-machine/src/local_apic.rs
+index 79286b4..c54b4e7 100644
+--- a/crates/od-machine/src/local_apic.rs
++++ b/crates/od-machine/src/local_apic.rs
+@@ -405,12 +405,15 @@ impl LocalApicHandle {
+             pair.audio_wired,
+             pair.extra_nvme_wired,
+         );
++        let signals = pair.timer_write_signals.clone();
+         *pair = state.clone();
++        pair.timer_write_signals = signals;
+         pair.wake = wake;
+         pair.timer_deadline_sink = timer_deadline_sink;
+         pair.com2_wired = com2_wired;
+         pair.audio_wired = audio_wired;
+         pair.extra_nvme_wired = extra_nvme_wired;
++        pair.publish_timer_writes();
+         Ok(())
+     }
+     /// Install (or with `None` remove) the wake sink of the vCPU threads (S6-34, see
+@@ -454,7 +457,10 @@ impl LocalApicHandle {
+     /// [`PairState::reset_all`]); the board reset uses it. [`Self::reset_checked`] and
+     /// [`Self::reset_pair`] stay what they were: the reset of one LAPIC and the route.
+     pub(crate) fn reset_all(&self) -> Result<(), DeviceError> {
+-        self.0.lock().unwrap_or_else(|e| e.into_inner()).reset_all()
++        let mut pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        pair.reset_all()?;
++        pair.publish_timer_writes();
++        Ok(())
+     }
+     /// Reset only the Local APIC; a level request awaiting EOI vetoes reset.
+     pub fn reset(&self) -> Result<(), DeviceError> {
+@@ -541,6 +547,14 @@ impl LocalApicHandle {
+     pub(crate) fn timer_register_writes(&self) -> u64 {
+         self.with_state_pair(|cpu| cpu.timer_writes)
+     }
++    /// Snapshot the committed count and its publication under the same APIC lock.
++    pub(crate) fn timer_write_observation(&self) -> (u64, Arc<[std::sync::atomic::AtomicU64]>) {
++        let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        (
++            pair.cpus[self.1].timer_writes,
++            Arc::clone(&pair.timer_write_signals.0),
++        )
++    }
+     /// Whether this LAPIC has an opt-in timer (S4-27i2). Read-only.
+     pub fn has_timer(&self) -> bool {
+         self.0.lock().unwrap_or_else(|e| e.into_inner()).cpus[self.1]
+@@ -1071,7 +1085,7 @@ impl BusDevice for LocalApic {
+                             return Err(DeviceError::UnsupportedConfiguration);
+                         }
+                         pair.cpus[cpu].timer.as_mut().unwrap().lvt = value as u32;
+-                        pair.cpus[cpu].timer_writes += 1;
++                        pair.record_timer_write(cpu);
+                         let timer = pair.cpus[cpu].timer.as_ref().unwrap();
+                         let deadline = (timer.lvt & MASK == 0)
+                             .then(|| timer.queue.next_deadline())
+@@ -1086,7 +1100,7 @@ impl BusDevice for LocalApic {
+                             .unwrap()
+                             .arm_at(now_ns, value as u32);
+                         if armed.is_ok() {
+-                            pair.cpus[cpu].timer_writes += 1;
++                            pair.record_timer_write(cpu);
+                             let timer = pair.cpus[cpu].timer.as_ref().unwrap();
+                             let deadline = (timer.lvt & MASK == 0)
+                                 .then(|| timer.queue.next_deadline())
+@@ -1102,7 +1116,7 @@ impl BusDevice for LocalApic {
+                             .unwrap()
+                             .set_divide_at(now_ns, value as u32);
+                         if result.is_ok() {
+-                            pair.cpus[cpu].timer_writes += 1;
++                            pair.record_timer_write(cpu);
+                             let timer = pair.cpus[cpu].timer.as_ref().unwrap();
+                             let deadline = (timer.lvt & MASK == 0)
+                                 .then(|| timer.queue.next_deadline())
+diff --git a/crates/od-machine/src/firmware_board/vcpu_quantum.rs b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+index d933a22..9efc724 100644
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -253,7 +253,8 @@ fn quantum_loop(
+     vcpu.state.cr2 = Some(vcpu.guest_cr2.or(prior_cr2).unwrap_or(0));
+     let set = set.with_cpuid_topology(vcpu.cpuid.apic_id, vcpu.cpuid.cpu_count);
+
+-    let timer_writes = lapic.timer_register_writes();
++    let (timer_writes, timer_write_signals) = lapic.timer_write_observation();
++    let timer_write_signal = &timer_write_signals[lapic.cpu_index()];
+     let mut own = LapicIrqSource::new(lapic.clone()).with_pit_write_boundary(stop_on_pit_write);
+     if let Some(epoch) = irq_epoch {
+         own = own.with_epoch(epoch.clone());
+@@ -328,10 +329,11 @@ fn quantum_loop(
+                     if timer_devices_seen.replace(Some(current)) == Some(current) {
+                         false
+                     } else {
+-                        lapic.timer_register_writes() != timer_writes
++                        timer_write_signal.load(std::sync::atomic::Ordering::Acquire)
++                            != timer_writes
+                     }
+                 } else {
+-                    lapic.timer_register_writes() != timer_writes
++                    timer_write_signal.load(std::sync::atomic::Ordering::Acquire) != timer_writes
+                 }
+             }
+             || acpi_pm

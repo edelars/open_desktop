@@ -1,0 +1,271 @@
+diff --git a/crates/od-machine/src/local_apic.rs b/crates/od-machine/src/local_apic.rs
+index c54b4e7..ee30d83 100644
+--- a/crates/od-machine/src/local_apic.rs
++++ b/crates/od-machine/src/local_apic.rs
+@@ -1644,6 +1644,215 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn repeated_timer_writes_publish_the_maximum_count() {
++        use std::sync::atomic::Ordering;
++        let mut device =
++            LocalApic::with_timer(crate::VirtualClock::new(1).unwrap(), 1_000_000_000).unwrap();
++        let apic = device.handle();
++        let (_, signals) = apic.timer_write_observation();
++        let mut snapshot = apic.snapshot_pair();
++        snapshot.cpus[0].timer_writes = u64::MAX - 2;
++        apic.restore_pair(&snapshot).unwrap();
++        assert_eq!(signals[0].load(Ordering::Acquire), u64::MAX - 2);
++        let access = DeviceAccess {
++            space: IoSpace::Mmio,
++            offset: 0x320,
++            width: AccessWidth::Dword,
++        };
++        for count in [u64::MAX - 1, u64::MAX] {
++            device
++                .write_from_cpu(0, access, u64::from(MASK | 0x40))
++                .unwrap();
++            assert_eq!(apic.timer_register_writes(), count);
++            assert_eq!(signals[0].load(Ordering::Acquire), count);
++        }
++        #[cfg(not(debug_assertions))]
++        {
++            device
++                .write_from_cpu(0, access, u64::from(MASK | 0x40))
++                .unwrap();
++            assert_eq!(apic.timer_register_writes(), 0);
++            assert_eq!(signals[0].load(Ordering::Acquire), 0);
++        }
++    }
++
++    #[test]
++    fn timer_write_observation_tracks_each_cpu_commit_and_reset() {
++        use std::sync::atomic::Ordering;
++        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
++        let mut device = LocalApic::with_shared_timers(clock.clone(), 1_000_000_000, 2).unwrap();
++        let a = device.handle_for(0).unwrap();
++        let b = device.handle_for(1).unwrap();
++        let a_clone = a.clone();
++        let (a_initial, signals) = a.timer_write_observation();
++        let (b_initial, same_signals) = b.timer_write_observation();
++        assert_eq!((a_initial, b_initial), (0, 0));
++        assert!(Arc::ptr_eq(&signals, &same_signals));
++        let mmio = |offset| DeviceAccess {
++            space: IoSpace::Mmio,
++            offset,
++            width: AccessWidth::Dword,
++        };
++        device
++            .write_from_cpu(0, mmio(0x320), u64::from(MASK | 0x40))
++            .unwrap();
++        device.write_from_cpu(0, mmio(0x3e0), 0xb).unwrap();
++        device.write_from_cpu(0, mmio(0x380), 9).unwrap();
++        device
++            .write_from_cpu(1, mmio(0x320), u64::from(MASK | 0x41))
++            .unwrap();
++        assert_eq!(
++            (
++                signals[0].load(Ordering::Acquire),
++                signals[1].load(Ordering::Acquire)
++            ),
++            (3, 1)
++        );
++        assert_eq!(
++            (a_clone.timer_register_writes(), b.timer_register_writes()),
++            (3, 1)
++        );
++        let saved = a.snapshot_pair();
++        let mut detached = saved.clone();
++        detached.cpus[0].timer_writes = 77;
++        detached.reset_all().unwrap();
++        assert_eq!(
++            (
++                signals[0].load(Ordering::Acquire),
++                signals[1].load(Ordering::Acquire)
++            ),
++            (3, 1)
++        );
++        assert!(device.write_from_cpu(0, mmio(0x320), 0).is_err());
++        assert!(device.write_from_cpu(0, mmio(0x3e0), 4).is_err());
++        assert!(device.write_from_cpu(0, mmio(0x390), 0).is_err());
++        assert_eq!(signals[0].load(Ordering::Acquire), 3);
++        a.reset().unwrap();
++        {
++            let mut pair = b.0.lock().unwrap();
++            pair.queue_init(1).unwrap();
++        }
++        assert!(b.take_startup().unwrap().init);
++        assert_eq!(
++            (
++                signals[0].load(Ordering::Acquire),
++                signals[1].load(Ordering::Acquire)
++            ),
++            (3, 1)
++        );
++        a.reset_all().unwrap();
++        assert_eq!(
++            (
++                signals[0].load(Ordering::Acquire),
++                signals[1].load(Ordering::Acquire)
++            ),
++            (0, 0)
++        );
++        a.restore_pair(&saved).unwrap();
++        let (_, after_restore) = a.timer_write_observation();
++        assert!(Arc::ptr_eq(&signals, &after_restore));
++        assert_eq!(
++            (
++                signals[0].load(Ordering::Acquire),
++                signals[1].load(Ordering::Acquire)
++            ),
++            (3, 1)
++        );
++        let foreign = LocalApic::with_shared_timers(clock, 1_000_000_000, 2).unwrap();
++        let foreign_apic = foreign.handle();
++        let (_, foreign_signals) = foreign_apic.timer_write_observation();
++        let foreign_snapshot = foreign_apic.snapshot_pair();
++        a.restore_pair(&foreign_snapshot).unwrap();
++        assert_eq!(
++            (
++                signals[0].load(Ordering::Acquire),
++                signals[1].load(Ordering::Acquire)
++            ),
++            (0, 0)
++        );
++        assert_eq!(foreign_signals[0].load(Ordering::Acquire), 0);
++        let (_, retained) = a.timer_write_observation();
++        assert!(Arc::ptr_eq(&signals, &retained));
++        assert!(!Arc::ptr_eq(&signals, &foreign_signals));
++    }
++
++    #[test]
++    fn timer_write_publication_precedes_notification_and_avoids_pair_lock() {
++        use std::sync::atomic::{AtomicU64, Ordering};
++        let (mut bus, apic) = timer_setup(1_000_000_000);
++        let (_, signals) = apic.timer_write_observation();
++        let seen = Arc::new(AtomicU64::new(u64::MAX));
++        let captured = Arc::clone(&signals);
++        let notified = Arc::clone(&seen);
++        apic.set_timer_deadline_sink(Some(Arc::new(move |_| {
++            notified.store(captured[0].load(Ordering::Acquire), Ordering::Release);
++        })));
++        write(&mut bus, 0x320, 0x40).unwrap();
++        write(&mut bus, 0x380, 9).unwrap();
++        assert_eq!(seen.load(Ordering::Acquire), 2);
++        let guard = apic.0.lock().unwrap();
++        let (tx, rx) = std::sync::mpsc::channel();
++        let worker = std::thread::spawn(move || {
++            let _ = tx.send(signals[0].load(Ordering::Acquire));
++        });
++        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
++        drop(guard);
++        let joined = worker.join();
++        assert_eq!(result.expect("timer observation waited for APIC lock"), 2);
++        joined.unwrap();
++    }
++
++    #[test]
++    fn failed_transactional_reset_and_restore_do_not_publish() {
++        use std::sync::atomic::Ordering;
++        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
++        let mut device = LocalApic::with_shared_timers(clock, 1_000_000_000, 2).unwrap();
++        let a = device.handle();
++        let mmio = |offset| DeviceAccess {
++            space: IoSpace::Mmio,
++            offset,
++            width: AccessWidth::Dword,
++        };
++        device
++            .write_from_cpu(0, mmio(0x320), u64::from(MASK | 0x40))
++            .unwrap();
++        device
++            .write_from_cpu(1, mmio(0x320), u64::from(MASK | 0x41))
++            .unwrap();
++        let (_, signals) = a.timer_write_observation();
++        {
++            a.0.lock().unwrap().cpus[1]
++                .timer
++                .as_mut()
++                .unwrap()
++                .queue
++                .exhaust_generation_for_test();
++        }
++        let before = a.snapshot_pair();
++        assert!(a.reset_all().is_err());
++        assert_eq!(a.snapshot_pair(), before);
++        assert_eq!(
++            (
++                signals[0].load(Ordering::Acquire),
++                signals[1].load(Ordering::Acquire)
++            ),
++            (1, 1)
++        );
++        let incompatible = LocalApic::with_cpus(1).unwrap().handle().snapshot_pair();
++        assert!(a.restore_pair(&incompatible).is_err());
++        assert_eq!(a.snapshot_pair(), before);
++        assert_eq!(
++            (
++                signals[0].load(Ordering::Acquire),
++                signals[1].load(Ordering::Acquire)
++            ),
++            (1, 1)
++        );
++        assert!(device.write_from_cpu(1, mmio(0x380), 1).is_err());
++        assert_eq!(signals[1].load(Ordering::Acquire), 1);
++    }
++
+     #[test]
+     fn owned_future_timer_does_not_relock_its_clock() {
+         let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
+diff --git a/crates/od-machine/src/firmware_board/vcpu_quantum.rs b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+index 9efc724..9914e12 100644
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -1956,5 +1956,46 @@ mod tests {
+         assert_eq!(board.local_apic_of(0).unwrap().next_timer_deadline(), None);
+     }
+
++    #[test]
++    fn timer_writes_end_the_quantum_for_each_vcpu() {
++        for cpu in 0..2 {
++            let mut board = board(2);
++            let (code, stack, tables_at) = if cpu == 0 {
++                (CODE_0, STACK_0, TABLES_0)
++            } else {
++                (CODE_1, STACK_1, TABLES_1)
++            };
++            let cr3 = tables(&mut board, tables_at, 0x80_0000, 0);
++            let mut program = enable_lapic();
++            program.extend(mov_eax(0x40));
++            program.extend(store_eax(0x320));
++            program.extend(mov_eax(0xb));
++            program.extend(store_eax(0x3e0));
++            program.extend(mov_eax(1000));
++            program.extend(store_eax(0x380));
++            program.extend(imm(&[0xb9], 7));
++            program.push(0xf4);
++            patch(&mut board, code, &program);
++            install(&mut board, cpu, long_state(code, stack, cr3, false), 0xD01);
++            let own = board.local_apic_of(cpu).unwrap();
++            let other = board.local_apic_of(1 - cpu).unwrap();
++            let (initial, signals) = own.timer_write_observation();
++            assert_eq!(initial, 0);
++            assert_eq!(quantum(&mut board, cpu, 100).unwrap().retired, 5);
++            assert_eq!(signals[cpu].load(std::sync::atomic::Ordering::Acquire), 1);
++            assert_eq!(quantum(&mut board, cpu, 100).unwrap().retired, 2);
++            assert_eq!(signals[cpu].load(std::sync::atomic::Ordering::Acquire), 2);
++            assert_eq!(quantum(&mut board, cpu, 100).unwrap().retired, 2);
++            assert_eq!(signals[cpu].load(std::sync::atomic::Ordering::Acquire), 3);
++            assert_eq!(other.timer_register_writes(), 0);
++            assert_eq!(quantum(&mut board, cpu, 100).unwrap().retired, 2);
++            assert_eq!(board.vcpu(cpu).unwrap().activity(), CpuActivity::Halted);
++            assert_eq!(
++                board.vcpu(cpu).unwrap().state.gpr[Register::Rcx as usize],
++                7
++            );
++        }
++    }
++
+     /// A source whose edge is `deadline` ns.
+     struct EdgeAt(u64);
