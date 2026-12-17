@@ -1,0 +1,551 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -17389,6 +17389,15 @@
+             // Match goto's TSO stop check before re-entering the already validated block.
+             let kicked = (ctx.memory_order == super::MemoryOrder::Tso).then(|| ctx.asm.label());
+             if let Some(kicked) = kicked {
++                #[cfg(test)]
++                if ctx.engine.test_bg139_kick {
++                    let no_stop = ctx.asm.label();
++                    ctx.asm.emit(a64::ldr_imm(8, 10, 21, super::CTX_STOP));
++                    ctx.asm.cbz_to(true, 10, no_stop);
++                    ctx.asm.emit(a64::movz(false, 11, 1, 0));
++                    ctx.asm.emit(0x3900_014b); // STRB W11, [X10]
++                    ctx.asm.bind(no_stop);
++                }
+                 ctx.tso_stop_check(kicked);
+             }
+             let retry_budget = ctx.asm.label();
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -1345,6 +1345,9 @@
+     /// Force caller-saved SIMD clobber in directed memory-helper tests.
+     #[cfg(test)]
+     test_bg85_clobber_homes: bool,
++    /// Inject a deterministic native stop at the resident loop backedge.
++    #[cfg(test)]
++    test_bg139_kick: bool,
+     /// Benchmark-only switch that preserves code-watch registration on an Interleaved cached hit.
+     #[cfg(test)]
+     test_force_code_watch_registration_on_cached_hit: bool,
+@@ -1815,6 +1818,8 @@
+             test_atomic_helper_clobbers_v16: false,
+             #[cfg(test)]
+             test_bg85_clobber_homes: false,
++            #[cfg(test)]
++            test_bg139_kick: false,
+             #[cfg(test)]
+             test_force_code_watch_registration_on_cached_hit: false,
+             #[cfg(test)]
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -23592,3 +23592,509 @@
+             .check();
+     }
+ }
++
++// BG139: these small loops deliberately use the same instruction shapes as BG62.
++fn bg139_program(four_streams: bool, dirty_before: bool) -> Vec<u8> {
++    let mut asm = Asm::new(CODE);
++    for reg in 0..if four_streams { 4u8 } else { 1u8 } {
++        let same = 0xc0 | (reg << 3) | reg;
++        if dirty_before {
++            // Make an XMM home dirty before a load that can miss or fault.
++            asm.raw(&[0x66, 0x0f, 0xfe, 0xe0 | (reg << 3) | reg]);
++        }
++        asm.raw(&[0x66, 0x0f, 0x6e, 0x43 | (reg << 3), reg * 4]);
++        asm.raw(&[0x66, 0x0f, 0x60, same]);
++        asm.raw(&[0x66, 0x0f, 0x71, 0xe0 | reg, 3]);
++        asm.raw(&[0x66, 0x41, 0x0f, 0xd5, same]);
++        asm.raw(&[0x66, 0x0f, 0x61, same]);
++        asm.raw(&[0x66, 0x0f, 0x72, 0xe0 | reg, 4]);
++        asm.raw(&[0x66, 0x0f, 0xfe, 0xe0 | (reg << 3) | reg]);
++    }
++    asm.raw(&[0x49, 0xff, 0xc1, 0x49, 0x39, 0xf9]);
++    let disp = -(asm.bytes.len() as i32 + 6);
++    asm.raw(&[0x0f, 0x85]);
++    asm.raw(&disp.to_le_bytes());
++    asm.hlt();
++    asm.bytes
++}
++
++fn bg139_assert_resident_path(words: &[u32]) {
++    use od_jit::arm64::a64;
++    assert!(
++        (0..words.len()).any(|i| {
++            let word = words[i];
++            if word & 0xfc00_0000 != 0x1400_0000 {
++                return false;
++            }
++            let offset = ((word & 0x03ff_ffff) as i32) << 6 >> 6;
++            let target = i as i64 + i64::from(offset);
++            if target <= 0 || target >= i as i64 {
++                return false;
++            }
++            let prev = words[target as usize - 1];
++            prev & 0xffc0_0000 == a64::ldr_q(0, 0, 0) & 0xffc0_0000
++                && (prev >> 5) & 31 == 16
++                && prev & 31 >= 16
++        }),
++        "resident loop must branch back immediately after preloaded XMM homes"
++    );
++}
++
++#[test]
++fn bg139_budgets_fallthrough_and_aliases_match_reference() {
++    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++        for streams in [false, true] {
++            let code = bg139_program(streams, true);
++            for limit in [1u64, 2, 4] {
++                // Include the boundary on either side of the first and later backedges.
++                for budget in 1..=if streams { 110 } else { 38 } {
++                    let prepare = |m: &mut Machine| {
++                        m.code(CODE, &code);
++                        m.sse(29);
++                        m.fp_sse_declared = true;
++                        m.state.gpr[RBX as usize] = DATA;
++                        m.state.gpr[R9 as usize] = 0;
++                        m.state.gpr[RDI as usize] = limit;
++                        put(
++                            &m.bus,
++                            DATA,
++                            &[
++                                0x10, 0x23, 0x80, 0xfb, 0x35, 0x71, 0xc2, 0x0a, 0x4d, 0x92, 0xe1,
++                                0x6f, 0x7e, 0x81, 0x02, 0xd3,
++                            ],
++                        );
++                        for i in 0..16 {
++                            m.fp.as_mut().unwrap().sse.xmm[i] = [i as u8 + 1; 16];
++                        }
++                    };
++                    Case::new("BG139 loop budget", 0xb139, &prepare)
++                        .program(&code)
++                        .memory_order(order)
++                        .budget(budget)
++                        .calls(1)
++                        .fresh()
++                        .check();
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn bg139_misses_and_faults_preserve_dirty_xmm() {
++    let code = bg139_program(false, true);
++    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++        for address in [DATA, DATA + 0xffe, UNMAPPED - 2, UNMAPPED] {
++            let mut reference = Machine::new(0xb139);
++            let mut turbo = Machine::new(0xb139);
++            for m in [&mut reference, &mut turbo] {
++                m.code(CODE, &code);
++                m.sse(29);
++                m.fp_sse_declared = true;
++                m.idt();
++                m.state.gpr[RBX as usize] = address;
++                m.state.gpr[R9 as usize] = 0;
++                m.state.gpr[RDI as usize] = 3;
++                for i in 0..16 {
++                    m.fp.as_mut().unwrap().sse.xmm[i] = [i as u8 + 1; 16];
++                }
++                put_qword(&m.bus, DATA + 0xff8, 0x0706_0504_0302_0100);
++                put_qword(&m.bus, DATA + 0x1000, 0x0f0e_0d0c_0b0a_0908);
++            }
++            let mut engine =
++                TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("arena"))
++                    .expect("engine");
++            engine.test_bg85_clobber_homes = true;
++            let left = run_reference(&mut reference, 40);
++            let right = run_turbo(&mut turbo, &mut engine, 40);
++            assert_eq!(
++                difference(&reference, &turbo, &view(&left), &view(&right)),
++                None,
++                "address={address:#x} order={order:?}"
++            );
++            assert!(engine.stats.helper_reads > 0);
++            if address >= UNMAPPED - 2 {
++                assert_eq!(right.delivered_page_faults, 1);
++            }
++        }
++    }
++}
++
++#[test]
++fn bg139_closed_xmm_gate_matches_reference() {
++    let code = bg139_program(false, true);
++    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++        let prepare = |m: &mut Machine| {
++            m.code(CODE, &code);
++            m.sse(29);
++            m.state.cr0 = m.state.cr0.map(|cr0| cr0 | (1 << 3));
++            m.state.gpr[RBX as usize] = DATA;
++            m.state.gpr[RDI as usize] = 2;
++            put(&m.bus, DATA, &[0; 16]);
++        };
++        let mut machine = Machine::new(0xb139);
++        prepare(&mut machine);
++        let mut engine = Engine::fresh(&machine, order);
++        let _ = run_turbo(&mut machine, engine.get(), 16);
++        bg139_assert_resident_path(&engine.get().generated_words_for_test());
++        assert_eq!(
++            engine.get().stats.retired,
++            0,
++            "closed entry gate retires no native instruction"
++        );
++        assert!(
++            engine.get().stats.general_steps > 0,
++            "closed gate returns to the general step"
++        );
++        Case::new("BG139 closed XMM gate", 0xb139, &prepare)
++            .program(&code)
++            .memory_order(order)
++            .budget(16)
++            .calls(1)
++            .fresh()
++            .check();
++    }
++}
++
++#[test]
++fn bg139_bg62_exact_instruction_shape_matches_reference() {
++    let code = bg139_program(true, false);
++    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++        for budget in [1, 30, 31, 32, 61, 62, 63, 94] {
++            let prepare = |m: &mut Machine| {
++                m.code(CODE, &code);
++                m.sse(29);
++                m.fp_sse_declared = true;
++                m.state.gpr[RBX as usize] = DATA;
++                m.state.gpr[R9 as usize] = 0;
++                m.state.gpr[RDI as usize] = 3;
++                put(
++                    &m.bus,
++                    DATA,
++                    &[
++                        0x10, 0x23, 0x80, 0xfb, 0x35, 0x71, 0xc2, 0x0a, 0x4d, 0x92, 0xe1, 0x6f,
++                        0x7e, 0x81, 0x02, 0xd3,
++                    ],
++                );
++                for i in 0..16 {
++                    m.fp.as_mut().unwrap().sse.xmm[i] = [i as u8 + 1; 16];
++                }
++            };
++            Case::new("BG139 exact BG62", 0xb139, &prepare)
++                .program(&code)
++                .memory_order(order)
++                .budget(budget)
++                .calls(1)
++                .fresh()
++                .check();
++        }
++    }
++}
++
++#[test]
++fn bg139_second_iteration_movd_fault_preserves_prior_value_and_flags() {
++    let code = [
++        0x66, 0x41, 0x0f, 0x6e, 0x01, // movd xmm0,[r9]
++        0x49, 0xff, 0xc1, // inc r9
++        0x49, 0x39, 0xf9, // cmp r9,rdi
++        0x0f, 0x85, 0xef, 0xff, 0xff, 0xff, // jne CODE
++        0xf4,
++    ];
++    let boundary = DATA + DATA_PAGES * 0x1000;
++    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++        let mut reference = Machine::new(0xb139);
++        let mut turbo = Machine::new(0xb139);
++        for m in [&mut reference, &mut turbo] {
++            m.code(CODE, &code);
++            m.sse(29);
++            m.fp_sse_declared = true;
++            m.idt();
++            m.state.gpr[R9 as usize] = boundary - 4;
++            m.state.gpr[RDI as usize] = boundary + 20;
++            m.state.rflags |= ZF;
++            m.fp.as_mut().unwrap().sse.xmm[0] = [0xaa; 16];
++            put(&m.bus, boundary - 4, &[0x12, 0x34, 0x56, 0x78]);
++        }
++        let mut engine =
++            TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("arena"))
++                .expect("engine");
++        engine.test_bg85_clobber_homes = true;
++        let left = run_reference(&mut reference, 20);
++        let right = run_turbo(&mut turbo, &mut engine, 20);
++        assert_eq!(
++            difference(&reference, &turbo, &view(&left), &view(&right)),
++            None,
++            "order={order:?}"
++        );
++        bg139_assert_resident_path(&engine.generated_words_for_test());
++        assert_eq!(right.delivered_page_faults, 1);
++        assert_eq!(turbo.state.gpr[R9 as usize], boundary - 3);
++        let mut expected = [0u8; 16];
++        expected[..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
++        assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[0], expected);
++        let rsp = turbo.state.gpr[Register::Rsp as usize];
++        let ref_rsp = reference.state.gpr[Register::Rsp as usize];
++        assert_eq!(get_qword(&turbo.bus, rsp + 8), CODE);
++        let flags = get_qword(&turbo.bus, rsp + 24);
++        assert_eq!(flags, get_qword(&reference.bus, ref_rsp + 24));
++        assert_eq!(flags & ZF, 0);
++        assert!(engine.stats.helper_reads > 0);
++    }
++}
++
++#[test]
++fn bg139_codegen_has_resident_bg62_backedge_and_tso_stop_check() {
++    use od_jit::arm64::a64;
++    let code = bg139_program(true, false);
++    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++        let mut machine = Machine::new(0xb139);
++        machine.code(CODE, &code);
++        machine.sse(29);
++        machine.fp_sse_declared = true;
++        machine.state.gpr[RBX as usize] = DATA;
++        machine.state.gpr[R9 as usize] = 0;
++        machine.state.gpr[RDI as usize] = 3;
++        put(&machine.bus, DATA, &[1; 16]);
++        let mut engine = Engine::fresh(&machine, order);
++        let _ = run_turbo(&mut machine, engine.get(), 31);
++        let words = engine.get().generated_words_for_test();
++        let loads: Vec<u32> = (0..12u32).map(|i| a64::ldr_q(16 + i, 16, 16 * i)).collect();
++        let start = words
++            .windows(loads.len())
++            .position(|w| w == loads.as_slice())
++            .expect("all BG62 XMM homes must be preloaded together");
++        let entry = start + loads.len();
++        let backedge = (entry..words.len())
++            .find(|&i| {
++                let w = words[i];
++                if w & 0xfc00_0000 != 0x1400_0000 {
++                    return false;
++                }
++                let offset = ((w & 0x03ff_ffff) as i32) << 6 >> 6;
++                (i as i64 + i64::from(offset)) == entry as i64
++            })
++            .expect("native branch must return directly to the resident loop body");
++        // Retry budget is SUB X20,X20,#31; TBNZ X20,#63,retry; B entry.
++        let sub = backedge - 2;
++        assert_eq!(words[sub], a64::sub_imm(true, 20, 20, 31, false));
++        let retry_branch = words[sub + 1];
++        assert_eq!(retry_branch & 0xfff8_001f, 0xb7f8_0014);
++        let branch_target = |index: usize, bits: u32, shift: u32| -> usize {
++            let raw = (words[index] >> shift) & ((1 << bits) - 1);
++            let offset = (raw as i32) << (32 - bits) >> (32 - bits);
++            usize::try_from(index as i64 + i64::from(offset)).expect("local branch target")
++        };
++        let retry = branch_target(sub + 1, 14, 5);
++        assert!(retry > backedge && retry + 10 < words.len());
++        assert_eq!(words[retry], a64::add_imm(true, 20, 20, 31, false));
++        let flush: Vec<u32> = std::iter::once(a64::ldr_imm(8, 16, 21, super::CTX_XMM))
++            .chain((0..8u32).map(|i| a64::str_q(16 + i, 16, 16 * i)))
++            .collect();
++        assert_eq!(
++            &words[retry + 1..retry + 1 + flush.len()],
++            flush.as_slice(),
++            "budget retry flushes every dirty home"
++        );
++        if order == super::MemoryOrder::Tso {
++            let stop = (entry..sub)
++                .rfind(|&i| words[i] == a64::ldr_imm(8, 10, 21, super::CTX_STOP))
++                .expect("TSO taken path checks stop");
++            assert_eq!(words[stop + 2], 0x3940_014b, "load stop byte");
++            assert_eq!(
++                words[stop + 3] & 0xff00_001f,
++                0x3500_000b,
++                "CBNZ W11, kicked"
++            );
++            assert_eq!(
++                stop + 4,
++                sub,
++                "stop check immediately precedes budget subtraction"
++            );
++            let kicked = branch_target(stop + 3, 19, 5);
++            assert!(kicked > retry && kicked + flush.len() <= words.len());
++            assert_eq!(
++                &words[kicked..kicked + flush.len()],
++                flush.as_slice(),
++                "kick target flushes every dirty home"
++            );
++            let fallthrough_flush = (entry..stop)
++                .rfind(|&i| i + flush.len() <= stop && words[i..i + flush.len()] == flush[..])
++                .expect("fallthrough flush before taken path");
++            let taken = (entry..fallthrough_flush)
++                .rfind(|&i| {
++                    words[i] & 0xff00_0010 == 0x5400_0000 && branch_target(i, 19, 5) == stop
++                })
++                .expect("conditional taken branch targets stop check");
++            assert!(taken < fallthrough_flush);
++            assert!(
++                (fallthrough_flush + flush.len()..stop)
++                    .any(|i| words[i] & 0xfc00_0000 == 0x1400_0000),
++                "fallthrough branches to lookup before taken path"
++            );
++        }
++    }
++}
++
++#[test]
++fn bg139_parity_branches_match_reference() {
++    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++        for opcode in [0x8a, 0x8b] {
++            // JP and JNP
++            for limit in [1u64, 2, 3, 4] {
++                let code = [
++                    0x66, 0x0f, 0xfe, 0xc1, // paddd xmm0,xmm1
++                    0x49, 0xff, 0xc1, // inc r9
++                    0x49, 0x39, 0xf9, // cmp r9,rdi
++                    0x0f, opcode, 0xf0, 0xff, 0xff, 0xff, // branch to CODE
++                    0xf4,
++                ];
++                let prepare = |m: &mut Machine| {
++                    m.code(CODE, &code);
++                    m.sse(29);
++                    m.fp_sse_declared = true;
++                    m.state.gpr[R9 as usize] = 0;
++                    m.state.gpr[RDI as usize] = limit;
++                };
++                let mut compiled = Machine::new(0xb139);
++                prepare(&mut compiled);
++                let mut engine = Engine::fresh(&compiled, order);
++                let _ = run_turbo(&mut compiled, engine.get(), 20);
++                bg139_assert_resident_path(&engine.get().generated_words_for_test());
++                Case::new("BG139 parity branch", 0xb139, &prepare)
++                    .program(&code)
++                    .memory_order(order)
++                    .budget(20)
++                    .calls(1)
++                    .fresh()
++                    .check();
++            }
++        }
++    }
++}
++
++#[test]
++fn bg139_deterministic_kick_at_resident_backedge() {
++    use std::sync::atomic::{AtomicU8, Ordering};
++    let code = bg139_program(false, true);
++    let prepare = |m: &mut Machine| {
++        m.code(CODE, &code);
++        m.sse(29);
++        m.fp_sse_declared = true;
++        m.state.gpr[RBX as usize] = DATA;
++        m.state.gpr[R9 as usize] = 0;
++        m.state.gpr[RDI as usize] = 3;
++        put(&m.bus, DATA, &[0x10, 0x23, 0x80, 0xfb]);
++        for i in 0..16 {
++            m.fp.as_mut().unwrap().sse.xmm[i] = [i as u8 + 1; 16];
++        }
++    };
++    let mut reference = Machine::new(0xb139);
++    let mut turbo = Machine::new(0xb139);
++    prepare(&mut reference);
++    prepare(&mut turbo);
++    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
++    engine.get().test_bg139_kick = true;
++    let state = turbo.state.clone();
++    let fp = turbo.fp.clone();
++    let defined = turbo.defined;
++    // Compile and warm translations without a native stop pointer.
++    let _ = run_turbo(&mut turbo, engine.get(), 11);
++    bg139_assert_resident_path(&engine.get().generated_words_for_test());
++    turbo.state = state;
++    turbo.fp = fp;
++    turbo.defined = defined;
++    engine.get().stats = super::TurboStats::default();
++    let stop = AtomicU8::new(0);
++    let expected = run_reference(&mut reference, 11);
++    let actual = run_turbo_with_stop(&mut turbo, engine.get(), 100, Some(&stop));
++    assert_eq!(expected.instructions_executed, 11);
++    assert_eq!(actual.exit, PagedCpl0SetExit::Run(RunExit::StopRequested));
++    assert_eq!(actual.instructions_executed, 11);
++    assert_eq!(engine.get().stats.retired, 11);
++    assert_eq!(engine.get().stats.general_steps, 0);
++    assert_eq!(stop.load(Ordering::SeqCst), 0);
++    assert_eq!(turbo.state.rip, CODE);
++    assert_eq!(turbo.state, reference.state);
++    assert_eq!(turbo.fp, reference.fp);
++    assert_eq!(turbo.defined, reference.defined);
++}
++
++#[test]
++fn bg139_legacy_vector_loop_alias_and_fallback_match_reference() {
++    use od_jit::arm64::a64;
++
++    // PHADDD is SSSE3; PMULLD, PCMPEQQ and PCMPGTQ are SSE4.x.
++    // Their register forms currently share the Vector emitter. PXOR and the PS/PD
++    // logical spellings decode through Logic and must use the ordinary path.
++    let cases: &[(&str, &[u8], bool)] = &[
++        ("phaddd", &[0x66, 0x0f, 0x38, 0x02], true),
++        ("pmulld", &[0x66, 0x0f, 0x38, 0x40], true),
++        ("pcmpeqq", &[0x66, 0x0f, 0x38, 0x29], true),
++        ("pcmpgtq", &[0x66, 0x0f, 0x38, 0x37], true),
++        ("pxor", &[0x66, 0x0f, 0xef], false),
++        ("andps", &[0x0f, 0x54], false),
++        ("andpd", &[0x66, 0x0f, 0x54], false),
++        ("xorps", &[0x0f, 0x57], false),
++        ("xorpd", &[0x66, 0x0f, 0x57], false),
++    ];
++    for &(name, opcode, resident) in cases {
++        for alias in [false, true] {
++            for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++                let mut asm = Asm::new(CODE);
++                asm.raw(opcode);
++                asm.raw(&[if alias { 0xc0 } else { 0xc1 }]); // xmm0,xmm0/1
++                asm.raw(&[0x49, 0xff, 0xc1]); // inc r9
++                asm.raw(&[0x49, 0x39, 0xf9]); // cmp r9,rdi
++                let disp = -(asm.bytes.len() as i32 + 6);
++                asm.raw(&[0x0f, 0x85]); // jne CODE
++                asm.raw(&disp.to_le_bytes());
++                asm.hlt();
++                let decoded = decode_all(CODE, &asm.bytes).unwrap();
++                assert!(super::jit::admitted(&decoded[0], super::CodeMode::User));
++                let prepare = |m: &mut Machine| {
++                    m.code(CODE, &asm.bytes);
++                    m.sse(29);
++                    m.fp_sse_declared = true;
++                    m.state.gpr[R9 as usize] = 0;
++                    m.state.gpr[RDI as usize] = 3;
++                    m.fp.as_mut().unwrap().sse.xmm[0] = [0x53; 16];
++                    m.fp.as_mut().unwrap().sse.xmm[1] = [0xa6; 16];
++                };
++                let mut reference = Machine::new(0xb139);
++                let mut turbo = Machine::new(0xb139);
++                prepare(&mut reference);
++                prepare(&mut turbo);
++                let mut engine = Engine::fresh(&turbo, order);
++                let left = run_reference(&mut reference, 13);
++                let right = run_turbo(&mut turbo, engine.get(), 13);
++                assert_eq!(
++                    difference(&reference, &turbo, &view(&left), &view(&right)),
++                    None,
++                    "{name} alias={alias} order={order:?}"
++                );
++                assert_eq!(right.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++                assert_eq!(engine.get().stats.retired, 12);
++                let words = engine.get().generated_words_for_test();
++                let mut preload = vec![a64::ldr_q(16, 16, 0)];
++                if !alias {
++                    preload.push(a64::ldr_q(17, 16, 16));
++                }
++                let selected = words.windows(preload.len()).enumerate().any(|(start, w)| {
++                    if w != preload.as_slice() {
++                        return false;
++                    }
++                    let entry = start + preload.len();
++                    (entry..words.len()).any(|i| {
++                        let word = words[i];
++                        if word & 0xfc00_0000 != 0x1400_0000 {
++                            return false;
++                        }
++                        let offset = ((word & 0x03ff_ffff) as i32) << 6 >> 6;
++                        i as i64 + i64::from(offset) == entry as i64
++                    })
++                });
++                assert_eq!(selected, resident, "{name} alias={alias} order={order:?}");
++            }
++        }
++    }
++}

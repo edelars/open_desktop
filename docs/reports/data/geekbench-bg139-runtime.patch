@@ -1,0 +1,234 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -6654,6 +6654,16 @@
+         self.asm.b_abs(stub);
+     }
+
++    /// Branch to `kicked` when the TSO scheduler's stop byte is set.
++    fn tso_stop_check(&mut self, kicked: Label) {
++        let go = self.asm.label();
++        self.asm.emit(a64::ldr_imm(8, 10, 21, super::CTX_STOP));
++        self.asm.cbz_to(true, 10, go);
++        self.asm.emit(0x3940_0000 | (10 << 5) | 11); // LDRB W11, [X10]
++        self.asm.cbnz_to(false, 11, kicked);
++        self.asm.bind(go);
++    }
++
+     /// Jump to the code of guest `target`. A target on the linear page of the block is a link
+     /// site: the engine overwrites the first word of its lookup path with a direct branch once
+     /// the block of the target on the same physical page exists. The code of the target is then
+@@ -6666,14 +6676,8 @@
+             if self.memory_order == super::MemoryOrder::Tso {
+                 // The scheduler's stop byte, as the lookup stub reads it: a kicked run takes the
+                 // lookup path, which leaves with `EXIT_KICK`.
+-                let go = self.asm.label();
+                 let kicked = self.asm.label();
+-                self.asm.emit(a64::ldr_imm(8, 10, 21, super::CTX_STOP));
+-                self.asm.cbz_to(true, 10, go);
+-                // LDRB W11, [X10]
+-                self.asm.emit(0x3940_0000 | (10 << 5) | 11);
+-                self.asm.cbnz_to(false, 11, kicked);
+-                self.asm.bind(go);
++                self.tso_stop_check(kicked);
+                 self.links.push((self.asm.words.len(), target));
+                 self.mov_imm(0, target);
+                 self.asm.b_abs(self.engine.lookup_stub);
+@@ -6944,6 +6948,20 @@
+         asm.emit(a64::eor_reg_shift(false, rd, 26, 26, a64::LSR, 4));
+         asm.emit(a64::eor_reg_shift(false, rd, rd, rd, a64::LSR, 2));
+         asm.emit(a64::eor_reg_shift(false, rd, rd, rd, a64::LSR, 1));
++    }
++
++    fn branch_if(&mut self, condition: ConditionCode, taken: Label) {
++        match arm_cond(condition) {
++            Some(cond) => self.asm.b_cond_to(cond, taken),
++            None => {
++                self.parity_bit(13);
++                if condition == ConditionCode::Parity {
++                    self.asm.tbz_to(13, 0, taken);
++                } else {
++                    self.asm.tbnz_to(13, 0, taken);
++                }
++            }
++        }
+     }
+
+     /// `rd` = 1 when `condition` holds on the guest flags, else 0 (host flags kept).
+@@ -16896,22 +16914,7 @@
+                 let defined = self.defined;
+                 self.emit_defined(defined);
+                 let taken = self.asm.label();
+-                match arm_cond(condition) {
+-                    Some(cond) => self.asm.b_cond_to(cond, taken),
+-                    None => {
+-                        // PF: even parity of the low byte of x26.
+-                        let asm = &mut self.asm;
+-                        asm.emit(a64::eor_reg_shift(false, 13, 26, 26, a64::LSR, 4));
+-                        asm.emit(a64::eor_reg_shift(false, 13, 13, 13, a64::LSR, 2));
+-                        asm.emit(a64::eor_reg_shift(false, 13, 13, 13, a64::LSR, 1));
+-                        // bit 0 of x13 = odd parity
+-                        if condition == ConditionCode::Parity {
+-                            asm.tbz_to(13, 0, taken);
+-                        } else {
+-                            asm.tbnz_to(13, 0, taken);
+-                        }
+-                    }
+-                }
++                self.branch_if(condition, taken);
+                 self.goto(next);
+                 self.asm.bind(taken);
+                 self.goto(target);
+@@ -17190,6 +17193,79 @@
+     }
+ }
+
++/// XMM homes may survive a self-loop only when every template keeps them resident.
++fn resident_xmm_loop(
++    rip: u64,
++    mode: CodeMode,
++    chain: bool,
++    insns: &[(u64, Instruction, Plan)],
++) -> Option<(u16, u16)> {
++    if !chain
++        || !canonical(rip)
++        || !matches!(mode, CodeMode::User | CodeMode::Supervisor)
++        || insns.len() < 2
++    {
++        return None;
++    }
++    let (last_rip, last, plan) = insns.last()?;
++    let Operation::Branch { displacement, .. } = last.operation else {
++        return None;
++    };
++    if plan.role != Role::Terminator
++        || last_rip
++            .wrapping_add(u64::from(last.length))
++            .wrapping_add_signed(i64::from(displacement))
++            != rip
++        || insns.iter().any(|(at, insn, _)| {
++            *at >> 12 != rip >> 12 || at.wrapping_add(u64::from(insn.length) - 1) >> 12 != rip >> 12
++        })
++        || sse_form(&insns[0].1).is_none()
++    {
++        return None;
++    }
++    let (mut valid, mut dirty) = (0u16, 0u16);
++    for (_, insn, plan) in &insns[..insns.len() - 1] {
++        if plan.role != Role::Straight || insn.vex.is_some() {
++            return None;
++        }
++        match sse_form(insn) {
++            Some(SseForm::FromInteger {
++                dst,
++                src: Operand::Memory(mem),
++            }) if mem.size == OperandSize::Dword && mem_ok(&mem) => {
++                valid |= 1 << dst;
++                dirty |= 1 << dst;
++            }
++            Some(SseForm::Vector {
++                dst,
++                src: Sse3Source::Register(src),
++                ..
++            }) => {
++                valid |= (1 << dst) | (1 << src);
++                dirty |= 1 << dst;
++            }
++            Some(SseForm::ShiftImm {
++                kind: XmmShift::Arith { bits: 16 | 32 },
++                dst,
++                ..
++            }) => {
++                valid |= 1 << dst;
++                dirty |= 1 << dst;
++            }
++            None if matches!(
++                insn.operation,
++                Operation::Arithmetic {
++                    kind: ArithmeticKind::Inc | ArithmeticKind::Cmp,
++                    dst: Operand::Register(_),
++                    src: Operand::Register(_) | Operand::Immediate(_)
++                }
++            ) => {}
++            _ => return None,
++        }
++    }
++    Some((valid, dirty))
++}
++
+ /// Emit one prefix without fetching or decoding guest memory again.
+ /// `Err(())` is reserved for the recoverable local B14 range failure.
+ #[allow(clippy::too_many_arguments)]
+@@ -17203,6 +17279,7 @@
+     detail_fetches: Option<&[(u64, u8)]>,
+     chain: bool,
+ ) -> Result<Compiled, ()> {
++    let resident_loop = resident_xmm_loop(rip, mode, chain, insns);
+     let terminated = insns
+         .last()
+         .is_some_and(|(_, _, plan)| plan.role == Role::Terminator);
+@@ -17274,13 +17351,64 @@
+     let budget_exit = ctx.asm.label();
+     ctx.asm.emit(a64::sub_imm(true, 20, 20, len as u32, false));
+     ctx.asm.tbnz_to(20, 63, budget_exit);
++    let resident_entry = resident_loop.map(|(valid, dirty)| {
++        // The first gate fails before any homes are live or marked dirty.
++        ctx.xmm_gate();
++        ctx.exit_here = None;
++        for xmm in 0..16u8 {
++            if valid & (1 << xmm) != 0 {
++                ctx.asm
++                    .emit(a64::ldr_q(Ctx::xmm_home(xmm), 16, 16 * u32::from(xmm)));
++                ctx.home_valid[usize::from(xmm)] = true;
++                ctx.home_dirty[usize::from(xmm)] = dirty & (1 << xmm) != 0;
++            }
++        }
++        let entry = ctx.asm.label();
++        ctx.asm.bind(entry);
++        entry
++    });
+     for (index, (insn_rip, insn, plan)) in insns.iter().enumerate() {
+         let detail_start = ctx.asm.words.len();
+         ctx.rip = *insn_rip;
+         ctx.next_rip = insn_rip.wrapping_add(u64::from(insn.length));
+         ctx.k = index;
+         ctx.exit_here = None;
+-        let ok = if plan.role == Role::Terminator {
++        let ok = if let Some(entry) = resident_entry.filter(|_| plan.role == Role::Terminator) {
++            let Operation::Branch { condition, .. } = insn.operation else {
++                unreachable!()
++            };
++            ctx.defined = ctx.defined.then(effects_of(insn));
++            let defined = ctx.defined;
++            ctx.emit_defined(defined);
++            let taken = ctx.asm.label();
++            ctx.branch_if(condition, taken);
++            let dirty = ctx.home_dirty_mask();
++            ctx.xmm_flush_mask(dirty);
++            ctx.goto(ctx.next_rip);
++            ctx.asm.bind(taken);
++            // Match goto's TSO stop check before re-entering the already validated block.
++            let kicked = (ctx.memory_order == super::MemoryOrder::Tso).then(|| ctx.asm.label());
++            if let Some(kicked) = kicked {
++                ctx.tso_stop_check(kicked);
++            }
++            let retry_budget = ctx.asm.label();
++            ctx.asm.emit(a64::sub_imm(true, 20, 20, len as u32, false));
++            ctx.asm.tbnz_to(20, 63, retry_budget);
++            ctx.asm.b_to(entry);
++            ctx.asm.bind(retry_budget);
++            ctx.asm.emit(a64::add_imm(true, 20, 20, len as u32, false));
++            ctx.xmm_flush_mask(dirty);
++            ctx.asm.mov_imm64(EXIT_RIP, rip);
++            ctx.asm.emit(a64::movz(true, 0, EXIT_BUDGET as u32, 0));
++            ctx.asm.b_abs(ctx.engine.exit_common);
++            if let Some(kicked) = kicked {
++                ctx.asm.bind(kicked);
++                ctx.xmm_flush_mask(dirty);
++                ctx.mov_imm(0, rip);
++                ctx.asm.b_abs(ctx.engine.lookup_stub);
++            }
++            true
++        } else if plan.role == Role::Terminator {
+             // TURBO_SSE S3: the block ends at the terminator; its homes are flushed.
+             ctx.xmm_flush();
+             // The terminator's definedness is applied before it (none of them change it).
