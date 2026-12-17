@@ -6,6 +6,9 @@
 //! adds the hook and no source: the board owns [`NoIrqSource`], which never has a vector, so a run
 //! behaves exactly as without the hook. A PIC, a PIT output or an IOAPIC is a later slice.
 
+/// An owned, independent deadline query with the same behavior as the source's method.
+pub(crate) type DeadlineReader = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+
 /// A source of maskable external interrupts on the board.
 ///
 /// `Send` (S6-33): a source moves to the thread of the vCPU that asks it. Its own state sits behind
@@ -29,6 +32,11 @@ pub(crate) trait BoardIrqSource: Send {
     /// the source has caught up with the clock (it applies every due edge when asked), it never
     /// returns a moment at or before now.
     fn next_deadline_ns(&self) -> Option<u64>;
+
+    /// Opt in only when this owned reader preserves all deadline-query effects and ordering.
+    fn deadline_reader(&self) -> Option<DeadlineReader> {
+        None
+    }
 
     /// Whether a guest write to the PIT ports `0x40..=0x43` ends the quantum, so that the next
     /// deadline is asked again after the new count took effect. `false` for a source that does not

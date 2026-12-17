@@ -1690,3 +1690,111 @@ fn both_time_ports_publish_to_clones_and_drain_and_reset_clear() {
     assert!(!dev.handle.port_tick_pending());
     assert_eq!(dev.handle.take_port_tick_ns(), 0);
 }
+
+#[test]
+fn generation_tracks_committed_channel0_pair_and_reset() {
+    let (mut dev, _) = setup_ungated();
+    let handle = dev.handle.clone();
+    assert_eq!(handle.channel0_versioned(), ((None, None), 0));
+    assert_eq!(
+        out(&mut dev.pit, 0, 9),
+        Err(DeviceError::UnsupportedConfiguration)
+    );
+    assert_eq!(handle.channel0_generation(), 0);
+    out(&mut dev.pit, 3, 0x30).unwrap();
+    assert_eq!(handle.channel0_generation(), 1);
+    out(&mut dev.pit, 0, 4).unwrap(); // first mode-0 byte, run was already None
+    assert_eq!(handle.channel0_generation(), 1);
+    out(&mut dev.pit, 0, 0).unwrap();
+    assert_eq!(handle.channel0_generation(), 2);
+    out(&mut dev.pit, 0, 5).unwrap(); // mode 0 stops on first byte
+    assert_eq!(handle.channel0_generation(), 3);
+    out(&mut dev.pit, 0, 0).unwrap();
+    assert_eq!(handle.channel0_generation(), 4);
+    let _ = inb(&mut dev.pit, 0);
+    assert_eq!(handle.channel0_generation(), 4);
+    dev.port_b.write(acc(0, BYTE), 1).unwrap();
+    assert_eq!(handle.channel0_generation(), 4);
+    let snapshot = handle.snapshot();
+    assert_eq!(
+        out(&mut dev.pit, 3, 0x31),
+        Err(DeviceError::UnsupportedConfiguration)
+    );
+    assert_eq!(handle.snapshot(), snapshot);
+    assert_eq!(handle.channel0_generation(), 4);
+    handle.reset();
+    assert_eq!(handle.channel0_versioned(), ((None, None), 5));
+    handle.reset();
+    assert_eq!(handle.channel0_generation(), 5);
+}
+
+#[test]
+fn mode2_deferred_reload_and_refused_commit_are_versioned() {
+    let (mut dev, clock) = setup_ungated();
+    program(&mut dev.pit, 0x34, 10, Some(0));
+    assert_eq!(dev.handle.channel0_generation(), 2);
+    out(&mut dev.pit, 0, 1).unwrap();
+    let previous = dev.handle.snapshot();
+    assert_eq!(
+        out(&mut dev.pit, 0, 0),
+        Err(DeviceError::UnsupportedConfiguration)
+    );
+    assert_eq!(dev.handle.snapshot(), previous);
+    assert_eq!(dev.handle.channel0_generation(), 2);
+    out(&mut dev.pit, 0, 1).unwrap(); // retry high byte: reload 257
+    assert_eq!(dev.handle.channel0_generation(), 3);
+    assert_eq!(
+        dev.handle
+            .snapshot()
+            .channel0
+            .run
+            .unwrap()
+            .next
+            .unwrap()
+            .reload,
+        257
+    );
+    goto_tick(&clock, 10);
+    out(&mut dev.pit, 0, 6).unwrap();
+    out(&mut dev.pit, 0, 0).unwrap();
+    let run = dev.handle.snapshot().channel0.run.unwrap();
+    assert_eq!(run.reload, 257);
+    assert_eq!(run.next.unwrap().reload, 6);
+    assert_eq!(dev.handle.channel0_generation(), 4);
+}
+
+#[test]
+fn saturation_stays_saturated_across_changes_and_reset() {
+    let (mut dev, _) = setup_ungated();
+    dev.handle
+        .shared
+        .channel0_generation
+        .store(u64::MAX - 1, Ordering::Relaxed);
+    out(&mut dev.pit, 3, 0x30).unwrap();
+    assert_eq!(dev.handle.channel0_generation(), u64::MAX);
+    out(&mut dev.pit, 0, 10).unwrap();
+    out(&mut dev.pit, 0, 0).unwrap();
+    dev.handle.reset();
+    assert_eq!(dev.handle.channel0_versioned(), ((None, None), u64::MAX));
+}
+
+#[test]
+fn generation_is_published_before_unlock_and_snapshot_is_coherent() {
+    let (dev, _) = setup_ungated();
+    let handle = dev.handle.clone();
+    let mut state = handle.shared.lock();
+    let mut next = *state;
+    next.channel0.mode = Some(PitMode::TerminalCount);
+    handle.shared.commit(&mut state, next);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = handle.clone();
+    let worker = std::thread::spawn(move || {
+        tx.send(reader.channel0_generation()).unwrap();
+        reader.channel0_versioned()
+    });
+    let observed = rx.recv_timeout(std::time::Duration::from_secs(5));
+    drop(state);
+    let coherent = worker.join();
+    assert_eq!(observed.unwrap(), 1);
+    assert_eq!(coherent.unwrap(), ((Some(PitMode::TerminalCount), None), 1));
+}

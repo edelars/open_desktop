@@ -75,6 +75,10 @@ impl BoardIrqSource for NicIoapicIrqSource {
         self.inner.next_deadline_ns()
     }
 
+    fn deadline_reader(&self) -> Option<crate::irq_source::DeadlineReader> {
+        self.inner.deadline_reader()
+    }
+
     fn pit_write_ends_quantum(&self) -> bool {
         self.inner.pit_write_ends_quantum()
     }

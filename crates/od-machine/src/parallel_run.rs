@@ -703,6 +703,28 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn select_deadline_reader(
+    source: &dyn BoardIrqSource,
+    source_free: bool,
+    parallel_time: bool,
+) -> Option<crate::irq_source::DeadlineReader> {
+    if source_free && parallel_time {
+        source.deadline_reader()
+    } else {
+        None
+    }
+}
+
+fn board_deadline(
+    irq: &Mutex<&mut dyn BoardIrqSource>,
+    reader: Option<&crate::irq_source::DeadlineReader>,
+) -> Option<u64> {
+    match reader {
+        Some(reader) => reader(),
+        None => lock(irq).next_deadline_ns(),
+    }
+}
+
 impl SharedState<'_> {
     fn frame_deadline(&self) -> Option<u64> {
         self.frame_observer
@@ -1341,6 +1363,7 @@ impl SplitLockGate for WorkerGate<'_, '_> {
 struct Worker<'s, 'a, 'e, 'b> {
     shared: &'s SharedState<'a>,
     env: &'e ThreadQuantumEnv<'b>,
+    deadline_reader: Option<&'s crate::irq_source::DeadlineReader>,
     run: &'e QuantumFn<'e>,
     /// The root an NMI is delivered through for a vCPU without a CR3 of its own: the board's
     /// (the interpreter paths), or the root named for this vCPU by a host run (S6-42c); `None`
@@ -1544,7 +1567,7 @@ impl Worker<'_, '_, '_, '_> {
 
     fn publish_parallel_deadline(&self) {
         if let Some(domain) = &self.env.parallel_time {
-            let board_deadline = lock(&self.shared.irq).next_deadline_ns();
+            let board_deadline = board_deadline(&self.shared.irq, self.deadline_reader);
             let pit_deadline = self
                 .shared
                 .pit_ioapic_source
@@ -2284,6 +2307,8 @@ fn run_threads_inner<R>(
             ),
         );
     }
+    // One independent reader is shared by the scoped workers; the board source remains owned.
+    let deadline_reader = select_deadline_reader(irq_source, source_free, parallel_time.is_some());
     let env = ThreadQuantumEnv {
         bus,
         uart,
@@ -2383,6 +2408,7 @@ fn run_threads_inner<R>(
             };
             let shared = &shared;
             let env = &env;
+            let deadline_reader = deadline_reader.as_ref();
             thread::Builder::new()
                 .name(format!("od-vcpu-{cpu}"))
                 .spawn_scoped(scope, move || {
@@ -2411,6 +2437,7 @@ fn run_threads_inner<R>(
                         Worker {
                             shared,
                             env,
+                            deadline_reader,
                             run,
                             page_table_root,
                             nmi_efer,
@@ -2493,6 +2520,126 @@ mod tests {
     use crate::{GuestPhysicalAddress, LOCAL_APIC_MMIO_BASE};
     use od_isa::{CpuActivity, Register};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn owned_reader_bypasses_source_lock_and_tracks_real_pit() {
+        use crate::nvme::irq_source::NvmeIoapicIrqSource;
+        use crate::pit_ioapic_irq_source::PitIoapicIrqSource;
+        use crate::uart_ioapic_irq_source::UartIoapicIrqSource;
+        use crate::{
+            AccessWidth, BusDevice, DeviceAccess, IoApic, IoSpace, LocalApic, NvmeConfig,
+            NvmeDevice, Pit8254Devices, Uart16550PollingTx, VirtualClockHandle,
+        };
+        let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
+        let mut pit = Pit8254Devices::new(clock.clone());
+        let lapic = LocalApic::new().handle();
+        let io = IoApic::new(lapic.clone()).handle();
+        let pit_source =
+            PitIoapicIrqSource::new(pit.handle.clone(), io.clone(), lapic.clone(), clock);
+        let (_, uart) = Uart16550PollingTx::new_with_handle();
+        let tail = UartIoapicIrqSource::new(pit_source.clone(), uart, io.clone());
+        let (_, nvme, _) = NvmeDevice::new_pci(NvmeConfig::default(), lapic).unwrap();
+        let mut chain = NvmeIoapicIrqSource::new(Box::new(tail), nvme, io);
+        let reader = select_deadline_reader(&chain, true, true).expect("certified chain");
+        let source: &mut dyn BoardIrqSource = &mut chain;
+        let locked = Mutex::new(source);
+        let query = || {
+            std::thread::scope(|scope| {
+                let guard = lock(&locked);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let irq = &locked;
+                let reader = &reader;
+                let worker = scope.spawn(move || {
+                    let _ = tx.send(board_deadline(irq, Some(reader)));
+                });
+                let result = rx.recv_timeout(Duration::from_secs(5));
+                drop(guard);
+                let joined = worker.join();
+                let result = result.expect("owned reader waited for the source mutex");
+                joined.unwrap();
+                result
+            })
+        };
+        assert_eq!(query(), None);
+        let pio = |offset| DeviceAccess {
+            space: IoSpace::Pio,
+            offset,
+            width: AccessWidth::Byte,
+        };
+        pit.pit.write(pio(3), 0x34).unwrap();
+        pit.pit.write(pio(0), 10).unwrap();
+        pit.pit.write(pio(0), 0).unwrap();
+        let deadline = (10u64 * 1_000_000_000).div_ceil(1_193_182);
+        assert_eq!(query(), Some(deadline));
+        assert_eq!(pit_source.next_deadline_ns(), Some(deadline));
+        assert_eq!(board_deadline(&locked, None), Some(deadline));
+    }
+
+    #[test]
+    fn deadline_reader_selection_and_fallback_do_not_confuse_none() {
+        struct Source {
+            offered: Arc<AtomicUsize>,
+            locked_calls: Arc<AtomicUsize>,
+            reader_calls: Arc<AtomicUsize>,
+            opted: bool,
+        }
+        impl BoardIrqSource for Source {
+            fn pending_vector(&self) -> Option<u8> {
+                None
+            }
+            fn acknowledge(&mut self, _: u8) {}
+            fn next_deadline_ns(&self) -> Option<u64> {
+                self.locked_calls.fetch_add(1, Ordering::Relaxed);
+                Some(17)
+            }
+            fn deadline_reader(&self) -> Option<crate::irq_source::DeadlineReader> {
+                self.offered.fetch_add(1, Ordering::Relaxed);
+                if !self.opted {
+                    return None;
+                }
+                let calls = self.reader_calls.clone();
+                Some(Box::new(move || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    None
+                }))
+            }
+        }
+        let offered = Arc::new(AtomicUsize::new(0));
+        let locked_calls = Arc::new(AtomicUsize::new(0));
+        let reader_calls = Arc::new(AtomicUsize::new(0));
+        let mut source = Source {
+            offered: offered.clone(),
+            locked_calls: locked_calls.clone(),
+            reader_calls: reader_calls.clone(),
+            opted: true,
+        };
+        assert!(select_deadline_reader(&source, false, false).is_none());
+        assert!(select_deadline_reader(&source, true, false).is_none());
+        assert!(select_deadline_reader(&source, false, true).is_none());
+        assert_eq!(offered.load(Ordering::Relaxed), 0);
+        let reader = select_deadline_reader(&source, true, true).unwrap();
+        assert_eq!(offered.load(Ordering::Relaxed), 1);
+        let locked = Mutex::new(&mut source as &mut dyn BoardIrqSource);
+        // A broken implementation can wait for the held lock; release it before asserting.
+        std::thread::scope(|scope| {
+            let guard = lock(&locked);
+            let (send, recv) = std::sync::mpsc::sync_channel(1);
+            let irq = &locked;
+            let reader = &reader;
+            scope.spawn(move || {
+                let _ = send.send(board_deadline(irq, Some(reader)));
+            });
+            let result = recv.recv_timeout(Duration::from_secs(2));
+            drop(guard);
+            assert_eq!(result.unwrap(), None);
+        });
+        assert_eq!(reader_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(locked_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(board_deadline(&locked, None), Some(17));
+        assert_eq!(locked_calls.load(Ordering::Relaxed), 1);
+        let none = NoIrqSource;
+        assert!(select_deadline_reader(&none, true, true).is_none());
+    }
 
     /// The quantum of the fixture guests on a vCPU thread: the CPL0 set of the S6-16d tests.
     fn fixture_quantum(

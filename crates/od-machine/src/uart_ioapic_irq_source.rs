@@ -213,6 +213,10 @@ impl BoardIrqSource for UartIoapicIrqSource {
         self.0.pit_ioapic.next_deadline_ns()
     }
 
+    fn deadline_reader(&self) -> Option<crate::irq_source::DeadlineReader> {
+        self.0.pit_ioapic.deadline_reader()
+    }
+
     fn pit_write_ends_quantum(&self) -> bool {
         self.0.pit_ioapic.pit_write_ends_quantum()
     }

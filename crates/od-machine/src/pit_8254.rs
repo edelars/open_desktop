@@ -135,7 +135,7 @@
 //! Channel 0 reads, writes and control words never tick; a refused read does not.
 
 use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace, VirtualClockHandle};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// First port of the counters (`0x40` channel 0, `0x42` channel 2, `0x43` control).
@@ -645,6 +645,7 @@ struct PortTick {
 #[derive(Debug)]
 struct Shared {
     state: Mutex<PitSnapshot>,
+    channel0_generation: AtomicU64,
     port_tick: Mutex<PortTick>,
     port_tick_pending: AtomicBool,
     /// Whether a channel 2 counter read queues a port tick (S4-37a3).
@@ -662,6 +663,18 @@ impl Shared {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, PitSnapshot> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Commit under the state mutex, publishing every change of the observed pair before unlock.
+    fn commit(&self, state: &mut PitSnapshot, next: PitSnapshot) {
+        let before = (state.channel0.mode, state.channel0.run);
+        let after = (next.channel0.mode, next.channel0.run);
+        *state = next;
+        if before != after {
+            let version = self.channel0_generation.load(Ordering::Relaxed);
+            self.channel0_generation
+                .store(version.saturating_add(1), Ordering::Release);
+        }
     }
 
     fn lock_port_tick(&self) -> std::sync::MutexGuard<'_, PortTick> {
@@ -694,6 +707,34 @@ pub struct Pit8254Handle {
 impl Pit8254Handle {
     pub fn snapshot(&self) -> PitSnapshot {
         *self.shared.lock()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_channel0_generation(&self, value: u64) {
+        let _state = self.shared.lock();
+        self.shared
+            .channel0_generation
+            .store(value, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_complete_delayed_channel0_write(&self, byte: u8, tick: u64) {
+        let mut state = self.shared.lock();
+        let mut next = *state;
+        next.channel_mut(PitChannel::Channel0)
+            .write_data(byte, tick)
+            .unwrap();
+        self.shared.commit(&mut state, next);
+    }
+
+    pub(crate) fn channel0_generation(&self) -> u64 {
+        self.shared.channel0_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn channel0_versioned(&self) -> ((Option<PitMode>, Option<PitRun>), u64) {
+        let state = self.shared.lock();
+        let version = self.shared.channel0_generation.load(Ordering::Relaxed);
+        ((state.channel0.mode, state.channel0.run), version)
     }
 
     /// `OUT` of a channel at the current virtual time.
@@ -761,7 +802,10 @@ impl Pit8254Handle {
     /// the port B read count, the counter-port read count and the queued port
     /// tick dropped.
     pub fn reset(&self) {
-        *self.shared.lock() = PitSnapshot::default();
+        {
+            let mut state = self.shared.lock();
+            self.shared.commit(&mut state, PitSnapshot::default());
+        }
         let mut tick = self.shared.lock_port_tick();
         let had_pending = tick.pending_ns != 0;
         *tick = PortTick::default();
@@ -806,6 +850,7 @@ impl Pit8254Devices {
     fn build(clock: VirtualClockHandle, counter_tick: bool) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(PitSnapshot::default()),
+            channel0_generation: AtomicU64::new(0),
             port_tick: Mutex::new(PortTick::default()),
             port_tick_pending: AtomicBool::new(false),
             counter_tick: AtomicBool::new(counter_tick),
@@ -853,7 +898,7 @@ impl BusDevice for Pit8254 {
         }
         let mut next = *state;
         let byte = next.channel_mut(channel).read_data(tick)?;
-        *state = next;
+        self.shared.commit(&mut state, next);
         drop(state);
         // The byte is sampled; a channel 2 read then costs one port tick (S4-37a3).
         if channel == PitChannel::Channel2 && self.shared.counter_tick.load(Ordering::Relaxed) {
@@ -888,7 +933,7 @@ impl BusDevice for Pit8254 {
                 self.shared.software_strobe.load(Ordering::Relaxed),
             )?,
         }
-        *state = next;
+        self.shared.commit(&mut state, next);
         Ok(())
     }
 }
