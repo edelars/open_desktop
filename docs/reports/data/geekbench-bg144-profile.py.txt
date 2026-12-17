@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""One optional, conservatively bounded host sample; invoke from project root."""
+import argparse, hashlib, json, os, re, runpy, subprocess, sys, threading, time
+from decimal import Decimal
+from pathlib import Path
+
+LAB = Path(__file__).resolve().parent
+ROOT = Path('/Users/senya/projects/open_desktop')
+PARSER = ROOT/'docs/reports/data/geekbench-smp-analyze-vcpu-sample.py.txt'
+MARGIN = 50_000_000
+ROUNDING = 1_000
+
+def sha(path): return hashlib.sha256(path.read_bytes()).hexdigest()
+def require(ok, message):
+    if not ok: raise ValueError(message)
+def identity(pid, runner, digest):
+    p = subprocess.run(['/bin/ps','-p',str(pid),'-o','pid=,uid=,nice=,comm='],text=True,capture_output=True,check=True,timeout=3)
+    fields=p.stdout.strip().split(None,3)
+    require(len(fields)==4 and fields[:3]==[str(pid),'501','-5'] and fields[3]==str(runner),'runner identity mismatch')
+    require(os.getpriority(os.PRIO_PROCESS,pid)==-5 and sha(runner)==digest,'runner priority or SHA mismatch')
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('point');args=ap.parse_args()
+    require(re.fullmatch(r'[SP]67[0-9]{2}',args.point) is not None,'point must be S67xx or P67xx')
+    require(Path.cwd().resolve()==ROOT,'run from project root')
+    require(not any(k.startswith('OD_') for k in os.environ),'ambient OD_ variables forbidden')
+    require(os.getuid()==501 and os.geteuid()==501 and os.getpriority(os.PRIO_PROCESS,0)==-5,'UID 501 and nice -5 required')
+    point=args.point; workers=1 if point[0]=='S' else 4
+    runner=(LAB/'repeat/runner-B').resolve(); scale=LAB/'repeat/scale.py'
+    require(runner.is_file() and scale.is_file() and PARSER.is_file(),'missing runner, scale or parser')
+    require(not (LAB/'repeat'/('scale-'+point)).exists(),'scale output already exists')
+    digest=sha(runner);scale_sha=sha(scale);parser_sha=sha(PARSER)
+    manifest=json.loads((LAB/'input-manifest.json').read_text())
+    require(args.point in manifest['points'] and digest==manifest['runner'] and scale_sha==manifest['files']['repeat/scale.py'] and parser_sha==manifest['parser_sha256'],'sealed input mismatch')
+    out=LAB/('profile-'+point);out.mkdir()
+    result={'point':point,'workers_expected':workers,'vcpus_expected':4,'runner_sha256':digest,'scale_sha256':scale_sha,'parser_sha256':parser_sha,
+            'accepted':False,'sample':{},'markers':[],'margin_ns':MARGIN}
+    sample_file=out/'sample.txt'; errors=[]; pid=None; thread=None
+    def take_sample(pid):
+        sample=result['sample']
+        try:
+            time.sleep(0.1)
+            identity(pid,runner,digest)
+            sample['start_ns']=time.monotonic_ns()
+            proc=subprocess.run(['/usr/bin/sample',str(pid),'1','-file',str(sample_file)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=8)
+            sample['end_ns']=time.monotonic_ns()
+            sample['returncode']=proc.returncode
+            sample['stdout']=proc.stdout.decode('utf-8','replace');sample['stderr']=proc.stderr.decode('utf-8','replace')
+            require(proc.returncode==0 and sample_file.is_file(),'sample failed')
+            identity(pid,runner,digest)
+            raw=sample_file.read_bytes();sample['sha256']=hashlib.sha256(raw).hexdigest()
+            text=raw.decode('utf-8','strict')
+            process=re.search(r'^Process:\s+(\S+) \[(\d+)\]\s*$',text,re.M)
+            require(process is not None and int(process.group(2))==pid and process.group(1)==runner.name,'sample process identity mismatch')
+            parser=runpy.run_path(str(PARSER))['parse']
+            require(sha(PARSER)==parser_sha,'parser changed')
+            if not runner.name.startswith('od_runner'):
+                text=text.replace('(in '+runner.name,'(in od_runner-'+runner.name)
+            parsed=parser(text)
+            sample['vcpu']=[{'id':v,'total':total} for v,total,_,_,_ in parsed]
+            require(len(parsed)==4 and {v for v,_,_,_,_ in parsed}=={0,1,2,3},'vcpu sample names mismatch')
+        except (OSError,ValueError,KeyError,UnicodeError,subprocess.SubprocessError) as e:
+            sample['error']=f'{type(e).__name__}: {e}'
+    try:
+        started=time.monotonic_ns()
+        proc=subprocess.Popen([sys.executable,str(scale),point],cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,bufsize=1,text=True)
+        result['scale_spawn_before_ns']=started
+        with (out/'stdout.txt').open('x',buffering=1) as log:
+            for line in proc.stdout:
+                recv=time.monotonic_ns();log.write(line);print(line,end='',flush=True)
+                m=re.fullmatch(rf'{point} \[(\d+), (\d+), (-?\d+)\]\n',line)
+                if m:
+                    if pid is not None: errors.append('duplicate PID line');continue
+                    pid,uid,nice=map(int,m.groups());result['pid_uid_nice']=[pid,uid,nice]
+                    if uid!=501 or nice!=-5: errors.append('invalid PID identity')
+                    continue
+                m=re.fullmatch(rf'{point} ([0-9]+(?:\.[0-9]+)?) (OD-SMP [^\r\n]+)\n',line)
+                if not m: continue
+                relative=int(Decimal(m.group(1))*1_000_000_000)
+                marker={'relative_ns':relative,'received_ns':recv,'text':m.group(2)}
+                result['markers'].append(marker)
+                if marker['text']=='OD-SMP warm-start':
+                    if thread is not None or pid is None: errors.append('duplicate warm marker or PID missing');continue
+                    thread=threading.Thread(target=take_sample,args=(pid,));thread.start()
+        result['scale_exit']=proc.wait()
+        if thread: thread.join(timeout=12)
+        require(thread is not None and not thread.is_alive(),'sample worker missing or still running')
+        require(result['scale_exit']==0 and not errors,'scale run or marker collection failed')
+        require('error' not in result['sample'] and result['sample'].get('returncode')==0,'sample unavailable')
+        data=json.loads((LAB/'repeat'/('scale-'+point)/'data.json').read_bytes())
+        require(data.get('validation')=='passed' and data.get('returncode')==0 and data.get('pid_uid_nice')==[pid,501,-5] and data.get('sha256',{}).get('runner')==digest,'scale evidence mismatch')
+        require(data.get('point')==point and data.get('mode')==point[0] and data.get('vcpus_requested')==4 and data.get('workers_expected')==workers and data.get('parallel') is True and data.get('tso_explicit') is False and data.get('counters',{}).get('online_cpus')==4,'scale configuration mismatch')
+        markers=result['markers'];require([[Decimal(m['relative_ns'])/1_000_000_000,m['text']] for m in markers]==[[Decimal(str(t)),s] for t,s in data['markers']],'stdout marker mismatch')
+        warms=[m for m in markers if m['text']=='OD-SMP warm-start']
+        worker_markers=[m for m in markers if m['text'].startswith('OD-SMP worker=')]
+        expected={f'OD-SMP worker={i} phase={phase} status=0' for phase in 'SFD' for i in range(workers)}
+        require(len(worker_markers)==3*workers and {m['text'] for m in worker_markers}==expected,'worker markers or ids mismatch')
+        done=[m for m in worker_markers if m['text'] in {f'OD-SMP worker={i} phase=D status=0' for i in range(workers)}]
+        require(len(warms)==1 and len(done)==workers,'missing warm or worker completion markers')
+        origin_upper=min(m['received_ns']-m['relative_ns']+ROUNDING for m in markers)
+        origin_lower=data['started_ns']
+        require(type(origin_lower) is int and started<=origin_lower<=origin_upper,'inconsistent marker clock interval')
+        # The launcher and profiler use the same monotonic clock; marker times are rounded to 1 us.
+        warm_upper=origin_lower+warms[0]['relative_ns']+ROUNDING
+        first_done_lower=origin_lower+min(m['relative_ns'] for m in done)-ROUNDING
+        sample=result['sample'];left=sample['start_ns']-warm_upper;right=first_done_lower-sample['end_ns']
+        result['clock_bounds']={'origin_lower_ns':origin_lower,'origin_upper_ns':origin_upper,'warm_upper_ns':warm_upper,'first_done_lower_ns':first_done_lower,'left_margin_ns':left,'right_margin_ns':right}
+        require(left>=MARGIN and right>=MARGIN,'sample lacks conservative warm-phase margin')
+        require(sha(runner)==digest and sha(scale)==scale_sha and sha(PARSER)==parser_sha,'input changed')
+        result['accepted']=True
+    except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError) as e:
+        errors.append(f'{type(e).__name__}: {e}')
+    finally:
+        result['errors']=errors
+        (out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
+    print(f"{point}: accepted={result['accepted']}; result={out/'result.json'}")
+    return 0 if result['accepted'] else 1
+if __name__=='__main__': sys.exit(main())

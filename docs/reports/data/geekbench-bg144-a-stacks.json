@@ -1,0 +1,530 @@
+{
+  "acquire_barrier_overlap": 0,
+  "aggregates": {
+    "P_AP": {
+      "barrier|other": 35,
+      "barrier|semaphore_wait": 781,
+      "exclusive:descriptor:deliver_polled_irq|other": 384,
+      "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 533,
+      "other_named|mutexwait": 996,
+      "other_named|other": 1615,
+      "other_named|semaphore_wait": 97,
+      "unknown_leaf|other": 2345
+    },
+    "P_CPU0": {
+      "barrier|other": 14,
+      "barrier|semaphore_wait": 317,
+      "exclusive:descriptor:deliver_polled_irq|other": 123,
+      "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 64,
+      "other_named|mutexwait": 437,
+      "other_named|other": 713,
+      "other_named|semaphore_wait": 4,
+      "unknown_leaf|other": 590
+    },
+    "S_AP": {
+      "barrier|other": 1,
+      "barrier|semaphore_wait": 10,
+      "exclusive:descriptor:deliver_polled_irq|other": 5,
+      "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 1,
+      "exclusive:descriptor:iret|other": 1,
+      "other_named|mutexwait": 67,
+      "other_named|other": 591,
+      "other_named|semaphore_wait": 5820,
+      "unknown_leaf|other": 11
+    },
+    "S_CPU0": {
+      "barrier|other": 1,
+      "barrier|semaphore_wait": 2,
+      "exclusive:descriptor:deliver_polled_irq|other": 2,
+      "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 3,
+      "other_named|mutexwait": 27,
+      "other_named|other": 379,
+      "unknown_leaf|other": 1755
+    }
+  },
+  "parser_sha256": "8d4ed6ecb12a1b8beb2b9d2dd9cc2cfc935289cbff3e8f5b3f130490efd8b5ed",
+  "points": [
+    {
+      "data_sha256": "86a511e12b09abd59c210ed33fe6687b385e1bb25ade78b11fe22f1d4eab7e8b",
+      "point": "S6700",
+      "sample_sha256": "5b8260a3ed548d2b674f85ef8c0663b0d75b55157040cc385279099f58ff88c2",
+      "threads": [
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 1
+          },
+          "cpu": 0,
+          "groups": {
+            "barrier|semaphore_wait": 1,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 1,
+            "other_named|mutexwait": 10,
+            "other_named|other": 123,
+            "unknown_leaf|other": 576
+          },
+          "total": 711,
+          "unknown_exclusive": 576,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 1
+          },
+          "cpu": 1,
+          "groups": {
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 1,
+            "other_named|mutexwait": 11,
+            "other_named|other": 68,
+            "other_named|semaphore_wait": 628,
+            "unknown_leaf|other": 3
+          },
+          "total": 711,
+          "unknown_exclusive": 3,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {},
+          "cpu": 2,
+          "groups": {
+            "barrier|semaphore_wait": 1,
+            "other_named|mutexwait": 6,
+            "other_named|other": 66,
+            "other_named|semaphore_wait": 637,
+            "unknown_leaf|other": 1
+          },
+          "total": 711,
+          "unknown_exclusive": 1,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {},
+          "cpu": 3,
+          "groups": {
+            "barrier|semaphore_wait": 1,
+            "exclusive:descriptor:iret|other": 1,
+            "other_named|mutexwait": 6,
+            "other_named|other": 68,
+            "other_named|semaphore_wait": 635
+          },
+          "total": 711,
+          "unknown_exclusive": 0,
+          "unknown_leaf_with_acquire": 0
+        }
+      ]
+    },
+    {
+      "data_sha256": "8364e5e1578dadc40540d71c1d5c56466c335724a3799e81fab98057acc4f826",
+      "point": "P6701",
+      "sample_sha256": "79dd695b5de4f5915408e70ec8e29b7892a58420607314446ac5afce5175265e",
+      "threads": [
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 4,
+            "500": 21
+          },
+          "cpu": 0,
+          "groups": {
+            "barrier|other": 5,
+            "barrier|semaphore_wait": 107,
+            "exclusive:descriptor:deliver_polled_irq|other": 40,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 25,
+            "other_named|mutexwait": 143,
+            "other_named|other": 247,
+            "unknown_leaf|other": 190
+          },
+          "total": 757,
+          "unknown_exclusive": 190,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 8,
+            "500": 49
+          },
+          "cpu": 1,
+          "groups": {
+            "barrier|other": 3,
+            "barrier|semaphore_wait": 97,
+            "exclusive:descriptor:deliver_polled_irq|other": 41,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 57,
+            "other_named|mutexwait": 106,
+            "other_named|other": 191,
+            "other_named|semaphore_wait": 17,
+            "unknown_leaf|other": 245
+          },
+          "total": 757,
+          "unknown_exclusive": 245,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 12,
+            "500": 53
+          },
+          "cpu": 2,
+          "groups": {
+            "barrier|other": 2,
+            "barrier|semaphore_wait": 84,
+            "exclusive:descriptor:deliver_polled_irq|other": 42,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 65,
+            "other_named|mutexwait": 117,
+            "other_named|other": 172,
+            "other_named|semaphore_wait": 10,
+            "unknown_leaf|other": 265
+          },
+          "total": 757,
+          "unknown_exclusive": 265,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 12,
+            "500": 61
+          },
+          "cpu": 3,
+          "groups": {
+            "barrier|other": 4,
+            "barrier|semaphore_wait": 86,
+            "exclusive:descriptor:deliver_polled_irq|other": 53,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 73,
+            "other_named|mutexwait": 110,
+            "other_named|other": 185,
+            "other_named|semaphore_wait": 7,
+            "unknown_leaf|other": 239
+          },
+          "total": 757,
+          "unknown_exclusive": 239,
+          "unknown_leaf_with_acquire": 0
+        }
+      ]
+    },
+    {
+      "data_sha256": "deacfaa753f1bbcaadfe7b2862353be5110b92f960eb1d7c0b36db8c8de57d5c",
+      "point": "P6702",
+      "sample_sha256": "b3896813d5b79540a7bf6c411410cdd6f8e124eb6f7fda988736b25d79aa5f97",
+      "threads": [
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 4,
+            "500": 17
+          },
+          "cpu": 0,
+          "groups": {
+            "barrier|other": 5,
+            "barrier|semaphore_wait": 102,
+            "exclusive:descriptor:deliver_polled_irq|other": 50,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 21,
+            "other_named|mutexwait": 148,
+            "other_named|other": 233,
+            "other_named|semaphore_wait": 2,
+            "unknown_leaf|other": 192
+          },
+          "total": 753,
+          "unknown_exclusive": 192,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 5,
+            "500": 38
+          },
+          "cpu": 1,
+          "groups": {
+            "barrier|other": 6,
+            "barrier|semaphore_wait": 95,
+            "exclusive:descriptor:deliver_polled_irq|other": 45,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 43,
+            "other_named|mutexwait": 99,
+            "other_named|other": 185,
+            "other_named|semaphore_wait": 9,
+            "unknown_leaf|other": 271
+          },
+          "total": 753,
+          "unknown_exclusive": 271,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 5,
+            "500": 45
+          },
+          "cpu": 2,
+          "groups": {
+            "barrier|other": 2,
+            "barrier|semaphore_wait": 97,
+            "exclusive:descriptor:deliver_polled_irq|other": 40,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 50,
+            "other_named|mutexwait": 117,
+            "other_named|other": 186,
+            "other_named|semaphore_wait": 8,
+            "unknown_leaf|other": 253
+          },
+          "total": 753,
+          "unknown_exclusive": 253,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 16,
+            "500": 71
+          },
+          "cpu": 3,
+          "groups": {
+            "barrier|other": 6,
+            "barrier|semaphore_wait": 61,
+            "exclusive:descriptor:deliver_polled_irq|other": 46,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 87,
+            "other_named|mutexwait": 107,
+            "other_named|other": 151,
+            "other_named|semaphore_wait": 9,
+            "unknown_leaf|other": 286
+          },
+          "total": 753,
+          "unknown_exclusive": 286,
+          "unknown_leaf_with_acquire": 0
+        }
+      ]
+    },
+    {
+      "data_sha256": "4b0591b3c91f02a9429ddf9e598f08a39463a0b5bd2d7912fe1e7667be7716df",
+      "point": "S6703",
+      "sample_sha256": "69818a67a624e8c4a82fdcdfec4e2d24ef942de3cd214f3606e07cfec30b9f89",
+      "threads": [
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 2
+          },
+          "cpu": 0,
+          "groups": {
+            "barrier|other": 1,
+            "barrier|semaphore_wait": 1,
+            "exclusive:descriptor:deliver_polled_irq|other": 1,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 2,
+            "other_named|mutexwait": 10,
+            "other_named|other": 131,
+            "unknown_leaf|other": 583
+          },
+          "total": 729,
+          "unknown_exclusive": 583,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {},
+          "cpu": 1,
+          "groups": {
+            "barrier|other": 1,
+            "exclusive:descriptor:deliver_polled_irq|other": 2,
+            "other_named|mutexwait": 12,
+            "other_named|other": 74,
+            "other_named|semaphore_wait": 639,
+            "unknown_leaf|other": 1
+          },
+          "total": 729,
+          "unknown_exclusive": 1,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {},
+          "cpu": 2,
+          "groups": {
+            "barrier|semaphore_wait": 3,
+            "other_named|mutexwait": 10,
+            "other_named|other": 68,
+            "other_named|semaphore_wait": 648
+          },
+          "total": 729,
+          "unknown_exclusive": 0,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {},
+          "cpu": 3,
+          "groups": {
+            "barrier|semaphore_wait": 3,
+            "exclusive:descriptor:deliver_polled_irq|other": 1,
+            "other_named|mutexwait": 12,
+            "other_named|other": 64,
+            "other_named|semaphore_wait": 649
+          },
+          "total": 729,
+          "unknown_exclusive": 0,
+          "unknown_leaf_with_acquire": 0
+        }
+      ]
+    },
+    {
+      "data_sha256": "422a6d214a25d6ca57150e4e9c5cd307246ae9862b9364392daf5bd15ca29916",
+      "point": "S6704",
+      "sample_sha256": "88d3b687b85f368753246c5e6794c001e66fbe7c2fda46927b3e162e67721c9a",
+      "threads": [
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {},
+          "cpu": 0,
+          "groups": {
+            "exclusive:descriptor:deliver_polled_irq|other": 1,
+            "other_named|mutexwait": 7,
+            "other_named|other": 125,
+            "unknown_leaf|other": 596
+          },
+          "total": 729,
+          "unknown_exclusive": 596,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {},
+          "cpu": 1,
+          "groups": {
+            "exclusive:descriptor:deliver_polled_irq|other": 2,
+            "other_named|mutexwait": 3,
+            "other_named|other": 63,
+            "other_named|semaphore_wait": 658,
+            "unknown_leaf|other": 3
+          },
+          "total": 729,
+          "unknown_exclusive": 3,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {},
+          "cpu": 2,
+          "groups": {
+            "barrier|semaphore_wait": 1,
+            "other_named|mutexwait": 3,
+            "other_named|other": 59,
+            "other_named|semaphore_wait": 664,
+            "unknown_leaf|other": 2
+          },
+          "total": 729,
+          "unknown_exclusive": 2,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {},
+          "cpu": 3,
+          "groups": {
+            "barrier|semaphore_wait": 1,
+            "other_named|mutexwait": 4,
+            "other_named|other": 61,
+            "other_named|semaphore_wait": 662,
+            "unknown_leaf|other": 1
+          },
+          "total": 729,
+          "unknown_exclusive": 1,
+          "unknown_leaf_with_acquire": 0
+        }
+      ]
+    },
+    {
+      "data_sha256": "a1ea993805bc118aa6f5e673c5c7f805f4d52320980f91683d933afff2c0ee21",
+      "point": "P6705",
+      "sample_sha256": "8679ab51e551576c6b99e3d351c02f2e6c467d80466f4a8b5992cd69d3430f32",
+      "threads": [
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 1,
+            "500": 17
+          },
+          "cpu": 0,
+          "groups": {
+            "barrier|other": 4,
+            "barrier|semaphore_wait": 108,
+            "exclusive:descriptor:deliver_polled_irq|other": 33,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 18,
+            "other_named|mutexwait": 146,
+            "other_named|other": 233,
+            "other_named|semaphore_wait": 2,
+            "unknown_leaf|other": 208
+          },
+          "total": 752,
+          "unknown_exclusive": 208,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 5,
+            "500": 21
+          },
+          "cpu": 1,
+          "groups": {
+            "barrier|other": 6,
+            "barrier|semaphore_wait": 94,
+            "exclusive:descriptor:deliver_polled_irq|other": 33,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 26,
+            "other_named|mutexwait": 107,
+            "other_named|other": 204,
+            "other_named|semaphore_wait": 15,
+            "unknown_leaf|other": 267
+          },
+          "total": 752,
+          "unknown_exclusive": 267,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 12,
+            "500": 33
+          },
+          "cpu": 2,
+          "groups": {
+            "barrier|other": 4,
+            "barrier|semaphore_wait": 102,
+            "exclusive:descriptor:deliver_polled_irq|other": 41,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 45,
+            "other_named|mutexwait": 110,
+            "other_named|other": 171,
+            "other_named|semaphore_wait": 16,
+            "unknown_leaf|other": 263
+          },
+          "total": 752,
+          "unknown_exclusive": 263,
+          "unknown_leaf_with_acquire": 0
+        },
+        {
+          "acquire_barrier_overlap": 0,
+          "acquire_semaphore_offsets": {
+            "1640": 24,
+            "500": 63
+          },
+          "cpu": 3,
+          "groups": {
+            "barrier|other": 2,
+            "barrier|semaphore_wait": 65,
+            "exclusive:descriptor:deliver_polled_irq|other": 43,
+            "exclusive:descriptor:deliver_polled_irq|semaphore_wait": 87,
+            "other_named|mutexwait": 123,
+            "other_named|other": 170,
+            "other_named|semaphore_wait": 6,
+            "unknown_leaf|other": 256
+          },
+          "total": 752,
+          "unknown_exclusive": 256,
+          "unknown_leaf_with_acquire": 0
+        }
+      ]
+    }
+  ],
+  "summary_sha256": "9177bc15febf2a6dddd4279771b2b9ab6b0c54b615a4951fceb475af0475a5da",
+  "unknown_leaf_with_acquire": 0
+}

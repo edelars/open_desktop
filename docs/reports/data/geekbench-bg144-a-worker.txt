@@ -1,0 +1,126 @@
+S6700
+  CPU0 total 10
+    +2208 wait 2 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes
+    +2208 wait 6 nearest _RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector
+    +2488 wait 1 nearest Worker::call
+    +508 wait 1 nearest Worker::call
+  CPU1-3 total 1
+    +2488 wait 1 nearest Worker::call
+P6701
+  CPU0 total 137
+    +1184 wait 2 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline
+    +204 wait 1 nearest _RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline
+    +2208 wait 19 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes
+    +2208 wait 18 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr
+    +2208 wait 11 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible
+    +2208 wait 2 nearest _RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource17try_advance_empty
+    +2208 wait 6 nearest _RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector
+    +2208 wait 32 nearest _RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses
+    +2488 wait 26 nearest Worker::call
+    +2536 wait 2 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine11clock_ownerNtB5_10ClockOwner20advance_and_dispatch
+    +3600 wait 1 nearest _RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline
+    +3616 wait 1 nearest _RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns
+    +456 wait 1 nearest Worker::call
+    +508 wait 15 nearest Worker::call
+  CPU1-3 total 306
+    +204 wait 12 nearest _RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline
+    +204 wait 2 nearest _RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource17try_advance_empty
+    +204 wait 1 nearest _RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource8catch_up
+    +204 wait 1 nearest _RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns
+    +2092 wait 5 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline
+    +2208 wait 3 nearest _RNCNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB7_16ThreadQuantumEnv18service_nvme_until0Bb_
+    +2208 wait 3 nearest _RNvMs0_NtCs9ROs9QW5bsZ_10od_machine7acpi_pmNtB5_12AcpiPmHandle18take_timer_tick_ns
+    +2208 wait 18 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes
+    +2208 wait 63 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr
+    +2208 wait 3 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible
+    +2208 wait 3 nearest _RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum
+    +2488 wait 121 nearest Worker::call
+    +2536 wait 8 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine11clock_ownerNtB5_10ClockOwner20advance_and_dispatch
+    +2536 wait 1 nearest _RNvNtCs9ROs9QW5bsZ_10od_machine10local_apic21dispatch_timer_locked
+    +2588 wait 1 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine11clock_ownerNtB5_10ClockOwner20advance_and_dispatch
+    +336 wait 1 nearest _RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource17try_advance_empty
+    +360 wait 46 nearest Worker::call
+    +3600 wait 7 nearest _RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline
+    +3600 wait 1 nearest _RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource17try_advance_empty
+    +3600 wait 3 nearest _RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns
+    +3616 wait 1 nearest _RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource17try_advance_empty
+    +3616 wait 2 nearest _RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns
+P6702
+  CPU0 total 144
+    +1184 wait 1 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline
+    +204 wait 2 nearest _RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline
+    +2208 wait 17 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes
+    +2208 wait 16 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr
+    +2208 wait 9 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible
+    +2208 wait 1 nearest _RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource17try_advance_empty
+    +2208 wait 1 nearest _RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource8catch_up
+    +2208 wait 9 nearest _RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector
+    +2208 wait 3 nearest _RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource22pit_write_ends_quantum
+    +2208 wait 35 nearest _RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses
+    +2488 wait 32 nearest Worker::call
+    +2536 wait 8 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine11clock_ownerNtB5_10ClockOwner20advance_and_dispatch
+    +3600 wait 1 nearest _RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline
+    +508 wait 9 nearest Worker::call
+  CPU1-3 total 296
+    +204 wait 16 nearest _RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline
+    +204 wait 1 nearest _RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource17try_advance_empty
+    +204 wait 1 nearest _RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns
+    +2092 wait 10 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline
+    +2208 wait 1 nearest _RNCNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB7_16ThreadQuantumEnv18service_nvme_until0Bb_
+    +2208 wait 1 nearest _RNvMs0_NtCs9ROs9QW5bsZ_10od_machine7acpi_pmNtB5_12AcpiPmHandle18take_timer_tick_ns
+    +2208 wait 19 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes
+    +2208 wait 53 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr
+    +2208 wait 2 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible
+    +2488 wait 127 nearest Worker::call
+    +2536 wait 10 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine11clock_ownerNtB5_10ClockOwner20advance_and_dispatch
+    +2588 wait 1 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine11clock_ownerNtB5_10ClockOwner20advance_and_dispatch
+    +360 wait 38 nearest Worker::call
+    +3600 wait 12 nearest _RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline
+    +3600 wait 1 nearest _RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource17try_advance_empty
+    +3600 wait 3 nearest _RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns
+S6703
+  CPU0 total 10
+    +2208 wait 2 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes
+    +2208 wait 6 nearest _RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector
+    +2588 wait 1 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine11clock_ownerNtB5_10ClockOwner20advance_and_dispatch
+    +508 wait 1 nearest Worker::call
+  CPU1-3 total 1
+    +2536 wait 1 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine11clock_ownerNtB5_10ClockOwner20advance_and_dispatch
+S6704
+  CPU0 total 7
+    +204 wait 1 nearest _RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline
+    +2208 wait 5 nearest _RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector
+    +2536 wait 1 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine11clock_ownerNtB5_10ClockOwner20advance_and_dispatch
+  CPU1-3 total 1
+    +2488 wait 1 nearest Worker::call
+P6705
+  CPU0 total 140
+    +1184 wait 1 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline
+    +2208 wait 22 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes
+    +2208 wait 17 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr
+    +2208 wait 13 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible
+    +2208 wait 13 nearest _RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector
+    +2208 wait 18 nearest _RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses
+    +2488 wait 33 nearest Worker::call
+    +2536 wait 5 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine11clock_ownerNtB5_10ClockOwner20advance_and_dispatch
+    +3600 wait 1 nearest _RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline
+    +3616 wait 1 nearest _RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource17try_advance_empty
+    +456 wait 2 nearest Worker::call
+    +508 wait 14 nearest Worker::call
+  CPU1-3 total 308
+    +204 wait 17 nearest _RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline
+    +204 wait 1 nearest _RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource17try_advance_empty
+    +2092 wait 3 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline
+    +2208 wait 10 nearest _RNvMs0_NtCs9ROs9QW5bsZ_10od_machine7acpi_pmNtB5_12AcpiPmHandle18take_timer_tick_ns
+    +2208 wait 19 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes
+    +2208 wait 46 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr
+    +2208 wait 1 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible
+    +2488 wait 132 nearest Worker::call
+    +2536 wait 8 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine11clock_ownerNtB5_10ClockOwner20advance_and_dispatch
+    +2536 wait 1 nearest _RNvNtCs9ROs9QW5bsZ_10od_machine10local_apic21dispatch_timer_locked
+    +2588 wait 2 nearest _RNvMs2_NtCs9ROs9QW5bsZ_10od_machine11clock_ownerNtB5_10ClockOwner20advance_and_dispatch
+    +336 wait 2 nearest _RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns
+    +360 wait 51 nearest Worker::call
+    +3600 wait 13 nearest _RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline
+    +3600 wait 1 nearest _RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns
+    +3616 wait 1 nearest _RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource17try_advance_empty
