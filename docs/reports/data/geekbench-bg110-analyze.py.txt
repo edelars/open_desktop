@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Audit BG110 and print matched timing summaries; writes only outside the lab."""
+from pathlib import Path
+import argparse,hashlib,json,math,re,runpy,statistics
+ROOT=Path('/Users/senya/projects/open_desktop')
+RUNNER_SHA='35c08413423137aecad2257d0501430fccec10e8f13ae03dcdcac292e5d6a774'
+def require(ok,message):
+ if not ok:raise ValueError(message)
+def sha(p):
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for x in iter(lambda:f.read(1024*1024),b''):h.update(x)
+ return h.hexdigest()
+def number(x):return type(x) in (int,float) and math.isfinite(x) and x>=0
+def schedule():
+ rows=[]
+ orders=('ABC','CBA','BCA','ACB','CAB','BAC','BAC','CAB','ACB','BCA','CBA','ABC')
+ for block,order in enumerate(orders,1):
+  for pos,arm in enumerate(order):
+   pair=(block-1)*3+pos
+   sp=(block<=6) == (pos != 1)
+   for mode in (('S','P') if sp else ('P','S')):
+    i=len(rows); rows.append({'index':i,'pair':pair,'block':block,'arm':arm,'mode':mode,'point':f'{mode}110{i:02d}'})
+ return rows
+
+def extract(lab):
+ require(Path.cwd().resolve()==ROOT,'run from project root')
+ for line in (lab/'setup.sha256').read_text().splitlines():
+  digest,path=line.split('  ',1);require(sha(lab/path)==digest,'setup SHA mismatch: '+path)
+ m=json.loads((lab/'input-manifest.json').read_text());require(m['runners']=={'A':RUNNER_SHA,'B':'386349933d593eb8255f8d26c27d89a9ab7020a708288d6d05a1b5b6c1dd7c2a','C':'b70e26f3575c7778f62f6f456d47a3d574ff94bf25e766ee8cd619e9a9f2103d'},'manifest runner')
+ expected=schedule()
+ require(m['schedule']==expected,'schedule differs')
+ for rel,digest in m['host'].items():require(sha(ROOT/rel)==digest,'host SHA: '+rel)
+ for guest,files in m['guests'].items():
+  for name,digest in files.items():require(sha(lab/guest/name)==digest,f'guest SHA: {guest}/{name}')
+ for arm in 'ABC':require(sha(lab/'repeat'/f'runner-{arm}')==m['runners'][arm],'runner SHA: '+arm)
+ for arm in ('A','B','C'):
+  require(sha(lab/'repeat'/f'scale-{arm}.py')==m['launchers'][arm],'launcher SHA: '+arm)
+ sources=[(lab/'repeat'/f'scale-{arm}.py').read_text() for arm in ('A','B','C')]
+ for index,arm in enumerate(('B','C'),1):
+  require(sources[0].replace("RUNNER = L / 'runner-A'",f"RUNNER = L / 'runner-{arm}'")==sources[index],'launchers differ beyond runner')
+ s4=(lab/'repeat/longpages/init.c').read_text();s1=(lab/'repeat/longonepage/init.c').read_text()
+ expected1=s4.replace('#define N 4','#define N 1',1).replace('sh->result[0]==0 && sh->result[1]==0 && sh->result[2]==0 && sh->result[3]==0','sh->result[0]==0',1)
+ require(s1==expected1 and '#define PAGES 8192UL' in s1 and '#define ITERATIONS 16777216UL' in s1,'guest source guard')
+ scale={arm:runpy.run_path(str(lab/'repeat'/f'scale-{arm}.py')) for arm in ('A','B','C')}
+ require(scale['A']['ITERATIONS']==scale['B']['ITERATIONS']==scale['C']['ITERATIONS']==16777216,'launcher workload')
+ rows=[]
+ for spec in expected:
+  i=spec['index'];arm=spec['arm'];mode=spec['mode'];point=spec['point'];workers=1 if mode=='S' else 4;mult=4
+  dest=lab/'repeat'/('scale-'+point);data_path=dest/'data.json';data=json.loads(data_path.read_bytes())
+  require(data.get('point')==point and data.get('mode')==mode and data.get('vcpus_requested')==4 and data.get('workers_expected')==workers and data.get('parallel') is True and data.get('tso_explicit') is False,point+': profile')
+  pid=data.get('pid_uid_nice');require(isinstance(pid,list) and len(pid)==3 and type(pid[0]) is int and pid[0]>0 and pid[1:]==[501,-5],point+': PID/UID/nice')
+  require(data.get('returncode')==0 and data.get('validation')=='passed' and 'error' not in data,point+': failed')
+  guest=lab/'repeat'/('longonepage' if workers==1 else 'longpages');runner=lab/'repeat'/f'runner-{arm}'
+  cmd=list(map(str,[runner,'boot-firmware','--image',ROOT/'work/debian-bench/firmware.bin','--disk',dest/'esp.raw','--disk',guest/'working.raw','--disk-write-cache',guest/'working.raw','--nvme-pci','--nvram-in',guest/'seed.nv','--nvram-out',dest/'nvram.out','--com1-out',dest/'com1.bin','--com1-live',dest/'com1-live.txt','--budget',20_000_000_000,'--ram-mib',2048,'--cpu-loop','unified','--guest','windows','--msr-unknown','gp','--parallel','--vcpus',4]))
+  require(data.get('cmd')==cmd,point+': command')
+  paths={'runner':runner,'firmware':ROOT/'work/debian-bench/firmware.bin','kernel':ROOT/'work/debian-bench/out/vmlinuz','guest_init':guest/'init','guest_source':guest/'init.c','initrd':guest/'initrd.img','esp':dest/'esp.raw','seed':guest/'seed.nv'};dig=data['sha256']
+  for k,path in paths.items():require(dig.get(k)==sha(path),f'{point}: SHA {k}')
+  require(dig['runner']==m['runners'][arm] and dig['esp']==sha(guest/'esp.raw'),point+': runner or ESP SHA')
+  disk_size=(guest/'working.raw').stat().st_size;require(disk_size==m['rootfs_size'] and dig['working_size_before']==dig['working_size_after']==disk_size,point+': rootfs size')
+  raw=(dest/'com1-live.txt').read_bytes();require(raw==(dest/'com1.bin').read_bytes(),point+': COM1 mismatch')
+  marks=data['markers'];require(isinstance(marks,list) and all(isinstance(x,list) and len(x)==2 and number(x[0]) and isinstance(x[1],str) for x in marks),point+': markers')
+  require(all(marks[j][0]<=marks[j+1][0] for j in range(len(marks)-1)),point+': marker ordering')
+  report=scale[arm]['parse_report'](dest/'log');counters=scale[arm]['validate'](raw,marks,report,4,workers,True)
+  require(counters==data.get('counters'),point+': counters mismatch')
+  vcpus=report.get('vcpus');require(isinstance(vcpus,list) and len(vcpus)==4,point+': vcpus')
+  byid={v['vcpu']:v for v in vcpus};require(set(byid)==set(range(4)),point+': vCPU identifiers')
+  retired=[byid[j]['cpl3_retired'] for j in range(4)];quanta=[byid[j]['quanta'] for j in range(4)];threshold=31*16777216*mult
+  require(all(type(x) is int and x>=0 for x in retired+quanta),point+': vCPU counters')
+  require(all(retired[j]>=threshold if j<workers else retired[j]<threshold for j in range(4)),point+': CPL3 workload per CPU')
+  irq=report['unified']['interrupts']['irqs_delivered'];require(type(irq) is int and irq>=0,point+': IRQ counter')
+  require('quanta' in report,point+': aggregate quanta missing')
+  selected=[(t,line) for t,line in marks if line=='OD-SMP warm-start' or ' phase=D ' in line]
+  require(len(selected)==1+workers,point+': missing warm/D markers')
+  worker_ids=[]
+  for _,line in selected[1:]:
+   match=re.fullmatch(r'OD-SMP worker=(\d+) phase=D status=0',line);require(match is not None,point+': D marker');worker_ids.append(int(match[1]))
+  require(sorted(worker_ids)==list(range(workers)),point+': D worker IDs')
+  fullmarks={text:t for t,text in marks};f=max(t for t,text in marks if re.fullmatch(r'OD-SMP worker=\d+ phase=F status=0',text));d=max(t for t,text in marks if re.fullmatch(r'OD-SMP worker=\d+ phase=D status=0',text));wall=data['wall_seconds'];u=data['user_seconds'];system=data['system_seconds'];start_mark=fullmarks['OD-SMP start'];warm=fullmarks['OD-SMP warm-start'];passed=fullmarks['OD-SMP PASS']
+  require(all(number(x) for x in (wall,u,system)) and wall>0 and start_mark<=f<=warm<=d<=passed<=wall+.01,point+': marker/time bounds')
+  first=min(t for t,line in selected if ' phase=D ' in line)
+  require(warm<=first<=d,point+': D timing')
+  rows.append({'index':i,'pair':spec['pair'],'block':spec['block'],'arm':arm,'mode':mode,'point':point,'pid':pid[0],
+      'runner_sha256':dig['runner'],'data_sha256':sha(data_path),'log_sha256':sha(dest/'log'),'com1_sha256':hashlib.sha256(raw).hexdigest(),
+      'guest_source_sha256':dig['guest_source'],'guest_init_sha256':dig['guest_init'],'counters':counters,
+      'cpl3_retired':retired,'vcpu_quanta':quanta,'quanta':report['quanta'],'irqs_delivered':irq,
+      'workers':worker_ids,'warm_last_ms':1000*(d-warm),'warm_first_ms':1000*(first-warm),
+      'start_pass_ms':1000*(passed-start_mark),'process_cpu_ms':1000*(u+system)})
+ return rows
+
+
+def show(rows):
+ expected=schedule();require(len(rows)==len(expected)==72,'expected 72 rows')
+ for row,spec in zip(rows,expected):
+  require(all(row[k]==spec[k] for k in ('index','pair','block','arm','mode','point')),'compact schedule mismatch')
+  require(all(number(row[k]) for k in ('warm_last_ms','warm_first_ms','start_pass_ms','process_cpu_ms')),'invalid compact time')
+ def stats(values):
+  return f"{statistics.median(values):.3f}/{min(values):.3f}/{max(values):.3f}"
+ print('ms, median/min/max')
+ decisions={'B-A': [], 'C-A': [], 'C-B': []}
+ for half,blocks in (('first',range(1,7)),('second',range(7,13)),('both',range(1,13))):
+  print('window',half)
+  medians={}
+  for arm in 'ABC':
+   groups={mode:[r for r in rows if r['arm']==arm and r['mode']==mode and r['block'] in blocks] for mode in 'SP'}
+   require(all(len(x)==len(blocks) for x in groups.values()),'unbalanced grid')
+   for mode in 'SP':
+    g=groups[mode]
+    print(f"  {arm} {mode} warm-last {stats([r['warm_last_ms'] for r in g])} warm-D1 {stats([r['warm_first_ms'] for r in g])} start-PASS {stats([r['start_pass_ms'] for r in g])} user+system {stats([r['process_cpu_ms'] for r in g])}")
+   sm=statistics.median(r['warm_last_ms'] for r in groups['S']);pm=statistics.median(r['warm_last_ms'] for r in groups['P'])
+   require(sm>0 and pm>0,'zero timing');medians[arm]=(sm,pm,sm/pm)
+   print(f'    {arm} S/P={sm/pm:.6f}')
+  for left,right in (('A','B'),('A','C'),('B','C')):
+   a=medians[left];b=medians[right]
+   pairs=[]
+   for block in blocks:
+    x=[r for r in rows if r['block']==block and r['mode']=='P' and r['arm'] in (left,right)]
+    require(len(x)==2 and {r['arm'] for r in x}=={left,right},'matched P block')
+    pairs.append({r['arm']:r['warm_last_ms'] for r in x})
+   wins=sum(p[right]<p[left] for p in pairs);ties=sum(p[right]==p[left] for p in pairs)
+   s_pct=(b[0]/a[0]-1)*100; p_pct=(b[1]/a[1]-1)*100; ratio_pp=(b[2]-a[2])*100
+   needed=9 if half=='both' else 4
+   if left=='A':
+    checks={'P':b[1]<=a[1]*0.95, 'S/P':b[2]-a[2]>=0.03, 'S':b[0]<=a[0]*1.05, 'wins':wins>=needed}
+   else:
+    checks={'P':b[1]<a[1], 'S/P':b[2]>a[2], 'S':b[0]<=a[0]*1.05, 'wins':wins>=needed}
+   passed=all(checks.values());decisions[f'{right}-{left}'].append(passed)
+   failures=','.join(k for k,v in checks.items() if not v) or 'none'
+   print(f'    {right}-{left} S={s_pct:+.3f}% P={p_pct:+.3f}% S/P={ratio_pp:+.3f} pp P wins={wins}/{len(pairs)} ties={ties} gate={"PASS" if passed else "FAIL"} failed={failures}')
+ b_pass=all(decisions['B-A']);c_pass=all(decisions['C-A']+decisions['C-B'])
+ print(f'overall B={"PASS" if b_pass else "FAIL"} C={"PASS" if c_pass else "FAIL"} both_candidates={"PASS" if b_pass and c_pass else "FAIL"}')
+
+def main():
+ ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('input',type=Path,help='completed BG110 lab or compact JSON');ap.add_argument('--out',type=Path,default=Path('/private/tmp/od-iret-1214/bg110-snapshots.json'));a=ap.parse_args();path=a.input.resolve()
+ if path.is_dir():
+  output=a.out.resolve();require(not output.is_relative_to(path),'compact archive must be outside measured lab');rows=extract(path);show(rows)
+  with output.open('x') as f:json.dump(rows,f,separators=(',',':'));f.write('\n')
+  print('wrote',output)
+ else:show(json.loads(path.read_bytes()))
+if __name__=='__main__':main()

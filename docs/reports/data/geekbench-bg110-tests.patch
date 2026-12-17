@@ -1,0 +1,749 @@
+diff --git a/crates/od-machine/src/pit_8254.rs b/crates/od-machine/src/pit_8254.rs
+index 9feff3e..f24f04f 100644
+--- a/crates/od-machine/src/pit_8254.rs
++++ b/crates/od-machine/src/pit_8254.rs
+@@ -709,6 +709,24 @@ impl Pit8254Handle {
+         *self.shared.lock()
+     }
+
++    #[cfg(test)]
++    pub(crate) fn test_set_channel0_generation(&self, value: u64) {
++        let _state = self.shared.lock();
++        self.shared
++            .channel0_generation
++            .store(value, Ordering::Release);
++    }
++
++    #[cfg(test)]
++    pub(crate) fn test_complete_delayed_channel0_write(&self, byte: u8, tick: u64) {
++        let mut state = self.shared.lock();
++        let mut next = *state;
++        next.channel_mut(PitChannel::Channel0)
++            .write_data(byte, tick)
++            .unwrap();
++        self.shared.commit(&mut state, next);
++    }
++
+     pub(crate) fn channel0_generation(&self) -> u64 {
+         self.shared.channel0_generation.load(Ordering::Acquire)
+     }
+diff --git a/crates/od-machine/src/pit_8254/tests.rs b/crates/od-machine/src/pit_8254/tests.rs
+index a99a6dc..f66d1f4 100644
+--- a/crates/od-machine/src/pit_8254/tests.rs
++++ b/crates/od-machine/src/pit_8254/tests.rs
+@@ -1690,3 +1690,111 @@ fn both_time_ports_publish_to_clones_and_drain_and_reset_clear() {
+     assert!(!dev.handle.port_tick_pending());
+     assert_eq!(dev.handle.take_port_tick_ns(), 0);
+ }
++
++#[test]
++fn bg95_generation_tracks_committed_channel0_pair_and_reset() {
++    let (mut dev, _) = setup_ungated();
++    let handle = dev.handle.clone();
++    assert_eq!(handle.channel0_versioned(), ((None, None), 0));
++    assert_eq!(
++        out(&mut dev.pit, 0, 9),
++        Err(DeviceError::UnsupportedConfiguration)
++    );
++    assert_eq!(handle.channel0_generation(), 0);
++    out(&mut dev.pit, 3, 0x30).unwrap();
++    assert_eq!(handle.channel0_generation(), 1);
++    out(&mut dev.pit, 0, 4).unwrap(); // first mode-0 byte, run was already None
++    assert_eq!(handle.channel0_generation(), 1);
++    out(&mut dev.pit, 0, 0).unwrap();
++    assert_eq!(handle.channel0_generation(), 2);
++    out(&mut dev.pit, 0, 5).unwrap(); // mode 0 stops on first byte
++    assert_eq!(handle.channel0_generation(), 3);
++    out(&mut dev.pit, 0, 0).unwrap();
++    assert_eq!(handle.channel0_generation(), 4);
++    let _ = inb(&mut dev.pit, 0);
++    assert_eq!(handle.channel0_generation(), 4);
++    dev.port_b.write(acc(0, BYTE), 1).unwrap();
++    assert_eq!(handle.channel0_generation(), 4);
++    let snapshot = handle.snapshot();
++    assert_eq!(
++        out(&mut dev.pit, 3, 0x31),
++        Err(DeviceError::UnsupportedConfiguration)
++    );
++    assert_eq!(handle.snapshot(), snapshot);
++    assert_eq!(handle.channel0_generation(), 4);
++    handle.reset();
++    assert_eq!(handle.channel0_versioned(), ((None, None), 5));
++    handle.reset();
++    assert_eq!(handle.channel0_generation(), 5);
++}
++
++#[test]
++fn bg95_mode2_deferred_reload_and_refused_commit_are_versioned() {
++    let (mut dev, clock) = setup_ungated();
++    program(&mut dev.pit, 0x34, 10, Some(0));
++    assert_eq!(dev.handle.channel0_generation(), 2);
++    out(&mut dev.pit, 0, 1).unwrap();
++    let previous = dev.handle.snapshot();
++    assert_eq!(
++        out(&mut dev.pit, 0, 0),
++        Err(DeviceError::UnsupportedConfiguration)
++    );
++    assert_eq!(dev.handle.snapshot(), previous);
++    assert_eq!(dev.handle.channel0_generation(), 2);
++    out(&mut dev.pit, 0, 1).unwrap(); // retry high byte: reload 257
++    assert_eq!(dev.handle.channel0_generation(), 3);
++    assert_eq!(
++        dev.handle
++            .snapshot()
++            .channel0
++            .run
++            .unwrap()
++            .next
++            .unwrap()
++            .reload,
++        257
++    );
++    goto_tick(&clock, 10);
++    out(&mut dev.pit, 0, 6).unwrap();
++    out(&mut dev.pit, 0, 0).unwrap();
++    let run = dev.handle.snapshot().channel0.run.unwrap();
++    assert_eq!(run.reload, 257);
++    assert_eq!(run.next.unwrap().reload, 6);
++    assert_eq!(dev.handle.channel0_generation(), 4);
++}
++
++#[test]
++fn bg95_saturation_stays_saturated_across_changes_and_reset() {
++    let (mut dev, _) = setup_ungated();
++    dev.handle
++        .shared
++        .channel0_generation
++        .store(u64::MAX - 1, Ordering::Relaxed);
++    out(&mut dev.pit, 3, 0x30).unwrap();
++    assert_eq!(dev.handle.channel0_generation(), u64::MAX);
++    out(&mut dev.pit, 0, 10).unwrap();
++    out(&mut dev.pit, 0, 0).unwrap();
++    dev.handle.reset();
++    assert_eq!(dev.handle.channel0_versioned(), ((None, None), u64::MAX));
++}
++
++#[test]
++fn bg95_generation_is_published_before_unlock_and_snapshot_is_coherent() {
++    let (dev, _) = setup_ungated();
++    let handle = dev.handle.clone();
++    let mut state = handle.shared.lock();
++    let mut next = *state;
++    next.channel0.mode = Some(PitMode::TerminalCount);
++    handle.shared.commit(&mut state, next);
++    let (tx, rx) = std::sync::mpsc::channel();
++    let reader = handle.clone();
++    let worker = std::thread::spawn(move || {
++        tx.send(reader.channel0_generation()).unwrap();
++        reader.channel0_versioned()
++    });
++    let observed = rx.recv_timeout(std::time::Duration::from_secs(5));
++    drop(state);
++    let coherent = worker.join();
++    assert_eq!(observed.unwrap(), 1);
++    assert_eq!(coherent.unwrap(), ((Some(PitMode::TerminalCount), None), 1));
++}
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index a3aa801..f77d284 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -549,6 +549,100 @@ mod tests {
+         (tick * NS).div_ceil(HZ)
+     }
+
++    #[test]
++    fn bg99_reader_delivers_due_pit_before_selected_vector_ack() {
++        use crate::nvme::irq_source::NvmeIoapicIrqSource;
++        use crate::uart_ioapic_irq_source::UartIoapicIrqSource;
++        use std::sync::Mutex;
++        use std::time::Duration;
++        let mut rig = Rig::new();
++        let io = rig.io_device.handle();
++        let (_, uart) = crate::Uart16550PollingTx::new_with_handle();
++        let uart_source = UartIoapicIrqSource::new(rig.source.clone(), uart, io.clone());
++        let (_, nvme, _) =
++            crate::NvmeDevice::new_pci(crate::NvmeConfig::default(), rig.lapic.clone()).unwrap();
++        let mut chain = NvmeIoapicIrqSource::new(Box::new(uart_source), nvme, io);
++        let reader = chain.deadline_reader().expect("PIT-backed NVMe chain");
++        let source: &mut dyn BoardIrqSource = &mut chain;
++        let irq = Mutex::new(source);
++        rig.program(0x34, 10);
++        const SELECTED: u8 = 0x20;
++        rig.lapic.request_fixed_edge(SELECTED).unwrap();
++        let mut guard = irq.lock().unwrap();
++        assert_eq!(guard.pending_vector(), Some(SELECTED));
++        assert_eq!(rig.source.stats().edges, 0);
++        rig.advance_to(deadline(10));
++        let (result, after_ack) = std::thread::scope(|scope| {
++            let (tx, rx) = std::sync::mpsc::channel();
++            let reader = &reader;
++            let worker = scope.spawn(move || {
++                let _ = tx.send(reader());
++            });
++            let result = rx.recv_timeout(Duration::from_secs(5));
++            let after_ack = if result.is_ok() {
++                guard.acknowledge(SELECTED);
++                Some((
++                    rig.lapic.vector_state(SELECTED),
++                    rig.lapic.vector_state(VECTOR),
++                    rig.lapic.eligible(),
++                ))
++            } else {
++                None
++            };
++            drop(guard);
++            let joined = worker.join();
++            joined.unwrap();
++            (result, after_ack)
++        });
++        assert_eq!(
++            result.expect("reader waited for the outer irq mutex"),
++            Some(deadline(20))
++        );
++        assert_eq!(
++            after_ack,
++            Some(((false, true), (true, false), Some(VECTOR)))
++        );
++        assert_eq!(
++            (rig.source.stats().edges, rig.source.stats().edges_refused),
++            (1, 0)
++        );
++        assert_eq!(rig.source.stats().acknowledged, 1);
++        assert_eq!(rig.source.next_deadline_ns(), Some(deadline(20)));
++        assert_eq!(rig.source.stats().edges, 1);
++    }
++
++    #[test]
++    fn owned_deadline_reader_tracks_real_pit_through_uart_nvme_nic_chain() {
++        use crate::irq_source::BoardIrqSource;
++        use crate::nic_e1000::irq_source::NicIoapicIrqSource;
++        use crate::nic_e1000::{NicConfig, NicDevice};
++        use crate::nvme::irq_source::NvmeIoapicIrqSource;
++        use crate::uart_ioapic_irq_source::UartIoapicIrqSource;
++        let mut rig = Rig::new();
++        let (_uart_device, uart) = crate::Uart16550PollingTx::new_with_handle();
++        let io = rig.io_device.handle();
++        let uart_source = UartIoapicIrqSource::new(rig.source.clone(), uart, io.clone());
++        let (_, nvme, _) =
++            crate::NvmeDevice::new_pci(crate::NvmeConfig::default(), rig.lapic.clone()).unwrap();
++        let nvme_source = NvmeIoapicIrqSource::new(Box::new(uart_source), nvme, io.clone());
++        let (_, nic, _) = NicDevice::new_pci(NicConfig {
++            mac: [0x02, 0, 0, 0, 0, 1],
++        })
++        .unwrap();
++        let chain = NicIoapicIrqSource::new(Box::new(nvme_source), nic, io);
++        let reader = chain.deadline_reader().expect("PIT-backed chain opts in");
++        drop(chain);
++        assert_eq!(reader(), None);
++        rig.program(0x34, 100);
++        let first = reader().expect("PIT schedules an edge");
++        assert_eq!(rig.source.next_deadline_ns(), Some(first));
++        rig.advance_to(first);
++        let second = reader().expect("periodic PIT schedules another edge");
++        assert!(second > first);
++        assert_eq!(rig.source.next_deadline_ns(), Some(second));
++        assert_eq!(rig.source.irq0_edges(), 1);
++    }
++
+     #[test]
+     fn the_source_asks_for_the_pit_writes_and_starts_empty() {
+         let rig = Rig::new();
+@@ -922,6 +1016,367 @@ mod tests {
+         assert_eq!(rig.source.pending_vector(), Some(VECTOR));
+     }
+
++    #[test]
++    fn bg95_independent_sources_observe_reprogram_and_reset() {
++        let mut rig = Rig::new();
++        let second = PitIoapicIrqSource::new(
++            rig.pit.clone(),
++            rig.io_device.handle(),
++            rig.lapic.clone(),
++            rig.clock.clone(),
++        );
++        assert_eq!(rig.source.next_deadline_ns(), None);
++        assert_eq!(second.next_deadline_ns(), None);
++        rig.program(0x34, 100);
++        assert_eq!(rig.source.next_deadline_ns(), Some(deadline(100)));
++        assert_eq!(second.next_deadline_ns(), Some(deadline(100)));
++        assert_eq!(rig.source.stats().generation_changes, 1);
++        assert_eq!(second.stats().generation_changes, 1);
++        rig.advance_to(5000);
++        rig.program(0x34, 10);
++        assert_eq!(second.next_deadline_ns(), Some(deadline(15)));
++        assert_eq!(rig.source.next_deadline_ns(), Some(deadline(15)));
++        assert_eq!(second.stats().generation_changes, 2);
++        assert_eq!(rig.source.stats().generation_changes, 2);
++        rig.pit.reset();
++        assert_eq!(rig.source.next_deadline_ns(), None);
++        assert_eq!(second.next_deadline_ns(), None);
++        assert_eq!(rig.source.stats().generation_changes, 3);
++        assert_eq!(second.stats().generation_changes, 3);
++    }
++
++    #[test]
++    fn bg95_saturated_generation_never_uses_cached_snapshot() {
++        let mut rig = Rig::new();
++        rig.pit.test_set_channel0_generation(u64::MAX);
++        rig.program(0x34, 10);
++        assert_eq!(rig.source.next_deadline_ns(), Some(deadline(10)));
++        assert_eq!(rig.source.inner().seen_generation, None);
++        rig.program(0x34, 20);
++        assert_eq!(rig.source.next_deadline_ns(), Some(deadline(20)));
++        assert_eq!(rig.source.inner().seen_generation, None);
++        rig.pit.reset();
++        assert_eq!(rig.source.next_deadline_ns(), None);
++        assert_eq!(rig.pit.channel0_generation(), u64::MAX);
++    }
++
++    #[test]
++    fn bg110_guarded_queries_keep_empty_certificate_and_advance_it() {
++        let rig = Rig::with_cpus(2);
++        let source = rig.source.clone();
++        assert_eq!(source.next_deadline_ns(), None);
++        let generation = source.0.empty_generation.load(Ordering::Acquire);
++        assert_eq!(source.pending_vector(), None);
++        assert_eq!(source.wake_ns(), None);
++        assert_eq!(source.wake_ns_for(1), None);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 0);
++        rig.advance_to(5_000);
++        assert_eq!(source.pending_vector(), None);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 5_000);
++        rig.advance_to(10_000);
++        assert_eq!(source.wake_ns(), None);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 10_000);
++        rig.advance_to(15_000);
++        assert_eq!(source.wake_ns_for(1), None);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 15_000);
++        assert_eq!(
++            source.0.empty_generation.load(Ordering::Acquire),
++            generation
++        );
++        assert_eq!(source.inner().last_sync_ns, 0);
++        assert_eq!(source.queued(), 0);
++    }
++
++    #[test]
++    fn bg110_deadline_advances_while_other_guard_is_held() {
++        let rig = Rig::new();
++        let source = rig.source.clone();
++        assert_eq!(source.next_deadline_ns(), None);
++        assert_eq!(source.pending_vector(), None);
++        let guard = source.inner();
++        rig.advance_to(5_000);
++        let reader = source.clone();
++        let (tx, rx) = std::sync::mpsc::channel();
++        let worker = std::thread::spawn(move || {
++            let _ = tx.send(reader.next_deadline_ns());
++        });
++        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
++        drop(guard);
++        let joined = worker.join();
++        assert_eq!(result.expect("reader blocked on inner"), None);
++        joined.unwrap();
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 5_000);
++    }
++
++    #[test]
++    fn bg110_guarded_paths_merge_before_delayed_write_and_deliver_new_edge() {
++        let mut rig = Rig::new();
++        rig.pit_write(3, 0x30);
++        rig.pit_write(0, 2);
++        let source = rig.source.clone();
++        assert_eq!(source.next_deadline_ns(), None);
++        let delayed_tick = pit_ticks(rig.now());
++        rig.advance_to(5_000);
++        assert_eq!(source.pending_vector(), None);
++        rig.advance_to(10_000);
++        assert_eq!(source.wake_ns(), None);
++        rig.advance_to(15_000);
++        assert_eq!(source.wake_ns_for(0), None);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 15_000);
++        rig.pit
++            .test_complete_delayed_channel0_write(0, delayed_tick);
++        assert_eq!(source.pending_vector(), None);
++        assert_eq!(source.inner().last_sync_ns, 15_000);
++        assert_eq!(source.stats().edges, 0);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), u64::MAX);
++
++        rig.program(0x30, 2);
++        let edge = deadline(pit_ticks(rig.now()) + 2);
++        assert_eq!(source.wake_ns(), Some(edge));
++        rig.advance_to(edge);
++        assert_eq!(source.pending_vector(), Some(VECTOR));
++        assert_eq!(source.wake_ns(), Some(edge));
++        assert_eq!(source.stats().edges, 1);
++        let mut ack = source.clone();
++        ack.acknowledge(VECTOR);
++        assert_eq!(source.pending_vector(), None);
++        rig.eoi();
++        assert_eq!(source.pending_vector(), None);
++        assert_eq!(source.stats().edges, 1);
++        assert_eq!(source.stats().acknowledged, 1);
++    }
++
++    #[test]
++    fn bg108_advanced_empty_time_hits_without_inner_and_anchors_late_mode0() {
++        let mut rig = Rig::new();
++        let source = rig.source.clone();
++        assert_eq!(source.next_deadline_ns(), None);
++        rig.advance_to(5_000);
++        let guard = source.inner();
++        let reader = source.clone();
++        let (tx, rx) = std::sync::mpsc::channel();
++        let worker = std::thread::spawn(move || {
++            let _ = tx.send(reader.next_deadline_ns());
++        });
++        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
++        drop(guard);
++        let joined = worker.join();
++        assert_eq!(result.expect("advanced certificate blocked on inner"), None);
++        joined.unwrap();
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 5_000);
++        assert_eq!(source.inner().last_sync_ns, 0);
++        rig.program(0x30, 10);
++        assert_eq!(source.next_deadline_ns(), Some(deadline(15)));
++        assert_eq!(source.inner().last_sync_ns, 5_000);
++        rig.advance_to(deadline(15));
++        assert_eq!(source.pending_vector(), Some(VECTOR));
++        assert_eq!(source.stats().edges, 1);
++        let mut ack = source.clone();
++        ack.acknowledge(VECTOR);
++        assert_eq!(source.pending_vector(), None);
++        assert_eq!(source.stats().edges, 1);
++    }
++
++    #[test]
++    fn bg108_delayed_mode0_commit_does_not_replay_pre_frontier_edge() {
++        let mut rig = Rig::new();
++        rig.pit_write(3, 0x30);
++        rig.pit_write(0, 2);
++        assert_eq!(rig.source.next_deadline_ns(), None);
++        let sampled_tick = pit_ticks(rig.now());
++        rig.advance_to(5_000);
++        assert_eq!(rig.source.next_deadline_ns(), None);
++        assert_eq!(rig.source.inner().last_sync_ns, 0);
++        rig.pit
++            .test_complete_delayed_channel0_write(0, sampled_tick);
++        assert_eq!(rig.source.next_deadline_ns(), None);
++        assert_eq!(rig.source.inner().last_sync_ns, 5_000);
++        assert_eq!(rig.source.stats().edges, 0);
++        assert_eq!(rig.source.pending_vector(), None);
++    }
++
++    #[test]
++    fn bg108_open_refuses_clock_advanced_before_second_snapshot() {
++        let rig = Rig::new();
++        let source = rig.source.clone();
++        assert_eq!(source.next_deadline_ns(), None);
++        let mut inner = source.inner();
++        source.catch_up(&mut inner);
++        let generation = inner.seen_generation.unwrap();
++        let time = inner.last_sync_ns;
++        rig.advance_to(5_000);
++        let now = rig.clock.snapshot().now_ns();
++        source.open_empty(generation, time, now);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), u64::MAX);
++        drop(inner);
++        assert_eq!(source.next_deadline_ns(), None);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 5_000);
++    }
++
++    #[test]
++    fn bg108_cas_after_reopening_old_time_is_merged_before_delayed_write() {
++        let mut rig = Rig::new();
++        rig.pit_write(3, 0x30);
++        rig.pit_write(0, 2);
++        let source = rig.source.clone();
++        assert_eq!(source.next_deadline_ns(), None);
++        // Reader has acquired the old certificate before the slow path freezes it.
++        let old_time = source.0.empty_time.load(Ordering::Acquire);
++        let reader_generation = source.0.empty_generation.load(Ordering::Acquire);
++        let sampled_tick = pit_ticks(rig.now());
++        let mut inner = source.inner();
++        source.catch_up(&mut inner);
++        let generation = inner.seen_generation.unwrap();
++        let time = inner.last_sync_ns;
++        let second_snapshot = rig.clock.snapshot().now_ns();
++        assert_eq!(time, second_snapshot);
++        rig.advance_to(5_000);
++        let reader_now = rig.clock.snapshot().now_ns();
++        assert_eq!(rig.pit.channel0_generation(), reader_generation);
++        assert_eq!(reader_generation, generation);
++        source.open_empty(generation, time, second_snapshot);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), old_time);
++        assert!(
++            source
++                .0
++                .empty_time
++                .compare_exchange(old_time, reader_now, Ordering::AcqRel, Ordering::Acquire)
++                .is_ok()
++        );
++        drop(inner);
++        rig.pit
++            .test_complete_delayed_channel0_write(0, sampled_tick);
++        assert_eq!(source.next_deadline_ns(), None);
++        assert_eq!(source.inner().last_sync_ns, reader_now);
++        assert_eq!(source.stats().edges, 0);
++        assert_eq!(source.pending_vector(), None);
++    }
++
++    #[test]
++    fn bg108_freeze_rejects_stale_cas_and_merges_latest_time() {
++        let rig = Rig::new();
++        let source = rig.source.clone();
++        assert_eq!(source.next_deadline_ns(), None);
++        let old = source.0.empty_time.load(Ordering::Acquire);
++        let generation = source.0.empty_generation.load(Ordering::Acquire);
++        rig.advance_to(5_000);
++        assert_eq!(rig.pit.channel0_generation(), generation);
++        assert_eq!(source.next_deadline_ns(), None);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 5_000);
++        // Exercise the freeze explicitly: pending_vector now keeps an empty certificate open.
++        source.catch_up(&mut source.inner());
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), u64::MAX);
++        assert_eq!(source.inner().last_sync_ns, 5_000);
++        assert!(
++            source
++                .0
++                .empty_time
++                .compare_exchange(old, 5_000, Ordering::AcqRel, Ordering::Acquire)
++                .is_err()
++        );
++        assert_eq!(source.next_deadline_ns(), None);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 5_000);
++        assert!(
++            source
++                .0
++                .empty_time
++                .compare_exchange(old, 5_000, Ordering::AcqRel, Ordering::Acquire)
++                .is_err()
++        );
++    }
++
++    #[test]
++    fn bg97_empty_certificate_hit_does_not_take_inner_lock() {
++        let rig = Rig::new();
++        let source = rig.source.clone();
++        assert_eq!(source.next_deadline_ns(), None);
++        let guard = rig.source.inner();
++        let (tx, rx) = std::sync::mpsc::channel();
++        let worker = std::thread::spawn(move || {
++            let _ = tx.send(source.next_deadline_ns());
++        });
++        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
++        drop(guard);
++        let joined = worker.join();
++        assert_eq!(result.expect("certificate hit blocked on inner"), None);
++        joined.unwrap();
++    }
++
++    #[test]
++    fn bg97_time_version_reset_saturation_and_independent_sources() {
++        let mut rig = Rig::new();
++        let source = rig.source.clone();
++        let second = PitIoapicIrqSource::new(
++            rig.pit.clone(),
++            rig.io_device.handle(),
++            rig.lapic.clone(),
++            rig.clock.clone(),
++        );
++        assert!(Arc::ptr_eq(&source.0, &rig.source.0));
++        assert!(!Arc::ptr_eq(&source.0, &second.0));
++        assert_eq!(source.next_deadline_ns(), None);
++        assert_eq!(second.0.empty_generation.load(Ordering::Acquire), u64::MAX);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 0);
++        rig.advance_to(5000);
++        assert_eq!(source.next_deadline_ns(), None);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 5000);
++        assert_eq!(source.inner().last_sync_ns, 0);
++        rig.program(0x34, 10);
++        assert_eq!(source.next_deadline_ns(), Some(deadline(15)));
++        assert_eq!(source.inner().last_sync_ns, 5000);
++        assert_eq!(second.next_deadline_ns(), Some(deadline(15)));
++        rig.pit.reset();
++        assert_eq!(source.next_deadline_ns(), None);
++        assert_eq!(
++            source.0.empty_generation.load(Ordering::Acquire),
++            rig.pit.channel0_generation()
++        );
++        rig.pit.test_set_channel0_generation(u64::MAX);
++        assert_eq!(source.next_deadline_ns(), None);
++        assert_eq!(source.inner().seen_generation, None);
++        assert_ne!(source.0.empty_generation.load(Ordering::Acquire), u64::MAX);
++        assert_eq!(rig.pit.channel0_generation(), u64::MAX);
++    }
++
++    #[test]
++    fn bg97_old_generation_with_new_time_cannot_hide_new_timer() {
++        let mut rig = Rig::new();
++        assert_eq!(rig.source.next_deadline_ns(), None);
++        let old_generation = rig.source.0.empty_generation.load(Ordering::Acquire);
++        rig.advance_to(5000);
++        rig.program(0x34, 10);
++        assert_ne!(rig.pit.channel0_generation(), old_generation);
++        // Model a reader seeing the old g followed by a newer publication of t.
++        rig.source.0.empty_time.store(5000, Ordering::Release);
++        assert_eq!(
++            rig.source.0.empty_generation.load(Ordering::Acquire),
++            old_generation
++        );
++        assert_eq!(rig.source.next_deadline_ns(), Some(deadline(15)));
++        assert_eq!(
++            rig.source.0.empty_generation.load(Ordering::Acquire),
++            old_generation
++        );
++    }
++
++    #[test]
++    fn bg97_fault_never_creates_a_certificate() {
++        let mut rig = Rig::new();
++        rig.program(0x34, 10);
++        assert_eq!(rig.source.next_deadline_ns(), Some(deadline(10)));
++        rig.source.inner().queue.exhaust_generation_for_test();
++        rig.advance_to(20_000);
++        rig.program(0x34, 20);
++        assert_eq!(rig.source.next_deadline_ns(), None);
++        assert_eq!(rig.source.stats().queue_faults, 1);
++        assert_eq!(
++            rig.source.0.empty_generation.load(Ordering::Acquire),
++            u64::MAX
++        );
++        assert_eq!(rig.source.next_deadline_ns(), None);
++        assert_eq!(rig.source.stats().queue_faults, 1);
++    }
++
+     #[test]
+     fn after_a_queue_fault_the_deadline_is_none_and_the_old_edge_is_not_applied() {
+         let mut rig = Rig::new();
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index e96294d..608995f 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -2650,6 +2650,126 @@ mod tests {
+     use od_isa::{CpuActivity, Register};
+     use std::sync::atomic::AtomicBool;
+
++    #[test]
++    fn bg99_owned_reader_bypasses_source_lock_and_tracks_real_pit() {
++        use crate::nvme::irq_source::NvmeIoapicIrqSource;
++        use crate::pit_ioapic_irq_source::PitIoapicIrqSource;
++        use crate::uart_ioapic_irq_source::UartIoapicIrqSource;
++        use crate::{
++            AccessWidth, BusDevice, DeviceAccess, IoApic, IoSpace, LocalApic, NvmeConfig,
++            NvmeDevice, Pit8254Devices, Uart16550PollingTx, VirtualClockHandle,
++        };
++        let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
++        let mut pit = Pit8254Devices::new(clock.clone());
++        let lapic = LocalApic::new().handle();
++        let io = IoApic::new(lapic.clone()).handle();
++        let pit_source =
++            PitIoapicIrqSource::new(pit.handle.clone(), io.clone(), lapic.clone(), clock);
++        let (_, uart) = Uart16550PollingTx::new_with_handle();
++        let tail = UartIoapicIrqSource::new(pit_source.clone(), uart, io.clone());
++        let (_, nvme, _) = NvmeDevice::new_pci(NvmeConfig::default(), lapic).unwrap();
++        let mut chain = NvmeIoapicIrqSource::new(Box::new(tail), nvme, io);
++        let reader = select_deadline_reader(&chain, true, true).expect("certified chain");
++        let source: &mut dyn BoardIrqSource = &mut chain;
++        let locked = Mutex::new(source);
++        let query = || {
++            std::thread::scope(|scope| {
++                let guard = lock(&locked);
++                let (tx, rx) = std::sync::mpsc::channel();
++                let irq = &locked;
++                let reader = &reader;
++                let worker = scope.spawn(move || {
++                    let _ = tx.send(board_deadline(irq, Some(reader)));
++                });
++                let result = rx.recv_timeout(Duration::from_secs(5));
++                drop(guard);
++                let joined = worker.join();
++                let result = result.expect("owned reader waited for the source mutex");
++                joined.unwrap();
++                result
++            })
++        };
++        assert_eq!(query(), None);
++        let pio = |offset| DeviceAccess {
++            space: IoSpace::Pio,
++            offset,
++            width: AccessWidth::Byte,
++        };
++        pit.pit.write(pio(3), 0x34).unwrap();
++        pit.pit.write(pio(0), 10).unwrap();
++        pit.pit.write(pio(0), 0).unwrap();
++        let deadline = (10u64 * 1_000_000_000).div_ceil(1_193_182);
++        assert_eq!(query(), Some(deadline));
++        assert_eq!(pit_source.next_deadline_ns(), Some(deadline));
++        assert_eq!(board_deadline(&locked, None), Some(deadline));
++    }
++
++    #[test]
++    fn deadline_reader_selection_and_fallback_do_not_confuse_none() {
++        struct Source {
++            offered: Arc<AtomicUsize>,
++            locked_calls: Arc<AtomicUsize>,
++            reader_calls: Arc<AtomicUsize>,
++            opted: bool,
++        }
++        impl BoardIrqSource for Source {
++            fn pending_vector(&self) -> Option<u8> {
++                None
++            }
++            fn acknowledge(&mut self, _: u8) {}
++            fn next_deadline_ns(&self) -> Option<u64> {
++                self.locked_calls.fetch_add(1, Ordering::Relaxed);
++                Some(17)
++            }
++            fn deadline_reader(&self) -> Option<crate::irq_source::DeadlineReader> {
++                self.offered.fetch_add(1, Ordering::Relaxed);
++                if !self.opted {
++                    return None;
++                }
++                let calls = self.reader_calls.clone();
++                Some(Box::new(move || {
++                    calls.fetch_add(1, Ordering::Relaxed);
++                    None
++                }))
++            }
++        }
++        let offered = Arc::new(AtomicUsize::new(0));
++        let locked_calls = Arc::new(AtomicUsize::new(0));
++        let reader_calls = Arc::new(AtomicUsize::new(0));
++        let mut source = Source {
++            offered: offered.clone(),
++            locked_calls: locked_calls.clone(),
++            reader_calls: reader_calls.clone(),
++            opted: true,
++        };
++        assert!(select_deadline_reader(&source, false, false).is_none());
++        assert!(select_deadline_reader(&source, true, false).is_none());
++        assert!(select_deadline_reader(&source, false, true).is_none());
++        assert_eq!(offered.load(Ordering::Relaxed), 0);
++        let reader = select_deadline_reader(&source, true, true).unwrap();
++        assert_eq!(offered.load(Ordering::Relaxed), 1);
++        let locked = Mutex::new(&mut source as &mut dyn BoardIrqSource);
++        // A broken implementation can wait for the held lock; release it before asserting.
++        std::thread::scope(|scope| {
++            let guard = lock(&locked);
++            let (send, recv) = std::sync::mpsc::sync_channel(1);
++            let irq = &locked;
++            let reader = &reader;
++            scope.spawn(move || {
++                let _ = send.send(board_deadline(irq, Some(reader)));
++            });
++            let result = recv.recv_timeout(Duration::from_secs(2));
++            drop(guard);
++            assert_eq!(result.unwrap(), None);
++        });
++        assert_eq!(reader_calls.load(Ordering::Relaxed), 1);
++        assert_eq!(locked_calls.load(Ordering::Relaxed), 0);
++        assert_eq!(board_deadline(&locked, None), Some(17));
++        assert_eq!(locked_calls.load(Ordering::Relaxed), 1);
++        let none = NoIrqSource;
++        assert!(select_deadline_reader(&none, true, true).is_none());
++    }
++
+     /// The quantum of the fixture guests on a vCPU thread: the CPL0 set of the S6-16d tests.
+     fn fixture_quantum(
+         call: QuantumCall<'_, '_>,

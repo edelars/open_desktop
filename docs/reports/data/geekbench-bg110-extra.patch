@@ -1,0 +1,42 @@
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index f77d284..45346f8 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -1060,6 +1060,37 @@ mod tests {
+         assert_eq!(rig.pit.channel0_generation(), u64::MAX);
+     }
+
++    #[test]
++    fn bg110_empty_pit_keeps_unrelated_lapic_irq_deliverable() {
++        const OTHER_VECTOR: u8 = 0x90;
++        let mut rig = Rig::new();
++        let source = rig.source.clone();
++        assert_eq!(source.next_deadline_ns(), None);
++        let generation = source.0.empty_generation.load(Ordering::Acquire);
++        assert_ne!(generation, u64::MAX);
++        rig.advance_to(5_000);
++        rig.lapic.request_fixed_edge(OTHER_VECTOR).unwrap();
++        assert_eq!(source.pending_vector(), Some(OTHER_VECTOR));
++        assert_eq!(source.wake_ns(), Some(5_000));
++        assert_eq!(source.wake_ns_for(0), Some(5_000));
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 5_000);
++        assert_eq!(
++            source.0.empty_generation.load(Ordering::Acquire),
++            generation
++        );
++        assert_eq!(source.inner().last_sync_ns, 0);
++        assert_eq!(source.stats().edges, 0);
++        let mut ack = source.clone();
++        ack.acknowledge(OTHER_VECTOR);
++        assert_eq!(rig.lapic.vector_state(OTHER_VECTOR), (false, true));
++        assert_eq!(source.pending_vector(), None);
++        rig.eoi();
++        assert_eq!(rig.lapic.vector_state(OTHER_VECTOR), (false, false));
++        assert_eq!(source.pending_vector(), None);
++        assert_eq!(source.0.empty_time.load(Ordering::Acquire), 5_000);
++        assert_eq!(source.inner().last_sync_ns, 0);
++    }
++
+     #[test]
+     fn bg110_guarded_queries_keep_empty_certificate_and_advance_it() {
+         let rig = Rig::with_cpus(2);

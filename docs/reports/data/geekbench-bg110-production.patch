@@ -1,0 +1,89 @@
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index 1fafde9..a3aa801 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -251,7 +251,7 @@ impl PitIoapicIrqSource {
+     /// Deadline for the LAPIC of `cpu`, including a PIT edge routed to an AP.
+     pub(crate) fn wake_ns_for(&self, cpu: usize) -> Option<u64> {
+         let mut inner = self.inner();
+-        self.catch_up(&mut inner);
++        self.catch_up_unless_empty(&mut inner);
+         inner.wake_ns_for(cpu)
+     }
+
+@@ -261,6 +261,31 @@ impl PitIoapicIrqSource {
+         self.0.inner.lock().unwrap_or_else(|e| e.into_inner())
+     }
+
++    fn try_advance_empty(&self) -> bool {
++        let time = self.0.empty_time.load(Ordering::Acquire);
++        if time == u64::MAX {
++            return false;
++        }
++        let generation = self.0.empty_generation.load(Ordering::Acquire);
++        let now = self.0.clock.snapshot().now_ns();
++        generation != u64::MAX
++            && now != u64::MAX
++            && now >= time
++            && self.0.pit.channel0_generation() == generation
++            && (now == time
++                || self
++                    .0
++                    .empty_time
++                    .compare_exchange(time, now, Ordering::AcqRel, Ordering::Acquire)
++                    .is_ok())
++    }
++
++    fn catch_up_unless_empty(&self, inner: &mut Inner) {
++        if !self.try_advance_empty() {
++            self.catch_up(inner);
++        }
++    }
++
+     fn catch_up(&self, inner: &mut Inner) {
+         let time = self.0.empty_time.swap(u64::MAX, Ordering::AcqRel);
+         if time != u64::MAX {
+@@ -327,7 +352,7 @@ impl PitIoapicIrqSource {
+ impl BoardIrqSource for PitIoapicIrqSource {
+     fn pending_vector(&self) -> Option<u8> {
+         let mut inner = self.inner();
+-        self.catch_up(&mut inner);
++        self.catch_up_unless_empty(&mut inner);
+         inner.lapic.eligible()
+     }
+
+@@ -346,23 +371,8 @@ impl BoardIrqSource for PitIoapicIrqSource {
+     }
+
+     fn next_deadline_ns(&self) -> Option<u64> {
+-        let time = self.0.empty_time.load(Ordering::Acquire);
+-        if time != u64::MAX {
+-            let generation = self.0.empty_generation.load(Ordering::Acquire);
+-            let now = self.0.clock.snapshot().now_ns();
+-            if generation != u64::MAX
+-                && now != u64::MAX
+-                && now >= time
+-                && self.0.pit.channel0_generation() == generation
+-                && (now == time
+-                    || self
+-                        .0
+-                        .empty_time
+-                        .compare_exchange(time, now, Ordering::AcqRel, Ordering::Acquire)
+-                        .is_ok())
+-            {
+-                return None;
+-            }
++        if self.try_advance_empty() {
++            return None;
+         }
+         let mut inner = self.inner();
+         self.catch_up(&mut inner);
+@@ -400,7 +410,7 @@ impl BoardIrqSource for PitIoapicIrqSource {
+     fn wake_ns(&self) -> Option<u64> {
+         let mut inner = self.inner();
+         let cpu = inner.lapic.cpu_index();
+-        self.catch_up(&mut inner);
++        self.catch_up_unless_empty(&mut inner);
+         inner.wake_ns_for(cpu)
+     }
+ }
