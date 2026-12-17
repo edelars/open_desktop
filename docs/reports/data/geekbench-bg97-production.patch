@@ -1,0 +1,131 @@
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index 5faa694..28aa871 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -71,6 +71,7 @@ use crate::{
+     EventQueue, IoApicHandle, LocalApicHandle, Pit8254Handle, PitMode, PitRun, VirtualClockHandle,
+     pit_ticks,
+ };
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, MutexGuard};
+
+ /// Capacity of the queue: one chain of events per generation holds one event.
+@@ -226,12 +227,25 @@ impl Inner {
+     }
+ }
+
++struct Shared {
++    inner: Mutex<Inner>,
++    pit: Pit8254Handle,
++    clock: VirtualClockHandle,
++    // A certificate means no run, empty queue and no fault at (generation, time).
++    // Under inner, publish time with Release before generation with Release. The reader
++    // acquires generation then time and checks current clock and PIT generation. If it
++    // sees a newer time with an older generation, the PIT generation check rejects a
++    // newer generation; generations never wrap, and MAX disables the certificate.
++    empty_generation: AtomicU64,
++    empty_time: AtomicU64,
++}
++
+ /// The source of the PIT channel 0 line through the IOAPIC and the Local APIC of the board.
+ ///
+ /// Cloning gives a second handle on the same source (the board owns one, a test or a later host
+ /// keeps another to read the counters).
+ #[derive(Clone)]
+-pub(crate) struct PitIoapicIrqSource(Arc<Mutex<Inner>>);
++pub(crate) struct PitIoapicIrqSource(Arc<Shared>);
+
+ impl PitIoapicIrqSource {
+     /// Deadline for the LAPIC of `cpu`, including a PIT edge routed to an AP.
+@@ -242,7 +256,7 @@ impl PitIoapicIrqSource {
+     /// The source state. Its lock is taken before every device lock it reaches (PIT, PIC, APIC,
+     /// clock; MACHINE_CONTRACT.md, S6-33 lock order) and no device ever takes it.
+     fn inner(&self) -> MutexGuard<'_, Inner> {
+-        self.0.lock().unwrap_or_else(|e| e.into_inner())
++        self.0.inner.lock().unwrap_or_else(|e| e.into_inner())
+     }
+
+     /// A source on the handles of one board; `clock` is the clock of the PIT.
+@@ -253,19 +267,25 @@ impl PitIoapicIrqSource {
+         clock: VirtualClockHandle,
+     ) -> Self {
+         let now = clock.snapshot().now_ns();
+-        Self(Arc::new(Mutex::new(Inner {
+-            pit,
+-            io_apic,
+-            lapic,
+-            clock,
+-            queue: EventQueue::new(QUEUE_CAPACITY),
+-            // The state of a reset PIT: the first catch-up of a channel that holds a count is a
+-            // reprogram, the first one of a reset channel is none.
+-            seen: (None, None),
+-            seen_generation: None,
+-            last_sync_ns: now,
+-            stats: PitIoapicStats::default(),
+-        })))
++        Self(Arc::new(Shared {
++            pit: pit.clone(),
++            clock: clock.clone(),
++            empty_generation: AtomicU64::new(u64::MAX),
++            empty_time: AtomicU64::new(0),
++            inner: Mutex::new(Inner {
++                pit,
++                io_apic,
++                lapic,
++                clock,
++                queue: EventQueue::new(QUEUE_CAPACITY),
++                // The state of a reset PIT: the first catch-up of a channel that holds a count is a
++                // reprogram, the first one of a reset channel is none.
++                seen: (None, None),
++                seen_generation: None,
++                last_sync_ns: now,
++                stats: PitIoapicStats::default(),
++            }),
++        }))
+     }
+
+     /// Counters for evidence; read by tests only until a host reports them.
+@@ -304,19 +324,38 @@ impl BoardIrqSource for PitIoapicIrqSource {
+     }
+
+     fn next_deadline_ns(&self) -> Option<u64> {
++        let generation = self.0.empty_generation.load(Ordering::Acquire);
++        if generation != u64::MAX {
++            let time = self.0.empty_time.load(Ordering::Acquire);
++            if self.0.clock.snapshot().now_ns() == time
++                && self.0.pit.channel0_generation() == generation
++            {
++                return None;
++            }
++        }
+         let mut inner = self.inner();
+         inner.catch_up();
+-        // After a queue fault (never expected) the source has stopped: a leftover event may be
+-        // in the past, so no deadline is given. The filter holds the guarantee in the code, not
+-        // only in the invariant of `deliver_due`: the answer is never a time that has passed.
++        // After a queue fault (never expected), a leftover event may be in the past.
+         if inner.stats.queue_faults != 0 {
+             return None;
+         }
+         let now = inner.clock.snapshot().now_ns();
+-        inner
++        let deadline = inner
+             .queue
+             .next_deadline()
+-            .filter(|deadline| *deadline > now)
++            .filter(|deadline| *deadline > now);
++        if inner.seen.1.is_none() && inner.queue.is_empty() {
++            if let Some(generation) = inner.seen_generation {
++                let time = inner.last_sync_ns;
++                if self.0.empty_generation.load(Ordering::Relaxed) != generation
++                    || self.0.empty_time.load(Ordering::Relaxed) != time
++                {
++                    self.0.empty_time.store(time, Ordering::Release);
++                    self.0.empty_generation.store(generation, Ordering::Release);
++                }
++            }
++        }
++        deadline
+     }
+
+     fn pit_write_ends_quantum(&self) -> bool {
