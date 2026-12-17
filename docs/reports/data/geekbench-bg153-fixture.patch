@@ -1,0 +1,193 @@
+diff --git a/crates/od-machine/src/turbo/tests.rs b/crates/od-machine/src/turbo/tests.rs
+index 5fb852d..64b8c8e 100644
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -24166,3 +24166,188 @@ fn resident_loop_legacy_vector_alias_and_fallback_match_reference() {
+         }
+     }
+ }
++
++/// Independent packed floating-point chains with memory operands; screening only.
++#[test]
++#[ignore = "synthetic performance screening; run under nice -5"]
++fn packed_fp_memory_four_stream_microbench() {
++    use std::time::Instant;
++    let order = match std::env::var("OD_SSE153_ORDER").as_deref() {
++        Ok("relaxed") => super::MemoryOrder::Relaxed,
++        Ok("tso") => super::MemoryOrder::Tso,
++        _ => panic!("OD_SSE153_ORDER must be relaxed or tso"),
++    };
++    let iterations = 2_000_000u64;
++    // Independently rounded binary32 recurrence: x = round(round(x * 0.5 + m) + 0.125).
++    // All inputs and outputs are normal; each operation rounds before the next operation.
++    let expected: [[u32; 4]; 4] = [
++        [0x3ee66667, 0x3ee667f7, 0x3ee66987, 0x3ee66b17],
++        [0x3ee6973b, 0x3ee698cb, 0x3ee69a5b, 0x3ee69beb],
++        [0x3ee6c80f, 0x3ee6c99f, 0x3ee6cb2f, 0x3ee6ccbf],
++        [0x3ee6f8e3, 0x3ee6fa73, 0x3ee6fc03, 0x3ee6fd93],
++    ];
++    let mut asm = Asm::new(CODE);
++    let start = asm.bytes.len();
++    for reg in 0..4u8 {
++        for op in [
++            vec![0x0f, 0x59, 0xc4 | (reg << 3)],           // mulps xmmN,xmm4
++            vec![0x0f, 0x58, 0x43 | (reg << 3), reg * 16], // addps xmmN,[rbx+disp8]
++            vec![0x0f, 0x58, 0xc5 | (reg << 3)],           // addps xmmN,xmm5
++        ] {
++            let decoded = decode_all(CODE, &op).unwrap();
++            assert_eq!(decoded.len(), 1, "{op:02x?}");
++            assert!(
++                super::jit::admitted(&decoded[0], super::CodeMode::User),
++                "{op:02x?}"
++            );
++            asm.raw(&op);
++        }
++    }
++    asm.raw(&[0x49, 0xff, 0xc1, 0x49, 0x39, 0xf9]); // inc r9; cmp r9,rdi
++    let disp = start as i32 - (asm.bytes.len() as i32 + 6);
++    asm.raw(&[0x0f, 0x85]);
++    asm.raw(&disp.to_le_bytes());
++    asm.hlt();
++    let code = asm.bytes;
++    let setup = |n| {
++        let mut machine = Machine::new(0x153);
++        machine.code(CODE, &code);
++        machine.sse(29);
++        machine.state.gpr[RBX as usize] = DATA;
++        machine.state.gpr[R9 as usize] = 0;
++        machine.state.gpr[RDI as usize] = n;
++        for group in 0..4usize {
++            let mut input = [0u8; 16];
++            let mut initial = [0u8; 16];
++            for lane in 0..4usize {
++                let m = 0x3dcccccd_u32 + group as u32 * 25_000 + lane as u32 * 800;
++                let x = 0x3f000001_u32 + group as u32 * 1_024 + lane as u32 * 91;
++                input[lane * 4..lane * 4 + 4].copy_from_slice(&m.to_le_bytes());
++                initial[lane * 4..lane * 4 + 4].copy_from_slice(&x.to_le_bytes());
++            }
++            put(&machine.bus, DATA + group as u64 * 16, &input);
++            machine.fp.as_mut().unwrap().sse.xmm[group] = initial;
++        }
++        let fp = machine.fp.as_mut().unwrap();
++        fp.sse.mxcsr = 0x1f80;
++        fp.sse.xmm[4] = 0.5f32.to_bits().to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[5] = 0.125f32
++            .to_bits()
++            .to_le_bytes()
++            .repeat(4)
++            .try_into()
++            .unwrap();
++        machine
++    };
++    let mut reference = setup(2);
++    let left = run_reference(&mut reference, 40);
++    let mut short = setup(2);
++    let mut short_engine = Engine::fresh(&short, order);
++    let right = run_turbo(&mut short, short_engine.get(), 40);
++    assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++    assert_eq!(
++        difference(&reference, &short, &view(&left), &view(&right)),
++        None
++    );
++    assert_eq!(reference.fp.as_ref().unwrap().sse.mxcsr, 0x1fa0);
++    let mut machine = setup(iterations);
++    let initial_state = machine.state.clone();
++    let initial_fp = machine.fp.clone();
++    let initial_defined = machine.defined;
++    let mut engine = Engine::fresh(&machine, order);
++    let arena = engine.get().arena_base_for_test();
++    assert_ne!(arena, 0);
++    let mut code_words = Vec::new();
++    let mut final_state = None;
++    let mut final_fp = None;
++    let mut final_defined = None;
++    let mut phases = Vec::new();
++    let mut observed_result = [[0u32; 4]; 4];
++    let mut observed_mxcsr = 0;
++    for phase in 0..5 {
++        machine.state = initial_state.clone();
++        machine.fp = initial_fp.clone();
++        machine.defined = initial_defined;
++        engine.get().stats = super::TurboStats::default();
++        assert_eq!(engine.get().arena_base_for_test(), arena);
++        if phase > 0 {
++            assert_eq!(engine.get().generated_words_for_test(), code_words);
++        }
++        let start = Instant::now();
++        let report = run_turbo(&mut machine, engine.get(), iterations * 15 + 10);
++        let wall_ns = start.elapsed().as_nanos();
++        let stats = engine.get().stats.clone();
++        assert!(wall_ns > 0);
++        assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++        assert_eq!(report.instructions_executed, iterations * 15 + 1);
++        assert_eq!(stats.retired, iterations * 15);
++        assert_eq!(stats.general_steps, 1);
++        assert_eq!(engine.get().arena_base_for_test(), arena);
++        let words = engine.get().generated_words_for_test();
++        if phase == 0 {
++            assert!(stats.compiled_blocks > 0 && !words.is_empty());
++            code_words = words;
++            final_state = Some(machine.state.clone());
++            final_fp = Some(machine.fp.clone());
++            final_defined = Some(machine.defined);
++        } else {
++            assert_eq!(stats.compiled_blocks, 0);
++            assert_eq!(words, code_words);
++            assert_eq!(Some(&machine.state), final_state.as_ref());
++            assert_eq!(Some(&machine.fp), final_fp.as_ref());
++            assert_eq!(Some(machine.defined), final_defined);
++        }
++        let fp = machine.fp.as_ref().unwrap();
++        observed_mxcsr = fp.sse.mxcsr;
++        assert_eq!(observed_mxcsr, 0x1fa0);
++        for group in 0..4 {
++            for lane in 0..4 {
++                let bytes: [u8; 4] = fp.sse.xmm[group][4 * lane..4 * lane + 4]
++                    .try_into()
++                    .unwrap();
++                observed_result[group][lane] = u32::from_le_bytes(bytes);
++                assert_eq!(
++                    observed_result[group][lane], expected[group][lane],
++                    "group={group} lane={lane}"
++                );
++            }
++        }
++        phases.push((
++            phase,
++            wall_ns,
++            stats.compiled_blocks,
++            stats.retired,
++            stats.general_steps,
++        ));
++    }
++    let gate = od_jit::arm64::a64::ldr_imm(8, 16, 21, super::CTX_XMM);
++    let gates = code_words
++        .windows(2)
++        .filter(|pair| pair[0] == gate && pair[1] & 0xff00_001f == 0xb400_0010)
++        .count();
++    let fingerprint = code_words.iter().fold(0xcbf29ce484222325u64, |h, word| {
++        word.to_le_bytes().into_iter().fold(h, |h, byte| {
++            (h ^ u64::from(byte)).wrapping_mul(0x100000001b3)
++        })
++    });
++    let result = observed_result
++        .iter()
++        .flat_map(|group| group.iter())
++        .map(|v| format!("{v:08x}"))
++        .collect::<Vec<_>>()
++        .join(",");
++    println!();
++    for (index, wall_ns, compiled, retired, general) in phases {
++        println!(
++            "SSE153_PHASE index={index} phase={} mode=packed_fp_memory order={} wall_ns={wall_ns} iterations={iterations} instructions={} compiled={compiled} retired={retired} general={general} mxcsr={observed_mxcsr:#x} result={result} words={} gates={gates} fingerprint={fingerprint:016x}",
++            if index == 0 { "cold" } else { "warm" },
++            if order == super::MemoryOrder::Tso {
++                "tso"
++            } else {
++                "relaxed"
++            },
++            iterations * 15 + 1,
++            code_words.len()
++        );
++    }
++}

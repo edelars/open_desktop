@@ -1,0 +1,26 @@
+{
+  "baseline": {
+    "addm": 5,
+    "addr": 15,
+    "dirty_before": 5,
+    "dirty_sites": 5,
+    "live_dst": 0,
+    "loadm": 20,
+    "mulr": 20,
+    "reads": 60,
+    "storem": 4,
+    "writes": 28
+  },
+  "preserve": {
+    "addm": 5,
+    "addr": 15,
+    "dirty_before": 5,
+    "dirty_sites": 5,
+    "live_dst": 0,
+    "loadm": 20,
+    "mulr": 20,
+    "reads": 55,
+    "storem": 4,
+    "writes": 25
+  }
+}

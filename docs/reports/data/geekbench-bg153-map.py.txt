@@ -1,0 +1,73 @@
+"""Static XMM home accounting for the single checked BG31R capture."""
+from collections import Counter
+from pathlib import Path
+import hashlib
+import json
+import sys
+
+
+def require(ok):
+    if not ok:
+        raise ValueError("unexpected BG31R capture")
+
+
+def decode(file):
+    first, end, _ = file.read_text().partition("end-capture")
+    lines = first.splitlines()
+    require(end and lines[1].split()[1:3] == ["6762425", "47"])
+    addresses = [int(s.split()[1], 16) for s in lines if s.startswith("region ")]
+    raw, = [s.split()[1] for s in lines if s.startswith("guest-bytes ")]
+    block = bytes.fromhex(raw)
+    require(hashlib.sha256(block).hexdigest() ==
+            "e5a19b09cdd59f3d5037744272902e269b9d20b20e2d91bbca43d4e7c44c2d9f")
+    start = int(lines[1].split()[4], 16)
+    require(len(addresses) == 64 and addresses[0] == start)
+    for a, b in zip(addresses, addresses[1:] + [start + len(block)]):
+        require(start <= a < b <= start + len(block))
+        insn = block[a - start:b - start]
+        rex = insn[0] if 0x40 <= insn[0] <= 0x4f else 0
+        insn = insn[bool(rex):]
+        require(len(insn) >= 3 and insn[0] == 0x0f)
+        name = {0x10: "load", 0x29: "store", 0x58: "add", 0x59: "mul"}[insn[1]]
+        modrm = insn[2]
+        reg = modrm >= 0xc0
+        require(len(insn) == (3 if reg else 7 + int(modrm & 7 == 4)))
+        dst = ((modrm >> 3) & 7) | ((rex & 4) << 1)
+        src = (modrm & 7) | ((rex & 1) << 3) if reg else None
+        yield name + ("r" if reg else "m"), dst, src
+
+
+def count(ops, preserve):
+    # Fallthrough with no faults or helpers. Context traffic of Move128 itself
+    # is excluded. It stays memory-backed and still flushes the homes.
+    valid, dirty, stats = set(), set(), Counter()
+    def flush():
+        stats["writes"] += len(dirty)
+        dirty.clear()
+        valid.clear()
+
+    for name, dst, src in ops:
+        stats[name] += 1
+        if name in ("loadm", "storem"):
+            flush()
+            continue
+        require(name in ("mulr", "addr", "addm"))
+        if name == "addm":
+            stats["dirty_before"] += len(dirty)
+            stats["live_dst"] += int(dst in valid)
+            stats["dirty_sites"] += int(bool(dirty))
+            if not preserve:
+                flush()
+        for reg in (src, dst):
+            if reg is not None and reg not in valid:
+                stats["reads"] += 1
+                valid.add(reg)
+        dirty.add(dst)
+    flush()
+    return stats
+
+
+if __name__ == "__main__":
+    ops = list(decode(Path(sys.argv[1])))
+    print(json.dumps({k: count(ops, p) for k, p in (("baseline", False), ("preserve", True))},
+                     indent=2, sort_keys=True))

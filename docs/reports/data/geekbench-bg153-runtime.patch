@@ -1,0 +1,86 @@
+diff --git a/crates/od-machine/src/turbo/jit.rs b/crates/od-machine/src/turbo/jit.rs
+index 647515e..d75635f 100644
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -7951,9 +7951,16 @@ impl<'e> Ctx<'e> {
+     /// before the check runs again; an access the helper does not take (a crossing, not RAM, a
+     /// fault, a watched page) leaves before the instruction. x16 is clobbered.
+     fn host128(&mut self, write: bool) {
+-        // TURBO_SSE S3: a miss calls the memory helper, which clobbers the homes. The
+-        // flush sits before the restart label, so the stub's return does not redo it.
+-        self.xmm_flush_invalidate();
++        self.host128_with_homes(write, false);
++    }
++
++    fn host128_with_homes(&mut self, write: bool, preserve: bool) {
++        let (home_valid, home_dirty) = if preserve {
++            (xmm_home_mask(&self.home_valid), self.home_dirty_mask())
++        } else {
++            self.xmm_flush_invalidate();
++            (0, 0)
++        };
+         let restart = self.asm.label();
+         let slow = self.asm.label();
+         self.asm.bind(restart);
+@@ -7969,8 +7976,8 @@ impl<'e> Ctx<'e> {
+             save: Vec::new(),
+             rip: self.rip,
+             mmio: None,
+-            home_valid: 0,
+-            home_dirty: 0,
++            home_valid,
++            home_dirty,
+         });
+         self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
+     }
+@@ -11072,6 +11079,16 @@ impl<'e> Ctx<'e> {
+     /// 16-byte path into v1, a scalar one in element 0). The destination is ensured
+     /// after any memory helper call.
+     fn fp_load_binary(&mut self, shape: SseFpShape, dst: u8, src: Sse3Source) -> (u32, u32) {
++        self.fp_load_binary_with_homes(shape, dst, src, false)
++    }
++
++    fn fp_load_binary_with_homes(
++        &mut self,
++        shape: SseFpShape,
++        dst: u8,
++        src: Sse3Source,
++        preserve: bool,
++    ) -> (u32, u32) {
+         let dreg = Self::xmm_home(dst);
+         match src {
+             Sse3Source::Register(src) => {
+@@ -11081,7 +11098,7 @@ impl<'e> Ctx<'e> {
+             }
+             Sse3Source::Memory(mem) => {
+                 if shape.is_packed() {
+-                    self.m128_source(&mem);
++                    self.m128_source_with_homes(&mem, preserve);
+                     self.asm.emit(a64::ldr_q(1, 13, 0));
+                     if self.memory_order == super::MemoryOrder::Tso {
+                         self.asm.emit(0xD503_39BF); // DMB ISHLD
+@@ -11692,7 +11709,9 @@ impl<'e> Ctx<'e> {
+         if !reuse_env {
+             self.fp_mxcsr_gate_impl(exit, scalar_ftz);
+         }
+-        let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
++        // Keep the pre-instruction exit's dirty snapshot valid across a memory miss.
++        let preserve = bounded_packed && matches!(src, Sse3Source::Memory(_));
++        let (dreg, sreg) = self.fp_load_binary_with_homes(shape, dst, src, preserve);
+         if kind == SseFpArithKind::Div {
+             self.fp_div_normal_gate(shape, dreg, sreg, exit);
+         }
+@@ -12987,8 +13006,12 @@ impl<'e> Ctx<'e> {
+     /// for an unaligned one and every access the memory helper does not take leave before the
+     /// instruction), and the XMM base into x16 again.
+     fn m128_source(&mut self, mem: &MemoryOperand) {
++        self.m128_source_with_homes(mem, false);
++    }
++
++    fn m128_source_with_homes(&mut self, mem: &MemoryOperand, preserve: bool) {
+         self.address(mem, false);
+         self.aligned128();
+-        self.host128(false);
++        self.host128_with_homes(false, preserve);
+         self.xmm_reload();
+     }

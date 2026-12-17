@@ -1,0 +1,58 @@
+"""Recheck the original BG153 logs without assuming a change in code length."""
+import json
+from pathlib import Path
+import runpy
+
+folder = Path(__file__).resolve().parent
+program = folder / "driver.py"
+d = runpy.run_path(str(program))
+worker, require = d["worker"], d["require"]
+sha = worker["sha"]
+out, bins = d["out"], d["bins"]
+metadata = json.loads((out / "manifest.json").read_text())
+hashes = metadata["hashes"]
+require(set(hashes) == set(bins) and len(set(hashes.values())) == 2, "executable hashes")
+require(metadata == dict(hashes=hashes, worker=d["driver"]["SHA"], driver=sha(program),
+                         schedule=d["schedule"]), "original manifest")
+for arm, path in bins.items():
+    worker["regular_binary"](path)
+    require(sha(path) == hashes[arm], "executable")
+rows = []
+for mode, series, slot, arm in d["schedule"]:
+    stem = f"{mode}-{series}-{slot}-{arm}"
+    r = json.loads((out / (stem + ".json")).read_text())
+    log = out / (stem + ".log")
+    require((r["mode"], r["series"], r["position"], r["label"]) ==
+            (mode, series, slot, arm), stem)
+    require(r["sha_before"] == hashes[arm] == r["sha_after"] and r["exit"] == 0
+            and r["log"] == log.name and r["log_sha256"] == sha(log)
+            and (r["uid"], r["euid"], r["nice"]) == (501, 501, -5), stem)
+    parsed = d["parse"](log.read_bytes(), mode, arm, r["pid"])
+    require(all(r[k] == v for k, v in parsed.items()), stem)
+    rows.append(r)
+require(len(rows) == len({r["pid"] for r in rows}) == 32, "distinct processes")
+results = {}
+for key, ids in [("ABBA", (1, 2)), ("BAAB", (3, 4)), ("both", (1, 2, 3, 4))]:
+    for mode in d["modes"]:
+        group = [r for r in rows if r["mode"] == mode and r["series"] in ids]
+        cold = worker["summarize"](group, "cold_ns")
+        warm = worker["summarize"](group, "warm_ns")
+        wins = sum(b < a for a, b in zip(warm["base"], warm["candidate"]))
+        codes = {arm: {(r["words"], r["gates"], r["phases"][0]["fingerprint"]) for r in group
+                       if r["label"] == arm} for arm in bins}
+        require(all(len(s) == 1 for s in codes.values()), "code variation")
+        ((wa, ga, fa),), ((wb, gb, fb),) = codes["base"], codes["candidate"]
+        require(ga == gb == 24 and fa != fb, "gate count or code fingerprints")
+        passed = warm["change_percent"] <= -5 and wins >= len(group) // 2 - 1
+        results[f"{mode}-{key}"] = dict(cold=cold, warm=warm, wins=wins, passed=passed)
+        print(mode, key, "warm %.3f%% cold %.3f%%" %
+              (warm["change_percent"], cold["change_percent"]), wins, passed)
+report = dict(manifest=metadata, rows=rows, comparisons=results, audit_sha256=sha(Path(__file__)))
+path = out / "audit.json"
+if path.exists():
+    require(report == json.loads(path.read_text()), "different audit")
+else:
+    with path.open("x") as stream:
+        json.dump(report, stream, indent=2)
+        stream.write("\n")
+print("verified", len(rows))
