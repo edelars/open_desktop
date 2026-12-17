@@ -1,0 +1,74 @@
+check-A
+running 2 tests
+test firmware_board::vcpu_quantum::tests::thread_uart_pump_samples_rx_and_drains_tx_after_empty_call ... ok
+test firmware_board::vcpu_quantum::tests::two_overlapping_pumps_deliver_each_thre_rising_edge ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 3723 filtered out; finished in 0.54s
+check
+running 2 tests
+test firmware_board::vcpu_quantum::tests::thread_uart_pump_samples_rx_and_drains_tx_after_empty_call ... ok
+test firmware_board::vcpu_quantum::tests::two_overlapping_pumps_deliver_each_thre_rising_edge ... FAILED
+
+failures:
+
+---- firmware_board::vcpu_quantum::tests::two_overlapping_pumps_deliver_each_thre_rising_edge stdout ----
+
+thread 'firmware_board::vcpu_quantum::tests::two_overlapping_pumps_deliver_each_thre_rising_edge' (197395836) panicked at crates/od-machine/src/firmware_board/vcpu_quantum.rs:1611:9:
+assertion `left == right` failed: second THRE edge or IOAPIC delivery lost
+  left: (1, 1, None)
+ right: (2, 2, Some(81))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    firmware_board::vcpu_quantum::tests::two_overlapping_pumps_deliver_each_thre_rising_edge
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 3723 filtered out; finished in 0.56s
+1 check-A
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.27s
+1 check
+  left: (1, 1, None)
+ right: (2, 2, Some(81))
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.28s
+2 check-A
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.28s
+2 check
+  left: (1, 1, None)
+ right: (2, 2, Some(81))
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.27s
+3 check-A
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.27s
+3 check
+  left: (1, 1, None)
+ right: (2, 2, Some(81))
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.28s
+4 check-A
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.27s
+4 check
+  left: (1, 1, None)
+ right: (2, 2, Some(81))
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.27s
+5 check-A
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.27s
+5 check
+  left: (1, 1, None)
+ right: (2, 2, Some(81))
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.27s
+6 check-A
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.27s
+6 check
+  left: (1, 1, None)
+ right: (2, 2, Some(81))
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.27s
+7 check-A
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.27s
+7 check
+  left: (1, 1, None)
+ right: (2, 2, Some(81))
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.27s
+8 check-A
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.28s
+8 check
+  left: (1, 1, None)
+ right: (2, 2, Some(81))
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3724 filtered out; finished in 0.27s
