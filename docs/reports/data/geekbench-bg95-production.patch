@@ -1,0 +1,130 @@
+diff --git a/crates/od-machine/src/pit_8254.rs b/crates/od-machine/src/pit_8254.rs
+index dc31c34..9feff3e 100644
+--- a/crates/od-machine/src/pit_8254.rs
++++ b/crates/od-machine/src/pit_8254.rs
+@@ -135,7 +135,7 @@
+ //! Channel 0 reads, writes and control words never tick; a refused read does not.
+
+ use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace, VirtualClockHandle};
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex};
+
+ /// First port of the counters (`0x40` channel 0, `0x42` channel 2, `0x43` control).
+@@ -645,6 +645,7 @@ struct PortTick {
+ #[derive(Debug)]
+ struct Shared {
+     state: Mutex<PitSnapshot>,
++    channel0_generation: AtomicU64,
+     port_tick: Mutex<PortTick>,
+     port_tick_pending: AtomicBool,
+     /// Whether a channel 2 counter read queues a port tick (S4-37a3).
+@@ -664,6 +665,18 @@ impl Shared {
+         self.state.lock().unwrap_or_else(|e| e.into_inner())
+     }
+
++    /// Commit under the state mutex, publishing every change of the observed pair before unlock.
++    fn commit(&self, state: &mut PitSnapshot, next: PitSnapshot) {
++        let before = (state.channel0.mode, state.channel0.run);
++        let after = (next.channel0.mode, next.channel0.run);
++        *state = next;
++        if before != after {
++            let version = self.channel0_generation.load(Ordering::Relaxed);
++            self.channel0_generation
++                .store(version.saturating_add(1), Ordering::Release);
++        }
++    }
++
+     fn lock_port_tick(&self) -> std::sync::MutexGuard<'_, PortTick> {
+         self.port_tick.lock().unwrap_or_else(|e| e.into_inner())
+     }
+@@ -696,6 +709,16 @@ impl Pit8254Handle {
+         *self.shared.lock()
+     }
+
++    pub(crate) fn channel0_generation(&self) -> u64 {
++        self.shared.channel0_generation.load(Ordering::Acquire)
++    }
++
++    pub(crate) fn channel0_versioned(&self) -> ((Option<PitMode>, Option<PitRun>), u64) {
++        let state = self.shared.lock();
++        let version = self.shared.channel0_generation.load(Ordering::Relaxed);
++        ((state.channel0.mode, state.channel0.run), version)
++    }
++
+     /// `OUT` of a channel at the current virtual time.
+     pub fn out(&self, channel: PitChannel) -> bool {
+         let tick = self.shared.tick();
+@@ -761,7 +784,10 @@ impl Pit8254Handle {
+     /// the port B read count, the counter-port read count and the queued port
+     /// tick dropped.
+     pub fn reset(&self) {
+-        *self.shared.lock() = PitSnapshot::default();
++        {
++            let mut state = self.shared.lock();
++            self.shared.commit(&mut state, PitSnapshot::default());
++        }
+         let mut tick = self.shared.lock_port_tick();
+         let had_pending = tick.pending_ns != 0;
+         *tick = PortTick::default();
+@@ -806,6 +832,7 @@ impl Pit8254Devices {
+     fn build(clock: VirtualClockHandle, counter_tick: bool) -> Self {
+         let shared = Arc::new(Shared {
+             state: Mutex::new(PitSnapshot::default()),
++            channel0_generation: AtomicU64::new(0),
+             port_tick: Mutex::new(PortTick::default()),
+             port_tick_pending: AtomicBool::new(false),
+             counter_tick: AtomicBool::new(counter_tick),
+@@ -853,7 +880,7 @@ impl BusDevice for Pit8254 {
+         }
+         let mut next = *state;
+         let byte = next.channel_mut(channel).read_data(tick)?;
+-        *state = next;
++        self.shared.commit(&mut state, next);
+         drop(state);
+         // The byte is sampled; a channel 2 read then costs one port tick (S4-37a3).
+         if channel == PitChannel::Channel2 && self.shared.counter_tick.load(Ordering::Relaxed) {
+@@ -888,7 +915,7 @@ impl BusDevice for Pit8254 {
+                 self.shared.software_strobe.load(Ordering::Relaxed),
+             )?,
+         }
+-        *state = next;
++        self.shared.commit(&mut state, next);
+         Ok(())
+     }
+ }
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index 290f416..5faa694 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -108,6 +108,7 @@ struct Inner {
+     clock: VirtualClockHandle,
+     queue: EventQueue,
+     seen: ChannelState,
++    seen_generation: Option<u64>,
+     /// The clock at the last catch-up: the time of the PIT write that the next catch-up finds.
+     last_sync_ns: u64,
+     stats: PitIoapicStats,
+@@ -157,8 +158,12 @@ impl Inner {
+
+     /// Detect a reprogram of channel 0 since the last catch-up and start a new generation.
+     fn sync_generation(&mut self) {
+-        let channel = self.pit.snapshot().channel0;
+-        let state = (channel.mode, channel.run);
++        let generation = self.pit.channel0_generation();
++        if generation != u64::MAX && self.seen_generation == Some(generation) {
++            return;
++        }
++        let (state, generation) = self.pit.channel0_versioned();
++        self.seen_generation = (generation != u64::MAX).then_some(generation);
+         if state == self.seen {
+             return;
+         }
+@@ -257,6 +262,7 @@ impl PitIoapicIrqSource {
+             // The state of a reset PIT: the first catch-up of a channel that holds a count is a
+             // reprogram, the first one of a reset channel is none.
+             seen: (None, None),
++            seen_generation: None,
+             last_sync_ns: now,
+             stats: PitIoapicStats::default(),
+         })))

@@ -1,0 +1,36 @@
+diff --git a/crates/od-machine/src/pit_8254/tests.rs b/crates/od-machine/src/pit_8254/tests.rs
+index f66d1f4..6ba5a13 100644
+--- a/crates/od-machine/src/pit_8254/tests.rs
++++ b/crates/od-machine/src/pit_8254/tests.rs
+@@ -1798,3 +1798,31 @@ fn bg95_generation_is_published_before_unlock_and_snapshot_is_coherent() {
+     assert_eq!(observed.unwrap(), 1);
+     assert_eq!(coherent.unwrap(), ((Some(PitMode::TerminalCount), None), 1));
+ }
++
++#[test]
++fn bg95_unchanged_deadline_does_not_lock_pit_state() {
++    use crate::irq_source::BoardIrqSource;
++    use crate::pit_ioapic_irq_source::PitIoapicIrqSource;
++    use crate::{IoApic, LocalApic};
++    let (mut dev, clock) = setup_ungated();
++    program(&mut dev.pit, 0x34, 10, Some(0));
++    let lapic = LocalApic::new().handle();
++    let io = IoApic::new(lapic.clone()).handle();
++    let source = PitIoapicIrqSource::new(dev.handle.clone(), io, lapic, clock);
++    let expected = ns_for_tick(10);
++    assert_eq!(source.next_deadline_ns(), Some(expected));
++
++    let state_guard = dev.handle.shared.lock();
++    let (tx, rx) = std::sync::mpsc::channel();
++    let worker = std::thread::spawn(move || {
++        let _ = tx.send(source.next_deadline_ns());
++    });
++    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
++    drop(state_guard);
++    let joined = worker.join();
++    assert_eq!(
++        result.expect("repeat deadline blocked on PIT state"),
++        Some(expected)
++    );
++    joined.unwrap();
++}
