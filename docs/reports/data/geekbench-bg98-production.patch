@@ -1,0 +1,56 @@
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index 28aa871..9508241 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -231,6 +231,7 @@ struct Shared {
+     inner: Mutex<Inner>,
+     pit: Pit8254Handle,
+     clock: VirtualClockHandle,
++    lapic: LocalApicHandle,
+     // A certificate means no run, empty queue and no fault at (generation, time).
+     // Under inner, publish time with Release before generation with Release. The reader
+     // acquires generation then time and checks current clock and PIT generation. If it
+@@ -248,6 +249,24 @@ struct Shared {
+ pub(crate) struct PitIoapicIrqSource(Arc<Shared>);
+
+ impl PitIoapicIrqSource {
++    /// Read a real LAPIC vector, then validate that the empty PIT certificate still applies.
++    fn pending_vector_with(&self, after_eligible: impl FnOnce()) -> Option<u8> {
++        let generation = self.0.empty_generation.load(Ordering::Acquire);
++        if generation != u64::MAX {
++            let time = self.0.empty_time.load(Ordering::Acquire);
++            let vector = self.0.lapic.eligible();
++            after_eligible();
++            if self.0.clock.snapshot().now_ns() == time
++                && self.0.pit.channel0_generation() == generation
++            {
++                return vector;
++            }
++        }
++        let mut inner = self.inner();
++        inner.catch_up();
++        inner.lapic.eligible()
++    }
++
+     /// Deadline for the LAPIC of `cpu`, including a PIT edge routed to an AP.
+     pub(crate) fn wake_ns_for(&self, cpu: usize) -> Option<u64> {
+         self.inner().wake_ns_for(cpu)
+@@ -270,6 +289,7 @@ impl PitIoapicIrqSource {
+         Self(Arc::new(Shared {
+             pit: pit.clone(),
+             clock: clock.clone(),
++            lapic: lapic.clone(),
+             empty_generation: AtomicU64::new(u64::MAX),
+             empty_time: AtomicU64::new(0),
+             inner: Mutex::new(Inner {
+@@ -309,9 +329,7 @@ impl PitIoapicIrqSource {
+
+ impl BoardIrqSource for PitIoapicIrqSource {
+     fn pending_vector(&self) -> Option<u8> {
+-        let mut inner = self.inner();
+-        inner.catch_up();
+-        inner.lapic.eligible()
++        self.pending_vector_with(|| {})
+     }
+
+     fn acknowledge(&mut self, vector: u8) {

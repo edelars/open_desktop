@@ -1,0 +1,55 @@
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index b5ab295..c216813 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -991,6 +991,50 @@ mod tests {
+         assert_eq!(source.inner().last_sync_ns, 5000);
+     }
+
++    #[test]
++    fn bg98_program_change_without_clock_change_discards_vector() {
++        let mut rig = Rig::new();
++        assert_eq!(rig.source.next_deadline_ns(), None);
++        rig.lapic.request_fixed_edge(0x40).unwrap();
++        let before = rig.now();
++        let generation = rig.pit.channel0_generation();
++        let source = rig.source.clone();
++        let result = source.pending_vector_with(|| {
++            rig.program(0x34, 10);
++            rig.lapic.request_fixed_edge(0xe0).unwrap();
++        });
++        assert_eq!(rig.now(), before);
++        assert_ne!(rig.pit.channel0_generation(), generation);
++        assert_eq!(result, Some(0xe0));
++        assert_eq!(source.inner().seen.1, rig.pit.snapshot().channel0.run);
++        assert_eq!(source.stats().generation_changes, 1);
++        assert_eq!(source.queued(), 1);
++        assert_eq!(source.next_deadline_ns(), Some(deadline(10)));
++    }
++
++    #[test]
++    fn bg98_completed_one_shot_with_empty_queue_has_no_certificate() {
++        let mut rig = Rig::new();
++        rig.program(0x30, 10);
++        assert_eq!(rig.source.next_deadline_ns(), Some(deadline(10)));
++        rig.advance_to(deadline(10));
++        assert_eq!(rig.source.pending_vector(), Some(VECTOR));
++        assert_eq!(rig.source.queued(), 0);
++        assert!(rig.source.channel0_run().is_some());
++        assert_eq!(rig.source.next_deadline_ns(), None);
++        assert_eq!(
++            rig.source.0.empty_generation.load(Ordering::Acquire),
++            u64::MAX
++        );
++        let fast_attempted = std::cell::Cell::new(false);
++        assert_eq!(
++            rig.source.pending_vector_with(|| fast_attempted.set(true)),
++            Some(VECTOR)
++        );
++        assert!(!fast_attempted.get(), "an active run must not be certified");
++        assert_eq!(rig.source.stats().edges, 1);
++    }
++
+     #[test]
+     fn bg98_reprogram_and_due_edge_discard_stale_vector() {
+         let mut rig = Rig::new();
