@@ -1,0 +1,101 @@
+"""BG87. Compare MOVD gate reuse on top of BG85 with the unchanged BG62 guest."""
+import hashlib
+from pathlib import Path
+import re
+import runpy
+
+source = Path("docs/reports/data/geekbench-bg35-driver.py.txt")
+if hashlib.sha256(source.read_bytes()).hexdigest() != "a2ef8bee7d3ead54e650b18ee8a7a2f3ba792736ac867db84d9528fccf295f9b":
+    raise ValueError("unexpected driver")
+driver = runpy.run_path(str(source))
+require, worker = driver["require"], driver["worker"]
+folder = Path(__file__).resolve().parent
+bins = {arm: folder / ("test-" + arm) for arm in ("base", "candidate")}
+out = folder / "runs"
+wrapper = r'''import os, sys
+path, mode = sys.argv[1:]
+uid, euid, nice = os.getuid(), os.geteuid(), os.getpriority(os.PRIO_PROCESS, 0)
+os.write(1, f"SSE-IDENTITY pid={os.getpid()} uid={uid} euid={euid} nice={nice}\n".encode())
+if (uid, euid, nice) != (501, 501, -5): sys.exit(125)
+name = "turbo::tests::bg62_sse2_four_stream_microbench"
+env = {"PATH": "/usr/bin:/bin", "HOME": "/Users/senya", "OD_BG58_ORDER": mode}
+os.execve(path, [path, "--exact", name, "--ignored", "--test-threads=1", "--nocapture"], env)
+'''
+
+
+def expected():
+    lanes = []
+    for data, factor in zip(("102380fb", "3571c20a", "4d92e16f", "7e8102d3"), (3, 5, 7, 9)):
+        for byte in bytes.fromhex(data):
+            signed = byte * 257 - (65536 if byte >= 128 else 0)
+            w = ((signed // 8) * factor + 32768) % 65536 - 32768
+            # The low half of the replicated product is unsigned, the high half signed.
+            value = (w * 65536 + w % 65536) // 16
+            lanes.append(f"{(value * 16000000) % 2**32:08x}")
+    return ",".join(lanes)
+
+
+def parse(log, mode, label, pid):
+    text = log.decode()
+    require(worker["IDENT"].findall(text) == [(str(pid), "501", "501", "-5")], "identity")
+    require(text.count("test turbo::tests::bg62_sse2_four_stream_microbench ...") == 1 and
+            re.search(r"^test result: ok\. 1 passed; 0 failed;", text, re.M), "result")
+    phases = []
+    for line in text.splitlines():
+        if not line.startswith("BG62_PHASE "):
+            continue
+        fields = line.split()[1:]
+        p = dict(item.split("=") for item in fields)
+        keys = ("index phase mode order wall_ns iterations instructions compiled retired "
+                "general mxcsr result words gates fingerprint").split()
+        require(list(p) == keys and len(fields) == len(keys), "fields")
+        for key in "index wall_ns iterations instructions compiled retired general words gates".split():
+            p[key] = int(p[key])
+        i = len(phases)
+        require(p["index"] == i and p["mode"] == "four_stream" and p["order"] == mode
+                and p["phase"] == ("cold" if i == 0 else "warm"), "order")
+        require(min(p["wall_ns"], p["words"], p["gates"]) > 0
+                and (p["compiled"] > 0 if i == 0 else p["compiled"] == 0)
+                and (p["iterations"], p["instructions"], p["retired"], p["general"],
+                     p["result"], p["mxcsr"]) ==
+                (16000000, 496000001, 496000000, 1, expected(), "0x1f80"), "guest work")
+        require(re.fullmatch("[0-9a-f]{16}", p["fingerprint"]), "fingerprint")
+        phases.append(p)
+    require(len(phases) == 5 and len({(p["fingerprint"], p["words"], p["gates"])
+                                   for p in phases}) == 1, "code or phase count")
+    return dict(cold_ns=phases[0]["wall_ns"], warm_ns=sum(p["wall_ns"] for p in phases[1:]),
+                words=phases[0]["words"], gates=phases[0]["gates"], phases=phases)
+
+
+modes = ["relaxed", "tso"]
+schedule = [[mode, series, slot, "base" if arm == "A" else "candidate"]
+            for series, seq in enumerate(("ABBA", "ABBA", "BAAB", "BAAB"), 1)
+            for mode in (modes if series % 2 else modes[::-1])
+            for slot, arm in enumerate(seq, 1)]
+
+
+def summarize(rows):
+    results = {}
+    for key, ids in [("ABBA", (1, 2)), ("BAAB", (3, 4)), ("both", (1, 2, 3, 4))]:
+        for mode in modes:
+            group = [r for r in rows if r["mode"] == mode and r["series"] in ids]
+            cold = worker["summarize"](group, "cold_ns")
+            warm = worker["summarize"](group, "warm_ns")
+            wins = sum(b < a for a, b in zip(warm["base"], warm["candidate"]))
+            counts = {arm: {(r["words"], r["gates"]) for r in group if r["label"] == arm}
+                      for arm in bins}
+            require(all(len(s) == 1 for s in counts.values()), "code variation")
+            ((wa, ga),), ((wb, gb),) = tuple(counts["base"]), tuple(counts["candidate"])
+            require(ga == 4 and gb == 1 and wa > wb, "gate count and code size")
+            passed = warm["change_percent"] <= -5 and wins >= len(group) // 2 - 1
+            results[f"{mode}-{key}"] = dict(cold=cold, warm=warm, wins=wins, passed=passed)
+            print(mode, key, "warm %.3f%% cold %.3f%%" %
+                  (warm["change_percent"], cold["change_percent"]), wins, passed)
+    return results
+
+
+if __name__ == "__main__":
+    worker["measure"].__globals__.update(BINS=bins, OUT=out, parse=parse, EXEC_WRAPPER=wrapper)
+    driver["main"].__globals__.update(__file__=__file__, bins=bins, out=out, parse=parse,
+                                      schedule=schedule, summarize=summarize)
+    driver["main"]()

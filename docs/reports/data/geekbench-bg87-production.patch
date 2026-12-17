@@ -1,0 +1,23 @@
+diff --git a/crates/od-machine/src/turbo/jit.rs b/crates/od-machine/src/turbo/jit.rs
+index 6070547..f09c397 100644
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -8052,7 +8052,7 @@ impl<'e> Ctx<'e> {
+         }
+         let at = |xmm: u8| 16 * i32::from(xmm);
+         // A resident home proves a previous gate on this linear block. These register-only
+-        // forms reload x16 themselves when needed and never consume the gate's pointer.
++        // forms and MOVD m32 reload x16 when needed and never consume the gate's pointer.
+         let can_reuse_gate = matches!(
+             form,
+             SseForm::Vector {
+@@ -8066,7 +8066,8 @@ impl<'e> Ctx<'e> {
+                 | SseForm::Paddq { .. }
+                 | SseForm::Punpckldq { .. }
+                 | SseForm::Punpcklqdq { .. }
+-        ) && self.home_valid.iter().any(|&valid| valid);
++        ) || matches!(form, SseForm::FromInteger { src: Operand::Memory(mem), .. } if mem.size == OperandSize::Dword);
++        let can_reuse_gate = can_reuse_gate && self.home_valid.iter().any(|&valid| valid);
+         if !can_reuse_gate {
+             self.xmm_gate();
+         }

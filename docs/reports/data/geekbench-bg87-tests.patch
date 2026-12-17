@@ -1,0 +1,64 @@
+diff --git a/crates/od-machine/src/turbo/tests.rs b/crates/od-machine/src/turbo/tests.rs
+index 4e5ba25..d85545c 100644
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -23442,3 +23442,59 @@ fn bg85_movd_cross_page_and_fault_preserve_dirty_homes() {
+         }
+     }
+ }
++
++#[test]
++fn bg87_movd_gate_codegen_is_scoped() {
++    use od_jit::arm64::a64;
++    let movd = &[0x66, 0x0f, 0x6e, 0x03][..];
++    let movq = &[0x66, 0x48, 0x0f, 0x6e, 0x03][..];
++    let movd_reg = &[0x66, 0x0f, 0x6e, 0xc3][..];
++    for (prior, second, expected) in [
++        (false, movd, 1),
++        (true, movd, 1),
++        (true, movq, 2),
++        (true, movd_reg, 2),
++    ] {
++        let mut code = Vec::new();
++        if prior {
++            code.extend_from_slice(&[0x66, 0x0f, 0x6f, 0xc1]);
++        }
++        code.extend_from_slice(second);
++        code.push(0xf4);
++        let mut m = Machine::new(0xb87);
++        m.code(CODE, &code);
++        m.sse(29);
++        m.state.gpr[RBX as usize] = DATA;
++        put(&m.bus, DATA, &[0; 16]);
++        let mut engine = Engine::fresh(&m, super::MemoryOrder::Relaxed);
++        let _ = run_turbo(&mut m, engine.get(), if prior { 2 } else { 1 });
++        let words = engine.get().generated_words_for_test();
++        let gate = a64::ldr_imm(8, 16, 21, super::CTX_XMM);
++        let count = words
++            .windows(2)
++            .filter(|w| w[0] == gate && w[1] & 0xff00_001f == 0xb400_0010)
++            .count();
++        assert_eq!(count, expected, "prior={prior} code={second:02x?}");
++    }
++}
++
++#[test]
++fn bg87_movd_gate_closed_at_block_entry_matches_general() {
++    let code = [0x66, 0x0f, 0x6e, 0x03, 0xf4];
++    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++        let prepare = |m: &mut Machine| {
++            m.code(CODE, &code);
++            m.sse(29);
++            m.state.cr0 = m.state.cr0.map(|cr0| cr0 | (1 << 3));
++            m.state.gpr[RBX as usize] = DATA;
++            put(&m.bus, DATA, &[0; 4]);
++        };
++        Case::new("BG87 closed entry gate", 0xb87, &prepare)
++            .program(&code)
++            .memory_order(order)
++            .budget(2)
++            .calls(1)
++            .fresh()
++            .check();
++    }
++}
