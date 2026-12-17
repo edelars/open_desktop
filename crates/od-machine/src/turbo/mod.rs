@@ -1281,6 +1281,9 @@ pub(crate) struct TurboEngine {
     /// Benchmark-only switch that preserves `fill_fast`'s duplicate stable-table registration.
     #[cfg(test)]
     test_force_duplicate_fast_fill_watch_pass: bool,
+    /// Model an ABI-permitted v16 clobber after atomic helpers in a directed test.
+    #[cfg(test)]
+    test_atomic_helper_clobbers_v16: bool,
     /// Benchmark-only switch that preserves code-watch registration on an Interleaved cached hit.
     #[cfg(test)]
     test_force_code_watch_registration_on_cached_hit: bool,
@@ -1742,6 +1745,8 @@ impl TurboEngine {
             test_force_stabilized_rep_walks: false,
             #[cfg(test)]
             test_force_duplicate_fast_fill_watch_pass: false,
+            #[cfg(test)]
+            test_atomic_helper_clobbers_v16: false,
             #[cfg(test)]
             test_force_code_watch_registration_on_cached_hit: false,
             #[cfg(test)]

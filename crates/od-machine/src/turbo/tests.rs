@@ -1409,6 +1409,60 @@ fn tso_lfence_alone_emits_exactly_one_ishld_barrier() {
 }
 
 #[test]
+fn xmm_dirty_home_is_spilled_before_atomic_tlb_retry() {
+    use od_jit::arm64::a64;
+
+    // xorps xmm0,xmm0; xchg [rbx],rax; movups [rbx+16],xmm0; hlt.
+    // Only compile these guest bytes: no generated code or guest is executed.
+    let mut page = [0u8; 4096];
+    page[..11].copy_from_slice(&[
+        0x0f, 0x57, 0xc0, 0x48, 0x87, 0x03, 0x0f, 0x11, 0x43, 0x10, 0xf4,
+    ]);
+    let mut engine = TurboEngine::new_for_vcpu_order(
+        0,
+        super::MemoryOrder::Tso,
+        super::test_arena().expect("test arena"),
+    )
+    .expect("turbo engine");
+    match super::jit::compile_limited(
+        &mut engine,
+        CODE,
+        CODE >> 12,
+        page.as_ptr(),
+        context(),
+        super::CodeMode::Supervisor,
+        3,
+        None,
+    ) {
+        super::jit::Compiled::Block(_, count, _) => assert_eq!(count, 3),
+        _ => panic!("expected one three-instruction block"),
+    }
+    let count = engine.arena.used / std::mem::size_of::<u32>();
+    // SAFETY: the engine owns this mapping, and `used` covers initialized words.
+    let words = unsafe { std::slice::from_raw_parts(engine.arena.base as *const u32, count) };
+    let check = words
+        .iter()
+        .position(|&w| w == a64::ubfx(true, 14, 12, 12, super::TLB_BITS))
+        .expect("atomic TLB check");
+    let spill = a64::str_q(16, 16, 0);
+    let spill_at = words[..check]
+        .iter()
+        .rposition(|&w| w == spill)
+        .expect("dirty XMM0 must be spilled before atomic TLB check");
+    assert!(
+        words.iter().enumerate().any(|(i, &word)| {
+            if word & 0xfc00_0000 != 0x1400_0000 {
+                return false;
+            }
+            let offset = ((word << 6) as i32 >> 6) as isize;
+            let target = i as isize + offset;
+            offset < 0 && target > spill_at as isize && target <= check as isize
+        }),
+        "atomic retry must target after the spill and no later than the TLB check"
+    );
+}
+
+#[test]
 fn tso_locked_templates_match_general_step_and_emit_ordered_lse() {
     let mut asm = Asm::new(CODE);
     asm.mov_imm(RSI, DATA + 16);
@@ -12195,6 +12249,35 @@ fn privileged_swapgs_syscall_sysret_match_the_general_step() {
     );
 }
 
+#[test]
+fn dirty_xmm_is_visible_to_fxsave_helper() {
+    let mut code = vec![0x48, 0xb8]; // mov rax, DATA
+    code.extend_from_slice(&DATA.to_le_bytes());
+    code.extend_from_slice(&[0x0f, 0x57, 0xc0]); // xorps xmm0,xmm0
+    code.extend_from_slice(&[0x48, 0x0f, 0xae, 0x40, 0x40]); // fxsave64 [rax+0x40]
+    code.push(0xf4);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0xf6);
+        put(&machine.bus, DATA + 0x40, &[0u8; 512]);
+    };
+    let outcome = Case::new("dirty xmm before fxsave", 0xC15, &prepare)
+        .program(&code)
+        .budget(16)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(get_qword(&outcome.turbo.bus, DATA + 0x40 + 160), 0);
+    assert_eq!(get_qword(&outcome.turbo.bus, DATA + 0x40 + 168), 0);
+    assert_eq!(outcome.report.instructions_executed, 4);
+    assert_eq!(outcome.report.exit, "Run(Halted)");
+    assert_eq!(outcome.report.delivered.0, 0);
+    assert_eq!(
+        outcome.stats.general_steps, 1,
+        "only HLT uses the general step"
+    );
+}
+
 /// TURBO_GEEKBENCH T6: FXSAVE64/FXRSTOR64 and XSAVE retire through `privileged_helper` on the
 /// set's own step functions; the image in RAM is the interpreter's (fields at their offsets,
 /// the FP member's XMM0 at +160).
@@ -12878,6 +12961,112 @@ fn sse_dirty_home_survives_a_cold_locked_rmw() {
         .fresh()
         .check();
     assert_eq!(out.retired, 8, "retired {}", out.retired);
+}
+
+/// Exercise each atomic lowering with a dirty XMM home across its first write-TLB miss.
+#[test]
+fn sse_dirty_home_cold_rmw_tso_runtime() {
+    let operations: [(&str, &[u8]); 5] = [
+        ("alu", &[0xf0, 0x48, 0x01, 0x0b]),       // lock add [rbx], rcx
+        ("bit", &[0xf0, 0x48, 0x0f, 0xab, 0x0b]), // lock bts [rbx], rcx
+        ("cmpxchg", &[0xf0, 0x48, 0x0f, 0xb1, 0x0b]),
+        ("xadd", &[0xf0, 0x48, 0x0f, 0xc1, 0x0b]),
+        ("xchg", &[0x48, 0x87, 0x0b]),
+    ];
+    for (name, operation) in operations {
+        for fault in [false, true] {
+            let cold = if fault { READ_ONLY } else { DATA + 0x6000 };
+            let pointer = DATA + 0x4000;
+            let mut expected = [0xa5; 16];
+            expected[..8].copy_from_slice(&pointer.to_le_bytes());
+            let mut asm = Asm::new(CODE);
+            asm.raw(&[0x0f, 0x57, 0xc1]); // xorps xmm0, xmm1 (dirty home)
+            asm.raw(operation);
+            asm.raw(&[0xf3, 0x0f, 0x7f, 0x06]); // movdqu [rsi], xmm0
+            asm.raw(&[0x48, 0x8b, 0x16]); // mov rdx, [rsi]
+            asm.raw(&[0x48, 0x8b, 0x12]); // mov rdx, [rdx]
+            asm.hlt();
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &asm.bytes);
+                machine.sse(29);
+                let fp = machine.fp.as_mut().unwrap();
+                fp.sse.xmm[0] = [0x55; 16];
+                fp.sse.xmm[1] = expected.map(|byte| byte ^ 0x55);
+                machine.state.gpr[Register::Rbx as usize] = cold;
+                machine.state.gpr[Register::Rcx as usize] = 1;
+                machine.state.gpr[Register::Rax as usize] = 0x11;
+                machine.state.gpr[Register::Rsi as usize] = DATA_PTR;
+                put_qword(&machine.bus, pointer, 0x1234_5678_9abc_def0);
+                if !fault {
+                    put_qword(&machine.bus, cold, 0x11);
+                }
+            };
+            for budget in if fault { &[6][..] } else { &[2, 6][..] } {
+                let mut reference = Machine::new(0x531);
+                let mut turbo = Machine::new(0x531);
+                prepare(&mut reference);
+                prepare(&mut turbo);
+                let mut engine = TurboEngine::new_for_vcpu_order(
+                    0,
+                    super::MemoryOrder::Tso,
+                    super::test_arena().expect("test arena"),
+                )
+                .expect("turbo engine");
+                engine.test_atomic_helper_clobbers_v16 = true;
+                let left = run_reference(&mut reference, *budget);
+                let right = run_turbo(&mut turbo, &mut engine, *budget);
+                assert_eq!(
+                    difference(&reference, &turbo, &view(&left), &view(&right)),
+                    None,
+                    "{name} fault={fault} budget={budget}"
+                );
+                assert!(
+                    engine.stats.compiled_instructions >= 2,
+                    "{name}: {:?}",
+                    engine.stats
+                );
+                assert!(engine.stats.helper_writes > 0, "{name}: {:?}", engine.stats);
+                assert_eq!(
+                    turbo.fp.as_ref().unwrap().sse.xmm[0],
+                    expected,
+                    "{name} fault={fault}"
+                );
+                if fault {
+                    assert!(left.page_fault.is_some(), "{name}: expected write fault");
+                    assert_eq!(engine.stats.retired, 1, "{name}: {:?}", engine.stats);
+                    assert!(engine.stats.tlb_fallbacks > 0, "{name}: {:?}", engine.stats);
+                } else {
+                    let expected_native = if *budget == 6 { 5 } else { *budget };
+                    let expected_general = u64::from(*budget == 6);
+                    assert_eq!(
+                        engine.stats.retired, expected_native,
+                        "{name}: {:?}",
+                        engine.stats
+                    );
+                    assert_eq!(
+                        engine.stats.general_steps, expected_general,
+                        "{name}: {:?}",
+                        engine.stats
+                    );
+                    assert!(engine.stats.tlb_fills > 0, "{name}: {:?}", engine.stats);
+                    if *budget == 6 {
+                        assert_eq!(turbo.state.activity, Some(CpuActivity::Halted), "{name}");
+                        assert_eq!(get_qword(&turbo.bus, DATA_PTR), pointer, "{name}");
+                        assert_eq!(
+                            get_qword(&turbo.bus, DATA_PTR + 8),
+                            u64::from_le_bytes([0xa5; 8]),
+                            "{name}"
+                        );
+                        assert_eq!(
+                            turbo.state.gpr[Register::Rdx as usize],
+                            0x1234_5678_9abc_def0,
+                            "{name}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// CRC32 in every source width, register and memory: one NEON CRC32C instruction per chunk

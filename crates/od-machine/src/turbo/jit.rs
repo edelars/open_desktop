@@ -5747,6 +5747,7 @@ impl<'e> Ctx<'e> {
             PRIV_KIND_SIDT, PRIV_KIND_SWAPGS, PRIV_KIND_SYSCALL, PRIV_KIND_SYSRET, PRIV_KIND_X87,
             PRIV_KIND_XSAVE,
         };
+        self.xmm_flush_invalidate();
         let exit = self.exit_before();
         let asm = &mut self.asm;
         asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_PRIVILEGED));
@@ -6869,8 +6870,7 @@ impl<'e> Ctx<'e> {
                 return false;
             }
             let bytes = size_bytes(size);
-            let start = self.asm.label();
-            self.asm.bind(start);
+            let start = self.begin_rmw();
             match offset {
                 BitOffset::Register(view) => {
                     self.load_reg(17, view);
@@ -7073,6 +7073,15 @@ impl<'e> Ctx<'e> {
         }
     }
 
+    fn begin_rmw(&mut self) -> Label {
+        // A miss may call a helper that clobbers XMM homes. Canonicalize before the retry target,
+        // so retries cannot overwrite the saved guest values with clobbered host registers.
+        self.xmm_flush_invalidate();
+        let start = self.asm.label();
+        self.asm.bind(start);
+        start
+    }
+
     /// The write TLB for a read-modify-write of `bytes` at ADDR (x14 = addend on a hit). A miss
     /// makes the locked walk of the general path (accessed and dirty bits) and starts the
     /// instruction again at `restart`; a refusal exits before it. The access after it is a plain
@@ -7251,8 +7260,7 @@ impl<'e> Ctx<'e> {
                 #[cfg(not(feature = "turbo-weak-order"))]
                 let mut fast_done = None;
                 if atomic {
-                    let start = self.asm.label();
-                    self.asm.bind(start);
+                    let start = self.begin_rmw();
                     self.address(
                         &mem,
                         gs || matches!(
@@ -16209,8 +16217,7 @@ impl<'e> Ctx<'e> {
     /// is written back unchanged; the flags are those of CMP accumulator, destination.
     fn cmpxchg_mem(&mut self, destination: MemoryOperand, source: RegisterView) -> bool {
         let bytes = size_bytes(destination.size);
-        let start = self.asm.label();
-        self.asm.bind(start);
+        let start = self.begin_rmw();
         self.segmented_address(&destination, destination.segment);
         self.rmw_check(bytes, start);
         // x9 = expected (accumulator), x10 = replacement (both zero-extended from the width, so
@@ -16273,8 +16280,7 @@ impl<'e> Ctx<'e> {
     /// destination takes the sum, the source register the old destination; the flags of the ADD.
     fn xadd_mem(&mut self, destination: MemoryOperand, source: RegisterView) -> bool {
         let bytes = size_bytes(destination.size);
-        let start = self.asm.label();
-        self.asm.bind(start);
+        let start = self.begin_rmw();
         self.segmented_address(&destination, destination.segment);
         self.rmw_check(bytes, start);
         self.load_reg(T1, source);
@@ -16316,8 +16322,7 @@ impl<'e> Ctx<'e> {
             return false;
         }
         let bytes = size_bytes(memory.size);
-        let start = self.asm.label();
-        self.asm.bind(start);
+        let start = self.begin_rmw();
         self.address(&memory, false);
         self.rmw_check(bytes, start);
         self.load_reg(T1, register);
@@ -17084,6 +17089,11 @@ fn emit_decoded_prefix(
         asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_MEM_HELPER));
         emit_restore_deferred_fpsr(asm);
         asm.emit(a64::blr(16));
+        // The host ABI permits helpers to clobber v16; exercise that case in tests.
+        #[cfg(test)]
+        if ctx.engine.test_atomic_helper_clobbers_v16 && stub.op & super::OP_ATOMIC != 0 {
+            asm.emit(a64::veor(16, 16, 16));
+        }
         // The status out of x1 (a pinned register) before the pinned registers come back; x16
         // held the helper's address and is free.
         asm.emit(a64::mov_reg(true, 16, 1));

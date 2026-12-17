@@ -1,0 +1,16 @@
+test turbo::tests::sse_dirty_rmw_matrix_alu_fault6 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_alu_ok2 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_alu_ok6 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_bit_fault6 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_bit_ok2 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_bit_ok6 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_cmpxchg_fault6 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_cmpxchg_ok2 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_cmpxchg_ok6 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_xadd_fault6 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_xadd_ok2 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_xadd_ok6 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_xchg_fault6 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_xchg_ok2 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_xchg_ok6 ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 3619 filtered out; finished in 0.09s

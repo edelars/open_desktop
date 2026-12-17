@@ -1,0 +1,53 @@
+diff --git a/crates/od-machine/src/turbo/tests.rs b/crates/od-machine/src/turbo/tests.rs
+index 91171c0..9c7b28f 100644
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -19687,6 +19687,10 @@ fn dirty_xmm_is_visible_to_fxsave_helper() {
+
+ #[test]
+ fn sse_dirty_home_cold_rmw_tso_runtime() {
++    sse_dirty_home_cold_rmw_tso_case(None);
++}
++
++fn sse_dirty_home_cold_rmw_tso_case(selected: Option<(&str, bool, u64)>) {
+     let operations: [(&str, &[u8]); 5] = [
+         ("alu", &[0xf0, 0x48, 0x01, 0x0b]),       // lock add [rbx], rcx
+         ("bit", &[0xf0, 0x48, 0x0f, 0xab, 0x0b]), // lock bts [rbx], rcx
+@@ -19723,6 +19727,9 @@ fn sse_dirty_home_cold_rmw_tso_runtime() {
+                 }
+             };
+             for budget in if fault { &[6][..] } else { &[2, 6][..] } {
++                if selected.is_some_and(|case| case != (name, fault, *budget)) {
++                    continue;
++                }
+                 let mut reference = Machine::new(0x531);
+                 let mut turbo = Machine::new(0x531);
+                 prepare(&mut reference);
+@@ -19789,3 +19796,27 @@ fn sse_dirty_home_cold_rmw_tso_runtime() {
+         }
+     }
+ }
++
++macro_rules! sse_dirty_home_rmw_matrix {
++    ($name:ident, $op:literal, $fault:literal, $budget:literal) => {
++        #[test]
++        fn $name() {
++            sse_dirty_home_cold_rmw_tso_case(Some(($op, $fault, $budget)));
++        }
++    };
++}
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_alu_ok2, "alu", false, 2);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_alu_ok6, "alu", false, 6);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_alu_fault6, "alu", true, 6);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_bit_ok2, "bit", false, 2);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_bit_ok6, "bit", false, 6);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_bit_fault6, "bit", true, 6);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_cmpxchg_ok2, "cmpxchg", false, 2);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_cmpxchg_ok6, "cmpxchg", false, 6);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_cmpxchg_fault6, "cmpxchg", true, 6);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_xadd_ok2, "xadd", false, 2);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_xadd_ok6, "xadd", false, 6);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_xadd_fault6, "xadd", true, 6);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_xchg_ok2, "xchg", false, 2);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_xchg_ok6, "xchg", false, 6);
++sse_dirty_home_rmw_matrix!(sse_dirty_rmw_matrix_xchg_fault6, "xchg", true, 6);

@@ -1,0 +1,46 @@
+test turbo::tests::sse_dirty_rmw_matrix_alu_fault6 ... FAILED
+test turbo::tests::sse_dirty_rmw_matrix_alu_ok2 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_alu_ok6 ... FAILED
+test turbo::tests::sse_dirty_rmw_matrix_bit_fault6 ... FAILED
+test turbo::tests::sse_dirty_rmw_matrix_bit_ok2 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_bit_ok6 ... FAILED
+test turbo::tests::sse_dirty_rmw_matrix_cmpxchg_fault6 ... FAILED
+test turbo::tests::sse_dirty_rmw_matrix_cmpxchg_ok2 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_cmpxchg_ok6 ... FAILED
+test turbo::tests::sse_dirty_rmw_matrix_xadd_fault6 ... FAILED
+test turbo::tests::sse_dirty_rmw_matrix_xadd_ok2 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_xadd_ok6 ... FAILED
+test turbo::tests::sse_dirty_rmw_matrix_xchg_fault6 ... FAILED
+test turbo::tests::sse_dirty_rmw_matrix_xchg_ok2 ... ok
+test turbo::tests::sse_dirty_rmw_matrix_xchg_ok6 ... FAILED
+assertion `left == right` failed: alu fault=true budget=6
+  left: Some("fp state:\n  xmm0: reference 00 40 02 00 00 00 00 00 a5 a5 a5 a5 a5 a5 a5 a5 turbo 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+ right: None
+assertion `left == right` failed: alu fault=false budget=6
+  left: Some("report:\n  reference ReportView { exit: \"Run(Halted)\", instructions_executed: 6, rflags_defined: cd7, page_fault: \"None\", memory_error: \"None\", translation_context_changes: \"[]\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x10012)\n  turbo     ReportView { exit: \"Run(Fault(ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }))\", instructions_executed: 4, rflags_defined: cd7, page_fault: \"Some(PageFaultRecord { fault: ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }, saved_rip: 65550, access: Read, context: AccessContext { mode: Long64, privilege: Ring0, origin: Explicit } })\", memory_error: \"None\", translation_context_changes: \"[]\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x1000e)")
+ right: None
+assertion `left == right` failed: bit fault=true budget=6
+  left: Some("fp state:\n  xmm0: reference 00 40 02 00 00 00 00 00 a5 a5 a5 a5 a5 a5 a5 a5 turbo 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+ right: None
+assertion `left == right` failed: bit fault=false budget=6
+  left: Some("report:\n  reference ReportView { exit: \"Run(Halted)\", instructions_executed: 6, rflags_defined: 443, page_fault: \"None\", memory_error: \"None\", translation_context_changes: \"[]\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x10013)\n  turbo     ReportView { exit: \"Run(Fault(ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }))\", instructions_executed: 4, rflags_defined: 443, page_fault: \"Some(PageFaultRecord { fault: ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }, saved_rip: 65551, access: Read, context: AccessContext { mode: Long64, privilege: Ring0, origin: Explicit } })\", memory_error: \"None\", translation_context_changes: \"[]\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x1000f)")
+ right: None
+assertion `left == right` failed: cmpxchg fault=true budget=6
+  left: Some("fp state:\n  xmm0: reference 00 40 02 00 00 00 00 00 a5 a5 a5 a5 a5 a5 a5 a5 turbo 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+ right: None
+assertion `left == right` failed: cmpxchg fault=false budget=6
+  left: Some("report:\n  reference ReportView { exit: \"Run(Halted)\", instructions_executed: 6, rflags_defined: cd7, page_fault: \"None\", memory_error: \"None\", translation_context_changes: \"[]\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x10013)\n  turbo     ReportView { exit: \"Run(Fault(ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }))\", instructions_executed: 4, rflags_defined: cd7, page_fault: \"Some(PageFaultRecord { fault: ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }, saved_rip: 65551, access: Read, context: AccessContext { mode: Long64, privilege: Ring0, origin: Explicit } })\", memory_error: \"None\", translation_context_changes: \"[]\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x1000f)")
+ right: None
+assertion `left == right` failed: xadd fault=true budget=6
+  left: Some("fp state:\n  xmm0: reference 00 40 02 00 00 00 00 00 a5 a5 a5 a5 a5 a5 a5 a5 turbo 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+ right: None
+assertion `left == right` failed: xadd fault=false budget=6
+  left: Some("report:\n  reference ReportView { exit: \"Run(Halted)\", instructions_executed: 6, rflags_defined: cd7, page_fault: \"None\", memory_error: \"None\", translation_context_changes: \"[]\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x10013)\n  turbo     ReportView { exit: \"Run(Fault(ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }))\", instructions_executed: 4, rflags_defined: cd7, page_fault: \"Some(PageFaultRecord { fault: ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }, saved_rip: 65551, access: Read, context: AccessContext { mode: Long64, privilege: Ring0, origin: Explicit } })\", memory_error: \"None\", translation_context_changes: \"[]\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x1000f)")
+ right: None
+assertion `left == right` failed: xchg fault=true budget=6
+  left: Some("fp state:\n  xmm0: reference 00 40 02 00 00 00 00 00 a5 a5 a5 a5 a5 a5 a5 a5 turbo 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+ right: None
+assertion `left == right` failed: xchg fault=false budget=6
+  left: Some("report:\n  reference ReportView { exit: \"Run(Halted)\", instructions_executed: 6, rflags_defined: cd7, page_fault: \"None\", memory_error: \"None\", translation_context_changes: \"[]\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x10011)\n  turbo     ReportView { exit: \"Run(Fault(ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }))\", instructions_executed: 4, rflags_defined: cd7, page_fault: \"Some(PageFaultRecord { fault: ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }, saved_rip: 65549, access: Read, context: AccessContext { mode: Long64, privilege: Ring0, origin: Explicit } })\", memory_error: \"None\", translation_context_changes: \"[]\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x1000d)")
+ right: None
+test result: FAILED. 5 passed; 10 failed; 0 ignored; 0 measured; 3619 filtered out; finished in 0.09s
