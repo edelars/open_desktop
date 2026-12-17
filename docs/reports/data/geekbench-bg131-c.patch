@@ -1,0 +1,102 @@
+diff --git a/crates/od-machine/src/clock_owner.rs b/crates/od-machine/src/clock_owner.rs
+index 8f30ab1..0f932fc 100644
+--- a/crates/od-machine/src/clock_owner.rs
++++ b/crates/od-machine/src/clock_owner.rs
+@@ -350,10 +350,21 @@ impl ClockOwner {
+     /// vCPU, whether its dispatch raised a request. If the clock refuses (overflow) nothing
+     /// changes, queues included.
+     pub(crate) fn account_retired(&mut self, retired: u64) -> Result<Vec<bool>, ClockOwnerError> {
++        self.account_retired_inner::<true>(retired)
++    }
++
++    pub(crate) fn account_retired_discard(&mut self, retired: u64) -> Result<(), ClockOwnerError> {
++        self.account_retired_inner::<false>(retired).map(|_| ())
++    }
++
++    fn account_retired_inner<const COLLECT: bool>(
++        &mut self,
++        retired: u64,
++    ) -> Result<Vec<bool>, ClockOwnerError> {
+         let delta = retired
+             .checked_mul(NS_PER_RETIRED)
+             .ok_or(ClockOwnerError::Clock(VirtualClockError::TimeOverflow))?;
+-        self.advance_and_dispatch(delta)
++        self.advance_and_dispatch::<COLLECT>(delta)
+     }
+
+     /// Charge `ns` virtual nanoseconds of device time (the PM timer, PIT and RDTSC ticks of the
+@@ -362,11 +373,18 @@ impl ClockOwner {
+     /// computed the nanoseconds. If the clock refuses (overflow) nothing changes, queues included.
+     /// `ns == 0` moves nothing and dispatches whatever is due at `now` (idempotent).
+     pub(crate) fn account_device_ns(&mut self, ns: u64) -> Result<Vec<bool>, ClockOwnerError> {
+-        self.advance_and_dispatch(ns)
++        self.advance_and_dispatch::<true>(ns)
++    }
++
++    pub(crate) fn account_device_ns_discard(&mut self, ns: u64) -> Result<(), ClockOwnerError> {
++        self.advance_and_dispatch::<false>(ns).map(|_| ())
+     }
+
+     /// Advance once, then dispatch one timer per vCPU in index order.
+-    fn advance_and_dispatch(&mut self, ns: u64) -> Result<Vec<bool>, ClockOwnerError> {
++    fn advance_and_dispatch<const COLLECT: bool>(
++        &mut self,
++        ns: u64,
++    ) -> Result<Vec<bool>, ClockOwnerError> {
+         let clock = self
+             .advancer
+             .advance_for_dispatch(ns)
+@@ -374,7 +392,11 @@ impl ClockOwner {
+         if let Some(domain) = &self.parallel_time {
+             domain.publish_now(clock.now_ns());
+         }
+-        let mut fired = Vec::with_capacity(self.apics.len());
++        let mut fired = if COLLECT {
++            Vec::with_capacity(self.apics.len())
++        } else {
++            Vec::new()
++        };
+         for (cpu, apic) in self.apics.iter().enumerate() {
+             let raised = apic
+                 .dispatch_timer_after_advance(&clock)
+@@ -390,7 +412,9 @@ impl ClockOwner {
+                     );
+                 }
+             }
+-            fired.push(raised);
++            if COLLECT {
++                fired.push(raised);
++            }
+         }
+         Ok(fired)
+     }
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index c5ee282..bed9918 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -1857,15 +1857,19 @@ impl Worker<'_, '_, '_, '_> {
+         let charge = (|| {
+             let mut owner = lock(&sh.owner);
+             if executed.retired != 0 {
+-                owner.account_retired(executed.retired).map_err(|_| {
+-                    FirmwareBoardError::Config("parallel: the clock refused the retired charge")
+-                })?;
++                owner
++                    .account_retired_discard(executed.retired)
++                    .map_err(|_| {
++                        FirmwareBoardError::Config("parallel: the clock refused the retired charge")
++                    })?;
+                 sh.accounted_retired.fetch_add(executed.retired, SEQ);
+             }
+             if executed.device_ns != 0 {
+-                owner.account_device_ns(executed.device_ns).map_err(|_| {
+-                    FirmwareBoardError::Config("parallel: the clock refused the device charge")
+-                })?;
++                owner
++                    .account_device_ns_discard(executed.device_ns)
++                    .map_err(|_| {
++                        FirmwareBoardError::Config("parallel: the clock refused the device charge")
++                    })?;
+             }
+             if let Some(requested) = vcpu.pending_tsc_write {
+                 let clock = self.env.rdtsc_clock.ok_or(FirmwareBoardError::Config(

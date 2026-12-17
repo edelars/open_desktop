@@ -1,0 +1,435 @@
+diff --git a/crates/od-machine/src/clock_owner.rs b/crates/od-machine/src/clock_owner.rs
+index f60f78a..fc83b5b 100644
+--- a/crates/od-machine/src/clock_owner.rs
++++ b/crates/od-machine/src/clock_owner.rs
+@@ -488,6 +488,198 @@ mod tests {
+     use od_isa::memory::{AccessContext, AccessKind, GuestMemory, MemoryError, PrivilegeLevel};
+     use od_isa::{CpuActivity, HaltProfile, LongModeState, OperandSize, Register, StiShadow};
+
++    #[test]
++    fn grouped_clear_and_due_dispatch_keep_supplied_vcpu_order() {
++        let clock = VirtualClockHandle::new(HZ).unwrap();
++        let mut device = LocalApic::with_shared_timers(clock.clone(), HZ, 2).unwrap();
++        let mmio = |offset| DeviceAccess {
++            space: IoSpace::Mmio,
++            offset,
++            width: AccessWidth::Dword,
++        };
++        for cpu in 0..2 {
++            device.write_from_cpu(cpu, mmio(0xf0), 0x1ff).unwrap();
++            device
++                .write_from_cpu(cpu, mmio(0x320), u64::from(VECTOR))
++                .unwrap();
++            device.write_from_cpu(cpu, mmio(0x3e0), 0xb).unwrap();
++            device
++                .write_from_cpu(cpu, mmio(0x380), if cpu == 1 { 3 } else { 5 })
++                .unwrap();
++        }
++        let first = device.handle_for(1).unwrap();
++        let second = device.handle_for(0).unwrap();
++        let mut owner = ClockOwner::new(&clock, vec![first.clone(), second.clone()]).unwrap();
++        assert_eq!(owner.account_retired(2).unwrap(), [false, false]);
++        assert_eq!(owner.account_retired(1).unwrap(), [true, false]);
++        assert_eq!(first.pending(), Some(VECTOR));
++        assert_eq!(second.pending(), None);
++        assert_eq!(owner.account_retired(2).unwrap(), [false, true]);
++        assert_eq!(second.pending(), Some(VECTOR));
++    }
++
++    fn assert_discard_matches_collected(
++        a: &Harness,
++        b: &Harness,
++        da: &ParallelTimeDomain,
++        db: &ParallelTimeDomain,
++    ) {
++        assert_eq!(a.now(), b.now());
++        assert_eq!(da.now_ns(), db.now_ns());
++        assert_eq!(da.first_timer_post_ns(), db.first_timer_post_ns());
++        for cpu in 0..2 {
++            assert_eq!(
++                a.apic(cpu).diagnostic_timer_state(),
++                b.apic(cpu).diagnostic_timer_state()
++            );
++            assert_eq!(a.apic(cpu).pending(), b.apic(cpu).pending());
++        }
++    }
++
++    #[test]
++    fn discarded_dispatch_matches_collected_for_zero_masked_and_due() {
++        let mut a = Harness::new(HZ, HZ);
++        let mut b = Harness::new(HZ, HZ);
++        for h in [&mut a, &mut b] {
++            h.arm(0, 5);
++            h.write(1, 0x320, (1 << 16) | PERIODIC_LVT | u64::from(VECTOR));
++            h.write(1, 0x3e0, 0xb);
++            h.write(1, 0x380, 5);
++        }
++        let da = a.owner.enable_parallel_time();
++        let db = b.owner.enable_parallel_time();
++        assert_eq!(a.owner.account_retired(4).unwrap(), [false, false]);
++        b.owner.account_retired_discard(4).unwrap();
++        assert_discard_matches_collected(&a, &b, &da, &db);
++        assert_eq!(a.owner.account_device_ns(1).unwrap(), [true, true]);
++        b.owner.account_device_ns_discard(1).unwrap();
++        assert_discard_matches_collected(&a, &b, &da, &db);
++        assert_eq!(a.apic(0).pending(), Some(VECTOR));
++        assert_eq!(a.apic(1).pending(), None);
++        assert_eq!(a.owner.account_device_ns(0).unwrap(), [false, false]);
++        b.owner.account_device_ns_discard(0).unwrap();
++        assert_discard_matches_collected(&a, &b, &da, &db);
++        assert_eq!(a.owner.account_retired(5).unwrap(), [false, true]);
++        b.owner.account_retired_discard(5).unwrap();
++        assert_discard_matches_collected(&a, &b, &da, &db);
++    }
++
++    #[test]
++    fn discarded_dispatch_preserves_error_position_and_partial_state() {
++        for failing_cpu in 0..2 {
++            let mut a = Harness::new(HZ, HZ);
++            let mut b = Harness::new(HZ, HZ);
++            for h in [&mut a, &mut b] {
++                h.arm(0, 5);
++                h.arm(1, 5);
++                if failing_cpu == 1 {
++                    h.write(0, 0x320, (1 << 16) | u64::from(VECTOR));
++                }
++                let apic = h.apic(0);
++                let mut pair = apic.0.lock().unwrap();
++                // Reserve the timer vector for the CPU that must refuse the edge.
++                pair.route.low = crate::apic_pair::LEVEL | u32::from(VECTOR);
++                pair.route.dest[4] = failing_cpu as u8;
++                pair.route.dest_raw[4] = failing_cpu as u8;
++                pair.route.dest_mask[4] = 1 << failing_cpu;
++                assert!(pair.level_vector_reserved(failing_cpu, VECTOR));
++                assert!(!pair.level_vector_reserved(1 - failing_cpu, VECTOR));
++            }
++            let da = a.owner.enable_parallel_time();
++            let db = b.owner.enable_parallel_time();
++            let collected = a.owner.account_retired(5).map(|_| ());
++            let discarded = b.owner.account_retired_discard(5);
++            assert!(
++                matches!(collected, Err(ClockOwnerError::Dispatch { cpu, .. }) if cpu == failing_cpu)
++            );
++            assert_eq!(collected, discarded);
++            assert_discard_matches_collected(&a, &b, &da, &db);
++            assert_eq!(a.now(), 5);
++            assert_eq!(da.now_ns(), 5);
++            assert_eq!(
++                a.apic(0).diagnostic_timer_state().queued,
++                Some(failing_cpu == 0)
++            );
++            assert_eq!(a.apic(1).diagnostic_timer_state().queued, Some(true));
++            assert_eq!(a.apic(0).pending(), None);
++            assert_eq!(a.apic(1).pending(), None);
++            a.apic(0).0.lock().unwrap().route.low = 1 << 16;
++            b.apic(0).0.lock().unwrap().route.low = 1 << 16;
++            let collected = a.owner.account_device_ns(0).unwrap();
++            assert_eq!(collected, [failing_cpu == 0, true]);
++            assert_eq!(b.owner.account_device_ns_discard(0), Ok(()));
++            assert_discard_matches_collected(&a, &b, &da, &db);
++            assert_eq!(a.apic(0).diagnostic_timer_state().queued, Some(false));
++            assert_eq!(a.apic(1).diagnostic_timer_state().queued, Some(false));
++            assert_eq!(
++                a.apic(0).pending(),
++                if failing_cpu == 0 { Some(VECTOR) } else { None }
++            );
++            assert_eq!(a.apic(1).pending(), Some(VECTOR));
++        }
++        let mut a = Harness::new(2 * HZ, HZ);
++        let mut b = Harness::new(2 * HZ, HZ);
++        a.arm(0, 5);
++        b.arm(0, 5);
++        let da = a.owner.enable_parallel_time();
++        let db = b.owner.enable_parallel_time();
++        assert_eq!(
++            a.owner.account_retired(u64::MAX).map(|_| ()),
++            b.owner.account_retired_discard(u64::MAX)
++        );
++        assert_discard_matches_collected(&a, &b, &da, &db);
++    }
++
++    #[test]
++    fn owned_dispatch_preserves_boundary_mask_periodic_and_zero_charge() {
++        let mut h = Harness::new(HZ, HZ);
++        h.arm(0, 5);
++        h.write(1, 0x320, (1 << 16) | PERIODIC_LVT | u64::from(VECTOR));
++        h.write(1, 0x3e0, 0xb);
++        h.write(1, 0x380, 5);
++        let domain = h.owner.enable_parallel_time();
++        assert_eq!(h.owner.account_retired(4).unwrap(), [false, false]);
++        assert_eq!(domain.now_ns(), 4);
++        assert_eq!(h.owner.account_device_ns(1).unwrap(), [true, true]);
++        assert_eq!(domain.now_ns(), 5);
++        assert_eq!(h.apic(0).pending(), Some(VECTOR));
++        assert_eq!(h.apic(1).pending(), None);
++        assert_eq!(h.owner.account_device_ns(0).unwrap(), [false, false]);
++        assert_eq!(h.apic(1).diagnostic_timer_state().queued, Some(true));
++        assert_eq!(h.owner.account_device_ns(5).unwrap(), [false, true]);
++        assert_eq!(h.apic(1).pending(), None);
++    }
++
++    #[test]
++    fn owned_dispatch_stops_at_first_error_after_publishing_time() {
++        let mut h = Harness::new(HZ, HZ);
++        h.arm(0, 5);
++        h.arm(1, 5);
++        h.apic(0).0.lock().unwrap().route.low = crate::apic_pair::LEVEL | u32::from(VECTOR);
++        let domain = h.owner.enable_parallel_time();
++        assert!(matches!(
++            h.owner.account_retired(5),
++            Err(ClockOwnerError::Dispatch { cpu: 0, .. })
++        ));
++        assert_eq!(domain.now_ns(), 5);
++        assert_eq!(h.apic(1).pending(), None);
++        assert_eq!(h.apic(1).diagnostic_timer_state().queued, Some(true));
++        h.apic(0).0.lock().unwrap().route.low = 1 << 16;
++        assert_eq!(h.owner.account_retired(0).unwrap(), [true, true]);
++        assert_eq!(h.apic(1).pending(), Some(VECTOR));
++    }
++
++    #[test]
++    fn owned_dispatch_overflow_preserves_time_and_timer() {
++        let mut h = Harness::new(2 * HZ, HZ);
++        h.arm(0, 5);
++        let domain = h.owner.enable_parallel_time();
++        assert!(h.owner.account_retired(u64::MAX).is_err());
++        assert_eq!(domain.now_ns(), 0);
++        assert_eq!(h.now(), 0);
++        assert_eq!(h.apic(0).next_timer_deadline(), Some(5));
++    }
++
+     #[test]
+     fn parallel_floor_can_exceed_mirror_and_ticks_accumulate() {
+         let domain = ParallelTimeDomain::new(10, 1_000_000_000);
+diff --git a/crates/od-machine/src/local_apic.rs b/crates/od-machine/src/local_apic.rs
+index a209dcf..421dbb7 100644
+--- a/crates/od-machine/src/local_apic.rs
++++ b/crates/od-machine/src/local_apic.rs
+@@ -1657,6 +1657,210 @@ mod tests {
+         }
+     }
+
++    #[test]
++    fn grouped_timer_check_handles_subsets_order_mask_and_rearm() {
++        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
++        let mut device = LocalApic::with_shared_timers(clock.clone(), 1_000_000_000, 3).unwrap();
++        let cpus: Vec<_> = (0..3).map(|cpu| device.handle_for(cpu).unwrap()).collect();
++        let mmio = |offset| DeviceAccess {
++            space: IoSpace::Mmio,
++            offset,
++            width: AccessWidth::Dword,
++        };
++        for cpu in 0..2 {
++            device.write_from_cpu(cpu, mmio(0xf0), 0x1ff).unwrap();
++            device
++                .write_from_cpu(
++                    cpu,
++                    mmio(0x320),
++                    if cpu == 1 {
++                        u64::from(MASK | 0x41)
++                    } else {
++                        0x40
++                    },
++                )
++                .unwrap();
++            device.write_from_cpu(cpu, mmio(0x3e0), 0xb).unwrap();
++            device
++                .write_from_cpu(cpu, mmio(0x380), if cpu == 1 { 6 } else { 10 })
++                .unwrap();
++        }
++        // Include a real absent timer in the same PairState.
++        cpus[0].0.lock().unwrap().cpus[2].timer = None;
++        let mut advancer = clock.claim_advancer().unwrap();
++        let stamp = advancer.advance_for_dispatch(5).unwrap();
++        assert!(LocalApicHandle::timers_clear_after_advance(&cpus, &stamp));
++        assert!(LocalApicHandle::timers_clear_after_advance(
++            &[cpus[2].clone(), cpus[0].clone()],
++            &stamp
++        ));
++        assert!(LocalApicHandle::timers_clear_after_advance(
++            &[cpus[1].clone(), cpus[1].clone()],
++            &stamp
++        ));
++        assert!(!LocalApicHandle::timers_clear_after_advance(&[], &stamp));
++        assert!(!LocalApicHandle::timers_clear_after_advance(
++            &cpus[..1],
++            &stamp
++        ));
++        let without = LocalApic::with_cpus(2).unwrap();
++        assert!(LocalApicHandle::timers_clear_after_advance(
++            &[without.handle_for(1).unwrap(), without.handle()],
++            &stamp
++        ));
++        let other = LocalApic::with_shared_timers(clock.clone(), 1_000_000_000, 2).unwrap();
++        assert!(!LocalApicHandle::timers_clear_after_advance(
++            &[cpus[0].clone(), other.handle()],
++            &stamp
++        ));
++        let foreign = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
++        cpus[0].0.lock().unwrap().cpus[1]
++            .timer
++            .as_mut()
++            .unwrap()
++            .clock = foreign;
++        assert!(!LocalApicHandle::timers_clear_after_advance(&cpus, &stamp));
++        cpus[0].0.lock().unwrap().cpus[1]
++            .timer
++            .as_mut()
++            .unwrap()
++            .clock = clock.clone();
++        drop(stamp);
++
++        let stamp = advancer.advance_for_dispatch(1).unwrap();
++        // A masked due event must force the ordinary dispatch and be consumed.
++        assert!(LocalApicHandle::timers_clear_after_advance(
++            &[cpus[2].clone(), cpus[0].clone()],
++            &stamp
++        ));
++        assert!(!LocalApicHandle::timers_clear_after_advance(&cpus, &stamp));
++        assert_eq!(cpus[1].dispatch_timer_after_advance(&stamp), Ok(true));
++        assert_eq!(cpus[1].pending(), None);
++        assert!(LocalApicHandle::timers_clear_after_advance(&cpus, &stamp));
++        let rearm_apic = cpus[0].clone();
++        let mut rearm_device = device.clone();
++        let worker = std::thread::spawn(move || {
++            rearm_apic.reset().unwrap();
++            rearm_device.write_from_cpu(0, mmio(0xf0), 0x1ff).unwrap();
++            rearm_device.write_from_cpu(0, mmio(0x320), 0x40).unwrap();
++            rearm_device.write_from_cpu(0, mmio(0x3e0), 0xb).unwrap();
++            rearm_device.write_from_cpu(0, mmio(0x380), 2).unwrap();
++        });
++        worker.join().unwrap();
++        assert!(LocalApicHandle::timers_clear_after_advance(&cpus, &stamp));
++        drop(stamp);
++        let stamp = advancer.advance_for_dispatch(2).unwrap();
++        assert!(!LocalApicHandle::timers_clear_after_advance(&cpus, &stamp));
++        assert_eq!(cpus[0].dispatch_timer_after_advance(&stamp), Ok(true));
++        assert_eq!(cpus[0].pending(), Some(0x40));
++    }
++
++    #[test]
++    fn grouped_future_timers_do_not_relock_their_clock() {
++        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
++        let mut device = LocalApic::with_shared_timers(clock.clone(), 1_000_000_000, 2).unwrap();
++        let mmio = |offset| DeviceAccess {
++            space: IoSpace::Mmio,
++            offset,
++            width: AccessWidth::Dword,
++        };
++        for cpu in 0..2 {
++            device.write_from_cpu(cpu, mmio(0xf0), 0x1ff).unwrap();
++            device.write_from_cpu(cpu, mmio(0x320), 0x40).unwrap();
++            device.write_from_cpu(cpu, mmio(0x3e0), 0xb).unwrap();
++            device.write_from_cpu(cpu, mmio(0x380), 100).unwrap();
++        }
++        let cpus = [device.handle_for(0).unwrap(), device.handle_for(1).unwrap()];
++        let mut advancer = clock.claim_advancer().unwrap();
++        let stamp = advancer.advance_for_dispatch(10).unwrap();
++        let (tx, rx) = std::sync::mpsc::channel();
++        let (result, joined) = std::thread::scope(|scope| {
++            let mut worker = None;
++            let result = clock.test_while_locked(|| {
++                worker = Some(scope.spawn(|| {
++                    let _ = tx.send(LocalApicHandle::timers_clear_after_advance(&cpus, &stamp));
++                }));
++                rx.recv_timeout(std::time::Duration::from_secs(5))
++            });
++            (result, worker.unwrap().join())
++        });
++        assert_eq!(result.expect("group waited for clock"), true);
++        joined.unwrap();
++    }
++
++    #[test]
++    fn owned_future_timer_does_not_relock_its_clock() {
++        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
++        let device = LocalApic::with_shared_timer(clock.clone(), 1_000_000_000).unwrap();
++        let (mut bus, apic) = setup_device(device);
++        write(&mut bus, 0xf0, 0x1ff).unwrap();
++        write(&mut bus, 0x320, 0x40).unwrap();
++        write(&mut bus, 0x3e0, 0xb).unwrap();
++        write(&mut bus, 0x380, 100).unwrap();
++        let mut advancer = clock.claim_advancer().unwrap();
++        let advanced = advancer.advance_for_dispatch(10).unwrap();
++        let (tx, rx) = std::sync::mpsc::channel();
++        let (result, joined) = std::thread::scope(|scope| {
++            let mut worker = None;
++            let result = clock.test_while_locked(|| {
++                worker = Some(scope.spawn(|| {
++                    let _ = tx.send(apic.dispatch_timer_after_advance(&advanced));
++                }));
++                rx.recv_timeout(std::time::Duration::from_secs(5))
++            });
++            (result, worker.unwrap().join())
++        });
++        assert_eq!(result.expect("fast path waited for clock"), Ok(false));
++        joined.unwrap();
++        assert_eq!(apic.pending(), None);
++    }
++
++    #[test]
++    fn foreign_clock_uses_its_own_due_time() {
++        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
++        let foreign = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
++        let device = LocalApic::with_shared_timer(foreign.clone(), 1_000_000_000).unwrap();
++        let (mut bus, apic) = setup_device(device);
++        write(&mut bus, 0xf0, 0x1ff).unwrap();
++        write(&mut bus, 0x320, 0x40).unwrap();
++        write(&mut bus, 0x3e0, 0xb).unwrap();
++        write(&mut bus, 0x380, 3).unwrap();
++        foreign.advance_standalone(3).unwrap();
++        let mut advancer = clock.claim_advancer().unwrap();
++        let advanced = advancer.advance_for_dispatch(0).unwrap();
++        assert_eq!(apic.dispatch_timer_after_advance(&advanced), Ok(true));
++        assert_eq!(apic.pending(), Some(0x40));
++        assert_eq!(apic.dispatch_timer_after_advance(&advanced), Ok(false));
++    }
++
++    #[test]
++    fn absent_timer_and_reset_rearm_after_advance_are_observed() {
++        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
++        let without = LocalApic::new().handle();
++        let device = LocalApic::with_shared_timer(clock.clone(), 1_000_000_000).unwrap();
++        let (mut bus, apic) = setup_device(device);
++        write(&mut bus, 0xf0, 0x1ff).unwrap();
++        write(&mut bus, 0x320, 0x40).unwrap();
++        write(&mut bus, 0x3e0, 0xb).unwrap();
++        write(&mut bus, 0x380, 2).unwrap();
++        let mut advancer = clock.claim_advancer().unwrap();
++        let advanced = advancer.advance_for_dispatch(2).unwrap();
++        assert_eq!(without.dispatch_timer_after_advance(&advanced), Ok(false));
++        // A reset and rearm after the advance must be seen under the current PairState.
++        let reset_apic = apic.clone();
++        let worker = std::thread::spawn(move || {
++            reset_apic.reset().unwrap();
++            write(&mut bus, 0xf0, 0x1ff).unwrap();
++            write(&mut bus, 0x320, 0x40).unwrap();
++            write(&mut bus, 0x3e0, 0xb).unwrap();
++            write(&mut bus, 0x380, 5).unwrap();
++        });
++        worker.join().unwrap();
++        assert_eq!(apic.dispatch_timer_after_advance(&advanced), Ok(false));
++        assert_eq!(apic.pending(), None);
++        assert_eq!(apic.next_timer_deadline(), Some(7));
++    }
++
+     #[test]
+     fn timer_unmask_while_software_disabled_is_atomic() {
+         let (mut bus, apic) = timer_setup(1_000_000_000);
+diff --git a/crates/od-machine/src/virtual_clock.rs b/crates/od-machine/src/virtual_clock.rs
+index 4a5429e..f0af32e 100644
+--- a/crates/od-machine/src/virtual_clock.rs
++++ b/crates/od-machine/src/virtual_clock.rs
+@@ -108,6 +108,12 @@ impl VirtualClockHandle {
+         Ok(VirtualClock::new(tsc_hz)?.into())
+     }
+
++    #[cfg(test)]
++    pub(crate) fn test_while_locked<R>(&self, f: impl FnOnce() -> R) -> R {
++        let _guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        f()
++    }
++
+     pub fn snapshot(&self) -> VirtualClock {
+         self.0.lock().unwrap_or_else(|e| e.into_inner()).clock
+     }

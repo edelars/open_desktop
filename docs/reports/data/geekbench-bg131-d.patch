@@ -1,0 +1,181 @@
+diff --git a/crates/od-machine/src/clock_owner.rs b/crates/od-machine/src/clock_owner.rs
+index 8f30ab1..f60f78a 100644
+--- a/crates/od-machine/src/clock_owner.rs
++++ b/crates/od-machine/src/clock_owner.rs
+@@ -350,10 +350,21 @@ impl ClockOwner {
+     /// vCPU, whether its dispatch raised a request. If the clock refuses (overflow) nothing
+     /// changes, queues included.
+     pub(crate) fn account_retired(&mut self, retired: u64) -> Result<Vec<bool>, ClockOwnerError> {
++        self.account_retired_inner::<true>(retired)
++    }
++
++    pub(crate) fn account_retired_discard(&mut self, retired: u64) -> Result<(), ClockOwnerError> {
++        self.account_retired_inner::<false>(retired).map(|_| ())
++    }
++
++    fn account_retired_inner<const COLLECT: bool>(
++        &mut self,
++        retired: u64,
++    ) -> Result<Vec<bool>, ClockOwnerError> {
+         let delta = retired
+             .checked_mul(NS_PER_RETIRED)
+             .ok_or(ClockOwnerError::Clock(VirtualClockError::TimeOverflow))?;
+-        self.advance_and_dispatch(delta)
++        self.advance_and_dispatch::<COLLECT>(delta)
+     }
+
+     /// Charge `ns` virtual nanoseconds of device time (the PM timer, PIT and RDTSC ticks of the
+@@ -362,11 +373,18 @@ impl ClockOwner {
+     /// computed the nanoseconds. If the clock refuses (overflow) nothing changes, queues included.
+     /// `ns == 0` moves nothing and dispatches whatever is due at `now` (idempotent).
+     pub(crate) fn account_device_ns(&mut self, ns: u64) -> Result<Vec<bool>, ClockOwnerError> {
+-        self.advance_and_dispatch(ns)
++        self.advance_and_dispatch::<true>(ns)
++    }
++
++    pub(crate) fn account_device_ns_discard(&mut self, ns: u64) -> Result<(), ClockOwnerError> {
++        self.advance_and_dispatch::<false>(ns).map(|_| ())
+     }
+
+     /// Advance once, then dispatch one timer per vCPU in index order.
+-    fn advance_and_dispatch(&mut self, ns: u64) -> Result<Vec<bool>, ClockOwnerError> {
++    fn advance_and_dispatch<const COLLECT: bool>(
++        &mut self,
++        ns: u64,
++    ) -> Result<Vec<bool>, ClockOwnerError> {
+         let clock = self
+             .advancer
+             .advance_for_dispatch(ns)
+@@ -374,7 +392,18 @@ impl ClockOwner {
+         if let Some(domain) = &self.parallel_time {
+             domain.publish_now(clock.now_ns());
+         }
+-        let mut fired = Vec::with_capacity(self.apics.len());
++        if LocalApicHandle::timers_clear_after_advance(&self.apics, &clock) {
++            return Ok(if COLLECT {
++                vec![false; self.apics.len()]
++            } else {
++                Vec::new()
++            });
++        }
++        let mut fired = if COLLECT {
++            Vec::with_capacity(self.apics.len())
++        } else {
++            Vec::new()
++        };
+         for (cpu, apic) in self.apics.iter().enumerate() {
+             let raised = apic
+                 .dispatch_timer_after_advance(&clock)
+@@ -390,7 +419,9 @@ impl ClockOwner {
+                     );
+                 }
+             }
+-            fired.push(raised);
++            if COLLECT {
++                fired.push(raised);
++            }
+         }
+         Ok(fired)
+     }
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index c5ee282..bed9918 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -1857,15 +1857,19 @@ impl Worker<'_, '_, '_, '_> {
+         let charge = (|| {
+             let mut owner = lock(&sh.owner);
+             if executed.retired != 0 {
+-                owner.account_retired(executed.retired).map_err(|_| {
+-                    FirmwareBoardError::Config("parallel: the clock refused the retired charge")
+-                })?;
++                owner
++                    .account_retired_discard(executed.retired)
++                    .map_err(|_| {
++                        FirmwareBoardError::Config("parallel: the clock refused the retired charge")
++                    })?;
+                 sh.accounted_retired.fetch_add(executed.retired, SEQ);
+             }
+             if executed.device_ns != 0 {
+-                owner.account_device_ns(executed.device_ns).map_err(|_| {
+-                    FirmwareBoardError::Config("parallel: the clock refused the device charge")
+-                })?;
++                owner
++                    .account_device_ns_discard(executed.device_ns)
++                    .map_err(|_| {
++                        FirmwareBoardError::Config("parallel: the clock refused the device charge")
++                    })?;
+             }
+             if let Some(requested) = vcpu.pending_tsc_write {
+                 let clock = self.env.rdtsc_clock.ok_or(FirmwareBoardError::Config(
+diff --git a/crates/od-machine/src/local_apic.rs b/crates/od-machine/src/local_apic.rs
+index 4c043c7..a209dcf 100644
+--- a/crates/od-machine/src/local_apic.rs
++++ b/crates/od-machine/src/local_apic.rs
+@@ -237,6 +237,24 @@ impl Default for LocalApic {
+     }
+ }
+
++fn timer_clear_after_advance(
++    timer: Option<&Timer>,
++    clock: &crate::virtual_clock::AdvancedClock<'_>,
++) -> bool {
++    match timer {
++        None => true,
++        Some(timer) => {
++            clock.is_clock(&timer.clock)
++                && matches!(
++                    timer
++                        .queue
++                        .peek_due(timer.queue.generation(), clock.now_ns()),
++                    Ok(None)
++                )
++        }
++    }
++}
++
+ fn dispatch_timer_locked(
+     pair: &mut crate::apic_pair::PairState,
+     cpu: usize,
+@@ -508,22 +526,31 @@ impl LocalApicHandle {
+         clock: &crate::virtual_clock::AdvancedClock<'_>,
+     ) -> Result<bool, DeviceError> {
+         let mut pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
+-        let Some(timer) = pair.cpus[self.1].timer.as_ref() else {
+-            return Ok(false);
+-        };
+-        if clock.is_clock(&timer.clock)
+-            && matches!(
+-                timer
+-                    .queue
+-                    .peek_due(timer.queue.generation(), clock.now_ns()),
+-                Ok(None)
+-            )
+-        {
++        if timer_clear_after_advance(pair.cpus[self.1].timer.as_ref(), clock) {
+             return Ok(false);
+         }
+         dispatch_timer_locked(&mut pair, self.1)
+     }
+
++    /// Check one shared pair without delivering anything; uncertainty falls back per vCPU.
++    pub(crate) fn timers_clear_after_advance(
++        apics: &[Self],
++        clock: &crate::virtual_clock::AdvancedClock<'_>,
++    ) -> bool {
++        let Some(first) = apics.first().filter(|_| apics.len() > 1) else {
++            return false;
++        };
++        if apics.iter().any(|apic| !Arc::ptr_eq(&first.0, &apic.0)) {
++            return false;
++        }
++        let pair = first.0.lock().unwrap_or_else(|e| e.into_inner());
++        apics.iter().all(|apic| {
++            pair.cpus
++                .get(apic.1)
++                .is_some_and(|cpu| timer_clear_after_advance(cpu.timer.as_ref(), clock))
++        })
++    }
++
+     /// S7-32: the TPR (offset 0x80), read without any other effect.
+     pub(crate) fn tpr(&self) -> u8 {
+         self.with_state(|state| state.tpr)
