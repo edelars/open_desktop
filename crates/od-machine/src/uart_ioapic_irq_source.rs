@@ -36,6 +36,7 @@
 use crate::irq_source::BoardIrqSource;
 use crate::pit_ioapic_irq_source::PitIoapicIrqSource;
 use crate::{IoApicHandle, Uart16550Handle};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 struct Inner {
@@ -45,6 +46,7 @@ struct Inner {
     /// The sample state. Its lock is taken before the UART and APIC locks (MACHINE_CONTRACT.md,
     /// S6-33 lock order) and is held across the sample.
     line: Mutex<Line>,
+    accepted_generation: AtomicU64,
     /// The COM2 agent channel UART on INTIN3 (S11-21), with its own sample state.
     com2: Option<Com2>,
 }
@@ -120,6 +122,7 @@ impl UartIoapicIrqSource {
             uart,
             io_apic,
             line: Mutex::new(Line::default()),
+            accepted_generation: AtomicU64::new(u64::MAX),
             com2,
         }))
     }
@@ -158,9 +161,18 @@ impl UartIoapicIrqSource {
     /// INTIN4, the COM2 agent channel (when present) to INTIN3.
     pub(crate) fn sample(&self) {
         let inner = &*self.0;
-        Self::sample_line(&mut self.line(), inner.uart.interrupt_line(), |level| {
-            inner.io_apic.set_intin4(level)
-        });
+        let accepted = inner.accepted_generation.load(Ordering::Acquire);
+        let current = inner.uart.irq_generation();
+        if accepted == u64::MAX || accepted != current {
+            let mut state = self.line();
+            let (level, generation) = inner.uart.irq_snapshot();
+            Self::sample_line(&mut state, level, |level| inner.io_apic.set_intin4(level));
+            if state.level == level {
+                inner
+                    .accepted_generation
+                    .store(generation, Ordering::Release);
+            }
+        }
         if let Some(com2) = &inner.com2 {
             let mut state = com2.line.lock().unwrap_or_else(|e| e.into_inner());
             Self::sample_line(&mut state, com2.uart.interrupt_line(), |level| {
@@ -228,5 +240,164 @@ impl BoardIrqSource for UartIoapicIrqSource {
     fn wake_ns(&self) -> Option<u64> {
         self.sample();
         self.0.pit_ioapic.wake_ns()
+    }
+}
+
+#[cfg(test)]
+mod irq_generation_tests {
+    use super::*;
+    use crate::{
+        AccessWidth, BusDevice, DeviceAccess, IoApic, IoSpace, LocalApic, Pit8254Devices,
+        Uart16550PollingTx, UartPortSpec, VirtualClockHandle,
+    };
+
+    fn write(uart: &mut Uart16550PollingTx, offset: u64, value: u64) {
+        uart.write(
+            DeviceAccess {
+                space: IoSpace::Pio,
+                offset,
+                width: AccessWidth::Byte,
+            },
+            value,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn independent_sources_clones_stale_generation_and_com2() {
+        let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
+        let pit = Pit8254Devices::new(clock.clone());
+        let lapic = LocalApic::with_cpus(2).unwrap().handle();
+        let io = IoApic::new(lapic.clone());
+        let pit_source = PitIoapicIrqSource::new(pit.handle.clone(), io.handle(), lapic, clock);
+        let (mut uart, handle) = Uart16550PollingTx::new_with_handle();
+        let (mut com2, com2_handle) = Uart16550PollingTx::new_with_handle_at(UartPortSpec::COM2);
+        let first = UartIoapicIrqSource::new_with_com2(
+            pit_source.clone(),
+            handle.clone(),
+            com2_handle.clone(),
+            io.handle(),
+        );
+        let second = UartIoapicIrqSource::new(pit_source, handle.clone(), io.handle());
+        let clone = first.clone();
+        first.sample();
+        assert_eq!(clone.0.accepted_generation.load(Ordering::Acquire), 0);
+        assert_eq!(
+            second.0.accepted_generation.load(Ordering::Acquire),
+            u64::MAX
+        );
+        second.sample();
+        // Hold the source line while the UART changes after a coherent snapshot.
+        let mut line = first.line();
+        let (old_level, stale) = handle.irq_snapshot();
+        write(&mut uart, 4, 8);
+        write(&mut uart, 1, 1);
+        handle.inject_received_byte(1).unwrap();
+        UartIoapicIrqSource::sample_line(&mut line, old_level, |level| {
+            io.handle().set_intin4(level)
+        });
+        first.0.accepted_generation.store(stale, Ordering::Release);
+        drop(line);
+        assert_ne!(stale, handle.irq_generation());
+        first.sample();
+        assert!(first.line().level);
+        assert_eq!(
+            first.0.accepted_generation.load(Ordering::Acquire),
+            handle.irq_generation()
+        );
+        write(&mut com2, 4, 8);
+        write(&mut com2, 1, 1);
+        com2_handle.inject_received_byte(2).unwrap();
+        let before = first.0.com2.as_ref().unwrap().line.lock().unwrap().refused;
+        first.sample();
+        let state = first.0.com2.as_ref().unwrap().line.lock().unwrap();
+        assert!(state.level || state.refused > before);
+        drop(state);
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let threads: Vec<_> = [first.clone(), clone]
+            .into_iter()
+            .map(|source| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    source.sample();
+                })
+            })
+            .collect();
+        barrier.wait();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(second.0.accepted_generation.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn source_retries_refused_rise_at_same_generation() {
+        let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
+        let pit = Pit8254Devices::new(clock.clone());
+        let mut lapic_device = LocalApic::with_cpus(1).unwrap();
+        let lapic = lapic_device.handle();
+        let mut io = IoApic::new(lapic.clone());
+        let mmio = |offset| DeviceAccess {
+            space: IoSpace::Mmio,
+            offset,
+            width: AccessWidth::Dword,
+        };
+        lapic_device.write(mmio(0xf0), 0x1ff).unwrap();
+        io.write(mmio(0), 0x18).unwrap();
+        io.write(mmio(0x10), 0x51).unwrap();
+        let pit_source =
+            PitIoapicIrqSource::new(pit.handle.clone(), io.handle(), lapic.clone(), clock);
+        let (mut uart, handle) = Uart16550PollingTx::new_with_handle();
+        let source = UartIoapicIrqSource::new(pit_source, handle.clone(), io.handle());
+        source.sample();
+        assert_eq!(source.0.accepted_generation.load(Ordering::Acquire), 0);
+        lapic.set_global_enabled(false).unwrap();
+        write(&mut uart, 4, 8);
+        write(&mut uart, 1, 1);
+        handle.inject_received_byte(1).unwrap();
+        let generation = handle.irq_generation();
+        assert_ne!(generation, 0);
+        source.sample();
+        assert_eq!(source.uart_refused(), 1);
+        assert!(!source.line().level);
+        assert_ne!(
+            source.0.accepted_generation.load(Ordering::Acquire),
+            generation
+        );
+        source.sample();
+        assert_eq!(source.uart_refused(), 1);
+        assert_ne!(
+            source.0.accepted_generation.load(Ordering::Acquire),
+            generation
+        );
+        lapic.set_global_enabled(true).unwrap();
+        lapic_device.write(mmio(0xf0), 0x1ff).unwrap();
+        source.sample();
+        assert_eq!(handle.irq_generation(), generation);
+        assert!(source.line().level);
+        assert_eq!(source.uart_edges(), 1);
+        assert_eq!(source.uart_refused(), 1);
+        assert_eq!(
+            source.0.accepted_generation.load(Ordering::Acquire),
+            generation
+        );
+        assert_eq!(lapic.eligible(), Some(0x51));
+        source.sample();
+        assert_eq!(source.uart_edges(), 1);
+        assert_eq!(source.uart_refused(), 1);
+    }
+
+    #[test]
+    fn rejected_level_retries_without_recounting() {
+        let mut state = Line::default();
+        UartIoapicIrqSource::sample_line(&mut state, true, |_| Err(crate::DeviceError::Busy));
+        UartIoapicIrqSource::sample_line(&mut state, true, |_| Err(crate::DeviceError::Busy));
+        assert_eq!(state.refused, 1);
+        assert!(!state.level);
+        UartIoapicIrqSource::sample_line(&mut state, true, |_| Ok(()));
+        assert!(state.level);
+        assert_eq!(state.edges, 1);
+        assert_eq!(state.refused, 1);
     }
 }

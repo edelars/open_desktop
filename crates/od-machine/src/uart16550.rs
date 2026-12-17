@@ -79,7 +79,7 @@
 
 use crate::HostWake;
 use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const UART_REGISTER_COUNT: u64 = 8;
@@ -207,6 +207,7 @@ struct UartState {
 struct UartShared {
     state: Mutex<UartState>,
     holding_occupied: AtomicBool,
+    irq_generation: AtomicU64,
 }
 
 impl UartShared {
@@ -214,16 +215,30 @@ impl UartShared {
         Self {
             state: Mutex::new(UartState::new()),
             holding_occupied: AtomicBool::new(false),
+            irq_generation: AtomicU64::new(0),
         }
     }
 
     fn with_state<R>(&self, operation: impl FnOnce(&mut UartState) -> R) -> R {
+        self.with_state_notify(|state| (operation(state), false))
+    }
+
+    fn with_state_notify<R>(&self, operation: impl FnOnce(&mut UartState) -> (R, bool)) -> R {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = state.holding.is_some();
-        let result = operation(&mut state);
+        let irq_before = state.interrupt_line();
+        let (result, wake) = operation(&mut state);
+        if irq_before != state.interrupt_line() {
+            let generation = self.irq_generation.load(Ordering::Relaxed);
+            self.irq_generation
+                .store(generation.saturating_add(1), Ordering::Release);
+        }
+        if wake {
+            state.notify_host();
+        }
         let after = state.holding.is_some();
         if before != after {
             self.holding_occupied.store(after, Ordering::Release);
@@ -300,15 +315,21 @@ impl Uart16550PollingTx {
     /// Supplies one byte to the receive register. A full register is preserved
     /// and reports `Busy` until the guest reads the current byte.
     pub fn inject_received_byte(&mut self, value: u8) -> Result<(), DeviceError> {
-        self.state
-            .with_state(|state| state.inject_received_byte(value))
+        self.state.with_state_notify(|state| {
+            let result = state.inject_received_byte(value);
+            let wake = result.is_ok();
+            (result, wake)
+        })
     }
 
     /// Delivers one byte from the line with overrun and receive-error semantics;
     /// see [`Uart16550Handle::deliver_received_byte`].
     pub fn deliver_received_byte(&mut self, value: u8, errors: u8) -> Result<bool, DeviceError> {
-        self.state
-            .with_state(|state| state.deliver_received_byte(value, errors))
+        self.state.with_state_notify(|state| {
+            let result = state.deliver_received_byte(value, errors);
+            let wake = result.is_ok();
+            (result, wake)
+        })
     }
 }
 
@@ -360,6 +381,18 @@ impl Uart16550Handle {
         self.state.with_state(|state| state.interrupt_line())
     }
 
+    pub(crate) fn irq_generation(&self) -> u64 {
+        self.state.irq_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn irq_snapshot(&self) -> (bool, u64) {
+        let state = self.state.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            state.interrupt_line(),
+            self.state.irq_generation.load(Ordering::Relaxed),
+        )
+    }
+
     /// LSR error bits (OE, PE, FE, BI) pending until an LSR read, without clearing them.
     pub fn line_errors(&self) -> u8 {
         self.state.with_state(|state| state.line_errors)
@@ -390,8 +423,11 @@ impl Uart16550Handle {
 
     /// Supplies one byte to the receive register shared with the bus device.
     pub fn inject_received_byte(&self, value: u8) -> Result<(), DeviceError> {
-        self.state
-            .with_state(|state| state.inject_received_byte(value))
+        self.state.with_state_notify(|state| {
+            let result = state.inject_received_byte(value);
+            let wake = result.is_ok();
+            (result, wake)
+        })
     }
 
     /// Delivers one byte from the line (S4-24f). Unlike
@@ -404,8 +440,11 @@ impl Uart16550Handle {
     /// Limitation (not fixed): a real 16550 puts RBR = 0x00 on BREAK, while the
     /// model stores the supplied `value` as given.
     pub fn deliver_received_byte(&self, value: u8, errors: u8) -> Result<bool, DeviceError> {
-        self.state
-            .with_state(|state| state.deliver_received_byte(value, errors))
+        self.state.with_state_notify(|state| {
+            let result = state.deliver_received_byte(value, errors);
+            let wake = result.is_ok();
+            (result, wake)
+        })
     }
 }
 
@@ -479,7 +518,6 @@ impl UartState {
             return Err(DeviceError::Busy);
         }
         self.received = Some(value);
-        self.notify_host();
         Ok(())
     }
 
@@ -493,7 +531,6 @@ impl UartState {
         if overrun {
             self.line_errors |= LSR_OE;
         }
-        self.notify_host();
         Ok(overrun)
     }
 
@@ -645,6 +682,53 @@ impl BusDevice for Uart16550PollingTx {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn irq_generation_tracks_levels_and_saturates() {
+        let (mut dev, handle) = Uart16550PollingTx::new_with_handle();
+        assert_eq!(handle.irq_snapshot(), (false, 0));
+        write(&mut dev, 4, 8);
+        write(&mut dev, 1, 1);
+        assert_eq!(handle.irq_generation(), 0);
+        let wake = Arc::new(HostWake::new());
+        handle.set_host_wake(wake.clone());
+        let epoch = wake.epoch();
+        handle.inject_received_byte(42).unwrap();
+        assert!(wake.epoch() > epoch);
+        assert_eq!(handle.irq_snapshot(), (true, 1));
+        let epoch = wake.epoch();
+        assert!(handle.inject_received_byte(43).is_err());
+        assert!(handle.deliver_received_byte(43, 0x80).is_err());
+        assert_eq!(wake.epoch(), epoch);
+        assert_eq!(handle.irq_generation(), 1);
+        assert!(handle.deliver_received_byte(44, 0).unwrap());
+        assert!(wake.epoch() > epoch);
+        assert_eq!(handle.irq_generation(), 1);
+        dev.read(access(0)).unwrap();
+        assert_eq!(handle.irq_snapshot(), (false, 2));
+        write(&mut dev, 1, 2);
+        assert_eq!(handle.irq_snapshot(), (true, 3));
+        dev.read(access(2)).unwrap();
+        assert_eq!(handle.irq_snapshot(), (false, 4));
+        setup_8n1_divisor(&mut dev);
+        write(&mut dev, 0, 55);
+        assert_eq!(handle.irq_generation(), 4);
+        assert!(handle.transfer_holding_to_shift());
+        assert_eq!(handle.irq_snapshot(), (true, 5));
+        assert_eq!(handle.complete_transmission(), Some(55));
+        assert_eq!(handle.irq_generation(), 5);
+        handle.reset();
+        assert_eq!(handle.irq_snapshot(), (false, 6));
+        handle
+            .state
+            .irq_generation
+            .store(u64::MAX - 1, Ordering::Release);
+        write(&mut dev, 4, 8);
+        write(&mut dev, 1, 2);
+        assert_eq!(handle.irq_generation(), u64::MAX);
+        handle.reset();
+        assert_eq!(handle.irq_generation(), u64::MAX);
+    }
 
     fn access(offset: u64) -> DeviceAccess {
         DeviceAccess {

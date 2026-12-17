@@ -236,6 +236,7 @@ fn quantum(board: &mut LoadedFirmwareBoard, cpu: usize, budget: u64) -> u64 {
         rdtsc_clock: parts.rdtsc_clock,
         parallel_time: None,
         com1: &com1,
+        uart_pump_active: std::sync::atomic::AtomicBool::new(false),
     };
     let lapic = parts.lapic.for_cpu(cpu).unwrap();
     let mut faults = 0;

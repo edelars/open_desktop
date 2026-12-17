@@ -418,6 +418,7 @@ pub(crate) fn run_windows_interleaved_with_hook_and_msr_unknown_as_stop(
                 rdtsc_clock: parts.rdtsc_clock,
                 parallel_time: None,
                 com1: &com1,
+                uart_pump_active: std::sync::atomic::AtomicBool::new(false),
             };
             let lapic = parts.lapic.for_cpu(cpu).ok_or_else(|| {
                 RunFailure::after(
@@ -1078,6 +1079,7 @@ mod tests {
                 domain
             }),
             com1: &com1,
+            uart_pump_active: std::sync::atomic::AtomicBool::new(false),
         };
         let apic = lapic.for_cpu(1).unwrap();
         // Parallel thread parts require TSO engines for every vCPU, even when this
@@ -2295,6 +2297,7 @@ mod tests {
                 rdtsc_clock: parts.rdtsc_clock,
                 parallel_time: None,
                 com1: &com1,
+                uart_pump_active: std::sync::atomic::AtomicBool::new(false),
             };
             let lapic = parts.lapic.for_cpu(1).unwrap();
             let mut consecutive_faults = 0;

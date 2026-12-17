@@ -1685,6 +1685,8 @@ impl Com1Log {
 /// IRQ sampling and context capture stay with the surrounding run loop.
 pub(crate) fn pump_uart_bytes(uart: &Uart16550Handle, mut completed: impl FnMut(u8)) {
     while uart.transfer_holding_to_shift() {
+        #[cfg(test)]
+        vcpu_quantum::test_after_uart_transfer();
         if let Some(byte) = uart.complete_transmission() {
             completed(byte);
         }

@@ -657,6 +657,7 @@ pub(crate) struct ThreadQuantumEnv<'a> {
     /// The COM1 log. The lock is taken for the whole pump (it is above the UART lock: the pump
     /// takes the UART's lock under it, nothing takes this one under the UART's).
     pub(crate) com1: &'a Mutex<&'a mut super::Com1Log>,
+    pub(crate) uart_pump_active: std::sync::atomic::AtomicBool,
 }
 
 impl ThreadQuantumEnv<'_> {
@@ -753,24 +754,40 @@ impl ThreadQuantumEnv<'_> {
         pm_ns.saturating_add(pit_ns)
     }
 
-    /// [`LoadedFirmwareBoard::pump_uart_transmit`] of the threads: every byte the guest left in
-    /// the holding register goes to the log, in the order they complete, with the log's lock held
-    /// so that two threads never interleave one byte's two steps.
+    fn sample_uart_irqs(&self) {
+        if let Some(source) = self.uart_irq_source {
+            source.sample();
+        }
+        if let Some(source) = self.uart_ioapic_source {
+            source.sample();
+        }
+    }
+
+    /// Transfer and log bytes in order, preserving the completion boundary for all workers.
     pub(crate) fn pump_uart_transmit(&self) {
+        use std::sync::atomic::Ordering;
+        // A peer publishes active before removing the holding byte. An Acquire observation
+        // of the empty holding register must precede the active check: the byte may still be
+        // in the peer's shift register and must be logged before the writer can return (§11).
+        let empty =
+            || !self.uart.holding_occupied() && !self.uart_pump_active.load(Ordering::Acquire);
+        if empty() {
+            self.sample_uart_irqs();
+            #[cfg(test)]
+            tests::run_uart_hook(tests::PumpHook::AfterFirstSample);
+            if empty() {
+                self.sample_uart_irqs();
+                return;
+            }
+        }
+        #[cfg(test)]
+        tests::run_uart_hook(tests::PumpHook::BeforeLog);
         let mut log = self.com1.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(source) = self.uart_irq_source {
-            source.sample();
-        }
-        if let Some(source) = self.uart_ioapic_source {
-            source.sample();
-        }
+        self.uart_pump_active.store(true, Ordering::Release);
+        self.sample_uart_irqs();
         super::pump_uart_bytes(&self.uart, |byte| log.push(byte));
-        if let Some(source) = self.uart_irq_source {
-            source.sample();
-        }
-        if let Some(source) = self.uart_ioapic_source {
-            source.sample();
-        }
+        self.sample_uart_irqs();
+        self.uart_pump_active.store(false, Ordering::Release);
     }
 }
 
@@ -1394,6 +1411,11 @@ pub(crate) mod fixture {
 }
 
 #[cfg(test)]
+pub(super) fn test_after_uart_transfer() {
+    tests::run_uart_hook(tests::PumpHook::AfterTransfer);
+}
+
+#[cfg(test)]
 mod tests {
     use super::fixture::*;
     use super::*;
@@ -1401,6 +1423,358 @@ mod tests {
     use crate::smp_scheduler::{BoardSmpHost, Finished, QuantumPolicy, SmpScheduler, StopRequest};
     use crate::{LOCAL_APIC_MMIO_BASE, firmware_board::FIRMWARE_EFER};
     use od_isa::{CpuActivity, Register};
+
+    macro_rules! uart_pump_fixture {
+        ($board:ident, $lapic_device:ident, $lapic:ident, $io:ident, $uart_device:ident,
+         $uart:ident, $pic_source:ident, $io_source:ident, $com1:ident, $env:ident) => {
+            let mut $board = board(1);
+            $board.set_execution_mode(crate::ExecutionMode::Parallel);
+            let parts = $board.thread_parts().unwrap();
+            let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
+            let pit = Pit8254Devices::new(clock.clone());
+            #[allow(unused_mut, unused_variables)]
+            let mut $lapic_device = LocalApic::with_cpus(1).unwrap();
+            let $lapic = $lapic_device.handle();
+            let mut $io = IoApic::new($lapic.clone());
+            let (_pic_device, pic) = Pic8259::new_with_handle(Pic8259Role::Master);
+            let (mut $uart_device, $uart) = Uart16550PollingTx::new_with_handle();
+            let $pic_source = UartPicIrqSource::new(
+                PitPicIrqSource::new(pit.handle.clone(), pic.clone(), clock.clone()),
+                $uart.clone(),
+                pic,
+            );
+            let $io_source = UartIoapicIrqSource::new(
+                PitIoapicIrqSource::new(pit.handle.clone(), $io.handle(), $lapic.clone(), clock),
+                $uart.clone(),
+                $io.handle(),
+            );
+            let $com1 = std::sync::Mutex::new(parts.com1);
+            let $env = ThreadQuantumEnv {
+                bus: parts.bus,
+                uart: $uart.clone(),
+                acpi_pm: None,
+                pit: None,
+                pit_ioapic_source: None,
+                stop_on_pit_write: false,
+                nvme: Vec::new(),
+                xhci: None,
+                nvme_scalar: false,
+                uart_irq_source: Some(&$pic_source),
+                uart_ioapic_source: Some(&$io_source),
+                rdtsc_clock: None,
+                parallel_time: None,
+                com1: &$com1,
+                uart_pump_active: std::sync::atomic::AtomicBool::new(false),
+            };
+        };
+    }
+
+    #[test]
+    fn thread_uart_pump_samples_rx_and_drains_tx_after_empty_call() {
+        use crate::pit_ioapic_irq_source::PitIoapicIrqSource;
+        use crate::pit_pic_irq_source::PitPicIrqSource;
+        use crate::{
+            AccessWidth, BusDevice, DeviceAccess, IoApic, IoSpace, LocalApic, Pic8259, Pic8259Role,
+            Pit8254Devices, Uart16550PollingTx, VirtualClockHandle,
+        };
+        uart_pump_fixture!(
+            board,
+            lapic_device,
+            lapic,
+            io,
+            uart_device,
+            uart,
+            pic_source,
+            io_source,
+            com1,
+            env
+        );
+        let access = |offset| DeviceAccess {
+            space: IoSpace::Pio,
+            offset,
+            width: AccessWidth::Byte,
+        };
+        uart_device.write(access(3), 0x83).unwrap();
+        uart_device.write(access(0), 1).unwrap();
+        uart_device.write(access(1), 0).unwrap();
+        uart_device.write(access(3), 3).unwrap();
+        uart_device.write(access(4), 8).unwrap();
+        uart_device.write(access(1), 1).unwrap();
+        uart.inject_received_byte(b'R').unwrap();
+        assert!(!uart.holding_occupied());
+        env.pump_uart_transmit();
+        assert_eq!(pic_source.uart_edges(), 1);
+        assert_eq!(io_source.uart_edges(), 1);
+        assert_eq!(uart.received_byte(), Some(b'R'));
+        assert!(com1.lock().unwrap().bytes.is_empty());
+        for (byte, expected) in [(b'A', &b"A"[..]), (b'B', &b"AB"[..])] {
+            uart_device.write(access(0), u64::from(byte)).unwrap();
+            assert!(uart.holding_occupied());
+            env.pump_uart_transmit();
+            assert!(!uart.holding_occupied());
+            assert_eq!(com1.lock().unwrap().bytes.as_slice(), expected);
+            assert_eq!(uart.received_byte(), Some(b'R'));
+        }
+        env.pump_uart_transmit();
+        assert_eq!(com1.lock().unwrap().bytes.as_slice(), b"AB");
+        assert_eq!(pic_source.uart_edges(), 1);
+        assert_eq!(io_source.uart_edges(), 1);
+        assert_eq!(uart_device.read(access(2)).unwrap() & 0x0f, 4);
+        // A proven empty pump does not need the log mutex.
+        let guard = com1.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let env_ref = &env;
+            let worker = scope.spawn(move || {
+                env_ref.pump_uart_transmit();
+                tx.send(()).unwrap();
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+            drop(guard);
+            let joined = worker.join();
+            result.expect("empty pump took log lock");
+            joined.unwrap();
+        });
+
+        // A guest THR write after the first empty sample requires the slow path.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let env_ref = &env;
+            let worker = scope.spawn(move || {
+                set_uart_hook(PumpHook::AfterFirstSample, move || {
+                    ready_tx.send(()).unwrap();
+                    resume_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("resume after sample");
+                });
+                env_ref.pump_uart_transmit();
+            });
+            let ready = ready_rx.recv_timeout(std::time::Duration::from_secs(5));
+            if ready.is_ok() {
+                uart_device.write(access(0), u64::from(b'C')).unwrap();
+            }
+            let _ = resume_tx.send(());
+            let joined = worker.join();
+            ready.expect("first sample hook");
+            joined.unwrap();
+        });
+        assert_eq!(com1.lock().unwrap().bytes.as_slice(), b"ABC");
+
+        // The writer must wait for a peer that removed its byte but has yet to log it.
+        uart_device.write(access(0), u64::from(b'D')).unwrap();
+        let (transferred_tx, transferred_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let (slow_tx, slow_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let peer_env = &env;
+            let peer = scope.spawn(move || {
+                set_uart_hook(PumpHook::AfterTransfer, move || {
+                    transferred_tx.send(()).unwrap();
+                    finish_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("resume transfer");
+                });
+                peer_env.pump_uart_transmit();
+            });
+            let transferred = transferred_rx.recv_timeout(std::time::Duration::from_secs(5));
+            let mut slow_seen = None;
+            let mut early_done = None;
+            let mut writer = None;
+            if transferred.is_ok() {
+                assert!(!uart.holding_occupied());
+                assert!(
+                    env.uart_pump_active
+                        .load(std::sync::atomic::Ordering::Acquire)
+                );
+                let writer_env = &env;
+                writer = Some(scope.spawn(move || {
+                    set_uart_hook(PumpHook::BeforeLog, move || {
+                        slow_tx.send(()).unwrap();
+                    });
+                    writer_env.pump_uart_transmit();
+                    done_tx.send(()).unwrap();
+                }));
+                slow_seen = Some(slow_rx.recv_timeout(std::time::Duration::from_secs(5)));
+                early_done = Some(done_rx.try_recv());
+            }
+            let _ = finish_tx.send(());
+            let peer_result = peer.join();
+            let writer_result = writer.map(|worker| worker.join());
+            transferred.expect("peer did not transfer byte");
+            peer_result.unwrap();
+            writer_result.unwrap().unwrap();
+            assert!(
+                matches!(
+                    early_done.unwrap(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ),
+                "writer returned before peer logged byte"
+            );
+            slow_seen.unwrap().expect("writer did not reach log lock");
+        });
+        assert_eq!(com1.lock().unwrap().bytes.as_slice(), b"ABCD");
+        assert!(
+            !env.uart_pump_active
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        uart.reset();
+        env.pump_uart_transmit();
+        assert!(!uart.interrupt_line());
+        assert_eq!(uart.received_byte(), None);
+        assert_eq!(com1.lock().unwrap().bytes.as_slice(), b"ABCD");
+        let mmio = |offset| DeviceAccess {
+            space: IoSpace::Mmio,
+            offset,
+            width: AccessWidth::Dword,
+        };
+        io.write(mmio(0), 0x18).unwrap();
+        io.write(mmio(0x10), 0x51).unwrap();
+        lapic.set_global_enabled(false).unwrap();
+        uart_device.write(access(4), 8).unwrap();
+        uart_device.write(access(1), 4).unwrap(); // RLS interrupt
+        assert!(!uart.deliver_received_byte(b'X', 0).unwrap());
+        assert!(uart.deliver_received_byte(b'Y', 0).unwrap()); // overrun
+        assert_eq!(uart.peek_iir() & 0x0f, 6);
+        env.pump_uart_transmit();
+        assert_eq!((pic_source.uart_edges(), io_source.uart_edges()), (2, 1));
+        assert_eq!(io_source.uart_refused(), 1);
+        env.pump_uart_transmit();
+        assert_eq!(io_source.uart_refused(), 1);
+        lapic.set_global_enabled(true).unwrap();
+        env.pump_uart_transmit();
+        assert_eq!((pic_source.uart_edges(), io_source.uart_edges()), (2, 2));
+        assert_eq!(io_source.uart_refused(), 1);
+        assert_eq!(uart.received_byte(), Some(b'Y'));
+        assert_ne!(uart_device.read(access(5)).unwrap() & 2, 0); // LSR OE
+        env.pump_uart_transmit();
+        assert_eq!(uart.peek_iir() & 0x0f, 1);
+        assert_eq!(com1.lock().unwrap().bytes.as_slice(), b"ABCD");
+    }
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    pub(super) enum PumpHook {
+        BeforeLog,
+        AfterFirstSample,
+        AfterTransfer,
+    }
+
+    thread_local! {
+        static UART_HOOK: std::cell::RefCell<Option<(PumpHook, Box<dyn FnOnce()>)>> = std::cell::RefCell::new(None);
+    }
+
+    fn set_uart_hook(position: PumpHook, hook: impl FnOnce() + 'static) {
+        UART_HOOK.with(|slot| *slot.borrow_mut() = Some((position, Box::new(hook))));
+    }
+
+    pub(super) fn run_uart_hook(position: PumpHook) {
+        let hook = UART_HOOK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|(expected, _)| *expected == position)
+            {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
+
+    #[test]
+    fn two_overlapping_pumps_deliver_each_thre_rising_edge() {
+        use crate::pit_ioapic_irq_source::PitIoapicIrqSource;
+        use crate::pit_pic_irq_source::PitPicIrqSource;
+        use crate::{
+            AccessWidth, BusDevice, DeviceAccess, IoApic, IoSpace, LocalApic, Pic8259, Pic8259Role,
+            Pit8254Devices, Uart16550PollingTx, VirtualClockHandle,
+        };
+        use std::time::Duration;
+
+        uart_pump_fixture!(
+            board,
+            lapic_device,
+            lapic,
+            io,
+            uart_device,
+            uart,
+            pic_source,
+            io_source,
+            com1,
+            env
+        );
+        let pio = |offset| DeviceAccess {
+            space: IoSpace::Pio,
+            offset,
+            width: AccessWidth::Byte,
+        };
+        let mmio = |offset| DeviceAccess {
+            space: IoSpace::Mmio,
+            offset,
+            width: AccessWidth::Dword,
+        };
+        lapic_device.write(mmio(0xf0), 0x1ff).unwrap();
+        io.write(mmio(0), 0x18).unwrap();
+        io.write(mmio(0x10), 0x51).unwrap();
+        uart_device.write(pio(3), 0x83).unwrap();
+        uart_device.write(pio(0), 1).unwrap();
+        uart_device.write(pio(1), 0).unwrap();
+        uart_device.write(pio(3), 3).unwrap();
+        uart_device.write(pio(4), 8).unwrap();
+        uart_device.write(pio(1), 2).unwrap();
+        uart_device.write(pio(0), u64::from(b'A')).unwrap();
+        assert!(!uart.interrupt_line());
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let (ready, joined, first, first_pic, first_io, second_pending) =
+            std::thread::scope(|scope| {
+                let env_ref = &env;
+                let worker = scope.spawn(move || {
+                    set_uart_hook(PumpHook::BeforeLog, move || {
+                        let _ = ready_tx.send(());
+                        resume_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("worker resume timeout");
+                    });
+                    env_ref.pump_uart_transmit();
+                });
+                let ready = ready_rx.recv_timeout(Duration::from_secs(5));
+                let mut first = None;
+                let mut first_pic = 0;
+                let mut first_io = 0;
+                if ready.is_ok() {
+                    env.pump_uart_transmit();
+                    first = lapic.acknowledge();
+                    lapic_device.write(mmio(0xb0), 0).unwrap();
+                    first_pic = pic_source.uart_edges();
+                    first_io = io_source.uart_edges();
+                    uart_device.write(pio(0), u64::from(b'B')).unwrap();
+                }
+                let _ = resume_tx.send(());
+                let joined = worker.join();
+                let second_pending = lapic.pending();
+                (ready, joined, first, first_pic, first_io, second_pending)
+            });
+        ready.expect("worker did not reach the pre-lock hook");
+        joined.unwrap();
+        assert_eq!(first, Some(0x51));
+        assert_eq!((first_pic, first_io), (1, 1));
+        assert_eq!(com1.lock().unwrap().bytes.as_slice(), b"AB");
+        assert_eq!(
+            (
+                pic_source.uart_edges(),
+                io_source.uart_edges(),
+                second_pending
+            ),
+            (2, 2, Some(0x51)),
+            "second THRE edge or IOAPIC delivery lost"
+        );
+    }
 
     fn vector_state(board: &LoadedFirmwareBoard, cpu: usize, vector: u8) -> (bool, bool) {
         board.local_apic_of(cpu).unwrap().vector_state(vector)

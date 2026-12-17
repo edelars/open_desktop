@@ -2325,6 +2325,7 @@ fn run_threads_inner<R>(
         rdtsc_clock,
         parallel_time,
         com1: &com1,
+        uart_pump_active: std::sync::atomic::AtomicBool::new(false),
     };
     let startup_stop = env.machine_stop_request();
     if discard_startup_port_ticks && startup_stop.is_none() {
@@ -3059,6 +3060,7 @@ mod tests {
                 rdtsc_clock: parts.rdtsc_clock,
                 parallel_time: None,
                 com1: &com1,
+                uart_pump_active: std::sync::atomic::AtomicBool::new(false),
             };
             assert!(env.service_nvme_until(&mut || true, &mut |_| {}));
             assert!(first.doorbell_pending() && second.doorbell_pending());
