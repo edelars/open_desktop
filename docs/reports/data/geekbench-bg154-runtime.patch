@@ -1,0 +1,64 @@
+diff --git a/crates/od-machine/src/turbo/jit.rs b/crates/od-machine/src/turbo/jit.rs
+index 647515e..16d226e 100644
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -8069,8 +8069,8 @@ impl<'e> Ctx<'e> {
+             self.deferred_fpsr_may_be_live = false;
+         }
+         let at = |xmm: u8| 16 * i32::from(xmm);
+-        // A resident home proves a previous gate on this linear block. These register-only
+-        // forms and MOVD m32 reload x16 when needed and never consume the gate's pointer.
++        // A resident home proves a previous gate on this linear block. These forms reload
++        // x16 when needed and never consume the gate's pointer.
+         let can_reuse_gate = matches!(
+             form,
+             SseForm::Vector {
+@@ -8084,7 +8084,8 @@ impl<'e> Ctx<'e> {
+                 | SseForm::Paddq { .. }
+                 | SseForm::Punpckldq { .. }
+                 | SseForm::Punpcklqdq { .. }
+-        ) || matches!(form, SseForm::FromInteger { src: Operand::Memory(mem), .. } if mem.size == OperandSize::Dword);
++        ) || bounded_packed
++            || matches!(form, SseForm::FromInteger { src: Operand::Memory(mem), .. } if mem.size == OperandSize::Dword);
+         let can_reuse_gate = can_reuse_gate && self.home_valid.iter().any(|&valid| valid);
+         if !can_reuse_gate {
+             self.xmm_gate();
+@@ -11676,20 +11677,22 @@ impl<'e> Ctx<'e> {
+     /// before the instruction with the XMM register and MXCSR untouched; the general step
+     /// then runs it with its exact semantics.
+     fn fp_arith(&mut self, kind: SseFpArithKind, shape: SseFpShape, dst: u8, src: Sse3Source) {
+-        self.xmm_gate();
++        let bounded_packed = matches!(shape, SseFpShape::Packed32)
++            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
++        if !bounded_packed {
++            self.xmm_gate();
++        }
+         let exit = self.exit_before();
+         let scalar_ftz = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64)
+             && matches!(
+                 kind,
+                 SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
+             );
+-        let bounded_packed = matches!(shape, SseFpShape::Packed32)
+-            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
+-        let reuse_env = bounded_packed
+-            && matches!(src, Sse3Source::Register(_))
+-            && self.fp_env_next == Some((self.k, self.rip));
++        let reuse_admission = bounded_packed && self.fp_env_next == Some((self.k, self.rip));
++        // A memory helper can change the host FP environment even after guest admission.
++        let reuse_host = reuse_admission && matches!(src, Sse3Source::Register(_));
+         self.fp_env_next = None;
+-        if !reuse_env {
++        if !reuse_admission {
+             self.fp_mxcsr_gate_impl(exit, scalar_ftz);
+         }
+         let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
+@@ -11701,7 +11704,7 @@ impl<'e> Ctx<'e> {
+         }
+         // Save host FP state for restoration before any exit or commit. The operation normally
+         // starts with cleared FPSR; the packed fast path may reuse IXC if guest PE is already set.
+-        if !reuse_env {
++        if !reuse_host {
+             self.asm.emit(a64::mrs_fpcr(14));
+             self.asm.emit(a64::mrs_fpsr(15));
+         }
