@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Prepare BG104 once; pass the independently verified candidate runner SHA-256."""
+from pathlib import Path
+import hashlib, json, os, re, shutil, subprocess, sys
+
+LAB = Path('/private/tmp/od-iret-1214/bg104-lab')
+OLD = LAB.parent / 'bg52-lab'
+ROOT = Path('/Users/senya/projects/open_desktop')
+BASE = LAB.parent / 'bg63/runner-B'
+CANDIDATE = LAB.parent / 'bg97-build/runner-B'
+BASE_SHA = '35c08413423137aecad2257d0501430fccec10e8f13ae03dcdcac292e5d6a774'
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for b in iter(lambda: f.read(4 * 1024 * 1024), b''): h.update(b)
+    return h.hexdigest()
+
+def clone(src, dst):
+    subprocess.run(['/bin/cp', '-c', str(src), str(dst)], check=True)
+
+def schedule():
+    rows = []
+    for pair, arm in enumerate('ABBABAAB'):
+        for mode in (('S', 'P') if pair in (0, 2, 5, 7) else ('P', 'S')):
+            i = len(rows)
+            rows.append({'index': i, 'pair': pair, 'block': pair // 4 + 1,
+                         'arm': arm, 'mode': mode, 'point': f'{mode}104{i:02d}'})
+    return rows
+
+def verify():
+    if Path.cwd().resolve() != ROOT or (os.getuid(), os.geteuid(), os.getpriority(os.PRIO_PROCESS, 0)) != (501, 501, -5):
+        raise ValueError('project root, UID/EUID 501 and nice -5 required')
+    if any(k.startswith('OD_') for k in os.environ): raise ValueError('ambient OD_ variables forbidden')
+    m = json.loads((LAB / 'input-manifest.json').read_text())
+    if m['schedule'] != schedule() or m['runners']['A'] != BASE_SHA: raise ValueError('manifest mismatch')
+    for line in (LAB / 'setup.sha256').read_text().splitlines():
+        digest, name = line.split('  ', 1)
+        if sha(LAB / name) != digest: raise ValueError('setup mismatch: ' + name)
+    for arm in 'AB':
+        if sha(LAB / 'repeat' / f'runner-{arm}') != m['runners'][arm]: raise ValueError('runner mismatch: ' + arm)
+    for path, digest in m['host'].items():
+        if sha(ROOT / path) != digest: raise ValueError('host mismatch: ' + path)
+    for guest, files in m['guests'].items():
+        for name, digest in files.items():
+            if sha(LAB / guest / name) != digest: raise ValueError(f'guest mismatch: {guest}/{name}')
+        disk = LAB / guest / 'working.raw'
+        if disk.stat().st_size != m['rootfs_size'] or sha(disk) != m['rootfs_sha256']: raise ValueError('rootfs mismatch: ' + guest)
+    for row in m['schedule']:
+        if (LAB / 'repeat' / ('scale-' + row['point'])).exists(): raise ValueError('output exists: ' + row['point'])
+    print('BG104 inputs and empty outputs verified', flush=True)
+
+def main():
+    if sys.argv[1:] == ['--verify']:
+        verify(); return
+    if len(sys.argv) != 2 or not re.fullmatch(r'[0-9a-f]{64}', sys.argv[1]): raise SystemExit('usage: prepare.py CANDIDATE_SHA256 | --verify')
+    if Path.cwd().resolve() != ROOT: raise SystemExit('run from project root')
+    if any((LAB / x).exists() for x in ('repeat', 'series.sh', 'input-manifest.json', 'setup.sha256')): raise SystemExit('output exists')
+    candidate_sha = sys.argv[1]
+    old = json.loads((OLD / 'input-manifest.json').read_text())
+    rootfs = ROOT / 'work/debian-bench/out/rootfs.raw'
+    if sha(BASE) != BASE_SHA or old['runner_sha256'] != '030f566f0a81b2c98d607c28cb9a729ab947aa240db13d7a8eeb34d02cd93eca' or sha(CANDIDATE) != candidate_sha: raise ValueError('runner SHA mismatch')
+    launcher = OLD / 'repeat/scale.py'
+    if sha(launcher) != old['launchers']['repeat']: raise ValueError('BG52 launcher SHA mismatch')
+    if sha(rootfs) != old['rootfs_original_sha256'] or rootfs.stat().st_size != old['rootfs_original_size']: raise ValueError('rootfs mismatch')
+    for path, digest in old['host'].items():
+        if sha(ROOT / path) != digest: raise ValueError('host mismatch: ' + path)
+    for guest in ('longonepage', 'longpages'):
+        for name, digest in old['guests']['repeat/' + guest].items():
+            if sha(OLD / 'repeat' / guest / name) != digest: raise ValueError(f'BG52 guest mismatch: {guest}/{name}')
+    source = launcher.read_text()
+    def replace_one(s, a, b):
+        if s.count(a) != 1: raise ValueError('unexpected launcher template: ' + a[:80])
+        return s.replace(a, b, 1)
+    source = replace_one(source, "sys.path.insert(0, str(L.parent))\nfrom probe import snapshot\n", '')
+    a = "                if item[1] == 'OD-SMP warm-start' or ' phase=D ' in item[1]:\n"
+    start = source.index(a); end = source.index('                print(point, *item, flush=True)', start)
+    source = source[:start] + source[end:]
+    start = source.index("        expected_labels = ['start'] + ")
+    end = source.index('        for name, path in ', start)
+    source = source[:start] + source[end:]
+    source = replace_one(source, "    observations = data['observations'] = []\n", '')
+    marker = "    return {'page_faults_delivered': faults, 'exceptions_delivered': exceptions,\n"
+    cpl = """    if parallel:
+        byid = {v['vcpu']: v for v in vcpus}
+        if len(byid) != cpus or set(byid) != set(range(cpus)):
+            raise ValueError('invalid vCPU ids')
+        for i in range(cpus):
+            n = byid[i]['cpl3_retired']
+            if type(n) is not int or n < 0 or (n >= 83886080 * 8) != (i < workers):
+                raise ValueError('vCPU CPL3 retired mismatch')
+"""
+    source = replace_one(source, marker, cpl + marker)
+    (LAB / 'repeat').mkdir()
+    for arm, runner in [('A', BASE), ('B', CANDIDATE)]:
+        clone(runner, LAB / 'repeat' / f'runner-{arm}')
+        s = replace_one(source, "RUNNER = L / 'runner-BG52'", f"RUNNER = L / 'runner-{arm}'")
+        (LAB / 'repeat' / f'scale-{arm}.py').write_text(s)
+    for guest in ('longonepage', 'longpages'):
+        dst = LAB / 'repeat' / guest; dst.mkdir()
+        for name in old['guests']['repeat/' + guest]: clone(OLD / 'repeat' / guest / name, dst / name)
+        clone(rootfs, dst / 'working.raw')
+        if sha(dst / 'working.raw') != old['rootfs_original_sha256']: raise ValueError('clone mismatch')
+    m = {'runners': {'A': BASE_SHA, 'B': candidate_sha}, 'rootfs_sha256': old['rootfs_original_sha256'],
+         'rootfs_size': old['rootfs_original_size'], 'host': old['host'], 'guests': old['guests'], 'schedule': schedule(),
+         'launchers': {arm: sha(LAB / 'repeat' / f'scale-{arm}.py') for arm in 'AB'},
+         'bg52_manifest_sha256': sha(OLD / 'input-manifest.json')}
+    m['guests'] = {k: v for k, v in m['guests'].items() if k.startswith('repeat/')}
+    (LAB / 'input-manifest.json').write_text(json.dumps(m, indent=2) + '\n')
+    lines = ['#!/bin/sh', 'set -eu', f'python3 {LAB}/prepare.py --verify', 'date -u']
+    for row in m['schedule']: lines.append(f"python3 {LAB}/repeat/scale-{row['arm']}.py {row['point']}")
+    lines.append('date -u')
+    (LAB / 'series.sh').write_text('\n'.join(lines) + '\n')
+    with (LAB / 'setup.sha256').open('x') as f:
+        for name in ('prepare.py', 'analyze.py', 'input-manifest.json', 'series.sh', 'repeat/scale-A.py', 'repeat/scale-B.py'):
+            f.write(f'{sha(LAB / name)}  {name}\n')
+    print('BG104 prepared; run series.sh under UID 501 nice -5', flush=True)
+
+if __name__ == '__main__': main()
