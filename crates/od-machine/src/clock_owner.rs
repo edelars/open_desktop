@@ -375,6 +375,9 @@ impl ClockOwner {
 
     /// One timer dispatch per vCPU of the owner's list, in index order.
     fn dispatch_all(&self) -> Result<Vec<bool>, ClockOwnerError> {
+        if LocalApicHandle::timers_provably_not_due(&self.apics, &self.advancer) {
+            return Ok(vec![false; self.apics.len()]);
+        }
         let mut fired = Vec::with_capacity(self.apics.len());
         for (cpu, apic) in self.apics.iter().enumerate() {
             let raised = if apic.has_timer() {
@@ -977,6 +980,156 @@ mod tests {
         assert_eq!(again.idle_ns, 0);
         assert!(again.fired.is_empty());
         assert_eq!(h.now(), T);
+    }
+
+    #[test]
+    fn batch_no_due_matches_individual_dispatch_and_rejects_due() {
+        let mut batch = Harness::new(HZ, HZ);
+        let mut individual = Harness::new(HZ, HZ);
+        for h in [&mut batch, &mut individual] {
+            h.arm(0, 10);
+            h.arm(1, 30);
+        }
+        let probe = |h: &Harness| {
+            LocalApicHandle::timers_provably_not_due(&h.owner.apics, &h.owner.advancer)
+        };
+        let old = |h: &Harness| {
+            h.owner
+                .apics
+                .iter()
+                .map(|apic| {
+                    if apic.has_timer() {
+                        apic.dispatch_timer().unwrap()
+                    } else {
+                        false
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(probe(&batch));
+        assert_eq!(batch.owner.dispatch_all().unwrap(), old(&individual));
+        for h in [&mut batch, &mut individual] {
+            h.owner.advancer.advance_time_ns(10).unwrap();
+        }
+        assert!(!probe(&batch));
+        assert_eq!(batch.owner.dispatch_all().unwrap(), old(&individual));
+        assert_eq!(batch.apic(0).pending(), individual.apic(0).pending());
+        assert_eq!(
+            batch.apic(1).next_timer_deadline(),
+            individual.apic(1).next_timer_deadline()
+        );
+        for h in [&mut batch, &mut individual] {
+            h.arm(0, 9);
+        }
+        assert!(probe(&batch));
+        assert_eq!(batch.owner.dispatch_all().unwrap(), old(&individual));
+        // A masked timer must still go through the old dispatch when due.
+        for h in [&mut batch, &mut individual] {
+            h.write(0, 0x320, u64::from(VECTOR) | (1 << 16));
+            h.owner.advancer.advance_time_ns(9).unwrap();
+        }
+        assert!(!probe(&batch));
+        assert_eq!(batch.apic(0).diagnostic_timer_state().queued, Some(true));
+        assert_eq!(
+            individual.apic(0).diagnostic_timer_state().queued,
+            Some(true)
+        );
+        assert_eq!(batch.owner.dispatch_all().unwrap(), old(&individual));
+        assert_eq!(batch.apic(0).diagnostic_timer_state().queued, Some(false));
+        assert_eq!(
+            individual.apic(0).diagnostic_timer_state().queued,
+            Some(false)
+        );
+        assert_eq!(
+            batch.apic(0).next_timer_deadline(),
+            individual.apic(0).next_timer_deadline()
+        );
+    }
+
+    #[test]
+    fn batch_probe_checks_handle_sets_and_clock_identity() {
+        let mut h = Harness::new(HZ, HZ);
+        h.arm(0, 10);
+        assert!(LocalApicHandle::timers_provably_not_due(
+            &[],
+            &h.owner.advancer
+        ));
+        assert!(LocalApicHandle::timers_provably_not_due(
+            &[h.apic(1)],
+            &h.owner.advancer
+        ));
+        assert!(LocalApicHandle::timers_provably_not_due(
+            &[h.apic(0), h.apic(0)],
+            &h.owner.advancer
+        ));
+        let other = Harness::new(HZ, HZ);
+        assert!(!LocalApicHandle::timers_provably_not_due(
+            &[h.apic(0), other.apic(0)],
+            &h.owner.advancer
+        ));
+        assert!(!LocalApicHandle::timers_provably_not_due(
+            &[other.apic(0)],
+            &h.owner.advancer
+        ));
+        h.owner.advancer.advance_time_ns(10).unwrap();
+        assert!(!LocalApicHandle::timers_provably_not_due(
+            &[h.apic(0)],
+            &h.owner.advancer
+        ));
+        assert!(LocalApicHandle::timers_provably_not_due(
+            &[h.apic(1)],
+            &h.owner.advancer
+        ));
+        drop(h.owner);
+        assert_eq!(
+            h.clock.advance_standalone(1),
+            Err(VirtualClockError::ClockAlreadyOwned)
+        );
+    }
+
+    #[test]
+    fn batch_probe_followed_by_other_thread_rearm_stays_future() {
+        let mut h = Harness::new(HZ, HZ);
+        h.write(0, 0x320, u64::from(VECTOR));
+        h.write(0, 0x3e0, 0xb);
+        assert!(LocalApicHandle::timers_provably_not_due(
+            &h.owner.apics,
+            &h.owner.advancer
+        ));
+        let mut device = h.device.clone();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                if go_rx.recv().is_err() {
+                    return;
+                }
+                let access = DeviceAccess {
+                    space: IoSpace::Mmio,
+                    offset: 0x380,
+                    width: AccessWidth::Dword,
+                };
+                let _ = done_tx.send(device.write_from_cpu(0, access, 7));
+            });
+            go_tx.send(()).unwrap();
+            done_rx.recv().unwrap().unwrap();
+            let deadline = h.apic(0).next_timer_deadline().unwrap();
+            assert!(deadline > h.now());
+            assert!(LocalApicHandle::timers_provably_not_due(
+                &h.owner.apics,
+                &h.owner.advancer
+            ));
+            assert_eq!(h.owner.dispatch_all().unwrap(), [false, false]);
+            h.owner
+                .advancer
+                .advance_time_ns(deadline - h.now())
+                .unwrap();
+            assert!(!LocalApicHandle::timers_provably_not_due(
+                &h.owner.apics,
+                &h.owner.advancer
+            ));
+            assert_eq!(h.owner.dispatch_all().unwrap(), [true, false]);
+        });
     }
 
     #[test]

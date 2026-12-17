@@ -1,0 +1,65 @@
+--- a/crates/od-machine/src/virtual_clock.rs
++++ b/crates/od-machine/src/virtual_clock.rs
+@@ -121,6 +121,10 @@
+ }
+
+ impl VirtualClockAdvancer {
++    pub(crate) fn owns_clock(&self, clock: &VirtualClockHandle) -> bool {
++        Arc::ptr_eq(&self.0, &clock.0)
++    }
++
+     pub(crate) fn snapshot(&self) -> VirtualClock {
+         self.0.lock().unwrap_or_else(|e| e.into_inner()).clock
+     }
+--- a/crates/od-machine/src/local_apic.rs
++++ b/crates/od-machine/src/local_apic.rs
+@@ -287,6 +287,37 @@
+ }
+
+ impl LocalApicHandle {
++    /// Return true only when all listed timers share this owner's clock and none is due.
++    pub(crate) fn timers_provably_not_due(
++        apics: &[Self],
++        owner: &crate::virtual_clock::VirtualClockAdvancer,
++    ) -> bool {
++        let Some(first) = apics.first() else {
++            return true;
++        };
++        if apics.iter().any(|apic| !Arc::ptr_eq(&first.0, &apic.0)) {
++            return false;
++        }
++        let pair = first.0.lock().unwrap_or_else(|e| e.into_inner());
++        let mut now = None;
++        apics.iter().all(|apic| {
++            let Some(cpu) = pair.cpus.get(apic.1) else {
++                return false;
++            };
++            let Some(timer) = cpu.timer.as_ref() else {
++                return true;
++            };
++            if !owner.owns_clock(&timer.clock) {
++                return false;
++            }
++            let now = *now.get_or_insert_with(|| owner.snapshot().now_ns());
++            matches!(
++                timer.queue.peek_due(timer.queue.generation(), now),
++                Ok(None)
++            )
++        })
++    }
++
+     /// Handle of the LAPIC of vCPU `cpu` of the same board, or `None` when there is no such vCPU.
+     pub fn for_cpu(&self, cpu: usize) -> Option<LocalApicHandle> {
+         let count = self.0.lock().unwrap_or_else(|e| e.into_inner()).cpus.len();
+--- a/crates/od-machine/src/clock_owner.rs
++++ b/crates/od-machine/src/clock_owner.rs
+@@ -375,6 +375,9 @@
+
+     /// One timer dispatch per vCPU of the owner's list, in index order.
+     fn dispatch_all(&self) -> Result<Vec<bool>, ClockOwnerError> {
++        if LocalApicHandle::timers_provably_not_due(&self.apics, &self.advancer) {
++            return Ok(vec![false; self.apics.len()]);
++        }
+         let mut fired = Vec::with_capacity(self.apics.len());
+         for (cpu, apic) in self.apics.iter().enumerate() {
+             let raised = if apic.has_timer() {

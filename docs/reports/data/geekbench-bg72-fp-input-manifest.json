@@ -1,0 +1,165 @@
+{
+  "runners": {
+    "A": "35c08413423137aecad2257d0501430fccec10e8f13ae03dcdcac292e5d6a774",
+    "B": "8fafced2a3aa3c29567f42a4bfa50d9aba0d4af389178ff8f25c58464bdcfca5"
+  },
+  "rootfs_sha256": "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d",
+  "rootfs_size": 8589934592,
+  "host": {
+    "work/debian-bench/firmware.bin": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "work/debian-bench/out/vmlinuz": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed"
+  },
+  "guests": {
+    "repeat/longpages": {
+      "init.c": "9517e41820d7446ac36bbef29d0058f08a55839eb6636eab8c989c4c07cd918d",
+      "init": "4e70f30b843d615e355672306ef92b310e8ae093018d4aedd9ae9e44b1c0fbe6",
+      "initrd.img": "332e4e39d3aa5d8d1724c27645a988f5d0f671f320ff00402c97e79395c40115",
+      "esp.raw": "f2c9a4bb9d734ad5660828ddac72c7f6c04b3a107d1b2be990cce07d64c4cf06",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+    },
+    "repeat/longonepage": {
+      "init.c": "17af364b7a69d7f1f2756ab286b219dc825d87dda3f6c89d3e89dcd75d37b631",
+      "init": "c592154a6f4dd1020fef97ea979a433c7dc2819781fdd80851c846a6d0e614b0",
+      "initrd.img": "8e6e184d1551f15d186f1768dbfb41186825a6e6ab692dbf18220c980421d22c",
+      "esp.raw": "b6b4a4a0c623fe63c1acdd3db4555f11c8fb61d8c568f1a552a755b0b616317b",
+      "seed.nv": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+      "prepare.py": "02452a419835e06d55d624a222314816c3f9edf9049feebb2ab29e2dc62c97e3"
+    }
+  },
+  "schedule": [
+    {
+      "index": 0,
+      "pair": 0,
+      "block": 1,
+      "arm": "A",
+      "mode": "S",
+      "point": "S7200"
+    },
+    {
+      "index": 1,
+      "pair": 0,
+      "block": 1,
+      "arm": "A",
+      "mode": "P",
+      "point": "P7201"
+    },
+    {
+      "index": 2,
+      "pair": 1,
+      "block": 1,
+      "arm": "B",
+      "mode": "P",
+      "point": "P7202"
+    },
+    {
+      "index": 3,
+      "pair": 1,
+      "block": 1,
+      "arm": "B",
+      "mode": "S",
+      "point": "S7203"
+    },
+    {
+      "index": 4,
+      "pair": 2,
+      "block": 1,
+      "arm": "B",
+      "mode": "S",
+      "point": "S7204"
+    },
+    {
+      "index": 5,
+      "pair": 2,
+      "block": 1,
+      "arm": "B",
+      "mode": "P",
+      "point": "P7205"
+    },
+    {
+      "index": 6,
+      "pair": 3,
+      "block": 1,
+      "arm": "A",
+      "mode": "P",
+      "point": "P7206"
+    },
+    {
+      "index": 7,
+      "pair": 3,
+      "block": 1,
+      "arm": "A",
+      "mode": "S",
+      "point": "S7207"
+    },
+    {
+      "index": 8,
+      "pair": 4,
+      "block": 2,
+      "arm": "B",
+      "mode": "P",
+      "point": "P7208"
+    },
+    {
+      "index": 9,
+      "pair": 4,
+      "block": 2,
+      "arm": "B",
+      "mode": "S",
+      "point": "S7209"
+    },
+    {
+      "index": 10,
+      "pair": 5,
+      "block": 2,
+      "arm": "A",
+      "mode": "S",
+      "point": "S7210"
+    },
+    {
+      "index": 11,
+      "pair": 5,
+      "block": 2,
+      "arm": "A",
+      "mode": "P",
+      "point": "P7211"
+    },
+    {
+      "index": 12,
+      "pair": 6,
+      "block": 2,
+      "arm": "A",
+      "mode": "P",
+      "point": "P7212"
+    },
+    {
+      "index": 13,
+      "pair": 6,
+      "block": 2,
+      "arm": "A",
+      "mode": "S",
+      "point": "S7213"
+    },
+    {
+      "index": 14,
+      "pair": 7,
+      "block": 2,
+      "arm": "B",
+      "mode": "S",
+      "point": "S7214"
+    },
+    {
+      "index": 15,
+      "pair": 7,
+      "block": 2,
+      "arm": "B",
+      "mode": "P",
+      "point": "P7215"
+    }
+  ],
+  "launchers": {
+    "A": "60f310a0fe838b9e785936f4c9e3b102dd2164aa7642b01b5cabe3dca2b24e95",
+    "B": "7691a16ad093318fd102d578858c910b2e5f13d196bae5a22d924e73d6d260fe"
+  },
+  "bg52_manifest_sha256": "a37c43c3c8d15e3fa9f6a167846b97232913476231f00c8e7306bab819fb7c6d"
+}
