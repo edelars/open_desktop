@@ -1,0 +1,43 @@
+P6701
+  offset=+40 owner=next kind=mutexlock hits=5
+  offset=+40 owner=next kind=mutexwait hits=20
+  offset=+76 owner=closer VM owner kind=mutexdrop hits=13
+  offset=+76 owner=closer VM owner kind=mutexlock hits=5
+  offset=+76 owner=closer VM owner kind=mutexwait hits=2
+  offset=+124 owner=next kind=mutexlock hits=3
+  offset=+172 owner=next kind=mutexdrop hits=12
+  offset=+376 owner=next kind=mutexdrop hits=6
+  total offset=+40 owner=next wait=20 lock=5 drop=0
+  total offset=+40 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+124 owner=next wait=0 lock=3 drop=0
+  total offset=+124 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=38
+P6702
+  offset=+40 owner=next kind=mutexlock hits=1
+  offset=+40 owner=next kind=mutexwait hits=38
+  offset=+76 owner=closer VM owner kind=mutexdrop hits=8
+  offset=+76 owner=closer VM owner kind=mutexlock hits=10
+  offset=+76 owner=closer VM owner kind=mutexwait hits=2
+  offset=+124 owner=next kind=mutexlock hits=10
+  offset=+124 owner=next kind=mutexwait hits=3
+  offset=+172 owner=next kind=mutexdrop hits=8
+  offset=+376 owner=next kind=mutexdrop hits=13
+  total offset=+40 owner=next wait=38 lock=1 drop=0
+  total offset=+40 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+124 owner=next wait=3 lock=10 drop=0
+  total offset=+124 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=41
+P6705
+  offset=+40 owner=next kind=mutexlock hits=5
+  offset=+40 owner=next kind=mutexwait hits=29
+  offset=+76 owner=closer VM owner kind=mutexdrop hits=12
+  offset=+76 owner=closer VM owner kind=mutexlock hits=15
+  offset=+124 owner=next kind=mutexlock hits=1
+  offset=+124 owner=next kind=mutexwait hits=1
+  offset=+172 owner=next kind=mutexdrop hits=7
+  offset=+376 owner=next kind=mutexdrop hits=17
+  total offset=+40 owner=next wait=29 lock=5 drop=0
+  total offset=+40 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+124 owner=next wait=1 lock=1 drop=0
+  total offset=+124 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=51

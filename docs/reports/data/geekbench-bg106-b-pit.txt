@@ -1,0 +1,50 @@
+P6701
+  offset=+72 owner=next kind=mutexlock hits=6
+  offset=+72 owner=next kind=mutexwait hits=3
+  offset=+120 owner=next kind=mutexdrop hits=14
+  offset=+164 owner=next kind=mutexwait hits=2
+  offset=+196 owner=closer VM owner kind=mutexlock hits=2
+  offset=+244 owner=next kind=mutexlock hits=2
+  offset=+292 owner=next kind=mutexdrop hits=4
+  offset=+568 owner=next kind=mutexdrop hits=1
+  total offset=+72 owner=next wait=3 lock=6 drop=0
+  total offset=+72 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+164 owner=next wait=2 lock=0 drop=0
+  total offset=+164 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+244 owner=next wait=0 lock=2 drop=0
+  total offset=+244 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=21
+P6702
+  offset=+72 owner=next kind=mutexlock hits=6
+  offset=+72 owner=next kind=mutexwait hits=2
+  offset=+120 owner=next kind=mutexdrop hits=7
+  offset=+164 owner=next kind=mutexwait hits=3
+  offset=+196 owner=closer VM owner kind=mutexdrop hits=1
+  offset=+244 owner=next kind=mutexlock hits=2
+  offset=+292 owner=next kind=mutexdrop hits=2
+  offset=+568 owner=next kind=mutexdrop hits=1
+  total offset=+72 owner=next wait=2 lock=6 drop=0
+  total offset=+72 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+164 owner=next wait=3 lock=0 drop=0
+  total offset=+164 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+244 owner=next wait=0 lock=2 drop=0
+  total offset=+244 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=11
+P6705
+  offset=+72 owner=next kind=mutexlock hits=7
+  offset=+72 owner=next kind=mutexwait hits=2
+  offset=+120 owner=next kind=mutexdrop hits=13
+  offset=+164 owner=next kind=mutexlock hits=1
+  offset=+164 owner=next kind=mutexwait hits=4
+  offset=+196 owner=closer VM owner kind=mutexdrop hits=2
+  offset=+196 owner=closer VM owner kind=mutexlock hits=1
+  offset=+244 owner=next kind=mutexlock hits=1
+  offset=+292 owner=next kind=mutexdrop hits=2
+  offset=+568 owner=next kind=mutexdrop hits=2
+  total offset=+72 owner=next wait=2 lock=7 drop=0
+  total offset=+72 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+164 owner=next wait=4 lock=1 drop=0
+  total offset=+164 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+244 owner=next wait=0 lock=1 drop=0
+  total offset=+244 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=20
