@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Write compact, reproducible exclusive-hit evidence for accepted BG67 profiles."""
+from pathlib import Path
+from collections import Counter
+import hashlib,json,re,runpy
+L=Path(__file__).resolve().parent
+ROOT=Path('/Users/senya/projects/open_desktop')
+PARSER=ROOT/'docs/reports/data/geekbench-smp-analyze-vcpu-sample.py.txt'
+POINTS=['S6700','P6701','P6702','S6703','S6704','P6705']
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+def clean(s):
+ s=re.sub(r'0x[0-9a-fA-F]+','<address>',s)
+ s=re.sub(r'(?<![\w])/(?:[^\s:()]+/)*[^\s:()]+','<path>',s)
+ return s
+def main():
+ output=L/'summary.json'
+ if output.exists():raise ValueError('summary already exists')
+ manifest=json.loads((L/'input-manifest.json').read_text())
+ if manifest['points']!=POINTS or manifest['runner']!='0dc12d92483613a4a7f57f4ec4f851a3c7380a51298bc70d090b3d5bcceb8822' or sha(PARSER)!=manifest['parser_sha256']:raise ValueError('manifest mismatch')
+ for name,digest in manifest['files'].items():
+  if sha(L/name)!=digest:raise ValueError('input SHA: '+name)
+ if sha(L/'repeat/runner-B')!=manifest['runner']:raise ValueError('runner SHA')
+ scale=runpy.run_path(str(L/'repeat/scale.py'))
+ parse=runpy.run_path(str(PARSER))['parse'];rows=[]
+ aggregates={key:{'samples':0,'threads':0,'total':0,'anonymous':0,'named':Counter(),'categories':Counter()} for key in ('S_vcpu0','S_other','P_vcpu0','P_other')}
+ for point in POINTS:
+  d=L/('profile-'+point);sd=L/'repeat'/('scale-'+point)
+  r=json.loads((d/'result.json').read_text());datafile=sd/'data.json';data=json.loads(datafile.read_text());sample=d/'sample.txt'
+  if not r['accepted'] or r['point']!=point or sha(sample)!=r['sample']['sha256'] or sha(PARSER)!=r['parser_sha256'] or data['validation']!='passed' or data['returncode']!=0 or data['pid_uid_nice']!=r['pid_uid_nice']:raise ValueError('invalid evidence '+point)
+  reports=[]
+  for line in (sd/'log').read_text().splitlines():
+   try: x=json.loads(line)
+   except json.JSONDecodeError:continue
+   if isinstance(x,dict) and 'activity' in x and 'status' in x:reports.append(x)
+  if len(reports)!=1:raise ValueError('report count '+point)
+  raw=(sd/'com1-live.txt').read_bytes()
+  if raw!=(sd/'com1.bin').read_bytes():raise ValueError('COM1 mismatch '+point)
+  if scale['validate'](raw,data['markers'],reports[0],4,1 if point[0]=='S' else 4,True)!=data['counters']:raise ValueError('validation mismatch '+point)
+  if data['sha256']['runner']!=manifest['runner'] or data['cmd'][0]!=str(L/'repeat/runner-B') or data['cmd'][data['cmd'].index('--budget')+1]!='50000000000':raise ValueError('runner command mismatch '+point)
+  bounds=r['clock_bounds'];sample_info=r['sample'];start=data['started_ns'];markers=data['markers']
+  warm_times=[t for t,s in markers if s=='OD-SMP warm-start'];done_times=[t for t,s in markers if ' phase=D ' in s]
+  if len(warm_times)!=1 or len(done_times)!=(1 if point[0]=='S' else 4):raise ValueError('marker counts '+point)
+  warm_upper=start+round(warm_times[0]*1e9)+1000;first_lower=start+round(min(done_times)*1e9)-1000
+  if sample_info['start_ns']-warm_upper<50000000 or first_lower-sample_info['end_ns']<50000000 or bounds['warm_upper_ns']!=warm_upper or bounds['first_done_lower_ns']!=first_lower:raise ValueError('sample bounds '+point)
+  vcpus=reports[0]['vcpus'];counts={v['vcpu']:v['cpl3_retired'] for v in vcpus};threshold=16*31*16777216;workers=1 if point[0]=='S' else 4
+  if len(vcpus)!=4 or set(counts)!=set(range(4)) or any(type(n) is not int or n<0 for n in counts.values()) or any((counts[i]>=threshold)!=(i<workers) for i in range(4)):raise ValueError('CPL3 counts '+point)
+  markers=data['markers'];warm=next(t for t,s in markers if s=='OD-SMP warm-start');done=[t for t,s in markers if ' phase=D ' in s]
+  text=sample.read_text().replace('(in runner-B','(in od_runner-runner-B');threads=[]
+  for v,total,anon,named,cats in parse(text):
+   clean_names=Counter()
+   for name,n in named.items():clean_names[clean(name)]+=n
+   top=clean_names.most_common(10);mutex=Counter();categories=Counter()
+   for (kind,owner),n in cats.items():
+    categories[(kind,clean(owner))]+=n
+    if kind.startswith('mutex'):mutex[(kind,clean(owner))]+=n
+   key=('S' if point[0]=='S' else 'P')+('_vcpu0' if v==0 else '_other')
+   agg=aggregates[key];agg['threads']+=1;agg['total']+=total;agg['anonymous']+=anon
+   agg['named'].update(clean_names);agg['categories'].update(categories)
+   def entries(c):return [{'category':k[0],'owner':k[1],'hits':n} for k,n in c.most_common()]
+   threads.append({'vcpu':v,'total':total,'unknown_exclusive':anon,'top_named':[{'name':name,'hits':n} for name,n in top], 'other_named':sum(clean_names.values())-sum(n for _,n in top),'categories':entries(categories),'mutex':entries(mutex),'mutex_total':sum(mutex.values())})
+  for key in (point[0]+'_vcpu0',point[0]+'_other'):aggregates[key]['samples']+=1
+  rows.append({'point':point,'sample_sha256':sha(sample),'data_sha256':sha(datafile),'checks':{'profile_accepted':True,'scale_validation':True,'cpl3_counts':True,'sample_hash':True,'parser_hash':True},'pid_uid_nice':r['pid_uid_nice'],'cpl3_retired':counts,'warm_to_done_seconds':[round(t-warm,6) for t in done],'sample_elapsed_ns':r['sample']['end_ns']-r['sample']['start_ns'],'left_margin_ns':r['clock_bounds']['left_margin_ns'],'right_margin_ns':r['clock_bounds']['right_margin_ns'],'threads':threads})
+ combined={}
+ for key,agg in aggregates.items():
+  if agg['samples']!=3 or agg['threads']!=(3 if key.endswith('_vcpu0') else 9):raise ValueError('aggregate grid: '+key)
+  if agg['anonymous']+sum(agg['named'].values())!=agg['total'] or sum(agg['categories'].values())!=agg['total']:raise ValueError('exclusive aggregate mismatch: '+key)
+  combined[key]={'samples':agg['samples'],'threads':agg['threads'],'total':agg['total'],'unknown_exclusive':agg['anonymous'],
+   'named_exclusive':[{'name':name,'hits':count} for name,count in agg['named'].most_common()],
+   'categories':[{'category':kind,'owner':owner,'hits':count} for (kind,owner),count in agg['categories'].most_common()]}
+ with output.open('x') as f:json.dump({'schema':1,'threshold':threshold,'points':rows,'aggregates':combined},f,indent=2);f.write('\n')
+ print('wrote',output.name)
+if __name__=='__main__':main()

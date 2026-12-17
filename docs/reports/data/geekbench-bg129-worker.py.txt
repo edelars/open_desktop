@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Recount exclusive mutex waits beneath Worker::call per point, offset and nearest owner."""
+from collections import Counter
+from pathlib import Path
+import hashlib, json, re, runpy, sys
+
+ROOT = Path('/Users/senya/projects/open_desktop')
+PARSER = ROOT / 'docs/reports/data/geekbench-smp-analyze-vcpu-sample.py.txt'
+POINTS = ('S6700', 'P6701', 'P6702', 'S6703', 'S6704', 'P6705')
+TARGET = '6Worker4callKb1_'
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def main():
+    if Path.cwd().resolve() != ROOT or len(sys.argv) != 2:
+        raise SystemExit('run from project root: worker.py LAB')
+    lab = Path(sys.argv[1]).resolve()
+    if lab not in (Path('/private/tmp/od-iret-1214/bg129a-prep'), Path('/private/tmp/od-iret-1214/bg129b-prep')):
+        raise ValueError('unexpected laboratory')
+    rows = json.loads((lab / 'summary.json').read_text())['points']
+    bypoint = {row['point']: row for row in rows}
+    if len(bypoint) != len(rows) or set(bypoint) != set(POINTS):
+        raise ValueError('summary point set')
+    ns = runpy.run_path(str(PARSER))
+    parse, original_kind = ns['parse'], ns['kind']
+    for point in POINTS:
+        row = bypoint[point]
+        sample = lab / ('profile-' + point) / 'sample.txt'
+        data = lab / 'repeat' / ('scale-' + point) / 'data.json'
+        if sha(sample) != row['sample_sha256'] or sha(data) != row['data_sha256'] or not all(row['checks'].values()):
+            raise ValueError('unaccepted evidence: ' + point)
+        def tagged(chain):
+            kind = original_kind(chain)
+            if kind != 'mutexwait':
+                return kind
+            matches = [n for n in chain if TARGET in n['text'] and '(in od_runner' in n['text']]
+            if not matches:
+                return kind
+            if len(matches) != 1:
+                return 'worker-wait:ambiguous'
+            match = re.search(r'\s\+\s(\d+)\s+\[', matches[0]['text'])
+            if not match:
+                raise ValueError('missing Worker return offset')
+            return 'worker-wait:+' + match.group(1)
+        parse.__globals__['kind'] = tagged
+        text = sample.read_text().replace('(in runner-B', '(in od_runner-runner-B')
+        parsed = parse(text)
+        if [v for v, *_ in parsed] != [0, 1, 2, 3]:
+            raise ValueError('vCPU set: ' + point)
+        groups = {'CPU0': Counter(), 'CPU1-3': Counter()}
+        for cpu, _, _, _, categories in parsed:
+            group = groups['CPU0' if cpu == 0 else 'CPU1-3']
+            for (kind, owner), count in categories.items():
+                if kind.startswith('worker-wait:'):
+                    group[(kind.removeprefix('worker-wait:'), owner)] += count
+        print(point)
+        for label, counts in groups.items():
+            print(' ', label, 'total', sum(counts.values()))
+            for (offset, owner), count in sorted(counts.items()):
+                print('   ', offset, 'wait', count, 'nearest', owner)
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+import hashlib,json,os
+from pathlib import Path
+L=Path(__file__).resolve().parent;ROOT=Path('/Users/senya/projects/open_desktop')
+def sha(p):
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for b in iter(lambda:f.read(4*1024*1024),b''):h.update(b)
+ return h.hexdigest()
+def main():
+ if Path.cwd().resolve()!=ROOT or (os.getuid(),os.geteuid(),os.getpriority(os.PRIO_PROCESS,0))!=(501,501,-5) or any(k.startswith('OD_') for k in os.environ):raise ValueError('root, UID, priority or environment mismatch')
+ m=json.loads((L/'input-manifest.json').read_text())
+ if m['points']!=['S6700','P6701','P6702','S6703','S6704','P6705'] or m['runner']!='cf94a7ad4575b531164bebffbcf0517fdc0cbfe7c022099af5cafe32b8a70c8b' or m['passes']!=16 or m['threshold']!=8321499136 or m['budget']!=50000000000:raise ValueError('manifest contract mismatch')
+ if sha(ROOT/'docs/reports/data/geekbench-smp-analyze-vcpu-sample.py.txt')!=m['parser_sha256']:raise ValueError('parser mismatch')
+ for n,h in m['files'].items():
+  if sha(L/n)!=h:raise ValueError(n)
+ if sha(L/'repeat/runner-B')!=m['runner']:raise ValueError('runner mismatch')
+ for n,h in m['host'].items():
+  if sha(ROOT/n)!=h:raise ValueError(n)
+ for g in ('longpages','longonepage'):
+  p=L/'repeat'/g/'working.raw'
+  if p.stat().st_size!=m['rootfs_size'] or sha(p)!=m['rootfs_sha256']:raise ValueError('disk mismatch')
+ for p in m['points']:
+  if (L/('profile-'+p)).exists() or (L/'repeat'/('scale-'+p)).exists():raise ValueError('output exists '+p)
+ print('BG67 inputs verified',flush=True)
+if __name__=='__main__':main()
