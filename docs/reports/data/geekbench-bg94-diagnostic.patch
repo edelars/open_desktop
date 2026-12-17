@@ -1,0 +1,157 @@
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index 141eba1..ccf6e24 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -709,6 +709,21 @@ pub(crate) mod bg71 {
+         run_exit_kick: u64,
+         run_exit_revoke: u64,
+         run_exit_privileged: u64,
++        pit_catch_calls: u64,
++        pit_catch_fault: u64,
++        pit_generation_changed: u64,
++        pit_edge_calls: u64,
++        pit_edges: u64,
++        pit_now_changed: u64,
++        pit_now_same: u64,
++        pit_now_unread: u64,
++        pit_queue_empty: u64,
++        pit_deadline_some: u64,
++        pit_deadline_none: u64,
++        deadline_both_none: u64,
++        deadline_equal_some: u64,
++        deadline_different_some: u64,
++        deadline_one_some: u64,
+     }
+     #[derive(Default)]
+     struct State {
+@@ -744,6 +759,44 @@ pub(crate) mod bg71 {
+             c.last_reserved = n;
+         });
+     }
++    pub(crate) fn pit_catch(
++        fault: bool,
++        generation_changed: bool,
++        edges: u64,
++        now_changed: Option<bool>,
++        empty: bool,
++    ) {
++        with(|c| {
++            c.pit_catch_calls += 1;
++            c.pit_catch_fault += u64::from(fault);
++            c.pit_generation_changed += u64::from(generation_changed);
++            c.pit_edge_calls += u64::from(edges != 0);
++            c.pit_edges += edges;
++            match now_changed {
++                Some(true) => c.pit_now_changed += 1,
++                Some(false) => c.pit_now_same += 1,
++                None => c.pit_now_unread += 1,
++            }
++            c.pit_queue_empty += u64::from(empty);
++        });
++    }
++    pub(crate) fn pit_deadline(value: Option<u64>) {
++        with(|c| {
++            if value.is_some() {
++                c.pit_deadline_some += 1
++            } else {
++                c.pit_deadline_none += 1
++            }
++        });
++    }
++    pub(crate) fn deadline_pair(board: Option<u64>, pit: Option<u64>) {
++        with(|c| match (board, pit) {
++            (None, None) => c.deadline_both_none += 1,
++            (Some(a), Some(b)) if a == b => c.deadline_equal_some += 1,
++            (Some(_), Some(_)) => c.deadline_different_some += 1,
++            _ => c.deadline_one_some += 1,
++        });
++    }
+     pub(crate) fn publication() {
+         with(|c| c.publications += 1);
+     }
+@@ -847,6 +900,7 @@ pub(crate) mod bg71 {
+         for (kind,t,threshold,c) in s.samples.iter().map(|(t,threshold,c)| ("sample",*t,*threshold,*c)).chain(std::iter::once(("final",start.elapsed().as_nanos(),0,s.counters))) {
+             let _=writeln!(out, "BG71 cpu={} kind={} mono_ns={} threshold={} cpl3={} retired={} quanta={} calls={} publications={} reserved={} offered={} cuts={} cut_units={} last_reserved={} last_offered={} last_retired={} runs={} run_budget={} runs_cpl3={} run_budget_cpl3={} native_entries={} native_retired={} native_retired_regress={} exit_lookup={} exit_budget_empty={} exit_budget_partial={} short_quantum={} exit_slow={} exit_rdtsc={} exit_rep={} exit_boundary={} exit_kick={} exit_port={} exit_privileged={} exit_other={} polls={} poll_continue={} poll_stop={} poll_end={} poll_irq={} run_exit_budget={} run_exit_slow={} run_exit_rdtsc={} run_exit_rep={} run_exit_device={} run_exit_port_io={} run_exit_port={} run_exit_kick={} run_exit_revoke={} run_exit_privileged={}",
+                 s.cpu,kind,t,threshold,c.cpl3,c.retired,c.quanta,c.calls,c.publications,c.reserved,c.offered,c.cuts,c.cut_units,c.last_reserved,c.last_offered,c.last_retired,c.runs,c.run_budget,c.runs_cpl3,c.run_budget_cpl3,c.native_entries,c.native_retired,c.native_retired_regress,c.exit_lookup,c.exit_budget_empty,c.exit_budget_partial,c.short_quantum,c.exit_slow,c.exit_rdtsc,c.exit_rep,c.exit_boundary,c.exit_kick,c.exit_port,c.exit_privileged,c.exit_other,c.polls,c.poll_continue,c.poll_stop,c.poll_end,c.poll_irq,c.run_exit_budget,c.run_exit_slow,c.run_exit_rdtsc,c.run_exit_rep,c.run_exit_device,c.run_exit_port_io,c.run_exit_port,c.run_exit_kick,c.run_exit_revoke,c.run_exit_privileged);
++            let _=writeln!(out,"BG94 cpu={} kind={} mono_ns={} threshold={} cpl3={} pit_catch_calls={} pit_catch_fault={} pit_generation_changed={} pit_edge_calls={} pit_edges={} pit_now_changed={} pit_now_same={} pit_now_unread={} pit_queue_empty={} pit_deadline_some={} pit_deadline_none={} deadline_both_none={} deadline_equal_some={} deadline_different_some={} deadline_one_some={}",s.cpu,kind,t,threshold,c.cpl3,c.pit_catch_calls,c.pit_catch_fault,c.pit_generation_changed,c.pit_edge_calls,c.pit_edges,c.pit_now_changed,c.pit_now_same,c.pit_now_unread,c.pit_queue_empty,c.pit_deadline_some,c.pit_deadline_none,c.deadline_both_none,c.deadline_equal_some,c.deadline_different_some,c.deadline_one_some);
+         }
+         out
+     })
+@@ -1873,6 +1927,7 @@ impl Worker<'_, '_, '_, '_> {
+                 .pit_ioapic_source
+                 .as_ref()
+                 .and_then(BoardIrqSource::next_deadline_ns);
++            bg71::deadline_pair(board_deadline, pit_deadline);
+             let deadline = board_deadline
+                 .into_iter()
+                 .chain(pit_deadline)
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index 290f416..7878f2b 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -207,17 +207,25 @@ impl Inner {
+     }
+
+     fn catch_up(&mut self) {
+-        if self.stats.queue_faults != 0 {
+-            return;
+-        }
+-        let now = self.clock.snapshot().now_ns();
+-        self.sync_generation();
+-        if self.stats.queue_faults != 0 {
+-            // The old generation could not be dropped: its edges must not be applied.
+-            return;
++        let generations = self.stats.generation_changes;
++        let edges = self.stats.edges;
++        let mut now_changed = None;
++        if self.stats.queue_faults == 0 {
++            let now = self.clock.snapshot().now_ns();
++            now_changed = Some(now != self.last_sync_ns);
++            self.sync_generation();
++            if self.stats.queue_faults == 0 {
++                self.deliver_due(now);
++                self.last_sync_ns = now;
++            }
+         }
+-        self.deliver_due(now);
+-        self.last_sync_ns = now;
++        crate::parallel_run::bg71::pit_catch(
++            self.stats.queue_faults != 0,
++            self.stats.generation_changes != generations,
++            self.stats.edges - edges,
++            now_changed,
++            self.queue.is_empty(),
++        );
+     }
+ }
+
+@@ -300,17 +308,18 @@ impl BoardIrqSource for PitIoapicIrqSource {
+     fn next_deadline_ns(&self) -> Option<u64> {
+         let mut inner = self.inner();
+         inner.catch_up();
+-        // After a queue fault (never expected) the source has stopped: a leftover event may be
+-        // in the past, so no deadline is given. The filter holds the guarantee in the code, not
+-        // only in the invariant of `deliver_due`: the answer is never a time that has passed.
+-        if inner.stats.queue_faults != 0 {
+-            return None;
+-        }
+-        let now = inner.clock.snapshot().now_ns();
+-        inner
+-            .queue
+-            .next_deadline()
+-            .filter(|deadline| *deadline > now)
++        // A fault leaves no usable deadline, even if a stale event remains queued.
++        let result = if inner.stats.queue_faults != 0 {
++            None
++        } else {
++            let now = inner.clock.snapshot().now_ns();
++            inner
++                .queue
++                .next_deadline()
++                .filter(|deadline| *deadline > now)
++        };
++        crate::parallel_run::bg71::pit_deadline(result);
++        result
+     }
+
+     fn pit_write_ends_quantum(&self) -> bool {
