@@ -1,0 +1,111 @@
+diff --git a/crates/od-machine/src/clock_owner.rs b/crates/od-machine/src/clock_owner.rs
+index 95fe3d0..3e667fc 100644
+--- a/crates/od-machine/src/clock_owner.rs
++++ b/crates/od-machine/src/clock_owner.rs
+@@ -476,6 +476,106 @@ mod tests {
+     use od_isa::memory::{AccessContext, AccessKind, GuestMemory, MemoryError, PrivilegeLevel};
+     use od_isa::{CpuActivity, HaltProfile, LongModeState, OperandSize, Register, StiShadow};
+
++    #[test]
++    fn nearest_deadline_uses_only_selected_shared_handles_and_live_state() {
++        let mut h = Harness::new(HZ, HZ);
++        h.arm(0, 5);
++        h.arm(1, 9);
++        let a = h.apic(0);
++        let b = h.apic(1);
++        assert!(h.owner.timer_bound.is_some());
++        assert_eq!(h.owner.nearest_deadline(None), Some(5));
++        assert_eq!(h.owner.nearest_deadline(Some(3)), Some(3));
++        assert_eq!(h.owner.nearest_deadline(Some(20)), Some(5));
++        h.owner.apics = vec![b.clone(), b.clone()];
++        assert_eq!(h.owner.nearest_deadline(None), Some(9));
++        h.owner.apics = vec![b.clone(), a.clone(), b.clone()];
++        assert_eq!(h.owner.nearest_deadline(None), Some(5));
++        h.write(0, 0x320, (1 << 16) | u64::from(VECTOR));
++        assert_eq!(h.owner.nearest_deadline(None), Some(9));
++        let snapshot = a.snapshot_pair();
++        h.arm(1, 2);
++        assert_eq!(h.owner.nearest_deadline(None), Some(2));
++        a.restore_pair(&snapshot).unwrap();
++        assert_eq!(h.owner.nearest_deadline(None), Some(9));
++        b.reset_checked().unwrap();
++        assert_eq!(h.owner.nearest_deadline(None), None);
++        a.restore_pair(&snapshot).unwrap();
++        assert_eq!(h.owner.nearest_deadline(None), Some(9));
++        a.reset_all().unwrap();
++        assert_eq!(h.owner.nearest_deadline(None), None);
++        assert_eq!(h.owner.nearest_deadline(Some(u64::MAX)), Some(u64::MAX));
++    }
++
++    #[test]
++    fn nearest_deadline_falls_back_for_other_pairs_clocks_and_empty_list() {
++        let clock = VirtualClockHandle::new(HZ).unwrap();
++        let other = VirtualClockHandle::new(HZ).unwrap();
++        let mut a = LocalApic::with_shared_timer(clock.clone(), HZ).unwrap();
++        let mut b = LocalApic::with_shared_timer(clock.clone(), HZ).unwrap();
++        let foreign = LocalApic::with_shared_timer(other, HZ).unwrap();
++        for (dev, count) in [(&mut a, 7), (&mut b, 3)] {
++            for (offset, value) in [
++                (0xf0, 0x1ff),
++                (0x320, u64::from(VECTOR)),
++                (0x3e0, 0xb),
++                (0x380, count),
++            ] {
++                dev.write_from_cpu(
++                    0,
++                    DeviceAccess {
++                        space: IoSpace::Mmio,
++                        offset,
++                        width: AccessWidth::Dword,
++                    },
++                    value,
++                )
++                .unwrap();
++            }
++        }
++        let mut owner = ClockOwner::new(&clock, vec![a.handle(), b.handle()]).unwrap();
++        assert!(owner.timer_bound.is_none());
++        assert_eq!(owner.nearest_deadline(None), Some(3));
++        assert_eq!(owner.nearest_deadline(Some(2)), Some(2));
++        owner.apics = vec![foreign.handle(), a.handle()];
++        assert_eq!(owner.nearest_deadline(None), Some(7));
++        owner.apics.clear();
++        assert_eq!(owner.nearest_deadline(None), None);
++        assert_eq!(owner.nearest_deadline(Some(11)), Some(11));
++    }
++
++    #[test]
++    fn nearest_deadline_retains_maximum_timer_deadline() {
++        let clock = VirtualClockHandle::new(1).unwrap();
++        let mut dev = LocalApic::with_shared_timer(clock.clone(), HZ).unwrap();
++        let apic = dev.handle();
++        let mut owner = ClockOwner::new(&clock, vec![apic]).unwrap();
++        assert_eq!(owner.account_device_ns(u64::MAX - 1).unwrap(), [false]);
++        for (offset, value) in [
++            (0xf0, 0x1ff),
++            (0x320, u64::from(VECTOR)),
++            (0x3e0, 0xb),
++            (0x380, 1),
++        ] {
++            dev.write_from_cpu(
++                0,
++                DeviceAccess {
++                    space: IoSpace::Mmio,
++                    offset,
++                    width: AccessWidth::Dword,
++                },
++                value,
++            )
++            .unwrap();
++        }
++        assert!(owner.timer_bound.is_some());
++        assert_eq!(owner.nearest_deadline(None), Some(u64::MAX));
++        assert_eq!(
++            owner.nearest_deadline(Some(u64::MAX - 1)),
++            Some(u64::MAX - 1)
++        );
++    }
++
+     #[test]
+     fn pair_deadline_bound_skips_lock_and_observes_masked_due_and_rearm() {
+         let mut h = Harness::new(HZ, HZ);

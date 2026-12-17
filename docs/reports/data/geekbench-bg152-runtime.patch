@@ -1,0 +1,74 @@
+diff --git a/crates/od-machine/src/clock_owner.rs b/crates/od-machine/src/clock_owner.rs
+index c2b4d6b..95fe3d0 100644
+--- a/crates/od-machine/src/clock_owner.rs
++++ b/crates/od-machine/src/clock_owner.rs
+@@ -330,11 +330,16 @@ impl ClockOwner {
+     /// Earliest virtual-time deadline of the owner's LAPIC timers, merged with one optional
+     /// deadline of the board (for example the end of a run). Read-only.
+     pub(crate) fn nearest_deadline(&self, board_deadline: Option<u64>) -> Option<u64> {
+-        self.apics
+-            .iter()
+-            .filter_map(LocalApicHandle::next_timer_deadline)
+-            .chain(board_deadline)
+-            .min()
++        let lapic_deadline = if self.timer_bound.is_some() {
++            // Certification guarantees a nonempty list and one shared pair.
++            self.apics[0].shared_timer_deadline(&self.apics)
++        } else {
++            self.apics
++                .iter()
++                .filter_map(LocalApicHandle::next_timer_deadline)
++                .min()
++        };
++        lapic_deadline.into_iter().chain(board_deadline).min()
+     }
+
+     /// Instruction budget for the next vCPU step under the quantum, bounded by the nearest
+diff --git a/crates/od-machine/src/local_apic.rs b/crates/od-machine/src/local_apic.rs
+index 21605db..fa57cd9 100644
+--- a/crates/od-machine/src/local_apic.rs
++++ b/crates/od-machine/src/local_apic.rs
+@@ -489,12 +489,7 @@ impl LocalApicHandle {
+         let deadline = pair
+             .cpus
+             .iter()
+-            .filter_map(|cpu| {
+-                let timer = cpu.timer.as_ref()?;
+-                (timer.lvt & MASK == 0)
+-                    .then(|| timer.queue.next_deadline())
+-                    .flatten()
+-            })
++            .filter_map(Self::cpu_timer_deadline)
+             .chain(board_deadline)
+             .min();
+         domain.publish_deadline(deadline);
+@@ -619,11 +614,24 @@ impl LocalApicHandle {
+     /// it consumes no event and does not read or advance the clock.
+     pub fn next_timer_deadline(&self) -> Option<u64> {
+         let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
+-        let timer = pair.cpus[self.1].timer.as_ref()?;
+-        if timer.lvt & MASK != 0 {
+-            return None;
+-        }
+-        timer.queue.next_deadline()
++        Self::cpu_timer_deadline(&pair.cpus[self.1])
++    }
++
++    fn cpu_timer_deadline(cpu: &CpuApic) -> Option<u64> {
++        let timer = cpu.timer.as_ref()?;
++        (timer.lvt & MASK == 0)
++            .then(|| timer.queue.next_deadline())
++            .flatten()
++    }
++
++    /// The caller must first certify that all handles belong to this same pair.
++    pub(crate) fn shared_timer_deadline(&self, apics: &[Self]) -> Option<u64> {
++        debug_assert!(apics.iter().all(|apic| Arc::ptr_eq(&self.0, &apic.0)));
++        let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        apics
++            .iter()
++            .filter_map(|apic| Self::cpu_timer_deadline(&pair.cpus[apic.cpu_index()]))
++            .min()
+     }
+     /// Vector of the LVT Timer when a timer exists and is unmasked (S4-27i3).
+     /// Read-only; `None` when the timer is absent or masked.
