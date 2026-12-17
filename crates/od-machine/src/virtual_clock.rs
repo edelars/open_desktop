@@ -121,10 +121,6 @@ impl VirtualClockHandle {
 }
 
 impl VirtualClockAdvancer {
-    pub(crate) fn owns_clock(&self, clock: &VirtualClockHandle) -> bool {
-        Arc::ptr_eq(&self.0, &clock.0)
-    }
-
     pub(crate) fn snapshot(&self) -> VirtualClock {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clock
     }
