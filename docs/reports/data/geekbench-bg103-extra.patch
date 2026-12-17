@@ -1,0 +1,61 @@
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index 71826dd..76465f4 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -930,6 +930,56 @@ mod tests {
+         assert_eq!(rig.pit.channel0_generation(), u64::MAX);
+     }
+
++    #[test]
++    fn bg103_both_empty_fast_paths_then_one_shot_pit_interrupt() {
++        let mut rig = Rig::new();
++        // Populate the real source certificate and the real CPU0 empty-IRR hint.
++        assert_eq!(rig.source.next_deadline_ns(), None);
++        assert_eq!(rig.lapic.eligible(), None);
++        let old_generation = rig.source.0.empty_generation.load(Ordering::Acquire);
++        assert_ne!(old_generation, u64::MAX);
++        assert_eq!(old_generation, rig.pit.channel0_generation());
++        assert_eq!(rig.source.0.empty_time.load(Ordering::Acquire), rig.now());
++
++        // Both results must complete while their respective mutexes remain held.
++        let pit_guard = rig.source.inner();
++        let pair_guard = rig.lapic.0.lock().unwrap();
++        let source = rig.source.clone();
++        let lapic = rig.lapic.clone();
++        let (tx, rx) = std::sync::mpsc::channel();
++        let worker = std::thread::spawn(move || {
++            let _ = tx.send((source.next_deadline_ns(), lapic.eligible()));
++        });
++        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
++        drop(pair_guard);
++        drop(pit_guard);
++        let joined = worker.join();
++        assert_eq!(
++            result.expect("one of the empty fast paths took its mutex"),
++            (None, None)
++        );
++        joined.unwrap();
++
++        rig.program(0x30, 10);
++        assert_ne!(rig.pit.channel0_generation(), old_generation);
++        assert_eq!(rig.source.next_deadline_ns(), Some(deadline(10)));
++        rig.advance_to(deadline(10));
++        let selected = rig.source.pending_vector();
++        assert_eq!(selected, Some(VECTOR));
++        assert_eq!(rig.source.stats().edges, 1);
++        assert_eq!(rig.source.stats().edges_refused, 0);
++        rig.source.acknowledge(selected.unwrap());
++        assert_eq!(rig.lapic.vector_state(VECTOR), (false, true));
++        assert_eq!(rig.source.stats().acknowledged, 1);
++        rig.eoi();
++        assert_eq!(rig.source.pending_vector(), None);
++        assert_eq!(rig.source.next_deadline_ns(), None);
++        rig.advance_to(deadline(20));
++        assert_eq!(rig.source.pending_vector(), None);
++        assert_eq!(rig.source.stats().edges, 1);
++        assert_eq!(rig.lapic.vector_state(VECTOR), (false, false));
++    }
++
+     #[test]
+     fn bg97_empty_certificate_hit_does_not_take_inner_lock() {
+         let rig = Rig::new();
