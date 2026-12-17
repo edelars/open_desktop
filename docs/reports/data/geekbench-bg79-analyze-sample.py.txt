@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Audit BG75 sampled counters against BG71 snapshots and export window deltas."""
+from pathlib import Path
+import hashlib
+import json
+import re
+import statistics
+import sys
+
+LAB = Path('/private/tmp/od-iret-1214/bg79-lab')
+SNAP = LAB.parent / 'bg79-snapshots.json'
+OUT = LAB.parent / 'bg79-sample.json'
+PERIOD = 1 << 24
+MIN_SAMPLES = 30
+KINDS = ('poll', 'native')
+FIELDS = [f'{mode}_{name}' for mode in ('sup', 'other') for name in ('poll_total', 'poll_sampled', 'poll_wall_ns', 'callback_wall_ns', 'native_total', 'native_sampled', 'native_wall_ns')]
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1048576), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse(path):
+    records = {}
+    bg74 = {}
+    for line in path.read_text().splitlines():
+        if line.startswith('BG74 '):
+            fields = dict(part.split('=', 1) for part in line.split()[1:])
+            key = int(fields['cpu']), int(fields['threshold'])
+            require(key not in bg74, 'duplicate BG74')
+            bg74[key] = int(fields['cpl3'])
+            continue
+        if not line.startswith('BG75 '):
+            continue
+        pairs = [p.split('=', 1) for p in line.split()[1:]]
+        require(all(len(p) == 2 for p in pairs), 'malformed BG75')
+        row = dict(pairs)
+        require(len(row) == len(pairs) and set(row) == {'cpu', 'threshold', 'cpl3'} | set(FIELDS), 'BG75 fields')
+        for k, v in row.items():
+            require(re.fullmatch(r'[0-9]+', v) is not None, 'BG75 integer')
+            row[k] = int(v)
+        key = row['cpu'], row['threshold']
+        require(key[0] in range(4) and key[1] in (0, 4*PERIOD, 8*PERIOD, 24*PERIOD, 48*PERIOD), 'BG75 key')
+        require(key not in records, 'duplicate BG75')
+        for mode in ('sup', 'other'):
+            for kind in KINDS:
+                require(row[f'{mode}_{kind}_sampled'] <= row[f'{mode}_{kind}_total'], 'sample count')
+            require(row[f'{mode}_callback_wall_ns'] <= row[f'{mode}_poll_wall_ns'], 'nested timing')
+        records[key] = row
+    require(set(records) == set(bg74) and all(row['cpl3'] == bg74[key] for key, row in records.items()), 'BG74 snapshot mismatch')
+    return records
+
+
+def compare(profile, bg):
+    require(profile['cpl3'] == bg['cpl3'], 'CPL3 mismatch')
+    for kind, key in [('poll', 'polls'), ('native', 'native_entries')]:
+        require(sum(profile[f'{mode}_{kind}_total'] for mode in ('sup', 'other')) == bg[key], kind + ' total mismatch')
+
+
+def extract():
+    doc = json.loads(SNAP.read_text())
+    require(doc['format'] == 'bg71-snapshots-v1' and len(doc['rows']) == 16, 'snapshot format')
+    windows = []
+    for row in doc['rows']:
+        log = LAB / row['arm'] / ('scale-' + row['point']) / 'log'
+        require(sha(log) == row['log_sha256'], 'log SHA mismatch')
+        records = parse(log)
+        for cpu in range(4):
+            final = row['finals'][cpu]
+            expected = {0} | {t*PERIOD for t in (4, 8, 24, 48) if t*PERIOD <= final['cpl3']}
+            require({t for c, t in records if c == cpu} == expected, 'missing sample records')
+            compare(records[cpu, 0], final)
+            seq = [records[cpu, t] for t in sorted(expected - {0})] + [records[cpu, 0]]
+            for a, b in zip(seq, seq[1:]):
+                require(b['cpl3'] >= a['cpl3'] and all(b[k] >= a[k] for k in FIELDS), 'counter regression')
+        for bg in row['cpus']:
+            cpu = bg['cpu']
+            lo, hi = bg['start']['threshold'], bg['end']['threshold']
+            a, b = records[cpu, lo], records[cpu, hi]
+            compare(a, bg['start']); compare(b, bg['end'])
+            delta = {k: b[k] - a[k] for k in FIELDS}
+            require(b['cpl3'] - a['cpl3'] == bg['delta']['cpl3'] > 0, 'CPL3 delta')
+            for kind, key in [('poll', 'polls'), ('native', 'native_entries')]:
+                require(sum(delta[f'{m}_{kind}_total'] for m in ('sup', 'other')) == bg['delta'][key], 'delta totals')
+                for m in ('sup', 'other'):
+                    require(delta[f'{m}_{kind}_sampled'] <= delta[f'{m}_{kind}_total'], 'delta sampled')
+            for m in ('sup', 'other'):
+                require(delta[f'{m}_callback_wall_ns'] <= delta[f'{m}_poll_wall_ns'], 'delta nested timing')
+            estimates = {}
+            for mode in ('sup', 'other'):
+                for kind in KINDS:
+                    n = delta[f'{mode}_{kind}_sampled']
+                    estimates[f'{mode}_{kind}_wall_ns_per_event'] = delta[f'{mode}_{kind}_wall_ns'] / n if n >= MIN_SAMPLES else None
+                n = delta[f'{mode}_poll_sampled']
+                estimates[f'{mode}_callback_wall_ns_per_event'] = delta[f'{mode}_callback_wall_ns'] / n if n >= MIN_SAMPLES else None
+            windows.append({'point': row['point'], 'arm': row['arm'], 'mode': row['mode'], 'cpu': cpu, 'thresholds': [lo, hi], 'cpl3_delta': bg['delta']['cpl3'], 'delta': delta, 'estimates': estimates})
+    return {'format': 'bg75-sample-v1', 'snapshot_sha256': sha(SNAP), 'minimum_samples': MIN_SAMPLES, 'windows': windows}
+
+
+def show(doc):
+    require(doc['format'] == 'bg75-sample-v1', 'sample format')
+    for arm in ('int', 'fp'):
+        for mode in ('S', 'P'):
+            for cpu in range(1 if mode == 'S' else 4):
+                rows = [r for r in doc['windows'] if r['arm'] == arm and r['mode'] == mode and r['cpu'] == cpu]
+                require(len(rows) == 4, 'unbalanced grid')
+                parts = []
+                for k in rows[0]['estimates']:
+                    values = [r['estimates'][k] for r in rows if r['estimates'][k] is not None]
+                    parts.append(f'{k}={statistics.median(values):.1f}ns ({len(values)}/4)' if values else f'{k}=insufficient')
+                print(arm, mode + str(cpu), ', '.join(parts))
+
+
+def main():
+    if len(sys.argv) == 2:
+        show(json.loads(Path(sys.argv[1]).read_text())); return
+    require(len(sys.argv) == 1, 'usage: analyze-sample.py [bg79-sample.json]')
+    require(not OUT.exists(), 'output exists')
+    doc = extract(); show(doc)
+    with OUT.open('x') as f:
+        json.dump(doc, f, separators=(',', ':')); f.write('\n')
+    print('wrote', OUT)
+
+
+if __name__ == '__main__':
+    main()

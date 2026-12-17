@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Audit BG79 source samples against BG75 and export compact window deltas."""
+from pathlib import Path
+import hashlib
+import json
+import re
+import runpy
+import statistics
+import sys
+
+LAB = Path('/private/tmp/od-iret-1214/bg79-lab')
+SNAP = LAB.parent / 'bg79-snapshots.json'
+OUT = LAB.parent / 'bg79-source.json'
+PERIOD = 1 << 24
+MIN_SAMPLES = 30
+NAMES = ('nvme', 'uart', 'pit', 'lapic')
+FIELDS = [f'{n}_{s}' for n in NAMES for s in ('selected', 'called', 'wall_ns')] + ['nvme_ok', 'nvme_refused']
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1048576), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse(path):
+    records = {}
+    for line in path.read_text().splitlines():
+        if not line.startswith('BG79 '):
+            continue
+        pairs = [part.split('=', 1) for part in line.split()[1:]]
+        require(all(len(p) == 2 for p in pairs), 'malformed BG79')
+        row = dict(pairs)
+        require(len(row) == len(pairs) and set(row) == {'cpu', 'threshold', 'cpl3'} | set(FIELDS), 'BG79 fields')
+        for key, value in row.items():
+            require(re.fullmatch(r'[0-9]+', value) is not None, 'BG79 integer')
+            row[key] = int(value)
+        key = row['cpu'], row['threshold']
+        require(key[0] in range(4) and key[1] in (0, 4*PERIOD, 8*PERIOD, 24*PERIOD, 48*PERIOD), 'BG79 key')
+        require(key not in records, 'duplicate BG79')
+        records[key] = row
+    return records
+
+
+def check(row, bg75):
+    require(sum(row[n + '_selected'] for n in NAMES) == bg75['other_poll_sampled'], 'selected total')
+    require(row['nvme_ok'] + row['nvme_refused'] == row['nvme_called'], 'NVMe outcomes')
+    require(all(row[n + '_called'] or row[n + '_wall_ns'] == 0 for n in NAMES), 'timing without calls')
+    require(all(row[n + '_selected'] or row[n + '_called'] == 0 for n in NAMES), 'calls without selections')
+    require(all(row[n + '_wall_ns'] <= bg75['other_callback_wall_ns'] for n in NAMES), 'timing nesting')
+
+
+def extract():
+    doc = json.loads(SNAP.read_text())
+    require(doc['format'] == 'bg71-snapshots-v1' and len(doc['rows']) == 16, 'snapshot format')
+    sample = runpy.run_path(str(LAB / 'analyze-sample.py'))
+    windows = []
+    for row in doc['rows']:
+        log = LAB / row['arm'] / ('scale-' + row['point']) / 'log'
+        require(sha(log) == row['log_sha256'], 'log SHA mismatch')
+        records, bg75 = parse(log), sample['parse'](log)
+        require(set(records) == set(bg75), 'BG75 record set')
+        for key, item in records.items():
+            require(item['cpl3'] == bg75[key]['cpl3'], 'BG75 CPL3')
+            check(item, bg75[key])
+        for cpu in range(4):
+            final = row['finals'][cpu]
+            expected = {0} | {t*PERIOD for t in (4, 8, 24, 48) if t*PERIOD <= final['cpl3']}
+            require({t for c, t in records if c == cpu} == expected, 'missing BG79 records')
+            require(records[cpu, 0]['cpl3'] == final['cpl3'], 'final CPL3')
+            seq = [records[cpu, t] for t in sorted(expected - {0})] + [records[cpu, 0]]
+            for a, b in zip(seq, seq[1:]):
+                require(b['cpl3'] >= a['cpl3'] and all(b[k] >= a[k] for k in FIELDS), 'counter regression')
+        for bg in row['cpus']:
+            cpu = bg['cpu']; lo = bg['start']['threshold']; hi = bg['end']['threshold']
+            a, b = records[cpu, lo], records[cpu, hi]
+            require(a['cpl3'] == bg['start']['cpl3'] and b['cpl3'] == bg['end']['cpl3'], 'window CPL3')
+            d = {k: b[k] - a[k] for k in FIELDS}
+            old_a, old_b = bg75[cpu, lo], bg75[cpu, hi]
+            check(d, {k: old_b[k] - old_a[k] for k in ('other_poll_sampled', 'other_callback_wall_ns')})
+            estimates = {n: d[n + '_wall_ns'] / d[n + '_called'] if d[n + '_called'] >= MIN_SAMPLES else None for n in NAMES}
+            frequencies = {n: d[n + '_called'] / d[n + '_selected'] if d[n + '_selected'] else None for n in NAMES}
+            windows.append({'point': row['point'], 'arm': row['arm'], 'mode': row['mode'], 'cpu': cpu, 'thresholds': [lo, hi], 'cpl3_delta': bg['delta']['cpl3'], 'delta': d, 'calls_per_selected': frequencies, 'estimates_ns_per_call': estimates, 'log_sha256': row['log_sha256']})
+    return {'format': 'bg79-source-v1', 'snapshot_sha256': sha(SNAP), 'minimum_samples': MIN_SAMPLES, 'timings': 'sampled source sections; not total callback time', 'windows': windows}
+
+
+def show(doc):
+    require(doc['format'] == 'bg79-source-v1', 'source format')
+    for arm in ('int', 'fp'):
+        for mode in ('S', 'P'):
+            for cpu in range(1 if mode == 'S' else 4):
+                rows = [r for r in doc['windows'] if r['arm'] == arm and r['mode'] == mode and r['cpu'] == cpu]
+                require(len(rows) == 4, 'unbalanced grid')
+                parts = []
+                for name in NAMES:
+                    values = [r['estimates_ns_per_call'][name] for r in rows if r['estimates_ns_per_call'][name] is not None]
+                    ratios = [r['calls_per_selected'][name] for r in rows if r['calls_per_selected'][name] is not None]
+                    timing = f'{statistics.median(values):.1f}ns ({len(values)}/4)' if values else 'insufficient'
+                    frequency = f'{statistics.median(ratios):.3f}' if ratios else 'n/a'
+                    parts.append(f'{name}={timing}, calls/selected={frequency}')
+                print(arm, mode + str(cpu), '; '.join(parts))
+
+
+def main():
+    if len(sys.argv) == 2:
+        show(json.loads(Path(sys.argv[1]).read_text())); return
+    require(len(sys.argv) == 1, 'usage: analyze-source.py [bg79-source.json]')
+    require(not OUT.exists(), 'output exists')
+    doc = extract(); show(doc)
+    with OUT.open('x') as f:
+        json.dump(doc, f, separators=(',', ':')); f.write('\n')
+    print('wrote', OUT)
+
+
+if __name__ == '__main__':
+    main()

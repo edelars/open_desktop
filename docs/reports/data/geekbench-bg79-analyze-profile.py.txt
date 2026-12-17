@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Cross-check BG74 profile records against validated BG71 snapshots."""
+from pathlib import Path
+import hashlib
+import json
+import re
+import statistics
+import sys
+
+LAB = Path('/private/tmp/od-iret-1214/bg79-lab')
+SNAP = LAB.parent / 'bg79-snapshots.json'
+OUT = LAB.parent / 'bg79-profile.json'
+PERIOD = 1 << 24
+EXITS = 'budget slow rdtsc rep device port_io port kick revoke privileged'.split()
+FIELDS = ('cpl3 call_n call_wall_ns call_cpu_ns dispatch_n dispatch_wall_ns dispatch_cpu_ns publish_n publish_wall_ns publish_cpu_ns sup_runs sup_retired sup_zero sup_wall_ns sup_cpu_ns other_runs other_retired other_zero other_wall_ns other_cpu_ns irq exceptions pf gp clock_errors rip_overflow_runs rip_overflow_retired').split() + [f'{mode}_exit_{kind}' for mode in ('sup', 'other') for kind in EXITS]
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1048576), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse(path):
+    profiles, rips = {}, {}
+    for line in path.read_text().splitlines():
+        if not (line.startswith('BG74 ') or line.startswith('BG74_RIP ')):
+            continue
+        tag, *parts = line.split()
+        pairs = [p.split('=', 1) for p in parts]
+        require(all(len(p) == 2 for p in pairs), 'malformed profile record')
+        row = dict(pairs)
+        expected = ({'cpu', 'threshold'} | set(FIELDS)) if tag == 'BG74' else {'cpu', 'threshold', 'rip', 'runs', 'retired', 'zero'}
+        require(len(row) == len(pairs) and set(row) == expected, 'profile fields')
+        for k in row:
+            pattern = r'0x[0-9a-fA-F]+' if k == 'rip' else r'[0-9]+'
+            require(re.fullmatch(pattern, row[k]) is not None, 'profile number')
+            row[k] = int(row[k], 16 if k == 'rip' else 10)
+        key = row['cpu'], row['threshold']
+        require(key[0] in range(4) and key[1] in (0, 4*PERIOD, 8*PERIOD, 24*PERIOD, 48*PERIOD), 'profile key')
+        if tag == 'BG74':
+            require(key not in profiles, 'duplicate profile')
+            profiles[key] = row
+        else:
+            table = rips.setdefault(key, {})
+            require(row['rip'] not in table, 'duplicate RIP')
+            table[row['rip']] = row
+    require(set(rips) <= set(profiles), 'orphan RIP')
+    for key, row in profiles.items():
+        require(row['clock_errors'] == 0, 'thread CPU clock error')
+        table = rips.get(key, {})
+        require(len(table) <= 256, 'RIP capacity')
+        require(all(x['zero'] <= x['runs'] for x in table.values()), 'RIP zero')
+        for mode in ('sup', 'other'):
+            require(sum(row[f'{mode}_exit_{k}'] for k in EXITS) == row[f'{mode}_runs'], 'exit counts')
+            require(row[f'{mode}_zero'] <= row[f'{mode}_runs'], 'zero count')
+        require(row['pf'] + row['gp'] <= row['exceptions'], 'exception counts')
+        require(row['dispatch_n'] <= row['call_n'] and row['publish_n'] >= 0, 'call counts')
+        if key[1]:
+            require(key[1] <= row['cpl3'] <= key[1] + 65536, 'threshold overshoot')
+    return profiles, rips
+
+
+def main():
+    if len(sys.argv) == 2:
+        doc = json.loads(Path(sys.argv[1]).read_text())
+        require(doc['format'] == 'bg74-profile-v1', 'profile format')
+        show(doc['windows'])
+        return
+    require(len(sys.argv) == 1, 'usage: analyze-profile.py [bg79-profile.json]')
+    require(not OUT.exists(), 'profile output exists')
+    doc = json.loads(SNAP.read_text())
+    require(doc['format'] == 'bg71-snapshots-v1' and len(doc['rows']) == 16, 'snapshot format')
+    result = []
+    for row in doc['rows']:
+        dest = LAB / row['arm'] / ('scale-' + row['point'])
+        require(sha(dest / 'log') == row['log_sha256'], 'log SHA')
+        profiles, rips = parse(dest / 'log')
+        finals = row['finals']
+        for cpu in range(4):
+            require((cpu, 0) in profiles and profiles[cpu, 0]['cpl3'] == finals[cpu]['cpl3'], 'final mismatch')
+            expected = {0} | {t*PERIOD for t in (4, 8, 24, 48) if t*PERIOD <= finals[cpu]['cpl3']}
+            require({threshold for c, threshold in profiles if c == cpu} == expected, 'missing or extra profile thresholds')
+            sequence = [profiles[cpu, t] for t in sorted(expected - {0})] + [profiles[cpu, 0]]
+            base = profiles.get((cpu, 4*PERIOD))
+            for record in sequence:
+                threshold = record['threshold']
+                table = rips.get((cpu, threshold), {})
+                before = base is None or threshold == 4*PERIOD
+                if before:
+                    require(not table and record['rip_overflow_runs'] == 0 and record['rip_overflow_retired'] == 0, 'RIP before collection')
+                else:
+                    require(sum(v['runs'] for v in table.values()) + record['rip_overflow_runs'] == record['sup_runs'] - base['sup_runs'], 'RIP runs since threshold 4')
+                    require(sum(v['retired'] for v in table.values()) + record['rip_overflow_retired'] == record['sup_retired'] - base['sup_retired'], 'RIP retired since threshold 4')
+            for a, b in zip(sequence, sequence[1:]):
+                require(all(a[k] <= b[k] for k in FIELDS), 'profile counter regression')
+        for sample in row['cpus']:
+            cpu = sample['cpu']
+            lo = sample['start']['threshold']; hi = sample['end']['threshold']
+            a, b = profiles[cpu, lo], profiles[cpu, hi]
+            require(a['cpl3'] == sample['start']['cpl3'] and b['cpl3'] == sample['end']['cpl3'], 'snapshot mismatch')
+            delta = {k: b[k] - a[k] for k in FIELDS}
+            require(delta['cpl3'] == sample['delta']['cpl3'] and delta['cpl3'] > 0, 'delta mismatch')
+            require(delta['call_n'] == sample['delta']['calls'], 'call count mismatch')
+            for profile, bg in ((a, sample['start']), (b, sample['end'])):
+                require(profile['other_runs'] == bg['runs_cpl3'] and profile['sup_runs'] == bg['runs'] - bg['runs_cpl3'], 'Turbo mode mismatch')
+            for profile, bg in ((a, sample['start']), (b, sample['end'])):
+                require(0 <= profile['publish_n'] - bg['publications'] <= 1, 'publication mismatch')
+            ra, rb = rips.get((cpu, lo), {}), rips.get((cpu, hi), {})
+            require(set(ra) <= set(rb), 'RIP disappeared')
+            changes = []
+            for rip, end in rb.items():
+                start = ra.get(rip, {'runs': 0, 'retired': 0, 'zero': 0})
+                d = {k: end[k] - start[k] for k in ('runs', 'retired', 'zero')}
+                require(all(v >= 0 for v in d.values()), 'RIP regression')
+                if d['runs'] or d['retired']:
+                    changes.append({'rip': hex(rip), **d})
+            overflow_runs = delta['rip_overflow_runs']
+            overflow_retired = delta['rip_overflow_retired']
+            require(sum(x['runs'] for x in changes) + overflow_runs == delta['sup_runs'], 'window RIP runs')
+            require(sum(x['retired'] for x in changes) + overflow_retired == delta['sup_retired'], 'window RIP retired')
+            changes.sort(key=lambda x: x['runs'], reverse=True)
+            result.append({'rip_overflow_run_fraction': overflow_runs / delta['sup_runs'] if delta['sup_runs'] else 0, 'rip_overflow_retired_fraction': overflow_retired / delta['sup_retired'] if delta['sup_retired'] else 0, 'point': row['point'], 'arm': row['arm'], 'mode': row['mode'], 'cpu': cpu, 'thresholds': [lo, hi], 'delta': delta, 'top_rip': changes[:10], 'remaining_rip_count': max(0, len(changes)-10)})
+    output = {'format': 'bg74-profile-v1', 'snapshot_sha256': sha(SNAP), 'windows': result}
+    show(result)
+    with OUT.open('x') as f:
+        json.dump(output, f, separators=(',', ':')); f.write('\n')
+    print('wrote', OUT)
+
+
+def show(result):
+    for arm in ('int', 'fp'):
+        for mode in ('S', 'P'):
+            for cpu in range(1 if mode == 'S' else 4):
+                items = [x for x in result if x['arm'] == arm and x['mode'] == mode and x['cpu'] == cpu]
+                require(len(items) == 4, 'unbalanced grid')
+                fields = ('call_cpu_ns', 'dispatch_cpu_ns', 'publish_cpu_ns', 'sup_cpu_ns', 'other_cpu_ns', 'irq', 'exceptions')
+                print(arm, mode + str(cpu), 'median per million CPL3:', ', '.join(f"{k}={statistics.median(x['delta'][k]*1e6/x['delta']['cpl3'] for x in items):.2f}" for k in fields), 'RIP overflow runs/retired max:', f"{max(x['rip_overflow_run_fraction'] for x in items):.2%}/{max(x['rip_overflow_retired_fraction'] for x in items):.2%}")
+
+
+if __name__ == '__main__':
+    main()
