@@ -7849,9 +7849,16 @@ impl<'e> Ctx<'e> {
     /// before the check runs again; an access the helper does not take (a crossing, not RAM, a
     /// fault, a watched page) leaves before the instruction. x16 is clobbered.
     fn host128(&mut self, write: bool) {
-        // TURBO_SSE S3: a miss calls the memory helper, which clobbers the homes. The
-        // flush sits before the restart label, so the stub's return does not redo it.
-        self.xmm_flush_invalidate();
+        self.host128_with_homes(write, false);
+    }
+
+    fn host128_with_homes(&mut self, write: bool, preserve: bool) {
+        let (home_valid, home_dirty) = if preserve {
+            (xmm_home_mask(&self.home_valid), self.home_dirty_mask())
+        } else {
+            self.xmm_flush_invalidate();
+            (0, 0)
+        };
         let restart = self.asm.label();
         let slow = self.asm.label();
         self.asm.bind(restart);
@@ -7867,8 +7874,8 @@ impl<'e> Ctx<'e> {
             save: Vec::new(),
             rip: self.rip,
             mmio: None,
-            home_valid: 0,
-            home_dirty: 0,
+            home_valid,
+            home_dirty,
         });
         self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
     }
@@ -7967,8 +7974,8 @@ impl<'e> Ctx<'e> {
             self.deferred_fpsr_may_be_live = false;
         }
         let at = |xmm: u8| 16 * i32::from(xmm);
-        // A resident home proves a previous gate on this linear block. These register-only
-        // forms and MOVD m32 reload x16 when needed and never consume the gate's pointer.
+        // A resident home proves a previous gate on this linear block. These forms reload
+        // x16 when needed and never consume the gate's pointer.
         let can_reuse_gate = matches!(
             form,
             SseForm::Vector {
@@ -7982,7 +7989,8 @@ impl<'e> Ctx<'e> {
                 | SseForm::Paddq { .. }
                 | SseForm::Punpckldq { .. }
                 | SseForm::Punpcklqdq { .. }
-        ) || matches!(form, SseForm::FromInteger { src: Operand::Memory(mem), .. } if mem.size == OperandSize::Dword);
+        ) || bounded_packed
+            || matches!(form, SseForm::FromInteger { src: Operand::Memory(mem), .. } if mem.size == OperandSize::Dword);
         let can_reuse_gate = can_reuse_gate && self.home_valid.iter().any(|&valid| valid);
         if !can_reuse_gate {
             self.xmm_gate();
@@ -10925,6 +10933,16 @@ impl<'e> Ctx<'e> {
     /// 16-byte path into v1, a scalar one in element 0). The destination is ensured
     /// after any memory helper call.
     fn fp_load_binary(&mut self, shape: SseFpShape, dst: u8, src: Sse3Source) -> (u32, u32) {
+        self.fp_load_binary_with_homes(shape, dst, src, false)
+    }
+
+    fn fp_load_binary_with_homes(
+        &mut self,
+        shape: SseFpShape,
+        dst: u8,
+        src: Sse3Source,
+        preserve: bool,
+    ) -> (u32, u32) {
         let dreg = Self::xmm_home(dst);
         match src {
             Sse3Source::Register(src) => {
@@ -10934,7 +10952,7 @@ impl<'e> Ctx<'e> {
             }
             Sse3Source::Memory(mem) => {
                 if shape.is_packed() {
-                    self.m128_source(&mem);
+                    self.m128_source_with_homes(&mem, preserve);
                     self.asm.emit(a64::ldr_q(1, 13, 0));
                     if self.memory_order == super::MemoryOrder::Tso {
                         self.asm.emit(0xD503_39BF); // DMB ISHLD
@@ -11498,24 +11516,28 @@ impl<'e> Ctx<'e> {
     /// before the instruction with the XMM register and MXCSR untouched; the general step
     /// then runs it with its exact semantics.
     fn fp_arith(&mut self, kind: SseFpArithKind, shape: SseFpShape, dst: u8, src: Sse3Source) {
-        self.xmm_gate();
-        let exit = self.exit_before();
         let bounded_packed = matches!(shape, SseFpShape::Packed32)
             && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
-        let reuse_env = bounded_packed
-            && matches!(src, Sse3Source::Register(_))
-            && self.fp_env_next == Some((self.k, self.rip));
+        if !bounded_packed {
+            self.xmm_gate();
+        }
+        let exit = self.exit_before();
+        let reuse_admission = bounded_packed && self.fp_env_next == Some((self.k, self.rip));
+        // A memory helper can change the host FP environment even after guest admission.
+        let reuse_host = reuse_admission && matches!(src, Sse3Source::Register(_));
         self.fp_env_next = None;
-        if !reuse_env {
+        if !reuse_admission {
             self.fp_mxcsr_gate(exit);
         }
-        let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
+        // Keep the pre-instruction exit's dirty snapshot valid across a memory miss.
+        let preserve = bounded_packed && matches!(src, Sse3Source::Memory(_));
+        let (dreg, sreg) = self.fp_load_binary_with_homes(shape, dst, src, preserve);
         if !bounded_packed {
             self.fp_preserve_home(dst);
         }
         // Save host FP state for restoration before any exit or commit. The operation normally
         // starts with cleared FPSR; the packed fast path may reuse IXC if guest PE is already set.
-        if !reuse_env {
+        if !reuse_host {
             self.asm.emit(a64::mrs_fpcr(14));
             self.asm.emit(a64::mrs_fpsr(15));
         }
@@ -12774,9 +12796,13 @@ impl<'e> Ctx<'e> {
     /// for an unaligned one and every access the memory helper does not take leave before the
     /// instruction), and the XMM base into x16 again.
     fn m128_source(&mut self, mem: &MemoryOperand) {
+        self.m128_source_with_homes(mem, false);
+    }
+
+    fn m128_source_with_homes(&mut self, mem: &MemoryOperand, preserve: bool) {
         self.address(mem, false);
         self.aligned128();
-        self.host128(false);
+        self.host128_with_homes(false, preserve);
         self.xmm_reload();
     }
 

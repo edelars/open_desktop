@@ -20622,3 +20622,522 @@ fn resident_loop_legacy_vector_alias_and_fallback_match_reference() {
         }
     }
 }
+
+#[test]
+fn packed_fp_memory_reuses_only_adjacent_admission_and_keeps_host_reads() {
+    use od_jit::arm64::a64;
+    let cases: &[(&str, &[u8], u64, usize, usize, usize)] = &[
+        ("memory entry", &[0x0f, 0x58, 0x03], 1, 1, 1, 1),
+        (
+            "register then memory",
+            &[0x0f, 0x58, 0xc1, 0x0f, 0x59, 0x13],
+            2,
+            1,
+            1,
+            2,
+        ),
+        (
+            "register pair",
+            &[0x0f, 0x58, 0xc1, 0x0f, 0x59, 0xd3],
+            2,
+            1,
+            1,
+            1,
+        ),
+        (
+            "copy breaks admission",
+            &[0x0f, 0x58, 0xc1, 0x0f, 0x28, 0xe5, 0x0f, 0x59, 0x13],
+            3,
+            1,
+            2,
+            2,
+        ),
+    ];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for &(name, program, instructions, expected_xmm, expected_mxcsr, expected_mrs) in cases {
+            let mut machine = Machine::new(0x154);
+            let mut code = program.to_vec();
+            code.push(0xf4);
+            machine.code(CODE, &code);
+            machine.sse(29);
+            machine.fp_sse_declared = true;
+            machine.state.gpr[RBX as usize] = DATA;
+            for reg in 0..6 {
+                machine.fp.as_mut().unwrap().sse.xmm[reg] =
+                    0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+            }
+            put(&machine.bus, DATA, &0x3f00_0000u32.to_le_bytes().repeat(4));
+            let mut engine = Engine::fresh(&machine, order);
+            let report = run_turbo(&mut machine, engine.get(), instructions + 10);
+            assert_eq!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::Halted),
+                "{name}"
+            );
+            assert_eq!(report.instructions_executed, instructions + 1, "{name}");
+            assert_eq!(engine.get().stats.retired, instructions, "{name}");
+            assert_eq!(engine.get().stats.general_steps, 1, "{name}");
+            assert_eq!(engine.get().stats.compiled_blocks, 1, "{name}");
+            let words = engine.get().generated_words_for_test();
+            let gate = a64::ldr_imm(8, 16, 21, super::CTX_XMM);
+            let xmm = words
+                .windows(2)
+                .filter(|w| w[0] == gate && w[1] & 0xff00_001f == 0xb400_0010)
+                .count();
+            let mxcsr = words
+                .windows(2)
+                .filter(|w| {
+                    w[0] == a64::ldr_imm(8, 14, 21, super::CTX_MXCSR)
+                        && w[1] == a64::ldr_imm(4, 14, 14, 0)
+                })
+                .count();
+            let fpcr = words.iter().filter(|&&w| w == a64::mrs_fpcr(14)).count();
+            let fpsr = words.iter().filter(|&&w| w == a64::mrs_fpsr(15)).count();
+            assert_eq!(
+                (xmm, mxcsr, fpcr, fpsr),
+                (expected_xmm, expected_mxcsr, expected_mrs, expected_mrs),
+                "{name} {order:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn packed_fp_adjacent_memory_gates_and_breaks_match_reference() {
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for code in [
+            &[0x0f, 0x58, 0xc1, 0x0f, 0x59, 0x03][..], // adjacent, dst aliases prior
+            &[0x0f, 0x58, 0xc1, 0x0f, 0x28, 0xe5, 0x0f, 0x59, 0x13][..], // copy breaks proof
+            &[0x0f, 0x58, 0xc1, 0x0f, 0xae, 0x53, 0x20, 0x0f, 0x59, 0x13][..], // LDMXCSR
+        ] {
+            for (mxcsr, new_mxcsr) in [(0x1f80u32, 0x1fa0u32), (0x1fa0, 0x3fa0), (0x9f80, 0x1f80)] {
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, code);
+                    m.sse(29);
+                    m.fp_sse_declared = true;
+                    m.state.gpr[RBX as usize] = DATA;
+                    m.state.rflags |= 1 | (1 << 6);
+                    let fp = m.fp.as_mut().unwrap();
+                    fp.sse.mxcsr = mxcsr;
+                    for (reg, bits) in [
+                        (0, 0x3f80_0001u32),
+                        (1, 0x3440_0000),
+                        (2, 0x3f80_0000),
+                        (5, 0x3f00_0000),
+                    ] {
+                        fp.sse.xmm[reg] = bits.to_le_bytes().repeat(4).try_into().unwrap();
+                    }
+                    put(&m.bus, DATA, &0x3f00_0001u32.to_le_bytes().repeat(4));
+                    put(&m.bus, DATA + 0x20, &new_mxcsr.to_le_bytes());
+                };
+                let count = if code.len() == 6 { 2 } else { 3 };
+                let out = Case::new("adjacent FP admission", 0x154, &prepare)
+                    .program(code)
+                    .budget(count)
+                    .calls(1)
+                    .fresh()
+                    .memory_order(order)
+                    .check();
+                assert_eq!(out.report.instructions_executed, count);
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_fp_memory_cold_replay_preserves_preexisting_dirty_homes() {
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for opcode in [0x58, 0x59] {
+            // The destination and two other homes are dirty before the cold replay.
+            let code = [
+                0x66, 0x0f, 0xef, 0xee, 0x66, 0x0f, 0xef, 0xf7, 0x0f, 0x28, 0xc2, 0x0f, opcode,
+                0x03,
+            ];
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.sse(29);
+                m.fp_sse_declared = true;
+                m.state.gpr[RBX as usize] = DATA;
+                m.state.rflags |= 1 | (1 << 6);
+                let fp = m.fp.as_mut().unwrap();
+                fp.sse.mxcsr = 0x1f80;
+                fp.sse.xmm[0] = 0x3f00_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+                fp.sse.xmm[2] = 0x7f7f_ffffu32.to_le_bytes().repeat(4).try_into().unwrap();
+                fp.sse.xmm[5] = [0x55; 16];
+                fp.sse.xmm[6] = [0x33; 16];
+                fp.sse.xmm[7] = [0x77; 16];
+                put(&m.bus, DATA, &0x7f7f_ffffu32.to_le_bytes().repeat(4));
+            };
+            let mut reference = Machine::new(0x153);
+            let mut turbo = Machine::new(0x153);
+            prepare(&mut reference);
+            prepare(&mut turbo);
+            let mut engine = Engine::fresh(&turbo, order);
+            engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+            let left = run_reference(&mut reference, 4);
+            let right = run_turbo(&mut turbo, engine.get(), 4);
+            assert!(engine.get().stats.helper_reads > 0, "cold 128-bit fill");
+            assert_eq!(engine.get().stats.retired, 3, "FP overflow must replay");
+            assert_eq!(engine.get().stats.general_steps, 1);
+            assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[5], [0x66; 16]);
+            assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[6], [0x44; 16]);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None,
+                "opcode={opcode:x} order={order:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn packed_fp_memory_preserves_homes_on_cold_fill_and_warm_hit() {
+    use od_jit::arm64::a64;
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for opcode in [0x58, 0x59] {
+            for dst in [0u8, 2] {
+                let mut code = vec![0x66, 0x0f, 0xef, 0xc1, 0x66, 0x0f, 0xef, 0xee];
+                code.extend_from_slice(&[0x0f, opcode, 0x03 | (dst << 3)]);
+                code.push(0xf4);
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(29);
+                    m.fp_sse_declared = true;
+                    m.state.gpr[RBX as usize] = DATA;
+                    m.state.rflags |= 1 | (1 << 6);
+                    let fp = m.fp.as_mut().unwrap();
+                    fp.sse.mxcsr = 0x1fa0;
+                    fp.sse.xmm[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+                    fp.sse.xmm[1] = [0; 16];
+                    fp.sse.xmm[2] = fp.sse.xmm[0];
+                    fp.sse.xmm[5] = [0x55; 16];
+                    fp.sse.xmm[6] = [0x33; 16];
+                    put(&m.bus, DATA, &0x3f00_0001u32.to_le_bytes().repeat(4));
+                };
+                let mut reference = Machine::new(0x153);
+                let mut turbo = Machine::new(0x153);
+                prepare(&mut reference);
+                prepare(&mut turbo);
+                let mut engine = Engine::fresh(&turbo, order);
+                engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+                for pass in 0..2 {
+                    let reads = engine.get().stats.helper_reads;
+                    let retired = engine.get().stats.retired;
+                    let left = run_reference(&mut reference, 100);
+                    let right = run_turbo(&mut turbo, engine.get(), 100);
+                    assert_eq!(
+                        difference(&reference, &turbo, &view(&left), &view(&right)),
+                        None,
+                        "opcode={opcode:x} dst={dst} pass={pass}"
+                    );
+                    assert_eq!(engine.get().stats.retired - retired, 3);
+                    if pass == 0 {
+                        assert!(engine.get().stats.helper_reads > reads);
+                        let words = engine.get().generated_words_for_test();
+                        let tlb = words
+                            .iter()
+                            .position(|&w| w == a64::ldp(15, 14, 14, 0))
+                            .expect("128-bit TLB lookup");
+                        assert!(
+                            !words[..tlb].contains(&a64::str_q(21, 16, 80)),
+                            "dirty xmm5 must not flush before TLB hit"
+                        );
+                    } else {
+                        assert_eq!(engine.get().stats.helper_reads, reads);
+                    }
+                    carry(&mut reference, &left);
+                    carry(&mut turbo, &right);
+                    reference.state.rip = CODE;
+                    turbo.state.rip = CODE;
+                    reference.state.activity = Some(CpuActivity::Running);
+                    turbo.state.activity = Some(CpuActivity::Running);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_fp_memory_alignment_and_fault_leave_dirty_homes_intact() {
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for opcode in [0x58, 0x59] {
+            for address in [DATA + 1, UNMAPPED] {
+                let code = [0x66, 0x0f, 0xef, 0xee, 0x0f, opcode, 0x03, 0xf4];
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(29);
+                    m.fp_sse_declared = true;
+                    m.idt();
+                    m.state.gpr[RBX as usize] = address;
+                    m.state.rflags |= 1 | (1 << 6);
+                    let fp = m.fp.as_mut().unwrap();
+                    fp.sse.mxcsr = 0x1fa0;
+                    fp.sse.xmm[0] = 0x3f80_0000u32.to_le_bytes().repeat(4).try_into().unwrap();
+                    fp.sse.xmm[5] = [0x55; 16];
+                    fp.sse.xmm[6] = [0x33; 16];
+                };
+                let mut reference = Machine::new(0x153);
+                let mut turbo = Machine::new(0x153);
+                prepare(&mut reference);
+                prepare(&mut turbo);
+                let mut engine = Engine::fresh(&turbo, order);
+                engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+                let left = run_reference(&mut reference, 100);
+                let right = run_turbo(&mut turbo, engine.get(), 100);
+                assert_eq!(
+                    difference(&reference, &turbo, &view(&left), &view(&right)),
+                    None,
+                    "opcode={opcode:x} address={address:#x}"
+                );
+                assert!(engine.get().stats.retired >= 1);
+                assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[5], [0x66; 16]);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn packed_fp_memory_helper_and_replay_restore_host_fp_state() {
+    let _restore = PackedHostFpRestore::capture();
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for opcode in [0x58, 0x59] {
+            for (lhs, rhs) in [(0x3f80_0001u32, 0x3f00_0001u32), (0x7f7f_ffff, 0x7f7f_ffff)] {
+                let code = [0x66, 0x0f, 0xef, 0xee, 0x0f, opcode, 0x03];
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(29);
+                    m.fp_sse_declared = true;
+                    m.state.gpr[RBX as usize] = DATA;
+                    let fp = m.fp.as_mut().unwrap();
+                    fp.sse.mxcsr = 0x1fa0;
+                    fp.sse.xmm[0] = lhs.to_le_bytes().repeat(4).try_into().unwrap();
+                    fp.sse.xmm[5] = [0x55; 16];
+                    fp.sse.xmm[6] = [0x33; 16];
+                    put(&m.bus, DATA, &rhs.to_le_bytes().repeat(4));
+                };
+                let mut reference = Machine::new(0x153);
+                let mut turbo = Machine::new(0x153);
+                prepare(&mut reference);
+                prepare(&mut turbo);
+                let state = turbo.state.clone();
+                let fp = turbo.fp.clone();
+                let defined = turbo.defined;
+                let mut engine = Engine::fresh(&turbo, order);
+                engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+                for pass in 0..2 {
+                    reference.state = state.clone();
+                    reference.fp = fp.clone();
+                    reference.defined = defined;
+                    turbo.state = state.clone();
+                    turbo.fp = fp.clone();
+                    turbo.defined = defined;
+                    let reads = engine.get().stats.helper_reads;
+                    let retired = engine.get().stats.retired;
+                    let general = engine.get().stats.general_steps;
+                    let left = run_reference(&mut reference, 2);
+                    let before = packed_pair_host_state(0x8f, true);
+                    let right = run_turbo(&mut turbo, engine.get(), 2);
+                    let after = packed_pair_host_state(0x8f, false);
+                    assert_eq!(before, after);
+                    let replay = lhs == 0x7f7f_ffff;
+                    assert_eq!(
+                        engine.get().stats.retired - retired,
+                        if replay { 1 } else { 2 }
+                    );
+                    assert_eq!(
+                        engine.get().stats.general_steps - general,
+                        u64::from(replay)
+                    );
+                    assert_eq!(
+                        difference(&reference, &turbo, &view(&left), &view(&right)),
+                        None,
+                        "opcode={opcode:x} lhs={lhs:x} pass={pass}"
+                    );
+                    if pass == 0 {
+                        assert!(engine.get().stats.helper_reads > reads);
+                    } else {
+                        assert_eq!(engine.get().stats.helper_reads, reads);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn deferred_packed_fp_memory_cold_helper_preserves_homes_and_host_state() {
+    let _restore = PackedHostFpRestore::capture();
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for opcode in [0x58, 0x59] {
+            for overflow in [false, true] {
+                for initial_ixc in [false, true] {
+                    // An unrelated dirty home, then bounded inexact register ADDPS with guest
+                    // PE already sticky, then a cold packed memory operation.
+                    let code = [0x66, 0x0f, 0xef, 0xee, 0x0f, 0x58, 0xc1, 0x0f, opcode, 0x13];
+                    let prepare = |m: &mut Machine| {
+                        m.code(CODE, &code);
+                        m.sse(29);
+                        m.fp_sse_declared = true;
+                        m.state.gpr[RBX as usize] = DATA;
+                        m.state.rflags |= 1 | (1 << 6);
+                        let fp = m.fp.as_mut().unwrap();
+                        fp.sse.mxcsr = 0x1fa0;
+                        for (reg, bits) in [
+                            (0, 0x3f80_0000u32),
+                            (1, 0x3440_0000),
+                            (2, if overflow { 0x7f7f_ffff } else { 0x3f80_0001 }),
+                        ] {
+                            fp.sse.xmm[reg] = bits.to_le_bytes().repeat(4).try_into().unwrap();
+                        }
+                        fp.sse.xmm[5] = [0x55; 16];
+                        fp.sse.xmm[6] = [0x33; 16];
+                        let rhs = if overflow {
+                            0x7f7f_ffffu32
+                        } else {
+                            0x3f00_0001u32
+                        };
+                        put(&m.bus, DATA, &rhs.to_le_bytes().repeat(4));
+                    };
+                    let mut reference = Machine::new(0x153);
+                    let mut turbo = Machine::new(0x153);
+                    prepare(&mut reference);
+                    prepare(&mut turbo);
+                    let mut engine = Engine::fresh(&turbo, order);
+                    engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+                    engine.get().ctx.mem_helper = observe_deferred_mem_helper as *const () as usize;
+                    let left = run_reference(&mut reference, 3);
+                    let fpsr = (1u64 << 27) | if initial_ixc { 0x10 } else { 0 };
+                    DEFERRED_HELPER_FPSR.with(|cell| cell.set(u64::MAX));
+                    packed_pair_host_state(fpsr, true);
+                    let right = run_turbo(&mut turbo, engine.get(), 3);
+                    // The observation helper deliberately changes FPSR to QC|OFC after recording
+                    // its entry state; that host-side change must survive the generated code.
+                    packed_pair_host_state((1 << 27) | 8, false);
+                    assert_eq!(DEFERRED_HELPER_FPSR.with(|cell| cell.get()), fpsr);
+                    assert!(engine.get().stats.helper_reads > 0);
+                    assert_eq!(engine.get().ctx.deferred_fpsr, 0);
+                    assert_eq!(engine.get().stats.retired, if overflow { 2 } else { 3 });
+                    assert_eq!(engine.get().stats.general_steps, u64::from(overflow));
+                    assert_eq!(turbo.fp.as_ref().unwrap().sse.xmm[5], [0x66; 16]);
+                    assert_eq!(
+                        difference(&reference, &turbo, &view(&left), &view(&right)),
+                        None,
+                        "opcode={opcode:x} overflow={overflow} initial_ixc={initial_ixc} order={order:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_fp_memory_closed_xmm_gate_does_not_retire() {
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for code in [
+            &[0x0f, 0x58, 0x03][..],
+            &[0x0f, 0x59, 0xc1, 0x0f, 0x58, 0x03][..],
+        ] {
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, code);
+                m.sse(29);
+                m.state.cr0 = m.state.cr0.map(|cr0| cr0 | (1 << 3));
+                m.state.gpr[RBX as usize] = DATA;
+                put(&m.bus, DATA, &[0; 16]);
+            };
+            let out = Case::new("closed FP entry gate", 0x154, &prepare)
+                .program(code)
+                .memory_order(order)
+                .budget(2)
+                .calls(1)
+                .fresh()
+                .check();
+            assert_eq!(out.stats.retired, 0);
+        }
+    }
+}
+
+#[test]
+fn packed_fp_ldmxcsr_ftz_breaks_admission_before_memory_operation() {
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let code = [0x0f, 0x58, 0xc1, 0x0f, 0xae, 0x53, 0x20, 0x0f, 0x59, 0x13];
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(29);
+            m.fp_sse_declared = true;
+            m.state.gpr[RBX as usize] = DATA;
+            let fp = m.fp.as_mut().unwrap();
+            fp.sse.mxcsr = 0x1fa0;
+            for (reg, bits) in [(0, 0x3f80_0000u32), (1, 0x3440_0000), (2, 0x3f80_0000)] {
+                fp.sse.xmm[reg] = bits.to_le_bytes().repeat(4).try_into().unwrap();
+            }
+            put(&m.bus, DATA, &0x3f00_0000u32.to_le_bytes().repeat(4));
+            put(&m.bus, DATA + 0x20, &0x9f80u32.to_le_bytes());
+        };
+        let mut reference = Machine::new(0x154);
+        let mut turbo = Machine::new(0x154);
+        prepare(&mut reference);
+        prepare(&mut turbo);
+        let mut engine = Engine::fresh(&turbo, order);
+        let left = run_reference(&mut reference, 3);
+        let right = run_turbo(&mut turbo, engine.get(), 3);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None,
+            "{order:?}"
+        );
+        assert_eq!(right.instructions_executed, 3);
+        assert_eq!(
+            engine.get().stats.retired,
+            2,
+            "final memory FP must not use stale admission"
+        );
+        assert_eq!(engine.get().stats.general_steps, 1);
+        assert_ne!(turbo.fp.as_ref().unwrap().sse.mxcsr & 0x8000, 0);
+    }
+}
+
+#[test]
+fn packed_fp_resident_cold_chain_then_mxcsr_change_rechecks_admission() {
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for opcode in [0x58, 0x59] {
+            // The first result is live across a cold fill; LDMXCSR invalidates the proof
+            // before a further memory FP operation whose FTZ mode requires replay.
+            let code = [
+                0x0f, 0x58, 0xc1, 0x0f, opcode, 0x03, 0x0f, 0xae, 0x53, 0x20, 0x0f, opcode, 0x13,
+            ];
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.sse(29);
+                m.fp_sse_declared = true;
+                m.state.gpr[RBX as usize] = DATA;
+                m.state.rflags |= 1 | (1 << 6);
+                let fp = m.fp.as_mut().unwrap();
+                fp.sse.mxcsr = 0x1fa0;
+                for (reg, bits) in [(0, 0x3f80_0000u32), (1, 0x3440_0000), (2, 0x3f80_0000)] {
+                    fp.sse.xmm[reg] = bits.to_le_bytes().repeat(4).try_into().unwrap();
+                }
+                put(&m.bus, DATA, &0x3f00_0001u32.to_le_bytes().repeat(4));
+                put(&m.bus, DATA + 0x20, &0x9f80u32.to_le_bytes());
+            };
+            let mut reference = Machine::new(0x155);
+            let mut turbo = Machine::new(0x155);
+            prepare(&mut reference);
+            prepare(&mut turbo);
+            let mut engine = Engine::fresh(&turbo, order);
+            engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+            let left = run_reference(&mut reference, 4);
+            let right = run_turbo(&mut turbo, engine.get(), 4);
+            assert!(engine.get().stats.helper_reads > 0, "cold memory fill");
+            assert_eq!(engine.get().stats.retired, 3);
+            assert_eq!(engine.get().stats.general_steps, 1);
+            assert_eq!(right.instructions_executed, 4);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None,
+                "opcode={opcode:x} order={order:?}"
+            );
+        }
+    }
+}
