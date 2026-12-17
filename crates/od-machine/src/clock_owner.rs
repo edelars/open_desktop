@@ -353,11 +353,7 @@ impl ClockOwner {
         let delta = retired
             .checked_mul(NS_PER_RETIRED)
             .ok_or(ClockOwnerError::Clock(VirtualClockError::TimeOverflow))?;
-        self.advancer
-            .advance_time_ns(delta)
-            .map_err(ClockOwnerError::Clock)?;
-        self.publish_parallel_time();
-        self.dispatch_all()
+        self.advance_and_dispatch(delta)
     }
 
     /// Charge `ns` virtual nanoseconds of device time (the PM timer, PIT and RDTSC ticks of the
@@ -366,29 +362,29 @@ impl ClockOwner {
     /// computed the nanoseconds. If the clock refuses (overflow) nothing changes, queues included.
     /// `ns == 0` moves nothing and dispatches whatever is due at `now` (idempotent).
     pub(crate) fn account_device_ns(&mut self, ns: u64) -> Result<Vec<bool>, ClockOwnerError> {
-        self.advancer
-            .advance_time_ns(ns)
-            .map_err(ClockOwnerError::Clock)?;
-        self.publish_parallel_time();
-        self.dispatch_all()
+        self.advance_and_dispatch(ns)
     }
 
-    /// One timer dispatch per vCPU of the owner's list, in index order.
-    fn dispatch_all(&self) -> Result<Vec<bool>, ClockOwnerError> {
+    /// Advance once, then dispatch one timer per vCPU in index order.
+    fn advance_and_dispatch(&mut self, ns: u64) -> Result<Vec<bool>, ClockOwnerError> {
+        let clock = self
+            .advancer
+            .advance_for_dispatch(ns)
+            .map_err(ClockOwnerError::Clock)?;
+        if let Some(domain) = &self.parallel_time {
+            domain.publish_now(clock.now_ns());
+        }
         let mut fired = Vec::with_capacity(self.apics.len());
         for (cpu, apic) in self.apics.iter().enumerate() {
-            let raised = if apic.has_timer() {
-                apic.dispatch_timer()
-                    .map_err(|error| ClockOwnerError::Dispatch { cpu, error })?
-            } else {
-                false
-            };
+            let raised = apic
+                .dispatch_timer_after_advance(&clock)
+                .map_err(|error| ClockOwnerError::Dispatch { cpu, error })?;
             #[cfg(test)]
             if raised {
                 if let Some(domain) = &self.parallel_time {
                     let _ = domain.first_timer_post_ns.compare_exchange(
                         u64::MAX,
-                        self.now_ns(),
+                        clock.now_ns(),
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     );
@@ -460,6 +456,56 @@ mod tests {
     use od_isa::execute::{RunConfig, RunExit, RunResult, run, run_with_halt_profile};
     use od_isa::memory::{AccessContext, AccessKind, GuestMemory, MemoryError, PrivilegeLevel};
     use od_isa::{CpuActivity, HaltProfile, LongModeState, OperandSize, Register, StiShadow};
+
+    #[test]
+    fn owned_dispatch_preserves_boundary_mask_periodic_and_zero_charge() {
+        let mut h = Harness::new(HZ, HZ);
+        h.arm(0, 5);
+        h.write(1, 0x320, (1 << 16) | PERIODIC_LVT | u64::from(VECTOR));
+        h.write(1, 0x3e0, 0xb);
+        h.write(1, 0x380, 5);
+        let domain = h.owner.enable_parallel_time();
+        assert_eq!(h.owner.account_retired(4).unwrap(), [false, false]);
+        assert_eq!(domain.now_ns(), 4);
+        assert_eq!(h.owner.account_device_ns(1).unwrap(), [true, true]);
+        assert_eq!(domain.now_ns(), 5);
+        assert_eq!(h.apic(0).pending(), Some(VECTOR));
+        assert_eq!(h.apic(1).pending(), None);
+        assert_eq!(h.owner.account_device_ns(0).unwrap(), [false, false]);
+        assert_eq!(h.apic(1).diagnostic_timer_state().queued, Some(true));
+        assert_eq!(h.owner.account_device_ns(5).unwrap(), [false, true]);
+        assert_eq!(h.apic(1).pending(), None);
+    }
+
+    #[test]
+    fn owned_dispatch_stops_at_first_error_after_publishing_time() {
+        let mut h = Harness::new(HZ, HZ);
+        h.arm(0, 5);
+        h.arm(1, 5);
+        h.apic(0).0.lock().unwrap().route.low = crate::apic_pair::LEVEL | u32::from(VECTOR);
+        let domain = h.owner.enable_parallel_time();
+        assert!(matches!(
+            h.owner.account_retired(5),
+            Err(ClockOwnerError::Dispatch { cpu: 0, .. })
+        ));
+        assert_eq!(domain.now_ns(), 5);
+        assert_eq!(h.apic(1).pending(), None);
+        assert_eq!(h.apic(1).diagnostic_timer_state().queued, Some(true));
+        h.apic(0).0.lock().unwrap().route.low = 1 << 16;
+        assert_eq!(h.owner.account_retired(0).unwrap(), [true, true]);
+        assert_eq!(h.apic(1).pending(), Some(VECTOR));
+    }
+
+    #[test]
+    fn owned_dispatch_overflow_preserves_time_and_timer() {
+        let mut h = Harness::new(2 * HZ, HZ);
+        h.arm(0, 5);
+        let domain = h.owner.enable_parallel_time();
+        assert!(h.owner.account_retired(u64::MAX).is_err());
+        assert_eq!(domain.now_ns(), 0);
+        assert_eq!(h.now(), 0);
+        assert_eq!(h.apic(0).next_timer_deadline(), Some(5));
+    }
 
     #[test]
     fn parallel_floor_can_exceed_mirror_and_ticks_accumulate() {

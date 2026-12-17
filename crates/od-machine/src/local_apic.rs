@@ -237,6 +237,21 @@ impl Default for LocalApic {
     }
 }
 
+fn dispatch_timer_locked(
+    pair: &mut crate::apic_pair::PairState,
+    cpu: usize,
+) -> Result<bool, DeviceError> {
+    let clock = pair.cpus[cpu]
+        .timer
+        .as_ref()
+        .ok_or(DeviceError::UnsupportedConfiguration)?
+        .clock
+        .clone();
+    clock.with_dispatch_guard(|clock, dispatch_allowed| {
+        dispatch_due_locked(pair, cpu, clock.now_ns(), dispatch_allowed)
+    })
+}
+
 /// Dispatch one due timer event of `cpu` while the pair is locked: consume (or re-arm the
 /// periodic) queue entry and publish the vector to the IRR. `now_ns` and `dispatch_allowed`
 /// come from the caller's clock guard, so the clock is never locked twice.
@@ -484,15 +499,29 @@ impl LocalApicHandle {
     /// Dispatch at most one due timer event without entering the CPU.
     pub fn dispatch_timer(&self) -> Result<bool, DeviceError> {
         let mut pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let clock = pair.cpus[self.1]
-            .timer
-            .as_ref()
-            .ok_or(DeviceError::UnsupportedConfiguration)?
-            .clock
-            .clone();
-        clock.with_dispatch_guard(|clock, dispatch_allowed| {
-            dispatch_due_locked(&mut pair, self.1, clock.now_ns(), dispatch_allowed)
-        })
+        dispatch_timer_locked(&mut pair, self.1)
+    }
+
+    /// Dispatch after an owned clock advance; a future queue entry needs no clock lock.
+    pub(crate) fn dispatch_timer_after_advance(
+        &self,
+        clock: &crate::virtual_clock::AdvancedClock<'_>,
+    ) -> Result<bool, DeviceError> {
+        let mut pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(timer) = pair.cpus[self.1].timer.as_ref() else {
+            return Ok(false);
+        };
+        if clock.is_clock(&timer.clock)
+            && matches!(
+                timer
+                    .queue
+                    .peek_due(timer.queue.generation(), clock.now_ns()),
+                Ok(None)
+            )
+        {
+            return Ok(false);
+        }
+        dispatch_timer_locked(&mut pair, self.1)
     }
 
     /// S7-32: the TPR (offset 0x80), read without any other effect.
@@ -1599,6 +1628,79 @@ mod tests {
             device_index: 0,
             source: error,
         }
+    }
+
+    #[test]
+    fn owned_future_timer_does_not_relock_its_clock() {
+        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
+        let device = LocalApic::with_shared_timer(clock.clone(), 1_000_000_000).unwrap();
+        let (mut bus, apic) = setup_device(device);
+        write(&mut bus, 0xf0, 0x1ff).unwrap();
+        write(&mut bus, 0x320, 0x40).unwrap();
+        write(&mut bus, 0x3e0, 0xb).unwrap();
+        write(&mut bus, 0x380, 100).unwrap();
+        let mut advancer = clock.claim_advancer().unwrap();
+        let advanced = advancer.advance_for_dispatch(10).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (result, joined) = std::thread::scope(|scope| {
+            let mut worker = None;
+            let result = clock.test_while_locked(|| {
+                worker = Some(scope.spawn(|| {
+                    let _ = tx.send(apic.dispatch_timer_after_advance(&advanced));
+                }));
+                rx.recv_timeout(std::time::Duration::from_secs(5))
+            });
+            (result, worker.unwrap().join())
+        });
+        assert_eq!(result.expect("fast path waited for clock"), Ok(false));
+        joined.unwrap();
+        assert_eq!(apic.pending(), None);
+    }
+
+    #[test]
+    fn foreign_clock_uses_its_own_due_time() {
+        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
+        let foreign = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
+        let device = LocalApic::with_shared_timer(foreign.clone(), 1_000_000_000).unwrap();
+        let (mut bus, apic) = setup_device(device);
+        write(&mut bus, 0xf0, 0x1ff).unwrap();
+        write(&mut bus, 0x320, 0x40).unwrap();
+        write(&mut bus, 0x3e0, 0xb).unwrap();
+        write(&mut bus, 0x380, 3).unwrap();
+        foreign.advance_standalone(3).unwrap();
+        let mut advancer = clock.claim_advancer().unwrap();
+        let advanced = advancer.advance_for_dispatch(0).unwrap();
+        assert_eq!(apic.dispatch_timer_after_advance(&advanced), Ok(true));
+        assert_eq!(apic.pending(), Some(0x40));
+        assert_eq!(apic.dispatch_timer_after_advance(&advanced), Ok(false));
+    }
+
+    #[test]
+    fn absent_timer_and_reset_rearm_after_advance_are_observed() {
+        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
+        let without = LocalApic::new().handle();
+        let device = LocalApic::with_shared_timer(clock.clone(), 1_000_000_000).unwrap();
+        let (mut bus, apic) = setup_device(device);
+        write(&mut bus, 0xf0, 0x1ff).unwrap();
+        write(&mut bus, 0x320, 0x40).unwrap();
+        write(&mut bus, 0x3e0, 0xb).unwrap();
+        write(&mut bus, 0x380, 2).unwrap();
+        let mut advancer = clock.claim_advancer().unwrap();
+        let advanced = advancer.advance_for_dispatch(2).unwrap();
+        assert_eq!(without.dispatch_timer_after_advance(&advanced), Ok(false));
+        // A reset and rearm after the advance must be seen under the current PairState.
+        let reset_apic = apic.clone();
+        let worker = std::thread::spawn(move || {
+            reset_apic.reset().unwrap();
+            write(&mut bus, 0xf0, 0x1ff).unwrap();
+            write(&mut bus, 0x320, 0x40).unwrap();
+            write(&mut bus, 0x3e0, 0xb).unwrap();
+            write(&mut bus, 0x380, 5).unwrap();
+        });
+        worker.join().unwrap();
+        assert_eq!(apic.dispatch_timer_after_advance(&advanced), Ok(false));
+        assert_eq!(apic.pending(), None);
+        assert_eq!(apic.next_timer_deadline(), Some(7));
     }
 
     #[test]

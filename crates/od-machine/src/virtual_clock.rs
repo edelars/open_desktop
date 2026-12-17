@@ -79,6 +79,22 @@ pub struct VirtualClockHandle(Arc<Mutex<VirtualClockState>>);
 #[derive(Debug)]
 pub(crate) struct VirtualClockAdvancer(Arc<Mutex<VirtualClockState>>);
 
+/// A time sampled by the unique advancer, which remains exclusively borrowed for the dispatch.
+pub(crate) struct AdvancedClock<'a> {
+    advancer: &'a mut VirtualClockAdvancer,
+    now_ns: u64,
+}
+
+impl AdvancedClock<'_> {
+    pub(crate) fn now_ns(&self) -> u64 {
+        self.now_ns
+    }
+
+    pub(crate) fn is_clock(&self, clock: &VirtualClockHandle) -> bool {
+        Arc::ptr_eq(&self.advancer.0, &clock.0)
+    }
+}
+
 impl PartialEq for VirtualClockHandle {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -90,6 +106,12 @@ impl Eq for VirtualClockHandle {}
 impl VirtualClockHandle {
     pub fn new(tsc_hz: u64) -> Result<Self, VirtualClockError> {
         Ok(VirtualClock::new(tsc_hz)?.into())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_while_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f()
     }
 
     pub fn snapshot(&self) -> VirtualClock {
@@ -121,6 +143,21 @@ impl VirtualClockHandle {
 }
 
 impl VirtualClockAdvancer {
+    pub(crate) fn advance_for_dispatch(
+        &mut self,
+        delta_ns: u64,
+    ) -> Result<AdvancedClock<'_>, VirtualClockError> {
+        let now_ns = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.clock.advance_time_ns(delta_ns)?;
+            state.clock.now_ns()
+        };
+        Ok(AdvancedClock {
+            advancer: self,
+            now_ns,
+        })
+    }
+
     pub(crate) fn snapshot(&self) -> VirtualClock {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clock
     }
