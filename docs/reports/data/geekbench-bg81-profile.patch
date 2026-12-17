@@ -1,0 +1,160 @@
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index 47a5468..e711e8c 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -901,8 +901,8 @@ pub(crate) mod bg74 {
+         selected: u64,
+         called: u64,
+         wall_ns: u128,
+-        ok: u64,
+-        refused: u64,
++        changed: u64,
++        high: u64,
+     }
+     #[derive(Clone, Default)]
+     struct Counts {
+@@ -1102,40 +1102,27 @@ pub(crate) mod bg74 {
+     pub(crate) fn board_scope() -> BoardScope {
+         BoardScope(BOARD.with(|v| v.replace(true)))
+     }
+-    pub(crate) fn source_start(n: usize) -> Option<Instant> {
+-        if BOARD.with(|v| v.get()) && SELECTED.with(|v| v.get() == Some(n)) {
+-            Some(Instant::now())
++    pub(crate) fn source_choice() -> Option<usize> {
++        if BOARD.with(|v| v.get()) {
++            SELECTED.with(|v| v.get())
+         } else {
+             None
+         }
+     }
+-    pub(crate) fn source_end(n: usize, start: Option<Instant>, result: Option<bool>) {
+-        if let Some(start) = start {
+-            let elapsed = start.elapsed().as_nanos();
+-            LOCAL.with(|s| {
+-                let mut s = s.borrow_mut();
+-                let p = &mut s.counts.sources[n];
+-                p.called += 1;
+-                p.wall_ns += elapsed;
+-                if let Some(ok) = result {
+-                    if ok {
+-                        p.ok += 1;
+-                    } else {
+-                        p.refused += 1;
+-                    }
+-                }
+-            });
+-        }
+-    }
+-    pub(crate) fn source_duration(n: usize, elapsed: Option<std::time::Duration>) {
+-        if let Some(elapsed) = elapsed {
+-            LOCAL.with(|s| {
+-                let mut s = s.borrow_mut();
+-                let p = &mut s.counts.sources[n];
+-                p.called += 1;
+-                p.wall_ns += elapsed.as_nanos();
+-            });
+-        }
++    pub(crate) fn source_duration(
++        n: usize,
++        elapsed: std::time::Duration,
++        changed: bool,
++        high: bool,
++    ) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            let p = &mut s.counts.sources[n];
++            p.called += 1;
++            p.wall_ns += elapsed.as_nanos();
++            p.changed += u64::from(changed);
++            p.high += u64::from(high);
++        });
+     }
+     pub(crate) fn poll_time(supervisor: bool, outer: u128, callback: u128) {
+         LOCAL.with(|s| {
+@@ -1190,8 +1177,8 @@ pub(crate) mod bg74 {
+             out.push('\n');
+             let x=c.probes[0];let y=c.probes[1];
+             let _=writeln!(out,"BG75 cpu={} threshold={} cpl3={} sup_poll_total={} sup_poll_sampled={} sup_poll_wall_ns={} sup_callback_wall_ns={} sup_native_total={} sup_native_sampled={} sup_native_wall_ns={} other_poll_total={} other_poll_sampled={} other_poll_wall_ns={} other_callback_wall_ns={} other_native_total={} other_native_sampled={} other_native_wall_ns={}",s.cpu,threshold,cpl3,x.poll_total,x.poll_sampled,x.poll_wall_ns,x.callback_wall_ns,x.native_total,x.native_sampled,x.native_wall_ns,y.poll_total,y.poll_sampled,y.poll_wall_ns,y.callback_wall_ns,y.native_total,y.native_sampled,y.native_wall_ns);
+-            let [n,u,p,l]=c.sources;
+-            let _=writeln!(out,"BG79 cpu={} threshold={} cpl3={} nvme_selected={} nvme_called={} nvme_wall_ns={} nvme_ok={} nvme_refused={} uart_selected={} uart_called={} uart_wall_ns={} pit_selected={} pit_called={} pit_wall_ns={} lapic_selected={} lapic_called={} lapic_wall_ns={}",s.cpu,threshold,cpl3,n.selected,n.called,n.wall_ns,n.ok,n.refused,u.selected,u.called,u.wall_ns,p.selected,p.called,p.wall_ns,l.selected,l.called,l.wall_ns);
++            let [t,l,u,d]=c.sources;
++            let _=writeln!(out,"BG81 cpu={} threshold={} cpl3={} total_selected={} total_called={} total_wall_ns={} lock_selected={} lock_called={} lock_wall_ns={} uart_selected={} uart_called={} uart_wall_ns={} update_selected={} update_called={} update_wall_ns={} update_changed={} update_high={}",s.cpu,threshold,cpl3,t.selected,t.called,t.wall_ns,l.selected,l.called,l.wall_ns,u.selected,u.called,u.wall_ns,d.selected,d.called,d.wall_ns,d.changed,d.high);
+             for (rip,v) in &c.rip {let _=writeln!(out,"BG74_RIP cpu={} threshold={} rip={:#x} runs={} retired={} zero={}",s.cpu,threshold,rip,v.runs,v.retired,v.zero);}
+         } out
+     })
+diff --git a/crates/od-machine/src/nvme/irq_source.rs b/crates/od-machine/src/nvme/irq_source.rs
+index 5fa88be..89223aa 100644
+--- a/crates/od-machine/src/nvme/irq_source.rs
++++ b/crates/od-machine/src/nvme/irq_source.rs
+@@ -74,9 +74,7 @@ impl BoardIrqSource for NvmeIoapicIrqSource {
+     }
+
+     fn pending_vector(&self) -> Option<u8> {
+-        let start = crate::parallel_run::bg74::source_start(0);
+-        let ok = self.sample();
+-        crate::parallel_run::bg74::source_end(0, start, Some(ok));
++        self.sample();
+         self.inner.pending_vector()
+     }
+
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index fb6667e..472cc4a 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -284,15 +284,8 @@ impl PitIoapicIrqSource {
+ impl BoardIrqSource for PitIoapicIrqSource {
+     fn pending_vector(&self) -> Option<u8> {
+         let mut inner = self.inner();
+-        let pit_start = crate::parallel_run::bg74::source_start(2);
+         inner.catch_up();
+-        let pit_elapsed = pit_start.map(|start| start.elapsed());
+-        let lapic_start = crate::parallel_run::bg74::source_start(3);
+         let result = inner.lapic.eligible();
+-        let lapic_elapsed = lapic_start.map(|start| start.elapsed());
+-        drop(inner);
+-        crate::parallel_run::bg74::source_duration(2, pit_elapsed);
+-        crate::parallel_run::bg74::source_duration(3, lapic_elapsed);
+         result
+     }
+
+diff --git a/crates/od-machine/src/uart_ioapic_irq_source.rs b/crates/od-machine/src/uart_ioapic_irq_source.rs
+index 6fea7d3..8e8f467 100644
+--- a/crates/od-machine/src/uart_ioapic_irq_source.rs
++++ b/crates/od-machine/src/uart_ioapic_irq_source.rs
+@@ -158,11 +158,31 @@ impl UartIoapicIrqSource {
+     /// INTIN4, the COM2 agent channel (when present) to INTIN3.
+     pub(crate) fn sample(&self) {
+         let inner = &*self.0;
+-        let start = crate::parallel_run::bg74::source_start(1);
+-        Self::sample_line(&mut self.line(), inner.uart.interrupt_line(), |level| {
+-            inner.io_apic.set_intin4(level)
+-        });
+-        crate::parallel_run::bg74::source_end(1, start, None);
++        let choice = crate::parallel_run::bg74::source_choice();
++        let total_start = (choice == Some(0)).then(std::time::Instant::now);
++        let lock_start = (choice == Some(1)).then(std::time::Instant::now);
++        let mut state = self.line();
++        let lock_elapsed = lock_start.map(|start| start.elapsed());
++        let uart_start = (choice == Some(2)).then(std::time::Instant::now);
++        let level = inner.uart.interrupt_line();
++        let uart_elapsed = uart_start.map(|start| start.elapsed());
++        let changed = choice == Some(3) && level != state.level;
++        let high = choice == Some(3) && level;
++        let update_start = (choice == Some(3)).then(std::time::Instant::now);
++        Self::sample_line(&mut state, level, |level| inner.io_apic.set_intin4(level));
++        let update_elapsed = update_start.map(|start| start.elapsed());
++        drop(state);
++        let total_elapsed = total_start.map(|start| start.elapsed());
++        let elapsed = match choice {
++            Some(0) => total_elapsed,
++            Some(1) => lock_elapsed,
++            Some(2) => uart_elapsed,
++            Some(3) => update_elapsed,
++            _ => None,
++        };
++        if let (Some(n), Some(elapsed)) = (choice, elapsed) {
++            crate::parallel_run::bg74::source_duration(n, elapsed, changed, high);
++        }
+         if let Some(com2) = &inner.com2 {
+             let mut state = com2.line.lock().unwrap_or_else(|e| e.into_inner());
+             Self::sample_line(&mut state, com2.uart.interrupt_line(), |level| {
