@@ -1,0 +1,804 @@
+diff --git a/crates/od-machine/src/clock_owner.rs b/crates/od-machine/src/clock_owner.rs
+index c2b4d6b..0949bab 100644
+--- a/crates/od-machine/src/clock_owner.rs
++++ b/crates/od-machine/src/clock_owner.rs
+@@ -354,10 +354,18 @@ impl ClockOwner {
+     /// vCPU, whether its dispatch raised a request. If the clock refuses (overflow) nothing
+     /// changes, queues included.
+     pub(crate) fn account_retired(&mut self, retired: u64) -> Result<Vec<bool>, ClockOwnerError> {
++        self.account_retired_profiled::<false>(retired, &mut Default::default())
++    }
++
++    pub(crate) fn account_retired_profiled<const TIMED: bool>(
++        &mut self,
++        retired: u64,
++        phases: &mut crate::parallel_run::bg71::ChargePhases,
++    ) -> Result<Vec<bool>, ClockOwnerError> {
+         let delta = retired
+             .checked_mul(NS_PER_RETIRED)
+             .ok_or(ClockOwnerError::Clock(VirtualClockError::TimeOverflow))?;
+-        self.advance_and_dispatch(delta)
++        self.advance_and_dispatch::<TIMED>(delta, phases)
+     }
+
+     /// Charge `ns` virtual nanoseconds of device time (the PM timer, PIT and RDTSC ticks of the
+@@ -366,26 +374,65 @@ impl ClockOwner {
+     /// computed the nanoseconds. If the clock refuses (overflow) nothing changes, queues included.
+     /// `ns == 0` moves nothing and dispatches whatever is due at `now` (idempotent).
+     pub(crate) fn account_device_ns(&mut self, ns: u64) -> Result<Vec<bool>, ClockOwnerError> {
+-        self.advance_and_dispatch(ns)
++        self.account_device_profiled(ns, &mut Default::default())
++    }
++
++    pub(crate) fn account_device_profiled(
++        &mut self,
++        ns: u64,
++        phases: &mut crate::parallel_run::bg71::ChargePhases,
++    ) -> Result<Vec<bool>, ClockOwnerError> {
++        self.advance_and_dispatch::<false>(ns, phases)
+     }
+
+     /// Advance once, then dispatch one timer per vCPU in index order.
+-    fn advance_and_dispatch(&mut self, ns: u64) -> Result<Vec<bool>, ClockOwnerError> {
++    fn advance_and_dispatch<const TIMED: bool>(
++        &mut self,
++        ns: u64,
++        phases: &mut crate::parallel_run::bg71::ChargePhases,
++    ) -> Result<Vec<bool>, ClockOwnerError> {
++        if TIMED {
++            phases.mark(0);
++        }
+         let clock = self
+             .advancer
+             .advance_for_dispatch(ns)
+             .map_err(ClockOwnerError::Clock)?;
++        if TIMED {
++            phases.mark(1);
++        }
+         if let Some(domain) = &self.parallel_time {
+             domain.publish_now(clock.now_ns());
+         }
+-        if self
++        if TIMED {
++            phases.mark(2);
++        }
++        let fast = self
+             .timer_bound
+             .as_ref()
+-            .is_some_and(|bound| clock.now_ns() < bound.load(Ordering::Acquire))
+-        {
+-            return Ok(vec![false; self.apics.len()]);
++            .is_some_and(|bound| clock.now_ns() < bound.load(Ordering::Acquire));
++        phases.path = if fast {
++            1
++        } else if self.timer_bound.is_some() {
++            2
++        } else {
++            3
++        };
++        if TIMED {
++            phases.mark(3);
++        }
++        if fast {
++            let fired = vec![false; self.apics.len()];
++            if TIMED {
++                phases.mark(4);
++                phases.copy_end();
++            }
++            return Ok(fired);
+         }
+         let mut fired = Vec::with_capacity(self.apics.len());
++        if TIMED {
++            phases.mark(4);
++        }
+         for (cpu, apic) in self.apics.iter().enumerate() {
+             let raised = apic
+                 .dispatch_timer_after_advance(&clock)
+@@ -403,9 +450,15 @@ impl ClockOwner {
+             }
+             fired.push(raised);
+         }
++        if TIMED {
++            phases.mark(5);
++        }
+         if self.timer_bound.is_some() {
+             self.apics[0].refresh_timer_bound();
+         }
++        if TIMED {
++            phases.mark(6);
++        }
+         Ok(fired)
+     }
+
+diff --git a/crates/od-machine/src/firmware_board/windows_quantum.rs b/crates/od-machine/src/firmware_board/windows_quantum.rs
+index ba39490..45f685b 100644
+--- a/crates/od-machine/src/firmware_board/windows_quantum.rs
++++ b/crates/od-machine/src/firmware_board/windows_quantum.rs
+@@ -311,6 +311,7 @@ pub(crate) fn run_windows_vcpu_quantum(
+         page_fault_signature.as_deref(),
+         |mut report, vcpu| {
+             *cpl3_retired += report.cpu.cpl3_retired;
++            crate::parallel_run::bg71::cpl3(report.cpu.cpl3_retired);
+             observations.exceptions += report.cpu.delivered_exceptions;
+             observations.page_faults += report.cpu.delivered_page_faults;
+             observations.general_protection_faults +=
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index 200851f..5c15934 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -654,6 +654,395 @@ fn retry_device_line_refresh(
+     }
+ }
+
++// Diagnostic only: one accumulator per vCPU thread, drained after that thread stops.
++pub(crate) mod bg71 {
++    use crate::turbo::{TurboBoundary, TurboExit};
++    use std::cell::RefCell;
++    use std::time::Instant;
++
++    const PERIOD: u64 = 16_777_216;
++    #[derive(Default)]
++    pub(crate) struct ChargePhases {
++        stamps: [Option<Instant>; 7],
++        pub(crate) path: u8,
++    }
++    impl ChargePhases {
++        pub(crate) fn mark(&mut self, index: usize) {
++            self.stamps[index] = Some(Instant::now());
++        }
++        pub(crate) fn copy_end(&mut self) {
++            self.stamps[5] = self.stamps[4];
++            self.stamps[6] = self.stamps[4];
++        }
++    }
++    #[derive(Clone, Copy, Default)]
++    struct ChargeProbe {
++        calls: u64,
++        control: u64,
++        detail: u64,
++        control_total_ns: u128,
++        detail_total_ns: u128,
++        lock_ns: u128,
++        body_ns: u128,
++        account_ns: u128,
++        drop_ns: u128,
++        phase_attempts: u64,
++        phase_complete: u64,
++        phase_account_ns: u128,
++        advance_ns: u128,
++        publish_ns: u128,
++        vec_ns: u128,
++        dispatch_ns: u128,
++        residual_ns: u128,
++        retired_fast: u64,
++        retired_slow: u64,
++        retired_disabled: u64,
++        retired_error: u64,
++        device_fast: u64,
++        device_slow: u64,
++        device_disabled: u64,
++        device_error: u64,
++        detail_fast: u64,
++        detail_slow: u64,
++        detail_disabled: u64,
++        fast_account_ns: u128,
++        slow_account_ns: u128,
++        slow_refresh_count: u64,
++        fast_advance_ns: u128,
++        slow_advance_ns: u128,
++        fast_publish_ns: u128,
++        slow_publish_ns: u128,
++        fast_decision_ns: u128,
++        slow_decision_ns: u128,
++        decision_ns: u128,
++        fast_vec_ns: u128,
++        slow_vec_ns: u128,
++        slow_dispatch_ns: u128,
++        slow_refresh_ns: u128,
++        charge_now_ns: u128,
++        charge_now_count: u64,
++    }
++    #[derive(Clone, Copy, Default)]
++    struct Counters {
++        cpl3: u64,
++        retired: u64,
++        quanta: u64,
++        calls: u64,
++        publications: u64,
++        reserved: u64,
++        offered: u64,
++        cuts: u64,
++        cut_units: u64,
++        last_reserved: u64,
++        last_offered: u64,
++        last_retired: u64,
++        runs: u64,
++        run_budget: u64,
++        runs_cpl3: u64,
++        run_budget_cpl3: u64,
++        native_entries: u64,
++        native_retired: u64,
++        native_retired_regress: u64,
++        exit_lookup: u64,
++        exit_budget_empty: u64,
++        exit_budget_partial: u64,
++        short_quantum: u64,
++        exit_slow: u64,
++        exit_rdtsc: u64,
++        exit_rep: u64,
++        exit_boundary: u64,
++        exit_kick: u64,
++        exit_port: u64,
++        exit_privileged: u64,
++        exit_other: u64,
++        polls: u64,
++        poll_continue: u64,
++        poll_stop: u64,
++        poll_end: u64,
++        poll_irq: u64,
++        run_exit_budget: u64,
++        run_exit_slow: u64,
++        run_exit_rdtsc: u64,
++        run_exit_rep: u64,
++        run_exit_device: u64,
++        run_exit_port_io: u64,
++        run_exit_port: u64,
++        run_exit_kick: u64,
++        run_exit_revoke: u64,
++        run_exit_privileged: u64,
++        charge: ChargeProbe,
++    }
++    #[derive(Default)]
++    struct State {
++        start: Option<Instant>,
++        cpu: usize,
++        counters: Counters,
++        charge_rng: u64,
++        next: u64,
++        samples: Vec<(u128, u64, Counters)>,
++    }
++    thread_local! { static LOCAL: RefCell<State> = RefCell::new(State::default()); }
++    fn with(f: impl FnOnce(&mut Counters)) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if s.start.is_some() {
++                f(&mut s.counters);
++            }
++        });
++    }
++    pub(crate) fn init(cpu: usize, start: Instant) {
++        LOCAL.with(|s| {
++            *s.borrow_mut() = State {
++                start: Some(start),
++                cpu,
++                charge_rng: (0xa0761d6478bd642fu64 ^ (cpu as u64).wrapping_mul(0xe7037ed1a0b428db))
++                    .max(1),
++                next: PERIOD,
++                ..State::default()
++            }
++        });
++    }
++    pub(crate) fn charge_sample() -> u8 {
++        LOCAL.with(|state| {
++            let mut state = state.borrow_mut();
++            if state.start.is_none() {
++                return 0;
++            }
++            let mut x = state.charge_rng;
++            x ^= x << 13;
++            x ^= x >> 7;
++            x ^= x << 17;
++            state.charge_rng = x;
++            state.counters.charge.calls += 1;
++            if x & 31 != 0 {
++                0
++            } else if x & 32 == 0 {
++                1
++            } else {
++                2
++            }
++        })
++    }
++    pub(crate) fn charge_control(total: u128) {
++        with(|c| {
++            c.charge.control += 1;
++            c.charge.control_total_ns += total;
++        });
++    }
++    pub(crate) fn charge_paths(retired: Option<(u8, bool)>, device: Option<(u8, bool)>) {
++        with(|c| {
++            let p = &mut c.charge;
++            if let Some((path, error)) = retired {
++                match path {
++                    1 => p.retired_fast += 1,
++                    2 => p.retired_slow += 1,
++                    3 => {
++                        p.retired_slow += 1;
++                        p.retired_disabled += 1;
++                    }
++                    _ => {}
++                }
++                p.retired_error += u64::from(error);
++            }
++            if let Some((path, error)) = device {
++                match path {
++                    1 => p.device_fast += 1,
++                    2 => p.device_slow += 1,
++                    3 => {
++                        p.device_slow += 1;
++                        p.device_disabled += 1;
++                    }
++                    _ => {}
++                }
++                p.device_error += u64::from(error);
++            }
++        });
++    }
++    pub(crate) fn charge_detail(
++        total: u128,
++        lock: u128,
++        body: u128,
++        account: Option<(Instant, Instant)>,
++        drop_ns: u128,
++        phases: ChargePhases,
++        now: Option<(Instant, Instant)>,
++    ) {
++        // Called after the owner guard is dropped; no counters are updated under it.
++        with(|c| {
++            let p = &mut c.charge;
++            p.detail += 1;
++            p.detail_total_ns += total;
++            p.lock_ns += lock;
++            p.body_ns += body;
++            p.drop_ns += drop_ns;
++            if let Some((start, end)) = now {
++                p.charge_now_count += 1;
++                p.charge_now_ns += end.duration_since(start).as_nanos();
++            }
++            if let Some((start, end)) = account {
++                p.phase_attempts += 1;
++                let account_ns = end.duration_since(start).as_nanos();
++                p.account_ns += account_ns;
++                if let [
++                    Some(a),
++                    Some(b),
++                    Some(c),
++                    Some(d),
++                    Some(e),
++                    Some(f),
++                    Some(g),
++                ] = phases.stamps
++                {
++                    p.phase_complete += 1;
++                    p.phase_account_ns += account_ns;
++                    p.advance_ns += b.duration_since(a).as_nanos();
++                    p.publish_ns += c.duration_since(b).as_nanos();
++                    p.decision_ns += d.duration_since(c).as_nanos();
++                    p.vec_ns += e.duration_since(d).as_nanos();
++                    p.dispatch_ns += f.duration_since(e).as_nanos();
++                    if phases.path == 1 {
++                        p.detail_fast += 1;
++                        p.fast_account_ns += account_ns;
++                        p.fast_advance_ns += b.duration_since(a).as_nanos();
++                        p.fast_publish_ns += c.duration_since(b).as_nanos();
++                        p.fast_decision_ns += d.duration_since(c).as_nanos();
++                        p.fast_vec_ns += e.duration_since(d).as_nanos();
++                    } else {
++                        p.detail_slow += 1;
++                        p.slow_account_ns += account_ns;
++                        p.slow_refresh_count += u64::from(phases.path == 2);
++                        p.detail_disabled += u64::from(phases.path == 3);
++                        p.slow_advance_ns += b.duration_since(a).as_nanos();
++                        p.slow_publish_ns += c.duration_since(b).as_nanos();
++                        p.slow_decision_ns += d.duration_since(c).as_nanos();
++                        p.slow_vec_ns += e.duration_since(d).as_nanos();
++                        p.slow_dispatch_ns += f.duration_since(e).as_nanos();
++                        p.slow_refresh_ns += g.duration_since(f).as_nanos();
++                    }
++                    p.residual_ns += account_ns.saturating_sub(g.duration_since(a).as_nanos());
++                }
++            }
++        });
++    }
++    pub(crate) fn reserve(n: u64) {
++        with(|c| {
++            c.calls += 1;
++            c.reserved += n;
++            c.last_reserved = n;
++        });
++    }
++    pub(crate) fn publication() {
++        with(|c| c.publications += 1);
++    }
++    pub(crate) fn offer(n: u64, cut: bool) {
++        with(|c| {
++            c.offered += n;
++            c.last_offered = n;
++            if cut {
++                c.cuts += 1;
++                c.cut_units += c.last_reserved.saturating_sub(n);
++            }
++        });
++    }
++    pub(crate) fn cpl3(n: u64) {
++        with(|c| c.cpl3 += n);
++    }
++    pub(crate) fn run_start(budget: u64, user: bool) {
++        with(|c| {
++            c.runs += 1;
++            c.run_budget += budget;
++            if user {
++                c.runs_cpl3 += 1;
++                c.run_budget_cpl3 += budget;
++            }
++        });
++    }
++    pub(crate) fn entry(reason: u64, before: u64, after: u64, budget: i64) {
++        use crate::turbo::{
++            EXIT_BOUNDARY, EXIT_BUDGET, EXIT_KICK, EXIT_LOOKUP, EXIT_PORT_BOUNDARY,
++            EXIT_PRIVILEGED, EXIT_RDTSC, EXIT_REP_PARTIAL, EXIT_SLOW,
++        };
++        with(|c| {
++            c.native_entries += 1;
++            c.native_retired += after.saturating_sub(before);
++            c.native_retired_regress += u64::from(after < before);
++            match reason {
++                EXIT_LOOKUP => c.exit_lookup += 1,
++                EXIT_BUDGET if budget > 0 => c.exit_budget_partial += 1,
++                EXIT_BUDGET => c.exit_budget_empty += 1,
++                EXIT_SLOW => c.exit_slow += 1,
++                EXIT_RDTSC => c.exit_rdtsc += 1,
++                EXIT_REP_PARTIAL => c.exit_rep += 1,
++                EXIT_BOUNDARY => c.exit_boundary += 1,
++                EXIT_KICK => c.exit_kick += 1,
++                EXIT_PORT_BOUNDARY => c.exit_port += 1,
++                EXIT_PRIVILEGED => c.exit_privileged += 1,
++                _ => c.exit_other += 1,
++            }
++        });
++    }
++    pub(crate) fn short_quantum() {
++        with(|c| c.short_quantum += 1);
++    }
++    pub(crate) fn poll(result: TurboBoundary) {
++        with(|c| {
++            c.polls += 1;
++            match result {
++                TurboBoundary::Continue => c.poll_continue += 1,
++                TurboBoundary::Stop { .. } => c.poll_stop += 1,
++                TurboBoundary::End => c.poll_end += 1,
++                TurboBoundary::Irq(_) => c.poll_irq += 1,
++            }
++        });
++    }
++    pub(crate) fn run_end(exit: TurboExit) {
++        with(|c| match exit {
++            TurboExit::Budget => c.run_exit_budget += 1,
++            TurboExit::Slow => c.run_exit_slow += 1,
++            TurboExit::Rdtsc => c.run_exit_rdtsc += 1,
++            TurboExit::RepPartial => c.run_exit_rep += 1,
++            TurboExit::DeviceError => c.run_exit_device += 1,
++            TurboExit::PortIo => c.run_exit_port_io += 1,
++            TurboExit::PortBoundary => c.run_exit_port += 1,
++            TurboExit::Kick => c.run_exit_kick += 1,
++            TurboExit::RevocationTimeout => c.run_exit_revoke += 1,
++            TurboExit::PrivilegedBoundary => c.run_exit_privileged += 1,
++        });
++    }
++    pub(crate) fn quantum(retired: u64) {
++        LOCAL.with(|s| {
++            let mut s = s.borrow_mut();
++            if let Some(start) = s.start {
++                s.counters.quanta += 1;
++                s.counters.retired += retired;
++                s.counters.last_retired = retired;
++                while s.counters.cpl3 >= s.next {
++                    let t = start.elapsed().as_nanos();
++                    let snapshot = s.counters;
++                    let threshold = s.next;
++                    s.samples.push((t, threshold, snapshot));
++                    s.next += PERIOD;
++                }
++            }
++        });
++    }
++    pub(crate) fn finish() -> String {
++        use std::fmt::Write;
++        LOCAL.with(|s| { let mut s=s.borrow_mut();
++        let Some(start)=s.start.take() else {return String::new()};
++        let mut out=String::new();
++        for (kind,t,threshold,c) in s.samples.iter().map(|(t,threshold,c)| ("sample",*t,*threshold,*c)).chain(std::iter::once(("final",start.elapsed().as_nanos(),0,s.counters))) {
++            let _=writeln!(out, "BG71 cpu={} kind={} mono_ns={} threshold={} cpl3={} retired={} quanta={} calls={} publications={} reserved={} offered={} cuts={} cut_units={} last_reserved={} last_offered={} last_retired={} runs={} run_budget={} runs_cpl3={} run_budget_cpl3={} native_entries={} native_retired={} native_retired_regress={} exit_lookup={} exit_budget_empty={} exit_budget_partial={} short_quantum={} exit_slow={} exit_rdtsc={} exit_rep={} exit_boundary={} exit_kick={} exit_port={} exit_privileged={} exit_other={} polls={} poll_continue={} poll_stop={} poll_end={} poll_irq={} run_exit_budget={} run_exit_slow={} run_exit_rdtsc={} run_exit_rep={} run_exit_device={} run_exit_port_io={} run_exit_port={} run_exit_kick={} run_exit_revoke={} run_exit_privileged={}",
++                s.cpu,kind,t,threshold,c.cpl3,c.retired,c.quanta,c.calls,c.publications,c.reserved,c.offered,c.cuts,c.cut_units,c.last_reserved,c.last_offered,c.last_retired,c.runs,c.run_budget,c.runs_cpl3,c.run_budget_cpl3,c.native_entries,c.native_retired,c.native_retired_regress,c.exit_lookup,c.exit_budget_empty,c.exit_budget_partial,c.short_quantum,c.exit_slow,c.exit_rdtsc,c.exit_rep,c.exit_boundary,c.exit_kick,c.exit_port,c.exit_privileged,c.exit_other,c.polls,c.poll_continue,c.poll_stop,c.poll_end,c.poll_irq,c.run_exit_budget,c.run_exit_slow,c.run_exit_rdtsc,c.run_exit_rep,c.run_exit_device,c.run_exit_port_io,c.run_exit_port,c.run_exit_kick,c.run_exit_revoke,c.run_exit_privileged);
++            let p = c.charge;
++            let _=writeln!(out,"BG130 cpu={} kind={} mono_ns={} threshold={} cpl3={} charge_calls={} charge_control={} charge_detail={} charge_control_total_ns={} charge_detail_total_ns={} charge_lock_ns={} charge_body_ns={} charge_account_ns={} charge_drop_ns={} phase_attempts={} phase_complete={} phase_account_ns={} advance_ns={} publish_ns={} vec_ns={} dispatch_ns={} residual_ns={}",s.cpu,kind,t,threshold,c.cpl3,p.calls,p.control,p.detail,p.control_total_ns,p.detail_total_ns,p.lock_ns,p.body_ns,p.account_ns,p.drop_ns,p.phase_attempts,p.phase_complete,p.phase_account_ns,p.advance_ns,p.publish_ns,p.vec_ns,p.dispatch_ns,p.residual_ns);
++            let _=writeln!(out,"BG151 cpu={} kind={} mono_ns={} threshold={} cpl3={} retired_fast={} retired_slow={} retired_error={} device_fast={} device_slow={} device_error={} detail_fast={} detail_slow={} decision_ns={} fast_vec_ns={} slow_vec_ns={} slow_dispatch_ns={} slow_refresh_ns={} charge_now_count={} charge_now_ns={} retired_disabled={} device_disabled={} detail_disabled={} fast_advance_ns={} slow_advance_ns={} fast_publish_ns={} slow_publish_ns={} fast_decision_ns={} slow_decision_ns={} fast_account_ns={} slow_account_ns={} slow_refresh_count={}", s.cpu,kind,t,threshold,c.cpl3,p.retired_fast,p.retired_slow,p.retired_error,p.device_fast,p.device_slow,p.device_error,p.detail_fast,p.detail_slow,p.decision_ns,p.fast_vec_ns,p.slow_vec_ns,p.slow_dispatch_ns,p.slow_refresh_ns,p.charge_now_count,p.charge_now_ns,p.retired_disabled,p.device_disabled,p.detail_disabled,p.fast_advance_ns,p.slow_advance_ns,p.fast_publish_ns,p.slow_publish_ns,p.fast_decision_ns,p.slow_decision_ns,p.fast_account_ns,p.slow_account_ns,p.slow_refresh_count);
++        }
++        out
++    })
++    }
++}
++
+ struct SharedState<'a> {
+     count: usize,
+     config: ParallelConfig,
+@@ -1690,6 +2079,7 @@ impl Worker<'_, '_, '_, '_> {
+
+     fn publish_parallel_deadline(&self) {
+         if let Some(domain) = &self.env.parallel_time {
++            bg71::publication();
+             let board_deadline = board_deadline(&self.shared.irq, self.deadline_reader);
+             let pit_deadline = self
+                 .shared
+@@ -1726,6 +2116,7 @@ impl Worker<'_, '_, '_, '_> {
+             cell.nvme_work.store(true, SEQ);
+         }
+         let left = if device_only { 0 } else { sh.reserve_budget() };
++        bg71::reserve(left);
+         if left == 0 && !device_only {
+             if SERVICE_NVME {
+                 cell.nvme_work.store(false, SEQ);
+@@ -1854,53 +2245,103 @@ impl Worker<'_, '_, '_, '_> {
+             ));
+         }
+         // The charge: the clock owner is the only mover of time (D7).
+-        let charge = (|| {
++        let bg115_sample = bg71::charge_sample();
++        let bg115_start = (bg115_sample != 0).then(Instant::now);
++        let charge = {
+             let mut owner = lock(&sh.owner);
+-            if executed.retired != 0 {
+-                owner.account_retired(executed.retired).map_err(|_| {
+-                    FirmwareBoardError::Config("parallel: the clock refused the retired charge")
+-                })?;
+-                sh.accounted_retired.fetch_add(executed.retired, SEQ);
+-            }
+-            if executed.device_ns != 0 {
+-                owner.account_device_ns(executed.device_ns).map_err(|_| {
+-                    FirmwareBoardError::Config("parallel: the clock refused the device charge")
+-                })?;
+-            }
+-            if let Some(requested) = vcpu.pending_tsc_write {
+-                let clock = self.env.rdtsc_clock.ok_or(FirmwareBoardError::Config(
+-                    "parallel: a TSC write requires the board clock",
+-                ))?;
+-                let base = if let Some(domain) = &self.env.parallel_time {
+-                    domain
+-                        .base_tsc(owner.now_ns())
+-                        .map_err(FirmwareBoardError::Clock)?
++            let bg115_acquired = (bg115_sample == 2).then(Instant::now);
++            let mut bg130_account = None;
++            let mut bg130_phases = bg71::ChargePhases::default();
++            let mut bg151_device = bg71::ChargePhases::default();
++            let mut bg151_retired_attempt = None;
++            let mut bg151_device_attempt = None;
++            let mut bg151_now = None;
++            let charge = (|| {
++                if executed.retired != 0 {
++                    let result = if bg115_sample == 2 {
++                        let start = Instant::now();
++                        let result = owner
++                            .account_retired_profiled::<true>(executed.retired, &mut bg130_phases);
++                        bg130_account = Some((start, Instant::now()));
++                        result
++                    } else {
++                        owner.account_retired_profiled::<false>(executed.retired, &mut bg130_phases)
++                    };
++                    bg151_retired_attempt = Some((bg130_phases.path, result.is_err()));
++                    result.map_err(|_| {
++                        FirmwareBoardError::Config("parallel: the clock refused the retired charge")
++                    })?;
++                    sh.accounted_retired.fetch_add(executed.retired, SEQ);
++                }
++                if executed.device_ns != 0 {
++                    let result =
++                        owner.account_device_profiled(executed.device_ns, &mut bg151_device);
++                    bg151_device_attempt = Some((bg151_device.path, result.is_err()));
++                    result.map_err(|_| {
++                        FirmwareBoardError::Config("parallel: the clock refused the device charge")
++                    })?;
++                }
++                if let Some(requested) = vcpu.pending_tsc_write {
++                    let clock = self.env.rdtsc_clock.ok_or(FirmwareBoardError::Config(
++                        "parallel: a TSC write requires the board clock",
++                    ))?;
++                    let base = if let Some(domain) = &self.env.parallel_time {
++                        domain
++                            .base_tsc(owner.now_ns())
++                            .map_err(FirmwareBoardError::Clock)?
++                    } else {
++                        clock.snapshot().tsc()
++                    };
++                    vcpu.guest_tsc_offset = requested.wrapping_sub(base);
++                    vcpu.pending_tsc_write = None;
++                }
++                if was_legacy && vcpu.legacy.is_none() {
++                    lock(&cell.first_long_mode_ns).get_or_insert(owner.now_ns());
++                }
++                let now_start = (bg115_sample == 2).then(Instant::now);
++                let now = owner.now_ns();
++                if let Some(start) = now_start {
++                    bg151_now = Some((start, Instant::now()));
++                }
++                if executed.retired != 0 || executed.partial_rep {
++                    if let Some(observer) = sh.frame_observer {
++                        observer.idle_sampled.store(false, SEQ);
++                    }
++                }
++                let retired = if sh.frame_observer.is_some() {
++                    sh.frame_retired.fetch_add(executed.retired, SEQ) + executed.retired
+                 } else {
+-                    clock.snapshot().tsc()
++                    0
+                 };
+-                vcpu.guest_tsc_offset = requested.wrapping_sub(base);
+-                vcpu.pending_tsc_write = None;
+-            }
+-            if was_legacy && vcpu.legacy.is_none() {
+-                lock(&cell.first_long_mode_ns).get_or_insert(owner.now_ns());
+-            }
+-            let now = owner.now_ns();
+-            if executed.retired != 0 || executed.partial_rep {
+-                if let Some(observer) = sh.frame_observer {
+-                    observer.idle_sampled.store(false, SEQ);
++                Ok(sh
++                    .frame_observer
++                    .filter(|_| executed.retired != 0 || executed.device_ns != 0)
++                    .and_then(|observer| observer.claim(now))
++                    .map(|ticket| (now, ticket, retired)))
++            })();
++            let bg115_before_drop = (bg115_sample == 2).then(Instant::now);
++            drop(owner);
++            if let Some(start) = bg115_start {
++                let end = Instant::now();
++                if bg115_sample == 1 {
++                    bg71::charge_control(end.duration_since(start).as_nanos());
++                } else {
++                    let acquired = bg115_acquired.expect("detail acquisition timestamp");
++                    let before_drop = bg115_before_drop.expect("detail drop timestamp");
++                    bg71::charge_detail(
++                        end.duration_since(start).as_nanos(),
++                        acquired.duration_since(start).as_nanos(),
++                        before_drop.duration_since(acquired).as_nanos(),
++                        bg130_account,
++                        end.duration_since(before_drop).as_nanos(),
++                        bg130_phases,
++                        bg151_now,
++                    );
+                 }
+             }
+-            let retired = if sh.frame_observer.is_some() {
+-                sh.frame_retired.fetch_add(executed.retired, SEQ) + executed.retired
+-            } else {
+-                0
+-            };
+-            Ok(sh
+-                .frame_observer
+-                .filter(|_| executed.retired != 0 || executed.device_ns != 0)
+-                .and_then(|observer| observer.claim(now))
+-                .map(|ticket| (now, ticket, retired)))
+-        })();
++            bg71::charge_paths(bg151_retired_attempt, bg151_device_attempt);
++            charge
++        };
+         if charge.is_ok() {
+             // Guest timer programming ends this quantum. Publish its new deadline
+             // immediately so a peer already in a run can observe it at RDTSC.
+@@ -1915,6 +2356,7 @@ impl Worker<'_, '_, '_, '_> {
+         // These instructions already changed guest state even if clock accounting failed.
+         cell.calls.fetch_add(1, SEQ);
+         cell.retired.fetch_add(executed.retired, SEQ);
++        bg71::quantum(executed.retired);
+         cell.steps
+             .fetch_add(executed.retired + u64::from(executed.partial_rep), SEQ);
+         if was_running && vcpu.activity() == od_isa::CpuActivity::Halted {
+@@ -1970,6 +2412,7 @@ impl Worker<'_, '_, '_, '_> {
+         stop: &mut dyn FnMut() -> bool,
+         mut nvme_pending: Option<&mut bool>,
+     ) -> Result<(Executed, Option<MachineStopReason>, bool), RunFailure<FirmwareBoardError>> {
++        bg71::offer(budget, deadline_cut);
+         let cpu = self.cpu;
+         let kicks = &self.shared.kicks;
+         let count = self.shared.count;
+@@ -2523,6 +2966,8 @@ fn run_threads_inner<R>(
+         })));
+     }
+     let _ = shared.controller.set(thread::current());
++    let bg71_start = std::time::Instant::now();
++    let (bg71_tx, bg71_rx) = std::sync::mpsc::channel();
+     let result = thread::scope(|scope| {
+         for cpu in 0..count {
+             let (page_table_root, nmi_efer) = match nmi_paging {
+@@ -2539,9 +2984,11 @@ fn run_threads_inner<R>(
+             let shared = &shared;
+             let env = &env;
+             let deadline_reader = deadline_reader.as_ref();
++            let bg71_tx = bg71_tx.clone();
+             thread::Builder::new()
+                 .name(format!("od-vcpu-{cpu}"))
+                 .spawn_scoped(scope, move || {
++                    bg71::init(cpu, bg71_start);
+                     let _ = shared.kicks.cells[cpu].thread.set(thread::current());
+                     shared.started.fetch_add(1, SEQ);
+                     #[cfg(test)]
+@@ -2601,6 +3048,7 @@ fn run_threads_inner<R>(
+                     if let Some(on_exit) = on_thread_exit {
+                         let _ = catch_unwind(AssertUnwindSafe(|| on_exit(cpu)));
+                     }
++                    let _ = bg71_tx.send(bg71::finish());
+                     shared.exited.fetch_add(1, SEQ);
+                 })
+                 .expect("a thread of the parallel run starts");
+@@ -2616,6 +3064,10 @@ fn run_threads_inner<R>(
+         shared.finish_with(ParallelFinish::Stopped);
+         value
+     });
++    drop(bg71_tx);
++    for output in bg71_rx {
++        eprint!("{output}");
++    }
+     if let Some(tpm) = &tpm {
+         tpm.set_parallel_time(None);
+     }
+diff --git a/crates/od-machine/src/turbo/mod.rs b/crates/od-machine/src/turbo/mod.rs
+index dc5e768..a49e4d0 100644
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -3617,6 +3617,7 @@ impl TurboEngine {
+         masked: bool,
+         mut boundary: Option<&mut dyn FnMut(&mut LongModeState) -> TurboBoundary>,
+     ) -> TurboOutcome {
++        crate::parallel_run::bg71::run_start(budget, env.mode != CodeMode::Supervisor);
+         // Keep revocation's active epoch scoped to generated execution. The paged set loop can
+         // fall back to the interpreter for a split LOCK, whose gate waits for peers to become
+         // quiet. Holding the epoch across that wait would prevent a peer from acknowledging a
+@@ -3786,6 +3787,7 @@ impl TurboEngine {
+                     if retired < exact_poll_budget {
+                         drop(code_watch_epoch.take());
+                         let observed = callback(state);
++                        crate::parallel_run::bg71::poll(observed);
+                         code_watch_epoch =
+                             Some(env.ram.begin_code_watch_quantum(self.engine_index));
+                         boundary_result = Some(observed);
+@@ -3866,6 +3868,12 @@ impl TurboEngine {
+             };
+             let retired_after_entry =
+                 self.ctx.run_retired + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
++            crate::parallel_run::bg71::entry(
++                reason,
++                retired_before_entry,
++                retired_after_entry,
++                self.ctx.budget,
++            );
+             if exact_segmenting && retired_after_entry > retired_before_entry {
+                 boundary_result = None;
+             }
+@@ -3902,6 +3910,7 @@ impl TurboEngine {
+                                 >= exact_poll_budget)
+                         && self.ctx.run_retired + (self.ctx.seg_start - self.ctx.budget) as u64 > 0
+                     {
++                        crate::parallel_run::bg71::short_quantum();
+                         exit = TurboExit::Kick;
+                         break;
+                     }
+@@ -3966,6 +3975,12 @@ impl TurboEngine {
+                             };
+                             let retired_after_entry = self.ctx.run_retired
+                                 + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
++                            crate::parallel_run::bg71::entry(
++                                reason,
++                                retired_before_entry,
++                                retired_after_entry,
++                                self.ctx.budget,
++                            );
+                             if exact_segmenting && retired_after_entry > retired_before_entry {
+                                 boundary_result = None;
+                             }
+@@ -4201,6 +4216,7 @@ impl TurboEngine {
+             self.stats.cpl3_runs += 1;
+             self.stats.cpl3_retired += retired;
+         }
++        crate::parallel_run::bg71::run_end(exit);
+         TurboOutcome {
+             retired,
+             exit,
