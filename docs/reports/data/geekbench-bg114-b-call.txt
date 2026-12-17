@@ -1,0 +1,12 @@
+P6701
+  offset=+360 owner=call kind=mutexwait hits=70
+  offset=+508 owner=call kind=mutexwait hits=11
+  offset=+2488 owner=call kind=mutexwait hits=173
+P6702
+  offset=+360 owner=call kind=mutexwait hits=61
+  offset=+508 owner=call kind=mutexwait hits=7
+  offset=+2488 owner=call kind=mutexwait hits=177
+P6705
+  offset=+360 owner=call kind=mutexwait hits=54
+  offset=+508 owner=call kind=mutexwait hits=6
+  offset=+2488 owner=call kind=mutexwait hits=161

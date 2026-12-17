@@ -1,0 +1,27 @@
+P6701
+  offset=+68 owner=empty kind=mutexlock hits=11
+  offset=+68 owner=empty kind=mutexwait hits=5
+  offset=+120 owner=empty kind=mutexdrop hits=7
+  total offset=+68 owner=empty wait=5 lock=11 drop=0
+  total offset=+68 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+120 owner=empty wait=0 lock=0 drop=7
+  total offset=+120 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=0
+P6702
+  offset=+68 owner=empty kind=mutexlock hits=12
+  offset=+68 owner=empty kind=mutexwait hits=2
+  offset=+120 owner=empty kind=mutexdrop hits=9
+  total offset=+68 owner=empty wait=2 lock=12 drop=0
+  total offset=+68 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+120 owner=empty wait=0 lock=0 drop=9
+  total offset=+120 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=0
+P6705
+  offset=+68 owner=empty kind=mutexlock hits=5
+  offset=+68 owner=empty kind=mutexwait hits=2
+  offset=+120 owner=empty kind=mutexdrop hits=14
+  total offset=+68 owner=empty wait=2 lock=5 drop=0
+  total offset=+68 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+120 owner=empty wait=0 lock=0 drop=14
+  total offset=+120 owner=closer VM owner wait=0 lock=0 drop=0
+  other offsets total=0

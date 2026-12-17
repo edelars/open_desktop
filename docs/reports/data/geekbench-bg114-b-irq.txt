@@ -1,0 +1,34 @@
+P6701
+  offset=+36 owner=irq kind=mutexlock hits=2
+  offset=+36 owner=irq kind=mutexwait hits=3
+  offset=+76 owner=closer VM owner kind=mutexdrop hits=25
+  offset=+76 owner=closer VM owner kind=mutexlock hits=14
+  offset=+76 owner=closer VM owner kind=mutexwait hits=95
+  total offset=+36 owner=irq wait=3 lock=2 drop=0
+  total offset=+36 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+76 owner=irq wait=0 lock=0 drop=0
+  total offset=+76 owner=closer VM owner wait=95 lock=14 drop=25
+  other offsets total=0
+P6702
+  offset=+36 owner=irq kind=mutexlock hits=1
+  offset=+36 owner=irq kind=mutexwait hits=8
+  offset=+76 owner=closer VM owner kind=mutexdrop hits=20
+  offset=+76 owner=closer VM owner kind=mutexlock hits=21
+  offset=+76 owner=closer VM owner kind=mutexwait hits=112
+  offset=+108 owner=irq kind=mutexdrop hits=2
+  total offset=+36 owner=irq wait=8 lock=1 drop=0
+  total offset=+36 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+76 owner=irq wait=0 lock=0 drop=0
+  total offset=+76 owner=closer VM owner wait=112 lock=21 drop=20
+  other offsets total=2
+P6705
+  offset=+36 owner=irq kind=mutexlock hits=5
+  offset=+36 owner=irq kind=mutexwait hits=13
+  offset=+76 owner=closer VM owner kind=mutexdrop hits=23
+  offset=+76 owner=closer VM owner kind=mutexlock hits=9
+  offset=+76 owner=closer VM owner kind=mutexwait hits=106
+  total offset=+36 owner=irq wait=13 lock=5 drop=0
+  total offset=+36 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+76 owner=irq wait=0 lock=0 drop=0
+  total offset=+76 owner=closer VM owner wait=106 lock=9 drop=23
+  other offsets total=0

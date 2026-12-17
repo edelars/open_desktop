@@ -1,0 +1,53 @@
+P6701
+  offset=+40 owner=pit-vector kind=mutexlock hits=1
+  offset=+40 owner=pit-vector kind=mutexwait hits=1
+  offset=+76 owner=closer VM owner kind=mutexdrop hits=2
+  offset=+76 owner=closer VM owner kind=mutexlock hits=1
+  offset=+76 owner=closer VM owner kind=mutexwait hits=4
+  offset=+100 owner=closer VM owner kind=mutexdrop hits=5
+  offset=+100 owner=closer VM owner kind=mutexlock hits=3
+  offset=+100 owner=closer VM owner kind=mutexwait hits=61
+  offset=+132 owner=pit-vector kind=mutexdrop hits=3
+  total offset=+40 owner=pit-vector wait=1 lock=1 drop=0
+  total offset=+40 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+76 owner=pit-vector wait=0 lock=0 drop=0
+  total offset=+76 owner=closer VM owner wait=4 lock=1 drop=2
+  total offset=+92 owner=pit-vector wait=0 lock=0 drop=0
+  total offset=+92 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+100 owner=pit-vector wait=0 lock=0 drop=0
+  total offset=+100 owner=closer VM owner wait=61 lock=3 drop=5
+  other offsets total=3
+P6702
+  offset=+40 owner=pit-vector kind=mutexlock hits=5
+  offset=+40 owner=pit-vector kind=mutexwait hits=1
+  offset=+76 owner=closer VM owner kind=mutexdrop hits=2
+  offset=+76 owner=closer VM owner kind=mutexlock hits=2
+  offset=+100 owner=closer VM owner kind=mutexdrop hits=3
+  offset=+100 owner=closer VM owner kind=mutexlock hits=7
+  offset=+100 owner=closer VM owner kind=mutexwait hits=74
+  offset=+132 owner=pit-vector kind=mutexdrop hits=2
+  total offset=+40 owner=pit-vector wait=1 lock=5 drop=0
+  total offset=+40 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+76 owner=pit-vector wait=0 lock=0 drop=0
+  total offset=+76 owner=closer VM owner wait=0 lock=2 drop=2
+  total offset=+92 owner=pit-vector wait=0 lock=0 drop=0
+  total offset=+92 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+100 owner=pit-vector wait=0 lock=0 drop=0
+  total offset=+100 owner=closer VM owner wait=74 lock=7 drop=3
+  other offsets total=2
+P6705
+  offset=+40 owner=pit-vector kind=mutexlock hits=3
+  offset=+76 owner=closer VM owner kind=mutexdrop hits=9
+  offset=+100 owner=closer VM owner kind=mutexdrop hits=5
+  offset=+100 owner=closer VM owner kind=mutexlock hits=4
+  offset=+100 owner=closer VM owner kind=mutexwait hits=92
+  offset=+132 owner=pit-vector kind=mutexdrop hits=1
+  total offset=+40 owner=pit-vector wait=0 lock=3 drop=0
+  total offset=+40 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+76 owner=pit-vector wait=0 lock=0 drop=0
+  total offset=+76 owner=closer VM owner wait=0 lock=0 drop=9
+  total offset=+92 owner=pit-vector wait=0 lock=0 drop=0
+  total offset=+92 owner=closer VM owner wait=0 lock=0 drop=0
+  total offset=+100 owner=pit-vector wait=0 lock=0 drop=0
+  total offset=+100 owner=closer VM owner wait=92 lock=4 drop=5
+  other offsets total=1

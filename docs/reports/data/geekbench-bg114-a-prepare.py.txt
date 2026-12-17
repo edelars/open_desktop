@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Prepare isolated 16-pass BG64 profiling guests; no VM is launched here."""
+from pathlib import Path
+import hashlib,json,os,shutil,subprocess,sys
+L=Path(__file__).resolve().parent
+ROOT=Path('/Users/senya/projects/open_desktop')
+OLD=L.parent/'bg99-lab'
+PARSER=ROOT/'docs/reports/data/geekbench-smp-analyze-vcpu-sample.py.txt'
+POINTS=['S6700','P6701','P6702','S6703','S6704','P6705']
+EXPECTED='386349933d593eb8255f8d26c27d89a9ab7020a708288d6d05a1b5b6c1dd7c2a'
+def sha(p):
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for b in iter(lambda:f.read(4*1024*1024),b''):h.update(b)
+ return h.hexdigest()
+def replace(s,a,b):
+ if s.count(a)!=1:raise ValueError('unexpected source: '+a)
+ return s.replace(a,b,1)
+def main():
+ if Path.cwd().resolve()!=ROOT:raise ValueError('run from project root')
+ if any(k.startswith('OD_') for k in os.environ):raise ValueError('ambient OD_ variables forbidden')
+ names=['repeat','input-manifest.json','series.sh','setup.sha256','summary.json']
+ if any((L/n).exists() for n in names) or any((L/('profile-'+p)).exists() for p in POINTS):raise ValueError('output exists')
+ m=json.loads((OLD/'input-manifest.json').read_text())
+ if m['runners']['B']!=EXPECTED or sha(OLD/'repeat/runner-B')!=EXPECTED:raise ValueError('runner mismatch')
+ if sha(OLD/'repeat/scale-B.py')!=m['launchers']['B']:raise ValueError('launcher mismatch')
+ for rel,digest in m['host'].items():
+  if sha(ROOT/rel)!=digest:raise ValueError('host mismatch: '+rel)
+ root=ROOT/'work/debian-bench/out/rootfs.raw'
+ if root.stat().st_size!=m['rootfs_size'] or sha(root)!=m['rootfs_sha256']:raise ValueError('rootfs mismatch')
+ for g in ('longpages','longonepage'):
+  for name,digest in m['guests']['repeat/'+g].items():
+   if sha(OLD/'repeat'/g/name)!=digest:raise ValueError(f'BG64 guest mismatch: {g}/{name}')
+ (L/'repeat').mkdir()
+ subprocess.run(['/bin/cp','-c',str(OLD/'repeat/runner-B'),str(L/'repeat/runner-B')],check=True)
+ for g in ('longpages','longonepage'):
+  d=L/'repeat'/g;d.mkdir()
+  source=(OLD/'repeat'/g/'init.c').read_text()
+  source=replace(source,'repeat<4;repeat++','repeat<16;repeat++')
+  if 'limit=ITERATIONS-1+2*(repeat&1)' not in source or 'value*(u32)limit' not in source or '(count!=limit)' not in source:raise ValueError('oracle guard')
+  (d/'init.c').write_text(source);shutil.copy2(OLD/'repeat'/g/'prepare.py',d/'prepare.py')
+  subprocess.run([sys.executable,str(d/'prepare.py')],cwd=ROOT,env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1'),check=True)
+  if sha(d/'working.raw')!=m['rootfs_sha256']:raise ValueError('fresh rootfs mismatch')
+ source=(OLD/'repeat/scale-B.py').read_text()
+ source=replace(source,'31 * ITERATIONS * workers * 4','31 * ITERATIONS * workers * 16')
+ source=replace(source,'2080374784','8321499136')
+ source=replace(source,'20_000_000_000','50_000_000_000')
+ (L/'repeat/scale.py').write_text(source)
+ files={}
+ for n in ['profile.py','verify.py','analyze.py','repeat/scale.py']+[f'repeat/{g}/{n}' for g in ('longpages','longonepage') for n in ('init.c','init','initrd.img','esp.raw','seed.nv','prepare.py')]:files[n]=sha(L/n)
+ manifest={'runner':EXPECTED,'rootfs_sha256':m['rootfs_sha256'],'rootfs_size':m['rootfs_size'],'host':m['host'],'points':POINTS,'files':files,'parser_sha256':sha(PARSER),'source_bg64_manifest_sha256':sha(OLD/'input-manifest.json'),'passes':16,'threshold':8321499136,'budget':50000000000}
+ (L/'input-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+ lines=['#!/bin/sh','set -eu',f'shasum -a 256 -c {L}/setup.sha256',f'python3 -B {L}/verify.py']
+ lines += [f'python3 -B {L}/profile.py {p}' for p in POINTS]
+ (L/'series.sh').write_text('\n'.join(lines)+'\n')
+ with (L/'setup.sha256').open('x') as f:
+  for n in ('prepare.py','profile.py','verify.py','analyze.py','series.sh','input-manifest.json'):f.write(sha(L/n)+'  '+str(L/n)+'\n')
+ print('prepared BG67',flush=True)
+if __name__=='__main__':main()
