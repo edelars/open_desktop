@@ -1,0 +1,203 @@
+diff --git a/crates/od-machine/src/apic_pair.rs b/crates/od-machine/src/apic_pair.rs
+index 3245664..7fb74d1 100644
+--- a/crates/od-machine/src/apic_pair.rs
++++ b/crates/od-machine/src/apic_pair.rs
+@@ -216,9 +216,27 @@ impl TimerDeadlineSink {
+     }
+ }
+
++/// Runtime-only CPU0 IRR hint. Clones may invalidate it but never publish it.
++#[derive(Clone, Debug, Default)]
++pub(crate) struct EmptyIrrHint(pub(crate) std::sync::Arc<std::sync::atomic::AtomicBool>);
++impl PartialEq for EmptyIrrHint {
++    fn eq(&self, _: &Self) -> bool {
++        true
++    }
++}
++impl Eq for EmptyIrrHint {}
++impl EmptyIrrHint {
++    fn invalidate(&self, cpu: usize) {
++        if cpu == 0 {
++            self.0.store(false, std::sync::atomic::Ordering::Release);
++        }
++    }
++}
++
+ /// All APIC state of the board: one [`CpuApic`] per vCPU (index = APIC ID) and the IOAPIC route.
+ #[derive(Debug, Clone, Eq, PartialEq)]
+ pub(crate) struct PairState {
++    pub(crate) empty_irr: EmptyIrrHint,
+     pub cpus: Vec<CpuApic>,
+     pub route: Route,
+     /// The COM2 UART line is connected to INTIN3 (the board has the agent channel). A property of
+@@ -389,6 +407,7 @@ impl PairState {
+     pub fn new(cpus: Vec<CpuApic>) -> Self {
+         let route = Route::for_vcpus(cpus.len());
+         Self {
++            empty_irr: EmptyIrrHint::default(),
+             cpus,
+             route,
+             com2_wired: false,
+@@ -670,6 +689,7 @@ impl PairState {
+             || self.level_vector_reserved(cpu, vector)
+     }
+     fn raise_edge(&mut self, cpu: usize, vector: u8) {
++        self.empty_irr.invalidate(cpu);
+         let (i, bit) = Self::bit(vector);
+         let local = &mut self.cpus[cpu].local;
+         local.irr[i] |= bit;
+@@ -712,6 +732,7 @@ impl PairState {
+         let (i, bit) = Self::bit(vector);
+         for cpu in 0..self.cpus.len() {
+             if targets & (1 << cpu) != 0 {
++                self.empty_irr.invalidate(cpu);
+                 let local = &mut self.cpus[cpu].local;
+                 local.irr[i] |= bit;
+                 local.tmr[i] |= bit;
+diff --git a/crates/od-machine/src/local_apic.rs b/crates/od-machine/src/local_apic.rs
+index ade3d69..d9de02b 100644
+--- a/crates/od-machine/src/local_apic.rs
++++ b/crates/od-machine/src/local_apic.rs
+@@ -17,21 +17,45 @@ use crate::lock_wait_metrics::MeasuredMutex;
+ use crate::vcpu::{BOOT_VCPU_INDEX, MAX_VCPUS};
+ use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace};
+ use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
+
+ pub const LOCAL_APIC_MMIO_BASE: u64 = 0xfee0_0000;
+ pub const LOCAL_APIC_MMIO_SIZE: u64 = 0x1000;
+
++/// Mutex and the live CPU0 hint; the hint is outside snapshots and shares only invalidation
++/// with cloned PairState values.
++#[derive(Debug)]
++pub(crate) struct ApicShared {
++    pair: MeasuredMutex<PairState>,
++    empty_irr: Arc<AtomicBool>,
++}
++impl ApicShared {
++    fn new(pair: PairState) -> Self {
++        let empty_irr = Arc::clone(&pair.empty_irr.0);
++        Self {
++            pair: MeasuredMutex::new(pair),
++            empty_irr,
++        }
++    }
++}
++impl std::ops::Deref for ApicShared {
++    type Target = MeasuredMutex<PairState>;
++    fn deref(&self) -> &Self::Target {
++        &self.pair
++    }
++}
++
+ /// The Local APICs of the board, one per vCPU, behind the one bus window `0xFEE0_0000` (S6-11).
+ /// A window access reaches the LAPIC of the vCPU that makes it: the bus passes that vCPU's index
+ /// to [`BusDevice::read_from_cpu`]/[`BusDevice::write_from_cpu`]; [`BusDevice::read`] and
+ /// [`BusDevice::write`] are the accesses of the boot processor.
+ #[derive(Clone, Debug)]
+-pub struct LocalApic(Arc<MeasuredMutex<PairState>>);
++pub struct LocalApic(Arc<ApicShared>);
+
+ /// Control operations address the same state as the device on the bus, for the LAPIC of one
+ /// vCPU (the second field). [`LocalApic::handle`] is the boot processor's.
+ #[derive(Clone, Debug)]
+-pub struct LocalApicHandle(pub(crate) Arc<MeasuredMutex<PairState>>, pub(crate) usize);
++pub struct LocalApicHandle(pub(crate) Arc<ApicShared>, pub(crate) usize);
+
+ /// Read-only stop-time timer state; queue information includes masked events.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -169,13 +193,13 @@ pub enum InterruptAcknowledge {
+
+ impl LocalApic {
+     pub fn new() -> Self {
+-        Self(Arc::new(MeasuredMutex::new(PairState::default())))
++        Self(Arc::new(ApicShared::new(PairState::default())))
+     }
+     /// `count` Local APICs without timers, APIC IDs `0..count`; `count` is `1..=MAX_VCPUS`.
+     pub fn with_cpus(count: usize) -> Result<Self, DeviceError> {
+         Self::checked_count(count)?;
+         let cpus = vec![CpuApic::default(); count];
+-        Ok(Self(Arc::new(MeasuredMutex::new(PairState::new(cpus)))))
++        Ok(Self(Arc::new(ApicShared::new(PairState::new(cpus)))))
+     }
+     /// Create an opt-in one-shot/periodic timer with its own caller-driven
+     /// clock. This does not connect a vCPU clock, NMI, MOV-SS, a Linux profile,
+@@ -185,9 +209,7 @@ impl LocalApic {
+             timer: Some(Timer::new(clock, timer_hz)?),
+             ..CpuApic::default()
+         };
+-        Ok(Self(Arc::new(MeasuredMutex::new(PairState::new(vec![
+-            cpu,
+-        ])))))
++        Ok(Self(Arc::new(ApicShared::new(PairState::new(vec![cpu])))))
+     }
+     /// Create an opt-in one-shot/periodic timer observing a vCPU-owned clock.
+     /// The APIC cannot advance this clock; its vCPU session remains the owner.
+@@ -213,7 +235,7 @@ impl LocalApic {
+                 })
+             })
+             .collect::<Result<Vec<_>, DeviceError>>()?;
+-        Ok(Self(Arc::new(MeasuredMutex::new(PairState::new(cpus)))))
++        Ok(Self(Arc::new(ApicShared::new(PairState::new(cpus)))))
+     }
+     fn checked_count(count: usize) -> Result<(), DeviceError> {
+         if (1..=MAX_VCPUS).contains(&count) {
+@@ -390,7 +412,11 @@ impl LocalApicHandle {
+             pair.audio_wired,
+             pair.extra_nvme_wired,
+         );
++        // A snapshot may belong to another APIC instance: preserve the live hint.
++        let live_hint = pair.empty_irr.clone();
++        live_hint.0.store(false, Ordering::Release);
+         *pair = state.clone();
++        pair.empty_irr = live_hint;
+         pair.wake = wake;
+         pair.timer_deadline_sink = timer_deadline_sink;
+         pair.com2_wired = com2_wired;
+@@ -613,7 +639,16 @@ impl LocalApicHandle {
+     }
+     /// Observe the highest eligible vector without consuming it.
+     pub fn eligible(&self) -> Option<u8> {
+-        self.with_state(|s| s.eligible())
++        if self.1 == BOOT_VCPU_INDEX && self.0.empty_irr.load(Ordering::Acquire) {
++            return None;
++        }
++        let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        let state = &pair.cpus[self.1].local;
++        if self.1 == BOOT_VCPU_INDEX && state.irr.iter().all(|word| *word == 0) {
++            self.0.empty_irr.store(true, Ordering::Release);
++            return None;
++        }
++        state.eligible()
+     }
+     /// Move one eligible IRR bit to ISR. This does not execute a guest handler.
+     pub fn acknowledge(&self) -> Option<u8> {
+diff --git a/crates/od-machine/src/io_apic.rs b/crates/od-machine/src/io_apic.rs
+index e2c6e11..55529f8 100644
+--- a/crates/od-machine/src/io_apic.rs
++++ b/crates/od-machine/src/io_apic.rs
+@@ -1,8 +1,10 @@
++#[cfg(test)]
++use crate::apic_pair::PairState;
+ use crate::apic_pair::{
+     AUDIO_PIN, COM2_PIN, DELIVERY_LOWEST_PRIORITY, DEST_LOGICAL, EXTRA_NVME_PINS, LEVEL, MASK,
+-    NIC_PIN, NVME_PIN, POLARITY_LOW, PairState, REMOTE_IRR, SCI_LEVEL_LOW, SCI_PIN, XHCI_PIN,
++    NIC_PIN, NVME_PIN, POLARITY_LOW, REMOTE_IRR, SCI_LEVEL_LOW, SCI_PIN, XHCI_PIN,
+ };
+-use crate::lock_wait_metrics::MeasuredMutex;
++use crate::local_apic::ApicShared;
+ use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace, LocalApicHandle};
+ use std::sync::Arc;
+
+@@ -16,9 +18,9 @@ const IO_APIC_VERSION: u32 = 0x0017_0020;
+ /// IOAPIC register window; INTIN4 and INTIN3 (edge/level), INTIN2 (edge only) and the SCI on INTIN9 (level,
+ /// active low, S4-38L8e) route to the vCPU whose
+ /// APIC ID the entry's destination field holds (physical mode; APIC ID 0 at reset).
+-pub struct IoApic(Arc<MeasuredMutex<PairState>>);
++pub struct IoApic(Arc<ApicShared>);
+ #[derive(Clone)]
+-pub struct IoApicHandle(Arc<MeasuredMutex<PairState>>);
++pub struct IoApicHandle(Arc<ApicShared>);
+
+ impl IoApic {
+     pub fn new(destination: LocalApicHandle) -> Self {

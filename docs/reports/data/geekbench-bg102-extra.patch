@@ -1,0 +1,62 @@
+diff --git a/crates/od-machine/src/local_apic.rs b/crates/od-machine/src/local_apic.rs
+index f29d416..02d17da 100644
+--- a/crates/od-machine/src/local_apic.rs
++++ b/crates/od-machine/src/local_apic.rs
+@@ -1649,6 +1649,57 @@ mod tests {
+         assert_eq!(*apic.0.lock().unwrap(), before);
+     }
+
++    #[test]
++    fn bg102_cpu0_empty_hint_does_not_hide_ap_interrupt() {
++        let (mut bus, cpu0) = setup_device(LocalApic::with_cpus(2).unwrap());
++        write(&mut bus, 0xf0, 0x1ff).unwrap();
++        let cpu1 = cpu0.for_cpu(1).unwrap();
++        let mut device = LocalApic(Arc::clone(&cpu0.0));
++        let access = DeviceAccess {
++            space: IoSpace::Mmio,
++            offset: 0xf0,
++            width: AccessWidth::Dword,
++        };
++        device.write_from_cpu(1, access, 0x1ff).unwrap();
++        assert_eq!(cpu0.eligible(), None);
++        assert!(cpu0.0.empty_irr.load(Ordering::Acquire));
++        cpu1.request_fixed_edge(0x51).unwrap();
++        assert!(cpu0.0.empty_irr.load(Ordering::Acquire));
++        assert_eq!(cpu1.eligible(), Some(0x51));
++        assert_eq!(cpu0.eligible(), None);
++    }
++
++    #[test]
++    fn bg102_edge_invalidates_before_wake_and_unlock() {
++        let (mut bus, apic) = setup();
++        write(&mut bus, 0xf0, 0x1ff).unwrap();
++        let hint = Arc::clone(&apic.0.empty_irr);
++        let release = Arc::new(AtomicBool::new(false));
++        let release_callback = Arc::clone(&release);
++        let callback_hint = Arc::clone(&hint);
++        let (tx, rx) = std::sync::mpsc::channel();
++        apic.set_wake_sink(Some(Arc::new(move |cpu| {
++            let _ = tx.send((cpu, callback_hint.load(Ordering::Acquire)));
++            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
++            while !release_callback.load(Ordering::Acquire) && std::time::Instant::now() < deadline
++            {
++                std::thread::yield_now();
++            }
++        })));
++        assert_eq!(apic.eligible(), None);
++        assert!(hint.load(Ordering::Acquire));
++        let sender = apic.clone();
++        let worker = std::thread::spawn(move || sender.request_fixed_edge(0x51));
++        let notice = rx.recv_timeout(std::time::Duration::from_secs(5));
++        let lock_held = matches!(apic.0.try_lock(), Err(std::sync::TryLockError::WouldBlock));
++        release.store(true, Ordering::Release);
++        let result = worker.join();
++        assert_eq!(notice.unwrap(), (0, false));
++        assert!(lock_held, "wake must run while the PairState guard is held");
++        assert_eq!(result.unwrap(), Ok(()));
++        assert_eq!(apic.eligible(), Some(0x51));
++    }
++
+     #[test]
+     fn bg102_empty_hint_skips_locked_pair_and_clone_observes_edge() {
+         let (mut bus, apic) = setup();

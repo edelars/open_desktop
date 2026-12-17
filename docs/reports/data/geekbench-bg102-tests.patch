@@ -1,0 +1,127 @@
+diff --git a/crates/od-machine/src/local_apic.rs b/crates/od-machine/src/local_apic.rs
+index d9de02b..f29d416 100644
+--- a/crates/od-machine/src/local_apic.rs
++++ b/crates/od-machine/src/local_apic.rs
+@@ -1649,6 +1649,93 @@ mod tests {
+         assert_eq!(*apic.0.lock().unwrap(), before);
+     }
+
++    #[test]
++    fn bg102_empty_hint_skips_locked_pair_and_clone_observes_edge() {
++        let (mut bus, apic) = setup();
++        write(&mut bus, 0xf0, 0x1ff).unwrap();
++        assert_eq!(apic.eligible(), None);
++        let guard = apic.0.lock().unwrap();
++        let clone = apic.clone();
++        let (tx, rx) = std::sync::mpsc::channel();
++        let worker = std::thread::spawn(move || {
++            let _ = tx.send(clone.eligible());
++        });
++        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
++        drop(guard);
++        let joined = worker.join();
++        assert_eq!(result.expect("empty hint took the pair lock"), None);
++        joined.unwrap();
++        apic.request_fixed_edge(0x51).unwrap();
++        assert_eq!(apic.clone().eligible(), Some(0x51));
++    }
++
++    #[test]
++    fn bg102_masked_irr_is_not_certified_empty_and_errors_preserve_state() {
++        let (mut bus, apic) = setup();
++        write(&mut bus, 0xf0, 0x1ff).unwrap();
++        assert_eq!(apic.eligible(), None);
++        assert_eq!(
++            apic.request_fixed_edge(0x0f),
++            Err(DeviceError::UnsupportedConfiguration)
++        );
++        assert!(apic.0.empty_irr.load(Ordering::Acquire));
++        apic.request_fixed_edge(0x51).unwrap();
++        write(&mut bus, 0x80, 0x50).unwrap();
++        assert_eq!(apic.eligible(), None);
++        assert!(!apic.0.empty_irr.load(Ordering::Acquire));
++        write(&mut bus, 0x80, 0).unwrap();
++        assert_eq!(apic.eligible(), Some(0x51));
++    }
++
++    #[test]
++    fn bg102_foreign_snapshot_restore_preserves_live_hint_and_reset() {
++        let (mut bus, apic) = setup();
++        let (mut other_bus, other) = setup();
++        write(&mut bus, 0xf0, 0x1ff).unwrap();
++        write(&mut other_bus, 0xf0, 0x1ff).unwrap();
++        assert!(!Arc::ptr_eq(&apic.0.empty_irr, &other.0.empty_irr));
++        other.request_fixed_edge(0x51).unwrap();
++        let snapshot = other.snapshot_pair();
++        assert_eq!(apic.eligible(), None);
++        let live = Arc::clone(&apic.0.empty_irr);
++        apic.restore_pair(&snapshot).unwrap();
++        assert!(Arc::ptr_eq(&apic.0.empty_irr, &live));
++        assert!(Arc::ptr_eq(&apic.0.lock().unwrap().empty_irr.0, &live));
++        assert_eq!(apic.eligible(), Some(0x51));
++        assert_eq!(apic.acknowledge(), Some(0x51));
++        apic.reset_all().unwrap();
++        assert_eq!(apic.eligible(), None);
++        let wrong = LocalApic::with_cpus(2).unwrap().handle().snapshot_pair();
++        assert_eq!(
++            apic.restore_pair(&wrong),
++            Err(DeviceError::UnsupportedConfiguration)
++        );
++        assert_eq!(apic.eligible(), None);
++    }
++
++    #[test]
++    fn bg102_timer_and_ipi_invalidate_cpu0_and_wake() {
++        let (mut bus, apic) = timer_setup(1_000_000_000);
++        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++        let count = wakes.clone();
++        apic.set_wake_sink(Some(Arc::new(move |_| {
++            count.fetch_add(1, Ordering::SeqCst);
++        })));
++        write(&mut bus, 0x320, 0x61).unwrap();
++        write(&mut bus, 0x3e0, 0xb).unwrap();
++        write(&mut bus, 0x380, 10).unwrap();
++        assert_eq!(apic.eligible(), None);
++        apic.advance_timer_ns(10).unwrap();
++        assert!(apic.dispatch_timer().unwrap());
++        assert_eq!(apic.eligible(), Some(0x61));
++        assert!(wakes.load(Ordering::SeqCst) > 0);
++        let (mut bus, apic) = setup_device(LocalApic::with_cpus(2).unwrap());
++        write(&mut bus, 0xf0, 0x1ff).unwrap();
++        assert_eq!(apic.eligible(), None);
++        apic.write_icr(1, 0, 0x62).unwrap();
++        assert_eq!(apic.eligible(), Some(0x62));
++    }
++
+     #[test]
+     fn software_disable_drops_the_queued_timer() {
+         let (mut bus, apic) = timer_setup(1_000_000_000);
+diff --git a/crates/od-machine/src/io_apic.rs b/crates/od-machine/src/io_apic.rs
+index 55529f8..ff7f5cf 100644
+--- a/crates/od-machine/src/io_apic.rs
++++ b/crates/od-machine/src/io_apic.rs
+@@ -597,6 +597,24 @@ mod tests {
+         .unwrap()
+     }
+
++    #[test]
++    fn bg102_level_eoi_reassert_invalidates_empty_hint() {
++        let (mut bus, io, apic) = setup();
++        write(&mut bus, LOCAL_APIC_MMIO_BASE, 0xf0, 0x1ff).unwrap();
++        route(&mut bus, u64::from(LEVEL) | 0x51);
++        assert_eq!(apic.eligible(), None);
++        io.set_intin4(true).unwrap();
++        assert_eq!(apic.eligible(), Some(0x51));
++        assert_eq!(apic.acknowledge(), Some(0x51));
++        assert_eq!(apic.eligible(), None);
++        write(&mut bus, LOCAL_APIC_MMIO_BASE, 0xb0, 0).unwrap();
++        assert_eq!(apic.eligible(), Some(0x51));
++        assert_eq!(apic.acknowledge(), Some(0x51));
++        io.set_intin4(false).unwrap();
++        write(&mut bus, LOCAL_APIC_MMIO_BASE, 0xb0, 0).unwrap();
++        assert_eq!(apic.eligible(), None);
++    }
++
+     #[test]
+     fn level_acceptance_eoi_mask_priority_and_nested_edge() {
+         let (mut bus, io, apic) = setup();
