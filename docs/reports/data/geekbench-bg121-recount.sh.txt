@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+l=/private/tmp/od-iret-1214
+for arm in a b
+do
+q="$l/bg121$arm-prep"
+sed -e "s/bg67-prep/bg121$arm-prep/" \
+    -e 's/^OFFSETS=.*/OFFSETS=(48,92,108,120,132,224,236,296)/' \
+    -e 's/6Worker25publish_parallel_deadline/16ThreadQuantumEnv18pump_uart_transmit/g' \
+    -e "s/'deadline'/'pump'/g" \
+    docs/reports/data/geekbench-bg67-offsets.py.txt | python3 -B - > "$q/pump.txt"
+# Restrict nested UART sample counts to stacks inside this pump; retain exclusive counts.
+echo 'UART sample under pump:' >> "$q/pump.txt"
+sed -e "s/bg67-prep/bg121$arm-prep/" \
+    -e 's/^OFFSETS=.*/OFFSETS=(40,76,104,232,264,296)/' \
+    -e 's/6Worker25publish_parallel_deadline/19UartIoapicIrqSource6sample/g' \
+    -e "s/'deadline'/'uart-sample'/g" \
+    docs/reports/data/geekbench-bg67-offsets.py.txt |
+python3 -B -c 'import sys; s=sys.stdin.read(); a="   kind=original_kind(chain)\n"; b=a+"   if not any(\"16ThreadQuantumEnv18pump_uart_transmit\" in n[\"text\"] for n in chain): return kind\n"; assert s.count(a)==1; print(s.replace(a,b),end="")' |
+python3 -B - >> "$q/pump.txt"
+done
