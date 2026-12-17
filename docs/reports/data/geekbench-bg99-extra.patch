@@ -1,0 +1,73 @@
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index 46a678e..57f5590 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -518,6 +518,68 @@ mod tests {
+         (tick * NS).div_ceil(HZ)
+     }
+
++    #[test]
++    fn bg99_reader_delivers_due_pit_before_selected_vector_ack() {
++        use crate::nvme::irq_source::NvmeIoapicIrqSource;
++        use crate::uart_ioapic_irq_source::UartIoapicIrqSource;
++        use std::sync::Mutex;
++        use std::time::Duration;
++        let mut rig = Rig::new();
++        let io = rig.io_device.handle();
++        let (_, uart) = crate::Uart16550PollingTx::new_with_handle();
++        let uart_source = UartIoapicIrqSource::new(rig.source.clone(), uart, io.clone());
++        let (_, nvme, _) =
++            crate::NvmeDevice::new_pci(crate::NvmeConfig::default(), rig.lapic.clone()).unwrap();
++        let mut chain = NvmeIoapicIrqSource::new(Box::new(uart_source), nvme, io);
++        let reader = chain.deadline_reader().expect("PIT-backed NVMe chain");
++        let source: &mut dyn BoardIrqSource = &mut chain;
++        let irq = Mutex::new(source);
++        rig.program(0x34, 10);
++        const SELECTED: u8 = 0x20;
++        rig.lapic.request_fixed_edge(SELECTED).unwrap();
++        let mut guard = irq.lock().unwrap();
++        assert_eq!(guard.pending_vector(), Some(SELECTED));
++        assert_eq!(rig.source.stats().edges, 0);
++        rig.advance_to(deadline(10));
++        let (result, after_ack) = std::thread::scope(|scope| {
++            let (tx, rx) = std::sync::mpsc::channel();
++            let reader = &reader;
++            let worker = scope.spawn(move || {
++                let _ = tx.send(reader());
++            });
++            let result = rx.recv_timeout(Duration::from_secs(5));
++            let after_ack = if result.is_ok() {
++                guard.acknowledge(SELECTED);
++                Some((
++                    rig.lapic.vector_state(SELECTED),
++                    rig.lapic.vector_state(VECTOR),
++                    rig.lapic.eligible(),
++                ))
++            } else {
++                None
++            };
++            drop(guard);
++            let joined = worker.join();
++            joined.unwrap();
++            (result, after_ack)
++        });
++        assert_eq!(
++            result.expect("reader waited for the outer irq mutex"),
++            Some(deadline(20))
++        );
++        assert_eq!(
++            after_ack,
++            Some(((false, true), (true, false), Some(VECTOR)))
++        );
++        assert_eq!(
++            (rig.source.stats().edges, rig.source.stats().edges_refused),
++            (1, 0)
++        );
++        assert_eq!(rig.source.stats().acknowledged, 1);
++        assert_eq!(rig.source.next_deadline_ns(), Some(deadline(20)));
++        assert_eq!(rig.source.stats().edges, 1);
++    }
++
+     #[test]
+     fn owned_deadline_reader_tracks_real_pit_through_uart_nvme_nic_chain() {
+         use crate::irq_source::BoardIrqSource;

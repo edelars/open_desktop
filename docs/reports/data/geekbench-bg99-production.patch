@@ -1,0 +1,162 @@
+diff --git a/crates/od-machine/src/irq_source.rs b/crates/od-machine/src/irq_source.rs
+index bc2fd89..3459e6a 100644
+--- a/crates/od-machine/src/irq_source.rs
++++ b/crates/od-machine/src/irq_source.rs
+@@ -6,6 +6,9 @@
+ //! adds the hook and no source: the board owns [`NoIrqSource`], which never has a vector, so a run
+ //! behaves exactly as without the hook. A PIC, a PIT output or an IOAPIC is a later slice.
+
++/// An owned, independent deadline query with the same behavior as the source's method.
++pub(crate) type DeadlineReader = Box<dyn Fn() -> Option<u64> + Send + Sync>;
++
+ /// A source of maskable external interrupts on the board.
+ ///
+ /// `Send` (S6-33): a source moves to the thread of the vCPU that asks it. Its own state sits behind
+@@ -30,6 +33,11 @@ pub(crate) trait BoardIrqSource: Send {
+     /// returns a moment at or before now.
+     fn next_deadline_ns(&self) -> Option<u64>;
+
++    /// Opt in only when this owned reader preserves all deadline-query effects and ordering.
++    fn deadline_reader(&self) -> Option<DeadlineReader> {
++        None
++    }
++
+     /// Whether a guest write to the PIT ports `0x40..=0x43` ends the quantum, so that the next
+     /// deadline is asked again after the new count took effect. `false` for a source that does not
+     /// depend on the PIT.
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index 8d15e77..e96294d 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -715,6 +715,28 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+
++fn select_deadline_reader(
++    source: &dyn BoardIrqSource,
++    source_free: bool,
++    parallel_time: bool,
++) -> Option<crate::irq_source::DeadlineReader> {
++    if source_free && parallel_time {
++        source.deadline_reader()
++    } else {
++        None
++    }
++}
++
++fn board_deadline(
++    irq: &Mutex<&mut dyn BoardIrqSource>,
++    reader: Option<&crate::irq_source::DeadlineReader>,
++) -> Option<u64> {
++    match reader {
++        Some(reader) => reader(),
++        None => lock(irq).next_deadline_ns(),
++    }
++}
++
+ impl SharedState<'_> {
+     fn frame_deadline(&self) -> Option<u64> {
+         self.frame_observer
+@@ -1457,6 +1479,7 @@ impl SplitLockGate for WorkerGate<'_, '_> {
+ struct Worker<'s, 'a, 'e, 'b> {
+     shared: &'s SharedState<'a>,
+     env: &'e ThreadQuantumEnv<'b>,
++    deadline_reader: Option<&'s crate::irq_source::DeadlineReader>,
+     run: &'e QuantumFn<'e>,
+     /// The root an NMI is delivered through for a vCPU without a CR3 of its own: the board's
+     /// (the interpreter paths), or the root named for this vCPU by a host run (S6-42c); `None`
+@@ -1667,7 +1690,7 @@ impl Worker<'_, '_, '_, '_> {
+
+     fn publish_parallel_deadline(&self) {
+         if let Some(domain) = &self.env.parallel_time {
+-            let board_deadline = lock(&self.shared.irq).next_deadline_ns();
++            let board_deadline = board_deadline(&self.shared.irq, self.deadline_reader);
+             let pit_deadline = self
+                 .shared
+                 .pit_ioapic_source
+@@ -2412,6 +2435,8 @@ fn run_threads_inner<R>(
+             ),
+         );
+     }
++    // One independent reader is shared by the scoped workers; the board source remains owned.
++    let deadline_reader = select_deadline_reader(irq_source, source_free, parallel_time.is_some());
+     let env = ThreadQuantumEnv {
+         bus,
+         uart,
+@@ -2512,6 +2537,7 @@ fn run_threads_inner<R>(
+             };
+             let shared = &shared;
+             let env = &env;
++            let deadline_reader = deadline_reader.as_ref();
+             thread::Builder::new()
+                 .name(format!("od-vcpu-{cpu}"))
+                 .spawn_scoped(scope, move || {
+@@ -2540,6 +2566,7 @@ fn run_threads_inner<R>(
+                         Worker {
+                             shared,
+                             env,
++                            deadline_reader,
+                             run,
+                             page_table_root,
+                             nmi_efer,
+diff --git a/crates/od-machine/src/pit_ioapic_irq_source.rs b/crates/od-machine/src/pit_ioapic_irq_source.rs
+index 28aa871..a809e35 100644
+--- a/crates/od-machine/src/pit_ioapic_irq_source.rs
++++ b/crates/od-machine/src/pit_ioapic_irq_source.rs
+@@ -323,6 +323,11 @@ impl BoardIrqSource for PitIoapicIrqSource {
+         }
+     }
+
++    fn deadline_reader(&self) -> Option<crate::irq_source::DeadlineReader> {
++        let source = self.clone();
++        Some(Box::new(move || source.next_deadline_ns()))
++    }
++
+     fn next_deadline_ns(&self) -> Option<u64> {
+         let generation = self.0.empty_generation.load(Ordering::Acquire);
+         if generation != u64::MAX {
+diff --git a/crates/od-machine/src/uart_ioapic_irq_source.rs b/crates/od-machine/src/uart_ioapic_irq_source.rs
+index 99a4da6..f5ec6a6 100644
+--- a/crates/od-machine/src/uart_ioapic_irq_source.rs
++++ b/crates/od-machine/src/uart_ioapic_irq_source.rs
+@@ -213,6 +213,10 @@ impl BoardIrqSource for UartIoapicIrqSource {
+         self.0.pit_ioapic.next_deadline_ns()
+     }
+
++    fn deadline_reader(&self) -> Option<crate::irq_source::DeadlineReader> {
++        self.0.pit_ioapic.deadline_reader()
++    }
++
+     fn pit_write_ends_quantum(&self) -> bool {
+         self.0.pit_ioapic.pit_write_ends_quantum()
+     }
+diff --git a/crates/od-machine/src/nvme/irq_source.rs b/crates/od-machine/src/nvme/irq_source.rs
+index 89223aa..7e68f69 100644
+--- a/crates/od-machine/src/nvme/irq_source.rs
++++ b/crates/od-machine/src/nvme/irq_source.rs
+@@ -86,6 +86,10 @@ impl BoardIrqSource for NvmeIoapicIrqSource {
+         self.inner.next_deadline_ns()
+     }
+
++    fn deadline_reader(&self) -> Option<crate::irq_source::DeadlineReader> {
++        self.inner.deadline_reader()
++    }
++
+     fn pit_write_ends_quantum(&self) -> bool {
+         self.inner.pit_write_ends_quantum()
+     }
+diff --git a/crates/od-machine/src/nic_e1000/irq_source.rs b/crates/od-machine/src/nic_e1000/irq_source.rs
+index 8a314db..f4ecc423 100644
+--- a/crates/od-machine/src/nic_e1000/irq_source.rs
++++ b/crates/od-machine/src/nic_e1000/irq_source.rs
+@@ -75,6 +75,10 @@ impl BoardIrqSource for NicIoapicIrqSource {
+         self.inner.next_deadline_ns()
+     }
+
++    fn deadline_reader(&self) -> Option<crate::irq_source::DeadlineReader> {
++        self.inner.deadline_reader()
++    }
++
+     fn pit_write_ends_quantum(&self) -> bool {
+         self.inner.pit_write_ends_quantum()
+     }
