@@ -23086,20 +23086,30 @@ SF, DF, OF, IF (бит 9), IOPL (биты 12–13), NT, AC (бит 18), ID (би
 сбрасывает RF по завершении инструкции; набор не моделирует сброс, поэтому вход с RF=1 не отвергается
 (тест `popfq_loads_the_cpl0_flags_and_keeps_rf_vm_and_the_reserved_bits` фиксирует именно эту модель). Бит 1 и зарезервированные биты не меняются (бит 1 остаётся
 1 с входа), RSP += 8, RIP += длина (1 или 2), retired += 1. Определённость флагов — как у PopFlags
-(`POPFQ_INTEGER_FLAGS` становятся определёнными). IF 0 -> 1 не открывает interrupt shadow (его даёт
-только STI).
+(`POPFQ_INTEGER_FLAGS` становятся определёнными). Активная тень `Some(StiShadow::Blocking)` (`STI`
+или `MOV SS`) допускается: `POPFQ` — следующая инструкция, существующая тень заканчивается после её
+ретирации (цикл снимает `Blocking`), а новая тень не открывается. `None` (тень не смоделирована)
+вход набора CPL0 отвергает раньше как `StiShadowMissing` (в `popf_set` он тоже даёт `Ok(false)`). IF 0
+-> 1 не открывает interrupt shadow (его даёт только STI).
 
 **Отказы без мутации (`Unsupported { opcode: 0x9d }`, retired 0).** TF = 1 в текущем RFLAGS или в
 поднимаемом значении (политика CPL3, S2-17o/S2-17r, сохранена); слово `66 9D`, `66 48 9D` и
-любые другие префиксы/REX, кроме `48` (форма `41 9D` тоже остаётся закрытой); `sti_shadow` =
-`Blocking` (MOV SS shadow при IF = 0 заканчивался бы этой инструкцией, набор этого не моделирует).
-Ошибка чтения стека (`#SS`, `#PF`, backend) не меняет ни одного регистра, ни RSP, ни RIP.
+любые другие префиксы/REX, кроме `48` (форма `41 9D` тоже остаётся закрытой). Ошибка чтения стека
+(`#SS`, `#PF`, backend) не меняет ни одного регистра, ни RSP, ни RIP.
 
 **Вне члена и вне набора.** Без члена в наборе — `Unsupported { opcode: 0x9d }`, чтение стека не
 происходит. `run` на CPL0 — `Unsupported { opcode: 0x9d }`; на CPL3 действует прежний профиль S2-17o
 (IF и IOPL не загружаются со стека). PUSHFQ, политика CR0/CR4, CPUID/MSR и allowlist
-`PagedCpl0ProbeV1` не менялись. Тесты: `crates/od-isa/tests/cpl0_profile_set.rs` (`popfq_*`),
-`linux_direct::tests::linux_default_set_is_cli_cr3_cpuid_and_popf`.
+`PagedCpl0ProbeV1` не менялись. Тесты: `crates/od-isa/tests/cpl0_profile_set.rs` (`popfq_*`, в том
+числе `popfq_under_a_blocking_shadow_retires_and_clears_the_shadow`,
+`popfq_after_mov_ss_retires_in_its_shadow`,
+`sti_then_popfq_retires_both_instructions_and_clears_the_shadow`), `cpl0_set_batched.rs`
+(`popfq_in_the_sti_shadow_retires_and_closes_the_shadow`), `od-machine` turbo
+(`popfq_template_matches_the_general_step`, случай `popfq after sti`) и профиль платы
+(`linux_direct::profile::tests::windows_cpl0_set_runs_popq_in_the_sti_shadow`);
+`linux_direct::tests::linux_default_set_is_cli_cr3_cpuid_and_popf`. ISSUE-796 (2026-12-18):
+`POPFQ` в тени `STI` на CPL0 исполняется; отдельный вопрос о том, взводит ли `POPFQ`, меняющий
+IF 0 -> 1, новую тень, остаётся вне этого изменения (модель по-прежнему тень не взводит).
 
 **Настоящее ядро (прогон на артефактах S4-38, бюджет 50000, `--set-cpl0`).** `POPFQ` на
 `0x100_0292` удаляется (retired 1379 -> 1380). Следом удаляются `LEA RSI,[RIP+...]`, `LEA RDI,[RBX+...]`
@@ -27319,7 +27329,7 @@ CR0 = `0x80050033`, CR4 = `0xb0`, CR3 = `0x3a44000`, EFER walker'а `0xd00`, г�
 
 **Тесты** (`crates/od-isa/tests/cpl0_profile_set.rs`, 11 новых; оракулы посчитаны вручную): STI из IF = 0 (CF, ZF, DF, OF сохраняются, IOPL = 0, определённость AF неизменна): RFLAGS = `2 | extra | IF`, RIP + 1, retired 1, `Blocking`; STI при IF = 1 (IOPL = 3, CF) — `Clear`; `sti; nop; nop` по одному шагу (shadow переносится и снимается NOP) и за один прогон; `sti; jmp +0` и байты границы `fb e9 ea 4d 01 00` (RIP = RIP + 6 + `0x14dea`, shadow `Clear`); перенесённый `Blocking` при IF = 1 — `StiShadowActive` без `with_sti` (в том числе с CLI) и допуск с ним; `sti; cli` (IF = 0, `Clear`), `cli; sti` (IF = 1, `Blocking`), одиночный CLI при одном `with_sti` — `0xfa`; `sti; sti` (второй отказ `0xfb`, состояние после первого) и STI при перенесённом MOV SS shadow; без члена `0xfb` (с CLI и без); десять префиксных форм; CPL1–3 `WrongPrivilege` и CR4.PVI до выборки; IOPL 0..3 на CPL0; голые `run`/`step`. Старые тесты набора (`rdtsc_sti_and_hlt_stay_closed`, `hlt_stays_closed_without_its_builder_and_sti_stays_closed_with_it`, admission-таблица с `StiShadowActive`) проходят без изменений. Числа: `cargo test -p od-isa --lib` — 2293 passed; `--test cpl0_profile_set` — 1186 passed (было 1175); `--test paged_probe_profile` — 67 passed; `cargo test -p od-machine --lib` — 957 passed, 6 ignored (+1 `linux_default_runs_sti_and_minimal_does_not` после подключения в плату); в `cargo test --workspace` тот же бинарник даёт 992 passed, 6 ignored, потому что объединение признаков включает `experimental-translation-probe-cache` (из `tools/bench`; проверено: `cargo test -p od-machine --lib --features experimental-translation-probe-cache` — 992 passed, 6 ignored), то есть расхождение 957/992 — это набор признаков, а не ошибка счёта; `cargo fmt --check`, `cargo check --workspace --all-targets` чисты.
 
-**Не делалось.** Доставка прерываний и ожидающее событие в наборе (STI не доставляет ничего и не проверяет, что ждёт доставки; `sti; hlt` в наборе только останавливает CPU, как и раньше, — HLT сам не просыпается); отказ при «ожидающем событии» — невыразим на уровне набора, у него нет такого состояния; перенос shadow, взведённого STI, через границу `MOV SS`/`POPFQ`/`IRETQ` (они по-прежнему отказывают при `Blocking`); повторный STI в shadow; PVI/VIP, CPL1–3, VM86; сверка семантики с первоисточником; `docs/plans/STAGE_4.md`, `docs/KNOWN_ISSUES.md`, `paged_memory_adapter.rs`, `native_v2.rs`, `syscall.rs`, `interrupt.rs`, устройства, пробы S4-27, pump не менялись; в `tools/runner/src/linux_direct.rs` менялись только ожидания `set_members` (см. ниже). Исключение сразу после STI: инструкция, давшая `#PF` сразу после STI (shadow ещё `Blocking`), получает отказ `StiShadowActive` из `deliver_page_fault_cpl0_set` (`interrupt.rs:562`–`563`), как и после `MOV SS`/`POPFQ`/`IRETQ`; на железе блокировка по STI исключение не откладывает (она касается только внешних прерываний). Отказ консервативный, состояние не меняется.
+**Не делалось.** Доставка прерываний и ожидающее событие в наборе (STI не доставляет ничего и не проверяет, что ждёт доставки; `sti; hlt` в наборе только останавливает CPU, как и раньше, — HLT сам не просыпается); отказ при «ожидающем событии» — невыразим на уровне набора, у него нет такого состояния; перенос shadow, взведённого STI, через границу `MOV SS`/`IRETQ` (они по-прежнему отказывают при `Blocking`; для `POPFQ` перенос выполнен в S2-50/ISSUE-796: `POPFQ` — следующая инструкция, тень заканчивается после неё); повторный STI в shadow; PVI/VIP, CPL1–3, VM86; сверка семантики с первоисточником; `docs/plans/STAGE_4.md`, `docs/KNOWN_ISSUES.md`, `paged_memory_adapter.rs`, `native_v2.rs`, `syscall.rs`, `interrupt.rs`, устройства, пробы S4-27, pump не менялись; в `tools/runner/src/linux_direct.rs` менялись только ожидания `set_members` (см. ниже). Исключение сразу после STI: инструкция, давшая `#PF` сразу после STI (shadow ещё `Blocking`), получает отказ `StiShadowActive` из `deliver_page_fault_cpl0_set` (`interrupt.rs:562`–`563`), как и после `MOV SS`/`POPFQ`/`IRETQ`; на железе блокировка по STI исключение не откладывает (она касается только внешних прерываний). Отказ консервативный, состояние не меняется.
 **Подключение в плату (решение координатора).** `LinuxCpl0SetMembers` получил поле `sti` (`false` в `minimal()`, `true` в `linux_default()`); `run_linux_direct_board_set` вызывает `with_sti` и пишет `sti` в `set_members` (между `pio_u8` и `popf_cpl0`) безусловно, не зависит от `diagnostic_past_c7`. Тесты `od-machine` обновлены (`set_members` с `sti`, новый `linux_default_runs_sti_and_minimal_does_not`). **Ограничение:** плата по-прежнему не доставляет прерывания, STI только меняет IF и shadow; доставка остаётся вне набора и вне платы (S4-38, ISSUE-069). **Ожидания в `tools/runner`:** коммит `51f2d04` добавил `"sti"` между `"pio_u8"` и `"popf_cpl0"` в три списка `set_members` в `tools/runner/src/linux_direct.rs` — в два теста (`set_cpl0_runs_the_set_and_reports_its_path_and_members`, `diagnostic_past_c7_runs_leaf_1_and_marks_the_result_as_not_counted`) и в ignored-тест `real_artifacts_checkpoint_at_budget_30m_past_the_qword_read`; код раннера не менялся.
 
 **Диагностический прогон (не засчитывается).** `--diagnostic-past-c7`, бюджет 3e9 (`od-runner linux-direct --run --budget 3000000000 --set-cpl0 --diagnostic-past-c7`, nonce `s4-38l4a`, 128 MiB, release), JSON: `docs/reports/data/stage4/s4-38l7bp-diagnostic-run.json` (`acceptance` = `diagnostic_not_counted`). Прогон выполнен заново из закоммиченного кода (`sti` входит в `linux_default`, условного включения STI в коде нет; первый прогон со временной правкой заменён).

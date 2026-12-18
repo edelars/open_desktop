@@ -546,6 +546,49 @@ mod tests {
     }
 
     #[test]
+    fn windows_cpl0_set_runs_popq_in_the_sti_shadow() {
+        const EFER: u64 = 0xD00;
+        let mut board = board(1);
+        let cr3 = tables(&mut board, TABLES_0, 0x60_0000, 0);
+        let code = [0xFB, 0x9D, 0x90]; // sti; popfq; nop
+        patch(&mut board, CODE_0, &code);
+        patch(&mut board, STACK_0, &0x246u64.to_le_bytes());
+        let mut state = long_state(CODE_0, STACK_0, cr3, true);
+        state.rflags &= !u64::from(EFLAGS_IF);
+        install(&mut board, BOOT_VCPU_INDEX, state, EFER);
+        let profile = LinuxCpl0Profile::new(
+            crate::linux_direct::UnifiedGuest::Windows.cpl0_set_members(),
+            true,
+            EFER,
+        );
+        let pci = Cell::new(0);
+        let run = |board: &mut crate::LoadedFirmwareBoard, budget| {
+            let cells = LinuxVcpuCells::from_vcpu(board.vcpu(BOOT_VCPU_INDEX).unwrap());
+            let set = profile.bind(&cells, &pci, |_| {});
+            let result = board.run_vcpu_set_quantum(BOOT_VCPU_INDEX, budget, &mut || false, &set);
+            cells.commit(board.vcpu_mut(BOOT_VCPU_INDEX).unwrap());
+            result
+        };
+        // STI retires in the first quantum and carries the Blocking shadow; the next quantum
+        // runs POPFQ in the shadow (the bootmgfw sequence of ISSUE-796) and clears it.
+        let first = run(&mut board, 1).unwrap();
+        assert_eq!(first.retired, 1);
+        let vcpu = board.vcpu(BOOT_VCPU_INDEX).unwrap();
+        assert_eq!(
+            vcpu.state.rflags & u64::from(EFLAGS_IF),
+            u64::from(EFLAGS_IF)
+        );
+        assert_eq!(vcpu.state.sti_shadow, Some(od_isa::StiShadow::Blocking));
+        let second = run(&mut board, 2).unwrap();
+        assert_eq!(second.retired, 2);
+        let vcpu = board.vcpu(BOOT_VCPU_INDEX).unwrap();
+        assert_eq!(vcpu.state.rflags, 0x246);
+        assert_eq!(vcpu.state.sti_shadow, Some(od_isa::StiShadow::Clear));
+        assert_eq!(vcpu.state.rip, CODE_0 + 3);
+        assert_eq!(vcpu.state.gpr[Register::Rsp as usize], STACK_0 + 8);
+    }
+
+    #[test]
     fn linux_profile_commits_the_ap_msr_and_fp_state_before_a_worker_error() {
         const AP: usize = 1;
         const EFER: u64 = 0xD00;

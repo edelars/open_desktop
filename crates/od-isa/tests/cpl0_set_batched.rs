@@ -829,6 +829,50 @@ fn the_sti_shadow_ends_the_next_call_after_one_instruction_too() {
 }
 
 #[test]
+fn popfq_in_the_sti_shadow_retires_and_closes_the_shadow() {
+    let set = base().with_sti(&STI).with_popf_cpl0();
+    let code_bytes = vec![0xfb, 0x9d, 0x90, 0x90, 0x90];
+    let prepare = || {
+        let mut code = Code::new(code_bytes.clone());
+        code.put(STACK, 0x246);
+        let mut state = state(0);
+        state.gpr[Register::Rsp as usize] = STACK;
+        (state, code, Port::default())
+    };
+    let (mut state, mut code, mut port) = prepare();
+    let (first, _) = batched(&mut state, &mut code, &set, &mut port, 64, None);
+    assert_eq!(first.instructions_executed, 1);
+    assert_eq!(state.rflags, 2 | IF);
+    assert_eq!(state.sti_shadow, Some(StiShadow::Blocking));
+    let (second, asked) = batched(&mut state, &mut code, &set, &mut port, 64, None);
+    assert_eq!(second.exit, Cpl0ProfileSetExit::Run(RunExit::StopRequested));
+    assert_eq!(second.instructions_executed, 1);
+    assert!(
+        asked.is_empty(),
+        "the shadow instruction ends the call before asking"
+    );
+    assert_eq!(state.rflags, 0x246);
+    assert_eq!(state.gpr[Register::Rsp as usize], STACK + 8);
+    assert_eq!(state.sti_shadow, Some(StiShadow::Clear));
+    let (third, _) = batched(&mut state, &mut code, &set, &mut port, 64, None);
+    assert_eq!(third.exit, end_of_code(code_bytes.len()));
+    assert_eq!(third.instructions_executed, 3);
+
+    // The batched calls leave the same state as one-instruction calls.
+    let (mut reference, mut reference_code, mut reference_port) = prepare();
+    one_by_one(
+        &mut reference,
+        &mut reference_code,
+        &set,
+        &mut reference_port,
+        code_bytes.len() as u64,
+    );
+    assert_eq!(reference, state);
+    assert_eq!(reference_code, code);
+    assert_eq!(reference_port.writes, port.writes);
+}
+
+#[test]
 fn the_mov_ss_shadow_ends_the_next_call_after_one_instruction_too() {
     let mut code = Code::new(vec![0x8e, 0xd0, 0x90, 0x90, 0x90, 0x90]);
     let mut state = state(0);

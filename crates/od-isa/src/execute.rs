@@ -70619,11 +70619,13 @@ fn push_stack_flags(
 }
 
 /// `POPF` in the CPL0 set: `Ok(false)` is a form the set does not model (TF set now or in the image;
-/// at CPL0 also an STI/MOV SS shadow that is not clear), with nothing changed.
+/// at CPL0 a `None` shadow, when the set does not model it), with nothing changed.
 ///
 /// - CPL0 (S2-50, `with_popf_cpl0`, `POPFQ` only): loads `POPFQ_CPL0_FLAGS` (the status flags, DF,
 ///   IF, IOPL, NT, AC, ID); RF, VM, VIF, VIP, bit 1 and the reserved bits are kept (unchanged since
-///   S2-50; SDM: RF is cleared, KNOWN_ISSUES ISSUE-720).
+///   S2-50; SDM: RF is cleared, KNOWN_ISSUES ISSUE-720). An active one-instruction shadow (`STI` or
+///   `MOV SS`, `Some(StiShadow::Blocking)`) is admitted: POPFQ is that next instruction, the shadow
+///   ends after it retires, and POPFQ itself opens no shadow.
 /// - CPL3 (ADR-0023 C1, class `IoplSensitive(Popf)`; SDM 325462-093US Vol. 2B "POPF/POPFD/POPFQ",
 ///   Operation, CPL > 0): the status flags, DF and NT, and for the 64-bit form AC and ID, load from the
 ///   image; IF only if CPL <= IOPL; IOPL never; VIP, VIF, VM and the reserved bits are unaffected; RF
@@ -70640,9 +70642,7 @@ fn popf_set(
     const IF: u64 = 1 << 9;
     const RF: u64 = 1 << 16;
     let cpl3 = context.privilege != PrivilegeLevel::Ring0;
-    if state.rflags & POPFQ_CPL0_TF != 0
-        || (!cpl3 && state.sti_shadow != Some(crate::StiShadow::Clear))
-    {
+    if state.rflags & POPFQ_CPL0_TF != 0 || (!cpl3 && state.sti_shadow.is_none()) {
         return Ok(false);
     }
     let old_rsp = state.gpr[Register::Rsp as usize];
@@ -77907,8 +77907,8 @@ pub fn turbo_x87_step(
 
 /// TURBO_GEEKBENCH T9: `POPFQ` (`9D`/`48 9D`) of the turbo helper — [`popf_set`] itself at the
 /// qword size (the CPL0 arm's shape). A refusal (`Ok(false)`: TF in the current flags or the
-/// image, a non-`Clear` STI shadow at CPL0) becomes `Unsupported`, and a stack fault is the
-/// general step's own error: the helper leaves before the instruction on either, so the
+/// image, or an unmodeled `None` STI shadow at CPL0) becomes `Unsupported`, and a stack fault is
+/// the general step's own error: the helper leaves before the instruction on either, so the
 /// general step answers identically.
 pub fn turbo_popf_step(
     state: &mut LongModeState,

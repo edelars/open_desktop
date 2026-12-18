@@ -14185,6 +14185,9 @@ fn privileged_cr_writes_match_the_general_step() {
 /// the loaded bits are exactly `POPFQ_CPL0_FLAGS` over the preserved rest, RSP steps by 8, and
 /// a TF in the image (or in the current flags) refuses before the instruction so the general
 /// step answers `Unsupported` with no state change.
+///
+/// ISSUE-796: an STI shadow is admitted — `sti; popfq` in one block retires both and clears
+/// the shadow after POPFQ.
 #[test]
 fn popfq_template_matches_the_general_step() {
     const STACK: u64 = DATA + 0x1000;
@@ -14257,9 +14260,8 @@ fn popfq_template_matches_the_general_step() {
     assert_eq!(out.state.rflags, 2 | (1 << 8));
     assert_eq!(out.state.gpr[Register::Rsp as usize], STACK);
 
-    // STI in the same block arms the shadow (IF 0 -> 1): POPF then refuses in
-    // the helper (`popf_set` sees the Blocking shadow) and the general step
-    // answers `Unsupported` — only STI retired, the image was not loaded.
+    // STI in the same block arms the shadow (IF 0 -> 1): POPFQ is the next instruction and
+    // retires in the helper (`popf_set` admits the Blocking shadow); the shadow ends after it.
     let code: &[u8] = &[0xFB, 0x9D]; // sti; popfq
     let prepare = |machine: &mut Machine| {
         machine.code(CODE, code);
@@ -14274,16 +14276,48 @@ fn popfq_template_matches_the_general_step() {
         .fresh()
         .check();
     assert_eq!(
-        out.report.exit, "Run(Unsupported { opcode: 157 })",
+        out.report.exit, "Run(InstructionBudgetExhausted)",
+        "{:?}",
+        out.report
+    );
+    assert_eq!(out.stats.retired, 2, "{:?}", out.stats);
+    // Both instructions were compiled into the block: the shadow was admitted by the
+    // helper inside generated code, not left to a block break before POPF.
+    assert_eq!(
+        out.stats.general_steps, 0,
+        "sti and popfq must commit in templates: {:?}",
+        out.stats
+    );
+    assert!(out.stats.compiled_instructions >= 2, "{:?}", out.stats);
+    assert_eq!(out.state.rflags, 0x24_7ED7, "{:#x}", out.state.rflags);
+    assert_eq!(out.state.gpr[Register::Rsp as usize], STACK + 8);
+    assert_eq!(out.state.sti_shadow, Some(StiShadow::Clear));
+
+    // A carried Blocking shadow at entry (a MOV SS shadow, IF = 0): the one instruction runs
+    // in the shadow and the wrapper clears it after POPFQ retires.
+    let code: &[u8] = &[0x9D];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.state.gpr[Register::Rsp as usize] = STACK;
+        machine.state.rflags = 2;
+        machine.state.sti_shadow = Some(StiShadow::Blocking);
+        put_qword(&machine.bus, STACK, IMAGE);
+    };
+    let out = Case::new("popfq in a carried shadow", 0xC0A, &prepare)
+        .program(code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        out.report.exit, "Run(InstructionBudgetExhausted)",
         "{:?}",
         out.report
     );
     assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
-    // Both instructions were compiled into the block: the refusal came from
-    // the helper inside generated code, not from a block break before POPF.
-    assert!(out.stats.compiled_instructions >= 2, "{:?}", out.stats);
-    assert_eq!(out.state.rflags, 2 | (1 << 9));
-    assert_eq!(out.state.gpr[Register::Rsp as usize], STACK);
+    assert_eq!(out.state.rflags, 0x24_7ED7, "{:#x}", out.state.rflags);
+    assert_eq!(out.state.gpr[Register::Rsp as usize], STACK + 8);
+    assert_eq!(out.state.sti_shadow, Some(StiShadow::Clear));
 
     // Stack fault: the helper's read crosses into the unmapped page before
     // any mutation and the general step delivers the same #PF (RSP within

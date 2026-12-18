@@ -5896,28 +5896,109 @@ fn popfq_status_flags_become_defined() {
 }
 
 #[test]
-fn popfq_tf_word_form_prefixes_and_shadow_stay_unsupported_without_mutation() {
+fn popfq_tf_word_form_and_prefixes_stay_unsupported_without_mutation() {
     let unsupported = RunExit::Unsupported { opcode: 0x9d };
-    // (code, stack value, rflags, shadow)
-    let cases: [(&[u8], u64, u64, StiShadow); 7] = [
-        (&[0x9d], TF, 2 | IF, StiShadow::Clear),
-        (&[0x48, 0x9d], 2 | TF, 2, StiShadow::Clear),
-        (&[0x9d], 2, 2 | IF | TF, StiShadow::Clear),
-        (&[0x66, 0x9d], 2, 2 | IF, StiShadow::Clear),
-        (&[0x66, 0x48, 0x9d], 2, 2 | IF, StiShadow::Clear),
-        (&[0x41, 0x9d], 2, 2 | IF, StiShadow::Clear),
-        // A MOV SS shadow (IF = 0) would end with the pop; the set does not model that.
-        (&[0x9d], IF | 2, 2, StiShadow::Blocking),
+    // (code, stack value, rflags)
+    let cases: [(&[u8], u64, u64); 6] = [
+        (&[0x9d], TF, 2 | IF),
+        (&[0x48, 0x9d], 2 | TF, 2),
+        (&[0x9d], 2, 2 | IF | TF),
+        (&[0x66, 0x9d], 2, 2 | IF),
+        (&[0x66, 0x48, 0x9d], 2, 2 | IF),
+        (&[0x41, 0x9d], 2, 2 | IF),
     ];
-    for (code, value, rflags, shadow) in cases {
+    for (code, value, rflags) in cases {
         let (mut state, mut memory) = popf_state(code, value, rflags);
-        state.sti_shadow = Some(shadow);
         let before = state.clone();
         let result = run_popf(&mut state, &mut memory, &popf_set(), 1);
         assert_eq!(exit(&result), &unsupported, "{code:02x?} {value:#x}");
         assert_eq!(result.instructions_executed, 0, "{code:02x?}");
         assert_eq!(state, before, "{code:02x?}");
     }
+}
+
+#[test]
+fn popfq_under_a_blocking_shadow_retires_and_clears_the_shadow() {
+    // MOV SS shadow at IF = 0, then an STI shadow with IF already set and a cleared IF image.
+    for (old, value, expected) in [(2, 0x246, 0x246), (2 | IF, 2, 2)] {
+        let (mut state, mut memory) = popf_state(&[0x9d, 0x90], value, old);
+        state.sti_shadow = Some(StiShadow::Blocking);
+        let result = run_popf(&mut state, &mut memory, &popf_set(), 2);
+        assert_eq!(exit(&result), &RunExit::InstructionBudgetExhausted);
+        assert_eq!(result.instructions_executed, 2);
+        assert_eq!(state.rflags, expected);
+        assert_eq!(state.gpr[4], STACK + 8);
+        assert_eq!(state.rip, RIP + 2);
+        assert_eq!(state.sti_shadow, Some(StiShadow::Clear));
+        assert_eq!(memory.reads.len(), 1);
+        assert_eq!((memory.reads[0].0, memory.reads[0].1), (STACK, 8));
+    }
+    // The REX.W form is the same instruction.
+    let (mut state, mut memory) = popf_state(&[0x48, 0x9d, 0x90], 0x246, 2);
+    state.sti_shadow = Some(StiShadow::Blocking);
+    let result = run_popf(&mut state, &mut memory, &popf_set(), 2);
+    assert_eq!(exit(&result), &RunExit::InstructionBudgetExhausted);
+    assert_eq!(result.instructions_executed, 2);
+    assert_eq!(state.rflags, 0x246);
+    assert_eq!(state.gpr[4], STACK + 8);
+    assert_eq!(state.sti_shadow, Some(StiShadow::Clear));
+}
+
+#[test]
+fn popfq_after_mov_ss_retires_in_its_shadow() {
+    let mut code = BOARD_PROLOGUE.to_vec();
+    code.push(0x9d);
+    let mut state = loaded_state();
+    state.gpr[4] = STACK;
+    let mut memory = LretqMemory::new(&code);
+    memory.put(STACK, 0x246);
+    let set = cli_set().with_popf_cpl0();
+    let result = run_with_cpl0_profile_set(
+        &mut state,
+        &mut memory,
+        config(PrivilegeLevel::Ring0, 7),
+        od_isa::INTEGER_FLAGS,
+        &set,
+        None,
+        || false,
+    )
+    .unwrap();
+    assert_eq!(exit(&result), &RunExit::InstructionBudgetExhausted);
+    assert_eq!(result.instructions_executed, 7);
+    assert_eq!(state.rflags, 0x246);
+    assert_eq!(state.rip, RIP + code.len() as u64);
+    assert_eq!(state.gpr[4], STACK + 8);
+    assert_eq!(state.ss_selector, Some(0));
+    assert_eq!(state.sti_shadow, Some(StiShadow::Clear));
+}
+
+#[test]
+fn sti_then_popfq_retires_both_instructions_and_clears_the_shadow() {
+    // The bootmgr sequence: STI from IF = 0 arms the shadow, POPFQ loads the saved flags.
+    let set = sti_set().with_popf_cpl0();
+    let (mut state, mut memory) = popf_state(&[0xfb, 0x9d, 0x90], 0x246, 2);
+    let result = run_popf(&mut state, &mut memory, &set, 3);
+    assert_eq!(exit(&result), &RunExit::InstructionBudgetExhausted);
+    assert_eq!(result.instructions_executed, 3);
+    assert_eq!(state.rflags, 0x246);
+    assert_eq!(state.rip, RIP + 3);
+    assert_eq!(state.gpr[4], STACK + 8);
+    assert_eq!(state.sti_shadow, Some(StiShadow::Clear));
+    // One instruction per call: the STI call ends with the armed shadow, POPFQ clears it.
+    let (mut state, mut memory) = popf_state(&[0xfb, 0x9d, 0x90], 0x246, 2);
+    let result = run_popf(&mut state, &mut memory, &set, 1);
+    assert_eq!(exit(&result), &RunExit::InstructionBudgetExhausted);
+    assert_eq!(result.instructions_executed, 1);
+    assert_eq!(state.rflags, 2 | IF);
+    assert_eq!(state.rip, RIP + 1);
+    assert_eq!(state.sti_shadow, Some(StiShadow::Blocking));
+    let result = run_popf(&mut state, &mut memory, &set, 1);
+    assert_eq!(exit(&result), &RunExit::InstructionBudgetExhausted);
+    assert_eq!(result.instructions_executed, 1);
+    assert_eq!(state.rflags, 0x246);
+    assert_eq!(state.rip, RIP + 2);
+    assert_eq!(state.gpr[4], STACK + 8);
+    assert_eq!(state.sti_shadow, Some(StiShadow::Clear));
 }
 
 #[test]
