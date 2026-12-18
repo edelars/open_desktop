@@ -23105,8 +23105,9 @@ SF, DF, OF, IF (бит 9), IOPL (биты 12–13), NT, AC (бит 18), ID (би
 `popfq_after_mov_ss_retires_in_its_shadow`,
 `sti_then_popfq_retires_both_instructions_and_clears_the_shadow`), `cpl0_set_batched.rs`
 (`popfq_in_the_sti_shadow_retires_and_closes_the_shadow`), `od-machine` turbo
-(`popfq_template_matches_the_general_step`, случай `popfq after sti`) и профиль платы
-(`linux_direct::profile::tests::windows_cpl0_set_runs_popq_in_the_sti_shadow`);
+(`popfq_template_matches_the_general_step`, случаи `popfq after sti`, `popfq then nop after sti` и
+`popfq in a carried shadow`) и профиль платы
+(`linux_direct::profile::tests::windows_cpl0_set_runs_popfq_in_the_sti_shadow`);
 `linux_direct::tests::linux_default_set_is_cli_cr3_cpuid_and_popf`. ISSUE-796 (2026-12-18):
 `POPFQ` в тени `STI` на CPL0 исполняется; отдельный вопрос о том, взводит ли `POPFQ`, меняющий
 IF 0 -> 1, новую тень, остаётся вне этого изменения (модель по-прежнему тень не взводит).

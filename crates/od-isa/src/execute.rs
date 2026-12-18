@@ -70619,7 +70619,7 @@ fn push_stack_flags(
 }
 
 /// `POPF` in the CPL0 set: `Ok(false)` is a form the set does not model (TF set now or in the image;
-/// at CPL0 a `None` shadow, when the set does not model it), with nothing changed.
+/// at CPL0 an unmodeled `None` STI shadow), with nothing changed.
 ///
 /// - CPL0 (S2-50, `with_popf_cpl0`, `POPFQ` only): loads `POPFQ_CPL0_FLAGS` (the status flags, DF,
 ///   IF, IOPL, NT, AC, ID); RF, VM, VIF, VIP, bit 1 and the reserved bits are kept (unchanged since

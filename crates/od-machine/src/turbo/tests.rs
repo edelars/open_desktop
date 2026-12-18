@@ -14293,6 +14293,33 @@ fn popfq_template_matches_the_general_step() {
     assert_eq!(out.state.gpr[Register::Rsp as usize], STACK + 8);
     assert_eq!(out.state.sti_shadow, Some(StiShadow::Clear));
 
+    // Instructions after POPFQ in the STI shadow: the instructions that follow run with the
+    // shadow already cleared (`sti; popfq; nop`).
+    let code: &[u8] = &[0xFB, 0x9D, 0x90];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.state.gpr[Register::Rsp as usize] = STACK;
+        machine.state.rflags = 2;
+        put_qword(&machine.bus, STACK, IMAGE);
+    };
+    let out = Case::new("popfq then nop after sti", 0xC0B, &prepare)
+        .program(code)
+        .budget(3)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(
+        out.report.exit, "Run(InstructionBudgetExhausted)",
+        "{:?}",
+        out.report
+    );
+    assert_eq!(out.stats.retired, 3, "{:?}", out.stats);
+    assert_eq!(out.stats.general_steps, 0, "{:?}", out.stats);
+    assert_eq!(out.state.rflags, 0x24_7ED7, "{:#x}", out.state.rflags);
+    assert_eq!(out.state.gpr[Register::Rsp as usize], STACK + 8);
+    assert_eq!(out.state.rip, CODE + 3);
+    assert_eq!(out.state.sti_shadow, Some(StiShadow::Clear));
+
     // A carried Blocking shadow at entry (a MOV SS shadow, IF = 0): the one instruction runs
     // in the shadow and the wrapper clears it after POPFQ retires.
     let code: &[u8] = &[0x9D];

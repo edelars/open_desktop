@@ -546,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_cpl0_set_runs_popq_in_the_sti_shadow() {
+    fn windows_cpl0_set_runs_popfq_in_the_sti_shadow() {
         const EFER: u64 = 0xD00;
         let mut board = board(1);
         let cr3 = tables(&mut board, TABLES_0, 0x60_0000, 0);
