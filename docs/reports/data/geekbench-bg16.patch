@@ -1,0 +1,466 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -11504,26 +11504,48 @@
+             self.fp_div_normal_gate(shape, dreg, sreg, exit);
+         }
+         self.fp_preserve_home(dst);
+-        // FPCR and FPSR are the thread's: saved for the one operation, which runs with the guest
+-        // rounding and a cleared status, and restored before any exit or the commit.
++        // Save host FP state for restoration before any exit or commit. The operation normally
++        // starts with cleared FPSR; the packed fast path may reuse IXC if guest PE is already set.
+         self.asm.emit(a64::mrs_fpcr(14));
+         self.asm.emit(a64::mrs_fpsr(15));
+-        // Packed single Add/Mul operand analysis does not read FPSR; the
+-        // unconditional clear below discards its flags before arithmetic.
+-        if !(matches!(shape, SseFpShape::Packed32)
+-            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul))
+-        {
++        let packed_fast_fp = matches!(shape, SseFpShape::Packed32)
++            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
++        // Packed Add/Mul classification does not read FPSR, so its clear can be deferred.
++        if !packed_fast_fp {
+             self.asm.emit(a64::msr_fpsr(31));
+         }
+         // The pre-computation flags: v4 the denormal elements of the two operands, v5 the NaN
+-        // ones (which suppress the denormal flag of their lane). FCMEQ may have raised invalid on
+-        // a signaling NaN: that case exits on the operation's own flags, and the status starts
+-        // clean here.
++        // ones (which suppress the denormal flag of their lane). FCMEQ may raise invalid on a
++        // signaling NaN; the slow path clears it before the operation detects it again.
+         self.fp_operand_flags(shape, dreg, true);
+         self.fp_operand_flags(shape, sreg, false);
+         self.fp_reduce_flags(shape);
+-        self.asm.emit(a64::msr_fpsr(31));
+-        self.fp_set_rounding();
++        if packed_fast_fp {
++            // With default host FPCR and no NaN, operand classification leaves FPSR alone.
++            // QC does not affect FP exceptions; existing IXC is harmless only with guest PE set.
++            let slow = self.asm.label();
++            let ready = self.asm.label();
++            self.asm.cbnz_to(true, 14, slow);
++            self.asm.cbnz_to(true, 10, slow);
++            self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
++            self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
++            self.asm.tbnz_to(12, 13, slow);
++            self.asm.tbnz_to(12, 14, slow);
++            self.asm
++                .emit(a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap());
++            self.asm.cbz_to(true, 13, ready);
++            self.asm.emit(a64::eor_imm(true, 13, 13, 0x10).unwrap());
++            self.asm.cbnz_to(true, 13, slow);
++            self.asm.tbz_to(12, 5, slow);
++            self.asm.b_to(ready);
++            self.asm.bind(slow);
++            self.asm.emit(a64::msr_fpsr(31));
++            self.fp_set_rounding();
++            self.asm.bind(ready);
++        } else {
++            self.asm.emit(a64::msr_fpsr(31));
++            self.fp_set_rounding();
++        }
+         let scalar = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64);
+         if matches!(kind, SseFpArithKind::Min | SseFpArithKind::Max) {
+             // The equal-operand select (x86 MIN/MAX take the second source where the operands
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -11227,6 +11227,400 @@
+     );
+ }
+ 
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++struct PackedHostFpRestore(u64, u64);
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++impl PackedHostFpRestore {
++    fn capture() -> Self {
++        let (fpcr, fpsr): (u64, u64);
++        // SAFETY: these registers belong to the current host thread.
++        unsafe {
++            std::arch::asm!("mrs {0}, fpcr", "mrs {1}, fpsr", out(reg) fpcr, out(reg) fpsr, options(nostack));
++        }
++        Self(fpcr, fpsr)
++    }
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++impl Drop for PackedHostFpRestore {
++    fn drop(&mut self) {
++        // SAFETY: restore the thread's saved FP state even when the test unwinds.
++        unsafe {
++            std::arch::asm!("msr fpcr, {0}", "msr fpsr, {1}", in(reg) self.0, in(reg) self.1, options(nostack));
++        }
++    }
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[test]
++fn packed32_fast_fp_environment_matches_general_and_restores_host() {
++    use std::arch::asm;
++    let _restore = PackedHostFpRestore::capture();
++    // exact/IXC without guest PE must clear the host flag; inexact with PE set may reuse it.
++    let cases = [
++        (
++            "fast clean exact",
++            0u64,
++            0u64,
++            0x1f80u32,
++            0x3f80_0000u32,
++            0x4000_0000u32,
++            true,
++        ),
++        (
++            "IXC guest PE clear exact",
++            0,
++            0x10,
++            0x1f80,
++            0x3f80_0000,
++            0x4000_0000,
++            true,
++        ),
++        (
++            "IXC guest PE set inexact",
++            0,
++            0x10,
++            0x1fa0,
++            0x3f80_0000,
++            0x3380_0000,
++            true,
++        ),
++        (
++            "QC+IXC guest PE clear exact",
++            0,
++            (1 << 27) | 0x10,
++            0x1f80,
++            0x3f80_0000,
++            0x4000_0000,
++            true,
++        ),
++        (
++            "QC+IXC guest PE set exact",
++            0,
++            (1 << 27) | 0x10,
++            0x1fa0,
++            0x3f80_0000,
++            0x4000_0000,
++            true,
++        ),
++        (
++            "QC+IXC guest PE set inexact",
++            0,
++            (1 << 27) | 0x10,
++            0x1fa0,
++            0x3f80_0000,
++            0x3380_0000,
++            true,
++        ),
++        (
++            "QC+IXC+IOC",
++            0,
++            (1 << 27) | 0x11,
++            0x1fa0,
++            0x3f80_0000,
++            0x4000_0000,
++            true,
++        ),
++        (
++            "QC+IXC+UFC",
++            0,
++            (1 << 27) | 0x18,
++            0x1fa0,
++            0x3f80_0000,
++            0x4000_0000,
++            true,
++        ),
++        (
++            "QC+IXC invalid infinity",
++            0,
++            (1 << 27) | 0x10,
++            0x1fa0,
++            0x7f80_0000,
++            0xff80_0000,
++            false,
++        ),
++        (
++            "QC+IXC underflow",
++            0,
++            (1 << 27) | 0x10,
++            0x1fa0,
++            0x0080_0000,
++            0x0080_0000,
++            false,
++        ),
++        (
++            "host QC",
++            0,
++            1 << 27,
++            0x1f80,
++            0x3f80_0000,
++            0x4000_0000,
++            true,
++        ),
++        (
++            "host sticky invalid",
++            0,
++            1,
++            0x1f80,
++            0x3f80_0000,
++            0x4000_0000,
++            true,
++        ),
++        (
++            "host FZ",
++            1 << 24,
++            0,
++            0x1f80,
++            0x3f80_0000,
++            0x4000_0000,
++            true,
++        ),
++        (
++            "host rounding",
++            1 << 22,
++            0,
++            0x1f80,
++            0x3f80_0000,
++            0x4000_0000,
++            true,
++        ),
++        (
++            "guest rounding",
++            0,
++            0,
++            0x3f80,
++            0x3f80_0000,
++            0x3380_0000,
++            true,
++        ),
++        ("quiet NaN", 0, 0, 0x1f80, 0x7fc0_1234, 0x3f80_0000, true),
++        (
++            "invalid infinity",
++            0,
++            0,
++            0x1f80,
++            0x7f80_0000,
++            0xff80_0000,
++            false,
++        ),
++        ("underflow", 0, 0, 0x1f80, 0x0080_0000, 0x0080_0000, false),
++        (
++            "signaling NaN",
++            0,
++            0,
++            0x1f80,
++            0x7f80_0001,
++            0x3f80_0000,
++            false,
++        ),
++    ];
++    for opcode in [0x58, 0x59] {
++        for memory in [false, true] {
++            for &(name, host_fpcr, host_fpsr, mxcsr, lhs, rhs, native) in &cases {
++                let code = [0x0f, opcode, if memory { 0x03 } else { 0xc1 }];
++                let (lhs, rhs) = if name.ends_with("guest PE set inexact") && opcode == 0x59 {
++                    (0x3f80_0001u32, 0x3f80_0001u32)
++                } else if name.ends_with("invalid infinity") && opcode == 0x59 {
++                    (0x7f80_0000, 0)
++                } else {
++                    (lhs, rhs)
++                };
++                if name.ends_with("underflow") && opcode == 0x58 {
++                    continue;
++                }
++                let prepare = |machine: &mut Machine| {
++                    machine.code(CODE, &code);
++                    machine.sse(29);
++                    machine.fp_sse_declared = true;
++                    machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
++                    let fp = machine.fp.as_mut().unwrap();
++                    fp.sse.mxcsr = mxcsr;
++                    for lane in 0..4 {
++                        fp.sse.xmm[0][lane * 4..lane * 4 + 4].copy_from_slice(&lhs.to_le_bytes());
++                        fp.sse.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(&rhs.to_le_bytes());
++                    }
++                    put(&machine.bus, DATA_PTR, &fp.sse.xmm[1]);
++                };
++                let mut reference = Machine::new(0xa74);
++                let mut turbo = Machine::new(0xa74);
++                prepare(&mut reference);
++                prepare(&mut turbo);
++                let mut engine = TurboEngine::new_for_vcpu_order(
++                    0,
++                    super::MemoryOrder::Relaxed,
++                    super::test_arena().expect("test arena"),
++                )
++                .expect("engine");
++                let left = run_reference(&mut reference, 1);
++                // SAFETY: traps stay disabled and the saved original state is restored by guard.
++                unsafe {
++                    asm!("msr fpcr, {0}", "msr fpsr, {1}", in(reg) host_fpcr, in(reg) host_fpsr, options(nostack));
++                }
++                let (before_fpcr, before_fpsr): (u64, u64);
++                unsafe {
++                    asm!("mrs {0}, fpcr", "mrs {1}, fpsr", out(reg) before_fpcr, out(reg) before_fpsr, options(nostack));
++                }
++                let right = run_turbo(&mut turbo, &mut engine, 1);
++                let (after_fpcr, after_fpsr): (u64, u64);
++                unsafe {
++                    asm!("mrs {0}, fpcr", "mrs {1}, fpsr", out(reg) after_fpcr, out(reg) after_fpsr, options(nostack));
++                }
++                assert_eq!(
++                    (before_fpcr, before_fpsr),
++                    (after_fpcr, after_fpsr),
++                    "{name}"
++                );
++                assert_eq!(
++                    difference(&reference, &turbo, &view(&left), &view(&right)),
++                    None,
++                    "{name}, opcode={opcode:x}, memory={memory}"
++                );
++                assert_eq!(engine.stats.retired, u64::from(native), "{name}");
++                let mask = od_jit::arm64::a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap();
++                let guard = od_jit::arm64::a64::eor_imm(true, 13, 13, 0x10).unwrap();
++                assert!(
++                    engine.generated_words_for_test().contains(&mask),
++                    "packed FP QC mask missing"
++                );
++                assert!(
++                    engine.generated_words_for_test().contains(&guard),
++                    "packed FP environment guard missing"
++                );
++            }
++        }
++    }
++}
++
++#[test]
++fn packed32_fast_fp_replay_preserves_dirty_home_and_flags() {
++    for opcode in [0x58, 0x59] {
++        let code = [
++            0x48, 0x39, 0xd8, // cmp rax, rbx
++            0x0f, 0x28, 0xc2, // movaps xmm0, xmm2 (dirty home)
++            0x0f, opcode, 0xc1, // addps/mulps xmm0, xmm1
++            0x0f, 0x94, 0xc2, // setz dl
++        ];
++        let prepare = |machine: &mut Machine| {
++            machine.code(CODE, &code);
++            machine.sse(29);
++            machine.fp_sse_declared = true;
++            machine.state.gpr[Register::Rax as usize] = 1;
++            machine.state.gpr[Register::Rbx as usize] = 1;
++            let fp = machine.fp.as_mut().unwrap();
++            fp.sse.mxcsr = 0x1f80;
++            for lane in 0..4 {
++                fp.sse.xmm[2][lane * 4..lane * 4 + 4]
++                    .copy_from_slice(&0x7f80_0000u32.to_le_bytes());
++                let rhs = if opcode == 0x58 { 0xff80_0000u32 } else { 0 };
++                fp.sse.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(&rhs.to_le_bytes());
++            }
++        };
++        let out = Case::new("packed32 dirty-home replay", 0xa74, &prepare)
++            .program(&code)
++            .budget(4)
++            .calls(1)
++            .fresh()
++            .check();
++        assert_eq!(out.turbo.state.gpr[Register::Rdx as usize] & 0xff, 1);
++        assert_eq!(out.stats.retired, 3, "cmp, MOVAPS, SETZ execute natively");
++        assert_eq!(
++            out.stats.general_steps, 1,
++            "invalid packed arithmetic must replay"
++        );
++    }
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[test]
++fn packed32_zero_host_mixed_lane_denormal_nan_parity() {
++    use std::arch::asm;
++    let _restore = PackedHostFpRestore::capture();
++    let one = 0x3f80_0000u32;
++    let cases = [
++        ("mixed finite", [1, one, 0x8000_0001, one], [one; 4], true),
++        (
++            "same-lane quiet NaN",
++            [1, one, one, one],
++            [0x7fc0_1234, one, one, one],
++            false,
++        ),
++        (
++            "other-lane quiet NaN",
++            [0x7fc0_1234, one, one, 1],
++            [one; 4],
++            true,
++        ),
++        (
++            "same-lane signaling NaN",
++            [1, one, one, one],
++            [0x7f80_0001, one, one, one],
++            false,
++        ),
++    ];
++    for opcode in [0x58, 0x59] {
++        for memory in [false, true] {
++            for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++                for (name, lhs, rhs, de) in cases {
++                    let code = [0x0f, opcode, if memory { 0x03 } else { 0xc1 }];
++                    let prepare = |machine: &mut Machine| {
++                        machine.code(CODE, &code);
++                        machine.sse(29);
++                        machine.fp_sse_declared = true;
++                        machine.state.gpr[Register::Rbx as usize] = DATA_PTR;
++                        let fp = machine.fp.as_mut().unwrap();
++                        fp.sse.mxcsr = 0x1f80;
++                        for lane in 0..4 {
++                            fp.sse.xmm[0][lane * 4..lane * 4 + 4]
++                                .copy_from_slice(&lhs[lane].to_le_bytes());
++                            fp.sse.xmm[1][lane * 4..lane * 4 + 4]
++                                .copy_from_slice(&rhs[lane].to_le_bytes());
++                        }
++                        put(&machine.bus, DATA_PTR, &fp.sse.xmm[1]);
++                    };
++                    let mut reference = Machine::new(0xa74);
++                    let mut turbo = Machine::new(0xa74);
++                    prepare(&mut reference);
++                    prepare(&mut turbo);
++                    let mut engine = TurboEngine::new_for_vcpu_order(
++                        0,
++                        order,
++                        super::test_arena().expect("test arena"),
++                    )
++                    .expect("engine");
++                    let left = run_reference(&mut reference, 1);
++                    // SAFETY: zero disables traps; the guard restores the thread's initial state.
++                    unsafe {
++                        asm!("msr fpcr, xzr", "msr fpsr, xzr", options(nostack));
++                    }
++                    let right = run_turbo(&mut turbo, &mut engine, 1);
++                    let (after_fpcr, after_fpsr): (u64, u64);
++                    unsafe {
++                        asm!("mrs {0}, fpcr", "mrs {1}, fpsr", out(reg) after_fpcr, out(reg) after_fpsr, options(nostack));
++                    }
++                    assert_eq!((after_fpcr, after_fpsr), (0, 0), "{name}");
++                    assert_eq!(
++                        difference(&reference, &turbo, &view(&left), &view(&right)),
++                        None,
++                        "{name}, opcode={opcode:x}, memory={memory}, order={order:?}"
++                    );
++                    if name == "mixed finite" {
++                        assert_eq!(
++                            engine.stats.retired, 1,
++                            "finite mixed lanes must commit natively"
++                        );
++                    }
++                    assert_eq!(
++                        turbo.fp.as_ref().unwrap().sse.mxcsr & 2 != 0,
++                        de,
++                        "{name}, opcode={opcode:x}, memory={memory}, order={order:?}"
++                    );
++                }
++            }
++        }
++    }
++}
++
+ #[test]
+ fn vex256_fp_arithmetic_retains_two_fpsr_clears() {
+     for (prefix, opcode, expected) in [

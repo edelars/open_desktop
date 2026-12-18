@@ -1,0 +1,11 @@
+"""Fixed settings in launch order for the gathered CAS loser experiment."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+root = Path(__file__).resolve().parent
+order = [0,2,4,8,12,20,20,12,8,4,2,0,8,4,0,20,2,12,12,2,20,0,4,8]
+for index, limit in enumerate(order):
+    name = f'P{370 + index}'
+    env = dict(os.environ, OD_PHASE_WORKERS='4', OD_GATHER_LOSER_US=str(limit))
+    subprocess.run([sys.executable,root/'scale-SP4.py',name],env=env,check=True)

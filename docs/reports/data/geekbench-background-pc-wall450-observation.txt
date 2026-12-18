@@ -1,0 +1,13 @@
+runner=/private/tmp/od_runner_background_pc_wall450 pid=53228 uid=501 nice=-5 runner_sha256=9974fe71528e5b86e9fe6dc4c63bbae7eee5c958db7a3ecce062b5858bb29dcf source_sha256=493f6062e50c6045036946989f4d5b8e1ca214fc7b3e80fa29c737a886864e5e launch=0.055532
+object_start=920.524863666
+background_start=1171.193056958
+pre_seen=1616.268725208 pre_sha256=0e2f0a440c614a6a1f9e655315bdc18c5a37bf74fa06debb5325e7186d140f34
+sample_start=1621.218412458
+Sampling process 53228 for 4 seconds with 1 millisecond of run time between samples
+Sampling completed, processing symbols...
+Sample analysis of process 53228 written to file /Users/senya/projects/open_desktop/work/debian-bench/runs/20261212-164243-firmware-geekbench-1vcpu/background-pc-sample.txt
+sample_done=1625.555769583 main_total=3080 anonymous_pcs=1305
+request_sent_mono_ns=1625666328541
+stop_reason=snapshot_pending_seal stop_time=1626.392275875
+runner_exit=-15 runner_sha256_after=9974fe71528e5b86e9fe6dc4c63bbae7eee5c958db7a3ecce062b5858bb29dcf source_sha256_after=493f6062e50c6045036946989f4d5b8e1ca214fc7b3e80fa29c737a886864e5e
+stop_reason=snapshot_ready

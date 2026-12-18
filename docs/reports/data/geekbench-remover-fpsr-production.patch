@@ -1,0 +1,20 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -11448,10 +11448,13 @@
+         // rounding and a cleared status, and restored before any exit or the commit.
+         self.asm.emit(a64::mrs_fpcr(14));
+         self.asm.emit(a64::mrs_fpsr(15));
+-        // Packed single Add/Mul operand analysis does not read FPSR; the
+-        // unconditional clear below discards its flags before arithmetic.
+-        if !(matches!(shape, SseFpShape::Packed32)
+-            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul))
++        // Single-precision Add/Mul/Sub operand analysis does not read FPSR;
++        // the unconditional clear below discards its flags before arithmetic.
++        if !(matches!(shape, SseFpShape::Packed32 | SseFpShape::Scalar32)
++            && matches!(
++                kind,
++                SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
++            ))
+         {
+             self.asm.emit(a64::msr_fpsr(31));
+         }

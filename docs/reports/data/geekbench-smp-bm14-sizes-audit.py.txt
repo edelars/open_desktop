@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Independently audit all 48 saved BM14 working-set points, from project root."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import sys
+
+L = Path(__file__).resolve().parent
+ROOT = Path.cwd().resolve()
+RUNNER = L.parent / 'runner-BM14'
+SIZES = (512, 2048, 8192, 2048, 8192, 512, 512, 8192, 2048, 8192, 2048, 512)
+ROUNDS = {512: 32768, 2048: 8192, 8192: 2048}
+ORDERS = ('DTSP', 'TSPD', 'SPDT', 'PDTS')
+MODES = {'D': (1, 1, False, False), 'T': (1, 1, False, True),
+         'S': (4, 1, True, False), 'P': (4, 4, True, False)}
+
+def sha(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+def verify(point, pages, expected_runner, global_inputs, guest_seals):
+    cpus, workers, parallel, tso = MODES[point[0]]
+    dest = L / f'point-{point}'
+    data_path = dest / 'data.json'
+    d = json.loads(data_path.read_bytes())
+    assert d['point'] == point and d['pages'] == pages and d['rounds'] == ROUNDS[pages]
+    assert d['mode'] == point[0] and d['workers_expected'] == workers and d['vcpus_requested'] == cpus
+    assert d['parallel'] is parallel and d['tso_explicit'] is tso
+    assert d['validation'] == 'passed' and d['returncode'] == 0 and 'error' not in d
+    assert d['cpu_scope'] == 'rusage_children_includes_runner_and_ps'
+    assert d['free_bytes_before'] >= d['required_free_bytes']
+    assert d['required_free_bytes'] == (L/f'guest-{pages}-{workers}/working.raw').stat().st_size + (L/f'guest-{pages}-{workers}/esp.raw').stat().st_size + 2 * 1024**3
+    pid, uid, nice = d['pid_uid_nice']
+    assert isinstance(pid, int) and pid > 0 and uid == 501 and nice == -5
+    assert all(d['sha256'][k] == v for k, v in global_inputs.items())
+    assert d['sha256']['runner'] == expected_runner
+    assert d['sha256']['working_size_before'] == d['sha256']['working_size_after'] == guest_seals[(pages, workers)]['size']
+    for key in ('guest_init', 'guest_source', 'initrd', 'esp', 'seed'):
+        assert d['sha256'][key] == guest_seals[(pages, workers)][key]
+    assert sha(dest / 'esp.raw') == d['sha256']['esp']
+    guest = L / f'guest-{pages}-{workers}'
+    cmd = list(map(str, [RUNNER, 'boot-firmware', '--image', ROOT/'work/debian-bench/firmware.bin',
+        '--disk', dest/'esp.raw', '--disk', dest/'working.raw', '--disk-write-cache', dest/'working.raw',
+        '--nvme-pci', '--nvram-in', guest/'seed.nv', '--nvram-out', dest/'nvram.out',
+        '--com1-out', dest/'com1.bin', '--com1-live', dest/'com1-live.txt', '--budget', 20_000_000_000,
+        '--ram-mib', 2048, '--cpu-loop', 'unified', '--guest', 'windows', '--msr-unknown', 'gp']))
+    if parallel: cmd += ['--parallel', '--vcpus', str(cpus)]
+    if tso: cmd += ['--turbo-order', 'tso']
+    assert d['cmd'] == cmd
+    raw = (dest/'com1-live.txt').read_bytes()
+    assert raw == (dest/'com1.bin').read_bytes() and raw.endswith(b'\n')
+    console = raw.decode('utf-8', 'strict')
+    assert not re.search(r'general protection fault|segfault|od-smp fail|bug:|oops:', console, re.I)
+    online = re.findall(r'smp: Brought up\s+\d+\s+nodes?,\s+(\d+)\s+CPUs?\b', console)
+    assert online == [str(cpus)]
+    lines = [line.strip() for line in console.splitlines() if 'OD-SMP' in line]
+    markers = d['markers']
+    assert lines == [item[1] for item in markers] and len(markers) == 4 + 3 * workers
+    assert lines[:2] == ['OD-SMP boot', 'OD-SMP start'] and lines[-1] == 'OD-SMP PASS'
+    for phase, offset in [('S', 2), ('F', 2 + workers), ('D', 3 + 2 * workers)]:
+        assert sorted(lines[offset:offset+workers]) == [f'OD-SMP worker={i} phase={phase} status=0' for i in range(workers)]
+    assert lines[2+2*workers] == 'OD-SMP warm-start'
+    times = [item[0] for item in markers]
+    assert all(isinstance(x, (int, float)) and x >= 0 for x in times)
+    # Final markers can be collected just after the process-exit timestamp.
+    assert times == sorted(times) and times[-1] <= d['wall_seconds'] + 0.05
+    def t(line): return next(v for v, text in markers if text == line)
+    start = t('OD-SMP start'); warm = t('OD-SMP warm-start')
+    worker_rows = []
+    for i in range(workers):
+        s = t(f'OD-SMP worker={i} phase=S status=0'); f = t(f'OD-SMP worker={i} phase=F status=0')
+        end = t(f'OD-SMP worker={i} phase=D status=0')
+        assert start <= s <= f <= warm <= end
+        worker_rows.append({'worker': i, 'first_seconds': f-s, 'warm_seconds': end-warm})
+    reports = []
+    for line in (dest/'log').read_text(errors='replace').splitlines():
+        try: report = json.loads(line)
+        except json.JSONDecodeError: continue
+        if isinstance(report, dict) and 'activity' in report and 'status' in report: reports.append(report)
+    assert len(reports) == 1
+    report = reports[0]
+    assert report.get('status') == 'completed' and report.get('stop_reason') == 'Shutdown'
+    assert report.get('cpu_loop') == 'unified' and report.get('guest') == 'windows'
+    if parallel:
+        assert len(report['vcpus']) == 4 and report['quantum_instructions'] == 65536
+    else: assert report.get('vcpus') is None
+    u = report['unified']; faults = u['page_faults_delivered']; exceptions = u['exceptions_delivered']
+    assert isinstance(faults, int) and faults >= pages*workers and exceptions >= faults
+    assert d['counters'] == {'page_faults_delivered': faults, 'exceptions_delivered': exceptions,
+                              'retired': report.get('retired'), 'online_cpus': cpus}
+    assert d['wall_seconds'] > 0 and d['user_seconds'] >= 0 and d['system_seconds'] >= 0
+    return {'point': point, 'pages': pages, 'rounds': ROUNDS[pages], 'mode': point[0],
+            'pid': pid, 'uid': uid, 'nice': nice, 'workers': worker_rows,
+            'first_seconds': max(t(f'OD-SMP worker={i} phase=F status=0') for i in range(workers)) - start,
+            'warm_seconds': max(t(f'OD-SMP worker={i} phase=D status=0') for i in range(workers)) - warm,
+            'wall_seconds': d['wall_seconds'], 'children_cpu_seconds': d['user_seconds'] + d['system_seconds'],
+            'cpu_scope': d['cpu_scope'], 'free_bytes_before': d['free_bytes_before'],
+            'faults': faults, 'retired': report.get('retired'), 'data_sha256': sha(data_path),
+            'log_sha256': sha(dest/'log'), 'com1_sha256': sha(dest/'com1.bin')}
+
+def main():
+    if sys.argv[1:]: raise ValueError('usage: audit.py (all 48 points)')
+    expected_runner = sha(RUNNER)
+    globals_ = {'runner': expected_runner, 'firmware': sha(ROOT/'work/debian-bench/firmware.bin'),
+                'kernel': sha(ROOT/'work/debian-bench/out/vmlinuz')}
+    seals = {}
+    for pages in ROUNDS:
+        for workers in (1, 4):
+            guest = L / f'guest-{pages}-{workers}'
+            source = (guest/'init.c').read_text()
+            template = (L.parent/('longonepage' if workers == 1 else 'longpages')/'init.c').read_text()
+            assert source == template.replace('#define PAGES 8192UL', f'#define PAGES {pages}UL').replace('#define ROUNDS 2048UL', f'#define ROUNDS {ROUNDS[pages]}UL')
+            assert pages * ROUNDS[pages] == 16777216
+            seals[(pages,workers)] = {key:sha(guest/file) for key,file in [('guest_init','init'),('guest_source','init.c'),('initrd','initrd.img'),('esp','esp.raw'),('seed','seed.nv')]}
+            seals[(pages,workers)]['size'] = (guest/'working.raw').stat().st_size
+    assert len({x['size'] for x in seals.values()}) == 1
+    rows = [verify(f'{mode}{500+i}', pages, expected_runner, globals_, seals)
+            for i,pages in enumerate(SIZES) for mode in ORDERS[i % 4]]
+    groups = {}
+    for pages in ROUNDS:
+        for mode in MODES:
+            selected = [r for r in rows if r['pages'] == pages and r['mode'] == mode]
+            assert len(selected) == 4
+            groups[f'{pages}-{mode}'] = {'points': [r['point'] for r in selected],
+                'median_first_seconds': statistics.median(r['first_seconds'] for r in selected),
+                'median_warm_seconds': statistics.median(r['warm_seconds'] for r in selected),
+                'median_children_cpu_seconds': statistics.median(r['children_cpu_seconds'] for r in selected)}
+    output = L/'working-set-results.json'
+    with output.open('x') as stream:
+        json.dump({'runner_sha256': expected_runner, 'inputs': globals_, 'rows': rows, 'groups': groups}, stream, indent=2)
+        stream.write('\n')
+    print(f'audited {len(rows)} points -> {output}')
+
+if __name__ == '__main__':
+    try: main()
+    except (OSError, ValueError, AssertionError, KeyError, TypeError) as exc:
+        print(f'audit failed: {type(exc).__name__}: {exc}', file=sys.stderr)
+        sys.exit(1)

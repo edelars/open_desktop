@@ -1,0 +1,19 @@
+import json,statistics
+from pathlib import Path
+root=Path(__file__).resolve().parent
+rows=[]
+for v,key in [('L','P210'),('I2','P211')]:
+    for r in json.loads((root/f'{v}-{key}-observed.json').read_text()):
+        rows.append(dict(variant=v,**r))
+rows.sort(key=lambda r:r['point'])
+assert [r['point'] for r in rows]==['P'+str(i) for i in range(210,218)]
+assert [r['variant'] for r in rows]==['L','I2','I2','L']*2
+for field in ['kernel_sha256','initrd_sha256','firmware_sha256','esp_sha256','seed_sha256']:
+    assert len({r[field] for r in rows})==1
+for k in ['first_us','warm_us','total_us','cpu_s','wall_s']:
+    print(k,[r[k] for r in rows])
+    for group in (rows[:4],rows[4:],rows):
+        a,b=[[r[k] for r in group if r['variant']==v] for v in ['L','I2']]
+        x,y=map(statistics.median,[a,b])
+        print(x,y,100*(y/x-1),max(b)<min(a))
+(root/'actual.json').write_text(json.dumps(rows,indent=2)+'\n')

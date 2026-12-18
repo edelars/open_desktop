@@ -163,6 +163,8 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
         # architectural #GP(0) with rdmsr_safe; the ADR-0013 stop stays the Windows default
         # (ISSUE-836).
         "--msr-unknown", "gp",
+        *(["--page-fault-signature", args.page_fault_signature]
+          if args.page_fault_signature is not None else []),
         *(["--turbo-stats"] if args.turbo_stats else []),
         *(["--turbo-profile"] if args.turbo_profile else []),
     ]
@@ -267,6 +269,10 @@ def main(argv: list[str] | None = None) -> int:
              "reasons and host-time shares) into the run's stderr.txt",
     )
     parser.add_argument(
+        "--page-fault-signature",
+        help="firmware diagnostic: capture the first matching CPL3 #PF (hex instruction bytes)",
+    )
+    parser.add_argument(
         "--com1-live",
         action="store_true",
         help="firmware path: stream COM1 into com1-live.txt while the guest runs (watch progress)",
@@ -277,6 +283,19 @@ def main(argv: list[str] | None = None) -> int:
         help="linux-direct only: run the general interpreter step only (the reference, much slower)",
     )
     args = parser.parse_args(argv)
+    if args.page_fault_signature is not None:
+        signature = args.page_fault_signature
+        if args.path != "firmware":
+            parser.error("--page-fault-signature requires --path firmware")
+        if args.vcpus < 2:
+            parser.error("--page-fault-signature requires --vcpus 2 or 4")
+        if (
+            not signature
+            or len(signature) > 30
+            or len(signature) % 2 != 0
+            or any(char not in "0123456789abcdefABCDEF" for char in signature)
+        ):
+            parser.error("--page-fault-signature must contain 1 to 15 bytes of hex")
     budget = args.budget if args.budget is not None else DEFAULT_BUDGET[args.mode]
     timeout_s = args.timeout_s if args.timeout_s is not None else DEFAULT_TIMEOUT_S[args.mode]
 
@@ -332,6 +351,8 @@ def main(argv: list[str] | None = None) -> int:
         "geekbench_lines": geekbench,
         "fio_lines": fio,
     }
+    if args.page_fault_signature is not None:
+        summary["page_fault_signature"] = args.page_fault_signature.lower()
     if args.path == "linux-direct":
         summary["turbo"] = not args.no_turbo
         summary["cpuid_profile"] = args.cpuid_profile

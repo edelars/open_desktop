@@ -1,0 +1,130 @@
+[
+  {
+    "variant": "12",
+    "bits": 12,
+    "pid": 32133,
+    "uid": 501,
+    "nice": -5,
+    "sha256": "d19ccf098d86c70bae76eda148608c625286d2df9fd568eac0066a72aba183a4",
+    "mean_ns": {
+      "empty": 18103.21875,
+      "active": 18837.2578125,
+      "saved": 18931.6640625,
+      "sparse": 22226.921875,
+      "near_full": 19926.9375
+    },
+    "log_sha256": "4a1e51b4cea72e32025dccff425be3adfaa2d73961ec255f665e6b1da5c1a291"
+  },
+  {
+    "variant": "bitmap",
+    "bits": 14,
+    "pid": 32135,
+    "uid": 501,
+    "nice": -5,
+    "sha256": "149c8e8a930fdb65efa9a214b468be1f3715396b0b8a65ef63a1a348927dd609",
+    "mean_ns": {
+      "empty": 9365.546875,
+      "active": 9937.4765625,
+      "saved": 10058.609375,
+      "sparse": 17662.4453125,
+      "near_full": 42807.3125
+    },
+    "log_sha256": "80678c371b6a6972fe05465f8e9745161e669395fb8d93c230b13431d74fa420"
+  },
+  {
+    "variant": "bitmap",
+    "bits": 14,
+    "pid": 32137,
+    "uid": 501,
+    "nice": -5,
+    "sha256": "149c8e8a930fdb65efa9a214b468be1f3715396b0b8a65ef63a1a348927dd609",
+    "mean_ns": {
+      "empty": 9351.2421875,
+      "active": 9848.953125,
+      "saved": 9969.4375,
+      "sparse": 17580.1015625,
+      "near_full": 42656.25
+    },
+    "log_sha256": "29d37f277e30b9c353a9b428096773ee72eea845b3a7346fb6dd2d834e304de9"
+  },
+  {
+    "variant": "12",
+    "bits": 12,
+    "pid": 32139,
+    "uid": 501,
+    "nice": -5,
+    "sha256": "d19ccf098d86c70bae76eda148608c625286d2df9fd568eac0066a72aba183a4",
+    "mean_ns": {
+      "empty": 17777.6953125,
+      "active": 18807.3046875,
+      "saved": 18999.359375,
+      "sparse": 21909.21875,
+      "near_full": 19700.625
+    },
+    "log_sha256": "f9fe3f17f1b36eb71eb68f531510952abeb41ab8ccd77de56dece73bddaee328"
+  },
+  {
+    "variant": "12",
+    "bits": 12,
+    "pid": 32141,
+    "uid": 501,
+    "nice": -5,
+    "sha256": "d19ccf098d86c70bae76eda148608c625286d2df9fd568eac0066a72aba183a4",
+    "mean_ns": {
+      "empty": 17817.7109375,
+      "active": 18830.046875,
+      "saved": 18955.046875,
+      "sparse": 22182.2734375,
+      "near_full": 19901.125
+    },
+    "log_sha256": "81aeac23dea0f2e2420c2f368ab74769ad9c870c4113354f9f58c1efb5648aaf"
+  },
+  {
+    "variant": "bitmap",
+    "bits": 14,
+    "pid": 32143,
+    "uid": 501,
+    "nice": -5,
+    "sha256": "149c8e8a930fdb65efa9a214b468be1f3715396b0b8a65ef63a1a348927dd609",
+    "mean_ns": {
+      "empty": 9433.3203125,
+      "active": 9780.5625,
+      "saved": 9930.28125,
+      "sparse": 17595.0859375,
+      "near_full": 42520.9375
+    },
+    "log_sha256": "de0d17c99ff1690dc61c8076a9b473b08f6b061455062dc8912e1378521e7434"
+  },
+  {
+    "variant": "bitmap",
+    "bits": 14,
+    "pid": 32145,
+    "uid": 501,
+    "nice": -5,
+    "sha256": "149c8e8a930fdb65efa9a214b468be1f3715396b0b8a65ef63a1a348927dd609",
+    "mean_ns": {
+      "empty": 9375.0,
+      "active": 9849.9609375,
+      "saved": 9893.921875,
+      "sparse": 17857.7265625,
+      "near_full": 42744.875
+    },
+    "log_sha256": "fe9af840052c0dae63af52610626ab292e8f91cf43e5e9b825e151727a81b892"
+  },
+  {
+    "variant": "12",
+    "bits": 12,
+    "pid": 32147,
+    "uid": 501,
+    "nice": -5,
+    "sha256": "d19ccf098d86c70bae76eda148608c625286d2df9fd568eac0066a72aba183a4",
+    "mean_ns": {
+      "empty": 18437.21875,
+      "active": 18818.9609375,
+      "saved": 18746.421875,
+      "sparse": 22397.484375,
+      "near_full": 19760.5625
+    },
+    "log_sha256": "31d05dfdd8a9f7f13d9ab24c877422b1f2308f1ec3dfd478cba02e904729ad5b"
+  }
+]

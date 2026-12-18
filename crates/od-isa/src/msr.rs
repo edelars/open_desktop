@@ -322,8 +322,15 @@ pub const MSR_RAPL_POWER_UNIT_VALUE: u64 = 0x000a_0e08;
 /// Table 2-12 («Count at the same frequency as the TSC»): 0, the virtual CPU enters no package
 /// C-state. RAPL `606H` units: [`MSR_RAPL_POWER_UNIT_VALUE`]; energy status `611H` (package),
 /// `619H` (DRAM), `639H` (PP0), `641H` (PP1): 0, the virtual CPU measures no energy.
+///
+/// IA32_FEATURE_CONTROL (`0x3A`) was restored to this table on 2026-12-17 (ADR-0013 addendum):
+/// `winload.efi` of Windows Setup reads it unconditionally, and the model reports it locked with
+/// VMX/SMX disabled (`0x1`), consistent with the profile's CPUID.
 pub const fn windows_msr_read_only_value(index: u32) -> Option<u64> {
     match index {
+        // IA32_FEATURE_CONTROL: locked, VMX disabled (the model has no VMX), as a firmware
+        // that locks the register without enabling virtualization leaves it.
+        0x3a => Some(1),
         0x60d | 0x3f8 | 0x3f9 | 0x632 | 0x611 | 0x619 | 0x639 | 0x641 => Some(0),
         0x606 => Some(MSR_RAPL_POWER_UNIT_VALUE),
         _ => None,

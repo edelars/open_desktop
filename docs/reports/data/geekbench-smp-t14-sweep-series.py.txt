@@ -1,0 +1,39 @@
+from pathlib import Path
+import os,json,subprocess,hashlib,sys,re,statistics
+L=Path(__file__).resolve().parent
+def sha(p):
+ return hashlib.sha256(p.read_bytes()).hexdigest()
+a,b=sys.argv[1:]
+assert a!=b and all(x in ['12','14','span','bitmap'] for x in (a,b))
+prefix='sweep-'+a+'-'+b
+hashes={label:sha(L/f'test-sweep{label}') for label in [a,b]}
+assert len(set(hashes.values()))==2
+rows=[]
+for i,label in enumerate([a,b,b,a]*2):
+ f=L/f'test-sweep{label}'
+ h=hashes[label]
+ assert sha(f)==h
+ bits=12 if label=='12' else 14
+ cmd=[str(f),'--ignored','--nocapture','--test-threads=1','t14_real_flush_translations_bench']
+ p=subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+ try:
+  assert os.getpriority(os.PRIO_PROCESS,p.pid)==-5 and os.getuid()==501
+  uid,nice=map(int,subprocess.check_output(['ps','-p',str(p.pid),'-o','uid=,nice=']).split())
+  assert uid==501 and nice==-5
+ finally:
+  out=p.communicate()[0]
+ logfile=L/f'{prefix}-{i}.log'
+ logfile.write_text(out)
+ print(i,label,p.pid,out[-260:],flush=True)
+ assert p.returncode==0 and '1 passed; 0 failed;' in out and sha(f)==h
+ cases=re.findall(r'real_flush case=(\w+) tlb_bits=(\d+) entries_per_context=(\d+) index_lo=(\d+) index_hi=(\d+) samples=(\d+) total_ns=(\d+)',out)
+ size=1<<bits
+ expected=[('empty',0,0,128),('active',64,64,128),('saved',64,64,128),('sparse',64,size,128),('near_full',size*7//8,size*7//8,16)]
+ assert [(name,int(n),int(hi),int(k)) for name,v,n,lo,hi,k,t in cases]==expected
+ assert all(int(v)==bits and int(lo)==0 and int(t)>0 for _,v,n,lo,hi,k,t in cases)
+ rows.append(dict(variant=label,bits=bits,pid=p.pid,uid=uid,nice=nice,sha256=h,mean_ns={name:int(t)/int(k) for name,_,_,_,_,k,t in cases},log_sha256=sha(logfile)))
+assert all(sha(L/f'test-sweep{label}')==h for label,h in hashes.items())
+(L/f'{prefix}.json').write_text(json.dumps(rows,indent=2)+'\n')
+for name,_,_,_ in expected:
+ x,y=[[r['mean_ns'][name] for r in rows if r['variant']==label] for label in [a,b]]
+ print(name, [round(t,1) for t in x],[round(t,1) for t in y],round(100*(statistics.median(y)/statistics.median(x)-1),2))

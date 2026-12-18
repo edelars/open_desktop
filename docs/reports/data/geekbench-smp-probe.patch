@@ -1,0 +1,140 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -84,6 +84,60 @@
+ /// `split_owner` while no vCPU holds the split-lock gate.
+ const NO_OWNER: usize = usize::MAX;
+ 
++// Lab-only: parsed once, with no environment lookup in a wait loop.
++fn gate_spin_budgets() -> (Duration, Duration, bool) {
++    static CONFIG: OnceLock<(Duration, Duration, bool)> = OnceLock::new();
++    *CONFIG.get_or_init(|| {
++        fn value(name: &str) -> Duration {
++            let raw = match std::env::var(name) {
++                Ok(value) => value,
++                Err(std::env::VarError::NotPresent) => "0".to_owned(),
++                Err(std::env::VarError::NotUnicode(_)) => panic!("{name} is not valid UTF-8"),
++            };
++            match raw.as_str() {
++                "0" => Duration::ZERO,
++                "2" | "5" | "10" | "20" | "40" => Duration::from_micros(raw.parse().unwrap()),
++                _ => panic!("{name} must be one of 0,2,5,10,20,40"),
++            }
++        }
++        let last_peer = match std::env::var("OD_GATE_LAST_PEER") {
++            Err(std::env::VarError::NotPresent) => false,
++            Ok(raw) if raw == "0" => false,
++            Ok(raw) if raw == "1" => true,
++            _ => panic!("OD_GATE_LAST_PEER must be 0 or 1"),
++        };
++        (
++            value("OD_GATE_OWNER_US"),
++            value("OD_GATE_PEER_US"),
++            last_peer,
++        )
++    })
++}
++
++// A wait episode gets one budget, including across spurious wakeups and owner changes.
++// STOP skips spinning and permanently spends the budget for this episode.
++fn gate_spin_before_first_park(
++    deadline: &mut Option<Instant>,
++    spent: &mut bool,
++    duration: Duration,
++    stopping: bool,
++) -> bool {
++    if *spent {
++        return false;
++    }
++    if stopping || duration.is_zero() {
++        *spent = true;
++        return false;
++    }
++    let until = *deadline.get_or_insert_with(|| Instant::now() + duration);
++    if Instant::now() >= until {
++        *spent = true;
++        return false;
++    }
++    std::hint::spin_loop();
++    true
++}
++
+ /// Experimental Windows vCPU scheduling for the M1d-7 A/B comparison.
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ enum VcpuQos {
+@@ -876,6 +930,9 @@
+     /// (`SafeFlagTimeout`), not with a false `StaleSafePoint`.
+     fn barrier(&self, cpu: usize) -> bool {
+         let cell = &self.cells[cpu];
++        let (_, peer_spin, last_peer) = gate_spin_budgets();
++        let mut spin_deadline = None;
++        let mut spin_spent = false;
+         loop {
+             if self.finish.load(SEQ) {
+                 return true;
+@@ -905,7 +962,8 @@
+                 self.wake_controller();
+             }
+             let owner = self.split_owner.load(SEQ);
+-            if owner != NO_OWNER {
++            // Lab-only opt-in: only the last quiet peer wakes the current owner.
++            if owner != NO_OWNER && (!last_peer || self.others_quiet(owner)) {
+                 self.kicks.unpark(owner);
+             }
+             loop {
+@@ -922,6 +980,14 @@
+                 if !stopping_now && !self.other_split(cpu) {
+                     break;
+                 }
++                if gate_spin_before_first_park(
++                    &mut spin_deadline,
++                    &mut spin_spent,
++                    peer_spin,
++                    stopping_now,
++                ) {
++                    continue;
++                }
+                 thread::park();
+             }
+         }
+@@ -951,6 +1017,11 @@
+     fn acquire_exclusive(&self, cpu: usize, count_split_lock: bool) -> Result<(), String> {
+         let cell = &self.cells[cpu];
+         let deadline = Instant::now() + self.config.split_timeout;
++        let (owner_spin, peer_spin, _) = gate_spin_budgets();
++        let mut owner_spin_deadline = None;
++        let mut owner_spin_spent = false;
++        let mut peer_spin_deadline = None;
++        let mut peer_spin_spent = false;
+         loop {
+             if self.finish.load(SEQ) {
+                 return Err("the run is ending".to_owned());
+@@ -976,6 +1047,14 @@
+                                 "the other vCPUs did not stand still in time".to_owned()
+                             });
+                         }
++                        if gate_spin_before_first_park(
++                            &mut owner_spin_deadline,
++                            &mut owner_spin_spent,
++                            owner_spin,
++                            self.stop_all.load(SEQ),
++                        ) {
++                            continue;
++                        }
+                         thread::park_timeout(Duration::from_micros(200));
+                     }
+                 }
+@@ -995,6 +1074,14 @@
+                             cell.quiet.store(false, SEQ);
+                             return Err("the exclusive vCPU did not release in time".to_owned());
+                         }
++                        if gate_spin_before_first_park(
++                            &mut peer_spin_deadline,
++                            &mut peer_spin_spent,
++                            peer_spin,
++                            self.stop_all.load(SEQ),
++                        ) {
++                            continue;
++                        }
+                         thread::park_timeout(Duration::from_micros(200));
+                     }
+                     cell.quiet.store(false, SEQ);

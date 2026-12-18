@@ -1,0 +1,14 @@
+runner=/private/tmp/od_runner_horizon_cvtsi_B sha256_before=0c23d5e6b67837ea88bc8d88a18f80f24d492066fef685b3d8e46b4af19f96c4 pid=64084 uid=501 nice=-5 launch=0.0503675
+object_start=911.576848541
+background_start=1147.510728125
+horizon_start=3584.669592041
+remover_start=4026.983227458
+remover_sample_1_start_mono_ns=4028080653416
+Sampling process 64084 for 4 seconds with 1 millisecond of run time between samples
+Sampling completed, processing symbols...
+Sample analysis of process 64084 written to file /Users/senya/projects/open_desktop/work/debian-bench/runs/20261213-010939-firmware-geekbench-1vcpu/horizon-phase-remover-1s.txt
+remover_sample_60_start_mono_ns=4087025281291
+Sampling process 64084 for 4 seconds with 1 millisecond of run time between samples
+Sampling completed, processing symbols...
+Sample analysis of process 64084 written to file /Users/senya/projects/open_desktop/work/debian-bench/runs/20261213-010939-firmware-geekbench-1vcpu/horizon-phase-remover-60s.txt
+stop_reason=remover_cap runner_exit=-15 sha256_after=0c23d5e6b67837ea88bc8d88a18f80f24d492066fef685b3d8e46b4af19f96c4

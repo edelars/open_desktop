@@ -1,0 +1,218 @@
+
+work/debian-bench/geekbench/geekbench_x86_64:	file format elf64-x86-64
+
+Disassembly of section .text:
+
+0000000000626400 <_ZN12ImageRowSSE2ILi4EE10add_coeff4EPKfS2_S2_S2_S2_b>:
+  6268a0: 42 0f 10 a4 1e 10 ff ff ff   	movups	xmm4, xmmword ptr [rsi + r11 - 0xf0]
+  6268a9: 0f 59 e0                     	mulps	xmm4, xmm0
+  6268ac: 42 0f 10 ac 1a 10 ff ff ff   	movups	xmm5, xmmword ptr [rdx + r11 - 0xf0]
+  6268b5: 0f 59 e9                     	mulps	xmm5, xmm1
+  6268b8: 42 0f 10 b4 19 10 ff ff ff   	movups	xmm6, xmmword ptr [rcx + r11 - 0xf0]
+  6268c1: 0f 59 f2                     	mulps	xmm6, xmm2
+  6268c4: 0f 58 f5                     	addps	xmm6, xmm5
+  6268c7: 43 0f 10 ac 18 10 ff ff ff   	movups	xmm5, xmmword ptr [r8 + r11 - 0xf0]
+  6268d0: 0f 59 eb                     	mulps	xmm5, xmm3
+  6268d3: 42 0f 58 a4 18 10 ff ff ff   	addps	xmm4, xmmword ptr [rax + r11 - 0xf0]
+  6268dc: 0f 58 ee                     	addps	xmm5, xmm6
+  6268df: 0f 58 e5                     	addps	xmm4, xmm5
+  6268e2: 42 0f 29 a4 18 10 ff ff ff   	movaps	xmmword ptr [rax + r11 - 0xf0], xmm4
+  6268eb: 42 0f 10 a4 1e 20 ff ff ff   	movups	xmm4, xmmword ptr [rsi + r11 - 0xe0]
+  6268f4: 0f 59 e0                     	mulps	xmm4, xmm0
+  6268f7: 42 0f 10 ac 1a 20 ff ff ff   	movups	xmm5, xmmword ptr [rdx + r11 - 0xe0]
+  626900: 0f 59 e9                     	mulps	xmm5, xmm1
+  626903: 42 0f 10 b4 19 20 ff ff ff   	movups	xmm6, xmmword ptr [rcx + r11 - 0xe0]
+  62690c: 0f 59 f2                     	mulps	xmm6, xmm2
+  62690f: 0f 58 f5                     	addps	xmm6, xmm5
+  626912: 43 0f 10 ac 18 20 ff ff ff   	movups	xmm5, xmmword ptr [r8 + r11 - 0xe0]
+  62691b: 0f 59 eb                     	mulps	xmm5, xmm3
+  62691e: 0f 58 ee                     	addps	xmm5, xmm6
+  626921: 42 0f 58 a4 18 20 ff ff ff   	addps	xmm4, xmmword ptr [rax + r11 - 0xe0]
+  62692a: 0f 58 e5                     	addps	xmm4, xmm5
+  62692d: 42 0f 29 a4 18 20 ff ff ff   	movaps	xmmword ptr [rax + r11 - 0xe0], xmm4
+  626936: 42 0f 10 a4 1e 30 ff ff ff   	movups	xmm4, xmmword ptr [rsi + r11 - 0xd0]
+  62693f: 0f 59 e0                     	mulps	xmm4, xmm0
+  626942: 42 0f 10 ac 1a 30 ff ff ff   	movups	xmm5, xmmword ptr [rdx + r11 - 0xd0]
+  62694b: 0f 59 e9                     	mulps	xmm5, xmm1
+  62694e: 42 0f 10 b4 19 30 ff ff ff   	movups	xmm6, xmmword ptr [rcx + r11 - 0xd0]
+  626957: 0f 59 f2                     	mulps	xmm6, xmm2
+  62695a: 0f 58 f5                     	addps	xmm6, xmm5
+  62695d: 43 0f 10 ac 18 30 ff ff ff   	movups	xmm5, xmmword ptr [r8 + r11 - 0xd0]
+  626966: 0f 59 eb                     	mulps	xmm5, xmm3
+  626969: 42 0f 58 a4 18 30 ff ff ff   	addps	xmm4, xmmword ptr [rax + r11 - 0xd0]
+  626972: 0f 58 ee                     	addps	xmm5, xmm6
+  626975: 0f 58 e5                     	addps	xmm4, xmm5
+  626978: 42 0f 29 a4 18 30 ff ff ff   	movaps	xmmword ptr [rax + r11 - 0xd0], xmm4
+  626981: 42 0f 10 a4 1e 40 ff ff ff   	movups	xmm4, xmmword ptr [rsi + r11 - 0xc0]
+  62698a: 0f 59 e0                     	mulps	xmm4, xmm0
+  62698d: 42 0f 10 ac 1a 40 ff ff ff   	movups	xmm5, xmmword ptr [rdx + r11 - 0xc0]
+  626996: 0f 59 e9                     	mulps	xmm5, xmm1
+  626999: 42 0f 10 b4 19 40 ff ff ff   	movups	xmm6, xmmword ptr [rcx + r11 - 0xc0]
+  6269a2: 0f 59 f2                     	mulps	xmm6, xmm2
+  6269a5: 0f 58 f5                     	addps	xmm6, xmm5
+  6269a8: 43 0f 10 ac 18 40 ff ff ff   	movups	xmm5, xmmword ptr [r8 + r11 - 0xc0]
+  6269b1: 0f 59 eb                     	mulps	xmm5, xmm3
+  6269b4: 0f 58 ee                     	addps	xmm5, xmm6
+  6269b7: 42 0f 58 a4 18 40 ff ff ff   	addps	xmm4, xmmword ptr [rax + r11 - 0xc0]
+  6269c0: 0f 58 e5                     	addps	xmm4, xmm5
+  6269c3: 42 0f 29 a4 18 40 ff ff ff   	movaps	xmmword ptr [rax + r11 - 0xc0], xmm4
+  6269cc: 42 0f 10 a4 1e 50 ff ff ff   	movups	xmm4, xmmword ptr [rsi + r11 - 0xb0]
+  6269d5: 0f 59 e0                     	mulps	xmm4, xmm0
+  6269d8: 42 0f 10 ac 1a 50 ff ff ff   	movups	xmm5, xmmword ptr [rdx + r11 - 0xb0]
+  6269e1: 0f 59 e9                     	mulps	xmm5, xmm1
+  6269e4: 42 0f 10 b4 19 50 ff ff ff   	movups	xmm6, xmmword ptr [rcx + r11 - 0xb0]
+  6269ed: 0f 59 f2                     	mulps	xmm6, xmm2
+  6269f0: 0f 58 f5                     	addps	xmm6, xmm5
+  6269f3: 43 0f 10 ac 18 50 ff ff ff   	movups	xmm5, xmmword ptr [r8 + r11 - 0xb0]
+  6269fc: 0f 59 eb                     	mulps	xmm5, xmm3
+  6269ff: 42 0f 58 a4 18 50 ff ff ff   	addps	xmm4, xmmword ptr [rax + r11 - 0xb0]
+  626a08: 0f 58 ee                     	addps	xmm5, xmm6
+  626a0b: 0f 58 e5                     	addps	xmm4, xmm5
+  626a0e: 42 0f 29 a4 18 50 ff ff ff   	movaps	xmmword ptr [rax + r11 - 0xb0], xmm4
+  626a17: 42 0f 10 a4 1e 60 ff ff ff   	movups	xmm4, xmmword ptr [rsi + r11 - 0xa0]
+  626a20: 0f 59 e0                     	mulps	xmm4, xmm0
+  626a23: 42 0f 10 ac 1a 60 ff ff ff   	movups	xmm5, xmmword ptr [rdx + r11 - 0xa0]
+  626a2c: 0f 59 e9                     	mulps	xmm5, xmm1
+  626a2f: 42 0f 10 b4 19 60 ff ff ff   	movups	xmm6, xmmword ptr [rcx + r11 - 0xa0]
+  626a38: 0f 59 f2                     	mulps	xmm6, xmm2
+  626a3b: 0f 58 f5                     	addps	xmm6, xmm5
+  626a3e: 43 0f 10 ac 18 60 ff ff ff   	movups	xmm5, xmmword ptr [r8 + r11 - 0xa0]
+  626a47: 0f 59 eb                     	mulps	xmm5, xmm3
+  626a4a: 0f 58 ee                     	addps	xmm5, xmm6
+  626a4d: 42 0f 58 a4 18 60 ff ff ff   	addps	xmm4, xmmword ptr [rax + r11 - 0xa0]
+  626a56: 0f 58 e5                     	addps	xmm4, xmm5
+  626a59: 42 0f 29 a4 18 60 ff ff ff   	movaps	xmmword ptr [rax + r11 - 0xa0], xmm4
+  626a62: 42 0f 10 a4 1e 70 ff ff ff   	movups	xmm4, xmmword ptr [rsi + r11 - 0x90]
+  626a6b: 0f 59 e0                     	mulps	xmm4, xmm0
+  626a6e: 42 0f 10 ac 1a 70 ff ff ff   	movups	xmm5, xmmword ptr [rdx + r11 - 0x90]
+  626a77: 0f 59 e9                     	mulps	xmm5, xmm1
+  626a7a: 42 0f 10 b4 19 70 ff ff ff   	movups	xmm6, xmmword ptr [rcx + r11 - 0x90]
+  626a83: 0f 59 f2                     	mulps	xmm6, xmm2
+  626a86: 0f 58 f5                     	addps	xmm6, xmm5
+  626a89: 43 0f 10 ac 18 70 ff ff ff   	movups	xmm5, xmmword ptr [r8 + r11 - 0x90]
+  626a92: 0f 59 eb                     	mulps	xmm5, xmm3
+  626a95: 42 0f 58 a4 18 70 ff ff ff   	addps	xmm4, xmmword ptr [rax + r11 - 0x90]
+  626a9e: 0f 58 ee                     	addps	xmm5, xmm6
+  626aa1: 0f 58 e5                     	addps	xmm4, xmm5
+  626aa4: 42 0f 29 a4 18 70 ff ff ff   	movaps	xmmword ptr [rax + r11 - 0x90], xmm4
+  626aad: 42 0f 10 64 1e 80            	movups	xmm4, xmmword ptr [rsi + r11 - 0x80]
+  626ab3: 0f 59 e0                     	mulps	xmm4, xmm0
+  626ab6: 42 0f 10 6c 1a 80            	movups	xmm5, xmmword ptr [rdx + r11 - 0x80]
+  626abc: 0f 59 e9                     	mulps	xmm5, xmm1
+  626abf: 42 0f 10 74 19 80            	movups	xmm6, xmmword ptr [rcx + r11 - 0x80]
+  626ac5: 0f 59 f2                     	mulps	xmm6, xmm2
+  626ac8: 0f 58 f5                     	addps	xmm6, xmm5
+  626acb: 43 0f 10 6c 18 80            	movups	xmm5, xmmword ptr [r8 + r11 - 0x80]
+  626ad1: 0f 59 eb                     	mulps	xmm5, xmm3
+  626ad4: 0f 58 ee                     	addps	xmm5, xmm6
+  626ad7: 42 0f 58 64 18 80            	addps	xmm4, xmmword ptr [rax + r11 - 0x80]
+  626add: 0f 58 e5                     	addps	xmm4, xmm5
+  626ae0: 42 0f 29 64 18 80            	movaps	xmmword ptr [rax + r11 - 0x80], xmm4
+  626ae6: 42 0f 10 64 1e 90            	movups	xmm4, xmmword ptr [rsi + r11 - 0x70]
+  626aec: 0f 59 e0                     	mulps	xmm4, xmm0
+  626aef: 42 0f 10 6c 1a 90            	movups	xmm5, xmmword ptr [rdx + r11 - 0x70]
+  626af5: 0f 59 e9                     	mulps	xmm5, xmm1
+  626af8: 42 0f 10 74 19 90            	movups	xmm6, xmmword ptr [rcx + r11 - 0x70]
+  626afe: 0f 59 f2                     	mulps	xmm6, xmm2
+  626b01: 0f 58 f5                     	addps	xmm6, xmm5
+  626b04: 43 0f 10 6c 18 90            	movups	xmm5, xmmword ptr [r8 + r11 - 0x70]
+  626b0a: 0f 59 eb                     	mulps	xmm5, xmm3
+  626b0d: 42 0f 58 64 18 90            	addps	xmm4, xmmword ptr [rax + r11 - 0x70]
+  626b13: 0f 58 ee                     	addps	xmm5, xmm6
+  626b16: 0f 58 e5                     	addps	xmm4, xmm5
+  626b19: 42 0f 29 64 18 90            	movaps	xmmword ptr [rax + r11 - 0x70], xmm4
+  626b1f: 42 0f 10 64 1e a0            	movups	xmm4, xmmword ptr [rsi + r11 - 0x60]
+  626b25: 0f 59 e0                     	mulps	xmm4, xmm0
+  626b28: 42 0f 10 6c 1a a0            	movups	xmm5, xmmword ptr [rdx + r11 - 0x60]
+  626b2e: 0f 59 e9                     	mulps	xmm5, xmm1
+  626b31: 42 0f 10 74 19 a0            	movups	xmm6, xmmword ptr [rcx + r11 - 0x60]
+  626b37: 0f 59 f2                     	mulps	xmm6, xmm2
+  626b3a: 0f 58 f5                     	addps	xmm6, xmm5
+  626b3d: 43 0f 10 6c 18 a0            	movups	xmm5, xmmword ptr [r8 + r11 - 0x60]
+  626b43: 0f 59 eb                     	mulps	xmm5, xmm3
+  626b46: 0f 58 ee                     	addps	xmm5, xmm6
+  626b49: 42 0f 58 64 18 a0            	addps	xmm4, xmmword ptr [rax + r11 - 0x60]
+  626b4f: 0f 58 e5                     	addps	xmm4, xmm5
+  626b52: 42 0f 29 64 18 a0            	movaps	xmmword ptr [rax + r11 - 0x60], xmm4
+  626b58: 42 0f 10 64 1e b0            	movups	xmm4, xmmword ptr [rsi + r11 - 0x50]
+  626b5e: 0f 59 e0                     	mulps	xmm4, xmm0
+  626b61: 42 0f 10 6c 1a b0            	movups	xmm5, xmmword ptr [rdx + r11 - 0x50]
+  626b67: 0f 59 e9                     	mulps	xmm5, xmm1
+  626b6a: 42 0f 10 74 19 b0            	movups	xmm6, xmmword ptr [rcx + r11 - 0x50]
+  626b70: 0f 59 f2                     	mulps	xmm6, xmm2
+  626b73: 0f 58 f5                     	addps	xmm6, xmm5
+  626b76: 43 0f 10 6c 18 b0            	movups	xmm5, xmmword ptr [r8 + r11 - 0x50]
+  626b7c: 0f 59 eb                     	mulps	xmm5, xmm3
+  626b7f: 42 0f 58 64 18 b0            	addps	xmm4, xmmword ptr [rax + r11 - 0x50]
+  626b85: 0f 58 ee                     	addps	xmm5, xmm6
+  626b88: 0f 58 e5                     	addps	xmm4, xmm5
+  626b8b: 42 0f 29 64 18 b0            	movaps	xmmword ptr [rax + r11 - 0x50], xmm4
+  626b91: 42 0f 10 64 1e c0            	movups	xmm4, xmmword ptr [rsi + r11 - 0x40]
+  626b97: 0f 59 e0                     	mulps	xmm4, xmm0
+  626b9a: 42 0f 10 6c 1a c0            	movups	xmm5, xmmword ptr [rdx + r11 - 0x40]
+  626ba0: 0f 59 e9                     	mulps	xmm5, xmm1
+  626ba3: 42 0f 10 74 19 c0            	movups	xmm6, xmmword ptr [rcx + r11 - 0x40]
+  626ba9: 0f 59 f2                     	mulps	xmm6, xmm2
+  626bac: 0f 58 f5                     	addps	xmm6, xmm5
+  626baf: 43 0f 10 6c 18 c0            	movups	xmm5, xmmword ptr [r8 + r11 - 0x40]
+  626bb5: 0f 59 eb                     	mulps	xmm5, xmm3
+  626bb8: 0f 58 ee                     	addps	xmm5, xmm6
+  626bbb: 42 0f 58 64 18 c0            	addps	xmm4, xmmword ptr [rax + r11 - 0x40]
+  626bc1: 0f 58 e5                     	addps	xmm4, xmm5
+  626bc4: 42 0f 29 64 18 c0            	movaps	xmmword ptr [rax + r11 - 0x40], xmm4
+  626bca: 42 0f 10 64 1e d0            	movups	xmm4, xmmword ptr [rsi + r11 - 0x30]
+  626bd0: 0f 59 e0                     	mulps	xmm4, xmm0
+  626bd3: 42 0f 10 6c 1a d0            	movups	xmm5, xmmword ptr [rdx + r11 - 0x30]
+  626bd9: 0f 59 e9                     	mulps	xmm5, xmm1
+  626bdc: 42 0f 10 74 19 d0            	movups	xmm6, xmmword ptr [rcx + r11 - 0x30]
+  626be2: 0f 59 f2                     	mulps	xmm6, xmm2
+  626be5: 0f 58 f5                     	addps	xmm6, xmm5
+  626be8: 43 0f 10 6c 18 d0            	movups	xmm5, xmmword ptr [r8 + r11 - 0x30]
+  626bee: 0f 59 eb                     	mulps	xmm5, xmm3
+  626bf1: 42 0f 58 64 18 d0            	addps	xmm4, xmmword ptr [rax + r11 - 0x30]
+  626bf7: 0f 58 ee                     	addps	xmm5, xmm6
+  626bfa: 0f 58 e5                     	addps	xmm4, xmm5
+  626bfd: 42 0f 29 64 18 d0            	movaps	xmmword ptr [rax + r11 - 0x30], xmm4
+  626c03: 42 0f 10 64 1e e0            	movups	xmm4, xmmword ptr [rsi + r11 - 0x20]
+  626c09: 0f 59 e0                     	mulps	xmm4, xmm0
+  626c0c: 42 0f 10 6c 1a e0            	movups	xmm5, xmmword ptr [rdx + r11 - 0x20]
+  626c12: 0f 59 e9                     	mulps	xmm5, xmm1
+  626c15: 42 0f 10 74 19 e0            	movups	xmm6, xmmword ptr [rcx + r11 - 0x20]
+  626c1b: 0f 59 f2                     	mulps	xmm6, xmm2
+  626c1e: 0f 58 f5                     	addps	xmm6, xmm5
+  626c21: 43 0f 10 6c 18 e0            	movups	xmm5, xmmword ptr [r8 + r11 - 0x20]
+  626c27: 0f 59 eb                     	mulps	xmm5, xmm3
+  626c2a: 0f 58 ee                     	addps	xmm5, xmm6
+  626c2d: 42 0f 58 64 18 e0            	addps	xmm4, xmmword ptr [rax + r11 - 0x20]
+  626c33: 0f 58 e5                     	addps	xmm4, xmm5
+  626c36: 42 0f 29 64 18 e0            	movaps	xmmword ptr [rax + r11 - 0x20], xmm4
+  626c3c: 42 0f 10 64 1e f0            	movups	xmm4, xmmword ptr [rsi + r11 - 0x10]
+  626c42: 0f 59 e0                     	mulps	xmm4, xmm0
+  626c45: 42 0f 10 6c 1a f0            	movups	xmm5, xmmword ptr [rdx + r11 - 0x10]
+  626c4b: 0f 59 e9                     	mulps	xmm5, xmm1
+  626c4e: 42 0f 10 74 19 f0            	movups	xmm6, xmmword ptr [rcx + r11 - 0x10]
+  626c54: 0f 59 f2                     	mulps	xmm6, xmm2
+  626c57: 0f 58 f5                     	addps	xmm6, xmm5
+  626c5a: 43 0f 10 6c 18 f0            	movups	xmm5, xmmword ptr [r8 + r11 - 0x10]
+  626c60: 0f 59 eb                     	mulps	xmm5, xmm3
+  626c63: 42 0f 58 64 18 f0            	addps	xmm4, xmmword ptr [rax + r11 - 0x10]
+  626c69: 0f 58 ee                     	addps	xmm5, xmm6
+  626c6c: 0f 58 e5                     	addps	xmm4, xmm5
+  626c6f: 42 0f 29 64 18 f0            	movaps	xmmword ptr [rax + r11 - 0x10], xmm4
+  626c75: 42 0f 10 24 1e               	movups	xmm4, xmmword ptr [rsi + r11]
+  626c7a: 0f 59 e0                     	mulps	xmm4, xmm0
+  626c7d: 42 0f 10 2c 1a               	movups	xmm5, xmmword ptr [rdx + r11]
+  626c82: 0f 59 e9                     	mulps	xmm5, xmm1
+  626c85: 42 0f 10 34 19               	movups	xmm6, xmmword ptr [rcx + r11]
+  626c8a: 0f 59 f2                     	mulps	xmm6, xmm2
+  626c8d: 0f 58 f5                     	addps	xmm6, xmm5
+  626c90: 43 0f 10 2c 18               	movups	xmm5, xmmword ptr [r8 + r11]
+  626c95: 0f 59 eb                     	mulps	xmm5, xmm3
+  626c98: 0f 58 ee                     	addps	xmm5, xmm6
+  626c9b: 42 0f 58 24 18               	addps	xmm4, xmmword ptr [rax + r11]
+  626ca0: 0f 58 e5                     	addps	xmm4, xmm5
+  626ca3: 42 0f 29 24 18               	movaps	xmmword ptr [rax + r11], xmm4
+  626ca8: 49 83 c1 10                  	add	r9, 0x10
+  626cac: 49 81 c3 00 01 00 00         	add	r11, 0x100
+  626cb3: 45 39 ca                     	cmp	r10d, r9d
+  626cb6: 0f 85 e4 fb ff ff            	jne	0x6268a0 <_ZN12ImageRowSSE2ILi4EE10add_coeff4EPKfS2_S2_S2_S2_b+0x4a0>

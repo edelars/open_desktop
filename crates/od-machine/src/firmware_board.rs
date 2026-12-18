@@ -1669,7 +1669,259 @@ enum BoardClock {
 #[derive(Default)]
 pub(crate) struct Com1Log {
     bytes: Vec<u8>,
+    lf_trace: Option<Com1LfTrace>,
+    slow_window: Option<BackgroundSlowWindow>,
+    pc_snapshot: Option<BackgroundPcSnapshot>,
     observer: Option<Box<dyn FnMut(u8) + Send>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PcSection {
+    #[default]
+    Background,
+    Horizon,
+    ObjectRemover,
+    Hdr,
+}
+
+impl PcSection {
+    fn sidecar_field(self) -> &'static str {
+        match self {
+            Self::Background => "",
+            Self::Horizon => " section=horizon",
+            Self::ObjectRemover => " section=object_remover",
+            Self::Hdr => " section=hdr",
+        }
+    }
+}
+
+/// Opt-in host diagnostic; checked only at unified set-quantum boundaries.
+struct BackgroundSlowWindow {
+    path: std::path::PathBuf,
+    scanned: usize,
+    object_seen: bool,
+    section: PcSection,
+    background_seen: bool,
+    horizon_seen: bool,
+    remover_seen: bool,
+    marker: Option<(std::time::Instant, u64, u64)>,
+    start: Option<(std::time::Instant, u64)>,
+    finished: bool,
+}
+
+struct BackgroundPcSnapshot {
+    tracker: BackgroundSlowWindow,
+    runner_sha: String,
+    source_sha: String,
+    request: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    pre: Option<(u128, u64, u64, u128, usize, usize)>,
+    retired_trigger: bool,
+    wall_offset: u64,
+    pre_elapsed_ns: Option<u128>,
+}
+
+const PC_RETIRED_TARGET: u64 = 20_750_000_000;
+const PC_RETIRED_OVERSHOOT: u64 = 10_000_000;
+const PC_RETIRED_POST_LIMIT: u64 = 21_089_273_976;
+
+fn pc_wall_pre_in_window(elapsed: std::time::Duration, offset: u64) -> bool {
+    elapsed >= std::time::Duration::from_secs(offset - 5)
+        && elapsed <= std::time::Duration::from_secs(offset - 2)
+}
+
+impl BackgroundPcSnapshot {
+    fn new(
+        path: std::path::PathBuf,
+        runner_sha: String,
+        source_sha: String,
+        request: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ) -> Self {
+        Self {
+            tracker: BackgroundSlowWindow::new(path),
+            runner_sha,
+            source_sha,
+            request,
+            pre: None,
+            retired_trigger: false,
+            wall_offset: 315,
+            pre_elapsed_ns: None,
+        }
+    }
+}
+
+fn publish_pc_artifact(
+    path: &std::path::Path,
+    extension: &str,
+    contents: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let temporary = path.with_extension(format!("{extension}-partial"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    std::fs::hard_link(&temporary, path.with_extension(extension))?;
+    std::fs::remove_file(temporary)
+}
+
+impl BackgroundSlowWindow {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            scanned: 0,
+            object_seen: false,
+            section: PcSection::Background,
+            background_seen: false,
+            horizon_seen: false,
+            remover_seen: false,
+            marker: None,
+            start: None,
+            finished: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        let section = self.section;
+        *self = Self::new(self.path.clone());
+        self.section = section;
+    }
+
+    /// Consume only complete COM1 lines; a later Running marker invalidates the window.
+    fn observe_lines(&mut self, bytes: &[u8], now: std::time::Instant, retired: u64) {
+        while let Some(relative) = bytes[self.scanned..].iter().position(|&b| b == b'\n') {
+            let end = self.scanned + relative + 1;
+            let line = String::from_utf8_lossy(&bytes[self.scanned..end]);
+            let line = line.trim();
+            if self.section == PcSection::Hdr && line == "Multi-Core" {
+                self.finished = true;
+            } else if line == "Running Object Detection"
+                && !self.object_seen
+                && self.marker.is_none()
+            {
+                self.object_seen = true;
+            } else if line == "Running Background Blur"
+                && self.object_seen
+                && self.marker.is_none()
+                && !self.background_seen
+            {
+                self.background_seen = true;
+                if self.section == PcSection::Background {
+                    self.marker = Some((now, retired, (end - 1) as u64));
+                }
+            } else if line == "Running Horizon Detection"
+                && self.section != PcSection::Background
+                && self.background_seen
+                && !self.horizon_seen
+                && self.marker.is_none()
+            {
+                self.horizon_seen = true;
+                if self.section == PcSection::Horizon {
+                    self.marker = Some((now, retired, (end - 1) as u64));
+                }
+            } else if line == "Running Object Remover"
+                && matches!(self.section, PcSection::ObjectRemover | PcSection::Hdr)
+                && self.horizon_seen
+                && !self.remover_seen
+                && self.marker.is_none()
+            {
+                self.remover_seen = true;
+                if self.section == PcSection::ObjectRemover {
+                    self.marker = Some((now, retired, (end - 1) as u64));
+                }
+            } else if line == "Running HDR"
+                && self.section == PcSection::Hdr
+                && self.remover_seen
+                && self.marker.is_none()
+            {
+                self.marker = Some((now, retired, (end - 1) as u64));
+            } else if line.starts_with("Running ")
+                && (self.object_seen
+                    || !matches!(
+                        line,
+                        "Running File Compression"
+                            | "Running Navigation"
+                            | "Running HTML5 Browser"
+                            | "Running PDF Renderer"
+                            | "Running Photo Library"
+                            | "Running Clang"
+                            | "Running Text Processing"
+                            | "Running Asset Compression"
+                    ))
+            {
+                self.finished = true;
+            }
+            self.scanned = end;
+        }
+    }
+}
+
+const COM1_LF_TRACE_LIMIT: usize = 8192;
+
+struct Com1LfTrace {
+    origin: std::time::Instant,
+    lines: Vec<(u64, u64, u64)>, // transcript offset, retired, elapsed nanoseconds
+    dropped: u64,
+    clock_error: bool,
+    last_ns: u64,
+    final_event: Option<(u64, u64, String, u64)>, // retired, elapsed, exit, transcript length
+}
+impl Com1LfTrace {
+    fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+            lines: Vec::new(),
+            dropped: 0,
+            clock_error: false,
+            last_ns: 0,
+            final_event: None,
+        }
+    }
+    fn elapsed_ns(&mut self) -> Option<u64> {
+        let ns = std::time::Instant::now()
+            .checked_duration_since(self.origin)
+            .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok());
+        match ns {
+            Some(ns) if ns >= self.last_ns => {
+                self.last_ns = ns;
+                Some(ns)
+            }
+            _ => {
+                self.clock_error = true;
+                None
+            }
+        }
+    }
+    fn line(&mut self, offset: u64, retired: u64) {
+        let Some(ns) = self.elapsed_ns() else {
+            return;
+        };
+        if self.lines.len() == COM1_LF_TRACE_LIMIT {
+            self.dropped += 1;
+        } else {
+            self.lines.push((offset, retired, ns));
+        }
+    }
+    fn finish(&mut self, retired: u64, exit: &PagedProbeExit, bytes: u64) {
+        if let Some(ns) = self.elapsed_ns() {
+            self.final_event = Some((retired, ns, format!("{exit:?}"), bytes));
+        }
+    }
+    fn report(&self) -> String {
+        use std::fmt::Write as _;
+        let mut result = format!(
+            "com1-lf-v1 dropped={} clock_error={}\n",
+            self.dropped, self.clock_error
+        );
+        for &(offset, retired, ns) in &self.lines {
+            let _ = writeln!(result, "lf {offset} {retired} {ns}");
+        }
+        if let Some((retired, ns, exit, bytes)) = &self.final_event {
+            let _ = writeln!(result, "end {retired} {ns} {exit} {bytes}");
+        }
+        result
+    }
 }
 
 impl Com1Log {
@@ -2681,6 +2933,10 @@ impl LoadedFirmwareBoard {
         }
     }
 
+    pub(crate) fn has_turbo_for_all_vcpus(&self) -> bool {
+        self.turbo.iter().all(Option::is_some)
+    }
+
     /// The turbo engine of this board, if it has one (tests).
     #[cfg(test)]
     pub(crate) fn turbo_engine(&self) -> Option<&crate::turbo::TurboEngine> {
@@ -2843,6 +3099,452 @@ impl LoadedFirmwareBoard {
     /// that returned an error (so the runner never loses transcript bytes).
     pub fn com1_transcript(&self) -> &[u8] {
         &self.com1_log.bytes
+    }
+
+    /// Enable bounded LF timing only for the single-vCPU interleaved unified loop.
+    pub fn enable_com1_lf_trace(&mut self) -> bool {
+        if self.vcpu_count() != 1
+            || self.execution_mode() != crate::ExecutionMode::Interleaved
+            || self
+                .com1_log
+                .slow_window
+                .as_ref()
+                .is_some_and(|window| window.section == PcSection::Hdr)
+        {
+            return false;
+        }
+        self.com1_log.lf_trace = Some(Com1LfTrace::new());
+        true
+    }
+
+    /// Diagnostic LF transcript offsets, retired counts and elapsed time, when enabled.
+    pub fn com1_lf_trace_report(&self) -> Option<String> {
+        self.com1_log.lf_trace.as_ref().map(Com1LfTrace::report)
+    }
+
+    /// Arm the single-vCPU Background diagnostic before the unified run starts.
+    pub fn enable_background_slow_window(&mut self, path: std::path::PathBuf) -> bool {
+        self.enable_slow_window(path, PcSection::Background)
+    }
+
+    /// Arm the HDR-only slow diagnostic before the unified run starts.
+    pub fn enable_hdr_slow_window(&mut self, path: std::path::PathBuf) -> bool {
+        self.enable_slow_window(path, PcSection::Hdr)
+    }
+
+    fn enable_slow_window(&mut self, path: std::path::PathBuf, section: PcSection) -> bool {
+        if self.vcpu_count() != 1
+            || self.execution_mode() != crate::ExecutionMode::Interleaved
+            || self.com1_log.pc_snapshot.is_some()
+            || (section == PcSection::Hdr && self.com1_log.lf_trace.is_some())
+            || path.exists()
+            || std::env::var_os("OD_TURBO_PC_MAP_OUT").is_some()
+            || self.turbo[BOOT_VCPU_INDEX]
+                .as_ref()
+                .is_none_or(|engine| engine.profile_is_enabled())
+        {
+            return false;
+        }
+        let mut window = BackgroundSlowWindow::new(path);
+        window.section = section;
+        self.com1_log.slow_window = Some(window);
+        true
+    }
+
+    fn poll_background_slow_window(&mut self, retired: u64) {
+        let Some(mut window) = self.com1_log.slow_window.take() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        let Some(engine) = self.turbo[BOOT_VCPU_INDEX].as_mut() else {
+            return;
+        };
+        if window.finished {
+            if window.start.is_some() {
+                let _ = engine.finish_window_profile(now);
+            }
+            return;
+        }
+        if let Some((background, marker_retired, marker_offset)) = window.marker {
+            let elapsed = now.duration_since(background);
+            if window.start.is_none() && elapsed >= std::time::Duration::from_secs(55) {
+                if elapsed > std::time::Duration::from_secs(58) || engine.profile_is_enabled() {
+                    return;
+                }
+                if window.section == PcSection::Hdr {
+                    engine.enable_hdr_window_profile();
+                } else {
+                    engine.enable_profile(false);
+                }
+                window.start = Some((now, retired));
+            } else if let Some((start, start_retired)) = window.start
+                && elapsed >= std::time::Duration::from_secs(65)
+            {
+                let Some(report) = engine.finish_window_profile(now) else {
+                    return;
+                };
+                if elapsed > std::time::Duration::from_secs(68) {
+                    return;
+                }
+                let run_id = window
+                    .path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let text = format!(
+                    "{}\nrun_id={run_id} pid={} marker_offset={marker_offset} marker_retired={marker_retired} start_retired={start_retired} end_retired={retired} start_ns={} end_ns={} duration_ns={}\n{report}",
+                    if window.section == PcSection::Hdr {
+                        "hdr-slow-window-v1"
+                    } else {
+                        "background-slow-window-v1"
+                    },
+                    std::process::id(),
+                    start.duration_since(background).as_nanos(),
+                    elapsed.as_nanos(),
+                    now.duration_since(start).as_nanos()
+                );
+                let temporary = window.path.with_extension("partial");
+                let result = (|| -> std::io::Result<()> {
+                    use std::io::Write as _;
+                    let mut file = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&temporary)?;
+                    file.write_all(text.as_bytes())?;
+                    file.sync_all()?;
+                    std::fs::rename(&temporary, &window.path)
+                })();
+                if let Err(error) = result {
+                    eprintln!("background slow window: {error}");
+                }
+                return;
+            }
+        }
+        self.com1_log.slow_window = Some(window);
+    }
+
+    /// Arm an opt-in publication-map snapshot, after profile and map are enabled.
+    pub fn enable_background_pc_snapshot(
+        &mut self,
+        path: std::path::PathBuf,
+        runner_sha: String,
+        source_sha: String,
+        request: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        retired_trigger: bool,
+        wall_offset: u64,
+    ) -> bool {
+        self.enable_pc_snapshot(
+            path,
+            runner_sha,
+            source_sha,
+            request,
+            retired_trigger,
+            wall_offset,
+            PcSection::Background,
+        )
+    }
+
+    /// Arm a Horizon-only causal snapshot without guest detail capture.
+    pub fn enable_horizon_pc_snapshot(
+        &mut self,
+        path: std::path::PathBuf,
+        runner_sha: String,
+        source_sha: String,
+        request: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ) -> bool {
+        self.enable_pc_snapshot(
+            path,
+            runner_sha,
+            source_sha,
+            request,
+            false,
+            60,
+            PcSection::Horizon,
+        )
+    }
+
+    /// Arm an Object Remover causal snapshot without guest detail capture.
+    pub fn enable_object_remover_pc_snapshot(
+        &mut self,
+        path: std::path::PathBuf,
+        runner_sha: String,
+        source_sha: String,
+        request: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ) -> bool {
+        self.enable_pc_snapshot(
+            path,
+            runner_sha,
+            source_sha,
+            request,
+            false,
+            60,
+            PcSection::ObjectRemover,
+        )
+    }
+
+    fn enable_pc_snapshot(
+        &mut self,
+        path: std::path::PathBuf,
+        runner_sha: String,
+        source_sha: String,
+        request: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        retired_trigger: bool,
+        wall_offset: u64,
+        section: PcSection,
+    ) -> bool {
+        let sha_ok = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        if self.vcpu_count() != 1
+            || self.execution_mode() != crate::ExecutionMode::Interleaved
+            || self.com1_log.slow_window.is_some()
+            || self.com1_log.pc_snapshot.is_some()
+            || self.com1_log.lf_trace.is_some()
+            || !sha_ok(&runner_sha)
+            || !sha_ok(&source_sha)
+            || request.load(std::sync::atomic::Ordering::Acquire) != 0
+            || !(if section != PcSection::Background {
+                wall_offset == 60 && !retired_trigger
+            } else {
+                matches!(wall_offset, 180 | 315 | 450)
+            })
+            || (retired_trigger && wall_offset != 315)
+            || [
+                "pre",
+                "map",
+                "detail",
+                "ready",
+                "pre-partial",
+                "map-partial",
+                "detail-partial",
+                "ready-partial",
+            ]
+            .iter()
+            .any(|ext| path.with_extension(ext).exists())
+            || self.turbo[BOOT_VCPU_INDEX].as_ref().is_none_or(|engine| {
+                !engine.has_profile_and_pc_map()
+                    || (section != PcSection::Background && engine.pc_map_has_detail_target())
+            })
+        {
+            return false;
+        }
+        let mut snapshot = BackgroundPcSnapshot::new(path, runner_sha, source_sha, request);
+        snapshot.retired_trigger = retired_trigger;
+        snapshot.wall_offset = wall_offset;
+        snapshot.tracker.section = section;
+        self.com1_log.pc_snapshot = Some(snapshot);
+        true
+    }
+
+    fn poll_background_pc_snapshot(&mut self, retired: u64) {
+        let Some(mut snapshot) = self.com1_log.pc_snapshot.take() else {
+            return;
+        };
+        let signal = snapshot.request.load(std::sync::atomic::Ordering::Acquire);
+        if snapshot.tracker.finished || signal == 3 || (signal == 2 && snapshot.pre.is_none()) {
+            return;
+        }
+        if let Some((background, marker_retired, marker_offset)) = snapshot.tracker.marker {
+            let now = std::time::Instant::now();
+            let elapsed = now.duration_since(background);
+            let Some(delta) = retired.checked_sub(marker_retired) else {
+                return;
+            };
+            const TARGET: u64 = PC_RETIRED_TARGET;
+            const OVERSHOOT: u64 = PC_RETIRED_OVERSHOOT;
+            const POST_LIMIT: u64 = PC_RETIRED_POST_LIMIT;
+            let trigger = if snapshot.retired_trigger {
+                delta >= TARGET
+            } else {
+                elapsed >= std::time::Duration::from_secs(snapshot.wall_offset - 5)
+            };
+            if snapshot.pre.is_none() && trigger {
+                if (snapshot.retired_trigger && delta > TARGET + OVERSHOOT)
+                    || (!snapshot.retired_trigger
+                        && !pc_wall_pre_in_window(elapsed, snapshot.wall_offset))
+                    || signal != 0
+                {
+                    return;
+                }
+                let Some(pre) = self.turbo[BOOT_VCPU_INDEX]
+                    .as_ref()
+                    .and_then(|engine| engine.pc_map_checkpoint())
+                else {
+                    return;
+                };
+                let path = &snapshot.tracker.path;
+                let run_id = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let trigger_fields = if snapshot.retired_trigger {
+                    format!(
+                        " trigger=retired target_delta={TARGET} max_overshoot={OVERSHOOT} post_limit={POST_LIMIT} pre_overshoot={}",
+                        delta - TARGET
+                    )
+                } else if matches!(snapshot.wall_offset, 60 | 180 | 450) {
+                    format!(
+                        " trigger=wall sample_offset={} pre_offset={}{}",
+                        snapshot.wall_offset,
+                        snapshot.wall_offset - 5,
+                        snapshot.tracker.section.sidecar_field()
+                    )
+                } else {
+                    String::new()
+                };
+                let text = format!(
+                    "background-pc-pre-v1\nrun_id={run_id} pid={} marker_offset={marker_offset} marker_retired={marker_retired} pre_retired={retired} pre_ns={} pre_mono={} pre_seq={} pre_gen={} anchor_wall={} engine={} arena_base={:#x} runner_sha256={} source_sha256={}{trigger_fields}\n",
+                    std::process::id(),
+                    elapsed.as_nanos(),
+                    pre.0,
+                    pre.1,
+                    pre.2,
+                    pre.3,
+                    pre.4,
+                    pre.5,
+                    snapshot.runner_sha,
+                    snapshot.source_sha
+                );
+                if let Err(error) = publish_pc_artifact(path, "pre", text.as_bytes()) {
+                    eprintln!("background PC pre-checkpoint: {error}");
+                    return;
+                }
+                if snapshot
+                    .request
+                    .compare_exchange(
+                        0,
+                        1,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                snapshot.pre = Some(pre);
+                snapshot.pre_elapsed_ns = Some(elapsed.as_nanos());
+            } else if let Some(pre) = snapshot.pre
+                && signal == 2
+            {
+                if (snapshot.retired_trigger && delta > POST_LIMIT)
+                    || (!snapshot.retired_trigger
+                        && (elapsed < std::time::Duration::from_secs(snapshot.wall_offset)
+                            || elapsed > std::time::Duration::from_secs(snapshot.wall_offset + 25)))
+                {
+                    return;
+                }
+                let Some(post) = self.turbo[BOOT_VCPU_INDEX]
+                    .as_ref()
+                    .and_then(|engine| engine.pc_map_checkpoint())
+                else {
+                    return;
+                };
+                if post.0 <= pre.0
+                    || post.1 < pre.1
+                    || post.4 != pre.4
+                    || post.5 != pre.5
+                    || post.3 != pre.3
+                {
+                    return;
+                }
+                let Some(map) = self.turbo[BOOT_VCPU_INDEX]
+                    .as_ref()
+                    .and_then(|engine| engine.snapshot_pc_map())
+                else {
+                    return;
+                };
+                let Some(header) = map.lines().next() else {
+                    return;
+                };
+                if !header
+                    .split_whitespace()
+                    .any(|field| field == format!("runner_sha256={}", snapshot.runner_sha))
+                    || !header
+                        .split_whitespace()
+                        .any(|field| field == format!("source_sha256={}", snapshot.source_sha))
+                {
+                    return;
+                }
+                let hash = crate::acpi_blob::sha256(map.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>();
+                let detail = self.turbo[BOOT_VCPU_INDEX]
+                    .as_ref()
+                    .and_then(|engine| engine.snapshot_pc_detail());
+                if detail.as_ref().is_some_and(|(_, text)| text.is_none()) {
+                    return;
+                }
+                let detail = detail.map(|(target, text)| (target, text.expect("checked above")));
+                let detail_fields = detail.as_ref().map_or_else(String::new, |(target, text)| {
+                    let digest = crate::acpi_blob::sha256(text.as_bytes())
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>();
+                    format!(" detail_target={target:#x} detail_sha256={digest}")
+                });
+                let path = &snapshot.tracker.path;
+                let run_id = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let trigger_fields = if snapshot.retired_trigger {
+                    format!(
+                        " trigger=retired target_delta={TARGET} max_overshoot={OVERSHOOT} post_limit={POST_LIMIT}"
+                    )
+                } else if matches!(snapshot.wall_offset, 60 | 180 | 450) {
+                    format!(
+                        " trigger=wall sample_offset={} pre_offset={} pre_ns={}{}",
+                        snapshot.wall_offset,
+                        snapshot.wall_offset - 5,
+                        snapshot
+                            .pre_elapsed_ns
+                            .expect("pre checkpoint has elapsed time"),
+                        snapshot.tracker.section.sidecar_field()
+                    )
+                } else {
+                    String::new()
+                };
+                let ready = format!(
+                    "background-pc-snapshot-v2\nrun_id={run_id} pid={} marker_offset={marker_offset} marker_retired={marker_retired} snapshot_retired={retired} snapshot_ns={} pre_mono={} pre_seq={} pre_gen={} post_mono={} post_seq={} post_gen={} anchor_wall={} engine={} arena_base={:#x} runner_sha256={} source_sha256={} map_sha256={hash}{detail_fields}{trigger_fields}\n",
+                    std::process::id(),
+                    elapsed.as_nanos(),
+                    pre.0,
+                    pre.1,
+                    pre.2,
+                    post.0,
+                    post.1,
+                    post.2,
+                    pre.3,
+                    pre.4,
+                    pre.5,
+                    snapshot.runner_sha,
+                    snapshot.source_sha
+                );
+                let result = publish_pc_artifact(path, "map", map.as_bytes())
+                    .and_then(|()| {
+                        if let Some((_, text)) = &detail {
+                            publish_pc_artifact(path, "detail", text.as_bytes())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .and_then(|()| publish_pc_artifact(path, "ready", ready.as_bytes()));
+                if let Err(error) = result {
+                    eprintln!("background PC snapshot: {error}");
+                }
+                snapshot
+                    .request
+                    .store(4, std::sync::atomic::Ordering::Release);
+                return;
+            }
+        }
+        self.com1_log.pc_snapshot = Some(snapshot);
     }
 
     /// Observe each new COM1 byte after it is appended to the transcript.
@@ -3878,6 +4580,22 @@ impl LoadedFirmwareBoard {
         }
         pump_uart_bytes(&uart, |byte| {
             self.com1_log.push(byte);
+            if byte == b'\n' {
+                let offset = self.com1_log.bytes.len() as u64 - 1;
+                if let Some(window) = &mut self.com1_log.slow_window {
+                    window.observe_lines(&self.com1_log.bytes, std::time::Instant::now(), retired);
+                }
+                if let Some(snapshot) = &mut self.com1_log.pc_snapshot {
+                    snapshot.tracker.observe_lines(
+                        &self.com1_log.bytes,
+                        std::time::Instant::now(),
+                        retired,
+                    );
+                }
+                if let Some(trace) = &mut self.com1_log.lf_trace {
+                    trace.line(offset, retired);
+                }
+            }
             if self.console_context_parser.is_some() {
                 self.sample_console_output_context(byte);
             }
@@ -4653,6 +5371,60 @@ impl LoadedFirmwareBoard {
         schedule_standalone: bool,
         mut between_quanta: Option<&mut dyn FnMut(&Self, QuantumProgress)>,
     ) -> Result<LinuxSetRunReport, LinuxRunFailure> {
+        if let Some(snapshot) = &self.com1_log.pc_snapshot
+            && (self.vcpu_count() != 1
+                || self.execution_mode() != crate::ExecutionMode::Interleaved
+                || self.com1_log.slow_window.is_some()
+                || self.com1_log.lf_trace.is_some()
+                || snapshot.request.load(std::sync::atomic::Ordering::Acquire) != 0
+                || [
+                    "pre",
+                    "map",
+                    "detail",
+                    "ready",
+                    "pre-partial",
+                    "map-partial",
+                    "detail-partial",
+                    "ready-partial",
+                ]
+                .iter()
+                .any(|ext| snapshot.tracker.path.with_extension(ext).exists())
+                || self.turbo[BOOT_VCPU_INDEX]
+                    .as_ref()
+                    .is_none_or(|engine| !engine.has_profile_and_pc_map()))
+        {
+            return Err(LinuxRunFailure {
+                error: FirmwareBoardError::Config(
+                    "background PC snapshot requires one profiled interleaved turbo vCPU and new outputs",
+                ),
+                retired: 0,
+            });
+        }
+        if let Some(window) = &self.com1_log.slow_window
+            && (self.vcpu_count() != 1
+                || self.execution_mode() != crate::ExecutionMode::Interleaved
+                || window.path.exists()
+                || std::env::var_os("OD_TURBO_PC_MAP_OUT").is_some()
+                || self.turbo[BOOT_VCPU_INDEX]
+                    .as_ref()
+                    .is_none_or(|engine| engine.profile_is_enabled()))
+        {
+            return Err(LinuxRunFailure {
+                error: FirmwareBoardError::Config(
+                    "background slow window requires one unprofiled interleaved turbo vCPU and a new output",
+                ),
+                retired: 0,
+            });
+        }
+        if self.com1_log.lf_trace.is_some()
+            && (self.vcpu_count() != 1
+                || self.execution_mode() != crate::ExecutionMode::Interleaved)
+        {
+            return Err(LinuxRunFailure {
+                error: FirmwareBoardError::Config("COM1 LF trace requires one interleaved vCPU"),
+                retired: 0,
+            });
+        }
         let observe_quantum = between_quanta.is_some();
         let context = AccessContext {
             mode: InstructionMode::Long64,
@@ -4683,6 +5455,17 @@ impl LoadedFirmwareBoard {
         let mut syscall_journal = crate::linux_direct::SyscallJournal::default();
         self.host_stop_honoured = false;
         self.com1_log.bytes.clear();
+        if let Some(snapshot) = &mut self.com1_log.pc_snapshot {
+            snapshot.tracker.reset();
+            snapshot.pre = None;
+            snapshot.pre_elapsed_ns = None;
+        }
+        if let Some(window) = &mut self.com1_log.slow_window {
+            window.reset();
+        }
+        if self.com1_log.lf_trace.is_some() {
+            self.com1_log.lf_trace = Some(Com1LfTrace::new());
+        }
         self.console_context_snapshots.clear();
         if self.console_context_parser.is_some() {
             self.console_context_parser = Some(ConsoleLineTrigger::default());
@@ -5275,6 +6058,12 @@ impl LoadedFirmwareBoard {
                 });
             }
             board.pump_uart_transmit(retired);
+            if board.com1_log.slow_window.is_some() {
+                board.poll_background_slow_window(retired);
+            }
+            if board.com1_log.pc_snapshot.is_some() {
+                board.poll_background_pc_snapshot(retired);
+            }
             let failure = |error| LinuxRunFailure { error, retired };
             executed.retired = report.instructions_executed;
             executed.partial_rep = partial_rep;
@@ -5514,6 +6303,9 @@ impl LoadedFirmwareBoard {
                 }
                 other => other,
             };
+            if let Some(trace) = &mut board.com1_log.lf_trace {
+                trace.finish(retired, &exit, board.com1_log.bytes.len() as u64);
+            }
             ControlFlow::Break(
                 Ok(FirmwareRunReport {
                     exit,
@@ -5648,6 +6440,15 @@ impl LoadedFirmwareBoard {
             report
         });
         self.fetch_cache_sweep_report = fetch_sweep.map(|sweep| sweep.report());
+        if self
+            .com1_log
+            .slow_window
+            .as_ref()
+            .is_some_and(|window| window.start.is_some())
+            && let Some(engine) = self.turbo[BOOT_VCPU_INDEX].as_mut()
+        {
+            let _ = engine.finish_window_profile(std::time::Instant::now());
+        }
         let (run, set_exit_detail, cpuid_divergence_leaf, user_entry) = result?;
         irq_counters.irq0_edges = self.irq_source.irq0_edges();
         Ok(LinuxSetRunReport {
@@ -6091,8 +6892,16 @@ pub(crate) fn assemble_board(
 pub(crate) fn test_parallel_two_nvme_board(
     nvme: [NvmeConfig; 2],
 ) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
+    test_parallel_two_nvme_board_with_vcpus(nvme, 2)
+}
+
+#[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+pub(crate) fn test_parallel_two_nvme_board_with_vcpus(
+    nvme: [NvmeConfig; 2],
+    vcpu_count: usize,
+) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
     let config = FirmwareBoardConfig {
-        vcpu_count: 2,
+        vcpu_count,
         pci_ecam: true,
         acpi_pm: true,
         acpi_tables: true,
@@ -11158,6 +11967,945 @@ mod tests {
     }
 
     #[test]
+    fn com1_lf_trace_keeps_unified_execution_and_records_boundary() {
+        // OUT LF ends a Turbo port boundary; the following NOP and HLT must not be in the LF count.
+        let image = minor2_image(&[0xb0, b'\n', 0x66, 0xba, 0xf8, 0x03, 0xee, 0x90, 0xf4]);
+        let Some(arena_a) = crate::turbo::test_arena() else {
+            return;
+        };
+        let Some(arena_b) = crate::turbo::test_arena() else {
+            return;
+        };
+        let mut plain = load_firmware_image(&image, &linux_config()).unwrap();
+        let mut traced = load_firmware_image(&image, &linux_config()).unwrap();
+        assert!(plain.enable_turbo(arena_a));
+        assert!(traced.enable_turbo(arena_b));
+        assert!(traced.enable_com1_lf_trace());
+        let initial = traced.vcpus[0].state.clone();
+        let run = |board: &mut LoadedFirmwareBoard| {
+            crate::run_firmware_unified_guest(
+                board,
+                1000,
+                None,
+                Vec::new(),
+                None,
+                false,
+                crate::UnifiedGuest::Windows,
+            )
+            .unwrap()
+        };
+        let left = run(&mut plain);
+        let right = run(&mut traced);
+        assert_eq!(left.run, right.run);
+        assert_eq!(plain.state(), traced.state());
+        assert_eq!(plain.com1_transcript(), traced.com1_transcript());
+        assert_eq!(
+            plain
+                .turbo_engine_for(0)
+                .unwrap()
+                .generated_words_for_test(),
+            traced
+                .turbo_engine_for(0)
+                .unwrap()
+                .generated_words_for_test()
+        );
+        let trace = traced.com1_log.lf_trace.as_ref().unwrap();
+        assert_eq!(trace.dropped, 0);
+        assert!(!trace.clock_error);
+        let &(offset, marker_retired, marker_ns) = trace.lines.last().expect("LF event");
+        assert_eq!(traced.com1_transcript()[offset as usize], b'\n');
+        let (final_retired, final_ns, _, final_bytes) = trace.final_event.as_ref().unwrap();
+        assert_eq!(*final_retired, right.run.retired);
+        assert_eq!(*final_retired - marker_retired, 2);
+        assert!(*final_ns >= marker_ns);
+        assert_eq!(*final_bytes, right.run.com1.len() as u64);
+        traced.vcpus[0].state = initial;
+        let again = run(&mut traced);
+        let trace = traced.com1_log.lf_trace.as_ref().unwrap();
+        assert_eq!(trace.lines.len(), 1);
+        assert_eq!(trace.lines[0].0, offset);
+        assert_eq!(trace.lines[0].1, marker_retired);
+        assert_eq!(trace.final_event.as_ref().unwrap().0, again.run.retired);
+    }
+
+    #[test]
+    fn com1_lf_trace_refuses_parallel_and_counts_overflow() {
+        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
+        board.set_execution_mode(crate::ExecutionMode::Parallel);
+        assert!(!board.enable_com1_lf_trace());
+        let mut trace = Com1LfTrace::new();
+        for offset in 0..=COM1_LF_TRACE_LIMIT {
+            trace.line(offset as u64, 0);
+        }
+        assert_eq!(trace.lines.len(), COM1_LF_TRACE_LIMIT);
+        assert_eq!(trace.dropped, 1);
+    }
+
+    #[test]
+    fn background_slow_window_respects_markers_deadlines_and_detaches() {
+        let Some(arena) = crate::turbo::test_arena() else {
+            return;
+        };
+        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
+        assert!(board.enable_turbo(arena));
+        let dir = std::env::temp_dir().join(format!(
+            "od-window-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.txt");
+        assert!(board.enable_background_slow_window(path.clone()));
+        board
+            .com1_log
+            .bytes
+            .extend_from_slice(b"  Running Object Detection\n  Running Background Blur");
+        board.com1_log.slow_window.as_mut().unwrap().observe_lines(
+            &board.com1_log.bytes,
+            std::time::Instant::now(),
+            10,
+        );
+        board.poll_background_slow_window(10);
+        assert!(
+            board
+                .com1_log
+                .slow_window
+                .as_ref()
+                .unwrap()
+                .marker
+                .is_none()
+        );
+        board.com1_log.bytes.push(b'\n');
+        board.com1_log.slow_window.as_mut().unwrap().observe_lines(
+            &board.com1_log.bytes,
+            std::time::Instant::now(),
+            11,
+        );
+        board.poll_background_slow_window(11);
+        let window = board.com1_log.slow_window.as_mut().unwrap();
+        window.marker = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(56),
+            11,
+            52,
+        ));
+        board.poll_background_slow_window(20);
+        assert!(board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        let window = board.com1_log.slow_window.as_mut().unwrap();
+        window.marker = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(66),
+            11,
+            52,
+        ));
+        window.start = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(10),
+            20,
+        ));
+        board.poll_background_slow_window(30);
+        assert!(!board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        let report = std::fs::read_to_string(&path).unwrap();
+        assert!(report.contains("marker_retired=11 start_retired=20 end_retired=30"));
+        assert!(report.contains("turbo profile:"));
+        assert!(!board.enable_background_slow_window(path.clone()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hdr_slow_and_lf_trace_reject_both_enable_orders() {
+        let Some(arena) = crate::turbo::test_arena() else {
+            return;
+        };
+        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
+        assert!(board.enable_turbo(arena));
+        let path = std::env::temp_dir().join(format!(
+            "od-hdr-lf-conflict-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        assert!(board.enable_com1_lf_trace());
+        assert!(!board.enable_hdr_slow_window(path.clone()));
+        board.com1_log.lf_trace = None;
+        assert!(board.enable_hdr_slow_window(path.clone()));
+        assert!(!board.enable_com1_lf_trace());
+        board.com1_log.slow_window = None;
+        assert!(board.enable_background_slow_window(path));
+        assert!(board.enable_com1_lf_trace());
+    }
+
+    #[test]
+    fn hdr_slow_window_bounds_report_and_late_fail_closed() {
+        let Some(arena) = crate::turbo::test_arena() else {
+            return;
+        };
+        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
+        assert!(board.enable_turbo(arena));
+        let dir = std::env::temp_dir().join(format!(
+            "od-hdr-window-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.txt");
+        assert!(board.enable_hdr_slow_window(path.clone()));
+        let window = board.com1_log.slow_window.as_mut().unwrap();
+        window.marker = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(56),
+            11,
+            52,
+        ));
+        board.poll_background_slow_window(20);
+        assert!(board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        let window = board.com1_log.slow_window.as_mut().unwrap();
+        window.marker = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(66),
+            11,
+            52,
+        ));
+        window.start = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(10),
+            20,
+        ));
+        board.poll_background_slow_window(30);
+        let report = std::fs::read_to_string(&path).unwrap();
+        assert!(report.starts_with("hdr-slow-window-v1\n"));
+        assert!(
+            report.contains("marker_offset=52 marker_retired=11 start_retired=20 end_retired=30")
+        );
+        assert!(report.contains("hdr mxcsr controls"));
+        assert!(!board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        std::fs::remove_file(&path).unwrap();
+        assert!(board.enable_hdr_slow_window(path.clone()));
+        board.com1_log.slow_window.as_mut().unwrap().marker = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(59),
+            1,
+            2,
+        ));
+        board.poll_background_slow_window(3);
+        assert!(!path.exists() && !board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        assert!(board.enable_hdr_slow_window(path.clone()));
+        board.com1_log.slow_window.as_mut().unwrap().marker = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(56),
+            1,
+            2,
+        ));
+        board.poll_background_slow_window(3);
+        board.com1_log.slow_window.as_mut().unwrap().marker = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(69),
+            1,
+            2,
+        ));
+        board.poll_background_slow_window(4);
+        assert!(!path.exists() && !board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn horizon_pc_tracker_requires_order_and_complete_lines() {
+        let now = std::time::Instant::now();
+        assert!(pc_wall_pre_in_window(
+            std::time::Duration::from_secs(55),
+            60
+        ));
+        assert!(pc_wall_pre_in_window(
+            std::time::Duration::from_secs(58),
+            60
+        ));
+        assert!(!pc_wall_pre_in_window(
+            std::time::Duration::from_millis(58_001),
+            60
+        ));
+        let mut window = BackgroundSlowWindow::new("unused".into());
+        window.section = PcSection::Horizon;
+        let prefix =
+            b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Det";
+        window.observe_lines(prefix, now, 10);
+        assert!(window.marker.is_none());
+        let mut complete = prefix.to_vec();
+        complete.extend_from_slice(b"ection\n");
+        window.observe_lines(&complete, now, 20);
+        assert_eq!(window.marker.unwrap().1, 20);
+        assert_eq!(window.marker.unwrap().2, (complete.len() - 1) as u64);
+        assert!(!window.finished);
+        complete.extend_from_slice(b"  Running Object Remover\n");
+        window.observe_lines(&complete, now, 21);
+        assert!(window.finished);
+        for bytes in [
+            &b"  Running Object Detection\n  Running Horizon Detection\n"[..],
+            &b"  Running Object Detection\n  Running Background Blur\n  Running Background Blur\n"
+                [..],
+        ] {
+            let mut invalid = BackgroundSlowWindow::new("unused".into());
+            invalid.section = PcSection::Horizon;
+            invalid.observe_lines(bytes, now, 1);
+            assert!(invalid.finished);
+        }
+    }
+
+    #[test]
+    fn object_remover_pc_tracker_requires_order_and_complete_lines() {
+        let now = std::time::Instant::now();
+        let prefix = b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Object Rem";
+        let mut tracker = BackgroundSlowWindow::new("unused".into());
+        tracker.section = PcSection::ObjectRemover;
+        tracker.observe_lines(prefix, now, 10);
+        assert!(tracker.marker.is_none());
+        let mut complete = prefix.to_vec();
+        complete.extend_from_slice(b"over\n");
+        tracker.observe_lines(&complete, now, 20);
+        assert_eq!(tracker.marker.unwrap().1, 20);
+        assert_eq!(tracker.marker.unwrap().2, (complete.len() - 1) as u64);
+        assert!(!tracker.finished);
+        complete.extend_from_slice(b"  Running HDR\n");
+        tracker.observe_lines(&complete, now, 21);
+        assert!(tracker.finished);
+        tracker.reset();
+        assert!(tracker.section == PcSection::ObjectRemover);
+        assert!(tracker.marker.is_none() && !tracker.finished && tracker.scanned == 0);
+        tracker.observe_lines(
+            &complete[..complete.len() - b"  Running HDR\n".len()],
+            now,
+            30,
+        );
+        assert_eq!(tracker.marker.unwrap().1, 30);
+        for bytes in [
+            &b"  Running Object Detection\n  Running Background Blur\n  Running Object Remover\n"[..],
+            &b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Horizon Detection\n"[..],
+            &b"  Running Object Detection\n  Running Other\n  Running Background Blur\n"[..],
+            &b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Object Remover\n  Running Object Remover\n"[..],
+        ] {
+            let mut invalid = BackgroundSlowWindow::new("unused".into());
+            invalid.section = PcSection::ObjectRemover;
+            invalid.observe_lines(bytes, now, 1);
+            assert!(invalid.finished);
+        }
+    }
+
+    #[test]
+    fn hdr_slow_tracker_requires_complete_order_and_resets() {
+        let now = std::time::Instant::now();
+        let mut window = BackgroundSlowWindow::new("unused".into());
+        window.section = PcSection::Hdr;
+        let prefix = b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Object Remover\n  Running HD";
+        window.observe_lines(prefix, now, 7);
+        assert!(window.marker.is_none() && !window.finished);
+        let mut bytes = prefix.to_vec();
+        bytes.extend_from_slice(b"R\n");
+        window.observe_lines(&bytes, now, 9);
+        assert_eq!(window.marker.unwrap().1, 9);
+        assert_eq!(window.marker.unwrap().2, (bytes.len() - 1) as u64);
+        bytes.extend_from_slice(b"  Running Unknown\n");
+        window.observe_lines(&bytes, now, 10);
+        assert!(window.finished);
+        window.reset();
+        assert!(window.section == PcSection::Hdr && !window.finished && window.marker.is_none());
+        let partial = b"  Running Object Detection\n  Multi-Core\r";
+        window.observe_lines(partial, now, 11);
+        assert!(!window.finished);
+        let mut complete = partial.to_vec();
+        complete.push(b'\n');
+        window.observe_lines(&complete, now, 12);
+        assert!(window.finished);
+        window.reset();
+        for bytes in [
+            &b"  Running Object Detection\n  Running Background Blur\n  Running HDR\n"[..],
+            &b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Object Remover\n  Running Object Remover\n"[..],
+            &b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Object Remover\n  Running HDR\n  Running HDR\n"[..],
+            &b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n  Running Object Remover\n  Running HDR\n  Multi-Core\r\n"[..],
+        ] {
+            let mut invalid = BackgroundSlowWindow::new("unused".into());
+            invalid.section = PcSection::Hdr;
+            invalid.observe_lines(bytes, now, 1);
+            assert!(invalid.finished);
+        }
+    }
+
+    #[test]
+    fn background_slow_window_rejects_marker_order() {
+        let mut window = BackgroundSlowWindow::new("unused".into());
+        let now = std::time::Instant::now();
+        window.observe_lines(
+            b"  Running Background Blur\n  Running Object Detection\n",
+            now,
+            1,
+        );
+        assert!(window.finished);
+        let mut window = BackgroundSlowWindow::new("unused".into());
+        window.observe_lines(
+            b"  Running Object Detection\n  Running Background Blur\n  Running Horizon Detection\n",
+            now,
+            2,
+        );
+        assert!(window.finished);
+        let mut window = BackgroundSlowWindow::new("unused".into());
+        window.observe_lines(
+            b"  Running Horizon Detection\n  Running Object Detection\n  Running Background Blur\n",
+            now,
+            3,
+        );
+        assert!(window.finished);
+        for name in ["Ray Tracer", "Structure from Motion", "Unknown Future"] {
+            let mut window = BackgroundSlowWindow::new("unused".into());
+            window.observe_lines(format!("  Running {name}\n").as_bytes(), now, 4);
+            assert!(window.finished, "{name}");
+        }
+    }
+
+    #[test]
+    fn background_slow_window_fails_closed_at_boundaries() {
+        let Some(arena) = crate::turbo::test_arena() else {
+            return;
+        };
+        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
+        assert!(board.enable_turbo(arena));
+        let path = std::env::temp_dir().join(format!(
+            "od-window-reject-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let make_window = |seconds| {
+            let mut window = BackgroundSlowWindow::new(path.clone());
+            window.object_seen = true;
+            window.marker = Some((
+                std::time::Instant::now() - std::time::Duration::from_secs(seconds),
+                1,
+                2,
+            ));
+            window
+        };
+        board.com1_log.slow_window = Some(make_window(59));
+        board.poll_background_slow_window(2);
+        assert!(!path.exists());
+        assert!(!board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        board.com1_log.slow_window = Some(make_window(56));
+        board.poll_background_slow_window(3);
+        assert!(board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        let window = board.com1_log.slow_window.as_mut().unwrap();
+        window.finished = true;
+        board.poll_background_slow_window(4);
+        assert!(!board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        assert!(!path.exists());
+        board.com1_log.slow_window = Some(make_window(56));
+        board.poll_background_slow_window(5);
+        board.com1_log.slow_window.as_mut().unwrap().marker = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(69),
+            1,
+            2,
+        ));
+        board.poll_background_slow_window(6);
+        assert!(!board.turbo[0].as_ref().unwrap().profile_is_enabled());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn background_slow_window_resets_scanner_on_board_reuse() {
+        let Some(arena) = crate::turbo::test_arena() else {
+            return;
+        };
+        let image = minor2_image(&[0xb0, b'\n', 0x66, 0xba, 0xf8, 0x03, 0xee, 0xee, 0xf4]);
+        let mut board = load_firmware_image(&image, &linux_config()).unwrap();
+        assert!(board.enable_turbo(arena));
+        let path = std::env::temp_dir().join(format!(
+            "od-window-reuse-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        assert!(board.enable_background_slow_window(path));
+        let initial = board.vcpus[0].state.clone();
+        for (budget, expected) in [(1000, 2), (3, 1)] {
+            crate::run_firmware_unified_guest(
+                &mut board,
+                budget,
+                None,
+                Vec::new(),
+                None,
+                false,
+                crate::UnifiedGuest::Windows,
+            )
+            .unwrap();
+            assert_eq!(
+                board.com1_log.slow_window.as_ref().unwrap().scanned,
+                expected
+            );
+            board.vcpus[0].state = initial.clone();
+        }
+    }
+
+    #[test]
+    fn background_pc_snapshot_is_atomic_and_preserves_engine_state() {
+        if std::env::var_os("OD_PC_SNAPSHOT_TEST_CHILD").is_none() {
+            for mode in ["wall", "retired", "remover"] {
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command.arg("--exact")
+                .arg("firmware_board::tests::background_pc_snapshot_is_atomic_and_preserves_engine_state")
+                .env("OD_PC_SNAPSHOT_TEST_CHILD", "1")
+                .env("OD_PC_SNAPSHOT_TEST_MODE", mode)
+                .env("OD_TURBO_PC_MAP_RUNNER_SHA256", "a".repeat(64))
+                .env("OD_TURBO_PC_MAP_SOURCE_SHA256", "b".repeat(64))
+                .env_remove("OD_TURBO_PC_DETAIL_RIP");
+                if mode != "remover" {
+                    command.env("OD_TURBO_PC_DETAIL_RIP", "0x4000");
+                }
+                assert!(command.status().unwrap().success());
+            }
+            return;
+        }
+        let mode = std::env::var("OD_PC_SNAPSHOT_TEST_MODE").unwrap();
+        let retired_mode = mode == "retired";
+        let remover_mode = mode == "remover";
+        let Some(arena) = crate::turbo::test_arena() else {
+            return;
+        };
+        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
+        assert!(board.enable_turbo(arena));
+        let dir = std::env::temp_dir().join(format!(
+            "od-pc-snapshot-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("snapshot");
+        board.turbo[0]
+            .as_mut()
+            .unwrap()
+            .enable_pc_map_for_test(dir.join("unused"));
+        if !remover_mode {
+            board.turbo[0].as_mut().unwrap().add_pc_detail_for_test();
+        }
+        let signal = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        if remover_mode {
+            assert!(board.enable_object_remover_pc_snapshot(
+                base.clone(),
+                "a".repeat(64),
+                "b".repeat(64),
+                signal.clone(),
+            ));
+        } else {
+            assert!(!board.enable_horizon_pc_snapshot(
+                base.clone(),
+                "a".repeat(64),
+                "b".repeat(64),
+                signal.clone(),
+            ));
+            assert!(!board.enable_object_remover_pc_snapshot(
+                base.clone(),
+                "a".repeat(64),
+                "b".repeat(64),
+                signal.clone(),
+            ));
+            assert!(board.enable_background_pc_snapshot(
+                base.clone(),
+                "a".repeat(64),
+                "b".repeat(64),
+                signal.clone(),
+                retired_mode,
+                315
+            ));
+        }
+        let state = board.state().clone();
+        let words = board.turbo[0].as_ref().unwrap().generated_words_for_test();
+        let snapshot = board.com1_log.pc_snapshot.as_mut().unwrap();
+        snapshot.tracker.object_seen = true;
+        snapshot.tracker.marker = Some((
+            std::time::Instant::now()
+                - std::time::Duration::from_secs(if remover_mode { 56 } else { 311 }),
+            11,
+            50,
+        ));
+        let pre_retired = if retired_mode {
+            11 + 20_750_000_000
+        } else {
+            20
+        };
+        if retired_mode {
+            board.poll_background_pc_snapshot(pre_retired - 1);
+            assert!(!base.with_extension("pre").exists());
+        }
+        board.poll_background_pc_snapshot(pre_retired);
+        assert_eq!(signal.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert!(base.with_extension("pre").exists());
+        signal.store(2, std::sync::atomic::Ordering::Release);
+        board.com1_log.pc_snapshot.as_mut().unwrap().tracker.marker = Some((
+            std::time::Instant::now()
+                - std::time::Duration::from_secs(if remover_mode { 61 } else { 326 }),
+            11,
+            50,
+        ));
+        let post_retired = pre_retired + 2;
+        board.poll_background_pc_snapshot(post_retired);
+        assert_eq!(board.state(), &state);
+        assert_eq!(
+            board.turbo[0].as_ref().unwrap().generated_words_for_test(),
+            words
+        );
+        assert!(board.turbo[0].as_ref().unwrap().has_profile_and_pc_map());
+        let map = std::fs::read(base.with_extension("map")).unwrap();
+        let ready = std::fs::read_to_string(base.with_extension("ready")).unwrap();
+        let hash = crate::acpi_blob::sha256(&map)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert!(ready.contains(&format!(
+            "marker_offset=50 marker_retired=11 snapshot_retired={post_retired}"
+        )));
+        if retired_mode {
+            assert!(ready.contains("trigger=retired target_delta=20750000000 max_overshoot=10000000 post_limit=21089273976"));
+            assert!(
+                std::fs::read_to_string(base.with_extension("pre"))
+                    .unwrap()
+                    .contains("pre_overshoot=0")
+            );
+        }
+        assert!(ready.contains(&format!("map_sha256={hash}")));
+        if remover_mode {
+            let pre = std::fs::read_to_string(base.with_extension("pre")).unwrap();
+            assert!(pre.contains("section=object_remover"));
+            assert!(ready.contains("section=object_remover"));
+            assert!(!base.with_extension("detail").exists());
+        } else {
+            let detail = std::fs::read(base.with_extension("detail")).unwrap();
+            let detail_hash = crate::acpi_blob::sha256(&detail)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            assert!(ready.contains(&format!("detail_target=0x4000 detail_sha256={detail_hash}")));
+            assert!(
+                String::from_utf8(detail)
+                    .unwrap()
+                    .contains("guest-bytes 90")
+            );
+        }
+        let map = String::from_utf8(map).unwrap();
+        assert!(map.contains("\nend wall_ns="));
+        assert!(map.lines().next().unwrap().contains(&format!(
+            "runner_sha256={} source_sha256={}",
+            "a".repeat(64),
+            "b".repeat(64)
+        )));
+        assert!(!board.enable_background_pc_snapshot(
+            base.clone(),
+            "a".repeat(64),
+            "b".repeat(64),
+            signal,
+            false,
+            315
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn background_pc_snapshot_rejects_overshoot_marker_and_collision() {
+        assert!(!pc_wall_pre_in_window(
+            std::time::Duration::from_nanos(444_999_999_999),
+            450
+        ));
+        assert!(pc_wall_pre_in_window(
+            std::time::Duration::from_secs(445),
+            450
+        ));
+        assert!(pc_wall_pre_in_window(
+            std::time::Duration::from_secs(448),
+            450
+        ));
+        assert!(!pc_wall_pre_in_window(
+            std::time::Duration::from_nanos(448_000_000_001),
+            450
+        ));
+        assert!(!pc_wall_pre_in_window(
+            std::time::Duration::from_nanos(174_999_999_999),
+            180
+        ));
+        assert!(pc_wall_pre_in_window(
+            std::time::Duration::from_secs(175),
+            180
+        ));
+        assert!(pc_wall_pre_in_window(
+            std::time::Duration::from_secs(178),
+            180
+        ));
+        assert!(!pc_wall_pre_in_window(
+            std::time::Duration::from_nanos(178_000_000_001),
+            180
+        ));
+        if std::env::var_os("OD_PC_REJECT_TEST_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("firmware_board::tests::background_pc_snapshot_rejects_overshoot_marker_and_collision")
+                .env("OD_PC_REJECT_TEST_CHILD", "1")
+                .env("OD_TURBO_PC_MAP_RUNNER_SHA256", "a".repeat(64))
+                .env("OD_TURBO_PC_MAP_SOURCE_SHA256", "b".repeat(64))
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let Some(arena) = crate::turbo::test_arena() else {
+            return;
+        };
+        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
+        assert!(board.enable_turbo(arena));
+        let dir = std::env::temp_dir().join(format!(
+            "od-pc-reject-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("snapshot");
+        board.turbo[0]
+            .as_mut()
+            .unwrap()
+            .enable_pc_map_for_test(dir.join("unused"));
+        for (seconds, invalid) in [(329, false), (326, true)] {
+            let mut snapshot = BackgroundPcSnapshot::new(
+                base.clone(),
+                "a".repeat(64),
+                "b".repeat(64),
+                std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            );
+            snapshot.tracker.marker = Some((
+                std::time::Instant::now() - std::time::Duration::from_secs(seconds),
+                1,
+                2,
+            ));
+            snapshot.tracker.finished = invalid;
+            board.com1_log.pc_snapshot = Some(snapshot);
+            board.poll_background_pc_snapshot(3);
+            assert!(!base.with_extension("ready").exists());
+            assert!(!base.with_extension("map").exists());
+        }
+        for (wall_offset, millis, expected) in [
+            (180, 174_000, false),
+            (180, 175_000, true),
+            (180, 177_000, true),
+            (180, 179_000, false),
+            (450, 444_000, false),
+            (450, 445_000, true),
+            (450, 447_000, true),
+            (450, 449_000, false),
+            (60, 55_000, true),
+            (60, 57_000, true),
+            (60, 59_000, false),
+        ] {
+            let mut snapshot = BackgroundPcSnapshot::new(
+                base.clone(),
+                "a".repeat(64),
+                "b".repeat(64),
+                std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            );
+            snapshot.wall_offset = wall_offset;
+            snapshot.tracker.section = if wall_offset == 60 {
+                PcSection::Horizon
+            } else {
+                PcSection::Background
+            };
+            snapshot.tracker.marker = Some((
+                std::time::Instant::now() - std::time::Duration::from_millis(millis),
+                1,
+                2,
+            ));
+            board.com1_log.pc_snapshot = Some(snapshot);
+            board.poll_background_pc_snapshot(2);
+            assert_eq!(base.with_extension("pre").exists(), expected, "{millis}");
+            if expected {
+                assert!(
+                    std::fs::read_to_string(base.with_extension("pre"))
+                        .unwrap()
+                        .contains(&format!(
+                            "trigger=wall sample_offset={wall_offset} pre_offset={}",
+                            wall_offset - 5
+                        ))
+                );
+                if wall_offset == 60 {
+                    assert!(
+                        std::fs::read_to_string(base.with_extension("pre"))
+                            .unwrap()
+                            .contains(" section=horizon")
+                    );
+                }
+                std::fs::remove_file(base.with_extension("pre")).unwrap();
+            }
+        }
+        let mut missed = BackgroundPcSnapshot::new(
+            base.clone(),
+            "a".repeat(64),
+            "b".repeat(64),
+            std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        );
+        missed.retired_trigger = true;
+        missed.tracker.marker = Some((std::time::Instant::now(), 1, 2));
+        board.com1_log.pc_snapshot = Some(missed);
+        board.poll_background_pc_snapshot(1 + PC_RETIRED_TARGET + PC_RETIRED_OVERSHOOT + 1);
+        assert!(!base.with_extension("pre").exists());
+        let signal = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let mut post_late =
+            BackgroundPcSnapshot::new(base.clone(), "a".repeat(64), "b".repeat(64), signal.clone());
+        post_late.retired_trigger = true;
+        post_late.tracker.marker = Some((std::time::Instant::now(), 1, 2));
+        board.com1_log.pc_snapshot = Some(post_late);
+        board.poll_background_pc_snapshot(1 + PC_RETIRED_TARGET);
+        assert!(base.with_extension("pre").exists());
+        signal.store(2, std::sync::atomic::Ordering::Release);
+        board.poll_background_pc_snapshot(1 + PC_RETIRED_POST_LIMIT + 1);
+        assert!(!base.with_extension("ready").exists());
+        std::fs::remove_file(base.with_extension("pre")).unwrap();
+        let early_signal = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(2));
+        let mut early =
+            BackgroundPcSnapshot::new(base.clone(), "a".repeat(64), "b".repeat(64), early_signal);
+        early.tracker.marker = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(311),
+            1,
+            2,
+        ));
+        board.com1_log.pc_snapshot = Some(early);
+        board.poll_background_pc_snapshot(2);
+        assert!(!base.with_extension("pre").exists());
+        assert!(!base.with_extension("ready").exists());
+        let signal = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let mut snapshot =
+            BackgroundPcSnapshot::new(base.clone(), "a".repeat(64), "b".repeat(64), signal.clone());
+        snapshot.tracker.marker = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(311),
+            1,
+            2,
+        ));
+        board.com1_log.pc_snapshot = Some(snapshot);
+        board.poll_background_pc_snapshot(2);
+        signal.store(2, std::sync::atomic::Ordering::Release);
+        board.com1_log.pc_snapshot.as_mut().unwrap().tracker.marker = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(326),
+            1,
+            2,
+        ));
+        std::fs::write(base.with_extension("map"), b"existing").unwrap();
+        board.poll_background_pc_snapshot(3);
+        assert_eq!(
+            std::fs::read(base.with_extension("map")).unwrap(),
+            b"existing"
+        );
+        assert!(!base.with_extension("ready").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn background_pc_snapshot_disabled_and_armed_runs_match() {
+        let Some(arena_a) = crate::turbo::test_arena() else {
+            return;
+        };
+        let Some(arena_b) = crate::turbo::test_arena() else {
+            return;
+        };
+        let image = minor2_image(&[0xb0, b'\n', 0x66, 0xba, 0xf8, 0x03, 0xee, 0x90, 0xf4]);
+        let mut plain = load_firmware_image(&image, &linux_config()).unwrap();
+        let mut armed = load_firmware_image(&image, &linux_config()).unwrap();
+        assert!(plain.enable_turbo(arena_a));
+        assert!(armed.enable_turbo(arena_b));
+        let dir = std::env::temp_dir().join(format!(
+            "od-pc-compare-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        plain.turbo[0]
+            .as_mut()
+            .unwrap()
+            .enable_pc_map_for_test(dir.join("plain"));
+        armed.turbo[0]
+            .as_mut()
+            .unwrap()
+            .enable_pc_map_for_test(dir.join("armed"));
+        assert!(armed.enable_horizon_pc_snapshot(
+            dir.join("horizon"),
+            "a".repeat(64),
+            "b".repeat(64),
+            std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        ));
+        armed.com1_log.pc_snapshot = None;
+        assert!(armed.enable_background_pc_snapshot(
+            dir.join("snapshot"),
+            "a".repeat(64),
+            "b".repeat(64),
+            std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            false,
+            315
+        ));
+        let run = |board: &mut LoadedFirmwareBoard| {
+            crate::run_firmware_unified_guest(
+                board,
+                1000,
+                None,
+                Vec::new(),
+                None,
+                false,
+                crate::UnifiedGuest::Windows,
+            )
+            .unwrap()
+        };
+        let left = run(&mut plain);
+        let right = run(&mut armed);
+        assert_eq!(left.run, right.run);
+        assert_eq!(plain.state(), armed.state());
+        assert_eq!(
+            plain.turbo[0].as_ref().unwrap().generated_words_for_test(),
+            armed.turbo[0].as_ref().unwrap().generated_words_for_test()
+        );
+        assert!(!dir.join("snapshot.ready").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn background_pc_snapshot_rejects_header_provenance_mismatch() {
+        if std::env::var_os("OD_PC_MISMATCH_TEST_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("firmware_board::tests::background_pc_snapshot_rejects_header_provenance_mismatch")
+                .env("OD_PC_MISMATCH_TEST_CHILD", "1")
+                .env("OD_TURBO_PC_MAP_RUNNER_SHA256", "c".repeat(64))
+                .env("OD_TURBO_PC_MAP_SOURCE_SHA256", "b".repeat(64))
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let Some(arena) = crate::turbo::test_arena() else {
+            return;
+        };
+        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_config()).unwrap();
+        assert!(board.enable_turbo(arena));
+        let dir = std::env::temp_dir().join(format!(
+            "od-pc-mismatch-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("snapshot");
+        board.turbo[0]
+            .as_mut()
+            .unwrap()
+            .enable_pc_map_for_test(dir.join("unused"));
+        let signal = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        assert!(board.enable_background_pc_snapshot(
+            base.clone(),
+            "a".repeat(64),
+            "b".repeat(64),
+            signal.clone(),
+            false,
+            315
+        ));
+        board.com1_log.pc_snapshot.as_mut().unwrap().tracker.marker = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(311),
+            1,
+            2,
+        ));
+        board.poll_background_pc_snapshot(2);
+        signal.store(2, std::sync::atomic::Ordering::Release);
+        board.com1_log.pc_snapshot.as_mut().unwrap().tracker.marker = Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(326),
+            1,
+            2,
+        ));
+        board.poll_background_pc_snapshot(3);
+        assert!(!base.with_extension("map").exists());
+        assert!(!base.with_extension("ready").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn quantum_hook_sees_each_boundary_and_leaves_the_run_unchanged() {
         let plain = load(&com1_xyz_image()).run_boot(1000).unwrap();
         assert_eq!(plain.com1, b"XYZ");
@@ -13302,6 +15050,23 @@ mod tests {
             od_isa::msr::IA32_PAT_RESET
         );
         assert_ne!(linux.state().gpr[Register::R8 as usize], 0x0007_0406);
+    }
+
+    /// ADR-0013 addendum (2026-12-17): the Windows unified run reads IA32_FEATURE_CONTROL (`0x3A`)
+    /// as locked with VMX/SMX disabled (`0x1`), as `winload.efi` of Windows Setup does.
+    #[test]
+    fn s7_32_the_windows_unified_run_reads_ia32_feature_control_locked() {
+        #[rustfmt::skip]
+        let code = [
+            0xB9, 0x3A, 0x00, 0x00, 0x00, // mov ecx, 0x3a (IA32_FEATURE_CONTROL)
+            0x0F, 0x32,                   // rdmsr
+            0x49, 0x89, 0xC0,             // mov r8, rax
+            0xF4,                         // hlt (IF = 0: the run ends)
+        ];
+        let (board, run) = windows_msr_run(&code);
+        assert_eq!(run.run.exit, PagedProbeExit::Halted, "{run:?}");
+        assert!(run.unsupported_msr.is_none());
+        assert_eq!(board.state().gpr[Register::R8 as usize], 1);
     }
 
     /// S7-32 slice I: the Windows unified run binds the MTRR and MCA files (IA32_MTRRCAP reads

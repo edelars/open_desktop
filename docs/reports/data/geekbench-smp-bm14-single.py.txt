@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Check single-vCPU BM14 File controls. Supply mode and four launch times."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import statistics
+import sys
+
+BASE = Path(__file__).resolve().parent
+RUNS = Path('work/debian-bench/runs')
+WRAPPER = Path('work/debian-bench/smp_order_control_runner.py')
+STEPS = ('File Compression', 'Navigation', 'HTML5 Browser', 'PDF Renderer', 'Photo Library', 'Clang')
+ORDER = ('I4', 'BM14', 'BM14', 'I4')
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def read_run(timestamp, variant, endpoint, release_hashes, wrapper_hash):
+    if not re.fullmatch(r'\d{6}', timestamp) or int(timestamp[:2]) > 23 or int(timestamp[2:4]) > 59 or int(timestamp[4:]) > 59:
+        raise ValueError(f'invalid HHMMSS: {timestamp}')
+    path = RUNS / f'20261214-{timestamp}-firmware-geekbench-1vcpu'
+    proof_raw = (path / 'smp-order-proof.json').read_bytes()
+    proof = json.loads(proof_raw)
+    log = (path / 'smp-order-events.jsonl').read_bytes()
+    assert log.endswith(b'\n'), f'{path}: incomplete events'
+    events = [json.loads(line) for line in log.splitlines()]
+    raw = (path / 'com1-live.txt').read_bytes()
+    summary_raw = (path / 'summary.json').read_bytes()
+    summary = json.loads(summary_raw)
+    names = STEPS[:2 if endpoint == 'navigation' else 6]
+    assert [e['event'] for e in events] == ['launch', 'heading'] + ['marker'] * len(names) + ['stop']
+    launch, stop = events[0], events[-1]
+    markers = events[1:-1]
+    assert proof['run_id'] == path.name and proof['uid'] == 501 and proof['nice'] == -5
+    assert isinstance(proof['pid'], int) and proof['pid'] > 0
+    assert proof['control'] == mode and proof['endpoint'] == endpoint
+    assert proof['quantum'] is None and proof['quantum_source'] is None and proof['watch_all_hit'] is False
+    for key in ('runner_sha256', 'run_id', 'pid', 'uid', 'nice', 'control', 'endpoint', 'quantum', 'quantum_source', 'watch_all_hit'):
+        assert proof[key] == launch[key]
+    assert proof['runner_sha256'] == release_hashes[variant] == stop['runner_sha256_after']
+    assert proof['events_sha256'] == sha(log) and proof['com1_sha256'] == sha(raw)
+    assert [e['name'] for e in markers] == ['Single-Core', *names]
+    previous = 0
+    for event in markers:
+        n = event['complete_bytes']
+        assert isinstance(n, int) and previous < n <= len(raw)
+        prefix = raw[:n]
+        assert prefix.endswith(b'\n') and event['complete_sha256'] == sha(prefix)
+        expected = event['name'] if event['event'] == 'heading' else 'Running ' + event['name']
+        assert prefix.splitlines()[-1].strip().decode('ascii') == expected
+        previous = n
+    assert raw.endswith(b'\n')
+    headings = [line.strip() for line in raw.splitlines() if line.strip() in (b'Single-Core', b'Multi-Core')]
+    running = [m.group(1).decode('ascii', 'replace') for line in raw.splitlines() if (m := re.match(rb'^\s*Running ([^\r\n]+)$', line))]
+    assert headings == [b'Single-Core'] and running == list(names)
+    assert not re.search(rb'segfault|kernel panic|\boops:|^\s*ODBENCH-END\b', raw, re.IGNORECASE | re.MULTILINE)
+    times = [e['observed_mono_ns'] for e in markers]
+    assert launch['launch_mono_ns'] <= times[0] <= times[1] and all(a < b for a, b in zip(times[1:], times[2:]))
+    assert times[-1] <= stop['stop_mono_ns']
+    assert all(0 <= b-a < 300_000_000_000 for a, b in zip([launch['launch_mono_ns']] + times, times))
+    assert stop['valid'] is True and stop['reason'] == 'endpoint' and stop['runner_exit'] == -15
+    assert stop['com1_sha256'] == sha(raw) and stop['com1_bytes'] == len(raw)
+    assert summary['path'] == 'firmware' and summary['mode'] == 'geekbench' and summary['vcpus'] == 1
+    assert summary['exit'] == 143 and summary['completed'] is False
+    assert summary['runner']['sha256'] == wrapper_hash
+    assert Path(summary['runner']['path']).resolve() == WRAPPER.resolve()
+    assert summary.get('page_fault_signature') is None
+    assert summary['budget'] == 1200000000000
+    assert all(re.fullmatch(r'[0-9a-f]{64}', summary[key]) for key in ('kernel_sha256', 'initrd_sha256'))
+    intervals = {names[i]: times[i+2]-times[i+1] for i in range(len(names)-1)}
+    return {'id': timestamp, 'variant': variant, 'release_sha256': release_hashes[variant],
+            'pid': proof['pid'], 'uid': proof['uid'], 'nice': proof['nice'],
+            'summary_sha256': sha(summary_raw), 'proof_sha256': sha(proof_raw),
+            'interval_ns': intervals, 'total_ns': times[-1]-times[1],
+            'inputs': {key: summary[key] for key in ('kernel_sha256', 'initrd_sha256', 'budget', 'runner')},
+            'events_sha256': sha(log), 'com1_sha256': sha(raw)}
+
+def compare(rows, key):
+    a = [key(row) for row in rows if row['variant'] == 'I4']
+    b = [key(row) for row in rows if row['variant'] == 'BM14']
+    ma, mb = statistics.median(a), statistics.median(b)
+    assert ma > 0 and mb > 0
+    return {'i4_ns': a, 'bm14_ns': b, 'i4_median_ns': ma, 'bm14_median_ns': mb,
+            'change_percent': (mb / ma - 1) * 100,
+            'i4_range_ns': [min(a), max(a)], 'bm14_range_ns': [min(b), max(b)],
+            'nonoverlap': max(b) < min(a),
+            'difference_exceeds_each_span': ma-mb > max(max(a)-min(a), max(b)-min(b))}
+
+def gate(group):
+    c = compare(group, lambda r: r['total_ns'])
+    c['direct_pairs_improve'] = group[1]['total_ns'] < group[0]['total_ns'] and group[2]['total_ns'] < group[3]['total_ns']
+    c['pass'] = c['change_percent'] <= -5 and c['nonoverlap'] and c['difference_exceeds_each_span'] and c['direct_pairs_improve']
+    return c
+
+
+mode,*ids=sys.argv[1:]
+assert mode in ['default','tso'] and len(ids)==4 and len(set(ids))==4 and sorted(ids)==ids
+hashes={v:sha((BASE/('runner-'+v)).read_bytes()) for v in ORDER}
+assert len(set(hashes.values()))==2
+rows=[read_run(i,v,'navigation',hashes,sha(WRAPPER.read_bytes())) for i,v in zip(ids,ORDER)]
+assert all(r['inputs']==rows[0]['inputs'] for r in rows)
+stats=compare(rows,lambda row:row['total_ns'])
+ok=stats['change_percent']<=5
+(BASE/('bm14-'+mode+'.json')).write_text(json.dumps(dict(mode=mode,runs=rows,comparison=stats,passed=ok),indent=2)+chr(10))
+print(mode,stats)
+sys.exit(0 if ok else 2)

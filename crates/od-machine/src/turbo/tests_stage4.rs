@@ -462,6 +462,107 @@ fn push_of_memory_matches_the_general_step() {
     }
 }
 
+/// Navigation 132111: a self-contained RDI chain and a conditional rel32 -264.
+#[test]
+fn navigation_waiter_chain_matches_general_at_cutpoints_and_high_alias() {
+    let mut program = vec![0x90; 224];
+    program[0] = 0xf4; // target of the taken rel32 branch
+    program.extend_from_slice(&[
+        0x48, 0x8b, 0x87, 0xa8, 0, 0, 0, // mov rax,[rdi+0xa8]
+        0x4c, 0x8b, 0x70, 0x40, // mov r14,[rax+0x40]
+        0x48, 0x8b, 0x87, 0xa8, 0, 0, 0, // repeat the pointer loads
+        0x4c, 0x8b, 0x70, 0x40, 0x4d, 0x85, 0xf6, // test r14,r14
+        0x74, 0x0d, // jz to the fall-through hlt
+        0x41, 0x0f, 0xb6, 0x46, 0x10, // movzx eax,byte [r14+0x10]
+        0xa8, 0x01, // test al,1
+        0x0f, 0x85, 0xf8, 0xfe, 0xff, 0xff, // jne -264 -> offset 0
+        0xf4,
+    ]);
+    assert_eq!(program.len(), 265);
+    for high in [false, true] {
+        for flag in [Some(0u64), Some(1), None] {
+            let prepare = |machine: &mut Machine| {
+                machine.state.rip = CODE + 224;
+                let alias = if high { HIGH } else { 0 };
+                let slot = DATA;
+                let object = DATA + 0x800;
+                let task = DATA + 0x1000;
+                put_qword(&machine.bus, slot + 0xa8, alias + object);
+                put_qword(
+                    &machine.bus,
+                    object + 0x40,
+                    if flag.is_some() { alias + task } else { 0 },
+                );
+                put_qword(
+                    &machine.bus,
+                    task + 0x10,
+                    0xaabb_ccdd_eeff_1100 | flag.unwrap_or(0),
+                );
+                machine.state.gpr[RDI as usize] = alias + slot;
+                machine.state.gpr[R14 as usize] = 0xdead_beef;
+            };
+            let (_, tso) = every_budget("navigation waiter chain", &program, &prepare);
+            assert_eq!(tso.report.exit, "Run(Halted)");
+            assert_eq!(
+                tso.state.gpr[RAX as usize],
+                flag.unwrap_or((if high { HIGH } else { 0 }) + DATA + 0x800)
+            );
+            assert_eq!(
+                tso.state.gpr[R14 as usize],
+                if flag.is_some() {
+                    (if high { HIGH } else { 0 }) + DATA + 0x1000
+                } else {
+                    0
+                }
+            );
+            assert_eq!(tso.stats.general_steps, 1, "{:?}", tso.stats);
+        }
+    }
+}
+
+#[test]
+fn navigation_waiter_chain_fault_preserves_committed_pointer_registers() {
+    let program = [
+        0x48, 0x8b, 0x87, 0xa8, 0, 0, 0, 0x4c, 0x8b, 0x70, 0x40, 0x4d, 0x85, 0xf6, 0x41, 0x0f,
+        0xb6, 0x46, 0x10, 0xf4,
+    ];
+    for fault in 0..3 {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &program);
+            machine.idt();
+            machine.state.gpr[RDI as usize] = if fault == 0 { UNMAPPED } else { DATA };
+            machine.state.gpr[RAX as usize] = 0x1234_5678_9abc_def0;
+            machine.state.gpr[R14 as usize] = 0x9876_5432_10ab_cdef;
+            put_qword(
+                &machine.bus,
+                DATA + 0xa8,
+                if fault == 1 { UNMAPPED } else { DATA + 0x800 },
+            );
+            put_qword(&machine.bus, DATA + 0x840, UNMAPPED);
+        };
+        let (_, tso) = Case::new("navigation waiter fault", 1, &prepare)
+            .program(&program)
+            .calls(1)
+            .check_both_orders();
+        let (_, rip, cr2) = delivered_page_fault(&tso);
+        let (expected_rip, expected_cr2, rax, r14) = match fault {
+            0 => (
+                CODE,
+                UNMAPPED + 0xa8,
+                0x1234_5678_9abc_def0,
+                0x9876_5432_10ab_cdef,
+            ),
+            1 => (CODE + 7, UNMAPPED + 0x40, UNMAPPED, 0x9876_5432_10ab_cdef),
+            _ => (CODE + 14, UNMAPPED + 0x10, DATA + 0x800, UNMAPPED),
+        };
+        assert_eq!((rip, cr2), (expected_rip, Some(expected_cr2)));
+        assert_eq!(
+            (tso.state.gpr[RAX as usize], tso.state.gpr[R14 as usize]),
+            (rax, r14)
+        );
+    }
+}
+
 /// ISSUE-861: the exact straight-line forms of the TBB `local_wait_for_all` loop in
 /// which the Debian Geekbench 4-vCPU run died on `movzbl 0x10(%r14),%eax`: the two pointer
 /// loads feeding R14, `test r14,r14`, `movzx eax,[r14+0x10]` (REX.B base), `test al,1`,
@@ -516,6 +617,13 @@ fn tbb_wait_loop_forms_match_the_general_step() {
             let (relaxed, tso) = case.check_both_orders();
             for outcome in [&relaxed, &tso] {
                 assert_eq!(outcome.report.exit, "Run(Halted)", "{flag:#x} user {user}");
+                if !user {
+                    assert_eq!(
+                        outcome.stats.general_steps, 1,
+                        "{flag:#x}: {:?}",
+                        outcome.stats
+                    );
+                }
             }
         }
     }
@@ -607,6 +715,7 @@ fn high_canonical_address_forms_match_the_general_step() {
     for outcome in [&relaxed, &tso] {
         assert_eq!(outcome.report.exit, "Run(Halted)", "{:?}", outcome.stats);
         assert_eq!(outcome.state.gpr[RAX as usize] & 0xFF, 0x80);
+        assert_eq!(outcome.stats.general_steps, 1, "{:?}", outcome.stats);
     }
 }
 
@@ -649,11 +758,9 @@ fn tbb_wait_loop_next_forms_match_the_general_step() {
         let dword = if p.dword_eq { 0x1F80 } else { 0xBEEF };
         let word = if p.word_eq { 0x037F } else { 0x1234 };
         put_qword(&machine.bus, ctx2, dword | (word << 32));
-        put_qword(
-            &machine.bus,
-            ctx2 + 8,
-            (p.byte_f << 56) | 0x1122_3344_5566_7788,
-        );
+        let byte_fixture = (p.byte_f << 56) | 0x0022_3344_5566_7788;
+        put_qword(&machine.bus, ctx2 + 8, byte_fixture);
+        assert_eq!(get_qword(&machine.bus, ctx2 + 8), byte_fixture);
         put_qword(&machine.bus, ctx2 + 0x10, task);
         machine.state.gpr[RBX as usize] = slot;
         machine.state.gpr[RSP as usize] = stack;
@@ -811,6 +918,16 @@ fn tbb_wait_loop_next_forms_match_the_general_step() {
         let (relaxed, tso) = every_budget(&format!("next-forms {name}"), program, &prep_cpl0);
         for outcome in [&relaxed, &tso] {
             assert_eq!(outcome.report.exit, "Run(Halted)", "{name}");
+            assert_eq!(
+                outcome.stats.general_steps, 1,
+                "{name}: {:?}",
+                outcome.stats
+            );
+            if name == "B byte ff" {
+                assert_eq!(outcome.state.gpr[RDI as usize], DATA + 0x1000, "{name}");
+            } else if name == "B byte 01" {
+                assert_eq!(outcome.state.gpr[RDI as usize], DATA + 0x2800, "{name}");
+            }
         }
         // CPL3 at every small budget.
         for budget in 1..=40u64 {

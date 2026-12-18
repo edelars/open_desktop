@@ -1,0 +1,9 @@
+All run directories: work/debian-bench/runs/<ID>-firmware-geekbench-1vcpu/.
+Timed: section-observation.txt, summary.json, com1-live.txt; no profile/sample/map/detail; nice=-5, retired=899999998944, exit=5, last COM1 Object Detection.
+order label ID object_to_budget_seconds maxrss_bytes
+1 candidate 20261211-212024 104.658772500 4730224640
+2 baseline 20261211-213952 119.337131959 4706484224
+3 baseline 20261211-220003 118.319843125 4745478144
+4 candidate 20261211-222004 103.845349667 4746149888
+5 candidate 20261211-223927 102.709099583 4706664448
+6 baseline 20261211-225831 117.820019750 4703895552

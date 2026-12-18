@@ -1,0 +1,10 @@
+import hashlib, os, sys
+binary, name, expected = sys.argv[1:]
+if os.getuid()!=501 or os.geteuid()!=501 or os.getpriority(os.PRIO_PROCESS,0)!=-5:
+ raise SystemExit('invalid benchmark uid or nice')
+sha=hashlib.sha256(open(binary,'rb').read()).hexdigest()
+if sha!=expected: raise SystemExit('binary SHA mismatch')
+for key in list(os.environ):
+ if key.startswith(('OD_TURBO_', 'OD_BACKGROUND_PC_', 'OD_BACKGROUND_SLOW_', 'OD_COM1_')) or key=='OD_FPSR_MICRO_DIAG': os.environ.pop(key,None)
+print(f'pid={os.getpid()} uid={os.getuid()} nice={os.getpriority(os.PRIO_PROCESS,0)} binary={binary} sha256={sha} iterations={os.environ.get("OD_CVTSI_MICRO_ITERS")} test={name}', flush=True)
+os.execv(binary,[binary,'--exact','turbo::tests::'+name,'--ignored','--nocapture','--test-threads=1'])

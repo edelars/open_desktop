@@ -1,0 +1,79 @@
+{
+  "rmw-negative": {
+    "log_sha256": "55e329838d5328e0d178f54952021fc69136a67bcf9b1079aab5c0f35d865944",
+    "jit_sha256": "3a0595922fd96236141101dd5c5f37f766c91c778a59c2e1276040b4d57d091e",
+    "test_sha256": "1fc139fadb6d5f29728f790860a595ba2e145634a704ca04fd28333dba0d2ed0",
+    "tests": {
+      "xmm_dirty_home_is_spilled_before_atomic_tlb_retry": "FAILED",
+      "sse_dirty_home_survives_a_cold_locked_rmw": "ok",
+      "sse_dirty_home_cold_rmw_tso_runtime": "ok"
+    },
+    "difference": []
+  },
+  "rmw-clobber-bad": {
+    "log_sha256": "366a0555dfe2eaf8cc03ca5e9aeb0d991d6842d7ffe896444786e825c68be42f",
+    "jit_sha256": "d8b966902106d652ddc2632e2491fde867494623aba9228859aa8991d704a08a",
+    "test_sha256": "1fc139fadb6d5f29728f790860a595ba2e145634a704ca04fd28333dba0d2ed0",
+    "tests": {
+      "xmm_dirty_home_is_spilled_before_atomic_tlb_retry": "FAILED",
+      "sse_dirty_home_survives_a_cold_locked_rmw": "FAILED",
+      "sse_dirty_home_cold_rmw_tso_runtime": "ok"
+    },
+    "difference": []
+  },
+  "rmw-clobber-good": {
+    "log_sha256": "562448bff5d5e764fe6f9ec57c713341f63366a3d64219d1b5f856c7dbe8976a",
+    "jit_sha256": "c1ee8a92adadc7408864438b2d05069638c3b00e6a03a212b7fcb73021421a77",
+    "test_sha256": "1fc139fadb6d5f29728f790860a595ba2e145634a704ca04fd28333dba0d2ed0",
+    "tests": {
+      "xmm_dirty_home_is_spilled_before_atomic_tlb_retry": "ok",
+      "sse_dirty_home_survives_a_cold_locked_rmw": "ok",
+      "sse_dirty_home_cold_rmw_tso_runtime": "ok"
+    },
+    "difference": []
+  },
+  "rmw-check2": {
+    "log_sha256": "6cf119c9ae29819d8c9c7cfb2a095e0196cd0100be98ab801688bc02c120ab51",
+    "jit_sha256": "d8b966902106d652ddc2632e2491fde867494623aba9228859aa8991d704a08a",
+    "test_sha256": "4a0fcddf3594a61be8214b2c52e640a66edf5032aa6a51bf50ffd3b44c83616f",
+    "tests": {
+      "sse_dirty_home_cold_rmw_tso_runtime": "FAILED"
+    },
+    "difference": [
+      "  left: Some(\"report:\\n  reference ReportView { exit: \\\"Run(Halted)\\\", instructions_executed: 6, rflags_defined: cd7, page_fault: \\\"None\\\", memory_error: \\\"None\\\", translation_context_changes: \\\"[]\\\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x10012)\\n  turbo     ReportView { exit: \\\"Run(Fault(ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }))\\\", instructions_executed: 4, rflags_defined: cd7, page_fault: \\\"Some(PageFaultRecord { fault: ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }, saved_rip: 65550, access: Read, context: AccessContext { mode: Long64, privilege: Ring0, origin: Explicit } })\\\", memory_error: \\\"None\\\", translation_context_changes: \\\"[]\\\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x1000e)\")"
+    ]
+  },
+  "rmw-check2-good": {
+    "log_sha256": "6d2eb0b45d34783d0dd2a74fd39f9438308f20fd97358ddefd93a8e04df53c2a",
+    "jit_sha256": "c1ee8a92adadc7408864438b2d05069638c3b00e6a03a212b7fcb73021421a77",
+    "test_sha256": "4a0fcddf3594a61be8214b2c52e640a66edf5032aa6a51bf50ffd3b44c83616f",
+    "tests": {
+      "sse_dirty_home_cold_rmw_tso_runtime": "ok"
+    },
+    "difference": []
+  },
+  "rmw-scoped-negative": {
+    "log_sha256": "ccc3779eed2e30a1199de7622e70c408d518814455b699d6c7da5ccb3e1a83c9",
+    "jit_sha256": "c39a4ed1f336a1212d69f4ac629083ea3d40e83c19c9d8f1848e94d4e6f15fb6",
+    "test_sha256": "240bdf9146ed13b82ab944a3b136be776b983fccf61eab60b47c1fc278532209",
+    "mod_sha256": "df519ac2c2d23451863a63baaeddab66263bc4b0b2f5fbb096cd9ec8f86300f0",
+    "tests": {
+      "sse_dirty_home_cold_rmw_tso_runtime": "FAILED"
+    },
+    "difference": [
+      "  left: Some(\"report:\\n  reference ReportView { exit: \\\"Run(Halted)\\\", instructions_executed: 6, rflags_defined: cd7, page_fault: \\\"None\\\", memory_error: \\\"None\\\", translation_context_changes: \\\"[]\\\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x10012)\\n  turbo     ReportView { exit: \\\"Run(Fault(ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }))\\\", instructions_executed: 4, rflags_defined: cd7, page_fault: \\\"Some(PageFaultRecord { fault: ArchitecturalFault { vector: 14, error_code: Some(0), linear_address: Some(0) }, saved_rip: 65550, access: Read, context: AccessContext { mode: Long64, privilege: Ring0, origin: Explicit } })\\\", memory_error: \\\"None\\\", translation_context_changes: \\\"[]\\\", cr3: 1000, efer: d00, delivered: (0, 0, 0), cpl3_retired: 0, pit_written: false, port_accessed: false, mmio_written: false, last_instruction_rip: None } (rip 0x1000e)\")"
+    ],
+    "result": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3678 filtered out; finished in 0.02s"
+  },
+  "rmw-scoped-suite": {
+    "log_sha256": "c8add0c29f6de0db41350ec93e7f55abe284a13099e08623784de56d3e3c208d",
+    "jit_sha256": "b72260bdc5d8ef0671c10104d78e9e3eacc41d774c9e4ab4605470c60838af47",
+    "test_sha256": "240bdf9146ed13b82ab944a3b136be776b983fccf61eab60b47c1fc278532209",
+    "mod_sha256": "df519ac2c2d23451863a63baaeddab66263bc4b0b2f5fbb096cd9ec8f86300f0",
+    "tests": {
+      "sse_dirty_home_cold_rmw_tso_runtime": "ok"
+    },
+    "difference": [],
+    "result": "test result: ok. 483 passed; 0 failed; 15 ignored; 0 measured; 3181 filtered out; finished in 132.51s"
+  }
+}

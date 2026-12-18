@@ -1,0 +1,147 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -21150,3 +21150,144 @@
+         .unwrap();
+     assert!(report.contains("0x00009fc0 1"), "{report}");
+ }
++
++/// Synthetic scalar HDR-inspired recurrence; no copied guest workload.
++#[test]
++#[ignore = "synthetic performance screening; run under nice -5"]
++fn hdr_scalar_daz_ftz_microbench() {
++    let mode =
++        std::env::var("OD_HDR_SCALAR_MODE").expect("set OD_HDR_SCALAR_MODE to dual or normal");
++    let dual = match mode.as_str() {
++        "dual" => true,
++        "normal" => false,
++        _ => panic!("invalid mode"),
++    };
++    let native = match std::env::var("OD_HDR_EXPECT_NATIVE").as_deref() {
++        Ok("1") => true,
++        Ok("0") => false,
++        _ => panic!("set OD_HDR_EXPECT_NATIVE to 0 or 1"),
++    };
++    assert!(dual || native);
++    hdr_scalar_daz_ftz_fixture(50_000, dual, Some(native));
++}
++
++#[test]
++fn hdr_scalar_daz_ftz_fixture_smoke() {
++    hdr_scalar_daz_ftz_fixture(2, false, Some(true));
++    hdr_scalar_daz_ftz_fixture(2, true, None);
++}
++
++fn hdr_scalar_daz_ftz_fixture(iters: u64, dual: bool, expected_native: Option<bool>) {
++    use std::time::Instant;
++    let mut asm = Asm::new(CODE);
++    asm.mov_imm(R9, 0);
++    asm.mov_imm(RDI, iters);
++    let start = asm.bytes.len();
++    for _ in 0..8 {
++        for bytes in [
++            &[0xf3, 0x0f, 0x5c, 0x03][..],   // subss xmm0,[rbx]
++            &[0xf3, 0x0f, 0x59, 0xc1],       // mulss xmm0,xmm1
++            &[0xf3, 0x0f, 0x58, 0x43, 0x04], // addss xmm0,[rbx+4]
++            &[0xf2, 0x0f, 0x5c, 0x53, 0x08], // subsd xmm2,[rbx+8]
++            &[0xf2, 0x0f, 0x59, 0xd3],       // mulsd xmm2,xmm3
++            &[0xf2, 0x0f, 0x58, 0x53, 0x10], // addsd xmm2,[rbx+16]
++        ] {
++            let decoded = decode_all(CODE, bytes).unwrap();
++            assert_eq!(decoded.len(), 1);
++            assert!(super::jit::admitted(&decoded[0], super::CodeMode::User));
++            asm.raw(bytes);
++        }
++    }
++    asm.raw(&[0x49, 0xff, 0xc1, 0x49, 0x39, 0xf9]);
++    let disp = start as i32 - (asm.bytes.len() as i32 + 6);
++    asm.raw(&[0x0f, 0x85]);
++    asm.raw(&disp.to_le_bytes());
++    asm.hlt();
++    let mut machine = Machine::new(0xa96);
++    machine.code(CODE, &asm.bytes);
++    machine.sse(29);
++    machine.fp_sse_declared = true;
++    machine.state.gpr[RBX as usize] = DATA;
++    let mut input = Vec::new();
++    input.extend_from_slice(&1.0f32.to_bits().to_le_bytes());
++    input.extend_from_slice(&5.0f32.to_bits().to_le_bytes());
++    input.extend_from_slice(&2.0f64.to_bits().to_le_bytes());
++    input.extend_from_slice(&12.0f64.to_bits().to_le_bytes());
++    put(&machine.bus, DATA, &input);
++    let fp = machine.fp.as_mut().unwrap();
++    fp.sse.mxcsr = if dual { 0x9fc0 } else { 0x1f80 };
++    fp.sse.xmm[0] = [0xa5; 16];
++    fp.sse.xmm[1] = [0x5a; 16];
++    fp.sse.xmm[2] = [0x96; 16];
++    fp.sse.xmm[3] = [0x69; 16];
++    fp.sse.ymm_hi[0] = [0x35; 16];
++    fp.sse.ymm_hi[2] = [0x53; 16];
++    fp.sse.xmm[0][..4].copy_from_slice(&3.0f32.to_bits().to_le_bytes());
++    fp.sse.xmm[1][..4].copy_from_slice(&(-1.0f32).to_bits().to_le_bytes());
++    fp.sse.xmm[2][..8].copy_from_slice(&7.0f64.to_bits().to_le_bytes());
++    fp.sse.xmm[3][..8].copy_from_slice(&(-1.0f64).to_bits().to_le_bytes());
++    let initial_state = machine.state.clone();
++    let initial_fp = machine.fp.clone();
++    let initial_defined = machine.defined;
++    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++    let t = (iters > 2).then(Instant::now);
++    let cold = run_turbo(&mut machine, engine.get(), iters * 51 + 10);
++    let cold_elapsed = t.map(|t| t.elapsed());
++    let cold_stats = engine.get().stats.clone();
++    let cold_state = machine.state.clone();
++    let cold_fp = machine.fp.clone();
++    machine.state = initial_state.clone();
++    machine.fp = initial_fp.clone();
++    machine.defined = initial_defined;
++    engine.get().stats = super::TurboStats::default();
++    let t = (iters > 2).then(Instant::now);
++    let warm = run_turbo(&mut machine, engine.get(), iters * 51 + 10);
++    let warm_elapsed = t.map(|t| t.elapsed());
++    let warm_stats = engine.get().stats.clone();
++    assert_eq!(cold.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++    assert_eq!(warm.exit, cold.exit);
++    assert_eq!(cold.instructions_executed, iters * 51 + 3);
++    assert_eq!(warm.instructions_executed, cold.instructions_executed);
++    assert_eq!(machine.state, cold_state);
++    assert_eq!(machine.fp, cold_fp);
++    assert_eq!(cold_stats.retired, warm_stats.retired);
++    assert_eq!(cold_stats.general_steps, warm_stats.general_steps);
++    assert!(cold_stats.compiled_blocks > 0 && warm_stats.compiled_blocks == 0);
++    assert_eq!(machine.state.gpr[R9 as usize], iters);
++    let mut expected_gpr = initial_state.gpr;
++    expected_gpr[R9 as usize] = iters;
++    expected_gpr[RDI as usize] = iters;
++    assert_eq!(machine.state.gpr, expected_gpr);
++    assert_eq!(machine.fp, initial_fp);
++    let fp = machine.fp.as_ref().unwrap();
++    assert_eq!(&fp.sse.xmm[0][..4], &3.0f32.to_bits().to_le_bytes());
++    assert_eq!(&fp.sse.xmm[0][4..], &[0xa5; 12]);
++    assert_eq!(&fp.sse.xmm[2][..8], &7.0f64.to_bits().to_le_bytes());
++    assert_eq!(&fp.sse.xmm[2][8..], &[0x96; 8]);
++    assert_eq!(fp.sse.ymm_hi[0], [0x35; 16]);
++    assert_eq!(fp.sse.ymm_hi[2], [0x53; 16]);
++    assert_eq!(fp.sse.mxcsr, if dual { 0x9fc0 } else { 0x1f80 });
++    for (offset, chunk) in input.chunks_exact(8).enumerate() {
++        assert_eq!(
++            get_qword(&machine.bus, DATA + offset as u64 * 8),
++            u64::from_le_bytes(chunk.try_into().unwrap())
++        );
++    }
++    if let Some(native) = expected_native {
++        let general = if native { 1 } else { 48 * iters + 1 };
++        assert_eq!(cold_stats.general_steps, general);
++        assert_eq!(cold_stats.retired + general, cold.instructions_executed);
++    }
++    if let (Some(cold), Some(warm)) = (cold_elapsed, warm_elapsed) {
++        println!(
++            "mode={} iterations={} cold_ns={} warm_ns={} instructions={} turbo_retired={} general_steps={}",
++            if dual { "dual" } else { "normal" },
++            iters,
++            cold.as_nanos(),
++            warm.as_nanos(),
++            warm_stats.retired + warm_stats.general_steps,
++            warm_stats.retired,
++            warm_stats.general_steps
++        );
++    }
++}

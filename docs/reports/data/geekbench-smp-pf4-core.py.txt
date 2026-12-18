@@ -1,0 +1,41 @@
+from pathlib import Path
+import json, statistics, sys
+from icomp import show
+lab = Path(__file__).resolve().parent
+variant, number = sys.argv[1:]
+first = int(number)
+versions = ['I4', variant, variant, 'I4'] * 2
+orders = ['DTSP', 'PSTD', 'TDPS', 'SPDT', 'PSTD', 'DTSP', 'SPDT', 'TDPS']
+points = [(v, mode + str(first + i)) for i, (v, order) in enumerate(zip(versions, orders)) for mode in order]
+data = {}
+for v in ['I4', variant]:
+    names = [name for vv, name in points if vv == v]
+    rows = json.loads((lab / f'{v}-{names[0]}-observed.json').read_text())
+    assert [r['point'] for r in rows] == names
+    for r in rows:
+        detail = json.loads((lab / ('scale-' + r['point']) / 'data.json').read_text())
+        data[r['point']] = dict(r, variant=v, firmware_sha256=detail['sha256']['firmware'],
+                               kernel_sha256=detail['sha256']['kernel'])
+rows = [data[p] for _, p in points]
+for field in ('firmware_sha256', 'kernel_sha256', 'seed_sha256'):
+    assert len({r[field] for r in rows}) == 1
+for group in ['DTS', 'P']:
+    for field in ('esp_sha256', 'initrd_sha256'):
+        assert len({r[field] for r in rows if r['point'][0] in group}) == 1
+for mode in 'DTSP':
+    rr = [r for r in rows if r['point'][0] == mode]
+    assert [r['variant'] for r in rr] == versions
+    if mode == 'P':
+        show(mode, rr)
+    for key in ['first_us', 'warm_us', 'total_us']:
+        print(mode, key, [r[key] for r in rr])
+for v in ['I4', variant]:
+    for key in ['first_us', 'warm_us', 'total_us']:
+        x = {mode: [r[key] for r in rows if r['variant'] == v and r['point'][0] == mode] for mode in 'DTSP'}
+        m = {k: statistics.median(values) for k, values in x.items()}
+        print(v, key, m)
+        for mode in 'DS':
+            ratio = m[mode] / m['P']
+            print(mode+'/P', round(100*ratio, 3), 'aggregate', round(4*ratio, 3),
+                  'range', round(100*min(x[mode])/max(x['P']), 3), round(100*max(x[mode])/min(x['P']), 3))
+(lab / f'{variant}-{first}.json').write_text(json.dumps(rows, indent=2)+'\n')

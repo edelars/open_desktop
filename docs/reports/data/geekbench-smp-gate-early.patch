@@ -1,0 +1,72 @@
+--- a/crates/od-machine/src/bus.rs
++++ b/crates/od-machine/src/bus.rs
+@@ -1207,6 +1207,9 @@
+ /// and then asks again: the instruction of the loser has had no effect, so it starts over.
+ pub(crate) trait SplitLockGate {
+     fn acquire(&self) -> Result<(), String>;
++
++    /// Laboratory hook at a lock-free Turbo stop boundary; other gates do nothing.
++    fn quiet_after_turbo_stop(&self) {}
+ 
+     /// A descriptor transaction needs the same quiescence as a split operand.
+     fn acquire_for_descriptor(&self) -> Result<(), String> {
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -1358,6 +1358,37 @@
+ }
+ 
+ impl SplitLockGate for WorkerGate<'_, '_> {
++    fn quiet_after_turbo_stop(&self) {
++        let shared = self.shared;
++        // Only the scoped board-source path has no shared IRQ lock across the quantum.
++        // Keep the held-NMI path unchanged; STOP's safe flag is not published here.
++        if !shared.source_free
++            || self.preserve_owner_kick
++            || shared.stop_all.load(SEQ)
++            || shared.finish.load(SEQ)
++            || !shared.other_split(self.cpu)
++        {
++            return;
++        }
++        let cell = &shared.cells[self.cpu];
++        loop {
++            // As at barrier: clear before reading owner, so a new owner cannot miss us
++            // leaving quiet and proceed while this worker resumes its quantum tail.
++            cell.quiet.store(false, SEQ);
++            let owner = shared.split_owner.load(SEQ);
++            if owner == NO_OWNER || owner == self.cpu {
++                return;
++            }
++            cell.quiet.store(true, SEQ);
++            shared.kicks.unpark(owner);
++            // A token from release cannot be lost between this check and park. When STOP or
++            // finish arrives, still wait for the owner to release before resuming host work.
++            if shared.other_split(self.cpu) {
++                thread::park_timeout(Duration::from_micros(200));
++            }
++        }
++    }
++
+     fn acquire(&self) -> Result<(), String> {
+         self.shared
+             .acquire_exclusive(self.cpu, true, self.preserve_owner_kick)
+--- a/crates/od-machine/src/paged_memory_adapter.rs
++++ b/crates/od-machine/src/paged_memory_adapter.rs
+@@ -3773,9 +3773,17 @@
+                         masked && !in_shadow && known,
+                     )
+                 };
++                let quiet_stop_candidate = outcome.exit == crate::turbo::TurboExit::Kick
++                    && !io.mmio_written()
++                    && !io.mmio_service_written()
++                    && !port_accessed_cell.get()
++                    && !pit_written_cell.get();
+                 mmio_written |= io.mmio_written();
+                 mmio_service_written |= io.mmio_service_written();
+                 drop(io);
++                if quiet_stop_candidate && let Some(gate) = split_gate {
++                    gate.quiet_after_turbo_stop();
++                }
+                 // REG-PIN stage 10: the port accesses of generated code count for the report as
+                 // the general step's, and a PIT write ends the quantum with the source that
+                 // depends on the PIT (`pit_write_ends_quantum`, as the general step's).

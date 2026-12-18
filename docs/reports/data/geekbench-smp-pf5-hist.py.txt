@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Validate Q5/Q4 per-vCPU diagnostics in one or more completed VM logs.
+
+Usage: python3 audit-q5.py LOG [LOG ...]. Prints compact JSON to stdout.
+This checks diagnostic bookkeeping, not guest correctness or measurement overhead.
+"""
+import argparse
+import ast
+import json
+import re
+from pathlib import Path
+
+FIELDS = re.compile(r'([a-z_]+)=(\[[^\]]+\]|\([^)]*\)|\d+)')
+
+def values(line):
+    return {name: ast.literal_eval(value) for name, value in FIELDS.findall(line)}
+
+def read_log(path):
+    groups = {"OD-PF-Q5 cpu=": {}, "OD-PF-GATE cpu=": {}, "OD-PF-GATHER cpu=": {}}
+    starts = ends = 0
+    with path.open() as stream:
+        for line in stream:
+            if line.startswith("PF_PROBE phase=start"):
+                starts += 1
+            elif line.startswith("PF_PROBE phase=end"):
+                ends += 1
+            for prefix, result in groups.items():
+                if line.startswith(prefix):
+                    row = values(line)
+                    cpu = row["cpu"]
+                    if cpu in result:
+                        raise ValueError(f"{path}: duplicate {prefix}cpu={cpu}")
+                    result[cpu] = row
+                    break
+    if starts != 1 or ends != 1:
+        raise ValueError(f"{path}: phase starts={starts}, ends={ends}, expected one each")
+    return groups
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("logs", nargs="+", type=Path)
+    parser.add_argument("--vcpus", type=int, default=4)
+    args = parser.parse_args()
+    require(1 <= args.vcpus <= 63, "vCPU count must be between 1 and 63")
+    for path in args.logs:
+        groups = read_log(path)
+        q5 = groups["OD-PF-Q5 cpu="]
+        gates = groups["OD-PF-GATE cpu="]
+        gathers = groups["OD-PF-GATHER cpu="]
+        expected = set(range(args.vcpus))
+        require(set(q5) == set(gates) == set(gathers) == expected, f"{path}: missing or unexpected CPU rows")
+        totals = {key: 0 for key in ("samples", "repeated", "waiting", "retired", "calls_only", "no_progress")}
+        hist = {key: [0] * 7 for key in ("hist_request", "hist_owner", "hist_loser", "hist_hold", "hist_reentry")}
+        for cpu in sorted(expected):
+            row, gate, gather = q5[cpu], gates[cpu], gathers[cpu]
+            for name, buckets in hist.items():
+                data = row[name]
+                require(isinstance(data, list) and len(data) == 7 and all(isinstance(x, int) and x >= 0 for x in data), f"{path}: CPU {cpu} invalid {name}")
+                for i, count in enumerate(data):
+                    buckets[i] += count
+            for name, gate_key in (("hist_request", "request"), ("hist_owner", "owner_wait"), ("hist_loser", "loser_wait"), ("hist_hold", "hold")):
+                require(sum(row[name]) == gate[gate_key][1][0], f"{path}: CPU {cpu} {name} differs from Q4 count")
+            require(sum(gather["exits"]) == gather["gather"][0], f"{path}: CPU {cpu} gather exit count differs")
+            require(len(gather["exits"]) == 6, f"{path}: CPU {cpu} invalid gather exits")
+            for key in totals:
+                require(isinstance(row[key], int) and row[key] >= 0, f"{path}: CPU {cpu} invalid {key}")
+                totals[key] += row[key]
+            require(row["waiting"] <= row["repeated"], f"{path}: CPU {cpu} waiting exceeds repeated")
+            require(row["retired"] + row["calls_only"] + row["no_progress"] == row["repeated"], f"{path}: CPU {cpu} progress classes do not partition repeated")
+            require(row["repeated"] <= row["samples"] * (args.vcpus - 1), f"{path}: CPU {cpu} too many repeated kicks")
+        print(json.dumps({"log": str(path), "vcpus": args.vcpus, "hist_lt_ns": [1000, 5000, 20000, 100000, 500000, 2000000], "histograms": hist, **totals}, sort_keys=True))
+
+if __name__ == "__main__":
+    main()

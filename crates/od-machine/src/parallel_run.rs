@@ -158,6 +158,12 @@ pub(crate) struct ParallelConfig {
     /// is the residual window that `take_parallel` waits out.
     #[cfg(test)]
     pub(crate) standing_window: Option<fn(usize)>,
+    /// Test hook after a cohort requester publishes quiet, before its first CAS.
+    #[cfg(test)]
+    pub(crate) cohort_quiet: Option<fn(usize)>,
+    /// Test hook after a gathered requester loses the ownership CAS.
+    #[cfg(test)]
+    pub(crate) cohort_lost: Option<fn(usize)>,
     /// Inject a failed QoS system call before a worker starts its guest quantum.
     #[cfg(test)]
     pub(crate) qos_error: Option<i32>,
@@ -179,6 +185,10 @@ impl Default for ParallelConfig {
             barrier_window: None,
             #[cfg(test)]
             standing_window: None,
+            #[cfg(test)]
+            cohort_quiet: None,
+            #[cfg(test)]
+            cohort_lost: None,
             #[cfg(test)]
             qos_error: None,
         }
@@ -668,6 +678,8 @@ struct SharedState<'a> {
     reason: Mutex<Option<ParallelFinish>>,
     /// The vCPU that holds the split-lock gate, or [`NO_OWNER`].
     split_owner: AtomicUsize,
+    /// Scheduling hint only: the last eligible descriptor requester.
+    last_descriptor_request: AtomicUsize,
     controller: OnceLock<Thread>,
     /// The single clock owner (D7): the lock is above the APIC lock in the order (a charge takes
     /// the APIC lock under it); nothing takes it under the APIC lock.
@@ -956,6 +968,29 @@ impl SharedState<'_> {
             .all(|other| self.cells[other].quiet.load(SEQ))
     }
 
+    /// Request an instruction boundary only from peers that have not published quiet.
+    /// The owner CAS precedes these SeqCst reads. A peer leaving quiet clears it before
+    /// reading the owner, so a peer omitted here must observe the owner before running.
+    fn kick_nonquiet_peers(&self, owner: usize) {
+        for cpu in 0..self.count {
+            if cpu != owner && !self.cells[cpu].quiet.load(SEQ) {
+                self.kicks.kick(cpu);
+            }
+        }
+    }
+
+    /// Wake only busy boundary/gate waiters. Sleeping vCPUs need a real event instead.
+    /// The SeqCst NO_OWNER store precedes these reads: a loser that publishes quiet
+    /// after our scan must observe NO_OWNER before it can park. Existing kick flags and
+    /// native stop bytes belong to other event sources and must not be changed here.
+    fn unpark_exclusive_waiters(&self, owner: usize) {
+        for cpu in 0..self.count {
+            if cpu != owner && self.cells[cpu].busy.load(SEQ) && self.cells[cpu].quiet.load(SEQ) {
+                self.kicks.unpark(cpu);
+            }
+        }
+    }
+
     /// The gate of the split `LOCK` for vCPU `cpu` (S6-34 step 8, MEMORY_MODEL.md D8): called by
     /// the vCPU in the middle of its instruction BEFORE any visible effect of it.
     ///
@@ -970,18 +1005,82 @@ impl SharedState<'_> {
     ///
     /// An owner that does not get every other vCPU quiet within the configured time gives the gate
     /// back and fails the instruction (no effect); every vCPU that waited goes on.
-    fn acquire_exclusive(&self, cpu: usize, count_split_lock: bool) -> Result<(), String> {
+    fn acquire_exclusive(
+        &self,
+        cpu: usize,
+        count_split_lock: bool,
+        preserve_owner_kick: bool,
+    ) -> Result<(), String> {
         let cell = &self.cells[cpu];
         let deadline = Instant::now() + self.config.split_timeout;
+        let eligible = !count_split_lock && !preserve_owner_kick && self.source_free;
+        let previous = if eligible {
+            self.last_descriptor_request.swap(cpu, Ordering::Relaxed)
+        } else {
+            NO_OWNER
+        };
+        let gathering = previous != NO_OWNER
+            && previous != cpu
+            && self.split_owner.load(SEQ) == NO_OWNER
+            && !self.others_quiet(cpu)
+            && !self.stop_all.load(SEQ)
+            && !self.finish.load(SEQ);
+        if gathering {
+            // No guest effects occur here: stay quiet until owning the gate or failing.
+            // The previous-request hint is not part of the ownership/quiet protocol.
+            cell.quiet.store(true, SEQ);
+            #[cfg(test)]
+            if let Some(hook) = self.config.cohort_quiet {
+                hook(cpu);
+            }
+            let until = Instant::now() + Duration::from_micros(20);
+            loop {
+                let owner = self.split_owner.load(SEQ);
+                if owner != NO_OWNER {
+                    self.kicks.unpark(owner);
+                    break;
+                }
+                if self.others_quiet(cpu)
+                    || self.stop_all.load(SEQ)
+                    || self.finish.load(SEQ)
+                    || Instant::now() >= until
+                    || Instant::now() >= deadline
+                {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
         loop {
             if self.finish.load(SEQ) {
+                if gathering {
+                    cell.quiet.store(false, SEQ);
+                }
                 return Err("the run is ending".to_owned());
             }
             match self.split_owner.compare_exchange(NO_OWNER, cpu, SEQ, SEQ) {
                 Ok(_) => {
-                    // The owner. Kick the others (they read the owner in their stop poll), then
-                    // wait for their `quiet`.
-                    self.kicks.kick_all();
+                    if gathering {
+                        cell.quiet.store(false, SEQ);
+                    }
+                    // The owner asks only peers not already quiet to reach a boundary.
+                    self.kick_nonquiet_peers(cpu);
+                    if preserve_owner_kick {
+                        self.kicks.kick(cpu);
+                    }
+                    // One bounded owner-only poll before the first park. This does not change
+                    // the deadline, the quiet proof, or the ordinary stop/timeout handling.
+                    if eligible && !self.others_quiet(cpu) {
+                        let spin_until = Instant::now() + Duration::from_micros(2);
+                        while !self.others_quiet(cpu)
+                            && !self.stop_all.load(SEQ)
+                            && !self.finish.load(SEQ)
+                            && Instant::now() < deadline
+                            && Instant::now() < spin_until
+                        {
+                            std::hint::spin_loop();
+                        }
+                    }
                     loop {
                         if self.others_quiet(cpu) {
                             if count_split_lock {
@@ -1008,6 +1107,10 @@ impl SharedState<'_> {
                     }
                     cell.quiet.store(true, SEQ);
                     self.kicks.unpark(owner);
+                    #[cfg(test)]
+                    if gathering && let Some(hook) = self.config.cohort_lost {
+                        hook(cpu);
+                    }
                     while self.split_owner.load(SEQ) != NO_OWNER {
                         if self.finish.load(SEQ) {
                             cell.quiet.store(false, SEQ);
@@ -1019,16 +1122,21 @@ impl SharedState<'_> {
                         }
                         thread::park_timeout(Duration::from_micros(200));
                     }
-                    cell.quiet.store(false, SEQ);
+                    if !gathering {
+                        cell.quiet.store(false, SEQ);
+                    }
                 }
             }
         }
     }
 
-    fn split_release(&self, cpu: usize) {
+    fn split_release(&self, cpu: usize, preserve_owner_kick: bool) {
         debug_assert_eq!(self.split_owner.load(SEQ), cpu);
         self.split_owner.store(NO_OWNER, SEQ);
-        self.kicks.kick_all();
+        if preserve_owner_kick {
+            self.kicks.kick(cpu);
+        }
+        self.unpark_exclusive_waiters(cpu);
     }
 
     /// Go to sleep (`HLT`, the wait for SIPI, `Shutdown`): say `safe` and `quiet` (a sleeper
@@ -1343,19 +1451,27 @@ impl SharedState<'_> {
 struct WorkerGate<'s, 'a> {
     shared: &'s SharedState<'a>,
     cpu: usize,
+    preserve_owner_kick: bool,
 }
 
 impl SplitLockGate for WorkerGate<'_, '_> {
+    fn allows_iretq_read_pair(&self) -> bool {
+        !self.preserve_owner_kick
+    }
+
     fn acquire(&self) -> Result<(), String> {
-        self.shared.acquire_exclusive(self.cpu, true)
+        self.shared
+            .acquire_exclusive(self.cpu, true, self.preserve_owner_kick)
     }
 
     fn acquire_for_descriptor(&self) -> Result<(), String> {
-        self.shared.acquire_exclusive(self.cpu, false)
+        self.shared
+            .acquire_exclusive(self.cpu, false, self.preserve_owner_kick)
     }
 
     fn release(&self) {
-        self.shared.split_release(self.cpu);
+        self.shared
+            .split_release(self.cpu, self.preserve_owner_kick);
     }
 }
 
@@ -1427,6 +1543,7 @@ impl Worker<'_, '_, '_, '_> {
                     &apic,
                     &mut consecutive_faults,
                     &mut nvme_pending,
+                    true,
                 );
                 sh.publish(cpu, vcpu);
                 drop(slot);
@@ -1470,8 +1587,12 @@ impl Worker<'_, '_, '_, '_> {
                 lock(&cell.first_sipi_retired).get_or_insert(sh.accounted_retired.load(SEQ));
             }
             let efer = self.nmi_efer.unwrap_or(vcpu.guest_efer);
-            let gate = WorkerGate { shared: sh, cpu };
-            match deliver_pending_nmi_of(
+            let gate = WorkerGate {
+                shared: sh,
+                cpu,
+                preserve_owner_kick: true,
+            };
+            let held_nmi = match deliver_pending_nmi_of(
                 &apic,
                 vcpu,
                 self.memory(),
@@ -1486,6 +1607,7 @@ impl Worker<'_, '_, '_, '_> {
                     if nmi == NmiBoundary::Delivered {
                         sh.reset_idle_frame_after_progress();
                     }
+                    nmi == NmiBoundary::Held
                 }
                 Err(error) => {
                     sh.publish(cpu, vcpu);
@@ -1493,7 +1615,7 @@ impl Worker<'_, '_, '_, '_> {
                     sh.fail(cpu, error);
                     break;
                 }
-            }
+            };
             sh.publish(cpu, vcpu);
 
             match SchedActivity::from(vcpu.activity()) {
@@ -1504,6 +1626,7 @@ impl Worker<'_, '_, '_, '_> {
                         &apic,
                         &mut consecutive_faults,
                         &mut nvme_pending,
+                        held_nmi,
                     ) {
                         Ok(called) => called,
                         Err(error) => {
@@ -1590,6 +1713,7 @@ impl Worker<'_, '_, '_, '_> {
         apic: &LocalApicHandle,
         consecutive_faults: &mut u64,
         nvme_pending: &mut bool,
+        preserve_owner_kick: bool,
     ) -> Result<bool, FirmwareBoardError> {
         let sh = self.shared;
         let cpu = self.cpu;
@@ -1610,7 +1734,11 @@ impl Worker<'_, '_, '_, '_> {
             return Ok(false);
         }
         self.publish_parallel_deadline();
-        let gate = WorkerGate { shared: sh, cpu };
+        let gate = WorkerGate {
+            shared: sh,
+            cpu,
+            preserve_owner_kick,
+        };
         let mut stop = || sh.call_must_end(cpu);
         let mut inert = NoIrqSource;
         let pending = SERVICE_NVME.then_some(&mut *nvme_pending);
@@ -2350,6 +2478,7 @@ fn run_threads_inner<R>(
         finish: AtomicBool::new(false),
         reason: Mutex::new(None),
         split_owner: AtomicUsize::new(NO_OWNER),
+        last_descriptor_request: AtomicUsize::new(NO_OWNER),
         controller: OnceLock::new(),
         owner: Mutex::new(owner),
         accounted_retired: AtomicU64::new(0),
@@ -2944,13 +3073,17 @@ mod tests {
     }
 
     fn nvme_identify_board() -> (LoadedFirmwareBoard, u64, u64) {
+        nvme_identify_board_with_vcpus(2)
+    }
+
+    fn nvme_identify_board_with_vcpus(count: usize) -> (LoadedFirmwareBoard, u64, u64) {
         use crate::{AccessWidth, NvmeConfig, PCI_ECAM_DESCRIPTOR, host_parallel_board_with_nvme};
 
         const ASQ: u64 = 0x30_0000;
         const PT_NVME: u64 = TABLES_0 + 0x5000;
         const PCI_FUNCTION: u64 = PCI_ECAM_DESCRIPTOR.base + (4 << 15);
 
-        let mut board = host_parallel_board_with_nvme(2, NvmeConfig::default()).unwrap();
+        let mut board = host_parallel_board_with_nvme(count, NvmeConfig::default()).unwrap();
         let cr3 = tables(&mut board, TABLES_0, 0x20_0000, 0);
         // The first bank is identity mapped. Map the second 2 MiB for the DMA buffer.
         patch(&mut board, cr3 + 0x2000 + 8, &0x20_0083u64.to_le_bytes());
@@ -2998,6 +3131,49 @@ mod tests {
         patch(&mut board, ASQ, &identify);
 
         (board, doorbell, cr3)
+    }
+
+    #[test]
+    fn four_vcpu_large_quantum_ap_nvme_dma_completes_before_following_load() {
+        let (mut board, doorbell, cr3) = nvme_identify_board_with_vcpus(4);
+        let code = [
+            mov_eax(1),
+            mov_ebx(u32::try_from(doorbell).unwrap()),
+            vec![0x89, 0x03],
+            mov_ebx((NVME_IDENTIFY_BUFFER + 4) as u32),
+            vec![0x8b, 0x03, 0xf4],
+        ]
+        .concat();
+        patch(&mut board, CODE_1, &code);
+        for cpu in 0..4 {
+            let mut state = long_state(CODE_1, STACK_1 + cpu as u64 * 0x1000, cr3, false);
+            if cpu != 1 {
+                state.activity = Some(CpuActivity::Halted);
+                state.rflags = 2;
+            }
+            install(&mut board, cpu, state, 0xd01);
+        }
+        let (report, ()) = run_threads(
+            &mut board,
+            config(65_536, 64),
+            &fixture_quantum,
+            |control| {
+                assert!(control.wait_finished(WAIT));
+            },
+        )
+        .unwrap();
+        assert_eq!(report.finished, ParallelFinish::AllIdle, "{report:?}");
+        assert_joined(&report, 4);
+        assert_eq!(
+            dword(&mut board, NVME_IDENTIFY_CQ + 12),
+            NVME_IDENTIFY_CID | (1 << 16)
+        );
+        assert_eq!(read(&mut board, NVME_IDENTIFY_BUFFER + 4, 8), b"OD-NVME-");
+        assert_eq!(
+            board.vcpu(1).unwrap().state.gpr[Register::Rax as usize],
+            u64::from(u32::from_le_bytes(*b"OD-N"))
+        );
+        assert!(!board.nvme().unwrap().doorbell_pending());
     }
 
     #[test]
@@ -4034,6 +4210,95 @@ mod tests {
     }
 
     #[test]
+    fn four_vcpu_large_quantum_retires_more_than_4096_in_one_call() {
+        let mut board = board(4);
+        let cr3 = tables(&mut board, TABLES_0, 0x20_0000, 0);
+        // mov ecx,5000; dec ecx; jnz dec; hlt: 10,002 instructions.
+        patch(
+            &mut board,
+            CODE_1,
+            &[0xb9, 0x88, 0x13, 0, 0, 0xff, 0xc9, 0x75, 0xfc, 0xf4],
+        );
+        for cpu in 0..4 {
+            let mut state = long_state(CODE_1, STACK_1 + cpu as u64 * 0x1000, cr3, false);
+            if cpu != 1 {
+                state.activity = Some(CpuActivity::Halted);
+                state.rflags = 2;
+            }
+            install(&mut board, cpu, state, 0xd01);
+        }
+        let largest_call = AtomicU64::new(0);
+        let start = AtomicBool::new(false);
+        let quantum = |call: QuantumCall<'_, '_>| {
+            let cpu = call.cpu;
+            let deadline_cut = call.deadline_cut;
+            if cpu == 1 {
+                while !start.load(SEQ) && !(call.stop)() {
+                    thread::yield_now();
+                }
+            }
+            let executed = fixture_quantum(call)?;
+            if cpu == 1 && !deadline_cut {
+                largest_call.fetch_max(executed.retired, SEQ);
+            }
+            Ok(executed)
+        };
+        let (report, ()) = run_threads(&mut board, config(65_536, 20_000), &quantum, |control| {
+            for cpu in [0, 2, 3] {
+                wait_for_sleep(control, cpu);
+            }
+            start.store(true, SEQ);
+            assert!(control.wait_finished(WAIT));
+        })
+        .unwrap();
+        assert_eq!(report.finished, ParallelFinish::AllIdle, "{report:?}");
+        assert_joined(&report, 4);
+        assert_eq!(report.cpus[1].retired, 10_002);
+        assert_eq!(board.vcpu(1).unwrap().state.gpr[Register::Rcx as usize], 0);
+        assert!(
+            largest_call.load(SEQ) > 4096,
+            "the fixture must exercise the larger quantum"
+        );
+    }
+
+    #[test]
+    fn four_vcpus_rdtsc_charge_and_halt_with_large_quantum() {
+        use crate::clock_owner::NS_PER_RETIRED;
+        const RDTSC_TICK_NS: u64 = 1_000;
+        let mut board = board(4);
+        let cr3 = tables(&mut board, TABLES_0, 0x20_0000, 0);
+        let code = [0x0f, 0x31, 0x89, 0xc3, 0x0f, 0x31, 0xf4];
+        patch(&mut board, CODE_0, &code);
+        for cpu in 0..4 {
+            install(
+                &mut board,
+                cpu,
+                long_state(CODE_0, STACK_0 + cpu as u64 * 0x1000, cr3, false),
+                0xd01,
+            );
+        }
+        let start = board.clock();
+        let quantum = |call: QuantumCall<'_, '_>| {
+            with_set(|set| fixture_quantum_with_set(call, &set.with_rdtsc()))
+        };
+        let (report, ()) = run_threads(&mut board, config(65_536, 64), &quantum, |control| {
+            assert!(control.wait_finished(WAIT));
+        })
+        .unwrap();
+        assert_eq!(report.finished, ParallelFinish::AllIdle, "{report:?}");
+        assert_joined(&report, 4);
+        assert_eq!(
+            board.clock().now_ns() - start.now_ns(),
+            4 * (4 * NS_PER_RETIRED + 2 * RDTSC_TICK_NS)
+        );
+        for cpu in 0..4 {
+            assert_eq!(report.cpus[cpu].retired, 4);
+            let state = &board.vcpu(cpu).unwrap().state;
+            assert!(state.gpr[Register::Rax as usize] > state.gpr[Register::Rbx as usize]);
+        }
+    }
+
+    #[test]
     fn a_parallel_quantum_accounts_for_ticks_already_queued_by_its_peer() {
         use crate::acpi_pm::ACPI_PM_TMR_READ_TICK_NS;
         use crate::clock_owner::NS_PER_RETIRED;
@@ -4148,6 +4413,88 @@ mod tests {
             board.clock().now_ns() - start_ns,
             crate::clock_owner::NS_PER_RETIRED
         );
+    }
+
+    // No test-only hooks and no sleeps. The pending NMI is posted BEFORE the worker and
+    // its wake sink exist, so the first boundary observes Held and no new kick can hide
+    // a failure to reconsider the latch after IRETQ unblocks NMI.
+    #[test]
+    fn source_free_pending_nmi_unblocked_by_iret_precedes_next_guest_store() {
+        use std::sync::atomic::AtomicBool;
+        const Q: u64 = 65_536;
+        let mut board = board(2);
+        let cr3 = tables(&mut board, TABLES_0, 0x80_0000, 0);
+        system(&mut board, false);
+
+        // IDT[2] -> HANDLER_0, 64-bit ring-0 interrupt gate.
+        let mut gate = [0u8; 16];
+        gate[0..2].copy_from_slice(&(HANDLER_0 as u16).to_le_bytes());
+        gate[2..4].copy_from_slice(&0x08u16.to_le_bytes());
+        gate[5] = 0x8e;
+        gate[6..8].copy_from_slice(&((HANDLER_0 >> 16) as u16).to_le_bytes());
+        patch(&mut board, IDT_AT + 2 * 16, &gate);
+        // The handler records that it ran and halts. The resumed guest's very first
+        // instruction writes COUNTER_0, so the two words establish the order.
+        let mut handler = mov_ebx(COUNTER_1 as u32);
+        handler.extend([0x89, 0x03, 0xf4]); // mov [rbx],eax; hlt
+        patch(&mut board, HANDLER_0, &handler);
+        patch(&mut board, HANDLER_1, &[0x48, 0xcf]); // iretq
+        patch(&mut board, CODE_0, &[0x89, 0x03, 0xf4]); // mov [rbx],eax; hlt
+        patch(&mut board, COUNTER_0, &0u32.to_le_bytes());
+        patch(&mut board, COUNTER_1, &0u32.to_le_bytes());
+
+        let frame_rsp = STACK_0 + 0x100;
+        let resumed_rsp = STACK_0 + 0x800;
+        for (index, value) in [CODE_0, 0x08, 0x02, resumed_rsp, 0x10]
+            .into_iter()
+            .enumerate()
+        {
+            patch(
+                &mut board,
+                frame_rsp + 8 * index as u64,
+                &value.to_le_bytes(),
+            );
+        }
+        let mut state = long_state(HANDLER_1, frame_rsp, cr3, true);
+        state.nmi_blocked = true;
+        state.rflags = 2; // IF is irrelevant to NMI.
+        state.gpr[Register::Rbx as usize] = COUNTER_0;
+        state.gpr[Register::Rax as usize] = 1;
+        install(&mut board, 0, state, 0xd01);
+        let lapic = board.local_apic_of(0).unwrap();
+        lapic.write_icr(0, 0, 4 << 8).unwrap(); // NMI to the BSP.
+        assert!(lapic.pending_nmi());
+        let entered_blocked = AtomicBool::new(false);
+
+        let (report, ()) = run_threads_with(
+            &mut board,
+            config(Q, Q),
+            true, // source_free, independent of whether the fixture board has NVMe
+            &|call| {
+                if call.cpu == 0 && !entered_blocked.load(SEQ) {
+                    assert!(call.vcpu.state.nmi_blocked);
+                    assert!(call.lapic.pending_nmi());
+                    assert_eq!(call.budget, Q, "exercise the full production quantum");
+                    entered_blocked.store(true, SEQ);
+                }
+                fixture_quantum(call)
+            },
+            None,
+            |control| assert!(control.wait_finished(WAIT)),
+        )
+        .unwrap();
+
+        assert_joined(&report, 2);
+        assert!(entered_blocked.load(SEQ));
+        assert_eq!(report.finished, ParallelFinish::AllIdle, "{report:?}");
+        assert_eq!(report.cpus[0].nmi_delivered, 1, "{report:?}");
+        assert_eq!(dword(&mut board, COUNTER_1), 1, "NMI handler must run");
+        assert_eq!(
+            dword(&mut board, COUNTER_0),
+            0,
+            "resumed store ran before NMI"
+        );
+        assert!(!board.local_apic_of(0).unwrap().pending_nmi());
     }
 
     #[test]
@@ -4333,6 +4680,8 @@ mod tests {
             pre_park: None,
             barrier_window: None,
             standing_window: None,
+            cohort_quiet: None,
+            cohort_lost: None,
             qos_error: None,
         }
     }
@@ -5278,6 +5627,812 @@ mod tests {
         assert!(dword(&mut board, COUNTER_1) >= rounds_total, "{report:?}");
     }
 
+    #[test]
+    fn four_vcpu_large_quantum_ipi_wakes_each_halted_ap_and_stop_acknowledges() {
+        let mut board = board(4);
+        system(&mut board, false);
+        patch(&mut board, CODE_0, &[0xeb, 0xfe]);
+        patch(&mut board, CODE_1, &ap_program(false));
+        let cr3 = tables(&mut board, TABLES_1, 0x80_0000, 0);
+        let mut boot = long_state(CODE_0, STACK_0, cr3, false);
+        boot.rflags = 2;
+        install(&mut board, 0, boot, 0xd01);
+        for cpu in 1..4 {
+            install(
+                &mut board,
+                cpu,
+                long_state(CODE_1, STACK_1 + (cpu as u64 - 1) * 0x1000, cr3, true),
+                0xd01,
+            );
+        }
+        let sender = board.local_apic_of(0).unwrap();
+        let (report, ()) = run_threads(
+            &mut board,
+            open_config(65_536),
+            &fixture_quantum,
+            |control| {
+                for cpu in 1..4 {
+                    wait_for_sleep(control, cpu);
+                }
+                for cpu in 1..4 {
+                    sender
+                        .write_icr(0, cpu as u8, FIXED | u32::from(TO_AP))
+                        .unwrap();
+                    assert!(control.wait_until(WAIT, || cell(control, COUNTER_1) == cpu as u32));
+                    wait_for_sleep(control, cpu);
+                }
+                let proof = control
+                    .stop_all(WAIT)
+                    .expect("all four vCPUs acknowledge STOP");
+                assert_eq!(proof.acks.len(), 4);
+            },
+        )
+        .unwrap();
+        assert_joined(&report, 4);
+        assert_eq!(report.finished, ParallelFinish::Stopped);
+        assert_eq!(dword(&mut board, COUNTER_1), 3);
+    }
+
+    #[test]
+    #[ignore = "synthetic timing: run under ordinary UID at nice -5"]
+    fn descriptor_gate_three_halted_peers_microbench() {
+        const PAIRS: usize = 200_000;
+        let mut board = board(4);
+        system(&mut board, false);
+        patch(&mut board, CODE_0, &[0xeb, 0xfe]);
+        patch(&mut board, CODE_1, &ap_program(false));
+        let cr3 = tables(&mut board, TABLES_1, 0x80_0000, 0);
+        let mut boot = long_state(CODE_0, STACK_0, cr3, false);
+        boot.rflags = 2;
+        install(&mut board, 0, boot, 0xd01);
+        for cpu in 1..4 {
+            install(
+                &mut board,
+                cpu,
+                long_state(CODE_1, STACK_1 + (cpu as u64 - 1) * 0x1000, cr3, true),
+                0xd01,
+            );
+        }
+        let sender = board.local_apic_of(0).unwrap();
+        let start = AtomicBool::new(false);
+        let done = AtomicBool::new(false);
+        let results = Mutex::new(Vec::new());
+        let (report, ()) = run_threads(
+            &mut board,
+            open_config(8),
+            &|call| {
+                if call.cpu == 0 && start.load(SEQ) && !done.load(SEQ) {
+                    let mut elapsed = Vec::new();
+                    for _ in 0..2 {
+                        let t = Instant::now();
+                        for _ in 0..PAIRS {
+                            call.gate.acquire_for_descriptor().unwrap();
+                            call.gate.release();
+                        }
+                        elapsed.push(t.elapsed());
+                    }
+                    *lock(&results) = elapsed;
+                    done.store(true, SEQ);
+                }
+                fixture_quantum(call)
+            },
+            |control| {
+                for cpu in 1..4 {
+                    wait_for_sleep(control, cpu);
+                    assert!(control.wait_until(WAIT, || {
+                        let peer = &control.shared.cells[cpu];
+                        peer.quiet.load(SEQ) && !peer.busy.load(SEQ)
+                    }));
+                }
+                start.store(true, SEQ);
+                assert!(control.wait_until(Duration::from_secs(120), || done.load(SEQ)));
+                for cpu in 1..4 {
+                    sender
+                        .write_icr(0, cpu as u8, FIXED | u32::from(TO_AP))
+                        .unwrap();
+                    assert!(control.wait_until(WAIT, || cell(control, COUNTER_1) == cpu as u32));
+                    wait_for_sleep(control, cpu);
+                }
+                control.stop_all(WAIT).expect("all vCPUs acknowledge STOP");
+            },
+        )
+        .unwrap();
+        assert_joined(&report, 4);
+        assert_eq!(report.finished, ParallelFinish::Stopped);
+        assert_eq!(dword(&mut board, COUNTER_1), 3);
+        let times = lock(&results);
+        assert_eq!(times.len(), 2);
+        println!(
+            "pairs={PAIRS} cold_ns={} warm_ns={} calls={:?} wakes={:?}",
+            times[0].as_nanos(),
+            times[1].as_nanos(),
+            report.cpus.iter().map(|c| c.calls).collect::<Vec<_>>(),
+            report.cpus.iter().map(|c| c.wakes).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn worker_gate_iretq_pair_requires_no_preserved_owner_kick() {
+        let mut board = sleeping_ap_board();
+        let (report, ()) = run(&mut board, open_config(8), |control| {
+            let ordinary = WorkerGate {
+                shared: control.shared,
+                cpu: 0,
+                preserve_owner_kick: false,
+            };
+            let pending_nmi = WorkerGate {
+                shared: control.shared,
+                cpu: 0,
+                preserve_owner_kick: true,
+            };
+            assert!(ordinary.allows_iretq_read_pair());
+            assert!(!pending_nmi.allows_iretq_read_pair());
+        });
+        assert_joined(&report, 2);
+    }
+
+    #[test]
+    fn descriptor_owner_leaves_itself_and_a_sleeping_peer_unflagged() {
+        let mut board = sleeping_ap_board_with_a_busy_boot_processor();
+        let sender = board.local_apic_of(0).unwrap();
+        let start = AtomicBool::new(false);
+        let observed = AtomicBool::new(false);
+        let release = AtomicBool::new(false);
+        let owner_was_kicked = AtomicBool::new(false);
+        let quantum = |call: QuantumCall<'_, '_>| {
+            if call.cpu == 0 && !observed.load(SEQ) {
+                let until = Instant::now() + WAIT;
+                while !start.load(SEQ) && !(call.stop)() && Instant::now() < until {
+                    thread::yield_now();
+                }
+                if start.load(SEQ) {
+                    call.gate.acquire_for_descriptor().unwrap();
+                    call.gate.release();
+                    owner_was_kicked.store(
+                        (call.stop)() || call.native_stop.is_some_and(|byte| byte.load(SEQ) != 0),
+                        SEQ,
+                    );
+                    observed.store(true, SEQ);
+                    while !release.load(SEQ) && Instant::now() < until {
+                        thread::yield_now();
+                    }
+                }
+            }
+            fixture_quantum(call)
+        };
+        let (report, ()) = run_threads_with(
+            &mut board,
+            open_config(65_536),
+            true,
+            &quantum,
+            None,
+            |control| {
+                wait_for_sleep(control, 1);
+                assert!(control.wait_until(WAIT, || {
+                    let peer = &control.shared.cells[1];
+                    peer.quiet.load(SEQ)
+                        && !peer.busy.load(SEQ)
+                        && !control.shared.kicks.flag(1)
+                        && control.shared.kicks.cells[1]
+                            .native_stop
+                            .as_ref()
+                            .is_some_and(|byte| byte.load(SEQ) == 0)
+                }));
+                let sleeps = control.cpu_report(1).sleeps;
+                start.store(true, SEQ);
+                let completed = control.wait_until(WAIT, || observed.load(SEQ));
+                let peer_flagged = control.shared.kicks.flag(1);
+                let peer_native = control.shared.kicks.cells[1]
+                    .native_stop
+                    .as_ref()
+                    .unwrap()
+                    .load(SEQ);
+                let peer_still_asleep = control.activity(1) == SchedActivity::Halted
+                    && control.shared.cells[1].quiet.load(SEQ)
+                    && !control.shared.cells[1].busy.load(SEQ)
+                    && control.cpu_report(1).sleeps == sleeps;
+                release.store(true, SEQ);
+                assert!(completed, "descriptor owner did not finish");
+                assert!(!owner_was_kicked.load(SEQ), "owner received its own kick");
+                assert!(!peer_flagged && peer_native == 0 && peer_still_asleep);
+                sender.write_icr(0, 1, FIXED | u32::from(TO_AP)).unwrap();
+                assert!(control.wait_until(WAIT, || cell(control, COUNTER_1) == 1));
+                wait_for_sleep(control, 1);
+                let proof = control.stop_all(WAIT).expect("STOP must still acknowledge");
+                assert_eq!(proof.acks.len(), 2);
+            },
+        )
+        .unwrap();
+        assert_joined(&report, 2);
+        assert_eq!(dword(&mut board, COUNTER_1), 1);
+    }
+
+    #[test]
+    fn event_posted_to_exclusive_waiter_survives_owner_release() {
+        let mut board = board(2);
+        for (cpu, rip, stack) in [(0, CODE_0, STACK_0), (1, CODE_1, STACK_1)] {
+            let mut state = long_state(rip, stack, TABLES_0, false);
+            state.rflags = 2; // Keep the real IRQ pending until after observation.
+            install(&mut board, cpu, state, 0xd01);
+            board
+                .local_apic_of(cpu)
+                .unwrap()
+                .set_global_enabled(true)
+                .unwrap();
+        }
+        let started = [AtomicBool::new(false), AtomicBool::new(false)];
+        let arrived = AtomicUsize::new(0);
+        let winner = AtomicUsize::new(NO_OWNER);
+        let release = AtomicBool::new(false);
+        let completed = AtomicUsize::new(0);
+        let loser_saw_event = AtomicBool::new(false);
+        let (report, ()) = run_threads_with(
+            &mut board,
+            open_config(8),
+            true,
+            &|call| {
+                if !started[call.cpu].swap(true, SEQ) {
+                    arrived.fetch_add(1, SEQ);
+                    let until = Instant::now() + WAIT;
+                    while arrived.load(SEQ) != 2 && Instant::now() < until {
+                        thread::yield_now();
+                    }
+                    assert_eq!(arrived.load(SEQ), 2, "both workers must contend");
+                    call.gate.acquire().unwrap();
+                    if winner
+                        .compare_exchange(NO_OWNER, call.cpu, SEQ, SEQ)
+                        .is_ok()
+                    {
+                        while !release.load(SEQ) && Instant::now() < until {
+                            thread::yield_now();
+                        }
+                    } else {
+                        loser_saw_event.store(
+                            (call.stop)()
+                                && call.native_stop.is_some_and(|byte| byte.load(SEQ) != 0)
+                                && call.lapic.vector_state(0x51).0,
+                            SEQ,
+                        );
+                    }
+                    completed.fetch_or(1 << call.cpu, SEQ);
+                    call.gate.release();
+                }
+                Ok(Executed::default())
+            },
+            None,
+            |control| {
+                let lost = control.wait_until(WAIT, || {
+                    let owner = winner.load(SEQ);
+                    if owner == NO_OWNER {
+                        return false;
+                    }
+                    let peer = &control.shared.cells[1 - owner];
+                    peer.busy.load(SEQ) && peer.quiet.load(SEQ) && peer.split_losses.load(SEQ) > 0
+                });
+                if !lost {
+                    release.store(true, SEQ);
+                    panic!("no exclusive waiter reached the gate");
+                }
+                let loser = 1 - winner.load(SEQ);
+                let kick = &control.shared.kicks.cells[loser];
+                // Clear the boundary kick from contention before posting a distinct real event.
+                // The vCPU is quiet inside acquire and cannot clear these fields itself.
+                kick.flag.store(false, SEQ);
+                kick.native_stop.as_ref().unwrap().store(0, SEQ);
+                let epoch = kick.irq_epoch.load(SEQ);
+                control
+                    .lapic(loser)
+                    .unwrap()
+                    .request_fixed_edge(0x51)
+                    .unwrap();
+                let event_posted = kick.flag.load(SEQ)
+                    && kick.native_stop.as_ref().unwrap().load(SEQ) != 0
+                    && kick.irq_epoch.load(SEQ) == epoch + 1;
+                release.store(true, SEQ);
+                assert!(event_posted, "real IRQ did not publish its wake state");
+                assert!(control.wait_until(WAIT, || completed.load(SEQ) == 3));
+                assert!(
+                    loser_saw_event.load(SEQ),
+                    "gate release lost the real IRQ wake"
+                );
+                control.stop_all(WAIT).expect("STOP must still acknowledge");
+            },
+        )
+        .unwrap();
+        assert_joined(&report, 2);
+        assert!(loser_saw_event.load(SEQ));
+    }
+
+    static COHORT_TEST_ENTERED: AtomicBool = AtomicBool::new(false);
+    static COHORT_TEST_RELEASE: AtomicBool = AtomicBool::new(false);
+    static COHORT_TEST_LOST: AtomicBool = AtomicBool::new(false);
+
+    fn note_cohort_lost(cpu: usize) {
+        assert_eq!(cpu, 0);
+        COHORT_TEST_LOST.store(true, SEQ);
+    }
+
+    fn hold_cohort_quiet(cpu: usize) {
+        assert_eq!(cpu, 0);
+        COHORT_TEST_ENTERED.store(true, SEQ);
+        let until = Instant::now() + WAIT;
+        while !COHORT_TEST_RELEASE.load(SEQ) && Instant::now() < until {
+            thread::yield_now();
+        }
+        assert!(COHORT_TEST_RELEASE.load(SEQ), "cohort test hook timed out");
+    }
+
+    #[test]
+    fn cohort_quiet_handoff_preserves_irq_and_concurrent_stop() {
+        COHORT_TEST_ENTERED.store(false, SEQ);
+        COHORT_TEST_RELEASE.store(false, SEQ);
+        COHORT_TEST_LOST.store(false, SEQ);
+        let mut board = board(2);
+        for (cpu, rip, stack) in [(0, CODE_0, STACK_0), (1, CODE_1, STACK_1)] {
+            install(
+                &mut board,
+                cpu,
+                long_state(rip, stack, TABLES_0, false),
+                0xd01,
+            );
+        }
+        let started = [AtomicBool::new(false), AtomicBool::new(false)];
+        let ready = AtomicUsize::new(0);
+        let start_zero = AtomicBool::new(false);
+        let start_one = AtomicBool::new(false);
+        let owner_ready = AtomicBool::new(false);
+        let release_owner = AtomicBool::new(false);
+        let zero_owner = AtomicBool::new(false);
+        let release_zero = AtomicBool::new(false);
+        let saw_irq = AtomicBool::new(false);
+        let complete = AtomicUsize::new(0);
+        let (report, ()) = run_threads_with(
+            &mut board,
+            ParallelConfig {
+                cohort_quiet: Some(hold_cohort_quiet),
+                cohort_lost: Some(note_cohort_lost),
+                ..open_config(8)
+            },
+            true,
+            &|call| {
+                if !started[call.cpu].swap(true, SEQ) {
+                    ready.fetch_or(1 << call.cpu, SEQ);
+                    let start = if call.cpu == 0 {
+                        &start_zero
+                    } else {
+                        &start_one
+                    };
+                    let until = Instant::now() + WAIT;
+                    while !start.load(SEQ) && Instant::now() < until {
+                        thread::yield_now();
+                    }
+                    assert!(start.load(SEQ), "controller did not start requester");
+                    call.gate.acquire_for_descriptor().unwrap();
+                    if call.cpu == 1 {
+                        owner_ready.store(true, SEQ);
+                        while !release_owner.load(SEQ) && Instant::now() < until {
+                            thread::yield_now();
+                        }
+                        assert!(release_owner.load(SEQ), "controller did not release owner");
+                    } else {
+                        saw_irq.store(
+                            call.lapic.vector_state(0x51).0
+                                && call.native_stop.is_some_and(|byte| byte.load(SEQ) != 0),
+                            SEQ,
+                        );
+                        zero_owner.store(true, SEQ);
+                        while !release_zero.load(SEQ) && Instant::now() < until {
+                            thread::yield_now();
+                        }
+                        assert!(
+                            release_zero.load(SEQ),
+                            "controller did not release second owner"
+                        );
+                    }
+                    complete.fetch_or(1 << call.cpu, SEQ);
+                    call.gate.release();
+                }
+                Ok(Executed::default())
+            },
+            None,
+            |control| {
+                assert!(control.wait_until(WAIT, || ready.load(SEQ) == 3));
+                // A previous eligible request from CPU1 gives CPU0 the gathering hint.
+                control
+                    .shared
+                    .last_descriptor_request
+                    .store(1, Ordering::Relaxed);
+                start_zero.store(true, SEQ);
+                assert!(control.wait_until(WAIT, || COHORT_TEST_ENTERED.load(SEQ)));
+                assert!(control.shared.cells[0].quiet.load(SEQ));
+                assert_eq!(control.shared.split_owner.load(SEQ), NO_OWNER);
+                start_one.store(true, SEQ);
+                assert!(control.wait_until(WAIT, || owner_ready.load(SEQ)));
+                assert_eq!(control.shared.split_owner.load(SEQ), 1);
+                assert!(!control.shared.cells[1].quiet.load(SEQ));
+                control.lapic(0).unwrap().request_fixed_edge(0x51).unwrap();
+                assert!(
+                    control.shared.kicks.cells[0]
+                        .native_stop
+                        .as_ref()
+                        .unwrap()
+                        .load(SEQ)
+                        != 0
+                );
+                COHORT_TEST_RELEASE.store(true, SEQ);
+                assert!(control.wait_until(WAIT, || COHORT_TEST_LOST.load(SEQ)));
+                assert!(control.shared.cells[0].quiet.load(SEQ));
+                let proof = thread::scope(|scope| {
+                    let release_on_stop = scope.spawn(|| {
+                        let seen = control.wait_until(WAIT, || control.stopped());
+                        release_owner.store(true, SEQ);
+                        let acquired = control.wait_until(WAIT, || zero_owner.load(SEQ));
+                        let owner = control.shared.split_owner.load(SEQ);
+                        let quiet = control.shared.cells[0].quiet.load(SEQ);
+                        release_zero.store(true, SEQ);
+                        (seen, acquired, owner, quiet)
+                    });
+                    let proof = control.stop_all(WAIT);
+                    let (seen, acquired, owner, quiet) = release_on_stop.join().unwrap();
+                    assert!(seen && acquired);
+                    assert_eq!(owner, 0);
+                    assert!(!quiet, "the new owner must clear quiet after CAS");
+                    proof.expect("STOP while the owner and contender are active")
+                });
+                assert_eq!(complete.load(SEQ), 3);
+                assert!(saw_irq.load(SEQ));
+                assert_eq!(proof.acks.len(), 2);
+            },
+        )
+        .unwrap();
+        assert_joined(&report, 2);
+    }
+
+    #[test]
+    fn cohort_hint_ignores_same_cpu_held_and_split_requests() {
+        let mut board = sleeping_ap_board();
+        let (report, ()) = run_threads_with(
+            &mut board,
+            open_config(8),
+            true,
+            &fixture_quantum,
+            None,
+            |control| {
+                wait_for_sleep(control, 0);
+                wait_for_sleep(control, 1);
+                let shared = control.shared;
+                assert_eq!(
+                    shared.last_descriptor_request.load(Ordering::Relaxed),
+                    NO_OWNER
+                );
+                shared.acquire_exclusive(0, false, false).unwrap();
+                shared.split_release(0, false);
+                assert_eq!(shared.last_descriptor_request.load(Ordering::Relaxed), 0);
+                shared.acquire_exclusive(0, false, false).unwrap();
+                shared.split_release(0, false);
+                assert_eq!(shared.last_descriptor_request.load(Ordering::Relaxed), 0);
+                shared.last_descriptor_request.store(1, Ordering::Relaxed);
+                shared.acquire_exclusive(0, false, true).unwrap();
+                shared.split_release(0, true);
+                assert_eq!(shared.last_descriptor_request.load(Ordering::Relaxed), 1);
+                shared.acquire_exclusive(0, true, false).unwrap();
+                shared.split_release(0, false);
+                assert_eq!(shared.last_descriptor_request.load(Ordering::Relaxed), 1);
+            },
+        )
+        .unwrap();
+        assert_joined(&report, 2);
+    }
+
+    static COHORT_TIMEOUT_HOOKS: AtomicUsize = AtomicUsize::new(0);
+
+    fn count_timeout_gather(cpu: usize) {
+        assert_eq!(cpu, 0);
+        COHORT_TIMEOUT_HOOKS.fetch_add(1, SEQ);
+    }
+
+    static LOSER_TIMEOUT_ENTERED: AtomicBool = AtomicBool::new(false);
+    static LOSER_TIMEOUT_RELEASE_HOOK: AtomicBool = AtomicBool::new(false);
+    static LOSER_TIMEOUT_LOST: AtomicBool = AtomicBool::new(false);
+
+    fn hold_loser_timeout_gather(cpu: usize) {
+        assert_eq!(cpu, 0);
+        LOSER_TIMEOUT_ENTERED.store(true, SEQ);
+        let until = Instant::now() + WAIT;
+        while !LOSER_TIMEOUT_RELEASE_HOOK.load(SEQ) && Instant::now() < until {
+            thread::yield_now();
+        }
+        assert!(
+            LOSER_TIMEOUT_RELEASE_HOOK.load(SEQ),
+            "gather hook timed out"
+        );
+    }
+
+    fn note_loser_timeout_cas(cpu: usize) {
+        assert_eq!(cpu, 0);
+        LOSER_TIMEOUT_LOST.store(true, SEQ);
+    }
+
+    #[test]
+    fn gathered_loser_timeout_clears_quiet_without_releasing_owner() {
+        LOSER_TIMEOUT_ENTERED.store(false, SEQ);
+        LOSER_TIMEOUT_RELEASE_HOOK.store(false, SEQ);
+        LOSER_TIMEOUT_LOST.store(false, SEQ);
+        let mut board = board(2);
+        for (cpu, rip, stack) in [(0, CODE_0, STACK_0), (1, CODE_1, STACK_1)] {
+            install(
+                &mut board,
+                cpu,
+                long_state(rip, stack, TABLES_0, false),
+                0xd01,
+            );
+        }
+        let started = [AtomicBool::new(false), AtomicBool::new(false)];
+        let ready = AtomicUsize::new(0);
+        let begin = [AtomicBool::new(false), AtomicBool::new(false)];
+        let owner_ready = AtomicBool::new(false);
+        let release_owner = AtomicBool::new(false);
+        let release_loser = AtomicBool::new(false);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        // Even if a controller assertion fails, do not strand either worker or the hook.
+        struct ReleaseOnDrop<'a> {
+            begin: &'a [AtomicBool; 2],
+            owner: &'a AtomicBool,
+            loser: &'a AtomicBool,
+        }
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                for flag in self.begin {
+                    flag.store(true, SEQ);
+                }
+                LOSER_TIMEOUT_RELEASE_HOOK.store(true, SEQ);
+                self.owner.store(true, SEQ);
+                self.loser.store(true, SEQ);
+            }
+        }
+        let (report, ()) = run_threads_with(
+            &mut board,
+            ParallelConfig {
+                split_timeout: Duration::from_millis(50),
+                cohort_quiet: Some(hold_loser_timeout_gather),
+                cohort_lost: Some(note_loser_timeout_cas),
+                ..open_config(8)
+            },
+            true,
+            &|call| {
+                if !started[call.cpu].swap(true, SEQ) {
+                    ready.fetch_or(1 << call.cpu, SEQ);
+                    let until = Instant::now() + WAIT;
+                    while !begin[call.cpu].load(SEQ) && Instant::now() < until {
+                        thread::yield_now();
+                    }
+                    assert!(begin[call.cpu].load(SEQ), "controller did not start worker");
+                    if call.cpu == 1 {
+                        call.gate.acquire_for_descriptor().unwrap();
+                        owner_ready.store(true, SEQ);
+                        while !release_owner.load(SEQ) && Instant::now() < until {
+                            thread::yield_now();
+                        }
+                        call.gate.release();
+                    } else {
+                        let outcome = call.gate.acquire_for_descriptor();
+                        sender.send(outcome).unwrap();
+                        while !release_loser.load(SEQ) && Instant::now() < until {
+                            thread::yield_now();
+                        }
+                    }
+                }
+                Ok(Executed::default())
+            },
+            None,
+            |control| {
+                let _cleanup = ReleaseOnDrop {
+                    begin: &begin,
+                    owner: &release_owner,
+                    loser: &release_loser,
+                };
+                assert!(control.wait_until(WAIT, || ready.load(SEQ) == 3));
+                control
+                    .shared
+                    .last_descriptor_request
+                    .store(1, Ordering::Relaxed);
+                begin[0].store(true, SEQ);
+                assert!(control.wait_until(WAIT, || LOSER_TIMEOUT_ENTERED.load(SEQ)));
+                assert!(control.shared.cells[0].quiet.load(SEQ));
+                assert_eq!(control.shared.split_owner.load(SEQ), NO_OWNER);
+                begin[1].store(true, SEQ);
+                assert!(control.wait_until(WAIT, || owner_ready.load(SEQ)));
+                assert_eq!(control.shared.split_owner.load(SEQ), 1);
+                // Keep the winning gate held until the losing requester times out.
+                LOSER_TIMEOUT_RELEASE_HOOK.store(true, SEQ);
+                let outcome = receiver.recv_timeout(WAIT);
+                let lost = LOSER_TIMEOUT_LOST.load(SEQ);
+                let owner = control.shared.split_owner.load(SEQ);
+                let loser_quiet = control.shared.cells[0].quiet.load(SEQ);
+                let loser_safe = control.shared.cells[0].safe.load(SEQ);
+                let loser_busy = control.shared.cells[0].busy.load(SEQ);
+                let ending = control.is_finished();
+                release_loser.store(true, SEQ);
+                release_owner.store(true, SEQ);
+                assert_eq!(
+                    outcome.unwrap().unwrap_err(),
+                    "the exclusive vCPU did not release in time"
+                );
+                assert!(lost, "the gathered requester must lose its CAS");
+                assert_eq!(
+                    owner, 1,
+                    "the loser must not release the other owner's gate"
+                );
+                assert!(!loser_quiet && !loser_safe && loser_busy && !ending);
+            },
+        )
+        .unwrap();
+        assert_joined(&report, 2);
+        assert_eq!(report.finished, ParallelFinish::Stopped);
+    }
+
+    #[test]
+    fn cohort_same_cpu_skips_gather_and_other_cpu_gathers_before_timeout() {
+        COHORT_TIMEOUT_HOOKS.store(0, SEQ);
+        let mut board = board(2);
+        for (cpu, rip, stack) in [(0, CODE_0, STACK_0), (1, CODE_1, STACK_1)] {
+            install(
+                &mut board,
+                cpu,
+                long_state(rip, stack, TABLES_0, false),
+                0xd01,
+            );
+        }
+        let started = [AtomicBool::new(false), AtomicBool::new(false)];
+        let ready = AtomicUsize::new(0);
+        let begin = AtomicUsize::new(0);
+        let stage = AtomicUsize::new(0);
+        let release = AtomicBool::new(false);
+        let (report, ()) = run_threads_with(
+            &mut board,
+            ParallelConfig {
+                split_timeout: Duration::from_millis(20),
+                cohort_quiet: Some(count_timeout_gather),
+                ..open_config(8)
+            },
+            true,
+            &|call| {
+                if !started[call.cpu].swap(true, SEQ) {
+                    ready.fetch_or(1 << call.cpu, SEQ);
+                    let until = Instant::now() + WAIT;
+                    if call.cpu == 0 {
+                        while begin.load(SEQ) < 1 && Instant::now() < until {
+                            thread::yield_now();
+                        }
+                        assert!(begin.load(SEQ) >= 1);
+                        let error = call.gate.acquire_for_descriptor().unwrap_err();
+                        assert_eq!(error, "the other vCPUs did not stand still in time");
+                        stage.store(1, SEQ);
+                        while begin.load(SEQ) < 2 && Instant::now() < until {
+                            thread::yield_now();
+                        }
+                        assert!(begin.load(SEQ) >= 2);
+                        let error = call.gate.acquire_for_descriptor().unwrap_err();
+                        assert_eq!(error, "the other vCPUs did not stand still in time");
+                        stage.store(2, SEQ);
+                    }
+                    while !release.load(SEQ) && Instant::now() < until {
+                        thread::yield_now();
+                    }
+                    assert!(release.load(SEQ));
+                }
+                Ok(Executed::default())
+            },
+            None,
+            |control| {
+                assert!(control.wait_until(WAIT, || ready.load(SEQ) == 3));
+                assert!(
+                    !control.shared.cells[1].quiet.load(SEQ),
+                    "peer must be active"
+                );
+                control
+                    .shared
+                    .last_descriptor_request
+                    .store(0, Ordering::Relaxed);
+                begin.store(1, SEQ);
+                let timed = control.wait_until(WAIT, || stage.load(SEQ) >= 1);
+                let owner = control.shared.split_owner.load(SEQ);
+                let quiet = control.shared.cells[0].quiet.load(SEQ);
+                let hooks_before = COHORT_TIMEOUT_HOOKS.load(SEQ);
+                if !timed {
+                    release.store(true, SEQ);
+                }
+                assert!(timed, "same-CPU descriptor acquire did not time out");
+                assert_eq!(owner, NO_OWNER);
+                assert!(!quiet, "timed-out owner must not remain quiet");
+                assert_eq!(
+                    hooks_before, 0,
+                    "same CPU must not enter gather with active peer"
+                );
+                assert!(!control.shared.cells[1].quiet.load(SEQ));
+                control
+                    .shared
+                    .last_descriptor_request
+                    .store(1, Ordering::Relaxed);
+                begin.store(2, SEQ);
+                let completed = control.wait_until(WAIT, || stage.load(SEQ) >= 2);
+                let hooks_after = COHORT_TIMEOUT_HOOKS.load(SEQ);
+                let final_owner = control.shared.split_owner.load(SEQ);
+                let final_quiet = control.shared.cells[0].quiet.load(SEQ);
+                release.store(true, SEQ);
+                assert!(completed, "different-CPU gather did not time out");
+                assert_eq!(hooks_after, 1, "different CPU must enter gather");
+                assert_eq!(final_owner, NO_OWNER);
+                assert!(
+                    !final_quiet,
+                    "gathering requester must clear quiet after timeout"
+                );
+            },
+        )
+        .unwrap();
+        assert_joined(&report, 2);
+    }
+
+    #[test]
+    fn exclusive_loser_publishes_quiet_and_retries_after_release() {
+        let mut board = board(2);
+        for (cpu, rip, stack) in [(0, CODE_0, STACK_0), (1, CODE_1, STACK_1)] {
+            install(
+                &mut board,
+                cpu,
+                long_state(rip, stack, TABLES_0, false),
+                0xd01,
+            );
+        }
+        let started = [AtomicBool::new(false), AtomicBool::new(false)];
+        let arrived = AtomicUsize::new(0);
+        let winner = AtomicUsize::new(NO_OWNER);
+        let release = AtomicBool::new(false);
+        let completed = AtomicUsize::new(0);
+        let (report, ()) = run_threads(
+            &mut board,
+            open_config(8),
+            &|call| {
+                if !started[call.cpu].swap(true, SEQ) {
+                    arrived.fetch_add(1, SEQ);
+                    while arrived.load(SEQ) != 2 && !(call.stop)() {
+                        thread::yield_now();
+                    }
+                    call.gate.acquire().unwrap();
+                    if winner
+                        .compare_exchange(NO_OWNER, call.cpu, SEQ, SEQ)
+                        .is_ok()
+                    {
+                        while !release.load(SEQ) && !(call.stop)() {
+                            thread::yield_now();
+                        }
+                    }
+                    completed.fetch_or(1 << call.cpu, SEQ);
+                    call.gate.release();
+                }
+                Ok(Executed::default())
+            },
+            |control| {
+                let observed = control.wait_until(WAIT, || {
+                    let owner = winner.load(SEQ);
+                    if owner == NO_OWNER {
+                        return false;
+                    }
+                    let loser = &control.shared.cells[1 - owner];
+                    loser.busy.load(SEQ)
+                        && loser.quiet.load(SEQ)
+                        && loser.split_losses.load(SEQ) > 0
+                });
+                release.store(true, SEQ);
+                assert!(observed, "loser did not reach quiet contention");
+                assert!(control.wait_until(WAIT, || completed.load(SEQ) == 3));
+            },
+        )
+        .unwrap();
+        assert_joined(&report, 2);
+        assert_eq!(completed.load(SEQ), 3);
+    }
+
     /// A vCPU asleep in `HLT` makes no guest call or step while nothing is posted.
     #[test]
     fn a_sleeping_vcpu_runs_nothing_and_acknowledges_a_stop_at_once() {
@@ -6217,12 +7372,9 @@ mod qos_option_tests {
     }
 }
 
-/// The hot atomics of the shared state sit where they sat before the idle pacing was added
-/// (measured at 0aeb2d4): the host side of the idle arbiter lives in [`Kicks`], not here, because
-/// a new field moved every offset after it by 8 bytes and a measured +1.7% in the parallel hot
-/// loop was not ruled out as a cache-line effect. The numbers are those of the pinned toolchain's
-/// field order; if a compiler update reorders the fields, re-measure the parallel hot loop (A/B
-/// against the previous layout) before changing them.
+/// Pins the measured test-build layout (ISSUE-874); test-only ParallelConfig hooks make it
+/// different from the ordinary production layout. Before changing these expectations, remeasure
+/// both layouts and compare the parallel workload as in PM22, including the production build.
 #[cfg(test)]
 mod shared_state_layout {
     use super::*;
@@ -6231,16 +7383,22 @@ mod shared_state_layout {
     #[test]
     fn shared_state_layout_is_pinned() {
         type S = SharedState<'static>;
-        assert_eq!(size_of::<S>(), 504);
+        assert_eq!(size_of::<S>(), 528);
+        assert_eq!(size_of::<ParallelConfig>(), 112);
         let fields = [
-            ("frame_retired", offset_of!(S, frame_retired), 208),
-            ("stop_all", offset_of!(S, stop_all), 499),
-            ("finish", offset_of!(S, finish), 500),
-            ("split_owner", offset_of!(S, split_owner), 352),
-            ("owner", offset_of!(S, owner), 376),
-            ("accounted_retired", offset_of!(S, accounted_retired), 400),
-            ("irq", offset_of!(S, irq), 408),
-            ("remaining", offset_of!(S, remaining), 448),
+            ("frame_retired", offset_of!(S, frame_retired), 224),
+            ("stop_all", offset_of!(S, stop_all), 523),
+            ("finish", offset_of!(S, finish), 524),
+            ("split_owner", offset_of!(S, split_owner), 368),
+            (
+                "last_descriptor_request",
+                offset_of!(S, last_descriptor_request),
+                376,
+            ),
+            ("owner", offset_of!(S, owner), 400),
+            ("accounted_retired", offset_of!(S, accounted_retired), 424),
+            ("irq", offset_of!(S, irq), 432),
+            ("remaining", offset_of!(S, remaining), 472),
         ];
         for (name, actual, expected) in fields {
             assert_eq!(actual, expected, "SharedState::{name} moved");

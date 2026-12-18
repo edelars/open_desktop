@@ -1,0 +1,18 @@
+Background VBROADCASTSS bounded LF runs, 2026-12-12 UTC
+Apple M3 Max, macOS 26.7.1 arm64, Debian, 1 vCPU, 4096 MiB, NVMe write cache; release; senya nice -5. No profile, sample or PC map. Budget 1165700000000; exit 5, completed false, before next marker. Object cap600s, Background cap180s, global cap2400s; no cap reached.
+All marker offset 31389; marker retired 1162022968322; final retired 1165699998825; delta 3677030503; transcript 31390 bytes SHA256 513f5c06f7c296eed4c523ad098c0f7393b6d1f8300536f912aac860d0b95ed5. All 465 LF offset/retired pairs, COM1 and path-normalized stdout JSON match. JSON is not a complete CPU/RAM hash.
+
+run                                      variant    LF-to-budget-s   prefix-s    maxrss-bytes   trace-sha256
+20261212-034104-firmware-geekbench-1vcpu baseline   70.700012292     1223.733    4743970816     ec7c9d78654832214fa1b47dd007227ecf72a73da648d04ca851a337cb47011b
+20261212-040217-firmware-geekbench-1vcpu candidate  46.563945625     1200.579    4744658944     5290e9c2faed2120135292902b10ef6aec0a6ccd00148e719e1ec779ca11164f
+20261212-042310-firmware-geekbench-1vcpu candidate  46.309875666     1200.478    4744986624     c8ce64d9f0d5a2310db91fd99526513abb138161f47dc96e58e6cd68373e133d
+
+Runner SHA256 baseline ce3954a17cd737189e3168a9e8c9edc59b2f88c20b8a966517632cdd8a9ba9e9; candidate 59adda9f7370184239bdfc17af34bd86a19d5b85b15890dd34d2362380052a25. Watcher SHA256 3b216582fd6cf6f193f9b042c7bb747e8a4db84ad1fb26fa7ba8531c0dfaa036. runner-proof.json verifies SHA before/after, PID, nice, trace/transcript/stdout hashes; summary.runner refers to watcher and profile=debug is a path heuristic.
+942-file manifests baseline b318f9a8b5bbb8148ad5af825403e9f2905851fb6f0f52118659f1d1568bb8ad; candidate 9ea3ecce9568a776596a45ae700e926ce8d9f417a274c812c80ad4e0cdc62c05. Only jit.rs differs: baseline 560be2bf97e0964a71d37cc5d4087ff027d0e49d45141a32452b047a5244cbb1; candidate 4bacbd660ecd33160e2a38a6b9ef529b7caceec676f8bd9a27f7b8fe0cf4fd36. Remove VexBroadcastss256 enum variant, homed alternative, admission arm and emission arm to reconstruct baseline; verify SHA. Manifests do not cryptographically prove compilation.
+CodexBar approximately 100% CPU at baseline start, 0% from elapsed 01:25 and at Background; repeat candidate ~100% at 07:18, 0% at 09:36 and Background. fseventsd ~83-89% in sampled target conditions; thermal state uncontrolled.
+Artifacts: work/debian-bench/runs/<run>/com1-lf-manifest.json, com1-lf-trace.txt, com1-live.txt, runner-proof.json, stdout.txt, summary.json and section-observation.txt; not committed.
+
+Reproduce with an instrumented release runner in OD_SECTION_RUNNER, ordinary user with inherited nice -5:
+python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 1165700000000 --com1-live
+Seal once then read without --seal:
+python3 tools/bench/com1_lf_interval.py <run-dir> --runner-sha256 <actual-sha> --budget 1165700000000 --final-retired 1165699998825 --marker '  Running Background Blur' --seal

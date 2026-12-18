@@ -1,0 +1,8 @@
+Synthetic Object Remover-inspired SSE FPSR screen, 2026-12-13
+Host: Apple M3 Max; 38654705664 bytes RAM; macOS 26.7.1 build 25G241; rustc 1.99.0, LLVM 23.1.1; arm64.
+Release cargo test -p od-machine --lib --release --offline --no-run; A/B built sequentially in same isolated source copy. 942 source SHA before/after each build matched; A/B differ only jit.rs. Baseline jit ef3ae8de9f3965d4e9a917c95fea94a6692d3aeb9c6e2a4d277336c867406a4d; candidate e460e1a9fc6726cf3ef582cb767d151b72ec27576f399876e7b0cf92d7f839a0.
+Run in order A1 B1 B2 A2 with sudo -n nice -n -5 su senya -c 'python3 -u /private/tmp/od-remover-fpsr-exec.py BINARY SHA'; UID/eUID/nice and binary SHA verified before exec, diagnostics cleared. N=100000 fixed. Before: no VM, builds or active graph update; idle graphify-mcp 0%; fseventsd 85.8% of one CPU. After: fseventsd 82.8%. Thermal conditions uncontrolled.
+Warm ns: 83585833 75638334 75834833 83798417.
+Cold ns: 107982125 101847042 75982458 84498625.
+Warm A/B median ns: 83692125 / 75736583.5; change -9.50572291%. A1/B1 -9.50818903%, A2/B2 -9.50326305%; median difference 7955541.5 ns; A range 212584 ns, B range 196499 ns; ranges disjoint. All runs oracle, full cold/warm parity, HLT-only general step and counts PASS; instructions 9900003, retired 9900002. Cold medians 96240375 / 88914750 ns; cold variation substantial. No VM run or full benchmark score.
+Build proof and source manifests alongside this file; exact build script remains /private/tmp/od-remover-fpsr-build.py (SHA256 f7c8fc88f46c9b03da29373185caa1908282c765390347d24c3cc6dea4476923); exec script alongside (SHA256 40c233df819b66f07ea6be4c860b7e2204a677269d75b69f980fb907bfc61dd3). Independent Sol raw audit PASS.

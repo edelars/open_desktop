@@ -1,0 +1,90 @@
+[
+  {
+    "pid": 38363,
+    "mode": "dual",
+    "variant": "A",
+    "sha256": "13be9c590bf95ce556d06d781545aceecaf2d1eef6de6f69cd04b67d14273375",
+    "cold_ns": 1130605542,
+    "warm_ns": 1126917583,
+    "instructions": 2550003,
+    "turbo_retired": 150002,
+    "general_steps": 2400001
+  },
+  {
+    "pid": 38575,
+    "mode": "dual",
+    "variant": "HDR",
+    "sha256": "b61b6b34ad948c55b7eeab27b33cee20017c6369ed12e13316160538afa77da6",
+    "cold_ns": 40365667,
+    "warm_ns": 38367833,
+    "instructions": 2550003,
+    "turbo_retired": 2550002,
+    "general_steps": 1
+  },
+  {
+    "pid": 38756,
+    "mode": "dual",
+    "variant": "HDR",
+    "sha256": "b61b6b34ad948c55b7eeab27b33cee20017c6369ed12e13316160538afa77da6",
+    "cold_ns": 40926416,
+    "warm_ns": 40658958,
+    "instructions": 2550003,
+    "turbo_retired": 2550002,
+    "general_steps": 1
+  },
+  {
+    "pid": 38970,
+    "mode": "dual",
+    "variant": "A",
+    "sha256": "13be9c590bf95ce556d06d781545aceecaf2d1eef6de6f69cd04b67d14273375",
+    "cold_ns": 1139289458,
+    "warm_ns": 1147155416,
+    "instructions": 2550003,
+    "turbo_retired": 150002,
+    "general_steps": 2400001
+  },
+  {
+    "pid": 39240,
+    "mode": "normal",
+    "variant": "A",
+    "sha256": "13be9c590bf95ce556d06d781545aceecaf2d1eef6de6f69cd04b67d14273375",
+    "cold_ns": 40521250,
+    "warm_ns": 39217916,
+    "instructions": 2550003,
+    "turbo_retired": 2550002,
+    "general_steps": 1
+  },
+  {
+    "pid": 39509,
+    "mode": "normal",
+    "variant": "HDR",
+    "sha256": "b61b6b34ad948c55b7eeab27b33cee20017c6369ed12e13316160538afa77da6",
+    "cold_ns": 40657666,
+    "warm_ns": 38104333,
+    "instructions": 2550003,
+    "turbo_retired": 2550002,
+    "general_steps": 1
+  },
+  {
+    "pid": 39774,
+    "mode": "normal",
+    "variant": "HDR",
+    "sha256": "b61b6b34ad948c55b7eeab27b33cee20017c6369ed12e13316160538afa77da6",
+    "cold_ns": 39982208,
+    "warm_ns": 40201125,
+    "instructions": 2550003,
+    "turbo_retired": 2550002,
+    "general_steps": 1
+  },
+  {
+    "pid": 39956,
+    "mode": "normal",
+    "variant": "A",
+    "sha256": "13be9c590bf95ce556d06d781545aceecaf2d1eef6de6f69cd04b67d14273375",
+    "cold_ns": 38887250,
+    "warm_ns": 39026833,
+    "instructions": 2550003,
+    "turbo_retired": 2550002,
+    "general_steps": 1
+  }
+]

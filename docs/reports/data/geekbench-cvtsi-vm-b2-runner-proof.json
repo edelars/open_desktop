@@ -1,0 +1,11 @@
+{
+  "run_id": "20261212-230359-firmware-geekbench-1vcpu",
+  "pid": 97269,
+  "runner_path": "/private/tmp/od_runner_horizon_cvtsi_B",
+  "runner_sha256_before": "0c23d5e6b67837ea88bc8d88a18f80f24d492066fef685b3d8e46b4af19f96c4",
+  "runner_sha256_after": "0c23d5e6b67837ea88bc8d88a18f80f24d492066fef685b3d8e46b4af19f96c4",
+  "nice": -5,
+  "trace_sha256": "6ea5cc7508636d445b908331053caf02b6dfcbf76a5edf39b86d212a2261aaeb",
+  "transcript_sha256": "93af491a61dda23c8423f2f412b02791ca4caec6ed3dad1b7bb908c7659ef15e",
+  "stdout_sha256": "4169c0ed878f54a0c63b3cda92d1060b193b0407e1abd2669d242a7d041a4fb4"
+}

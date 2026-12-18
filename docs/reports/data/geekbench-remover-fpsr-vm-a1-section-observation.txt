@@ -1,0 +1,6 @@
+runner=/private/tmp/od_runner_object_remover_pc60 sha256_before=4a0ed10d554d47864075927781e9bd9852f821d18a9d8a376659216b80a06ad7 pid=77967 uid=501 nice=-5 launch=0.050697291 background_cap=3600 section=object_remover
+object_start=903.52668475
+background_start=1142.244309208
+horizon_start=3578.39716225
+remover_start=4021.792287916
+runner_exit=5 sha256_after=4a0ed10d554d47864075927781e9bd9852f821d18a9d8a376659216b80a06ad7 maxrss=4743217152

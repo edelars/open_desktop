@@ -1,0 +1,183 @@
+--- a/crates/od-isa/src/pf_probe.rs
++++ b/crates/od-isa/src/pf_probe.rs
+@@ -9,6 +9,7 @@
+ static PHASE: OnceLock<Mutex<Phase>> = OnceLock::new();
+ static START: OnceLock<Instant> = OnceLock::new();
+ static END_NS: AtomicU64 = AtomicU64::new(0);
++static FILE_WINDOW: OnceLock<bool> = OnceLock::new();
+ #[derive(Default)]
+ struct Phase {
+     line: Vec<u8>,
+@@ -54,6 +55,34 @@
+         .trim_end_matches('\r')
+         .to_owned();
+     phase.line.clear();
++    let file_window =
++        *FILE_WINDOW.get_or_init(|| std::env::var("OD_PHASE_GB_FILE").ok().as_deref() == Some("1"));
++    if file_window {
++        if !phase.started && line.trim() == "Running File Compression" {
++            phase.started = true;
++            START.get_or_init(Instant::now);
++            ACTIVE.store(true, Ordering::Release);
++            eprintln!("PF_PROBE phase=start wall_ns={}", wall_ns());
++        } else if phase.started && line.trim() == "Running Navigation" {
++            END_NS.store(
++                START
++                    .get()
++                    .unwrap()
++                    .elapsed()
++                    .as_nanos()
++                    .min(u64::MAX as u128) as u64,
++                Ordering::Release,
++            );
++            ACTIVE.store(false, Ordering::Release);
++            phase.finished = true;
++            eprintln!(
++                "PF_PROBE phase=end wall_ns={} elapsed_ns={} workers=1",
++                wall_ns(),
++                END_NS.load(Ordering::Acquire)
++            );
++        }
++        return;
++    }
+     if !phase.started && line == "OD-SMP start" {
+         phase.started = true;
+         START.get_or_init(Instant::now);
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -695,6 +695,11 @@
+     q5_repeated_retired: u64,
+     q5_repeated_calls_only: u64,
+     q5_repeated_no_progress: u64,
++    q6_started_in_window: bool,
++    q6_adjacent: u64,
++    q6_same: u64,
++    q6_before_snapshot: u64,
++    q6_not_seen: u64,
+     barrier: PfRow,
+     sleep: PfRow,
+     sleep_starts: u64,
+@@ -767,7 +772,7 @@
+ impl<'a> Q5Wait<'a> {
+     fn new(flag: &'a AtomicBool, set: bool) -> Self {
+         if set {
+-            flag.store(true, Ordering::Relaxed);
++            flag.store(true, SEQ);
+         }
+         Self { flag, set }
+     }
+@@ -775,7 +780,7 @@
+ impl Drop for Q5Wait<'_> {
+     fn drop(&mut self) {
+         if self.set {
+-            self.flag.store(false, Ordering::Relaxed);
++            self.flag.store(false, SEQ);
+         }
+     }
+ }
+@@ -801,6 +806,7 @@
+             s.sleep_starts, s.calls, s.retired, s.call_edges);
+         eprintln!("OD-PF-GATHER cpu={cpu} row=count,ns,max_ns,edge gather=({},{},{},{}) exit_order=owner,quiet,stop,finish,limit,deadline exits={:?}", s.gather.count, s.gather.ns, s.gather.max_ns, s.gather.edge, s.gather_exit);
+         eprintln!("OD-PF-Q5 cpu={cpu} hist_request={:?} hist_owner={:?} hist_loser={:?} hist_hold={:?} hist_reentry={:?} samples={} repeated={} waiting={} retired={} calls_only={} no_progress={}", s.q5_hist[0], s.q5_hist[1], s.q5_hist[2], s.q5_hist[3], s.q5_reentry, s.q5_samples, s.q5_repeated, s.q5_repeated_waiting, s.q5_repeated_retired, s.q5_repeated_calls_only, s.q5_repeated_no_progress);
++        eprintln!("OD-PF-Q6 cpu={cpu} adjacent={} same={} before_snapshot={} not_seen={}", s.q6_adjacent, s.q6_same, s.q6_before_snapshot, s.q6_not_seen);
+     });
+ }
+ 
+@@ -830,6 +836,9 @@
+     split_owner: AtomicUsize,
+     // Q5: last descriptor-owner kick mask; bit 63 marks a valid observation.
+     q5_previous_kicks: AtomicU64,
++    // Previous descriptor-release snapshot; guarded by gate ownership.
++    q6_previous_owner: AtomicUsize,
++    q6_previous_waiters: AtomicU64,
+     /// Scheduling hint only: the last eligible descriptor requester.
+     last_descriptor_request: AtomicUsize,
+     controller: OnceLock<Thread>,
+@@ -1204,6 +1213,7 @@
+             let mut s = s.borrow_mut();
+             s.category = category;
+             s.q5_descriptor = !count_split_lock;
++            s.q6_started_in_window = !count_split_lock && q5_active;
+             if !count_split_lock
+                 && category == 1
+                 && q5_active
+@@ -1308,9 +1318,6 @@
+                     }
+                     // The owner asks only peers not already quiet to reach a boundary.
+                     let (q5_kicks, q5_waiting) = self.kick_nonquiet_peers(cpu);
+-                    if !count_split_lock {
+-                        self.q5_record_kicks(q5_kicks, q5_waiting);
+-                    }
+                     if preserve_owner_kick {
+                         self.kicks.kick(cpu);
+                     }
+@@ -1331,6 +1338,27 @@
+                         if self.others_quiet(cpu) {
+                             let ready = Instant::now();
+                             let active = od_isa::pf_probe::active();
++                            if !count_split_lock && active {
++                                // Sample progress only after all peer CPUs reported quiet.
++                                self.q5_record_kicks(q5_kicks, q5_waiting);
++                                if q5_active && self.count <= 63 {
++                                    let prior = self.q6_previous_owner.load(SEQ);
++                                    let waiters = self.q6_previous_waiters.load(SEQ);
++                                    if prior != NO_OWNER {
++                                        PF_STATS.with(|s| {
++                                            let mut s = s.borrow_mut();
++                                            s.q6_adjacent += 1;
++                                            if prior == cpu {
++                                                s.q6_same += 1;
++                                            } else if waiters & (1u64 << cpu) != 0 {
++                                                s.q6_before_snapshot += 1;
++                                            } else {
++                                                s.q6_not_seen += 1;
++                                            }
++                                        });
++                                    }
++                                }
++                            }
+                             if let Some(span) = pf_owner.0.take() {
+                                 let complete = span.start.is_some() && active;
+                                 span.finish_at(ready, active);
+@@ -1406,14 +1434,31 @@
+         debug_assert_eq!(self.split_owner.load(SEQ), cpu);
+         let released_at = Instant::now();
+         let active_at_release = od_isa::pf_probe::active();
+-        PF_STATS.with(|s| {
++        let previous_descriptor = PF_STATS.with(|s| {
+             let mut s = s.borrow_mut();
+             if s.q5_descriptor && active_at_release {
+                 s.q5_last_release = Some(released_at);
+             } else if !active_at_release {
+                 s.q5_last_release = None;
+             }
++            (s.q5_descriptor, s.q6_started_in_window)
+         });
++        if previous_descriptor.0 {
++            if previous_descriptor.1 && active_at_release && self.count <= 63 {
++                // The snapshot precedes NO_OWNER: requests that begin between their flag's
++                // read and NO_OWNER are not_seen, rather than proven to begin after release.
++                let mut waiters = 0u64;
++                for (peer, cell) in self.cells.iter().enumerate() {
++                    if cell.q5_wait.load(SEQ) {
++                        waiters |= 1u64 << peer;
++                    }
++                }
++                self.q6_previous_waiters.store(waiters, SEQ);
++                self.q6_previous_owner.store(cpu, SEQ);
++            } else {
++                self.q6_previous_owner.store(NO_OWNER, SEQ);
++            }
++        }
+         self.split_owner.store(NO_OWNER, SEQ);
+         if preserve_owner_kick {
+             self.kicks.kick(cpu);
+@@ -2789,6 +2834,8 @@
+         reason: Mutex::new(None),
+         split_owner: AtomicUsize::new(NO_OWNER),
+         q5_previous_kicks: AtomicU64::new(0),
++        q6_previous_owner: AtomicUsize::new(NO_OWNER),
++        q6_previous_waiters: AtomicU64::new(0),
+         last_descriptor_request: AtomicUsize::new(NO_OWNER),
+         controller: OnceLock::new(),
+         owner: Mutex::new(owner),

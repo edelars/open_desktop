@@ -1482,15 +1482,16 @@ checked by a run (the kernel guards its `CLFLUSH` paths by the CLFSH feature).
 
 1. CPL3 — `#GP(0)` для любого индекса (как прежде).
 2. **Отсутствующий MSR** (`od_isa::msr::windows_msr_absent`) — `#GP(0)` для `RDMSR` и `WRMSR`, с опцией `with_msr_windows_unknown_as_stop` и без неё; RAX, RDX и RIP не меняются. Состав: `WINDOWS_MSR_ABSENT_BY_CPUID` — 51 индекс таблицы 2-2, чьё условие «If CPUID…» профиль не объявляет (условие строки — список альтернатив «или» таблицы 2-2: лист, подлист, регистр и маска бита или поля; MSR отсутствует, только если ложны все; для листов выше 6 — лист не объявлен: максимальный базовый лист = 6, профиль отвечает нулями; строки без «If CPUID…» в редакции 093 — `0x122`, `0x48B`, `0xD93`, `0x14CE`, `0x14CF`, `0x17DA` — несут выведенное условие с пометкой в коде); `WINDOWS_MSR_ABSENT_UNDEFINED` — 42 индекса, которых нет в таблицах для 06_9CH (в том числе `0x3FA`, `0x630`, `0x631`, `0x5000_0001`, `0x5000_0002` и индексы AMD `0xC001_xxxx` поштучно); диапазоны x2APIC `0x800..=0x8FF` (CPUID.01H:ECX[21] = 0) и гипервизора `0x4000_0000..=0x4000_FFFF` (Vol. 4 §2.1, «specially reserved range»). Множество не пересекается с известными индексами (`windows_msr_is_known`).
-3. **Известные**, в том числе новые R/O-регистры среза T (`windows_msr_read_only_value`): чтение — значение, запись — `#GP(0)`:
+3. **Известные**, включая R/O-регистры среза T и `IA32_FEATURE_CONTROL` (`windows_msr_read_only_value`): чтение — значение, запись — `#GP(0)`:
 
 | MSR | Индекс | Чтение | Основание |
 |---|---|---|---|
+| `IA32_FEATURE_CONTROL` | `0x3A` | `0x1` (locked; VMX/SMX/SGX выключены) | ADR-0013, дополнение 2026-12-17; `winload.efi` читает безусловно (ISSUE-880) |
 | `MSR_PKG_C2_RESIDENCY`, `MSR_PKG_C3_RESIDENCY`, `MSR_PKG_C6_RESIDENCY`, `MSR_PKG_C10_RESIDENCY` | `0x60D`, `0x3F8`, `0x3F9`, `0x632` | 0 | таблица 2-12, R/O; у виртуального CPU нет C-состояний пакета |
 | `MSR_RAPL_POWER_UNIT` | `0x606` | `0x000A_0E08` | таблица 2-12, R/O; умолчания PU = 1000b, ESU = 01110b, TU = 1010b |
 | `MSR_PKG_ENERGY_STATUS`, `MSR_DRAM_ENERGY_STATUS`, `MSR_PP0_ENERGY_STATUS`, `MSR_PP1_ENERGY_STATUS` | `0x611`, `0x619`, `0x639`, `0x641` | 0 | таблица 2-12, R/O; энергию модель не измеряет |
 
-4. Иначе — остановка `Unsupported` с `with_msr_windows_unknown_as_stop` (единый прогон Windows; правило M1), без опции — `#GP(0)`. Остановкой остаются и существующие на 06_9CH R/W-регистры без модели (`0x1`, запись `0x10`, `0x79`, `0x199`, `0x1C8`, `0x1C9`, `0x1D9`) и `0x3A` (исключение, ADR). Диагностический unified-прогон Linux-гостя под этим профилем может явно снять остановку: `--msr-unknown gp` (ISSUE-836); умолчание не меняется.
+4. Иначе — остановка `Unsupported` с `with_msr_windows_unknown_as_stop` (единый прогон Windows; правило M1), без опции — `#GP(0)`. Остановкой остаются и существующие на 06_9CH R/W-регистры без модели (`0x1`, запись `0x10`, `0x79`, `0x199`, `0x1C8`, `0x1C9`, `0x1D9`). Диагностический unified-прогон Linux-гостя под этим профилем может явно снять остановку: `--msr-unknown gp` (ISSUE-836); умолчание не меняется.
 
 Решение — по паре (индекс, направление): `WRMSR 0x10` — остановка, хотя чтение TSC смоделировано. Единый прогон Windows журналирует обращения шага 2 (первые 64: индекс, направление, RIP, CPL, ретированные; и общее число — поле `msr_gp` отчёта runner; `od_machine::MsrGpJournal`); журнал только наблюдает. Тесты — `crates/od-isa/tests/s2_26_msr_windows.rs` (`slice_t_*`: каждая строка обоих списков и края диапазонов, условия R1 против настоящего CPUID `OdX8664V2Windows`, непересечение с известными на `0..0x2000`, `0x4000_0000..0x4001_0000`, `0xC000_0000..0xC000_2000`, `0xC001_0000..0xC001_2000`, значения R3, соседи — остановка) и тест платы `s7_32_slice_t_the_windows_run_with_turbo_equals_the_general_step` (`firmware_board.rs`: turbo против общего шага, журнал). Turbo `RDMSR`/`WRMSR` не компилирует: общий шаг.
 
@@ -1752,7 +1753,12 @@ MOV не меняет флаги.
 protected trampoline допускаются наблюдавшиеся формы TEST, MOV и OR с адресацией через
 EDI, AND/OR immediate, чтение CR4 и косвенный `FF 6F ib` far jump; остальные варианты
 остаются вне этого среза. PAT и MISC_ENABLE подключаются из vCPU и проверяются общей
-`windows_msr_write_decision`; прочие MSR по-прежнему отказываются. При готовых PE, PG,
+`windows_msr_write_decision`; прочие MSR по-прежнему отказываются. В `ProtectedCpu::cr4`
+допущен `CR4.OSXSAVE` (бит 18, `CR4_OSXSAVE`): Windows AP-трамплин пишет `MOV CR4, EAX`
+со значением `0x406B8` (биты DE, PSE, PAE, PGE, OSFXSR, OSXMMEXCPT, OSXSAVE) до включения
+paging; бит хранится как снимок и не гейтится CPUID, как и остальные биты CR4 этой модели
+([ISSUE-694](../KNOWN_ISSUES.md#issue-694)). Остальные биты выше 10 (кроме SMEP, бит 20)
+по-прежнему дают `Cr4WriteUnmodelled`. При готовых PE, PG,
 PAE, LMA и CS.L=1/CS.D=0 модель может передать состояние после завершённого far jump
 общему 64-битному исполнителю; конверсия не ретирирует инструкцию. Старый API с
 `target_entered` сохранён. В M1b-2 AP page-walk операции получили opt-in доступ к
@@ -2237,7 +2243,11 @@ Expand-down данных — `ExpandDown` (семантика предела н�
 **CR4, CR3, CR0.** `MOV CR4, EAX` сохраняет значение с битами 0..10 (`VME`…`OSXMMEXCPT`, маска `0x7ff`); любой бит выше 10 — отказ
 `Cr4WriteUnmodelled` без изменения состояния. Это отказ модели, не эффект железа: по SDM (по памяти) зарезервированный или неподдерживаемый бит
 CR4 даёт `#GP(0)`, а биты 11 и выше (`UMIP`, `LA57`, `VMXE`, `PCIDE`, `OSXSAVE`, `SMEP`, …) профиль не включает; допустимость бит 0..10 по
-CPUID модель не проверяет: допустимость CR4 бит 0..10 по CPUID (VME, DE, MCE не объявлены профилем `OdX8664V1Neutral`) модель не проверяет; S6-14l должен решить (проверка по CPUID или зафиксировать как ограничение). `MOV CR3, EAX` сохраняет любое 32-битное значение: трансляции нет, PDPTR не читаются, TLB нет (по SDM, по памяти, в
+CPUID модель не проверяет: допустимость CR4 бит 0..10 по CPUID (VME, DE, MCE не объявлены профилем `OdX8664V1Neutral`) модель не проверяет; S6-14l должен решить (проверка по CPUID или зафиксировать как ограничение).
+Позже `CR4_MODELLED_MASK` расширен: S2-25j допустил `SMEP` (бит 20), M1b-2 — `OSXSAVE` (бит 18;
+Windows AP-трамплин пишет `0x406B8`); см. S2-25j и «M1b-2, путь AP Windows». Остальные биты
+выше 10 по-прежнему `Cr4WriteUnmodelled`; проверка CR4 по CPUID остаётся ограничением
+([ISSUE-694](../KNOWN_ISSUES.md#issue-694)). `MOV CR3, EAX` сохраняет любое 32-битное значение: трансляции нет, PDPTR не читаются, TLB нет (по SDM, по памяти, в
 legacy-режиме при `PG = 0` значение не проверяется; оракул принял `0x4000`). **Решение: paging в S6-14k не моделируется.** `MOV CR0, EAX`
 со значением `PG = 1` — явный отказ `PagingNotModelled { value }` без изменения состояния (в том числе при `PE = 0`: порядок проверок модели —
 сначала `PG`); значение без `PG` — `Cr0WriteUnmodelled` (запись CR0 в protected mode этим срезом не моделируется, возврат в real mode
@@ -2681,7 +2691,8 @@ LOCK is used. This evidence slice does not implement their guest delivery.
 MXCSR is an architectural 32-bit value and FXRSTOR faults if reserved MXCSR
 bits are set. Intel describes the saved MXCSR_MASK field and its zero-field
 fallback. The selected synthetic target's immutable supported mask is
-`0x0000ffbf` (DAZ not supported; the `0x0000ffff` of ADR-0014 / S2-39p is superseded by the main priority of merge 56c60c9, ISSUE-680); the bounded S2-39e restore profile validates MXCSR against this
+`0x0000ffff` (DAZ supported; ADR-0014 / S2-39p restored after the temporary
+`0x0000ffbf` of merge 56c60c9, ISSUE-680); the bounded S2-39e restore profile validates MXCSR against this
 target policy and ignores the incoming image's MXCSR_MASK field. This is
 distinct from testkit's `diagnostic_mxcsr_mask` snapshot metadata: numerical
 equality does not make that local diagnostic metadata the target capability
@@ -2760,8 +2771,8 @@ The image stores FCW/FSW raw little-endian; FTW is abridged with one bit per
 physical register and 1 for every nonempty full tag; FOP is low 11 bits with
 upper five bits zero; FIP/FDP are low 32-bit offsets with independent FCS/FDS
 selectors. MXCSR is copied raw and `state.mxcsr` is never masked. The immutable
-`od-isa::TARGET_FXSAVE_MXCSR_MASK` is `0x0000_ffbf` (DAZ-clear; the `0x0000_ffff` of
-ADR-0014 / S2-39p is superseded by the main priority of merge 56c60c9, ISSUE-680). It is intentionally
+`od-isa::TARGET_FXSAVE_MXCSR_MASK` is `0x0000_ffff` (DAZ supported; ADR-0014 /
+S2-39p restored after the temporary `0x0000_ffbf` of merge 56c60c9, ISSUE-680). It is intentionally
 separate from the testkit diagnostic mask constant (`0x0000ffbf`). x87 slots i contain `registers[(TOP+i)&7]` low 10 raw
 bytes; XMM0–15 are copied raw.
 
@@ -3009,7 +3020,7 @@ without CPUID.FXSR is not reachable: the member is admitted only with FXSR decla
   Tables 3-48 and 3-49; Vol. 1 Table 10-2): the
   `Plain` layout FIP[31:0] at 8, FCS at 12, FDP[31:0] at 16, FDS at 20 (bytes 14..16 and 22..24 not
   written; FCS/FDS saved as their values, CPUID leaf 7 is not declared), the `Long64` layout the
-  64-bit FIP at 8 and FDP at 16; MXCSR_MASK is `TARGET_FXSAVE_MXCSR_MASK` (`0xFFBF`, ISSUE-680) in
+  64-bit FIP at 8 and FDP at 16; MXCSR_MASK is `TARGET_FXSAVE_MXCSR_MASK` (`0xFFFF`, ADR-0014) in
   both. Reserved bytes, the upper six bytes of each ST slot and 416..512 are not written. A backend
   fault on a later piece leaves the earlier pieces written (not a transaction; re-executing writes
   the same bytes); CPU state and RIP do not change.
@@ -16737,6 +16748,7 @@ real-address mode); Vol. 2B "MOV to control register" (exceptions). Text only: n
 |---|---|
 | PSE-36 | `ProtectedCpu::pse36` = false: PDE (PS=1, PSE=1) bits 21:13 reserved, frame bits 31:22. true: bits 21:17 reserved (MAXPHYADDR 36), bits 16:13 = physical bits 35:32; a frame above 4 GiB is `PhysicalBeyond4GiB` (32-bit memory), not a `#PF`, and is reported after the write-protect and SMEP faults (as in the PAE walk). CR4.PSE=0: PS ignored, nothing reserved |
 | SMEP | CR4 bit 20 in `CR4_MODELLED_MASK`; fetch through an address with U/S=1 in every entry (PDE+PTE for PAE and 32-bit, all four levels for IA-32e, 4 MiB/2 MiB leaf = PDE) is `PageRefusal::SmepFetch`, no A/D bit written; reads and writes unaffected; error code P+I/D = 0x11; SMEP change reloads PDPTEs (PAE paging) |
+| OSXSAVE | CR4 bit 18 in `CR4_MODELLED_MASK` (`CR4_OSXSAVE`): `MOV CR4` accepts and stores it as a snapshot bit (no translation effect, no PDPTE reload, no CPUID gate, ISSUE-694), including the Windows AP trampoline value `0x406B8`; the Long64 CPL0 policy already admits bit 18 (TURBO_AVX A5) |
 | #PF error code | `paging::page_fault_error_code`: P=0 for not present, P+RSVD for reserved bits and 1 GiB pages, P for rights faults, W/R for a write, U/S=0 (CPL 0 model), I/D for a fetch when SMEP or (PAE and NXE); model limits give none |
 | IA-32e deactivation | `MOV CR0` PG 1->0 with LMA=1, CS.L=0, PE kept: `CR0 := value OR ET`, `LMA := 0`, LME/CR3/CR4/PDPTEs kept. CS.L=1: `#GP(0)` (`Cr0PgClearIn64BitMode`; the 64-bit decoder takes `0F 22 C0`, `MOV CR0, RAX`, for it, high dword of RAX taken as 0). PE also cleared with PG: `Cr0WriteUnmodelled` (not specified by the SDM sequence). PG=1 with PE=0: `PagingWithoutProtection` |
 | Real mode | `MOV CR0` PE 1->0, PG=0 before and after: `CR0 := value OR ET`, nothing else changes; next `step` `NotProtectedMode`; `to_real_mode` builds the `RealModeCpu` (caches keep selector/base/limit) and returns `None` while CS.D or SS.B is 1 (`RealModeCpu` has no default-size bit; SDM §12.9.2 steps 3 and 4 load 16-bit CS and SS before PE is cleared). PE kept with PG=0: `Cr0WriteUnmodelled` as before |
@@ -29466,7 +29478,7 @@ SIMD-формы из пакета используют живую FP-ячейк�
 
 **Решение.** В член FP набора CPL0 (`with_fp_state`, `step_cpl0_fp` в `crates/od-isa/src/execute.rs`) добавлена операция `Operation::Fxsave64RaxDisp8` (точная форма S2-39d: `48 0F AE 40 40`, REX.W, база `rax`, без индекса, `disp8 = 0x40`, без других префиксов). Декодер (`long_decode.rs`) уже выдавал эту операцию и не менялся; маршрутизация в `step_cpl0_fp` расширена (рядом с `FNINIT`, обычным RIP-относительным `FXSAVE` и `FXRSTOR64`), поэтому операция не попадает в пути `state.x87`/`state.sse`. Те же проверки кодировки и те же ворота, что у `FXRSTOR64`: любое отличие кодировки или CR4.OSFXSR = 0 (или CR0/CR4 не смоделированы) — `Unsupported { opcode: 0xae }`; CR0.EM или CR0.TS — `#NM` (вектор 7); дальше сохранение образа. Образ пишется общей функцией `fxsave` (раскладка Long64, узкие записи 8/4/2/1 байт — как у обычного `FXSAVE` члена: пейджинговый адаптер платы пишет только такие ширины). Источник состояния — ячейка `GuestFpState` члена (x87 + SSE); она не меняется, у ЦП меняется только RIP (+5). Селекторы x87 (FCS/FDS) в образе Long64 не участвуют и не требуются (в отличие от обычного `FXSAVE`).
 
-**Семантика (Intel SDM Vol. 2, FXSAVE, по памяти, помечено; сверить при появлении первоисточника).** Образ 512 байт, адрес выровнен по 16, иначе `#GP(0)`; здесь также `#GP(0)` для неканонического начала или конца образа (start + 511) и заворота адресного пространства (как в `FXRSTOR64`). Поля: FCW (0), FSW (2), абридж-тег FTW (4: бит на каждый непустой физический регистр), FOP (6, 11 бит), FIP 64 бита (8), FDP 64 бита (16), MXCSR (24), MXCSR_MASK (28, здесь `0xFFBF`), ST0..ST7 по 10 байт в 16-байтовых слотах от 32 (логический порядок от TOP), XMM0..XMM15 от 160. Записываются ровно шесть определённых полей (5 + 10 + 8 + 8 + 80 + 256 = 367 байт), по возрастанию адресов; не пишутся байт 5, старшие 6 байт каждого слота ST, 416..512 (зарезервированные и доступные ПО) — они остаются как были, нулями не заполняются (так же ведёт себя уже существующий профиль S2-39d; по SDM зарезервированные байты не определены, 464..511 принадлежат ПО). Без REX.W (FXSAVE с XMM0..XMM7, 32-битные FIP/FCS) и регистровая форма (mod = 11) этим подсрезом не вводятся, остаются отказами с `0xae`. Запись образа — не транзакция: при отказе записи посередине (страничная ошибка) ранее записанные поля остаются, RIP и ячейка не меняются; выравнивание и канонический диапазон проверяются до первой записи.
+**Семантика (Intel SDM Vol. 2, FXSAVE, по памяти, помечено; сверить при появлении первоисточника).** Образ 512 байт, адрес выровнен по 16, иначе `#GP(0)`; здесь также `#GP(0)` для неканонического начала или конца образа (start + 511) и заворота адресного пространства (как в `FXRSTOR64`). Поля: FCW (0), FSW (2), абридж-тег FTW (4: бит на каждый непустой физический регистр), FOP (6, 11 бит), FIP 64 бита (8), FDP 64 бита (16), MXCSR (24), MXCSR_MASK (28, здесь `0xFFFF`), ST0..ST7 по 10 байт в 16-байтовых слотах от 32 (логический порядок от TOP), XMM0..XMM15 от 160. Записываются ровно шесть определённых полей (5 + 10 + 8 + 8 + 80 + 256 = 367 байт), по возрастанию адресов; не пишутся байт 5, старшие 6 байт каждого слота ST, 416..512 (зарезервированные и доступные ПО) — они остаются как были, нулями не заполняются (так же ведёт себя уже существующий профиль S2-39d; по SDM зарезервированные байты не определены, 464..511 принадлежат ПО). Без REX.W (FXSAVE с XMM0..XMM7, 32-битные FIP/FCS) и регистровая форма (mod = 11) этим подсрезом не вводятся, остаются отказами с `0xae`. Запись образа — не транзакция: при отказе записи посередине (страничная ошибка) ранее записанные поля остаются, RIP и ячейка не меняются; выравнивание и канонический диапазон проверяются до первой записи.
 
 **Что добавлено.** Одна ветка `Operation::Fxsave64RaxDisp8` в `step_cpl0_fp`, расширение условия маршрутизации в `execute.rs`, обновлённый комментарий. Переиспользовано: декодирование (S2-39d), `fxsave` (раскладка Long64, `narrow_stores`), проверка выравнивания/канонического диапазона (внутри `fxsave`), ячейка `GuestFpState`, ворота CR0/CR4 (как у `FXRSTOR64`). Не менялись: `long_decode.rs`, `FXRSTOR64`, обычный `FXSAVE`, набор CPL3 и его белый список, `linux_default()`.
 

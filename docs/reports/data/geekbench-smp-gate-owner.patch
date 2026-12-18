@@ -1,0 +1,287 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -671,9 +671,19 @@
+     call_edges: u64,
+     category: usize,
+     hold: Option<PfSpan>,
++    owner_barrier: [PfRow; 5], // other, PF, IRET, unknown, mixed
++    approach: [[PfRow; 3]; 3], // owner category x poll / dispatch / post-dispatch
++    approach_unknown: u64,
++    kick_approach: [[PfRow; 3]; 3],
++    turbo_kick: bool,
++    poll_mark: Option<(usize, u64)>,
++    dispatch_mark: Option<(usize, u64)>,
+ }
+ thread_local! {
+     static PF_STATS: std::cell::RefCell<PfStats> = std::cell::RefCell::new(PfStats::default());
++}
++pub(crate) fn pf_note_turbo_kick() {
++    PF_STATS.with(|s| s.borrow_mut().turbo_kick = true);
+ }
+ #[derive(Clone, Copy)]
+ enum PfKind {
+@@ -723,6 +733,54 @@
+         }
+     }
+ }
++// An owner publishes a unique per-vCPU tag before its CAS. The global generation
++// changes after successful CAS and before release, allowing ambiguous intervals to
++// be reported separately rather than assigned to the wrong owner.
++struct PfOwner {
++    tag: AtomicU64,
++    start_ns: AtomicU64,
++    active: AtomicBool,
++}
++struct PfBarrier<'s, 'a> {
++    sh: &'s SharedState<'a>,
++    start: Option<Instant>,
++    owner: usize,
++    tag: u64,
++    generation: u64,
++}
++impl Drop for PfBarrier<'_, '_> {
++    fn drop(&mut self) {
++        let Some(start) = self.start else {
++            return;
++        };
++        if !od_isa::pf_probe::active() {
++            return;
++        }
++        let end = Instant::now();
++        let generation = self.sh.pf_generation.load(SEQ);
++        let owner = self.sh.split_owner.load(SEQ);
++        let kind = if self.owner >= self.sh.count {
++            3
++        } else if self.sh.pf_owners[self.owner].tag.load(SEQ) != self.tag {
++            4
++        } else if generation == self.generation.wrapping_add(1) && owner == NO_OWNER {
++            (self.tag & 3) as usize
++        } else if generation != self.generation || owner != self.owner {
++            4
++        } else {
++            3
++        };
++        let ns = end.duration_since(start).as_nanos().min(u64::MAX as u128) as u64;
++        PF_STATS.with(|s| {
++            let mut s = s.borrow_mut();
++            let row = &mut s.owner_barrier[kind];
++            row.count += 1;
++            row.ns = row.ns.saturating_add(ns);
++            row.max_ns = row.max_ns.max(ns);
++        });
++    }
++}
++
+ fn pf_dump(cpu: usize) {
+     PF_STATS.with(|stats| {
+         let s = stats.borrow();
+@@ -735,6 +793,10 @@
+             s.barrier.count, s.barrier.ns, s.barrier.max_ns, s.barrier.edge,
+             s.sleep.count, s.sleep.ns, s.sleep.max_ns, s.sleep.edge,
+             s.sleep_starts, s.calls, s.retired, s.call_edges);
++        let barrier = std::array::from_fn::<_, 5, _>(|i| { let r = &s.owner_barrier[i]; (r.count, r.ns, r.max_ns) });
++        let approach = std::array::from_fn::<_, 3, _>(|i| std::array::from_fn::<_, 3, _>(|j| { let r = &s.approach[i][j]; (r.count, r.ns, r.max_ns) }));
++        let kicks = std::array::from_fn::<_, 3, _>(|i| std::array::from_fn::<_, 3, _>(|j| { let r = &s.kick_approach[i][j]; (r.count, r.ns, r.max_ns) }));
++        eprintln!("OD-PF-OWNER cpu={cpu} barrier_order=other,pf,iret,unknown,mixed barrier_count_ns_max={barrier:?} approach_categories=other,pf,iret approach_stages=poll,dispatch,no_observed approach_count_ns_max={approach:?} kick_same_dispatch_count_ns_max={kicks:?} approach_unknown={}", s.approach_unknown);
+     });
+ }
+ 
+@@ -762,6 +824,9 @@
+     reason: Mutex<Option<ParallelFinish>>,
+     /// The vCPU that holds the split-lock gate, or [`NO_OWNER`].
+     split_owner: AtomicUsize,
++    pf_generation: AtomicU64,
++    pf_owners: Vec<PfOwner>,
++    pf_origin: Instant,
+     controller: OnceLock<Thread>,
+     /// The single clock owner (D7): the lock is above the APIC lock in the order (a charge takes
+     /// the APIC lock under it); nothing takes it under the APIC lock.
+@@ -825,8 +890,67 @@
+     fn call_must_end(&self, cpu: usize) -> bool {
+         self.finish.load(SEQ)
+             || self.stop_all.load(SEQ)
+-            || self.other_split(cpu)
++            || {
++                let other = self.other_split(cpu);
++                if other && od_isa::pf_probe::active() {
++                    if let Some(mark) = self.pf_mark(cpu) {
++                        PF_STATS.with(|s| s.borrow_mut().poll_mark = Some(mark));
++                    }
++                }
++                other
++            }
+             || (self.source_free && self.kicks.flag(cpu))
++    }
++
++    fn pf_mark(&self, cpu: usize) -> Option<(usize, u64)> {
++        let owner = self.split_owner.load(SEQ);
++        if owner == NO_OWNER || owner == cpu || owner >= self.count {
++            return None;
++        }
++        let tag = self.pf_owners[owner].tag.load(SEQ);
++        (self.split_owner.load(SEQ) == owner).then_some((owner, tag))
++    }
++
++    fn pf_quiet(&self, cpu: usize) {
++        if !od_isa::pf_probe::active() {
++            return;
++        }
++        let Some((owner, tag)) = self.pf_mark(cpu) else {
++            PF_STATS.with(|s| s.borrow_mut().approach_unknown += 1);
++            return;
++        };
++        let meta = &self.pf_owners[owner];
++        let start = meta.start_ns.load(SEQ);
++        let started_in_phase = meta.active.load(SEQ);
++        let now = self.pf_origin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
++        if !started_in_phase || meta.tag.load(SEQ) != tag || self.split_owner.load(SEQ) != owner {
++            PF_STATS.with(|s| s.borrow_mut().approach_unknown += 1);
++            return;
++        }
++        PF_STATS.with(|s| {
++            let mut s = s.borrow_mut();
++            let mark = Some((owner, tag));
++            let stage = if s.poll_mark == mark {
++                0
++            } else if s.dispatch_mark == mark {
++                1
++            } else {
++                2
++            };
++            let category = (tag & 3) as usize;
++            let kick = s.turbo_kick;
++            let ns = now.saturating_sub(start);
++            let row = &mut s.approach[category][stage];
++            row.count += 1;
++            row.ns = row.ns.saturating_add(ns);
++            row.max_ns = row.max_ns.max(ns);
++            if kick {
++                let row = &mut s.kick_approach[category][stage];
++                row.count += 1;
++                row.ns = row.ns.saturating_add(ns);
++                row.max_ns = row.max_ns.max(ns);
++            }
++        });
+     }
+ 
+     /// The interrupt source of the board is not in a Local APIC, so nothing posts to the boot
+@@ -971,6 +1095,7 @@
+     fn barrier(&self, cpu: usize) -> bool {
+         let cell = &self.cells[cpu];
+         let mut pf_wait = PfGuard(None);
++        let mut _pf_owner_wait = None;
+         loop {
+             if self.finish.load(SEQ) {
+                 return true;
+@@ -996,8 +1121,26 @@
+             }
+             if pf_wait.0.is_none() {
+                 pf_wait.0 = Some(PfSpan::new(PfKind::Barrier, 0));
++                let generation = self.pf_generation.load(SEQ);
++                let owner = self.split_owner.load(SEQ);
++                let tag = if owner < self.count {
++                    self.pf_owners[owner].tag.load(SEQ)
++                } else {
++                    3
++                };
++                let valid = owner < self.count
++                    && self.split_owner.load(SEQ) == owner
++                    && self.pf_generation.load(SEQ) == generation;
++                _pf_owner_wait = Some(PfBarrier {
++                    sh: self,
++                    start: od_isa::pf_probe::active().then(Instant::now),
++                    owner: if valid { owner } else { NO_OWNER },
++                    tag,
++                    generation,
++                });
+             }
+             cell.quiet.store(true, SEQ);
++            self.pf_quiet(cpu);
+             if stopping {
+                 cell.safe.store(true, SEQ);
+                 self.wake_controller();
+@@ -1085,8 +1228,17 @@
+             if self.finish.load(SEQ) {
+                 return Err("the run is ending".to_owned());
+             }
++            let meta = &self.pf_owners[cpu];
++            let tag = meta.tag.load(SEQ).wrapping_add(4) & !3 | category as u64;
++            meta.start_ns.store(
++                self.pf_origin.elapsed().as_nanos().min(u64::MAX as u128) as u64,
++                SEQ,
++            );
++            meta.active.store(od_isa::pf_probe::active(), SEQ);
++            meta.tag.store(tag, SEQ);
+             match self.split_owner.compare_exchange(NO_OWNER, cpu, SEQ, SEQ) {
+                 Ok(_) => {
++                    self.pf_generation.fetch_add(1, SEQ);
+                     let mut pf_owner = PfGuard(Some(PfSpan::new(PfKind::Gate(1), category)));
+                     if od_isa::pf_probe::active() {
+                         let nonquiet = (0..self.count)
+@@ -1129,6 +1281,7 @@
+                             return Ok(());
+                         }
+                         if self.finish.load(SEQ) || Instant::now() >= deadline {
++                            self.pf_generation.fetch_add(1, SEQ);
+                             self.split_owner.store(NO_OWNER, SEQ);
+                             self.kicks.kick_all();
+                             return Err(if self.finish.load(SEQ) {
+@@ -1178,6 +1331,7 @@
+         debug_assert_eq!(self.split_owner.load(SEQ), cpu);
+         let released_at = Instant::now();
+         let active_at_release = od_isa::pf_probe::active();
++        self.pf_generation.fetch_add(1, SEQ);
+         self.split_owner.store(NO_OWNER, SEQ);
+         if preserve_owner_kick {
+             self.kicks.kick(cpu);
+@@ -1803,6 +1957,12 @@
+         let mut inert = NoIrqSource;
+         let pending = SERVICE_NVME.then_some(&mut *nvme_pending);
+         let pf_call_active = od_isa::pf_probe::active();
++        PF_STATS.with(|s| {
++            let mut s = s.borrow_mut();
++            s.poll_mark = None;
++            s.dispatch_mark = None;
++            s.turbo_kick = false;
++        });
+         let dispatched = if device_only {
+             self.dispatch(
+                 vcpu,
+@@ -1896,6 +2056,11 @@
+                 pending,
+             )
+         };
++        if od_isa::pf_probe::active() {
++            if let Some(mark) = sh.pf_mark(cpu) {
++                PF_STATS.with(|s| s.borrow_mut().dispatch_mark = Some(mark));
++            }
++        }
+         let (executed, machine_stop, guest_exit, failure) = match dispatched {
+             Ok((executed, reason, guest_exit)) => (executed, reason, guest_exit, None),
+             Err(failure) => {
+@@ -2548,6 +2713,15 @@
+         finish: AtomicBool::new(false),
+         reason: Mutex::new(None),
+         split_owner: AtomicUsize::new(NO_OWNER),
++        pf_generation: AtomicU64::new(0),
++        pf_owners: (0..count)
++            .map(|_| PfOwner {
++                tag: AtomicU64::new(0),
++                start_ns: AtomicU64::new(0),
++                active: AtomicBool::new(false),
++            })
++            .collect(),
++        pf_origin: Instant::now(),
+         controller: OnceLock::new(),
+         owner: Mutex::new(owner),
+         accounted_retired: AtomicU64::new(0),
+--- a/crates/od-machine/src/paged_memory_adapter.rs
++++ b/crates/od-machine/src/paged_memory_adapter.rs
+@@ -4017,6 +4017,7 @@
+                         continue;
+                     }
+                     crate::turbo::TurboExit::Kick => {
++                        crate::parallel_run::pf_note_turbo_kick();
+                         break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
+                     }
+                     crate::turbo::TurboExit::RevocationTimeout => {

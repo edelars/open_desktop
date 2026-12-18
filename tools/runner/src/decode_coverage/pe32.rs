@@ -884,11 +884,13 @@ mod tests {
 
     #[test]
     fn the_vex_and_evex_escapes_are_not_compat32_only_opcodes() {
-        // `C5 F8 77` (vzeroupper, VEX) and `62 F1 7C 48 10 C1` (EVEX) have `mod = 3`; `LDS`, `LES` and
-        // `BOUND` with a memory operand (`C5 00`, `C4 00`, `62 00`) are 32-bit-only forms.
+        // `C5 F8 77` (vzeroupper, VEX) and `C4 E1 7C 77` (vzeroall, VEX3) have `mod = 3` and
+        // decode in Long64; `62 F1 7C 48 10 C1` (EVEX) is still outside the Long64 decoder;
+        // `LDS`, `LES` and `BOUND` with a memory operand (`C5 00`, `C4 00`, `62 00`) are
+        // 32-bit-only forms.
         for (code, reason) in [
-            (&[0xc5u8, 0xf8, 0x77, 0xc3][..], "long64_refuses"),
-            (&[0xc4, 0xe1, 0x7c, 0x77, 0xc3], "long64_refuses"),
+            (&[0xc5u8, 0xf8, 0x77, 0xc3][..], "long64_decodes"),
+            (&[0xc4, 0xe1, 0x7c, 0x77, 0xc3], "long64_decodes"),
             (
                 &[0x62, 0xf1, 0x7c, 0x48, 0x10, 0xc1, 0xc3],
                 "long64_refuses",

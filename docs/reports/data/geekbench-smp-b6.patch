@@ -1,0 +1,122 @@
+diff --git a/crates/od-machine/src/parallel_run.rs b/crates/od-machine/src/parallel_run.rs
+index d6ee2fd..322690b 100644
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -412,6 +412,8 @@ struct Cell {
+     /// The thread touches no RAM: it stands on a boundary, sleeps, or waits inside its own
+     /// `split_acquire` before any effect of its instruction.
+     quiet: AtomicBool,
++    /// Eligible descriptor request, including time holding the gate.
++    descriptor_intent: AtomicBool,
+     /// A call on an NVMe board may submit device work, or already owns an unfinished drain.
+     nvme_work: AtomicBool,
+     retired: AtomicU64,
+@@ -440,6 +442,7 @@ impl Cell {
+             rep_restart: AtomicBool::new(vcpu.skip_first_boundary),
+             safe: AtomicBool::new(false),
+             quiet: AtomicBool::new(false),
++            descriptor_intent: AtomicBool::new(false),
+             nvme_work: AtomicBool::new(false),
+             retired: AtomicU64::new(0),
+             steps: AtomicU64::new(0),
+@@ -888,6 +891,8 @@ impl SharedState<'_> {
+     /// (`SafeFlagTimeout`), not with a false `StaleSafePoint`.
+     fn barrier(&self, cpu: usize) -> bool {
+         let cell = &self.cells[cpu];
++        let irq_epoch = self.kicks.cells[cpu].irq_epoch.load(SEQ);
++        let mut gathered = false;
+         loop {
+             if self.finish.load(SEQ) {
+                 return true;
+@@ -917,6 +922,10 @@ impl SharedState<'_> {
+                 self.wake_controller();
+             }
+             let owner = self.split_owner.load(SEQ);
++            let descriptor_owner = !stopping
++                && owner != NO_OWNER
++                && owner != cpu
++                && self.cells[owner].descriptor_intent.load(SEQ);
+             if owner != NO_OWNER {
+                 self.kicks.unpark(owner);
+             }
+@@ -932,6 +941,25 @@ impl SharedState<'_> {
+                     self.wake_controller();
+                 }
+                 if !stopping_now && !self.other_split(cpu) {
++                    if descriptor_owner && !gathered {
++                        gathered = true;
++                        let until = Instant::now() + Duration::from_micros(2);
++                        // Stay quiet only while another eligible requester can take the gate.
++                        while !self.stop_all.load(SEQ)
++                            && !self.finish.load(SEQ)
++                            && self.kicks.cells[cpu].irq_epoch.load(SEQ) == irq_epoch
++                            && self.split_owner.load(SEQ) == NO_OWNER
++                            && (0..self.count).any(|other| {
++                                other != cpu
++                                    && self.cells[other].descriptor_intent.load(SEQ)
++                                    && self.cells[other].busy.load(SEQ)
++                                    && self.cells[other].quiet.load(SEQ)
++                            })
++                            && Instant::now() < until
++                        {
++                            std::hint::spin_loop();
++                        }
++                    }
+                     break;
+                 }
+                 thread::park();
+@@ -992,6 +1020,9 @@ impl SharedState<'_> {
+         let cell = &self.cells[cpu];
+         let deadline = Instant::now() + self.config.split_timeout;
+         let eligible = !count_split_lock && !preserve_owner_kick && self.source_free;
++        if eligible {
++            cell.descriptor_intent.store(true, SEQ);
++        }
+         let previous = if eligible {
+             self.last_descriptor_request.swap(cpu, Ordering::Relaxed)
+         } else {
+@@ -1034,6 +1065,9 @@ impl SharedState<'_> {
+                 if gathering {
+                     cell.quiet.store(false, SEQ);
+                 }
++                if eligible {
++                    cell.descriptor_intent.store(false, SEQ);
++                }
+                 return Err("the run is ending".to_owned());
+             }
+             match self.split_owner.compare_exchange(NO_OWNER, cpu, SEQ, SEQ) {
+@@ -1067,6 +1101,9 @@ impl SharedState<'_> {
+                             return Ok(());
+                         }
+                         if self.finish.load(SEQ) || Instant::now() >= deadline {
++                            if eligible {
++                                cell.descriptor_intent.store(false, SEQ);
++                            }
+                             self.split_owner.store(NO_OWNER, SEQ);
+                             self.kicks.kick_all();
+                             return Err(if self.finish.load(SEQ) {
+@@ -1092,10 +1129,16 @@ impl SharedState<'_> {
+                     while self.split_owner.load(SEQ) != NO_OWNER {
+                         if self.finish.load(SEQ) {
+                             cell.quiet.store(false, SEQ);
++                            if eligible {
++                                cell.descriptor_intent.store(false, SEQ);
++                            }
+                             return Err("the run is ending".to_owned());
+                         }
+                         if Instant::now() >= deadline {
+                             cell.quiet.store(false, SEQ);
++                            if eligible {
++                                cell.descriptor_intent.store(false, SEQ);
++                            }
+                             return Err("the exclusive vCPU did not release in time".to_owned());
+                         }
+                         thread::park_timeout(Duration::from_micros(200));
+@@ -1110,6 +1153,7 @@ impl SharedState<'_> {
+ 
+     fn split_release(&self, cpu: usize, preserve_owner_kick: bool) {
+         debug_assert_eq!(self.split_owner.load(SEQ), cpu);
++        self.cells[cpu].descriptor_intent.store(false, SEQ);
+         self.split_owner.store(NO_OWNER, SEQ);
+         if preserve_owner_kick {
+             self.kicks.kick(cpu);

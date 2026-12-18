@@ -1,0 +1,5 @@
+runner=/private/tmp/od_runner_horizon_pc60 sha256_before=ec8b5eabe8027246fbb68d027cb68d8257066e6ffdbed4940d099a61f0e30f57 pid=22237 uid=501 nice=-5 launch=0.039147041 background_cap=3600 section=horizon
+object_start=935.334989125
+background_start=1170.704413083
+horizon_start=3678.531898125
+runner_exit=5 sha256_after=ec8b5eabe8027246fbb68d027cb68d8257066e6ffdbed4940d099a61f0e30f57 maxrss=4740628480

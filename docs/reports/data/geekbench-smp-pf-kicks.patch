@@ -1,0 +1,174 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -286,9 +286,77 @@
+     thread: OnceLock<Thread>,
+ }
+ 
++// Temporary per-run kick counters; caller 4 is an external/controller thread.
++const PF_WATCH: usize = 0;
++const PF_GATE: usize = 1;
++const PF_TIMER: usize = 2;
++const PF_IRQ: usize = 3;
++const PF_OTHER: usize = 4;
++thread_local! { static PF_CALLER: std::cell::Cell<usize> = const { std::cell::Cell::new(4) }; }
++struct PfKicks {
++    sent: [[[AtomicU64; 4]; 5]; 5],  // source, caller, target
++    watch: [[[AtomicU64; 4]; 5]; 5], // attempts, !busy, even, both, skipped
++    skip_even: bool,
++}
++impl PfKicks {
++    fn new() -> Self {
++        Self {
++            sent: std::array::from_fn(|_| {
++                std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)))
++            }),
++            watch: std::array::from_fn(|_| {
++                std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)))
++            }),
++            skip_even: std::env::var_os("OD_PF_SKIP_IDLE_WATCH").as_deref()
++                == Some(std::ffi::OsStr::new("1")),
++        }
++    }
++    fn caller() -> usize {
++        PF_CALLER.with(|c| c.get().min(4))
++    }
++    fn count_sent(&self, source: usize, cpu: usize) {
++        if cpu < 4 && od_isa::pf_probe::active() {
++            self.sent[source][Self::caller()][cpu].fetch_add(1, Ordering::Relaxed);
++        }
++    }
++    fn watch_attempt(&self, cpu: usize, idle: bool, even: bool, skipped: bool) {
++        if cpu >= 4 || !od_isa::pf_probe::active() {
++            return;
++        }
++        let caller = Self::caller();
++        for (kind, selected) in [true, idle, even, idle && even, skipped]
++            .into_iter()
++            .enumerate()
++        {
++            if selected {
++                self.watch[kind][caller][cpu].fetch_add(1, Ordering::Relaxed);
++            }
++        }
++    }
++    fn dump(&self) {
++        let table = |rows: &[[[AtomicU64; 4]; 5]; 5]| -> Vec<Vec<Vec<u64>>> {
++            rows.iter()
++                .map(|source| {
++                    source
++                        .iter()
++                        .map(|caller| caller.iter().map(|n| n.load(Ordering::Relaxed)).collect())
++                        .collect()
++                })
++                .collect()
++        };
++        eprintln!(
++            "OD-PF-KICKS sources=watch,gate,timer,irq,other callers=0,1,2,3,external targets=0,1,2,3 sent={:?} watch_fields=attempts,not_busy,even,not_busy_even,skipped watch={:?} skip_even={}",
++            table(&self.sent),
++            table(&self.watch),
++            self.skip_even
++        );
++    }
++}
++
+ /// The kicks of all vCPUs. `'static` (behind an `Arc`) because the wake sink of the Local APICs
+ /// holds it.
+ struct Kicks {
++    pf: PfKicks,
+     cells: Vec<KickCell>,
+     /// Wakes the idle arbiter that waits in real time ([`crate::IdlePacing::Realtime`]); `None`
+     /// (nothing to do on a kick) in the default mode.
+@@ -302,6 +370,7 @@
+ impl Kicks {
+     fn new(native_stops: Option<Vec<Arc<AtomicU8>>>, count: usize) -> Self {
+         Self {
++            pf: PfKicks::new(),
+             cells: (0..count)
+                 .map(|cpu| KickCell {
+                     irq_epoch: Arc::new(AtomicU64::new(0)),
+@@ -330,6 +399,11 @@
+     /// Kick vCPU `cpu`: publish the event flag, then the native STOP byte, then unpark.
+     /// Called under the APIC lock by the wake sink: takes no lock.
+     fn kick(&self, cpu: usize) {
++        self.kick_tagged(cpu, PF_OTHER);
++    }
++
++    fn kick_tagged(&self, cpu: usize, source: usize) {
++        self.pf.count_sent(source, cpu);
+         let cell = &self.cells[cpu];
+         cell.flag.store(true, SEQ);
+         if let Some(byte) = &cell.native_stop {
+@@ -348,12 +422,16 @@
+         self.cells[cpu]
+             .irq_epoch
+             .fetch_add(1, std::sync::atomic::Ordering::Release);
+-        self.kick(cpu);
++        self.kick_tagged(cpu, PF_IRQ);
+     }
+ 
+     fn kick_all(&self) {
++        self.kick_all_tagged(PF_OTHER);
++    }
++
++    fn kick_all_tagged(&self, source: usize) {
+         for cpu in 0..self.cells.len() {
+-            self.kick(cpu);
++            self.kick_tagged(cpu, source);
+         }
+     }
+ 
+@@ -1038,7 +1116,7 @@
+     fn kick_nonquiet_peers(&self, owner: usize) {
+         for cpu in 0..self.count {
+             if cpu != owner && !self.cells[cpu].quiet.load(SEQ) {
+-                self.kicks.kick(cpu);
++                self.kicks.kick_tagged(cpu, PF_GATE);
+             }
+         }
+     }
+@@ -2046,9 +2124,18 @@
+         let cpu = self.cpu;
+         let kicks = &self.shared.kicks;
+         let count = self.shared.count;
+-        let kick_peer = |peer| {
++        let ram = self.memory();
++        let cells = &self.shared.cells;
++        let kick_peer = |peer: usize| {
+             if peer < count {
+-                kicks.kick(peer);
++                let not_busy = !cells[peer].busy.load(SEQ);
++                let (_, epoch) = ram.code_watch_revocation_peer_state(peer);
++                let even = epoch & 1 == 0;
++                let skip = kicks.pf.skip_even && even;
++                kicks.pf.watch_attempt(peer, not_busy, even, skip);
++                if !skip {
++                    kicks.kick_tagged(peer, PF_WATCH);
++                }
+             }
+         };
+         let mut machine_stop = None;
+@@ -2588,7 +2675,7 @@
+         let sink_kicks = Arc::clone(&kicks);
+         lapics[0].set_timer_deadline_sink(Some(Arc::new(move |deadline| {
+             domain.publish_earlier_deadline(deadline);
+-            sink_kicks.kick_all();
++            sink_kicks.kick_all_tagged(PF_TIMER);
+         })));
+     }
+     let _ = shared.controller.set(thread::current());
+@@ -2610,6 +2697,7 @@
+             thread::Builder::new()
+                 .name(format!("od-vcpu-{cpu}"))
+                 .spawn_scoped(scope, move || {
++                    PF_CALLER.with(|caller| caller.set(cpu));
+                     let _ = shared.kicks.cells[cpu].thread.set(thread::current());
+                     shared.started.fetch_add(1, SEQ);
+                     #[cfg(test)]
+@@ -2685,6 +2773,7 @@
+         shared.finish_with(ParallelFinish::Stopped);
+         value
+     });
++    shared.kicks.pf.dump();
+     if let Some(tpm) = &tpm {
+         tpm.set_parallel_time(None);
+     }

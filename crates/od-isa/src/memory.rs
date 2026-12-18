@@ -466,6 +466,31 @@ pub trait GuestMemory {
         Ok(u64::from_le_bytes(bytes))
     }
 
+    /// Attempt a side-effect-free snapshot of two IRETQ descriptor qwords. `Some` is allowed
+    /// only for ordinary RAM under one common, valid translation with no pending walk effects,
+    /// when both descriptors already have their Accessed bit set and the pair is a coherent
+    /// snapshot under concurrent writers. The backend must preserve the descriptor access rights
+    /// and must not perform MMIO, guest writes, A/D updates, or observable callbacks. `None` has
+    /// no effects and asks the caller to use the ordinary ordered descriptor reads and faults.
+    fn try_read_accessed_iretq_pair(
+        &mut self,
+        _cs_address: u64,
+        _ss_address: u64,
+        _context: AccessContext,
+    ) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Read the single descriptor qword used by VERR/VERW. The default retains the ordinary
+    /// descriptor-table read; a specialized backend must preserve its faults and side effects.
+    fn read_verification_descriptor_qword(
+        &mut self,
+        address: u64,
+        context: AccessContext,
+    ) -> Result<u64, MemoryError> {
+        self.read_integer(address, context, crate::OperandSize::Qword)
+    }
+
     /// Reads the destination of an unlocked read-modify-write using write permissions.
     /// A paging fault carries write intent. This step does not write the operand or set its
     /// page's dirty bit. Backends must opt in to this access.

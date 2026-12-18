@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Two ABBA series per MXCSR mode; run from project root as UID 501/nice -5."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from check import verify
+
+LAB=Path(__file__).resolve().parent
+ROOT=Path.cwd().resolve()
+RUNNERS={'BMW':LAB.parent/'runner-BMW','SSE14':LAB.parent/'runner-SSE14'}
+OUT=LAB/'runs'
+ORDER=('BMW','SSE14','SSE14','BMW')
+EXEC=r'''import os,sys
+pid=os.getpid();uid=os.getuid();euid=os.geteuid();nice=os.getpriority(os.PRIO_PROCESS,0)
+os.write(1,f"SSEVM-IDENTITY pid={pid} uid={uid} euid={euid} nice={nice}\n".encode())
+if uid!=501 or euid!=501 or nice!=-5: sys.exit(125)
+os.execve(sys.argv[1],sys.argv[1:],{'PATH':'/usr/bin:/bin','HOME':'/Users/senya'})
+'''
+
+def sha(path):
+    h=hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
+    return h.hexdigest()
+
+def inputs(mode):
+    g=LAB/f'guest-{mode}'
+    return {'firmware':ROOT/'work/debian-bench/firmware.bin','kernel':ROOT/'work/debian-bench/out/vmlinuz',
+            'source':g/'init.c','init':g/'init','initrd':g/'initrd.img','esp':g/'esp.raw','seed':g/'seed.nv'}
+
+def clone(src,dst): subprocess.run(['cp','-c',str(src),str(dst)],check=True,capture_output=True)
+
+def point(mode,series,pos,label,hashes,seals):
+    name=f'{mode}-{series}-{pos}-{label}'; guest=LAB/f'guest-{mode}';runner=RUNNERS[label]
+    for k,path in inputs(mode).items():
+        if sha(path)!=seals[mode][k]:raise ValueError(f'{name}: {k} changed')
+    if sha(runner)!=hashes[label]:raise ValueError(f'{name}: runner changed')
+    needed=(guest/'working.raw').stat().st_size+(guest/'esp.raw').stat().st_size+2*1024**3
+    if shutil.disk_usage(LAB).free<needed:raise OSError(f'{name}: insufficient space')
+    dest=OUT/name;dest.mkdir()
+    esp=dest/'esp.raw';working=dest/'working.raw';clone(guest/'esp.raw',esp);clone(guest/'working.raw',working)
+    if sha(esp)!=seals[mode]['esp']:raise ValueError(f'{name}: ESP clone changed')
+    com=dest/'com1-live.txt';cmd=list(map(str,[runner,'boot-firmware','--image',inputs(mode)['firmware'],
+        '--disk',esp,'--disk',working,'--disk-write-cache',working,'--nvme-pci',
+        '--nvram-in',guest/'seed.nv','--nvram-out',dest/'nvram.out','--com1-out',dest/'com1.bin',
+        '--com1-live',com,'--budget',20_000_000_000,'--ram-mib',2048,'--cpu-loop','unified',
+        '--guest','windows','--msr-unknown','gp']))
+    data={'name':name,'mode':mode,'series':series,'position':pos,'label':label,'cmd':cmd,
+          'sha_before':hashes[label],'input_sha':seals[mode],'cpu_scope':'rusage_children_runner_and_exec_wrapper',
+          'validation':'incomplete'}
+    proc=None;cpu0=resource.getrusage(resource.RUSAGE_CHILDREN);begin=time.monotonic();offset=0;pending=b'';events=[];previous=b'';read_id=0
+    data['events']=events  # Persist every observed boundary even when validation or execution fails.
+    try:
+        with (dest/'log').open('xb') as log:
+            proc=subprocess.Popen([sys.executable,'-c',EXEC,*cmd],stdout=log,stderr=subprocess.STDOUT,
+                                  env={'PATH':'/usr/bin:/bin','HOME':'/Users/senya'})
+            data['pid']=proc.pid;next_space=begin
+            while True:
+                now=time.monotonic()
+                if com.exists():
+                    raw=com.read_bytes()
+                    observed_ns=time.monotonic_ns();read_id+=1
+                    if not raw.startswith(previous):raise ValueError('serial transcript changed')
+                    previous=raw
+                    pending+=raw[offset:];offset=len(raw)
+                    observed_before=len(events)
+                    while b'\n' in pending:
+                        line,pending=pending.split(b'\n',1)
+                        if line.strip() in (b'OD-SSE start',b'OD-SSE end'):
+                            size=offset-len(pending)
+                            events.append({'name':line.strip().decode(),'observed_ns':observed_ns,'read_id':read_id,
+                                           'complete_bytes':size,'complete_sha256':hashlib.sha256(raw[:size]).hexdigest()})
+                    if len(events)-observed_before > 1:
+                        raise ValueError('both timed boundaries arrived in one poll')
+                if proc.poll() is not None:break
+                if now-begin>300:raise TimeoutError(f'{name}: 300s cap')
+                if now>=next_space:
+                    if shutil.disk_usage(LAB).free<1024**3:raise OSError('free space below 1 GiB')
+                    next_space=now+1
+                time.sleep(.002)
+            if proc.returncode!=0:raise ValueError(f'{name}: runner exit {proc.returncode}')
+        raw=com.read_bytes();log=(dest/'log').read_bytes()
+        if raw!=(dest/'com1.bin').read_bytes() or not raw.startswith(previous):raise ValueError('live/final COM1 mismatch')
+        if [e['name'] for e in events]!=['OD-SSE start','OD-SSE end'] or events[0]['read_id']>=events[1]['read_id'] or events[0]['observed_ns']>=events[1]['observed_ns']:
+            raise ValueError('missing/ambiguous timed boundaries')
+        identity=re.findall(rb'^SSEVM-IDENTITY pid=(\d+) uid=(\d+) euid=(\d+) nice=(-?\d+)$',log,re.M)
+        if len(identity)!=1 or tuple(map(int,identity[0]))!=(proc.pid,501,501,-5):raise ValueError('child identity mismatch')
+        state=verify(raw,log,mode)
+        for k,path in inputs(mode).items():
+            if sha(path)!=seals[mode][k]:raise ValueError(f'{name}: {k} changed during run')
+        if sha(runner)!=hashes[label]:raise ValueError(f'{name}: runner changed during run')
+        data.update(events=events,state=state,sha_after=sha(runner),com1_sha256=sha(dest/'com1.bin'),
+                    log_sha256=sha(dest/'log'),validation='passed')
+    except BaseException as exc:
+        data['error']=f'{type(exc).__name__}: {exc}'
+        raise
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:proc.kill();proc.wait(timeout=5)
+        cpu1=resource.getrusage(resource.RUSAGE_CHILDREN)
+        data['children_user_seconds']=cpu1.ru_utime-cpu0.ru_utime
+        data['children_system_seconds']=cpu1.ru_stime-cpu0.ru_stime
+        data['returncode']=None if proc is None else proc.returncode
+        with (dest/'data.json').open('x') as f:json.dump(data,f,indent=2);f.write('\n')
+
+def main():
+    ap=argparse.ArgumentParser();ap.add_argument('--bmw-sha',required=True);ap.add_argument('--sse14-sha',required=True);args=ap.parse_args()
+    hashes={'BMW':args.bmw_sha,'SSE14':args.sse14_sha}
+    if os.getuid()!=501 or os.geteuid()!=501 or os.getpriority(os.PRIO_PROCESS,0)!=-5:raise ValueError('UID/eUID 501 and nice -5 required')
+    if hashes['BMW']==hashes['SSE14'] or any(not re.fullmatch('[0-9a-f]{64}',h) for h in hashes.values()):raise ValueError('invalid distinct SHA pins')
+    for k,p in RUNNERS.items():
+        if p.is_symlink() or not p.is_file() or p.stat().st_mode & (stat.S_ISUID | stat.S_ISGID) or sha(p)!=hashes[k]:raise ValueError(f'{k} runner mismatch')
+    normal=(LAB/'guest-normal/init.c').read_text();dual=(LAB/'guest-dual/init.c').read_text()
+    if normal.replace('#define MODE_MXCSR 0x1f80U','#define MODE_MXCSR 0x9fc0U',1)!=dual:
+        raise ValueError('guest sources differ beyond MXCSR')
+    seals={m:{k:sha(p) for k,p in inputs(m).items()} for m in ('normal','dual')}
+    OUT.mkdir()
+    with (OUT/'manifest.json').open('x') as f:json.dump({'runners':hashes,'inputs':seals,'iterations':400000},f,indent=2);f.write('\n')
+    for mode in ('dual','normal'):
+        for series in (1,2):
+            for pos,label in enumerate(ORDER,1):
+                print(mode,series,pos,label,flush=True);point(mode,series,pos,label,hashes,seals)
+
+if __name__=='__main__':
+    try:main()
+    except (OSError,ValueError,TimeoutError,subprocess.SubprocessError) as e:
+        print(f'ssevm: {type(e).__name__}: {e}',file=sys.stderr);sys.exit(1)

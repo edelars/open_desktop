@@ -1,0 +1,37 @@
+from pathlib import Path
+import json, hashlib, statistics, sys
+
+base=Path(__file__).resolve().parent
+def sha(b):return hashlib.sha256(b).hexdigest()
+def run(v,t):
+    path=Path('work/debian-bench/runs')/('20261214-'+t+'-firmware-geekbench-4vcpu')
+    proof=json.loads((path/'smp-order-proof.json').read_text())
+    log=(path/'smp-order-events.jsonl').read_bytes()
+    events=[json.loads(line) for line in log.splitlines()]
+    raw=(path/'com1-live.txt').read_bytes()
+    summary=json.loads((path/'summary.json').read_text())
+    assert proof['run_id']==path.name and proof['uid']==501 and proof['nice']==-5
+    assert proof['control']=='parallel' and proof['endpoint']=='navigation'
+    assert proof['quantum_source']=='native_default' and not proof['watch_all_hit']
+    assert proof['events_sha256']==sha(log) and proof['com1_sha256']==sha(raw)
+    assert [e['event'] for e in events]==['launch','heading','marker','marker','stop']
+    for key in ['runner_sha256','run_id','pid','uid','nice','control','endpoint','quantum','quantum_source','watch_all_hit']:
+        assert proof[key]==events[0][key]
+    assert [e['name'] for e in events[1:4]]==['Single-Core','File Compression','Navigation']
+    for e in events[1:4]:
+        prefix=raw[:e['complete_bytes']]
+        assert prefix.endswith(b'\n') and e['complete_sha256']==sha(prefix)
+        assert prefix.splitlines()[-1].strip().decode() in (e['name'],'Running '+e['name'])
+    assert events[-1]['valid'] and events[-1]['reason']=='endpoint' and events[-1]['runner_exit']==-15
+    assert events[-1]['com1_sha256']==sha(raw) and len(raw)==events[-1]['com1_bytes']
+    assert proof['runner_sha256']==sha((base/('runner-'+v)).read_bytes())==events[-1]['runner_sha256_after']
+    assert summary['exit']==143 and summary['completed'] is False and summary['vcpus']==4
+    return dict(variant=v,ns=events[3]['observed_mono_ns']-events[2]['observed_mono_ns'],proof=proof,
+                events=events, inputs=[summary[k] for k in ['kernel_sha256','initrd_sha256','budget','runner']])
+assert len(sys.argv)==5
+rows=[run(v,t) for v,t in zip(['I2','V2','V2','I2'],sys.argv[1:])]
+assert all(r['inputs']==rows[0]['inputs'] for r in rows)
+print([(r['variant'],r['ns']/1e9) for r in rows])
+b,c=[statistics.median(r['ns'] for r in rows if r['variant']==v) for v in ['I2','V2']]
+print(b/1e9,c/1e9,(c/b-1)*100)
+(base/'file-V2.json').write_text(json.dumps(rows,indent=2)+'\n')

@@ -1,0 +1,23 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -9225,15 +9225,15 @@
+ }
+ 
+ #[test]
+-fn legacy_fp_arith_clear_scope_is_packed32_add_mul_only() {
++fn legacy_fp_arith_clear_scope_is_single32_add_mul_sub_only() {
+     for (prefix, opcode, expected) in [
+         (&[][..], 0x58, 1),
+         (&[][..], 0x59, 1),
+-        (&[][..], 0x5c, 2),
++        (&[][..], 0x5c, 1),
+         (&[0x66][..], 0x58, 2),
+-        (&[0xf3][..], 0x58, 2),
+-        (&[0xf3][..], 0x59, 2),
+-        (&[0xf3][..], 0x5c, 2),
++        (&[0xf3][..], 0x58, 1),
++        (&[0xf3][..], 0x59, 1),
++        (&[0xf3][..], 0x5c, 1),
+         (&[0xf3][..], 0x5e, 2),
+         (&[][..], 0x5d, 2),
+     ] {

@@ -1,0 +1,1580 @@
+[
+  {
+    "run": "20261214-091406-firmware-geekbench-4vcpu",
+    "proof": {
+      "budget": 180000000000,
+      "budget_exhausted": true,
+      "com1_binary_matches": true,
+      "com1_bytes": 31654,
+      "com1_sha256": "f859327eba3b2a751197547b7b3255c0c055111869d82b762db18b61cc112231",
+      "elapsed_seconds": 115.03555850032717,
+      "error": null,
+      "expected_quantum": 65536,
+      "file_marker": true,
+      "marker_prefixes": {
+        "file": {
+          "bytes": 31632,
+          "sha256": "6467ab9251cda1ec588d95a96964f526eb78c9be93404249dd769e02084f9940"
+        },
+        "navigation": {
+          "bytes": 31654,
+          "sha256": "f859327eba3b2a751197547b7b3255c0c055111869d82b762db18b61cc112231"
+        }
+      },
+      "marker_prefixes_valid": true,
+      "multi_core": false,
+      "navigation": true,
+      "nice": -5,
+      "observed_quantum": 65536,
+      "phase": "Single File Compression\u2192Navigation",
+      "phase_order": true,
+      "pid": 78718,
+      "quantum_source": "native_default",
+      "reason": "natural_exit",
+      "report_retired": 180000000000,
+      "report_status": "error",
+      "report_valid": true,
+      "runner_exit": 5,
+      "runner_report_exit": "budget_exhausted",
+      "runner_sha256_after": "7e37b87dfb2b3f4f23366a101fead651d8d54a9f25d3bff184cba1590dbc8a63",
+      "runner_sha256_before": "7e37b87dfb2b3f4f23366a101fead651d8d54a9f25d3bff184cba1590dbc8a63",
+      "segfault": false,
+      "uid": 501,
+      "valid": true
+    },
+    "phase_ns": 94730867750,
+    "hist": {
+      "calls_only": 18,
+      "hist_lt_ns": [
+        1000,
+        5000,
+        20000,
+        100000,
+        500000,
+        2000000
+      ],
+      "histograms": {
+        "hist_hold": [
+          0,
+          3990,
+          22,
+          0,
+          0,
+          0,
+          0
+        ],
+        "hist_loser": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "hist_owner": [
+          4007,
+          1,
+          3,
+          0,
+          1,
+          0,
+          0
+        ],
+        "hist_reentry": [
+          0,
+          0,
+          2134,
+          149,
+          397,
+          1056,
+          276
+        ],
+        "hist_request": [
+          4000,
+          6,
+          1,
+          4,
+          1,
+          0,
+          0
+        ]
+      },
+      "log": "work/debian-bench/runs/20261214-091406-firmware-geekbench-4vcpu/stderr.txt",
+      "no_progress": 3,
+      "repeated": 425,
+      "retired": 404,
+      "samples": 86914,
+      "transitions": {
+        "adjacent": 86914,
+        "before_snapshot": 621,
+        "not_seen": 6722,
+        "same": 79571
+      },
+      "vcpus": 4,
+      "waiting": 1
+    },
+    "workers": [
+      {
+        "cpu": 0,
+        "pf_count": 0,
+        "pf_ns": 0,
+        "iret_count": 2800,
+        "iret_ns": 2786725,
+        "walk_count": [
+          97533,
+          0,
+          16800
+        ],
+        "walk_ns": [
+          7304813,
+          0,
+          1379570
+        ],
+        "request": [
+          [
+            2800,
+            64195750,
+            4689458,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "owner_wait": [
+          [
+            2800,
+            10580422,
+            4669250,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "loser_wait": [
+          [
+            344,
+            2762578,
+            21166,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "hold": [
+          [
+            2800,
+            7770387,
+            21334,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "release": [
+          [
+            2800,
+            3124914,
+            7958,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "losses": [
+          344,
+          0,
+          0
+        ],
+        "owner_parks": [
+          549,
+          0,
+          0
+        ],
+        "loser_parks": [
+          606,
+          0,
+          0
+        ],
+        "nonquiet_peers": [
+          2927,
+          0,
+          0
+        ],
+        "owner_samples": [
+          2800,
+          0,
+          0
+        ],
+        "acquired": [
+          2800,
+          0,
+          0
+        ],
+        "barrier": [
+          1610,
+          18117122,
+          1224333,
+          0
+        ],
+        "sleep": [
+          82351,
+          93837085523,
+          20313708,
+          2
+        ],
+        "sleep_starts": 82352,
+        "work_calls": 8765,
+        "retired": 14911381,
+        "call_edges": 0,
+        "table": 1,
+        "code": 23,
+        "drained": 300
+      },
+      {
+        "cpu": 1,
+        "pf_count": 0,
+        "pf_ns": 0,
+        "iret_count": 683,
+        "iret_ns": 770797,
+        "walk_count": [
+          48294,
+          0,
+          4098
+        ],
+        "walk_ns": [
+          3072701,
+          0,
+          419357
+        ],
+        "request": [
+          [
+            683,
+            13219136,
+            64250,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "owner_wait": [
+          [
+            683,
+            1698364,
+            27167,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "loser_wait": [
+          [
+            133,
+            1017575,
+            40292,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "hold": [
+          [
+            683,
+            1949382,
+            19875,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "release": [
+          [
+            683,
+            766683,
+            6958,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "losses": [
+          133,
+          0,
+          0
+        ],
+        "owner_parks": [
+          249,
+          0,
+          0
+        ],
+        "loser_parks": [
+          201,
+          0,
+          0
+        ],
+        "nonquiet_peers": [
+          751,
+          0,
+          0
+        ],
+        "owner_samples": [
+          683,
+          0,
+          0
+        ],
+        "acquired": [
+          683,
+          0,
+          0
+        ],
+        "barrier": [
+          4897,
+          40439199,
+          73709,
+          0
+        ],
+        "sleep": [
+          85656,
+          94037338190,
+          20237791,
+          2
+        ],
+        "sleep_starts": 85657,
+        "work_calls": 3420,
+        "retired": 5597477,
+        "call_edges": 0,
+        "table": 3,
+        "code": 31,
+        "drained": 164
+      },
+      {
+        "cpu": 2,
+        "pf_count": 0,
+        "pf_ns": 0,
+        "iret_count": 537,
+        "iret_ns": 603410,
+        "walk_count": [
+          49932,
+          0,
+          3222
+        ],
+        "walk_ns": [
+          2885178,
+          0,
+          327642
+        ],
+        "request": [
+          [
+            537,
+            11548328,
+            62250,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "owner_wait": [
+          [
+            537,
+            1645741,
+            41625,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "loser_wait": [
+          [
+            89,
+            812672,
+            26625,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "hold": [
+          [
+            537,
+            1521632,
+            13375,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "release": [
+          [
+            537,
+            602759,
+            5708,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "losses": [
+          89,
+          0,
+          0
+        ],
+        "owner_parks": [
+          245,
+          0,
+          0
+        ],
+        "loser_parks": [
+          168,
+          0,
+          0
+        ],
+        "nonquiet_peers": [
+          650,
+          0,
+          0
+        ],
+        "owner_samples": [
+          537,
+          0,
+          0
+        ],
+        "acquired": [
+          537,
+          0,
+          0
+        ],
+        "barrier": [
+          1686,
+          21867578,
+          1245125,
+          0
+        ],
+        "sleep": [
+          82632,
+          94128374961,
+          20314167,
+          2
+        ],
+        "sleep_starts": 82633,
+        "work_calls": 2559,
+        "retired": 6854001,
+        "call_edges": 0,
+        "table": 4,
+        "code": 9,
+        "drained": 130
+      },
+      {
+        "cpu": 3,
+        "pf_count": 4012,
+        "pf_ns": 9226497,
+        "iret_count": 82844,
+        "iret_ns": 79316555,
+        "walk_count": [
+          271739650,
+          56088,
+          497116
+        ],
+        "walk_ns": [
+          10519106261,
+          3442760,
+          43089292
+        ],
+        "request": [
+          [
+            78831,
+            44884108,
+            355333,
+            0
+          ],
+          [
+            4012,
+            983660,
+            432375,
+            0
+          ],
+          [
+            52,
+            64915,
+            10792,
+            0
+          ]
+        ],
+        "owner_wait": [
+          [
+            78831,
+            31435169,
+            354833,
+            0
+          ],
+          [
+            4012,
+            554285,
+            432167,
+            0
+          ],
+          [
+            52,
+            56540,
+            10583,
+            0
+          ]
+        ],
+        "loser_wait": [
+          [
+            53,
+            494003,
+            23000,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "hold": [
+          [
+            78831,
+            168264603,
+            52208,
+            0
+          ],
+          [
+            4012,
+            7666375,
+            8917,
+            0
+          ],
+          [
+            52,
+            35204,
+            1625,
+            0
+          ]
+        ],
+        "release": [
+          [
+            78831,
+            9026587,
+            10750,
+            0
+          ],
+          [
+            4012,
+            105450,
+            5042,
+            0
+          ],
+          [
+            52,
+            20837,
+            3417,
+            0
+          ]
+        ],
+        "losses": [
+          53,
+          0,
+          0
+        ],
+        "owner_parks": [
+          4944,
+          9,
+          12
+        ],
+        "loser_parks": [
+          111,
+          0,
+          0
+        ],
+        "nonquiet_peers": [
+          6815,
+          7,
+          18
+        ],
+        "owner_samples": [
+          78831,
+          4012,
+          52
+        ],
+        "acquired": [
+          78831,
+          4012,
+          52
+        ],
+        "barrier": [
+          3811,
+          41004585,
+          4679917,
+          0
+        ],
+        "sleep": [
+          258,
+          8658709,
+          892000,
+          0
+        ],
+        "sleep_starts": 258,
+        "work_calls": 2691933,
+        "retired": 159858247716,
+        "call_edges": 2,
+        "table": 19138,
+        "code": 202,
+        "drained": 70
+      }
+    ],
+    "wrapper_sha256": "0c7f1dac2117e11ddf2723d30195ec400979ebf937de71fc2ef5e5aed6ee7eb7",
+    "hashes": {
+      "stdout.txt": "13a7f062ad5b80f19d58a71f92b1496acd0034a243d09537cec37e6b17c91a39",
+      "stderr.txt": "be5ed176689c9ffe796c07775bbe10bb86cae5a1ab76e038f4fa1a830c7929ab",
+      "summary.json": "5f3b6ca5b67f40a7604e487905d47acfa516e77165fca59f50fa4ed4488f9de2",
+      "q6-file-proof.json": "2544d7e53dad8f65b0765e12f52273d51902ecb4835ad7b3e2f347b2cb464a76"
+    }
+  },
+  {
+    "run": "20261214-093338-firmware-geekbench-4vcpu",
+    "proof": {
+      "budget": 180000000000,
+      "budget_exhausted": true,
+      "com1_binary_matches": true,
+      "com1_bytes": 31655,
+      "com1_sha256": "e51204c3e15f84fd9b52cd1367ad308a5e59f71f606fe0334d0bd0a8d6bfe5cb",
+      "elapsed_seconds": 94.19347399985418,
+      "error": null,
+      "expected_quantum": 65536,
+      "file_marker": true,
+      "marker_prefixes": {
+        "file": {
+          "bytes": 31633,
+          "sha256": "465f7101138eae5bd800774b74057c109a66d6fb5eebe4d5a41600c6aa566fd4"
+        },
+        "navigation": {
+          "bytes": 31655,
+          "sha256": "e51204c3e15f84fd9b52cd1367ad308a5e59f71f606fe0334d0bd0a8d6bfe5cb"
+        }
+      },
+      "marker_prefixes_valid": true,
+      "multi_core": false,
+      "navigation": true,
+      "nice": -5,
+      "observed_quantum": 65536,
+      "phase": "Single File Compression\u2192Navigation",
+      "phase_order": true,
+      "pid": 97171,
+      "quantum_source": "native_default",
+      "reason": "natural_exit",
+      "report_retired": 180000000000,
+      "report_status": "error",
+      "report_valid": true,
+      "runner_exit": 5,
+      "runner_report_exit": "budget_exhausted",
+      "runner_sha256_after": "288b2be85deffbd4e022fd2fbcd47f62275f9b5164ababddf922e3f83ebd5380",
+      "runner_sha256_before": "288b2be85deffbd4e022fd2fbcd47f62275f9b5164ababddf922e3f83ebd5380",
+      "segfault": false,
+      "uid": 501,
+      "valid": true
+    },
+    "phase_ns": 72938755417,
+    "hist": {
+      "calls_only": 27,
+      "hist_lt_ns": [
+        1000,
+        5000,
+        20000,
+        100000,
+        500000,
+        2000000
+      ],
+      "histograms": {
+        "hist_hold": [
+          0,
+          3602,
+          14,
+          0,
+          0,
+          0,
+          0
+        ],
+        "hist_loser": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "hist_owner": [
+          3594,
+          20,
+          2,
+          0,
+          0,
+          0,
+          0
+        ],
+        "hist_reentry": [
+          0,
+          0,
+          1731,
+          217,
+          319,
+          1071,
+          278
+        ],
+        "hist_request": [
+          3581,
+          31,
+          2,
+          2,
+          0,
+          0,
+          0
+        ]
+      },
+      "log": "work/debian-bench/runs/20261214-093338-firmware-geekbench-4vcpu/stderr.txt",
+      "no_progress": 19,
+      "repeated": 434,
+      "retired": 388,
+      "samples": 86496,
+      "transitions": {
+        "adjacent": 86496,
+        "before_snapshot": 611,
+        "not_seen": 6494,
+        "same": 79391
+      },
+      "vcpus": 4,
+      "waiting": 0
+    },
+    "workers": [
+      {
+        "cpu": 0,
+        "pf_count": 3616,
+        "pf_ns": 7825144,
+        "iret_count": 82493,
+        "iret_ns": 77334922,
+        "walk_count": [
+          54388727,
+          50544,
+          495021
+        ],
+        "walk_ns": [
+          2648486416,
+          3067195,
+          42668426
+        ],
+        "request": [
+          [
+            78876,
+            96516225,
+            58167,
+            0
+          ],
+          [
+            3616,
+            515183,
+            37125,
+            0
+          ],
+          [
+            63,
+            257666,
+            27500,
+            0
+          ]
+        ],
+        "owner_wait": [
+          [
+            78876,
+            81324539,
+            57666,
+            0
+          ],
+          [
+            3616,
+            138613,
+            16791,
+            0
+          ],
+          [
+            63,
+            229541,
+            27375,
+            0
+          ]
+        ],
+        "loser_wait": [
+          [
+            71,
+            600583,
+            39083,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "hold": [
+          [
+            78876,
+            168383738,
+            37917,
+            0
+          ],
+          [
+            3616,
+            6800310,
+            7709,
+            0
+          ],
+          [
+            63,
+            48416,
+            2042,
+            0
+          ]
+        ],
+        "release": [
+          [
+            78876,
+            16159801,
+            11042,
+            0
+          ],
+          [
+            3616,
+            137566,
+            2250,
+            0
+          ],
+          [
+            63,
+            38374,
+            3833,
+            0
+          ]
+        ],
+        "losses": [
+          71,
+          0,
+          0
+        ],
+        "owner_parks": [
+          15703,
+          4,
+          34
+        ],
+        "loser_parks": [
+          142,
+          0,
+          0
+        ],
+        "nonquiet_peers": [
+          16612,
+          23,
+          34
+        ],
+        "owner_samples": [
+          78876,
+          3616,
+          63
+        ],
+        "acquired": [
+          78876,
+          3616,
+          63
+        ],
+        "barrier": [
+          3724,
+          33287440,
+          51792,
+          0
+        ],
+        "sleep": [
+          296,
+          9529379,
+          1176958,
+          0
+        ],
+        "sleep_starts": 296,
+        "work_calls": 2691691,
+        "retired": 159856944033,
+        "call_edges": 2,
+        "table": 18363,
+        "code": 147,
+        "drained": 32
+      },
+      {
+        "cpu": 1,
+        "pf_count": 0,
+        "pf_ns": 0,
+        "iret_count": 2135,
+        "iret_ns": 2089876,
+        "walk_count": [
+          75025,
+          0,
+          12810
+        ],
+        "walk_ns": [
+          5642791,
+          0,
+          1119298
+        ],
+        "request": [
+          [
+            2135,
+            45674845,
+            54875,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "owner_wait": [
+          [
+            2135,
+            4090863,
+            34541,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "loser_wait": [
+          [
+            130,
+            964163,
+            20167,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "hold": [
+          [
+            2135,
+            5785623,
+            18458,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "release": [
+          [
+            2135,
+            2229979,
+            7000,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "losses": [
+          130,
+          0,
+          0
+        ],
+        "owner_parks": [
+          357,
+          0,
+          0
+        ],
+        "loser_parks": [
+          243,
+          0,
+          0
+        ],
+        "nonquiet_peers": [
+          2205,
+          0,
+          0
+        ],
+        "owner_samples": [
+          2135,
+          0,
+          0
+        ],
+        "acquired": [
+          2135,
+          0,
+          0
+        ],
+        "barrier": [
+          2399,
+          26338693,
+          57458,
+          0
+        ],
+        "sleep": [
+          83169,
+          72124880350,
+          16614750,
+          2
+        ],
+        "sleep_starts": 83170,
+        "work_calls": 6096,
+        "retired": 11757415,
+        "call_edges": 0,
+        "table": 1,
+        "code": 10,
+        "drained": 321
+      },
+      {
+        "cpu": 2,
+        "pf_count": 0,
+        "pf_ns": 0,
+        "iret_count": 1190,
+        "iret_ns": 1288217,
+        "walk_count": [
+          51911,
+          0,
+          7140
+        ],
+        "walk_ns": [
+          4144597,
+          0,
+          728468
+        ],
+        "request": [
+          [
+            1190,
+            23222962,
+            65416,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "owner_wait": [
+          [
+            1190,
+            2834219,
+            40417,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "loser_wait": [
+          [
+            303,
+            2462549,
+            31875,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "hold": [
+          [
+            1190,
+            3287818,
+            19041,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "release": [
+          [
+            1190,
+            1166506,
+            9084,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "losses": [
+          303,
+          0,
+          0
+        ],
+        "owner_parks": [
+          342,
+          0,
+          0
+        ],
+        "loser_parks": [
+          554,
+          0,
+          0
+        ],
+        "nonquiet_peers": [
+          1279,
+          0,
+          0
+        ],
+        "owner_samples": [
+          1190,
+          0,
+          0
+        ],
+        "acquired": [
+          1190,
+          0,
+          0
+        ],
+        "barrier": [
+          9348,
+          97745444,
+          64709,
+          0
+        ],
+        "sleep": [
+          89277,
+          71946904441,
+          16609584,
+          2
+        ],
+        "sleep_starts": 89278,
+        "work_calls": 5336,
+        "retired": 9199881,
+        "call_edges": 0,
+        "table": 0,
+        "code": 0,
+        "drained": 212
+      },
+      {
+        "cpu": 3,
+        "pf_count": 0,
+        "pf_ns": 0,
+        "iret_count": 617,
+        "iret_ns": 657948,
+        "walk_count": [
+          41834,
+          0,
+          3702
+        ],
+        "walk_ns": [
+          2806547,
+          0,
+          361931
+        ],
+        "request": [
+          [
+            617,
+            11503543,
+            55000,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "owner_wait": [
+          [
+            617,
+            1429162,
+            33875,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "loser_wait": [
+          [
+            107,
+            854166,
+            21750,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "hold": [
+          [
+            617,
+            1767783,
+            15625,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "release": [
+          [
+            617,
+            657730,
+            6250,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            0
+          ]
+        ],
+        "losses": [
+          107,
+          0,
+          0
+        ],
+        "owner_parks": [
+          178,
+          0,
+          0
+        ],
+        "loser_parks": [
+          185,
+          0,
+          0
+        ],
+        "nonquiet_peers": [
+          699,
+          0,
+          0
+        ],
+        "owner_samples": [
+          617,
+          0,
+          0
+        ],
+        "acquired": [
+          617,
+          0,
+          0
+        ],
+        "barrier": [
+          6981,
+          79743894,
+          70458,
+          0
+        ],
+        "sleep": [
+          87728,
+          72080254582,
+          33350584,
+          0
+        ],
+        "sleep_starts": 87728,
+        "work_calls": 2814,
+        "retired": 4180977,
+        "call_edges": 2,
+        "table": 1,
+        "code": 20,
+        "drained": 140
+      }
+    ],
+    "wrapper_sha256": "285da7f926e988863f5a6c01749f8dc33be2967e2240c4747e9846562d9a00e7",
+    "hashes": {
+      "stdout.txt": "c867370900de8dd95da1e818613753197d922a8f5b913af253c3d13cad7030ab",
+      "stderr.txt": "58962f631f1a633bdf8fc436f275403a8011bac88ebbfb339009fa2e78a62e09",
+      "summary.json": "4ac3e31aa3d44d4796334e3600c4a1d3634dcc2e653a8579d04c158e7ea442ff",
+      "q6-file-proof.json": "41f251941953982d8c44760d8f1adcba3291d49b2e3b74be513644f477c4d866"
+    }
+  }
+]

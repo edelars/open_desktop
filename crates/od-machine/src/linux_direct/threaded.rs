@@ -199,6 +199,7 @@ fn run_threaded(
             None,
             call.irq_epoch,
             false,
+            None,
             |report, cpu| {
                 let mut observed = observed.lock().expect("Linux report accumulator");
                 let progress = observed.record(report, cpu, call.deadline_cut)?;

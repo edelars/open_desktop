@@ -1,0 +1,173 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -934,6 +934,29 @@
+             .all(|other| self.cells[other].quiet.load(SEQ))
+     }
+ 
++    /// Request an instruction boundary only from peers that have not published quiet.
++    /// The owner CAS precedes these SeqCst reads. A peer leaving quiet clears it before
++    /// reading the owner, so a peer omitted here must observe the owner before running.
++    fn kick_nonquiet_peers(&self, owner: usize) {
++        for cpu in 0..self.count {
++            if cpu != owner && !self.cells[cpu].quiet.load(SEQ) {
++                self.kicks.kick(cpu);
++            }
++        }
++    }
++
++    /// Wake only busy boundary/gate waiters. Sleeping vCPUs need a real event instead.
++    /// The SeqCst NO_OWNER store precedes these reads: a loser that publishes quiet
++    /// after our scan must observe NO_OWNER before it can park. Existing kick flags and
++    /// native stop bytes belong to other event sources and must not be changed here.
++    fn unpark_exclusive_waiters(&self, owner: usize) {
++        for cpu in 0..self.count {
++            if cpu != owner && self.cells[cpu].busy.load(SEQ) && self.cells[cpu].quiet.load(SEQ) {
++                self.kicks.unpark(cpu);
++            }
++        }
++    }
++
+     /// The gate of the split `LOCK` for vCPU `cpu` (S6-34 step 8, MEMORY_MODEL.md D8): called by
+     /// the vCPU in the middle of its instruction BEFORE any visible effect of it.
+     ///
+@@ -948,7 +971,12 @@
+     ///
+     /// An owner that does not get every other vCPU quiet within the configured time gives the gate
+     /// back and fails the instruction (no effect); every vCPU that waited goes on.
+-    fn acquire_exclusive(&self, cpu: usize, count_split_lock: bool) -> Result<(), String> {
++    fn acquire_exclusive(
++        &self,
++        cpu: usize,
++        count_split_lock: bool,
++        preserve_owner_kick: bool,
++    ) -> Result<(), String> {
+         let cell = &self.cells[cpu];
+         let deadline = Instant::now() + self.config.split_timeout;
+         loop {
+@@ -957,9 +985,11 @@
+             }
+             match self.split_owner.compare_exchange(NO_OWNER, cpu, SEQ, SEQ) {
+                 Ok(_) => {
+-                    // The owner. Kick the others (they read the owner in their stop poll), then
+-                    // wait for their `quiet`.
+-                    self.kicks.kick_all();
++                    // The owner asks only peers not already quiet to reach a boundary.
++                    self.kick_nonquiet_peers(cpu);
++                    if preserve_owner_kick {
++                        self.kicks.kick(cpu);
++                    }
+                     loop {
+                         if self.others_quiet(cpu) {
+                             if count_split_lock {
+@@ -1003,10 +1033,13 @@
+         }
+     }
+ 
+-    fn split_release(&self, cpu: usize) {
++    fn split_release(&self, cpu: usize, preserve_owner_kick: bool) {
+         debug_assert_eq!(self.split_owner.load(SEQ), cpu);
+         self.split_owner.store(NO_OWNER, SEQ);
+-        self.kicks.kick_all();
++        if preserve_owner_kick {
++            self.kicks.kick(cpu);
++        }
++        self.unpark_exclusive_waiters(cpu);
+     }
+ 
+     /// Go to sleep (`HLT`, the wait for SIPI, `Shutdown`): say `safe` and `quiet` (a sleeper
+@@ -1321,19 +1354,23 @@
+ struct WorkerGate<'s, 'a> {
+     shared: &'s SharedState<'a>,
+     cpu: usize,
++    preserve_owner_kick: bool,
+ }
+ 
+ impl SplitLockGate for WorkerGate<'_, '_> {
+     fn acquire(&self) -> Result<(), String> {
+-        self.shared.acquire_exclusive(self.cpu, true)
++        self.shared
++            .acquire_exclusive(self.cpu, true, self.preserve_owner_kick)
+     }
+ 
+     fn acquire_for_descriptor(&self) -> Result<(), String> {
+-        self.shared.acquire_exclusive(self.cpu, false)
++        self.shared
++            .acquire_exclusive(self.cpu, false, self.preserve_owner_kick)
+     }
+ 
+     fn release(&self) {
+-        self.shared.split_release(self.cpu);
++        self.shared
++            .split_release(self.cpu, self.preserve_owner_kick);
+     }
+ }
+ 
+@@ -1404,6 +1441,7 @@
+                     &apic,
+                     &mut consecutive_faults,
+                     &mut nvme_pending,
++                    true,
+                 );
+                 sh.publish(cpu, vcpu);
+                 drop(slot);
+@@ -1447,8 +1485,12 @@
+                 lock(&cell.first_sipi_retired).get_or_insert(sh.accounted_retired.load(SEQ));
+             }
+             let efer = self.nmi_efer.unwrap_or(vcpu.guest_efer);
+-            let gate = WorkerGate { shared: sh, cpu };
+-            match deliver_pending_nmi_of(
++            let gate = WorkerGate {
++                shared: sh,
++                cpu,
++                preserve_owner_kick: true,
++            };
++            let held_nmi = match deliver_pending_nmi_of(
+                 &apic,
+                 vcpu,
+                 self.memory(),
+@@ -1463,6 +1505,7 @@
+                     if nmi == NmiBoundary::Delivered {
+                         sh.reset_idle_frame_after_progress();
+                     }
++                    nmi == NmiBoundary::Held
+                 }
+                 Err(error) => {
+                     sh.publish(cpu, vcpu);
+@@ -1470,7 +1513,7 @@
+                     sh.fail(cpu, error);
+                     break;
+                 }
+-            }
++            };
+             sh.publish(cpu, vcpu);
+ 
+             match SchedActivity::from(vcpu.activity()) {
+@@ -1481,6 +1524,7 @@
+                         &apic,
+                         &mut consecutive_faults,
+                         &mut nvme_pending,
++                        held_nmi,
+                     ) {
+                         Ok(called) => called,
+                         Err(error) => {
+@@ -1567,6 +1611,7 @@
+         apic: &LocalApicHandle,
+         consecutive_faults: &mut u64,
+         nvme_pending: &mut bool,
++        preserve_owner_kick: bool,
+     ) -> Result<bool, FirmwareBoardError> {
+         let sh = self.shared;
+         let cpu = self.cpu;
+@@ -1587,7 +1632,11 @@
+             return Ok(false);
+         }
+         self.publish_parallel_deadline();
+-        let gate = WorkerGate { shared: sh, cpu };
++        let gate = WorkerGate {
++            shared: sh,
++            cpu,
++            preserve_owner_kick,
++        };
+         let mut stop = || sh.call_must_end(cpu);
+         let mut inert = NoIrqSource;
+         let pending = SERVICE_NVME.then_some(&mut *nvme_pending);

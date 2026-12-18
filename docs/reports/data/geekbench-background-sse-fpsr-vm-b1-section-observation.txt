@@ -1,0 +1,4 @@
+runner=/private/tmp/od_runner_sse_fpsr_candidate sha256_before=e88f5edd02e14430cdd3bb14bd88b0d945d93a63d305730734ef0c63ce86750f pid=4354 uid=501 nice=-5 launch=0.036991791 background_cap=600
+object_start=900.974439875
+background_start=1135.385672083
+runner_exit=5 sha256_after=e88f5edd02e14430cdd3bb14bd88b0d945d93a63d305730734ef0c63ce86750f maxrss=4743331840

@@ -1,0 +1,101 @@
+{
+  "run": "20261214-235919-firmware-geekbench-1vcpu",
+  "rows": [
+    {
+      "phase": "sample",
+      "retired": 1161838389340,
+      "total": 8278954175,
+      "slow": 299602
+    },
+    {
+      "phase": "sample",
+      "retired": 1163842297715,
+      "total": 8962503264,
+      "slow": 299602
+    },
+    {
+      "phase": "sample",
+      "retired": 1165842613239,
+      "total": 9621404190,
+      "slow": 299605
+    },
+    {
+      "phase": "sample",
+      "retired": 1167846551797,
+      "total": 10611104745,
+      "slow": 299605
+    },
+    {
+      "phase": "sample",
+      "retired": 1169847118899,
+      "total": 11144851492,
+      "slow": 299608
+    },
+    {
+      "phase": "sample",
+      "retired": 1171847891103,
+      "total": 12269962081,
+      "slow": 299608
+    },
+    {
+      "phase": "sample",
+      "retired": 1173851715085,
+      "total": 12804103323,
+      "slow": 299611
+    },
+    {
+      "phase": "final",
+      "retired": 1174802167103,
+      "total": 13338691587,
+      "slow": 299611
+    }
+  ],
+  "delta": {
+    "total": 5059737412,
+    "slow": 9
+  },
+  "proof": {
+    "run_id": "20261214-235919-firmware-geekbench-1vcpu",
+    "pid": 43200,
+    "runner_path": "/private/tmp/od-iret-1214/runner-BGP3",
+    "runner_sha256_before": "187ae4ed90045ac7c987310891dc7b3b681c3d73f5c297e65eba1adc9d0fa623",
+    "runner_sha256_after": "187ae4ed90045ac7c987310891dc7b3b681c3d73f5c297e65eba1adc9d0fa623",
+    "nice": -5,
+    "trace_sha256": "cad071d6f341e8ed71fe5613cb00c97b019673aab2e64f4af388102adfd9c571",
+    "transcript_sha256": "513f5c06f7c296eed4c523ad098c0f7393b6d1f8300536f912aac860d0b95ed5",
+    "stdout_sha256": "0cd52ead8daf009a05543b684124bfc17c69db4e999edda178fa95cb2497ec94"
+  },
+  "manifest": {
+    "version": 1,
+    "run_id": "20261214-235919-firmware-geekbench-1vcpu",
+    "runner_sha256": "187ae4ed90045ac7c987310891dc7b3b681c3d73f5c297e65eba1adc9d0fa623",
+    "budget": 1174802168280,
+    "final_retired": 1174802167103,
+    "artifacts": {
+      "com1-lf-trace.txt": "cad071d6f341e8ed71fe5613cb00c97b019673aab2e64f4af388102adfd9c571",
+      "com1-live.txt": "513f5c06f7c296eed4c523ad098c0f7393b6d1f8300536f912aac860d0b95ed5",
+      "stdout.txt": "0cd52ead8daf009a05543b684124bfc17c69db4e999edda178fa95cb2497ec94",
+      "summary.json": "f1aa9689055c9d1dfe321d5f9e57ec70960f2c46532c3d961c4f07f15a4d07e7",
+      "runner-proof.json": "177b4399a2a384e0a2381fa1194c97681ec492882f26ddb3314df2ee514ea75a",
+      "section-observation.txt": "dccf5215e844cfd9fe90837de762805ba58d34e5afec259052d8726dd856606a"
+    }
+  },
+  "observation": "runner=/private/tmp/od-iret-1214/runner-BGP3 sha256_before=187ae4ed90045ac7c987310891dc7b3b681c3d73f5c297e65eba1adc9d0fa623 pid=43200 uid=501 nice=-5 launch=0.039687583 background_cap=600 section=background\nobject_start=735.654094375\nbackground_start=892.322941083\nrunner_exit=5 sha256_after=187ae4ed90045ac7c987310891dc7b3b681c3d73f5c297e65eba1adc9d0fa623 maxrss=4747870208\n",
+  "preflight": [
+    "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887 work/debian-bench/firmware.bin",
+    "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d work/debian-bench/out/rootfs.raw",
+    "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed work/debian-bench/out/vmlinuz",
+    "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6 work/debian-bench/out/initrd.img",
+    "42d6b0348516074299cdaa236dff760fe2d4041904f6806dd9755791e7132f12 tools/bench/background_lf_runner.py",
+    "6265bed9a1a977c1e595f0bf60963bff207219c9b2f3e4b3a4e3287f87f3e9dc tools/bench/com1_lf_interval.py",
+    "fa2d54b3bba87704daa26fc1ef43a322ba2cd3ee9fe4b9e38d14baa4dfe35b4e tools/bench/debian_bench.py",
+    "b4a4f0379fcdc9548efe3e812f75b22846b6b29f8f9e1053c031b360f8d86d44 /private/tmp/od-iret-1214/runner-SSE14",
+    "991d89ea89a05677823e5c7afdb437a795438131698d516c942eb407ac873cdb /private/tmp/od-iret-1214/runner-BG16",
+    "187ae4ed90045ac7c987310891dc7b3b681c3d73f5c297e65eba1adc9d0fa623 /private/tmp/od-iret-1214/runner-BGP3",
+    "Mon Dec 14 23:59:12 UTC 2026",
+    "325 0 0 98.2 fseventsd",
+    "",
+    "sudo -n nice -n -5 su senya -c 'env -i PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/Users/senya OD_BACKGROUND_LF_SECTION=background OD_BACKGROUND_LF_CAP=600 OD_SECTION_RUNNER=/private/tmp/od-iret-1214/runner-BGP3 python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 1174802168280 --com1-live'"
+  ],
+  "stderr_sha256": "291f126bee841d13c2da78be479645587b49fd7167c0aa566ed25e1e08ba1f59"
+}

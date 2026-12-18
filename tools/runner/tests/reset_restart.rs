@@ -1614,12 +1614,12 @@ fn sigterm_stops_every_two_vcpu_loop_and_writes_the_state_outputs() {
 }
 
 /// The controller of an installed system with nothing behind it: `--xhci` alone (no `--input-fd`,
-/// no schedule) on the two-vCPU Windows board runs to the guest's `Shutdown` in the interleaved
-/// and in the parallel loop; `--xhci-keys` stays refused in the unified loop (its keys would be
-/// lost), and so does the controller alone on every other unified board.
+/// no schedule) on the multi-vCPU Windows board runs to the guest's `Shutdown` in the interleaved,
+/// parallel and unified turbo loops; `--xhci-keys` stays refused in the unified loop (its keys would
+/// be lost), and so does the controller alone on every other unified board.
 #[cfg(all(unix, target_os = "macos", target_arch = "aarch64"))]
 #[test]
-fn a_controller_without_an_input_source_runs_in_both_two_vcpu_loops() {
+fn a_controller_without_an_input_source_runs_in_both_windows_loops() {
     let dir =
         std::env::temp_dir().join(format!("od-xhci-alone-{}-{}", std::process::id(), nonce()));
     fs::create_dir(&dir).unwrap();
@@ -1643,11 +1643,17 @@ fn a_controller_without_an_input_source_runs_in_both_two_vcpu_loops() {
             .unwrap()
     };
     let windows = ["--guest", "windows", "--vcpus", "2"];
-    for (name, extra) in [
-        ("interleaved", &["--no-turbo"][..]),
-        ("parallel", &["--parallel", "--turbo-order", "tso"][..]),
+    let four = ["--guest", "windows", "--vcpus", "4"];
+    for (name, board, extra) in [
+        ("interleaved", &windows[..], &["--no-turbo"][..]),
+        (
+            "parallel",
+            &windows[..],
+            &["--parallel", "--turbo-order", "tso"][..],
+        ),
+        ("four", &four[..], &[][..]),
     ] {
-        let out = boot(name, &windows, extra);
+        let out = boot(name, board, extra);
         let report: Value = serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|e| panic!("{name}: {e}: {}", String::from_utf8_lossy(&out.stderr)));
         assert_eq!(out.status.code(), Some(0), "{name}: {report}");
@@ -1661,7 +1667,6 @@ fn a_controller_without_an_input_source_runs_in_both_two_vcpu_loops() {
             &["--xhci-keys", "04", "--parallel", "--turbo-order", "tso"][..],
         ),
         ("linux", &["--guest", "linux", "--vcpus", "2"][..], &[][..]),
-        ("four", &["--guest", "windows", "--vcpus", "4"][..], &[][..]),
     ] {
         let out = boot(name, board, extra);
         assert_eq!(

@@ -1,0 +1,37 @@
+
+work/debian-bench/geekbench/geekbench_x86_64:	file format elf64-x86-64
+
+Disassembly of section .text:
+
+0000000000630ca0 <_ZN4base24rotate_partial_referenceERK5ImageIhERS1_ffRK7Range1D>:
+  6312ad: 49 29 c2                     	subq	%rax, %r10
+  6312b0: 31 c0                        	xorl	%eax, %eax
+  6312b2: 66 66 66 66 66 2e 0f 1f 84 00 00 00 00 00    	nopw	%cs:(%rax,%rax)
+  6312c0: 41 0f b6 0c 07               	movzbl	(%r15,%rax), %ecx
+  6312c5: 0f 57 e4                     	xorps	%xmm4, %xmm4
+  6312c8: f3 0f 2a e1                  	cvtsi2ss	%ecx, %xmm4
+  6312cc: 41 0f b6 0c 01               	movzbl	(%r9,%rax), %ecx
+  6312d1: 0f 57 c9                     	xorps	%xmm1, %xmm1
+  6312d4: f3 0f 2a c9                  	cvtsi2ss	%ecx, %xmm1
+  6312d8: f3 0f 5c cc                  	subss	%xmm4, %xmm1
+  6312dc: 41 0f b6 0c 06               	movzbl	(%r14,%rax), %ecx
+  6312e1: 0f 57 d2                     	xorps	%xmm2, %xmm2
+  6312e4: f3 0f 2a d1                  	cvtsi2ss	%ecx, %xmm2
+  6312e8: 0f b6 0c 02                  	movzbl	(%rdx,%rax), %ecx
+  6312ec: 0f 57 db                     	xorps	%xmm3, %xmm3
+  6312ef: f3 0f 2a d9                  	cvtsi2ss	%ecx, %xmm3
+  6312f3: f3 41 0f 59 c8               	mulss	%xmm8, %xmm1
+  6312f8: f3 0f 58 cc                  	addss	%xmm4, %xmm1
+  6312fc: f3 0f 5c da                  	subss	%xmm2, %xmm3
+  631300: f3 41 0f 59 d8               	mulss	%xmm8, %xmm3
+  631305: f3 0f 5c d1                  	subss	%xmm1, %xmm2
+  631309: f3 0f 58 d3                  	addss	%xmm3, %xmm2
+  63130d: f3 41 0f 59 d2               	mulss	%xmm10, %xmm2
+  631312: f3 0f 58 d1                  	addss	%xmm1, %xmm2
+  631316: f3 41 0f 5d d7               	minss	%xmm15, %xmm2
+  63131b: f3 0f 5f d5                  	maxss	%xmm5, %xmm2
+  63131f: f3 0f 2c ca                  	cvttss2si	%xmm2, %ecx
+  631323: 88 0c 06                     	movb	%cl, (%rsi,%rax)
+  631326: 48 ff c0                     	incq	%rax
+  631329: 49 39 c2                     	cmpq	%rax, %r10
+  63132c: 75 92                        	jne	0x6312c0 <_ZN4base24rotate_partial_referenceERK5ImageIhERS1_ffRK7Range1D+0x620>

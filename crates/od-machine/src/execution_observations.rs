@@ -906,6 +906,34 @@ pub struct FaultingPageWalkContext {
     pub reason: crate::PageFaultReason,
 }
 
+/// One bounded, signature-filtered CPL3 page-fault snapshot captured before exception delivery.
+/// The original faulting walk is captured at the failed access. The pointer windows are best-effort
+/// RAM-only reads immediately afterward and may observe peer writes in parallel mode.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PageFaultSignatureSnapshot {
+    pub vcpu: usize,
+    pub rip: u64,
+    pub cr2: u64,
+    pub error_code: u32,
+    pub cr3: u64,
+    pub state_cr3: Option<u64>,
+    pub rflags: u64,
+    pub cs_selector: Option<u16>,
+    /// x86 GPRs in the architectural register order used by `LongModeState::gpr`.
+    pub gprs: [u64; 16],
+    pub instruction_bytes: Vec<u8>,
+    pub pointer_windows: Vec<PageFaultMemoryWindow>,
+    pub page_walk: Option<FaultingPageWalkContext>,
+}
+
+/// A bounded RAM-only read of the pointer base associated with a matched fault.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PageFaultMemoryWindow {
+    pub address: u64,
+    pub bytes: Vec<u8>,
+    pub readable: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeliveredPageFaultObservation {
     pub rip: u64,

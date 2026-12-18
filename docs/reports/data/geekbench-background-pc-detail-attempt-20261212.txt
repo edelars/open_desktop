@@ -1,0 +1,65 @@
+Run 081528: invalid_snapshot, no sealed bounds; originals in work/debian-bench/runs/20261212-081528-firmware-geekbench-1vcpu
+
+section-observation.txt
+runner=/private/tmp/od_runner_background_pc_detail_gated pid=39313 uid=501 nice=-5 runner_sha256=a04b70e713303407cb89244a5813970aecadd32bce5713d184e4e9b675285b15 source_sha256=cefe33057c81d7610fd831dd194d8010d1d1236efdb2e004e27af6d1504c424b launch=0.040919166
+object_start=922.160153583
+background_start=1173.199168625
+pre_seen=1483.205611291 pre_sha256=b0f93dd9dd0d4c086762e968a1eda4f782de676685d603abfeb602d218417d56
+sample_start=1488.265461416
+Sampling process 39313 for 4 seconds with 1 millisecond of run time between samples
+Sampling completed, processing symbols...
+Sample analysis of process 39313 written to file /Users/senya/projects/open_desktop/work/debian-bench/runs/20261212-081528-firmware-geekbench-1vcpu/background-pc-sample.txt
+sample_done=1492.546714208 main_total=3081 anonymous_pcs=1263
+request_sent_mono_ns=1492648269166
+snapshot_error=target detail unavailable or evicted
+stop_reason=invalid_snapshot stop_time=1493.544530208
+runner_exit=-15 runner_sha256_after=a04b70e713303407cb89244a5813970aecadd32bce5713d184e4e9b675285b15 source_sha256_after=cefe33057c81d7610fd831dd194d8010d1d1236efdb2e004e27af6d1504c424b
+
+background-pc.pre
+background-pc-pre-v1
+run_id=20261212-081528-firmware-geekbench-1vcpu pid=39313 marker_offset=31389 marker_retired=1162022968322 pre_retired=1183283971178 pre_ns=310009205458 pre_mono=1482403919792 pre_seq=6767589 pre_gen=47 anchor_wall=1797063328956398000 engine=0 arena_base=0x106428000 runner_sha256=a04b70e713303407cb89244a5813970aecadd32bce5713d184e4e9b675285b15 source_sha256=cefe33057c81d7610fd831dd194d8010d1d1236efdb2e004e27af6d1504c424b
+
+background-pc.ready
+background-pc-snapshot-v2
+run_id=20261212-081528-firmware-geekbench-1vcpu pid=39313 marker_offset=31389 marker_retired=1162022968322 snapshot_retired=1183982569544 snapshot_ns=319595546041 pre_mono=1482403919792 pre_seq=6767589 pre_gen=47 post_mono=1491990260208 post_seq=6767600 post_gen=47 anchor_wall=1797063328956398000 engine=0 arena_base=0x106428000 runner_sha256=a04b70e713303407cb89244a5813970aecadd32bce5713d184e4e9b675285b15 source_sha256=cefe33057c81d7610fd831dd194d8010d1d1236efdb2e004e27af6d1504c424b map_sha256=f14f0530c34b87cc032edf80fb9f6bdcfb54f28db274c32c54122dff1c5215da detail_target=0x56249d6d6400 detail_sha256=386a59ba6f71d10426e06f8f215e003792282b3beb1c71e2c851bb44e9eaf268
+
+background-pc-sample-clock.json
+{
+  "pid": 39313,
+  "runner_sha256": "a04b70e713303407cb89244a5813970aecadd32bce5713d184e4e9b675285b15",
+  "source_sha256": "cefe33057c81d7610fd831dd194d8010d1d1236efdb2e004e27af6d1504c424b",
+  "runner_launch_wall_ns": 1797063328278909000,
+  "anchor_wall_ns": 1797063328278908000,
+  "anchor_mono_ns": 40918916,
+  "start_wall_ns": 1797064816531774000,
+  "start_mono_ns": 1488265465625,
+  "end_wall_ns": 1797064820804356000,
+  "end_mono_ns": 1492537966458,
+  "sample_sha256": "ed78b0339a2f3d9bed908e97f637c40ef04fe18a46a1e0ec11d3e7741fb29731"
+}
+
+background-pc-map-clock.json
+{
+  "run_id": "20261212-081528-firmware-geekbench-1vcpu",
+  "pid": 39313,
+  "sample_bounds": {
+    "pid": 39313,
+    "runner_sha256": "a04b70e713303407cb89244a5813970aecadd32bce5713d184e4e9b675285b15",
+    "source_sha256": "cefe33057c81d7610fd831dd194d8010d1d1236efdb2e004e27af6d1504c424b",
+    "runner_launch_wall_ns": 1797063328278909000,
+    "anchor_wall_ns": 1797063328278908000,
+    "anchor_mono_ns": 40918916,
+    "start_wall_ns": 1797064816531774000,
+    "start_mono_ns": 1488265465625,
+    "end_wall_ns": 1797064820804356000,
+    "end_mono_ns": 1492537966458,
+    "sample_sha256": "ed78b0339a2f3d9bed908e97f637c40ef04fe18a46a1e0ec11d3e7741fb29731"
+  },
+  "map_sha256_observed": "f14f0530c34b87cc032edf80fb9f6bdcfb54f28db274c32c54122dff1c5215da",
+  "map_anchor_wall_ns": 1797063328956398000,
+  "map_footer_wall_ns": 1797064821010256000,
+  "map_footer_mono_ns": 1492025467750,
+  "map_footer_wall_minus_mono_ns": 28390250,
+  "sample_start_wall_minus_mono_ns": 28319291,
+  "sample_end_wall_minus_mono_ns": 28400458
+}

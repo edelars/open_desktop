@@ -1,0 +1,60 @@
+import json,hashlib,statistics
+from pathlib import Path
+L=Path(__file__).resolve().parent
+def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+rows=[]
+import sys,re,ast
+variant=sys.argv[1]
+for name in sys.argv[2:]:
+ a=L/('scale-'+name)
+ d=json.loads((a/'data.json').read_bytes())
+ c=name[0]; n=4 if c=='P' else 1
+ log=(a/'log').read_text().splitlines()
+ r,=[json.loads(line) for line in log if line.startswith('{"activity"')]
+ assert sha(L/('runner-'+variant))==d['sha256']['runner'] and d['returncode']==0 and d['pid_uid_nice'][1:]==[501,-5] and d['validation']=='passed'
+ assert d['counters']['online_cpus']==(4 if c in 'SP' else 1)
+ assert r['status']=='completed' and r['stop_reason']=='Shutdown'
+ assert ('--parallel' in d['cmd'])==(c in 'SP') and ('--turbo-order' in d['cmd'])==(c=='T')
+ if c in 'SP': assert len(r['vcpus'])==4 and r['quantum_instructions']==65536
+ if c=='T':assert d['cmd'][d['cmd'].index('--turbo-order')+1]=='tso'
+ lines=[x for _,x in d['markers']]
+ assert lines==[x for x in (a/'com1-live.txt').read_text().splitlines() if 'OD-SMP' in x]
+ assert lines[:2]==['OD-SMP boot','OD-SMP start'] and lines[-1]=='OD-SMP PASS' and lines[2+2*n]=='OD-SMP warm-start' and len(lines)==4+3*n
+ for ch,i in [('S',2),('F',2+n),('D',3+2*n)]:assert sorted(lines[i:i+n])==[f'OD-SMP worker={j} phase={ch} status=0' for j in range(n)]
+ t=[round(s*1e6) for s,_ in d['markers']]
+ pf=r['unified']['page_faults_delivered']
+ assert pf>=8192*n
+ rows.append(dict(point=name,workers=n,cpus=d["counters"]["online_cpus"],initrd_sha256=d["sha256"]["initrd"],uid=d['pid_uid_nice'][1],nice=d['pid_uid_nice'][2],pid=d['pid_uid_nice'][0],cpu_s=round(d['user_seconds']+d['system_seconds'],6),wall_s=round(d['wall_seconds'],6),first_us=t[1+2*n]-t[1],warm_us=t[-2]-t[2+2*n],total_us=t[-1]-t[1],page_faults=pf,retired=r['retired'],markers_us=t,com1_sha256=sha(a/'com1-live.txt'),proof_sha256=sha(a/'data.json'),runner_sha256=d['sha256']['runner'],esp_sha256=d['sha256']['esp'],seed_sha256=d['sha256']['seed']))
+ if variant in ('D','E'):
+  b,=[line for line in log if line.startswith("PF_PROBE phase=start")]
+  e,=[line for line in log if line.startswith("PF_PROBE phase=end")]
+  assert int(e.split("workers=")[1])==n
+  rows[-1]['phase_ns']=int(e.split('elapsed_ns=')[1].split()[0])
+  rows[-1]['log_sha256']=sha(a/'log')
+  def values(line):
+   nums=re.findall(r'([a-z_]+)=(\[[^\]]+\]|\([^)]+\)|\d+)',line)
+   return {k:ast.literal_eval(v) for k,v in nums}
+  def by_cpu(prefix):
+   z=[values(line) for line in log if line.startswith(prefix)]
+   assert sorted(v['cpu'] for v in z)==list(range(4))
+   return sorted(z,key=lambda v:v['cpu'])
+  vm=by_cpu("PF_PROBE cpu=")
+  rows[-1]['rev']=by_cpu('PF_REV cpu=')
+  # Counters are local to the executing worker in the COM1 window.
+  for v in rows[-1]['rev']:
+   for k in ('table','code','drained'):assert isinstance(v[k],int) and v[k]>=0
+  print(name,{k:sum(v[k] for v in rows[-1]['rev']) for k in ('table','code','drained')})
+  gate=by_cpu("OD-PF-GATE cpu=")
+  rows[-1]['phase_cpus']=[{**p,**g} for p,g in zip(vm,gate)]
+  for p,g in zip(vm,gate):
+   assert len(g['request'])==3 and len(p['walk_ns'])==3
+   assert p['cpu']==g['cpu']
+  print(name,'phase ns',rows[-1]['phase_ns'],'pf total',sum(v['pf_count'] for v in vm),'iret total',sum(v['iret_count'] for v in vm))
+for c in 'SP':
+ rr=[r for r in rows if r['point'][0]==c]
+ if not rr:continue
+ for field in ['esp_sha256','seed_sha256','runner_sha256','initrd_sha256']:assert len({r[field] for r in rr})==1
+ for key in ['first_us','warm_us','total_us','page_faults','cpu_s']:
+  v=[r[key] for r in rr]
+  print(c,key,statistics.median(v),min(v),max(v))
+(L/(variant+'-observed.json')).write_text(json.dumps(rows,indent=2)+'\n')

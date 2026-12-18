@@ -1,0 +1,82 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -84,6 +84,23 @@
+ /// `split_owner` while no vCPU holds the split-lock gate.
+ const NO_OWNER: usize = usize::MAX;
+ 
++// Lab-only admission experiment; parse once outside the worker loop.
++fn gate_admission_mode() -> u8 {
++    static MODE: OnceLock<u8> = OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("OD_GATE_ADMIT") {
++        Err(std::env::VarError::NotPresent) => 0,
++        Ok(raw) if raw == "0" => 0,
++        Ok(raw) if raw == "1" => 1,
++        Ok(raw) if raw == "2" => 2,
++        Ok(raw) if raw == "3" => 3,
++        Ok(raw) if raw == "4" => 4,
++        Ok(raw) if raw == "5" => 5,
++        Ok(raw) if raw == "6" => 6,
++        Ok(raw) if raw == "7" => 7,
++        _ => panic!("OD_GATE_ADMIT must be an integer from 0 through 7"),
++    })
++}
++
+ /// Experimental Windows vCPU scheduling for the M1d-7 A/B comparison.
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ enum VcpuQos {
+@@ -1006,7 +1023,17 @@
+     fn split_release(&self, cpu: usize) {
+         debug_assert_eq!(self.split_owner.load(SEQ), cpu);
+         self.split_owner.store(NO_OWNER, SEQ);
+-        self.kicks.kick_all();
++        if gate_admission_mode() & 4 == 0 {
++            self.kicks.kick_all();
++        } else {
++            // Lab-only: keep the owner's full kick, and wake only waiting active peers.
++            self.kicks.kick(cpu);
++            for (peer, cell) in self.cells.iter().enumerate() {
++                if peer != cpu && cell.quiet.load(SEQ) && cell.busy.load(SEQ) {
++                    self.kicks.unpark(peer);
++                }
++            }
++        }
+     }
+ 
+     /// Go to sleep (`HLT`, the wait for SIPI, `Shutdown`): say `safe` and `quiet` (a sleeper
+@@ -1370,6 +1397,7 @@
+     fn run_loop<const SERVICE_NVME: bool>(&self) {
+         let sh = self.shared;
+         let cpu = self.cpu;
++        let admission = gate_admission_mode();
+         let cell = &sh.cells[cpu];
+         let apic = sh.lapics[cpu].clone();
+         let mut consecutive_faults = 0;
+@@ -1379,6 +1407,15 @@
+             if sh.barrier(cpu) {
+                 break;
+             }
++            // Before clearing the kick, return to the barrier if an owner raced its exit.
++            // Preserve the pending NVMe drain and zero-budget service paths unchanged.
++            if admission & 2 != 0
++                && !(SERVICE_NVME && nvme_pending)
++                && sh.other_split(cpu)
++                && sh.remaining.load(SEQ) != 0
++            {
++                continue;
++            }
+             // Clear the kick BEFORE looking at the APIC (see the module documentation).
+             if let Some(byte) = &sh.kicks.cells[cpu].native_stop {
+                 byte.store(0, SEQ);
+@@ -1475,6 +1512,12 @@
+ 
+             match SchedActivity::from(vcpu.activity()) {
+                 SchedActivity::Running => {
++                    // The boundary has already applied startup/NMI and published state; the
++                    // next pass returns to the barrier without reserving or consuming budget.
++                    if admission & 1 != 0 && sh.other_split(cpu) && sh.remaining.load(SEQ) != 0 {
++                        drop(slot);
++                        continue;
++                    }
+                     let called = match self.call::<SERVICE_NVME>(
+                         vcpu,
+                         engine,

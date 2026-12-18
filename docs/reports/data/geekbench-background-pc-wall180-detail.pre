@@ -1,0 +1,2 @@
+background-pc-pre-v1
+run_id=20261212-135158-firmware-geekbench-1vcpu pid=50392 marker_offset=31389 marker_retired=1162022968322 pre_retired=1174251038795 pre_ns=175012186417 pre_mono=1354238691875 pre_seq=6766919 pre_gen=47 anchor_wall=1797083518604401000 engine=0 arena_base=0x10aadc000 runner_sha256=ae25a23e65d39ad7d110ef13ba21689aca154c48f00c9fb482503f85ff6ede78 source_sha256=751c7c70a32cbe653af8ade895e059cfbb7efadeed9f8e39df434e64c035c162 trigger=wall sample_offset=180 pre_offset=175

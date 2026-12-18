@@ -1,0 +1,112 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -11509,8 +11509,11 @@
+         self.asm.emit(a64::mrs_fpcr(14));
+         self.asm.emit(a64::mrs_fpsr(15));
+         let packed_fast_fp = matches!(shape, SseFpShape::Packed32)
+-            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
+-        // Packed Add/Mul classification does not read FPSR, so its clear can be deferred.
++            && matches!(
++                kind,
++                SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
++            );
++        // Packed Add/Mul/Sub classification does not read FPSR, so its clear can be deferred.
+         if !packed_fast_fp {
+             self.asm.emit(a64::msr_fpsr(31));
+         }
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -9279,11 +9279,11 @@
+ }
+ 
+ #[test]
+-fn legacy_fp_arith_clear_scope_is_packed32_add_mul_only() {
++fn legacy_fp_arith_clear_scope_is_packed32_add_mul_sub_only() {
+     for (prefix, opcode, expected) in [
+         (&[][..], 0x58, 1),
+         (&[][..], 0x59, 1),
+-        (&[][..], 0x5c, 2),
++        (&[][..], 0x5c, 1),
+         (&[0x66][..], 0x58, 2),
+         (&[0xf3][..], 0x58, 2),
+         (&[0xf3][..], 0x59, 2),
+@@ -11415,18 +11415,24 @@
+             false,
+         ),
+     ];
+-    for opcode in [0x58, 0x59] {
++    for opcode in [0x58, 0x59, 0x5c] {
+         for memory in [false, true] {
+             for &(name, host_fpcr, host_fpsr, mxcsr, lhs, rhs, native) in &cases {
+                 let code = [0x0f, opcode, if memory { 0x03 } else { 0xc1 }];
+                 let (lhs, rhs) = if name.ends_with("guest PE set inexact") && opcode == 0x59 {
+                     (0x3f80_0001u32, 0x3f80_0001u32)
++                } else if name.ends_with("guest PE set inexact") && opcode == 0x5c {
++                    (0x3f80_0000, 0x3300_0000)
++                } else if name == "guest rounding" && opcode == 0x5c {
++                    (0x3f80_0000, 0x3300_0000)
+                 } else if name.ends_with("invalid infinity") && opcode == 0x59 {
+                     (0x7f80_0000, 0)
++                } else if name.ends_with("invalid infinity") && opcode == 0x5c {
++                    (0x7f80_0000, 0x7f80_0000)
+                 } else {
+                     (lhs, rhs)
+                 };
+-                if name.ends_with("underflow") && opcode == 0x58 {
++                if name.ends_with("underflow") && opcode != 0x59 {
+                     continue;
+                 }
+                 let prepare = |machine: &mut Machine| {
+@@ -11477,6 +11483,16 @@
+                     "{name}, opcode={opcode:x}, memory={memory}"
+                 );
+                 assert_eq!(engine.stats.retired, u64::from(native), "{name}");
++                if name == "guest rounding" && opcode == 0x5c {
++                    let fp = &turbo.fp.as_ref().unwrap().sse;
++                    for lane in 0..4 {
++                        assert_eq!(
++                            &fp.xmm[0][lane * 4..lane * 4 + 4],
++                            &0x3f7f_ffffu32.to_le_bytes()
++                        );
++                    }
++                    assert_ne!(fp.mxcsr & 0x20, 0, "inexact subtraction must set PE");
++                }
+                 let mask = od_jit::arm64::a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap();
+                 let guard = od_jit::arm64::a64::eor_imm(true, 13, 13, 0x10).unwrap();
+                 assert!(
+@@ -11494,11 +11510,11 @@
+ 
+ #[test]
+ fn packed32_fast_fp_replay_preserves_dirty_home_and_flags() {
+-    for opcode in [0x58, 0x59] {
++    for opcode in [0x58, 0x59, 0x5c] {
+         let code = [
+             0x48, 0x39, 0xd8, // cmp rax, rbx
+             0x0f, 0x28, 0xc2, // movaps xmm0, xmm2 (dirty home)
+-            0x0f, opcode, 0xc1, // addps/mulps xmm0, xmm1
++            0x0f, opcode, 0xc1, // addps/mulps/subps xmm0, xmm1
+             0x0f, 0x94, 0xc2, // setz dl
+         ];
+         let prepare = |machine: &mut Machine| {
+@@ -11512,7 +11528,11 @@
+             for lane in 0..4 {
+                 fp.sse.xmm[2][lane * 4..lane * 4 + 4]
+                     .copy_from_slice(&0x7f80_0000u32.to_le_bytes());
+-                let rhs = if opcode == 0x58 { 0xff80_0000u32 } else { 0 };
++                let rhs = match opcode {
++                    0x58 => 0xff80_0000u32,
++                    0x5c => 0x7f80_0000u32,
++                    _ => 0,
++                };
+                 fp.sse.xmm[1][lane * 4..lane * 4 + 4].copy_from_slice(&rhs.to_le_bytes());
+             }
+         };
+@@ -11558,7 +11578,7 @@
+             false,
+         ),
+     ];
+-    for opcode in [0x58, 0x59] {
++    for opcode in [0x58, 0x59, 0x5c] {
+         for memory in [false, true] {
+             for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+                 for (name, lhs, rhs, de) in cases {

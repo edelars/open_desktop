@@ -1,0 +1,6 @@
+runner=/private/tmp/od_runner_remover_fpsr_B sha256_before=0d8021b4844c1d679101351b0b40e5229f9e8d596f1eb20468bf3720574db76a pid=15962 uid=501 nice=-5 launch=0.048377708 background_cap=3600 section=object_remover
+object_start=937.01701925
+background_start=1181.81094375
+horizon_start=3619.413821583
+remover_start=4051.246144666
+runner_exit=5 sha256_after=0d8021b4844c1d679101351b0b40e5229f9e8d596f1eb20468bf3720574db76a maxrss=4740759552

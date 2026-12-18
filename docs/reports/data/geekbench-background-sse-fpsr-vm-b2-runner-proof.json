@@ -1,0 +1,11 @@
+{
+  "run_id": "20261212-154030-firmware-geekbench-1vcpu",
+  "pid": 17113,
+  "runner_path": "/private/tmp/od_runner_sse_fpsr_candidate",
+  "runner_sha256_before": "e88f5edd02e14430cdd3bb14bd88b0d945d93a63d305730734ef0c63ce86750f",
+  "runner_sha256_after": "e88f5edd02e14430cdd3bb14bd88b0d945d93a63d305730734ef0c63ce86750f",
+  "nice": -5,
+  "trace_sha256": "2b9014598cdf32106e8f91f68176342430f777340038f544ea4881e88ace1f35",
+  "transcript_sha256": "513f5c06f7c296eed4c523ad098c0f7393b6d1f8300536f912aac860d0b95ed5",
+  "stdout_sha256": "6baed17dd4614da092b78b82dff440965042e29c5c7fe18ebb9ead53073961bc"
+}

@@ -68659,7 +68659,15 @@ fn descriptor_query(
     if !canonical(address) || !canonical(last) {
         return Err(general_protection());
     }
-    let low = memory.read_integer(address, context.descriptor_table(), OperandSize::Qword)?;
+    let descriptor_context = context.descriptor_table();
+    let low = match kind {
+        Kind::Verr | Kind::Verw => {
+            memory.read_verification_descriptor_qword(address, descriptor_context)?
+        }
+        Kind::Lar | Kind::Lsl => {
+            memory.read_integer(address, descriptor_context, OperandSize::Qword)?
+        }
+    };
     let access = (low >> 40) as u8;
     let segment = access & 0x10 != 0;
     let kind_bits = access & 0x0f;
@@ -68931,7 +68939,35 @@ fn iretq_cpl0(
         return Ok(IretqCpl0::NotModeled);
     }
     let user = rpl == 3;
-    let cs_raw = read_gdt_raw_descriptor(gdtr, memory, context, cs_selector)?;
+    // The backend may provide a coherent pair only if neither read has side effects. Failed
+    // speculative selector/address checks and a declined snapshot leave the ordered path intact.
+    let descriptor_pair = (|| {
+        if state.nmi_blocked
+            || ss_selector & 0xfffc == 0
+            || ss_selector & 4 != 0
+            || (ss_selector & 3) as u8 != rpl
+        {
+            return None;
+        }
+        let cs_address = gdt_raw_descriptor_address(gdtr, cs_selector).ok()?;
+        let ss_address = gdt_raw_descriptor_address(gdtr, ss_selector).ok()?;
+        let (cs, ss) = memory.try_read_accessed_iretq_pair(
+            cs_address,
+            ss_address,
+            context.descriptor_table(),
+        )?;
+        if cs & (1 << 40) == 0 || ss & (1 << 40) == 0 {
+            return None;
+        }
+        Some((
+            (cs_address, cs.to_le_bytes()),
+            (ss_address, ss.to_le_bytes()),
+        ))
+    })();
+    let cs_raw = match descriptor_pair {
+        Some((cs, _)) => cs,
+        None => read_gdt_raw_descriptor(gdtr, memory, context, cs_selector)?,
+    };
     let cs_access = cs_raw.1[5];
     let cs_flags = cs_raw.1[6] >> 4;
     if cs_access & 0x10 == 0 || cs_access & 0x08 == 0 {
@@ -68995,7 +69031,10 @@ fn iretq_cpl0(
         if (ss_selector & 3) as u8 != rpl {
             return Err(selector_fault(13, ss_selector));
         }
-        let raw = read_gdt_raw_descriptor(gdtr, memory, context, ss_selector)?;
+        let raw = match descriptor_pair {
+            Some((_, ss)) => ss,
+            None => read_gdt_raw_descriptor(gdtr, memory, context, ss_selector)?,
+        };
         let access = raw.1[5];
         if access & 0x10 == 0 || access & 0x08 != 0 || access & 0x02 == 0 {
             return Err(selector_fault(13, ss_selector));
@@ -69400,6 +69439,14 @@ pub(crate) fn read_gdt_raw_descriptor(
     context: AccessContext,
     selector: u16,
 ) -> Result<(u64, [u8; 8]), MemoryError> {
+    let address = gdt_raw_descriptor_address(gdtr, selector)?;
+    let raw = memory
+        .read_integer(address, context.descriptor_table(), OperandSize::Qword)?
+        .to_le_bytes();
+    Ok((address, raw))
+}
+
+fn gdt_raw_descriptor_address(gdtr: crate::state::Gdtr, selector: u16) -> Result<u64, MemoryError> {
     let offset = u64::from(selector & !7);
     if offset + 7 > u64::from(gdtr.limit) {
         return Err(selector_fault(13, selector));
@@ -69414,10 +69461,7 @@ pub(crate) fn read_gdt_raw_descriptor(
     if !canonical(address) || !canonical(last) {
         return Err(selector_fault(13, selector));
     }
-    let raw = memory
-        .read_integer(address, context.descriptor_table(), OperandSize::Qword)?
-        .to_le_bytes();
-    Ok((address, raw))
+    Ok(address)
 }
 
 pub(crate) fn selector_fault(vector: u8, selector: u16) -> MemoryError {

@@ -1,0 +1,47 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -1180,7 +1180,7 @@
+ 
+ #[test]
+ fn relaxed_turbo_words_match_two_way_baselines() {
+-    fn signature(program: &[u8], sse: bool, explicit_relaxed: bool) -> (usize, u64) {
++    fn signature(name: &str, program: &[u8], sse: bool, explicit_relaxed: bool) -> (usize, u64) {
+         let mut machine = Machine::new(0x2c);
+         machine.code(CODE, program);
+         if sse {
+@@ -1204,6 +1204,24 @@
+         // SAFETY: the engine owns this executable mapping and `used` covers initialized words.
+         let words_ref =
+             unsafe { std::slice::from_raw_parts(engine.arena.base as *const u32, words) };
++        let encoded = words_ref
++            .iter()
++            .map(|word| format!("{word:08x}"))
++            .collect::<Vec<_>>()
++            .join(",");
++        eprintln!(
++            "OD-WORDS feature={} case={name} order={} count={words} words={encoded}",
++            if cfg!(feature = "turbo-frame-pointer") {
++                "frame"
++            } else {
++                "default"
++            },
++            if explicit_relaxed {
++                "explicit"
++            } else {
++                "default"
++            }
++        );
+         let mut hash = 0xcbf2_9ce4_8422_2325u64;
+         for word in words_ref {
+             for byte in word.to_le_bytes() {
+@@ -1283,8 +1301,8 @@
+     let mut actual = Vec::new();
+     let mut expected = Vec::new();
+     for (name, program, sse, default_build, frame_pointer_build) in cases {
+-        let default = signature(program, sse, false);
+-        let explicit = signature(program, sse, true);
++        let default = signature(name, program, sse, false);
++        let explicit = signature(name, program, sse, true);
+         assert_eq!(default, explicit, "default order differs for {name}");
+         actual.push((name, default.0, format!("{:#018x}", default.1)));
+         let (words, hash) = if cfg!(feature = "turbo-frame-pointer") {

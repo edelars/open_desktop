@@ -1,0 +1,111 @@
+{
+  "point": "P348",
+  "pid_uid_nice": [
+    97777,
+    501,
+    -5
+  ],
+  "setting": {
+    "OD_GATHER_LOSER_US": "8"
+  },
+  "returncode": 0,
+  "sha256": {
+    "runner": "fccfc4de556f491cea5b8a0a94770729c3fe424b860dcaf3b641d03032fec001",
+    "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+    "guest_init": "eabbf409f225035a4b8a1ed082319a5a84382026a60dbe328c2c27c264e727d6",
+    "guest_source": "f2b20c87b18d0500dc4740f9b0e990d8e3ccd30143ec4695ff6755fe662463e5",
+    "initrd": "ce1ef30c285d8ea51e5db1f31b8f50f5b4de0657355c049ffe0fabda52954f68",
+    "esp": "730dac75cd732fcd5cb2b7a40f0fa07fa648c0229a2609d6dafe3b1ef93a4ed7",
+    "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065",
+    "working_size_before": 8589934592
+  },
+  "validation": "not_completed",
+  "markers": [
+    [
+      2.132945,
+      "OD-SMP boot"
+    ],
+    [
+      2.157335,
+      "OD-SMP start"
+    ],
+    [
+      2.15736,
+      "OD-SMP worker=2 phase=S status=0"
+    ],
+    [
+      2.159428,
+      "OD-SMP worker=0 phase=S status=0"
+    ],
+    [
+      2.159439,
+      "OD-SMP worker=3 phase=S status=0"
+    ],
+    [
+      2.16172,
+      "OD-SMP worker=1 phase=S status=0"
+    ],
+    [
+      2.750258,
+      "OD-SMP worker=2 phase=F status=0"
+    ],
+    [
+      2.756742,
+      "OD-SMP worker=3 phase=F status=0"
+    ],
+    [
+      2.790942,
+      "OD-SMP worker=0 phase=F status=0"
+    ],
+    [
+      2.806179,
+      "OD-SMP worker=1 phase=F status=0"
+    ],
+    [
+      2.806194,
+      "OD-SMP warm-start"
+    ],
+    [
+      2.897397,
+      "OD-SMP worker=1 phase=D status=0"
+    ],
+    [
+      2.900499,
+      "OD-SMP worker=0 phase=D status=0"
+    ],
+    [
+      2.90774,
+      "OD-SMP worker=2 phase=D s[    2.955406] clocksource: tsc: mask: 0xffffffffffffffff max_cycles: 0x1cd42e4dffb, max_idle_ns: 881590591483 ns"
+    ],
+    [
+      2.907755,
+      "OD-SMP worker=3 phase=D status=0"
+    ],
+    [
+      2.916319,
+      "OD-SMP PASS"
+    ]
+  ],
+  "stop_reason": "Shutdown",
+  "page_faults": 32798,
+  "log": "7d721660b2d20341d4beca8a3e5f40d953854943076d719f1c1ea8ca449e5e85",
+  "data.json": "d81b89262b1a714d5f2daf84f1266ec22b4c9afb88932138dfb224184479f31d",
+  "com1-live.txt": "845633a58172c60c29445621faa4d9e03c42595eb0b24ee2c36cec64756f6818",
+  "com1.bin": "845633a58172c60c29445621faa4d9e03c42595eb0b24ee2c36cec64756f6818",
+  "suffix": [
+    "OD-SMP worker=0 phase=F status=0",
+    "OD-SMP worker=1 phase=F status=0",
+    "OD-SMP warm-start",
+    "OD-SMP worker=1 phase=D status=0",
+    "OD-SMP worker=0 phase=D status=0",
+    "[    2.955349] tsc: Refined TSC clocksource calibration: 1000.000 MHz",
+    "OD-SMP worker=2 phase=D s[    2.955406] clocksource: tsc: mask: 0xffffffffffffffff max_cycles: 0x1cd42e4dffb, max_idle_ns: 881590591483 ns",
+    "tatus=0",
+    "[    2.956998] clocksource: Switched to clocksource tsc",
+    "OD-SMP worker=3 phase=D status=0",
+    "OD-SMP PASS",
+    "[    2.983552] ACPI: PM: Preparing to enter system sleep state S5",
+    "[    2.983609] reboot: Power down"
+  ]
+}

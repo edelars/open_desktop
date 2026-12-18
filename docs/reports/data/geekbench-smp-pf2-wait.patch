@@ -1,0 +1,335 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -671,9 +671,42 @@
+     call_edges: u64,
+     category: usize,
+     hold: Option<PfSpan>,
++    qw_cas: u64,
++    qw_empty: u64,
++    qw_complete: u64,
++    qw_missed: u64,
++    qw_edge: u64,
++    qw_total: PfRow,
++    qw_last: [PfRow; 5],
++    qw_residual: PfRow,
++    qw_signal: [PfRow; 3],
++    qw_peer: [u64; 4],
++    qw_poll: Option<(usize, u64, Instant)>,
++    qw_dispatch: Option<(usize, u64, Instant)>,
++    qw_kick: Option<Instant>,
+ }
+ thread_local! {
+     static PF_STATS: std::cell::RefCell<PfStats> = std::cell::RefCell::new(PfStats::default());
++}
++pub(crate) fn qw_turbo_kick() {
++    if od_isa::pf_probe::active() {
++        PF_STATS.with(|s| s.borrow_mut().qw_kick = Some(Instant::now()));
++    }
++}
++// Slots have one writer (the peer thread). A version check makes a concurrent
++// diagnostic publication an explicit missing sample; the owner never waits for it.
++struct QwSlot {
++    version: AtomicU64,
++    tag: AtomicU64,
++    when: AtomicU64,
++    stage: AtomicU64,
++    signal_ns: AtomicU64,
++    signal_kind: AtomicU64,
++}
++fn qw_add(row: &mut PfRow, ns: u64) {
++    row.count += 1;
++    row.ns = row.ns.saturating_add(ns);
++    row.max_ns = row.max_ns.max(ns);
+ }
+ #[derive(Clone, Copy)]
+ enum PfKind {
+@@ -735,6 +768,10 @@
+             s.barrier.count, s.barrier.ns, s.barrier.max_ns, s.barrier.edge,
+             s.sleep.count, s.sleep.ns, s.sleep.max_ns, s.sleep.edge,
+             s.sleep_starts, s.calls, s.retired, s.call_edges);
++        let row = |r: &PfRow| (r.count, r.ns, r.max_ns);
++        let last = std::array::from_fn::<_, 5, _>(|i| row(&s.qw_last[i]));
++        let signal = std::array::from_fn::<_, 3, _>(|i| row(&s.qw_signal[i]));
++        eprintln!("OD-PF-QWAIT cpu={cpu} cas={} empty_postscan={} complete={} missed={} edge={} cas_to_ready={:?} last_order=loser,stop,kick,dispatch_or_other,sleep cas_to_last={last:?} last_peer={:?} last_to_ready={:?} signal_order=stop,kick,dispatch signal_to_quiet={signal:?}", s.qw_cas, s.qw_empty, s.qw_complete, s.qw_missed, s.qw_edge, row(&s.qw_total), s.qw_peer, row(&s.qw_residual));
+     });
+ }
+ 
+@@ -762,6 +799,10 @@
+     reason: Mutex<Option<ParallelFinish>>,
+     /// The vCPU that holds the split-lock gate, or [`NO_OWNER`].
+     split_owner: AtomicUsize,
++    qw_seq: AtomicU64,
++    qw_tags: Vec<AtomicU64>,
++    qw_slots: Vec<QwSlot>,
++    qw_origin: Instant,
+     controller: OnceLock<Thread>,
+     /// The single clock owner (D7): the lock is above the APIC lock in the order (a charge takes
+     /// the APIC lock under it); nothing takes it under the APIC lock.
+@@ -825,8 +866,142 @@
+     fn call_must_end(&self, cpu: usize) -> bool {
+         self.finish.load(SEQ)
+             || self.stop_all.load(SEQ)
+-            || self.other_split(cpu)
++            || {
++                let split = self.other_split(cpu);
++                if split && od_isa::pf_probe::active() {
++                    if let Some((owner, tag)) = self.qw_owner(cpu) {
++                        PF_STATS.with(|s| {
++                            let mut s = s.borrow_mut();
++                            if s.qw_poll
++                                .is_none_or(|(old, prior, _)| (old, prior) != (owner, tag))
++                            {
++                                s.qw_poll = Some((owner, tag, Instant::now()));
++                            }
++                        });
++                    }
++                }
++                split
++            }
+             || (self.source_free && self.kicks.flag(cpu))
++    }
++    fn qw_now(&self) -> u64 {
++        self.qw_origin.elapsed().as_nanos().min(u64::MAX as u128) as u64
++    }
++    fn qw_owner(&self, cpu: usize) -> Option<(usize, u64)> {
++        let owner = self.split_owner.load(SEQ);
++        if owner == NO_OWNER || owner == cpu || owner >= self.count {
++            return None;
++        }
++        let tag = self.qw_tags[owner].load(SEQ);
++        (tag != 0 && self.split_owner.load(SEQ) == owner).then_some((owner, tag))
++    }
++    fn qw_quiet(&self, cpu: usize, direct_stage: Option<usize>) {
++        if !od_isa::pf_probe::active() {
++            return;
++        }
++        let now = Instant::now();
++        let when = now
++            .duration_since(self.qw_origin)
++            .as_nanos()
++            .min(u64::MAX as u128) as u64;
++        let Some((owner, tag)) = self.qw_owner(cpu) else {
++            return;
++        };
++        let (stage, signal_kind, signal_ns) = PF_STATS.with(|s| {
++            let s = s.borrow();
++            let poll = s.qw_poll.filter(|(o, t, _)| (*o, *t) == (owner, tag));
++            let dispatch = s.qw_dispatch.filter(|(o, t, _)| (*o, *t) == (owner, tag));
++            if let Some(stage) = direct_stage {
++                return (stage, 0, 0);
++            }
++            if let Some(kick) = s.qw_kick {
++                return (
++                    2,
++                    2,
++                    now.saturating_duration_since(kick)
++                        .as_nanos()
++                        .min(u64::MAX as u128) as u64,
++                );
++            }
++            if let Some((_, _, at)) = poll {
++                return (
++                    1,
++                    1,
++                    now.saturating_duration_since(at)
++                        .as_nanos()
++                        .min(u64::MAX as u128) as u64,
++                );
++            }
++            if let Some((_, _, at)) = dispatch {
++                return (
++                    3,
++                    3,
++                    now.saturating_duration_since(at)
++                        .as_nanos()
++                        .min(u64::MAX as u128) as u64,
++                );
++            }
++            (3, 0, 0)
++        });
++        let slot = &self.qw_slots[cpu];
++        slot.version.fetch_add(1, SEQ);
++        slot.when.store(when, SEQ);
++        slot.stage.store(stage as u64, SEQ);
++        slot.signal_kind.store(signal_kind, SEQ);
++        slot.signal_ns.store(signal_ns, SEQ);
++        slot.tag.store(tag, SEQ);
++        slot.version.fetch_add(1, SEQ);
++    }
++    fn qw_ready(&self, cpu: usize, tag: u64, start: u64, needed: u64, ready: u64) {
++        if !od_isa::pf_probe::active() {
++            PF_STATS.with(|s| s.borrow_mut().qw_edge += 1);
++            return;
++        }
++        let mut required_missing = false;
++        let mut last: Option<(usize, u64, usize, u64, u64)> = None;
++        for peer in 0..self.count {
++            if peer == cpu {
++                continue;
++            }
++            let slot = &self.qw_slots[peer];
++            let v1 = slot.version.load(SEQ);
++            let t = slot.tag.load(SEQ);
++            let when = slot.when.load(SEQ);
++            let stage = slot.stage.load(SEQ) as usize;
++            let kind = slot.signal_kind.load(SEQ);
++            let signal = slot.signal_ns.load(SEQ);
++            let v2 = slot.version.load(SEQ);
++            let valid =
++                v1 == v2 && v1 & 1 == 0 && t == tag && when >= start && when <= ready && stage < 5;
++            if needed & (1 << peer) != 0 && !valid {
++                required_missing = true;
++            }
++            if valid && last.is_none_or(|(_, latest, _, _, _)| when > latest) {
++                last = Some((peer, when, stage, kind, signal));
++            }
++        }
++        PF_STATS.with(|s| {
++            let mut s = s.borrow_mut();
++            s.qw_cas += 1;
++            qw_add(&mut s.qw_total, ready.saturating_sub(start));
++            if required_missing {
++                s.qw_missed += 1;
++                return;
++            }
++            let Some((peer, when, stage, kind, signal)) = last else {
++                s.qw_empty += 1;
++                return;
++            };
++            s.qw_complete += 1;
++            if peer < 4 {
++                s.qw_peer[peer] += 1;
++            }
++            qw_add(&mut s.qw_last[stage], when.saturating_sub(start));
++            qw_add(&mut s.qw_residual, ready.saturating_sub(when));
++            if (1..=3).contains(&kind) {
++                qw_add(&mut s.qw_signal[(kind - 1) as usize], signal);
++            }
++        });
+     }
+ 
+     /// The interrupt source of the board is not in a Local APIC, so nothing posts to the boot
+@@ -998,6 +1173,7 @@
+                 pf_wait.0 = Some(PfSpan::new(PfKind::Barrier, 0));
+             }
+             cell.quiet.store(true, SEQ);
++            self.qw_quiet(cpu, None);
+             if stopping {
+                 cell.safe.store(true, SEQ);
+                 self.wake_controller();
+@@ -1085,8 +1261,23 @@
+             if self.finish.load(SEQ) {
+                 return Err("the run is ending".to_owned());
+             }
++            let qw_active = category == 1 && od_isa::pf_probe::active();
++            let qw_tag = if qw_active {
++                self.qw_seq.fetch_add(1, SEQ).wrapping_add(1)
++            } else {
++                0
++            };
++            self.qw_tags[cpu].store(qw_tag, SEQ);
+             match self.split_owner.compare_exchange(NO_OWNER, cpu, SEQ, SEQ) {
+                 Ok(_) => {
++                    let qw_start = if qw_active { self.qw_now() } else { 0 };
++                    let qw_needed = if qw_active {
++                        (0..self.count)
++                            .filter(|&other| other != cpu && !self.cells[other].quiet.load(SEQ))
++                            .fold(0u64, |mask, other| mask | (1u64 << other))
++                    } else {
++                        0
++                    };
+                     let mut pf_owner = PfGuard(Some(PfSpan::new(PfKind::Gate(1), category)));
+                     if od_isa::pf_probe::active() {
+                         let nonquiet = (0..self.count)
+@@ -1107,6 +1298,9 @@
+                     }
+                     loop {
+                         if self.others_quiet(cpu) {
++                            if qw_active {
++                                self.qw_ready(cpu, qw_tag, qw_start, qw_needed, self.qw_now());
++                            }
+                             let ready = Instant::now();
+                             let active = od_isa::pf_probe::active();
+                             if let Some(span) = pf_owner.0.take() {
+@@ -1153,6 +1347,7 @@
+                         cell.split_losses.fetch_add(1, SEQ);
+                     }
+                     cell.quiet.store(true, SEQ);
++                    self.qw_quiet(cpu, Some(0));
+                     self.kicks.unpark(owner);
+                     while self.split_owner.load(SEQ) != NO_OWNER {
+                         if self.finish.load(SEQ) {
+@@ -1215,6 +1410,7 @@
+         let cell = &self.cells[cpu];
+         cell.sleeps.fetch_add(1, SEQ);
+         cell.quiet.store(true, SEQ);
++        self.qw_quiet(cpu, Some(4));
+         cell.safe.store(true, SEQ);
+         cell.busy.store(false, SEQ);
+         self.wake_controller();
+@@ -1807,6 +2003,12 @@
+         let mut inert = NoIrqSource;
+         let pending = SERVICE_NVME.then_some(&mut *nvme_pending);
+         let pf_call_active = od_isa::pf_probe::active();
++        PF_STATS.with(|s| {
++            let mut s = s.borrow_mut();
++            s.qw_poll = None;
++            s.qw_dispatch = None;
++            s.qw_kick = None;
++        });
+         let dispatched = if device_only {
+             self.dispatch(
+                 vcpu,
+@@ -1900,6 +2102,11 @@
+                 pending,
+             )
+         };
++        if od_isa::pf_probe::active() {
++            if let Some((owner, tag)) = sh.qw_owner(cpu) {
++                PF_STATS.with(|s| s.borrow_mut().qw_dispatch = Some((owner, tag, Instant::now())));
++            }
++        }
+         let (executed, machine_stop, guest_exit, failure) = match dispatched {
+             Ok((executed, reason, guest_exit)) => (executed, reason, guest_exit, None),
+             Err(failure) => {
+@@ -2552,6 +2759,19 @@
+         finish: AtomicBool::new(false),
+         reason: Mutex::new(None),
+         split_owner: AtomicUsize::new(NO_OWNER),
++        qw_seq: AtomicU64::new(0),
++        qw_tags: (0..count).map(|_| AtomicU64::new(0)).collect(),
++        qw_slots: (0..count)
++            .map(|_| QwSlot {
++                version: AtomicU64::new(0),
++                tag: AtomicU64::new(0),
++                when: AtomicU64::new(0),
++                stage: AtomicU64::new(0),
++                signal_ns: AtomicU64::new(0),
++                signal_kind: AtomicU64::new(0),
++            })
++            .collect(),
++        qw_origin: Instant::now(),
+         controller: OnceLock::new(),
+         owner: Mutex::new(owner),
+         accounted_retired: AtomicU64::new(0),
+--- a/crates/od-machine/src/paged_memory_adapter.rs
++++ b/crates/od-machine/src/paged_memory_adapter.rs
+@@ -4017,6 +4017,7 @@
+                         continue;
+                     }
+                     crate::turbo::TurboExit::Kick => {
++                        crate::parallel_run::qw_turbo_kick();
+                         break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
+                     }
+                     crate::turbo::TurboExit::RevocationTimeout => {
+@@ -7346,7 +7347,9 @@
+         let (cs, ss) = ram.try_iretq_pair(cs_physical, ss_physical)?;
+         od_isa::pf_probe::pair(2);
+         let result = (cs & (1 << 40) != 0 && ss & (1 << 40) != 0).then_some((cs, ss));
+-        if result.is_some() { od_isa::pf_probe::pair(3); }
++        if result.is_some() {
++            od_isa::pf_probe::pair(3);
++        }
+         result
+     }
+ 

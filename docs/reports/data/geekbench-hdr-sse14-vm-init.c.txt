@@ -1,0 +1,110 @@
+typedef unsigned long u64;
+typedef unsigned int u32;
+#define MODE_MXCSR 0x9fc0U
+#define ITERATIONS 400000UL
+static inline long sc6(long n,long a,long b,long c,long d,long e,long f) { register long r10 __asm__("r10")=d, r8 __asm__("r8")=e, r9 __asm__("r9")=f; long r; __asm__ volatile("syscall":"=a"(r):"a"(n),"D"(a),"S"(b),"d"(c),"r"(r10),"r"(r8),"r"(r9):"rcx","r11","memory"); return r; }
+#define SC(n,a,b,c,d,e,f) sc6(n,(long)(a),(long)(b),(long)(c),(long)(d),(long)(e),(long)(f))
+struct state { unsigned char input[256], output[256]; u64 gpr[16], rsp_before, flags; u32 mxcsr, mxcsr_after; u32 f1, f5; u64 d2, d12; };
+_Static_assert(__builtin_offsetof(struct state,gpr)==512,"gpr");
+_Static_assert(__builtin_offsetof(struct state,rsp_before)==640,"rsp");
+_Static_assert(__builtin_offsetof(struct state,flags)==648,"flags");
+_Static_assert(__builtin_offsetof(struct state,mxcsr)==656,"mxcsr");
+_Static_assert(__builtin_offsetof(struct state,f1)==664,"data");
+void *memset(void *p, int v, u64 n){unsigned char *b=p;for(u64 i=0;i<n;i++)b[i]=(unsigned char)v;return p;}
+static int io_error;
+static void out(const char *s,unsigned n){ if(SC(1,1,s,n,0,0,0)!=(long)n) io_error=1; }
+#define SAY(s) out(s,sizeof(s)-1)
+static void hex64(u64 v){ static const char x[]="0123456789abcdef"; char b[16]; for(int i=15;i>=0;i--){b[i]=x[v&15];v>>=4;} out(b,16); }
+static void index2(unsigned v){char s[2]={(char)('0'+v/10),(char)('0'+v%10)};out(s,2);}
+static void set32(unsigned char *p,u32 v){for(int i=0;i<4;i++)p[i]=(unsigned char)(v>>(i*8));}
+static void set64(unsigned char *p,u64 v){for(int i=0;i<8;i++)p[i]=(unsigned char)(v>>(i*8));}
+extern void fixture(struct state *);
+__asm__(
+".global fixture\nfixture:\n"
+"pushq %rbx\npushq %rbp\npushq %r12\npushq %r13\npushq %r14\npushq %r15\n"
+"movq %rsp,640(%rdi)\nldmxcsr 656(%rdi)\n"
+"movdqu 0(%rdi),%xmm0\n"
+"movdqu 16(%rdi),%xmm1\n"
+"movdqu 32(%rdi),%xmm2\n"
+"movdqu 48(%rdi),%xmm3\n"
+"movdqu 64(%rdi),%xmm4\n"
+"movdqu 80(%rdi),%xmm5\n"
+"movdqu 96(%rdi),%xmm6\n"
+"movdqu 112(%rdi),%xmm7\n"
+"movdqu 128(%rdi),%xmm8\n"
+"movdqu 144(%rdi),%xmm9\n"
+"movdqu 160(%rdi),%xmm10\n"
+"movdqu 176(%rdi),%xmm11\n"
+"movdqu 192(%rdi),%xmm12\n"
+"movdqu 208(%rdi),%xmm13\n"
+"movdqu 224(%rdi),%xmm14\n"
+"movdqu 240(%rdi),%xmm15\n"
+"leaq 664(%rdi),%rbx\n"
+"movq $0x1101,%rax\nmovq $0x1102,%rcx\nmovq $0x1103,%rdx\n"
+"movq $0x1105,%rbp\nmovq $0x1106,%rsi\nmovq $0x1108,%r8\n"
+"xorq %r9,%r9\nmovq $400000,%r10\nmovq $0x110b,%r11\n"
+"movq $0x110c,%r12\nmovq $0x110d,%r13\nmovq $0x110e,%r14\nmovq $0x110f,%r15\n"
+"1:\n"
+".rept 8\n"
+"subss (%rbx),%xmm0\nmulss %xmm1,%xmm0\naddss 4(%rbx),%xmm0\n"
+"subsd 8(%rbx),%xmm2\nmulsd %xmm3,%xmm2\naddsd 16(%rbx),%xmm2\n"
+".endr\nincq %r9\ncmpq %r10,%r9\njne 1b\n"
+"movq %rax,512(%rdi)\n"
+"movq %rcx,520(%rdi)\n"
+"movq %rdx,528(%rdi)\n"
+"movq %rbx,536(%rdi)\n"
+"movq %rsp,544(%rdi)\n"
+"movq %rbp,552(%rdi)\n"
+"movq %rsi,560(%rdi)\n"
+"movq %rdi,568(%rdi)\n"
+"movq %r8,576(%rdi)\n"
+"movq %r9,584(%rdi)\n"
+"movq %r10,592(%rdi)\n"
+"movq %r11,600(%rdi)\n"
+"movq %r12,608(%rdi)\n"
+"movq %r13,616(%rdi)\n"
+"movq %r14,624(%rdi)\n"
+"movq %r15,632(%rdi)\n"
+"pushfq\npopq 648(%rdi)\nstmxcsr 660(%rdi)\n"
+"movdqu %xmm0,256(%rdi)\n"
+"movdqu %xmm1,272(%rdi)\n"
+"movdqu %xmm2,288(%rdi)\n"
+"movdqu %xmm3,304(%rdi)\n"
+"movdqu %xmm4,320(%rdi)\n"
+"movdqu %xmm5,336(%rdi)\n"
+"movdqu %xmm6,352(%rdi)\n"
+"movdqu %xmm7,368(%rdi)\n"
+"movdqu %xmm8,384(%rdi)\n"
+"movdqu %xmm9,400(%rdi)\n"
+"movdqu %xmm10,416(%rdi)\n"
+"movdqu %xmm11,432(%rdi)\n"
+"movdqu %xmm12,448(%rdi)\n"
+"movdqu %xmm13,464(%rdi)\n"
+"movdqu %xmm14,480(%rdi)\n"
+"movdqu %xmm15,496(%rdi)\n"
+"popq %r15\npopq %r14\npopq %r13\npopq %r12\npopq %rbp\npopq %rbx\nretq\n"
+);
+__asm__(".global _start\n_start:\n andq $-16,%rsp\n call init_main\n ud2\n");
+__attribute__((noreturn,used)) void init_main(void) {
+ long fd=SC(2,"/dev/console",2,0,0,0,0);
+ if(fd<0 || SC(33,fd,1,0,0,0,0)<0 || SC(33,fd,2,0,0,0,0)<0) goto poweroff;
+ u64 mask=1; if(SC(203,0,sizeof(mask),&mask,0,0,0)<0){SAY("OD-SSE FAIL affinity\n");goto poweroff;}
+ struct state s={0}; u32 original; __asm__ volatile("stmxcsr %0":"=m"(original));
+ for(int i=0;i<256;i++)s.input[i]=(unsigned char)(0xa5^(i*13));
+ set32(s.input+0,0x40400000); set32(s.input+16,0xbf800000);
+ set64(s.input+32,0x401c000000000000UL); set64(s.input+48,0xbff0000000000000UL);
+ s.mxcsr=MODE_MXCSR; s.f1=0x3f800000; s.f5=0x40a00000; s.d2=0x4000000000000000UL; s.d12=0x4028000000000000UL;
+ SAY("OD-SSE start\n"); if(io_error)goto poweroff;
+ fixture(&s);
+ __asm__ volatile("ldmxcsr %0"::"m"(original));
+ SAY("OD-SSE end\n");
+ int bad=(s.mxcsr_after!=MODE_MXCSR || (s.flags & 0x8d5)!=0x44);
+ u64 expected[16]={0x1101,0x1102,0x1103,(u64)&s.f1,s.rsp_before,0x1105,0x1106,(u64)&s,0x1108,ITERATIONS,ITERATIONS,0x110b,0x110c,0x110d,0x110e,0x110f};
+ u64 hash=0xcbf29ce484222325UL;
+ for(int i=0;i<16;i++){if(s.gpr[i]!=expected[i])bad=1;hash=(hash^s.gpr[i])*0x100000001b3UL;SAY("OD-SSE GPR ");index2(i);SAY("=");hex64(s.gpr[i]);SAY("\n");}
+ for(int i=0;i<16;i++){SAY("OD-SSE XMM ");index2(i);SAY("=");for(int j=0;j<16;j++){unsigned v=s.output[i*16+j];if(v!=s.input[i*16+j])bad=1;hash=(hash^v)*0x100000001b3UL; static const char x[]="0123456789abcdef";char b[2]={x[v>>4],x[v&15]};out(b,2);}SAY("\n");}
+ hash=(hash^s.mxcsr_after)*0x100000001b3UL;
+ SAY("OD-SSE MXCSR=");hex64(s.mxcsr_after);SAY(" FLAGS=");hex64(s.flags);SAY(" CHECKSUM=");hex64(hash);SAY("\n");
+ if(bad || io_error)SAY("OD-SSE FAIL oracle\n");else SAY("OD-SSE PASS\n");
+poweroff: SC(162,0,0,0,0,0,0); SC(169,0xfee1dead,672274793,0x4321fedc,0,0,0);for(;;)SC(24,0,0,0,0,0,0);
+}

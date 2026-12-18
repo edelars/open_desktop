@@ -1,0 +1,290 @@
+[
+  {
+    "point": "U-0-s0",
+    "last": 0,
+    "owner": 0,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29007",
+      "501",
+      "-5"
+    ],
+    "first": 1653994,
+    "warm": 100342,
+    "total": 1767047,
+    "cpu": 12.5879,
+    "wall": 5.45716,
+    "exceptions": 32810,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-1-s1",
+    "last": 0,
+    "owner": 1,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29046",
+      "501",
+      "-5"
+    ],
+    "first": 1629002,
+    "warm": 105019,
+    "total": 1747615,
+    "cpu": 12.29837,
+    "wall": 4.78474,
+    "exceptions": 32810,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-2-s2",
+    "last": 0,
+    "owner": 2,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29083",
+      "501",
+      "-5"
+    ],
+    "first": 1737408,
+    "warm": 104104,
+    "total": 1855108,
+    "cpu": 13.54747,
+    "wall": 5.2665,
+    "exceptions": 32808,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-4-s3",
+    "last": 0,
+    "owner": 4,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29122",
+      "501",
+      "-5"
+    ],
+    "first": 1620431,
+    "warm": 106825,
+    "total": 1738220,
+    "cpu": 12.42065,
+    "wall": 4.84834,
+    "exceptions": 32809,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-4-s4",
+    "last": 0,
+    "owner": 4,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29224",
+      "501",
+      "-5"
+    ],
+    "first": 1757079,
+    "warm": 106239,
+    "total": 1872517,
+    "cpu": 13.51208,
+    "wall": 5.24406,
+    "exceptions": 32809,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-2-s5",
+    "last": 0,
+    "owner": 2,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29263",
+      "501",
+      "-5"
+    ],
+    "first": 1659313,
+    "warm": 104900,
+    "total": 1778363,
+    "cpu": 12.45242,
+    "wall": 4.87281,
+    "exceptions": 32810,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-1-s6",
+    "last": 0,
+    "owner": 1,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29300",
+      "501",
+      "-5"
+    ],
+    "first": 1640107,
+    "warm": 112338,
+    "total": 1758573,
+    "cpu": 12.43565,
+    "wall": 4.88317,
+    "exceptions": 32809,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-0-s7",
+    "last": 0,
+    "owner": 0,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29339",
+      "501",
+      "-5"
+    ],
+    "first": 1573160,
+    "warm": 104893,
+    "total": 1686953,
+    "cpu": 12.19717,
+    "wall": 4.77809,
+    "exceptions": 32809,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-1-s8",
+    "last": 0,
+    "owner": 1,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29375",
+      "501",
+      "-5"
+    ],
+    "first": 1675951,
+    "warm": 106647,
+    "total": 1797299,
+    "cpu": 12.61529,
+    "wall": 4.92632,
+    "exceptions": 32809,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-0-s9",
+    "last": 0,
+    "owner": 0,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29455",
+      "501",
+      "-5"
+    ],
+    "first": 1763569,
+    "warm": 103721,
+    "total": 1878258,
+    "cpu": 13.33459,
+    "wall": 5.26618,
+    "exceptions": 32808,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-4-s10",
+    "last": 0,
+    "owner": 4,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29548",
+      "501",
+      "-5"
+    ],
+    "first": 1653359,
+    "warm": 112955,
+    "total": 1774917,
+    "cpu": 12.43994,
+    "wall": 4.90489,
+    "exceptions": 32809,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-2-s11",
+    "last": 0,
+    "owner": 2,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29589",
+      "501",
+      "-5"
+    ],
+    "first": 1578220,
+    "warm": 103259,
+    "total": 1699475,
+    "cpu": 12.24775,
+    "wall": 4.79141,
+    "exceptions": 32808,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-2-s12",
+    "last": 0,
+    "owner": 2,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29625",
+      "501",
+      "-5"
+    ],
+    "first": 1656829,
+    "warm": 107365,
+    "total": 1775743,
+    "cpu": 12.41801,
+    "wall": 4.89769,
+    "exceptions": 32808,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-4-s13",
+    "last": 0,
+    "owner": 4,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29665",
+      "501",
+      "-5"
+    ],
+    "first": 1735329,
+    "warm": 111463,
+    "total": 1855175,
+    "cpu": 13.39587,
+    "wall": 5.22074,
+    "exceptions": 32808,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-0-s14",
+    "last": 0,
+    "owner": 0,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29701",
+      "501",
+      "-5"
+    ],
+    "first": 1694547,
+    "warm": 108378,
+    "total": 1817826,
+    "cpu": 12.65466,
+    "wall": 4.92727,
+    "exceptions": 32809,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  },
+  {
+    "point": "U-1-s15",
+    "last": 0,
+    "owner": 1,
+    "peer": 0,
+    "pid_uid_nice": [
+      "29740",
+      "501",
+      "-5"
+    ],
+    "first": 1687697,
+    "warm": 117242,
+    "total": 1812028,
+    "cpu": 12.6342,
+    "wall": 4.89328,
+    "exceptions": 32809,
+    "sha256": "54ffb79d027bac5166d641f42153af58e63e67809bc7857d655f3db9a1cfdae3"
+  }
+]

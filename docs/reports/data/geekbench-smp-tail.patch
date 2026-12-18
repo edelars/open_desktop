@@ -1,0 +1,40 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -84,6 +84,18 @@
+ /// `split_owner` while no vCPU holds the split-lock gate.
+ const NO_OWNER: usize = usize::MAX;
+ 
++// Lab-only experiment. Enable only with a verified guest-RAM-free post-dispatch tail.
++fn gate_tail_mode() -> u8 {
++    static MODE: OnceLock<u8> = OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("OD_GATE_TAIL") {
++        Err(std::env::VarError::NotPresent) => 0,
++        Ok(raw) if raw == "0" => 0,
++        Ok(raw) if raw == "1" => 1,
++        Ok(raw) if raw == "2" => 2,
++        _ => panic!("OD_GATE_TAIL must be 0, 1 or 2"),
++    })
++}
++
+ /// Experimental Windows vCPU scheduling for the M1d-7 A/B comparison.
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ enum VcpuQos {
+@@ -1684,6 +1696,18 @@
+                 pending,
+             )
+         };
++        // Lab-only: no frame observer and a separately verified RAM-free tail are required.
++        // `quiet` is not STOP acknowledgement: leave `safe` and `busy` unchanged until barrier.
++        if sh.source_free && sh.frame_observer.is_none() {
++            let mode = gate_tail_mode();
++            if mode == 2 || (mode == 1 && sh.other_split(cpu)) {
++                cell.quiet.store(true, SEQ);
++                let owner = sh.split_owner.load(SEQ);
++                if owner != NO_OWNER && owner != cpu {
++                    sh.kicks.unpark(owner);
++                }
++            }
++        }
+         let (executed, machine_stop, guest_exit, failure) = match dispatched {
+             Ok((executed, reason, guest_exit)) => (executed, reason, guest_exit, None),
+             Err(failure) => {

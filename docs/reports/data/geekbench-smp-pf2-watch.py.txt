@@ -1,0 +1,31 @@
+from pathlib import Path
+import sys,json,statistics,hashlib
+L=Path(__file__).resolve().parent
+def sha(x): return hashlib.sha256(x.read_bytes()).hexdigest()
+def run(p):
+ a=L/p
+ d=json.loads((a/'data.json').read_text())
+ r=json.loads((a/'log').read_text().splitlines()[-1])
+ assert d['exe']==sha(L/('runner-'+p.split('-')[0]))==d['after']
+ assert d['rc']==0 and d['id'][1:]==['501','-5'] and r['status']=='completed' and r['stop_reason']=='Shutdown'
+ assert r['quantum_instructions']==65536 and len(r['vcpus'])==4
+ lines=[x for _,x in d['markers']]
+ assert lines==[x for x in (a/'com1-live.txt').read_text().splitlines() if 'OD-SMP' in x]
+ assert lines[:2]==['OD-SMP boot','OD-SMP start'] and lines[-1]=='OD-SMP PASS'
+ assert len(lines)==16 and lines[10]=='OD-SMP warm-start'
+ for ch,i in [('S',2),('F',6),('D',11)]: assert sorted(lines[i:i+4])==[f'OD-SMP worker={j} phase={ch} status=0' for j in range(4)]
+ if sys.argv[1]=='sparse': assert r['unified']['page_faults_delivered']>=32768
+ t=[round(n*1e6) for n,m in d['markers']]
+ return dict(point=p,uid=d['id'][1],nice=d['id'][2],pid=d['id'][0],cpu_s=round(d['user']+d['sys'],6),wall_s=round(d['wall'],6),start_us=t[1],first_us=t[9]-t[1],warm_us=t[14]-t[10],total_us=t[15]-t[1],page_faults=r['unified']['page_faults_delivered'],exceptions=r['unified']['exceptions_delivered'],retired=r['retired'],markers_us=t,com1_sha256=sha(a/'com1-live.txt'),proof_sha256=sha(a/'data.json'),runner_sha256=d['exe'],esp_sha256=d['esp'],seed_sha256=d['seed'])
+
+from vcompare import show
+guest,name,*points=sys.argv[1:]
+rows=[dict(variant=p.split('-')[0],**run(p)) for p in points]
+assert len(rows)==8
+assert [r['variant'] for r in rows[:4]]==[r['variant'] for r in rows[4:]]
+assert [r['variant']=='I2' for r in rows[:4]] in [[True,False,False,True],[False,True,True,False]]
+for field in ['esp_sha256','seed_sha256']:
+    assert len({r[field] for r in rows})==1
+    assert rows[0][field]==sha(L/guest/('esp.raw' if field=='esp_sha256' else 'seed.nv'))
+show(guest,rows)
+(L/(name+'.json')).write_text(json.dumps(rows,indent=2)+'\n')

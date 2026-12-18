@@ -1371,6 +1371,33 @@ impl PhysicalMemory {
         region.backing.as_ref()?.operand_ptr(offset, 8)
     }
 
+    /// One bounded pair read from a single ordinary RAM page.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn try_iretq_pair(
+        &self,
+        cs: GuestPhysicalAddress,
+        ss: GuestPhysicalAddress,
+    ) -> Option<(u64, u64)> {
+        if cs.get() & 7 != 0 || ss.get() & 7 != 0 || cs.get() >> 12 != ss.get() >> 12 {
+            return None;
+        }
+        let page = GuestPhysicalAddress::new(cs.get() & !0xfff);
+        let (index, _) = self.locate_index(page, 0x1000).ok()?;
+        let region = &self.regions[index];
+        if region.spec.kind != MemoryRegionKind::Ram {
+            return None;
+        }
+        let (cs_index, cs_offset) = self.locate_index(cs, 8).ok()?;
+        let (ss_index, ss_offset) = self.locate_index(ss, 8).ok()?;
+        if cs_index != index || ss_index != index {
+            return None;
+        }
+        region
+            .backing
+            .as_ref()?
+            .try_iretq_pair(cs_offset, ss_offset)
+    }
+
     /// The turbo engine: whether a logged write to a watched page is waiting to be taken.
     pub(crate) fn watch_pending(&self) -> bool {
         self.watch_pending_for(0)
@@ -1682,6 +1709,15 @@ impl PhysicalMemory {
         }
     }
 
+    /// Whether this engine can currently use write translations in a turbo quantum.
+    pub(crate) fn code_watch_quantum_active(&self, engine: usize) -> bool {
+        assert!(
+            engine < WATCH_ENGINE_COUNT,
+            "turbo engine index out of range"
+        );
+        self.code_watch_epoch[engine].load(Ordering::SeqCst) & 1 != 0
+    }
+
     /// A target is safe for sequence `sequence` when it has acknowledged the post-flush snapshot,
     /// or when it was already outside a quantum after that sequence was published.
     pub(crate) fn code_watch_revocation_satisfied(&self, engine: usize, sequence: u64) -> bool {
@@ -1693,7 +1729,7 @@ impl PhysicalMemory {
         if self.code_watch_revoke_ack[engine].load(Ordering::SeqCst) >= sequence.min(target) {
             return true;
         }
-        self.code_watch_epoch[engine].load(Ordering::SeqCst) & 1 == 0
+        !self.code_watch_quantum_active(engine)
     }
 
     pub(crate) fn code_watch_revocation_peer_state(&self, engine: usize) -> (u64, u64) {

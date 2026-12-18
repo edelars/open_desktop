@@ -1,0 +1,4 @@
+runner=/private/tmp/od_runner_background_pc_wall180 sha256_before=ae25a23e65d39ad7d110ef13ba21689aca154c48f00c9fb482503f85ff6ede78 pid=91756 uid=501 nice=-5 launch=0.038237875 background_cap=600
+object_start=918.064733666
+background_start=1155.401560416
+runner_exit=5 sha256_after=ae25a23e65d39ad7d110ef13ba21689aca154c48f00c9fb482503f85ff6ede78 maxrss=4744216576

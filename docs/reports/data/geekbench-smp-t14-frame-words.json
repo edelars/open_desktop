@@ -1,0 +1,38 @@
+{
+  "feature": "frame",
+  "cases": {
+    "scalar": {
+      "words": 220,
+      "old_fnv": "e5909e19b23ab7ca",
+      "new_fnv": "eef56233bb712f3a",
+      "ubfx_positions": [
+        82,
+        97
+      ]
+    },
+    "sse": {
+      "words": 276,
+      "old_fnv": "3299b44b4c754c19",
+      "new_fnv": "fd25dfb83d351bb9",
+      "ubfx_positions": [
+        87,
+        138
+      ]
+    },
+    "locked": {
+      "words": 224,
+      "old_fnv": "caf99f91ead7e8fa",
+      "new_fnv": "b32fc5407066c1fa",
+      "ubfx_positions": [
+        83,
+        101
+      ]
+    },
+    "branch": {
+      "words": 132,
+      "old_fnv": "14d23dffa5c7d6e8",
+      "new_fnv": "14d23dffa5c7d6e8",
+      "ubfx_positions": []
+    }
+  }
+}

@@ -1,0 +1,4 @@
+3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887  work/debian-bench/firmware.bin
+a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d  work/debian-bench/out/rootfs.raw
+14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed  work/debian-bench/out/vmlinuz
+18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6  work/debian-bench/out/initrd.img

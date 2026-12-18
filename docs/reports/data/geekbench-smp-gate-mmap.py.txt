@@ -1,0 +1,30 @@
+from pathlib import Path
+import sys,json,statistics,hashlib
+L=Path(__file__).resolve().parent
+def sha(x): return hashlib.sha256(x.read_bytes()).hexdigest()
+def run(p):
+ a=L/p
+ d=json.loads((a/'data.json').read_text())
+ r=json.loads((a/'log').read_text().splitlines()[-1])
+ assert d['exe']==sha(L/('runner-'+p[0]))==d['after']
+ assert d['rc']==0 and d['id'][1:]==['501','-5'] and r['status']=='completed' and r['stop_reason']=='Shutdown'
+ assert r['quantum_instructions']==65536 and len(r['vcpus'])==4
+ lines=[x for _,x in d['markers']]
+ assert lines==[x for x in (a/'com1-live.txt').read_text().splitlines() if 'OD-SMP' in x]
+ assert lines[:2]==['OD-SMP boot','OD-SMP start'] and lines[-1]=='OD-SMP PASS'
+ assert len(lines)==16 and lines[10]=='OD-SMP warm-start'
+ for ch,i in [('S',2),('F',6),('D',11)]: assert sorted(lines[i:i+4])==[f'OD-SMP worker={j} phase={ch} status=0' for j in range(4)]
+ if '-p' in p:assert r['unified']['exceptions_delivered']>=32768
+ t=[round(n*1e6) for n,m in d['markers']]
+ return dict(point=p,uid=d['id'][1],nice=d['id'][2],pid=d['id'][0],cpu_s=round(d['user']+d['sys'],6),wall_s=round(d['wall'],6),start_us=t[1],first_us=t[9]-t[1],warm_us=t[14]-t[10],total_us=t[15]-t[1],page_faults=r['unified']['page_faults_delivered'],exceptions=r['unified']['exceptions_delivered'],retired=r['retired'],markers_us=t,com1_sha256=sha(a/'com1-live.txt'),proof_sha256=sha(a/'data.json'),runner_sha256=d['exe'],esp_sha256=d['esp'],seed_sha256=d['seed'])
+for name in sys.argv[1:]:
+ rows=[run(c+'-'+name+str(i)) for i,c in enumerate('LNNLLNNL')]
+ for field in ('esp_sha256','seed_sha256'):assert len({r[field] for r in rows})==1
+ (L/(name+'.json')).write_text(json.dumps(rows,indent=2)+'\n')
+ for field in ['first_us','warm_us','total_us','cpu_s','wall_s','exceptions']:
+  print(name,field,[r[field] for r in rows])
+  for rr in (rows[:4],rows[4:],rows):
+   (a,b)=[[r[field] for r in rr if r['point'][0]==c] for c in 'LN']
+   m,n=map(statistics.median,[a,b])
+   print(m,n,round(100*(1-n/m),3),max(b)<min(a))
+

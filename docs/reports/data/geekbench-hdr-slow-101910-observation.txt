@@ -1,0 +1,9 @@
+runner=/private/tmp/od_runner_hdr_slow sha256_before=d1cfa3b5b0ee404f26e32cd383dd118bcaa46fa433901d98ba5523179bcfb7d7 pid=80607 uid=501 euid=501 nice=-5 launch=0.089774833
+Object Detection_start=885.412691791
+Background Blur_start=1123.433812208
+Horizon Detection_start=3520.7970255
+Object Remover_start=3961.772629166
+HDR_start=5263.941074666
+report_sha256=cb571d0b921dbed6210d4deb394d24370c12d39d77eb218ed56a4270ff9a1107
+stop_reason=report_ready stop_time=5329.732658416
+runner_exit=-15 sha256_after=d1cfa3b5b0ee404f26e32cd383dd118bcaa46fa433901d98ba5523179bcfb7d7

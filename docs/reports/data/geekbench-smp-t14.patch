@@ -1,0 +1,11 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -88,7 +88,7 @@
+ pub(crate) type HashMap<K, V> = StdHashMap<K, V, Fx>;
+ pub(crate) type HashSet<K> = StdHashSet<K, Fx>;
+ 
+-pub(crate) const TLB_BITS: u32 = 12;
++pub(crate) const TLB_BITS: u32 = 14;
+ pub(crate) const TLB_SIZE: usize = 1 << TLB_BITS;
+ pub(crate) const LOOKUP_BITS: u32 = 13;
+ pub(crate) const LOOKUP_SIZE: usize = 1 << LOOKUP_BITS;

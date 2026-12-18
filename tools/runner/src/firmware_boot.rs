@@ -16,6 +16,233 @@ use crate::state_files::{
     replace_tpm_state,
 };
 use crate::stop_snapshot::{self, BoardMemory};
+
+fn snapshot_detail_targets_match(detail: Option<&str>, expected: Option<&str>) -> bool {
+    match (detail, expected) {
+        (None, None) => true,
+        (Some(detail), Some(expected)) => {
+            let parse = |s: &str| {
+                s.strip_prefix("0x")
+                    .filter(|hex| {
+                        !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    .filter(|&rip| rip != 0)
+            };
+            parse(detail).is_some_and(|rip| Some(rip) == parse(expected))
+        }
+        _ => false,
+    }
+}
+
+/// Owns the inherited one-shot diagnostic socket and joins its reader on exit.
+#[cfg(unix)]
+struct PcSnapshotControl {
+    state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl PcSnapshotControl {
+    fn new(fd: i32) -> std::io::Result<Self> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        if fd < 3 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid diagnostic socket",
+            ));
+        }
+        // Duplicate first: an environment-provided number is not necessarily an owned,
+        // open descriptor. The inherited original remains untouched until process exit.
+        let duplicate = unsafe { libc::dup(fd) };
+        if duplicate < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a successful dup returns a new descriptor owned by this function.
+        let owned = unsafe { OwnedFd::from_raw_fd(duplicate) };
+        let mut kind: libc::c_int = 0;
+        let mut len = std::mem::size_of_val(&kind) as libc::socklen_t;
+        let ok = unsafe {
+            libc::getsockopt(
+                duplicate,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut kind as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut peer_len = std::mem::size_of_val(&peer) as libc::socklen_t;
+        let connected = unsafe {
+            libc::getpeername(
+                duplicate,
+                (&mut peer as *mut libc::sockaddr_storage).cast(),
+                &mut peer_len,
+            )
+        };
+        if ok != 0
+            || kind != libc::SOCK_STREAM
+            || connected != 0
+            || peer.ss_family as libc::c_int != libc::AF_UNIX
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "diagnostic descriptor must be a connected Unix stream",
+            ));
+        }
+        let mut socket = std::os::unix::net::UnixStream::from(owned);
+        socket.set_read_timeout(Some(std::time::Duration::from_millis(100)))?;
+        let state = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (state_thread, cancel_thread) = (state.clone(), cancel.clone());
+        let reader = std::thread::spawn(move || {
+            use std::io::Read as _;
+            use std::sync::atomic::Ordering;
+            let mut bytes = Vec::new();
+            while !cancel_thread.load(Ordering::Acquire) {
+                let mut buf = [0u8; 2];
+                match socket.read(&mut buf) {
+                    Ok(0) => {
+                        if bytes == b"S" {
+                            if state_thread
+                                .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                                .is_err()
+                            {
+                                state_thread.store(3, Ordering::Release);
+                            }
+                        } else {
+                            state_thread.store(3, Ordering::Release);
+                        }
+                        return;
+                    }
+                    Ok(n) => {
+                        if state_thread.load(Ordering::Acquire) != 1 {
+                            state_thread.store(3, Ordering::Release);
+                            return;
+                        }
+                        bytes.extend_from_slice(&buf[..n]);
+                        if bytes.len() > 1 || bytes != b"S" {
+                            state_thread.store(3, Ordering::Release);
+                            return;
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        state_thread.store(3, Ordering::Release);
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            state,
+            cancel,
+            reader: Some(reader),
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PcSnapshotControl {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pc_snapshot_control_tests {
+    use super::{PcSnapshotControl, snapshot_detail_targets_match};
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn detail_target_requires_matching_valid_snapshot_target() {
+        assert!(snapshot_detail_targets_match(None, None));
+        assert!(snapshot_detail_targets_match(
+            Some("0x56249d6d6400"),
+            Some("0x56249d6d6400")
+        ));
+        for (detail, expected) in [
+            (Some("0x4000"), None),
+            (None, Some("0x4000")),
+            (Some("0x4000"), Some("0x4001")),
+            (Some("0x+4000"), Some("0x4000")),
+            (Some("0xZZ"), Some("0xZZ")),
+            (Some("0x0"), Some("0x0")),
+        ] {
+            assert!(!snapshot_detail_targets_match(detail, expected));
+        }
+    }
+
+    fn wait(state: &std::sync::atomic::AtomicU8, value: u8) {
+        for _ in 0..100 {
+            if state.load(Ordering::Acquire) == value {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("control did not reach {value}");
+    }
+
+    #[test]
+    fn request_requires_pre_checkpoint_and_exactly_one_byte() {
+        for (armed, bytes, expected) in [
+            (true, &b"S"[..], 2),
+            (false, &b"S"[..], 3),
+            (true, &b"SS"[..], 3),
+            (true, &b""[..], 3),
+        ] {
+            let (mut sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
+            let control = PcSnapshotControl::new(receiver.as_raw_fd()).unwrap();
+            if armed {
+                control.state.store(1, Ordering::Release);
+            }
+            sender.write_all(bytes).unwrap();
+            let _ = sender.shutdown(std::net::Shutdown::Write);
+            wait(&control.state, expected);
+        }
+    }
+
+    #[test]
+    fn dropping_control_cancels_blocked_reader() {
+        let (_sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
+        let control = PcSnapshotControl::new(receiver.as_raw_fd()).unwrap();
+        drop(control);
+    }
+
+    #[test]
+    fn invalid_descriptors_fail_without_closing_the_original() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert!(PcSnapshotControl::new(file.as_raw_fd()).is_err());
+        assert!(file.metadata().is_ok());
+        assert!(PcSnapshotControl::new(i32::MAX).is_err());
+    }
+
+    #[test]
+    fn request_byte_before_pre_is_rejected_even_if_eof_is_late() {
+        let (mut sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
+        let control = PcSnapshotControl::new(receiver.as_raw_fd()).unwrap();
+        sender.write_all(b"S").unwrap();
+        wait(&control.state, 3);
+        let _ = sender.shutdown(std::net::Shutdown::Write);
+        assert_eq!(control.state.load(Ordering::Acquire), 3);
+    }
+}
 use od_machine::{
     FIRMWARE_EXECUTION_CYCLE_NS, FIRMWARE_IMAGE_BYTES, FirmwareBoardConfig, FirmwareFvApp,
     InMemoryBackend, LoadedFirmwareBoard, MachineStopReason, NVRAM_SNAPSHOT_BYTES, NvramConfig,
@@ -49,6 +276,7 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
                     [--nvram-in <file>] [--nvram-out <file>] \
                     [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci] [--disk-write-cache <path>] [--nvme-mdts <1..8>]] \
                     [--cpu-loop firmware|unified [--guest linux|windows] [--msr-unknown gp|stop]] [--vcpus <1..4>] [--parallel] [--lock-memory] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] [--turbo-compat32] \
+                    [--page-fault-signature <hex-bytes>] \
                     [--device-errors stop|log[:<n>]] [--cr0-log <n>] \
                     [--stop-snapshot <file> [--peek (<hex>|rip_module+<hex>)[:<bytes>] ...]] [--phase-log <file>] \
                     [--framebuffer-every <virtual seconds> --framebuffer-dir <dir> \
@@ -65,6 +293,9 @@ board is dropped, so the writer lock (LOCK_EX) is released between the two boots
 --turbo-stats prints the statistics of the engine to stderr at the end of the run; --turbo-profile \
 prints them with the profile of its slow exits (the forms the general step ran for it, why, and the \
 host time after them; it reads the clock twice per run: never for speed).\n\
+\x20\x20--page-fault-signature <hex-bytes> (parallel unified Windows only): record at most one matching \
+CPL3 user-read-not-present #PF (error code 4) per vCPU, before delivery; the snapshot contains GPRs, \
+CR3, CR2, error code and a read-only page-table walk. Match is exact instruction bytes; max 15 bytes.\n\
 \x20\x20--lock-memory: wires the board RAM into physical memory (mlock): the host neither swaps \
 nor compresses it. A range that cannot be wired is a warning on stderr and the machine runs \
 unwired; wired pages stay wired until the process exits.\n\
@@ -265,6 +496,8 @@ struct Options {
     unified: bool,
     /// S7-31d: `--mark-rip` (unified loop only): record the first boundary at this RIP.
     mark_rip: Option<u64>,
+    /// Bounded opt-in: capture a matching CPL3 #PF instruction per vCPU in parallel Windows.
+    page_fault_signature: Option<Vec<u8>>,
     /// S7-31q: `--trace-call NAME=0xADDR[:guid=N][:name=N]` (unified loop only): watch the entry of
     /// a ROM function (physical address); N (0..=3) is the argument that points to a GUID or to a
     /// UCS-2 name. The report lists each call with its GUID and name, never values.
@@ -372,6 +605,27 @@ fn parse_trace_call(value: &str) -> Result<od_machine::CallTraceTarget, String> 
         name_arg,
         rt_slot,
     })
+}
+
+fn parse_page_fault_signature(value: &str) -> Result<Vec<u8>, String> {
+    let hex = value.strip_prefix("0x").unwrap_or(value);
+    if !hex.is_ascii()
+        || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || hex.is_empty()
+        || hex.len() % 2 != 0
+        || hex.len() > 30
+    {
+        return Err(
+            "--page-fault-signature expects 1 to 15 bytes of even-length hexadecimal".into(),
+        );
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|offset| {
+            u8::from_str_radix(&hex[offset..offset + 2], 16)
+                .map_err(|_| "--page-fault-signature contains non-hexadecimal bytes".to_owned())
+        })
+        .collect()
 }
 
 fn tpm_config(snapshot: Option<Vec<u8>>) -> io::Result<TpmConfig> {
@@ -720,6 +974,7 @@ pub fn run(args: &[String]) -> ExitCode {
         turbo_order: options.turbo_order,
         turbo_stats: options.turbo_stats || options.turbo_profile,
         turbo_profile: options.turbo_profile,
+        page_fault_signature: options.page_fault_signature.clone(),
         journal_config: journal_config(&options),
         journal: None,
         device_error_limit: options.device_error_limit,
@@ -1959,6 +2214,7 @@ struct Diagnostics {
     no_turbo: bool,
     turbo_compat32: bool,
     parallel: bool,
+    page_fault_signature: Option<Vec<u8>>,
     /// ISSUE-836: `--msr-unknown gp`: an MSR outside the Windows MSR file is the architectural
     /// `#GP(0)` instead of a stop. Applies only to the plain unified run (no hook or frame
     /// observer); `false` is the ADR-0013 default.
@@ -2599,6 +2855,20 @@ fn boot(
     let loaded = load_firmware_image(image, config);
     let mut board =
         loaded.map_err(|error| (failure("loader_error", "loader", format!("{error:?}")), 4))?;
+    // The LF trace is a host diagnostic for the single-vCPU interleaved unified path only.
+    let com1_lf_trace_out = std::env::var_os("OD_COM1_LF_TRACE_OUT");
+    if com1_lf_trace_out.is_some()
+        && (unified.is_none() || diagnostics.parallel || !board.enable_com1_lf_trace())
+    {
+        return Err((
+            failure(
+                "invalid_input",
+                "com1_lf_trace",
+                "requires single-vCPU interleaved unified loop".to_owned(),
+            ),
+            3,
+        ));
+    }
     #[cfg(feature = "s8-20-nvme-fixture")]
     if !diagnostics.scheduled_xhci.is_empty() {
         board
@@ -2751,6 +3021,135 @@ fn boot(
             lock_ranges("RAM", board.bus().atomic_inline_memory().ram_backings());
         }
     }
+    let slow_window_path = std::env::var_os("OD_BACKGROUND_SLOW_WINDOW_OUT");
+    let hdr_slow_window = parse_hdr_slow_section(
+        std::env::var_os("OD_BACKGROUND_SLOW_SECTION").as_deref(),
+        slow_window_path.is_some(),
+        com1_lf_trace_out.is_some(),
+    )
+    .map_err(|()| {
+        (
+            failure(
+                "invalid_input",
+                "background_slow_window",
+                "invalid slow window section".to_owned(),
+            ),
+            3,
+        )
+    })?;
+    let pc_snapshot_path = std::env::var_os("OD_BACKGROUND_PC_SNAPSHOT_OUT");
+    let retired_trigger = match std::env::var_os("OD_BACKGROUND_PC_TRIGGER") {
+        None => false,
+        Some(value)
+            if value == "retired"
+                && pc_snapshot_path.is_some()
+                && std::env::var_os("OD_BACKGROUND_PC_DETAIL_TARGET").is_some() =>
+        {
+            true
+        }
+        Some(_) => {
+            return Err((
+                failure(
+                    "invalid_input",
+                    "background_pc_snapshot",
+                    "invalid retired trigger configuration".to_owned(),
+                ),
+                3,
+            ));
+        }
+    };
+    let section = match std::env::var_os("OD_BACKGROUND_PC_SECTION") {
+        None => None,
+        Some(value)
+            if (value == "horizon" || value == "object_remover")
+                && pc_snapshot_path.is_some()
+                && !retired_trigger
+                && std::env::var_os("OD_BACKGROUND_PC_DETAIL_TARGET").is_none()
+                && std::env::var_os("OD_TURBO_PC_DETAIL_RIP").is_none() =>
+        {
+            Some(value)
+        }
+        Some(_) => {
+            return Err((
+                failure(
+                    "invalid_input",
+                    "background_pc_snapshot",
+                    "invalid section configuration".to_owned(),
+                ),
+                3,
+            ));
+        }
+    };
+    let wall_offset = match std::env::var_os("OD_BACKGROUND_PC_WALL_OFFSET") {
+        Some(value) if value == "60" && section.is_some() => 60,
+        _ if section.is_some() => {
+            return Err((
+                failure(
+                    "invalid_input",
+                    "background_pc_snapshot",
+                    "section requires wall offset 60".to_owned(),
+                ),
+                3,
+            ));
+        }
+        None => 315,
+        Some(value) if value == "180" && pc_snapshot_path.is_some() && !retired_trigger => 180,
+        Some(value) if value == "315" && pc_snapshot_path.is_some() && !retired_trigger => 315,
+        Some(value) if value == "450" && pc_snapshot_path.is_some() && !retired_trigger => 450,
+        Some(_) => {
+            return Err((
+                failure(
+                    "invalid_input",
+                    "background_pc_snapshot",
+                    "invalid wall offset configuration".to_owned(),
+                ),
+                3,
+            ));
+        }
+    };
+    #[cfg(unix)]
+    let mut _pc_snapshot_control: Option<PcSnapshotControl> = None;
+    if pc_snapshot_path.is_some()
+        && (unified.is_none()
+            || diagnostics.parallel
+            || diagnostics.no_turbo
+            || !diagnostics.turbo_profile
+            || slow_window_path.is_some()
+            || std::env::var_os("OD_COM1_LF_TRACE_OUT").is_some()
+            || std::env::var_os("OD_TURBO_PC_MAP_OUT").is_none()
+            || !match (
+                std::env::var_os("OD_TURBO_PC_DETAIL_RIP"),
+                std::env::var_os("OD_BACKGROUND_PC_DETAIL_TARGET"),
+            ) {
+                (None, None) => true,
+                (Some(detail), Some(expected)) => detail
+                    .to_str()
+                    .zip(expected.to_str())
+                    .is_some_and(|(detail, expected)| {
+                        snapshot_detail_targets_match(Some(detail), Some(expected))
+                    }),
+                _ => false,
+            })
+    {
+        return Err((failure("invalid_input", "background_pc_snapshot", "requires single-vCPU unified profiled turbo with PC map and no conflicting diagnostic".to_owned()), 3));
+    }
+    if slow_window_path.is_some()
+        && (unified.is_none()
+            || diagnostics.parallel
+            || diagnostics.no_turbo
+            || diagnostics.turbo_profile
+            || std::env::var_os("OD_TURBO_PC_MAP_OUT").is_some()
+            || std::env::var_os("OD_TURBO_PC_DETAIL_RIP").is_some())
+    {
+        return Err((
+            failure(
+                "invalid_input",
+                "background_slow_window",
+                "requires single-vCPU unified turbo without profile or PC map".to_owned(),
+            ),
+            3,
+        ));
+    }
     let run = if let Some(guest) = unified {
         if diagnostics.parallel {
             board.set_execution_mode(od_machine::ExecutionMode::Parallel);
@@ -2811,6 +3210,70 @@ fn boot(
                         "turbo: no executable region ({error:?}); the general step runs alone"
                     );
                 }
+            }
+        }
+        if let Some(path) = slow_window_path {
+            let enabled = if hdr_slow_window {
+                board.enable_hdr_slow_window(path.into())
+            } else {
+                board.enable_background_slow_window(path.into())
+            };
+            if !enabled {
+                return Err((failure("invalid_input", "background_slow_window", "requires one interleaved vCPU, an unprofiled turbo engine and a new output path".to_owned()), 3));
+            }
+        }
+        if let Some(path) = pc_snapshot_path {
+            #[cfg(not(unix))]
+            return Err((
+                failure(
+                    "invalid_input",
+                    "background_pc_snapshot",
+                    "diagnostic control requires Unix".to_owned(),
+                ),
+                3,
+            ));
+            #[cfg(unix)]
+            {
+                let runner_sha = std::env::var("OD_TURBO_PC_MAP_RUNNER_SHA256").unwrap_or_default();
+                let source_sha = std::env::var("OD_TURBO_PC_MAP_SOURCE_SHA256").unwrap_or_default();
+                let fd = std::env::var("OD_BACKGROUND_PC_REQUEST_FD")
+                    .ok()
+                    .and_then(|value| value.parse::<i32>().ok())
+                    .unwrap_or(-1);
+                let control = PcSnapshotControl::new(fd).map_err(|error| {
+                    (
+                        failure("invalid_input", "background_pc_snapshot", error.to_string()),
+                        3,
+                    )
+                })?;
+                let armed = if section.as_deref() == Some(std::ffi::OsStr::new("horizon")) {
+                    board.enable_horizon_pc_snapshot(
+                        path.into(),
+                        runner_sha,
+                        source_sha,
+                        control.state.clone(),
+                    )
+                } else if section.as_deref() == Some(std::ffi::OsStr::new("object_remover")) {
+                    board.enable_object_remover_pc_snapshot(
+                        path.into(),
+                        runner_sha,
+                        source_sha,
+                        control.state.clone(),
+                    )
+                } else {
+                    board.enable_background_pc_snapshot(
+                        path.into(),
+                        runner_sha,
+                        source_sha,
+                        control.state.clone(),
+                        retired_trigger,
+                        wall_offset,
+                    )
+                };
+                if !armed {
+                    return Err((failure("invalid_input", "background_pc_snapshot", "requires new outputs, runner/source SHA and one profiled interleaved turbo vCPU with PC map".to_owned()), 3));
+                }
+                _pc_snapshot_control = Some(control);
             }
         }
         // S7-32 slice R diagnostic: `--cr0-log` journals the `MOV CR0` of the unified loop.
@@ -2917,7 +3380,15 @@ fn boot(
                 || stop_flag.is_some()
                 || input.is_some()
                 || frame.is_some());
-        let run = if frame_observer_path {
+        let run = if let Some(signature) = diagnostics.page_fault_signature.as_deref() {
+            od_machine::run_firmware_unified_guest_with_page_fault_signature(
+                &mut board,
+                budget,
+                guest,
+                signature,
+                !diagnostics.msr_windows_unknown_gp,
+            )
+        } else if frame_observer_path {
             let callback = |_now,
                             _retired,
                             bus: &od_machine::MachineBus,
@@ -3098,6 +3569,35 @@ fn boot(
                         "raw": format!("0x{:016x}", entry.raw),
                     })).collect::<Vec<_>>(),
                 })),
+                "page_fault_signature_snapshots": run.page_fault_signature_snapshots.iter().map(|snapshot| json!({
+                    "vcpu": snapshot.vcpu,
+                    "rip": format!("0x{:x}", snapshot.rip),
+                    "cr2": format!("0x{:x}", snapshot.cr2),
+                    "error_code": format!("0x{:x}", snapshot.error_code),
+                    "cr3": format!("0x{:x}", snapshot.cr3),
+                    "state_cr3": snapshot.state_cr3.map(|cr3| format!("0x{cr3:x}")),
+                    "rflags": format!("0x{:x}", snapshot.rflags),
+                    "cs_selector": snapshot.cs_selector,
+                    "instruction_bytes": snapshot.instruction_bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                    "pointer_windows": snapshot.pointer_windows.iter().map(|window| json!({
+                        "address": format!("0x{:x}", window.address),
+                        "readable": window.readable,
+                        "bytes": window.bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                    })).collect::<Vec<_>>(),
+                    "gprs": (["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"].into_iter().zip(snapshot.gprs)).map(|(name, value)| json!({
+                        "name": name,
+                        "value": format!("0x{value:x}"),
+                    })).collect::<Vec<_>>(),
+                    "page_walk": snapshot.page_walk.as_ref().map(|walk| json!({
+                        "reason": format!("{:?}", walk.reason),
+                        "entries": walk.entries.iter().map(|entry| json!({
+                            "level": format!("{:?}", entry.level),
+                            "index": entry.index,
+                            "entry_gpa": format!("0x{:x}", entry.entry_address.get()),
+                            "raw": format!("0x{:016x}", entry.entry_value),
+                        })).collect::<Vec<_>>(),
+                    })),
+                })).collect::<Vec<_>>(),
                 "marker_rip": run.marker_rip.map(|rip| format!("0x{rip:x}")),
                 "checkpoints": run.checkpoints.iter().map(|record| json!({
                     "id": record.id,
@@ -3308,6 +3808,34 @@ fn boot(
     } else {
         (status, code)
     };
+    if let Some(path) = com1_lf_trace_out {
+        let trace = board.com1_lf_trace_report().ok_or_else(|| {
+            (
+                failure(
+                    "diagnostic_error",
+                    "com1_lf_trace",
+                    "trace unavailable".to_owned(),
+                ),
+                5,
+            )
+        })?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| {
+                (
+                    failure("diagnostic_error", "com1_lf_trace", error.to_string()),
+                    5,
+                )
+            })?;
+        file.write_all(trace.as_bytes()).map_err(|error| {
+            (
+                failure("diagnostic_error", "com1_lf_trace", error.to_string()),
+                5,
+            )
+        })?;
+    }
     let state = board.state();
     let mut result = json!({
         "schema_version": 1,
@@ -3594,6 +4122,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut framebuffer_max_bytes = None;
     let mut cpu_loop: Option<bool> = None;
     let mut mark_rip: Option<u64> = None;
+    let mut page_fault_signature: Option<Vec<u8>> = None;
     let mut trace_calls: Vec<od_machine::CallTraceTarget> = Vec::new();
     let mut trace_system_table: Option<u64> = None;
     let mut op_histogram_out = None;
@@ -3922,6 +4451,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     u64::from_str_radix(hex, 16)
                         .map_err(|_| format!("invalid --mark-rip '{value}'"))?,
                 );
+            }
+            "--page-fault-signature" if page_fault_signature.is_none() => {
+                page_fault_signature = Some(parse_page_fault_signature(value)?);
             }
             "--sample-rip" if sample_rips.len() < MAX_RIP_SAMPLES => {
                 let hex = value.strip_prefix("0x").unwrap_or(value);
@@ -4258,6 +4790,25 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--parallel requires --vcpus > 1 --cpu-loop unified --guest windows".to_owned(),
         );
     }
+    if page_fault_signature.is_some()
+        && (!parallel
+            || no_turbo
+            || mark_rip.is_some()
+            || !trace_calls.is_empty()
+            || trace_system_table.is_some()
+            || op_histogram_out.is_some()
+            || phase_log.is_some()
+            || framebuffer.is_some()
+            || frame_shm_fd.is_some()
+            || stop_on_sigterm
+            || stop_on_parent_exit
+            || input_fd.is_some()
+            || idle_pacing == Some(IdlePacing::Realtime)
+            || xhci
+            || !scheduled_xhci.is_empty())
+    {
+        return Err("--page-fault-signature requires parallel unified Turbo Windows and excludes host-stop, input, realtime, xHCI and other run diagnostics".to_owned());
+    }
     if parallel && turbo_order != od_machine::MemoryOrder::Tso {
         return Err("--parallel requires --turbo-order tso".to_owned());
     }
@@ -4355,6 +4906,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         framebuffer,
         unified,
         mark_rip,
+        page_fault_signature,
         trace_calls,
         trace_system_table,
         op_histogram_out,
@@ -4761,8 +5313,35 @@ fn emit(value: Value, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
+fn parse_hdr_slow_section(
+    value: Option<&std::ffi::OsStr>,
+    has_output: bool,
+    lf_trace: bool,
+) -> Result<bool, ()> {
+    match value {
+        None => Ok(false),
+        Some(value) if value == "background" && has_output => Ok(false),
+        Some(value) if value == "hdr" && has_output && !lf_trace => Ok(true),
+        Some(_) => Err(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hdr_slow_section_requires_output_and_excludes_lf_trace() {
+        use std::ffi::OsStr;
+        let parse = super::parse_hdr_slow_section;
+        assert_eq!(parse(None, false, false), Ok(false));
+        assert_eq!(parse(None, true, true), Ok(false));
+        assert_eq!(parse(Some(OsStr::new("background")), true, true), Ok(false));
+        assert_eq!(parse(Some(OsStr::new("hdr")), true, false), Ok(true));
+        assert!(parse(Some(OsStr::new("hdr")), false, false).is_err());
+        assert!(parse(Some(OsStr::new("hdr")), true, true).is_err());
+        assert!(parse(Some(OsStr::new("background")), false, false).is_err());
+        assert!(parse(Some(OsStr::new("unknown")), true, false).is_err());
+    }
+
     use super::*;
 
     /// Unique per-test directory (pid + nanoseconds) removed on drop, also
@@ -5047,6 +5626,88 @@ mod tests {
         ] {
             assert!(parse_trace_call(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn page_fault_signature_is_validated_and_requires_parallel_unified_windows() {
+        const CRASH_SITE_SIGNATURE: &str = "410fb64610a8010f85f9feffff";
+        assert_eq!(
+            parse_page_fault_signature("410fb64610").unwrap(),
+            [0x41, 0x0f, 0xb6, 0x46, 0x10]
+        );
+        assert_eq!(
+            parse_page_fault_signature(CRASH_SITE_SIGNATURE)
+                .unwrap()
+                .len(),
+            13
+        );
+        for invalid in [
+            "",
+            "41f",
+            "zz",
+            "+f",
+            "☃",
+            "€0",
+            "00000000000000000000000000000000",
+        ] {
+            assert!(parse_page_fault_signature(invalid).is_err(), "{invalid:?}");
+        }
+        let base = |extra: &[&str]| {
+            let mut values = args(&[
+                "--image",
+                "rom.bin",
+                "--com1-out",
+                "com1.txt",
+                "--budget",
+                "10",
+            ]);
+            values.extend(extra.iter().map(|value| (*value).to_owned()));
+            values
+        };
+        assert!(parse(&base(&["--page-fault-signature", "410fb64610"])).is_err());
+        assert!(
+            parse(&base(&[
+                "--cpu-loop",
+                "unified",
+                "--guest",
+                "windows",
+                "--parallel",
+                "--vcpus",
+                "2",
+                "--no-turbo",
+                "--page-fault-signature",
+                "410fb64610",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse(&base(&[
+                "--cpu-loop",
+                "unified",
+                "--guest",
+                "windows",
+                "--parallel",
+                "--vcpus",
+                "2",
+                "--stop-on-sigterm",
+                "--page-fault-signature",
+                "410fb64610",
+            ]))
+            .is_err()
+        );
+        let options = parse(&base(&[
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--parallel",
+            "--vcpus",
+            "2",
+            "--page-fault-signature",
+            CRASH_SITE_SIGNATURE,
+        ]))
+        .unwrap();
+        assert_eq!(options.page_fault_signature.unwrap().len(), 13);
     }
 
     #[test]

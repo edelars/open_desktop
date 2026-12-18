@@ -1,0 +1,33 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -12438,6 +12438,20 @@
+         if size == OperandSize::Dword {
+             self.asm.emit(a64::sbfx(true, T0, T0, 0, 32));
+         }
++        let exact = !double && matches!(src, Operand::Register(_)) && size == OperandSize::Dword;
++        let done = exact.then(|| {
++            let slow = self.asm.label();
++            let done = self.asm.label();
++            // Signed 25-bit integers are exactly representable as binary32. Neither
++            // the range check nor SCVTF changes guest flags or host FP state.
++            self.asm.emit(a64::sbfx(true, 13, T0, 0, 25));
++            self.asm.emit(a64::eor_reg(true, 13, 13, T0));
++            self.asm.cbnz_to(true, 13, slow);
++            self.asm.emit(a64::scvtf_s_x(2, T0));
++            self.asm.b_to(done);
++            self.asm.bind(slow);
++            done
++        });
+         self.asm.emit(a64::mrs_fpcr(14));
+         self.asm.emit(a64::mrs_fpsr(15));
+         self.asm.emit(a64::msr_fpsr(31));
+@@ -12448,6 +12462,9 @@
+             a64::scvtf_s_x(2, T0)
+         });
+         self.fp_finish_cvt();
++        if let Some(done) = done {
++            self.asm.bind(done);
++        }
+         // The destination was not ensured yet (the conversion above reads nothing of
+         // it): ensure it now and insert element 0 into its home.
+         self.xmm_ensure(dst);

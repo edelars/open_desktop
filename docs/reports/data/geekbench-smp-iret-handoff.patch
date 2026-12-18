@@ -1,0 +1,74 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -402,6 +402,8 @@
+     /// The thread touches no RAM: it stands on a boundary, sleeps, or waits inside its own
+     /// `split_acquire` before any effect of its instruction.
+     quiet: AtomicBool,
++    /// This vCPU is attempting the exclusive gate; it has not yet acquired it.
++    exclusive_pending: AtomicBool,
+     /// A call on an NVMe board may submit device work, or already owns an unfinished drain.
+     nvme_work: AtomicBool,
+     retired: AtomicU64,
+@@ -430,6 +432,7 @@
+             rep_restart: AtomicBool::new(vcpu.skip_first_boundary),
+             safe: AtomicBool::new(false),
+             quiet: AtomicBool::new(false),
++            exclusive_pending: AtomicBool::new(false),
+             nvme_work: AtomicBool::new(false),
+             retired: AtomicU64::new(0),
+             steps: AtomicU64::new(0),
+@@ -723,7 +726,11 @@
+ 
+     fn other_split(&self, cpu: usize) -> bool {
+         let owner = self.split_owner.load(SEQ);
+-        owner != NO_OWNER && owner != cpu
++        if owner != NO_OWNER {
++            return owner != cpu;
++        }
++        // Keep boundary peers quiet in the handoff gap while a contender retries its CAS.
++        (0..self.count).any(|other| other != cpu && self.cells[other].exclusive_pending.load(SEQ))
+     }
+ 
+     /// Poll the run's requests. For a host quantum, a kick also returns to the worker so it
+@@ -979,12 +986,19 @@
+     ) -> Result<(), String> {
+         let cell = &self.cells[cpu];
+         let deadline = Instant::now() + self.config.split_timeout;
++        cell.exclusive_pending.store(true, SEQ);
+         loop {
+             if self.finish.load(SEQ) {
++                cell.exclusive_pending.store(false, SEQ);
++                cell.quiet.store(false, SEQ);
++                self.unpark_exclusive_waiters(cpu);
+                 return Err("the run is ending".to_owned());
+             }
+             match self.split_owner.compare_exchange(NO_OWNER, cpu, SEQ, SEQ) {
+                 Ok(_) => {
++                    // Publish ownership before withdrawing the pending handoff request.
++                    cell.exclusive_pending.store(false, SEQ);
++                    cell.quiet.store(false, SEQ);
+                     // The owner asks only peers not already quiet to reach a boundary.
+                     self.kick_nonquiet_peers(cpu);
+                     if preserve_owner_kick {
+@@ -1018,16 +1032,20 @@
+                     self.kicks.unpark(owner);
+                     while self.split_owner.load(SEQ) != NO_OWNER {
+                         if self.finish.load(SEQ) {
++                            cell.exclusive_pending.store(false, SEQ);
+                             cell.quiet.store(false, SEQ);
++                            self.unpark_exclusive_waiters(cpu);
+                             return Err("the run is ending".to_owned());
+                         }
+                         if Instant::now() >= deadline {
++                            cell.exclusive_pending.store(false, SEQ);
+                             cell.quiet.store(false, SEQ);
++                            self.unpark_exclusive_waiters(cpu);
+                             return Err("the exclusive vCPU did not release in time".to_owned());
+                         }
+                         thread::park_timeout(Duration::from_micros(200));
+                     }
+-                    cell.quiet.store(false, SEQ);
++                    // Remain quiet while retrying: only the successful owner becomes active.
+                 }
+             }
+         }

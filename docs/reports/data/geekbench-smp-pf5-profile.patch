@@ -1,0 +1,222 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -412,6 +412,10 @@
+     /// The thread touches no RAM: it stands on a boundary, sleeps, or waits inside its own
+     /// `split_acquire` before any effect of its instruction.
+     quiet: AtomicBool,
++    // Q5-only observation, not part of the gate protocol.
++    q5_wait: AtomicBool,
++    q5_last_calls: AtomicU64,
++    q5_last_retired: AtomicU64,
+     /// A call on an NVMe board may submit device work, or already owns an unfinished drain.
+     nvme_work: AtomicBool,
+     retired: AtomicU64,
+@@ -440,6 +444,9 @@
+             rep_restart: AtomicBool::new(vcpu.skip_first_boundary),
+             safe: AtomicBool::new(false),
+             quiet: AtomicBool::new(false),
++            q5_wait: AtomicBool::new(false),
++            q5_last_calls: AtomicU64::new(0),
++            q5_last_retired: AtomicU64::new(0),
+             nvme_work: AtomicBool::new(false),
+             retired: AtomicU64::new(0),
+             steps: AtomicU64::new(0),
+@@ -676,6 +683,18 @@
+     // #PF gather exits: owner, all quiet, STOP, finish, 20us, gate deadline.
+     gather: PfRow,
+     gather_exit: [u64; 6],
++    // PF request, owner wait, loser wait, hold; bins <1,5,20,100,500,2000us, >=2000us.
++    q5_hist: [[u64; 7]; 4],
++    q5_reentry: [u64; 7],
++    q5_last_release: Option<Instant>,
++    q5_descriptor: bool,
++    // Descriptor CAS adjacency; samples and repeated kick classifications are per owner thread.
++    q5_samples: u64,
++    q5_repeated: u64,
++    q5_repeated_waiting: u64,
++    q5_repeated_retired: u64,
++    q5_repeated_calls_only: u64,
++    q5_repeated_no_progress: u64,
+     barrier: PfRow,
+     sleep: PfRow,
+     sleep_starts: u64,
+@@ -725,7 +744,39 @@
+                 (Some(_), false) | (None, true) => row.edge += 1,
+                 (None, false) => {}
+             }
++            if self.category == 1
++                && active
++                && let (Some(start), PfKind::Gate(kind)) = (self.start, self.kind)
++                && kind < 4
++            {
++                stats.q5_hist[kind][q5_bucket(end.duration_since(start).as_nanos())] += 1;
++            }
+         });
++    }
++}
++fn q5_bucket(ns: u128) -> usize {
++    [1_000, 5_000, 20_000, 100_000, 500_000, 2_000_000]
++        .iter()
++        .position(|&limit| ns < limit)
++        .unwrap_or(6)
++}
++struct Q5Wait<'a> {
++    flag: &'a AtomicBool,
++    set: bool,
++}
++impl<'a> Q5Wait<'a> {
++    fn new(flag: &'a AtomicBool, set: bool) -> Self {
++        if set {
++            flag.store(true, Ordering::Relaxed);
++        }
++        Self { flag, set }
++    }
++}
++impl Drop for Q5Wait<'_> {
++    fn drop(&mut self) {
++        if self.set {
++            self.flag.store(false, Ordering::Relaxed);
++        }
+     }
+ }
+ struct PfGuard(Option<PfSpan>);
+@@ -749,6 +800,7 @@
+             s.sleep.count, s.sleep.ns, s.sleep.max_ns, s.sleep.edge,
+             s.sleep_starts, s.calls, s.retired, s.call_edges);
+         eprintln!("OD-PF-GATHER cpu={cpu} row=count,ns,max_ns,edge gather=({},{},{},{}) exit_order=owner,quiet,stop,finish,limit,deadline exits={:?}", s.gather.count, s.gather.ns, s.gather.max_ns, s.gather.edge, s.gather_exit);
++        eprintln!("OD-PF-Q5 cpu={cpu} hist_request={:?} hist_owner={:?} hist_loser={:?} hist_hold={:?} hist_reentry={:?} samples={} repeated={} waiting={} retired={} calls_only={} no_progress={}", s.q5_hist[0], s.q5_hist[1], s.q5_hist[2], s.q5_hist[3], s.q5_reentry, s.q5_samples, s.q5_repeated, s.q5_repeated_waiting, s.q5_repeated_retired, s.q5_repeated_calls_only, s.q5_repeated_no_progress);
+     });
+ }
+ 
+@@ -776,6 +828,8 @@
+     reason: Mutex<Option<ParallelFinish>>,
+     /// The vCPU that holds the split-lock gate, or [`NO_OWNER`].
+     split_owner: AtomicUsize,
++    // Q5: last descriptor-owner kick mask; bit 63 marks a valid observation.
++    q5_previous_kicks: AtomicU64,
+     /// Scheduling hint only: the last eligible descriptor requester.
+     last_descriptor_request: AtomicUsize,
+     controller: OnceLock<Thread>,
+@@ -1051,12 +1105,62 @@
+     /// Request an instruction boundary only from peers that have not published quiet.
+     /// The owner CAS precedes these SeqCst reads. A peer leaving quiet clears it before
+     /// reading the owner, so a peer omitted here must observe the owner before running.
+-    fn kick_nonquiet_peers(&self, owner: usize) {
++    fn kick_nonquiet_peers(&self, owner: usize) -> (u64, u64) {
++        let mut kicks = 0u64;
++        let mut waiting = 0u64;
+         for cpu in 0..self.count {
+             if cpu != owner && !self.cells[cpu].quiet.load(SEQ) {
++                if cpu < 63 {
++                    kicks |= 1u64 << cpu;
++                    if self.cells[cpu].q5_wait.load(Ordering::Relaxed) {
++                        waiting |= 1u64 << cpu;
++                    }
++                }
+                 self.kicks.kick(cpu);
+             }
+         }
++        (kicks, waiting)
++    }
++
++    // Called only by a descriptor owner before release: CAS ownership serializes updates.
++    fn q5_record_kicks(&self, mask: u64, waiting: u64) {
++        if self.count > 63 || !od_isa::pf_probe::active() {
++            return;
++        }
++        const VALID: u64 = 1 << 63;
++        let previous = self.q5_previous_kicks.swap(mask | VALID, Ordering::Relaxed);
++        let mut retired = 0u64;
++        let mut calls_only = 0u64;
++        let mut no_progress = 0u64;
++        let repeat = if previous & VALID != 0 {
++            previous & mask & !VALID
++        } else {
++            0
++        };
++        for (cpu, cell) in self.cells.iter().enumerate() {
++            let calls = cell.calls.load(Ordering::Relaxed);
++            let retired_now = cell.retired.load(Ordering::Relaxed);
++            let old_calls = cell.q5_last_calls.swap(calls, Ordering::Relaxed);
++            let old_retired = cell.q5_last_retired.swap(retired_now, Ordering::Relaxed);
++            if repeat & (1u64 << cpu) != 0 {
++                if retired_now > old_retired {
++                    retired += 1;
++                } else if calls > old_calls {
++                    calls_only += 1;
++                } else {
++                    no_progress += 1;
++                }
++            }
++        }
++        PF_STATS.with(|s| {
++            let mut s = s.borrow_mut();
++            s.q5_samples += u64::from(previous & VALID != 0);
++            s.q5_repeated += u64::from(repeat.count_ones());
++            s.q5_repeated_waiting += u64::from((repeat & waiting).count_ones());
++            s.q5_repeated_retired += retired;
++            s.q5_repeated_calls_only += calls_only;
++            s.q5_repeated_no_progress += no_progress;
++        });
+     }
+ 
+     /// Wake only busy boundary/gate waiters. Sleeping vCPUs need a real event instead.
+@@ -1094,7 +1198,22 @@
+         let cell = &self.cells[cpu];
+         let category = od_isa::pf_probe::category();
+         assert!(category < 3, "unexpected pf_probe category");
+-        PF_STATS.with(|s| s.borrow_mut().category = category);
++        let q5_active = od_isa::pf_probe::active();
++        let _q5_wait = Q5Wait::new(&cell.q5_wait, !count_split_lock && q5_active);
++        PF_STATS.with(|s| {
++            let mut s = s.borrow_mut();
++            s.category = category;
++            s.q5_descriptor = !count_split_lock;
++            if !count_split_lock
++                && category == 1
++                && q5_active
++                && let Some(previous) = s.q5_last_release.take()
++            {
++                s.q5_reentry[q5_bucket(previous.elapsed().as_nanos())] += 1;
++            } else if !q5_active {
++                s.q5_last_release = None;
++            }
++        });
+         let _pf_request = PfGuard(Some(PfSpan::new(PfKind::Gate(0), category)));
+         let deadline = Instant::now() + self.config.split_timeout;
+         let eligible = !count_split_lock && !preserve_owner_kick && self.source_free;
+@@ -1188,7 +1307,10 @@
+                         cell.quiet.store(false, SEQ);
+                     }
+                     // The owner asks only peers not already quiet to reach a boundary.
+-                    self.kick_nonquiet_peers(cpu);
++                    let (q5_kicks, q5_waiting) = self.kick_nonquiet_peers(cpu);
++                    if !count_split_lock {
++                        self.q5_record_kicks(q5_kicks, q5_waiting);
++                    }
+                     if preserve_owner_kick {
+                         self.kicks.kick(cpu);
+                     }
+@@ -1284,6 +1406,14 @@
+         debug_assert_eq!(self.split_owner.load(SEQ), cpu);
+         let released_at = Instant::now();
+         let active_at_release = od_isa::pf_probe::active();
++        PF_STATS.with(|s| {
++            let mut s = s.borrow_mut();
++            if s.q5_descriptor && active_at_release {
++                s.q5_last_release = Some(released_at);
++            } else if !active_at_release {
++                s.q5_last_release = None;
++            }
++        });
+         self.split_owner.store(NO_OWNER, SEQ);
+         if preserve_owner_kick {
+             self.kicks.kick(cpu);
+@@ -2658,6 +2788,7 @@
+         finish: AtomicBool::new(false),
+         reason: Mutex::new(None),
+         split_owner: AtomicUsize::new(NO_OWNER),
++        q5_previous_kicks: AtomicU64::new(0),
+         last_descriptor_request: AtomicUsize::new(NO_OWNER),
+         controller: OnceLock::new(),
+         owner: Mutex::new(owner),

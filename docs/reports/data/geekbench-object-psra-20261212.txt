@@ -1,0 +1,21 @@
+Object PSRA instrumented runs, 2026-12-12 UTC
+Host Apple M3 Max; macOS 26.7.1 arm64; Debian; 1 vCPU; RAM 4096 MiB; NVMe write cache; release; senya; nice -5; no sample/profile/PC map.
+Budget 900000000000; final retired 899999998944; exit 5 (budget), completed false. Monitor caps 180s after Object or terminates at Background Blur; neither occurred.
+All marker LF offsets 31362; marker retired 793080327185; section retired 106919671759; transcript 31363 bytes; SHA256 fec235c55b368910f08b3e646b1ff1951f959b82ddb8ce40a7bbcf6124919902.
+All 464 LF offset/retired pairs and path-normalized final stdout JSON match. Final JSON is not a complete CPU/RAM hash.
+
+run                              variant  LF-to-budget-s  prefix-s   trace-sha256
+20261212-004708-firmware-geekbench-1vcpu baseline  104.077530750 1142.005 c474bc9f7d7e1e105503d704185108a230e5d9a775f30761a1fa302cbc8ddac3
+20261212-010652-firmware-geekbench-1vcpu candidate  60.408233542 1021.480 23f7ef178ca57c5abbd0b09425c9a6f95c44a1302256a1f2f0c49487f3536d6f
+20261212-012420-firmware-geekbench-1vcpu baseline  102.869433541 1092.551 d3f767e56c506e575fe498619d8b1fb191676f2611ffafbeb06d8e3f92397e12
+20261212-014321-firmware-geekbench-1vcpu candidate  59.789055875 984.336 30948f16ac0c4afaaf22247a56763a222faa12ca361ba6856b7b42685e632006
+
+Runner SHA256 baseline 535be92b517cb56fdb024cee70e16857fd46af499b5b9890057d356436666190; candidate 6a57f7ff4bc7944d70fc7e835700cd620a16fb99246ca20cbc228886fadd6ad8. Each runner-proof.json verifies SHA before and after, trace/transcript/stdout hashes and actual nice; summary.runner is the wrapper, not the measured binary, and its debug profile is a path heuristic.
+Build-time Rust/Cargo manifests, 942 entries each: geekbench-object-psra-baseline-sources.sha256 SHA256 ff03ba7e411234db06710cc907befefd914fb9362cb9b7c00683bb80ac955a4a; geekbench-object-psra-candidate-sources.sha256 SHA256 9e8089118e3242d56e712fbda2ca03ca8edbfce30accd54472d5320faacd0a8f. Only jit.rs differs: baseline 6d014595772f56b08f5e416052f35ab7db6e3e1cb096a223efca2482297161d1; candidate 560be2bf97e0964a71d37cc5d4087ff027d0e49d45141a32452b047a5244cbb1. To reconstruct baseline source from candidate jit.rs remove the ShiftImm Arith 16/32 alternative from sse_form_homed and the dedicated ShiftImm Arith 16/32 emission arm; leave the generic ShiftImm fallback unchanged. Verify the resulting SHA against the baseline manifest. These manifests document build inputs but do not cryptographically prove the build process.
+Run 1 graphify PID 18413 ~99-100% CPU; run 2 graphify ~100% at start, exited before Object; runs 3 and 4 graphify absent. fseventsd PID 325 roughly 84-90% throughout sampled checks. Thermal state not controlled.
+Artifacts: work/debian-bench/runs/<run>/com1-lf-manifest.json, com1-lf-trace.txt, com1-live.txt, com1.bin, runner-proof.json, stdout.txt, summary.json, section-observation.txt. Artifacts are local, not committed.
+
+Reproduce with the corresponding absolute path to an instrumented release runner in OD_SECTION_RUNNER, as an ordinary user with inherited nice -5:
+python3 tools/bench/debian_bench.py --runner tools/bench/object_lf_runner.py --vcpus 1 --mode geekbench --budget 900000000000 --com1-live
+Validate/seal once, then read without --seal:
+python3 tools/bench/com1_lf_interval.py <run-dir> --runner-sha256 <actual-runner-sha256> --budget 900000000000 --final-retired 899999998944 --seal

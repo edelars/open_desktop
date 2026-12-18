@@ -1,0 +1,8 @@
+pid=71776 uid=501 nice=-5 binary=/private/tmp/od_remover_fpsr_B sha256=8edc0ac402da0c9146a5cbc1a1f06a934e55681426e73424dff4715604264841 iterations=100000 test=object_remover_sse_fpsr_microbench
+
+running 1 test
+test turbo::tests::object_remover_sse_fpsr_microbench ... cold_ns=101847042 warm_ns=75638334 iterations=100000 instructions=9900003 retired=9900002 general_cold=1 general_warm=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3629 filtered out; finished in 0.18s
+

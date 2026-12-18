@@ -1,0 +1,617 @@
+[
+  {
+    "stage": "horizon",
+    "offset_s": 250,
+    "main_total": 3046,
+    "anonymous_direct": 3046,
+    "direct_64k": 3041,
+    "direct_64k_range": [
+      "0x10ae10968",
+      "0x10ae14b64"
+    ],
+    "anonymous_exclusive": 3044,
+    "named_exclusive": 2,
+    "top_named": [
+      {
+        "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine9page_walk34access_long64_4k_internal_windowed  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 1
+      },
+      {
+        "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine14stabilize_walk  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 1
+      }
+    ],
+    "sample_sha256": "ca8528d15ebfec766212ae12e3607aa7d8642db7a7e747fee2aaf330f59b27e2"
+  },
+  {
+    "stage": "remover",
+    "offset_s": 300,
+    "main_total": 3072,
+    "anonymous_direct": 986,
+    "direct_64k": 625,
+    "direct_64k_range": [
+      "0x10b323698",
+      "0x10b332908"
+    ],
+    "anonymous_exclusive": 981,
+    "named_exclusive": 2091,
+    "top_named": [
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60) + 8192,2832,...  [0x103511a40,0x103510550,...]",
+        "exclusive": 662,
+        "inclusive_nonadditive": 662
+      },
+      {
+        "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNCNvMs9_NtB4_14firmware_boardNtB1C_19LoadedFirmwareBoard44run_linux_boot_cpl0_set_with_post_iret_indexsa_0s4_0NCB1u_s7_0EB4_  (in od_runner_object_remover_pc60) + 5368,3860,...  [0x10374ca38,0x10374c454,...]",
+        "exclusive": 382,
+        "inclusive_nonadditive": 382
+      },
+      {
+        "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner_object_remover_pc60) + 1452,1708,...  [0x103662a2c,0x103662b2c,...]",
+        "exclusive": 103,
+        "inclusive_nonadditive": 103
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute32run_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1d_  (in od_runner_object_remover_pc60) + 1868,48,...  [0x103486f0c,0x1034867f0,...]",
+        "exclusive": 63,
+        "inclusive_nonadditive": 63
+      },
+      {
+        "symbol": "_RNvNtCs1WOBxRXFfi4_6od_isa6sse_fp12arith_lane32  (in od_runner_object_remover_pc60) + 20,140,...  [0x103330a54,0x103330acc,...]",
+        "exclusive": 53,
+        "inclusive_nonadditive": 53
+      },
+      {
+        "symbol": "_RNvNtCs1WOBxRXFfi4_6od_isa6sse_fp5arith  (in od_runner_object_remover_pc60) + 580,620,...  [0x1033357d0,0x1033357f8,...]",
+        "exclusive": 36,
+        "inclusive_nonadditive": 36
+      },
+      {
+        "symbol": "_platform_memmove  (in libsystem_platform.dylib) + 180,196,...  [0x18a471414,0x18a471424,...]",
+        "exclusive": 29,
+        "inclusive_nonadditive": 29
+      },
+      {
+        "symbol": "_RNvNtCs1WOBxRXFfi4_6od_isa6sse_fp6commit  (in od_runner_object_remover_pc60) + 184,2108,...  [0x103331b78,0x1033322fc,...]",
+        "exclusive": 28,
+        "inclusive_nonadditive": 28
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60)",
+        "exclusive": 2,
+        "inclusive_nonadditive": 360
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute17step_sse_fp_arithNtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEBU_  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 281
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute17step_sse_fp_arithNtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEBU_  (in od_runner_object_remover_pc60) + 280,76,...  [0x103548a1c,0x103548950,...]",
+        "exclusive": 14,
+        "inclusive_nonadditive": 14
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute17step_sse_fp_arithNtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEBU_  (in od_runner_object_remover_pc60) + 220,224  [0x1035489e0,0x1035489e4]",
+        "exclusive": 3,
+        "inclusive_nonadditive": 3
+      }
+    ],
+    "sample_sha256": "f55a1e45d13b2575220e2a859a602c0bcd4c457e789679d05a7b4be3e54b680d"
+  },
+  {
+    "stage": "hdr",
+    "offset_s": 1,
+    "main_total": 3043,
+    "anonymous_direct": 1585,
+    "direct_64k": 740,
+    "direct_64k_range": [
+      "0x10ba755c8",
+      "0x10ba76c68"
+    ],
+    "anonymous_exclusive": 1170,
+    "named_exclusive": 1873,
+    "top_named": [
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60) + 8192,3120,...  [0x103511a40,0x103510670,...]",
+        "exclusive": 455,
+        "inclusive_nonadditive": 455
+      },
+      {
+        "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNCNvMs9_NtB4_14firmware_boardNtB1C_19LoadedFirmwareBoard44run_linux_boot_cpl0_set_with_post_iret_indexsa_0s4_0NCB1u_s7_0EB4_  (in od_runner_object_remover_pc60) + 19848,5368,...  [0x1037502c8,0x10374ca38,...]",
+        "exclusive": 221,
+        "inclusive_nonadditive": 221
+      },
+      {
+        "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner_object_remover_pc60) + 2744,80,...  [0x103662f38,0x1036624d0,...]",
+        "exclusive": 69,
+        "inclusive_nonadditive": 69
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute32run_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1d_  (in od_runner_object_remover_pc60) + 1976,348,...  [0x103486f78,0x10348691c,...]",
+        "exclusive": 52,
+        "inclusive_nonadditive": 52
+      },
+      {
+        "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner_object_remover_pc60) + 516,48,...  [0x103696ff4,0x103696e20,...]",
+        "exclusive": 33,
+        "inclusive_nonadditive": 33
+      },
+      {
+        "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner_object_remover_pc60) + 492,1968,...  [0x103696fdc,0x1036975a0,...]",
+        "exclusive": 29,
+        "inclusive_nonadditive": 29
+      },
+      {
+        "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo10mem_helper  (in od_runner_object_remover_pc60) + 1108,104,...  [0x1037945bc,0x1037941d0,...]",
+        "exclusive": 24,
+        "inclusive_nonadditive": 24
+      },
+      {
+        "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine9page_walk26walk_long64_4k_with_writer  (in od_runner_object_remover_pc60) + 1044,1068,...  [0x10342d294,0x10342d2ac,...]",
+        "exclusive": 22,
+        "inclusive_nonadditive": 22
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 254
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute17step_sse_fp_arithNtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEBU_  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 174
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute17step_sse_fp_arithNtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEBU_  (in od_runner_object_remover_pc60) + 372,152,...  [0x103548a78,0x10354899c,...]",
+        "exclusive": 17,
+        "inclusive_nonadditive": 17
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60) + 2796,3300,...  [0x10351052c,0x103510724,...]",
+        "exclusive": 12,
+        "inclusive_nonadditive": 12
+      }
+    ],
+    "sample_sha256": "16003149c95bf8e2147cb095e0b5f36e1e1bd04f5d8a2739273b7cdc77227306"
+  },
+  {
+    "stage": "hdr",
+    "offset_s": 60,
+    "main_total": 3019,
+    "anonymous_direct": 67,
+    "direct_64k": 25,
+    "direct_64k_range": [
+      "0x10ba96f50",
+      "0x10ba9fddc"
+    ],
+    "anonymous_exclusive": 73,
+    "named_exclusive": 2946,
+    "top_named": [
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60) + 8192,1248,...  [0x103511a40,0x10350ff20,...]",
+        "exclusive": 886,
+        "inclusive_nonadditive": 886
+      },
+      {
+        "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNCNvMs9_NtB4_14firmware_boardNtB1C_19LoadedFirmwareBoard44run_linux_boot_cpl0_set_with_post_iret_indexsa_0s4_0NCB1u_s7_0EB4_  (in od_runner_object_remover_pc60) + 5368,3868,...  [0x10374ca38,0x10374c45c,...]",
+        "exclusive": 498,
+        "inclusive_nonadditive": 498
+      },
+      {
+        "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner_object_remover_pc60) + 2744,1452,...  [0x103662f38,0x103662a2c,...]",
+        "exclusive": 149,
+        "inclusive_nonadditive": 149
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute32run_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1d_  (in od_runner_object_remover_pc60) + 1820,1868,...  [0x103486edc,0x103486f0c,...]",
+        "exclusive": 104,
+        "inclusive_nonadditive": 104
+      },
+      {
+        "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine9page_walk26walk_long64_4k_with_writer  (in od_runner_object_remover_pc60) + 1068,1044,...  [0x10342d2ac,0x10342d294,...]",
+        "exclusive": 62,
+        "inclusive_nonadditive": 62
+      },
+      {
+        "symbol": "_RNvXs4k_NtCs1WOBxRXFfi4_6od_isa11long_decodeNtB6_9OperationNtNtCsjIpoRzUjyHQ_4core3cmp9PartialEq2eq  (in od_runner_object_remover_pc60)",
+        "exclusive": 40,
+        "inclusive_nonadditive": 40
+      },
+      {
+        "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine9page_walk34access_long64_4k_internal_windowed  (in od_runner_object_remover_pc60) + 2880,1656,...  [0x103430c30,0x103430768,...]",
+        "exclusive": 39,
+        "inclusive_nonadditive": 39
+      },
+      {
+        "symbol": "_RNvMsb_NtCs1WOBxRXFfi4_6od_isa7executeNtB5_14Cpl0ProfileSet21windows_msr_admission  (in od_runner_object_remover_pc60) + 32,196,...  [0x1033aad04,0x1033aada8,...]",
+        "exclusive": 39,
+        "inclusive_nonadditive": 39
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 534
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute17step_sse_fp_arithNtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEBU_  (in od_runner_object_remover_pc60)",
+        "exclusive": 4,
+        "inclusive_nonadditive": 381
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute17step_sse_fp_arithNtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEBU_  (in od_runner_object_remover_pc60) + 60,372,...  [0x103548940,0x103548a78,...]",
+        "exclusive": 29,
+        "inclusive_nonadditive": 29
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute17step_sse_fp_arithNtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEBU_  (in od_runner_object_remover_pc60) + 60,292  [0x103548940,0x103548a28]",
+        "exclusive": 3,
+        "inclusive_nonadditive": 3
+      }
+    ],
+    "sample_sha256": "a072d7bdd157b28c8bf0bfc360bc766b9f3d67018ee540efb66d22a3f550d485"
+  },
+  {
+    "stage": "photo_filter",
+    "offset_s": 1,
+    "main_total": 3073,
+    "anonymous_direct": 3018,
+    "direct_64k": 1792,
+    "direct_64k_range": [
+      "0x10bdfaef8",
+      "0x10be07498"
+    ],
+    "anonymous_exclusive": 2965,
+    "named_exclusive": 108,
+    "top_named": [
+      {
+        "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo7rep_run  (in od_runner_object_remover_pc60) + 6020,1252,...  [0x1037c5044,0x1037c3da4,...]",
+        "exclusive": 15,
+        "inclusive_nonadditive": 15
+      },
+      {
+        "symbol": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr  (in od_runner_object_remover_pc60)",
+        "exclusive": 9,
+        "inclusive_nonadditive": 9
+      },
+      {
+        "symbol": "__fcntl  (in libsystem_kernel.dylib)",
+        "exclusive": 6,
+        "inclusive_nonadditive": 6
+      },
+      {
+        "symbol": "_xzm_free  (in libsystem_malloc.dylib)",
+        "exclusive": 5,
+        "inclusive_nonadditive": 7
+      },
+      {
+        "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine9page_walk34access_long64_4k_internal_windowed  (in od_runner_object_remover_pc60)",
+        "exclusive": 4,
+        "inclusive_nonadditive": 13
+      },
+      {
+        "symbol": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory6locate  (in od_runner_object_remover_pc60)",
+        "exclusive": 4,
+        "inclusive_nonadditive": 4
+      },
+      {
+        "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNCNvMs9_NtB4_14firmware_boardNtB1C_19LoadedFirmwareBoard44run_linux_boot_cpl0_set_with_post_iret_indexsa_0s4_0NCB1u_s7_0EB4_  (in od_runner_object_remover_pc60) + 2148,2680,...  [0x10374bda4,0x10374bfb8,...]",
+        "exclusive": 4,
+        "inclusive_nonadditive": 4
+      },
+      {
+        "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo14fast_translate  (in od_runner_object_remover_pc60)",
+        "exclusive": 3,
+        "inclusive_nonadditive": 13
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60)",
+        "exclusive": 0,
+        "inclusive_nonadditive": 16
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60) + 28884,61332  [0x103516b14,0x10351e9d4]",
+        "exclusive": 2,
+        "inclusive_nonadditive": 2
+      }
+    ],
+    "sample_sha256": "06120450939703caa7d6b6ee207169060d4f791bf100e00abe1bacb73186e63e"
+  },
+  {
+    "stage": "photo_filter",
+    "offset_s": 60,
+    "main_total": 3084,
+    "anonymous_direct": 3082,
+    "direct_64k": 2118,
+    "direct_64k_range": [
+      "0x10c1cba64",
+      "0x10c1d3688"
+    ],
+    "anonymous_exclusive": 3077,
+    "named_exclusive": 7,
+    "top_named": [
+      {
+        "symbol": "_RNvMs5_NtCs6zY7rJBZy9D_5alloc7raw_vecNtB5_11RawVecInner11finish_growCs9ROs9QW5bsZ_10od_machine  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 1
+      },
+      {
+        "symbol": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory16note_turbo_write  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 1
+      },
+      {
+        "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo14fast_translate  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 2
+      },
+      {
+        "symbol": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 1
+      },
+      {
+        "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo8apply_ad  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 1
+      },
+      {
+        "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter23deliver_guest_exception  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 1
+      },
+      {
+        "symbol": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory6locate  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 1
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60)",
+        "exclusive": 0,
+        "inclusive_nonadditive": 1
+      }
+    ],
+    "sample_sha256": "94b36b2685d31676d83b064cd07115a367d300545c9dae8193971fe9ae234945"
+  },
+  {
+    "stage": "ray_tracer",
+    "offset_s": 1,
+    "main_total": 3075,
+    "anonymous_direct": 2872,
+    "direct_64k": 1595,
+    "direct_64k_range": [
+      "0x10c8cd97c",
+      "0x10c8d51f4"
+    ],
+    "anonymous_exclusive": 1911,
+    "named_exclusive": 1164,
+    "top_named": [
+      {
+        "symbol": "_RNvNtCs1WOBxRXFfi4_6od_isa7execute11pcmp_string  (in od_runner_object_remover_pc60) + 1296,1344,...  [0x10332ecd0,0x10332ed00,...]",
+        "exclusive": 543,
+        "inclusive_nonadditive": 543
+      },
+      {
+        "symbol": "_RNvNtCs1WOBxRXFfi4_6od_isa7execute11pcmp_string  (in od_runner_object_remover_pc60) + 1296,1308,...  [0x10332ecd0,0x10332ecdc,...]",
+        "exclusive": 128,
+        "inclusive_nonadditive": 128
+      },
+      {
+        "symbol": "_RNCNvNtCs1WOBxRXFfi4_6od_isa7execute11pcmp_strings1_0B5_  (in od_runner_object_remover_pc60) + 16,180,...  [0x10332fa18,0x10332fabc,...]",
+        "exclusive": 52,
+        "inclusive_nonadditive": 52
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60) + 1428,104,...  [0x10350ffd4,0x10350faa8,...]",
+        "exclusive": 33,
+        "inclusive_nonadditive": 33
+      },
+      {
+        "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNCNvMs9_NtB4_14firmware_boardNtB1C_19LoadedFirmwareBoard44run_linux_boot_cpl0_set_with_post_iret_indexsa_0s4_0NCB1u_s7_0EB4_  (in od_runner_object_remover_pc60) + 3292,3860,...  [0x10374c21c,0x10374c454,...]",
+        "exclusive": 27,
+        "inclusive_nonadditive": 27
+      },
+      {
+        "symbol": "_RNvNtCs1WOBxRXFfi4_6od_isa7execute11pcmp_string  (in od_runner_object_remover_pc60) + 2084,84,...  [0x10332efe4,0x10332e814,...]",
+        "exclusive": 23,
+        "inclusive_nonadditive": 23
+      },
+      {
+        "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner_object_remover_pc60) + 1980,1968,...  [0x1036975ac,0x1036975a0,...]",
+        "exclusive": 17,
+        "inclusive_nonadditive": 17
+      },
+      {
+        "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine14stabilize_walk  (in od_runner_object_remover_pc60) + 60,552,...  [0x103696adc,0x103696cc8,...]",
+        "exclusive": 14,
+        "inclusive_nonadditive": 14
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60)",
+        "exclusive": 0,
+        "inclusive_nonadditive": 26
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60) + 7052,16344,...  [0x1035115cc,0x103513a18,...]",
+        "exclusive": 8,
+        "inclusive_nonadditive": 8
+      }
+    ],
+    "sample_sha256": "c8ada6af86ed431bb5f7f4d9d4ae6c6c3307f4baaff57527ec9a697f98847459"
+  },
+  {
+    "stage": "ray_tracer",
+    "offset_s": 60,
+    "main_total": 3069,
+    "anonymous_direct": 88,
+    "direct_64k": 20,
+    "direct_64k_range": [
+      "0x10d536ca0",
+      "0x10d546c40"
+    ],
+    "anonymous_exclusive": 91,
+    "named_exclusive": 2978,
+    "top_named": [
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60) + 8192,7268,...  [0x103511a40,0x1035116a4,...]",
+        "exclusive": 909,
+        "inclusive_nonadditive": 909
+      },
+      {
+        "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNCNvMs9_NtB4_14firmware_boardNtB1C_19LoadedFirmwareBoard44run_linux_boot_cpl0_set_with_post_iret_indexsa_0s4_0NCB1u_s7_0EB4_  (in od_runner_object_remover_pc60) + 3868,3860,...  [0x10374c45c,0x10374c454,...]",
+        "exclusive": 461,
+        "inclusive_nonadditive": 461
+      },
+      {
+        "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner_object_remover_pc60) + 1992,1452,...  [0x103662c48,0x103662a2c,...]",
+        "exclusive": 117,
+        "inclusive_nonadditive": 117
+      },
+      {
+        "symbol": "_RNvNtCs1WOBxRXFfi4_6od_isa6sse_fp12arith_lane32  (in od_runner_object_remover_pc60) + 312,20,...  [0x103330b78,0x103330a54,...]",
+        "exclusive": 104,
+        "inclusive_nonadditive": 104
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute32run_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1d_  (in od_runner_object_remover_pc60) + 88,1740,...  [0x103486818,0x103486e8c,...]",
+        "exclusive": 92,
+        "inclusive_nonadditive": 92
+      },
+      {
+        "symbol": "_RNvNtCs1WOBxRXFfi4_6od_isa7execute24sse_fp_arith_from_narrow  (in od_runner_object_remover_pc60) + 476,1244,...  [0x10330e844,0x10330eb44,...]",
+        "exclusive": 51,
+        "inclusive_nonadditive": 51
+      },
+      {
+        "symbol": "_RNvMsb_NtCs1WOBxRXFfi4_6od_isa7executeNtB5_14Cpl0ProfileSet21windows_msr_admission  (in od_runner_object_remover_pc60) + 552,276,...  [0x1033aaf0c,0x1033aadf8,...]",
+        "exclusive": 39,
+        "inclusive_nonadditive": 39
+      },
+      {
+        "symbol": "_RNvNtCs1WOBxRXFfi4_6od_isa6sse_fp5arith  (in od_runner_object_remover_pc60) + 576,204,...  [0x1033357cc,0x103335658,...]",
+        "exclusive": 38,
+        "inclusive_nonadditive": 38
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60)",
+        "exclusive": 4,
+        "inclusive_nonadditive": 636
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute17step_sse_fp_arithNtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEBU_  (in od_runner_object_remover_pc60)",
+        "exclusive": 7,
+        "inclusive_nonadditive": 484
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute17step_sse_fp_arithNtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEBU_  (in od_runner_object_remover_pc60) + 164,780,...  [0x1035489a8,0x103548c10,...]",
+        "exclusive": 23,
+        "inclusive_nonadditive": 23
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute17step_sse_fp_arithNtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEBU_  (in od_runner_object_remover_pc60) + 60,176,...  [0x103548940,0x1035489b4,...]",
+        "exclusive": 4,
+        "inclusive_nonadditive": 4
+      }
+    ],
+    "sample_sha256": "c31b746936292acb0dd6d065a5464a7db969894ad03413f3c76eed69fd6e532d"
+  },
+  {
+    "stage": "structure_from_motion",
+    "offset_s": 1,
+    "main_total": 3100,
+    "anonymous_direct": 3072,
+    "direct_64k": 2649,
+    "direct_64k_range": [
+      "0x10a4e0cb0",
+      "0x10a4e4898"
+    ],
+    "anonymous_exclusive": 3066,
+    "named_exclusive": 34,
+    "top_named": [
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60) + 2652,29868,...  [0x10351049c,0x103516eec,...]",
+        "exclusive": 4,
+        "inclusive_nonadditive": 4
+      },
+      {
+        "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNCNvMs9_NtB4_14firmware_boardNtB1C_19LoadedFirmwareBoard44run_linux_boot_cpl0_set_with_post_iret_indexsa_0s4_0NCB1u_s7_0EB4_  (in od_runner_object_remover_pc60) + 5996,19512,...  [0x10374ccac,0x103750178,...]",
+        "exclusive": 4,
+        "inclusive_nonadditive": 4
+      },
+      {
+        "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine14stabilize_walk  (in od_runner_object_remover_pc60)",
+        "exclusive": 3,
+        "inclusive_nonadditive": 5
+      },
+      {
+        "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine9page_walk26walk_long64_4k_with_writer  (in od_runner_object_remover_pc60)",
+        "exclusive": 2,
+        "inclusive_nonadditive": 3
+      },
+      {
+        "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner_object_remover_pc60) + 4364,4936  [0x10366358c,0x1036637c8]",
+        "exclusive": 2,
+        "inclusive_nonadditive": 2
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute32run_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1d_  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 9
+      },
+      {
+        "symbol": "_RNvXsc_NtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapterNtB5_21PagedMovMemoryAdapterNtNtCs1WOBxRXFfi4_6od_isa6memory11GuestMemory4read  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 1
+      },
+      {
+        "symbol": "_RNvMsb_NtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapterNtB5_21PagedMovMemoryAdapter11access_with  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 5
+      },
+      {
+        "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_object_remover_pc60)",
+        "exclusive": 0,
+        "inclusive_nonadditive": 4
+      }
+    ],
+    "sample_sha256": "b87713e804ba46e93ae49aa0b265a74de579be86b58ad2e0a819aba72d36d6d8"
+  },
+  {
+    "stage": "structure_from_motion",
+    "offset_s": 60,
+    "main_total": 3068,
+    "anonymous_direct": 3066,
+    "direct_64k": 3065,
+    "direct_64k_range": [
+      "0x109c79aa8",
+      "0x109c7edd8"
+    ],
+    "anonymous_exclusive": 3064,
+    "named_exclusive": 4,
+    "top_named": [
+      {
+        "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo14fast_translate  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 1
+      },
+      {
+        "symbol": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 1
+      },
+      {
+        "symbol": "xzm_malloc_zone_realloc  (in libsystem_malloc.dylib)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 1
+      },
+      {
+        "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner_object_remover_pc60)",
+        "exclusive": 1,
+        "inclusive_nonadditive": 1
+      }
+    ],
+    "sample_sha256": "d90cdb79b8e3208704727e08e64055e26df879c722c11e42477b9a9d1f324dd1"
+  }
+]

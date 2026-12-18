@@ -34,11 +34,13 @@ fn windows_parallel_spin_duration(value: Option<&OsStr>) -> Result<Duration, Fir
     Ok(Duration::from_micros(micros))
 }
 
-/// Experimental Windows parallel quantum for matched measurements. The `2P` name of the
-/// variable is historical: it applies to every parallel Windows launch (2 and 4 vCPU).
-fn windows_parallel_quantum(value: Option<&OsStr>) -> Result<u64, FirmwareBoardError> {
+/// The `2P` override name is historical; it applies to every parallel Windows launch.
+fn windows_parallel_quantum(
+    count: usize,
+    value: Option<&OsStr>,
+) -> Result<u64, FirmwareBoardError> {
     match value.and_then(OsStr::to_str) {
-        None if value.is_none() => Ok(4096),
+        None if value.is_none() => Ok(if count == 4 { 65_536 } else { 4096 }),
         Some("4096") => Ok(4096),
         Some("65536") => Ok(65536),
         _ => Err(FirmwareBoardError::Config(
@@ -65,7 +67,7 @@ pub(crate) fn run_windows_parallel(
     ),
     FirmwareBoardError,
 > {
-    run_windows_parallel_with_msr_unknown_as_stop(board, budget, frame_observer, true)
+    run_windows_parallel_with_msr_unknown_as_stop(board, budget, frame_observer, true, None)
 }
 
 /// [`run_windows_parallel`] with the unknown-MSR policy of the Windows MSR file (`false`: the
@@ -75,6 +77,7 @@ pub(crate) fn run_windows_parallel_with_msr_unknown_as_stop(
     budget: u64,
     frame_observer: Option<&crate::ParallelFrameObserver<'_>>,
     msr_windows_unknown_as_stop: bool,
+    page_fault_signature: Option<&[u8]>,
 ) -> Result<
     (
         crate::parallel_run::ParallelReport,
@@ -92,15 +95,25 @@ pub(crate) fn run_windows_parallel_with_msr_unknown_as_stop(
     }
     let spin_duration =
         windows_parallel_spin_duration(std::env::var_os("OD_WINDOWS_2P_SPIN_US").as_deref())?;
-    let quantum_size =
-        windows_parallel_quantum(std::env::var_os("OD_WINDOWS_2P_QUANTUM").as_deref())?;
+    let quantum_size = windows_parallel_quantum(
+        board.vcpu_count(),
+        std::env::var_os("OD_WINDOWS_2P_QUANTUM").as_deref(),
+    )?;
     let shared = WindowsShared::interleaved_with_msr_unknown_as_stop(
         board.efer(),
         board.vcpu_count(),
         msr_windows_unknown_as_stop,
     );
     let observed: Vec<_> = (0..board.vcpu_count())
-        .map(|_| Mutex::new(WindowsParallelObservation::default()))
+        .map(|_| {
+            Mutex::new(WindowsParallelObservation {
+                smp: WindowsSmpObservations {
+                    page_fault_signature: page_fault_signature.map(<[u8]>::to_vec),
+                    ..WindowsSmpObservations::default()
+                },
+                ..WindowsParallelObservation::default()
+            })
+        })
         .collect();
     let quantum = |call: QuantumCall<'_, '_>| {
         let mut local = observed[call.cpu].lock().expect("Windows vCPU observation");
@@ -146,6 +159,19 @@ pub(crate) struct WindowsSmpObservations {
     pub general_protection_faults: u64,
     pub irq: crate::irq_source::IrqCounters,
     pub cr3_changes: Vec<od_isa::execute::TranslationContextChange>,
+    pub page_fault_signature: Option<Vec<u8>>,
+    pub page_fault_signature_snapshot: Option<crate::PageFaultSignatureSnapshot>,
+}
+
+impl WindowsSmpObservations {
+    fn record_page_fault_signature_snapshot(
+        &mut self,
+        snapshot: Option<crate::PageFaultSignatureSnapshot>,
+    ) {
+        if self.page_fault_signature_snapshot.is_none() {
+            self.page_fault_signature_snapshot = snapshot;
+        }
+    }
 }
 
 /// The immutable Windows CPL0 profile shared by Windows vCPU quantum calls.
@@ -257,6 +283,11 @@ pub(crate) fn run_windows_vcpu_quantum(
         journal.set_exceptions_base(observations.exceptions);
         journal.set_interrupts_base(observations.irq.irqs_delivered);
     }
+    let page_fault_signature = observations
+        .page_fault_signature_snapshot
+        .is_none()
+        .then(|| observations.page_fault_signature.clone())
+        .flatten();
     let mut outcome = run_shared_set_quantum(
         env,
         vcpu,
@@ -277,6 +308,7 @@ pub(crate) fn run_windows_vcpu_quantum(
         cr0_journal,
         irq_epoch,
         true,
+        page_fault_signature.as_deref(),
         |mut report, vcpu| {
             *cpl3_retired += report.cpu.cpl3_retired;
             observations.exceptions += report.cpu.delivered_exceptions;
@@ -289,6 +321,9 @@ pub(crate) fn run_windows_vcpu_quantum(
             observations
                 .cr3_changes
                 .append(&mut report.cpu.translation_context_changes);
+            observations.record_page_fault_signature_snapshot(
+                report.cpu.page_fault_signature_snapshot.take(),
+            );
             super::vcpu_quantum::quantum_result(report.cpu, cpu, vcpu, report.device_ns)
         },
     );
@@ -509,6 +544,37 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn signature_snapshot(vcpu: usize, rip: u64) -> crate::PageFaultSignatureSnapshot {
+        crate::PageFaultSignatureSnapshot {
+            vcpu,
+            rip,
+            cr2: 0x20_0000,
+            error_code: 4,
+            cr3: 0x1000,
+            state_cr3: Some(0x1000),
+            rflags: 2,
+            cs_selector: Some(0x33),
+            gprs: [0; 16],
+            instruction_bytes: vec![0x41, 0x0f, 0xb6, 0x46, 0x10],
+            pointer_windows: Vec::new(),
+            page_walk: None,
+        }
+    }
+
+    #[test]
+    fn page_fault_signature_capture_is_opt_in_and_limited_to_first_quantum() {
+        let first = signature_snapshot(2, 0x1234);
+        let no_opt_in = WindowsSmpObservations::default();
+        assert!(no_opt_in.page_fault_signature_snapshot.is_none());
+
+        let mut opted_in = WindowsSmpObservations::default();
+        assert!(opted_in.page_fault_signature_snapshot.is_none());
+        opted_in.record_page_fault_signature_snapshot(Some(first.clone()));
+        opted_in.record_page_fault_signature_snapshot(Some(signature_snapshot(2, 0x5678)));
+        assert_eq!(opted_in.page_fault_signature_snapshot, Some(first));
+        assert!(opted_in.page_fault_signature_snapshot.is_some());
+    }
+
     struct TestGate;
 
     #[test]
@@ -531,15 +597,20 @@ mod tests {
 
     #[test]
     fn windows_parallel_quantum_accepts_only_measurement_values() {
-        assert_eq!(windows_parallel_quantum(None).unwrap(), 4096);
-        for value in ["4096", "65536"] {
+        for count in [1, 2, 3, 4, 5] {
             assert_eq!(
-                windows_parallel_quantum(Some(OsStr::new(value))).unwrap(),
-                value.parse::<u64>().unwrap()
+                windows_parallel_quantum(count, None).unwrap(),
+                if count == 4 { 65_536 } else { 4096 }
             );
-        }
-        for value in ["", "0", "4097", "04096", " 4096", "-1"] {
-            assert!(windows_parallel_quantum(Some(OsStr::new(value))).is_err());
+            for value in ["4096", "65536"] {
+                assert_eq!(
+                    windows_parallel_quantum(count, Some(OsStr::new(value))).unwrap(),
+                    value.parse::<u64>().unwrap()
+                );
+            }
+            for value in ["", "0", "4097", "04096", " 4096", "-1"] {
+                assert!(windows_parallel_quantum(count, Some(OsStr::new(value))).is_err());
+            }
         }
     }
 
@@ -1977,6 +2048,375 @@ mod tests {
         assert_eq!(board.vcpu(0).unwrap().state.gpr[Register::Rbx as usize], 64);
     }
 
+    fn four_busy_throughput_fixture(
+        iterations: u64,
+        quantum_size: u64,
+        active: usize,
+        two_nvme: bool,
+        timed: bool,
+    ) {
+        use crate::parallel_run::{
+            NmiPaging, ParallelConfig, ThreadRunOptions, run_threads_rooted,
+        };
+        use std::time::{Duration, Instant};
+        const DATA: u64 = 0x30_000;
+        let mut board = if two_nvme {
+            let first = crate::NvmeConfig::default();
+            let mut second = first.clone();
+            second.serial[0] = b'X';
+            second.subsystem_uuid[0] ^= 1;
+            second.namespace_uuid[0] ^= 1;
+            crate::firmware_board::test_parallel_two_nvme_board_with_vcpus([first, second], 4)
+                .unwrap()
+        } else {
+            board(4)
+        };
+        if two_nvme {
+            assert!(board.enable_pit_ioapic_irq());
+            assert!(board.enable_uart_ioapic_irq4());
+        }
+        let cr3 = tables(&mut board, TABLES_0, 0x20_0000, 0);
+        // add rax,3; add qword [rdi],1; dec ecx; jne loop; hlt.
+        patch(
+            &mut board,
+            CODE_0,
+            &[
+                0x48, 0x83, 0xc0, 3, 0x48, 0x83, 0x07, 1, 0xff, 0xc9, 0x75, 0xf4, 0xf4,
+            ],
+        );
+        for cpu in 0..4 {
+            patch(&mut board, DATA + cpu as u64 * 4096, &[0; 8]);
+            let mut state = long_state(CODE_0, STACK_1 + cpu as u64 * 0x1000, cr3, false);
+            state.gpr[Register::Rcx as usize] = iterations;
+            state.gpr[Register::Rax as usize] = 0;
+            state.gpr[Register::Rdi as usize] = DATA + cpu as u64 * 4096;
+            if cpu >= active {
+                state.activity = Some(CpuActivity::Halted);
+                state.rflags = 2;
+            }
+            install(&mut board, cpu, state, FIRMWARE_EFER);
+        }
+        board.set_execution_mode(ExecutionMode::Parallel);
+        let Some(arenas) = crate::turbo::test_arena_parts(4) else {
+            assert!(
+                !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "MAP_JIT parts required"
+            );
+            return;
+        };
+        assert!(board.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
+        if two_nvme {
+            let parts = board.windows_thread_parts().unwrap();
+            assert_eq!(parts.nvme.len(), 2);
+            assert!(parts.irq_source.needs_device_line_refresh());
+            assert!(parts.nvme.iter().all(|nvme| !nvme.doorbell_pending()));
+        }
+        let shared = WindowsShared::interleaved(FIRMWARE_EFER, 4);
+        let observations: Vec<_> = (0..4)
+            .map(|_| Mutex::new(WindowsParallelObservation::default()))
+            .collect();
+        let native_seen =
+            std::array::from_fn::<_, 4, _>(|_| std::sync::atomic::AtomicBool::new(false));
+        let quantum = |call: QuantumCall<'_, '_>| {
+            assert_eq!(
+                call.nvme_pending.is_some(),
+                two_nvme,
+                "actual SERVICE_NVME selection"
+            );
+            assert!(
+                call.engine.is_some(),
+                "each worker must have its Turbo engine"
+            );
+            if call.engine.as_ref().unwrap().stats.retired > 0 {
+                native_seen[call.cpu].store(true, Ordering::SeqCst);
+            }
+            let mut local = observations[call.cpu].lock().unwrap();
+            let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
+            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+        };
+        let started = timed.then(Instant::now);
+        let (report, ()) = run_threads_rooted(
+            &mut board,
+            ParallelConfig {
+                quantum: quantum_size,
+                budget: active as u64 * (4 * iterations + 1) + 1,
+                ..ParallelConfig::default()
+            },
+            &quantum,
+            None,
+            ThreadRunOptions {
+                windows: true,
+                source_free: true,
+                nmi_paging: NmiPaging::Board,
+                discard_startup_port_ticks: true,
+                fetch_cache: true,
+                frame_observer: None,
+                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                nvme_scalar: false,
+            },
+            |control| {
+                assert!(control.wait_finished(Duration::from_secs(60)));
+            },
+        )
+        .unwrap();
+        let elapsed = started.map(|x| x.elapsed());
+        assert_eq!(
+            report.finished,
+            crate::parallel_run::ParallelFinish::AllIdle,
+            "{report:?}"
+        );
+        assert_eq!((report.threads_started, report.threads_exited), (4, 4));
+        for cpu in 0..4 {
+            let n = if cpu < active { iterations } else { 0 };
+            if cpu < active {
+                assert!(
+                    board.turbo_engine_for(cpu).unwrap().stats.retired > 0,
+                    "vCPU {cpu} must execute native instructions"
+                );
+            }
+            assert_eq!(
+                report.cpus[cpu].retired,
+                if cpu < active { 4 * iterations + 1 } else { 0 }
+            );
+            if cpu < active {
+                assert!(report.cpus[cpu].calls > 0);
+            }
+            assert_eq!(
+                board.vcpu(cpu).unwrap().state.gpr[Register::Rax as usize],
+                3 * n
+            );
+            assert_eq!(
+                board.vcpu(cpu).unwrap().state.gpr[Register::Rcx as usize],
+                if cpu < active { 0 } else { iterations }
+            );
+            assert_eq!(dword(&mut board, DATA + cpu as u64 * 4096), n as u32);
+        }
+        if let Some(elapsed) = elapsed {
+            assert!(
+                (0..active).all(|cpu| native_seen[cpu].load(Ordering::SeqCst)),
+                "each active worker must retire native instructions"
+            );
+            println!(
+                "q={quantum_size} active={active} iterations={iterations} wall_ns={} retired={:?} quanta={:?}",
+                elapsed.as_nanos(),
+                report.cpus.iter().map(|c| c.retired).collect::<Vec<_>>(),
+                report.cpus.iter().map(|c| c.calls).collect::<Vec<_>>()
+            );
+            if two_nvme {
+                println!("nvme=2 source_free=true refresh_device_lines=true service_nvme=true");
+            }
+        }
+    }
+
+    #[test]
+    fn four_busy_throughput_smoke() {
+        for active in [1, 4] {
+            for q in [4096, 65_536] {
+                four_busy_throughput_fixture(8, q, active, false, false);
+            }
+        }
+    }
+
+    #[test]
+    fn four_busy_two_nvme_throughput_smoke() {
+        for active in [1, 4] {
+            for q in [4096, 65_536] {
+                four_busy_throughput_fixture(8, q, active, true, false);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release timing; run as ordinary UID at nice -5"]
+    fn four_busy_throughput_benchmark() {
+        let quantum_size =
+            windows_parallel_quantum(4, std::env::var_os("OD_WINDOWS_2P_QUANTUM").as_deref())
+                .unwrap();
+        let active = match std::env::var("OD_SMP_BUSY").as_deref() {
+            Ok("1") => 1,
+            Ok("4") => 4,
+            _ => panic!("OD_SMP_BUSY must be 1 or 4"),
+        };
+        let two_nvme = match std::env::var("OD_SMP_NVME").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => false,
+            Ok("2") => true,
+            _ => panic!("OD_SMP_NVME must be 0 or 2"),
+        };
+        four_busy_throughput_fixture(10_000_000, quantum_size, active, two_nvme, true);
+    }
+
+    fn four_busy_ipi_fixture(rounds: u32, quantum_size: u64, timed: bool) {
+        use crate::GuestPhysicalAddress;
+        use crate::parallel_run::{
+            NmiPaging, ParallelConfig, ThreadRunOptions, run_threads_rooted,
+        };
+        use std::time::{Duration, Instant};
+        const DATA: u64 = 0x30_000;
+        let mut board = board(4);
+        fixture::system(&mut board, false);
+        let cr3 = tables(&mut board, TABLES_1, 0x80_0000, 0);
+        let mut code = fixture::enable_lapic();
+        code.extend_from_slice(&[0x48, 0xff, 0x07, 0xeb, 0xfb]); // inc [rdi]; jmp
+        patch(&mut board, CODE_0, &code);
+        patch(&mut board, fixture::COUNTER_1, &[0; 4]);
+        for cpu in 0..4 {
+            patch(&mut board, DATA + cpu as u64 * 4096, &[0; 8]);
+            let mut state = long_state(CODE_0, STACK_1 + cpu as u64 * 0x1000, cr3, true);
+            state.gpr[Register::Rdi as usize] = DATA + cpu as u64 * 4096;
+            install(&mut board, cpu, state, FIRMWARE_EFER);
+        }
+        let sender = board.local_apic_of(0).unwrap();
+        let apics: Vec<_> = (0..4)
+            .map(|cpu| board.local_apic_of(cpu).unwrap())
+            .collect();
+        board.set_execution_mode(ExecutionMode::Parallel);
+        let Some(arenas) = crate::turbo::test_arena_parts(4) else {
+            assert!(
+                !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "MAP_JIT parts required"
+            );
+            return;
+        };
+        assert!(board.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
+        let shared = WindowsShared::interleaved(FIRMWARE_EFER, 4);
+        let observations: Vec<_> = (0..4)
+            .map(|_| Mutex::new(WindowsParallelObservation::default()))
+            .collect();
+        let native_seen =
+            std::array::from_fn::<_, 4, _>(|_| std::sync::atomic::AtomicBool::new(false));
+        let quantum = |call: QuantumCall<'_, '_>| {
+            assert!(call.engine.is_some());
+            if call.engine.as_ref().unwrap().stats.retired > 0 {
+                native_seen[call.cpu].store(true, Ordering::SeqCst);
+            }
+            let mut local = observations[call.cpu].lock().unwrap();
+            let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
+            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+        };
+        let (report, (samples, stops)) = run_threads_rooted(
+            &mut board,
+            ParallelConfig {
+                quantum: quantum_size,
+                budget: u64::MAX,
+                ..ParallelConfig::default()
+            },
+            &quantum,
+            None,
+            ThreadRunOptions {
+                windows: true,
+                source_free: true,
+                nmi_paging: NmiPaging::Board,
+                discard_startup_port_ticks: true,
+                fetch_cache: true,
+                frame_observer: None,
+                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                nvme_scalar: false,
+            },
+            |control| {
+                let read = |at| {
+                    control
+                        .bus()
+                        .physical_memory()
+                        .load_u32(GuestPhysicalAddress::new(at))
+                        .unwrap()
+                };
+                assert!(control.wait_until(Duration::from_secs(20), || {
+                    (0..4).all(|cpu| read(DATA + cpu * 4096) > 0)
+                }));
+                let mut samples = Vec::new();
+                let mut stops = Vec::new();
+                for round in 0..rounds {
+                    let cpu = 1 + (round as usize % 3);
+                    let start = timed.then(Instant::now);
+                    sender
+                        .write_icr(0, cpu as u8, fixture::FIXED | u32::from(fixture::TO_AP))
+                        .unwrap();
+                    // Poll directly: wait_until parks in 500-us increments and would distort latency.
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    let mut polls = 0u32;
+                    while read(fixture::COUNTER_1) != round + 1
+                        || apics[cpu].vector_state(fixture::TO_AP) != (false, false)
+                    {
+                        polls = polls.wrapping_add(1);
+                        if polls % 256 == 0 {
+                            assert!(Instant::now() < deadline, "IPI/EOI timeout");
+                        }
+                        std::hint::spin_loop();
+                    }
+                    if let Some(start) = start {
+                        samples.push(start.elapsed().as_nanos());
+                    }
+                    let started = timed.then(Instant::now);
+                    let proof = control
+                        .stop_all(Duration::from_secs(20))
+                        .expect("STOP after IPI");
+                    if let Some(started) = started {
+                        stops.push(started.elapsed().as_nanos());
+                    }
+                    assert_eq!(proof.acks.len(), 4);
+                    let retired = control.retired();
+                    assert_eq!(control.retired(), retired);
+                    control.resume();
+                    assert!(control.wait_until(Duration::from_secs(20), || {
+                        (0..4).all(|cpu| control.retired()[cpu] > retired[cpu])
+                    }));
+                }
+                let proof = control
+                    .stop_all(Duration::from_secs(20))
+                    .expect("final STOP");
+                assert_eq!(proof.acks.len(), 4);
+                (samples, stops)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            report.finished,
+            crate::parallel_run::ParallelFinish::Stopped
+        );
+        assert_eq!((report.threads_started, report.threads_exited), (4, 4));
+        assert_eq!(dword(&mut board, fixture::COUNTER_1), rounds);
+        for cpu in 0..4 {
+            assert!(
+                board.turbo_engine_for(cpu).unwrap().stats.retired > 0,
+                "vCPU {cpu} must execute native instructions"
+            );
+        }
+        assert!(
+            report
+                .cpus
+                .iter()
+                .all(|cpu| cpu.retired > 0 && cpu.calls > 0)
+        );
+        if timed {
+            assert!(
+                native_seen.iter().all(|seen| seen.load(Ordering::SeqCst)),
+                "all four workers must retire native instructions"
+            );
+            assert_eq!(samples.len(), rounds as usize);
+            assert_eq!(stops.len(), rounds as usize);
+            println!(
+                "q={quantum_size} ipi_eoi_latency_ns={samples:?} stop_latency_ns={stops:?} retired={:?} quanta={:?}",
+                report.cpus.iter().map(|c| c.retired).collect::<Vec<_>>(),
+                report.cpus.iter().map(|c| c.calls).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn four_busy_ipi_smoke() {
+        four_busy_ipi_fixture(4, 4096, false);
+        four_busy_ipi_fixture(4, 65_536, false);
+    }
+
+    #[test]
+    #[ignore = "release timing; run as ordinary UID at nice -5"]
+    fn four_busy_ipi_benchmark() {
+        let quantum_size =
+            windows_parallel_quantum(4, std::env::var_os("OD_WINDOWS_2P_QUANTUM").as_deref())
+                .unwrap();
+        four_busy_ipi_fixture(96, quantum_size, true);
+    }
+
     #[test]
     fn parallel_guest_tsc_ping_pong_100k() {
         use crate::parallel_run::{
@@ -2092,6 +2532,15 @@ mod tests {
 
     #[test]
     fn parallel_busy_vcpu_wakes_sleeping_ap_at_timer_deadline() {
+        parallel_timer_deadline_with_quantum(2, 4096);
+    }
+
+    #[test]
+    fn parallel_four_vcpu_large_quantum_wakes_sleeping_ap_at_timer_deadline() {
+        parallel_timer_deadline_with_quantum(4, 65_536);
+    }
+
+    fn parallel_timer_deadline_with_quantum(count: usize, quantum_size: u64) {
         use crate::firmware_board::vcpu_quantum::fixture::{TO_AP, system};
         use crate::idle_arbiter::SchedActivity;
         use crate::parallel_run::{
@@ -2103,10 +2552,31 @@ mod tests {
         // The busy BSP executes only RDTSC/JMP. An external arm may race a
         // quantum with uncommitted ticks; account for at most one tick per
         // two instructions plus the retired-instruction charge of that quantum.
-        const QUANTUM: u64 = 4096;
-        const MAX_LATE_NS: u64 = QUANTUM + QUANTUM.div_ceil(2) * 1_000;
-        let Some(mut board) = parallel_ap_board(&[0xf4]) else {
-            return;
+        let max_late_ns = quantum_size + quantum_size.div_ceil(2) * 1_000;
+        let mut board = if count == 2 {
+            let Some(board) = parallel_ap_board(&[0xf4]) else {
+                return;
+            };
+            board
+        } else {
+            let mut board = board(count);
+            let cr3 = tables(&mut board, TABLES_1, 0x80_0000, 0);
+            patch(&mut board, CODE_1, &[0xf4]);
+            for cpu in 1..count {
+                let mut state = long_state(CODE_1, STACK_1 + (cpu as u64 - 1) * 0x1000, cr3, false);
+                state.activity = Some(CpuActivity::Halted);
+                install(&mut board, cpu, state, FIRMWARE_EFER);
+            }
+            board.set_execution_mode(ExecutionMode::Parallel);
+            let Some(arenas) = crate::turbo::test_arena_parts(count) else {
+                assert!(
+                    !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                    "MAP_JIT parts required"
+                );
+                return;
+            };
+            assert!(board.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
+            board
         };
         system(&mut board, false);
         let cr3 = board.vcpu(1).unwrap().state.cr3.unwrap();
@@ -2132,8 +2602,8 @@ mod tests {
         let armed_time = AtomicU64::new(u64::MAX);
         let wake_time = AtomicU64::new(u64::MAX);
         let host_run_time = AtomicU64::new(u64::MAX);
-        let shared = WindowsShared::interleaved(FIRMWARE_EFER, 2);
-        let observations: Vec<_> = (0..2)
+        let shared = WindowsShared::interleaved(FIRMWARE_EFER, count);
+        let observations: Vec<_> = (0..count)
             .map(|_| Mutex::new(WindowsParallelObservation::default()))
             .collect();
         let quantum = |call: QuantumCall<'_, '_>| {
@@ -2170,7 +2640,7 @@ mod tests {
         let (report, (deadline, observed)) = run_threads_rooted(
             &mut board,
             ParallelConfig {
-                quantum: QUANTUM,
+                quantum: quantum_size,
                 budget: 100_000_000,
                 ..ParallelConfig::default()
             },
@@ -2210,8 +2680,8 @@ mod tests {
         assert!(host_run >= observed);
         eprintln!("timer deadline={deadline} posted={observed} AP host-run={host_run}");
         assert!(
-            observed >= deadline && observed - deadline <= MAX_LATE_NS,
-            "deadline {deadline}, observed {observed}, max lateness {MAX_LATE_NS}"
+            observed >= deadline && observed - deadline <= max_late_ns,
+            "deadline {deadline}, observed {observed}, max lateness {max_late_ns}"
         );
     }
 

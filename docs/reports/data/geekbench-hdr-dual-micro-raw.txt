@@ -1,0 +1,80 @@
+dual A1
+pid=33446 uid=501 nice=-5
+
+running 1 test
+test turbo::tests::hdr_scalar_daz_ftz_microbench ... mode=dual iterations=50000 cold_ns=1135479833 warm_ns=1133501916 instructions=2550003 turbo_retired=150002 general_steps=2400001
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3645 filtered out; finished in 2.27s
+
+
+dual HDR1
+pid=33591 uid=501 nice=-5
+
+running 1 test
+test turbo::tests::hdr_scalar_daz_ftz_microbench ... mode=dual iterations=50000 cold_ns=41866083 warm_ns=41619459 instructions=2550003 turbo_retired=2550002 general_steps=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3645 filtered out; finished in 0.08s
+
+
+dual HDR2
+pid=34813 uid=501 nice=-5
+
+running 1 test
+test turbo::tests::hdr_scalar_daz_ftz_microbench ... mode=dual iterations=50000 cold_ns=40927000 warm_ns=40768833 instructions=2550003 turbo_retired=2550002 general_steps=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3645 filtered out; finished in 0.08s
+
+
+dual A2
+pid=34913 uid=501 nice=-5
+
+running 1 test
+test turbo::tests::hdr_scalar_daz_ftz_microbench ... mode=dual iterations=50000 cold_ns=1135033458 warm_ns=1132403541 instructions=2550003 turbo_retired=150002 general_steps=2400001
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3645 filtered out; finished in 2.27s
+
+
+normal A1
+pid=35016 uid=501 nice=-5
+
+running 1 test
+test turbo::tests::hdr_scalar_daz_ftz_microbench ... mode=normal iterations=50000 cold_ns=40334375 warm_ns=39431125 instructions=2550003 turbo_retired=2550002 general_steps=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3645 filtered out; finished in 0.08s
+
+
+normal HDR1
+pid=35086 uid=501 nice=-5
+
+running 1 test
+test turbo::tests::hdr_scalar_daz_ftz_microbench ... mode=normal iterations=50000 cold_ns=39931959 warm_ns=38276792 instructions=2550003 turbo_retired=2550002 general_steps=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3645 filtered out; finished in 0.08s
+
+
+normal HDR2
+pid=35189 uid=501 nice=-5
+
+running 1 test
+test turbo::tests::hdr_scalar_daz_ftz_microbench ... mode=normal iterations=50000 cold_ns=38818750 warm_ns=40404333 instructions=2550003 turbo_retired=2550002 general_steps=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3645 filtered out; finished in 0.08s
+
+
+normal A2
+pid=35291 uid=501 nice=-5
+
+running 1 test
+test turbo::tests::hdr_scalar_daz_ftz_microbench ... mode=normal iterations=50000 cold_ns=38050041 warm_ns=38977084 instructions=2550003 turbo_retired=2550002 general_steps=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3645 filtered out; finished in 0.08s
+
+

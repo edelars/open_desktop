@@ -1,0 +1,305 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -1332,6 +1332,8 @@
+     /// Physical pages known to be page-table frames of cached translations: bit 0 a leaf
+     /// table, bit 1 an upper level.
+     pt_frames: HashMap<u64, u8>,
++    /// At most one recently invalidated leaf watch retained until its next write or eviction.
++    retained_leaf_watch: Option<u64>,
+     /// Direct-mapped memo (by frame number) of already-watched frames, kept coherent with
+     /// `pt_frames` membership.
+     table_watch_memo: TableWatchMemo,
+@@ -1775,6 +1777,7 @@
+             code_pages: HashMap::default(),
+             code_bytes: HashMap::default(),
+             pt_frames: HashMap::default(),
++            retained_leaf_watch: None,
+             table_watch_memo: TableWatchMemo::new(),
+             offsets,
+             paging_key: None,
+@@ -2013,6 +2016,7 @@
+             slot.flush();
+         }
+         self.pt_frames.clear();
++        self.retained_leaf_watch = None;
+         self.upper_shadow.clear();
+         self.table_watch_memo.clear();
+         self.leaf_refs.clear();
+@@ -2037,20 +2041,39 @@
+             }
+             Some(_) => {
+                 self.stats.leaf_drops += 1;
+-                for reference in self.take_leaf_refs(frame) {
++                let refs = self.take_leaf_refs(frame);
++                let had_refs = !refs.is_empty();
++                for reference in refs {
+                     if reference.holds(frame) {
+                         reference.clear();
+                     }
+                 }
+-                self.pt_frames.remove(&frame);
+-                self.table_watch_memo.forget(frame);
+-                ram.set_table_watch_for(
+-                    self.engine_index,
+-                    GuestPhysicalAddress::new(frame << 12),
+-                    false,
+-                );
+-            }
+-        }
++                if ram.execution_mode() == crate::ExecutionMode::Parallel && had_refs {
++                    if let Some(old) = self.retained_leaf_watch.replace(frame)
++                        && old != frame
++                        && self.pt_frames.get(&old).copied() == Some(1)
++                        && !self.leaf_refs.contains_key(&old)
++                    {
++                        self.forget_leaf_watch(ram, old);
++                    }
++                } else {
++                    if self.retained_leaf_watch == Some(frame) {
++                        self.retained_leaf_watch = None;
++                    }
++                    self.forget_leaf_watch(ram, frame);
++                }
++            }
++        }
++    }
++
++    fn forget_leaf_watch(&mut self, ram: &PhysicalMemory, frame: u64) {
++        self.pt_frames.remove(&frame);
++        self.table_watch_memo.forget(frame);
++        ram.set_table_watch_for(
++            self.engine_index,
++            GuestPhysicalAddress::new(frame << 12),
++            false,
++        );
+     }
+ 
+     /// Whether the write of bytes `[start, end)` of upper-level table frame `frame` left every
+@@ -9852,3 +9875,227 @@
+         assert_eq!(fast_chunks(), chunks);
+     }
+ }
++
++#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
++mod leaf_retention_tests {
++    use super::*;
++    use crate::GuestPhysicalRange;
++    use od_isa::memory::{AccessContext, AccessOrigin, PrivilegeLevel};
++
++    fn fixture(mode: crate::ExecutionMode) -> (PhysicalMemory, Box<TurboEngine>) {
++        let range = GuestPhysicalRange::new(GuestPhysicalAddress::new(0), 0x10000).unwrap();
++        let map = crate::MachineMemoryMap::new(
++            36,
++            vec![crate::MemoryRegionSpec::new(
++                range,
++                crate::MemoryRegionKind::Ram,
++            )],
++        )
++        .unwrap();
++        let mut ram = PhysicalMemory::new(&map, crate::RamLimits::new(0x10000)).unwrap();
++        ram.set_execution_mode(mode);
++        let order = if mode == crate::ExecutionMode::Parallel {
++            MemoryOrder::Tso
++        } else {
++            MemoryOrder::Relaxed
++        };
++        let engine = TurboEngine::new_for_vcpu_order(0, order, test_arena().unwrap()).unwrap();
++        (ram, engine)
++    }
++
++    fn watch(engine: &mut TurboEngine, ram: &PhysicalMemory, frame: u64) -> (bool, u64, u64) {
++        engine.watch_tables(
++            ram,
++            &[
++                Some(GuestPhysicalAddress::new(frame << 12)),
++                None,
++                None,
++                None,
++            ],
++        )
++    }
++
++    fn reference(engine: &mut TurboEngine, frame: u64, slot: usize) {
++        engine.rtlb[slot] = TlbEntry {
++            tag: slot as u64,
++            leaf: frame,
++            ..EMPTY_TLB
++        };
++        let entry = std::ptr::addr_of_mut!(engine.rtlb[slot]);
++        engine.note_leaf_ref(frame, LeafRef::Tlb(entry));
++    }
++
++    #[test]
++    fn retained_leaf_invalidates_refs_and_releases_on_second_write() {
++        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
++        let (new, _, first_sequence) = watch(&mut engine, &ram, 4);
++        assert!(new);
++        reference(&mut engine, 4, 0);
++        engine.table_written(&ram, 4, 0, 8);
++        assert_eq!(engine.rtlb[0].tag, u64::MAX);
++        assert_eq!(engine.retained_leaf_watch, Some(4));
++        assert!(ram.code_watch_any(GuestPhysicalAddress::new(0x4000)));
++        assert_eq!(watch(&mut engine, &ram, 4), (false, 4, 0));
++        engine.table_written(&ram, 4, 0, 8);
++        assert_eq!(engine.retained_leaf_watch, None);
++        assert!(!ram.code_watch_any(GuestPhysicalAddress::new(0x4000)));
++        assert!(!engine.pt_frames.contains_key(&4));
++        let (new, _, next_sequence) = watch(&mut engine, &ram, 4);
++        assert!(new && next_sequence > first_sequence);
++    }
++
++    #[test]
++    fn initial_pending_without_refs_is_forgotten_and_retained_leaf_refuses_write_fill() {
++        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
++        for (address, value) in [
++            (0x1000, 0x2023),
++            (0x2000, 0x3023),
++            (0x3000, 0x6023),
++            (0x6040, 0x4063),
++        ] {
++            ram.store_u64(GuestPhysicalAddress::new(address), value, |_| {})
++                .unwrap();
++        }
++        let frame = GuestPhysicalAddress::new(0x4000);
++        assert!(watch(&mut engine, &ram, 4).0);
++        // A peer writes before any fill references this watch. Draining that first pending
++        // journal entry must remove it rather than turn it into a retained recycled page.
++        ram.store_u64(GuestPhysicalAddress::new(0x4010), 1, |_| {})
++            .unwrap();
++        assert!(ram.watch_pending_for(0));
++        engine.drain_code_watch(&ram);
++        assert!(!ram.watch_pending_for(0));
++        assert_eq!(engine.retained_leaf_watch, None);
++        assert!(!engine.pt_frames.contains_key(&4));
++        assert!(!engine.table_watch_memo.has_role(4, 1));
++        assert!(!ram.code_watch_any(frame));
++
++        assert!(watch(&mut engine, &ram, 4).0);
++        reference(&mut engine, 4, 0);
++        ram.store_u64(GuestPhysicalAddress::new(0x4010), 2, |_| {})
++            .unwrap();
++        assert!(ram.watch_pending_for(0));
++        engine.drain_code_watch(&ram);
++        assert!(!ram.watch_pending_for(0));
++        assert_eq!(engine.rtlb[0].tag, u64::MAX);
++        assert_eq!(engine.retained_leaf_watch, Some(4));
++        assert!(!engine.leaf_refs.contains_key(&4));
++        assert!(ram.code_watch_any(frame));
++
++        // A distinct walk maps linear 0x8000 to the retained frame as data. The WTLB must not
++        // bypass the physical watch while its final leaf has no remaining references.
++        let paging = Long64ProbeConfig::new(
++            0x8000_0033,
++            0x1000,
++            1 << 5,
++            (1 << 8) | (1 << 10) | (1 << 11),
++        )
++        .unwrap();
++        let context = AccessContext {
++            mode: od_isa::memory::InstructionMode::Long64,
++            privilege: PrivilegeLevel::Ring0,
++            origin: AccessOrigin::Explicit,
++        };
++        let mut quantum_base = 0;
++        let mut instruction_budget = 1;
++        let mut env = RunEnv {
++            ram: &ram,
++            paging,
++            context,
++            engine: std::ptr::null_mut(),
++            rdtsc: None,
++            parallel_rdtsc: None,
++            fast: None,
++            irq: None,
++            executed_at_start: 0,
++            quantum_base: &mut quantum_base,
++            instruction_budget: &mut instruction_budget,
++            cpl: 0,
++            mode: CodeMode::Supervisor,
++            tick: None,
++            tsc_next: None,
++            fp: None,
++            fp_sse_declared: false,
++            mmio: None,
++            port: None,
++            cr8: None,
++            native_stop: None,
++            kick_peer: None,
++            privileged: None,
++        };
++        let walk = engine
++            .stabilize_walk(&mut env, 0x8000, WalkKind::Write)
++            .expect("write walk");
++        assert_eq!(walk.physical, 0x4000);
++        assert!(apply_ad(&walk, true));
++        assert!(!ram.watch_pending_for(0));
++        assert!(!engine.fill_fast(&mut env, 0x8000, &walk, true));
++        let index = 8 & (TLB_SIZE - 1);
++        assert_ne!(
++            engine.wtlb[index].tag, 8,
++            "retained watch forbids a direct write TLB entry"
++        );
++        assert_eq!(engine.retained_leaf_watch, Some(4));
++        assert!(ram.code_watch_any(frame));
++    }
++
++    #[test]
++    fn eviction_only_unwatches_leaf_without_new_refs() {
++        for reuse in [false, true] {
++            let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
++            watch(&mut engine, &ram, 4);
++            reference(&mut engine, 4, 0);
++            engine.table_written(&ram, 4, 0, 8);
++            if reuse {
++                reference(&mut engine, 4, 0);
++            }
++            watch(&mut engine, &ram, 5);
++            reference(&mut engine, 5, 1);
++            engine.table_written(&ram, 5, 0, 8);
++            assert_eq!(engine.retained_leaf_watch, Some(5));
++            assert_eq!(engine.pt_frames.contains_key(&4), reuse);
++            assert_eq!(ram.code_watch_any(GuestPhysicalAddress::new(0x4000)), reuse);
++            assert_eq!(engine.table_watch_memo.has_role(4, 1), reuse);
++            if reuse {
++                assert_eq!(engine.rtlb[0].tag, 0);
++            }
++        }
++    }
++
++    #[test]
++    fn eviction_keeps_a_leaf_upgraded_to_upper_and_flush_clears_retention() {
++        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
++        watch(&mut engine, &ram, 4);
++        reference(&mut engine, 4, 0);
++        engine.table_written(&ram, 4, 0, 8);
++        engine.watch_tables(
++            &ram,
++            &[
++                Some(GuestPhysicalAddress::new(0x4000)),
++                Some(GuestPhysicalAddress::new(0x6000)),
++                None,
++                None,
++            ],
++        );
++        assert_eq!(engine.pt_frames.get(&4), Some(&3));
++        watch(&mut engine, &ram, 5);
++        reference(&mut engine, 5, 1);
++        engine.table_written(&ram, 5, 0, 8);
++        assert_eq!(engine.pt_frames.get(&4), Some(&3));
++        assert!(ram.code_watch_any(GuestPhysicalAddress::new(0x4000)));
++        engine.flush_translations(&ram);
++        assert_eq!(engine.retained_leaf_watch, None);
++        assert!(!ram.code_watch_any(GuestPhysicalAddress::new(0x5000)));
++        assert!(!ram.code_watch_any(GuestPhysicalAddress::new(0x4000)));
++    }
++
++    #[test]
++    fn interleaved_mode_does_not_retain_leaf_watches() {
++        let (ram, mut engine) = fixture(crate::ExecutionMode::Interleaved);
++        watch(&mut engine, &ram, 4);
++        reference(&mut engine, 4, 0);
++        engine.table_written(&ram, 4, 0, 8);
++        assert_eq!(engine.retained_leaf_watch, None);
++        assert!(!ram.code_watch_any(GuestPhysicalAddress::new(0x4000)));
++    }
++}

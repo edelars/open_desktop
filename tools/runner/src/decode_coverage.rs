@@ -785,17 +785,16 @@ mod tests {
     }
 
     #[test]
-    fn exec_reports_a_form_the_set_refuses_and_the_forms_it_runs() {
-        // S7-32 slice S: `67 F2 A6` (REPNE CMPSB, address size 32) decodes and the CPL0 set never
-        // runs it; NOP and RET run; `F3 6C` (REP INSB) is a decoder refusal and stays in `gaps`.
+    fn exec_reports_a_decoder_refusal_and_the_forms_it_runs() {
+        // S7-32 slice S / REPNE CMPS execution: `67 F2 A6` (REPNE CMPSB, address size 32),
+        // NOP and RET decode and the CPL0 set runs them; `F3 6C` (REP INSB) is a decoder
+        // refusal and stays in `gaps`.
         let code: &[u8] = &[0x67, 0xf2, 0xa6, 0x90, 0xf3, 0x6c, 0xc3];
         let report = exec_report("refuse", &pe(&[(0x1000, code)], &[(0x1000, 0x1007)]));
-        assert_eq!(report["exec"]["verdicts"]["never"], 1, "{report}");
-        assert_eq!(report["exec"]["verdicts"]["exec"], 2, "{report}");
-        let never = &rows(&report, "families")[0];
-        assert_eq!(never["verdict"], "never");
-        assert_eq!(never["operation"], "RepneCmpsbAddr32");
-        assert_eq!(rows(&report, "forms")[0]["form"], "67 F2 A6");
+        assert_eq!(report["exec"]["verdicts"]["exec"], 3, "{report}");
+        assert_eq!(report["exec"]["verdicts"].get("never"), None, "{report}");
+        assert!(rows(&report, "families").is_empty(), "{report}");
+        assert!(rows(&report, "forms").is_empty(), "{report}");
         assert_eq!(report["gaps"][0]["form"], "F3 6C");
         assert_eq!(report["images"][0]["decoded"], 3);
         assert_eq!(report["images"][0]["refused"], 1);
@@ -813,7 +812,7 @@ mod tests {
         assert!(report["gaps"].as_array().unwrap().is_empty());
         assert_eq!(report["exec"]["extra_instructions"], 2);
         assert_eq!(report["exec"]["call_targets_outside_pdata"], 1);
-        assert_eq!(report["exec"]["verdicts"]["never"], 1);
+        assert_eq!(report["exec"]["verdicts"]["exec"], 4, "{report}");
         assert_eq!(rows(&report, "extra_decoder_refusals")[0]["form"], "F3 6C");
     }
 

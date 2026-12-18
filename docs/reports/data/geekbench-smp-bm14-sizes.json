@@ -1,0 +1,1620 @@
+{
+  "runner_sha256": "c8f24ffa52a6620b9d0cda215292e8c6e59f472aef50304520b64647eb75cd35",
+  "inputs": {
+    "runner": "c8f24ffa52a6620b9d0cda215292e8c6e59f472aef50304520b64647eb75cd35",
+    "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+    "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed"
+  },
+  "rows": [
+    {
+      "point": "D500",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "D",
+      "pid": 25622,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.005396999999999874,
+          "warm_seconds": 0.07184599999999985
+        }
+      ],
+      "first_seconds": 0.005407999999999857,
+      "warm_seconds": 0.07184599999999985,
+      "wall_seconds": 1.7297361250966787,
+      "children_cpu_seconds": 1.707953,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104797896704,
+      "faults": 528,
+      "retired": 2818801673,
+      "data_sha256": "a90e12159347b338dacc7b58559bbf540538d56a4455476a60f0f56c66390934",
+      "log_sha256": "8ad87f8ac471925005f5f2c26dccbecf4408702e81315729abefc7acb2f8f978",
+      "com1_sha256": "253de94abdb6271baef4d80c2d2018e1e64e6a7f9598658a12ae3691855b111f"
+    },
+    {
+      "point": "T500",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "T",
+      "pid": 25629,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.006069000000000102,
+          "warm_seconds": 0.042320000000000135
+        }
+      ],
+      "first_seconds": 0.00607599999999997,
+      "warm_seconds": 0.042320000000000135,
+      "wall_seconds": 1.9561660829931498,
+      "children_cpu_seconds": 1.95497,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104797204480,
+      "faults": 528,
+      "retired": 2818801673,
+      "data_sha256": "c23651be06d6cd2a32fb0d27262571fe332bea1a7eada63f0742daa879080851",
+      "log_sha256": "f1bf4a3bf04d8b0fef81b1d27737147d10870b6ccc55e54a2c13aefc85025fd1",
+      "com1_sha256": "253de94abdb6271baef4d80c2d2018e1e64e6a7f9598658a12ae3691855b111f"
+    },
+    {
+      "point": "S500",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "S",
+      "pid": 25694,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.01377000000000006,
+          "warm_seconds": 0.037122999999999795
+        }
+      ],
+      "first_seconds": 0.01378400000000024,
+      "warm_seconds": 0.037122999999999795,
+      "wall_seconds": 2.227884250227362,
+      "children_cpu_seconds": 3.140663,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104796545024,
+      "faults": 528,
+      "retired": 3481367333,
+      "data_sha256": "ca8b394116a66d7a023f36c6be63e17c7b2d9fe1ca61ccfb59aa1bb3f4019c58",
+      "log_sha256": "163e6cabe50dc05c9d8b0a1ebaa751d68c834c7b442bcf0e4454ef28cf6a86d7",
+      "com1_sha256": "7275b7a5253455995be7ff3bc6d25225537386b9ee4184d75c3c63f79192a5fa"
+    },
+    {
+      "point": "P500",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "P",
+      "pid": 25729,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.0439449999999999,
+          "warm_seconds": 0.0902510000000003
+        },
+        {
+          "worker": 1,
+          "first_seconds": 0.0416669999999999,
+          "warm_seconds": 0.07635100000000028
+        },
+        {
+          "worker": 2,
+          "first_seconds": 0.04159300000000021,
+          "warm_seconds": 0.07120199999999999
+        },
+        {
+          "worker": 3,
+          "first_seconds": 0.043930000000000025,
+          "warm_seconds": 0.07936000000000032
+        }
+      ],
+      "first_seconds": 0.04930299999999965,
+      "warm_seconds": 0.0902510000000003,
+      "wall_seconds": 2.350055417045951,
+      "children_cpu_seconds": 3.624849,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104795967488,
+      "faults": 2079,
+      "retired": 3569941392,
+      "data_sha256": "0f449572201579aecf48f6be393e25326185b5e334619fa9070efd02fc727ab4",
+      "log_sha256": "5ab8228a439affcfc5b477874ddbb188aabf5afb7efc6f1069044057ab835dca",
+      "com1_sha256": "8d62a220f469e69e4b6d5237039b23fd2cc25776c0cf4b502693ec69fd4ccef8"
+    },
+    {
+      "point": "T501",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "T",
+      "pid": 25799,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.021164000000000183,
+          "warm_seconds": 0.03905100000000017
+        }
+      ],
+      "first_seconds": 0.021170000000000133,
+      "warm_seconds": 0.03905100000000017,
+      "wall_seconds": 1.9475504998117685,
+      "children_cpu_seconds": 1.948339,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104795369472,
+      "faults": 2064,
+      "retired": 2833073715,
+      "data_sha256": "3553f397ab916e2ebca3fdbc0f2d16ce2e9aa94d13fb5cbeeca773bff114274c",
+      "log_sha256": "e83c2bbe8c312f851c574f8220997a3e46138e6e97c49360aeca4a3fac8ccbd0",
+      "com1_sha256": "7cc70cfe28a4fc0ec35414e2cd2625d8a977413c96ec5bd3a06691dcf6b2c50c"
+    },
+    {
+      "point": "S501",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "S",
+      "pid": 25834,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.04473400000000005,
+          "warm_seconds": 0.03962999999999983
+        }
+      ],
+      "first_seconds": 0.04475100000000021,
+      "warm_seconds": 0.03962999999999983,
+      "wall_seconds": 2.2768872915767133,
+      "children_cpu_seconds": 3.243906,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104793731072,
+      "faults": 2064,
+      "retired": 3542288096,
+      "data_sha256": "f0b4475d5c1793ad884d4c6c81649adf01060f4af1cbf130cde718b6c6dadc78",
+      "log_sha256": "1d5caf2d717cad2184c47dd3d60dcd0a98cb171dca11bf328eec99594bfa8fcd",
+      "com1_sha256": "cf96560f6e7f7033d90e495b3c3b2e4db9a0877907d1e92041e027bce8ae2870"
+    },
+    {
+      "point": "P501",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "P",
+      "pid": 25842,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.20614899999999992,
+          "warm_seconds": 0.22963200000000006
+        },
+        {
+          "worker": 1,
+          "first_seconds": 0.17563900000000032,
+          "warm_seconds": 0.2133790000000002
+        },
+        {
+          "worker": 2,
+          "first_seconds": 0.16827799999999993,
+          "warm_seconds": 0.21634799999999998
+        },
+        {
+          "worker": 3,
+          "first_seconds": 0.17587699999999984,
+          "warm_seconds": 0.21636200000000017
+        }
+      ],
+      "first_seconds": 0.21049600000000002,
+      "warm_seconds": 0.22963200000000006,
+      "wall_seconds": 2.6392701659351587,
+      "children_cpu_seconds": 4.684971999999998,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104793124864,
+      "faults": 8222,
+      "retired": 3640541596,
+      "data_sha256": "3fb961c186ad91e971c96661702b92ee9c732aeba79b4c8a6622ac7b888c2fed",
+      "log_sha256": "c8a46f2a4c809fb9b36092043973001464d61d53f62655447acb0ced5c5f2e28",
+      "com1_sha256": "1d2c6658f9040e402498ae3119bf0bc689fe158868f8a69419734753f2cb5577"
+    },
+    {
+      "point": "D501",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "D",
+      "pid": 25879,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.017551000000000094,
+          "warm_seconds": 0.07360599999999984
+        }
+      ],
+      "first_seconds": 0.017559000000000102,
+      "warm_seconds": 0.07360599999999984,
+      "wall_seconds": 1.7270298330113292,
+      "children_cpu_seconds": 1.7269980000000005,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104792424448,
+      "faults": 2064,
+      "retired": 2833073715,
+      "data_sha256": "d3aeb3a57a7a55b9a161f5db81ad2947da5c908c4dc5b67f80fa8aac5a139e5b",
+      "log_sha256": "d3dc1791e5dc9dc35aa22efa000f2b6df5e8af9f28f8738dadc3e3e47b5817dc",
+      "com1_sha256": "7cc70cfe28a4fc0ec35414e2cd2625d8a977413c96ec5bd3a06691dcf6b2c50c"
+    },
+    {
+      "point": "S502",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "S",
+      "pid": 25885,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.16866599999999998,
+          "warm_seconds": 0.07890700000000006
+        }
+      ],
+      "first_seconds": 0.17173499999999997,
+      "warm_seconds": 0.07890700000000006,
+      "wall_seconds": 2.4616490001790226,
+      "children_cpu_seconds": 3.585485999999999,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104791838720,
+      "faults": 8207,
+      "retired": 3774158965,
+      "data_sha256": "1ec39602f858a01ea272e8ea6c92ebff8097257c94fc0ace874f8397b1b8db24",
+      "log_sha256": "f9b52e02c3eb1416973c32fe999e1036a1ac9680b74475a9b644b33b601c7ee0",
+      "com1_sha256": "c812890ee9eaece6b9aa31354dede7da02db10703aab5b67752361f077a2b41c"
+    },
+    {
+      "point": "P502",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "P",
+      "pid": 25924,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.7304489999999997,
+          "warm_seconds": 0.254734
+        },
+        {
+          "worker": 1,
+          "first_seconds": 0.7093940000000001,
+          "warm_seconds": 0.23812800000000012
+        },
+        {
+          "worker": 2,
+          "first_seconds": 0.6777229999999999,
+          "warm_seconds": 0.2442289999999998
+        },
+        {
+          "worker": 3,
+          "first_seconds": 0.6844839999999999,
+          "warm_seconds": 0.244243
+        }
+      ],
+      "first_seconds": 0.740116,
+      "warm_seconds": 0.254734,
+      "wall_seconds": 3.261051207780838,
+      "children_cpu_seconds": 6.138002,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104790183936,
+      "faults": 32799,
+      "retired": 3706379021,
+      "data_sha256": "cbc9d07c90e4db571eed0097b7aa1f6630cf1c0b45add8ce3ecd6ceb345aa9a8",
+      "log_sha256": "c0df1d9753b630e90e61575dabbd82ce23c1f725be82cf93f5a665e5da8c1b26",
+      "com1_sha256": "e9e23ba7f390a9ff9bc9340a5b8c42b223cc3dea208914302470d19211bb84d7"
+    },
+    {
+      "point": "D502",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "D",
+      "pid": 25960,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.07346600000000003,
+          "warm_seconds": 0.073048
+        }
+      ],
+      "first_seconds": 0.07347300000000012,
+      "warm_seconds": 0.073048,
+      "wall_seconds": 1.7945378753356636,
+      "children_cpu_seconds": 1.7963290000000014,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104789561344,
+      "faults": 8208,
+      "retired": 2891498623,
+      "data_sha256": "ab0328aa29f5ac252f56303dd0eca299536618467a22bd4d5139453734ffa144",
+      "log_sha256": "4371699acdcf8d63c2a17d869f8c0a3652537bddf7eb0acd2c3c6409ba4c86d1",
+      "com1_sha256": "f029ab901ca15984cea22a1ad7093fdee041ae9a829add6594ea31877bee5d8c"
+    },
+    {
+      "point": "T502",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "T",
+      "pid": 26022,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.0796619999999999,
+          "warm_seconds": 0.08658800000000011
+        }
+      ],
+      "first_seconds": 0.07967199999999997,
+      "warm_seconds": 0.08658800000000011,
+      "wall_seconds": 2.0376732498407364,
+      "children_cpu_seconds": 2.0409549999999976,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104787767296,
+      "faults": 8208,
+      "retired": 2891498623,
+      "data_sha256": "caf1221948867112bbb87678e864f57a5bee42790d7c0dff18a492edd851baed",
+      "log_sha256": "cb73c24650cd208eb198788263ff317467c43fa0c73d8566f11d27e4e38c10ad",
+      "com1_sha256": "f029ab901ca15984cea22a1ad7093fdee041ae9a829add6594ea31877bee5d8c"
+    },
+    {
+      "point": "P503",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "P",
+      "pid": 26029,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.16305199999999997,
+          "warm_seconds": 0.20852899999999996
+        },
+        {
+          "worker": 1,
+          "first_seconds": 0.16303199999999984,
+          "warm_seconds": 0.18939700000000004
+        },
+        {
+          "worker": 2,
+          "first_seconds": 0.17372799999999966,
+          "warm_seconds": 0.19785200000000014
+        },
+        {
+          "worker": 3,
+          "first_seconds": 0.15450399999999975,
+          "warm_seconds": 0.20313500000000007
+        }
+      ],
+      "first_seconds": 0.17890999999999968,
+      "warm_seconds": 0.20852899999999996,
+      "wall_seconds": 2.549918041564524,
+      "children_cpu_seconds": 4.351081999999996,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104787173376,
+      "faults": 8222,
+      "retired": 3541523197,
+      "data_sha256": "52cedc4baccc0b48008c3f35a0a8df6da47ea2a96d6b64d3f965b92b8aed01bb",
+      "log_sha256": "835dfb32c6c61b24b849a6cee7d52a652e8aefa5d0debe4c3a95b2acd060b0b8",
+      "com1_sha256": "43d6e9e52574f0c7bb94ec6b2842469c2e4a9b9c73e214a7c6d677c6a269acc7"
+    },
+    {
+      "point": "D503",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "D",
+      "pid": 26065,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.018146999999999913,
+          "warm_seconds": 0.07557100000000005
+        }
+      ],
+      "first_seconds": 0.018154000000000003,
+      "warm_seconds": 0.07557100000000005,
+      "wall_seconds": 1.7303536250256002,
+      "children_cpu_seconds": 1.7292979999999973,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104786571264,
+      "faults": 2064,
+      "retired": 2833073715,
+      "data_sha256": "451d811e110894e1ccb3243ab047ba7d807b93d3ac219be460c9d91827352dc0",
+      "log_sha256": "ea1ee1fef2a288bf804b6a14c9c0bae54c706a1b679d7cfa00751b9217559541",
+      "com1_sha256": "7cc70cfe28a4fc0ec35414e2cd2625d8a977413c96ec5bd3a06691dcf6b2c50c"
+    },
+    {
+      "point": "T503",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "T",
+      "pid": 26071,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.021061999999999914,
+          "warm_seconds": 0.039979999999999905
+        }
+      ],
+      "first_seconds": 0.02107199999999998,
+      "warm_seconds": 0.039979999999999905,
+      "wall_seconds": 1.9433388751931489,
+      "children_cpu_seconds": 1.945339999999998,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104785960960,
+      "faults": 2064,
+      "retired": 2833073715,
+      "data_sha256": "dda9cbfe9df63ad7d901c4b736bd5260e064e877ce756796a246aa44634bd2a1",
+      "log_sha256": "2f842a6adf8babc5f19fd9934d488354e6af5e6bdaef8df348cc8d9d61c31435",
+      "com1_sha256": "7cc70cfe28a4fc0ec35414e2cd2625d8a977413c96ec5bd3a06691dcf6b2c50c"
+    },
+    {
+      "point": "S503",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "S",
+      "pid": 26078,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.04288200000000009,
+          "warm_seconds": 0.04011200000000015
+        }
+      ],
+      "first_seconds": 0.045421000000000156,
+      "warm_seconds": 0.04011200000000015,
+      "wall_seconds": 2.286831208039075,
+      "children_cpu_seconds": 3.347725999999998,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104785367040,
+      "faults": 2064,
+      "retired": 3748386935,
+      "data_sha256": "f19648feb3ddf087c3aae759a3d552d6f5db67c5d904d8e3950a7edc0adff2ce",
+      "log_sha256": "42199801aae42527fc90ed90500b040b8114a09514dbae53332bf42b6cd9c75a",
+      "com1_sha256": "813a5cfe2cd1d771b530412abdb14d91cd1d020d872cf9453b62fe75172f4d76"
+    },
+    {
+      "point": "D504",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "D",
+      "pid": 26115,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.07256700000000005,
+          "warm_seconds": 0.07266099999999986
+        }
+      ],
+      "first_seconds": 0.072573,
+      "warm_seconds": 0.07266099999999986,
+      "wall_seconds": 1.7831240827217698,
+      "children_cpu_seconds": 1.7841409999999973,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104784707584,
+      "faults": 8208,
+      "retired": 2891498623,
+      "data_sha256": "6145b737644f98c100a36e3697304f8e7df829b42d07941d570f9419b7de930c",
+      "log_sha256": "0618587d5194b0516395bb69a16c47d8bc1c82a4dc65d0074831e83f37ff1cf8",
+      "com1_sha256": "f029ab901ca15984cea22a1ad7093fdee041ae9a829add6594ea31877bee5d8c"
+    },
+    {
+      "point": "T504",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "T",
+      "pid": 26122,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.07911900000000016,
+          "warm_seconds": 0.08696199999999998
+        }
+      ],
+      "first_seconds": 0.07913199999999998,
+      "warm_seconds": 0.08696199999999998,
+      "wall_seconds": 2.06490116706118,
+      "children_cpu_seconds": 2.0646489999999975,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104784105472,
+      "faults": 8208,
+      "retired": 2891498623,
+      "data_sha256": "7752c70513b7bac8c1a06fd79c10a297c49d32835c1ce9ed7b740dc70294e035",
+      "log_sha256": "4684b0a752334f9c3867220fbac2833967c1d96df6abc976dfb694a7406ff8e2",
+      "com1_sha256": "f029ab901ca15984cea22a1ad7093fdee041ae9a829add6594ea31877bee5d8c"
+    },
+    {
+      "point": "S504",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "S",
+      "pid": 26157,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.1307419999999997,
+          "warm_seconds": 0.08682900000000027
+        }
+      ],
+      "first_seconds": 0.13381799999999977,
+      "warm_seconds": 0.08682900000000027,
+      "wall_seconds": 2.4357083328068256,
+      "children_cpu_seconds": 3.501074000000001,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104783503360,
+      "faults": 8207,
+      "retired": 3762506488,
+      "data_sha256": "bb2f9fb350062bd5d5a6ab76f786536f6ba079e06b94b994eacaca8efed969ff",
+      "log_sha256": "1c370e3cbb529c654dda751a3d60cce7d9b20fb5cae93723b091e7ca8114f54e",
+      "com1_sha256": "06330022d6c23c8f182e84a630d6f498c218e7dbccf88fe88aa7b8a79f20ef9a"
+    },
+    {
+      "point": "P504",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "P",
+      "pid": 26228,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.6136239999999997,
+          "warm_seconds": 0.18073899999999998
+        },
+        {
+          "worker": 1,
+          "first_seconds": 0.5980279999999998,
+          "warm_seconds": 0.14536099999999985
+        },
+        {
+          "worker": 2,
+          "first_seconds": 0.6019809999999999,
+          "warm_seconds": 0.20477599999999985
+        },
+        {
+          "worker": 3,
+          "first_seconds": 0.6554170000000004,
+          "warm_seconds": 0.2047889999999999
+        }
+      ],
+      "first_seconds": 0.662598,
+      "warm_seconds": 0.2047889999999999,
+      "wall_seconds": 3.1017907089553773,
+      "children_cpu_seconds": 5.742836000000001,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104782696448,
+      "faults": 32798,
+      "retired": 4009039303,
+      "data_sha256": "64f17a83b2bd5a3122a0d9b63addf2cd7406e167c56130687abed8222d3ee990",
+      "log_sha256": "425456d5b9c86911522aabcd9995105971800956ba0509582455a50cdf46b018",
+      "com1_sha256": "10cf694f0344f798b323acf0b0d4137b4325db7925fc1df1e21f191e81bc1081"
+    },
+    {
+      "point": "T505",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "T",
+      "pid": 26264,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.006048999999999971,
+          "warm_seconds": 0.03627800000000003
+        }
+      ],
+      "first_seconds": 0.006056000000000061,
+      "warm_seconds": 0.03627800000000003,
+      "wall_seconds": 1.935187917202711,
+      "children_cpu_seconds": 1.9318340000000038,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104782151680,
+      "faults": 528,
+      "retired": 2818801673,
+      "data_sha256": "87d1ce5b3679a06e6b0403d53b28037497e46857fedaa45f8f70e1e46356c397",
+      "log_sha256": "ca5677ca41eb983cc97b9e0796e5a912a1848062153cab2cd4968dcd7f53a732",
+      "com1_sha256": "253de94abdb6271baef4d80c2d2018e1e64e6a7f9598658a12ae3691855b111f"
+    },
+    {
+      "point": "S505",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "S",
+      "pid": 26272,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.008823999999999721,
+          "warm_seconds": 0.04442900000000005
+        }
+      ],
+      "first_seconds": 0.011287999999999965,
+      "warm_seconds": 0.04442900000000005,
+      "wall_seconds": 2.251552041154355,
+      "children_cpu_seconds": 3.1691659999999935,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104781496320,
+      "faults": 528,
+      "retired": 3463388701,
+      "data_sha256": "574eedf5e33a2d696d12ef0ade395bd183a457228961aa7ae8c726af33f6adca",
+      "log_sha256": "5b2c10a0c566eed82139fbce6644ed793da6943e08dbb41fbc4ebcc31f44cb65",
+      "com1_sha256": "63e0b2d2536d7149b7ddcfa05ea27dbd58f7f06a357805c1ef3fa4089b2bccf6"
+    },
+    {
+      "point": "P505",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "P",
+      "pid": 26309,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.041983000000000104,
+          "warm_seconds": 0.0883980000000002
+        },
+        {
+          "worker": 1,
+          "first_seconds": 0.03668799999999983,
+          "warm_seconds": 0.09448200000000018
+        },
+        {
+          "worker": 2,
+          "first_seconds": 0.04323800000000011,
+          "warm_seconds": 0.0975299999999999
+        },
+        {
+          "worker": 3,
+          "first_seconds": 0.04180399999999995,
+          "warm_seconds": 0.08027000000000006
+        }
+      ],
+      "first_seconds": 0.052522999999999875,
+      "warm_seconds": 0.0975299999999999,
+      "wall_seconds": 2.3347888332791626,
+      "children_cpu_seconds": 3.6638110000000053,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104780890112,
+      "faults": 2078,
+      "retired": 3696265195,
+      "data_sha256": "996658f19d4e0c323af97a2aec71bc580362506594840e7345e6ff207dc1e3ac",
+      "log_sha256": "cc77be9f1d4b8124d183e439867ce88eb1402fb62eae6c5ce0eab605d7b1cea0",
+      "com1_sha256": "545090ff0560a2c70d301e612703a86fb09215d02a34f3a1bdb0ea19a0920277"
+    },
+    {
+      "point": "D505",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "D",
+      "pid": 26317,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.003025999999999973,
+          "warm_seconds": 0.075577
+        }
+      ],
+      "first_seconds": 0.0030319999999999236,
+      "warm_seconds": 0.075577,
+      "wall_seconds": 1.7084832917898893,
+      "children_cpu_seconds": 1.7089020000000055,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104780279808,
+      "faults": 528,
+      "retired": 2818801673,
+      "data_sha256": "5ec7299c756ebf09ed84263828e6f76fb73a5f55f7bbc47e4c33a89ca5921277",
+      "log_sha256": "3f839b8e57d4cb2115285f8270995bc735b4bd648ff85ff4d6b29ac48b786539",
+      "com1_sha256": "253de94abdb6271baef4d80c2d2018e1e64e6a7f9598658a12ae3691855b111f"
+    },
+    {
+      "point": "S506",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "S",
+      "pid": 26351,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.011164999999999647,
+          "warm_seconds": 0.036904999999999966
+        }
+      ],
+      "first_seconds": 0.011179999999999968,
+      "warm_seconds": 0.036904999999999966,
+      "wall_seconds": 2.2518460410647094,
+      "children_cpu_seconds": 3.1502350000000012,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104779702272,
+      "faults": 529,
+      "retired": 3470936696,
+      "data_sha256": "a4bec4a830dddc0dd5a6bf56289c1112fb6c86abd737c1b33e191d570a5fb65b",
+      "log_sha256": "4842d9c0533722dff8c3b7a245781565dabfedee85126e6a1d3090c3d3ba0766",
+      "com1_sha256": "5d754afb07652abfbba014022ae3247659b65baac00ec5637c2bc780d21983dc"
+    },
+    {
+      "point": "P506",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "P",
+      "pid": 26422,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.05080000000000018,
+          "warm_seconds": 0.09992599999999996
+        },
+        {
+          "worker": 1,
+          "first_seconds": 0.048184000000000005,
+          "warm_seconds": 0.09083400000000008
+        },
+        {
+          "worker": 2,
+          "first_seconds": 0.04553000000000029,
+          "warm_seconds": 0.07928900000000016
+        },
+        {
+          "worker": 3,
+          "first_seconds": 0.04582999999999959,
+          "warm_seconds": 0.08151099999999989
+        }
+      ],
+      "first_seconds": 0.05610599999999977,
+      "warm_seconds": 0.09992599999999996,
+      "wall_seconds": 2.332159582991153,
+      "children_cpu_seconds": 3.6622170000000063,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104779112448,
+      "faults": 2079,
+      "retired": 3602958553,
+      "data_sha256": "beef3b4251d01e24abb3cc5785dcc78ae514edc385ad791f03179341a1bb927c",
+      "log_sha256": "9e19cd7f625d54576fa37d010d6d43ff5ed05d0b81c2513998e9d9c018a06963",
+      "com1_sha256": "4e72f855bcea83c3ad3cd0a88b72ea2539ec1696af553ee6e9ab55f77e249b3e"
+    },
+    {
+      "point": "D506",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "D",
+      "pid": 26429,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.0030289999999999484,
+          "warm_seconds": 0.07554799999999995
+        }
+      ],
+      "first_seconds": 0.0030359999999998166,
+      "warm_seconds": 0.07554799999999995,
+      "wall_seconds": 1.7008832078427076,
+      "children_cpu_seconds": 1.7009079999999983,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104778502144,
+      "faults": 528,
+      "retired": 2818801673,
+      "data_sha256": "ae59f1c6f4ef63831368130ce1e04191ece3d18035b176b7e9dc46d43441824e",
+      "log_sha256": "f184e69e40b40abf09363e930cc8c8b023970d8598d6a6b79e091c6fefd93606",
+      "com1_sha256": "253de94abdb6271baef4d80c2d2018e1e64e6a7f9598658a12ae3691855b111f"
+    },
+    {
+      "point": "T506",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "T",
+      "pid": 26464,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.0030290000000001704,
+          "warm_seconds": 0.039296999999999915
+        }
+      ],
+      "first_seconds": 0.006060000000000176,
+      "warm_seconds": 0.039296999999999915,
+      "wall_seconds": 1.919645540881902,
+      "children_cpu_seconds": 1.918688999999997,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104777768960,
+      "faults": 528,
+      "retired": 2818801673,
+      "data_sha256": "e11c305e7b40429b9cd2dc82bd13c53767114c6ff3a45d28911a068374dbdd20",
+      "log_sha256": "8ce072f97f59732b0e0b006518ce32a416da9ffa26dc7c97583a1f789c7cf365",
+      "com1_sha256": "253de94abdb6271baef4d80c2d2018e1e64e6a7f9598658a12ae3691855b111f"
+    },
+    {
+      "point": "P507",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "P",
+      "pid": 26533,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.646919,
+          "warm_seconds": 0.25906699999999994
+        },
+        {
+          "worker": 1,
+          "first_seconds": 0.6758280000000001,
+          "warm_seconds": 0.2502200000000001
+        },
+        {
+          "worker": 2,
+          "first_seconds": 0.6285620000000001,
+          "warm_seconds": 0.238051
+        },
+        {
+          "worker": 3,
+          "first_seconds": 0.6307809999999998,
+          "warm_seconds": 0.2560030000000002
+        }
+      ],
+      "first_seconds": 0.6822789999999999,
+      "warm_seconds": 0.25906699999999994,
+      "wall_seconds": 3.106879583094269,
+      "children_cpu_seconds": 5.869114000000003,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104776065024,
+      "faults": 32799,
+      "retired": 3706663401,
+      "data_sha256": "a3d260d024eb65cf7cdf02b1e91248d4cec7d3636576d5cd5639b70870d062a6",
+      "log_sha256": "d2e47dc9caef58e1580f495a4045af4f3afb31f807e1c02a086973ba855e421d",
+      "com1_sha256": "922cbc240a72e90d23230a52c84e3c6509a109d1191511f93893bd6f2f035187"
+    },
+    {
+      "point": "D507",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "D",
+      "pid": 26569,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.07515399999999994,
+          "warm_seconds": 0.06632600000000011
+        }
+      ],
+      "first_seconds": 0.07516100000000003,
+      "warm_seconds": 0.06632600000000011,
+      "wall_seconds": 1.7769662500359118,
+      "children_cpu_seconds": 1.7750210000000024,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104775450624,
+      "faults": 8208,
+      "retired": 2891498623,
+      "data_sha256": "208e1d2f15ad375a60b9f061c921322421ee1a7bf4be7446e052bc0d2470256a",
+      "log_sha256": "d28e57bbeb25580d7ac29816570a71119d5e858b9e058d73fff7237c0b18bc1d",
+      "com1_sha256": "f029ab901ca15984cea22a1ad7093fdee041ae9a829add6594ea31877bee5d8c"
+    },
+    {
+      "point": "T507",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "T",
+      "pid": 26576,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.08217600000000003,
+          "warm_seconds": 0.08679900000000007
+        }
+      ],
+      "first_seconds": 0.08524299999999996,
+      "warm_seconds": 0.08679900000000007,
+      "wall_seconds": 2.0617884160019457,
+      "children_cpu_seconds": 2.057360999999993,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104774860800,
+      "faults": 8208,
+      "retired": 2891498623,
+      "data_sha256": "078036152fab3e324d29940b6c01e602ec5e8c7150686c176deaf78128dba6b0",
+      "log_sha256": "b4e0bdc025e5aa7c012d7804ada7d1a8d9bb2968c7b3b18f5f4fbaba6f43c76c",
+      "com1_sha256": "f029ab901ca15984cea22a1ad7093fdee041ae9a829add6594ea31877bee5d8c"
+    },
+    {
+      "point": "S507",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "S",
+      "pid": 26996,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.14274399999999998,
+          "warm_seconds": 0.07742400000000016
+        }
+      ],
+      "first_seconds": 0.14581599999999995,
+      "warm_seconds": 0.07742400000000016,
+      "wall_seconds": 2.440315874759108,
+      "children_cpu_seconds": 3.486309999999987,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104773201920,
+      "faults": 8207,
+      "retired": 3555341149,
+      "data_sha256": "09420368bc7166f40da571cfc18b313424945d8e7b620287a5cce866ccb0810f",
+      "log_sha256": "bb2e8c41ae24e1a87f06910ddf0469d99841ed42b20dfdc486c216989a04fa49",
+      "com1_sha256": "92a049c1fb58fa51d4588a86968b6fccbce3a3e41a4b1dfdc5521b8aead9e854"
+    },
+    {
+      "point": "D508",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "D",
+      "pid": 27128,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.0199450000000001,
+          "warm_seconds": 0.07256299999999993
+        }
+      ],
+      "first_seconds": 0.019951000000000052,
+      "warm_seconds": 0.07256299999999993,
+      "wall_seconds": 1.7114428342320025,
+      "children_cpu_seconds": 1.709369000000006,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104772583424,
+      "faults": 2064,
+      "retired": 2833073715,
+      "data_sha256": "76f81d68dfdea0889a862bccb447c032dd3735adf4703ccba6e62d802e8e3ecb",
+      "log_sha256": "cbfbb86ed0698135ceeafe1228a404dfebe5968047f0a5bd1edcf3ce64e34c0b",
+      "com1_sha256": "7cc70cfe28a4fc0ec35414e2cd2625d8a977413c96ec5bd3a06691dcf6b2c50c"
+    },
+    {
+      "point": "T508",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "T",
+      "pid": 27163,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.02116399999999996,
+          "warm_seconds": 0.03627899999999995
+        }
+      ],
+      "first_seconds": 0.02419400000000005,
+      "warm_seconds": 0.03627899999999995,
+      "wall_seconds": 1.9229759168811142,
+      "children_cpu_seconds": 1.9199610000000007,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104772009984,
+      "faults": 2064,
+      "retired": 2833073715,
+      "data_sha256": "6abde7ad0a1d18bdb6423ea2470f87bce1a3f31745272eace2c1f402643b8be3",
+      "log_sha256": "0af5dc3ca305290816476a2d90c969432270dc91173cc45eba32af45ee824dac",
+      "com1_sha256": "7cc70cfe28a4fc0ec35414e2cd2625d8a977413c96ec5bd3a06691dcf6b2c50c"
+    },
+    {
+      "point": "S508",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "S",
+      "pid": 27170,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.043252999999999986,
+          "warm_seconds": 0.04581500000000016
+        }
+      ],
+      "first_seconds": 0.04576000000000002,
+      "warm_seconds": 0.04581500000000016,
+      "wall_seconds": 2.2544941660016775,
+      "children_cpu_seconds": 3.228340999999997,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104771407872,
+      "faults": 2064,
+      "retired": 3568395939,
+      "data_sha256": "e9b8cd350fb07b0b7e2cde965d6c039d1d8e07053a712d99de3d4db2ca54b0f1",
+      "log_sha256": "ff4105eb2d0f8607c96ac50e13efb9f246dc01138ccec53fd5ee25f8381b5129",
+      "com1_sha256": "4e527f97b036c05371023f5a31599607e02a9f7a652e228ea5471451525044b6"
+    },
+    {
+      "point": "P508",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "P",
+      "pid": 27178,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.1591389999999997,
+          "warm_seconds": 0.22509099999999993
+        },
+        {
+          "worker": 1,
+          "first_seconds": 0.16889999999999983,
+          "warm_seconds": 0.2221930000000003
+        },
+        {
+          "worker": 2,
+          "first_seconds": 0.15061100000000005,
+          "warm_seconds": 0.21069400000000016
+        },
+        {
+          "worker": 3,
+          "first_seconds": 0.15068899999999985,
+          "warm_seconds": 0.21609100000000003
+        }
+      ],
+      "first_seconds": 0.17638099999999968,
+      "warm_seconds": 0.22509099999999993,
+      "wall_seconds": 2.524179833009839,
+      "children_cpu_seconds": 4.3942980000000045,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104770805760,
+      "faults": 8223,
+      "retired": 3607028163,
+      "data_sha256": "936099f39de7033b332b137c1567994324732d3fbcf1f39174605014bd544761",
+      "log_sha256": "7940fb09817ec626c7955e77f78fa99e0edcafa7baa6c9b8427847a5dbe794a8",
+      "com1_sha256": "69cd0e8116fdf5160e9a4caeadc9c2985be083095bce8af9c8b24a6d7d7f1641"
+    },
+    {
+      "point": "T509",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "T",
+      "pid": 27214,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.07947800000000016,
+          "warm_seconds": 0.08417799999999986
+        }
+      ],
+      "first_seconds": 0.07948400000000011,
+      "warm_seconds": 0.08417799999999986,
+      "wall_seconds": 2.0293212919496,
+      "children_cpu_seconds": 2.0282300000000113,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104770203648,
+      "faults": 8208,
+      "retired": 2891498623,
+      "data_sha256": "96ea45a56a7d9025b93d52ea2bfddb6410aeeb5d4e84ab4eeca89af18e9887ef",
+      "log_sha256": "6ea294117d76890fecb63368542427230dfeb6f8f07a2756406dfdfd5c96748d",
+      "com1_sha256": "f029ab901ca15984cea22a1ad7093fdee041ae9a829add6594ea31877bee5d8c"
+    },
+    {
+      "point": "S509",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "S",
+      "pid": 27221,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.10102000000000011,
+          "warm_seconds": 0.0748770000000003
+        }
+      ],
+      "first_seconds": 0.1040770000000002,
+      "warm_seconds": 0.0748770000000003,
+      "wall_seconds": 2.328108625020832,
+      "children_cpu_seconds": 3.2088459999999976,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104769601536,
+      "faults": 8208,
+      "retired": 3495384821,
+      "data_sha256": "bd8da6b12af7746310fd0e3809ebf214ed0daa901b374e3f3fec150cb4f34362",
+      "log_sha256": "8ae3311d03f053ebeb206aa8b40f44c95f79540f33b342f3a0affc03a8bf6da6",
+      "com1_sha256": "57919b8c36918246778e7c535668fa28e9ffa4771b47fe8f0c9ef7013a59994d"
+    },
+    {
+      "point": "P509",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "P",
+      "pid": 27257,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.6527569999999998,
+          "warm_seconds": 0.2521500000000003
+        },
+        {
+          "worker": 1,
+          "first_seconds": 0.6268799999999999,
+          "warm_seconds": 0.2573660000000002
+        },
+        {
+          "worker": 2,
+          "first_seconds": 0.6817700000000002,
+          "warm_seconds": 0.2399910000000003
+        },
+        {
+          "worker": 3,
+          "first_seconds": 0.630979,
+          "warm_seconds": 0.2713270000000003
+        }
+      ],
+      "first_seconds": 0.6915119999999999,
+      "warm_seconds": 0.2713270000000003,
+      "wall_seconds": 3.1441361671313643,
+      "children_cpu_seconds": 6.064394,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104768991232,
+      "faults": 32799,
+      "retired": 3968432634,
+      "data_sha256": "c21d612c5fd1c76732ed8ce291e6c431ac091945a38d8bf2c776ab11e72843e7",
+      "log_sha256": "a37016639931cc77963cdfbfc32ee1ad55f893fbec0153931940c5f3d69e0af5",
+      "com1_sha256": "2b416ca5c121c982dc31788f17a6474d9f7fb67f65de669be2faecf1c23e1cd0"
+    },
+    {
+      "point": "D509",
+      "pages": 8192,
+      "rounds": 2048,
+      "mode": "D",
+      "pid": 27266,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.07256299999999993,
+          "warm_seconds": 0.06607699999999994
+        }
+      ],
+      "first_seconds": 0.07257000000000002,
+      "warm_seconds": 0.06607699999999994,
+      "wall_seconds": 1.7731771250255406,
+      "children_cpu_seconds": 1.7673350000000028,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104768380928,
+      "faults": 8208,
+      "retired": 2891498623,
+      "data_sha256": "0be431ea0bdc090d2a5c81009fc67c7a32d019e553a484513a0ece436aa01096",
+      "log_sha256": "5d27b1e3efa4226601c9453854ee79cf630575fef904396645690e0627aa5e50",
+      "com1_sha256": "f029ab901ca15984cea22a1ad7093fdee041ae9a829add6594ea31877bee5d8c"
+    },
+    {
+      "point": "S510",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "S",
+      "pid": 27300,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.041143999999999625,
+          "warm_seconds": 0.04682699999999995
+        }
+      ],
+      "first_seconds": 0.04338699999999962,
+      "warm_seconds": 0.04682699999999995,
+      "wall_seconds": 2.2623070836998522,
+      "children_cpu_seconds": 3.24953100000001,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104767791104,
+      "faults": 2063,
+      "retired": 3607203523,
+      "data_sha256": "0edf8b133861ac63a72699c6aa63bcb1bbdabeea43dc05cf1269801242a233ba",
+      "log_sha256": "43e725965a7cc987152cc0820ffc7fc1e998acb5f1e66a532093a7a9fc11fcc9",
+      "com1_sha256": "fa7aa27be42b0aba01eba036ff1e7d4b971449f267eb878c6732cc78713cc3cb"
+    },
+    {
+      "point": "P510",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "P",
+      "pid": 27308,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.168555,
+          "warm_seconds": 0.21410200000000001
+        },
+        {
+          "worker": 1,
+          "first_seconds": 0.1589640000000001,
+          "warm_seconds": 0.18917800000000007
+        },
+        {
+          "worker": 2,
+          "first_seconds": 0.17565300000000006,
+          "warm_seconds": 0.21717500000000012
+        },
+        {
+          "worker": 3,
+          "first_seconds": 0.16309200000000024,
+          "warm_seconds": 0.20378300000000005
+        }
+      ],
+      "first_seconds": 0.18089200000000005,
+      "warm_seconds": 0.21717500000000012,
+      "wall_seconds": 2.5731969587504864,
+      "children_cpu_seconds": 4.452300000000006,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104767180800,
+      "faults": 8223,
+      "retired": 3772099425,
+      "data_sha256": "8dbf901167da3823cd1135824d1ca316f4767b5f79e1d872e96d09b7884e184a",
+      "log_sha256": "e17ffabd4c47755aafb17d6ec4106e81bd50375beb0fbd8218d6b1968d011065",
+      "com1_sha256": "71369d409a221f724d8dc3249d571740e633174c8b96aa4a034ee60f55738ec6"
+    },
+    {
+      "point": "D510",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "D",
+      "pid": 27344,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.018151000000000028,
+          "warm_seconds": 0.0725039999999999
+        }
+      ],
+      "first_seconds": 0.01816200000000001,
+      "warm_seconds": 0.0725039999999999,
+      "wall_seconds": 1.7049701670184731,
+      "children_cpu_seconds": 1.705345999999997,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104766570496,
+      "faults": 2064,
+      "retired": 2833073715,
+      "data_sha256": "dcb6ee1b6def1bf9f2340bbefa31b9306de572b8c747b11e6ddbd28fc413f5e1",
+      "log_sha256": "3e8e5eeb12ff91ddaa669abd263c64e42aa1f0ec50ff25fd29b9d70a2083f26f",
+      "com1_sha256": "7cc70cfe28a4fc0ec35414e2cd2625d8a977413c96ec5bd3a06691dcf6b2c50c"
+    },
+    {
+      "point": "T510",
+      "pages": 2048,
+      "rounds": 8192,
+      "mode": "T",
+      "pid": 27350,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.020274000000000125,
+          "warm_seconds": 0.038814000000000126
+        }
+      ],
+      "first_seconds": 0.02330399999999999,
+      "warm_seconds": 0.038814000000000126,
+      "wall_seconds": 1.9276938331313431,
+      "children_cpu_seconds": 1.9285160000000072,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104765980672,
+      "faults": 2064,
+      "retired": 2833073715,
+      "data_sha256": "b4b0448b8bf87435bfe1e5e21b1481165fc6f0a65ccde960606fe23492401e29",
+      "log_sha256": "cace2f067870da823bc7b93c51b749e41564ca822592d8089400150b70e50638",
+      "com1_sha256": "7cc70cfe28a4fc0ec35414e2cd2625d8a977413c96ec5bd3a06691dcf6b2c50c"
+    },
+    {
+      "point": "P511",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "P",
+      "pid": 27385,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.04341699999999982,
+          "warm_seconds": 0.08838800000000013
+        },
+        {
+          "worker": 1,
+          "first_seconds": 0.049641999999999964,
+          "warm_seconds": 0.08229799999999976
+        },
+        {
+          "worker": 2,
+          "first_seconds": 0.03461599999999976,
+          "warm_seconds": 0.05874399999999991
+        },
+        {
+          "worker": 3,
+          "first_seconds": 0.04352400000000012,
+          "warm_seconds": 0.08228500000000016
+        }
+      ],
+      "first_seconds": 0.05385699999999982,
+      "warm_seconds": 0.08838800000000013,
+      "wall_seconds": 2.303600207902491,
+      "children_cpu_seconds": 3.5028280000000027,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104765378560,
+      "faults": 2078,
+      "retired": 3573294526,
+      "data_sha256": "a42699af083c5fd982ca0e386b81ef477b0f2a78cc09a9bbc43bb8d5f54547a2",
+      "log_sha256": "a30855b415ad01cfc10471f89d7fefe2362749d376d9677acb2297cbd56e9127",
+      "com1_sha256": "b703d979cbdfd794ea5a0a18138e99d53647346bb6edf2f7d3c408db206264ea"
+    },
+    {
+      "point": "D511",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "D",
+      "pid": 27393,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.003031000000000006,
+          "warm_seconds": 0.07556399999999996
+        }
+      ],
+      "first_seconds": 0.0060669999999998225,
+      "warm_seconds": 0.07556399999999996,
+      "wall_seconds": 1.70687554217875,
+      "children_cpu_seconds": 1.7047830000000115,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104764768256,
+      "faults": 528,
+      "retired": 2818801673,
+      "data_sha256": "ff5459f1c3d4f2860978d37696b2b30e7fabba0ee3dda29a4d830965acefb2f4",
+      "log_sha256": "8a38b59085f1ff069bb59d1ed3585f48c358121a2c469900952318dd6975f45b",
+      "com1_sha256": "253de94abdb6271baef4d80c2d2018e1e64e6a7f9598658a12ae3691855b111f"
+    },
+    {
+      "point": "T511",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "T",
+      "pid": 27399,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.0027890000000001525,
+          "warm_seconds": 0.03820499999999982
+        }
+      ],
+      "first_seconds": 0.005821999999999994,
+      "warm_seconds": 0.03820499999999982,
+      "wall_seconds": 1.895373832900077,
+      "children_cpu_seconds": 1.8931860000000054,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104764178432,
+      "faults": 528,
+      "retired": 2818801673,
+      "data_sha256": "142934b9f2bb4b67fed6517c5ac6abc81b0f5b6c911c0263ad2f0340c8418b52",
+      "log_sha256": "d2413872d6f8c32ae5e6dd98aeb7ab6c1e0e516e31ab8808e54aefd19b67bff6",
+      "com1_sha256": "253de94abdb6271baef4d80c2d2018e1e64e6a7f9598658a12ae3691855b111f"
+    },
+    {
+      "point": "S511",
+      "pages": 512,
+      "rounds": 32768,
+      "mode": "S",
+      "pid": 27434,
+      "uid": 501,
+      "nice": -5,
+      "workers": [
+        {
+          "worker": 0,
+          "first_seconds": 0.009113000000000149,
+          "warm_seconds": 0.03851300000000002
+        }
+      ],
+      "first_seconds": 0.009129000000000165,
+      "warm_seconds": 0.03851300000000002,
+      "wall_seconds": 2.2416812917217612,
+      "children_cpu_seconds": 3.132493999999996,
+      "cpu_scope": "rusage_children_includes_runner_and_ps",
+      "free_bytes_before": 104763576320,
+      "faults": 527,
+      "retired": 3519691624,
+      "data_sha256": "6e19b91bb567db8554d46816143b45dda3727b1615e4b52eaa8eda7747eec9ba",
+      "log_sha256": "09580a702dde3b8a0af267d15ea49fdbee44052eedc43ce2ebb727b12b62ef76",
+      "com1_sha256": "b2cd8099f5b0ace831fb86f1441d48af6d6d7ad4387c14d83bef984a976de23c"
+    }
+  ],
+  "groups": {
+    "512-D": {
+      "points": [
+        "D500",
+        "D505",
+        "D506",
+        "D511"
+      ],
+      "median_first_seconds": 0.004221999999999837,
+      "median_warm_seconds": 0.07555599999999996,
+      "median_children_cpu_seconds": 1.7063680000000057
+    },
+    "512-T": {
+      "points": [
+        "T500",
+        "T505",
+        "T506",
+        "T511"
+      ],
+      "median_first_seconds": 0.006058000000000119,
+      "median_warm_seconds": 0.03875099999999987,
+      "median_children_cpu_seconds": 1.9252615000000004
+    },
+    "512-S": {
+      "points": [
+        "S500",
+        "S505",
+        "S506",
+        "S511"
+      ],
+      "median_first_seconds": 0.011233999999999966,
+      "median_warm_seconds": 0.03781799999999991,
+      "median_children_cpu_seconds": 3.1454490000000006
+    },
+    "512-P": {
+      "points": [
+        "P500",
+        "P505",
+        "P506",
+        "P511"
+      ],
+      "median_first_seconds": 0.05318999999999985,
+      "median_warm_seconds": 0.0938905000000001,
+      "median_children_cpu_seconds": 3.6435330000000032
+    },
+    "2048-D": {
+      "points": [
+        "D501",
+        "D503",
+        "D508",
+        "D510"
+      ],
+      "median_first_seconds": 0.018158000000000007,
+      "median_warm_seconds": 0.07308449999999989,
+      "median_children_cpu_seconds": 1.7181835000000032
+    },
+    "2048-T": {
+      "points": [
+        "T501",
+        "T503",
+        "T508",
+        "T510"
+      ],
+      "median_first_seconds": 0.022237000000000062,
+      "median_warm_seconds": 0.03893250000000015,
+      "median_children_cpu_seconds": 1.9369280000000026
+    },
+    "2048-S": {
+      "points": [
+        "S501",
+        "S503",
+        "S508",
+        "S510"
+      ],
+      "median_first_seconds": 0.04508600000000018,
+      "median_warm_seconds": 0.042963500000000154,
+      "median_children_cpu_seconds": 3.246718500000005
+    },
+    "2048-P": {
+      "points": [
+        "P501",
+        "P503",
+        "P508",
+        "P510"
+      ],
+      "median_first_seconds": 0.17990099999999987,
+      "median_warm_seconds": 0.22113300000000002,
+      "median_children_cpu_seconds": 4.423299000000005
+    },
+    "8192-D": {
+      "points": [
+        "D502",
+        "D504",
+        "D507",
+        "D509"
+      ],
+      "median_first_seconds": 0.07302300000000006,
+      "median_warm_seconds": 0.06949349999999999,
+      "median_children_cpu_seconds": 1.7795809999999999
+    },
+    "8192-T": {
+      "points": [
+        "T502",
+        "T504",
+        "T507",
+        "T509"
+      ],
+      "median_first_seconds": 0.07957800000000004,
+      "median_warm_seconds": 0.08669350000000009,
+      "median_children_cpu_seconds": 2.0491579999999954
+    },
+    "8192-S": {
+      "points": [
+        "S502",
+        "S504",
+        "S507",
+        "S509"
+      ],
+      "median_first_seconds": 0.13981699999999986,
+      "median_warm_seconds": 0.07816550000000011,
+      "median_children_cpu_seconds": 3.493691999999994
+    },
+    "8192-P": {
+      "points": [
+        "P502",
+        "P504",
+        "P507",
+        "P509"
+      ],
+      "median_first_seconds": 0.6868954999999999,
+      "median_warm_seconds": 0.2569005,
+      "median_children_cpu_seconds": 5.966754000000002
+    }
+  }
+}

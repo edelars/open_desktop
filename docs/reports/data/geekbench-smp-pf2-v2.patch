@@ -1,0 +1,83 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -668,6 +668,8 @@
+     reason: Mutex<Option<ParallelFinish>>,
+     /// The vCPU that holds the split-lock gate, or [`NO_OWNER`].
+     split_owner: AtomicUsize,
++    /// Scheduling hint only: the last eligible descriptor requester.
++    last_descriptor_request: AtomicUsize,
+     controller: OnceLock<Thread>,
+     /// The single clock owner (D7): the lock is above the APIC lock in the order (a charge takes
+     /// the APIC lock under it); nothing takes it under the APIC lock.
+@@ -979,12 +981,52 @@
+     ) -> Result<(), String> {
+         let cell = &self.cells[cpu];
+         let deadline = Instant::now() + self.config.split_timeout;
++        let eligible = !count_split_lock && !preserve_owner_kick && self.source_free;
++        let previous = if eligible {
++            self.last_descriptor_request.swap(cpu, Ordering::Relaxed)
++        } else {
++            NO_OWNER
++        };
++        let gathering = previous != NO_OWNER
++            && previous != cpu
++            && self.split_owner.load(SEQ) == NO_OWNER
++            && !self.others_quiet(cpu)
++            && !self.stop_all.load(SEQ)
++            && !self.finish.load(SEQ);
++        if gathering {
++            // No guest effects occur here: stay quiet until owning the gate or failing.
++            // The previous-request hint is not part of the ownership/quiet protocol.
++            cell.quiet.store(true, SEQ);
++            let until = Instant::now() + Duration::from_micros(20);
++            loop {
++                let owner = self.split_owner.load(SEQ);
++                if owner != NO_OWNER {
++                    self.kicks.unpark(owner);
++                    break;
++                }
++                if self.others_quiet(cpu)
++                    || self.stop_all.load(SEQ)
++                    || self.finish.load(SEQ)
++                    || Instant::now() >= until
++                    || Instant::now() >= deadline
++                {
++                    break;
++                }
++                std::hint::spin_loop();
++            }
++        }
+         loop {
+             if self.finish.load(SEQ) {
++                if gathering {
++                    cell.quiet.store(false, SEQ);
++                }
+                 return Err("the run is ending".to_owned());
+             }
+             match self.split_owner.compare_exchange(NO_OWNER, cpu, SEQ, SEQ) {
+                 Ok(_) => {
++                    if gathering {
++                        cell.quiet.store(false, SEQ);
++                    }
+                     // The owner asks only peers not already quiet to reach a boundary.
+                     self.kick_nonquiet_peers(cpu);
+                     if preserve_owner_kick {
+@@ -1027,7 +1069,9 @@
+                         }
+                         thread::park_timeout(Duration::from_micros(200));
+                     }
+-                    cell.quiet.store(false, SEQ);
++                    if !gathering {
++                        cell.quiet.store(false, SEQ);
++                    }
+                 }
+             }
+         }
+@@ -2377,6 +2421,7 @@
+         finish: AtomicBool::new(false),
+         reason: Mutex::new(None),
+         split_owner: AtomicUsize::new(NO_OWNER),
++        last_descriptor_request: AtomicUsize::new(NO_OWNER),
+         controller: OnceLock::new(),
+         owner: Mutex::new(owner),
+         accounted_retired: AtomicU64::new(0),

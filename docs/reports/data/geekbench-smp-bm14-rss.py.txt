@@ -1,0 +1,28 @@
+import json,subprocess,time,sys
+from pathlib import Path
+L=Path(__file__).resolve().parent
+runs=Path('work/debian-bench/runs')
+done=set()
+end=time.monotonic()+1100
+with (L/'bm14-rss.jsonl').open('x') as out:
+ while time.monotonic()<end and len(done)<8:
+  for d in sorted(runs.glob('20261214-10????-firmware-geekbench-4vcpu')):
+   if d.name<'20261214-102100' or d.name in done:continue
+   path=d/'smp-order-events.jsonl'
+   if not path.exists():continue
+   events=[json.loads(line) for line in path.read_text().splitlines() if line.endswith('}')]
+   if not events or events[0]['endpoint']!='navigation':continue
+   if len(events)>3 or events[-1].get('event')=='stop':
+    done.add(d.name);continue
+   if len(events)!=3 or events[-1].get('name')!='File Compression':continue
+   lag=time.time()-path.stat().st_mtime
+   if lag<28:continue
+   p=events[0]['pid']
+   pid,uid,nice,rss=map(int,subprocess.check_output(['ps','-p',str(p),'-o','pid=,uid=,nice=,rss=']).split())
+   assert (pid,uid,nice)==(p,501,-5) and rss>0
+   assert len(path.read_text().splitlines())==3
+   row=dict(run=d.name,pid=pid,uid=uid,nice=nice,rss_kib=rss,after_marker_mtime=lag,sha256=events[0]['runner_sha256'])
+   out.write(json.dumps(row)+'\n');out.flush()
+   done.add(d.name)
+  time.sleep(1)
+print(len(done))

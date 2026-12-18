@@ -1,0 +1,12 @@
+{
+  "A": "34a34a47efb11196008e68d4afa9ef29c38c59a97c3577577b17185bf5a04939",
+  "B": "8edc0ac402da0c9146a5cbc1a1f06a934e55681426e73424dff4715604264841",
+  "jit_A": "ef3ae8de9f3965d4e9a917c95fea94a6692d3aeb9c6e2a4d277336c867406a4d",
+  "jit_B": "e460e1a9fc6726cf3ef582cb767d151b72ec27576f399876e7b0cf92d7f839a0",
+  "diff": [
+    [
+      "ef3ae8de9f3965d4e9a917c95fea94a6692d3aeb9c6e2a4d277336c867406a4d  crates/od-machine/src/turbo/jit.rs",
+      "e460e1a9fc6726cf3ef582cb767d151b72ec27576f399876e7b0cf92d7f839a0  crates/od-machine/src/turbo/jit.rs"
+    ]
+  ]
+}

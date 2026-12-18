@@ -1,0 +1,20 @@
+from pathlib import Path
+import json,statistics
+l=Path(__file__).resolve().parent
+def read(name): return json.loads((l/name).read_text())
+rows=[dict(variant=v,**r) for v,file in [('L','L-S180-observed.json'),('N','N-S181-observed.json')] for r in read(file)]
+rows.sort(key=lambda r:r['point'])
+assert [r['point'] for r in rows]==['S'+str(i) for i in range(180,196)]
+assert ''.join(r['variant'] for r in rows)=='LNNLNLLNNLLNLNNL'
+(l/'solo.json').write_text(json.dumps(rows,indent=2)+'\n')
+all_s=[r for file in ['LN-160.json','LN-170.json'] for r in read(file) if r['point'][0]=='S']+rows
+for field in ['kernel_sha256','initrd_sha256','firmware_sha256','esp_sha256','seed_sha256']:
+    assert len({r[field] for r in all_s})==1
+for v in 'LN':
+    assert len({r['runner_sha256'] for r in all_s if r['variant']==v})==1
+for key in ('first_us','warm_us','total_us','cpu_s','wall_s'):
+    print(key)
+    for group in [rows[i:i+4] for i in range(0,16,4)]+[rows,all_s]:
+        x,y=[[r[key] for r in group if r['variant']==v] for v in 'LN']
+        b,c=map(statistics.median,[x,y])
+        print(len(group),b,c,round(100*(c/b-1),3), min(x),max(x),min(y),max(y))

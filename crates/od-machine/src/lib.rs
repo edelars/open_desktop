@@ -279,6 +279,7 @@ pub use linux_direct::{
     load_linux_direct_board_with_nvme_and_vcpus, load_linux_direct_board_with_vcpus,
     run_firmware_unified, run_firmware_unified_guest,
     run_firmware_unified_guest_with_msr_unknown_as_stop,
+    run_firmware_unified_guest_with_page_fault_signature,
     run_firmware_unified_guest_with_parallel_frames, run_firmware_unified_guest_with_quantum_hook,
     run_firmware_unified_marked, run_firmware_unified_profiled, run_firmware_unified_traced,
     run_linux_direct_board, run_linux_direct_board_set, run_linux_direct_board_set_observed,
@@ -319,9 +320,9 @@ pub use execution_observations::{
     LINUX_INSTRUCTION_PATH_TRACE_START_HITS, LINUX_PAGE_FAULT_EVENT_CAPACITY,
     LINUX_PAGE_FAULT_WALK_ENTRY_CAPACITY, LINUX_RDTSC_CLOCK_TRACE_CAPACITY,
     LINUX_RDTSC_PREFIX_CAPACITY, LINUX_RDTSC_PREFIX_SENTINEL_RIP, LINUX_RDTSC_SAMPLE_CAPACITY,
-    LINUX_RDTSC_SITE_CAPACITY, LinuxExecutionObservations, PostIretPageWalkSnapshot,
-    RdtscClockTraceSample, RdtscEntrySample, RdtscPrefixSample, RdtscPrefixStatus,
-    RdtscSampleWindow, RdtscSiteCount, RdtscSiteSample,
+    LINUX_RDTSC_SITE_CAPACITY, LinuxExecutionObservations, PageFaultMemoryWindow,
+    PageFaultSignatureSnapshot, PostIretPageWalkSnapshot, RdtscClockTraceSample, RdtscEntrySample,
+    RdtscPrefixSample, RdtscPrefixStatus, RdtscSampleWindow, RdtscSiteCount, RdtscSiteSample,
 };
 pub use execution_observations::{
     ElfMmuGatherCapture, ElfMmuGatherClosure, ElfMmuGatherContext, ElfMmuGatherInvocation,

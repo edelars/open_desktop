@@ -1,0 +1,22 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -1045,6 +1045,19 @@
+                     self.kick_nonquiet_peers(cpu);
+                     if preserve_owner_kick {
+                         self.kicks.kick(cpu);
++                    }
++                    // One bounded owner-only poll before the first park. This does not change
++                    // the deadline, the quiet proof, or the ordinary stop/timeout handling.
++                    if eligible && !self.others_quiet(cpu) {
++                        let spin_until = Instant::now() + Duration::from_micros(2);
++                        while !self.others_quiet(cpu)
++                            && !self.stop_all.load(SEQ)
++                            && !self.finish.load(SEQ)
++                            && Instant::now() < deadline
++                            && Instant::now() < spin_until
++                        {
++                            std::hint::spin_loop();
++                        }
+                     }
+                     loop {
+                         if self.others_quiet(cpu) {

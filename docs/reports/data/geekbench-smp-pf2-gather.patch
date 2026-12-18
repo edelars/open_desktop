@@ -1,0 +1,116 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -402,6 +402,8 @@
+     /// The thread touches no RAM: it stands on a boundary, sleeps, or waits inside its own
+     /// `split_acquire` before any effect of its instruction.
+     quiet: AtomicBool,
++    /// Laboratory-only: this vCPU is gathering before a descriptor-gate attempt.
++    cohort_pending: AtomicBool,
+     /// A call on an NVMe board may submit device work, or already owns an unfinished drain.
+     nvme_work: AtomicBool,
+     retired: AtomicU64,
+@@ -430,6 +432,7 @@
+             rep_restart: AtomicBool::new(vcpu.skip_first_boundary),
+             safe: AtomicBool::new(false),
+             quiet: AtomicBool::new(false),
++            cohort_pending: AtomicBool::new(false),
+             nvme_work: AtomicBool::new(false),
+             retired: AtomicU64::new(0),
+             steps: AtomicU64::new(0),
+@@ -979,12 +982,57 @@
+     ) -> Result<(), String> {
+         let cell = &self.cells[cpu];
+         let deadline = Instant::now() + self.config.split_timeout;
++        // Zero takes the original path without publishing a request or changing quiet.
++        static COHORT_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++        let cohort_us = if !count_split_lock && !preserve_owner_kick && self.source_free {
++            *COHORT_US.get_or_init(|| {
++                std::env::var("OD_COHORT_US")
++                    .ok()
++                    .and_then(|value| value.parse::<u64>().ok())
++                    .filter(|value| matches!(value, 0 | 2 | 5 | 10 | 20 | 40))
++                    .unwrap_or(0)
++            })
++        } else {
++            0
++        };
++        let cohort = cohort_us != 0;
++        if cohort {
++            // No instruction effects are made after publication until this CPU owns the gate.
++            cell.cohort_pending.store(true, SEQ);
++            cell.quiet.store(true, SEQ);
++            let until = Instant::now() + Duration::from_micros(cohort_us);
++            loop {
++                let owner = self.split_owner.load(SEQ);
++                if owner != NO_OWNER {
++                    self.kicks.unpark(owner);
++                    break;
++                }
++                if self.others_quiet(cpu)
++                    || self.stop_all.load(SEQ)
++                    || self.finish.load(SEQ)
++                    || Instant::now() >= until
++                    || Instant::now() >= deadline
++                {
++                    break;
++                }
++                std::hint::spin_loop();
++            }
++        }
+         loop {
+             if self.finish.load(SEQ) {
++                if cohort {
++                    cell.cohort_pending.store(false, SEQ);
++                    cell.quiet.store(false, SEQ);
++                }
+                 return Err("the run is ending".to_owned());
+             }
+             match self.split_owner.compare_exchange(NO_OWNER, cpu, SEQ, SEQ) {
+                 Ok(_) => {
++                    if cohort {
++                        // Ownership is visible before this vCPU stops being quiet.
++                        cell.cohort_pending.store(false, SEQ);
++                        cell.quiet.store(false, SEQ);
++                    }
+                     // The owner asks only peers not already quiet to reach a boundary.
+                     self.kick_nonquiet_peers(cpu);
+                     if preserve_owner_kick {
+@@ -1016,18 +1064,37 @@
+                     }
+                     cell.quiet.store(true, SEQ);
+                     self.kicks.unpark(owner);
++                    if cohort {
++                        let spin_until = Instant::now() + Duration::from_micros(1);
++                        while self.split_owner.load(SEQ) != NO_OWNER
++                            && !self.finish.load(SEQ)
++                            && !self.stop_all.load(SEQ)
++                            && Instant::now() < deadline
++                            && Instant::now() < spin_until
++                        {
++                            std::hint::spin_loop();
++                        }
++                    }
+                     while self.split_owner.load(SEQ) != NO_OWNER {
+                         if self.finish.load(SEQ) {
++                            if cohort {
++                                cell.cohort_pending.store(false, SEQ);
++                            }
+                             cell.quiet.store(false, SEQ);
+                             return Err("the run is ending".to_owned());
+                         }
+                         if Instant::now() >= deadline {
++                            if cohort {
++                                cell.cohort_pending.store(false, SEQ);
++                            }
+                             cell.quiet.store(false, SEQ);
+                             return Err("the exclusive vCPU did not release in time".to_owned());
+                         }
+                         thread::park_timeout(Duration::from_micros(200));
+                     }
+-                    cell.quiet.store(false, SEQ);
++                    if !cohort {
++                        cell.quiet.store(false, SEQ);
++                    }
+                 }
+             }
+         }

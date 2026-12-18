@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Oracle for sparse/init.c's unsigned 64-bit affine recurrence."""
+M = (1 << 64) - 1
+A = 6364136223846793005
+C = 1442695040888963407
+
+def jump(x, n):
+    mul, add = 1, 0
+    a, b = A, C
+    while n:
+        if n & 1:
+            mul, add = (a * mul) & M, (a * add + b) & M
+        a, b = (a * a) & M, (a * b + b) & M
+        n >>= 1
+    return (mul * x + add) & M
+
+for seed in range(1, 5):
+    x = seed
+    for n in range(17):
+        assert x == jump(seed, n)
+        x = (A * x + C) & M
+expected = (0x1be46c0b3b000001, 0xa48fb44613e00002,
+            0x5265a5ff77c00003, 0x7d01013766a00004)
+for cpu, value in enumerate(expected):
+    iterations = (6144 + cpu * 768) * 16
+    actual = jump(cpu + 1, 512 * iterations)
+    assert actual == value
+    print(f'worker={cpu} iterations_per_page={iterations} cpu_checksum=0x{actual:016x}')

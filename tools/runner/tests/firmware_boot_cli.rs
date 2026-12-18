@@ -46,6 +46,222 @@ struct Run {
     com1: PathBuf,
 }
 
+#[test]
+fn hdr_slow_runner_rejects_lf_trace_conflict() {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("od-hdr-lf-cli-{}-{id}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let bin = dir.join("rom.bin");
+    let mut rom = image(&[0xf4]);
+    rom[0x2a..0x2c].copy_from_slice(&u16::MAX.to_le_bytes());
+    rom[0x30..0x34].fill(0);
+    let crc = crc32(&rom);
+    rom[0x30..0x34].copy_from_slice(&crc.to_le_bytes());
+    fs::write(&bin, rom).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_od-runner"))
+        .args(["boot-firmware", "--image"])
+        .arg(&bin)
+        .arg("--com1-out")
+        .arg(dir.join("com1.bin"))
+        .args([
+            "--budget",
+            "10",
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+        ])
+        .env("OD_BACKGROUND_SLOW_SECTION", "hdr")
+        .env("OD_BACKGROUND_SLOW_WINDOW_OUT", dir.join("slow"))
+        .env("OD_COM1_LF_TRACE_OUT", dir.join("lf"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("background_slow_window"));
+    assert!(!dir.join("slow").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn causal_detail_boot_gate_accepts_matching_target_and_rejects_conflicts_before_guest() {
+    use std::os::fd::AsRawFd;
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("od-pc-detail-gate-{}-{id}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let mut rom = image(&[0xf4]);
+    rom[0x2a..0x2c].copy_from_slice(&u16::MAX.to_le_bytes());
+    rom[0x30..0x34].fill(0);
+    let crc = crc32(&rom);
+    rom[0x30..0x34].copy_from_slice(&crc.to_le_bytes());
+    let bin = dir.join("rom.bin");
+    fs::write(&bin, rom).unwrap();
+    for (name, target, detail, extra, accepted) in [
+        ("valid", "0x4000", "0x4000", "", true),
+        ("retired", "0x4000", "0x4000", "retired", true),
+        ("wall180", "0x4000", "0x4000", "wall180", true),
+        ("wall315", "0x4000", "0x4000", "wall315", true),
+        ("wall450", "0x4000", "0x4000", "wall450", true),
+        ("mixed450", "0x4000", "0x4000", "mixed450", false),
+        ("badwall", "0x4000", "0x4000", "badwall", false),
+        ("mixed", "0x4000", "0x4000", "mixed", false),
+        ("badtrigger", "0x4000", "0x4000", "badtrigger", false),
+        ("retired_mismatch", "0x4000", "0x4001", "retired", false),
+        ("mismatch", "0x4000", "0x4001", "", false),
+        ("malformed", "0xZZ", "0xZZ", "", false),
+        ("conflict", "0x4000", "0x4000", "lf", false),
+        ("horizon", "0x4000", "0x4000", "horizon", true),
+        (
+            "horizon_detail",
+            "0x4000",
+            "0x4000",
+            "horizon_detail",
+            false,
+        ),
+        (
+            "horizon_no_offset",
+            "0x4000",
+            "0x4000",
+            "horizon_no_offset",
+            false,
+        ),
+        (
+            "horizon_wrong_offset",
+            "0x4000",
+            "0x4000",
+            "horizon_wrong_offset",
+            false,
+        ),
+        ("remover", "0x4000", "0x4000", "remover", true),
+        (
+            "remover_detail",
+            "0x4000",
+            "0x4000",
+            "remover_detail",
+            false,
+        ),
+        (
+            "remover_no_offset",
+            "0x4000",
+            "0x4000",
+            "remover_no_offset",
+            false,
+        ),
+        (
+            "remover_wrong_offset",
+            "0x4000",
+            "0x4000",
+            "remover_wrong_offset",
+            false,
+        ),
+        (
+            "remover_retired",
+            "0x4000",
+            "0x4000",
+            "remover_retired",
+            false,
+        ),
+        (
+            "offset_without_section",
+            "0x4000",
+            "0x4000",
+            "offset_without_section",
+            false,
+        ),
+    ] {
+        let (_sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = receiver.as_raw_fd();
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, 0) }, 0);
+        let com = dir.join(format!("{name}.com"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_od-runner"));
+        command
+            .args(["boot-firmware", "--image"])
+            .arg(&bin)
+            .arg("--com1-out")
+            .arg(&com)
+            .args([
+                "--budget",
+                "10",
+                "--cpu-loop",
+                "unified",
+                "--guest",
+                "windows",
+                "--turbo-profile",
+            ])
+            .env(
+                "OD_BACKGROUND_PC_SNAPSHOT_OUT",
+                dir.join(format!("{name}-snapshot")),
+            )
+            .env("OD_TURBO_PC_MAP_OUT", dir.join(format!("{name}-map")))
+            .env("OD_TURBO_PC_MAP_RUNNER_SHA256", "a".repeat(64))
+            .env("OD_TURBO_PC_MAP_SOURCE_SHA256", "b".repeat(64))
+            .env("OD_BACKGROUND_PC_REQUEST_FD", fd.to_string())
+            .env("OD_BACKGROUND_PC_DETAIL_TARGET", target)
+            .env("OD_TURBO_PC_DETAIL_RIP", detail);
+        if extra.starts_with("horizon") {
+            command.env("OD_BACKGROUND_PC_SECTION", "horizon");
+            if extra != "horizon_detail" {
+                command.env_remove("OD_BACKGROUND_PC_DETAIL_TARGET");
+                command.env_remove("OD_TURBO_PC_DETAIL_RIP");
+            }
+        }
+        if extra.starts_with("remover") {
+            command.env("OD_BACKGROUND_PC_SECTION", "object_remover");
+            if extra != "remover_detail" && extra != "remover_retired" {
+                command.env_remove("OD_BACKGROUND_PC_DETAIL_TARGET");
+                command.env_remove("OD_TURBO_PC_DETAIL_RIP");
+            }
+        }
+        if matches!(
+            extra,
+            "horizon"
+                | "horizon_detail"
+                | "offset_without_section"
+                | "remover"
+                | "remover_detail"
+                | "remover_retired"
+        ) {
+            command.env("OD_BACKGROUND_PC_WALL_OFFSET", "60");
+        }
+        if extra == "horizon_wrong_offset" || extra == "remover_wrong_offset" {
+            command.env("OD_BACKGROUND_PC_WALL_OFFSET", "180");
+        }
+        if extra == "lf" {
+            command.env("OD_COM1_LF_TRACE_OUT", dir.join("conflict-lf"));
+        }
+        if extra == "retired" || extra == "remover_retired" {
+            command.env("OD_BACKGROUND_PC_TRIGGER", "retired");
+        }
+        if extra == "badtrigger" {
+            command.env("OD_BACKGROUND_PC_TRIGGER", "invalid");
+        }
+        if extra == "wall180" || extra == "mixed" {
+            command.env("OD_BACKGROUND_PC_WALL_OFFSET", "180");
+        }
+        if extra == "wall315" {
+            command.env("OD_BACKGROUND_PC_WALL_OFFSET", "315");
+        }
+        if extra == "wall450" || extra == "mixed450" {
+            command.env("OD_BACKGROUND_PC_WALL_OFFSET", "450");
+        }
+        if extra == "badwall" {
+            command.env("OD_BACKGROUND_PC_WALL_OFFSET", "181");
+        }
+        if extra == "mixed" || extra == "mixed450" {
+            command.env("OD_BACKGROUND_PC_TRIGGER", "retired");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if accepted { 0 } else { 3 }),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(com.exists(), accepted, "{name}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn unified_frame_journal_cli_accepts_one_and_two_vcpus_and_rejects_incomplete_options() {

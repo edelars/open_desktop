@@ -1,0 +1,8 @@
+87577   501 -5
+
+running 1 test
+cold_ns=55112125 warm_ns=54434375 turbo_retired=6360003 instructions_executed=6360004 iterations=30000 compiled_cold=8 compiled_warm=0 general_cold=1 general_warm=1 mxcsr=0x1f82
+test turbo::tests::legacy_sse_background_row_subnormal_microbench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3614 filtered out; finished in 0.11s
+

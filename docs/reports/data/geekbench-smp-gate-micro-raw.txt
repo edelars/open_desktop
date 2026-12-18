@@ -1,0 +1,40 @@
+A1
+pid=87641 uid=501 nice=-5
+
+running 1 test
+test parallel_run::tests::descriptor_gate_three_halted_peers_microbench ... pairs=200000 cold_ns=43124208 warm_ns=37015417 calls=[56, 3, 3, 3] wakes=[0, 1, 1, 1]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3645 filtered out; finished in 0.09s
+
+
+B1
+pid=87865 uid=501 nice=-5
+
+running 1 test
+test parallel_run::tests::descriptor_gate_three_halted_peers_microbench ... pairs=200000 cold_ns=4394667 warm_ns=4440917 calls=[92, 3, 3, 3] wakes=[0, 1, 1, 1]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3645 filtered out; finished in 0.02s
+
+
+B2
+pid=88022 uid=501 nice=-5
+
+running 1 test
+test parallel_run::tests::descriptor_gate_three_halted_peers_microbench ... pairs=200000 cold_ns=4361000 warm_ns=4417791 calls=[78, 3, 3, 3] wakes=[0, 1, 1, 1]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3645 filtered out; finished in 0.02s
+
+
+A2
+pid=88119 uid=501 nice=-5
+
+running 1 test
+test parallel_run::tests::descriptor_gate_three_halted_peers_microbench ... pairs=200000 cold_ns=35315834 warm_ns=37899709 calls=[21, 3, 3, 3] wakes=[0, 1, 1, 1]
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3645 filtered out; finished in 0.08s
+
+

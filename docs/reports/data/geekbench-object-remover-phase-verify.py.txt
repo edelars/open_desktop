@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Replay a sealed object-remover diagnostic; never launches a VM or samples."""
+import argparse
+from collections import Counter
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools/bench'))
+from turbo_pc_map import validate_sample, main_thread_pcs
+from background_phase_analyze import main_tree, cluster
+
+STAGES = ('object', 'background', 'horizon', 'remover')
+LABELS = {'object': 'Object Detection', 'background': 'Background Blur',
+          'horizon': 'Horizon Detection', 'remover': 'Object Remover'}
+EARLIER = {'File Compression', 'Navigation', 'HTML5 Browser', 'PDF Renderer',
+           'Photo Library', 'Clang', 'Text Processing', 'Asset Compression'}
+WINDOWS = {('horizon', n) for n in (450, 1250, 2450, 3650)} | {('remover', n) for n in (1, 60)}
+NSEC = 1_000_000_000
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def names(prefix):
+    return [m.group(1).decode('ascii', 'replace') for line in prefix.splitlines()
+            if (m := re.match(rb'^\s*Running ([^\r\n]+)', line))]
+
+
+def verify_boundary(boundary, transcript):
+    length = boundary['complete_bytes']
+    require(isinstance(length, int) and not isinstance(length, bool) and 0 < length <= len(transcript), 'invalid transcript length')
+    prefix = transcript[:length]
+    require(prefix.endswith(b'\n') and sha(prefix) == boundary['complete_sha256'], 'transcript prefix mismatch')
+    stages = names(prefix)
+    require(boundary['last_running'] == (stages[-1] if stages else None), 'last marker mismatch')
+    return stages
+
+
+def verify_stop(transcript, markers, launch_ns, stop):
+    # Only complete LF-terminated lines establish a section transition.
+    complete = transcript[:transcript.rfind(b'\n') + 1]
+    running = names(complete)
+    first = next((i for i, name in enumerate(running) if name not in EARLIER), len(running))
+    require(all(name in EARLIER for name in running[:first]), 'invalid earlier section')
+    sequence = running[first:]
+    canonical = [LABELS[stage] for stage in STAGES]
+    reason = stop['reason']
+    if reason in ('invalid_order', 'stage_changed_before_start'):
+        raise ValueError('invalid diagnostic stop: ' + reason)
+    if reason == 'next_section':
+        require(sequence == canonical + ['HDR'], 'next-section transcript order')
+        completed = canonical
+    else:
+        require(sequence == canonical[:len(sequence)], 'final transcript order')
+        completed = sequence
+    require(list(markers) == list(STAGES[:len(completed)]), 'final transcript/marker events disagree')
+    caps = {'object_cap': ('object', 600), 'background_cap': ('background', 3600),
+            'horizon_cap': ('horizon', 4500), 'remover_cap': ('remover', 180)}
+    if reason in caps:
+        stage, seconds = caps[reason]
+        require(bool(markers) and list(markers)[-1] == stage, 'cap does not match final stage')
+        require(stop['stop_mono_ns'] - markers[stage]['observed_mono_ns'] >= seconds * NSEC, 'stage cap elapsed too short')
+    elif reason == 'global_cap':
+        require(stop['stop_mono_ns'] - launch_ns >= 9900 * NSEC, 'global cap elapsed too short')
+    else:
+        require(reason in ('next_section', 'runner_exit'), 'unsupported stop reason')
+
+
+def verify(run, expected_sha):
+    run = Path(run).resolve()
+    require(re.fullmatch(r'[0-9a-f]{64}', expected_sha) is not None, 'invalid expected runner hash')
+    seal = json.loads((run / 'horizon-phase-seal.json').read_text())
+    raw = (run / 'horizon-phase-events.jsonl').read_bytes()
+    transcript = (run / 'com1-live.txt').read_bytes()
+    require(seal['run_id'] == run.name and seal['events_sha256'] == sha(raw), 'seal or events mismatch')
+    require(seal['com1_sha256'] == sha(transcript), 'transcript digest mismatch')
+    events = [json.loads(line) for line in raw.splitlines()]
+    require(len(events) >= 2 and events[0]['event'] == 'launch' and events[-1]['event'] == 'stop', 'event endpoints')
+    launch, stop = events[0], events[-1]
+    require(launch['diagnostic_mode'] == 'object_remover' and launch['run_id'] == run.name, 'wrong diagnostic mode or run identity')
+    pid = launch['pid']
+    require(type(pid) is int and pid > 0 and pid == seal['pid'] and type(launch['uid']) is int and launch['uid'] > 0 and launch['nice'] == -5, 'launch identity')
+    require(launch['runner_sha256'] == expected_sha == seal['runner_sha256'] == stop['runner_sha256_after'], 'runner hash mismatch')
+    launch_ns = int(launch['launch_mono'] * NSEC)
+    require(launch_ns >= 0 and type(launch['runner_launch_wall_ns']) is int and launch['runner_launch_wall_ns'] > 0 and stop['stop_mono_ns'] >= launch_ns, 'launch or stop time')
+    require(stop['reason'] in ('next_section', 'invalid_order', 'global_cap', 'object_cap', 'background_cap', 'horizon_cap', 'remover_cap', 'runner_exit', 'stage_changed_before_start'), 'unknown stop reason')
+    markers, starts, terminal = {}, {}, {}
+    for event in events[1:-1]:
+        kind = event['event']
+        if kind == 'marker':
+            stage = event['stage']
+            require(stage in STAGES and stage not in markers and stage == STAGES[len(markers)], 'marker event order')
+            observed = event['observed_mono_ns']
+            require(type(observed) is int and launch_ns <= observed <= stop['stop_mono_ns'], 'marker timestamp')
+            if markers:
+                require(observed >= list(markers.values())[-1]['observed_mono_ns'], 'marker time order')
+            sequence = verify_boundary(event['boundary'], transcript)
+            expected_names = [LABELS[key] for key in STAGES[:len(markers) + 1]]
+            first = next((i for i, name in enumerate(sequence) if name == LABELS['object']), None)
+            require(first is not None and all(x in EARLIER for x in sequence[:first]) and sequence[first:first + len(expected_names)] == expected_names, 'marker prefix order')
+            markers[stage] = event
+        elif kind in ('sample_start', 'sample'):
+            key = (event['stage'], event['offset_s'])
+            require(key in WINDOWS, 'unexpected sample window')
+            target = starts if kind == 'sample_start' else terminal
+            require(key not in target, 'duplicate sample event')
+            if kind == 'sample_start':
+                require(event['stage'] in markers and key not in terminal, 'sample before marker or after completion')
+            target[key] = event
+        else:
+            raise ValueError('unexpected event: ' + str(kind))
+    require(set(terminal) == WINDOWS, 'window set mismatch')
+    require(set(starts) <= set(terminal), 'unclosed sample')
+    verify_stop(transcript, markers, launch_ns, stop)
+    actual_hashes, intervals, results = {}, [], []
+    for key, entry in terminal.items():
+        require(type(entry['usable']) is bool, 'invalid usability flag')
+        start_event = starts.get(key)
+        if start_event is None:
+            require(entry.get('usable') is False and entry.get('error') in ('not_reached', 'missed_or_overlap', 'boundary_before_start'), 'missing sample start')
+            continue
+        for field in ('stage', 'offset_s', 'file', 'pid', 'runner_sha256', 'runner_launch_wall_ns', 'start_wall_ns', 'start_mono_ns', 'before'):
+            require(field in entry and entry[field] == start_event[field], 'sample start/finish mismatch')
+        require(entry['pid'] == pid and entry['runner_sha256'] == expected_sha and entry['runner_launch_wall_ns'] == launch['runner_launch_wall_ns'], 'sample identity mismatch')
+        start, end = entry['start_mono_ns'], entry['end_mono_ns']
+        require(type(start) is int and type(end) is int and launch_ns <= start <= end <= stop['stop_mono_ns'], 'sample monotonic interval')
+        require(start >= markers[key[0]]['observed_mono_ns'], 'sample precedes stage observation')
+        origin = markers[key[0]]['observed_mono_ns']
+        require(key[1]*NSEC <= start-origin <= (key[1]+2)*NSEC, 'sample start outside window')
+        start_names = verify_boundary(entry['before'], transcript)
+        require(start_names and start_names[-1] == LABELS[key[0]], 'invalid sample start boundary')
+        require(type(entry['start_wall_ns']) is int and type(entry['end_wall_ns']) is int and entry['start_wall_ns'] <= entry['end_wall_ns'], 'sample wall interval')
+        require(abs((entry['end_wall_ns'] - entry['start_wall_ns']) - (end - start)) <= NSEC, 'sample clocks disagree')
+        intervals.append((start, end))
+        path = Path(entry['file'])
+        require(path.resolve().parent == run and path.name == f'horizon-phase-{key[0]}-{key[1]}s.txt', 'sample path mismatch')
+        if 'sample_sha256' in entry:
+            require(sha(path.read_bytes()) == entry['sample_sha256'], 'sample hash mismatch')
+        if not entry['usable']:
+            require(isinstance(entry.get('error'), str) and entry['error'], 'unusable sample missing reason')
+            continue
+        require(entry['exit'] == 0 and 'sample_sha256' in entry, 'invalid usable sample')
+        require(3_500_000_000 <= end-start <= 8*NSEC, 'sample duration')
+        next_stage = STAGES.index(key[0]) + 1
+        if next_stage < len(STAGES) and STAGES[next_stage] in markers:
+            require(end <= markers[STAGES[next_stage]]['observed_mono_ns'], 'sample crosses observed stage transition')
+        before, after = entry['before'], entry['after']
+        require(before['complete_bytes'] <= after['complete_bytes'], 'reversed transcript boundaries')
+        for boundary in (before, after):
+            sequence = verify_boundary(boundary, transcript)
+            require(sequence and sequence[-1] == LABELS[key[0]], 'sample crosses stage boundary')
+            first = next((i for i, name in enumerate(sequence) if name == LABELS['object']), None)
+            expected = [LABELS[stage] for stage in STAGES[:STAGES.index(key[0])+1]]
+            require(first is not None and all(name in EARLIER for name in sequence[:first]) and sequence[first:] == expected, 'sample marker order')
+        data = path.read_bytes()
+        text = validate_sample(data, entry)
+        total, pcs = main_thread_pcs(text)
+        tree_total, anon, named, inclusive = main_tree(text)
+        require(total == tree_total == entry['main_total'] and sum(pcs.values()) == entry['anonymous'] and len(pcs) == entry['anonymous_pcs'], 'sample counts mismatch')
+        require(entry['file'] not in actual_hashes, 'duplicate sample file')
+        actual_hashes[entry['file']] = entry['sample_sha256']
+        results.append({'stage':key[0], 'offset_s':key[1], 'main_total':total,
+                        'direct_anon_inclusive':sum(pcs.values()), 'anonymous_exclusive':sum(anon.values()),
+                        'named_exclusive':sum(named.values()), 'top_named_exclusive':named.most_common(8),
+                        'top_named_inclusive_nonadditive':inclusive.most_common(8),
+                        'top_direct_pcs':[(hex(pc), count) for pc, count in Counter(pcs).most_common(10)],
+                        'direct_64k_cluster':cluster(pcs, 65536), 'direct_96k_cluster':cluster(pcs, 98304)})
+    ordered = sorted(intervals)
+    require(all(a[1] <= b[0] for a, b in zip(ordered, ordered[1:])), 'overlapping sample intervals')
+    require(seal['usable_samples'] == actual_hashes, 'usable sample seal set mismatch')
+    return {'run_id':run.name, 'pid':pid, 'stop_reason':stop['reason'],
+            'markers':list(markers), 'usable':results,
+            'unusable':[{'stage':k[0], 'offset_s':k[1], 'error':e['error']} for k,e in terminal.items() if not e['usable']]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('run_dir', type=Path)
+    parser.add_argument('--runner-sha256', required=True)
+    args = parser.parse_args()
+    print(json.dumps(verify(args.run_dir, args.runner_sha256), indent=2))
+
+
+if __name__ == '__main__':
+    main()

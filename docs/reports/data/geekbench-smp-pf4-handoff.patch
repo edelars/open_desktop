@@ -1,0 +1,134 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -412,6 +412,8 @@
+     /// The thread touches no RAM: it stands on a boundary, sleeps, or waits inside its own
+     /// `split_acquire` before any effect of its instruction.
+     quiet: AtomicBool,
++    /// A descriptor-only requester is waiting for or owns the gate.
++    descriptor_intent: AtomicBool,
+     /// A call on an NVMe board may submit device work, or already owns an unfinished drain.
+     nvme_work: AtomicBool,
+     retired: AtomicU64,
+@@ -440,6 +442,7 @@
+             rep_restart: AtomicBool::new(vcpu.skip_first_boundary),
+             safe: AtomicBool::new(false),
+             quiet: AtomicBool::new(false),
++            descriptor_intent: AtomicBool::new(false),
+             nvme_work: AtomicBool::new(false),
+             retired: AtomicU64::new(0),
+             steps: AtomicU64::new(0),
+@@ -678,6 +681,8 @@
+     reason: Mutex<Option<ParallelFinish>>,
+     /// The vCPU that holds the split-lock gate, or [`NO_OWNER`].
+     split_owner: AtomicUsize,
++    /// The preceding release woke one contender instead of all boundary waiters.
++    deferred_wake: AtomicBool,
+     /// Scheduling hint only: the last eligible descriptor requester.
+     last_descriptor_request: AtomicUsize,
+     controller: OnceLock<Thread>,
+@@ -969,6 +974,13 @@
+         }
+     }
+ 
++    /// A contender that abandons its intent must not strand boundary or gate waiters.
++    fn abandon_descriptor_intent(&self, cpu: usize) {
++        if self.cells[cpu].descriptor_intent.swap(false, SEQ) {
++            self.unpark_exclusive_waiters(cpu);
++        }
++    }
++
+     /// The gate of the split `LOCK` for vCPU `cpu` (S6-34 step 8, MEMORY_MODEL.md D8): called by
+     /// the vCPU in the middle of its instruction BEFORE any visible effect of it.
+     ///
+@@ -992,6 +1004,9 @@
+         let cell = &self.cells[cpu];
+         let deadline = Instant::now() + self.config.split_timeout;
+         let eligible = !count_split_lock && !preserve_owner_kick && self.source_free;
++        if eligible {
++            cell.descriptor_intent.store(true, SEQ);
++        }
+         let previous = if eligible {
+             self.last_descriptor_request.swap(cpu, Ordering::Relaxed)
+         } else {
+@@ -1034,6 +1049,7 @@
+                 if gathering {
+                     cell.quiet.store(false, SEQ);
+                 }
++                self.abandon_descriptor_intent(cpu);
+                 return Err("the run is ending".to_owned());
+             }
+             match self.split_owner.compare_exchange(NO_OWNER, cpu, SEQ, SEQ) {
+@@ -1067,6 +1083,8 @@
+                             return Ok(());
+                         }
+                         if self.finish.load(SEQ) || Instant::now() >= deadline {
++                            self.abandon_descriptor_intent(cpu);
++                            self.deferred_wake.store(false, SEQ);
+                             self.split_owner.store(NO_OWNER, SEQ);
+                             self.kicks.kick_all();
+                             return Err(if self.finish.load(SEQ) {
+@@ -1092,10 +1110,12 @@
+                     while self.split_owner.load(SEQ) != NO_OWNER {
+                         if self.finish.load(SEQ) {
+                             cell.quiet.store(false, SEQ);
++                            self.abandon_descriptor_intent(cpu);
+                             return Err("the run is ending".to_owned());
+                         }
+                         if Instant::now() >= deadline {
+                             cell.quiet.store(false, SEQ);
++                            self.abandon_descriptor_intent(cpu);
+                             return Err("the exclusive vCPU did not release in time".to_owned());
+                         }
+                         thread::park_timeout(Duration::from_micros(200));
+@@ -1110,11 +1130,42 @@
+ 
+     fn split_release(&self, cpu: usize, preserve_owner_kick: bool) {
+         debug_assert_eq!(self.split_owner.load(SEQ), cpu);
++        // Only an eligible descriptor owner can leave one release partially woken. A deferred
++        // release must be followed by a full wake, even if this owner is another gate type.
++        let eligible_owner = self.cells[cpu].descriptor_intent.swap(false, SEQ);
++        let was_deferred = self.deferred_wake.swap(false, SEQ);
++        let selected = if eligible_owner
++            && !was_deferred
++            && !self.stop_all.load(SEQ)
++            && !self.finish.load(SEQ)
++        {
++            (0..self.count).find(|&peer| {
++                peer != cpu
++                    && self.cells[peer].busy.load(SEQ)
++                    && self.cells[peer].quiet.load(SEQ)
++                    && self.cells[peer].descriptor_intent.load(SEQ)
++            })
++        } else {
++            None
++        };
++        if selected.is_some() {
++            self.deferred_wake.store(true, SEQ);
++        }
+         self.split_owner.store(NO_OWNER, SEQ);
+         if preserve_owner_kick {
+             self.kicks.kick(cpu);
+         }
+-        self.unpark_exclusive_waiters(cpu);
++        if let Some(peer) = selected {
++            // Recheck after publication. An abandoning contender also wakes all waiters;
++            // neither path resets deferred here because a new owner may already have it.
++            if self.cells[peer].descriptor_intent.load(SEQ) {
++                self.kicks.unpark(peer);
++            } else {
++                self.unpark_exclusive_waiters(cpu);
++            }
++        } else {
++            self.unpark_exclusive_waiters(cpu);
++        }
+     }
+ 
+     /// Go to sleep (`HLT`, the wait for SIPI, `Shutdown`): say `safe` and `quiet` (a sleeper
+@@ -2452,6 +2503,7 @@
+         finish: AtomicBool::new(false),
+         reason: Mutex::new(None),
+         split_owner: AtomicUsize::new(NO_OWNER),
++        deferred_wake: AtomicBool::new(false),
+         last_descriptor_request: AtomicUsize::new(NO_OWNER),
+         controller: OnceLock::new(),
+         owner: Mutex::new(owner),

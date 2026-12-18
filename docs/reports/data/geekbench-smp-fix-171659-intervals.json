@@ -1,0 +1,174 @@
+{
+  "run_id": "20261213-171659-firmware-geekbench-4vcpu",
+  "intervals": [
+    {
+      "phase": "single",
+      "from": "File Compression",
+      "to": "Navigation",
+      "nanoseconds": 90784154458
+    },
+    {
+      "phase": "single",
+      "from": "Navigation",
+      "to": "HTML5 Browser",
+      "nanoseconds": 48123462459
+    },
+    {
+      "phase": "single",
+      "from": "HTML5 Browser",
+      "to": "PDF Renderer",
+      "nanoseconds": 10878166708
+    },
+    {
+      "phase": "single",
+      "from": "PDF Renderer",
+      "to": "Photo Library",
+      "nanoseconds": 43917960167
+    },
+    {
+      "phase": "single",
+      "from": "Photo Library",
+      "to": "Clang",
+      "nanoseconds": 99809869958
+    },
+    {
+      "phase": "single",
+      "from": "Clang",
+      "to": "Text Processing",
+      "nanoseconds": 49416757083
+    },
+    {
+      "phase": "single",
+      "from": "Text Processing",
+      "to": "Asset Compression",
+      "nanoseconds": 64234281917
+    },
+    {
+      "phase": "single",
+      "from": "Asset Compression",
+      "to": "Object Detection",
+      "nanoseconds": 687498552833
+    },
+    {
+      "phase": "single",
+      "from": "Object Detection",
+      "to": "Background Blur",
+      "nanoseconds": 258836333750
+    },
+    {
+      "phase": "single",
+      "from": "Background Blur",
+      "to": "Horizon Detection",
+      "nanoseconds": 3447561829375
+    },
+    {
+      "phase": "single",
+      "from": "Horizon Detection",
+      "to": "Object Remover",
+      "nanoseconds": 447187090834
+    },
+    {
+      "phase": "single",
+      "from": "Object Remover",
+      "to": "HDR",
+      "nanoseconds": 1553806924875
+    },
+    {
+      "phase": "single",
+      "from": "HDR",
+      "to": "Photo Filter",
+      "nanoseconds": 4756116867166
+    },
+    {
+      "phase": "single",
+      "from": "Photo Filter",
+      "to": "Ray Tracer",
+      "nanoseconds": 986914667750
+    },
+    {
+      "phase": "single",
+      "from": "Ray Tracer",
+      "to": "Structure from Motion",
+      "nanoseconds": 522199842084
+    },
+    {
+      "phase": "single",
+      "from": "Structure from Motion",
+      "to": "Multi-Core",
+      "nanoseconds": 1989702925916
+    },
+    {
+      "phase": "multi",
+      "from": "File Compression",
+      "to": "Navigation",
+      "nanoseconds": 64380102375
+    },
+    {
+      "phase": "multi",
+      "from": "Navigation",
+      "to": "HTML5 Browser",
+      "nanoseconds": 21960772500
+    },
+    {
+      "phase": "multi",
+      "from": "HTML5 Browser",
+      "to": "PDF Renderer",
+      "nanoseconds": 28103583042
+    },
+    {
+      "phase": "multi",
+      "from": "PDF Renderer",
+      "to": "Photo Library",
+      "nanoseconds": 108933190042
+    },
+    {
+      "phase": "multi",
+      "from": "Photo Library",
+      "to": "Clang",
+      "nanoseconds": 184246135041
+    },
+    {
+      "phase": "multi",
+      "from": "Clang",
+      "to": "Text Processing",
+      "nanoseconds": 220399932292
+    },
+    {
+      "phase": "multi",
+      "from": "Text Processing",
+      "to": "Asset Compression",
+      "nanoseconds": 64091959917
+    },
+    {
+      "phase": "multi",
+      "from": "Asset Compression",
+      "to": "Object Detection terminal",
+      "nanoseconds": 209682903041
+    }
+  ],
+  "events_sha256": "13f17c64c5e69c37ee3b41140e27b096342324c1af1f76b8ba88cd291455d933",
+  "fullwatch_sha256": "321186ff464842f20831660f21f731e65b09d6b3922b7221f4de71b22ff87a89",
+  "com1_sha256": "0a901985e840c5af1c2bbe1feed5b83e6b078b710d205fa9cc466744b25f4fb2",
+  "summary_sha256": "9906cdcbe5a4478aa4d540a6af4a28289ff442e863bab859594286de843aa31c",
+  "terminal": {
+    "complete_bytes": 32245,
+    "complete_sha256": "0a901985e840c5af1c2bbe1feed5b83e6b078b710d205fa9cc466744b25f4fb2",
+    "event": "terminal_marker",
+    "kind": "running",
+    "name": "Object Detection",
+    "observed_mono_ns": 15969690906416,
+    "reason": "next_running"
+  },
+  "stop": {
+    "com1_bytes": 32245,
+    "com1_sha256": "0a901985e840c5af1c2bbe1feed5b83e6b078b710d205fa9cc466744b25f4fb2",
+    "event": "stop",
+    "final_valid": true,
+    "natural_exit": false,
+    "observed_mono_ns": 15969789451916,
+    "reason": "next_running",
+    "runner_exit": -15,
+    "runner_sha256_after": "59db3dc9064d90d56f407c474268c09ebfcd5227effb62a3d1dfa2a3e81ba499",
+    "trigger_reason": "next_running"
+  }
+}

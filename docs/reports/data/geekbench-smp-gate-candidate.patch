@@ -1,0 +1,53 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -934,6 +934,29 @@
+             .all(|other| self.cells[other].quiet.load(SEQ))
+     }
+ 
++    /// Request an instruction boundary only from peers that have not published quiet.
++    /// The owner CAS precedes these SeqCst reads. A peer leaving quiet clears it before
++    /// reading the owner, so a peer omitted here must observe the owner before running.
++    fn kick_nonquiet_peers(&self, owner: usize) {
++        for cpu in 0..self.count {
++            if cpu != owner && !self.cells[cpu].quiet.load(SEQ) {
++                self.kicks.kick(cpu);
++            }
++        }
++    }
++
++    /// Wake only busy boundary/gate waiters. Sleeping vCPUs need a real event instead.
++    /// The SeqCst NO_OWNER store precedes these reads: a loser that publishes quiet
++    /// after our scan must observe NO_OWNER before it can park. Existing kick flags and
++    /// native stop bytes belong to other event sources and must not be changed here.
++    fn unpark_exclusive_waiters(&self, owner: usize) {
++        for cpu in 0..self.count {
++            if cpu != owner && self.cells[cpu].busy.load(SEQ) && self.cells[cpu].quiet.load(SEQ) {
++                self.kicks.unpark(cpu);
++            }
++        }
++    }
++
+     /// The gate of the split `LOCK` for vCPU `cpu` (S6-34 step 8, MEMORY_MODEL.md D8): called by
+     /// the vCPU in the middle of its instruction BEFORE any visible effect of it.
+     ///
+@@ -957,9 +980,8 @@
+             }
+             match self.split_owner.compare_exchange(NO_OWNER, cpu, SEQ, SEQ) {
+                 Ok(_) => {
+-                    // The owner. Kick the others (they read the owner in their stop poll), then
+-                    // wait for their `quiet`.
+-                    self.kicks.kick_all();
++                    // The owner asks only peers not already quiet to reach a boundary.
++                    self.kick_nonquiet_peers(cpu);
+                     loop {
+                         if self.others_quiet(cpu) {
+                             if count_split_lock {
+@@ -1006,7 +1028,7 @@
+     fn split_release(&self, cpu: usize) {
+         debug_assert_eq!(self.split_owner.load(SEQ), cpu);
+         self.split_owner.store(NO_OWNER, SEQ);
+-        self.kicks.kick_all();
++        self.unpark_exclusive_waiters(cpu);
+     }
+ 
+     /// Go to sleep (`HLT`, the wait for SIPI, `Shutdown`): say `safe` and `quiet` (a sleeper

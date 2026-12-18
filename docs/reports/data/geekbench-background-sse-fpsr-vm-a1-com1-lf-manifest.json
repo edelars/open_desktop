@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "run_id": "20261212-145441-firmware-geekbench-1vcpu",
+  "runner_sha256": "ae25a23e65d39ad7d110ef13ba21689aca154c48f00c9fb482503f85ff6ede78",
+  "budget": 1174802168280,
+  "final_retired": 1174802167105,
+  "artifacts": {
+    "com1-lf-trace.txt": "cc7405b063fbf265a49e4de89c08ddd577647195fb9a4064e417a5f3d6cd0905",
+    "com1-live.txt": "513f5c06f7c296eed4c523ad098c0f7393b6d1f8300536f912aac860d0b95ed5",
+    "stdout.txt": "e4167e481c30d7bb6307b6650a18f5b0b8f5a731d2bc15c7ec139572ea08ed27",
+    "summary.json": "9caaf127b2b44fa4e3ea47cf95e2068e18e9ba181f7cdc1728f8c003b3885887",
+    "runner-proof.json": "24afe64075170d227a2a3ea26d641c6f005636d7bc597dd406f18e7359c8d526",
+    "section-observation.txt": "bd1a3953e1b5ea62e0cfa0d7b3d09230c25e94f638e93b026b703322d4cb2172"
+  }
+}

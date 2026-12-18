@@ -1,0 +1,15 @@
+All run directories are work/debian-bench/runs/<ID>-firmware-geekbench-1vcpu/.
+Timed: section-observation.txt, summary.json and com1-live.txt; nice=-5, retired=699999999060, last COM1 marker Asset Compression, exit=5, no profile or sample.
+order label ID asset_to_budget_seconds maxrss_bytes
+1 candidate 20261211-150307 250.067609458 4744577024
+2 baseline 20261211-151355 273.092532250 4744183808
+3 baseline 20261211-152559 273.248698084 4745494528
+4 candidate 20261211-153709 250.551863125 4741988352
+5 baseline 20261211-154756 286.059587125 4734697472
+6 candidate 20261211-155921 251.695528917 4742103040
+
+Bounded Turbo profiles: stderr.txt and summary.json; 650e9 and 700e9 both last COM1 marker Asset Compression, nice=-5.
+baseline 650e9 20261211-141016
+baseline 700e9 20261211-141808
+candidate 650e9 20261211-145458
+candidate 700e9 20261211-144344

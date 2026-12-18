@@ -1,0 +1,245 @@
+[
+  {
+    "variant": "I4",
+    "run_id": "20261214-093518-firmware-geekbench-4vcpu",
+    "file_ns": 90792274917,
+    "navigation_ns": 47910033500,
+    "runner_sha256": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+    "events_sha256": "e885c97d083a9f2069b6db5d09cf5c1d3c0967da8335137142f8d9c6d8dfa912",
+    "com1_sha256": "1a17d14454946092801ecee930456ef07a1ce769438ca33cc44dc237fbb57972",
+    "events": [
+      {
+        "event": "launch",
+        "launch_mono_ns": 44531250,
+        "nice": -5,
+        "parallel_quantum": 65536,
+        "pid": 99078,
+        "quantum_source": "native_default",
+        "run_id": "20261214-093518-firmware-geekbench-4vcpu",
+        "runner_sha256": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+        "uid": 501
+      },
+      {
+        "complete_bytes": 31604,
+        "complete_sha256": "7b3fbbce687b0d63f1595f656fa103777c3f62dcc50aa126b96a5763297f17f9",
+        "event": "marker",
+        "kind": "heading",
+        "name": "Single-Core",
+        "observed_mono_ns": 8056164041,
+        "ordinal": 1
+      },
+      {
+        "complete_bytes": 31632,
+        "complete_sha256": "365ab0f90d8e22f7858422d64df05c6790a42ec67a1ad6ff9e9f2f8dbfd1ab72",
+        "event": "marker",
+        "kind": "running",
+        "name": "File Compression",
+        "observed_mono_ns": 8056164041,
+        "ordinal": 2
+      },
+      {
+        "complete_bytes": 31654,
+        "complete_sha256": "07c56b1f11d0034b58ab8d99d60984fa956d613b83ed3af3c1227cefbf9124d8",
+        "event": "marker",
+        "kind": "running",
+        "name": "Navigation",
+        "observed_mono_ns": 98848438958,
+        "ordinal": 3
+      },
+      {
+        "complete_bytes": 31679,
+        "complete_sha256": "1a17d14454946092801ecee930456ef07a1ce769438ca33cc44dc237fbb57972",
+        "event": "terminal_marker",
+        "kind": "running",
+        "name": "HTML5 Browser",
+        "observed_mono_ns": 146758472458,
+        "reason": "next_running"
+      },
+      {
+        "com1_bytes": 31679,
+        "com1_sha256": "1a17d14454946092801ecee930456ef07a1ce769438ca33cc44dc237fbb57972",
+        "event": "stop",
+        "final_valid": true,
+        "natural_exit": false,
+        "observed_mono_ns": 146813583166,
+        "reason": "next_running",
+        "runner_exit": -15,
+        "runner_sha256_after": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+        "trigger_reason": "next_running"
+      }
+    ],
+    "inputs": [
+      "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+      6000000000000,
+      {
+        "path": "/private/tmp/od-iret-1214/navigation-i4.py",
+        "sha256": "91c15eb1ad1088869666d1f70f1b6939faebcdd65d611f48d40261778d184734",
+        "profile": "debug"
+      },
+      "410fb64610a8010f85f8feffff"
+    ]
+  },
+  {
+    "variant": "I4",
+    "run_id": "20261214-093749-firmware-geekbench-4vcpu",
+    "file_ns": 85935743750,
+    "navigation_ns": 46281328792,
+    "runner_sha256": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+    "events_sha256": "0be18824630964bc1bbeb566c9344d506dfe87a3ab8e0c8b8ae8246872479058",
+    "com1_sha256": "e95b1a9e06a41cb8ae8153b58706dc9762ed2cdbb99815a5f00c934a5730b4ea",
+    "events": [
+      {
+        "event": "launch",
+        "launch_mono_ns": 24079500,
+        "nice": -5,
+        "parallel_quantum": 65536,
+        "pid": 2313,
+        "quantum_source": "native_default",
+        "run_id": "20261214-093749-firmware-geekbench-4vcpu",
+        "runner_sha256": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+        "uid": 501
+      },
+      {
+        "complete_bytes": 31605,
+        "complete_sha256": "9987708540d6b86cfc2140c678b8ba513ed06656d3c42b57a918eaad3d516eb2",
+        "event": "marker",
+        "kind": "heading",
+        "name": "Single-Core",
+        "observed_mono_ns": 7433672458,
+        "ordinal": 1
+      },
+      {
+        "complete_bytes": 31633,
+        "complete_sha256": "fb1645f572aeb56185720671fbbdca205bca6727c7831099694e865f9693bdd4",
+        "event": "marker",
+        "kind": "running",
+        "name": "File Compression",
+        "observed_mono_ns": 7433672458,
+        "ordinal": 2
+      },
+      {
+        "complete_bytes": 31655,
+        "complete_sha256": "8923769536a6bb8674f4ff4bef1a69ac77530e2f86928e628ae80002fefb3536",
+        "event": "marker",
+        "kind": "running",
+        "name": "Navigation",
+        "observed_mono_ns": 93369416208,
+        "ordinal": 3
+      },
+      {
+        "complete_bytes": 31680,
+        "complete_sha256": "e95b1a9e06a41cb8ae8153b58706dc9762ed2cdbb99815a5f00c934a5730b4ea",
+        "event": "terminal_marker",
+        "kind": "running",
+        "name": "HTML5 Browser",
+        "observed_mono_ns": 139650745000,
+        "reason": "next_running"
+      },
+      {
+        "com1_bytes": 31680,
+        "com1_sha256": "e95b1a9e06a41cb8ae8153b58706dc9762ed2cdbb99815a5f00c934a5730b4ea",
+        "event": "stop",
+        "final_valid": true,
+        "natural_exit": false,
+        "observed_mono_ns": 139705794666,
+        "reason": "next_running",
+        "runner_exit": -15,
+        "runner_sha256_after": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+        "trigger_reason": "next_running"
+      }
+    ],
+    "inputs": [
+      "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+      6000000000000,
+      {
+        "path": "/private/tmp/od-iret-1214/navigation-i4.py",
+        "sha256": "91c15eb1ad1088869666d1f70f1b6939faebcdd65d611f48d40261778d184734",
+        "profile": "debug"
+      },
+      "410fb64610a8010f85f8feffff"
+    ]
+  },
+  {
+    "variant": "I4",
+    "run_id": "20261214-094013-firmware-geekbench-4vcpu",
+    "file_ns": 85893630125,
+    "navigation_ns": 46728554750,
+    "runner_sha256": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+    "events_sha256": "9b0950456dd7e02d3e2a5bb2e68ecd08ee83ba3f27f30e0bdab446cc0377e168",
+    "com1_sha256": "c2cc233a653df2cececc00322259b86a836f30decbe27ad1b565cd8b443cf328",
+    "events": [
+      {
+        "event": "launch",
+        "launch_mono_ns": 24871958,
+        "nice": -5,
+        "parallel_quantum": 65536,
+        "pid": 4744,
+        "quantum_source": "native_default",
+        "run_id": "20261214-094013-firmware-geekbench-4vcpu",
+        "runner_sha256": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+        "uid": 501
+      },
+      {
+        "complete_bytes": 31604,
+        "complete_sha256": "aacf108331e96092fec22153f44a71f1800dafd0a5e08381983eb7b93074b4a3",
+        "event": "marker",
+        "kind": "heading",
+        "name": "Single-Core",
+        "observed_mono_ns": 7490913958,
+        "ordinal": 1
+      },
+      {
+        "complete_bytes": 31632,
+        "complete_sha256": "146e344f588770eadbe2e6d4527a21998f6e0d79d0614c2bc7fefb0102175ccf",
+        "event": "marker",
+        "kind": "running",
+        "name": "File Compression",
+        "observed_mono_ns": 7490913958,
+        "ordinal": 2
+      },
+      {
+        "complete_bytes": 31654,
+        "complete_sha256": "e36e29093540b86711bb0f04cebcbd1ec94992105da309fce1ecc3685bfde656",
+        "event": "marker",
+        "kind": "running",
+        "name": "Navigation",
+        "observed_mono_ns": 93384544083,
+        "ordinal": 3
+      },
+      {
+        "complete_bytes": 31679,
+        "complete_sha256": "c2cc233a653df2cececc00322259b86a836f30decbe27ad1b565cd8b443cf328",
+        "event": "terminal_marker",
+        "kind": "running",
+        "name": "HTML5 Browser",
+        "observed_mono_ns": 140113098833,
+        "reason": "next_running"
+      },
+      {
+        "com1_bytes": 31679,
+        "com1_sha256": "c2cc233a653df2cececc00322259b86a836f30decbe27ad1b565cd8b443cf328",
+        "event": "stop",
+        "final_valid": true,
+        "natural_exit": false,
+        "observed_mono_ns": 140168432500,
+        "reason": "next_running",
+        "runner_exit": -15,
+        "runner_sha256_after": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+        "trigger_reason": "next_running"
+      }
+    ],
+    "inputs": [
+      "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+      6000000000000,
+      {
+        "path": "/private/tmp/od-iret-1214/navigation-i4.py",
+        "sha256": "91c15eb1ad1088869666d1f70f1b6939faebcdd65d611f48d40261778d184734",
+        "profile": "debug"
+      },
+      "410fb64610a8010f85f8feffff"
+    ]
+  }
+]

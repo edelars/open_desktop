@@ -37,20 +37,29 @@ struct CodePage {
     next: Option<*const u8>,
     outside: bool,
     crossed: bool,
+    detail_fetches: Option<Vec<(u64, u8)>>,
 }
 
 impl GuestMemory for CodePage {
     fn fetch(&mut self, address: u64, _: AccessContext) -> Result<u8, MemoryError> {
         if address >> 12 == self.page {
             // SAFETY: `host` is the host address of the 4 KiB guest page `page`.
-            return Ok(unsafe { *self.host.add((address & 0xfff) as usize) });
+            let byte = unsafe { *self.host.add((address & 0xfff) as usize) };
+            if let Some(fetches) = &mut self.detail_fetches {
+                fetches.push((address, byte));
+            }
+            return Ok(byte);
         }
         if address >> 12 == self.page.wrapping_add(1)
             && let Some(next) = self.next
         {
             self.crossed = true;
             // SAFETY: `next` is the host address of the following guest page.
-            return Ok(unsafe { *next.add((address & 0xfff) as usize) });
+            let byte = unsafe { *next.add((address & 0xfff) as usize) };
+            if let Some(fetches) = &mut self.detail_fetches {
+                fetches.push((address, byte));
+            }
+            return Ok(byte);
         }
         self.outside = true;
         Err(MemoryError::Backend("turbo: outside the page".into()))
@@ -63,6 +72,57 @@ impl GuestMemory for CodePage {
     }
     fn mfence(&mut self, _: AccessContext) -> Result<(), MemoryError> {
         Err(MemoryError::Backend("turbo decode has no fence".into()))
+    }
+}
+
+fn detail_fetch_bytes(fetches: &[(u64, u8)], rip: u64, end_rip: u64) -> Option<Vec<u8>> {
+    let len = usize::try_from(end_rip.checked_sub(rip)?).ok()?;
+    let mut bytes = vec![None; len];
+    for &(address, byte) in fetches {
+        if let Some(index) = address
+            .checked_sub(rip)
+            .and_then(|v| usize::try_from(v).ok())
+            && let Some(slot) = bytes.get_mut(index)
+        {
+            if slot.is_some_and(|previous| previous != byte) {
+                return None;
+            }
+            *slot = Some(byte);
+        }
+    }
+    bytes.into_iter().collect()
+}
+
+#[cfg(test)]
+mod detail_fetch_tests {
+    use super::{CodePage, detail_fetch_bytes};
+    use od_isa::memory::{AccessContext, GuestMemory};
+    #[test]
+    fn requires_complete_consistent_fetched_bytes() {
+        assert_eq!(
+            detail_fetch_bytes(&[(4, 1), (5, 2), (4, 1), (6, 9)], 4, 6),
+            Some(vec![1, 2])
+        );
+        assert_eq!(detail_fetch_bytes(&[(4, 1)], 4, 6), None);
+        assert_eq!(detail_fetch_bytes(&[(4, 1), (4, 3), (5, 2)], 4, 6), None);
+        assert_eq!(detail_fetch_bytes(&[], 6, 4), None);
+    }
+    #[test]
+    fn code_page_records_exact_returned_bytes_only_when_enabled() {
+        let bytes = [0x90u8; 4096];
+        let mut page = CodePage {
+            host: bytes.as_ptr(),
+            page: 1,
+            next: None,
+            outside: false,
+            crossed: false,
+            detail_fetches: Some(Vec::new()),
+        };
+        assert_eq!(page.fetch(0x1003, AccessContext::default()).unwrap(), 0x90);
+        assert_eq!(page.detail_fetches.as_deref(), Some(&[(0x1003, 0x90)][..]));
+        page.detail_fetches = None;
+        assert_eq!(page.fetch(0x1004, AccessContext::default()).unwrap(), 0x90);
+        assert!(page.detail_fetches.is_none());
     }
 }
 
@@ -1506,7 +1566,7 @@ enum SseForm {
         lane: u8,
         bytes: u32,
     },
-    /// The SSE floating-point ADD/SUB/MUL/MIN/MAX/SQRT in `shape`: XMM `dst` := XMM `dst`
+    /// The SSE floating-point ADD/SUB/MUL/DIV/MIN/MAX/SQRT in `shape`: XMM `dst` := XMM `dst`
     /// `kind` source (SQRT: the square root of the source alone). One NEON instruction (MIN/MAX
     /// with the equal-operand select) when MXCSR is a configuration the host FP unit mirrors
     /// exactly; the MXCSR gate and the operand checks of the emitter leave everything else to
@@ -1623,6 +1683,8 @@ enum SseForm {
     /// upper half. The qword is captured into a GP register before the
     /// destination lane is written, so `dst == src` aliases safely.
     VexBroadcastq { bits: u32, dst: u8, src: Sse3Source },
+    /// VBROADCASTSS ymm, m32: one unaligned dword fills all eight lanes.
+    VexBroadcastss256 { dst: u8, mem: MemoryOperand },
     /// TURBO_AVX (SSE2-int): a VEX lane-local binary integer form (VPADDQ and the
     /// like): `dst` := `src1` op `src` per lane through the NEON `VecKind` word.
     VexVector {
@@ -2163,7 +2225,7 @@ enum XmmShift {
 /// (`AddpsRegister` and the like): the same arithmetic as [`Operation::SseFpArith`], which the
 /// profile decoder's fallback produces for the other operand forms.
 fn narrow_sse_fp(operation: &Operation) -> Option<(SseFpArithKind, SseFpShape, u8, u8)> {
-    use SseFpArithKind::{Add, Max, Min, Mul, Sqrt, Sub};
+    use SseFpArithKind::{Add, Div, Max, Min, Mul, Sqrt, Sub};
     use SseFpShape::{Packed32, Packed64, Scalar32, Scalar64};
     Some(match operation {
         Operation::AddpsRegister {
@@ -2198,6 +2260,14 @@ fn narrow_sse_fp(operation: &Operation) -> Option<(SseFpArithKind, SseFpShape, u
             destination,
             source,
         } => (Mul, Scalar64, *destination, *source),
+        Operation::DivpsRegister {
+            destination,
+            source,
+        } => (Div, Packed32, *destination, *source),
+        Operation::DivssRegister {
+            destination,
+            source,
+        } => (Div, Scalar32, *destination, *source),
         Operation::SubpsRegister {
             destination,
             source,
@@ -2625,6 +2695,7 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::VexShiftImm { .. }
             | SseForm::VexPabs { .. }
             | SseForm::VexBroadcastq { .. }
+            | SseForm::VexBroadcastss256 { .. }
             | SseForm::VexVector { .. }
             | SseForm::VexShiftCount { .. }
             | SseForm::VexPack { .. }
@@ -3446,6 +3517,16 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             })
         }
         Operation::VexCross {
+            kind: od_isa::long_decode::VexCrossKind::Broadcastss,
+            bits: 256,
+            destination,
+            source: Sse3Source::Memory(mem),
+            ..
+        } if mem_ok(&mem) => Some(SseForm::VexBroadcastss256 {
+            dst: destination,
+            mem,
+        }),
+        Operation::VexCross {
             kind: od_isa::long_decode::VexCrossKind::Broadcastq,
             bits,
             destination,
@@ -3648,9 +3729,18 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 },
             }
         }
-        // The SSE floating-point ADD/SUB/MUL/MIN/MAX/SQRT: one NEON instruction when MXCSR is
+        // The SSE floating-point ADD/SUB/MUL/DIV/MIN/MAX/SQRT: one NEON instruction when MXCSR is
         // admitted and the operands and result cannot raise an exception whose x86 response
-        // differs from the host's (the emitter's checks). DIV and the SSE3 forms stay general.
+        // differs from the host's (the emitter's checks). Other DIV and SSE3 forms stay general.
+        Operation::MulsdMemory {
+            destination,
+            source,
+        } if mem_ok(&source) => Some(SseForm::FpArith {
+            kind: SseFpArithKind::Mul,
+            shape: SseFpShape::Scalar64,
+            dst: destination,
+            src: Sse3Source::Memory(source),
+        }),
         Operation::SseFpArith {
             kind,
             shape,
@@ -3895,8 +3985,20 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 src: source,
             })
         }
+        // PHADDD XMM register pairs are wrapping adjacent dword sums, destination first.
+        Operation::Ssse3Int {
+            kind: Ssse3IntKind::Phaddd,
+            destination,
+            source: Sse3Source::Register(source),
+            ..
+        } => Some(SseForm::Vector {
+            op: VecKind::Op(a64::VecOp::Addp, 2),
+            dst: destination,
+            src: Sse3Source::Register(source),
+        }),
         // SSSE3 PSHUFB (the kernel's hottest general-step form in the Geekbench profile): one
-        // TBL after masking the index bytes (see the emitter). The other SSSE3 forms stay general.
+        // TBL after masking the index bytes (see the emitter). Other SSSE3 forms except the
+        // register PHADDD case above stay general.
         Operation::Ssse3Int {
             kind: Ssse3IntKind::Pshufb,
             destination,
@@ -5575,13 +5677,13 @@ struct Ctx<'e> {
     defined_dead: bool,
     rip: u64,
     next_rip: u64,
+    k: usize,
+    len: usize,
     /// Only the immediately following instruction at this RIP may reuse x14/x15.
     fp_env_next: Option<(usize, u64)>,
     /// Conservative per-block state: a predecessor may have left a deferred FPSR.
     /// Conditional helper calls cannot clear this compile-time flag; exits do not rejoin.
     deferred_fpsr_may_be_live: bool,
-    k: usize,
-    len: usize,
     defined: Defined,
     /// The linear page of the block (its instructions start on it).
     block_page: u64,
@@ -5624,6 +5726,7 @@ pub(crate) const PIN: [u32; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 30, 0, 28, 25, 0, 0, 
 /// [`PIN`]; x16, the intra-procedure scratch, is free at every exit).
 pub(crate) const EXIT_RIP: u32 = 16;
 
+/// The words of [`pin_words`] into `asm`.
 /// Restore a deferred thread FPSR before crossing into host code or another FP template.
 /// x13 is caller-saved at host calls and scratch at template boundaries; NZCV is unchanged.
 pub(crate) fn emit_restore_deferred_fpsr(asm: &mut Asm) {
@@ -5636,7 +5739,6 @@ pub(crate) fn emit_restore_deferred_fpsr(asm: &mut Asm) {
     asm.bind(clean);
 }
 
-/// The words of [`pin_words`] into `asm`.
 pub(crate) fn emit_pins(asm: &mut Asm, gpr: u32, load: bool) {
     // Every helper call of every block emits the two sequences: built once (the offset of the
     // registers in the state is one value for the process; another one is built as before).
@@ -8238,6 +8340,18 @@ impl<'e> Ctx<'e> {
                     self.vex_zero_upper(dst);
                 }
             }
+            SseForm::VexBroadcastss256 { dst, mem } => {
+                self.vex_gate();
+                self.vex256_gate();
+                self.address(&mem, false);
+                // The read and its faults precede both destination halves.
+                self.load_mem(4, T0, &[]);
+                let home = Self::xmm_home(dst);
+                self.asm.emit(a64::fmov_s_w(0, T0));
+                self.asm.emit(a64::dup4s(home, 0));
+                self.xmm_mark_dirty(dst);
+                self.vex_store_hi(home, dst);
+            }
             SseForm::VexBroadcastq { bits, dst, src } => {
                 self.vex_gate();
                 if bits == 256 {
@@ -10756,19 +10870,50 @@ impl<'e> Ctx<'e> {
     /// unmasked exception, FTZ and DAZ have x86 responses the host FP unit does not reproduce, so
     /// the general step runs the instruction.
     fn fp_mxcsr_gate(&mut self, exit: Label) {
+        self.fp_mxcsr_gate_impl(exit, false);
+    }
+
+    fn fp_mxcsr_gate_impl(&mut self, exit: Label, allow_both: bool) {
         let asm = &mut self.asm;
         asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
         asm.emit(a64::ldr_imm(4, 14, 14, 0));
         // Bits 31:16 are reserved (an architectural MXCSR has them clear).
         asm.emit(a64::lsr_imm(false, 15, 14, 16));
         asm.cbnz_to(false, 15, exit);
-        // FTZ (15) and DAZ (6).
-        asm.tbnz_to(14, 15, exit);
-        asm.tbnz_to(14, 6, exit);
+        // The scalar Add/Mul/Sub prototype admits equal DAZ and FTZ bits only.
+        if allow_both {
+            asm.emit(a64::eor_reg_shift(false, 15, 14, 14, a64::LSR, 9));
+            asm.tbnz_to(15, 6, exit);
+        } else {
+            asm.tbnz_to(14, 15, exit);
+            asm.tbnz_to(14, 6, exit);
+        }
         // The six exception masks all set.
         asm.emit(a64::and_imm(false, 15, 14, 0x1f80).unwrap());
         asm.emit(a64::eor_imm(false, 15, 15, 0x1f80).unwrap());
         asm.cbnz_to(false, 15, exit);
+    }
+
+    /// DIV admits normal finite operands in active lanes only: four for DIVPS, one for DIVSS.
+    /// Special operands replay through the general step before any guest commit.
+    fn fp_div_normal_gate(&mut self, shape: SseFpShape, left: u32, right: u32, exit: Label) {
+        let asm = &mut self.asm;
+        for vector in [left, right] {
+            // Exponent = (bits << 1) >> 24. Zero or 255 is not a normal finite input.
+            asm.emit(a64::shl4s(2, vector, 1));
+            asm.emit(a64::ushr4s(2, 2, 24));
+            asm.emit(a64::cmeq_zero4s(3, 2));
+            asm.emit(a64::shl4s(4, 2, 24));
+            asm.emit(a64::mvn16b(4, 4));
+            asm.emit(a64::ushr4s(4, 4, 24));
+            asm.emit(a64::cmeq_zero4s(4, 4));
+            asm.emit(a64::vorr(3, 3, 4));
+            if matches!(shape, SseFpShape::Packed32) {
+                asm.emit(a64::umaxv4s(3, 3));
+            }
+            asm.emit(a64::fmov_w_s(9, 3));
+            asm.cbnz_to(false, 9, exit);
+        }
     }
 
     /// The guest rounding mode of MXCSR into FPCR.RMode: x86 00 nearest, 01 down, 10 up, 11 zero;
@@ -10843,11 +10988,13 @@ impl<'e> Ctx<'e> {
     /// v1` for a scalar one (a scalar operation clears the rest of its destination register, while
     /// the x86 scalar forms keep it: the caller inserts the element back into v0).
     fn fp_arith_word(kind: SseFpArithKind, shape: SseFpShape, rd: u32, rn: u32, rm: u32) -> u32 {
-        use SseFpArithKind::{Add, Mul, Sub};
+        use SseFpArithKind::{Add, Div, Mul, Sub};
         match (kind, shape) {
             (Add, SseFpShape::Packed32) => a64::fadd4s(rd, rn, rm),
             (Sub, SseFpShape::Packed32) => a64::fsub4s(rd, rn, rm),
             (Mul, SseFpShape::Packed32) => a64::fmul4s(rd, rn, rm),
+            (Div, SseFpShape::Packed32) => a64::fdiv4s(rd, rn, rm),
+            (Div, SseFpShape::Scalar32) => a64::fdiv_s(rd, rn, rm),
             (Add, SseFpShape::Packed64) => a64::fadd2d(rd, rn, rm),
             (Sub, SseFpShape::Packed64) => a64::fsub2d(rd, rn, rm),
             (Mul, SseFpShape::Packed64) => a64::fmul2d(rd, rn, rm),
@@ -10857,7 +11004,7 @@ impl<'e> Ctx<'e> {
             (Add, SseFpShape::Scalar64) => a64::fadd_d(rd, rn, rm),
             (Sub, SseFpShape::Scalar64) => a64::fsub_d(rd, rn, rm),
             (Mul, SseFpShape::Scalar64) => a64::fmul_d(rd, rn, rm),
-            _ => unreachable!("sse_form admits only ADD/SUB/MUL"),
+            _ => unreachable!("sse_form admits only supported FP arithmetic"),
         }
     }
 
@@ -11059,17 +11206,19 @@ impl<'e> Ctx<'e> {
     /// the low quadword of v0 into the home and zeroes its high quadword (CVTPD2PS).
     /// The exit label is the current epoch's (see `xmm_flush_invalidate`).
     fn fp_finish(&mut self, dst: u8, nan_bail: bool, zero_high: bool, in_place: bool) {
-        self.fp_finish_preserving(dst, nan_bail, zero_high, in_place, false);
+        self.fp_finish_impl(dst, nan_bail, zero_high, in_place, None, false);
     }
 
-    fn fp_finish_preserving(
+    fn fp_finish_impl(
         &mut self,
         dst: u8,
         nan_bail: bool,
         zero_high: bool,
         in_place: bool,
+        scalar_ftz: Option<SseFpShape>,
         preserve_fpcr: bool,
     ) {
+        debug_assert!(!preserve_fpcr || scalar_ftz.is_none());
         let exit = self.exit_before();
         let home = Self::xmm_home(dst);
         let asm = &mut self.asm;
@@ -11087,8 +11236,35 @@ impl<'e> Ctx<'e> {
         asm.emit(a64::msr_fpsr(15));
         // The exceptions the host detected: only inexact is committed (as MXCSR.PE). Any other
         // one has an x86 response the host does not reproduce (unmasked delivery, underflow
-        // tininess, invalid): the general step decides it. IDC here is the host's signaling-NaN
-        // (or invalid conversion) signal.
+        // tininess, invalid): the general step decides it. IOC covers signaling NaNs; IDC
+        // indicates an input denormal. Both are checked below.
+        if let Some(shape) = scalar_ftz {
+            let safe = asm.label();
+            let bad = asm.label();
+            asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+            asm.emit(a64::ldr_imm(4, 14, 14, 0));
+            asm.tbz_to(14, 15, safe);
+            // x17 excludes denormals suppressed by a NaN; x10 therefore also checks
+            // NaN operands so either source cannot escape the conservative replay.
+            asm.cbnz_to(false, 17, bad);
+            asm.cbnz_to(true, 10, bad);
+            // Reject exponent 0 and 1: FTZ can change zeros, subnormals and results
+            // at the minimum-normal boundary under x86 tininess semantics.
+            if shape.is_double() {
+                asm.emit(a64::fmov_x_d(12, home));
+                asm.emit(a64::ubfx(true, 12, 12, 53, 10));
+                asm.cbz_to(true, 12, bad);
+            } else {
+                asm.emit(a64::fmov_w_s(12, home));
+                asm.emit(a64::ubfx(false, 12, 12, 24, 7));
+                asm.cbz_to(false, 12, bad);
+            }
+            asm.b_to(safe);
+            asm.bind(bad);
+            bail_restore!();
+            asm.b_to(exit);
+            asm.bind(safe);
+        }
         asm.emit(a64::and_imm(false, 12, 13, 0xf).unwrap());
         if in_place {
             let bad = asm.label();
@@ -11132,6 +11308,8 @@ impl<'e> Ctx<'e> {
         asm.emit(a64::orr_reg(false, 13, 13, 17));
         let no_pe = asm.label();
         asm.cbz_to(false, 13, no_pe);
+        // x12 is dead after the exception checks; keep saved FPCR in x14 for a
+        // consecutive packed operation when requested by fp_arith.
         let mxcsr_ptr = if preserve_fpcr { 12 } else { 14 };
         asm.emit(a64::ldr_imm(8, mxcsr_ptr, 21, super::CTX_MXCSR));
         asm.emit(a64::ldr_imm(4, 17, mxcsr_ptr, 0));
@@ -11503,7 +11681,7 @@ impl<'e> Ctx<'e> {
         self.xmm_mark_dirty(dst);
     }
 
-    /// [`SseForm::FpArith`] of ADD/SUB/MUL/MIN/MAX (SQRT goes through [`Self::fp_sqrt`]): the
+    /// [`SseForm::FpArith`] of ADD/SUB/MUL/DIV/MIN/MAX (SQRT goes through [`Self::fp_sqrt`]): the
     /// operands, the MXCSR gate and the exact host FP unit mirror of the general step.
     ///
     /// Committed are only operations where the host's IEEE result and exception flags are the
@@ -11522,16 +11700,24 @@ impl<'e> Ctx<'e> {
             self.xmm_gate();
         }
         let exit = self.exit_before();
+        let scalar_ftz = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64)
+            && matches!(
+                kind,
+                SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
+            );
         let reuse_admission = bounded_packed && self.fp_env_next == Some((self.k, self.rip));
         // A memory helper can change the host FP environment even after guest admission.
         let reuse_host = reuse_admission && matches!(src, Sse3Source::Register(_));
         self.fp_env_next = None;
         if !reuse_admission {
-            self.fp_mxcsr_gate(exit);
+            self.fp_mxcsr_gate_impl(exit, scalar_ftz);
         }
         // Keep the pre-instruction exit's dirty snapshot valid across a memory miss.
         let preserve = bounded_packed && matches!(src, Sse3Source::Memory(_));
         let (dreg, sreg) = self.fp_load_binary_with_homes(shape, dst, src, preserve);
+        if kind == SseFpArithKind::Div {
+            self.fp_div_normal_gate(shape, dreg, sreg, exit);
+        }
         if !bounded_packed {
             self.fp_preserve_home(dst);
         }
@@ -11692,8 +11878,18 @@ impl<'e> Ctx<'e> {
                     .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
             }
         }
-        let nan_bail = matches!(kind, SseFpArithKind::Min | SseFpArithKind::Max);
-        self.fp_finish_preserving(dst, nan_bail, false, true, bounded_packed);
+        let nan_bail = matches!(
+            kind,
+            SseFpArithKind::Min | SseFpArithKind::Max | SseFpArithKind::Div
+        );
+        self.fp_finish_impl(
+            dst,
+            nan_bail,
+            false,
+            true,
+            scalar_ftz.then_some(shape),
+            bounded_packed,
+        );
         if let Some(done) = bounded_done {
             self.asm.bind(done);
         }
@@ -12612,6 +12808,20 @@ impl<'e> Ctx<'e> {
         if size == OperandSize::Dword {
             self.asm.emit(a64::sbfx(true, T0, T0, 0, 32));
         }
+        let exact = !double && matches!(src, Operand::Register(_)) && size == OperandSize::Dword;
+        let done = exact.then(|| {
+            let slow = self.asm.label();
+            let done = self.asm.label();
+            // Signed 25-bit integers are exactly representable as binary32. Neither
+            // the range check nor SCVTF changes guest flags or host FP state.
+            self.asm.emit(a64::sbfx(true, 13, T0, 0, 25));
+            self.asm.emit(a64::eor_reg(true, 13, 13, T0));
+            self.asm.cbnz_to(true, 13, slow);
+            self.asm.emit(a64::scvtf_s_x(2, T0));
+            self.asm.b_to(done);
+            self.asm.bind(slow);
+            done
+        });
         self.asm.emit(a64::mrs_fpcr(14));
         self.asm.emit(a64::mrs_fpsr(15));
         self.asm.emit(a64::msr_fpsr(31));
@@ -12622,6 +12832,9 @@ impl<'e> Ctx<'e> {
             a64::scvtf_s_x(2, T0)
         });
         self.fp_finish_cvt();
+        if let Some(done) = done {
+            self.asm.bind(done);
+        }
         // The destination was not ensured yet (the conversion above reads nothing of
         // it): ensure it now and insert element 0 into its home.
         self.xmm_ensure(dst);
@@ -16917,12 +17130,17 @@ pub(crate) fn compile_limited(
     max: usize,
     next_host: Option<*const u8>,
 ) -> Compiled {
+    let capture_detail = engine
+        .pc_map
+        .as_deref()
+        .is_some_and(|map| map.wants_detail(rip));
     let mut fetch = CodePage {
         host: host_page,
         page: rip >> 12,
         next: next_host,
         outside: false,
         crossed: false,
+        detail_fetches: capture_detail.then(Vec::new),
     };
     let max = if next_host.is_some() { 1 } else { max };
     let _ = page;
@@ -16984,7 +17202,16 @@ pub(crate) fn compile_limited(
     // retry with a prefix of the same immutable decoded instructions.
     let mut prefix_len = insns.len();
     loop {
-        match emit_decoded_prefix(engine, rip, mode, &insns[..prefix_len], next_host.is_none()) {
+        match emit_decoded_prefix(
+            engine,
+            rip,
+            page,
+            mode,
+            &insns[..prefix_len],
+            capture_detail,
+            fetch.detail_fetches.as_deref(),
+            next_host.is_none(),
+        ) {
             Ok(result) => return result,
             Err(()) if prefix_len > 1 => prefix_len /= 2,
             Err(()) => return Compiled::Slow,
@@ -17067,11 +17294,15 @@ fn resident_xmm_loop(
 
 /// Emit one prefix without fetching or decoding guest memory again.
 /// `Err(())` is reserved for the recoverable local B14 range failure.
+#[allow(clippy::too_many_arguments)]
 fn emit_decoded_prefix(
     engine: &mut TurboEngine,
     rip: u64,
+    page: u64,
     mode: CodeMode,
     insns: &[(u64, Instruction, Plan)],
+    capture_detail: bool,
+    detail_fetches: Option<&[(u64, u8)]>,
     chain: bool,
 ) -> Result<Compiled, ()> {
     let resident_loop = resident_xmm_loop(rip, mode, chain, insns);
@@ -17106,6 +17337,9 @@ fn emit_decoded_prefix(
         live = before;
     }
     let len = insns.len();
+    let detail_guest_bytes =
+        detail_fetches.and_then(|fetches| detail_fetch_bytes(fetches, rip, end_rip));
+    let mut detail_regions = Vec::new();
     let offsets = engine.offsets;
     let mut ctx = Ctx {
         asm: Asm::new(),
@@ -17127,10 +17361,10 @@ fn emit_decoded_prefix(
         defined_dead: false,
         rip,
         next_rip: rip,
-        fp_env_next: None,
-        deferred_fpsr_may_be_live: true,
         k: 0,
         len,
+        fp_env_next: None,
+        deferred_fpsr_may_be_live: true,
         defined: Defined::IDENTITY,
         block_page: rip >> 12,
         // A crossing instruction depends on the translation of the next page as well.
@@ -17160,6 +17394,7 @@ fn emit_decoded_prefix(
         entry
     });
     for (index, (insn_rip, insn, plan)) in insns.iter().enumerate() {
+        let detail_start = ctx.asm.words.len();
         ctx.rip = *insn_rip;
         ctx.next_rip = insn_rip.wrapping_add(u64::from(insn.length));
         ctx.k = index;
@@ -17220,6 +17455,9 @@ fn emit_decoded_prefix(
             ctx.defined = ctx.defined.then(effects_of(insn));
             ok
         };
+        if capture_detail {
+            detail_regions.push((*insn_rip, detail_start, ctx.asm.words.len()));
+        }
         if !ok {
             // Should not happen (plan and emitter agree); give the block up.
             return Ok(Compiled::Slow);
@@ -17451,6 +17689,19 @@ fn emit_decoded_prefix(
     let code = std::mem::take(&mut ctx.asm.words);
     let links = std::mem::take(&mut ctx.links);
     engine.arena.commit(base, &code);
+    if let Some(map) = engine.pc_map.as_deref_mut() {
+        map.block(base, words, rip, end_rip, page, mode, engine.memory_order);
+        if capture_detail {
+            map.detail(
+                base,
+                rip,
+                &code,
+                detail_regions,
+                links.iter().map(|(word, _)| *word).collect(),
+                detail_guest_bytes,
+            );
+        }
+    }
     engine.chain_sites.extend(
         links
             .into_iter()

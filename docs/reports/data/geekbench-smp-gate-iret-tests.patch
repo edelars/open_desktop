@@ -1,0 +1,79 @@
+--- a/crates/od-machine/src/paged_memory_adapter.rs
++++ b/crates/od-machine/src/paged_memory_adapter.rs
+@@ -8098,6 +8098,47 @@
+ 
+     #[cfg(target_arch = "aarch64")]
+     #[test]
++    #[ignore = "host smoke: ARM permits all bounded exclusive stores to fail spuriously"]
++    fn iretq_pair_arm64_host_success_smoke() {
++        let bus = pair_bus();
++        let ram = bus.physical_memory();
++        let pages = [0x1000, 0x2000, 0x3000, 0x5000, 0x8000];
++        let before = pages.map(|page| {
++            ram.code_page_generation(GuestPhysicalAddress::new(page))
++                .unwrap()
++        });
++        let mut successful = None;
++        for _ in 0..4096 {
++            let (pair, effects) = probe_pair(&bus, true, DATA_LINEAR + 0x28, DATA_LINEAR + 0x30);
++            assert_eq!(effects, 0);
++            if pair.is_some() {
++                successful = pair;
++                break;
++            }
++        }
++        assert_eq!(
++            successful
++                .expect("inconclusive host smoke: no exclusive store succeeded in 4096 attempts"),
++            (0x9b00_0000_0001, 0x9300_0000_0002)
++        );
++        assert_eq!(
++            ram.load_u64(GuestPhysicalAddress::new(0x8028)).unwrap(),
++            0x9b00_0000_0001
++        );
++        assert_eq!(
++            ram.load_u64(GuestPhysicalAddress::new(0x8030)).unwrap(),
++            0x9300_0000_0002
++        );
++        assert_eq!(
++            pages.map(|page| ram
++                .code_page_generation(GuestPhysicalAddress::new(page))
++                .unwrap()),
++            before
++        );
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[test]
+     fn iretq_pair_refuses_untracked_or_effectful_cases() {
+         let cs = DATA_LINEAR + 0x28;
+         let ss = DATA_LINEAR + 0x30;
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -5525,6 +5525,26 @@
+     }
+ 
+     #[test]
++    fn worker_gate_iretq_pair_requires_no_preserved_owner_kick() {
++        let mut board = sleeping_ap_board();
++        let (report, ()) = run(&mut board, open_config(8), |control| {
++            let ordinary = WorkerGate {
++                shared: control.shared,
++                cpu: 0,
++                preserve_owner_kick: false,
++            };
++            let pending_nmi = WorkerGate {
++                shared: control.shared,
++                cpu: 0,
++                preserve_owner_kick: true,
++            };
++            assert!(ordinary.allows_iretq_read_pair());
++            assert!(!pending_nmi.allows_iretq_read_pair());
++        });
++        assert_joined(&report, 2);
++    }
++
++    #[test]
+     fn descriptor_owner_leaves_itself_and_a_sleeping_peer_unflagged() {
+         let mut board = sleeping_ap_board_with_a_busy_boot_processor();
+         let sender = board.local_apic_of(0).unwrap();

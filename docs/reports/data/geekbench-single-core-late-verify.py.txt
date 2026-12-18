@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Replay sealed HDR-mode evidence; reads files only and never launches a VM."""
+import argparse
+import hashlib
+import json
+import re
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools/bench'))
+from turbo_pc_map import validate_sample, main_thread_pcs
+
+
+def sha(data): return hashlib.sha256(data).hexdigest()
+def check(condition, message):
+    if not condition: raise ValueError(message)
+
+def verify(root, runner_sha):
+    data = (root/'com1-live.txt').read_bytes()
+    event_bytes = (root/'horizon-phase-events.jsonl').read_bytes()
+    events = [json.loads(line) for line in event_bytes.splitlines()]
+    seal = json.loads((root/'horizon-phase-seal.json').read_text())
+    check(events and events[0]['event'] == 'launch' and events[-1]['event'] == 'stop', 'missing launch or stop')
+    launch, stop = events[0], events[-1]
+    check(launch['run_id'] == root.name == seal['run_id'] and launch['diagnostic_mode'] == 'hdr'
+          and launch['pid'] == seal['pid'] and launch['uid'] != 0 and launch['nice'] == -5
+          and launch['runner_sha256'] == runner_sha == seal['runner_sha256'] == stop['runner_sha256_after']
+          and seal['events_sha256'] == sha(event_bytes) and seal['com1_sha256'] == sha(data), 'identity or seal mismatch')
+    stages = ['object', 'background', 'horizon', 'remover', 'hdr', 'photo_filter', 'ray_tracer', 'structure_from_motion']
+    labels = dict(zip(stages, ['Object Detection', 'Background Blur', 'Horizon Detection', 'Object Remover', 'HDR', 'Photo Filter', 'Ray Tracer', 'Structure from Motion']))
+    windows = {'horizon':(250,), 'remover':(300,), **{k:(1,60) for k in stages[4:]}}
+    seen, good, offered, approved, started, ended = {}, {}, {}, {}, {}, set()
+    def boundary(b, label):
+        n = b['complete_bytes']; prefix = data[:n]
+        check(0 < n <= len(data) and prefix.endswith(b'\n') and sha(prefix) == b['complete_sha256'], 'boundary digest')
+        names = [m.group(1).decode('ascii', 'replace') for line in prefix.splitlines()
+                 if (m := re.match(rb'^\s*Running ([^\r\n]+)', line))]
+        check(names and names[-1] == label == b['last_running'], 'boundary marker')
+    last_start_end = 0
+    active = None
+    for e in events[1:-1]:
+        kind = e['event']
+        if kind == 'marker':
+            k = e['stage']; check(len(seen) < len(stages) and stages[len(seen)] == k and k not in seen, 'marker order')
+            if k in stages[5:]: check(stages[stages.index(k)-1] in approved, 'unapproved transition')
+            boundary(e['boundary'], labels[k]); seen[k] = e['observed_mono_ns']
+            check(len(seen) == 1 or seen[k] >= list(seen.values())[-2], 'marker clock')
+        elif kind == 'sample_start':
+            key = (e['stage'], e['offset_s']); check(key[0] in seen and key[1] in windows[key[0]] and key not in started, 'unexpected sample start')
+            check(active is None, 'overlapping samples'); active = key
+            check(e['pid'] == launch['pid'] and e['runner_sha256'] == runner_sha
+                  and seen[key[0]] + key[1]*10**9 <= e['start_mono_ns'] <= seen[key[0]] + (key[1]+2)*10**9
+                  and e['start_mono_ns'] >= last_start_end, 'sample identity or timing')
+            boundary(e['before'], labels[key[0]]); started[key] = e
+        elif kind == 'sample':
+            key = (e['stage'], e['offset_s']); check(key[0] in windows and key[1] in windows[key[0]] and key not in ended, 'unexpected sample')
+            ended.add(key)
+            if e['usable']:
+                check(key in started and active == key and e['file'] == started[key]['file'] and e['before'] == started[key]['before']
+                      and e['start_mono_ns'] == started[key]['start_mono_ns'] and e['exit'] == 0
+                      and 3_500_000_000 <= e['end_mono_ns'] - e['start_mono_ns'] <= 8_000_000_000, 'invalid sample')
+                boundary(e['after'], labels[key[0]])
+                path = Path(e['file']); check(path.parent.resolve() == root.resolve(), 'sample path')
+                sample = path.read_bytes(); check(sha(sample) == e['sample_sha256'] == seal['usable_samples'].get(str(path)), 'sample digest')
+                total, pcs = main_thread_pcs(validate_sample(sample, e))
+                check((total, sum(pcs.values()), len(pcs)) == (e['main_total'], e['anonymous'], e['anonymous_pcs']), 'sample counts')
+                good[key] = e['end_mono_ns']; last_start_end = e['end_mono_ns']
+            elif key in started:
+                check(active == key, 'unmatched sample end')
+                last_start_end = e['end_mono_ns']
+            if key in started: active = None
+        elif kind == 'approval_offer':
+            stage = next((k for k in stages[4:-1] if labels[k] == e['stage']), None)
+            check(stage is not None and stage not in offered and all((stage, n) in good for n in (1,60))
+                  and e['observed_mono_ns'] >= max(good[(stage, 1)], good[(stage, 60)])
+                  and e['observed_mono_ns'] < seen[stage] + 180*10**9
+                  and e['next_section'] == labels[stages[stages.index(stage)+1]]
+                  and e['run_id'] == root.name and e['pid'] == launch['pid']
+                  and re.fullmatch(r'[0-9a-f]{32}', e['token']), 'invalid offer')
+            offered[stage] = e
+        elif kind == 'approval':
+            stage = next((k for k in offered if labels[k] == e['stage']), None)
+            check(stage is not None and stage not in approved and all(e[k] == offered[stage][k] for k in ('run_id','pid','stage','next_section','token'))
+                  and offered[stage]['observed_mono_ns'] <= e['observed_mono_ns'] < seen[stage] + 180*10**9, 'invalid approval')
+            approved[stage] = e
+        else: raise ValueError('unexpected event')
+    check(ended == {(k, n) for k, offsets in windows.items() for n in offsets}, 'missing sample records')
+    check(active is None, 'sample still active')
+    check(set(seal['usable_samples']) == {started[k]['file'] for k in good}, 'seal sample set')
+    terminal = stop['boundary']
+    check((not data or data.endswith(b'\n')) and terminal['complete_bytes'] == len(data)
+          and terminal['complete_sha256'] == sha(data), 'invalid terminal transcript')
+    multi = any(line.endswith(b'\n') and line.strip() == b'Multi-Core' for line in data.splitlines(keepends=True))
+    check(terminal['multi_core'] == multi and (stop['reason'] == 'multi_core') == multi, 'terminal Multi-Core mismatch')
+    names = [m.group(1).decode('ascii', 'replace') for line in data.splitlines()
+             if (m := re.match(rb'^\s*Running ([^\r\n]+)', line))]
+    earlier = {'File Compression', 'Navigation', 'HTML5 Browser', 'PDF Renderer', 'Photo Library', 'Clang', 'Text Processing', 'Asset Compression'}
+    index = names.index('Object Detection') if 'Object Detection' in names else len(names)
+    check(all(name in earlier for name in names[:index]), 'invalid preceding section')
+    expected = [labels[k] for k in seen]
+    if stop['reason'] == 'next_section':
+        check(seen and list(seen)[-1] in stages[4:-1] and list(seen)[-1] not in approved, 'invalid terminal transition')
+        expected += [labels[stages[len(seen)]]]
+    else:
+        check(stop['reason'] in {'object_cap','background_cap','horizon_cap','remover_cap','hdr_cap',
+                                 'photo_filter_cap','ray_tracer_cap','structure_from_motion_cap','global_cap','multi_core'}, 'unusable stop reason')
+    check(names[index:] == expected and terminal['last_running'] == (names[-1] if names else None), 'terminal section order')
+    requested = stop['stop_request_mono_ns']
+    check(requested <= stop['stop_mono_ns'], 'invalid stop timing')
+    if stop['reason'] == 'global_cap':
+        check(requested >= int(launch['launch_mono'] * 10**9) + 36_000*10**9, 'early global cap')
+    elif stop['reason'].endswith('_cap'):
+        stage = stop['reason'][:-4]
+        cap = (600 if stage == 'object' else 3600 if stage == 'background' else 4500 if stage == 'horizon'
+               else 5400 if stage == 'remover' else 7200 if stage in approved else 180)
+        check(stage in seen and requested >= seen[stage] + cap*10**9, 'early stage cap')
+    for i, stage in enumerate(stages):
+        if stage not in seen: continue
+        end = seen.get(stages[i+1]) if i+1 < len(stages) else None
+        if end is None: end = stop['stop_mono_ns']
+        cap = (600 if stage == 'object' else 3600 if stage == 'background' else 4500 if stage == 'horizon'
+               else 5400 if stage == 'remover' else 7200 if stage in approved else 180)
+        # watcher polling and stop/wait add finite delay; report measured interval without treating it as speed.
+        check(end >= seen[stage], 'negative stage interval')
+        if i+1 < len(stages) and stages[i+1] in seen: check(end - seen[stage] < cap*10**9, 'late transition')
+    return {'run_id':root.name, 'stop_reason':stop['reason'], 'markers':list(seen),
+            'usable':[[k,n] for k,n in good], 'approvals':list(approved)}
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(); p.add_argument('run_dir', type=Path); p.add_argument('--runner-sha256', required=True)
+    a = p.parse_args(); print(json.dumps(verify(a.run_dir, a.runner_sha256), indent=2))

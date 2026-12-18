@@ -1,0 +1,61 @@
+import pathlib, time, json, os, subprocess as sp, hashlib, sys, resource
+L=pathlib.Path(__file__).resolve().parent
+g=L/sys.argv[1]
+for point in sys.argv[2:]:
+    a=L/point
+    a.mkdir()
+    exe=L/('runner-'+point.split('-')[0])
+    def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+    com=a/'com1-live.txt'
+    cmd=list(map(str,[exe,'boot-firmware','--image','work/debian-bench/firmware.bin','--disk',g/'esp.raw','--disk',g/'working.raw','--disk-write-cache',g/'working.raw','--nvme-pci','--nvram-in',g/'seed.nv','--nvram-out',a/'nvram.out','--com1-out',a/'com1.bin','--com1-live',com,'--budget',20000000000,'--ram-mib',2048,'--cpu-loop','unified','--guest','windows','--msr-unknown','gp','--parallel','--vcpus',4]))
+    d=dict(cmd=cmd,exe=sha(exe),esp=sha(g/'esp.raw'),seed=sha(g/'seed.nv'),markers=[])
+    with open(a/'log','wb') as log:
+        u0=resource.getrusage(resource.RUSAGE_CHILDREN)
+        t=time.monotonic()
+        p=sp.Popen(cmd,stdout=log,stderr=sp.STDOUT)
+        try:
+            d['id']=sp.check_output(['ps','-o','pid=,uid=,ni=','-p',str(p.pid)]).decode().split()
+            print(point,d['id'],flush=True)
+            assert list(map(int,d['id']))==[p.pid,501,-5]
+            pos=0;buf=b''
+            while p.poll() is None:
+                if time.monotonic()-t>360:raise TimeoutError()
+                if com.exists():
+                    with com.open('rb') as f:
+                        f.seek(pos); new=f.read();pos+=len(new)
+                    buf+=new
+                    while b'\n' in buf:
+                        line,buf=buf.split(b'\n',1)
+                        if b'OD-SMP' in line:
+                            entry=[round(time.monotonic()-t,6),line.strip().decode(errors='replace')]
+                            d['markers'].append(entry);print(*entry,flush=True)
+                time.sleep(.002)
+        finally:
+            if p.poll() is None:
+                try: p.terminate()
+                except ProcessLookupError: pass
+                try: p.wait(timeout=2)
+                except sp.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=5)
+            d['wall']=time.monotonic()-t
+            u1=resource.getrusage(resource.RUSAGE_CHILDREN)
+            d['user']=u1.ru_utime-u0.ru_utime;d['sys']=u1.ru_stime-u0.ru_stime
+            d['rc']=p.returncode;d['after']=sha(exe)
+            (a/'data.json').write_text(json.dumps(d,indent=2))
+            print(point,d['wall'],d['rc'],flush=True)
+        assert d['rc']==0 and d['after']==d['exe'] and any('OD-SMP PASS' in m for _,m in d['markers'])
+    raw=com.read_bytes()
+    assert raw==(a/"com1.bin").read_bytes()
+    report=json.loads(next(line for line in (a/'log').read_text().splitlines() if line.startswith('{"activity"')))
+    assert report['stop_reason']=='Shutdown' and report['status']=='completed' and report['quantum_instructions']==65536 and len(report['vcpus'])==4
+    assert not any(x in raw for x in (b'general protection fault',b'segfault',b'OD-SMP FAIL',b'BUG:',b'Oops:'))
+    lines=[x for _,x in d['markers']]
+    assert lines[:2]==['OD-SMP boot','OD-SMP start'] and lines[-1]=='OD-SMP PASS'
+    assert len(lines)==16 and lines[10]=='OD-SMP warm-start', lines
+    for ch,i in [('S',2),('F',6),('D',11)]: assert sorted(lines[i:i+4])==[f'OD-SMP worker={j} phase={ch} status=0' for j in range(4)]
+    assert lines==[x for x in raw.decode(errors='replace').splitlines() if 'OD-SMP' in x]
+    assert d['esp']==sha(g/'esp.raw') and d['seed']==sha(g/'seed.nv')
+    if g.name=='pages': assert report['unified']['exceptions_delivered']>=32768
+    print(point,'validated',report['retired'], report['unified']['exceptions_delivered'],flush=True)
+

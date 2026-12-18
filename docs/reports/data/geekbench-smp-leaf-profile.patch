@@ -1,0 +1,50 @@
+--- a/crates/od-machine/src/physical_memory.rs
++++ b/crates/od-machine/src/physical_memory.rs
+@@ -1565,6 +1565,7 @@
+         bit: u8,
+         on: bool,
+     ) -> u64 {
++        let pf_watch_kind = bit;
+         let bit = watch_bit(engine, bit);
+         // Every watch-on participates, including when another bit already makes the page
+         // watched. Its captured sequence therefore includes any earlier registration's revoke.
+@@ -1578,6 +1579,8 @@
+                 let previous = cell.fetch_or(bit, Ordering::Relaxed);
+                 if previous == 0 {
+                     self.code_watch_revocations_sent[engine].fetch_add(1, Ordering::Relaxed);
++                    if pf_watch_kind == WATCH_TABLE { od_isa::pf_probe::revocation(0); }
++                    else if pf_watch_kind == WATCH_CODE { od_isa::pf_probe::revocation(1); }
+                     let sequence = self.code_watch_revoke_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                     for target in 0..WATCH_ENGINE_COUNT {
+                         if target != engine {
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -2590,6 +2590,7 @@
+         if let Some(sequence) = ram.code_watch_revocation_snapshot(self.engine_index) {
+             let _ = ram.take_code_watch_revocations(self.engine_index);
+             self.stats.revocations_drained += 1;
++            od_isa::pf_probe::revocation(2);
+             // A peer began watching a page after this engine may have installed a stale write
+             // translation. A full write-TLB flush covers the active and every inactive slot;
+             // acknowledge only after those arrays are empty.
+--- a/crates/od-isa/src/pf_probe.rs
++++ b/crates/od-isa/src/pf_probe.rs
+@@ -23,6 +23,7 @@
+     ns: [u128; 3],
+     walk_count: [u64; 3],
+     walk_ns: [u128; 3],
++    revocations: [u64; 3], // table, code, drained
+ }
+ thread_local! { static LOCAL: RefCell<Local> = RefCell::new(Local::default()); }
+ 
+@@ -181,6 +182,9 @@
+         }
+     }
+ }
++pub fn revocation(kind: usize) {
++    if active() { LOCAL.with(|local| local.borrow_mut().revocations[kind] += 1); }
++}
+ pub fn dump(cpu: usize) {
+-    LOCAL.with(|local| { let local = local.borrow(); eprintln!("PF_PROBE cpu={cpu} pf_count={} pf_ns={} iret_count={} iret_ns={} walk_count={:?} walk_ns={:?}", local.counts[1], local.ns[1], local.counts[2], local.ns[2], local.walk_count, local.walk_ns); });
++    LOCAL.with(|local| { let local = local.borrow(); eprintln!("PF_PROBE cpu={cpu} pf_count={} pf_ns={} iret_count={} iret_ns={} walk_count={:?} walk_ns={:?}", local.counts[1], local.ns[1], local.counts[2], local.ns[2], local.walk_count, local.walk_ns); eprintln!("PF_REV cpu={cpu} table={} code={} drained={}", local.revocations[0], local.revocations[1], local.revocations[2]); });
+ }

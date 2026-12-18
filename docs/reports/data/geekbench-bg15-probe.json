@@ -1,0 +1,46 @@
+{
+  "run_id": "20261214-221018-firmware-geekbench-1vcpu",
+  "accepted_for_timing": false,
+  "trace_complete": false,
+  "observation": "runner=/private/tmp/od-iret-1214/runner-BGP2 sha256_before=a3ff4409b5bb1d0e497343fdc4a9b205dc3ef58f810467e06632b17134b76af7 pid=82889 uid=501 nice=-5 launch=0.043301958 background_cap=600 section=background\nobject_start=893.254361041\nbackground_start=1049.289669875\ncap_or_next=background_cap time=1649.31994625\nrunner_exit=-15 sha256_after=a3ff4409b5bb1d0e497343fdc4a9b205dc3ef58f810467e06632b17134b76af7 maxrss=4744577024\n",
+  "com1_live_sha256": "513f5c06f7c296eed4c523ad098c0f7393b6d1f8300536f912aac860d0b95ed5",
+  "preflight": [
+    "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887 work/debian-bench/firmware.bin",
+    "a012fe776c4889069061d895f49ec1203655778513c60930bf0b87e01fa4c86d work/debian-bench/out/rootfs.raw",
+    "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed work/debian-bench/out/vmlinuz",
+    "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6 work/debian-bench/out/initrd.img",
+    "42d6b0348516074299cdaa236dff760fe2d4041904f6806dd9755791e7132f12 tools/bench/background_lf_runner.py",
+    "6265bed9a1a977c1e595f0bf60963bff207219c9b2f3e4b3a4e3287f87f3e9dc tools/bench/com1_lf_interval.py",
+    "fa2d54b3bba87704daa26fc1ef43a322ba2cd3ee9fe4b9e38d14baa4dfe35b4e tools/bench/debian_bench.py",
+    "b4a4f0379fcdc9548efe3e812f75b22846b6b29f8f9e1053c031b360f8d86d44 /private/tmp/od-iret-1214/runner-SSE14",
+    "d16d6654962f5626d099e597047a2a82b1abd69c2a935766b8d01500b8d711c1 /private/tmp/od-iret-1214/runner-BG15",
+    "a3ff4409b5bb1d0e497343fdc4a9b205dc3ef58f810467e06632b17134b76af7 /private/tmp/od-iret-1214/runner-BGP2",
+    "Mon Dec 14 22:10:12 UTC 2026",
+    "325 0 0 86.4 fseventsd",
+    "",
+    "sudo -n nice -n -5 su senya -c 'env -i PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin HOME=/Users/senya OD_BACKGROUND_LF_SECTION=background OD_BACKGROUND_LF_CAP=600 OD_SECTION_RUNNER=/private/tmp/od-iret-1214/runner-BGP2 python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 1174802168280 --com1-live'"
+  ],
+  "stderr_sha256": "8830fdeeb8e32f45406fa1ef3f24ea3d28f8dd40eef55257d485fc57d3b4bab8",
+  "samples": [
+    "BGPROBE phase=sample retired=1161838389340 total=8278954175 fast_zero=0 fast_ixc_pe=10240 slow_fpcr=0 slow_nan=154702 slow_rc=0 slow_fpsr=8278789233 slow_ixc_no_pe=0 fpcr_or=0x0 fpsr_or=0x8000010 fpcr_last=0x0 fpsr_last=0x8000010 mxcsr_last=0x1fa0 fpsr_ioc=0 fpsr_ufc=0 fpsr_ofc=0 fpsr_idc=0 fpsr_dzc=0 fpsr_qc=8278789233 fpsr_ixc=8278789233",
+    "BGPROBE phase=sample retired=1163842297715 total=8513412004 fast_zero=0 fast_ixc_pe=10240 slow_fpcr=0 slow_nan=154702 slow_rc=0 slow_fpsr=8513247062 slow_ixc_no_pe=0 fpcr_or=0x0 fpsr_or=0x8000010 fpcr_last=0x0 fpsr_last=0x8000010 mxcsr_last=0x1fa0 fpsr_ioc=0 fpsr_ufc=0 fpsr_ofc=0 fpsr_idc=0 fpsr_dzc=0 fpsr_qc=8513247062 fpsr_ixc=8513247062"
+  ],
+  "delta": {
+    "retired": 2003908375,
+    "total": 234457829,
+    "fast_zero": 0,
+    "fast_ixc_pe": 0,
+    "slow_fpcr": 0,
+    "slow_nan": 0,
+    "slow_rc": 0,
+    "slow_fpsr": 234457829,
+    "slow_ixc_no_pe": 0,
+    "fpsr_ioc": 0,
+    "fpsr_ufc": 0,
+    "fpsr_ofc": 0,
+    "fpsr_idc": 0,
+    "fpsr_dzc": 0,
+    "fpsr_qc": 234457829,
+    "fpsr_ixc": 234457829
+  }
+}

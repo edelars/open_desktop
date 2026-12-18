@@ -41,6 +41,7 @@
 #![allow(clippy::all)]
 
 mod jit;
+mod pc_map;
 mod profile;
 #[cfg(test)]
 mod revocation_tests;
@@ -87,7 +88,7 @@ type Fx = std::hash::BuildHasherDefault<FxHasher>;
 pub(crate) type HashMap<K, V> = StdHashMap<K, V, Fx>;
 pub(crate) type HashSet<K> = StdHashSet<K, Fx>;
 
-pub(crate) const TLB_BITS: u32 = 10;
+pub(crate) const TLB_BITS: u32 = 14;
 pub(crate) const TLB_SIZE: usize = 1 << TLB_BITS;
 pub(crate) const LOOKUP_BITS: u32 = 13;
 pub(crate) const LOOKUP_SIZE: usize = 1 << LOOKUP_BITS;
@@ -196,11 +197,66 @@ struct SlotKey {
     mode: CodeMode,
 }
 
+/// One bitmap bit conservatively tracks all entries in a TLB block.
+const BLOCK_ENTRIES: usize = 32;
+const BITMAP_WORD_BITS: usize = u64::BITS as usize;
+const BITMAP_WORD_ENTRIES: usize = BLOCK_ENTRIES * BITMAP_WORD_BITS;
+const BITMAP_WORDS: usize = TLB_SIZE / BITMAP_WORD_ENTRIES;
+const _: () = assert!(TLB_SIZE % BITMAP_WORD_ENTRIES == 0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TlbBitmap {
+    words: [u64; BITMAP_WORDS],
+}
+
+impl TlbBitmap {
+    const EMPTY: Self = Self {
+        words: [0; BITMAP_WORDS],
+    };
+
+    fn bit(index: usize) -> (usize, u64) {
+        let block = index / BLOCK_ENTRIES;
+        (block / BITMAP_WORD_BITS, 1u64 << (block % BITMAP_WORD_BITS))
+    }
+
+    fn include(&mut self, index: usize) {
+        let (word, mask) = Self::bit(index);
+        self.words[word] |= mask;
+    }
+
+    #[cfg(test)]
+    fn contains(&self, index: usize) -> bool {
+        let (word, mask) = Self::bit(index);
+        self.words[word] & mask != 0
+    }
+
+    fn clear(&mut self, entries: &mut [TlbEntry]) {
+        for (word_index, word) in self.words.iter_mut().enumerate() {
+            let mut bits = *word;
+            if bits == u64::MAX {
+                let start = word_index * BITMAP_WORD_ENTRIES;
+                entries[start..start + BITMAP_WORD_ENTRIES].fill(EMPTY_TLB);
+                *word = 0;
+                continue;
+            }
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let start = (word_index * BITMAP_WORD_BITS + bit) * BLOCK_ENTRIES;
+                entries[start..start + BLOCK_ENTRIES].fill(EMPTY_TLB);
+                bits &= bits - 1;
+            }
+            *word = 0;
+        }
+    }
+}
+
 /// One cached translation context (TLBs and the lookup table of one [`SlotKey`]).
 struct Slot {
     key: Option<SlotKey>,
     rtlb: Box<[TlbEntry]>,
     wtlb: Box<[TlbEntry]>,
+    rtlb_bitmap: TlbBitmap,
+    wtlb_bitmap: TlbBitmap,
     mtlb: Box<[TlbEntry]>,
     lookup: Box<[LookupEntry]>,
     lookup_page: Box<[u64]>,
@@ -215,6 +271,8 @@ impl Slot {
             key: None,
             rtlb: vec![EMPTY_TLB; TLB_SIZE].into_boxed_slice(),
             wtlb: vec![EMPTY_TLB; TLB_SIZE].into_boxed_slice(),
+            rtlb_bitmap: TlbBitmap::EMPTY,
+            wtlb_bitmap: TlbBitmap::EMPTY,
             mtlb: vec![EMPTY_TLB; MTLB_SIZE].into_boxed_slice(),
             lookup: vec![EMPTY_LOOKUP; LOOKUP_ENTRIES].into_boxed_slice(),
             lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
@@ -224,8 +282,8 @@ impl Slot {
         }
     }
     fn flush(&mut self) {
-        self.rtlb.fill(EMPTY_TLB);
-        self.wtlb.fill(EMPTY_TLB);
+        self.rtlb_bitmap.clear(&mut self.rtlb);
+        self.wtlb_bitmap.clear(&mut self.wtlb);
         self.mtlb.fill(EMPTY_TLB);
         self.lookup.fill(EMPTY_LOOKUP);
     }
@@ -1321,6 +1379,8 @@ pub(crate) struct TurboEngine {
     ctx: Box<TurboCtx>,
     rtlb: Box<[TlbEntry]>,
     wtlb: Box<[TlbEntry]>,
+    rtlb_bitmap: TlbBitmap,
+    wtlb_bitmap: TlbBitmap,
     /// The device translation cache of the active context: linear pages whose walk ended in a
     /// device window. `frame` is the guest physical page, `addend` the `MTLB_*` marks; entries
     /// live and die as those of `rtlb` do (leaf references, flushes, context slots).
@@ -1344,6 +1404,8 @@ pub(crate) struct TurboEngine {
     /// Physical pages known to be page-table frames of cached translations: bit 0 a leaf
     /// table, bit 1 an upper level.
     pt_frames: HashMap<u64, u8>,
+    /// At most one recently invalidated leaf watch retained until its next write or eviction.
+    retained_leaf_watch: Option<u64>,
     /// Direct-mapped memo (by frame number) of already-watched frames, kept coherent with
     /// `pt_frames` membership.
     table_watch_memo: TableWatchMemo,
@@ -1392,6 +1454,7 @@ pub(crate) struct TurboEngine {
     pub stats: TurboStats,
     /// S7-32: the profile of the slow exits (`enable_profile`; `None` otherwise).
     profile: Option<Box<SlowProfile>>,
+    pc_map: Option<Box<pc_map::PcMap>>,
     /// S7-32: why a helper last refused (read and cleared by the profile at a slow exit).
     refusal: Option<Refusal>,
     /// S7-32: the error of a device access of generated code (`OP_MMIO`), for the loop.
@@ -1775,6 +1838,8 @@ impl TurboEngine {
             ctx,
             rtlb,
             wtlb,
+            rtlb_bitmap: TlbBitmap::EMPTY,
+            wtlb_bitmap: TlbBitmap::EMPTY,
             mtlb: vec![EMPTY_TLB; MTLB_SIZE].into_boxed_slice(),
             lookup,
             lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
@@ -1793,6 +1858,7 @@ impl TurboEngine {
             code_pages: HashMap::default(),
             code_bytes: HashMap::default(),
             pt_frames: HashMap::default(),
+            retained_leaf_watch: None,
             table_watch_memo: TableWatchMemo::new(),
             offsets,
             paging_key: None,
@@ -1815,6 +1881,7 @@ impl TurboEngine {
             last_leaf: u64::MAX,
             stats: TurboStats::default(),
             profile: None,
+            pc_map: None,
             refusal: None,
             device_error: None,
             port_error: None,
@@ -1959,9 +2026,9 @@ impl TurboEngine {
             WtlbFlush::Code => self.stats.wtlb_flushes_code += 1,
         }
         self.wtlb_pages.clear();
-        self.wtlb.fill(EMPTY_TLB);
+        self.wtlb_bitmap.clear(&mut self.wtlb);
         for slot in &mut self.slots {
-            slot.wtlb.fill(EMPTY_TLB);
+            slot.wtlb_bitmap.clear(&mut slot.wtlb);
         }
     }
 
@@ -2023,8 +2090,8 @@ impl TurboEngine {
             self.detached_upper_watches.clear();
             self.detached_upper_watch_set.clear();
         }
-        self.rtlb.fill(EMPTY_TLB);
-        self.wtlb.fill(EMPTY_TLB);
+        self.rtlb_bitmap.clear(&mut self.rtlb);
+        self.wtlb_bitmap.clear(&mut self.wtlb);
         self.mtlb.fill(EMPTY_TLB);
         self.wtlb_pages.clear();
         self.lookup.fill(EMPTY_LOOKUP);
@@ -2032,6 +2099,7 @@ impl TurboEngine {
             slot.flush();
         }
         self.pt_frames.clear();
+        self.retained_leaf_watch = None;
         self.upper_shadow.clear();
         self.table_watch_memo.clear();
         self.leaf_refs.clear();
@@ -2056,20 +2124,39 @@ impl TurboEngine {
             }
             Some(_) => {
                 self.stats.leaf_drops += 1;
-                for reference in self.take_leaf_refs(frame) {
+                let refs = self.take_leaf_refs(frame);
+                let had_refs = !refs.is_empty();
+                for reference in refs {
                     if reference.holds(frame) {
                         reference.clear();
                     }
                 }
-                self.pt_frames.remove(&frame);
-                self.table_watch_memo.forget(frame);
-                ram.set_table_watch_for(
-                    self.engine_index,
-                    GuestPhysicalAddress::new(frame << 12),
-                    false,
-                );
+                if ram.execution_mode() == crate::ExecutionMode::Parallel && had_refs {
+                    if let Some(old) = self.retained_leaf_watch.replace(frame)
+                        && old != frame
+                        && self.pt_frames.get(&old).copied() == Some(1)
+                        && !self.leaf_refs.contains_key(&old)
+                    {
+                        self.forget_leaf_watch(ram, old);
+                    }
+                } else {
+                    if self.retained_leaf_watch == Some(frame) {
+                        self.retained_leaf_watch = None;
+                    }
+                    self.forget_leaf_watch(ram, frame);
+                }
             }
         }
+    }
+
+    fn forget_leaf_watch(&mut self, ram: &PhysicalMemory, frame: u64) {
+        self.pt_frames.remove(&frame);
+        self.table_watch_memo.forget(frame);
+        ram.set_table_watch_for(
+            self.engine_index,
+            GuestPhysicalAddress::new(frame << 12),
+            false,
+        );
     }
 
     /// Whether the write of bytes `[start, end)` of upper-level table frame `frame` left every
@@ -2351,7 +2438,12 @@ impl TurboEngine {
             return;
         };
         for peer in 0..crate::physical_memory::WATCH_ENGINE_COUNT {
-            if peer != self.engine_index && ram.watch_pending_for(peer) {
+            // An even epoch skips only the callback; the journal and acknowledgement remain
+            // untouched. Every new quantum drains before executing, including after callbacks.
+            if peer != self.engine_index
+                && ram.watch_pending_for(peer)
+                && ram.code_watch_quantum_active(peer)
+            {
                 kick_peer(peer);
             }
         }
@@ -2674,6 +2766,8 @@ impl TurboEngine {
         let slot = &mut self.slots[index];
         std::mem::swap(&mut self.rtlb, &mut slot.rtlb);
         std::mem::swap(&mut self.wtlb, &mut slot.wtlb);
+        std::mem::swap(&mut self.rtlb_bitmap, &mut slot.rtlb_bitmap);
+        std::mem::swap(&mut self.wtlb_bitmap, &mut slot.wtlb_bitmap);
         std::mem::swap(&mut self.mtlb, &mut slot.mtlb);
         std::mem::swap(&mut self.lookup, &mut slot.lookup);
         std::mem::swap(&mut self.lookup_page, &mut slot.lookup_page);
@@ -2742,6 +2836,9 @@ impl TurboEngine {
     /// Every translated block, single and remembered decode (the code cache starts empty).
     fn drop_code(&mut self, ram: &PhysicalMemory) {
         self.stats.code_drops += 1;
+        if let Some(map) = self.pc_map.as_deref_mut() {
+            map.reset();
+        }
         self.arena.reset(self.stubs_end);
         self.blocks.clear();
         self.crossings.clear();
@@ -3299,7 +3396,103 @@ impl TurboEngine {
     pub(crate) fn enable_profile(&mut self, has_peer_vcpus: bool) {
         if self.profile.is_none() {
             self.profile = Some(Box::new(SlowProfile::new(has_peer_vcpus)));
+            if let Some(path) = std::env::var_os("OD_TURBO_PC_MAP_OUT") {
+                self.pc_map = Some(Box::new(pc_map::PcMap::new(path.into())));
+            }
         }
+    }
+
+    /// Enable the HDR slow-window diagnostic, including guest MXCSR control observations.
+    pub(crate) fn enable_hdr_window_profile(&mut self) {
+        self.enable_profile(false);
+        if let Some(profile) = self.profile.as_deref_mut() {
+            profile.enable_hdr_mxcsr();
+        }
+    }
+
+    pub(crate) fn profile_is_enabled(&self) -> bool {
+        self.profile.is_some() || self.pc_map.is_some()
+    }
+
+    /// Snapshot existing publication history without mutating the engine or map.
+    pub(crate) fn snapshot_pc_map(&self) -> Option<String> {
+        self.pc_map.as_ref().map(|map| {
+            map.serialize(
+                self.engine_index,
+                self.arena.base,
+                self.arena.size,
+                self.arena.base + self.stubs_end,
+            )
+        })
+    }
+
+    pub(crate) fn snapshot_pc_detail(&self) -> Option<(u64, Option<String>)> {
+        let map = self.pc_map.as_ref()?;
+        Some((
+            map.detail_target()?,
+            map.has_valid_detail()
+                .then(|| map.serialize_details(self.engine_index)),
+        ))
+    }
+
+    pub(crate) fn has_profile_and_pc_map(&self) -> bool {
+        self.profile.is_some() && self.pc_map.is_some()
+    }
+
+    pub(crate) fn pc_map_has_detail_target(&self) -> bool {
+        self.pc_map
+            .as_ref()
+            .is_some_and(|map| map.detail_target().is_some())
+    }
+
+    pub(crate) fn pc_map_checkpoint(&self) -> Option<(u128, u64, u64, u128, usize, usize)> {
+        self.pc_map.as_ref().map(|map| {
+            let (mono, next_seq, generation, anchor_wall) = map.checkpoint();
+            (
+                mono,
+                next_seq,
+                generation,
+                anchor_wall,
+                self.engine_index,
+                self.arena.base,
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_pc_map_for_test(&mut self, path: std::path::PathBuf) {
+        self.profile = Some(Box::new(SlowProfile::new(false)));
+        self.pc_map = Some(Box::new(pc_map::PcMap::new(path)));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_pc_detail_for_test(&mut self) {
+        let map = self.pc_map.as_deref_mut().unwrap();
+        let base = self.arena.base + self.stubs_end;
+        map.block(
+            base,
+            1,
+            0x4000,
+            0x4001,
+            7,
+            CodeMode::User,
+            MemoryOrder::Relaxed,
+        );
+        map.detail(
+            base,
+            0x4000,
+            &[0],
+            vec![(0x4000, 0, 1)],
+            vec![],
+            Some(vec![0x90]),
+        );
+    }
+
+    /// Finish and detach a diagnostic profile at a quantum boundary.
+    pub(crate) fn finish_window_profile(&mut self, now: std::time::Instant) -> Option<String> {
+        let mut profile = self.profile.take()?;
+        profile.finish_at_boundary(now);
+        Some(profile.report_decoded(40))
     }
 
     /// The statistics of the engine as text, then the profile of the slow exits when it is on.
@@ -3312,6 +3505,17 @@ impl TurboEngine {
         if let Some(profile) = self.profile.as_deref() {
             text.push('\n');
             text.push_str(&profile.report(40));
+        }
+        if let Some(map) = self.pc_map.as_deref() {
+            match map.write(
+                self.engine_index,
+                self.arena.base,
+                self.arena.size,
+                self.arena.base + self.stubs_end,
+            ) {
+                Ok(path) => text.push_str(&format!("\npc-map written: {}", path.display())),
+                Err(error) => text.push_str(&format!("\npc-map write error: {error}")),
+            }
         }
         text
     }
@@ -3970,7 +4174,20 @@ impl TurboEngine {
                 (state.rip, cpl_of(state), reason, instruction)
             });
             if let Some(profile) = self.profile.as_deref_mut() {
+                let observe = profile.wants_hdr_mxcsr(slow);
+                let mxcsr = if observe {
+                    // SAFETY: RunEnv::fp points to the live FP member for this run and is
+                    // not borrowed while generated code executes; the run has now returned.
+                    env.fp
+                        .and_then(|fp| unsafe { fp.as_ref() })
+                        .map(|fp| fp.sse.mxcsr)
+                } else {
+                    None
+                };
                 profile.leave(exit, slow);
+                if observe && let Some((rip, cpl, _, Some(instruction))) = slow {
+                    profile.record_hdr_mxcsr(rip, cpl, instruction, mxcsr);
+                }
             }
         }
         self.stats.retired += retired;
@@ -4088,10 +4305,12 @@ impl TurboEngine {
         };
         self.stats.tlb_fills += 1;
         let reference = if write {
+            self.wtlb_bitmap.include(index);
             self.wtlb[index] = entry;
             self.note_write_page(page, linear_page);
             LeafRef::Tlb(&mut self.wtlb[index])
         } else {
+            self.rtlb_bitmap.include(index);
             self.rtlb[index] = entry;
             LeafRef::Tlb(&mut self.rtlb[index])
         };
@@ -4153,10 +4372,12 @@ impl TurboEngine {
         };
         self.stats.tlb_fills += 1;
         let reference = if write {
+            self.wtlb_bitmap.include(index);
             self.wtlb[index] = entry;
             self.note_write_page(page, linear_page);
             LeafRef::Tlb(&mut self.wtlb[index])
         } else {
+            self.rtlb_bitmap.include(index);
             self.rtlb[index] = entry;
             LeafRef::Tlb(&mut self.rtlb[index])
         };
@@ -9763,6 +9984,429 @@ mod rep_helper_tests {
             .unwrap();
         assert_eq!(after, table);
         assert_eq!(fast_chunks(), chunks);
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+mod leaf_retention_tests {
+    use super::*;
+    use crate::GuestPhysicalRange;
+    use od_isa::memory::{AccessContext, AccessOrigin, PrivilegeLevel};
+
+    fn fixture(mode: crate::ExecutionMode) -> (PhysicalMemory, Box<TurboEngine>) {
+        let range = GuestPhysicalRange::new(GuestPhysicalAddress::new(0), 0x10000).unwrap();
+        let map = crate::MachineMemoryMap::new(
+            36,
+            vec![crate::MemoryRegionSpec::new(
+                range,
+                crate::MemoryRegionKind::Ram,
+            )],
+        )
+        .unwrap();
+        let mut ram = PhysicalMemory::new(&map, crate::RamLimits::new(0x10000)).unwrap();
+        ram.set_execution_mode(mode);
+        let order = if mode == crate::ExecutionMode::Parallel {
+            MemoryOrder::Tso
+        } else {
+            MemoryOrder::Relaxed
+        };
+        let engine = TurboEngine::new_for_vcpu_order(0, order, test_arena().unwrap()).unwrap();
+        (ram, engine)
+    }
+
+    fn watch(engine: &mut TurboEngine, ram: &PhysicalMemory, frame: u64) -> (bool, u64, u64) {
+        engine.watch_tables(
+            ram,
+            &[
+                Some(GuestPhysicalAddress::new(frame << 12)),
+                None,
+                None,
+                None,
+            ],
+        )
+    }
+
+    fn reference(engine: &mut TurboEngine, frame: u64, slot: usize) {
+        engine.rtlb[slot] = TlbEntry {
+            tag: slot as u64,
+            leaf: frame,
+            ..EMPTY_TLB
+        };
+        engine.rtlb_bitmap.include(slot);
+        let entry = std::ptr::addr_of_mut!(engine.rtlb[slot]);
+        engine.note_leaf_ref(frame, LeafRef::Tlb(entry));
+    }
+
+    #[test]
+    fn tlb_bitmap_edges_word_boundaries_collision_and_refill() {
+        let mut entries = vec![EMPTY_TLB; TLB_SIZE];
+        let mut bitmap = TlbBitmap::EMPTY;
+        assert_eq!(std::mem::size_of::<TlbBitmap>(), 64);
+        for index in [0, 31, 32, 2047, 2048, TLB_SIZE - 1] {
+            entries[index] = TlbEntry {
+                tag: index as u64,
+                ..EMPTY_TLB
+            };
+            bitmap.include(index);
+        }
+        assert_eq!(bitmap.words[0] & 3, 3);
+        assert_ne!(bitmap.words[0] & (1u64 << 63), 0);
+        assert_eq!(bitmap.words[1] & 1, 1);
+        assert_ne!(bitmap.words[7] & (1u64 << 63), 0);
+        entries[0] = EMPTY_TLB;
+        entries[2048].tag += TLB_SIZE as u64;
+        bitmap.include(2048);
+        assert!(bitmap.contains(0) && bitmap.contains(2048));
+        bitmap.clear(&mut entries);
+        assert!(entries.iter().all(|e| e.tag == u64::MAX));
+        assert_eq!(bitmap, TlbBitmap::EMPTY);
+        entries[TLB_SIZE - 1] = TlbEntry {
+            tag: 42,
+            ..EMPTY_TLB
+        };
+        bitmap.include(TLB_SIZE - 1);
+        bitmap.clear(&mut entries);
+        assert_eq!(entries[TLB_SIZE - 1].tag, u64::MAX);
+        assert_eq!(bitmap, TlbBitmap::EMPTY);
+    }
+
+    #[test]
+    fn tlb_bitmap_full_word_flush_and_sparse_neighbour() {
+        let mut entries = vec![EMPTY_TLB; TLB_SIZE];
+        let mut bitmap = TlbBitmap::EMPTY;
+        for block in 0..64 {
+            let index = block * 32 + 31;
+            entries[index] = TlbEntry {
+                tag: index as u64,
+                ..EMPTY_TLB
+            };
+            bitmap.include(index);
+        }
+        let last = TLB_SIZE - 1;
+        entries[last] = TlbEntry {
+            tag: last as u64,
+            ..EMPTY_TLB
+        };
+        bitmap.include(last);
+        assert_eq!(bitmap.words[0], u64::MAX);
+        assert_eq!(bitmap.words[7], 1u64 << 63);
+        bitmap.clear(&mut entries);
+        assert!(entries.iter().all(|e| e.tag == u64::MAX));
+        assert_eq!(bitmap, TlbBitmap::EMPTY);
+    }
+
+    #[test]
+    fn tlb_bitmap_sparse_leaf_invalidation_and_full_flush() {
+        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
+        assert!(watch(&mut engine, &ram, 4).0);
+        for index in [7, 2048, TLB_SIZE - 1] {
+            reference(&mut engine, 4, index);
+        }
+        engine.table_written(&ram, 4, 0, 8);
+        for index in [7, 2048, TLB_SIZE - 1] {
+            assert_eq!(engine.rtlb[index].tag, u64::MAX);
+            assert!(engine.rtlb_bitmap.contains(index));
+        }
+        reference(&mut engine, 4, 31);
+        engine.flush_translations(&ram);
+        assert!(engine.rtlb.iter().all(|e| e.tag == u64::MAX));
+        assert_eq!(engine.rtlb_bitmap, TlbBitmap::EMPTY);
+        assert!(!ram.code_watch_any(GuestPhysicalAddress::new(4 << 12)));
+    }
+
+    #[test]
+    fn tlb_bitmap_follows_slot_swaps_and_write_flush() {
+        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
+        let state = LongModeState::default();
+        let paging = |n: u64| {
+            Long64ProbeConfig::new(
+                0x8000_0033,
+                (n + 1) << 12,
+                1 << 5,
+                (1 << 8) | (1 << 10) | (1 << 11),
+            )
+            .unwrap()
+        };
+        for n in 0..4 {
+            engine.check_paging(&state, &paging(n), CodeMode::Supervisor);
+            let index = 10 + n as usize * 2048;
+            engine.rtlb_bitmap.include(index);
+            engine.wtlb_bitmap.include(index);
+            engine.rtlb[index] = TlbEntry {
+                tag: index as u64,
+                ..EMPTY_TLB
+            };
+            engine.wtlb[index] = TlbEntry {
+                tag: index as u64,
+                ..EMPTY_TLB
+            };
+        }
+        assert!(engine.rtlb_bitmap.contains(6154));
+        for slot in &engine.slots {
+            assert_ne!(slot.rtlb_bitmap, TlbBitmap::EMPTY);
+            assert_eq!(slot.wtlb_bitmap, slot.rtlb_bitmap);
+        }
+        engine.flush_write_tlb(WtlbFlush::Code);
+        assert_eq!(engine.wtlb_bitmap, TlbBitmap::EMPTY);
+        assert!(
+            engine
+                .slots
+                .iter()
+                .all(|slot| slot.wtlb_bitmap == TlbBitmap::EMPTY
+                    && slot.wtlb.iter().all(|e| e.tag == u64::MAX))
+        );
+        assert_eq!(engine.rtlb[6154].tag, 6154);
+        assert!(
+            engine
+                .slots
+                .iter()
+                .all(|slot| slot.rtlb.iter().filter(|e| e.tag != u64::MAX).count() == 1)
+        );
+        engine.check_paging(&state, &paging(4), CodeMode::Supervisor);
+        engine.flush_translations(&ram);
+        assert_eq!(engine.rtlb_bitmap, TlbBitmap::EMPTY);
+        assert!(
+            engine
+                .slots
+                .iter()
+                .all(|slot| slot.rtlb_bitmap == TlbBitmap::EMPTY
+                    && slot.rtlb.iter().all(|e| e.tag == u64::MAX))
+        );
+    }
+
+    #[test]
+    fn enlarged_tlb_collision_preserves_new_write_mapping_during_eviction() {
+        let page = 7u64;
+        let old_collision = page + 4096;
+        let new_collision = page + 16384;
+        let index = |p: u64| (p as usize) & (TLB_SIZE - 1);
+        assert_ne!(index(page), index(old_collision));
+        assert_eq!(index(page), index(new_collision));
+        let mut entries = vec![EMPTY_TLB; TLB_SIZE];
+        entries[index(page)] = TlbEntry {
+            tag: page,
+            frame: 11,
+            ..EMPTY_TLB
+        };
+        entries[index(old_collision)] = TlbEntry {
+            tag: old_collision,
+            frame: 11,
+            ..EMPTY_TLB
+        };
+        let mut pages = WritePages {
+            pages: [0; WritePages::INLINE],
+            count: 0,
+        };
+        pages.note(page);
+        pages.note(old_collision);
+        // A colliding page replaces the first mapping before frame 11 is invalidated.
+        entries[index(new_collision)] = TlbEntry {
+            tag: new_collision,
+            frame: 12,
+            ..EMPTY_TLB
+        };
+        evict_write_frame(&mut entries, 11, &pages);
+        assert_eq!(entries[index(new_collision)].tag, new_collision);
+        assert_eq!(entries[index(old_collision)].tag, u64::MAX);
+    }
+
+    #[test]
+    fn enlarged_tlb_leaf_invalidation_skips_replaced_collision() {
+        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
+        assert!(watch(&mut engine, &ram, 4).0);
+        assert!(watch(&mut engine, &ram, 5).0);
+        let page = 7usize;
+        let old_collision = page + 4096;
+        let new_collision = page + 16384;
+        let index = |p: usize| p & (TLB_SIZE - 1);
+        assert_ne!(index(page), index(old_collision));
+        assert_eq!(index(page), index(new_collision));
+        reference(&mut engine, 4, index(page));
+        engine.rtlb[index(page)].tag = page as u64;
+        reference(&mut engine, 4, index(old_collision));
+        engine.rtlb[index(old_collision)].tag = old_collision as u64;
+        // The old frame's reverse list still has this slot after its replacement.
+        reference(&mut engine, 5, index(new_collision));
+        engine.rtlb[index(new_collision)].tag = new_collision as u64;
+        engine.table_written(&ram, 4, 0, 8);
+        assert_eq!(engine.rtlb[index(old_collision)].tag, u64::MAX);
+        assert_eq!(engine.rtlb[index(new_collision)].tag, new_collision as u64);
+        engine.table_written(&ram, 5, 0, 8);
+        assert_eq!(engine.rtlb[index(new_collision)].tag, u64::MAX);
+    }
+
+    #[test]
+    fn retained_leaf_invalidates_refs_and_releases_on_second_write() {
+        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
+        let (new, _, first_sequence) = watch(&mut engine, &ram, 4);
+        assert!(new);
+        reference(&mut engine, 4, 0);
+        engine.table_written(&ram, 4, 0, 8);
+        assert_eq!(engine.rtlb[0].tag, u64::MAX);
+        assert_eq!(engine.retained_leaf_watch, Some(4));
+        assert!(ram.code_watch_any(GuestPhysicalAddress::new(0x4000)));
+        assert_eq!(watch(&mut engine, &ram, 4), (false, 4, 0));
+        engine.table_written(&ram, 4, 0, 8);
+        assert_eq!(engine.retained_leaf_watch, None);
+        assert!(!ram.code_watch_any(GuestPhysicalAddress::new(0x4000)));
+        assert!(!engine.pt_frames.contains_key(&4));
+        let (new, _, next_sequence) = watch(&mut engine, &ram, 4);
+        assert!(new && next_sequence > first_sequence);
+    }
+
+    #[test]
+    fn initial_pending_without_refs_is_forgotten_and_retained_leaf_refuses_write_fill() {
+        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
+        for (address, value) in [
+            (0x1000, 0x2023),
+            (0x2000, 0x3023),
+            (0x3000, 0x6023),
+            (0x6040, 0x4063),
+        ] {
+            ram.store_u64(GuestPhysicalAddress::new(address), value, |_| {})
+                .unwrap();
+        }
+        let frame = GuestPhysicalAddress::new(0x4000);
+        assert!(watch(&mut engine, &ram, 4).0);
+        // A peer writes before any fill references this watch. Draining that first pending
+        // journal entry must remove it rather than turn it into a retained recycled page.
+        ram.store_u64(GuestPhysicalAddress::new(0x4010), 1, |_| {})
+            .unwrap();
+        assert!(ram.watch_pending_for(0));
+        engine.drain_code_watch(&ram);
+        assert!(!ram.watch_pending_for(0));
+        assert_eq!(engine.retained_leaf_watch, None);
+        assert!(!engine.pt_frames.contains_key(&4));
+        assert!(!engine.table_watch_memo.has_role(4, 1));
+        assert!(!ram.code_watch_any(frame));
+
+        assert!(watch(&mut engine, &ram, 4).0);
+        reference(&mut engine, 4, 0);
+        ram.store_u64(GuestPhysicalAddress::new(0x4010), 2, |_| {})
+            .unwrap();
+        assert!(ram.watch_pending_for(0));
+        engine.drain_code_watch(&ram);
+        assert!(!ram.watch_pending_for(0));
+        assert_eq!(engine.rtlb[0].tag, u64::MAX);
+        assert_eq!(engine.retained_leaf_watch, Some(4));
+        assert!(!engine.leaf_refs.contains_key(&4));
+        assert!(ram.code_watch_any(frame));
+
+        // A distinct walk maps linear 0x8000 to the retained frame as data. The WTLB must not
+        // bypass the physical watch while its final leaf has no remaining references.
+        let paging = Long64ProbeConfig::new(
+            0x8000_0033,
+            0x1000,
+            1 << 5,
+            (1 << 8) | (1 << 10) | (1 << 11),
+        )
+        .unwrap();
+        let context = AccessContext {
+            mode: od_isa::memory::InstructionMode::Long64,
+            privilege: PrivilegeLevel::Ring0,
+            origin: AccessOrigin::Explicit,
+        };
+        let mut quantum_base = 0;
+        let mut instruction_budget = 1;
+        let mut env = RunEnv {
+            ram: &ram,
+            paging,
+            context,
+            engine: std::ptr::null_mut(),
+            rdtsc: None,
+            parallel_rdtsc: None,
+            fast: None,
+            irq: None,
+            executed_at_start: 0,
+            quantum_base: &mut quantum_base,
+            instruction_budget: &mut instruction_budget,
+            cpl: 0,
+            mode: CodeMode::Supervisor,
+            tick: None,
+            tsc_next: None,
+            fp: None,
+            fp_sse_declared: false,
+            mmio: None,
+            port: None,
+            cr8: None,
+            native_stop: None,
+            kick_peer: None,
+            privileged: None,
+        };
+        let walk = engine
+            .stabilize_walk(&mut env, 0x8000, WalkKind::Write)
+            .expect("write walk");
+        assert_eq!(walk.physical, 0x4000);
+        assert!(apply_ad(&walk, true));
+        assert!(!ram.watch_pending_for(0));
+        assert!(!engine.fill_fast(&mut env, 0x8000, &walk, true));
+        let index = 8 & (TLB_SIZE - 1);
+        assert_ne!(
+            engine.wtlb[index].tag, 8,
+            "retained watch forbids a direct write TLB entry"
+        );
+        assert_eq!(engine.retained_leaf_watch, Some(4));
+        assert!(ram.code_watch_any(frame));
+    }
+
+    #[test]
+    fn eviction_only_unwatches_leaf_without_new_refs() {
+        for reuse in [false, true] {
+            let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
+            watch(&mut engine, &ram, 4);
+            reference(&mut engine, 4, 0);
+            engine.table_written(&ram, 4, 0, 8);
+            if reuse {
+                reference(&mut engine, 4, 0);
+            }
+            watch(&mut engine, &ram, 5);
+            reference(&mut engine, 5, 1);
+            engine.table_written(&ram, 5, 0, 8);
+            assert_eq!(engine.retained_leaf_watch, Some(5));
+            assert_eq!(engine.pt_frames.contains_key(&4), reuse);
+            assert_eq!(ram.code_watch_any(GuestPhysicalAddress::new(0x4000)), reuse);
+            assert_eq!(engine.table_watch_memo.has_role(4, 1), reuse);
+            if reuse {
+                assert_eq!(engine.rtlb[0].tag, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn eviction_keeps_a_leaf_upgraded_to_upper_and_flush_clears_retention() {
+        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
+        watch(&mut engine, &ram, 4);
+        reference(&mut engine, 4, 0);
+        engine.table_written(&ram, 4, 0, 8);
+        engine.watch_tables(
+            &ram,
+            &[
+                Some(GuestPhysicalAddress::new(0x4000)),
+                Some(GuestPhysicalAddress::new(0x6000)),
+                None,
+                None,
+            ],
+        );
+        assert_eq!(engine.pt_frames.get(&4), Some(&3));
+        watch(&mut engine, &ram, 5);
+        reference(&mut engine, 5, 1);
+        engine.table_written(&ram, 5, 0, 8);
+        assert_eq!(engine.pt_frames.get(&4), Some(&3));
+        assert!(ram.code_watch_any(GuestPhysicalAddress::new(0x4000)));
+        engine.flush_translations(&ram);
+        assert_eq!(engine.retained_leaf_watch, None);
+        assert!(!ram.code_watch_any(GuestPhysicalAddress::new(0x5000)));
+        assert!(!ram.code_watch_any(GuestPhysicalAddress::new(0x4000)));
+    }
+
+    #[test]
+    fn interleaved_mode_does_not_retain_leaf_watches() {
+        let (ram, mut engine) = fixture(crate::ExecutionMode::Interleaved);
+        watch(&mut engine, &ram, 4);
+        reference(&mut engine, 4, 0);
+        engine.table_written(&ram, 4, 0, 8);
+        assert_eq!(engine.retained_leaf_watch, None);
+        assert!(!ram.code_watch_any(GuestPhysicalAddress::new(0x4000)));
     }
 }
 

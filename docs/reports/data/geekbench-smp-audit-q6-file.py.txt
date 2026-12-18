@@ -1,0 +1,46 @@
+from pathlib import Path
+import sys, json, re, hashlib, ast, subprocess
+L=Path(__file__).resolve().parent
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+def summarize(run_id):
+    a=Path('work/debian-bench/runs')/('20261214-'+run_id+'-firmware-geekbench-4vcpu')
+    proof=json.loads((a/'q6-file-proof.json').read_text())
+    report,=[json.loads(line) for line in (a/'stdout.txt').read_text().splitlines() if line.startswith('{"activity"')]
+    summary=json.loads((a/'summary.json').read_text())
+    raw=(a/'com1-live.txt').read_bytes()
+    assert raw==(a/'com1.bin').read_bytes()
+    assert sha(a/'com1.bin')==proof['com1_sha256']==summary['console_sha256']
+    assert proof['runner_sha256_before']==proof['runner_sha256_after']==sha(L/'runner-Q6')
+    assert proof['reason']=='natural_exit' and not proof['segfault'] and not proof['multi_core']
+    assert proof['uid']==501 and proof['nice']==-5 and proof['phase_order'] and proof['budget_exhausted']
+    assert proof['observed_quantum']==report['quantum_instructions']==65536
+    assert report['exit']=='budget_exhausted' and report['status']=='error'
+    assert report['retired']==report['budget']==summary['retired']==180000000000
+    assert proof['runner_exit']==summary['exit']==5 and not summary['completed']
+    assert [x['vcpu'] for x in report['vcpus']]==list(range(4))
+    wrapper=L/('q6-file.py' if run_id=='090238' else 'q6-file-v2.py')
+    assert summary['runner']['sha256']==sha(wrapper)
+    assert proof['valid']==(run_id!='090238')
+    assert [line.strip() for line in raw.splitlines() if line.strip().startswith((b'Running ', b'Single-Core', b'Multi-Core'))]==[b'Single-Core',b'Running File Compression',b'Running Navigation']
+    log=(a/'stderr.txt').read_text().splitlines()
+    start,=[x for x in log if x.startswith("PF_PROBE phase=start")]
+    end,=[x for x in log if x.startswith("PF_PROBE phase=end")]
+    phase_ns=int(end.split("elapsed_ns=")[1].split()[0])
+    assert log.index(start)<log.index(end) and 0<phase_ns<300_000_000_000
+    def by_cpu(prefix):
+        rows=[{k:ast.literal_eval(v) for k,v in re.findall(r'([a-z_]+)=(\[[^\]]+\]|\([^)]+\)|\d+)',x)} for x in log if x.startswith(prefix+' cpu=')]
+        assert sorted(x['cpu'] for x in rows)==[0,1,2,3]
+        return sorted(rows,key=lambda x:x['cpu'])
+    workers=[{**p,**g,**r} for p,g,r in zip(by_cpu("PF_PROBE"),by_cpu("OD-PF-GATE"),by_cpu("PF_REV"))]
+    hist=json.loads(subprocess.check_output([sys.executable,L/'audit-q6.py',a/'stderr.txt']))
+    worker=max(workers,key=lambda x:x['retired'])
+    for w in workers:
+        print(run_id,w['cpu'],w['retired'],w['pf_count'],w['walk_count'][0],w['walk_ns'][0]/1e9,w['pf_ns']/1e6,w['request'][1][1]/1e6,sum(y[1] for y in w['request'])/1e6,w['barrier'][1]/1e6)
+    print('phase(s)',phase_ns/1e9,'active wait %',100*(sum(y[1] for y in worker['request'])+worker['barrier'][1])/phase_ns)
+    for k in ['com1','runner']: proof.pop(k)
+    return dict(run=a.name,proof=proof,phase_ns=phase_ns,hist=hist,workers=workers,wrapper_sha256=sha(wrapper),hashes={k:sha(a/k) for k in ['stdout.txt','stderr.txt','summary.json','q6-file-proof.json']})
+rows=[summarize(t) for t in sys.argv[1:]]
+if len(rows)==2:
+    (L/'q6-file-data.json').write_text(json.dumps(rows,indent=2)+'\n')
+

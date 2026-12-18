@@ -1,0 +1,202 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -583,6 +583,8 @@
+     /// retire, 0 for a refusal or an unaccounted partial; the iteration count for a
+     /// CPL3 budgeted form). The rep template folds it into the x20 budget register.
+     pub rep_consumed: u64, // 544
++    /// Lab-only BG15 guard counters and host FP state observations.
++    pub bgprobe: [u64; 20],
+ }
+ 
+ pub(crate) const CTX_BUDGET: u32 = 0;
+@@ -646,6 +648,7 @@
+ pub(crate) const CTX_GS_BASE: u32 = 528;
+ pub(crate) const CTX_GS_LIMIT: u32 = 536;
+ pub(crate) const CTX_REP_CONSUMED: u32 = 544;
++pub(crate) const CTX_BGPROBE: u32 = std::mem::offset_of!(TurboCtx, bgprobe) as u32;
+ // S7-32: the fields generated code reaches by these offsets are where the offsets say.
+ const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
+ const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
+@@ -1670,6 +1673,54 @@
+         self.arena.base
+     }
+ 
++    pub(crate) fn bgprobe_dump(&self, retired: u64, phase: &str) {
++        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
++        struct RestoreHostFp(u64, u64);
++        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
++        impl Drop for RestoreHostFp {
++            fn drop(&mut self) {
++                // SAFETY: these are the saved FP registers of this host thread. The guard also
++                // restores them if formatting or output unwinds.
++                unsafe {
++                    std::arch::asm!("msr fpcr, {0}", "msr fpsr, {1}", in(reg) self.0, in(reg) self.1, options(nostack));
++                }
++            }
++        }
++        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
++        let _restore = {
++            let (fpcr, fpsr): (u64, u64);
++            // SAFETY: reading these thread-local host registers has no side effects.
++            unsafe {
++                std::arch::asm!("mrs {0}, fpcr", "mrs {1}, fpsr", out(reg) fpcr, out(reg) fpsr, options(nostack));
++            }
++            RestoreHostFp(fpcr, fpsr)
++        };
++        let c = &self.ctx.bgprobe;
++        eprintln!(
++            "BGPROBE phase={phase} retired={retired} total={} fast_zero={} fast_ixc_pe={} slow_fpcr={} slow_nan={} slow_rc={} slow_fpsr={} slow_ixc_no_pe={} fpcr_or={:#x} fpsr_or={:#x} fpcr_last={:#x} fpsr_last={:#x} mxcsr_last={:#x} fpsr_ioc={} fpsr_ufc={} fpsr_ofc={} fpsr_idc={} fpsr_dzc={} fpsr_qc={} fpsr_ixc={}",
++            c[0],
++            c[1],
++            c[2],
++            c[3],
++            c[4],
++            c[5],
++            c[6],
++            c[7],
++            c[8],
++            c[9],
++            c[10],
++            c[11],
++            c[12],
++            c[13],
++            c[14],
++            c[15],
++            c[16],
++            c[17],
++            c[18],
++            c[19]
++        );
++    }
++
+     /// An engine generating code into `arena`; `None` on a host whose code the engine does not
+     /// emit (it emits AArch64 only) or for an arena it cannot use.
+     pub(crate) fn new(arena: Box<dyn ExecutableArena>) -> Option<Box<Self>> {
+@@ -1780,6 +1831,7 @@
+             gs_base: 1,
+             gs_limit: 0,
+             rep_consumed: 0,
++            bgprobe: [0; 20],
+             privileged: 0,
+             ss_base: 1,
+             ss_limit: 0,
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -11521,21 +11521,72 @@
+         self.fp_operand_flags(shape, sreg, false);
+         self.fp_reduce_flags(shape);
+         if packed_fast_fp {
+-            // With default host FPCR and no NaN, operand classification leaves FPSR alone.
+-            // An existing IXC is harmless only if guest PE is already set.
++            // Lab-only counters: x12/x13 are scratch; all arithmetic leaves NZCV unchanged.
++            let count = |asm: &mut Asm, slot: u32| {
++                let offset = super::CTX_BGPROBE + slot * 8;
++                asm.emit(a64::ldr_imm(8, 12, 21, offset));
++                asm.emit(a64::add_imm(true, 12, 12, 1, false));
++                asm.emit(a64::str_imm(8, 12, 21, offset));
++            };
++            count(&mut self.asm, 0);
++            for (slot, register) in [(8, 14), (9, 15)] {
++                let offset = super::CTX_BGPROBE + slot * 8;
++                self.asm.emit(a64::ldr_imm(8, 12, 21, offset));
++                self.asm.emit(a64::orr_reg(true, 12, 12, register));
++                self.asm.emit(a64::str_imm(8, 12, 21, offset));
++            }
++            self.asm
++                .emit(a64::str_imm(8, 14, 21, super::CTX_BGPROBE + 10 * 8));
++            self.asm
++                .emit(a64::str_imm(8, 15, 21, super::CTX_BGPROBE + 11 * 8));
+             let slow = self.asm.label();
+             let ready = self.asm.label();
+-            self.asm.cbnz_to(true, 14, slow);
+-            self.asm.cbnz_to(true, 10, slow);
++            let fpcr = self.asm.label();
++            let nan = self.asm.label();
++            let rc = self.asm.label();
++            let other = self.asm.label();
++            let ixc_no_pe = self.asm.label();
++            let zero = self.asm.label();
+             self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
+             self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
+-            self.asm.tbnz_to(12, 13, slow);
+-            self.asm.tbnz_to(12, 14, slow);
+-            self.asm.cbz_to(true, 15, ready);
++            self.asm
++                .emit(a64::str_imm(8, 12, 21, super::CTX_BGPROBE + 12 * 8));
++            self.asm.cbnz_to(true, 14, fpcr);
++            self.asm.cbnz_to(true, 10, nan);
++            self.asm.tbnz_to(12, 13, rc);
++            self.asm.tbnz_to(12, 14, rc);
++            self.asm.cbz_to(true, 15, zero);
+             self.asm.emit(a64::eor_imm(true, 13, 15, 0x10).unwrap());
+-            self.asm.cbnz_to(true, 13, slow);
+-            self.asm.tbz_to(12, 5, slow);
++            self.asm.cbnz_to(true, 13, other);
++            self.asm.tbz_to(12, 5, ixc_no_pe);
++            count(&mut self.asm, 2);
+             self.asm.b_to(ready);
++            self.asm.bind(zero);
++            count(&mut self.asm, 1);
++            self.asm.b_to(ready);
++            for (label, slot) in [(fpcr, 3), (nan, 4), (rc, 5), (ixc_no_pe, 7)] {
++                self.asm.bind(label);
++                count(&mut self.asm, slot);
++                self.asm.b_to(slow);
++            }
++            self.asm.bind(other);
++            count(&mut self.asm, 6);
++            // These independent bit counters describe only the primary slow_fpsr bucket.
++            for (bit, slot) in [
++                (0, 13),
++                (3, 14),
++                (2, 15),
++                (7, 16),
++                (1, 17),
++                (27, 18),
++                (4, 19),
++            ] {
++                let absent = self.asm.label();
++                self.asm.tbz_to(15, bit, absent);
++                count(&mut self.asm, slot);
++                self.asm.bind(absent);
++            }
++            self.asm.b_to(slow);
+             self.asm.bind(slow);
+             self.asm.emit(a64::msr_fpsr(31));
+             self.fp_set_rounding();
+--- a/crates/od-machine/src/firmware_board.rs
++++ b/crates/od-machine/src/firmware_board.rs
+@@ -3117,6 +3117,12 @@
+ 
+     /// Diagnostic LF transcript offsets, retired counts and elapsed time, when enabled.
+     pub fn com1_lf_trace_report(&self) -> Option<String> {
++        if let Some(trace) = &self.com1_log.lf_trace
++            && let Some((retired, _, _, _)) = &trace.final_event
++            && let Some(engine) = self.turbo.first().and_then(Option::as_deref)
++        {
++            engine.bgprobe_dump(*retired, "final");
++        }
+         self.com1_log.lf_trace.as_ref().map(Com1LfTrace::report)
+     }
+ 
+@@ -5433,6 +5439,7 @@
+         let set = set.with_cpuid_topology(cpuid.apic_id, cpuid.cpu_count);
+         let mut remaining = instruction_budget;
+         let mut retired = 0u64;
++        let mut next_bgprobe = 1_161_838_389_340u64;
+         let mut quanta = 0u64;
+         let mut changes: Vec<TranslationContextChange> = Vec::new();
+         let mut exceptions_delivered = 0u64;
+@@ -6056,6 +6063,12 @@
+                 });
+             }
+             board.pump_uart_transmit(retired);
++            if board.com1_log.lf_trace.is_some() && retired >= next_bgprobe {
++                if let Some(engine) = board.turbo.first().and_then(Option::as_deref) {
++                    engine.bgprobe_dump(retired, "sample");
++                }
++                next_bgprobe = retired.saturating_add(2_000_000_000);
++            }
+             if board.com1_log.slow_window.is_some() {
+                 board.poll_background_slow_window(retired);
+             }

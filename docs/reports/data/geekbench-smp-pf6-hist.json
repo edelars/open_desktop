@@ -1,0 +1,570 @@
+[
+  {
+    "calls_only": 10178,
+    "hist_lt_ns": [
+      1000,
+      5000,
+      20000,
+      100000,
+      500000,
+      2000000
+    ],
+    "histograms": {
+      "hist_hold": [
+        0,
+        32701,
+        75,
+        2,
+        0,
+        0,
+        0
+      ],
+      "hist_loser": [
+        1,
+        1160,
+        15626,
+        6410,
+        0,
+        0,
+        2
+      ],
+      "hist_owner": [
+        6117,
+        12040,
+        14359,
+        261,
+        0,
+        0,
+        1
+      ],
+      "hist_reentry": [
+        0,
+        0,
+        856,
+        28009,
+        3882,
+        26,
+        2
+      ],
+      "hist_request": [
+        5156,
+        23,
+        8143,
+        19449,
+        4,
+        0,
+        3
+      ]
+    },
+    "log": "scale-P441/log",
+    "no_progress": 376,
+    "repeated": 23636,
+    "retired": 13082,
+    "samples": 33114,
+    "transitions": {
+      "adjacent": 33114,
+      "before_snapshot": 22252,
+      "not_seen": 7340,
+      "same": 3522
+    },
+    "vcpus": 4,
+    "waiting": 104
+  },
+  {
+    "calls_only": 9772,
+    "hist_lt_ns": [
+      1000,
+      5000,
+      20000,
+      100000,
+      500000,
+      2000000
+    ],
+    "histograms": {
+      "hist_hold": [
+        0,
+        32699,
+        77,
+        1,
+        0,
+        0,
+        0
+      ],
+      "hist_loser": [
+        0,
+        1011,
+        16774,
+        5771,
+        0,
+        1,
+        0
+      ],
+      "hist_owner": [
+        6936,
+        11867,
+        13755,
+        218,
+        0,
+        1,
+        0
+      ],
+      "hist_reentry": [
+        0,
+        0,
+        2164,
+        28670,
+        1917,
+        21,
+        3
+      ],
+      "hist_request": [
+        5400,
+        44,
+        8498,
+        18829,
+        4,
+        0,
+        2
+      ]
+    },
+    "log": "scale-P442/log",
+    "no_progress": 311,
+    "repeated": 23213,
+    "retired": 13130,
+    "samples": 33401,
+    "transitions": {
+      "adjacent": 33401,
+      "before_snapshot": 22384,
+      "not_seen": 7756,
+      "same": 3261
+    },
+    "vcpus": 4,
+    "waiting": 77
+  },
+  {
+    "calls_only": 9253,
+    "hist_lt_ns": [
+      1000,
+      5000,
+      20000,
+      100000,
+      500000,
+      2000000
+    ],
+    "histograms": {
+      "hist_hold": [
+        0,
+        32739,
+        36,
+        0,
+        0,
+        0,
+        0
+      ],
+      "hist_loser": [
+        0,
+        1136,
+        16848,
+        5541,
+        0,
+        0,
+        0
+      ],
+      "hist_owner": [
+        7042,
+        11861,
+        13725,
+        147,
+        0,
+        0,
+        0
+      ],
+      "hist_reentry": [
+        0,
+        0,
+        2180,
+        28956,
+        1608,
+        27,
+        2
+      ],
+      "hist_request": [
+        5587,
+        44,
+        9112,
+        18031,
+        1,
+        0,
+        0
+      ]
+    },
+    "log": "scale-P445/log",
+    "no_progress": 234,
+    "repeated": 22734,
+    "retired": 13247,
+    "samples": 33385,
+    "transitions": {
+      "adjacent": 33384,
+      "before_snapshot": 22277,
+      "not_seen": 7427,
+      "same": 3680
+    },
+    "vcpus": 4,
+    "waiting": 58
+  },
+  {
+    "calls_only": 10673,
+    "hist_lt_ns": [
+      1000,
+      5000,
+      20000,
+      100000,
+      500000,
+      2000000
+    ],
+    "histograms": {
+      "hist_hold": [
+        0,
+        32738,
+        37,
+        0,
+        0,
+        0,
+        0
+      ],
+      "hist_loser": [
+        2,
+        871,
+        15828,
+        5830,
+        0,
+        0,
+        0
+      ],
+      "hist_owner": [
+        5684,
+        11450,
+        15313,
+        328,
+        0,
+        0,
+        0
+      ],
+      "hist_reentry": [
+        0,
+        0,
+        878,
+        27982,
+        3884,
+        29,
+        1
+      ],
+      "hist_request": [
+        4491,
+        28,
+        8153,
+        20103,
+        0,
+        0,
+        0
+      ]
+    },
+    "log": "scale-P446/log",
+    "no_progress": 434,
+    "repeated": 25548,
+    "retired": 14441,
+    "samples": 33369,
+    "transitions": {
+      "adjacent": 33368,
+      "before_snapshot": 21556,
+      "not_seen": 7753,
+      "same": 4059
+    },
+    "vcpus": 4,
+    "waiting": 100
+  },
+  {
+    "calls_only": 27,
+    "hist_lt_ns": [
+      1000,
+      5000,
+      20000,
+      100000,
+      500000,
+      2000000
+    ],
+    "histograms": {
+      "hist_hold": [
+        0,
+        8194,
+        2,
+        0,
+        0,
+        0,
+        0
+      ],
+      "hist_loser": [
+        0,
+        2,
+        8,
+        1,
+        0,
+        0,
+        0
+      ],
+      "hist_owner": [
+        5321,
+        2766,
+        108,
+        1,
+        0,
+        0,
+        0
+      ],
+      "hist_reentry": [
+        0,
+        0,
+        7839,
+        335,
+        20,
+        1,
+        0
+      ],
+      "hist_request": [
+        5289,
+        2772,
+        110,
+        25,
+        0,
+        0,
+        0
+      ]
+    },
+    "log": "scale-S441/log",
+    "no_progress": 1,
+    "repeated": 3036,
+    "retired": 3008,
+    "samples": 8399,
+    "transitions": {
+      "adjacent": 8399,
+      "before_snapshot": 88,
+      "not_seen": 99,
+      "same": 8212
+    },
+    "vcpus": 4,
+    "waiting": 0
+  },
+  {
+    "calls_only": 12,
+    "hist_lt_ns": [
+      1000,
+      5000,
+      20000,
+      100000,
+      500000,
+      2000000
+    ],
+    "histograms": {
+      "hist_hold": [
+        0,
+        8196,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "hist_loser": [
+        0,
+        1,
+        2,
+        0,
+        0,
+        0,
+        0
+      ],
+      "hist_owner": [
+        6712,
+        1418,
+        64,
+        2,
+        0,
+        0,
+        0
+      ],
+      "hist_reentry": [
+        0,
+        0,
+        7907,
+        274,
+        14,
+        0,
+        0
+      ],
+      "hist_request": [
+        6659,
+        1457,
+        66,
+        14,
+        0,
+        0,
+        0
+      ]
+    },
+    "log": "scale-S442/log",
+    "no_progress": 2,
+    "repeated": 1766,
+    "retired": 1752,
+    "samples": 8367,
+    "transitions": {
+      "adjacent": 8367,
+      "before_snapshot": 63,
+      "not_seen": 91,
+      "same": 8213
+    },
+    "vcpus": 4,
+    "waiting": 0
+  },
+  {
+    "calls_only": 47,
+    "hist_lt_ns": [
+      1000,
+      5000,
+      20000,
+      100000,
+      500000,
+      2000000
+    ],
+    "histograms": {
+      "hist_hold": [
+        0,
+        8186,
+        9,
+        0,
+        0,
+        0,
+        0
+      ],
+      "hist_loser": [
+        0,
+        1,
+        10,
+        1,
+        0,
+        0,
+        0
+      ],
+      "hist_owner": [
+        3252,
+        4738,
+        205,
+        0,
+        0,
+        0,
+        0
+      ],
+      "hist_reentry": [
+        0,
+        0,
+        7526,
+        638,
+        28,
+        1,
+        0
+      ],
+      "hist_request": [
+        3118,
+        4842,
+        199,
+        36,
+        0,
+        0,
+        0
+      ]
+    },
+    "log": "scale-S445/log",
+    "no_progress": 2,
+    "repeated": 5529,
+    "retired": 5480,
+    "samples": 8608,
+    "transitions": {
+      "adjacent": 8608,
+      "before_snapshot": 157,
+      "not_seen": 190,
+      "same": 8261
+    },
+    "vcpus": 4,
+    "waiting": 0
+  },
+  {
+    "calls_only": 16,
+    "hist_lt_ns": [
+      1000,
+      5000,
+      20000,
+      100000,
+      500000,
+      2000000
+    ],
+    "histograms": {
+      "hist_hold": [
+        0,
+        8196,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "hist_loser": [
+        0,
+        0,
+        3,
+        0,
+        0,
+        0,
+        0
+      ],
+      "hist_owner": [
+        7697,
+        423,
+        76,
+        0,
+        0,
+        0,
+        0
+      ],
+      "hist_reentry": [
+        0,
+        0,
+        7962,
+        222,
+        11,
+        0,
+        0
+      ],
+      "hist_request": [
+        7688,
+        424,
+        72,
+        12,
+        0,
+        0,
+        0
+      ]
+    },
+    "log": "scale-S446/log",
+    "no_progress": 1,
+    "repeated": 650,
+    "retired": 633,
+    "samples": 8309,
+    "transitions": {
+      "adjacent": 8309,
+      "before_snapshot": 42,
+      "not_seen": 56,
+      "same": 8211
+    },
+    "vcpus": 4,
+    "waiting": 0
+  }
+]

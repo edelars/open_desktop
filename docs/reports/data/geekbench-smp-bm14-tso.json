@@ -1,0 +1,133 @@
+{
+  "mode": "tso",
+  "runs": [
+    {
+      "id": "105534",
+      "variant": "I4",
+      "release_sha256": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+      "pid": 64527,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "cdddf07367a7b03f8206296e9d6740db9106e1377e7833555af0805ac6c6e025",
+      "proof_sha256": "4c70d85f340c70a7b1a952605f1f4e37c9b90f560709f8cf18cf517461b5db1b",
+      "interval_ns": {
+        "File Compression": 75597740375
+      },
+      "total_ns": 75597740375,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "d9f156873b0d67786a47753a2841bca55f14ec3b4ceef0f851441a5ca2c69351",
+      "com1_sha256": "615cc837242b047c6566799832eca423d27fe2630c212bd7c2d328ebac281e20"
+    },
+    {
+      "id": "105702",
+      "variant": "BM14",
+      "release_sha256": "c8f24ffa52a6620b9d0cda215292e8c6e59f472aef50304520b64647eb75cd35",
+      "pid": 66526,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "6066b385560ac080c470360b1978daa727627828aa11d243010d235aec23b7c2",
+      "proof_sha256": "d1248fd1e8baf09d540902b51b70dc9e7497d42a7444ae566e35d9e7973a2804",
+      "interval_ns": {
+        "File Compression": 57583507333
+      },
+      "total_ns": 57583507333,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "76b4a3da66720da41796fa6e7124927f84c955e0bd26c80d7e5f1ba08ad283a7",
+      "com1_sha256": "615cc837242b047c6566799832eca423d27fe2630c212bd7c2d328ebac281e20"
+    },
+    {
+      "id": "105810",
+      "variant": "BM14",
+      "release_sha256": "c8f24ffa52a6620b9d0cda215292e8c6e59f472aef50304520b64647eb75cd35",
+      "pid": 67477,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "7c91a1120312cd2432aa4dd33f5d4515082bde5a6d07b9721d60b6e796ce236d",
+      "proof_sha256": "c8171f6bf0325974412fc12a2e74bdda90dac16581a1467193621d9b205a2943",
+      "interval_ns": {
+        "File Compression": 57834029875
+      },
+      "total_ns": 57834029875,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "9ca1cb6298c16cd3061201489f0b89fe049e15b67ed08059dec228c5568b7aa8",
+      "com1_sha256": "615cc837242b047c6566799832eca423d27fe2630c212bd7c2d328ebac281e20"
+    },
+    {
+      "id": "105919",
+      "variant": "I4",
+      "release_sha256": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+      "pid": 68833,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "e58daa35db69fb656ec0f34af5997ecb4491e9ae6a619b5081bc87b051d72351",
+      "proof_sha256": "b48892ab69d4d074e5aba3b3ceb27c25eb5c641aec66d7d778d958645f5cdf2f",
+      "interval_ns": {
+        "File Compression": 74207619750
+      },
+      "total_ns": 74207619750,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "0b23b145e9ad8b8b68a684e19851ba585c60335a8578402b0828ec380c9d2c01",
+      "com1_sha256": "615cc837242b047c6566799832eca423d27fe2630c212bd7c2d328ebac281e20"
+    }
+  ],
+  "comparison": {
+    "i4_ns": [
+      75597740375,
+      74207619750
+    ],
+    "bm14_ns": [
+      57583507333,
+      57834029875
+    ],
+    "i4_median_ns": 74902680062.5,
+    "bm14_median_ns": 57708768604.0,
+    "change_percent": -22.95500166903658,
+    "i4_range_ns": [
+      74207619750,
+      75597740375
+    ],
+    "bm14_range_ns": [
+      57583507333,
+      57834029875
+    ],
+    "nonoverlap": true,
+    "difference_exceeds_each_span": true
+  },
+  "passed": true
+}

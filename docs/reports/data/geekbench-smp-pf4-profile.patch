@@ -1,0 +1,664 @@
+--- a/crates/od-isa/src/execute.rs
++++ b/crates/od-isa/src/execute.rs
+@@ -65947,6 +65947,7 @@
+         // ADR-0023 C1: at CPL3 of the set IRETQ is the return to the same level (the CPL0 cell
+         // `iretq_user_entry` is not touched).
+         Operation::IretQ if context.privilege == PrivilegeLevel::Ring3 => {
++            let _probe = crate::pf_probe::Scope::enter(2);
+             return match iretq_same_level_cpl3(
+                 state,
+                 memory,
+@@ -65964,6 +65965,7 @@
+             };
+         }
+         Operation::IretQ => {
++            let _probe = crate::pf_probe::Scope::enter(2);
+             let commit_user = iretq_user_entry.is_some_and(|boundary| boundary.commit);
+             return match iretq_cpl0(
+                 state,
+--- a/crates/od-isa/src/lib.rs
++++ b/crates/od-isa/src/lib.rs
+@@ -28,6 +28,7 @@
+ pub mod mmx_int;
+ pub mod msr;
+ pub mod paging;
++pub mod pf_probe;
+ pub mod port_io;
+ pub mod protected_exec;
+ mod rational_rounding;
+--- /dev/null
++++ b/crates/od-isa/src/pf_probe.rs
+@@ -0,0 +1,198 @@
++//! Temporary laboratory-only phase and per-vCPU timing instrumentation.
++use std::cell::RefCell;
++use std::collections::HashSet;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Mutex, OnceLock};
++use std::time::{Instant, SystemTime, UNIX_EPOCH};
++
++static ACTIVE: AtomicBool = AtomicBool::new(false);
++static PHASE: OnceLock<Mutex<Phase>> = OnceLock::new();
++static START: OnceLock<Instant> = OnceLock::new();
++static END_NS: AtomicU64 = AtomicU64::new(0);
++#[derive(Default)]
++struct Phase {
++    line: Vec<u8>,
++    started: bool,
++    finished: bool,
++    workers: HashSet<usize>,
++}
++#[derive(Default)]
++struct Local {
++    category: usize,
++    counts: [u64; 3],
++    ns: [u128; 3],
++    walk_count: [u64; 3],
++    walk_ns: [u128; 3],
++    revocations: [u64; 3], // table, code, drained
++    pair: [u64; 4],        // attempts, RAM helper, successful host snapshot, Some
++}
++thread_local! { static LOCAL: RefCell<Local> = RefCell::new(Local::default()); }
++
++pub fn active() -> bool {
++    ACTIVE.load(Ordering::Acquire)
++}
++pub fn category() -> usize {
++    LOCAL.with(|local| local.borrow().category)
++}
++
++/// Called in COM1 byte order while the serial output lock is held.
++pub fn serial_byte(byte: u8) {
++    let mut phase = PHASE
++        .get_or_init(|| Mutex::new(Phase::default()))
++        .lock()
++        .unwrap();
++    if phase.finished {
++        return;
++    }
++    if byte != b'\n' {
++        if phase.line.len() < 512 {
++            phase.line.push(byte);
++        }
++        return;
++    }
++    let line = String::from_utf8_lossy(&phase.line)
++        .trim_end_matches('\r')
++        .to_owned();
++    phase.line.clear();
++    if !phase.started && line == "OD-SMP start" {
++        phase.started = true;
++        START.get_or_init(Instant::now);
++        ACTIVE.store(true, Ordering::Release);
++        eprintln!("PF_PROBE phase=start wall_ns={}", wall_ns());
++    } else if phase.started {
++        if let Some(worker) = line
++            .strip_prefix("OD-SMP worker=")
++            .and_then(|s| s.strip_suffix(" phase=F status=0"))
++            .and_then(|s| s.parse::<usize>().ok())
++        {
++            phase.workers.insert(worker);
++            let expected = std::env::var("OD_PHASE_WORKERS")
++                .ok()
++                .and_then(|s| s.parse::<usize>().ok())
++                .filter(|n| *n == 1 || *n == 4)
++                .unwrap_or(4);
++            if phase.workers.len() == expected {
++                END_NS.store(
++                    START
++                        .get()
++                        .unwrap()
++                        .elapsed()
++                        .as_nanos()
++                        .min(u64::MAX as u128) as u64,
++                    Ordering::Release,
++                );
++                ACTIVE.store(false, Ordering::Release);
++                phase.finished = true;
++                eprintln!(
++                    "PF_PROBE phase=end wall_ns={} elapsed_ns={} workers={}",
++                    wall_ns(),
++                    END_NS.load(Ordering::Acquire),
++                    phase.workers.len()
++                );
++            }
++        }
++    }
++}
++fn elapsed_in_phase(start: Instant) -> u128 {
++    let now = Instant::now();
++    let end_ns = END_NS.load(Ordering::Acquire);
++    let end = if end_ns == 0 {
++        now
++    } else {
++        START
++            .get()
++            .unwrap()
++            .checked_add(std::time::Duration::from_nanos(end_ns))
++            .unwrap()
++            .min(now)
++    };
++    end.saturating_duration_since(start).as_nanos()
++}
++fn wall_ns() -> u128 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap()
++        .as_nanos()
++}
++
++pub struct Scope {
++    previous: usize,
++    kind: usize,
++    start: Option<Instant>,
++}
++impl Scope {
++    pub fn enter(kind: usize) -> Self {
++        if !active() {
++            return Self {
++                previous: 0,
++                kind,
++                start: None,
++            };
++        }
++        let previous = LOCAL.with(|local| {
++            let mut local = local.borrow_mut();
++            let previous = local.category;
++            local.category = kind;
++            previous
++        });
++        Self {
++            previous,
++            kind,
++            start: Some(Instant::now()),
++        }
++    }
++}
++impl Drop for Scope {
++    fn drop(&mut self) {
++        if let Some(start) = self.start {
++            LOCAL.with(|local| {
++                let mut local = local.borrow_mut();
++                local.category = self.previous;
++                local.counts[self.kind] += 1;
++                local.ns[self.kind] += elapsed_in_phase(start);
++            });
++        }
++    }
++}
++pub struct Walk {
++    category: usize,
++    start: Option<Instant>,
++}
++impl Walk {
++    pub fn enter() -> Self {
++        if !active() {
++            return Self {
++                category: 0,
++                start: None,
++            };
++        }
++        Self {
++            category: category(),
++            start: Some(Instant::now()),
++        }
++    }
++}
++impl Drop for Walk {
++    fn drop(&mut self) {
++        if let Some(start) = self.start {
++            LOCAL.with(|local| {
++                let mut local = local.borrow_mut();
++                local.walk_count[self.category] += 1;
++                local.walk_ns[self.category] += elapsed_in_phase(start);
++            });
++        }
++    }
++}
++pub fn revocation(kind: usize) {
++    if active() {
++        LOCAL.with(|local| local.borrow_mut().revocations[kind] += 1);
++    }
++}
++pub fn pair(stage: usize) {
++    if active() {
++        LOCAL.with(|local| local.borrow_mut().pair[stage] += 1);
++    }
++}
++pub fn dump(cpu: usize) {
++    LOCAL.with(|local| { let local = local.borrow(); eprintln!("PF_PROBE cpu={cpu} pf_count={} pf_ns={} iret_count={} iret_ns={} walk_count={:?} walk_ns={:?}", local.counts[1], local.ns[1], local.counts[2], local.ns[2], local.walk_count, local.walk_ns); eprintln!("PF_REV cpu={cpu} table={} code={} drained={}", local.revocations[0], local.revocations[1], local.revocations[2]); eprintln!("PF_PROBE_PAIR cpu={cpu} attempts={} ram_calls={} host_snapshots={} returned_some={}", local.pair[0], local.pair[1], local.pair[2], local.pair[3]); });
++}
+--- a/crates/od-machine/src/firmware_board/vcpu_quantum.rs
++++ b/crates/od-machine/src/firmware_board/vcpu_quantum.rs
+@@ -767,7 +767,10 @@
+         if let Some(source) = self.uart_ioapic_source {
+             source.sample();
+         }
+-        super::pump_uart_bytes(&self.uart, |byte| log.push(byte));
++        super::pump_uart_bytes(&self.uart, |byte| {
++            log.push(byte);
++            od_isa::pf_probe::serial_byte(byte);
++        });
+         if let Some(source) = self.uart_irq_source {
+             source.sample();
+         }
+--- a/crates/od-machine/src/page_walk.rs
++++ b/crates/od-machine/src/page_walk.rs
+@@ -1056,6 +1056,7 @@
+     table_writer: &mut TrackedTableWriter<'_>,
+     allow_2m: bool,
+ ) -> WalkResult {
++    let _probe = od_isa::pf_probe::Walk::enter();
+     let mut trace = WalkTrace::new();
+     let mut ad_updates = [None; 4];
+     let mut ad_update_count = 0;
+--- a/crates/od-machine/src/paged_memory_adapter.rs
++++ b/crates/od-machine/src/paged_memory_adapter.rs
+@@ -1023,6 +1023,7 @@
+     record: Option<&PageFaultRecord>,
+     context: AccessContext,
+ ) -> GuestExceptionEntry {
++    let _probe = (fault.vector == 14).then(|| od_isa::pf_probe::Scope::enter(1));
+     let refused = |reason| GuestExceptionEntry::Failed {
+         failure: PagedCpl0ExceptionFailure::Refused {
+             vector: fault.vector,
+@@ -7289,6 +7290,7 @@
+         ss_address: u64,
+         context: AccessContext,
+     ) -> Option<(u64, u64)> {
++        od_isa::pf_probe::pair(0);
+         if context.origin != AccessOrigin::DescriptorTable
+             || context.mode != InstructionMode::Long64
+             || !self
+@@ -7340,8 +7342,12 @@
+             return None;
+         }
+         let ss_physical = GuestPhysicalAddress::new(frame | (ss_address & 0xfff));
++        od_isa::pf_probe::pair(1);
+         let (cs, ss) = ram.try_iretq_pair(cs_physical, ss_physical)?;
+-        (cs & (1 << 40) != 0 && ss & (1 << 40) != 0).then_some((cs, ss))
++        od_isa::pf_probe::pair(2);
++        let result = (cs & (1 << 40) != 0 && ss & (1 << 40) != 0).then_some((cs, ss));
++        if result.is_some() { od_isa::pf_probe::pair(3); }
++        result
+     }
+ 
+     fn read_verification_descriptor_qword(
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -654,6 +654,104 @@
+     }
+ }
+ 
++// Temporary phase-scoped host-wall diagnostic; this is not production instrumentation.
++// Categories come from the calling thread and are frozen on entry to acquire.
++#[derive(Default)]
++struct PfRow {
++    count: u64,
++    ns: u64,
++    max_ns: u64,
++    edge: u64,
++}
++#[derive(Default)]
++struct PfStats {
++    // request, owner wait, CAS-loser wait, hold, release; category 0/1/2.
++    gate: [[PfRow; 3]; 5],
++    losses: [u64; 3],
++    owner_parks: [u64; 3],
++    loser_parks: [u64; 3],
++    nonquiet_peers: [u64; 3],
++    owner_samples: [u64; 3],
++    acquired: [u64; 3],
++    // #PF gather exits: owner, all quiet, STOP, finish, 20us, gate deadline.
++    gather: PfRow,
++    gather_exit: [u64; 6],
++    barrier: PfRow,
++    sleep: PfRow,
++    sleep_starts: u64,
++    calls: u64,
++    retired: u64,
++    call_edges: u64,
++    category: usize,
++    hold: Option<PfSpan>,
++}
++thread_local! {
++    static PF_STATS: std::cell::RefCell<PfStats> = std::cell::RefCell::new(PfStats::default());
++}
++#[derive(Clone, Copy)]
++enum PfKind {
++    Gate(usize),
++    Barrier,
++    Sleep,
++}
++struct PfSpan {
++    kind: PfKind,
++    category: usize,
++    start: Option<Instant>,
++}
++impl PfSpan {
++    fn new(kind: PfKind, category: usize) -> Self {
++        Self {
++            kind,
++            category,
++            start: od_isa::pf_probe::active().then(Instant::now),
++        }
++    }
++    fn finish_at(self, end: Instant, active: bool) {
++        PF_STATS.with(|stats| {
++            let mut stats = stats.borrow_mut();
++            let row = match self.kind {
++                PfKind::Gate(kind) => &mut stats.gate[kind][self.category],
++                PfKind::Barrier => &mut stats.barrier,
++                PfKind::Sleep => &mut stats.sleep,
++            };
++            match (self.start, active) {
++                (Some(start), true) => {
++                    let ns = end.duration_since(start).as_nanos().min(u64::MAX as u128) as u64;
++                    row.count += 1;
++                    row.ns = row.ns.saturating_add(ns);
++                    row.max_ns = row.max_ns.max(ns);
++                }
++                (Some(_), false) | (None, true) => row.edge += 1,
++                (None, false) => {}
++            }
++        });
++    }
++}
++struct PfGuard(Option<PfSpan>);
++impl Drop for PfGuard {
++    fn drop(&mut self) {
++        if let Some(span) = self.0.take() {
++            span.finish_at(Instant::now(), od_isa::pf_probe::active());
++        }
++    }
++}
++fn pf_dump(cpu: usize) {
++    PF_STATS.with(|stats| {
++        let s = stats.borrow();
++        let rows = |i: usize| std::array::from_fn::<_, 3, _>(|c| {
++            let r = &s.gate[i][c]; (r.count, r.ns, r.max_ns, r.edge)
++        });
++        eprintln!("OD-PF-GATE cpu={cpu} cat_order=other,pf,iret row=count,ns,max_ns,edge request={:?} owner_wait={:?} loser_wait={:?} hold={:?} release={:?} losses={:?} owner_parks={:?} loser_parks={:?} nonquiet_peers={:?} owner_samples={:?} acquired={:?} barrier=({},{},{},{}) sleep=({},{},{},{}) sleep_starts={} work_calls={} retired={} call_edges={}",
++            rows(0), rows(1), rows(2), rows(3), rows(4), s.losses, s.owner_parks,
++            s.loser_parks, s.nonquiet_peers, s.owner_samples, s.acquired,
++            s.barrier.count, s.barrier.ns, s.barrier.max_ns, s.barrier.edge,
++            s.sleep.count, s.sleep.ns, s.sleep.max_ns, s.sleep.edge,
++            s.sleep_starts, s.calls, s.retired, s.call_edges);
++        eprintln!("OD-PF-GATHER cpu={cpu} row=count,ns,max_ns,edge gather=({},{},{},{}) exit_order=owner,quiet,stop,finish,limit,deadline exits={:?}", s.gather.count, s.gather.ns, s.gather.max_ns, s.gather.edge, s.gather_exit);
++    });
++}
++
+ struct SharedState<'a> {
+     count: usize,
+     config: ParallelConfig,
+@@ -888,6 +986,7 @@
+     /// (`SafeFlagTimeout`), not with a false `StaleSafePoint`.
+     fn barrier(&self, cpu: usize) -> bool {
+         let cell = &self.cells[cpu];
++        let mut pf_wait = PfGuard(None);
+         loop {
+             if self.finish.load(SEQ) {
+                 return true;
+@@ -910,6 +1009,9 @@
+             };
+             if !stopping && !other_split {
+                 return false;
++            }
++            if pf_wait.0.is_none() {
++                pf_wait.0 = Some(PfSpan::new(PfKind::Barrier, 0));
+             }
+             cell.quiet.store(true, SEQ);
+             if stopping {
+@@ -990,6 +1092,10 @@
+         preserve_owner_kick: bool,
+     ) -> Result<(), String> {
+         let cell = &self.cells[cpu];
++        let category = od_isa::pf_probe::category();
++        assert!(category < 3, "unexpected pf_probe category");
++        PF_STATS.with(|s| s.borrow_mut().category = category);
++        let _pf_request = PfGuard(Some(PfSpan::new(PfKind::Gate(0), category)));
+         let deadline = Instant::now() + self.config.split_timeout;
+         let eligible = !count_split_lock && !preserve_owner_kick && self.source_free;
+         let previous = if eligible {
+@@ -1011,22 +1117,49 @@
+             if let Some(hook) = self.config.cohort_quiet {
+                 hook(cpu);
+             }
++            let pf_start = (category == 1 && od_isa::pf_probe::active()).then(Instant::now);
+             let until = Instant::now() + Duration::from_micros(20);
+-            loop {
++            let exit_reason = loop {
+                 let owner = self.split_owner.load(SEQ);
+                 if owner != NO_OWNER {
+                     self.kicks.unpark(owner);
+-                    break;
+-                }
+-                if self.others_quiet(cpu)
+-                    || self.stop_all.load(SEQ)
+-                    || self.finish.load(SEQ)
+-                    || Instant::now() >= until
+-                    || Instant::now() >= deadline
+-                {
+-                    break;
++                    break 0;
++                }
++                if self.others_quiet(cpu) {
++                    break 1;
++                }
++                if self.stop_all.load(SEQ) {
++                    break 2;
++                }
++                if self.finish.load(SEQ) {
++                    break 3;
++                }
++                if Instant::now() >= until {
++                    break 4;
++                }
++                if Instant::now() >= deadline {
++                    break 5;
+                 }
+                 std::hint::spin_loop();
++            };
++            if category == 1 {
++                let active = od_isa::pf_probe::active();
++                match (pf_start, active) {
++                    (Some(start), true) => {
++                        let ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
++                        PF_STATS.with(|s| {
++                            let mut s = s.borrow_mut();
++                            s.gather.count += 1;
++                            s.gather.ns = s.gather.ns.saturating_add(ns);
++                            s.gather.max_ns = s.gather.max_ns.max(ns);
++                            s.gather_exit[exit_reason] += 1;
++                        });
++                    }
++                    (Some(_), false) | (None, true) => {
++                        PF_STATS.with(|s| s.borrow_mut().gather.edge += 1)
++                    }
++                    (None, false) => {}
++                }
+             }
+         }
+         loop {
+@@ -1038,6 +1171,19 @@
+             }
+             match self.split_owner.compare_exchange(NO_OWNER, cpu, SEQ, SEQ) {
+                 Ok(_) => {
++                    let mut pf_owner = PfGuard(Some(PfSpan::new(PfKind::Gate(1), category)));
++                    if od_isa::pf_probe::active() {
++                        let nonquiet = (0..self.count)
++                            .filter(|&other| {
++                                other != cpu && !self.cells[other].quiet.load(Ordering::Relaxed)
++                            })
++                            .count() as u64;
++                        PF_STATS.with(|s| {
++                            let mut s = s.borrow_mut();
++                            s.nonquiet_peers[category] += nonquiet;
++                            s.owner_samples[category] += 1;
++                        });
++                    }
+                     if gathering {
+                         cell.quiet.store(false, SEQ);
+                     }
+@@ -1061,6 +1207,22 @@
+                     }
+                     loop {
+                         if self.others_quiet(cpu) {
++                            let ready = Instant::now();
++                            let active = od_isa::pf_probe::active();
++                            if let Some(span) = pf_owner.0.take() {
++                                let complete = span.start.is_some() && active;
++                                span.finish_at(ready, active);
++                                if complete {
++                                    PF_STATS.with(|s| s.borrow_mut().acquired[category] += 1);
++                                }
++                            }
++                            PF_STATS.with(|s| {
++                                s.borrow_mut().hold = Some(PfSpan {
++                                    kind: PfKind::Gate(3),
++                                    category,
++                                    start: active.then_some(ready),
++                                })
++                            });
+                             if count_split_lock {
+                                 cell.split_locks.fetch_add(1, SEQ);
+                             }
+@@ -1075,10 +1237,17 @@
+                                 "the other vCPUs did not stand still in time".to_owned()
+                             });
+                         }
++                        if od_isa::pf_probe::active() {
++                            PF_STATS.with(|s| s.borrow_mut().owner_parks[category] += 1);
++                        }
+                         thread::park_timeout(Duration::from_micros(200));
+                     }
+                 }
+                 Err(owner) => {
++                    if od_isa::pf_probe::active() {
++                        PF_STATS.with(|s| s.borrow_mut().losses[category] += 1);
++                    }
++                    let _pf_loser = PfGuard(Some(PfSpan::new(PfKind::Gate(2), category)));
+                     // The loser: nothing of the instruction has happened. Stand still.
+                     if count_split_lock {
+                         cell.split_losses.fetch_add(1, SEQ);
+@@ -1098,6 +1267,9 @@
+                             cell.quiet.store(false, SEQ);
+                             return Err("the exclusive vCPU did not release in time".to_owned());
+                         }
++                        if od_isa::pf_probe::active() {
++                            PF_STATS.with(|s| s.borrow_mut().loser_parks[category] += 1);
++                        }
+                         thread::park_timeout(Duration::from_micros(200));
+                     }
+                     if !gathering {
+@@ -1110,17 +1282,38 @@
+ 
+     fn split_release(&self, cpu: usize, preserve_owner_kick: bool) {
+         debug_assert_eq!(self.split_owner.load(SEQ), cpu);
++        let released_at = Instant::now();
++        let active_at_release = od_isa::pf_probe::active();
+         self.split_owner.store(NO_OWNER, SEQ);
+         if preserve_owner_kick {
+             self.kicks.kick(cpu);
+         }
+         self.unpark_exclusive_waiters(cpu);
++        let release_end = Instant::now();
++        let active_end = od_isa::pf_probe::active();
++        let (hold, category) = PF_STATS.with(|s| {
++            let mut s = s.borrow_mut();
++            (s.hold.take(), s.category)
++        });
++        if let Some(span) = hold {
++            span.finish_at(released_at, active_at_release);
++        }
++        PfSpan {
++            kind: PfKind::Gate(4),
++            category,
++            start: active_at_release.then_some(released_at),
++        }
++        .finish_at(release_end, active_end);
+     }
+ 
+     /// Go to sleep (`HLT`, the wait for SIPI, `Shutdown`): say `safe` and `quiet` (a sleeper
+     /// acknowledges a stop and a split `LOCK` without a guest instruction), stop being `busy`, let
+     /// the idle arbiter decide whether this was the last thread awake, and park until kicked.
+     fn sleep(&self, cpu: usize) {
++        let _pf_sleep = PfGuard(Some(PfSpan::new(PfKind::Sleep, 0)));
++        if od_isa::pf_probe::active() {
++            PF_STATS.with(|s| s.borrow_mut().sleep_starts += 1);
++        }
+         #[cfg(test)]
+         if let Some(hook) = self.config.pre_sleep {
+             hook(cpu);
+@@ -1719,6 +1912,7 @@
+         let mut stop = || sh.call_must_end(cpu);
+         let mut inert = NoIrqSource;
+         let pending = SERVICE_NVME.then_some(&mut *nvme_pending);
++        let pf_call_active = od_isa::pf_probe::active();
+         let dispatched = if device_only {
+             self.dispatch(
+                 vcpu,
+@@ -1825,6 +2019,18 @@
+                 (executed, None, false, Some(error))
+             }
+         };
++        let pf_call_end = od_isa::pf_probe::active();
++        if executed.retired != 0 || executed.device_ns != 0 || executed.partial_rep {
++            PF_STATS.with(|s| {
++                let mut s = s.borrow_mut();
++                if pf_call_active && pf_call_end {
++                    s.calls += 1;
++                    s.retired = s.retired.saturating_add(executed.retired);
++                } else if pf_call_active != pf_call_end {
++                    s.call_edges += 1;
++                }
++            });
++        }
+         if executed.retired > left {
+             return Err(FirmwareBoardError::Config(
+                 "parallel: a quantum exceeded its reserved retirement budget",
+@@ -2569,6 +2775,8 @@
+                         cell.busy.store(false, SEQ);
+                         shared.wake_controller();
+                     }
++                    pf_dump(cpu);
++                    od_isa::pf_probe::dump(cpu);
+                     // The thread's own state is released here, on the thread (M1 of S6-42b).
+                     if let Some(on_exit) = on_thread_exit {
+                         let _ = catch_unwind(AssertUnwindSafe(|| on_exit(cpu)));
+--- a/crates/od-machine/src/physical_memory.rs
++++ b/crates/od-machine/src/physical_memory.rs
+@@ -1592,6 +1592,7 @@
+         bit: u8,
+         on: bool,
+     ) -> u64 {
++        let pf_watch_kind = bit;
+         let bit = watch_bit(engine, bit);
+         // Every watch-on participates, including when another bit already makes the page
+         // watched. Its captured sequence therefore includes any earlier registration's revoke.
+@@ -1605,6 +1606,8 @@
+                 let previous = cell.fetch_or(bit, Ordering::Relaxed);
+                 if previous == 0 {
+                     self.code_watch_revocations_sent[engine].fetch_add(1, Ordering::Relaxed);
++                    if pf_watch_kind == WATCH_TABLE { od_isa::pf_probe::revocation(0); }
++                    else if pf_watch_kind == WATCH_CODE { od_isa::pf_probe::revocation(1); }
+                     let sequence = self.code_watch_revoke_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                     for target in 0..WATCH_ENGINE_COUNT {
+                         if target != engine {
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -2613,6 +2613,7 @@
+         if let Some(sequence) = ram.code_watch_revocation_snapshot(self.engine_index) {
+             let _ = ram.take_code_watch_revocations(self.engine_index);
+             self.stats.revocations_drained += 1;
++            od_isa::pf_probe::revocation(2);
+             // A peer began watching a page after this engine may have installed a stale write
+             // translation. A full write-TLB flush covers the active and every inactive slot;
+             // acknowledge only after those arrays are empty.
+@@ -8657,6 +8658,7 @@
+     kind: WalkKind,
+     user: bool,
+ ) -> Option<FastWalk> {
++    let _probe = od_isa::pf_probe::Walk::enter();
+     if ((linear as i64) >> 47) != 0 && ((linear as i64) >> 47) != -1 {
+         return None;
+     }

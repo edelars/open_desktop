@@ -1,0 +1,20 @@
+from pathlib import Path
+from statistics import median
+import json, sys
+lab=Path(__file__).resolve().parent
+rows = [r for f in sys.argv[1:] for r in json.loads((lab/f).read_text())]
+a,b=sorted({r['variant'] for r in rows})
+print(a, b)
+for c in 'DTSP':
+    m=[r for r in rows if r['point'][0]==c]
+    if not m:continue
+    assert len(m)%4==0 and all(r['point'][0]==c for r in m)
+    for k in ['first_us','warm_us','total_us','cpu_s','wall_s']:
+        def summary(g):
+            x,y=([r[k] for r in g if r['variant']==v] for v in (a,b))
+            assert len(x)==len(y)
+            return (median(x),median(y),round((median(y)/median(x)-1)*100,3),max(y)<min(x),(min(x),max(x)),(min(y),max(y)))
+        if c=='P' and k=='first_us':
+            for i in range(0,len(m),4):
+                print(c,k,i//4+1,summary(m[i:i+4]))
+        print(c,k,'all',summary(m))

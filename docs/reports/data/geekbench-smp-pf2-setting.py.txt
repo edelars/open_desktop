@@ -1,0 +1,10 @@
+"""Capture the chosen environment setting alongside the measured launch."""
+from pathlib import Path
+import sys
+root=Path(__file__).resolve().parent
+variant,key=sys.argv[1:]
+assert key.startswith('OD_') and key.isidentifier()
+scale=root/f'scale-{variant}.py'
+text=scale.read_text()
+assert text.count("    proc = None\n")==1 and "data['setting']" not in text
+scale.write_text(text.replace("    proc = None\n",f"    data['setting'] = {{'{key}': os.environ['{key}']}}\n    proc = None\n"))

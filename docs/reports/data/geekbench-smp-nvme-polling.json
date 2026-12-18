@@ -1,0 +1,315 @@
+{
+  "binary_sha256": "b016dda73c2a2824a7d44d177a424285c7d41693cbdb54718175dc212c8353d1",
+  "sources_manifest_sha256": "7ff47e3721392ac20f4696342669845ce57e71a7eb3bbf679258343327d0aea8",
+  "build_log_sha256": "e9fb29a39a52993d64687aa1b40bc35c79bb01900de4530fb1db324df0306030",
+  "listing_sha256": "e0438bfadfa7573af9b618374af3090c394e308662062324f5e99c968e6dd42f",
+  "uid": 501,
+  "nice": -5,
+  "iterations_per_active": 10000000,
+  "runs": [
+    {
+      "active": 1,
+      "order": 0,
+      "quantum": 4096,
+      "wall_ns": 38153334,
+      "retired": [
+        40000001,
+        0,
+        0,
+        0
+      ],
+      "quanta": [
+        9766,
+        0,
+        0,
+        0
+      ],
+      "source_sha256": "a05bca5c8f946913ce705514385c4b16d1029d613dcdf0c7df5b1da0b84af6f5"
+    },
+    {
+      "active": 1,
+      "order": 1,
+      "quantum": 65536,
+      "wall_ns": 20622875,
+      "retired": [
+        40000001,
+        0,
+        0,
+        0
+      ],
+      "quanta": [
+        611,
+        0,
+        0,
+        0
+      ],
+      "source_sha256": "ddd6266c989d885d9c1f5ffabd0eba0798a6512d3d84e11d266d84cb5e61233b"
+    },
+    {
+      "active": 1,
+      "order": 2,
+      "quantum": 65536,
+      "wall_ns": 21148000,
+      "retired": [
+        40000001,
+        0,
+        0,
+        0
+      ],
+      "quanta": [
+        611,
+        0,
+        0,
+        0
+      ],
+      "source_sha256": "f2f95bb9da8dd5959176f84b37c0441169a513974eecee3fd9cd470051880881"
+    },
+    {
+      "active": 1,
+      "order": 3,
+      "quantum": 4096,
+      "wall_ns": 26179625,
+      "retired": [
+        40000001,
+        0,
+        0,
+        0
+      ],
+      "quanta": [
+        9766,
+        0,
+        0,
+        0
+      ],
+      "source_sha256": "91b0c63bbbbc8ce8d63e689a28fa0ea628fe0686ca7d22e1a4a1b9e44069e57c"
+    },
+    {
+      "active": 1,
+      "order": 4,
+      "quantum": 4096,
+      "wall_ns": 26355917,
+      "retired": [
+        40000001,
+        0,
+        0,
+        0
+      ],
+      "quanta": [
+        9766,
+        0,
+        0,
+        0
+      ],
+      "source_sha256": "9d9f4a3dab9def6f0bf37fa21853e54c83c43a0681b5202591a5e69e3206c8c7"
+    },
+    {
+      "active": 1,
+      "order": 5,
+      "quantum": 65536,
+      "wall_ns": 20739250,
+      "retired": [
+        40000001,
+        0,
+        0,
+        0
+      ],
+      "quanta": [
+        611,
+        0,
+        0,
+        0
+      ],
+      "source_sha256": "38efe294da2d4f871bf92a4124f47baf360e8cf87e884611b253b3ded563e801"
+    },
+    {
+      "active": 1,
+      "order": 6,
+      "quantum": 65536,
+      "wall_ns": 20135541,
+      "retired": [
+        40000001,
+        0,
+        0,
+        0
+      ],
+      "quanta": [
+        611,
+        0,
+        0,
+        0
+      ],
+      "source_sha256": "d96efc0f19f03ff6a09d451301084201ae5383da8fedc264cb8ada05457c38f0"
+    },
+    {
+      "active": 1,
+      "order": 7,
+      "quantum": 4096,
+      "wall_ns": 26003083,
+      "retired": [
+        40000001,
+        0,
+        0,
+        0
+      ],
+      "quanta": [
+        9766,
+        0,
+        0,
+        0
+      ],
+      "source_sha256": "9100abd697629821fafbc71595b576566977290f5f320ec297bd5fab2d83edb3"
+    },
+    {
+      "active": 4,
+      "order": 0,
+      "quantum": 4096,
+      "wall_ns": 139374167,
+      "retired": [
+        40000001,
+        40000001,
+        40000001,
+        40000001
+      ],
+      "quanta": [
+        9767,
+        9767,
+        9767,
+        9767
+      ],
+      "source_sha256": "f27b4680a2b81b72d1e6886f02468be71243a3a986f70f7f9c56fd52d8148a43"
+    },
+    {
+      "active": 4,
+      "order": 1,
+      "quantum": 65536,
+      "wall_ns": 25098417,
+      "retired": [
+        40000001,
+        40000001,
+        40000001,
+        40000001
+      ],
+      "quanta": [
+        612,
+        612,
+        613,
+        612
+      ],
+      "source_sha256": "fa37f7d35a69641a79a07c601364fddf5836054c1d262c7f9d257aee898e8006"
+    },
+    {
+      "active": 4,
+      "order": 2,
+      "quantum": 65536,
+      "wall_ns": 25462167,
+      "retired": [
+        40000001,
+        40000001,
+        40000001,
+        40000001
+      ],
+      "quanta": [
+        612,
+        612,
+        612,
+        613
+      ],
+      "source_sha256": "9b6df3d435a0c7776cf49e5bc47bf23d4019313624dca7761ebd55244ef5fc26"
+    },
+    {
+      "active": 4,
+      "order": 3,
+      "quantum": 4096,
+      "wall_ns": 134146500,
+      "retired": [
+        40000001,
+        40000001,
+        40000001,
+        40000001
+      ],
+      "quanta": [
+        9767,
+        9767,
+        9768,
+        9767
+      ],
+      "source_sha256": "dd0bca8efa2d405465cc1b8e0c15276bbdf6c563aa0987a871ea7d472a9e540a"
+    },
+    {
+      "active": 4,
+      "order": 4,
+      "quantum": 4096,
+      "wall_ns": 138388375,
+      "retired": [
+        40000001,
+        40000001,
+        40000001,
+        40000001
+      ],
+      "quanta": [
+        9767,
+        9767,
+        9767,
+        9767
+      ],
+      "source_sha256": "8afecedf276c2ac87624e677dee024d4c7fb700e597dee4456a0f846be74cda4"
+    },
+    {
+      "active": 4,
+      "order": 5,
+      "quantum": 65536,
+      "wall_ns": 25132375,
+      "retired": [
+        40000001,
+        40000001,
+        40000001,
+        40000001
+      ],
+      "quanta": [
+        612,
+        613,
+        612,
+        612
+      ],
+      "source_sha256": "faa2f34fd1aa88dad2ecefb3853e720317ba32541400b949553697aa2f3036e7"
+    },
+    {
+      "active": 4,
+      "order": 6,
+      "quantum": 65536,
+      "wall_ns": 25059667,
+      "retired": [
+        40000001,
+        40000001,
+        40000001,
+        40000001
+      ],
+      "quanta": [
+        612,
+        612,
+        612,
+        612
+      ],
+      "source_sha256": "221a1de57bc7a741b1e15481513ee940b9e4a7e70278b30d7a37314f54d00e44"
+    },
+    {
+      "active": 4,
+      "order": 7,
+      "quantum": 4096,
+      "wall_ns": 140585667,
+      "retired": [
+        40000001,
+        40000001,
+        40000001,
+        40000001
+      ],
+      "quanta": [
+        9767,
+        9767,
+        9768,
+        9767
+      ],
+      "source_sha256": "a11273f6fabdd622df675498eb37e8e3fcb8a50c645036f32d4b850a0e7539a1"
+    }
+  ]
+}

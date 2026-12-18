@@ -1,0 +1,486 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -88,7 +88,7 @@
+ pub(crate) type HashMap<K, V> = StdHashMap<K, V, Fx>;
+ pub(crate) type HashSet<K> = StdHashSet<K, Fx>;
+ 
+-pub(crate) const TLB_BITS: u32 = 12;
++pub(crate) const TLB_BITS: u32 = 14;
+ pub(crate) const TLB_SIZE: usize = 1 << TLB_BITS;
+ pub(crate) const LOOKUP_BITS: u32 = 13;
+ pub(crate) const LOOKUP_SIZE: usize = 1 << LOOKUP_BITS;
+@@ -197,11 +197,66 @@
+     mode: CodeMode,
+ }
+ 
++/// One bitmap bit conservatively tracks all entries in a TLB block.
++const BLOCK_ENTRIES: usize = 32;
++const BITMAP_WORD_BITS: usize = u64::BITS as usize;
++const BITMAP_WORD_ENTRIES: usize = BLOCK_ENTRIES * BITMAP_WORD_BITS;
++const BITMAP_WORDS: usize = TLB_SIZE / BITMAP_WORD_ENTRIES;
++const _: () = assert!(TLB_SIZE % BITMAP_WORD_ENTRIES == 0);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct TlbBitmap {
++    words: [u64; BITMAP_WORDS],
++}
++
++impl TlbBitmap {
++    const EMPTY: Self = Self {
++        words: [0; BITMAP_WORDS],
++    };
++
++    fn bit(index: usize) -> (usize, u64) {
++        let block = index / BLOCK_ENTRIES;
++        (block / BITMAP_WORD_BITS, 1u64 << (block % BITMAP_WORD_BITS))
++    }
++
++    fn include(&mut self, index: usize) {
++        let (word, mask) = Self::bit(index);
++        self.words[word] |= mask;
++    }
++
++    #[cfg(test)]
++    fn contains(&self, index: usize) -> bool {
++        let (word, mask) = Self::bit(index);
++        self.words[word] & mask != 0
++    }
++
++    fn clear(&mut self, entries: &mut [TlbEntry]) {
++        for (word_index, word) in self.words.iter_mut().enumerate() {
++            let mut bits = *word;
++            if bits == u64::MAX {
++                let start = word_index * BITMAP_WORD_ENTRIES;
++                entries[start..start + BITMAP_WORD_ENTRIES].fill(EMPTY_TLB);
++                *word = 0;
++                continue;
++            }
++            while bits != 0 {
++                let bit = bits.trailing_zeros() as usize;
++                let start = (word_index * BITMAP_WORD_BITS + bit) * BLOCK_ENTRIES;
++                entries[start..start + BLOCK_ENTRIES].fill(EMPTY_TLB);
++                bits &= bits - 1;
++            }
++            *word = 0;
++        }
++    }
++}
++
+ /// One cached translation context (TLBs and the lookup table of one [`SlotKey`]).
+ struct Slot {
+     key: Option<SlotKey>,
+     rtlb: Box<[TlbEntry]>,
+     wtlb: Box<[TlbEntry]>,
++    rtlb_bitmap: TlbBitmap,
++    wtlb_bitmap: TlbBitmap,
+     mtlb: Box<[TlbEntry]>,
+     lookup: Box<[LookupEntry]>,
+     lookup_page: Box<[u64]>,
+@@ -216,6 +271,8 @@
+             key: None,
+             rtlb: vec![EMPTY_TLB; TLB_SIZE].into_boxed_slice(),
+             wtlb: vec![EMPTY_TLB; TLB_SIZE].into_boxed_slice(),
++            rtlb_bitmap: TlbBitmap::EMPTY,
++            wtlb_bitmap: TlbBitmap::EMPTY,
+             mtlb: vec![EMPTY_TLB; MTLB_SIZE].into_boxed_slice(),
+             lookup: vec![EMPTY_LOOKUP; LOOKUP_ENTRIES].into_boxed_slice(),
+             lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
+@@ -225,8 +282,8 @@
+         }
+     }
+     fn flush(&mut self) {
+-        self.rtlb.fill(EMPTY_TLB);
+-        self.wtlb.fill(EMPTY_TLB);
++        self.rtlb_bitmap.clear(&mut self.rtlb);
++        self.wtlb_bitmap.clear(&mut self.wtlb);
+         self.mtlb.fill(EMPTY_TLB);
+         self.lookup.fill(EMPTY_LOOKUP);
+     }
+@@ -1312,6 +1369,8 @@
+     ctx: Box<TurboCtx>,
+     rtlb: Box<[TlbEntry]>,
+     wtlb: Box<[TlbEntry]>,
++    rtlb_bitmap: TlbBitmap,
++    wtlb_bitmap: TlbBitmap,
+     /// The device translation cache of the active context: linear pages whose walk ended in a
+     /// device window. `frame` is the guest physical page, `addend` the `MTLB_*` marks; entries
+     /// live and die as those of `rtlb` do (leaf references, flushes, context slots).
+@@ -1764,6 +1823,8 @@
+             ctx,
+             rtlb,
+             wtlb,
++            rtlb_bitmap: TlbBitmap::EMPTY,
++            wtlb_bitmap: TlbBitmap::EMPTY,
+             mtlb: vec![EMPTY_TLB; MTLB_SIZE].into_boxed_slice(),
+             lookup,
+             lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
+@@ -1948,9 +2009,9 @@
+             WtlbFlush::Code => self.stats.wtlb_flushes_code += 1,
+         }
+         self.wtlb_pages.clear();
+-        self.wtlb.fill(EMPTY_TLB);
++        self.wtlb_bitmap.clear(&mut self.wtlb);
+         for slot in &mut self.slots {
+-            slot.wtlb.fill(EMPTY_TLB);
++            slot.wtlb_bitmap.clear(&mut slot.wtlb);
+         }
+     }
+ 
+@@ -2012,8 +2073,8 @@
+             self.detached_upper_watches.clear();
+             self.detached_upper_watch_set.clear();
+         }
+-        self.rtlb.fill(EMPTY_TLB);
+-        self.wtlb.fill(EMPTY_TLB);
++        self.rtlb_bitmap.clear(&mut self.rtlb);
++        self.wtlb_bitmap.clear(&mut self.wtlb);
+         self.mtlb.fill(EMPTY_TLB);
+         self.wtlb_pages.clear();
+         self.lookup.fill(EMPTY_LOOKUP);
+@@ -2681,6 +2742,8 @@
+         let slot = &mut self.slots[index];
+         std::mem::swap(&mut self.rtlb, &mut slot.rtlb);
+         std::mem::swap(&mut self.wtlb, &mut slot.wtlb);
++        std::mem::swap(&mut self.rtlb_bitmap, &mut slot.rtlb_bitmap);
++        std::mem::swap(&mut self.wtlb_bitmap, &mut slot.wtlb_bitmap);
+         std::mem::swap(&mut self.mtlb, &mut slot.mtlb);
+         std::mem::swap(&mut self.lookup, &mut slot.lookup);
+         std::mem::swap(&mut self.lookup_page, &mut slot.lookup_page);
+@@ -4203,10 +4266,12 @@
+         };
+         self.stats.tlb_fills += 1;
+         let reference = if write {
++            self.wtlb_bitmap.include(index);
+             self.wtlb[index] = entry;
+             self.note_write_page(page, linear_page);
+             LeafRef::Tlb(&mut self.wtlb[index])
+         } else {
++            self.rtlb_bitmap.include(index);
+             self.rtlb[index] = entry;
+             LeafRef::Tlb(&mut self.rtlb[index])
+         };
+@@ -4268,10 +4333,12 @@
+         };
+         self.stats.tlb_fills += 1;
+         let reference = if write {
++            self.wtlb_bitmap.include(index);
+             self.wtlb[index] = entry;
+             self.note_write_page(page, linear_page);
+             LeafRef::Tlb(&mut self.wtlb[index])
+         } else {
++            self.rtlb_bitmap.include(index);
+             self.rtlb[index] = entry;
+             LeafRef::Tlb(&mut self.rtlb[index])
+         };
+@@ -9926,8 +9993,207 @@
+             leaf: frame,
+             ..EMPTY_TLB
+         };
++        engine.rtlb_bitmap.include(slot);
+         let entry = std::ptr::addr_of_mut!(engine.rtlb[slot]);
+         engine.note_leaf_ref(frame, LeafRef::Tlb(entry));
++    }
++
++    #[test]
++    fn tlb_bitmap_edges_word_boundaries_collision_and_refill() {
++        let mut entries = vec![EMPTY_TLB; TLB_SIZE];
++        let mut bitmap = TlbBitmap::EMPTY;
++        assert_eq!(std::mem::size_of::<TlbBitmap>(), 64);
++        for index in [0, 31, 32, 2047, 2048, TLB_SIZE - 1] {
++            entries[index] = TlbEntry {
++                tag: index as u64,
++                ..EMPTY_TLB
++            };
++            bitmap.include(index);
++        }
++        assert_eq!(bitmap.words[0] & 3, 3);
++        assert_ne!(bitmap.words[0] & (1u64 << 63), 0);
++        assert_eq!(bitmap.words[1] & 1, 1);
++        assert_ne!(bitmap.words[7] & (1u64 << 63), 0);
++        entries[0] = EMPTY_TLB;
++        entries[2048].tag += TLB_SIZE as u64;
++        bitmap.include(2048);
++        assert!(bitmap.contains(0) && bitmap.contains(2048));
++        bitmap.clear(&mut entries);
++        assert!(entries.iter().all(|e| e.tag == u64::MAX));
++        assert_eq!(bitmap, TlbBitmap::EMPTY);
++        entries[TLB_SIZE - 1] = TlbEntry {
++            tag: 42,
++            ..EMPTY_TLB
++        };
++        bitmap.include(TLB_SIZE - 1);
++        bitmap.clear(&mut entries);
++        assert_eq!(entries[TLB_SIZE - 1].tag, u64::MAX);
++        assert_eq!(bitmap, TlbBitmap::EMPTY);
++    }
++
++    #[test]
++    fn tlb_bitmap_full_word_flush_and_sparse_neighbour() {
++        let mut entries = vec![EMPTY_TLB; TLB_SIZE];
++        let mut bitmap = TlbBitmap::EMPTY;
++        for block in 0..64 {
++            let index = block * 32 + 31;
++            entries[index] = TlbEntry {
++                tag: index as u64,
++                ..EMPTY_TLB
++            };
++            bitmap.include(index);
++        }
++        let last = TLB_SIZE - 1;
++        entries[last] = TlbEntry {
++            tag: last as u64,
++            ..EMPTY_TLB
++        };
++        bitmap.include(last);
++        assert_eq!(bitmap.words[0], u64::MAX);
++        assert_eq!(bitmap.words[7], 1u64 << 63);
++        bitmap.clear(&mut entries);
++        assert!(entries.iter().all(|e| e.tag == u64::MAX));
++        assert_eq!(bitmap, TlbBitmap::EMPTY);
++    }
++
++    #[test]
++    fn tlb_bitmap_sparse_leaf_invalidation_and_full_flush() {
++        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
++        assert!(watch(&mut engine, &ram, 4).0);
++        for index in [7, 2048, TLB_SIZE - 1] {
++            reference(&mut engine, 4, index);
++        }
++        engine.table_written(&ram, 4, 0, 8);
++        for index in [7, 2048, TLB_SIZE - 1] {
++            assert_eq!(engine.rtlb[index].tag, u64::MAX);
++            assert!(engine.rtlb_bitmap.contains(index));
++        }
++        reference(&mut engine, 4, 31);
++        engine.flush_translations(&ram);
++        assert!(engine.rtlb.iter().all(|e| e.tag == u64::MAX));
++        assert_eq!(engine.rtlb_bitmap, TlbBitmap::EMPTY);
++        assert!(!ram.code_watch_any(GuestPhysicalAddress::new(4 << 12)));
++    }
++
++    #[test]
++    fn tlb_bitmap_follows_slot_swaps_and_write_flush() {
++        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
++        let state = LongModeState::default();
++        let paging = |n: u64| {
++            Long64ProbeConfig::new(
++                0x8000_0033,
++                (n + 1) << 12,
++                1 << 5,
++                (1 << 8) | (1 << 10) | (1 << 11),
++            )
++            .unwrap()
++        };
++        for n in 0..4 {
++            engine.check_paging(&state, &paging(n), CodeMode::Supervisor);
++            let index = 10 + n as usize * 2048;
++            engine.rtlb_bitmap.include(index);
++            engine.wtlb_bitmap.include(index);
++            engine.rtlb[index] = TlbEntry {
++                tag: index as u64,
++                ..EMPTY_TLB
++            };
++            engine.wtlb[index] = TlbEntry {
++                tag: index as u64,
++                ..EMPTY_TLB
++            };
++        }
++        assert!(engine.rtlb_bitmap.contains(6154));
++        for slot in &engine.slots {
++            assert_ne!(slot.rtlb_bitmap, TlbBitmap::EMPTY);
++            assert_eq!(slot.wtlb_bitmap, slot.rtlb_bitmap);
++        }
++        engine.flush_write_tlb(WtlbFlush::Code);
++        assert_eq!(engine.wtlb_bitmap, TlbBitmap::EMPTY);
++        assert!(
++            engine
++                .slots
++                .iter()
++                .all(|slot| slot.wtlb_bitmap == TlbBitmap::EMPTY
++                    && slot.wtlb.iter().all(|e| e.tag == u64::MAX))
++        );
++        assert_eq!(engine.rtlb[6154].tag, 6154);
++        assert!(
++            engine
++                .slots
++                .iter()
++                .all(|slot| slot.rtlb.iter().filter(|e| e.tag != u64::MAX).count() == 1)
++        );
++        engine.check_paging(&state, &paging(4), CodeMode::Supervisor);
++        engine.flush_translations(&ram);
++        assert_eq!(engine.rtlb_bitmap, TlbBitmap::EMPTY);
++        assert!(
++            engine
++                .slots
++                .iter()
++                .all(|slot| slot.rtlb_bitmap == TlbBitmap::EMPTY
++                    && slot.rtlb.iter().all(|e| e.tag == u64::MAX))
++        );
++    }
++
++    #[test]
++    fn enlarged_tlb_collision_preserves_new_write_mapping_during_eviction() {
++        let page = 7u64;
++        let old_collision = page + 4096;
++        let new_collision = page + 16384;
++        let index = |p: u64| (p as usize) & (TLB_SIZE - 1);
++        assert_ne!(index(page), index(old_collision));
++        assert_eq!(index(page), index(new_collision));
++        let mut entries = vec![EMPTY_TLB; TLB_SIZE];
++        entries[index(page)] = TlbEntry {
++            tag: page,
++            frame: 11,
++            ..EMPTY_TLB
++        };
++        entries[index(old_collision)] = TlbEntry {
++            tag: old_collision,
++            frame: 11,
++            ..EMPTY_TLB
++        };
++        let mut pages = WritePages {
++            pages: [0; WritePages::INLINE],
++            count: 0,
++        };
++        pages.note(page);
++        pages.note(old_collision);
++        // A colliding page replaces the first mapping before frame 11 is invalidated.
++        entries[index(new_collision)] = TlbEntry {
++            tag: new_collision,
++            frame: 12,
++            ..EMPTY_TLB
++        };
++        evict_write_frame(&mut entries, 11, &pages);
++        assert_eq!(entries[index(new_collision)].tag, new_collision);
++        assert_eq!(entries[index(old_collision)].tag, u64::MAX);
++    }
++
++    #[test]
++    fn enlarged_tlb_leaf_invalidation_skips_replaced_collision() {
++        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
++        assert!(watch(&mut engine, &ram, 4).0);
++        assert!(watch(&mut engine, &ram, 5).0);
++        let page = 7usize;
++        let old_collision = page + 4096;
++        let new_collision = page + 16384;
++        let index = |p: usize| p & (TLB_SIZE - 1);
++        assert_ne!(index(page), index(old_collision));
++        assert_eq!(index(page), index(new_collision));
++        reference(&mut engine, 4, index(page));
++        engine.rtlb[index(page)].tag = page as u64;
++        reference(&mut engine, 4, index(old_collision));
++        engine.rtlb[index(old_collision)].tag = old_collision as u64;
++        // The old frame's reverse list still has this slot after its replacement.
++        reference(&mut engine, 5, index(new_collision));
++        engine.rtlb[index(new_collision)].tag = new_collision as u64;
++        engine.table_written(&ram, 4, 0, 8);
++        assert_eq!(engine.rtlb[index(old_collision)].tag, u64::MAX);
++        assert_eq!(engine.rtlb[index(new_collision)].tag, new_collision as u64);
++        engine.table_written(&ram, 5, 0, 8);
++        assert_eq!(engine.rtlb[index(new_collision)].tag, u64::MAX);
+     }
+ 
+     #[test]
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -1244,8 +1244,8 @@
+                 0xf4,
+             ],
+             false,
+-            (224, 0x6734_c43f_52ee_72fd),
+-            (220, 0xe590_9e19_b23a_b7ca),
++            (224, 0x2215_b669_c599_d1cd),
++            (220, 0xeef5_6233_bb71_2f3a),
+         ),
+         (
+             "sse",
+@@ -1256,8 +1256,8 @@
+                 0xf4,
+             ],
+             true,
+-            (284, 0x675e_4f42_6960_944e),
+-            (276, 0x3299_b44b_4c75_4c19),
++            (284, 0xdca6_3f8b_5e6a_1d0e),
++            (276, 0xfd25_dfb8_3d35_1bb9),
+         ),
+         (
+             "locked",
+@@ -1269,8 +1269,8 @@
+                 0xf4,
+             ],
+             false,
+-            (228, 0x44ee_fec5_e27b_def1),
+-            (224, 0xcaf9_9f91_ead7_e8fa),
++            (228, 0xeab3_1b92_72a6_bf31),
++            (224, 0xb32f_c540_7066_c1fa),
+         ),
+         (
+             "branch",
+--- a/crates/od-machine/src/turbo/tests_fast_paths.rs
++++ b/crates/od-machine/src/turbo/tests_fast_paths.rs
+@@ -573,6 +573,10 @@
+     engine.wtlb[9] = entry(0x400 + 9, 0x1009);
+     engine.slots[0].wtlb[3] = entry(0x800 + 3, 0x1003);
+     engine.slots[2].wtlb[5] = entry(5, 0x2005);
++    engine.wtlb_bitmap.include(3);
++    engine.wtlb_bitmap.include(9);
++    engine.slots[0].wtlb_bitmap.include(3);
++    engine.slots[2].wtlb_bitmap.include(5);
+     for frame in 0..(1u64 << 16) {
+         engine.note_write_page(0x10_0000 + frame, frame);
+     }
+--- a/crates/od-machine/src/turbo/revocation_tests.rs
++++ b/crates/od-machine/src/turbo/revocation_tests.rs
+@@ -117,6 +117,7 @@
+     let fresh_trace = read_trace(&memory, &paging);
+     assert!(!engine.fill(&memory, 0x5000, &fresh_trace, true));
+     assert_eq!(engine.wtlb[index].tag, 0x5000 >> 12);
++    assert!(engine.wtlb_bitmap.contains(index));
+     let host = engine.wtlb[index].addend.wrapping_add(0x5000);
+     assert_eq!(
+         host,
+@@ -124,6 +125,45 @@
+             .ram_page_host_ptr(GuestPhysicalAddress::new(0x9000))
+             .unwrap() as u64
+     );
++}
++
++#[test]
++fn fast_fill_marks_both_bitmaps_and_flushes_the_entries() {
++    let Some(arena) = test_arena() else {
++        return;
++    };
++    let (memory, paging) = mapped_memory();
++    // All accessed/dirty bits are set before watches are installed.
++    for (address, value) in [
++        (0x1000, 0x2067),
++        (0x2000, 0x3067),
++        (0x3000, 0x4067),
++        (0x4028, 0x8067),
++    ] {
++        memory
++            .store_u64(GuestPhysicalAddress::new(address), value, |_| {})
++            .unwrap();
++    }
++    let mut engine = TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).unwrap();
++    let mut env = run_env(&memory, paging);
++    let walk = engine
++        .stabilize_walk(&mut env, 0x5000, WalkKind::Write)
++        .expect("stable write walk");
++    assert!(!walk.needs_ad(true));
++    let index = 5usize & (TLB_SIZE - 1);
++    assert!(!engine.fill_fast(&mut env, 0x5000, &walk, false));
++    assert!(!engine.fill_fast(&mut env, 0x5000, &walk, true));
++    assert_eq!(engine.rtlb[index].tag, 5);
++    assert_eq!(engine.wtlb[index].tag, 5);
++    assert!(engine.rtlb_bitmap.contains(index));
++    assert!(engine.wtlb_bitmap.contains(index));
++    engine.flush_write_tlb(WtlbFlush::Code);
++    assert_eq!(engine.wtlb[index].tag, u64::MAX);
++    assert_eq!(engine.rtlb[index].tag, 5);
++    engine.flush_translations(&memory);
++    assert_eq!(engine.rtlb[index].tag, u64::MAX);
++    assert_eq!(engine.rtlb_bitmap, TlbBitmap::EMPTY);
++    assert_eq!(engine.wtlb_bitmap, TlbBitmap::EMPTY);
+ }
+ 
+ #[test]

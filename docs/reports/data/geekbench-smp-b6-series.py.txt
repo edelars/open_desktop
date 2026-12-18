@@ -1,0 +1,12 @@
+"""Compare the quiet barrier pause with I4 under all four modes."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+root = Path(__file__).resolve().parent
+for i, modes in enumerate(['DTSP','PSTD','TDPS','SPDT','PSTD','DTSP','SPDT','TDPS']):
+    variant = ('I4','B6','B6','I4')[i % 4]
+    for mode in modes:
+        name = mode + str(450+i)
+        env = dict(os.environ, OD_PHASE_WORKERS='4' if mode == 'P' else '1')
+        subprocess.run([sys.executable, root/f'scale-{variant}.py', name], env=env, check=True)

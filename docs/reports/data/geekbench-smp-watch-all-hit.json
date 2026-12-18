@@ -1,0 +1,44 @@
+{
+  "quantum": 65536,
+  "runner_sha256": "b8d7162cc11944853dd46d17ac7d16d791526276db6c59ed9e45c8c93eb9c132",
+  "uid": 501,
+  "nice": -5,
+  "runs": [
+    {
+      "run_id": "20261213-150118-firmware-geekbench-4vcpu",
+      "watch_all_hit": false,
+      "interval_ns": 96013912625,
+      "proof_sha256": "c0d0023ae522b7048a0b6922c21a5903bf941bc7cbb537871ba3678686764c8e",
+      "events_sha256": "3fc005b1e11fae59157beeca5259c6d3dd67ab48879394652cc8195534ac4c10",
+      "com1_sha256": "89b4f97fb74811f8d0516c81fffa859f7ccbd999fb52001fcd64b3f5e39931d5",
+      "summary_sha256": "8f3f6064d7a75f60813c92200cd9e8a455d5bbdb80611f2a4f72182fc9c8ee1d"
+    },
+    {
+      "run_id": "20261213-150310-firmware-geekbench-4vcpu",
+      "watch_all_hit": true,
+      "interval_ns": 98424729000,
+      "proof_sha256": "00275fcdb89888853436eb8631b830f1dcfd140bfc753363b3e0483d1c3af352",
+      "events_sha256": "dd50236acf21323f6bafb6099caa72ec91c5c376a5b361a854f4e38c27167617",
+      "com1_sha256": "29bd9291779a9a70cec55997afecf879ac105cf6a54c11a461838bf29d0e253d",
+      "summary_sha256": "f1ef5cdfc2a0aa347323a45273e36c9df07f8aeed9507fcd235485ca871af672"
+    },
+    {
+      "run_id": "20261213-150507-firmware-geekbench-4vcpu",
+      "watch_all_hit": true,
+      "interval_ns": 94046259833,
+      "proof_sha256": "4bb8e41da6bc7d7df36503713b5c4daf722d4f2f915ef76c043a33c33af9ce78",
+      "events_sha256": "cca019232d4ac58b99096793eaa043362ccb104780628b5258e77820bafada7b",
+      "com1_sha256": "91754a9fe0cc0c50ed09ed2393a3d1c74ef9d96f3a2e3119fe96146da459ea21",
+      "summary_sha256": "1727fc0b2f1529d85478a1a47e709b8ab402eae9eeb2a1028c5460f159c4b100"
+    },
+    {
+      "run_id": "20261213-150656-firmware-geekbench-4vcpu",
+      "watch_all_hit": false,
+      "interval_ns": 96050708125,
+      "proof_sha256": "164fa88cde929f1bc716ab3fb694687aa7204da11f866ca4d672112a2f565c62",
+      "events_sha256": "28bb6c25580a97e69b612064cace3ce7f05fe5e40186fe0fe08b28cb7d6fd9bf",
+      "com1_sha256": "aba7e5055b169318244c011a4c52163e716cb9d7bd0237adfb69e9229f34af76",
+      "summary_sha256": "12cfd4d46eabf4b37644e865a81f3dc97b92f8e6b732ecd363a6a45a2a797206"
+    }
+  ]
+}

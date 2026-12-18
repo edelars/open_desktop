@@ -548,11 +548,11 @@ fn unknown_indexes_are_gp0_for_rdmsr_and_wrmsr() {
     // slice I (`mtrr_...`, `mca_...`). The MSRs that the declared MTRR/MCA capabilities say do not
     // exist stay unknown: IA32_MCG_CTL (0x17B, MCG_CTL_P = 0), the ninth variable pair (0x210,
     // VCNT = 8), IA32_MC0_CTL2 (0x280, MCG_CMCI_P = 0), the fifth bank (0x410, Count = 4) and the
-    // index between the fixed-range MTRRs (0x251).
-    let unknown: [u32; 21] = [
+    // index between the fixed-range MTRRs (0x251). IA32_FEATURE_CONTROL (0x3A) moved to the
+    // read-only values on 2026-12-17 (ADR-0013 addendum; `winload.efi` reads it unconditionally).
+    let unknown: [u32; 20] = [
         0x0,
         0x1c,
-        0x3a,
         0x87,
         0x173,
         0x177,
@@ -826,7 +826,7 @@ fn bios_sign_id_reads_and_writes_its_cell_and_without_it_is_a_stop() {
 fn unknown_indexes_stop_with_the_stop_option() {
     let cells = Cells::new();
     let set = cells.windows().with_msr_windows_unknown_as_stop();
-    for index in [0x0u32, 0x3a, 0x79, 0xce, 0x1d9, 0xdead_beef] {
+    for index in [0x0u32, 0x79, 0xce, 0x1d9, 0xdead_beef] {
         for code in [RDMSR, WRMSR] {
             let (result, before, after) = access(&set, code, index, 0);
             assert!(
@@ -1532,7 +1532,6 @@ fn slice_t_undecided_neighbours_stay_a_stop() {
         0x62f,
         0x633,
         0x1,
-        0x3a,
         0x79,
         0x199,
         0x1d9,
@@ -1552,9 +1551,12 @@ fn slice_t_undecided_neighbours_stay_a_stop() {
 
 /// S7-32 slice T, rule R3: the read-only MSRs of the Tremont set (SDM Vol. 4 Table 2-12) read their
 /// value into EDX:EAX (upper halves cleared, RCX and the rest unchanged); a WRMSR is #GP(0) (R/O).
+/// IA32_FEATURE_CONTROL (`0x3A`, SDM Vol. 4 Table 2-2) was added on 2026-12-17 (ADR-0013 addendum)
+/// with value `1` (locked, VMX/SMX disabled) and the same read/write contract.
 #[test]
 fn slice_t_read_only_msrs_read_their_value_and_a_write_is_gp0() {
-    let expected: [(u32, u64); 9] = [
+    let expected: [(u32, u64); 10] = [
+        (0x3a, 1),
         (0x60d, 0),
         (0x3f8, 0),
         (0x3f9, 0),

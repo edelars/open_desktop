@@ -1,0 +1,29 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -1029,6 +1029,7 @@
+                 std::hint::spin_loop();
+             }
+         }
++        let mut gathering_loser_spun = false;
+         loop {
+             if self.finish.load(SEQ) {
+                 if gathering {
+@@ -1088,6 +1089,18 @@
+                     #[cfg(test)]
+                     if gathering && let Some(hook) = self.config.cohort_lost {
+                         hook(cpu);
++                    }
++                    if gathering && !gathering_loser_spun {
++                        gathering_loser_spun = true;
++                        let spin_until = Instant::now() + Duration::from_micros(2);
++                        while self.split_owner.load(SEQ) != NO_OWNER
++                            && !self.stop_all.load(SEQ)
++                            && !self.finish.load(SEQ)
++                            && Instant::now() < deadline
++                            && Instant::now() < spin_until
++                        {
++                            std::hint::spin_loop();
++                        }
+                     }
+                     while self.split_owner.load(SEQ) != NO_OWNER {
+                         if self.finish.load(SEQ) {

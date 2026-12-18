@@ -1,0 +1,188 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -644,8 +644,63 @@
+     }
+ }
+ 
++// Temporary Bfinal stall investigation only. Times are host wall time, not CPU time.
++#[derive(Default)]
++struct StallKind {
++    requests: AtomicU64, acquired: AtomicU64, losses: AtomicU64,
++    owner_wait_ns: AtomicU64, owner_wait_max_ns: AtomicU64, owner_parks: AtomicU64,
++    loser_wait_ns: AtomicU64, loser_wait_max_ns: AtomicU64, loser_parks: AtomicU64,
++    hold_ns: AtomicU64, hold_max_ns: AtomicU64, release_ns: AtomicU64,
++}
++#[derive(Default)]
++struct StallCpu {
++    kind: [StallKind; 2], // 0 descriptor, 1 split lock
++    barrier_wait_ns: AtomicU64, barrier_wait_max_ns: AtomicU64, barrier_count: AtomicU64,
++    barrier_parks: AtomicU64, active_kind: AtomicUsize, hold_start_ns: AtomicU64,
++}
++fn stall_ns(start: Instant) -> u64 {
++    start.elapsed().as_nanos().min(u64::MAX as u128) as u64
++}
++struct StallTimer<'a> { start: Option<Instant>, total: &'a AtomicU64, max: &'a AtomicU64 }
++impl StallTimer<'_> {
++    fn begin(&mut self) { if self.start.is_none() { self.start = Some(Instant::now()); } }
++    fn end_at(&mut self, end: Instant) {
++        if let Some(start) = self.start.take() {
++            let ns = end.duration_since(start).as_nanos().min(u64::MAX as u128) as u64;
++            self.total.fetch_add(ns, Ordering::Relaxed);
++            self.max.fetch_max(ns, Ordering::Relaxed);
++        }
++    }
++}
++impl Drop for StallTimer<'_> {
++    fn drop(&mut self) {
++        if let Some(start) = self.start {
++            let ns = stall_ns(start);
++            self.total.fetch_add(ns, Ordering::Relaxed);
++            self.max.fetch_max(ns, Ordering::Relaxed);
++        }
++    }
++}
++impl StallCpu {
++    fn dump(&self, cpu: usize, label: &str, since_ns: u64) {
++        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
++        for (idx, name) in ["descriptor", "split"].iter().enumerate() {
++            let k = &self.kind[idx];
++            let barrier = if idx == 0 {
++                format!("barrier_count={} barrier_wait_ns={} barrier_wait_max_ns={} barrier_parks={}",
++                    get(&self.barrier_count), get(&self.barrier_wait_ns), get(&self.barrier_wait_max_ns), get(&self.barrier_parks))
++            } else { "barrier_shared_see_descriptor_do_not_sum=true".to_owned() };
++            eprintln!("OD-STALL {label} cpu={cpu} kind={name} since_ns={since_ns} requests={} acquired={} losses={} owner_wait_ns={} owner_wait_max_ns={} owner_parks={} loser_wait_ns={} loser_wait_max_ns={} loser_parks={} hold_ns={} hold_max_ns={} release_ns={} {barrier}",
++                get(&k.requests), get(&k.acquired), get(&k.losses), get(&k.owner_wait_ns), get(&k.owner_wait_max_ns), get(&k.owner_parks),
++                get(&k.loser_wait_ns), get(&k.loser_wait_max_ns), get(&k.loser_parks), get(&k.hold_ns), get(&k.hold_max_ns), get(&k.release_ns));
++        }
++    }
++}
++
+ struct SharedState<'a> {
+     count: usize,
++    stall_start: Instant,
++    stall: Vec<StallCpu>,
+     config: ParallelConfig,
+     /// A7 of S6-40: the boot processor locks the board interrupt source per operation during a
+     /// host quantum. The ordinary interpreter quantum takes the lock across the call.
+@@ -876,6 +931,8 @@
+     /// (`SafeFlagTimeout`), not with a false `StaleSafePoint`.
+     fn barrier(&self, cpu: usize) -> bool {
+         let cell = &self.cells[cpu];
++        let diag = &self.stall[cpu];
++        let mut timer = StallTimer { start: None, total: &diag.barrier_wait_ns, max: &diag.barrier_wait_max_ns };
+         loop {
+             if self.finish.load(SEQ) {
+                 return true;
+@@ -899,6 +956,10 @@
+             if !stopping && !other_split {
+                 return false;
+             }
++            if timer.start.is_none() {
++                diag.barrier_count.fetch_add(1, Ordering::Relaxed);
++                timer.begin();
++            }
+             cell.quiet.store(true, SEQ);
+             if stopping {
+                 cell.safe.store(true, SEQ);
+@@ -922,6 +983,7 @@
+                 if !stopping_now && !self.other_split(cpu) {
+                     break;
+                 }
++                diag.barrier_parks.fetch_add(1, Ordering::Relaxed);
+                 thread::park();
+             }
+         }
+@@ -950,6 +1012,10 @@
+     /// back and fails the instruction (no effect); every vCPU that waited goes on.
+     fn acquire_exclusive(&self, cpu: usize, count_split_lock: bool) -> Result<(), String> {
+         let cell = &self.cells[cpu];
++        let diag = &self.stall[cpu];
++        let kind_index = if count_split_lock { 1 } else { 0 };
++        let k = &diag.kind[kind_index];
++        k.requests.fetch_add(1, Ordering::Relaxed);
+         let deadline = Instant::now() + self.config.split_timeout;
+         loop {
+             if self.finish.load(SEQ) {
+@@ -957,11 +1023,19 @@
+             }
+             match self.split_owner.compare_exchange(NO_OWNER, cpu, SEQ, SEQ) {
+                 Ok(_) => {
++                    let mut timer = StallTimer { start: None, total: &k.owner_wait_ns, max: &k.owner_wait_max_ns };
++                    timer.begin();
+                     // The owner. Kick the others (they read the owner in their stop poll), then
+                     // wait for their `quiet`.
+                     self.kicks.kick_all();
+                     loop {
+                         if self.others_quiet(cpu) {
++                            let owner_ready = Instant::now();
++                            timer.end_at(owner_ready);
++                            diag.active_kind.store(kind_index, Ordering::Relaxed);
++                            let hold_start = owner_ready.duration_since(self.stall_start).as_nanos().min(u64::MAX as u128) as u64;
++                            diag.hold_start_ns.store(hold_start, Ordering::Relaxed);
++                            k.acquired.fetch_add(1, Ordering::Relaxed);
+                             if count_split_lock {
+                                 cell.split_locks.fetch_add(1, SEQ);
+                             }
+@@ -976,10 +1050,14 @@
+                                 "the other vCPUs did not stand still in time".to_owned()
+                             });
+                         }
++                        k.owner_parks.fetch_add(1, Ordering::Relaxed);
+                         thread::park_timeout(Duration::from_micros(200));
+                     }
+                 }
+                 Err(owner) => {
++                    k.losses.fetch_add(1, Ordering::Relaxed);
++                    let mut timer = StallTimer { start: None, total: &k.loser_wait_ns, max: &k.loser_wait_max_ns };
++                    timer.begin();
+                     // The loser: nothing of the instruction has happened. Stand still.
+                     if count_split_lock {
+                         cell.split_losses.fetch_add(1, SEQ);
+@@ -995,6 +1073,7 @@
+                             cell.quiet.store(false, SEQ);
+                             return Err("the exclusive vCPU did not release in time".to_owned());
+                         }
++                        k.loser_parks.fetch_add(1, Ordering::Relaxed);
+                         thread::park_timeout(Duration::from_micros(200));
+                     }
+                     cell.quiet.store(false, SEQ);
+@@ -1005,8 +1084,20 @@
+ 
+     fn split_release(&self, cpu: usize) {
+         debug_assert_eq!(self.split_owner.load(SEQ), cpu);
++        let release_start = Instant::now();
+         self.split_owner.store(NO_OWNER, SEQ);
+         self.kicks.kick_all();
++        let release_end = Instant::now();
++        let diag = &self.stall[cpu];
++        let k = &diag.kind[diag.active_kind.load(Ordering::Relaxed)];
++        let hold_end = release_start.duration_since(self.stall_start).as_nanos().min(u64::MAX as u128) as u64;
++        let hold = hold_end.saturating_sub(diag.hold_start_ns.load(Ordering::Relaxed));
++        k.hold_ns.fetch_add(hold, Ordering::Relaxed);
++        k.hold_max_ns.fetch_max(hold, Ordering::Relaxed);
++        let release_ns = release_end.duration_since(release_start).as_nanos().min(u64::MAX as u128) as u64;
++        k.release_ns.fetch_add(release_ns, Ordering::Relaxed);
++        let acquired = k.acquired.load(Ordering::Relaxed);
++        if acquired.is_power_of_two() { diag.dump(cpu, "snapshot", stall_ns(self.stall_start)); }
+     }
+ 
+     /// Go to sleep (`HLT`, the wait for SIPI, `Shutdown`): say `safe` and `quiet` (a sleeper
+@@ -2309,6 +2400,8 @@
+     }
+     let shared = SharedState {
+         count,
++        stall_start: Instant::now(),
++        stall: (0..count).map(|_| StallCpu::default()).collect(),
+         config,
+         source_free,
+         windows,
+@@ -2459,6 +2552,9 @@
+         shared.finish_with(ParallelFinish::Stopped);
+         value
+     });
++    for (cpu, diag) in shared.stall.iter().enumerate() {
++        diag.dump(cpu, "final", stall_ns(shared.stall_start));
++    }
+     if let Some(tpm) = &tpm {
+         tpm.set_parallel_time(None);
+     }

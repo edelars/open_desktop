@@ -502,6 +502,8 @@ pub fn str_q(rt: u32, rn: u32, offset: u32) -> u32 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VecOp {
     Add,
+    /// Pairwise wrapping addition, lower half from the first vector, upper from the second.
+    Addp,
     Sub,
     /// Each element all ones when equal, zero otherwise.
     Cmeq,
@@ -537,6 +539,7 @@ pub fn vec3q(op: VecOp, q: bool, size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
     debug_assert!(size < 4);
     let base = match op {
         VecOp::Add => 0x0E20_8400,
+        VecOp::Addp => 0x0E20_BC00,
         VecOp::Sub => 0x2E20_8400,
         VecOp::Cmeq => 0x2E20_8C00,
         VecOp::Cmgt => 0x0E20_3400,
@@ -739,6 +742,11 @@ pub fn umaxv4s(rd: u32, rn: u32) -> u32 {
 /// `ADDP Dd, Vn.2D`: the sum of the two doublewords (the rest cleared).
 pub fn addp2d(rd: u32, rn: u32) -> u32 {
     0x5EF1_B800 | (rn << 5) | rd
+}
+
+/// `FDIV Vd.4S, Vn.4S, Vm.4S`.
+pub fn fdiv4s(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x6E20_FC00 | (rm << 16) | (rn << 5) | rd
 }
 
 /// `FMOV Xd, Dn`: the low doubleword of the vector into a general register.
@@ -1156,7 +1164,7 @@ pub fn fcvtns_x_d(rd: u32, rn: u32) -> u32 {
 /// `FDIV Sd, Sn, Sm`: the scalar IEEE divide (one RCPSS/RSQRTSS lane's exact reciprocal;
 /// RSQRTSS composes FSQRT-S then this, the interpreter's reference composition).
 pub fn fdiv_s(rd: u32, rn: u32, rm: u32) -> u32 {
-    0x1E22_1800 | (rm << 16) | (rn << 5) | rd
+    0x1E20_1800 | (rm << 16) | (rn << 5) | rd
 }
 
 /// `FCMP Sd, Sn, Sm` (scalar compare into the FPSR NZCV bits): the COMISS/UCOMISS compare
@@ -1412,6 +1420,11 @@ mod tests {
 
     #[test]
     fn enc_simd() {
+        assert_eq!(sshr8h(16, 16, 8), 0x4f18_0610);
+        assert_eq!(sshr4s(31, 31, 31), 0x4f21_07ff);
+        assert_eq!(fdiv_s(0, 0, 0), 0x1e20_1800);
+        assert_eq!(fdiv_s(0, 0, 1), 0x1e21_1800);
+        assert_eq!(fdiv_s(2, 16, 17), 0x1e31_1a02);
         use VecOp::*;
         check(&[
             (ldr_q(0, 16, 240), 0x3dc03e00, "ldr q0, [x16, #240]"),
@@ -1425,6 +1438,12 @@ mod tests {
             ),
             (vec3(Add, 1, 0, 1, 2), 0x4e628420, "add v0.8h, v1.8h, v2.8h"),
             (vec3(Add, 2, 0, 1, 2), 0x4ea28420, "add v0.4s, v1.4s, v2.4s"),
+            (
+                vec3(Addp, 2, 0, 1, 2),
+                0x4ea2bc20,
+                "addp v0.4s, v1.4s, v2.4s",
+            ),
+            (fdiv4s(0, 1, 2), 0x6e22fc20, "fdiv v0.4s, v1.4s, v2.4s"),
             (vec3(Add, 3, 3, 4, 5), 0x4ee58483, "add v3.2d, v4.2d, v5.2d"),
             (
                 vec3(Sub, 0, 0, 1, 2),

@@ -58,8 +58,9 @@
 //! stores a value whose bits above bit 10 are clear (except `SMEP`, bit 20, S2-25j) and refuses any other as
 //! [`ProtectedRefusal::Cr4WriteUnmodelled`] (a model refusal, not a hardware effect: per the SDM,
 //! from memory, a reserved or unsupported CR4 bit is `#GP(0)`, bits 11.. name features
-//! (`UMIP`, `LA57`, `VMXE`, `PCIDE`, `OSXSAVE`, ...) that the profile does not enable, and the
-//! model does not gate bits 0..10 by CPUID).
+//! (`UMIP`, `LA57`, `VMXE`, `PCIDE`, ...) that the profile does not enable; `OSXSAVE` (bit 18) is
+//! admitted for the Windows AP trampoline, whose `MOV CR4` sets it before long mode, and the
+//! model does not gate CR4 bits by CPUID).
 //!
 //! PAE paging (S2-25, model only: the SDM Vol. 3A §5.4 rules, no hardware oracle). It is in use while
 //! `CR0.PG = 1`, `CR4.PAE = 1` and `EFER.LMA = 0` ([`ProtectedCpu::pae_paging`]). `MOV CR0` that sets
@@ -176,8 +177,13 @@ pub const CR4_PAE: u32 = 1 << 5;
 /// CR4.SMEP (bit 20, S2-25j): with it set an instruction fetch through a user-mode address is a `#PF`
 /// (see [`paging::WalkFeatures::smep`]). Not gated by CPUID (`CPUID.07H:EBX[7]` is not declared, S2-57).
 pub const CR4_SMEP: u32 = 1 << 20;
-/// CR4 bits 0..10 (`VME` .. `OSXMMEXCPT`) and `SMEP` (bit 20): the only bits `MOV CR4, EAX` may set.
-pub const CR4_MODELLED_MASK: u32 = 0x7FF | CR4_SMEP;
+/// CR4.OSXSAVE (bit 18): the Windows AP trampoline sets it together with `OSFXSR`/`OSXMMEXCPT`
+/// before entering long mode; the bit is stored as a snapshot (XSAVE/XCR0 state is handled by the
+/// long-mode sets). Not gated by CPUID, like the other CR4 bits of this model (ISSUE-694).
+pub const CR4_OSXSAVE: u32 = 1 << 18;
+/// CR4 bits 0..10 (`VME` .. `OSXMMEXCPT`), `OSXSAVE` (bit 18) and `SMEP` (bit 20): the only bits
+/// `MOV CR4, EAX` may set.
+pub const CR4_MODELLED_MASK: u32 = 0x7FF | CR4_OSXSAVE | CR4_SMEP;
 /// CR4.PSE.
 const CR4_PSE: u32 = 1 << 4;
 /// CR4.PGE.
@@ -504,7 +510,7 @@ pub struct ProtectedCpu {
     pub cr0: u32,
     /// Stored by `MOV CR3, EAX`; the PML4 base of the walk once `CR0.PG` is set.
     pub cr3: u32,
-    /// Stored by `MOV CR4, EAX` (bits 0..10 and `SMEP`, bit 20, only).
+    /// Stored by `MOV CR4, EAX` (bits 0..10, `OSXSAVE` bit 18 and `SMEP` bit 20 only).
     pub cr4: u32,
     /// `IA32_EFER`: 0 at entry; `WRMSR` stores `SCE`, `LME`, `NXE`. `LMA` is never
     /// changed by `WRMSR`; it becomes 1 at `MOV CR0` with `PG = 1` while `LME` and `PAE` are set.
@@ -2485,8 +2491,8 @@ mod tests {
     // ---- CR4 and CR3 ---------------------------------------------------------------------
 
     #[test]
-    fn mov_cr4_stores_bits_0_to_10_and_refuses_the_rest() {
-        for value in [0u32, 0x20, 0x6B0, 0x7FF] {
+    fn mov_cr4_stores_bits_0_to_10_and_osxsave_and_refuses_the_rest() {
+        for value in [0u32, 0x20, 0x6B0, 0x7FF, 0x4_0000, 0x406B8] {
             let (mut cpu, mut ram) = (entry_cpu(), new_ram());
             cpu.gpr[EAX] = value;
             assert_eq!(
@@ -2501,7 +2507,7 @@ mod tests {
             0x1000,
             0x2000,
             0x1_0000,
-            0x4_0000,
+            0x8_0000,
             0x20_0000,
             0x8000_0000,
             0xFFFF_FFFF,
@@ -4540,7 +4546,7 @@ mod tests {
             Ok(ProtectedInstruction::MovCr4Eax)
         );
         assert_eq!(cpu.cr4, 0x690 | CR4_SMEP);
-        for bit in [11u32, 21, 22] {
+        for bit in [11u32, 19, 21, 22] {
             cpu.eip = 0x2000;
             cpu.gpr[EAX] = 0x690 | 1 << bit;
             assert_eq!(
@@ -4553,6 +4559,22 @@ mod tests {
             );
         }
         assert_eq!(cpu.cr4, 0x690 | CR4_SMEP);
+    }
+
+    #[test]
+    fn mov_cr4_stores_osxsave_from_the_windows_ap_trampoline() {
+        let (mut cpu, mut ram) = (entry_cpu(), new_ram());
+        // The AP trampoline's MOV CR4 value observed on the Windows 11 boot path, written
+        // before paging is enabled: DE, PSE, PAE, PGE, OSFXSR, OSXMMEXCPT, OSXSAVE.
+        let value = 0x406B8;
+        cpu.gpr[EAX] = value;
+        assert_eq!(
+            step_one(&mut cpu, &mut ram, &MOV_CR4_EAX),
+            Ok(ProtectedInstruction::MovCr4Eax)
+        );
+        assert_eq!(cpu.cr4, value);
+        assert_eq!(value & CR4_OSXSAVE, CR4_OSXSAVE);
+        assert_eq!(value & CR4_MODELLED_MASK, value);
     }
 
     #[test]

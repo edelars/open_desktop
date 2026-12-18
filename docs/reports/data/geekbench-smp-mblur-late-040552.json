@@ -1,0 +1,877 @@
+{
+  "run_id": "20261215-040552-firmware-geekbench-4vcpu",
+  "runner_sha256": "5c58022a7b6151919479760888dfaf5a3c0bd9a9741b18f4e51b673ff4463e25",
+  "main": {
+    "reason": "next_running",
+    "terminal": "Horizon Detection",
+    "sample_count": 26,
+    "expected_samples": 26,
+    "timing_assurance": "bridge_bounded",
+    "timing_certified_samples": 26,
+    "events_sha256": "dd545ac7da266f42c5cb94ca97bde182d3572d9fec50bd55e90ffc6dcd8c19b9",
+    "com1_sha256": "047e0e79f9b849c34299e3310bc476c2b0e04c523c1f8d3fff6fa888d25fefaa",
+    "summary_sha256": "ee788643f81f991c454e1ce2337393c304035fa84bd2ac81218993d69f737942",
+    "clock_bridge_sha256": "0cd17d5bf52e120bbbef0f2519b8076402d10ce4dd924bbdff0a77db93b569b6"
+  },
+  "late_events_sha256": "43491b1cff3155110f2c23825bcf2b16843233944326ccf75d904a8bf898246b",
+  "points": [
+    {
+      "stage_index": 19,
+      "phase": "multi",
+      "stage": "PDF Renderer",
+      "delay_s": 30,
+      "observed_local_mono_ns": 3049100823041458,
+      "due_local_mono_ns": 3049130823041458,
+      "stage_end_runner_mono_ns": 8925518067625,
+      "status": "valid",
+      "start_local_mono_ns": 3049130855305541,
+      "end_local_mono_ns": 3049134060107666,
+      "sample_sha256": "fda476e2385416d725318931ac9aca33a8dc3be5294d0642ef3155e7b8d858db",
+      "ps_before_sha256": "c68178247cc04db9309351b2663a88c828789cf3239fd180ec4b7517522dcf7a",
+      "ps_after_sha256": "8ca1d982576b03e2b065e85c24502c224d8c167c553eda9f0632883bf61c0a13",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2228,
+          "anonymous_exclusive": 1223
+        },
+        {
+          "vcpu": 1,
+          "total": 2228,
+          "anonymous_exclusive": 568
+        },
+        {
+          "vcpu": 2,
+          "total": 2228,
+          "anonymous_exclusive": 721
+        },
+        {
+          "vcpu": 3,
+          "total": 2228,
+          "anonymous_exclusive": 404
+        }
+      ],
+      "total": 8912,
+      "categories": {
+        "clock": 168,
+        "mutexdrop": 237,
+        "mutexlock": 140,
+        "mutexwait": 503,
+        "other": 3978,
+        "semaphore_signal": 85,
+        "semaphore_wait": 3721,
+        "sleep": 80
+      },
+      "wait_by_nearest_vm_frame": {
+        "mutexwait": {
+          "ClockOwner::step_budget": 1,
+          "VirtualClockAdvancer::advance_time_ns": 1,
+          "Worker::call": 71,
+          "_RINvMsa_NtCs9ROs9QW5bsZ_10od_machine3busNtB6_11DeviceTable4withINtNtCsjIpoRzUjyHQ_4core6result6ResultTbbENtB6_11DeviceErrorENCNvXse_B6_NtB6_19MachineBusSetStepIoNtB6_11SetStepMmio8dispatchs6_0EB8_": 1,
+          "_RNCNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loops1_0B7_": 5,
+          "_RNvMNtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB2_5Inner8catch_up": 5,
+          "_RNvMNtCs9ROs9QW5bsZ_10od_machine22uart_ioapic_irq_sourceNtB2_19UartIoapicIrqSource6sample": 15,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle11pending_nmi": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup": 7,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer": 8,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline": 3,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes": 31,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr": 16,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible": 15,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle9has_timer": 5,
+          "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit": 68,
+          "_RNvMs5_NtCs9ROs9QW5bsZ_10od_machine9uart16550NtB5_15Uart16550Handle14interrupt_line": 1,
+          "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes": 7,
+          "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline": 168,
+          "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource11wake_ns_for": 1,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector": 4,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns": 18,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource11acknowledge": 2,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector": 8,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource22pit_write_ends_quantum": 1,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses": 37,
+          "_RNvXs3_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_9LocalApicNtNtB7_3bus9BusDevice14write_from_cpu": 3
+        },
+        "semaphore_wait": {
+          "SharedState::sleep": 2769,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive": 245,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop": 5,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier": 702
+        }
+      }
+    },
+    {
+      "stage_index": 19,
+      "phase": "multi",
+      "stage": "PDF Renderer",
+      "delay_s": 120,
+      "observed_local_mono_ns": 3049100823041458,
+      "due_local_mono_ns": 3049220823041458,
+      "stage_end_runner_mono_ns": 8925518067625,
+      "reason": "stage_ended",
+      "end_before_due_certified": true,
+      "limitation": "skip record has no timestamp; logging time is unverified",
+      "status": "skipped"
+    },
+    {
+      "stage_index": 19,
+      "phase": "multi",
+      "stage": "PDF Renderer",
+      "delay_s": 300,
+      "observed_local_mono_ns": 3049100823041458,
+      "due_local_mono_ns": 3049400823041458,
+      "stage_end_runner_mono_ns": 8925518067625,
+      "reason": "stage_ended",
+      "end_before_due_certified": true,
+      "limitation": "skip record has no timestamp; logging time is unverified",
+      "status": "skipped"
+    },
+    {
+      "stage_index": 20,
+      "phase": "multi",
+      "stage": "Photo Library",
+      "delay_s": 30,
+      "observed_local_mono_ns": 3049179386466250,
+      "due_local_mono_ns": 3049209386466250,
+      "stage_end_runner_mono_ns": 9085567944791,
+      "status": "valid",
+      "start_local_mono_ns": 3049209419519583,
+      "end_local_mono_ns": 3049212588431000,
+      "sample_sha256": "9b86383eca3141950d04bf6f8b903005e25aa5aaa5c0c5b1e05ba14f6dd15612",
+      "ps_before_sha256": "1cee2a50c2376d4e129c896878b22cb61008f1576e802f2b01f26f625de47e68",
+      "ps_after_sha256": "d522417e598c750f8fba6a14901115114ba0123bd4cca29fc301e38fb3c3a17e",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2176,
+          "anonymous_exclusive": 1061
+        },
+        {
+          "vcpu": 1,
+          "total": 2176,
+          "anonymous_exclusive": 1265
+        },
+        {
+          "vcpu": 2,
+          "total": 2176,
+          "anonymous_exclusive": 1277
+        },
+        {
+          "vcpu": 3,
+          "total": 2176,
+          "anonymous_exclusive": 1279
+        }
+      ],
+      "total": 8704,
+      "categories": {
+        "clock": 131,
+        "mutexdrop": 436,
+        "mutexlock": 193,
+        "mutexwait": 1280,
+        "other": 5695,
+        "semaphore_signal": 59,
+        "semaphore_wait": 895,
+        "sleep": 15
+      },
+      "wait_by_nearest_vm_frame": {
+        "mutexwait": {
+          "VirtualClockAdvancer::advance_time_ns": 3,
+          "Worker::call": 182,
+          "_RINvMsa_NtCs9ROs9QW5bsZ_10od_machine3busNtB6_11DeviceTable4withINtNtCsjIpoRzUjyHQ_4core6result6ResultTbbENtB6_11DeviceErrorENCNvXse_B6_NtB6_19MachineBusSetStepIoNtB6_11SetStepMmio8dispatchs6_0EB8_": 2,
+          "_RNCNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loops1_0B7_": 2,
+          "_RNvMNtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB2_5Inner8catch_up": 9,
+          "_RNvMNtCs9ROs9QW5bsZ_10od_machine22uart_ioapic_irq_sourceNtB2_19UartIoapicIrqSource6sample": 47,
+          "_RNvMs1_NtCs9ROs9QW5bsZ_10od_machine13virtual_clockNtB5_18VirtualClockHandle8snapshot": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle11pending_nmi": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup": 18,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer": 19,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline": 3,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes": 111,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle28acknowledge_delivered_vector": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr": 34,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible": 71,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle9has_timer": 6,
+          "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv17take_device_ticks": 2,
+          "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit": 98,
+          "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline": 499,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector": 16,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns": 30,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector": 31,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource22pit_write_ends_quantum": 1,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses": 89,
+          "_RNvXs3_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_9LocalApicNtNtB7_3bus9BusDevice14write_from_cpu": 4
+        },
+        "semaphore_wait": {
+          "SharedState::sleep": 256,
+          "_RNCNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB7_16ThreadQuantumEnv18service_nvme_until0Bb_": 1,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive": 170,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop": 51,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier": 417
+        }
+      }
+    },
+    {
+      "stage_index": 20,
+      "phase": "multi",
+      "stage": "Photo Library",
+      "delay_s": 120,
+      "observed_local_mono_ns": 3049179386466250,
+      "due_local_mono_ns": 3049299386466250,
+      "stage_end_runner_mono_ns": 9085567944791,
+      "status": "valid",
+      "start_local_mono_ns": 3049299422142166,
+      "end_local_mono_ns": 3049302604087083,
+      "sample_sha256": "cdd29e59c063a92f871ca6a530c47048debb784a209dd2bb56298f349e090e7e",
+      "ps_before_sha256": "df0a70461d33ec7b27984a5233d2ce40dbd2f00698569f130f83ec5723c77db9",
+      "ps_after_sha256": "fa8da895df2737d07e6b63d17bbda952d4310a611b339694ba3ffb168a9be785",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2178,
+          "anonymous_exclusive": 1035
+        },
+        {
+          "vcpu": 1,
+          "total": 2178,
+          "anonymous_exclusive": 1307
+        },
+        {
+          "vcpu": 2,
+          "total": 2178,
+          "anonymous_exclusive": 1305
+        },
+        {
+          "vcpu": 3,
+          "total": 2178,
+          "anonymous_exclusive": 1312
+        }
+      ],
+      "total": 8712,
+      "categories": {
+        "clock": 128,
+        "mutexdrop": 470,
+        "mutexlock": 234,
+        "mutexwait": 1322,
+        "other": 5745,
+        "semaphore_signal": 58,
+        "semaphore_wait": 746,
+        "sleep": 9
+      },
+      "wait_by_nearest_vm_frame": {
+        "mutexwait": {
+          "VirtualClockAdvancer::advance_time_ns": 4,
+          "Worker::call": 197,
+          "_RINvMsa_NtCs9ROs9QW5bsZ_10od_machine3busNtB6_11DeviceTable4withINtNtCsjIpoRzUjyHQ_4core6result6ResultTbbENtB6_11DeviceErrorENCNvXse_B6_NtB6_19MachineBusSetStepIoNtB6_11SetStepMmio8dispatchs6_0EB8_": 5,
+          "_RNCNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loops1_0B7_": 6,
+          "_RNvMNtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB2_5Inner8catch_up": 11,
+          "_RNvMNtCs9ROs9QW5bsZ_10od_machine22uart_ioapic_irq_sourceNtB2_19UartIoapicIrqSource6sample": 35,
+          "_RNvMs1_NtCs9ROs9QW5bsZ_10od_machine13virtual_clockNtB5_18VirtualClockHandle8snapshot": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle11pending_nmi": 2,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup": 15,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer": 33,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline": 4,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes": 104,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle28acknowledge_delivered_vector": 2,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr": 34,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible": 72,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle9has_timer": 2,
+          "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit": 102,
+          "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes": 1,
+          "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline": 519,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector": 10,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns": 35,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector": 32,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource22pit_write_ends_quantum": 6,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses": 85,
+          "_RNvXs3_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_9LocalApicNtNtB7_3bus9BusDevice14write_from_cpu": 5
+        },
+        "semaphore_wait": {
+          "SharedState::sleep": 80,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive": 197,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop": 73,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier": 396
+        }
+      }
+    },
+    {
+      "stage_index": 20,
+      "phase": "multi",
+      "stage": "Photo Library",
+      "delay_s": 300,
+      "observed_local_mono_ns": 3049179386466250,
+      "due_local_mono_ns": 3049479386466250,
+      "stage_end_runner_mono_ns": 9085567944791,
+      "reason": "stage_ended",
+      "end_before_due_certified": true,
+      "limitation": "skip record has no timestamp; logging time is unverified",
+      "status": "skipped"
+    },
+    {
+      "stage_index": 23,
+      "phase": "multi",
+      "stage": "Asset Compression",
+      "delay_s": 30,
+      "observed_local_mono_ns": 3049602756681458,
+      "due_local_mono_ns": 3049632756681458,
+      "stage_end_runner_mono_ns": 9519146051958,
+      "status": "valid",
+      "start_local_mono_ns": 3049632833752041,
+      "end_local_mono_ns": 3049636060952000,
+      "sample_sha256": "c5d7a7e7f80c33f4d6706b15ec5ce9c46e24207ad78f290d0c1500f271e6c27f",
+      "ps_before_sha256": "206b709203d3e9895b4a2a45c7bc1e7f8c620d6dbe6310d06fbef63180502c03",
+      "ps_after_sha256": "aa28371f971d597f05de10787a5c84165a406146f12c5f0089179ce7dc29fd09",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2189,
+          "anonymous_exclusive": 1839
+        },
+        {
+          "vcpu": 1,
+          "total": 2189,
+          "anonymous_exclusive": 1889
+        },
+        {
+          "vcpu": 2,
+          "total": 2189,
+          "anonymous_exclusive": 1903
+        },
+        {
+          "vcpu": 3,
+          "total": 2189,
+          "anonymous_exclusive": 1899
+        }
+      ],
+      "total": 8756,
+      "categories": {
+        "clock": 47,
+        "mutexdrop": 85,
+        "mutexlock": 61,
+        "mutexwait": 157,
+        "other": 8025,
+        "semaphore_signal": 32,
+        "semaphore_wait": 349
+      },
+      "wait_by_nearest_vm_frame": {
+        "mutexwait": {
+          "Worker::call": 30,
+          "_RNCNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loops1_0B7_": 3,
+          "_RNvMNtCs9ROs9QW5bsZ_10od_machine22uart_ioapic_irq_sourceNtB2_19UartIoapicIrqSource6sample": 3,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup": 3,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline": 2,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes": 9,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr": 3,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible": 1,
+          "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit": 34,
+          "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline": 47,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector": 1,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns": 4,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector": 2,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses": 12,
+          "_RNvXs3_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_9LocalApicNtNtB7_3bus9BusDevice14write_from_cpu": 2
+        },
+        "semaphore_wait": {
+          "_RNCNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB7_16ThreadQuantumEnv18service_nvme_until0Bb_": 2,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive": 92,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop": 1,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier": 254
+        }
+      }
+    },
+    {
+      "stage_index": 23,
+      "phase": "multi",
+      "stage": "Asset Compression",
+      "delay_s": 120,
+      "observed_local_mono_ns": 3049602756681458,
+      "due_local_mono_ns": 3049722756681458,
+      "stage_end_runner_mono_ns": 9519146051958,
+      "status": "valid",
+      "start_local_mono_ns": 3049722795756291,
+      "end_local_mono_ns": 3049726111682583,
+      "sample_sha256": "ec4553e31d37f0a591feb3805b8816f029ff46575502d46a68c32f05f3f76263",
+      "ps_before_sha256": "5472d59d5608e1b5b078d8db9fce6a36dd9cbe45a28b010566425f06532d12e9",
+      "ps_after_sha256": "f4c5377771bae8fc0bb6cc84b00b23a7b945d87673601ac2628cc7517b175d25",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2146,
+          "anonymous_exclusive": 1910
+        },
+        {
+          "vcpu": 1,
+          "total": 2146,
+          "anonymous_exclusive": 1955
+        },
+        {
+          "vcpu": 2,
+          "total": 2146,
+          "anonymous_exclusive": 1951
+        },
+        {
+          "vcpu": 3,
+          "total": 2146,
+          "anonymous_exclusive": 1968
+        }
+      ],
+      "total": 8584,
+      "categories": {
+        "clock": 24,
+        "mutexdrop": 54,
+        "mutexlock": 26,
+        "mutexwait": 67,
+        "other": 8228,
+        "semaphore_signal": 9,
+        "semaphore_wait": 169,
+        "sleep": 7
+      },
+      "wait_by_nearest_vm_frame": {
+        "mutexwait": {
+          "Worker::call": 15,
+          "_RNvMNtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB2_5Inner8catch_up": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes": 7,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible": 3,
+          "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit": 6,
+          "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline": 29,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector": 2,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns": 2,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource22pit_write_ends_quantum": 1,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses": 1
+        },
+        "semaphore_wait": {
+          "SharedState::sleep": 62,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive": 42,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier": 65
+        }
+      }
+    },
+    {
+      "stage_index": 23,
+      "phase": "multi",
+      "stage": "Asset Compression",
+      "delay_s": 300,
+      "observed_local_mono_ns": 3049602756681458,
+      "due_local_mono_ns": 3049902756681458,
+      "stage_end_runner_mono_ns": 9519146051958,
+      "reason": "stage_ended",
+      "end_before_due_certified": true,
+      "limitation": "skip record has no timestamp; logging time is unverified",
+      "status": "skipped"
+    },
+    {
+      "stage_index": 24,
+      "phase": "multi",
+      "stage": "Object Detection",
+      "delay_s": 30,
+      "observed_local_mono_ns": 3049773028895916,
+      "due_local_mono_ns": 3049803028895916,
+      "stage_end_runner_mono_ns": 9930526626416,
+      "status": "valid",
+      "start_local_mono_ns": 3049803077294500,
+      "end_local_mono_ns": 3049806265638833,
+      "sample_sha256": "17da63497019f203bcdfc5785a078e78870e116fe2fba89859db2e32dc00f66c",
+      "ps_before_sha256": "5987e7228c13ecad909ff779f7bebe3d8f49575c83bcc6887e829eaeafe77c45",
+      "ps_after_sha256": "2ff66ec26a4ad27a5c2e987d7824d8e53e144bcc0015b463cf04e193b04c0930",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2179,
+          "anonymous_exclusive": 1093
+        },
+        {
+          "vcpu": 1,
+          "total": 2179,
+          "anonymous_exclusive": 1279
+        },
+        {
+          "vcpu": 2,
+          "total": 2179,
+          "anonymous_exclusive": 1260
+        },
+        {
+          "vcpu": 3,
+          "total": 2179,
+          "anonymous_exclusive": 1316
+        }
+      ],
+      "total": 8716,
+      "categories": {
+        "clock": 118,
+        "mutexdrop": 437,
+        "mutexlock": 206,
+        "mutexwait": 1242,
+        "other": 5776,
+        "semaphore_signal": 58,
+        "semaphore_wait": 874,
+        "sleep": 5
+      },
+      "wait_by_nearest_vm_frame": {
+        "mutexwait": {
+          "ClockOwner::step_budget": 1,
+          "VirtualClockAdvancer::advance_time_ns": 7,
+          "Worker::call": 173,
+          "_RINvMsa_NtCs9ROs9QW5bsZ_10od_machine3busNtB6_11DeviceTable4withINtNtCsjIpoRzUjyHQ_4core6result6ResultTbbENtB6_11DeviceErrorENCNvXse_B6_NtB6_19MachineBusSetStepIoNtB6_11SetStepMmio8dispatchs6_0EB8_": 8,
+          "_RNCNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loops1_0B7_": 1,
+          "_RNvMNtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB2_5Inner8catch_up": 11,
+          "_RNvMNtCs9ROs9QW5bsZ_10od_machine22uart_ioapic_irq_sourceNtB2_19UartIoapicIrqSource6sample": 57,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle11pending_nmi": 2,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup": 19,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer": 22,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes": 93,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr": 41,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible": 72,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle9has_timer": 3,
+          "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit": 81,
+          "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes": 1,
+          "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline": 501,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector": 10,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns": 29,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector": 25,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource22pit_write_ends_quantum": 5,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses": 77,
+          "_RNvXs3_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_9LocalApicNtNtB7_3bus9BusDevice14write_from_cpu": 2
+        },
+        "semaphore_wait": {
+          "SharedState::sleep": 164,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive": 160,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop": 51,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier": 499
+        }
+      }
+    },
+    {
+      "stage_index": 24,
+      "phase": "multi",
+      "stage": "Object Detection",
+      "delay_s": 120,
+      "observed_local_mono_ns": 3049773028895916,
+      "due_local_mono_ns": 3049893028895916,
+      "stage_end_runner_mono_ns": 9930526626416,
+      "status": "valid",
+      "start_local_mono_ns": 3049893060410375,
+      "end_local_mono_ns": 3049896317480625,
+      "sample_sha256": "cf92cdc9916e665dd1bd489c5b23168c5cd8d5e55fff4dd5a3b3710b022bb678",
+      "ps_before_sha256": "4d1d64f287839d579381aa59827b8d00c2b228f2bae88f23170d64f652a404ae",
+      "ps_after_sha256": "b65186116b2c9d714ea53ddf818d5af8f55d61a6780da702075e3ddc51262f65",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2180,
+          "anonymous_exclusive": 1047
+        },
+        {
+          "vcpu": 1,
+          "total": 2180,
+          "anonymous_exclusive": 1238
+        },
+        {
+          "vcpu": 2,
+          "total": 2180,
+          "anonymous_exclusive": 1208
+        },
+        {
+          "vcpu": 3,
+          "total": 2180,
+          "anonymous_exclusive": 1241
+        }
+      ],
+      "total": 8720,
+      "categories": {
+        "clock": 130,
+        "mutexdrop": 443,
+        "mutexlock": 217,
+        "mutexwait": 1228,
+        "other": 5546,
+        "semaphore_signal": 66,
+        "semaphore_wait": 1079,
+        "sleep": 11
+      },
+      "wait_by_nearest_vm_frame": {
+        "mutexwait": {
+          "VirtualClockAdvancer::advance_time_ns": 3,
+          "Worker::call": 136,
+          "_RINvMsa_NtCs9ROs9QW5bsZ_10od_machine3busNtB6_11DeviceTable4withINtNtCsjIpoRzUjyHQ_4core6result6ResultTbbENtB6_11DeviceErrorENCNvXse_B6_NtB6_19MachineBusSetStepIoNtB6_11SetStepMmio8dispatchs6_0EB8_": 2,
+          "_RNCNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loops1_0B7_": 2,
+          "_RNvMNtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB2_5Inner8catch_up": 10,
+          "_RNvMNtCs9ROs9QW5bsZ_10od_machine22uart_ioapic_irq_sourceNtB2_19UartIoapicIrqSource6sample": 48,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle11pending_nmi": 3,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup": 17,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer": 17,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline": 5,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes": 113,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr": 41,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible": 80,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle9has_timer": 5,
+          "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv17take_device_ticks": 3,
+          "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit": 126,
+          "_RNvMs5_NtCs9ROs9QW5bsZ_10od_machine9uart16550NtB5_15Uart16550Handle25transfer_holding_to_shift": 1,
+          "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline": 480,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector": 10,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns": 24,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource14pending_vector": 24,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource22pit_write_ends_quantum": 5,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses": 72,
+          "_RNvXs3_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_9LocalApicNtNtB7_3bus9BusDevice14write_from_cpu": 1
+        },
+        "semaphore_wait": {
+          "SharedState::sleep": 337,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive": 232,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop": 63,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier": 447
+        }
+      }
+    },
+    {
+      "stage_index": 24,
+      "phase": "multi",
+      "stage": "Object Detection",
+      "delay_s": 300,
+      "observed_local_mono_ns": 3049773028895916,
+      "due_local_mono_ns": 3050073028895916,
+      "stage_end_runner_mono_ns": 9930526626416,
+      "status": "valid",
+      "start_local_mono_ns": 3050073099763458,
+      "end_local_mono_ns": 3050076323042333,
+      "sample_sha256": "17bc89dbc9abf62bed7a992238430d08fd09da3a6b9c4f968ebee9201670e8a8",
+      "ps_before_sha256": "a634b0d5687cc7d22809aa0f483a36941c06355b873a9d295ee7111bfd84acd0",
+      "ps_after_sha256": "5038d524dca7d7502a2a0e5e30e7c320699d1a48610cda4831602ecb84fd74bf",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2294,
+          "anonymous_exclusive": 571
+        },
+        {
+          "vcpu": 1,
+          "total": 2294,
+          "anonymous_exclusive": 0
+        },
+        {
+          "vcpu": 2,
+          "total": 2294,
+          "anonymous_exclusive": 0
+        },
+        {
+          "vcpu": 3,
+          "total": 2294,
+          "anonymous_exclusive": 0
+        }
+      ],
+      "total": 9176,
+      "categories": {
+        "mutexdrop": 158,
+        "mutexlock": 148,
+        "other": 1988,
+        "semaphore_wait": 6882
+      },
+      "wait_by_nearest_vm_frame": {
+        "mutexwait": {},
+        "semaphore_wait": {
+          "SharedState::sleep": 6882
+        }
+      }
+    },
+    {
+      "stage_index": 25,
+      "phase": "multi",
+      "stage": "Background Blur",
+      "delay_s": 30,
+      "observed_local_mono_ns": 3050184433416750,
+      "due_local_mono_ns": 3050214433416750,
+      "stage_end_runner_mono_ns": 10586674872125,
+      "status": "valid",
+      "start_local_mono_ns": 3050214490011666,
+      "end_local_mono_ns": 3050217719850000,
+      "sample_sha256": "8cef864f47625299cd5c9cfa63ca15b9bdcf55559ee82013060edaa61ae61fc4",
+      "ps_before_sha256": "2e9e6bd55863dac4db538f068a5966fa9cf5c14cebe47410c6564c3a03ba5a29",
+      "ps_after_sha256": "2636957b3a3c39f44fe49d61a3f774f9fdfd9006a9ea4f3755ec22634f748a75",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2160,
+          "anonymous_exclusive": 2110
+        },
+        {
+          "vcpu": 1,
+          "total": 2160,
+          "anonymous_exclusive": 2118
+        },
+        {
+          "vcpu": 2,
+          "total": 2160,
+          "anonymous_exclusive": 2111
+        },
+        {
+          "vcpu": 3,
+          "total": 2160,
+          "anonymous_exclusive": 2118
+        }
+      ],
+      "total": 8640,
+      "categories": {
+        "clock": 8,
+        "mutexdrop": 17,
+        "mutexlock": 5,
+        "mutexwait": 37,
+        "other": 8498,
+        "semaphore_signal": 8,
+        "semaphore_wait": 67
+      },
+      "wait_by_nearest_vm_frame": {
+        "mutexwait": {
+          "Worker::call": 10,
+          "_RINvMsa_NtCs9ROs9QW5bsZ_10od_machine3busNtB6_11DeviceTable4withINtNtCsjIpoRzUjyHQ_4core6result6ResultTbbENtB6_11DeviceErrorENCNvXse_B6_NtB6_19MachineBusSetStepIoNtB6_11SetStepMmio8dispatchs6_0EB8_": 2,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes": 2,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr": 1,
+          "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit": 5,
+          "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline": 14,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses": 2
+        },
+        "semaphore_wait": {
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive": 22,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop": 1,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier": 44
+        }
+      }
+    },
+    {
+      "stage_index": 25,
+      "phase": "multi",
+      "stage": "Background Blur",
+      "delay_s": 120,
+      "observed_local_mono_ns": 3050184433416750,
+      "due_local_mono_ns": 3050304433416750,
+      "stage_end_runner_mono_ns": 10586674872125,
+      "status": "valid",
+      "start_local_mono_ns": 3050304521408833,
+      "end_local_mono_ns": 3050307756447916,
+      "sample_sha256": "e3a462657df4952239f78b646df82ef3ab47911df5ed1da3c729ceeb3cd9f414",
+      "ps_before_sha256": "ba4d4b7869ee446ff8d8f033edcdf7c4c7a200d1d81b6488687e5369d6630f27",
+      "ps_after_sha256": "5037a89611857743de42fbc4335160a2ccb0bc43d5d42950f2cc986ccc4f75f6",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2161,
+          "anonymous_exclusive": 2110
+        },
+        {
+          "vcpu": 1,
+          "total": 2161,
+          "anonymous_exclusive": 2111
+        },
+        {
+          "vcpu": 2,
+          "total": 2161,
+          "anonymous_exclusive": 2117
+        },
+        {
+          "vcpu": 3,
+          "total": 2161,
+          "anonymous_exclusive": 2112
+        }
+      ],
+      "total": 8644,
+      "categories": {
+        "clock": 8,
+        "mutexdrop": 12,
+        "mutexlock": 9,
+        "mutexwait": 30,
+        "other": 8505,
+        "semaphore_signal": 5,
+        "semaphore_wait": 75
+      },
+      "wait_by_nearest_vm_frame": {
+        "mutexwait": {
+          "Worker::call": 6,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes": 3,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible": 1,
+          "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit": 4,
+          "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline": 7,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns": 4,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource22pit_write_ends_quantum": 1,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses": 2
+        },
+        "semaphore_wait": {
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive": 17,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier": 58
+        }
+      }
+    },
+    {
+      "stage_index": 25,
+      "phase": "multi",
+      "stage": "Background Blur",
+      "delay_s": 300,
+      "observed_local_mono_ns": 3050184433416750,
+      "due_local_mono_ns": 3050484433416750,
+      "stage_end_runner_mono_ns": 10586674872125,
+      "status": "valid",
+      "start_local_mono_ns": 3050484489646750,
+      "end_local_mono_ns": 3050487815927458,
+      "sample_sha256": "5e0d8a3a64c5a998fd57d63f57c7b29b5c55f41ecb57570f83ea182a4e88842f",
+      "ps_before_sha256": "f3c0223be42f3656549b6576ff0c8c3926f94f5b8122663bb0264e96f6968528",
+      "ps_after_sha256": "e56488d904c6ad3ff0df3c6511efee85361b0391e8dace14e47b355d203b4268",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2164,
+          "anonymous_exclusive": 1999
+        },
+        {
+          "vcpu": 1,
+          "total": 2164,
+          "anonymous_exclusive": 2111
+        },
+        {
+          "vcpu": 2,
+          "total": 2164,
+          "anonymous_exclusive": 2023
+        },
+        {
+          "vcpu": 3,
+          "total": 2164,
+          "anonymous_exclusive": 2014
+        }
+      ],
+      "total": 8656,
+      "categories": {
+        "clock": 17,
+        "mutexdrop": 17,
+        "mutexlock": 12,
+        "mutexwait": 40,
+        "other": 8225,
+        "semaphore_signal": 3,
+        "semaphore_wait": 341,
+        "sleep": 1
+      },
+      "wait_by_nearest_vm_frame": {
+        "mutexwait": {
+          "Worker::call": 8,
+          "_RNCNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loops1_0B7_": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup": 2,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle19next_timer_deadline": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes": 1,
+          "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible": 2,
+          "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit": 4,
+          "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline": 14,
+          "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns": 4,
+          "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses": 1,
+          "_RNvXs3_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_9LocalApicNtNtB7_3bus9BusDevice14write_from_cpu": 1
+        },
+        "semaphore_wait": {
+          "SharedState::sleep": 288,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive": 13,
+          "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier": 40
+        }
+      }
+    }
+  ],
+  "errors": [],
+  "limitation": "exclusive host stack samples, not CPU time; skip events have no timestamp"
+}

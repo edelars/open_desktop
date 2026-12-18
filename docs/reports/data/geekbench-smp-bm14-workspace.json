@@ -1,0 +1,273 @@
+{
+  "endpoint": "clang",
+  "runs": [
+    {
+      "id": "111403",
+      "variant": "I4",
+      "release_sha256": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+      "pid": 85690,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "c3cfcd61616b4d9509ca15ded2cf40692746e42240b6b23352ff4c8b35962c2e",
+      "proof_sha256": "2c1a04547d2649327049cd394b5d6d4945b6d0bb1b251c8623f9996ede7578d9",
+      "interval_ns": {
+        "File Compression": 85114515916,
+        "Navigation": 46025435459,
+        "HTML5 Browser": 9323917791,
+        "PDF Renderer": 38999170917,
+        "Photo Library": 96357012250
+      },
+      "total_ns": 275820052333,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "b76848cf983e50d0083eb95e7fa417d9d46ed93d9fea41e62de6533c8fd17af4",
+      "com1_sha256": "9e86d713ee8fb83ffd923ed6c9f17a22dcc4164a0f2e57cacd3c917a67932635"
+    },
+    {
+      "id": "111850",
+      "variant": "BMW",
+      "release_sha256": "eee7203f4ae51adce3179843f16058a2eb7ab2171fb6bb9fd73d52e695ff184b",
+      "pid": 90459,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "4f7084d8bad1e91d369c609d4e008977ea92362f42fb0be7894707fb693a9db0",
+      "proof_sha256": "ed777a55c43fae3427c165a8ad7982befe1c21579d57b584bb7ed643c1ce5389",
+      "interval_ns": {
+        "File Compression": 70152954750,
+        "Navigation": 43286675042,
+        "HTML5 Browser": 9516218375,
+        "PDF Renderer": 38095571625,
+        "Photo Library": 90003388791
+      },
+      "total_ns": 251054808583,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "fcf6f992db0e9941404699422e10dfce2c1417f964dcb8ed8ffcc5c749993945",
+      "com1_sha256": "487a08c9dd632bf32bdbc9743e3b4d4b90075b14040a42c44858351b34b25725"
+    },
+    {
+      "id": "112312",
+      "variant": "BMW",
+      "release_sha256": "eee7203f4ae51adce3179843f16058a2eb7ab2171fb6bb9fd73d52e695ff184b",
+      "pid": 92522,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "2222d6c975c7ee74ed71ec80b363ab49fe0b400c4117af7aadfc3ce990604e1f",
+      "proof_sha256": "e26819964c714b131721576788091adb83101b84a4cc347a2168ba03bf97bfb1",
+      "interval_ns": {
+        "File Compression": 65252821709,
+        "Navigation": 42050751583,
+        "HTML5 Browser": 9397184333,
+        "PDF Renderer": 38535681625,
+        "Photo Library": 90081574417
+      },
+      "total_ns": 245318013667,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "3e06b68011c60125f5aea7ef82d2c809b6c357a8e69590e2e230fe7bb080c02e",
+      "com1_sha256": "69b986ccb920ab2b915c3a20ab3011a69f47610ad1c75bb7f949da2a4d5a1748"
+    },
+    {
+      "id": "112730",
+      "variant": "I4",
+      "release_sha256": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+      "pid": 95094,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "82c665352ce5bd08f3d70f44cfce191effc4fff462ed730e99c68a2ef48d5b1f",
+      "proof_sha256": "a5aa534ca96b50c6d6dca1a62d1192b4f4dfa4e1843615b4ec147b1c943d5459",
+      "interval_ns": {
+        "File Compression": 88065035416,
+        "Navigation": 47279710834,
+        "HTML5 Browser": 9704432708,
+        "PDF Renderer": 39734601958,
+        "Photo Library": 92833464125
+      },
+      "total_ns": 277617245041,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "a41b81a34df431be8b53aef683e826269977b965cdad4924dd323d9db2e35511",
+      "com1_sha256": "65bfcdf03503411e6153a7ff47043143fad3cc736555d04383b05415c2190541"
+    }
+  ],
+  "release_sha256": {
+    "I4": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+    "BMW": "eee7203f4ae51adce3179843f16058a2eb7ab2171fb6bb9fd73d52e695ff184b"
+  },
+  "wrapper_sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+  "total": {
+    "i4_ns": [
+      275820052333,
+      277617245041
+    ],
+    "bmw_ns": [
+      251054808583,
+      245318013667
+    ],
+    "i4_median_ns": 276718648687.0,
+    "bmw_median_ns": 248186411125.0,
+    "change_percent": -10.310919664208528,
+    "i4_range_ns": [
+      275820052333,
+      277617245041
+    ],
+    "bmw_range_ns": [
+      245318013667,
+      251054808583
+    ],
+    "nonoverlap": true,
+    "difference_exceeds_each_span": true,
+    "direct_pairs_improve": true,
+    "pass": true
+  },
+  "sections": {
+    "File Compression": {
+      "i4_ns": [
+        85114515916,
+        88065035416
+      ],
+      "bmw_ns": [
+        70152954750,
+        65252821709
+      ],
+      "i4_median_ns": 86589775666.0,
+      "bmw_median_ns": 67702888229.5,
+      "change_percent": -21.81191404092764,
+      "i4_range_ns": [
+        85114515916,
+        88065035416
+      ],
+      "bmw_range_ns": [
+        65252821709,
+        70152954750
+      ],
+      "nonoverlap": true,
+      "difference_exceeds_each_span": true
+    },
+    "Navigation": {
+      "i4_ns": [
+        46025435459,
+        47279710834
+      ],
+      "bmw_ns": [
+        43286675042,
+        42050751583
+      ],
+      "i4_median_ns": 46652573146.5,
+      "bmw_median_ns": 42668713312.5,
+      "change_percent": -8.539421440891903,
+      "i4_range_ns": [
+        46025435459,
+        47279710834
+      ],
+      "bmw_range_ns": [
+        42050751583,
+        43286675042
+      ],
+      "nonoverlap": true,
+      "difference_exceeds_each_span": true
+    },
+    "HTML5 Browser": {
+      "i4_ns": [
+        9323917791,
+        9704432708
+      ],
+      "bmw_ns": [
+        9516218375,
+        9397184333
+      ],
+      "i4_median_ns": 9514175249.5,
+      "bmw_median_ns": 9456701354.0,
+      "change_percent": -0.604086996432196,
+      "i4_range_ns": [
+        9323917791,
+        9704432708
+      ],
+      "bmw_range_ns": [
+        9397184333,
+        9516218375
+      ],
+      "nonoverlap": false,
+      "difference_exceeds_each_span": false
+    },
+    "PDF Renderer": {
+      "i4_ns": [
+        38999170917,
+        39734601958
+      ],
+      "bmw_ns": [
+        38095571625,
+        38535681625
+      ],
+      "i4_median_ns": 39366886437.5,
+      "bmw_median_ns": 38315626625.0,
+      "change_percent": -2.670416453099511,
+      "i4_range_ns": [
+        38999170917,
+        39734601958
+      ],
+      "bmw_range_ns": [
+        38095571625,
+        38535681625
+      ],
+      "nonoverlap": true,
+      "difference_exceeds_each_span": true
+    },
+    "Photo Library": {
+      "i4_ns": [
+        96357012250,
+        92833464125
+      ],
+      "bmw_ns": [
+        90003388791,
+        90081574417
+      ],
+      "i4_median_ns": 94595238187.5,
+      "bmw_median_ns": 90042481604.0,
+      "change_percent": -4.8128813571734375,
+      "i4_range_ns": [
+        92833464125,
+        96357012250
+      ],
+      "bmw_range_ns": [
+        90003388791,
+        90081574417
+      ],
+      "nonoverlap": true,
+      "difference_exceeds_each_span": true
+    }
+  },
+  "pass": true
+}

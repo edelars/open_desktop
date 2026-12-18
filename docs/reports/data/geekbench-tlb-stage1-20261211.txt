@@ -1,0 +1,19 @@
+File Compression -> Navigation, seconds; maxrss bytes; all runner nice=-5
+candidate 64.202818542 4708909056
+baseline 90.146312750 4709384192
+candidate 66.221473125 4708630528
+baseline 88.466791875 4708007936
+candidate 65.526227500 4707893248
+baseline 90.046407750 4708089856
+turbo: TurboStats { runs: 4258185, retired: 149997856755, compiled_blocks: 409132, compiled_instructions: 2215064, slow_exits: 2162495, lookups: 3090313, tlb_fills: 548494591, tlb_fallbacks: 74073, flushes: 1346, code_invalidations: 904, general_steps: 2163569, compatibility32_retired: 0, compatibility32_native_retired: 0, code_writes: 83115, leaf_drops: 36813, slot_switches: 487008, slot_misses: 2817, singles: 660038, rep_calls: 5358942, rep_pages: 3879502, rdtsc_calls: 1245889, fast_transitions: 0, helper_reads: 227641118, helper_writes: 315343051, mmio_accesses: 83621, mmio_quiet_accesses: 1893, sti_inline: 1136161, cross_page_accesses: 3273608, sse_cross_page_accesses: 1599845, rom_reads: 0, cmps_calls: 767, scas_calls: 0, cpl3_runs: 1824566, cpl3_retired: 143949041776, irq_observation_unknown_budget_one: 11987, irq_observation_unknown_budget_one_if_clear: 5613, single_budget_reuses: 0, wtlb_flushes_tables: 65531, wtlb_flushes_code: 8237, flushes_upper: 1346, flushes_overflow: 0, code_drops: 2, code_drops_nospace: 2, block_reinstalls: 2649309 }
+turbo: TurboStats { runs: 4258185, retired: 149997856755, compiled_blocks: 409132, compiled_instructions: 2215064, slow_exits: 2162495, lookups: 3090313, tlb_fills: 220471783, tlb_fallbacks: 74073, flushes: 1346, code_invalidations: 904, general_steps: 2163569, compatibility32_retired: 0, compatibility32_native_retired: 0, code_writes: 83115, leaf_drops: 36813, slot_switches: 487008, slot_misses: 2817, singles: 660038, rep_calls: 5358942, rep_pages: 3879502, rdtsc_calls: 1245889, fast_transitions: 0, helper_reads: 74844473, helper_writes: 140122618, mmio_accesses: 83621, mmio_quiet_accesses: 1893, sti_inline: 1136161, cross_page_accesses: 3273608, sse_cross_page_accesses: 1599845, rom_reads: 0, cmps_calls: 767, scas_calls: 0, cpl3_runs: 1824566, cpl3_retired: 143949041776, irq_observation_unknown_budget_one: 11987, irq_observation_unknown_budget_one_if_clear: 5613, single_budget_reuses: 0, wtlb_flushes_tables: 65531, wtlb_flushes_code: 8237, flushes_upper: 1346, flushes_overflow: 0, code_drops: 2, code_drops_nospace: 2, block_reinstalls: 2649309 }
+flush microbenchmark, nice=-5: sample index, 1024 entries ns, 4096 entries ns
+0 833.5 3146.4
+1 503.3 2069.4
+2 672.1 1826.6
+3 552.3 1976.0
+4 642.7 1980.9
+5 553.8 2234.2
+6 672.5 2103.9
+7 524.0 2230.9
+8 618.5 2060.8

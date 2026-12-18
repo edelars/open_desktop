@@ -1,0 +1,21 @@
+runner=/private/tmp/od_runner_background_pc_wall450 sha256_before=9974fe71528e5b86e9fe6dc4c63bbae7eee5c958db7a3ecce062b5858bb29dcf pid=97468 uid=501 nice=-5 launch=0.053845583
+object_start=897.636571333
+background_start=1137.117332666
+background_sample_1250_start_mono_ns=2387167893208
+Sampling process 97468 for 4 seconds with 1 millisecond of run time between samples
+Sampling completed, processing symbols...
+Sample analysis of process 97468 written to file /Users/senya/projects/open_desktop/work/debian-bench/runs/20261212-174700-firmware-geekbench-1vcpu/horizon-phase-background-1250s.txt
+background_sample_1650_start_mono_ns=2787127496125
+Sampling process 97468 for 4 seconds with 1 millisecond of run time between samples
+Sampling completed, processing symbols...
+Sample analysis of process 97468 written to file /Users/senya/projects/open_desktop/work/debian-bench/runs/20261212-174700-firmware-geekbench-1vcpu/horizon-phase-background-1650s.txt
+horizon_start=3570.8937435
+horizon_sample_1_start_mono_ns=3571958592750
+Sampling process 97468 for 4 seconds with 1 millisecond of run time between samples
+Sampling completed, processing symbols...
+Sample analysis of process 97468 written to file /Users/senya/projects/open_desktop/work/debian-bench/runs/20261212-174700-firmware-geekbench-1vcpu/horizon-phase-horizon-1s.txt
+horizon_sample_60_start_mono_ns=3630910990916
+Sampling process 97468 for 4 seconds with 1 millisecond of run time between samples
+Sampling completed, processing symbols...
+Sample analysis of process 97468 written to file /Users/senya/projects/open_desktop/work/debian-bench/runs/20261212-174700-firmware-geekbench-1vcpu/horizon-phase-horizon-60s.txt
+stop_reason=horizon_cap runner_exit=-15 sha256_after=9974fe71528e5b86e9fe6dc4c63bbae7eee5c958db7a3ecce062b5858bb29dcf

@@ -380,6 +380,219 @@ mod turbo_litmus {
     }
 
     #[test]
+    fn tso_movups_zero_then_pointer_handoff_is_visible_before_reuse() {
+        use od_isa::execute::GuestFpState;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Instant;
+        const OBJECT: u64 = 0x40_000;
+        const POINTER: u64 = 0x48_000;
+        const ACK: u64 = POINTER + 16;
+        const ROUNDS: usize = 64;
+        let mut memory = memory();
+        memory.set_execution_mode(ExecutionMode::Parallel);
+        // Producer: zero, publish, wait for guest ACK, then write DONE before reuse.
+        store_program(
+            &memory,
+            CODE_BASE,
+            &[
+                0x0f, 0x57, 0xc0, 0x0f, 0x11, 0x47, 0x38, 0x48, 0x89, 0x3e, 0x83, 0x3a, 0x01, 0x75,
+                0xfb, 0xc7, 0x42, 0x04, 1, 0, 0, 0, 0xeb, 0xfe,
+            ],
+        );
+        // Consumer: acquire pointer, retry if zero, load dependent qword, acknowledge, loop.
+        store_program(
+            &memory,
+            CODE_BASE + 0x1000,
+            &[
+                0x48, 0x8b, 0x06, 0x48, 0x85, 0xc0, 0x74, 0xf8, 0x48, 0x8b, 0x58, 0x40, 0xc7, 0x02,
+                1, 0, 0, 0, 0xeb, 0xfe,
+            ],
+        );
+        let arenas = crate::turbo::test_arena_parts(2).expect("AArch64 test arenas");
+        let start = Barrier::new(3);
+        let finished = Barrier::new(3);
+        let observed = AtomicU64::new(u64::MAX);
+        let observed_pointer = AtomicU64::new(u64::MAX);
+        let failed = AtomicU64::new(0);
+        let stats: [[AtomicU64; 4]; 2] =
+            std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)));
+        let warm_stats: [[AtomicU64; 4]; 2] =
+            std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)));
+        std::thread::scope(|scope| {
+            for (cpu, arena) in arenas.into_iter().enumerate() {
+                let (
+                    start,
+                    finished,
+                    observed,
+                    observed_pointer,
+                    failed,
+                    stats,
+                    warm_stats,
+                    memory,
+                ) = (
+                    &start,
+                    &finished,
+                    &observed,
+                    &observed_pointer,
+                    &failed,
+                    &stats,
+                    &warm_stats,
+                    &memory,
+                );
+                scope.spawn(move || {
+                    let mut engine =
+                        TurboEngine::new_for_vcpu_order(cpu, MemoryOrder::Tso, arena).unwrap();
+                    engine.reset(memory);
+                    let mut state = long_state(CODE_BASE + cpu as u64 * 0x1000);
+                    state.cr4 = Some(CR4 | (1 << 9));
+                    state.gpr[Register::Rdi as usize] = OBJECT;
+                    state.gpr[Register::Rsi as usize] = POINTER;
+                    state.gpr[Register::Rdx as usize] = ACK;
+                    let mut fp = GuestFpState::initial();
+                    let paging = Long64ProbeConfig::new(CR0, PML4, CR4 | (1 << 9), EFER).unwrap();
+                    let context = AccessContext {
+                        mode: InstructionMode::Long64,
+                        privilege: PrivilegeLevel::Ring0,
+                        origin: AccessOrigin::Explicit,
+                    };
+                    let mut defined = ARITHMETIC_FLAGS;
+                    let mut quantum_base = 0;
+                    let mut instruction_budget = 64;
+                    for round in 0..ROUNDS {
+                        start.wait();
+                        if failed.load(Ordering::SeqCst) != 0 {
+                            finished.wait();
+                            continue;
+                        }
+                        state.rip = CODE_BASE + cpu as u64 * 0x1000;
+                        state.gpr[Register::Rax as usize] = 0;
+                        state.gpr[Register::Rbx as usize] = u64::MAX;
+                        let mut env = RunEnv {
+                            ram: memory,
+                            paging,
+                            context,
+                            engine: std::ptr::null_mut(),
+                            rdtsc: None,
+                            parallel_rdtsc: None,
+                            fast: None,
+                            irq: None,
+                            executed_at_start: 0,
+                            quantum_base: &mut quantum_base,
+                            instruction_budget: &mut instruction_budget,
+                            cpl: 0,
+                            mode: CodeMode::Supervisor,
+                            tick: None,
+                            tsc_next: None,
+                            fp: Some(&mut fp),
+                            fp_sse_declared: true,
+                            mmio: None,
+                            port: None,
+                            cr8: None,
+                            native_stop: None,
+                            kick_peer: None,
+                            privileged: None,
+                        };
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let completion = if cpu == 0 { ACK + 4 } else { ACK };
+                        while memory.load_u32(address(completion)).unwrap() == 0 {
+                            let out = engine.run(&mut env, &mut state, &mut defined, 64, false);
+                            if out.retired == 0 || Instant::now() >= deadline {
+                                failed.fetch_or(1 << cpu, Ordering::SeqCst);
+                                break;
+                            }
+                        }
+                        if cpu == 1 {
+                            observed.store(state.gpr[Register::Rbx as usize], Ordering::SeqCst);
+                            observed_pointer
+                                .store(state.gpr[Register::Rax as usize], Ordering::SeqCst);
+                        }
+                        if round == 0 {
+                            for (i, value) in [
+                                engine.stats.retired,
+                                engine.stats.helper_reads,
+                                engine.stats.helper_writes,
+                                engine.stats.slow_exits,
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                warm_stats[cpu][i].store(value, Ordering::SeqCst);
+                            }
+                        }
+                        finished.wait();
+                    }
+                    for (i, value) in [
+                        engine.stats.retired,
+                        engine.stats.helper_reads,
+                        engine.stats.helper_writes,
+                        engine.stats.slow_exits,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        stats[cpu][i].store(value, Ordering::SeqCst);
+                    }
+                });
+            }
+            for round in 0..ROUNDS {
+                memory
+                    .store_bytes(address(OBJECT + 0x38), &[0xa5; 16], |_| {})
+                    .unwrap();
+                memory.store_u64(address(POINTER), 0, |_| {}).unwrap();
+                memory.store_u32(address(ACK), 0, |_| {}).unwrap();
+                memory.store_u32(address(ACK + 4), 0, |_| {}).unwrap();
+                observed.store(u64::MAX, Ordering::SeqCst);
+                observed_pointer.store(u64::MAX, Ordering::SeqCst);
+                start.wait();
+                finished.wait();
+                let mut bytes = [0; 16];
+                memory
+                    .load_bytes(address(OBJECT + 0x38), &mut bytes)
+                    .unwrap();
+                if memory.load_u32(address(ACK)).unwrap() != 1
+                    || memory.load_u32(address(ACK + 4)).unwrap() != 1
+                    || observed.load(Ordering::SeqCst) != 0
+                    || observed_pointer.load(Ordering::SeqCst) != OBJECT
+                    || memory.load_u64(address(POINTER)).unwrap() != OBJECT
+                    || bytes != [0; 16]
+                {
+                    failed.fetch_or(4, Ordering::SeqCst);
+                    eprintln!("TSO handoff failed at round {round}");
+                }
+            }
+        });
+        let counts: Vec<Vec<u64>> = stats
+            .iter()
+            .map(|row| row.iter().map(|v| v.load(Ordering::SeqCst)).collect())
+            .collect();
+        let warm: Vec<Vec<u64>> = warm_stats
+            .iter()
+            .map(|row| row.iter().map(|v| v.load(Ordering::SeqCst)).collect())
+            .collect();
+        assert_eq!(
+            failed.load(Ordering::SeqCst),
+            0,
+            "handoff failed or timed out"
+        );
+        assert!(counts[0][0] >= 5 * ROUNDS as u64);
+        assert_eq!(
+            (counts[0][3], counts[1][3]),
+            (0, 0),
+            "no instruction may fall back to general execution"
+        );
+        for cpu in 0..2 {
+            assert_eq!(
+                &counts[cpu][1..3],
+                &warm[cpu][1..3],
+                "vCPU {cpu}: later rounds must not use memory helpers"
+            );
+        }
+        eprintln!(
+            "TSO handoff [retired,helper_reads,helper_writes,slow_exits]: total={counts:?}, first_round={warm:?}"
+        );
+    }
+
+    #[test]
     fn exact_boundary_batch_polls_each_single_entry_and_skips_the_final_poll() {
         let mut memory = memory();
         memory.set_execution_mode(ExecutionMode::Parallel);
@@ -1044,6 +1257,7 @@ mod turbo_litmus {
             None,
             None,
             false,
+            None,
             |report, vcpu| quantum_result(report.cpu, cpu, vcpu, report.device_ns),
         )
     }
@@ -3406,6 +3620,80 @@ fn engine(machine: &Machine, index: usize) -> Box<TurboEngine> {
 fn mov_imm64(bytes: &mut Vec<u8>, opcode: u8, value: u64) {
     bytes.extend_from_slice(&[0x48, opcode]);
     bytes.extend_from_slice(&value.to_le_bytes());
+}
+
+#[test]
+fn inactive_pending_peer_is_not_kicked_and_drains_on_next_run() {
+    let mut machine = Machine::new(106);
+    machine.bus.set_execution_mode(ExecutionMode::Parallel);
+    let original = 0x1111_2222_3333_4444u64;
+    let replacement = 0x5555_6666_7777_8888u64;
+    let mut code = vec![0x48, 0xB8];
+    code.extend_from_slice(&original.to_le_bytes());
+    code.push(0xF4);
+    machine.code(CODE, &code);
+    let engine_a = engine(&machine, 0);
+    let mut engine_b = engine(&machine, 1);
+    run_turbo(&mut machine, &mut engine_b, 1);
+    assert_eq!(machine.state.gpr[Register::Rax as usize], original);
+
+    let memory = machine.bus.physical_memory();
+    let sequence = memory.set_code_watch_for(0, at(DATA_PTR), true);
+    assert_eq!(memory.code_watch_revocation_snapshot(1), Some(sequence));
+    memory
+        .store_bytes(at(CODE + 2), &replacement.to_le_bytes(), |_| {})
+        .unwrap();
+    assert!(memory.watch_pending_for(1));
+    let kicks = std::sync::Mutex::new(Vec::new());
+    let kick = |peer| kicks.lock().unwrap().push(peer);
+    engine_a.kick_pending_peers(memory, Some(&kick));
+    assert!(
+        kicks.lock().unwrap().is_empty(),
+        "inactive peers are not kicked"
+    );
+    assert!(
+        memory.watch_pending_for(1),
+        "skipping a kick must not drain"
+    );
+    assert_eq!(memory.code_watch_revocation_snapshot(1), Some(sequence));
+    assert!(memory.code_watch_revocation_satisfied(1, sequence));
+
+    {
+        let _quantum = memory.begin_code_watch_quantum(1);
+        assert!(!memory.code_watch_revocation_satisfied(1, sequence));
+        engine_a.kick_pending_peers(memory, Some(&kick));
+        assert_eq!(
+            *kicks.lock().unwrap(),
+            vec![1],
+            "active pending peer is kicked"
+        );
+        assert!(
+            memory.watch_pending_for(1),
+            "a kick is not an acknowledgement"
+        );
+        assert_eq!(memory.code_watch_revocation_snapshot(1), Some(sequence));
+    }
+    assert!(memory.watch_pending_for(1));
+    let drained = engine_b.stats.revocations_drained;
+    machine.state.rip = CODE;
+    machine.state.gpr[Register::Rax as usize] = 0;
+    machine.state.activity = Some(CpuActivity::Running);
+    run_turbo(&mut machine, &mut engine_b, 1);
+    assert_eq!(
+        machine.state.gpr[Register::Rax as usize],
+        replacement,
+        "the next real run must drain the code journal before execution"
+    );
+    let memory = machine.bus.physical_memory();
+    assert_eq!(memory.code_watch_revocation_snapshot(1), None);
+    assert!(!memory.watch_pending_for(1));
+    assert_eq!(engine_b.stats.revocations_drained, drained + 1);
+    engine_b.drain_code_watch(memory);
+    assert_eq!(
+        engine_b.stats.revocations_drained,
+        drained + 1,
+        "a second drain must not acknowledge the same revocation again"
+    );
 }
 
 #[test]

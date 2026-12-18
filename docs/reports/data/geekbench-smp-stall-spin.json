@@ -1,0 +1,290 @@
+[
+  {
+    "point": "P-0-0-0-r0",
+    "last": 0,
+    "owner": 0,
+    "peer": 0,
+    "pid_uid_nice": [
+      "17751",
+      "501",
+      "-5"
+    ],
+    "first": 1752832,
+    "warm": 138394,
+    "total": 1898965,
+    "cpu": 13.14546,
+    "wall": 5.71673,
+    "exceptions": 32809,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-0-0-1-r1",
+    "last": 1,
+    "owner": 0,
+    "peer": 0,
+    "pid_uid_nice": [
+      "17846",
+      "501",
+      "-5"
+    ],
+    "first": 1857687,
+    "warm": 102755,
+    "total": 1975381,
+    "cpu": 13.24165,
+    "wall": 5.21983,
+    "exceptions": 32809,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-0-0-1-r14",
+    "last": 1,
+    "owner": 0,
+    "peer": 0,
+    "pid_uid_nice": [
+      "17882",
+      "501",
+      "-5"
+    ],
+    "first": 1677894,
+    "warm": 105745,
+    "total": 1798325,
+    "cpu": 12.26507,
+    "wall": 4.87684,
+    "exceptions": 32809,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-0-0-0-r15",
+    "last": 0,
+    "owner": 0,
+    "peer": 0,
+    "pid_uid_nice": [
+      "17921",
+      "501",
+      "-5"
+    ],
+    "first": 1599230,
+    "warm": 105005,
+    "total": 1713575,
+    "cpu": 12.05823,
+    "wall": 4.92735,
+    "exceptions": 32813,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-5-0-0-r2",
+    "last": 0,
+    "owner": 5,
+    "peer": 0,
+    "pid_uid_nice": [
+      "18565",
+      "501",
+      "-5"
+    ],
+    "first": 1534616,
+    "warm": 121271,
+    "total": 1661061,
+    "cpu": 12.34026,
+    "wall": 4.71217,
+    "exceptions": 32808,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-0-5-0-r3",
+    "last": 0,
+    "owner": 0,
+    "peer": 5,
+    "pid_uid_nice": [
+      "18637",
+      "501",
+      "-5"
+    ],
+    "first": 1960170,
+    "warm": 105519,
+    "total": 2078083,
+    "cpu": 14.62749,
+    "wall": 5.15037,
+    "exceptions": 32809,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-5-5-0-r4",
+    "last": 0,
+    "owner": 5,
+    "peer": 5,
+    "pid_uid_nice": [
+      "18731",
+      "501",
+      "-5"
+    ],
+    "first": 2188525,
+    "warm": 112841,
+    "total": 2309047,
+    "cpu": 15.95588,
+    "wall": 5.62266,
+    "exceptions": 32809,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-20-0-0-r5",
+    "last": 0,
+    "owner": 20,
+    "peer": 0,
+    "pid_uid_nice": [
+      "18770",
+      "501",
+      "-5"
+    ],
+    "first": 1677846,
+    "warm": 141075,
+    "total": 1824018,
+    "cpu": 13.26558,
+    "wall": 4.95781,
+    "exceptions": 32809,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-0-20-0-r6",
+    "last": 0,
+    "owner": 0,
+    "peer": 20,
+    "pid_uid_nice": [
+      "18821",
+      "501",
+      "-5"
+    ],
+    "first": 2396480,
+    "warm": 137687,
+    "total": 2539176,
+    "cpu": 18.29772,
+    "wall": 6.17987,
+    "exceptions": 32809,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-20-20-0-r7",
+    "last": 0,
+    "owner": 20,
+    "peer": 20,
+    "pid_uid_nice": [
+      "18889",
+      "501",
+      "-5"
+    ],
+    "first": 1759314,
+    "warm": 107536,
+    "total": 1877034,
+    "cpu": 14.25789,
+    "wall": 4.7578,
+    "exceptions": 32808,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-20-20-0-r8",
+    "last": 0,
+    "owner": 20,
+    "peer": 20,
+    "pid_uid_nice": [
+      "18925",
+      "501",
+      "-5"
+    ],
+    "first": 1839842,
+    "warm": 102883,
+    "total": 1952899,
+    "cpu": 14.23352,
+    "wall": 4.81277,
+    "exceptions": 32808,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-0-20-0-r9",
+    "last": 0,
+    "owner": 0,
+    "peer": 20,
+    "pid_uid_nice": [
+      "18965",
+      "501",
+      "-5"
+    ],
+    "first": 2275810,
+    "warm": 107928,
+    "total": 2391078,
+    "cpu": 17.83624,
+    "wall": 5.98407,
+    "exceptions": 32808,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-20-0-0-r10",
+    "last": 0,
+    "owner": 20,
+    "peer": 0,
+    "pid_uid_nice": [
+      "19001",
+      "501",
+      "-5"
+    ],
+    "first": 1781428,
+    "warm": 118999,
+    "total": 1910617,
+    "cpu": 13.60367,
+    "wall": 5.05634,
+    "exceptions": 32810,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-5-5-0-r11",
+    "last": 0,
+    "owner": 5,
+    "peer": 5,
+    "pid_uid_nice": [
+      "19040",
+      "501",
+      "-5"
+    ],
+    "first": 1888595,
+    "warm": 100039,
+    "total": 2005745,
+    "cpu": 14.40886,
+    "wall": 4.99637,
+    "exceptions": 32808,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-0-5-0-r12",
+    "last": 0,
+    "owner": 0,
+    "peer": 5,
+    "pid_uid_nice": [
+      "19081",
+      "501",
+      "-5"
+    ],
+    "first": 2081226,
+    "warm": 102179,
+    "total": 2196043,
+    "cpu": 16.42957,
+    "wall": 5.75656,
+    "exceptions": 32808,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  },
+  {
+    "point": "P-5-0-0-r13",
+    "last": 0,
+    "owner": 5,
+    "peer": 0,
+    "pid_uid_nice": [
+      "19117",
+      "501",
+      "-5"
+    ],
+    "first": 1605929,
+    "warm": 109775,
+    "total": 1732444,
+    "cpu": 12.64423,
+    "wall": 4.79423,
+    "exceptions": 32809,
+    "sha256": "54eddbb9cafe75c2e46e2da3c44aab572c60b6b4d502a54a879fc8ca00d29a18"
+  }
+]

@@ -4727,6 +4727,8 @@ struct LretqMemory {
     /// S4-39d: the page privilege of every read and of every stored write, in order.
     read_privileges: Vec<PrivilegeLevel>,
     write_privileges: Vec<PrivilegeLevel>,
+    pair_result: Option<(u64, u64)>,
+    pair_calls: Vec<(u64, u64, AccessContext, usize)>,
 }
 
 impl LretqMemory {
@@ -4742,6 +4744,8 @@ impl LretqMemory {
             fail_write_number: None,
             read_privileges: Vec::new(),
             write_privileges: Vec::new(),
+            pair_result: None,
+            pair_calls: Vec::new(),
         }
     }
 
@@ -4767,6 +4771,17 @@ impl LretqMemory {
 }
 
 impl GuestMemory for LretqMemory {
+    fn try_read_accessed_iretq_pair(
+        &mut self,
+        cs_address: u64,
+        ss_address: u64,
+        context: AccessContext,
+    ) -> Option<(u64, u64)> {
+        self.pair_calls
+            .push((cs_address, ss_address, context, self.reads.len()));
+        self.pair_result
+    }
+
     fn fetch(&mut self, address: u64, _: AccessContext) -> Result<u8, MemoryError> {
         self.code
             .get(address.wrapping_sub(RIP) as usize)
@@ -6456,6 +6471,166 @@ fn assert_iretq_refused(
 
 fn unsupported_cf() -> RunExit {
     RunExit::Unsupported { opcode: 0xcf }
+}
+
+fn iret_pair_stack_reads() -> Vec<(u64, usize, AccessOrigin)> {
+    (0..5)
+        .map(|index| (STACK + index * 8, 8, AccessOrigin::Explicit))
+        .collect()
+}
+
+#[test]
+fn iretq_pair_snapshot_follows_five_stack_reads_without_repeating_them() {
+    let (mut state, mut memory) = default_iretq();
+    let (mut reference_state, mut reference_memory) = default_iretq();
+    memory.pair_result = Some((CODE64, DATA_DESCRIPTOR));
+    let expected = run_iretq(&mut reference_state, &mut reference_memory);
+    let result = run_iretq(&mut state, &mut memory);
+    assert_eq!(exit(&result), exit(&expected));
+    assert_eq!(result.instructions_executed, 1);
+    assert_eq!(state, reference_state);
+    assert_eq!(memory.ram, reference_memory.ram);
+    assert_eq!(memory.reads, iret_pair_stack_reads());
+    assert_eq!(memory.writes, 0);
+    assert_eq!(memory.pair_calls.len(), 1);
+    let (cs, ss, context, reads_before) = memory.pair_calls[0];
+    assert_eq!((cs, ss), (IRETQ_CS_SLOT, IRETQ_SS_SLOT));
+    assert_eq!(context.origin, AccessOrigin::DescriptorTable);
+    assert_eq!(context.page_privilege(), PrivilegeLevel::Ring0);
+    assert_eq!(reads_before, 5);
+}
+
+#[test]
+fn iretq_pair_unaccessed_descriptor_falls_back_before_writing_accessed() {
+    for cs_unaccessed in [true, false] {
+        let cs = if cs_unaccessed {
+            CODE64 & !(1u64 << 40)
+        } else {
+            CODE64
+        };
+        let ss = if cs_unaccessed {
+            DATA_DESCRIPTOR
+        } else {
+            DATA_DESCRIPTOR & !(1u64 << 40)
+        };
+        let (mut state, mut memory) = default_iretq();
+        memory.put(IRETQ_CS_SLOT, cs);
+        memory.put(IRETQ_SS_SLOT, ss);
+        // Deliberately violate the optional backend's A=1 promise to test the ISA guard.
+        memory.pair_result = Some((cs, ss));
+        let (mut reference_state, mut reference_memory) = default_iretq();
+        reference_memory.put(IRETQ_CS_SLOT, cs);
+        reference_memory.put(IRETQ_SS_SLOT, ss);
+        let expected = run_iretq(&mut reference_state, &mut reference_memory);
+        let result = run_iretq(&mut state, &mut memory);
+        assert_eq!(exit(&result), exit(&expected));
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(state, reference_state);
+        assert_eq!(memory.ram, reference_memory.ram);
+        assert_eq!(memory.reads, reference_memory.reads);
+        assert_eq!(memory.write_log, reference_memory.write_log);
+        assert_eq!(memory.writes, 1);
+        assert_eq!(memory.pair_calls.len(), 1);
+        assert_eq!(memory.pair_calls[0].3, 5);
+    }
+}
+
+#[test]
+fn iretq_pair_invalid_cs_or_ss_keeps_fault_order_and_no_commit() {
+    for (cs, ss, vector, selector) in [
+        (DATA_DESCRIPTOR, DATA_DESCRIPTOR, 13, 0x10),
+        (DATA_DESCRIPTOR, CODE64, 13, 0x10),
+        (CODE64, CODE64, 13, 0x18),
+    ] {
+        let (mut state, mut memory) = default_iretq();
+        memory.put(IRETQ_CS_SLOT, cs);
+        memory.put(IRETQ_SS_SLOT, ss);
+        memory.pair_result = Some((cs, ss));
+        let before = state.clone();
+        let ram_before = memory.ram.clone();
+        let (mut reference_state, mut reference_memory) = default_iretq();
+        reference_memory.put(IRETQ_CS_SLOT, cs);
+        reference_memory.put(IRETQ_SS_SLOT, ss);
+        let expected = run_iretq(&mut reference_state, &mut reference_memory);
+        let result = run_iretq(&mut state, &mut memory);
+        assert_eq!(exit(&result), &selector_fault_exit(vector, selector));
+        assert_eq!(exit(&result), exit(&expected));
+        assert_eq!(result.instructions_executed, 0);
+        assert_eq!(state, before);
+        assert_eq!(state, reference_state);
+        assert_eq!(memory.ram, ram_before);
+        assert_eq!(memory.writes, 0);
+        assert_eq!(memory.reads, iret_pair_stack_reads());
+        assert_eq!(memory.pair_calls.len(), 1);
+        assert_eq!(memory.pair_calls[0].3, 5);
+    }
+}
+
+#[test]
+fn iretq_pair_invalid_cs_precedes_out_of_limit_ss() {
+    let (mut state, mut memory) = default_iretq();
+    state.gdtr.as_mut().unwrap().limit = 0x17;
+    memory.put(IRETQ_CS_SLOT, DATA_DESCRIPTOR);
+    memory.pair_result = Some((DATA_DESCRIPTOR, CODE64));
+    let before = state.clone();
+    let ram_before = memory.ram.clone();
+    let result = run_iretq(&mut state, &mut memory);
+    assert_eq!(exit(&result), &selector_fault_exit(13, 0x10));
+    assert_eq!(result.instructions_executed, 0);
+    assert_eq!(state, before);
+    assert_eq!(memory.ram, ram_before);
+    assert_eq!(memory.writes, 0);
+    assert!(memory.pair_calls.is_empty());
+    let mut reads = iret_pair_stack_reads();
+    reads.push((IRETQ_CS_SLOT, 8, AccessOrigin::DescriptorTable));
+    assert_eq!(memory.reads, reads);
+}
+
+#[test]
+fn iretq_pair_blocked_nmi_preserves_ordinary_reads() {
+    let (mut state, mut memory) = default_iretq();
+    state.nmi_blocked = true;
+    memory.pair_result = Some((CODE64, DATA_DESCRIPTOR));
+    let result = run_iretq(&mut state, &mut memory);
+    assert_eq!(result.instructions_executed, 1);
+    assert!(!state.nmi_blocked);
+    assert!(memory.pair_calls.is_empty());
+    let mut expected_reads = iret_pair_stack_reads();
+    expected_reads.extend([
+        (IRETQ_CS_SLOT, 8, AccessOrigin::DescriptorTable),
+        (IRETQ_SS_SLOT, 8, AccessOrigin::DescriptorTable),
+    ]);
+    assert_eq!(memory.reads, expected_reads);
+    assert_eq!(memory.writes, 0);
+}
+
+#[test]
+fn iretq_pair_decline_preserves_cs_and_ss_memory_fault_order() {
+    for ss_fault in [false, true] {
+        let (mut state, mut memory) = default_iretq();
+        if ss_fault {
+            memory.put(STACK + 32, 0x1018);
+            state.gdtr.as_mut().unwrap().limit = 0x1fff;
+            memory.fault_pages.push(LRETQ_GDT + 0x1000);
+        } else {
+            memory.fault_pages.push(LRETQ_GDT);
+        }
+        let before = state.clone();
+        let ram_before = memory.ram.clone();
+        let result = run_iretq(&mut state, &mut memory);
+        assert!(matches!(exit(&result), RunExit::Fault(fault) if fault.vector == 14));
+        assert_eq!(state, before);
+        assert_eq!(memory.ram, ram_before);
+        assert_eq!(memory.writes, 0);
+        let mut reads = iret_pair_stack_reads();
+        reads.push((IRETQ_CS_SLOT, 8, AccessOrigin::DescriptorTable));
+        if ss_fault {
+            reads.push((LRETQ_GDT + 0x1018, 8, AccessOrigin::DescriptorTable));
+        }
+        assert_eq!(memory.reads, reads);
+        assert_eq!(memory.pair_calls.len(), 1);
+        assert_eq!(memory.pair_calls[0].3, 5);
+    }
 }
 
 #[test]

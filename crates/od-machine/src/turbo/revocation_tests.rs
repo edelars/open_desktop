@@ -117,6 +117,7 @@ fn new_table_watch_never_caches_its_pre_registration_walk() {
     let fresh_trace = read_trace(&memory, &paging);
     assert!(!engine.fill(&memory, 0x5000, &fresh_trace, true));
     assert_eq!(engine.wtlb[index].tag, 0x5000 >> 12);
+    assert!(engine.wtlb_bitmap.contains(index));
     let host = engine.wtlb[index].addend.wrapping_add(0x5000);
     assert_eq!(
         host,
@@ -124,6 +125,45 @@ fn new_table_watch_never_caches_its_pre_registration_walk() {
             .ram_page_host_ptr(GuestPhysicalAddress::new(0x9000))
             .unwrap() as u64
     );
+}
+
+#[test]
+fn fast_fill_marks_both_bitmaps_and_flushes_the_entries() {
+    let Some(arena) = test_arena() else {
+        return;
+    };
+    let (memory, paging) = mapped_memory();
+    // All accessed/dirty bits are set before watches are installed.
+    for (address, value) in [
+        (0x1000, 0x2067),
+        (0x2000, 0x3067),
+        (0x3000, 0x4067),
+        (0x4028, 0x8067),
+    ] {
+        memory
+            .store_u64(GuestPhysicalAddress::new(address), value, |_| {})
+            .unwrap();
+    }
+    let mut engine = TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).unwrap();
+    let mut env = run_env(&memory, paging);
+    let walk = engine
+        .stabilize_walk(&mut env, 0x5000, WalkKind::Write)
+        .expect("stable write walk");
+    assert!(!walk.needs_ad(true));
+    let index = 5usize & (TLB_SIZE - 1);
+    assert!(!engine.fill_fast(&mut env, 0x5000, &walk, false));
+    assert!(!engine.fill_fast(&mut env, 0x5000, &walk, true));
+    assert_eq!(engine.rtlb[index].tag, 5);
+    assert_eq!(engine.wtlb[index].tag, 5);
+    assert!(engine.rtlb_bitmap.contains(index));
+    assert!(engine.wtlb_bitmap.contains(index));
+    engine.flush_write_tlb(WtlbFlush::Code);
+    assert_eq!(engine.wtlb[index].tag, u64::MAX);
+    assert_eq!(engine.rtlb[index].tag, 5);
+    engine.flush_translations(&memory);
+    assert_eq!(engine.rtlb[index].tag, u64::MAX);
+    assert_eq!(engine.rtlb_bitmap, TlbBitmap::EMPTY);
+    assert_eq!(engine.wtlb_bitmap, TlbBitmap::EMPTY);
 }
 
 #[test]

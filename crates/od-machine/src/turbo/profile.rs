@@ -130,6 +130,8 @@ struct Site {
     instruction: Option<Instruction>,
     count: u64,
     nanos: u64,
+    // HDR-only counts of guest MXCSR control state (sticky bits 0..5 removed).
+    mxcsr_controls: Option<HashMap<Option<u32>, u64>>,
 }
 
 /// The counters of the profile.
@@ -173,6 +175,7 @@ pub(crate) struct SlowProfile {
     interleaved: bool,
     /// Whether another vCPU can run between this engine's interleaved quanta.
     has_peer_vcpus: bool,
+    hdr_mxcsr: bool,
 }
 
 fn nanos(from: Instant, to: Instant) -> u64 {
@@ -183,6 +186,7 @@ impl SlowProfile {
     pub(crate) fn new(has_peer_vcpus: bool) -> Self {
         Self {
             sites: HashMap::default(),
+            hdr_mxcsr: false,
             pending: None,
             armed: false,
             entered: None,
@@ -236,6 +240,16 @@ impl SlowProfile {
     pub(crate) fn enter(&mut self) {
         self.armed = false;
         let now = Instant::now();
+        self.settle_at(now);
+        self.entered = Some(now);
+    }
+
+    /// Charge the tail through the actual boundary without inventing another run.
+    pub(crate) fn finish_at_boundary(&mut self, now: Instant) {
+        self.settle_at(now);
+    }
+
+    fn settle_at(&mut self, now: Instant) {
         if let Some((key, index, left)) = self.pending.take() {
             let spent = nanos(left, now);
             self.after_slow += spent;
@@ -249,7 +263,6 @@ impl SlowProfile {
         } else if let Some(left) = self.left_other.take() {
             self.after_other += nanos(left, now);
         }
-        self.entered = Some(now);
     }
 
     /// A run ended with `exit`; a slow exit at `rip` (CPL `cpl`) for `reason`, with the decode of
@@ -283,6 +296,42 @@ impl SlowProfile {
                 self.armed = true;
             }
             None => self.left_other = Some(now),
+        }
+    }
+
+    pub(crate) fn enable_hdr_mxcsr(&mut self) {
+        self.hdr_mxcsr = true;
+    }
+
+    /// Only the HDR diagnostic observes this accompanying state; it is not an exit cause.
+    pub(crate) fn wants_hdr_mxcsr(
+        &self,
+        slow: Option<(u64, u8, SlowReason, Option<Instruction>)>,
+    ) -> bool {
+        self.hdr_mxcsr
+            && matches!(slow, Some((_, _, SlowReason::Refused(Refusal::Check), Some(insn))) if is_sse_fp_arithmetic(&insn))
+    }
+
+    pub(crate) fn record_hdr_mxcsr(
+        &mut self,
+        rip: u64,
+        cpl: u8,
+        instruction: Instruction,
+        mxcsr: Option<u32>,
+    ) {
+        let key = (
+            rip,
+            u16::from(SlowReason::Refused(Refusal::Check).code()) | u16::from(cpl & 3) << 8,
+        );
+        if let Some(site) = self.sites.get_mut(&key).and_then(|sites| {
+            sites
+                .iter_mut()
+                .find(|site| site.instruction == Some(instruction))
+        }) {
+            let controls = site.mxcsr_controls.get_or_insert_with(HashMap::default);
+            *controls
+                .entry(mxcsr.map(|value| value & !0x3f))
+                .or_default() += 1;
         }
     }
 
@@ -324,6 +373,7 @@ impl SlowProfile {
                     instruction,
                     count: 0,
                     nanos: 0,
+                    mxcsr_controls: None,
                 });
                 sites.len() - 1
             }
@@ -334,13 +384,21 @@ impl SlowProfile {
 
     /// The profile as text: the totals, the forms by host time, the RIPs by host time.
     pub(crate) fn report(&self, top: usize) -> String {
+        self.report_impl(top, false)
+    }
+
+    pub(crate) fn report_decoded(&self, top: usize) -> String {
+        self.report_impl(top, true)
+    }
+
+    fn report_impl(&self, top: usize, decoded: bool) -> String {
         use std::fmt::Write;
         struct Row {
             count: u64,
             nanos: u64,
         }
         let mut forms: HashMap<String, Row> = HashMap::default();
-        let mut rips: Vec<(u64, String, u64, u64)> = Vec::new();
+        let mut rips: Vec<(u64, String, u64, u64, Option<Instruction>)> = Vec::new();
         let mut total = 0u64;
         for (&(rip, code), sites) in &self.sites {
             for site in sites {
@@ -356,7 +414,7 @@ impl SlowProfile {
                     .or_insert(Row { count: 0, nanos: 0 });
                 row.count += site.count;
                 row.nanos += site.nanos;
-                rips.push((rip, form, site.count, site.nanos));
+                rips.push((rip, form, site.count, site.nanos, site.instruction));
             }
         }
         let mut forms: Vec<(String, Row)> = forms.into_iter().collect();
@@ -467,7 +525,7 @@ impl SlowProfile {
             out,
             "turbo profile: RIPs {order} (top {top}): time% count rip form"
         );
-        for (rip, form, count, nanos) in rips.iter().take(top) {
+        for (rip, form, count, nanos, instruction) in rips.iter().take(top) {
             let _ = writeln!(
                 out,
                 "  {:5.1} {:>11} {:#018x} {}",
@@ -476,9 +534,79 @@ impl SlowProfile {
                 rip,
                 form
             );
+            if decoded {
+                let _ = writeln!(out, "    decoded: {instruction:?}");
+            }
+        }
+        if self.hdr_mxcsr {
+            let _ = writeln!(
+                out,
+                "hdr mxcsr controls (sticky bits excluded; accompanying state, not cause): rip cpl control count"
+            );
+            let mut rows = Vec::new();
+            for (&(rip, code), sites) in &self.sites {
+                for site in sites {
+                    if let Some(controls) = &site.mxcsr_controls {
+                        for (&control, &count) in controls {
+                            rows.push((rip, code >> 8, control, count, site.instruction));
+                        }
+                    }
+                }
+            }
+            rows.sort_by_key(|row| (row.0, row.1, row.2));
+            for (rip, cpl, control, count, instruction) in rows {
+                let value = control.map_or_else(|| "missing".to_owned(), |v| format!("{v:#010x}"));
+                let _ = writeln!(
+                    out,
+                    "  {rip:#018x} cpl{cpl} {value} {count} {} decoded={instruction:?}",
+                    form_of(instruction.as_ref())
+                );
+            }
         }
         out
     }
+}
+
+fn is_sse_fp_arithmetic(insn: &Instruction) -> bool {
+    use od_isa::long_decode::Operation::*;
+    matches!(
+        insn.operation,
+        SseFpArith { .. }
+            | VexFpArith { .. }
+            | AddpsRegister { .. }
+            | AddpsMemoryRax
+            | AddpdRegister { .. }
+            | AddpdMemoryRax
+            | AddssRegister { .. }
+            | AddssMemoryRax
+            | AddsdRegister { .. }
+            | AddsdMemoryRax
+            | MulpsRegister { .. }
+            | MulpsMemoryRax
+            | MulpdRegister { .. }
+            | MulpdMemoryRax
+            | MulssRegister { .. }
+            | MulssMemoryRax
+            | MulsdRegister { .. }
+            | MulsdMemoryRax
+            | MulsdMemory { .. }
+            | SubpsRegister { .. }
+            | SubpsMemoryRax
+            | SubpdRegister { .. }
+            | SubpdMemoryRax
+            | SubssRegister { .. }
+            | SubssMemoryRax
+            | SubsdRegister { .. }
+            | SubsdMemoryRax
+            | DivpsRegister { .. }
+            | DivpsMemoryRax
+            | DivpdRegister { .. }
+            | DivpdMemoryRax
+            | DivssRegister { .. }
+            | DivssMemoryRax
+            | DivsdRegister { .. }
+            | DivsdMemoryRax
+    )
 }
 
 /// The form of a decoded instruction: the PERF-20 classification and its FS/GS, LOCK, REP and
@@ -520,6 +648,26 @@ fn form_of(instruction: Option<&Instruction>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boundary_finish_settles_tail_once_without_starting_a_run() {
+        let mut profile = SlowProfile::new(false);
+        let key = (0x1234, 0);
+        let index = profile.count(key, None);
+        profile.pending = Some((
+            key,
+            index,
+            Instant::now() - std::time::Duration::from_millis(2),
+        ));
+        profile.finish_at_boundary(Instant::now());
+        let charged = profile.after_slow;
+        assert!(charged >= 1_000_000);
+        assert_eq!(profile.sites[&key][index].nanos, charged);
+        assert!(profile.pending.is_none());
+        assert!(profile.entered.is_none());
+        profile.finish_at_boundary(Instant::now());
+        assert_eq!(profile.after_slow, charged);
+    }
 
     #[test]
     fn diagnostics_split_reinstall_causes_and_warn_only_when_interleaved_peers_exist() {

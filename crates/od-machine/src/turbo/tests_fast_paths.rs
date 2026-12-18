@@ -573,6 +573,10 @@ fn the_write_page_index_is_rebuilt_from_the_write_tlbs_past_its_limit() {
     engine.wtlb[9] = entry(0x400 + 9, 0x1009);
     engine.slots[0].wtlb[3] = entry(0x800 + 3, 0x1003);
     engine.slots[2].wtlb[5] = entry(5, 0x2005);
+    engine.wtlb_bitmap.include(3);
+    engine.wtlb_bitmap.include(9);
+    engine.slots[0].wtlb_bitmap.include(3);
+    engine.slots[2].wtlb_bitmap.include(5);
     for frame in 0..(1u64 << 16) {
         engine.note_write_page(0x10_0000 + frame, frame);
     }
@@ -1104,6 +1108,28 @@ fn run_runner_loop(
     exact: bool,
     stop_after_mmio: bool,
 ) -> PagedCpl0SetReport {
+    run_runner_loop_with_signature(
+        machine,
+        engine,
+        budget,
+        source,
+        exact,
+        stop_after_mmio,
+        None,
+        0,
+    )
+}
+
+fn run_runner_loop_with_signature(
+    machine: &mut Machine,
+    engine: &mut TurboEngine,
+    budget: u64,
+    source: Option<&mut dyn crate::irq_source::BoardIrqSource>,
+    exact: bool,
+    stop_after_mmio: bool,
+    page_fault_signature: Option<&[u8]>,
+    vcpu: usize,
+) -> PagedCpl0SetReport {
     let mut counters = crate::irq_source::IrqCounters::default();
     let mut tsc = machine.rdtsc;
     let device_accesses = Arc::clone(&machine.device_accesses);
@@ -1126,7 +1152,7 @@ fn run_runner_loop(
             &mut machine.state,
             crate::paged_memory_adapter::LoopBus::Exclusive(&mut machine.bus),
             None,
-            0,
+            vcpu,
             machine.cr3,
             machine.efer,
             context(),
@@ -1153,6 +1179,7 @@ fn run_runner_loop(
             None,
             None,
             None,
+            page_fault_signature,
         )
     });
     machine.rdtsc = tsc;
@@ -1224,6 +1251,76 @@ fn the_exact_polling_delivers_at_a_segment_end_at_cpl3_through_rsp0() {
             iterations * 6 + offset.min(6),
             "{case}"
         );
+    }
+}
+
+/// The optional diagnostic follows a real CPL3 user read fault through the Turbo set loop. It
+/// captures the faulting state before the IDT delivery, while the original CPL0 handler still
+/// runs to HLT. The harness is a single machine rather than an SMP scheduler integration; passing
+/// vCPU 1 verifies the worker index survives the adapter. The same run with no opt-in or a
+/// non-matching byte signature has identical CPU state and RAM, including page-table A/D bits and
+/// the exception frame.
+#[test]
+fn signature_filtered_user_page_fault_is_captured_before_delivery_without_side_effects() {
+    const SIGNATURE: [u8; 5] = [0x41, 0x0f, 0xb6, 0x46, 0x10];
+    const FAULTING_ADDRESS: u64 = 0x1_0000_0000;
+
+    let run = |signature: Option<&[u8]>| {
+        let mut machine = Machine::user(0x861);
+        machine.code(CODE, &SIGNATURE);
+        machine.state.gpr[Register::R14 as usize] = FAULTING_ADDRESS - 0x10;
+        let mut engine = Engine::take_order(&machine, crate::turbo::MemoryOrder::Tso);
+        let report = run_runner_loop_with_signature(
+            &mut machine,
+            engine.get(),
+            64,
+            None,
+            false,
+            false,
+            signature,
+            1,
+        );
+        (machine, report, engine)
+    };
+
+    let (captured_machine, captured, mut captured_engine) = run(Some(&SIGNATURE));
+    let (unobserved_machine, unobserved, _) = run(None);
+    let mismatch = [0x41, 0x0f, 0xb6, 0x46, 0x18];
+    let (mismatch_machine, mismatched, _) = run(Some(&mismatch));
+
+    let snapshot = captured
+        .page_fault_signature_snapshot
+        .as_ref()
+        .unwrap_or_else(|| panic!("expected matching #PF snapshot; report={captured:?}"));
+    assert_eq!(snapshot.vcpu, 1);
+    assert_eq!(snapshot.rip, CODE);
+    assert_eq!(snapshot.cr2, FAULTING_ADDRESS);
+    assert_eq!(snapshot.error_code, 4);
+    assert_eq!(snapshot.cs_selector, Some(0x33));
+    assert_eq!(
+        snapshot.gprs[Register::R14 as usize],
+        FAULTING_ADDRESS - 0x10
+    );
+    assert_eq!(snapshot.instruction_bytes, SIGNATURE);
+    assert!(snapshot.page_walk.is_some());
+    assert_eq!(captured.delivered_page_faults, 1);
+    assert_eq!(format!("{:?}", captured.exit), "Run(Halted)");
+    assert_eq!(captured_machine.state.cs_selector, Some(0x08));
+    assert_eq!(captured_machine.state.activity, Some(CpuActivity::Halted));
+    assert!(captured_engine.get().stats.general_steps > 0);
+
+    assert!(unobserved.page_fault_signature_snapshot.is_none());
+    assert!(mismatched.page_fault_signature_snapshot.is_none());
+    for (other, report) in [
+        (&unobserved_machine, &unobserved),
+        (&mismatch_machine, &mismatched),
+    ] {
+        assert_eq!(report.delivered_page_faults, 1);
+        assert_eq!(format!("{:?}", report.exit), "Run(Halted)");
+        assert_eq!(other.state.cs_selector, Some(0x08));
+        assert_eq!(other.state.activity, Some(CpuActivity::Halted));
+        assert_eq!(other.state, captured_machine.state);
+        assert_eq!(other.ram(), captured_machine.ram());
     }
 }
 

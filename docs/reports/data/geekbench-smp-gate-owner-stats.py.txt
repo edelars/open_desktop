@@ -1,0 +1,60 @@
+"""Read OD-PF-OWNER from the eight validated F traces, preserving per-vCPU raw counts."""
+import ast, hashlib, json, re, statistics
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+rows = json.loads((root/'F-S140-observed.json').read_text())
+assert [r['point'] for r in rows] == 'S140 P140 P141 S141 P142 S142 S143 P143'.split()
+for r in rows:
+    path = root / ('scale-'+r['point']) / 'log'
+    assert hashlib.sha256(path.read_bytes()).hexdigest()==r['log_sha256']
+    lines = path.read_text().splitlines()
+    starts = [s for s in lines if s.startswith('PF_PROBE phase=start')]
+    ends = [s for s in lines if s.startswith('PF_PROBE phase=end')]
+    assert len(starts)==len(ends)==1
+    assert int(ends[0].split('workers=')[1])==r['workers']
+    r['window_ns']=int(ends[0].split('elapsed_ns=')[1].split()[0])
+    cpus = []
+    for line in lines:
+        if not line.startswith('OD-PF-OWNER cpu='):
+            continue
+        cpu = int(line.split()[1][4:])
+        def field(key, following):
+            return ast.literal_eval(line.split(key+'=')[1].split(' '+following+'=')[0])
+        b = field('barrier_count_ns_max','approach_categories')
+        a = field('approach_count_ns_max','kick_same_dispatch_count_ns_max')
+        k = field('kick_same_dispatch_count_ns_max','approach_unknown')
+        u = int(line.split('approach_unknown=')[1])
+        assert len(b)==5 and len(a)==len(k)==3 and all(len(x)==3 for x in a+k)
+        for x in b+sum(a+k,[]):
+            assert len(x)==3 and 0<=x[2]<=x[1] and x[0]>=0
+        assert all(s<=t for x,y in zip(k,a) for p,q in zip(x,y) for s,t in zip(p,q))
+        gate, = [s for s in lines if s.startswith('OD-PF-GATE cpu='+str(cpu)+' ')]
+        total = ast.literal_eval(re.search(r' barrier=(\([^)]*\))',gate)[1])
+        cpus.append(dict(cpu=cpu,barrier=b,approach=a,kick=k,unknown=u,outer_barrier=total))
+    assert sorted(x['cpu'] for x in cpus)==[0,1,2,3]
+    r['owner']=sorted(cpus,key=lambda x:x['cpu'])
+(root/'owners.json').write_text(json.dumps(rows,indent=2)+'\n')
+
+def metrics(row):
+    p=row['owner']
+    m={'unknown':sum(x['unknown'] for x in p), 'outer_ms':sum(x['outer_barrier'][1] for x in p)/1e6}
+    b=sum(t[1] for x in p for t in x['barrier'])
+    for i,key in enumerate(['other','pf','iret','unknown','mixed']):
+        t=sum(x['barrier'][i][1] for x in p)
+        m[key+'_ms']=t/1e6
+        m[key+'_pct']=100*t/b
+    for i,key in enumerate(['other','pf','iret']):
+        for j,stage in enumerate(['poll','dispatch','unseen']):
+            for v in ['approach','kick']:
+                name = key+'_'+stage+'_'+v
+                m[name+'_n']=sum(x[v][i][j][0] for x in p)
+                m[name+'_ms']=sum(x[v][i][j][1] for x in p)/1e6
+    return m
+
+for mode in 'SP':
+    points=[metrics(r) for r in rows if r['point'][0]==mode]
+    for key in points[0]:
+        if key.startswith('other_') and key not in ('other_ms','other_pct'):continue
+        values=[r[key] for r in points]
+        print(mode,key,round(statistics.median(values),3),[round(v,2) for v in values])

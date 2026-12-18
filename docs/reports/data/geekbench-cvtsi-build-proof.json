@@ -1,0 +1,12 @@
+{
+  "A": "0457b20b0bd91a48af5bc6182c44de0f82e4455317e73613b4543024d710ce01",
+  "B": "e5eb0bd39d11819fca6b4b16df6643b2a12b1827e6b331a552a57eb6b8e8a775",
+  "candidate_jit": "ef3ae8de9f3965d4e9a917c95fea94a6692d3aeb9c6e2a4d277336c867406a4d",
+  "baseline_jit": "6e415abf2ae71761513b607b6c66b8e8a2a3af9cd2896f9fc76ff95957129801",
+  "manifest_diff": [
+    [
+      "6e415abf2ae71761513b607b6c66b8e8a2a3af9cd2896f9fc76ff95957129801  crates/od-machine/src/turbo/jit.rs",
+      "ef3ae8de9f3965d4e9a917c95fea94a6692d3aeb9c6e2a4d277336c867406a4d  crates/od-machine/src/turbo/jit.rs"
+    ]
+  ]
+}

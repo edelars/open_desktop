@@ -1,0 +1,24 @@
+--- a/init.c
++++ b/init.c
+@@ -23,8 +23,19 @@
+  while (!__atomic_load_n(&sh->go,__ATOMIC_ACQUIRE)) { if(aborted(sh)) end(1); SC(24,0,0,0,0,0,0); }
+  if(aborted(sh)) end(1);
+  marker(id,'S',0); if(io_error) { abort_all(sh); end(1); }
+- for(u64 i=0;i<PAGES;i++) p[i*512]=i+(u64)id;
+- marker(id,'F',0); if(io_error || aborted(sh)) { abort_all(sh); end(1); }
++ // Four dependent instructions per iteration. The closed-form affine oracle below is
++ // evaluated after all pages; work is not an empty or timing-only loop.
++ const u64 multiplier=6364136223846793005UL, increment=1442695040888963407UL;
++ const u64 oracle[N]={0x1be46c0b3b000001UL,0xa48fb44613e00002UL,0x5265a5ff77c00003UL,0x7d01013766a00004UL};
++ u64 cpu=(u64)id+1;
++ for(u64 i=0;i<PAGES;i++) {
++  p[i*512]=i+(u64)id;
++  u64 iterations=6144UL+(u64)id*768UL;
++  __asm__ volatile("1: imulq %2, %0\n addq %3, %0\n decq %1\n jnz 1b"
++      : "+&r"(cpu), "+&r"(iterations) : "r"(multiplier), "r"(increment) : "cc");
++ }
++ int cpu_bad=(cpu!=oracle[id]);
++ marker(id,'F',cpu_bad); if(cpu_bad || io_error || aborted(sh)) { abort_all(sh); end(1); }
+  if (__atomic_fetch_add(&sh->warm_ready,1,__ATOMIC_ACQ_REL)==N-1) {
+   SAY("OD-SMP warm-start\n");
+   if(io_error) { abort_all(sh); end(1); }

@@ -1,0 +1,109 @@
+3m synthetic screening; one process at a time, OD_FPSR_MICRO_ITERS=3000000, profile/map off.
+Baseline test SHA 1a7f697c31f4a31cd98db66db893ab3b34caa0d1b691aaaa150bc5955b119ac4
+Candidate test SHA 590b674be8afd996d1e32e2a6134b11454f3b2b4eef11b26083ac0ce73635ef9
+
+Launch order, executable binding and command (shell $$ is checked by ps before exec):
+1 baseline /private/tmp/od-fpsr-micro-baseline sha256=1a7f697c31f4a31cd98db66db893ab3b34caa0d1b691aaaa150bc5955b119ac4
+sudo -n nice -n -5 su senya -c 'unset OD_FPSR_MICRO_DIAG OD_TURBO_PC_MAP_OUT OD_TURBO_PC_DETAIL_RIP OD_BACKGROUND_PC_TRIGGER OD_BACKGROUND_PC_DETAIL_TARGET OD_BACKGROUND_PC_SNAPSHOT_OUT; ps -o pid,uid,nice -p $$; OD_FPSR_MICRO_ITERS=3000000 exec /private/tmp/od-fpsr-micro-baseline --exact turbo::tests::vex256_background_26_instruction_microbench --ignored --nocapture'
+2 candidate /private/tmp/od-fpsr-micro-candidate sha256=590b674be8afd996d1e32e2a6134b11454f3b2b4eef11b26083ac0ce73635ef9
+sudo -n nice -n -5 su senya -c 'unset OD_FPSR_MICRO_DIAG OD_TURBO_PC_MAP_OUT OD_TURBO_PC_DETAIL_RIP OD_BACKGROUND_PC_TRIGGER OD_BACKGROUND_PC_DETAIL_TARGET OD_BACKGROUND_PC_SNAPSHOT_OUT; ps -o pid,uid,nice -p $$; OD_FPSR_MICRO_ITERS=3000000 exec /private/tmp/od-fpsr-micro-candidate --exact turbo::tests::vex256_background_26_instruction_microbench --ignored --nocapture'
+3 candidate /private/tmp/od-fpsr-micro-candidate sha256=590b674be8afd996d1e32e2a6134b11454f3b2b4eef11b26083ac0ce73635ef9
+sudo -n nice -n -5 su senya -c 'unset OD_FPSR_MICRO_DIAG OD_TURBO_PC_MAP_OUT OD_TURBO_PC_DETAIL_RIP OD_BACKGROUND_PC_TRIGGER OD_BACKGROUND_PC_DETAIL_TARGET OD_BACKGROUND_PC_SNAPSHOT_OUT; ps -o pid,uid,nice -p $$; OD_FPSR_MICRO_ITERS=3000000 exec /private/tmp/od-fpsr-micro-candidate --exact turbo::tests::vex256_background_26_instruction_microbench --ignored --nocapture'
+4 baseline /private/tmp/od-fpsr-micro-baseline sha256=1a7f697c31f4a31cd98db66db893ab3b34caa0d1b691aaaa150bc5955b119ac4
+sudo -n nice -n -5 su senya -c 'unset OD_FPSR_MICRO_DIAG OD_TURBO_PC_MAP_OUT OD_TURBO_PC_DETAIL_RIP OD_BACKGROUND_PC_TRIGGER OD_BACKGROUND_PC_DETAIL_TARGET OD_BACKGROUND_PC_SNAPSHOT_OUT; ps -o pid,uid,nice -p $$; OD_FPSR_MICRO_ITERS=3000000 exec /private/tmp/od-fpsr-micro-baseline --exact turbo::tests::vex256_background_26_instruction_microbench --ignored --nocapture'
+5 baseline /private/tmp/od-fpsr-micro-baseline sha256=1a7f697c31f4a31cd98db66db893ab3b34caa0d1b691aaaa150bc5955b119ac4
+sudo -n nice -n -5 su senya -c 'unset OD_FPSR_MICRO_DIAG OD_TURBO_PC_MAP_OUT OD_TURBO_PC_DETAIL_RIP OD_BACKGROUND_PC_TRIGGER OD_BACKGROUND_PC_DETAIL_TARGET OD_BACKGROUND_PC_SNAPSHOT_OUT; ps -o pid,uid,nice -p $$; OD_FPSR_MICRO_ITERS=3000000 exec /private/tmp/od-fpsr-micro-baseline --exact turbo::tests::vex256_background_26_instruction_microbench --ignored --nocapture'
+6 candidate /private/tmp/od-fpsr-micro-candidate sha256=590b674be8afd996d1e32e2a6134b11454f3b2b4eef11b26083ac0ce73635ef9
+sudo -n nice -n -5 su senya -c 'unset OD_FPSR_MICRO_DIAG OD_TURBO_PC_MAP_OUT OD_TURBO_PC_DETAIL_RIP OD_BACKGROUND_PC_TRIGGER OD_BACKGROUND_PC_DETAIL_TARGET OD_BACKGROUND_PC_SNAPSHOT_OUT; ps -o pid,uid,nice -p $$; OD_FPSR_MICRO_ITERS=3000000 exec /private/tmp/od-fpsr-micro-candidate --exact turbo::tests::vex256_background_26_instruction_microbench --ignored --nocapture'
+7 candidate /private/tmp/od-fpsr-micro-candidate sha256=590b674be8afd996d1e32e2a6134b11454f3b2b4eef11b26083ac0ce73635ef9
+sudo -n nice -n -5 su senya -c 'unset OD_FPSR_MICRO_DIAG OD_TURBO_PC_MAP_OUT OD_TURBO_PC_DETAIL_RIP OD_BACKGROUND_PC_TRIGGER OD_BACKGROUND_PC_DETAIL_TARGET OD_BACKGROUND_PC_SNAPSHOT_OUT; ps -o pid,uid,nice -p $$; OD_FPSR_MICRO_ITERS=3000000 exec /private/tmp/od-fpsr-micro-candidate --exact turbo::tests::vex256_background_26_instruction_microbench --ignored --nocapture'
+8 baseline /private/tmp/od-fpsr-micro-baseline sha256=1a7f697c31f4a31cd98db66db893ab3b34caa0d1b691aaaa150bc5955b119ac4
+sudo -n nice -n -5 su senya -c 'unset OD_FPSR_MICRO_DIAG OD_TURBO_PC_MAP_OUT OD_TURBO_PC_DETAIL_RIP OD_BACKGROUND_PC_TRIGGER OD_BACKGROUND_PC_DETAIL_TARGET OD_BACKGROUND_PC_SNAPSHOT_OUT; ps -o pid,uid,nice -p $$; OD_FPSR_MICRO_ITERS=3000000 exec /private/tmp/od-fpsr-micro-baseline --exact turbo::tests::vex256_background_26_instruction_microbench --ignored --nocapture'
+
+RUN 1 baseline
+  PID   UID NI
+10636   501 -5
+
+running 1 test
+cold_ns=793193792 warm_ns=767883542 turbo_retired=78000001 instructions_executed=78000002 iterations=3000000 compiled_cold=2 compiled_warm=0 general_cold=1 general_warm=1 mxcsr=0x1f80
+test turbo::tests::vex256_background_26_instruction_microbench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3607 filtered out; finished in 1.56s
+
+
+RUN 2 candidate
+  PID   UID NI
+10740   501 -5
+
+running 1 test
+cold_ns=644141584 warm_ns=622544041 turbo_retired=78000001 instructions_executed=78000002 iterations=3000000 compiled_cold=2 compiled_warm=0 general_cold=1 general_warm=1 mxcsr=0x1f80
+test turbo::tests::vex256_background_26_instruction_microbench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3607 filtered out; finished in 1.27s
+
+
+RUN 3 candidate
+  PID   UID NI
+10816   501 -5
+
+running 1 test
+cold_ns=623836667 warm_ns=623754042 turbo_retired=78000001 instructions_executed=78000002 iterations=3000000 compiled_cold=2 compiled_warm=0 general_cold=1 general_warm=1 mxcsr=0x1f80
+test turbo::tests::vex256_background_26_instruction_microbench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3607 filtered out; finished in 1.25s
+
+
+RUN 4 baseline
+  PID   UID NI
+10912   501 -5
+
+running 1 test
+cold_ns=765321042 warm_ns=763124125 turbo_retired=78000001 instructions_executed=78000002 iterations=3000000 compiled_cold=2 compiled_warm=0 general_cold=1 general_warm=1 mxcsr=0x1f80
+test turbo::tests::vex256_background_26_instruction_microbench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3607 filtered out; finished in 1.53s
+
+
+RUN 5 baseline
+  PID   UID NI
+11011   501 -5
+
+running 1 test
+cold_ns=767188458 warm_ns=761523917 turbo_retired=78000001 instructions_executed=78000002 iterations=3000000 compiled_cold=2 compiled_warm=0 general_cold=1 general_warm=1 mxcsr=0x1f80
+test turbo::tests::vex256_background_26_instruction_microbench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3607 filtered out; finished in 1.53s
+
+
+RUN 6 candidate
+  PID   UID NI
+11120   501 -5
+
+running 1 test
+cold_ns=619199959 warm_ns=617814125 turbo_retired=78000001 instructions_executed=78000002 iterations=3000000 compiled_cold=2 compiled_warm=0 general_cold=1 general_warm=1 mxcsr=0x1f80
+test turbo::tests::vex256_background_26_instruction_microbench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3607 filtered out; finished in 1.24s
+
+
+RUN 7 candidate
+  PID   UID NI
+11605   501 -5
+
+running 1 test
+cold_ns=681611208 warm_ns=682184125 turbo_retired=78000001 instructions_executed=78000002 iterations=3000000 compiled_cold=2 compiled_warm=0 general_cold=1 general_warm=1 mxcsr=0x1f80
+test turbo::tests::vex256_background_26_instruction_microbench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3607 filtered out; finished in 1.36s
+
+
+RUN 8 baseline
+  PID   UID NI
+11830   501 -5
+
+running 1 test
+cold_ns=762805917 warm_ns=761439125 turbo_retired=78000001 instructions_executed=78000002 iterations=3000000 compiled_cold=2 compiled_warm=0 general_cold=1 general_warm=1 mxcsr=0x1f80
+test turbo::tests::vex256_background_26_instruction_microbench ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3607 filtered out; finished in 1.52s
+

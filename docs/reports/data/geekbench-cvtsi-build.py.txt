@@ -1,0 +1,39 @@
+from pathlib import Path
+import hashlib, json, subprocess, shutil, sys
+root=Path('/Users/senya/projects/open_desktop'); jit=root/'crates/od-machine/src/turbo/jit.rs'; baseline=Path('/private/tmp/od-cvtsi2ss-baseline-jit.rs').read_bytes(); candidate=jit.read_bytes()
+sha=lambda b:hashlib.sha256(b).hexdigest()
+assert sha(baseline)=='6e415abf2ae71761513b607b6c66b8e8a2a3af9cd2896f9fc76ff95957129801'
+assert sha(candidate)=='ef3ae8de9f3965d4e9a917c95fea94a6692d3aeb9c6e2a4d277336c867406a4d'
+paths=[line.split('  ',1)[1] for line in (root/'docs/reports/data/geekbench-horizon-phase-runner-sources.sha256').read_text().splitlines()]
+assert len(paths)==942 and len(set(paths))==942
+def manifest():
+ return ''.join(f'{sha((root/p).read_bytes())}  {p}\n' for p in paths)
+def build(label):
+ print('build',label,flush=True)
+ before=manifest();Path(f'/private/tmp/od-cvtsi-{label}-sources.sha256').write_text(before)
+ with open(f'/private/tmp/od-cvtsi-{label}-cargo.jsonl','w') as stdout, open(f'/private/tmp/od-cvtsi-{label}-build.log','w') as stderr:
+  subprocess.run(['cargo','test','-p','od-machine','--lib','--release','--offline','--no-run','--message-format=json'],cwd=root,stdout=stdout,stderr=stderr,check=True)
+ assert manifest()==before, f'{label} source changed during build'
+ msgs=[json.loads(x) for x in Path(f'/private/tmp/od-cvtsi-{label}-cargo.jsonl').read_text().splitlines()]
+ exes=[m['executable'] for m in msgs if m.get('reason')=='compiler-artifact' and m.get('target',{}).get('name')=='od_machine' and m.get('profile',{}).get('test') and m.get('executable')]
+ assert len(exes)==1,exes
+ dest=Path(f'/private/tmp/od_cvtsi_{label}');shutil.copy2(exes[0],dest)
+ print(label,'runner',sha(dest.read_bytes()),'manifest',sha(before.encode()),flush=True)
+ return sha(dest.read_bytes())
+if jit.read_bytes()!=candidate: raise RuntimeError('candidate changed before swap')
+jit.write_bytes(baseline)
+try:
+ a=build('A')
+finally:
+ if jit.read_bytes()!=baseline:
+  print('ERROR: jit changed externally; refusing restore',file=sys.stderr,flush=True)
+  sys.exit(2)
+ jit.write_bytes(candidate)
+assert jit.read_bytes()==candidate
+b=build('B')
+assert jit.read_bytes()==candidate
+ma=Path('/private/tmp/od-cvtsi-A-sources.sha256').read_text().splitlines();mb=Path('/private/tmp/od-cvtsi-B-sources.sha256').read_text().splitlines()
+diffs=[(x,y) for x,y in zip(ma,mb) if x!=y]
+assert len(diffs)==1 and diffs[0][0].endswith('  crates/od-machine/src/turbo/jit.rs') and diffs[0][1].endswith('  crates/od-machine/src/turbo/jit.rs'),diffs
+Path('/private/tmp/od-cvtsi-build-proof.json').write_text(json.dumps({'A':a,'B':b,'candidate_jit':sha(candidate),'baseline_jit':sha(baseline),'manifest_diff':diffs},indent=2)+'\n')
+print('source restore and manifest diff PASS',flush=True)

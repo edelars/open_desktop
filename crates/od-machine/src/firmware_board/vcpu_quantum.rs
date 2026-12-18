@@ -225,6 +225,7 @@ fn quantum_loop(
     cr8: Option<&crate::irq_source::Cr8TprLink<'_>>,
     turbo: &mut Option<crate::turbo::TurboHook<'_>>,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
+    page_fault_signature: Option<&[u8]>,
 ) -> (
     PagedCpl0SetReport,
     u64,
@@ -389,6 +390,7 @@ fn quantum_loop(
             cr0_journal,
             parallel_time
                 .map(|_| &mut parallel_read as &mut dyn FnMut(u64) -> Result<(u64, bool), ()>),
+            page_fault_signature,
         )
     } else {
         run_cpl0_set_loop(
@@ -590,6 +592,7 @@ impl LoadedFirmwareBoard {
             None,
             None,
             &mut turbo,
+            None,
             None,
         );
 
@@ -834,6 +837,7 @@ pub(crate) fn run_vcpu_set_quantum_shared(
         None,
         None,
         false,
+        None,
         |report, vcpu| quantum_result(report.cpu, cpu, vcpu, report.device_ns),
     )
 }
@@ -865,6 +869,7 @@ pub(crate) fn run_shared_set_quantum(
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
     irq_epoch: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
     windows_interleaved: bool,
+    page_fault_signature: Option<&[u8]>,
     report_result: impl FnOnce(
         SetQuantumReport,
         &Vcpu,
@@ -933,6 +938,7 @@ pub(crate) fn run_shared_set_quantum(
         cr8,
         &mut turbo,
         cr0_journal,
+        page_fault_signature,
     );
 
     env.pump_uart_transmit();

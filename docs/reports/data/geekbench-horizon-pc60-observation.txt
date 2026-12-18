@@ -1,0 +1,14 @@
+runner=/private/tmp/od_runner_horizon_pc60 pid=54085 uid=501 nice=-5 runner_sha256=ec8b5eabe8027246fbb68d027cb68d8257066e6ffdbed4940d099a61f0e30f57 source_sha256=d419078920abd5890e2c3f8b957f737e8fcac17bc68a07adc81780cc8c94d171 launch=0.0571365
+object_start=915.976770625
+background_start=1167.621624291
+horizon_start=3655.289966375
+pre_seen=3710.264564708 pre_sha256=3e0c95baececa945a5a2cc4e0f6daeb5a2f6936b148d4dfbf3b3e8e7cb5fd84c
+sample_start=3715.336296541
+Sampling process 54085 for 4 seconds with 1 millisecond of run time between samples
+Sampling completed, processing symbols...
+Sample analysis of process 54085 written to file /Users/senya/projects/open_desktop/work/debian-bench/runs/20261212-191310-firmware-geekbench-1vcpu/background-pc-sample.txt
+sample_done=3719.63780225 main_total=3054 anonymous_pcs=377
+request_sent_mono_ns=3719748383083
+stop_reason=snapshot_pending_seal stop_time=3720.452714916
+runner_exit=-15 runner_sha256_after=ec8b5eabe8027246fbb68d027cb68d8257066e6ffdbed4940d099a61f0e30f57 source_sha256_after=d419078920abd5890e2c3f8b957f737e8fcac17bc68a07adc81780cc8c94d171
+stop_reason=snapshot_ready

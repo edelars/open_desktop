@@ -1,0 +1,903 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -10682,15 +10682,24 @@
+     /// unmasked exception, FTZ and DAZ have x86 responses the host FP unit does not reproduce, so
+     /// the general step runs the instruction.
+     fn fp_mxcsr_gate(&mut self, exit: Label) {
++        self.fp_mxcsr_gate_impl(exit, false);
++    }
++
++    fn fp_mxcsr_gate_impl(&mut self, exit: Label, allow_both: bool) {
+         let asm = &mut self.asm;
+         asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+         asm.emit(a64::ldr_imm(4, 14, 14, 0));
+         // Bits 31:16 are reserved (an architectural MXCSR has them clear).
+         asm.emit(a64::lsr_imm(false, 15, 14, 16));
+         asm.cbnz_to(false, 15, exit);
+-        // FTZ (15) and DAZ (6).
+-        asm.tbnz_to(14, 15, exit);
+-        asm.tbnz_to(14, 6, exit);
++        // The scalar Add/Mul/Sub prototype admits equal DAZ and FTZ bits only.
++        if allow_both {
++            asm.emit(a64::eor_reg_shift(false, 15, 14, 14, a64::LSR, 9));
++            asm.tbnz_to(15, 6, exit);
++        } else {
++            asm.tbnz_to(14, 15, exit);
++            asm.tbnz_to(14, 6, exit);
++        }
+         // The six exception masks all set.
+         asm.emit(a64::and_imm(false, 15, 14, 0x1f80).unwrap());
+         asm.emit(a64::eor_imm(false, 15, 15, 0x1f80).unwrap());
+@@ -10999,6 +11008,17 @@
+     /// the low quadword of v0 into the home and zeroes its high quadword (CVTPD2PS).
+     /// The exit label is the current epoch's (see `xmm_flush_invalidate`).
+     fn fp_finish(&mut self, dst: u8, nan_bail: bool, zero_high: bool, in_place: bool) {
++        self.fp_finish_impl(dst, nan_bail, zero_high, in_place, None);
++    }
++
++    fn fp_finish_impl(
++        &mut self,
++        dst: u8,
++        nan_bail: bool,
++        zero_high: bool,
++        in_place: bool,
++        scalar_ftz: Option<SseFpShape>,
++    ) {
+         let exit = self.exit_before();
+         let home = Self::xmm_home(dst);
+         let asm = &mut self.asm;
+@@ -11016,8 +11036,35 @@
+         asm.emit(a64::msr_fpsr(15));
+         // The exceptions the host detected: only inexact is committed (as MXCSR.PE). Any other
+         // one has an x86 response the host does not reproduce (unmasked delivery, underflow
+-        // tininess, invalid): the general step decides it. IDC here is the host's signaling-NaN
+-        // (or invalid conversion) signal.
++        // tininess, invalid): the general step decides it. IOC covers signaling NaNs; IDC
++        // indicates an input denormal. Both are checked below.
++        if let Some(shape) = scalar_ftz {
++            let safe = asm.label();
++            let bad = asm.label();
++            asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
++            asm.emit(a64::ldr_imm(4, 14, 14, 0));
++            asm.tbz_to(14, 15, safe);
++            // x17 excludes denormals suppressed by a NaN; x10 therefore also checks
++            // NaN operands so either source cannot escape the conservative replay.
++            asm.cbnz_to(false, 17, bad);
++            asm.cbnz_to(true, 10, bad);
++            // Reject exponent 0 and 1: FTZ can change zeros, subnormals and results
++            // at the minimum-normal boundary under x86 tininess semantics.
++            if shape.is_double() {
++                asm.emit(a64::fmov_x_d(12, home));
++                asm.emit(a64::ubfx(true, 12, 12, 53, 10));
++                asm.cbz_to(true, 12, bad);
++            } else {
++                asm.emit(a64::fmov_w_s(12, home));
++                asm.emit(a64::ubfx(false, 12, 12, 24, 7));
++                asm.cbz_to(false, 12, bad);
++            }
++            asm.b_to(safe);
++            asm.bind(bad);
++            bail_restore!();
++            asm.b_to(exit);
++            asm.bind(safe);
++        }
+         asm.emit(a64::and_imm(false, 12, 13, 0xf).unwrap());
+         if in_place {
+             let bad = asm.label();
+@@ -11446,7 +11493,12 @@
+     fn fp_arith(&mut self, kind: SseFpArithKind, shape: SseFpShape, dst: u8, src: Sse3Source) {
+         self.xmm_gate();
+         let exit = self.exit_before();
+-        self.fp_mxcsr_gate(exit);
++        let scalar_ftz = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64)
++            && matches!(
++                kind,
++                SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
++            );
++        self.fp_mxcsr_gate_impl(exit, scalar_ftz);
+         let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
+         if kind == SseFpArithKind::Div {
+             self.fp_div_normal_gate(shape, dreg, sreg, exit);
+@@ -11535,7 +11587,7 @@
+             kind,
+             SseFpArithKind::Min | SseFpArithKind::Max | SseFpArithKind::Div
+         );
+-        self.fp_finish(dst, nan_bail, false, true);
++        self.fp_finish_impl(dst, nan_bail, false, true, scalar_ftz.then_some(shape));
+     }
+ 
+     fn fp_arith_src1(
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -21128,7 +21128,7 @@
+         machine.fp_sse_declared = true;
+         let fp = machine.fp.as_mut().unwrap();
+         fp.sse.mxcsr = 0x9fc1; // FTZ + DAZ, sticky invalid
+-        fp.sse.xmm[0][..4].copy_from_slice(&1.0f32.to_bits().to_le_bytes());
++        fp.sse.xmm[0][..4].copy_from_slice(&1u32.to_le_bytes()); // DAZ input requires replay
+         fp.sse.xmm[1][..4].copy_from_slice(&2.0f32.to_bits().to_le_bytes());
+         fp.sse.ymm_hi[0] = [0xa5; 16];
+         machine
+@@ -21150,3 +21150,782 @@
+         .unwrap();
+     assert!(report.contains("0x00009fc0 1"), "{report}");
+ }
++
++/// Prototype: legacy scalar Add/Mul/Sub with DAZ=FTZ=1, compared with general step.
++#[test]
++fn hdr_scalar_daz_ftz_matches_general_and_replays_boundaries() {
++    for (prefix, bytes) in [(&[0xf3][..], 4usize), (&[0xf2][..], 8usize)] {
++        let values: &[(u64, u64, bool)] = if bytes == 4 {
++            &[
++                (0x3f80_0000, 0x4000_0000, true),  // normal
++                (0x0000_0001, 0x3f80_0000, false), // denormal input
++                (0x8000_0001, 0x3f80_0000, false),
++                (0x7fc0_1234, 0x3f80_0000, false), // qNaN
++                (0x7f80_0001, 0x3f80_0000, false), // sNaN
++                (0x0080_0000, 0x3f80_0000, false), // min normal times one
++                (0x7f7f_ffff, 0x7f7f_ffff, false), // overflow
++                (0x3f80_0000, 0x3380_0000, true),  // inexact
++                (0x7f80_0000, 0xff80_0000, false), // infinity / invalid
++                (0x0000_0000, 0x8000_0000, false), // signed zero
++                (0x0080_0000, 0x3f7f_ffff, false), // tiny rounds to min normal
++                (0x3f80_0000, 0x3f80_0000, false), // cancellation
++                (0x7fc0_1234, 0x0000_0001, false), // NaN and denormal, both orders
++                (0x0000_0001, 0x7fc0_1234, false),
++            ]
++        } else {
++            &[
++                (0x3ff0_0000_0000_0000, 0x4000_0000_0000_0000, true),
++                (1, 0x3ff0_0000_0000_0000, false),
++                (0x8000_0000_0000_0001, 0x3ff0_0000_0000_0000, false),
++                (0x7ff8_0000_0000_1234, 0x3ff0_0000_0000_0000, false),
++                (0x7ff0_0000_0000_0001, 0x3ff0_0000_0000_0000, false),
++                (0x0010_0000_0000_0000, 0x3ff0_0000_0000_0000, false),
++                (0x7fef_ffff_ffff_ffff, 0x7fef_ffff_ffff_ffff, false),
++                (0x3ff0_0000_0000_0000, 0x3ca0_0000_0000_0000, true),
++                (0x7ff0_0000_0000_0000, 0xfff0_0000_0000_0000, false),
++                (0, 0x8000_0000_0000_0000, false),
++                (0x0010_0000_0000_0000, 0x3fef_ffff_ffff_ffff, false),
++                (0x3ff0_0000_0000_0000, 0x3ff0_0000_0000_0000, false),
++                (0x7ff8_0000_0000_1234, 1, false),
++                (1, 0x7ff8_0000_0000_1234, false),
++            ]
++        };
++        for opcode in [0x58, 0x59, 0x5c] {
++            for memory in [false, true] {
++                for rounding in 0..4u32 {
++                    for (index, &(lhs, rhs, _)) in values.iter().enumerate() {
++                        let mut code = prefix.to_vec();
++                        code.extend_from_slice(&[0x0f, opcode]);
++                        if memory {
++                            code.extend_from_slice(&[0x05, 0, 0, 0, 0]);
++                            let n = code.len();
++                            code[n - 4..].copy_from_slice(
++                                &((DATA_PTR as i64 - (CODE + n as u64) as i64) as i32)
++                                    .to_le_bytes(),
++                            );
++                        } else {
++                            code.push(0xc1);
++                        }
++                        let prepare = |machine: &mut Machine| {
++                            machine.code(CODE, &code);
++                            machine.sse(29);
++                            machine.fp_sse_declared = true;
++                            let fp = machine.fp.as_mut().unwrap();
++                            fp.sse.mxcsr = 0x9fc0 | (rounding << 13) | 0x23;
++                            fp.sse.xmm[0] = [0xa5; 16];
++                            fp.sse.xmm[1] = [0x5a; 16];
++                            fp.sse.ymm_hi[0] = [0x96; 16];
++                            fp.sse.xmm[0][..bytes].copy_from_slice(&lhs.to_le_bytes()[..bytes]);
++                            fp.sse.xmm[1][..bytes].copy_from_slice(&rhs.to_le_bytes()[..bytes]);
++                            put(&machine.bus, DATA_PTR, &rhs.to_le_bytes()[..bytes]);
++                        };
++                        let out = Case::new("HDR scalar DAZ FTZ", 29, &prepare)
++                            .program(&code)
++                            .budget(1)
++                            .calls(1)
++                            .fresh()
++                            .memory_order(if memory {
++                                super::MemoryOrder::Tso
++                            } else {
++                                super::MemoryOrder::Relaxed
++                            })
++                            .user()
++                            .check();
++                        if index == 0 {
++                            assert_eq!(
++                                out.stats.retired, 1,
++                                "normal must use native op={opcode:x} bytes={bytes}"
++                            );
++                        }
++                        if matches!(index, 1 | 2 | 3 | 4 | 9 | 12 | 13)
++                            || (index == 5 && opcode == 0x59)
++                            || index == 6
++                            || (index == 10 && opcode == 0x59)
++                            || (index == 11 && opcode == 0x5c)
++                        {
++                            assert_eq!(
++                                out.stats.retired, 0,
++                                "unsafe case must replay op={opcode:x} bytes={bytes} case={index}"
++                            );
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn hdr_dual_mode_does_not_extend_other_fp_forms() {
++    for (name, code) in [
++        ("packed add", &[0x0f, 0x58, 0xc1][..]),
++        ("packed double add", &[0x66, 0x0f, 0x58, 0xc1]),
++        ("VEX scalar add", &[0xc5, 0xfa, 0x58, 0xc1]),
++        ("VEX scalar double add", &[0xc5, 0xfb, 0x58, 0xc1]),
++        ("scalar divide", &[0xf3, 0x0f, 0x5e, 0xc1]),
++        ("scalar min", &[0xf3, 0x0f, 0x5d, 0xc1]),
++        ("scalar convert", &[0xf3, 0x0f, 0x5a, 0xc1]),
++    ] {
++        let prepare = |machine: &mut Machine| {
++            machine.code(CODE, code);
++            machine.sse(29);
++            machine.fp_sse_declared = true;
++            let fp = machine.fp.as_mut().unwrap();
++            fp.sse.mxcsr = 0x9fc0;
++            for lane in fp.sse.xmm[0].chunks_exact_mut(8) {
++                lane.copy_from_slice(&1.0f64.to_bits().to_le_bytes());
++            }
++            for lane in fp.sse.xmm[1].chunks_exact_mut(8) {
++                lane.copy_from_slice(&2.0f64.to_bits().to_le_bytes());
++            }
++            fp.sse.xmm[0][..4].copy_from_slice(&1.0f32.to_bits().to_le_bytes());
++            fp.sse.xmm[1][..4].copy_from_slice(&2.0f32.to_bits().to_le_bytes());
++        };
++        let out = Case::new(name, 29, &prepare)
++            .program(code)
++            .budget(1)
++            .calls(1)
++            .fresh()
++            .check();
++        assert_eq!(
++            out.stats.retired, 0,
++            "{name} must not gain dual-mode native execution"
++        );
++    }
++}
++
++#[test]
++fn hdr_scalar_daz_ftz_result_exponent_boundary() {
++    for (prefix, bytes, cases) in [
++        (
++            0xf3,
++            4usize,
++            [
++                (0x0080_0000u64, 0x3f00_0000u64, false),
++                (0x00c0_0000, 0x3f80_0000, false),
++                (0x00ff_ffff, 0x3f80_0000, false),
++                (0x0100_0000, 0x3f80_0000, true),
++            ],
++        ),
++        (
++            0xf2,
++            8usize,
++            [
++                (0x0010_0000_0000_0000u64, 0x3fe0_0000_0000_0000u64, false),
++                (0x0018_0000_0000_0000, 0x3ff0_0000_0000_0000, false),
++                (0x001f_ffff_ffff_ffff, 0x3ff0_0000_0000_0000, false),
++                (0x0020_0000_0000_0000, 0x3ff0_0000_0000_0000, true),
++            ],
++        ),
++    ] {
++        for (lhs, rhs, native) in cases {
++            for memory in [false, true] {
++                let mut code = vec![prefix, 0x0f, 0x59];
++                if memory {
++                    code.extend_from_slice(&[0x05, 0, 0, 0, 0]);
++                    let n = code.len();
++                    code[n - 4..].copy_from_slice(
++                        &((DATA_PTR as i64 - (CODE + n as u64) as i64) as i32).to_le_bytes(),
++                    );
++                } else {
++                    code.push(0xc1);
++                }
++                let prepare = |machine: &mut Machine| {
++                    machine.code(CODE, &code);
++                    machine.sse(29);
++                    machine.fp_sse_declared = true;
++                    let fp = machine.fp.as_mut().unwrap();
++                    fp.sse.mxcsr = 0x9fc0;
++                    fp.sse.xmm[0][..bytes].copy_from_slice(&lhs.to_le_bytes()[..bytes]);
++                    fp.sse.xmm[1][..bytes].copy_from_slice(&rhs.to_le_bytes()[..bytes]);
++                    put(&machine.bus, DATA_PTR, &rhs.to_le_bytes()[..bytes]);
++                };
++                let out = Case::new("HDR result exponent boundary", 29, &prepare)
++                    .program(&code)
++                    .budget(1)
++                    .calls(1)
++                    .fresh()
++                    .check();
++                assert_eq!(
++                    out.stats.retired,
++                    u64::from(native),
++                    "lhs={lhs:x} rhs={rhs:x} memory={memory}"
++                );
++            }
++        }
++    }
++}
++
++#[test]
++fn hdr_scalar_daz_ftz_gates_faults_alias_and_flags_match_general() {
++    for (prefix, bytes) in [(&[0xf3][..], 4usize), (&[0xf2][..], 8usize)] {
++        for opcode in [0x58, 0x59, 0x5c] {
++            for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++                for user in [false, true] {
++                    for (mxcsr, native) in [
++                        (0x1f80, true),
++                        (0x9fc0, true),
++                        (0x9f80, false),
++                        (0x1fc0, false),
++                        (0x9f40, false),
++                        (0x19fc0, false),
++                    ] {
++                        let mut code = prefix.to_vec();
++                        code.extend_from_slice(&[0x0f, opcode, 0xc1]);
++                        let prepare = |machine: &mut Machine| {
++                            machine.code(CODE, &code);
++                            machine.sse(29);
++                            machine.fp_sse_declared = true;
++                            let fp = machine.fp.as_mut().unwrap();
++                            fp.sse.mxcsr = mxcsr;
++                            let one = if bytes == 4 {
++                                u64::from(1.0f32.to_bits())
++                            } else {
++                                1.0f64.to_bits()
++                            };
++                            let two = if bytes == 4 {
++                                u64::from(2.0f32.to_bits())
++                            } else {
++                                2.0f64.to_bits()
++                            };
++                            fp.sse.xmm[0][..bytes].copy_from_slice(&one.to_le_bytes()[..bytes]);
++                            fp.sse.xmm[1][..bytes].copy_from_slice(&two.to_le_bytes()[..bytes]);
++                            fp.sse.ymm_hi[0] = [0xa5; 16];
++                        };
++                        let mut case = Case::new("HDR gate", 29, &prepare)
++                            .program(&code)
++                            .budget(1)
++                            .calls(1)
++                            .fresh()
++                            .memory_order(order);
++                        if user {
++                            case = case.user();
++                        }
++                        let out = case.check();
++                        assert_eq!(
++                            out.stats.retired,
++                            u64::from(native),
++                            "mxcsr={mxcsr:x} opcode={opcode:x}"
++                        );
++                    }
++                    let mut code = vec![0x90];
++                    code.extend_from_slice(prefix);
++                    code.extend_from_slice(&[0x0f, opcode, 0x05, 0, 0, 0, 0]);
++                    let n = code.len();
++                    code[n - 4..].copy_from_slice(
++                        &((UNMAPPED as i64 - (CODE + n as u64) as i64) as i32).to_le_bytes(),
++                    );
++                    code.push(0xf4);
++                    let prepare = |machine: &mut Machine| {
++                        machine.code(CODE, &code);
++                        machine.sse(29);
++                        machine.fp_sse_declared = true;
++                        machine.fp.as_mut().unwrap().sse.mxcsr = 0x9fc0;
++                        machine.idt();
++                    };
++                    let mut case = Case::new("HDR fault", 29, &prepare)
++                        .program(&code)
++                        .fresh()
++                        .memory_order(order);
++                    if user {
++                        case = case.user();
++                    }
++                    let out = case.check();
++                    assert!(out.report.delivered.1 > 0);
++                    assert_generated(&out, "HDR fault");
++                    for alias in [false, true] {
++                        for exceptional in [false, true] {
++                            let mut code = vec![0x48, 0x39, 0xd8, 0x0f, 0x28, 0xc2];
++                            code.extend_from_slice(prefix);
++                            code.extend_from_slice(&[
++                                0x0f,
++                                opcode,
++                                if alias { 0xc0 } else { 0xc1 },
++                                0x0f,
++                                0x94,
++                                0xc2,
++                            ]);
++                            let prepare = |machine: &mut Machine| {
++                                machine.code(CODE, &code);
++                                machine.sse(29);
++                                machine.fp_sse_declared = true;
++                                machine.state.gpr[RAX as usize] = 1;
++                                machine.state.gpr[RBX as usize] = 1;
++                                let fp = machine.fp.as_mut().unwrap();
++                                fp.sse.mxcsr = 0x9fc0;
++                                fp.sse.xmm[2] = [0xa5; 16];
++                                fp.sse.ymm_hi[0] = [0x96; 16];
++                                let lhs = if bytes == 4 {
++                                    if exceptional {
++                                        0x7f7f_ffffu64
++                                    } else {
++                                        u64::from(1.0f32.to_bits())
++                                    }
++                                } else if exceptional {
++                                    0x7fef_ffff_ffff_ffff
++                                } else {
++                                    1.0f64.to_bits()
++                                };
++                                let rhs = if bytes == 4 {
++                                    if exceptional && opcode == 0x5c {
++                                        0xff7f_ffffu64
++                                    } else if exceptional {
++                                        0x7f7f_ffffu64
++                                    } else {
++                                        u64::from(2.0f32.to_bits())
++                                    }
++                                } else if exceptional && opcode == 0x5c {
++                                    0xffef_ffff_ffff_ffff
++                                } else if exceptional {
++                                    0x7fef_ffff_ffff_ffff
++                                } else {
++                                    2.0f64.to_bits()
++                                };
++                                fp.sse.xmm[2][..bytes].copy_from_slice(&lhs.to_le_bytes()[..bytes]);
++                                fp.sse.xmm[1][..bytes].copy_from_slice(&rhs.to_le_bytes()[..bytes]);
++                            };
++                            let mut case = Case::new("HDR dirty flags", 29, &prepare)
++                                .program(&code)
++                                .budget(4)
++                                .calls(1)
++                                .fresh()
++                                .memory_order(order);
++                            if user {
++                                case = case.user();
++                            }
++                            let out = case.check();
++                            assert_eq!(out.turbo.state.gpr[RDX as usize] & 0xff, 1);
++                            if exceptional && (!alias || opcode != 0x5c) {
++                                assert!(out.stats.general_steps > 0);
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn hdr_scalar_native_result_survives_cold_atomic_helper() {
++    for (prefix, bytes) in [(0xf3, 4usize), (0xf2, 8usize)] {
++        let cold = DATA + 0x6000;
++        let mut asm = Asm::new(CODE);
++        asm.raw(&[prefix, 0x0f, 0x58, 0xc1]); // add scalar xmm0, xmm1
++        asm.raw(&[0xf0, 0x48, 0x01, 0x0b]); // lock add [rbx], rcx
++        asm.raw(&[0xf3, 0x0f, 0x7f, 0x06]); // movdqu [rsi], xmm0
++        asm.hlt();
++        let prepare = |machine: &mut Machine| {
++            machine.code(CODE, &asm.bytes);
++            machine.sse(29);
++            machine.fp_sse_declared = true;
++            let fp = machine.fp.as_mut().unwrap();
++            fp.sse.mxcsr = 0x9fc0;
++            fp.sse.xmm[0] = [0xa5; 16];
++            fp.sse.xmm[1] = [0x5a; 16];
++            let (lhs, rhs) = if bytes == 4 {
++                (u64::from(1.5f32.to_bits()), u64::from(2.0f32.to_bits()))
++            } else {
++                (1.5f64.to_bits(), 2.0f64.to_bits())
++            };
++            fp.sse.xmm[0][..bytes].copy_from_slice(&lhs.to_le_bytes()[..bytes]);
++            fp.sse.xmm[1][..bytes].copy_from_slice(&rhs.to_le_bytes()[..bytes]);
++            machine.state.gpr[Register::Rbx as usize] = cold;
++            machine.state.gpr[Register::Rcx as usize] = 1;
++            machine.state.gpr[Register::Rsi as usize] = DATA_PTR;
++            put_qword(&machine.bus, cold, 0x11);
++        };
++        for budget in [2, 4] {
++            let mut reference = Machine::new(0x531);
++            let mut turbo = Machine::new(0x531);
++            prepare(&mut reference);
++            prepare(&mut turbo);
++            let mut engine = TurboEngine::new_for_vcpu_order(
++                0,
++                super::MemoryOrder::Tso,
++                super::test_arena().expect("test arena"),
++            )
++            .expect("turbo engine");
++            engine.test_atomic_helper_clobbers_v16 = true;
++            let left = run_reference(&mut reference, budget);
++            let right = run_turbo(&mut turbo, &mut engine, budget);
++            assert_eq!(
++                difference(&reference, &turbo, &view(&left), &view(&right)),
++                None,
++                "bytes={bytes} budget={budget}"
++            );
++            assert!(
++                engine.stats.helper_writes > 0,
++                "cold atomic helper: {:?}",
++                engine.stats
++            );
++            assert_eq!(engine.stats.retired, if budget == 2 { 2 } else { 3 });
++            assert_eq!(engine.stats.general_steps, u64::from(budget == 4));
++            let fp = turbo.fp.as_ref().unwrap();
++            let result = if bytes == 4 {
++                u64::from(3.5f32.to_bits())
++            } else {
++                3.5f64.to_bits()
++            };
++            assert_eq!(&fp.sse.xmm[0][..bytes], &result.to_le_bytes()[..bytes]);
++            assert_eq!(&fp.sse.xmm[0][bytes..], &[0xa5; 16][bytes..]);
++            if budget == 4 {
++                assert_eq!(turbo.state.activity, Some(CpuActivity::Halted));
++                assert_eq!(get_qword(&turbo.bus, cold), 0x12);
++                assert_eq!(
++                    get_qword(&turbo.bus, DATA_PTR),
++                    get_qword(&reference.bus, DATA_PTR)
++                );
++                assert_eq!(
++                    get_qword(&turbo.bus, DATA_PTR + 8),
++                    get_qword(&reference.bus, DATA_PTR + 8)
++                );
++            }
++        }
++    }
++}
++
++#[test]
++fn hdr_scalar_warm_memory_replay_restores_dirty_home() {
++    for (prefix, bytes) in [(0xf3, 4usize), (0xf2, 8usize)] {
++        let output = DATA + 0x5000;
++        let mut asm = Asm::new(CODE);
++        asm.raw(&[prefix, 0x0f, 0x10, 0x17]); // movs{s,d} xmm2, [rdi] warms the read TLB
++        asm.raw(&[0x0f, 0x28, 0xc2]); // movaps xmm0, xmm2 (dirty home)
++        asm.raw(&[prefix, 0x0f, 0x59, 0x07]); // multiply by same memory, replay at tiny result
++        asm.raw(&[0xf3, 0x0f, 0x7f, 0x06]); // movdqu [rsi], xmm0
++        asm.hlt();
++        let prepare = |machine: &mut Machine| {
++            machine.code(CODE, &asm.bytes);
++            machine.sse(29);
++            machine.fp_sse_declared = true;
++            machine.state.gpr[Register::Rdi as usize] = DATA_PTR;
++            machine.state.gpr[Register::Rsi as usize] = output;
++            let fp = machine.fp.as_mut().unwrap();
++            fp.sse.mxcsr = 0x9fc0;
++            fp.sse.xmm[2] = [0xa5; 16];
++            let min_normal = if bytes == 4 {
++                0x0080_0000u64
++            } else {
++                0x0010_0000_0000_0000
++            };
++            put(&machine.bus, DATA_PTR, &min_normal.to_le_bytes()[..bytes]);
++        };
++        let mut reference = Machine::new(0x531);
++        let mut turbo = Machine::new(0x531);
++        prepare(&mut reference);
++        prepare(&mut turbo);
++        let mut engine = TurboEngine::new_for_vcpu_order(
++            0,
++            super::MemoryOrder::Tso,
++            super::test_arena().expect("test arena"),
++        )
++        .expect("turbo engine");
++        let left = run_reference(&mut reference, 1);
++        let right = run_turbo(&mut turbo, &mut engine, 1);
++        assert_eq!(
++            difference(&reference, &turbo, &view(&left), &view(&right)),
++            None
++        );
++        assert!(engine.stats.tlb_fills > 0 && engine.stats.helper_reads > 0);
++        let reads = engine.stats.helper_reads;
++        let left = run_reference(&mut reference, 4);
++        let right = run_turbo(&mut turbo, &mut engine, 4);
++        assert_eq!(
++            difference(&reference, &turbo, &view(&left), &view(&right)),
++            None,
++            "bytes={bytes}"
++        );
++        assert_eq!(
++            engine.stats.helper_reads, reads,
++            "second load should hit the warmed TLB"
++        );
++        assert_eq!(
++            engine.stats.retired, 3,
++            "load, dirty MOVAPS and store must run natively"
++        );
++        assert_eq!(
++            engine.stats.general_steps, 2,
++            "tiny multiply and HLT must use the general step"
++        );
++        assert_eq!(turbo.state.activity, Some(CpuActivity::Halted));
++        assert_eq!(
++            get_qword(&turbo.bus, output),
++            get_qword(&reference.bus, output)
++        );
++        assert_eq!(
++            get_qword(&turbo.bus, output + 8),
++            get_qword(&reference.bus, output + 8)
++        );
++    }
++}
++
++#[cfg(target_arch = "aarch64")]
++#[test]
++fn hdr_scalar_memory_replay_keeps_dirty_home_and_live_flags() {
++    for (prefix, bytes) in [(0xf3, 4usize), (0xf2, 8usize)] {
++        for opcode in [0x58, 0x59, 0x5c] {
++            for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
++                for equal in [false, true] {
++                    let mut code = vec![
++                        0x48, 0x39, 0xd8, 0x0f, 0x28, 0xc2, prefix, 0x0f, opcode, 0x05, 0, 0, 0, 0,
++                    ];
++                    let n = code.len();
++                    code[n - 4..].copy_from_slice(
++                        &((DATA_PTR as i64 - (CODE + n as u64) as i64) as i32).to_le_bytes(),
++                    );
++                    code.extend_from_slice(&[0x0f, 0x94, 0xc2]);
++                    let prepare = |machine: &mut Machine| {
++                        machine.code(CODE, &code);
++                        machine.sse(29);
++                        machine.fp_sse_declared = true;
++                        machine.state.gpr[RAX as usize] = 1;
++                        machine.state.gpr[RBX as usize] = if equal { 1 } else { 2 };
++                        let fp = machine.fp.as_mut().unwrap();
++                        fp.sse.mxcsr = 0x9fc0;
++                        fp.sse.xmm[2] = [0xa5; 16];
++                        fp.sse.ymm_hi[0] = [0x96; 16];
++                        let lhs = if bytes == 4 {
++                            0x7f7f_ffffu64
++                        } else {
++                            0x7fef_ffff_ffff_ffffu64
++                        };
++                        let rhs = if opcode == 0x5c {
++                            lhs | (1u64 << (bytes * 8 - 1))
++                        } else {
++                            lhs
++                        };
++                        fp.sse.xmm[2][..bytes].copy_from_slice(&lhs.to_le_bytes()[..bytes]);
++                        put(&machine.bus, DATA_PTR, &rhs.to_le_bytes()[..bytes]);
++                    };
++                    let out = Case::new("HDR memory replay dirty flags", 29, &prepare)
++                        .program(&code)
++                        .budget(4)
++                        .calls(1)
++                        .fresh()
++                        .memory_order(order)
++                        .check();
++                    assert_eq!(out.turbo.state.gpr[RDX as usize] & 0xff, u64::from(equal));
++                    assert!(out.stats.general_steps > 0);
++                }
++            }
++        }
++    }
++}
++
++#[cfg(target_arch = "aarch64")]
++#[test]
++fn hdr_scalar_daz_ftz_preserves_host_fp_state_on_commit_and_replay() {
++    use std::arch::asm;
++    struct Restore(u64, u64);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            unsafe {
++                asm!("msr fpcr, {0}", "msr fpsr, {1}", in(reg) self.0, in(reg) self.1, options(nostack));
++            }
++        }
++    }
++    let (old_fpcr, old_fpsr): (u64, u64);
++    unsafe {
++        asm!("mrs {0}, fpcr", "mrs {1}, fpsr", out(reg) old_fpcr, out(reg) old_fpsr, options(nostack));
++    }
++    let _restore = Restore(old_fpcr, old_fpsr);
++    for (prefix, bytes) in [(&[0xf3][..], 4usize), (&[0xf2][..], 8usize)] {
++        for opcode in [0x58, 0x59, 0x5c] {
++            for exceptional in [false, true] {
++                for seeded in [0u64, (1u64 << 27) | 0x9f] {
++                    let mut code = prefix.to_vec();
++                    code.extend_from_slice(&[0x0f, opcode, 0xc1]);
++                    let prepare = |machine: &mut Machine| {
++                        machine.code(CODE, &code);
++                        machine.sse(29);
++                        machine.fp_sse_declared = true;
++                        let fp = machine.fp.as_mut().unwrap();
++                        fp.sse.mxcsr = 0x9fe3;
++                        fp.sse.xmm[0] = [0xa5; 16];
++                        fp.sse.xmm[1] = [0x5a; 16];
++                        fp.sse.ymm_hi[0] = [0x96; 16];
++                        let lhs = if bytes == 4 {
++                            if exceptional {
++                                1u64
++                            } else {
++                                u64::from(1.0f32.to_bits())
++                            }
++                        } else if exceptional {
++                            1
++                        } else {
++                            1.0f64.to_bits()
++                        };
++                        let rhs = if bytes == 4 {
++                            u64::from(2.0f32.to_bits())
++                        } else {
++                            2.0f64.to_bits()
++                        };
++                        fp.sse.xmm[0][..bytes].copy_from_slice(&lhs.to_le_bytes()[..bytes]);
++                        fp.sse.xmm[1][..bytes].copy_from_slice(&rhs.to_le_bytes()[..bytes]);
++                    };
++                    unsafe {
++                        asm!("msr fpcr, {0}", "msr fpsr, {1}", in(reg) 1u64<<22, in(reg) seeded, options(nostack));
++                    }
++                    let (before_fpcr, before_fpsr): (u64, u64);
++                    unsafe {
++                        asm!("mrs {0}, fpcr", "mrs {1}, fpsr", out(reg) before_fpcr,out(reg) before_fpsr,options(nostack));
++                    }
++                    let out = Case::new("HDR host FP state", 29, &prepare)
++                        .program(&code)
++                        .budget(1)
++                        .calls(1)
++                        .fresh()
++                        .check();
++                    let (after_fpcr, after_fpsr): (u64, u64);
++                    unsafe {
++                        asm!("mrs {0}, fpcr", "mrs {1}, fpsr", out(reg) after_fpcr,out(reg) after_fpsr,options(nostack));
++                    }
++                    assert_eq!((before_fpcr, before_fpsr), (after_fpcr, after_fpsr));
++                    assert_eq!(out.stats.retired, u64::from(!exceptional));
++                }
++            }
++        }
++    }
++}
++
++/// Synthetic scalar HDR-inspired recurrence; no copied guest workload.
++#[test]
++#[ignore = "synthetic performance screening; run under nice -5"]
++fn hdr_scalar_daz_ftz_microbench() {
++    let mode =
++        std::env::var("OD_HDR_SCALAR_MODE").expect("set OD_HDR_SCALAR_MODE to dual or normal");
++    let dual = match mode.as_str() {
++        "dual" => true,
++        "normal" => false,
++        _ => panic!("invalid mode"),
++    };
++    let native = match std::env::var("OD_HDR_EXPECT_NATIVE").as_deref() {
++        Ok("1") => true,
++        Ok("0") => false,
++        _ => panic!("set OD_HDR_EXPECT_NATIVE to 0 or 1"),
++    };
++    assert!(dual || native);
++    hdr_scalar_daz_ftz_fixture(50_000, dual, Some(native));
++}
++
++#[test]
++fn hdr_scalar_daz_ftz_fixture_smoke() {
++    hdr_scalar_daz_ftz_fixture(2, false, Some(true));
++    hdr_scalar_daz_ftz_fixture(2, true, None);
++}
++
++fn hdr_scalar_daz_ftz_fixture(iters: u64, dual: bool, expected_native: Option<bool>) {
++    use std::time::Instant;
++    let mut asm = Asm::new(CODE);
++    asm.mov_imm(R9, 0);
++    asm.mov_imm(RDI, iters);
++    let start = asm.bytes.len();
++    for _ in 0..8 {
++        for bytes in [
++            &[0xf3, 0x0f, 0x5c, 0x03][..],   // subss xmm0,[rbx]
++            &[0xf3, 0x0f, 0x59, 0xc1],       // mulss xmm0,xmm1
++            &[0xf3, 0x0f, 0x58, 0x43, 0x04], // addss xmm0,[rbx+4]
++            &[0xf2, 0x0f, 0x5c, 0x53, 0x08], // subsd xmm2,[rbx+8]
++            &[0xf2, 0x0f, 0x59, 0xd3],       // mulsd xmm2,xmm3
++            &[0xf2, 0x0f, 0x58, 0x53, 0x10], // addsd xmm2,[rbx+16]
++        ] {
++            let decoded = decode_all(CODE, bytes).unwrap();
++            assert_eq!(decoded.len(), 1);
++            assert!(super::jit::admitted(&decoded[0], super::CodeMode::User));
++            asm.raw(bytes);
++        }
++    }
++    asm.raw(&[0x49, 0xff, 0xc1, 0x49, 0x39, 0xf9]);
++    let disp = start as i32 - (asm.bytes.len() as i32 + 6);
++    asm.raw(&[0x0f, 0x85]);
++    asm.raw(&disp.to_le_bytes());
++    asm.hlt();
++    let mut machine = Machine::new(0xa96);
++    machine.code(CODE, &asm.bytes);
++    machine.sse(29);
++    machine.fp_sse_declared = true;
++    machine.state.gpr[RBX as usize] = DATA;
++    let mut input = Vec::new();
++    input.extend_from_slice(&1.0f32.to_bits().to_le_bytes());
++    input.extend_from_slice(&5.0f32.to_bits().to_le_bytes());
++    input.extend_from_slice(&2.0f64.to_bits().to_le_bytes());
++    input.extend_from_slice(&12.0f64.to_bits().to_le_bytes());
++    put(&machine.bus, DATA, &input);
++    let fp = machine.fp.as_mut().unwrap();
++    fp.sse.mxcsr = if dual { 0x9fc0 } else { 0x1f80 };
++    fp.sse.xmm[0] = [0xa5; 16];
++    fp.sse.xmm[1] = [0x5a; 16];
++    fp.sse.xmm[2] = [0x96; 16];
++    fp.sse.xmm[3] = [0x69; 16];
++    fp.sse.ymm_hi[0] = [0x35; 16];
++    fp.sse.ymm_hi[2] = [0x53; 16];
++    fp.sse.xmm[0][..4].copy_from_slice(&3.0f32.to_bits().to_le_bytes());
++    fp.sse.xmm[1][..4].copy_from_slice(&(-1.0f32).to_bits().to_le_bytes());
++    fp.sse.xmm[2][..8].copy_from_slice(&7.0f64.to_bits().to_le_bytes());
++    fp.sse.xmm[3][..8].copy_from_slice(&(-1.0f64).to_bits().to_le_bytes());
++    let initial_state = machine.state.clone();
++    let initial_fp = machine.fp.clone();
++    let initial_defined = machine.defined;
++    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++    let t = (iters > 2).then(Instant::now);
++    let cold = run_turbo(&mut machine, engine.get(), iters * 51 + 10);
++    let cold_elapsed = t.map(|t| t.elapsed());
++    let cold_stats = engine.get().stats.clone();
++    let cold_state = machine.state.clone();
++    let cold_fp = machine.fp.clone();
++    machine.state = initial_state.clone();
++    machine.fp = initial_fp.clone();
++    machine.defined = initial_defined;
++    engine.get().stats = super::TurboStats::default();
++    let t = (iters > 2).then(Instant::now);
++    let warm = run_turbo(&mut machine, engine.get(), iters * 51 + 10);
++    let warm_elapsed = t.map(|t| t.elapsed());
++    let warm_stats = engine.get().stats.clone();
++    assert_eq!(cold.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++    assert_eq!(warm.exit, cold.exit);
++    assert_eq!(cold.instructions_executed, iters * 51 + 3);
++    assert_eq!(warm.instructions_executed, cold.instructions_executed);
++    assert_eq!(machine.state, cold_state);
++    assert_eq!(machine.fp, cold_fp);
++    assert_eq!(cold_stats.retired, warm_stats.retired);
++    assert_eq!(cold_stats.general_steps, warm_stats.general_steps);
++    assert!(cold_stats.compiled_blocks > 0 && warm_stats.compiled_blocks == 0);
++    assert_eq!(machine.state.gpr[R9 as usize], iters);
++    let mut expected_gpr = initial_state.gpr;
++    expected_gpr[R9 as usize] = iters;
++    expected_gpr[RDI as usize] = iters;
++    assert_eq!(machine.state.gpr, expected_gpr);
++    assert_eq!(machine.fp, initial_fp);
++    let fp = machine.fp.as_ref().unwrap();
++    assert_eq!(&fp.sse.xmm[0][..4], &3.0f32.to_bits().to_le_bytes());
++    assert_eq!(&fp.sse.xmm[0][4..], &[0xa5; 12]);
++    assert_eq!(&fp.sse.xmm[2][..8], &7.0f64.to_bits().to_le_bytes());
++    assert_eq!(&fp.sse.xmm[2][8..], &[0x96; 8]);
++    assert_eq!(fp.sse.ymm_hi[0], [0x35; 16]);
++    assert_eq!(fp.sse.ymm_hi[2], [0x53; 16]);
++    assert_eq!(fp.sse.mxcsr, if dual { 0x9fc0 } else { 0x1f80 });
++    for (offset, chunk) in input.chunks_exact(8).enumerate() {
++        assert_eq!(
++            get_qword(&machine.bus, DATA + offset as u64 * 8),
++            u64::from_le_bytes(chunk.try_into().unwrap())
++        );
++    }
++    if let Some(native) = expected_native {
++        let general = if native { 1 } else { 48 * iters + 1 };
++        assert_eq!(cold_stats.general_steps, general);
++        assert_eq!(cold_stats.retired + general, cold.instructions_executed);
++    }
++    if let (Some(cold), Some(warm)) = (cold_elapsed, warm_elapsed) {
++        println!(
++            "mode={} iterations={} cold_ns={} warm_ns={} instructions={} turbo_retired={} general_steps={}",
++            if dual { "dual" } else { "normal" },
++            iters,
++            cold.as_nanos(),
++            warm.as_nanos(),
++            warm_stats.retired + warm_stats.general_steps,
++            warm_stats.retired,
++            warm_stats.general_steps
++        );
++    }
++}

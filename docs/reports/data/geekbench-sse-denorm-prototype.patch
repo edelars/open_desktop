@@ -1,0 +1,108 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -10724,6 +10724,16 @@
+         asm.emit(a64::msr_fpcr(13));
+     }
+ 
++    /// Packed binary32 denormal mask in v2; v3 is scratch. Both signed zeros are excluded.
++    fn fp_denorm4s(&mut self, vector: u32) {
++        let asm = &mut self.asm;
++        asm.emit(a64::shl4s(2, vector, 1));
++        asm.emit(a64::cmeq_zero4s(3, 2));
++        asm.emit(a64::ushr4s(2, 2, 24));
++        asm.emit(a64::cmeq_zero4s(2, 2));
++        asm.emit(a64::vbic(2, 2, 3));
++    }
++
+     /// Collects, for a `vector` operand (v0 or v1), the x86 pre-computation conditions the host
+     /// does not raise itself: v4 gets the denormal elements (the denormal-operand exception, with
+     /// DAZ clear as the MXCSR gate requires), v5 the NaN elements (a NaN operand element
+@@ -10732,8 +10742,8 @@
+     /// takes part in the operation, so only it is kept. The caller clears FPSR after the last call
+     /// (FCMEQ on a signaling NaN).
+     fn fp_operand_flags(&mut self, shape: SseFpShape, vector: u32, first: bool) {
+-        let asm = &mut self.asm;
+         if shape.is_double() {
++            let asm = &mut self.asm;
+             asm.emit(a64::shl2d(2, vector, 1));
+             // A zero of either sign has the zero bit pattern once the sign is shifted out.
+             asm.emit(a64::cmeq_zero2d(3, 2));
+@@ -10745,14 +10755,12 @@
+             asm.emit(a64::fcmeq2d(3, vector, vector));
+             asm.emit(a64::mvn16b(3, 3));
+         } else {
+-            asm.emit(a64::shl4s(2, vector, 1));
+-            asm.emit(a64::cmeq_zero4s(3, 2));
+-            asm.emit(a64::ushr4s(2, 2, 24));
+-            asm.emit(a64::cmeq_zero4s(2, 2));
+-            asm.emit(a64::vbic(2, 2, 3));
++            self.fp_denorm4s(vector);
++            let asm = &mut self.asm;
+             asm.emit(a64::fcmeq4s(3, vector, vector));
+             asm.emit(a64::mvn16b(3, 3));
+         }
++        let asm = &mut self.asm;
+         if matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64) {
+             // Element 0 alone (the other elements are neither computed nor checked): the masks
+             // into x11 (denormal) and x12 (NaN) as 64-bit accumulators.
+@@ -10777,6 +10785,29 @@
+             asm.emit(a64::vorr(4, 4, 2));
+             asm.emit(a64::vorr(5, 5, 3));
+         }
++    }
++
++    /// ADDPS/MULPS use `nan_bail=false`, so x10 is not needed. The reduced
++    /// mask in x17 is 0 or 0xffffffff; `fp_finish` keeps only bit 1 for DE.
++    /// Avoid NaN compares when no lane can set DE.
++    fn fp_packed32_add_mul_flags(&mut self, left: u32, right: u32) {
++        self.fp_denorm4s(left);
++        self.asm.emit(a64::vorr(4, 2, 2));
++        self.fp_denorm4s(right);
++        let asm = &mut self.asm;
++        asm.emit(a64::vorr(4, 4, 2));
++        asm.emit(a64::umaxv4s(2, 4));
++        asm.emit(a64::fmov_w_s(17, 2));
++        let done = asm.label();
++        asm.cbz_to(false, 17, done);
++        // A NaN in either operand suppresses DE in that lane, not in other lanes.
++        asm.emit(a64::fcmeq4s(3, left, left));
++        asm.emit(a64::vand(4, 4, 3));
++        asm.emit(a64::fcmeq4s(3, right, right));
++        asm.emit(a64::vand(4, 4, 3));
++        asm.emit(a64::umaxv4s(4, 4));
++        asm.emit(a64::fmov_w_s(17, 4));
++        asm.bind(done);
+     }
+ 
+     /// The NEON word of one [`SseForm::FpArith`]: `v0 := v0 op v1` for a packed shape, `v2 := v0 op
+@@ -11448,20 +11479,18 @@
+         // rounding and a cleared status, and restored before any exit or the commit.
+         self.asm.emit(a64::mrs_fpcr(14));
+         self.asm.emit(a64::mrs_fpsr(15));
+-        // Packed single Add/Mul operand analysis does not read FPSR; the
+-        // unconditional clear below discards its flags before arithmetic.
+-        if !(matches!(shape, SseFpShape::Packed32)
+-            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul))
++        // NaN comparisons may raise invalid for sNaN; the common clear below
++        // discards all pre-computation status before the guest arithmetic.
++        if matches!(shape, SseFpShape::Packed32)
++            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul)
+         {
++            self.fp_packed32_add_mul_flags(dreg, sreg);
++        } else {
+             self.asm.emit(a64::msr_fpsr(31));
+-        }
+-        // The pre-computation flags: v4 the denormal elements of the two operands, v5 the NaN
+-        // ones (which suppress the denormal flag of their lane). FCMEQ may have raised invalid on
+-        // a signaling NaN: that case exits on the operation's own flags, and the status starts
+-        // clean here.
+-        self.fp_operand_flags(shape, dreg, true);
+-        self.fp_operand_flags(shape, sreg, false);
+-        self.fp_reduce_flags(shape);
++            self.fp_operand_flags(shape, dreg, true);
++            self.fp_operand_flags(shape, sreg, false);
++            self.fp_reduce_flags(shape);
++        }
+         self.asm.emit(a64::msr_fpsr(31));
+         self.fp_set_rounding();
+         let scalar = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64);

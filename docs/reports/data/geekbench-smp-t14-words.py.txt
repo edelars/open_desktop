@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Compare complete arena words from the unmodified-hash baseline test."""
+import json
+from pathlib import Path
+import re
+import sys
+
+CASES = ('scalar', 'sse', 'locked', 'branch')
+OLD = 0xd34c5d8e  # UBFX x14, x12, #12, #12
+NEW = 0xd34c658e  # UBFX x14, x12, #12, #14
+BASELINES = {
+    'default': {'scalar': (224, '6734c43f52ee72fd'), 'sse': (284, '675e4f426960944e'),
+                'locked': (228, '44eefec5e27bdef1'), 'branch': (132, 'e7cf872090c5ff49')},
+    'frame': {'scalar': (220, 'e5909e19b23ab7ca'), 'sse': (276, '3299b44b4c754c19'),
+              'locked': (224, 'caf99f91ead7e8fa'), 'branch': (132, '14d23dffa5c7d6e8')},
+}
+PATTERN = re.compile(r'OD-WORDS feature=(default|frame) case=(scalar|sse|locked|branch) order=(default|explicit) count=(\d+) words=([0-9a-f,]+)')
+
+def read(path):
+    text = Path(path).read_text(errors='strict')
+    records = {}
+    for line in text.splitlines():
+        if 'OD-WORDS' not in line:
+            continue
+        prefix, record = line.split('OD-WORDS', 1)
+        if prefix and not re.fullmatch(r'test [^\r\n]+ \.\.\. ', prefix):
+            raise ValueError(f'{path}: unexpected line prefix')
+        match = PATTERN.fullmatch('OD-WORDS' + record)
+        if not match:
+            raise ValueError(f'{path}: malformed OD-WORDS line')
+        feature, case, order, count, raw = match.groups()
+        words = [int(x, 16) for x in raw.split(',')]
+        if len(words) != int(count) or any(len(x) != 8 for x in raw.split(',')):
+            raise ValueError(f'{path}: invalid word count')
+        key = (feature, case, order)
+        if key in records:
+            raise ValueError(f'{path}: duplicate {key}')
+        records[key] = words
+    features = {key[0] for key in records}
+    if len(features) != 1:
+        raise ValueError(f'{path}: expected exactly one feature configuration')
+    feature = features.pop()
+    if set(records) != {(feature, case, order) for case in CASES for order in ('default', 'explicit')}:
+        raise ValueError(f'{path}: incomplete case/order set')
+    for case in CASES:
+        if records[feature, case, 'default'] != records[feature, case, 'explicit']:
+            raise ValueError(f'{path}: default/explicit words differ for {case}')
+    return feature, records
+
+def fnv(words):
+    value = 0xcbf29ce484222325
+    for word in words:
+        for byte in word.to_bytes(4, 'little'):
+            value = ((value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+    return f'{value:016x}'
+
+def main():
+    if len(sys.argv) != 3:
+        raise ValueError('usage: audit-t14-words.py I4.log T14.log')
+    feature, old = read(sys.argv[1])
+    feature2, new = read(sys.argv[2])
+    if feature != feature2:
+        raise ValueError('feature configurations differ')
+    result = {}
+    for case in CASES:
+        a, b = old[feature, case, 'default'], new[feature, case, 'default']
+        if len(a) != len(b):
+            raise ValueError(f'{case}: word count changed {len(a)} to {len(b)}')
+        if (len(a), fnv(a)) != BASELINES[feature][case]:
+            raise ValueError(f'{case}: I4 baseline count/hash mismatch')
+        old_positions = [i for i, word in enumerate(a) if word == OLD]
+        if (case == 'branch') != (not old_positions):
+            raise ValueError(f'{case}: unexpected number of baseline UBFX instructions')
+        if b != [NEW if word == OLD else word for word in a]:
+            raise ValueError(f'{case}: difference beyond complete UBFX replacement')
+        diffs = [(i, a[i], b[i]) for i in old_positions]
+        result[case] = dict(words=len(a), old_fnv=fnv(a), new_fnv=fnv(b),
+                            ubfx_positions=[i for i, _, _ in diffs])
+    print(json.dumps(dict(feature=feature, cases=result), indent=2))
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        print(f'audit-t14-words: {error}', file=sys.stderr)
+        sys.exit(1)

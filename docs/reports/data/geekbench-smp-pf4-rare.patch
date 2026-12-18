@@ -1,0 +1,25 @@
+--- a/init.c
++++ b/init.c
+@@ -1,8 +1,8 @@
+ typedef unsigned long u64;
+ typedef unsigned int u32;
+ #define N 4
+-#define PAGES 8192UL
+-#define ROUNDS 64UL
++#define PAGES 512UL
++#define ROUNDS 1024UL
+ static inline long sc6(long n,long a,long b,long c,long d,long e,long f) { register long r10 __asm__("r10")=d, r8 __asm__("r8")=e, r9 __asm__("r9")=f; long r; __asm__ volatile("syscall":"=a"(r):"a"(n),"D"(a),"S"(b),"d"(c),"r"(r10),"r"(r8),"r"(r9):"rcx","r11","memory"); return r; }
+ #define SC(n,a,b,c,d,e,f) sc6(n,(long)(a),(long)(b),(long)(c),(long)(d),(long)(e),(long)(f))
+ struct shared { u32 ready, go, warm_ready, warm_go, abort; int result[N]; };
+@@ -30,9 +30,9 @@
+  u64 cpu=(u64)id+1;
+  for(u64 i=0;i<PAGES;i++) {
+   p[i*512]=i+(u64)id;
+-  u64 iterations=6144UL+(u64)id*768UL;
++  u64 iterations=(6144UL+(u64)id*768UL)*16UL;
+   __asm__ volatile("1: imulq %2, %0\n addq %3, %0\n decq %1\n jnz 1b"
+-      : "+&r"(cpu), "+&r"(iterations) : "r"(multiplier), "r"(increment) : "cc");
++      : "+&r"(cpu), "+&r"(iterations) : "r"(multiplier), "r"(increment) : "cc", "memory");
+  }
+  int cpu_bad=(cpu!=oracle[id]);
+  marker(id,'F',cpu_bad); if(cpu_bad || io_error || aborted(sh)) { abort_all(sh); end(1); }

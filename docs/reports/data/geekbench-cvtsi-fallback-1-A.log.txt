@@ -1,0 +1,8 @@
+pid=11453 uid=501 nice=-5 binary=/private/tmp/od_cvtsi_A sha256=0457b20b0bd91a48af5bc6182c44de0f82e4455317e73613b4543024d710ce01 iterations=500000 test=cvtsi_lerp_fallback_range_microbench
+
+running 1 test
+test turbo::tests::cvtsi_lerp_fallback_range_microbench ... fallback_range=true iterations=500000 cold_ns=108853750 warm_ns=109298334 instructions=9500007 retired=9500006 compiled_cold=2 compiled_warm=0 general_cold=1 general_warm=1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3624 filtered out; finished in 0.22s
+

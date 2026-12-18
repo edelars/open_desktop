@@ -1,0 +1,2088 @@
+{
+  "run_id": "20261215-040552-firmware-geekbench-4vcpu",
+  "runner_sha256": "5c58022a7b6151919479760888dfaf5a3c0bd9a9741b18f4e51b673ff4463e25",
+  "uid": 501,
+  "nice": -5,
+  "vcpus": 4,
+  "launch_pid": 77124,
+  "reason": "next_running",
+  "natural_exit": false,
+  "runner_exit": -15,
+  "drain": null,
+  "terminal": "Horizon Detection",
+  "events_sha256": "dd545ac7da266f42c5cb94ca97bde182d3572d9fec50bd55e90ffc6dcd8c19b9",
+  "com1_sha256": "047e0e79f9b849c34299e3310bc476c2b0e04c523c1f8d3fff6fa888d25fefaa",
+  "summary_sha256": "ee788643f81f991c454e1ce2337393c304035fa84bd2ac81218993d69f737942",
+  "observation_sha256": "ac08e6c808007f4dbb424a6ec4c37f79534307f7edd9caae547768c5c4f823c6",
+  "stderr_sha256": "5a79bd198cbba71d27d9fd3998ada16925f0e6873872edb62e338bd894c39ac8",
+  "fullwatch_sha256": "3d608de14fcb5764444d3c0c42ab34a9bdcaf98a76d93ee7e4f7a84cb2df3ac9",
+  "durations": [
+    {
+      "section_index": 0,
+      "phase": "single",
+      "name": "File Compression",
+      "to": "Navigation",
+      "duration_ns": 68959224709
+    },
+    {
+      "section_index": 1,
+      "phase": "single",
+      "name": "Navigation",
+      "to": "HTML5 Browser",
+      "duration_ns": 42889188791
+    },
+    {
+      "section_index": 2,
+      "phase": "single",
+      "name": "HTML5 Browser",
+      "to": "PDF Renderer",
+      "duration_ns": 9676334584
+    },
+    {
+      "section_index": 3,
+      "phase": "single",
+      "name": "PDF Renderer",
+      "to": "Photo Library",
+      "duration_ns": 35878428541
+    },
+    {
+      "section_index": 4,
+      "phase": "single",
+      "name": "Photo Library",
+      "to": "Clang",
+      "duration_ns": 97497053499
+    },
+    {
+      "section_index": 5,
+      "phase": "single",
+      "name": "Clang",
+      "to": "Text Processing",
+      "duration_ns": 46602574668
+    },
+    {
+      "section_index": 6,
+      "phase": "single",
+      "name": "Text Processing",
+      "to": "Asset Compression",
+      "duration_ns": 62343957292
+    },
+    {
+      "section_index": 7,
+      "phase": "single",
+      "name": "Asset Compression",
+      "to": "Object Detection",
+      "duration_ns": 559796280666
+    },
+    {
+      "section_index": 8,
+      "phase": "single",
+      "name": "Object Detection",
+      "to": "Background Blur",
+      "duration_ns": 176635331375
+    },
+    {
+      "section_index": 9,
+      "phase": "single",
+      "name": "Background Blur",
+      "to": "Horizon Detection",
+      "duration_ns": 2322005240709
+    },
+    {
+      "section_index": 10,
+      "phase": "single",
+      "name": "Horizon Detection",
+      "to": "Object Remover",
+      "duration_ns": 374619401666
+    },
+    {
+      "section_index": 11,
+      "phase": "single",
+      "name": "Object Remover",
+      "to": "HDR",
+      "duration_ns": 1251933879709
+    },
+    {
+      "section_index": 12,
+      "phase": "single",
+      "name": "HDR",
+      "to": "Photo Filter",
+      "duration_ns": 981031788208
+    },
+    {
+      "section_index": 13,
+      "phase": "single",
+      "name": "Photo Filter",
+      "to": "Ray Tracer",
+      "duration_ns": 761805793750
+    },
+    {
+      "section_index": 14,
+      "phase": "single",
+      "name": "Ray Tracer",
+      "to": "Structure from Motion",
+      "duration_ns": 414842446833
+    },
+    {
+      "section_index": 15,
+      "phase": "single",
+      "name": "Structure from Motion",
+      "to": "Multi-Core",
+      "duration_ns": 1540636384584
+    },
+    {
+      "section_index": 16,
+      "phase": "multi",
+      "name": "File Compression",
+      "to": "Navigation",
+      "duration_ns": 50839582791
+    },
+    {
+      "section_index": 17,
+      "phase": "multi",
+      "name": "Navigation",
+      "to": "HTML5 Browser",
+      "duration_ns": 19062153709
+    },
+    {
+      "section_index": 18,
+      "phase": "multi",
+      "name": "HTML5 Browser",
+      "to": "PDF Renderer",
+      "duration_ns": 22464280875
+    },
+    {
+      "section_index": 19,
+      "phase": "multi",
+      "name": "PDF Renderer",
+      "to": "Photo Library",
+      "duration_ns": 78609487750
+    },
+    {
+      "section_index": 20,
+      "phase": "multi",
+      "name": "Photo Library",
+      "to": "Clang",
+      "duration_ns": 160049877166
+    },
+    {
+      "section_index": 21,
+      "phase": "multi",
+      "name": "Clang",
+      "to": "Text Processing",
+      "duration_ns": 206084254084
+    },
+    {
+      "section_index": 22,
+      "phase": "multi",
+      "name": "Text Processing",
+      "to": "Asset Compression",
+      "duration_ns": 57257294333
+    },
+    {
+      "section_index": 23,
+      "phase": "multi",
+      "name": "Asset Compression",
+      "to": "Object Detection",
+      "duration_ns": 170236558750
+    },
+    {
+      "section_index": 24,
+      "phase": "multi",
+      "name": "Object Detection",
+      "to": "Background Blur",
+      "duration_ns": 411380574458
+    },
+    {
+      "section_index": 25,
+      "phase": "multi",
+      "name": "Background Blur",
+      "to": "Horizon Detection",
+      "duration_ns": 656148245709
+    }
+  ],
+  "samples": [
+    {
+      "stage_index": 0,
+      "phase": "single",
+      "stage": "File Compression",
+      "sample_sha256": "c24dab454d484cf6a0484473fc49caa22f658cfc061b6aeb70dfc310d3a6d205",
+      "ps_before_sha256": "ff15af495bfe199ee6674f3fd5b5527d80298631cd02fe2c9179d6014037a6de",
+      "ps_after_sha256": "7c430fb7bcae6dccd3fac9ea2ec83e83786d2ca8c5211092c373ec0d8424e21d",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2213,
+          "anonymous_exclusive": 4,
+          "categories": {
+            "clock": 32,
+            "mutexdrop": 1,
+            "mutexlock": 1,
+            "mutexwait": 6,
+            "other": 11,
+            "semaphore_wait": 2099,
+            "sleep": 63
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2213,
+          "anonymous_exclusive": 1864,
+          "categories": {
+            "clock": 5,
+            "mutexdrop": 17,
+            "mutexlock": 16,
+            "mutexwait": 4,
+            "other": 2163,
+            "semaphore_signal": 6,
+            "semaphore_wait": 2
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2213,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 28,
+            "mutexdrop": 1,
+            "mutexwait": 4,
+            "other": 5,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2108,
+            "sleep": 66
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2213,
+          "anonymous_exclusive": 3,
+          "categories": {
+            "clock": 31,
+            "mutexwait": 6,
+            "other": 7,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2095,
+            "sleep": 73
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 96,
+        "mutexdrop": 19,
+        "mutexlock": 17,
+        "mutexwait": 20,
+        "other": 2186,
+        "semaphore_signal": 8,
+        "semaphore_wait": 6304,
+        "sleep": 202
+      },
+      "total": 8852
+    },
+    {
+      "stage_index": 1,
+      "phase": "single",
+      "stage": "Navigation",
+      "sample_sha256": "7be55bb10a396c78475e41973a8c28da6c9b6809bbd90ec7f526260feb7d5f99",
+      "ps_before_sha256": "c59ac7d8f515a8b045cb026f55aae4ca0cf41ded86bfd609bb41ef358d06af76",
+      "ps_after_sha256": "e6d42c8a7cb92c81ad3ad0007092471f51a55466fa425ad48a538d8bfbb77fef",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2267,
+          "anonymous_exclusive": 2,
+          "categories": {
+            "clock": 34,
+            "mutexdrop": 1,
+            "mutexwait": 6,
+            "other": 15,
+            "semaphore_wait": 2158,
+            "sleep": 53
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2267,
+          "anonymous_exclusive": 2034,
+          "categories": {
+            "clock": 2,
+            "mutexdrop": 8,
+            "mutexlock": 10,
+            "mutexwait": 5,
+            "other": 2234,
+            "semaphore_wait": 8
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2267,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 32,
+            "mutexdrop": 1,
+            "mutexwait": 2,
+            "other": 1,
+            "semaphore_wait": 2135,
+            "sleep": 96
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2267,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 22,
+            "mutexwait": 2,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2171,
+            "sleep": 71
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 90,
+        "mutexdrop": 10,
+        "mutexlock": 10,
+        "mutexwait": 15,
+        "other": 2250,
+        "semaphore_signal": 1,
+        "semaphore_wait": 6472,
+        "sleep": 220
+      },
+      "total": 9068
+    },
+    {
+      "stage_index": 2,
+      "phase": "single",
+      "stage": "HTML5 Browser",
+      "sample_sha256": "7f35acf90ba070f91889fd8a3ee8177f6fac478e0e24b5edf507ed51dee99381",
+      "ps_before_sha256": "352d0500f98ed27c8896e5908fb54177417362efb798eb89d7fe6387f3fd1343",
+      "ps_after_sha256": "87250621f4a5adac5bd86145a7dac261950a8cb1b6ee6db65d8f3f6ea7dc3f57",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2235,
+          "anonymous_exclusive": 3,
+          "categories": {
+            "clock": 23,
+            "mutexdrop": 1,
+            "mutexlock": 2,
+            "mutexwait": 7,
+            "other": 3,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2165,
+            "sleep": 33
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2235,
+          "anonymous_exclusive": 1780,
+          "categories": {
+            "mutexdrop": 15,
+            "mutexlock": 9,
+            "mutexwait": 4,
+            "other": 2202,
+            "semaphore_signal": 3,
+            "semaphore_wait": 2
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2235,
+          "anonymous_exclusive": 1,
+          "categories": {
+            "clock": 15,
+            "mutexdrop": 1,
+            "mutexwait": 4,
+            "other": 1,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2163,
+            "sleep": 50
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2235,
+          "anonymous_exclusive": 1,
+          "categories": {
+            "clock": 12,
+            "mutexdrop": 1,
+            "mutexwait": 3,
+            "other": 4,
+            "semaphore_wait": 2171,
+            "sleep": 44
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 50,
+        "mutexdrop": 18,
+        "mutexlock": 11,
+        "mutexwait": 18,
+        "other": 2210,
+        "semaphore_signal": 5,
+        "semaphore_wait": 6501,
+        "sleep": 127
+      },
+      "total": 8940
+    },
+    {
+      "stage_index": 3,
+      "phase": "single",
+      "stage": "PDF Renderer",
+      "sample_sha256": "d7f60760b0f3df31b5d661c025db3253e9ce403448999527f99247edc4265943",
+      "ps_before_sha256": "c17cfa15278f53f17244f5f45513009e5fa8932d441f05e3d9c214d9abeee214",
+      "ps_after_sha256": "f9e4b802cd78bee57245b0b544e5c8b2ce18a102270cfabf751c6359d1e6f8ce",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2230,
+          "anonymous_exclusive": 3,
+          "categories": {
+            "clock": 40,
+            "mutexwait": 5,
+            "other": 8,
+            "semaphore_wait": 2117,
+            "sleep": 60
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2230,
+          "anonymous_exclusive": 1945,
+          "categories": {
+            "mutexdrop": 15,
+            "mutexlock": 19,
+            "mutexwait": 3,
+            "other": 2187,
+            "semaphore_wait": 6
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2230,
+          "anonymous_exclusive": 2,
+          "categories": {
+            "clock": 26,
+            "mutexdrop": 1,
+            "mutexwait": 3,
+            "other": 4,
+            "semaphore_wait": 2105,
+            "sleep": 91
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2230,
+          "anonymous_exclusive": 4,
+          "categories": {
+            "clock": 19,
+            "mutexwait": 7,
+            "other": 7,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2116,
+            "sleep": 80
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 85,
+        "mutexdrop": 16,
+        "mutexlock": 19,
+        "mutexwait": 18,
+        "other": 2206,
+        "semaphore_signal": 1,
+        "semaphore_wait": 6344,
+        "sleep": 231
+      },
+      "total": 8920
+    },
+    {
+      "stage_index": 4,
+      "phase": "single",
+      "stage": "Photo Library",
+      "sample_sha256": "40f9e8ae182b72d2a46221189a33e15b13fff3f3185517e1540efee64b4b57bf",
+      "ps_before_sha256": "139795e20f863cf14dae6fcefdd6f440cff3c2bd752f3cf73d728051350c2e0d",
+      "ps_after_sha256": "46edceeb3b3f254e5b91e5219bf7e5509bf1486f0605546faabcab84761f87fd",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2202,
+          "anonymous_exclusive": 3,
+          "categories": {
+            "clock": 28,
+            "mutexdrop": 3,
+            "mutexwait": 16,
+            "other": 9,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2065,
+            "sleep": 80
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2202,
+          "anonymous_exclusive": 2013,
+          "categories": {
+            "clock": 2,
+            "mutexdrop": 15,
+            "mutexlock": 19,
+            "mutexwait": 7,
+            "other": 2151,
+            "semaphore_signal": 3,
+            "semaphore_wait": 5
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2202,
+          "anonymous_exclusive": 3,
+          "categories": {
+            "clock": 35,
+            "mutexdrop": 1,
+            "mutexwait": 7,
+            "other": 4,
+            "semaphore_signal": 4,
+            "semaphore_wait": 2076,
+            "sleep": 75
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2202,
+          "anonymous_exclusive": 2,
+          "categories": {
+            "clock": 24,
+            "mutexdrop": 2,
+            "mutexlock": 3,
+            "mutexwait": 8,
+            "other": 2,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2073,
+            "sleep": 89
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 89,
+        "mutexdrop": 21,
+        "mutexlock": 22,
+        "mutexwait": 38,
+        "other": 2166,
+        "semaphore_signal": 9,
+        "semaphore_wait": 6219,
+        "sleep": 244
+      },
+      "total": 8808
+    },
+    {
+      "stage_index": 5,
+      "phase": "single",
+      "stage": "Clang",
+      "sample_sha256": "f62b8cc209577373e3ce1483c9fdeddbdbb1f83833fc5300e68d904e9ff9577d",
+      "ps_before_sha256": "d25554e45386d08c588eec80d8b7a82378856f04d0993739eaa81e81a9b4230b",
+      "ps_after_sha256": "6f12e395cd62a0a9c5ca27cce124963f169a1610c687c8a4a3f0449d311cc4ad",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2258,
+          "anonymous_exclusive": 1107,
+          "categories": {
+            "clock": 8,
+            "mutexdrop": 6,
+            "mutexlock": 12,
+            "mutexwait": 1,
+            "other": 2226,
+            "semaphore_signal": 5
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2258,
+          "anonymous_exclusive": 5,
+          "categories": {
+            "clock": 5,
+            "mutexwait": 4,
+            "other": 5,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2220,
+            "sleep": 23
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2258,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 23,
+            "mutexwait": 3,
+            "semaphore_wait": 2204,
+            "sleep": 28
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2258,
+          "anonymous_exclusive": 1,
+          "categories": {
+            "clock": 10,
+            "mutexwait": 1,
+            "other": 1,
+            "semaphore_wait": 2201,
+            "sleep": 45
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 46,
+        "mutexdrop": 6,
+        "mutexlock": 12,
+        "mutexwait": 9,
+        "other": 2232,
+        "semaphore_signal": 6,
+        "semaphore_wait": 6625,
+        "sleep": 96
+      },
+      "total": 9032
+    },
+    {
+      "stage_index": 6,
+      "phase": "single",
+      "stage": "Text Processing",
+      "sample_sha256": "1c5f39874a5fa9b14a03d691a0ded9e2689189d399785fa3755f90d498dfe947",
+      "ps_before_sha256": "00c54ddfd28948d0cb50b91331a4302b3c11f838269e3fdf2bc8ed8b368a7bdb",
+      "ps_after_sha256": "e0150398565a2f28b982da17b62789612b023ab1de6921402f7b178a22a6cb19",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2179,
+          "anonymous_exclusive": 1846,
+          "categories": {
+            "clock": 3,
+            "mutexdrop": 53,
+            "mutexlock": 44,
+            "mutexwait": 12,
+            "other": 2055,
+            "semaphore_signal": 2,
+            "semaphore_wait": 10
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2179,
+          "anonymous_exclusive": 6,
+          "categories": {
+            "clock": 46,
+            "mutexdrop": 3,
+            "mutexlock": 2,
+            "mutexwait": 5,
+            "other": 10,
+            "semaphore_wait": 2040,
+            "sleep": 73
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2179,
+          "anonymous_exclusive": 2,
+          "categories": {
+            "clock": 31,
+            "mutexwait": 6,
+            "other": 9,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2046,
+            "sleep": 86
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2179,
+          "anonymous_exclusive": 2,
+          "categories": {
+            "clock": 26,
+            "mutexdrop": 1,
+            "mutexwait": 7,
+            "other": 2,
+            "semaphore_signal": 2,
+            "semaphore_wait": 2047,
+            "sleep": 94
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 106,
+        "mutexdrop": 57,
+        "mutexlock": 46,
+        "mutexwait": 30,
+        "other": 2076,
+        "semaphore_signal": 5,
+        "semaphore_wait": 6143,
+        "sleep": 253
+      },
+      "total": 8716
+    },
+    {
+      "stage_index": 7,
+      "phase": "single",
+      "stage": "Asset Compression",
+      "sample_sha256": "6c71647c6e9ac1b09ab9c38be4d55a1cbd30f2f2be9a4c50317d55ecd1904f9c",
+      "ps_before_sha256": "411bdf249bedf9436f590cfb01b67f88a1fa13b1b61ee8c67153ce2aa97b6250",
+      "ps_after_sha256": "9f61b412a0283a7668315d6cc6df762dae24ae633f9ceabe8e7a4f7e4dc55b64",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2289,
+          "anonymous_exclusive": 2,
+          "categories": {
+            "clock": 10,
+            "mutexwait": 1,
+            "other": 3,
+            "semaphore_wait": 2160,
+            "sleep": 115
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2289,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 20,
+            "mutexwait": 1,
+            "other": 1,
+            "semaphore_wait": 2232,
+            "sleep": 35
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2289,
+          "anonymous_exclusive": 2167,
+          "categories": {
+            "mutexlock": 2,
+            "mutexwait": 2,
+            "other": 2284,
+            "semaphore_wait": 1
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2289,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 12,
+            "mutexwait": 1,
+            "other": 1,
+            "semaphore_wait": 2198,
+            "sleep": 77
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 42,
+        "mutexlock": 2,
+        "mutexwait": 5,
+        "other": 2289,
+        "semaphore_wait": 6591,
+        "sleep": 227
+      },
+      "total": 9156
+    },
+    {
+      "stage_index": 8,
+      "phase": "single",
+      "stage": "Object Detection",
+      "sample_sha256": "64abe6fbcb2f119f0b99b5420297fe8cfd6766f17e8dcbbb2d319f701d754cbb",
+      "ps_before_sha256": "fbd570590d0544c2a119c9f757faa920d1576fbecfa832e50789d6b5cc61d838",
+      "ps_after_sha256": "f88f939436548c8356248ef6cb22f6ac5e9eae0c9137d66c64e32848769d28fd",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2184,
+          "anonymous_exclusive": 5,
+          "categories": {
+            "clock": 31,
+            "mutexdrop": 1,
+            "mutexwait": 11,
+            "other": 12,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2043,
+            "sleep": 85
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2184,
+          "anonymous_exclusive": 7,
+          "categories": {
+            "clock": 23,
+            "mutexdrop": 2,
+            "mutexwait": 6,
+            "other": 11,
+            "semaphore_wait": 2041,
+            "sleep": 101
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2184,
+          "anonymous_exclusive": 2023,
+          "categories": {
+            "clock": 2,
+            "mutexdrop": 13,
+            "mutexlock": 9,
+            "mutexwait": 11,
+            "other": 2143,
+            "semaphore_signal": 1,
+            "semaphore_wait": 5
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2184,
+          "anonymous_exclusive": 1,
+          "categories": {
+            "clock": 29,
+            "mutexdrop": 3,
+            "mutexlock": 1,
+            "mutexwait": 3,
+            "other": 4,
+            "semaphore_wait": 2065,
+            "sleep": 79
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 85,
+        "mutexdrop": 19,
+        "mutexlock": 10,
+        "mutexwait": 31,
+        "other": 2170,
+        "semaphore_signal": 2,
+        "semaphore_wait": 6154,
+        "sleep": 265
+      },
+      "total": 8736
+    },
+    {
+      "stage_index": 9,
+      "phase": "single",
+      "stage": "Background Blur",
+      "sample_sha256": "7e86405ffeae463508560e79e2b7e68d31ebf26e5aac9512efe5ff6bc2184216",
+      "ps_before_sha256": "580d9f8572b95d75c7da33d6420b3faa2b5e15128e694788363905cac3a33b4a",
+      "ps_after_sha256": "98710263c81de0028d1fcb622f3dbf669a7830318d8e059c80783e9dfcd49d68",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2295,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 43,
+            "other": 1,
+            "semaphore_wait": 2206,
+            "sleep": 45
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2295,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "semaphore_wait": 2292,
+            "sleep": 3
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2295,
+          "anonymous_exclusive": 2289,
+          "categories": {
+            "mutexdrop": 1,
+            "other": 2294
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2295,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "other": 43,
+            "semaphore_wait": 2250,
+            "sleep": 2
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 43,
+        "mutexdrop": 1,
+        "other": 2338,
+        "semaphore_wait": 6748,
+        "sleep": 50
+      },
+      "total": 9180
+    },
+    {
+      "stage_index": 10,
+      "phase": "single",
+      "stage": "Horizon Detection",
+      "sample_sha256": "979cec4bbef855f6421cad959a82cd111e8ad6892c306e7e732fd73e563076cb",
+      "ps_before_sha256": "a49c73e82d0520a3a65247bb0909b0fe148a7bb5d3cff62817191250ea5f2f26",
+      "ps_after_sha256": "7bc8f370f3231931c77ea7a5434421b0bd9221c551432f6088ad3b0b007cba79",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2296,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 56,
+            "semaphore_wait": 2228,
+            "sleep": 12
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2296,
+          "anonymous_exclusive": 350,
+          "categories": {
+            "mutexdrop": 33,
+            "mutexlock": 27,
+            "other": 2236
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2296,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 39,
+            "semaphore_wait": 2180,
+            "sleep": 77
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2296,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 51,
+            "semaphore_wait": 2194,
+            "sleep": 51
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 146,
+        "mutexdrop": 33,
+        "mutexlock": 27,
+        "other": 2236,
+        "semaphore_wait": 6602,
+        "sleep": 140
+      },
+      "total": 9184
+    },
+    {
+      "stage_index": 11,
+      "phase": "single",
+      "stage": "Object Remover",
+      "sample_sha256": "5327600a1ca7d5a86f72ddc65ac60ff7a5c8cd8f3150b9f53968e87a755fcd42",
+      "ps_before_sha256": "68fe5c1c9373b644ff74b2f8e7e1fc3e8df85c19a3d13c27e4cae5d1f491de9c",
+      "ps_after_sha256": "2055abc935b5cd209adaf17a35e715cc145c1795183a95e53016c69385fea0ae",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2302,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 31,
+            "semaphore_wait": 2240,
+            "sleep": 31
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2302,
+          "anonymous_exclusive": 2278,
+          "categories": {
+            "mutexdrop": 2,
+            "other": 2300
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2302,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 31,
+            "semaphore_wait": 2211,
+            "sleep": 60
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2302,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 2,
+            "semaphore_wait": 2295,
+            "sleep": 5
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 64,
+        "mutexdrop": 2,
+        "other": 2300,
+        "semaphore_wait": 6746,
+        "sleep": 96
+      },
+      "total": 9208
+    },
+    {
+      "stage_index": 12,
+      "phase": "single",
+      "stage": "HDR",
+      "sample_sha256": "d6089c50af99c8efc84b563ef4e4093f2e2d7054e0cba2ba27d5faa7d1e7fece",
+      "ps_before_sha256": "bb761bff3a9722235d39b953b3b28e0e867028337a7c927f6731ab17d0706ddd",
+      "ps_after_sha256": "ae37835efb958bdc0765f7667eb6aceea7f40c83046466b01a57e88fe78ac610",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2308,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "semaphore_signal": 1,
+            "semaphore_wait": 2307
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2308,
+          "anonymous_exclusive": 1111,
+          "categories": {
+            "mutexdrop": 23,
+            "mutexlock": 20,
+            "other": 2265
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2308,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "semaphore_wait": 2308
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2308,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "semaphore_wait": 2308
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "mutexdrop": 23,
+        "mutexlock": 20,
+        "other": 2265,
+        "semaphore_signal": 1,
+        "semaphore_wait": 6923
+      },
+      "total": 9232
+    },
+    {
+      "stage_index": 13,
+      "phase": "single",
+      "stage": "Photo Filter",
+      "sample_sha256": "d70a785e4d5001b08d522d20af0e9de59650bb5aa9a643b1ebe839562400783a",
+      "ps_before_sha256": "fd1fd0a7c9980e1eea525d06802e8d2ca5117f95517c7f2e8673d4e49b7ff5d6",
+      "ps_after_sha256": "4ed00ed4e35674925af42f63b413238976390a499ece679618f31cc45fe35349",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2304,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 1,
+            "mutexwait": 1,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2266,
+            "sleep": 35
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2304,
+          "anonymous_exclusive": 2299,
+          "categories": {
+            "mutexlock": 1,
+            "other": 2303
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2304,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 1,
+            "other": 41,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2225,
+            "sleep": 36
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2304,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 35,
+            "other": 1,
+            "semaphore_wait": 2226,
+            "sleep": 42
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 37,
+        "mutexlock": 1,
+        "mutexwait": 1,
+        "other": 2345,
+        "semaphore_signal": 2,
+        "semaphore_wait": 6717,
+        "sleep": 113
+      },
+      "total": 9216
+    },
+    {
+      "stage_index": 14,
+      "phase": "single",
+      "stage": "Ray Tracer",
+      "sample_sha256": "823be2844fe6af09076e81f9cd888a169cd6bf0829eaeb26245620b8d5359193",
+      "ps_before_sha256": "b5aaa61b4f672d35209b1c8060581e66be3e6ccb7ba15e1b1cc1d9dde018fe53",
+      "ps_after_sha256": "23b0a5aac8f39764c5f341cf1f578ad382921e69a8ff8bcf758997600272d9da",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2276,
+          "anonymous_exclusive": 1,
+          "categories": {
+            "clock": 12,
+            "mutexdrop": 4,
+            "mutexwait": 4,
+            "other": 2,
+            "semaphore_wait": 2189,
+            "sleep": 65
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2276,
+          "anonymous_exclusive": 1398,
+          "categories": {
+            "clock": 1,
+            "mutexdrop": 15,
+            "mutexlock": 21,
+            "mutexwait": 6,
+            "other": 2224,
+            "semaphore_wait": 9
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2276,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 15,
+            "mutexlock": 1,
+            "mutexwait": 4,
+            "other": 1,
+            "semaphore_wait": 2195,
+            "sleep": 60
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2276,
+          "anonymous_exclusive": 2,
+          "categories": {
+            "clock": 10,
+            "mutexwait": 2,
+            "other": 13,
+            "semaphore_signal": 1,
+            "semaphore_wait": 2159,
+            "sleep": 91
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 38,
+        "mutexdrop": 19,
+        "mutexlock": 22,
+        "mutexwait": 16,
+        "other": 2240,
+        "semaphore_signal": 1,
+        "semaphore_wait": 6552,
+        "sleep": 216
+      },
+      "total": 9104
+    },
+    {
+      "stage_index": 15,
+      "phase": "single",
+      "stage": "Structure from Motion",
+      "sample_sha256": "308e8974e8c26fb94ccdf1a81bc4b4359341d3fefd9b2f6f32c263c23d3f60b4",
+      "ps_before_sha256": "5ef2412ad015d883f2e1da3f61fe57e7552844bbe0b5fe13b02db8b40aaf55d7",
+      "ps_after_sha256": "44779ffed94e7300727c4bbb84c45896dd93e990aaee5cf5706df329892bd90e",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2301,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 3,
+            "mutexlock": 1,
+            "semaphore_wait": 2195,
+            "sleep": 102
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2301,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 51,
+            "mutexlock": 1,
+            "semaphore_wait": 2195,
+            "sleep": 54
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2301,
+          "anonymous_exclusive": 0,
+          "categories": {
+            "clock": 27,
+            "semaphore_wait": 2220,
+            "sleep": 54
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2301,
+          "anonymous_exclusive": 2292,
+          "categories": {
+            "mutexlock": 2,
+            "other": 2299
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 81,
+        "mutexlock": 4,
+        "other": 2299,
+        "semaphore_wait": 6610,
+        "sleep": 210
+      },
+      "total": 9204
+    },
+    {
+      "stage_index": 16,
+      "phase": "multi",
+      "stage": "File Compression",
+      "sample_sha256": "12dbfb36e6a8eca75b2656328d46ee2877fe79fb0e8a00b9f95c08d5e0bab65b",
+      "ps_before_sha256": "505763f29dbb56192454da4956c6d9dbb3d5fe7f38ea4cbaca26354377dd5a5e",
+      "ps_after_sha256": "617214d9ace64ba6466c248d3e351b904986f4ea7d1bf8846089cb06f8c63b84",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2169,
+          "anonymous_exclusive": 1304,
+          "categories": {
+            "clock": 20,
+            "mutexdrop": 58,
+            "mutexlock": 54,
+            "mutexwait": 153,
+            "other": 1696,
+            "semaphore_signal": 8,
+            "semaphore_wait": 179,
+            "sleep": 1
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2169,
+          "anonymous_exclusive": 1396,
+          "categories": {
+            "clock": 29,
+            "mutexdrop": 50,
+            "mutexlock": 15,
+            "mutexwait": 93,
+            "other": 1747,
+            "semaphore_signal": 12,
+            "semaphore_wait": 222,
+            "sleep": 1
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2169,
+          "anonymous_exclusive": 1484,
+          "categories": {
+            "clock": 27,
+            "mutexdrop": 49,
+            "mutexlock": 17,
+            "mutexwait": 104,
+            "other": 1837,
+            "semaphore_signal": 8,
+            "semaphore_wait": 127
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2169,
+          "anonymous_exclusive": 1430,
+          "categories": {
+            "clock": 31,
+            "mutexdrop": 32,
+            "mutexlock": 12,
+            "mutexwait": 99,
+            "other": 1731,
+            "semaphore_signal": 8,
+            "semaphore_wait": 247,
+            "sleep": 9
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 107,
+        "mutexdrop": 189,
+        "mutexlock": 98,
+        "mutexwait": 449,
+        "other": 7011,
+        "semaphore_signal": 36,
+        "semaphore_wait": 775,
+        "sleep": 11
+      },
+      "total": 8676
+    },
+    {
+      "stage_index": 17,
+      "phase": "multi",
+      "stage": "Navigation",
+      "sample_sha256": "f89ae33abea3eeb594dd4908fff4944b11b83a96cdc1e18e0767d4211c1765db",
+      "ps_before_sha256": "b2a4d1caa31e06bdef8b5049566548a84245b2fed01b3fbd9f40691853c205c8",
+      "ps_after_sha256": "5a685e04a71c8e24e2a35bb9b55fc3289e926fec951b227d2e60e2338b30bd3e",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2156,
+          "anonymous_exclusive": 1404,
+          "categories": {
+            "clock": 15,
+            "mutexdrop": 54,
+            "mutexlock": 38,
+            "mutexwait": 107,
+            "other": 1669,
+            "semaphore_signal": 7,
+            "semaphore_wait": 262,
+            "sleep": 4
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2156,
+          "anonymous_exclusive": 1470,
+          "categories": {
+            "clock": 20,
+            "mutexdrop": 34,
+            "mutexlock": 29,
+            "mutexwait": 73,
+            "other": 1705,
+            "semaphore_signal": 11,
+            "semaphore_wait": 284
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2156,
+          "anonymous_exclusive": 1693,
+          "categories": {
+            "clock": 19,
+            "mutexdrop": 30,
+            "mutexlock": 15,
+            "mutexwait": 85,
+            "other": 1891,
+            "semaphore_signal": 13,
+            "semaphore_wait": 103
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2156,
+          "anonymous_exclusive": 1487,
+          "categories": {
+            "clock": 27,
+            "mutexdrop": 27,
+            "mutexlock": 10,
+            "mutexwait": 95,
+            "other": 1704,
+            "semaphore_signal": 6,
+            "semaphore_wait": 287
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 81,
+        "mutexdrop": 145,
+        "mutexlock": 92,
+        "mutexwait": 360,
+        "other": 6969,
+        "semaphore_signal": 37,
+        "semaphore_wait": 936,
+        "sleep": 4
+      },
+      "total": 8624
+    },
+    {
+      "stage_index": 18,
+      "phase": "multi",
+      "stage": "HTML5 Browser",
+      "sample_sha256": "f49890829eb17cee669d90d71d0ca6a519509c5ca5106b49446209704c88934b",
+      "ps_before_sha256": "fbca2ea7fb57e2a36cb4693f0daa93421fe9be35c1b53dae5ba41a30d68f4a58",
+      "ps_after_sha256": "a71e4b3a22eb7756a54d74824f0f5e745fe33146f52d2c4df263327a940a7172",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2201,
+          "anonymous_exclusive": 815,
+          "categories": {
+            "clock": 30,
+            "mutexdrop": 112,
+            "mutexlock": 73,
+            "mutexwait": 219,
+            "other": 1204,
+            "semaphore_signal": 25,
+            "semaphore_wait": 534,
+            "sleep": 4
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2201,
+          "anonymous_exclusive": 951,
+          "categories": {
+            "clock": 48,
+            "mutexdrop": 86,
+            "mutexlock": 43,
+            "mutexwait": 136,
+            "other": 1414,
+            "semaphore_signal": 33,
+            "semaphore_wait": 440,
+            "sleep": 1
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2201,
+          "anonymous_exclusive": 822,
+          "categories": {
+            "clock": 53,
+            "mutexdrop": 55,
+            "mutexlock": 29,
+            "mutexwait": 170,
+            "other": 1245,
+            "semaphore_signal": 35,
+            "semaphore_wait": 607,
+            "sleep": 7
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2201,
+          "anonymous_exclusive": 852,
+          "categories": {
+            "clock": 40,
+            "mutexdrop": 51,
+            "mutexlock": 34,
+            "mutexwait": 173,
+            "other": 1246,
+            "semaphore_signal": 16,
+            "semaphore_wait": 639,
+            "sleep": 2
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 171,
+        "mutexdrop": 304,
+        "mutexlock": 179,
+        "mutexwait": 698,
+        "other": 5109,
+        "semaphore_signal": 109,
+        "semaphore_wait": 2220,
+        "sleep": 14
+      },
+      "total": 8804
+    },
+    {
+      "stage_index": 19,
+      "phase": "multi",
+      "stage": "PDF Renderer",
+      "sample_sha256": "0e6ea16c7557630898c9dbd6fd71ca097cd8df26ffcb809c2650b1a4d15955a2",
+      "ps_before_sha256": "8c02940f02d054f8a3a47e53963f3e68e3c1e1e8036c49fe9ce2e45def10787c",
+      "ps_after_sha256": "ea61a870f9977a8ada5c25b521fc9fb3a8d4cbf8a94d095f6916f18a00493a29",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2238,
+          "anonymous_exclusive": 575,
+          "categories": {
+            "clock": 97,
+            "mutexdrop": 133,
+            "mutexlock": 77,
+            "mutexwait": 275,
+            "other": 1001,
+            "semaphore_signal": 75,
+            "semaphore_wait": 579,
+            "sleep": 1
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2238,
+          "anonymous_exclusive": 686,
+          "categories": {
+            "clock": 97,
+            "mutexdrop": 108,
+            "mutexlock": 42,
+            "mutexwait": 169,
+            "other": 1090,
+            "semaphore_signal": 60,
+            "semaphore_wait": 662,
+            "sleep": 10
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2238,
+          "anonymous_exclusive": 642,
+          "categories": {
+            "clock": 104,
+            "mutexdrop": 74,
+            "mutexlock": 39,
+            "mutexwait": 203,
+            "other": 1068,
+            "semaphore_signal": 60,
+            "semaphore_wait": 690
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2238,
+          "anonymous_exclusive": 635,
+          "categories": {
+            "clock": 105,
+            "mutexdrop": 76,
+            "mutexlock": 21,
+            "mutexwait": 194,
+            "other": 1039,
+            "semaphore_signal": 41,
+            "semaphore_wait": 761,
+            "sleep": 1
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 403,
+        "mutexdrop": 391,
+        "mutexlock": 179,
+        "mutexwait": 841,
+        "other": 4198,
+        "semaphore_signal": 236,
+        "semaphore_wait": 2692,
+        "sleep": 12
+      },
+      "total": 8952
+    },
+    {
+      "stage_index": 20,
+      "phase": "multi",
+      "stage": "Photo Library",
+      "sample_sha256": "f709285d74f3eb5a5950419aedc2aba22736e2563e23a68472448f11515d3d75",
+      "ps_before_sha256": "2a92dbc3851ad4fdce82ed4d98037b61799d38b9b734c4f516d70654639e08a7",
+      "ps_after_sha256": "51a802ca47574d1b11e298fd5a027b261857ff63def54777d3745611049a3527",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2196,
+          "anonymous_exclusive": 1040,
+          "categories": {
+            "clock": 33,
+            "mutexdrop": 149,
+            "mutexlock": 82,
+            "mutexwait": 339,
+            "other": 1339,
+            "semaphore_signal": 16,
+            "semaphore_wait": 238
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2196,
+          "anonymous_exclusive": 1121,
+          "categories": {
+            "clock": 44,
+            "mutexdrop": 95,
+            "mutexlock": 32,
+            "mutexwait": 219,
+            "other": 1332,
+            "semaphore_signal": 21,
+            "semaphore_wait": 447,
+            "sleep": 6
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2196,
+          "anonymous_exclusive": 1251,
+          "categories": {
+            "clock": 56,
+            "mutexdrop": 106,
+            "mutexlock": 33,
+            "mutexwait": 252,
+            "other": 1486,
+            "semaphore_signal": 20,
+            "semaphore_wait": 243
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2196,
+          "anonymous_exclusive": 1118,
+          "categories": {
+            "clock": 51,
+            "mutexdrop": 74,
+            "mutexlock": 24,
+            "mutexwait": 246,
+            "other": 1342,
+            "semaphore_signal": 18,
+            "semaphore_wait": 430,
+            "sleep": 11
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 184,
+        "mutexdrop": 424,
+        "mutexlock": 171,
+        "mutexwait": 1056,
+        "other": 5499,
+        "semaphore_signal": 75,
+        "semaphore_wait": 1358,
+        "sleep": 17
+      },
+      "total": 8784
+    },
+    {
+      "stage_index": 21,
+      "phase": "multi",
+      "stage": "Clang",
+      "sample_sha256": "156b3607f9eaa969150b6c84da19962db033162e04776e4a4fd8a2b27db9969f",
+      "ps_before_sha256": "a1b275610ba7bebb2d5971f35f0c872afb055b29c019f2fa8305a79007132466",
+      "ps_after_sha256": "2bbab16eb715f5dc8f3310de09844dabd1287ad37d2106fda0bcd95f1264361e",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2084,
+          "anonymous_exclusive": 1109,
+          "categories": {
+            "clock": 13,
+            "mutexdrop": 39,
+            "mutexlock": 36,
+            "mutexwait": 63,
+            "other": 1847,
+            "semaphore_signal": 13,
+            "semaphore_wait": 73
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2084,
+          "anonymous_exclusive": 1080,
+          "categories": {
+            "clock": 19,
+            "mutexdrop": 24,
+            "mutexlock": 8,
+            "mutexwait": 67,
+            "other": 1878,
+            "semaphore_signal": 9,
+            "semaphore_wait": 79
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2084,
+          "anonymous_exclusive": 1171,
+          "categories": {
+            "clock": 17,
+            "mutexdrop": 15,
+            "mutexlock": 6,
+            "mutexwait": 72,
+            "other": 1881,
+            "semaphore_signal": 3,
+            "semaphore_wait": 90
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2084,
+          "anonymous_exclusive": 1163,
+          "categories": {
+            "clock": 18,
+            "mutexdrop": 21,
+            "mutexlock": 13,
+            "mutexwait": 63,
+            "other": 1855,
+            "semaphore_signal": 7,
+            "semaphore_wait": 107
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 67,
+        "mutexdrop": 99,
+        "mutexlock": 63,
+        "mutexwait": 265,
+        "other": 7461,
+        "semaphore_signal": 32,
+        "semaphore_wait": 349
+      },
+      "total": 8336
+    },
+    {
+      "stage_index": 22,
+      "phase": "multi",
+      "stage": "Text Processing",
+      "sample_sha256": "d82dbe99a85b196ef670c4159c841df0b9722e5470f649f14dbf2fe41b73e046",
+      "ps_before_sha256": "9cb01fd6b2551ee3012e9a0693cc1f1af64cc51c0e4c43dfe894ff18548d5851",
+      "ps_after_sha256": "d389c4286a4b4818a62a55632d7248d5461ccb4ca951d9fe36dd719729f63489",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2188,
+          "anonymous_exclusive": 1069,
+          "categories": {
+            "clock": 34,
+            "mutexdrop": 51,
+            "mutexlock": 40,
+            "mutexwait": 59,
+            "other": 1263,
+            "semaphore_signal": 11,
+            "semaphore_wait": 692,
+            "sleep": 38
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2188,
+          "anonymous_exclusive": 513,
+          "categories": {
+            "clock": 61,
+            "mutexdrop": 22,
+            "mutexlock": 18,
+            "mutexwait": 50,
+            "other": 607,
+            "semaphore_signal": 5,
+            "semaphore_wait": 1355,
+            "sleep": 70
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2188,
+          "anonymous_exclusive": 548,
+          "categories": {
+            "clock": 42,
+            "mutexdrop": 19,
+            "mutexlock": 10,
+            "mutexwait": 44,
+            "other": 648,
+            "semaphore_signal": 6,
+            "semaphore_wait": 1341,
+            "sleep": 78
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2188,
+          "anonymous_exclusive": 443,
+          "categories": {
+            "clock": 42,
+            "mutexdrop": 17,
+            "mutexlock": 4,
+            "mutexwait": 43,
+            "other": 539,
+            "semaphore_signal": 3,
+            "semaphore_wait": 1442,
+            "sleep": 98
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 179,
+        "mutexdrop": 109,
+        "mutexlock": 72,
+        "mutexwait": 196,
+        "other": 3057,
+        "semaphore_signal": 25,
+        "semaphore_wait": 4830,
+        "sleep": 284
+      },
+      "total": 8752
+    },
+    {
+      "stage_index": 23,
+      "phase": "multi",
+      "stage": "Asset Compression",
+      "sample_sha256": "1dd538b58bdc006b2e6759da9faf74f20638130cb79869876cb9dfd1dd3ee7d5",
+      "ps_before_sha256": "18330af17669b9c89c7f704354e7c1323bd76d1f52c5bb6fcaa54080f63d88b8",
+      "ps_after_sha256": "98fb4c47842751173498713c9c53651eaa6461d069c2bd4b61d0bcfeb07f57ae",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2159,
+          "anonymous_exclusive": 1891,
+          "categories": {
+            "clock": 7,
+            "mutexdrop": 21,
+            "mutexlock": 28,
+            "mutexwait": 30,
+            "other": 2006,
+            "semaphore_signal": 2,
+            "semaphore_wait": 65
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2159,
+          "anonymous_exclusive": 1944,
+          "categories": {
+            "clock": 3,
+            "mutexdrop": 16,
+            "mutexlock": 3,
+            "mutexwait": 25,
+            "other": 2035,
+            "semaphore_signal": 1,
+            "semaphore_wait": 75,
+            "sleep": 1
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2159,
+          "anonymous_exclusive": 1950,
+          "categories": {
+            "clock": 6,
+            "mutexdrop": 13,
+            "mutexlock": 4,
+            "mutexwait": 28,
+            "other": 2060,
+            "semaphore_signal": 4,
+            "semaphore_wait": 44
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2159,
+          "anonymous_exclusive": 1934,
+          "categories": {
+            "clock": 5,
+            "mutexdrop": 10,
+            "mutexlock": 4,
+            "mutexwait": 32,
+            "other": 2034,
+            "semaphore_signal": 1,
+            "semaphore_wait": 73
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 21,
+        "mutexdrop": 60,
+        "mutexlock": 39,
+        "mutexwait": 115,
+        "other": 8135,
+        "semaphore_signal": 8,
+        "semaphore_wait": 257,
+        "sleep": 1
+      },
+      "total": 8636
+    },
+    {
+      "stage_index": 24,
+      "phase": "multi",
+      "stage": "Object Detection",
+      "sample_sha256": "0540a5dbe5d36aff7e9f47bd51b6735c9a576838e093220eb842ed29b7b825ac",
+      "ps_before_sha256": "1f7276190e377254b6f49a2e13713cb17dc869a0edf9f3e8c4697ce02ac9e13b",
+      "ps_after_sha256": "2cd83d67956af9c8b4579ddfaec9dcb16be4f2595fb57ed4e97f568257fb340f",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2181,
+          "anonymous_exclusive": 1212,
+          "categories": {
+            "clock": 30,
+            "mutexdrop": 116,
+            "mutexlock": 69,
+            "mutexwait": 267,
+            "other": 1445,
+            "semaphore_signal": 25,
+            "semaphore_wait": 228,
+            "sleep": 1
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2181,
+          "anonymous_exclusive": 1299,
+          "categories": {
+            "clock": 46,
+            "mutexdrop": 71,
+            "mutexlock": 41,
+            "mutexwait": 201,
+            "other": 1511,
+            "semaphore_signal": 18,
+            "semaphore_wait": 290,
+            "sleep": 3
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2181,
+          "anonymous_exclusive": 1374,
+          "categories": {
+            "clock": 33,
+            "mutexdrop": 83,
+            "mutexlock": 28,
+            "mutexwait": 193,
+            "other": 1588,
+            "semaphore_signal": 17,
+            "semaphore_wait": 239
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2181,
+          "anonymous_exclusive": 1331,
+          "categories": {
+            "clock": 45,
+            "mutexdrop": 53,
+            "mutexlock": 27,
+            "mutexwait": 213,
+            "other": 1508,
+            "semaphore_signal": 11,
+            "semaphore_wait": 322,
+            "sleep": 2
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 154,
+        "mutexdrop": 323,
+        "mutexlock": 165,
+        "mutexwait": 874,
+        "other": 6052,
+        "semaphore_signal": 71,
+        "semaphore_wait": 1079,
+        "sleep": 6
+      },
+      "total": 8724
+    },
+    {
+      "stage_index": 25,
+      "phase": "multi",
+      "stage": "Background Blur",
+      "sample_sha256": "049c468ff102e102f0eea738f2289adc9a0c11c40d54e2ccf5efc1d53ed2cc29",
+      "ps_before_sha256": "46e25385093521de224e30ab30c2d57358515f0337f81e6ceb8c9719e93b528d",
+      "ps_after_sha256": "76dbff282d295f6f9645fc1ac317d3780ca27c62bd03fa96518a3955770de65b",
+      "vcpus": [
+        {
+          "vcpu": 0,
+          "total": 2151,
+          "anonymous_exclusive": 2096,
+          "categories": {
+            "clock": 1,
+            "mutexdrop": 5,
+            "mutexlock": 4,
+            "mutexwait": 8,
+            "other": 2112,
+            "semaphore_signal": 2,
+            "semaphore_wait": 19
+          }
+        },
+        {
+          "vcpu": 1,
+          "total": 2151,
+          "anonymous_exclusive": 2100,
+          "categories": {
+            "clock": 3,
+            "mutexdrop": 3,
+            "mutexlock": 1,
+            "mutexwait": 10,
+            "other": 2111,
+            "semaphore_signal": 1,
+            "semaphore_wait": 22
+          }
+        },
+        {
+          "vcpu": 2,
+          "total": 2151,
+          "anonymous_exclusive": 2105,
+          "categories": {
+            "clock": 2,
+            "mutexdrop": 5,
+            "mutexwait": 6,
+            "other": 2114,
+            "semaphore_signal": 2,
+            "semaphore_wait": 22
+          }
+        },
+        {
+          "vcpu": 3,
+          "total": 2151,
+          "anonymous_exclusive": 2104,
+          "categories": {
+            "clock": 1,
+            "mutexdrop": 4,
+            "mutexlock": 2,
+            "mutexwait": 6,
+            "other": 2117,
+            "semaphore_signal": 1,
+            "semaphore_wait": 20
+          }
+        }
+      ],
+      "exclusive_categories": {
+        "clock": 7,
+        "mutexdrop": 17,
+        "mutexlock": 7,
+        "mutexwait": 30,
+        "other": 8454,
+        "semaphore_signal": 6,
+        "semaphore_wait": 83
+      },
+      "total": 8604
+    }
+  ],
+  "missing": [],
+  "sample_count": 26,
+  "expected_samples": 26,
+  "clock_bridge": {
+    "lower_ns": 3040253853516083,
+    "upper_ns": 3040253879224208
+  },
+  "clock_bridge_sha256": "0cd17d5bf52e120bbbef0f2519b8076402d10ce4dd924bbdff0a77db93b569b6",
+  "timing_assurance": "bridge_bounded",
+  "timing_certified_samples": 26,
+  "fullwatch_stop": "runner_terminal",
+  "limitation": "host exclusive stack observations, not CPU time or guest instruction attribution"
+}

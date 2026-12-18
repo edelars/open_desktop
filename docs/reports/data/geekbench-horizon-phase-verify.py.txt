@@ -1,0 +1,51 @@
+from pathlib import Path
+from collections import Counter
+import hashlib,json,sys
+sys.path.insert(0,'tools/bench')
+from turbo_pc_map import validate_sample,main_thread_pcs
+from background_phase_analyze import main_tree,cluster
+r=Path('work/debian-bench/runs/20261212-174700-firmware-geekbench-1vcpu')
+hashof=lambda b:hashlib.sha256(b).hexdigest()
+events_bytes=(r/'horizon-phase-events.jsonl').read_bytes(); seal=json.loads((r/'horizon-phase-seal.json').read_text()); events=[json.loads(x) for x in events_bytes.splitlines()]
+assert seal['run_id']==r.name and seal['events_sha256']==hashof(events_bytes)
+com=(r/'com1-live.txt').read_bytes(); assert seal['com1_sha256']==hashof(com)
+assert events[0]['event']=='launch' and events[-1]['event']=='stop'
+launch=events[0]; assert launch['pid']==seal['pid']==97468 and launch['uid']==501 and launch['nice']==-5
+assert launch['runner_sha256']==seal['runner_sha256']==events[-1]['runner_sha256_after']
+assert events[-1]['reason']=='horizon_cap' and events[-1]['runner_exit']==-15
+markers={e['stage']:e for e in events if e['event']=='marker'}
+assert list(markers)==['object','background','horizon']
+print('object_to_background_s', (markers['background']['observed_mono_ns']-markers['object']['observed_mono_ns'])/1e9)
+print('background_to_horizon_s', (markers['horizon']['observed_mono_ns']-markers['background']['observed_mono_ns'])/1e9)
+print('horizon_to_stop_s',(events[-1]['stop_mono_ns']-markers['horizon']['observed_mono_ns'])/1e9)
+seen=set(); intervals=[]
+for e in (x for x in events if x['event']=='sample'):
+ key=(e['stage'],e['offset_s']); assert key not in seen; seen.add(key)
+ if not e['usable']:
+  print('unusable',*key,e['error']); continue
+ data=Path(e['file']).read_bytes(); assert hashof(data)==e['sample_sha256']==seal['usable_samples'][e['file']]
+ assert e['pid']==seal['pid'] and e['runner_sha256']==seal['runner_sha256'] and e['runner_launch_wall_ns']==launch['runner_launch_wall_ns'] and e['exit']==0
+ label={'background':'Background Blur','horizon':'Horizon Detection'}[e['stage']]
+ for boundary in (e['before'],e['after']):
+  n=boundary['complete_bytes']; prefix=com[:n]
+  assert n>0 and len(prefix)==n and prefix.endswith(b'\n') and hashof(prefix)==boundary['complete_sha256'] and boundary['last_running']==label
+  assert prefix.splitlines()[-1].strip()==('Running '+label).encode()
+ start=e['start_mono_ns']; end=e['end_mono_ns']; origin=markers[e['stage']]['observed_mono_ns']
+ assert e['offset_s']*10**9<=start-origin<=(e['offset_s']+2)*10**9 and 3_500_000_000<=end-start<=8_000_000_000
+ intervals.append((start,end))
+ text=validate_sample(data,e); total,pcs=main_thread_pcs(text)
+ try:
+  tree_total,anon,named,inclusive=main_tree(text); assert total==tree_total
+ except ValueError as error:
+  anon=named=inclusive=None; print('  exclusive_tree_unavailable',str(error))
+ assert total==e['main_total'] and sum(pcs.values())==e['anonymous']
+ print('sample',*key,'start_delta_s',(start-origin)/1e9,'duration_s',(end-start)/1e9,'main',total,'direct_anon',sum(pcs.values()),'exclusive_anon',sum(anon.values()) if anon is not None else 'unavailable')
+ if pcs:
+  print('  direct_range',hex(min(pcs)),hex(max(pcs)),'64k',cluster(pcs,65536),'96k',cluster(pcs,98304))
+  print('  top_direct',[(hex(pc),count) for pc,count in Counter(pcs).most_common(10)])
+ if named is not None:
+  print('  named_exclusive',named.most_common(8)); print('  named_inclusive_nonadditive',inclusive.most_common(8))
+assert seen=={('background',1250),('background',1650),('background',2450),('background',3250),('horizon',1),('horizon',60)}
+assert all(x[1]<=y[0] for x,y in zip(sorted(intervals),sorted(intervals)[1:]))
+assert len(seal['usable_samples'])==4
+print('seal_and_boundaries PASS')

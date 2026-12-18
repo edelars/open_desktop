@@ -1208,6 +1208,11 @@ impl<'a> MachineBusSetStepIo<'a> {
 pub(crate) trait SplitLockGate {
     fn acquire(&self) -> Result<(), String>;
 
+    /// Whether this gate permits the IRETQ read-only pair.
+    fn allows_iretq_read_pair(&self) -> bool {
+        false
+    }
+
     /// A descriptor transaction needs the same quiescence as a split operand.
     fn acquire_for_descriptor(&self) -> Result<(), String> {
         self.acquire()

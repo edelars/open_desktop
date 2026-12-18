@@ -1,0 +1,70 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -9926,6 +9926,67 @@
+     }
+ 
+     #[test]
++    fn enlarged_tlb_collision_preserves_new_write_mapping_during_eviction() {
++        let page = 7u64;
++        let old_collision = page + 4096;
++        let new_collision = page + 16384;
++        let index = |p: u64| (p as usize) & (TLB_SIZE - 1);
++        assert_ne!(index(page), index(old_collision));
++        assert_eq!(index(page), index(new_collision));
++        let mut entries = vec![EMPTY_TLB; TLB_SIZE];
++        entries[index(page)] = TlbEntry {
++            tag: page,
++            frame: 11,
++            ..EMPTY_TLB
++        };
++        entries[index(old_collision)] = TlbEntry {
++            tag: old_collision,
++            frame: 11,
++            ..EMPTY_TLB
++        };
++        let mut pages = WritePages {
++            pages: [0; WritePages::INLINE],
++            count: 0,
++        };
++        pages.note(page);
++        pages.note(old_collision);
++        // A colliding page replaces the first mapping before frame 11 is invalidated.
++        entries[index(new_collision)] = TlbEntry {
++            tag: new_collision,
++            frame: 12,
++            ..EMPTY_TLB
++        };
++        evict_write_frame(&mut entries, 11, &pages);
++        assert_eq!(entries[index(new_collision)].tag, new_collision);
++        assert_eq!(entries[index(old_collision)].tag, u64::MAX);
++    }
++
++    #[test]
++    fn enlarged_tlb_leaf_invalidation_skips_replaced_collision() {
++        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
++        assert!(watch(&mut engine, &ram, 4).0);
++        assert!(watch(&mut engine, &ram, 5).0);
++        let page = 7usize;
++        let old_collision = page + 4096;
++        let new_collision = page + 16384;
++        let index = |p: usize| p & (TLB_SIZE - 1);
++        assert_ne!(index(page), index(old_collision));
++        assert_eq!(index(page), index(new_collision));
++        reference(&mut engine, 4, index(page));
++        engine.rtlb[index(page)].tag = page as u64;
++        reference(&mut engine, 4, index(old_collision));
++        engine.rtlb[index(old_collision)].tag = old_collision as u64;
++        // The old frame's reverse list still has this slot after its replacement.
++        reference(&mut engine, 5, index(new_collision));
++        engine.rtlb[index(new_collision)].tag = new_collision as u64;
++        engine.table_written(&ram, 4, 0, 8);
++        assert_eq!(engine.rtlb[index(old_collision)].tag, u64::MAX);
++        assert_eq!(engine.rtlb[index(new_collision)].tag, new_collision as u64);
++        engine.table_written(&ram, 5, 0, 8);
++        assert_eq!(engine.rtlb[index(new_collision)].tag, u64::MAX);
++    }
++
++    #[test]
+     fn retained_leaf_invalidates_refs_and_releases_on_second_write() {
+         let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
+         let (new, _, first_sequence) = watch(&mut engine, &ram, 4);

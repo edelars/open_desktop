@@ -1,0 +1,168 @@
+BG LF to fixed budget; no profile/map; B3 cancelled after A3 started.
+
+A1 work/debian-bench/runs/20261212-101515-firmware-geekbench-1vcpu
+runner=/private/tmp/od_runner_fpsr_baseline sha256_before=5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e pid=17999 uid=501 nice=-5 launch=0.040558708 background_cap=600
+object_start=925.034826958
+background_start=1161.1630035
+runner_exit=5 sha256_after=5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e maxrss=4743446528
+
+runner proof
+{
+  "run_id": "20261212-101515-firmware-geekbench-1vcpu",
+  "pid": 17999,
+  "runner_path": "/private/tmp/od_runner_fpsr_baseline",
+  "runner_sha256_before": "5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e",
+  "runner_sha256_after": "5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e",
+  "nice": -5,
+  "trace_sha256": "a3dab4e248f6a569eb66aa829095394c3703a7ac7252cf16e3adba10595c132d",
+  "transcript_sha256": "513f5c06f7c296eed4c523ad098c0f7393b6d1f8300536f912aac860d0b95ed5",
+  "stdout_sha256": "f1028bab9700cff164f25f876c36dc8bc3c62bec9d2ef8eb4df5bb4d47df450b"
+}
+
+interval
+{
+  "marker_lf_offset": 31389,
+  "marker_retired": 1162022968322,
+  "final_retired": 1183299998825,
+  "section_retired": 21277030503,
+  "section_elapsed_ns": 312499705708,
+  "transcript_bytes": 31390
+}
+
+B1 work/debian-bench/runs/20261212-104023-firmware-geekbench-1vcpu
+runner=/private/tmp/od_runner_fpsr_candidate sha256_before=cc165c5160ef305c9f81a934af7cbb0f173677e4ac72025e929084953b0b19b3 pid=31676 uid=501 nice=-5 launch=0.037806291 background_cap=600
+object_start=917.493674333
+background_start=1154.840775666
+runner_exit=5 sha256_after=cc165c5160ef305c9f81a934af7cbb0f173677e4ac72025e929084953b0b19b3 maxrss=4744314880
+
+runner proof
+{
+  "run_id": "20261212-104023-firmware-geekbench-1vcpu",
+  "pid": 31676,
+  "runner_path": "/private/tmp/od_runner_fpsr_candidate",
+  "runner_sha256_before": "cc165c5160ef305c9f81a934af7cbb0f173677e4ac72025e929084953b0b19b3",
+  "runner_sha256_after": "cc165c5160ef305c9f81a934af7cbb0f173677e4ac72025e929084953b0b19b3",
+  "nice": -5,
+  "trace_sha256": "6783aacbb714b25b32ed31185a91abc2d34cc11feb52ef6af5aa64ec5db33ca9",
+  "transcript_sha256": "513f5c06f7c296eed4c523ad098c0f7393b6d1f8300536f912aac860d0b95ed5",
+  "stdout_sha256": "c17bd62fcfe3a9e6615d96498310d1120b70b50143e38163e10982157539fcef"
+}
+
+interval
+{
+  "marker_lf_offset": 31389,
+  "marker_retired": 1162022968322,
+  "final_retired": 1183299998825,
+  "section_retired": 21277030503,
+  "section_elapsed_ns": 313360869291,
+  "transcript_bytes": 31390
+}
+
+B2 work/debian-bench/runs/20261212-110608-firmware-geekbench-1vcpu
+runner=/private/tmp/od_runner_fpsr_candidate sha256_before=cc165c5160ef305c9f81a934af7cbb0f173677e4ac72025e929084953b0b19b3 pid=44782 uid=501 nice=-5 launch=0.035491083 background_cap=600
+object_start=922.603714083
+background_start=1158.467141625
+runner_exit=5 sha256_after=cc165c5160ef305c9f81a934af7cbb0f173677e4ac72025e929084953b0b19b3 maxrss=4745068544
+
+runner proof
+{
+  "run_id": "20261212-110608-firmware-geekbench-1vcpu",
+  "pid": 44782,
+  "runner_path": "/private/tmp/od_runner_fpsr_candidate",
+  "runner_sha256_before": "cc165c5160ef305c9f81a934af7cbb0f173677e4ac72025e929084953b0b19b3",
+  "runner_sha256_after": "cc165c5160ef305c9f81a934af7cbb0f173677e4ac72025e929084953b0b19b3",
+  "nice": -5,
+  "trace_sha256": "57aa82d93ab880a8bc0bab079f5ec793eeaa860d805897b4377d66ce9c3b99e4",
+  "transcript_sha256": "513f5c06f7c296eed4c523ad098c0f7393b6d1f8300536f912aac860d0b95ed5",
+  "stdout_sha256": "5c25a04b17c8b7cfd1b468ee60946409bbd5f02d4a282ea3d2f1f62b586cf2b0"
+}
+
+interval
+{
+  "marker_lf_offset": 31389,
+  "marker_retired": 1162022968322,
+  "final_retired": 1183299998825,
+  "section_retired": 21277030503,
+  "section_elapsed_ns": 302234720209,
+  "transcript_bytes": 31390
+}
+
+A2 work/debian-bench/runs/20261212-113110-firmware-geekbench-1vcpu
+runner=/private/tmp/od_runner_fpsr_baseline sha256_before=5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e pid=59378 uid=501 nice=-5 launch=0.039697916 background_cap=600
+object_start=949.246097333
+background_start=1184.275857125
+runner_exit=5 sha256_after=5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e maxrss=4744052736
+
+runner proof
+{
+  "run_id": "20261212-113110-firmware-geekbench-1vcpu",
+  "pid": 59378,
+  "runner_path": "/private/tmp/od_runner_fpsr_baseline",
+  "runner_sha256_before": "5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e",
+  "runner_sha256_after": "5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e",
+  "nice": -5,
+  "trace_sha256": "562cbae5f0921e37f2f65c716532686a64fb2027a559258a6bd8907ef9706719",
+  "transcript_sha256": "513f5c06f7c296eed4c523ad098c0f7393b6d1f8300536f912aac860d0b95ed5",
+  "stdout_sha256": "0e9148eb85876cf2ea109ae41c0eab8b5d062d6283a90750f278b3c6fb485ec4"
+}
+
+interval
+{
+  "marker_lf_offset": 31389,
+  "marker_retired": 1162022968322,
+  "final_retired": 1183299998825,
+  "section_retired": 21277030503,
+  "section_elapsed_ns": 313297389916,
+  "transcript_bytes": 31390
+}
+
+A3 unmatched work/debian-bench/runs/20261212-115759-firmware-geekbench-1vcpu
+runner=/private/tmp/od_runner_fpsr_baseline sha256_before=5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e pid=77825 uid=501 nice=-5 launch=0.038062416 background_cap=600
+object_start=910.186844791
+background_start=1147.9394245
+runner_exit=5 sha256_after=5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e maxrss=4744019968
+
+runner proof
+{
+  "run_id": "20261212-115759-firmware-geekbench-1vcpu",
+  "pid": 77825,
+  "runner_path": "/private/tmp/od_runner_fpsr_baseline",
+  "runner_sha256_before": "5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e",
+  "runner_sha256_after": "5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e",
+  "nice": -5,
+  "trace_sha256": "eb315a9ec650d22eb5e268a3421571bdadff13b373ff147a4f1a7ddaa4aca088",
+  "transcript_sha256": "513f5c06f7c296eed4c523ad098c0f7393b6d1f8300536f912aac860d0b95ed5",
+  "stdout_sha256": "a60f21fe043ba24efec27685093913da8aaa589b9b09fed0b846ab3a699cc4bd"
+}
+
+interval
+{
+  "marker_lf_offset": 31389,
+  "marker_retired": 1162022968322,
+  "final_retired": 1183299998825,
+  "section_retired": 21277030503,
+  "section_elapsed_ns": 315947745959,
+  "transcript_bytes": 31390
+}
+
+Executed VM launch commands and read-only interval checks:
+
+A1 runner=/private/tmp/od_runner_fpsr_baseline sha256=5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e
+sudo -n nice -n -5 su senya -c 'unset OD_FPSR_MICRO_DIAG OD_TURBO_PC_MAP_OUT OD_TURBO_PC_DETAIL_RIP OD_BACKGROUND_PC_TRIGGER OD_BACKGROUND_PC_DETAIL_TARGET OD_BACKGROUND_PC_SNAPSHOT_OUT OD_BACKGROUND_PC_REQUEST_FD; OD_SECTION_RUNNER=/private/tmp/od_runner_fpsr_baseline OD_BACKGROUND_LF_CAP=600 python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 1183300000000 --com1-live'
+python3 tools/bench/com1_lf_interval.py --runner-sha256 5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e --budget 1183300000000 --final-retired 1183299998825 --marker '  Running Background Blur' work/debian-bench/runs/20261212-101515-firmware-geekbench-1vcpu
+
+B1 runner=/private/tmp/od_runner_fpsr_candidate sha256=cc165c5160ef305c9f81a934af7cbb0f173677e4ac72025e929084953b0b19b3
+sudo -n nice -n -5 su senya -c 'unset OD_FPSR_MICRO_DIAG OD_TURBO_PC_MAP_OUT OD_TURBO_PC_DETAIL_RIP OD_BACKGROUND_PC_TRIGGER OD_BACKGROUND_PC_DETAIL_TARGET OD_BACKGROUND_PC_SNAPSHOT_OUT OD_BACKGROUND_PC_REQUEST_FD; OD_SECTION_RUNNER=/private/tmp/od_runner_fpsr_candidate OD_BACKGROUND_LF_CAP=600 python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 1183300000000 --com1-live'
+python3 tools/bench/com1_lf_interval.py --runner-sha256 cc165c5160ef305c9f81a934af7cbb0f173677e4ac72025e929084953b0b19b3 --budget 1183300000000 --final-retired 1183299998825 --marker '  Running Background Blur' work/debian-bench/runs/20261212-104023-firmware-geekbench-1vcpu
+
+B2 runner=/private/tmp/od_runner_fpsr_candidate sha256=cc165c5160ef305c9f81a934af7cbb0f173677e4ac72025e929084953b0b19b3
+sudo -n nice -n -5 su senya -c 'unset OD_FPSR_MICRO_DIAG OD_TURBO_PC_MAP_OUT OD_TURBO_PC_DETAIL_RIP OD_BACKGROUND_PC_TRIGGER OD_BACKGROUND_PC_DETAIL_TARGET OD_BACKGROUND_PC_SNAPSHOT_OUT OD_BACKGROUND_PC_REQUEST_FD; OD_SECTION_RUNNER=/private/tmp/od_runner_fpsr_candidate OD_BACKGROUND_LF_CAP=600 python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 1183300000000 --com1-live'
+python3 tools/bench/com1_lf_interval.py --runner-sha256 cc165c5160ef305c9f81a934af7cbb0f173677e4ac72025e929084953b0b19b3 --budget 1183300000000 --final-retired 1183299998825 --marker '  Running Background Blur' work/debian-bench/runs/20261212-110608-firmware-geekbench-1vcpu
+
+A2 runner=/private/tmp/od_runner_fpsr_baseline sha256=5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e
+sudo -n nice -n -5 su senya -c 'unset OD_FPSR_MICRO_DIAG OD_TURBO_PC_MAP_OUT OD_TURBO_PC_DETAIL_RIP OD_BACKGROUND_PC_TRIGGER OD_BACKGROUND_PC_DETAIL_TARGET OD_BACKGROUND_PC_SNAPSHOT_OUT OD_BACKGROUND_PC_REQUEST_FD; OD_SECTION_RUNNER=/private/tmp/od_runner_fpsr_baseline OD_BACKGROUND_LF_CAP=600 python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 1183300000000 --com1-live'
+python3 tools/bench/com1_lf_interval.py --runner-sha256 5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e --budget 1183300000000 --final-retired 1183299998825 --marker '  Running Background Blur' work/debian-bench/runs/20261212-113110-firmware-geekbench-1vcpu
+
+A3 runner=/private/tmp/od_runner_fpsr_baseline sha256=5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e
+sudo -n nice -n -5 su senya -c 'unset OD_FPSR_MICRO_DIAG OD_TURBO_PC_MAP_OUT OD_TURBO_PC_DETAIL_RIP OD_BACKGROUND_PC_TRIGGER OD_BACKGROUND_PC_DETAIL_TARGET OD_BACKGROUND_PC_SNAPSHOT_OUT OD_BACKGROUND_PC_REQUEST_FD; OD_SECTION_RUNNER=/private/tmp/od_runner_fpsr_baseline OD_BACKGROUND_LF_CAP=600 python3 tools/bench/debian_bench.py --runner tools/bench/background_lf_runner.py --vcpus 1 --mode geekbench --budget 1183300000000 --com1-live'
+python3 tools/bench/com1_lf_interval.py --runner-sha256 5481d675314a841e04ae14cef869fd57b01cb9d6b9d5d636edda217911aa924e --budget 1183300000000 --final-retired 1183299998825 --marker '  Running Background Blur' work/debian-bench/runs/20261212-115759-firmware-geekbench-1vcpu

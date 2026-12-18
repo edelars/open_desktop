@@ -1,0 +1,149 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -5982,6 +5982,146 @@
+         COHORT_TIMEOUT_HOOKS.fetch_add(1, SEQ);
+     }
+ 
++    static LOSER_TIMEOUT_ENTERED: AtomicBool = AtomicBool::new(false);
++    static LOSER_TIMEOUT_RELEASE_HOOK: AtomicBool = AtomicBool::new(false);
++    static LOSER_TIMEOUT_LOST: AtomicBool = AtomicBool::new(false);
++
++    fn hold_loser_timeout_gather(cpu: usize) {
++        assert_eq!(cpu, 0);
++        LOSER_TIMEOUT_ENTERED.store(true, SEQ);
++        let until = Instant::now() + WAIT;
++        while !LOSER_TIMEOUT_RELEASE_HOOK.load(SEQ) && Instant::now() < until {
++            thread::yield_now();
++        }
++        assert!(
++            LOSER_TIMEOUT_RELEASE_HOOK.load(SEQ),
++            "gather hook timed out"
++        );
++    }
++
++    fn note_loser_timeout_cas(cpu: usize) {
++        assert_eq!(cpu, 0);
++        LOSER_TIMEOUT_LOST.store(true, SEQ);
++    }
++
++    #[test]
++    fn gathered_loser_timeout_clears_quiet_without_releasing_owner() {
++        LOSER_TIMEOUT_ENTERED.store(false, SEQ);
++        LOSER_TIMEOUT_RELEASE_HOOK.store(false, SEQ);
++        LOSER_TIMEOUT_LOST.store(false, SEQ);
++        let mut board = board(2);
++        for (cpu, rip, stack) in [(0, CODE_0, STACK_0), (1, CODE_1, STACK_1)] {
++            install(
++                &mut board,
++                cpu,
++                long_state(rip, stack, TABLES_0, false),
++                0xd01,
++            );
++        }
++        let started = [AtomicBool::new(false), AtomicBool::new(false)];
++        let ready = AtomicUsize::new(0);
++        let begin = [AtomicBool::new(false), AtomicBool::new(false)];
++        let owner_ready = AtomicBool::new(false);
++        let release_owner = AtomicBool::new(false);
++        let release_loser = AtomicBool::new(false);
++        let (sender, receiver) = std::sync::mpsc::channel();
++        // Even if a controller assertion fails, do not strand either worker or the hook.
++        struct ReleaseOnDrop<'a> {
++            begin: &'a [AtomicBool; 2],
++            owner: &'a AtomicBool,
++            loser: &'a AtomicBool,
++        }
++        impl Drop for ReleaseOnDrop<'_> {
++            fn drop(&mut self) {
++                for flag in self.begin {
++                    flag.store(true, SEQ);
++                }
++                LOSER_TIMEOUT_RELEASE_HOOK.store(true, SEQ);
++                self.owner.store(true, SEQ);
++                self.loser.store(true, SEQ);
++            }
++        }
++        let (report, ()) = run_threads_with(
++            &mut board,
++            ParallelConfig {
++                split_timeout: Duration::from_millis(50),
++                cohort_quiet: Some(hold_loser_timeout_gather),
++                cohort_lost: Some(note_loser_timeout_cas),
++                ..open_config(8)
++            },
++            true,
++            &|call| {
++                if !started[call.cpu].swap(true, SEQ) {
++                    ready.fetch_or(1 << call.cpu, SEQ);
++                    let until = Instant::now() + WAIT;
++                    while !begin[call.cpu].load(SEQ) && Instant::now() < until {
++                        thread::yield_now();
++                    }
++                    assert!(begin[call.cpu].load(SEQ), "controller did not start worker");
++                    if call.cpu == 1 {
++                        call.gate.acquire_for_descriptor().unwrap();
++                        owner_ready.store(true, SEQ);
++                        while !release_owner.load(SEQ) && Instant::now() < until {
++                            thread::yield_now();
++                        }
++                        call.gate.release();
++                    } else {
++                        let outcome = call.gate.acquire_for_descriptor();
++                        sender.send(outcome).unwrap();
++                        while !release_loser.load(SEQ) && Instant::now() < until {
++                            thread::yield_now();
++                        }
++                    }
++                }
++                Ok(Executed::default())
++            },
++            None,
++            |control| {
++                let _cleanup = ReleaseOnDrop {
++                    begin: &begin,
++                    owner: &release_owner,
++                    loser: &release_loser,
++                };
++                assert!(control.wait_until(WAIT, || ready.load(SEQ) == 3));
++                control
++                    .shared
++                    .last_descriptor_request
++                    .store(1, Ordering::Relaxed);
++                begin[0].store(true, SEQ);
++                assert!(control.wait_until(WAIT, || LOSER_TIMEOUT_ENTERED.load(SEQ)));
++                assert!(control.shared.cells[0].quiet.load(SEQ));
++                assert_eq!(control.shared.split_owner.load(SEQ), NO_OWNER);
++                begin[1].store(true, SEQ);
++                assert!(control.wait_until(WAIT, || owner_ready.load(SEQ)));
++                assert_eq!(control.shared.split_owner.load(SEQ), 1);
++                // Keep the winning gate held until the losing requester times out.
++                LOSER_TIMEOUT_RELEASE_HOOK.store(true, SEQ);
++                let outcome = receiver.recv_timeout(WAIT);
++                let lost = LOSER_TIMEOUT_LOST.load(SEQ);
++                let owner = control.shared.split_owner.load(SEQ);
++                let loser_quiet = control.shared.cells[0].quiet.load(SEQ);
++                let loser_safe = control.shared.cells[0].safe.load(SEQ);
++                let loser_busy = control.shared.cells[0].busy.load(SEQ);
++                let ending = control.is_finished();
++                release_loser.store(true, SEQ);
++                release_owner.store(true, SEQ);
++                assert_eq!(
++                    outcome.unwrap().unwrap_err(),
++                    "the exclusive vCPU did not release in time"
++                );
++                assert!(lost, "the gathered requester must lose its CAS");
++                assert_eq!(
++                    owner, 1,
++                    "the loser must not release the other owner's gate"
++                );
++                assert!(!loser_quiet && !loser_safe && loser_busy && !ending);
++            },
++        )
++        .unwrap();
++        assert_joined(&report, 2);
++        assert_eq!(report.finished, ParallelFinish::Stopped);
++    }
++
+     #[test]
+     fn cohort_same_cpu_skips_gather_and_other_cpu_gathers_before_timeout() {
+         COHORT_TIMEOUT_HOOKS.store(0, SEQ);

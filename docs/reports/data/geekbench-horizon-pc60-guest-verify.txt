@@ -1,0 +1,4 @@
+work/debian-bench/firmware.bin: OK
+work/debian-bench/out/rootfs.raw: OK
+work/debian-bench/out/vmlinuz: OK
+work/debian-bench/out/initrd.img: OK

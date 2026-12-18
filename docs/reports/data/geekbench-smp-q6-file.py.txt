@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Bound a runner-Q6 Single File diagnostic; preserve child stdout/stderr."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+RUNNER = Path(__file__).resolve().with_name('runner-Q6')
+BUDGET = '180000000000'
+LIMIT = 300.0
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+def arguments(args):
+    values = {'--image': 1, '--disk': 2, '--disk-write-cache': 1, '--nvram-in': 1,
+              '--nvram-out': 1, '--com1-out': 1, '--com1-live': 1, '--budget': 1,
+              '--ram-mib': 1, '--cpu-loop': 1, '--guest': 1, '--msr-unknown': 1,
+              '--vcpus': 1}
+    flags = {'--nvme-pci', '--parallel'}
+    if not args or args[0] != 'boot-firmware':
+        raise ValueError('boot-firmware required')
+    found = {}
+    i = 1
+    while i < len(args):
+        key = args[i]
+        if key in flags:
+            found.setdefault(key, []).append(True)
+            i += 1
+        elif key in values and i + 1 < len(args) and not args[i + 1].startswith('--'):
+            found.setdefault(key, []).append(args[i + 1])
+            i += 2
+        else:
+            raise ValueError(f'unexpected or malformed argument: {key}')
+    if any(len(found.get(k, [])) != n for k, n in values.items()) or any(len(found.get(k, [])) != 1 for k in flags):
+        raise ValueError('missing or duplicated argument')
+    for key, value in {'--budget': BUDGET, '--ram-mib': '4096', '--cpu-loop': 'unified',
+                       '--guest': 'windows', '--msr-unknown': 'gp', '--vcpus': '4'}.items():
+        if found[key] != [value]:
+            raise ValueError(f'incorrect {key}')
+    com = Path(found['--com1-live'][0]); out = com.parent
+    if (com.name != 'com1-live.txt' or Path(found['--com1-out'][0]) != out / 'com1.bin'
+            or Path(found['--nvram-in'][0]) != out / 'seed.nv'
+            or Path(found['--nvram-out'][0]) != out / 'nvram.out'
+            or [Path(p) for p in found['--disk']] != [out / 'esp.raw', out / 'working.raw']
+            or Path(found['--disk-write-cache'][0]) != out / 'working.raw'):
+        raise ValueError('unexpected run paths')
+    proof = out / 'q6-file-proof.json'
+    if any(p.exists() or p.is_symlink() for p in (com, out / 'com1.bin', out / 'nvram.out', proof)):
+        raise ValueError('output path is not fresh')
+    return com, proof
+
+def child_uid(pid):
+    result = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'uid='],
+                            capture_output=True, text=True, timeout=2, check=True)
+    text = result.stdout.strip()
+    if not text.isdecimal():
+        raise ValueError('cannot determine child UID')
+    return int(text)
+
+def stop(child):
+    if child.poll() is None:
+        try:
+            child.terminate()
+        except ProcessLookupError:
+            pass
+    try:
+        return child.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            child.kill()
+        except ProcessLookupError:
+            pass
+        return child.wait(timeout=2)
+
+def markers(data):
+    complete = data[:data.rfind(b'\n') + 1]
+    lines = complete.splitlines()
+    file_marker = any(line.strip() == b'Running File Compression' for line in lines)
+    navigation = any(line.strip() == b'Running Navigation' for line in lines)
+    multi = any(line.strip() == b'Multi-Core' for line in lines)
+    segfault = b'segfault' in data.lower()
+    return file_marker, navigation, multi, segfault
+
+def last_report(path):
+    if not path.exists():
+        return None
+    for line in reversed(path.read_text(errors='replace').splitlines()):
+        if line.strip().startswith('{'):
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                pass
+    return None
+
+def main():
+    try:
+        com, proof_path = arguments(sys.argv[1:])
+        before = digest(RUNNER)
+    except (OSError, ValueError) as error:
+        print(f'Q6-FILE invalid launch: {error}', file=sys.stderr)
+        return 2
+    env = {key: value for key, value in os.environ.items() if not key.startswith('OD_')}
+    env['OD_PHASE_GB_FILE'] = '1'
+    child = None
+    received_signal = None
+    def forward(signum, _frame):
+        nonlocal received_signal
+        received_signal = signum
+        if child is not None and child.poll() is None:
+            try:
+                child.send_signal(signum)
+            except ProcessLookupError:
+                pass
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+    start = time.monotonic()
+    reason = 'natural_exit'
+    uid = priority = None
+    error = None
+    data = b''
+    try:
+        # No pipes: the real runner writes directly to debian_bench's stdout/stderr files.
+        child = subprocess.Popen([str(RUNNER), *sys.argv[1:]], env=env)
+        try:
+            uid = child_uid(child.pid)
+            priority = os.getpriority(os.PRIO_PROCESS, child.pid)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            error = f'child identity unavailable: {exc}'
+            reason = 'identity_error'
+        if error is None and (uid != 501 or priority != -5):
+            error = f'child identity mismatch: uid={uid} nice={priority}'
+            reason = 'identity_error'
+        while child.poll() is None and reason == 'natural_exit':
+            if received_signal is not None:
+                reason = 'forwarded_signal'
+                break
+            data = com.read_bytes() if com.exists() else b''
+            _, _, multi, segfault = markers(data)
+            if segfault or multi:
+                reason = 'segfault' if segfault else 'multi_core'
+                break
+            if time.monotonic() - start >= LIMIT:
+                reason = 'timeout'
+                break
+            time.sleep(0.05)
+        code = child.wait() if child.poll() is not None else stop(child)
+        data = com.read_bytes() if com.exists() else b''
+        file_marker, navigation, multi, segfault = markers(data)
+        report = last_report(com.parent / 'stdout.txt')
+        after = digest(RUNNER)
+        if received_signal is not None and reason == 'natural_exit':
+            reason = 'forwarded_signal'
+        if reason == 'natural_exit' and (multi or segfault):
+            reason = 'multi_core' if multi else 'segfault'
+        lines = data[:data.rfind(b'\n') + 1].splitlines()
+        file_positions = [i for i, line in enumerate(lines) if line.strip() == b'Running File Compression']
+        nav_positions = [i for i, line in enumerate(lines) if line.strip() == b'Running Navigation']
+        phase_order = bool(file_positions and nav_positions and file_positions[0] < nav_positions[0])
+        budget_exhausted = isinstance(report, dict) and report.get('exit') == 'budget_exhausted'
+        if not navigation:
+            if budget_exhausted:
+                print('Q6-FILE budget exhausted before Running Navigation; diagnostic window incomplete', file=sys.stderr)
+            else:
+                print('Q6-FILE Running Navigation not observed; diagnostic window incomplete', file=sys.stderr)
+        if navigation and not phase_order:
+            print('Q6-FILE phase markers are out of order; diagnostic window invalid', file=sys.stderr)
+        quantum = report.get('quantum_instructions') if isinstance(report, dict) else None
+        valid = (reason == 'natural_exit' and code == 0 and before == after and uid == 501
+                 and priority == -5 and phase_order and not multi and not segfault
+                 and quantum == 65536)
+        proof = dict(runner=str(RUNNER), runner_sha256_before=before, runner_sha256_after=after,
+                     pid=child.pid, uid=uid, nice=priority, budget=int(BUDGET),
+                     quantum_source='native_default', expected_quantum=65536, observed_quantum=quantum,
+                     phase='Single File Compression→Navigation', com1=str(com), com1_sha256=hashlib.sha256(data).hexdigest(),
+                     com1_bytes=len(data), file_marker=file_marker, navigation=navigation, phase_order=phase_order,
+                     multi_core=multi, segfault=segfault, reason=reason, runner_exit=code,
+                     runner_report_exit=report.get('exit') if isinstance(report, dict) else None,
+                     budget_exhausted=budget_exhausted, elapsed_seconds=time.monotonic()-start,
+                     error=error, valid=valid)
+        with proof_path.open('x') as stream:
+            json.dump(proof, stream, indent=2, sort_keys=True)
+            stream.write('\n')
+        print(f'Q6-FILE pid={child.pid} uid={uid} nice={priority} runner={RUNNER} sha_before={before} sha_after={after} reason={reason} navigation={navigation} quantum={quantum} valid={valid} proof={proof_path}', file=sys.stderr)
+        if before != after or error is not None or reason in ('segfault', 'multi_core') or (quantum is not None and quantum != 65536):
+            return 1
+        if reason == 'timeout':
+            return 124
+        if code < 0:
+            signum = -code
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+        return code
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if child is not None:
+            stop(child)
+        print(f'Q6-FILE wrapper error: {exc}', file=sys.stderr)
+        return 2
+
+if __name__ == '__main__':
+    sys.exit(main())

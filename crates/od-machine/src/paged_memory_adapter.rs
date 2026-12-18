@@ -11,7 +11,7 @@ use crate::execution_observations::{
     LINUX_ELF_STACK_COPY_WALK_ENTRY_CAPACITY, LINUX_RELOCATE_VMA_DOWN_TLB_FINISH_CALL_RIP,
     LINUX_RELOCATE_VMA_DOWN_TLB_FINISH_RETURN_RIP, LINUX_SETUP_ARG_PAGES_STACK_SHIFT_RIP,
     LINUX_TLB_FINISH_MMU_ACTUAL_POST_RIP, LinuxExecutionObservationCollector,
-    PendingPostIretObservation, PostIretPageWalkSnapshot,
+    PageFaultSignatureSnapshot, PendingPostIretObservation, PostIretPageWalkSnapshot,
 };
 use crate::fetch_cache_report::{C5Split, LinuxWalkCounts, WalkCounter};
 use crate::fetch_cache_sweep::FetchCacheSweep;
@@ -24,6 +24,20 @@ use crate::page_walk::{
     VectorRamAccess, access_long64_2m_ram_vector, translate_long64_2m_ram_read_only_with_tables,
     translate_long64_2m_ram_read_only_with_trace,
 };
+
+fn filtered_page_fault_signature_matches(
+    cpl3: bool,
+    vector: u8,
+    error_code: u32,
+    instruction_bytes: &[u8],
+    signature: &[u8],
+) -> bool {
+    cpl3 && vector == 14
+        && error_code == 4
+        && !signature.is_empty()
+        && signature.len() <= 15
+        && instruction_bytes == signature
+}
 use crate::{
     GuestLinearAddress, GuestPhysicalAddress, GuestPhysicalRange, Long64ProbeConfig, MachineBus,
     MemoryRegionKind, PageFaultReason, PageTableLevel, RamAccessOperation, TrackedAccessError,
@@ -2376,6 +2390,7 @@ pub(crate) struct PagedCpl0SetReport {
     pub(crate) instructions_executed: u64,
     pub(crate) rflags_defined: u64,
     pub(crate) page_fault: Option<PageFaultRecord>,
+    pub(crate) page_fault_signature_snapshot: Option<PageFaultSignatureSnapshot>,
     pub(crate) memory_error: Option<TrackedAccessError>,
     /// Every retired `MOV CR3`, in order, including one whose walker rebuild failed
     /// (`Cr3EffectMismatch`, `Cr3SnapshotRejected`: the failing event is the last entry).
@@ -2733,6 +2748,7 @@ pub(crate) fn run_cpl0_set_paged_turbo(
         Some(turbo),
         cr0_journal,
         None,
+        None,
     )
 }
 
@@ -2923,6 +2939,7 @@ pub(crate) fn run_cpl0_set_loop(
             None,
             cr0_journal,
             parallel_rdtsc,
+            None,
         );
     }
     match (trace, elf) {
@@ -2951,6 +2968,7 @@ pub(crate) fn run_cpl0_set_loop(
             None,
             cr0_journal,
             parallel_rdtsc,
+            None,
         ),
         (true, false) => run_cpl0_set_loop_impl::<true, false, false>(
             state,
@@ -2977,6 +2995,7 @@ pub(crate) fn run_cpl0_set_loop(
             None,
             cr0_journal,
             parallel_rdtsc,
+            None,
         ),
         (false, true) => run_cpl0_set_loop_impl::<false, true, false>(
             state,
@@ -3003,6 +3022,7 @@ pub(crate) fn run_cpl0_set_loop(
             None,
             cr0_journal,
             parallel_rdtsc,
+            None,
         ),
         (false, false) => run_cpl0_set_loop_impl::<false, false, false>(
             state,
@@ -3029,6 +3049,7 @@ pub(crate) fn run_cpl0_set_loop(
             None,
             cr0_journal,
             parallel_rdtsc,
+            None,
         ),
     }
 }
@@ -3058,6 +3079,7 @@ pub(crate) fn run_cpl0_set_loop_turbo(
     on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
     parallel_rdtsc: Option<&mut dyn FnMut(u64) -> Result<(u64, bool), ()>>,
+    page_fault_signature: Option<&[u8]>,
 ) -> PagedCpl0SetReport {
     run_cpl0_set_loop_impl::<false, false, false>(
         state,
@@ -3084,6 +3106,7 @@ pub(crate) fn run_cpl0_set_loop_turbo(
         Some(turbo),
         cr0_journal,
         parallel_rdtsc,
+        page_fault_signature,
     )
 }
 
@@ -3117,6 +3140,7 @@ fn run_cpl0_set_loop_impl<
     turbo: Option<crate::turbo::TurboHook<'_>>,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
     mut parallel_rdtsc: Option<&mut dyn FnMut(u64) -> Result<(u64, bool), ()>>,
+    page_fault_signature: Option<&[u8]>,
 ) -> PagedCpl0SetReport {
     // S7-32: a set with the CR8 member keeps CR8 in a cell the board binds to the LAPIC TPR at
     // the boundaries of this loop; without the binding the TPR would never see a CR8 write.
@@ -3161,6 +3185,7 @@ fn run_cpl0_set_loop_impl<
                 instructions_executed: 0,
                 rflags_defined,
                 page_fault: None,
+                page_fault_signature_snapshot: None,
                 memory_error: None,
                 translation_context_changes: Vec::new(),
                 cr3,
@@ -3200,6 +3225,7 @@ fn run_cpl0_set_loop_impl<
     // CR3 of the last retired MOV CR3 (the initial root before any), independent of
     // whether the walker could be rebuilt for it.
     let mut reported_cr3 = cr3;
+    let mut page_fault_signature_snapshot = None;
     let mut delivered_exceptions = 0u64;
     let mut delivered_page_faults = 0u64;
     let mut delivered_general_protection_faults = 0u64;
@@ -4233,7 +4259,8 @@ fn run_cpl0_set_loop_impl<
             if compatibility32 { None } else { cache },
             Some(&walks),
         );
-        memory.capture_page_fault_trace = execution_observations.is_some();
+        memory.capture_page_fault_trace =
+            execution_observations.is_some() || page_fault_signature.is_some();
         memory.descriptor_gate = split_gate;
         if !compatibility32 && let Some(hook) = turbo.as_mut() {
             // ADR-0023 slice C5a: the engine runs CPL3 too and hands the step its decode of an
@@ -4426,6 +4453,85 @@ fn run_cpl0_set_loop_impl<
             if let Cpl0ProfileSetExit::Run(RunExit::Fault(fault)) = &done.exit
                 && state.idtr.is_some()
             {
+                if page_fault_signature_snapshot.is_none()
+                    && cpl3
+                    && fault.vector == 14
+                    && fault.error_code == Some(4)
+                    && let Some(signature) = page_fault_signature
+                    && (1..=15).contains(&signature.len())
+                {
+                    let mut instruction_bytes = vec![0; signature.len()];
+                    let user_context = AccessContext {
+                        privilege: PrivilegeLevel::Ring3,
+                        ..context
+                    };
+                    let instruction_read = memory.bus.read_virtual_ram_diagnostic(
+                        &memory.paging,
+                        instruction_rip,
+                        GuestLinearAddress::new(instruction_rip),
+                        user_context,
+                        &mut instruction_bytes,
+                    );
+                    let signature_matches = instruction_read.is_ok()
+                        && filtered_page_fault_signature_matches(
+                            cpl3,
+                            fault.vector,
+                            fault.error_code.unwrap_or_default(),
+                            &instruction_bytes,
+                            signature,
+                        );
+                    if signature_matches {
+                        let gprs: [u64; 16] = state
+                            .gpr
+                            .as_slice()
+                            .try_into()
+                            .expect("LongModeState has the 16 architectural GPRs");
+                        let cr2 = memory.page_fault.as_ref().map_or(
+                            fault.linear_address.unwrap_or(0),
+                            PageFaultRecord::cr2_value,
+                        );
+                        let mut pointer_windows = Vec::with_capacity(3);
+                        for (base, offset, byte_count) in
+                            [(gprs[3], 0xa8, 8), (gprs[0], 0x40, 8), (gprs[14], 0, 32)]
+                        {
+                            if let Some(address) = base.checked_add(offset) {
+                                let mut bytes = vec![0; byte_count];
+                                let readable = memory
+                                    .bus
+                                    .read_virtual_ram_diagnostic(
+                                        &memory.paging,
+                                        instruction_rip,
+                                        GuestLinearAddress::new(address),
+                                        user_context,
+                                        &mut bytes,
+                                    )
+                                    .is_ok();
+                                if !readable {
+                                    bytes.clear();
+                                }
+                                pointer_windows.push(crate::PageFaultMemoryWindow {
+                                    address,
+                                    bytes,
+                                    readable,
+                                });
+                            }
+                        }
+                        page_fault_signature_snapshot = Some(PageFaultSignatureSnapshot {
+                            vcpu,
+                            rip: instruction_rip,
+                            cr2,
+                            error_code: fault.error_code.unwrap_or_default(),
+                            cr3: reported_cr3,
+                            state_cr3: state.cr3,
+                            rflags: state.rflags,
+                            cs_selector: state.cs_selector,
+                            gprs,
+                            instruction_bytes,
+                            pointer_windows,
+                            page_walk: memory.page_fault_trace.clone(),
+                        });
+                    }
+                }
                 let faulting_context = execution_observations
                     .as_ref()
                     .filter(|_| fault.vector == 14)
@@ -4816,6 +4922,7 @@ fn run_cpl0_set_loop_impl<
         instructions_executed: instructions_executed - quantum_base,
         rflags_defined: current_rflags_defined,
         page_fault,
+        page_fault_signature_snapshot,
         memory_error,
         translation_context_changes: changes,
         cr3: reported_cr3,
@@ -7175,6 +7282,101 @@ enum LockedTarget<'g> {
 }
 
 impl<'a> GuestMemory for PagedMovMemoryAdapter<'a> {
+    #[cfg(target_arch = "aarch64")]
+    fn try_read_accessed_iretq_pair(
+        &mut self,
+        cs_address: u64,
+        ss_address: u64,
+        context: AccessContext,
+    ) -> Option<(u64, u64)> {
+        if context.origin != AccessOrigin::DescriptorTable
+            || context.mode != InstructionMode::Long64
+            || !self
+                .descriptor_gate
+                .is_some_and(|gate| gate.allows_iretq_read_pair())
+            || self.descriptor_scope.is_some()
+            || self.capture_effects
+            || self.capture_page_fault_trace
+            || !self.large_ram_profile
+            || !self.cpl0_set_cross_page_read
+            || self.dword_read_profile
+            || self.word_read_profile
+            || self.physical_memory().execution_mode() != crate::ExecutionMode::Parallel
+            || cs_address & 7 != 0
+            || ss_address & 7 != 0
+            || cs_address >> 12 != ss_address >> 12
+        {
+            return None;
+        }
+        if let Some(walks) = self.walks {
+            walks.note_read();
+        }
+        let ram = self.physical_memory();
+        let (translation, trace) = translate_long64_2m_ram_read_only_with_trace(
+            ram,
+            &self.paging,
+            self.instruction_rip,
+            GuestLinearAddress::new(cs_address),
+            context,
+            AccessKind::Read,
+        );
+        let (cs_physical, tables) = translation.ok()?;
+        if trace.is_empty()
+            || trace
+                .entries()
+                .iter()
+                .take(trace.len())
+                .any(|entry| entry.is_none_or(|entry| entry.entry_value & (1 << 5) == 0))
+        {
+            return None;
+        }
+        let frame = cs_physical.get() & !0xfff;
+        // A pair store must never alias an entry used by its own walk.
+        if tables
+            .into_iter()
+            .flatten()
+            .any(|table| table.get() & !0xfff == frame)
+        {
+            return None;
+        }
+        let ss_physical = GuestPhysicalAddress::new(frame | (ss_address & 0xfff));
+        let (cs, ss) = ram.try_iretq_pair(cs_physical, ss_physical)?;
+        (cs & (1 << 40) != 0 && ss & (1 << 40) != 0).then_some((cs, ss))
+    }
+
+    fn read_verification_descriptor_qword(
+        &mut self,
+        address: u64,
+        context: AccessContext,
+    ) -> Result<u64, MemoryError> {
+        if context.origin == AccessOrigin::DescriptorTable
+            && self.descriptor_gate.is_some()
+            && self.descriptor_scope.is_none()
+            && !self.capture_effects
+            && self.large_ram_profile
+            && self.cpl0_set_cross_page_read
+            && !self.dword_read_profile
+            && !self.word_read_profile
+            && self.physical_memory().execution_mode() == crate::ExecutionMode::Parallel
+            && address & 7 == 0
+        {
+            // One tracked read uses supervisor page rights and the parallel SeqCst RAM load;
+            // VERR/VERW do not write the descriptor or read a companion; the walk can update A/D.
+            // The same immutable-ROM fallback remains available, while MMIO is never dispatched.
+            return match self.access_with(
+                address,
+                context,
+                RamAccessOperation::Read {
+                    width: crate::AccessWidth::Qword,
+                },
+                false,
+            )? {
+                TrackedAccessOutcome::Read(value) => Ok(value),
+                _ => Err(Self::unsupported("non-read result")),
+            };
+        }
+        self.read_integer(address, context, od_isa::OperandSize::Qword)
+    }
     fn cached_instruction(&mut self, rip: u64, _context: AccessContext) -> Option<Instruction> {
         match self.turbo_insn {
             Some((at, instruction)) if at == rip => {
@@ -7757,6 +7959,409 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    struct PairProbeGate(bool);
+
+    #[cfg(target_arch = "aarch64")]
+    impl crate::bus::SplitLockGate for PairProbeGate {
+        fn acquire(&self) -> Result<(), String> {
+            panic!("the speculative probe must not acquire")
+        }
+        fn release(&self) {
+            panic!("the speculative probe must not release")
+        }
+        fn allows_iretq_read_pair(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn probe_pair(
+        bus: &MachineBus,
+        allowed: bool,
+        cs: u64,
+        ss: u64,
+    ) -> (Option<(u64, u64)>, usize) {
+        let gate = PairProbeGate(allowed);
+        let effects = std::cell::Cell::new(0usize);
+        let mut notify = |_| effects.set(effects.get() + 1);
+        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
+        let mut memory = set_loop_adapter(
+            bus.physical_memory(),
+            None,
+            paging,
+            0,
+            &mut notify,
+            None,
+            None,
+        );
+        memory.descriptor_gate = Some(&gate);
+        let result = memory.try_read_accessed_iretq_pair(cs, ss, user_context().descriptor_table());
+        assert!(memory.descriptor_scope.is_none());
+        assert!(memory.descriptor_gate.is_some());
+        (result, effects.get())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn maybe_pair(bus: &MachineBus) -> Option<(u64, u64)> {
+        // An exclusive store can fail spuriously. Check every successful attempt; do not require
+        // a host to make a reservation succeed within an arbitrary number of attempts.
+        (0..256).find_map(|_| {
+            let (result, effects) = probe_pair(bus, true, DATA_LINEAR + 0x28, DATA_LINEAR + 0x30);
+            assert_eq!(effects, 0);
+            result
+        })
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn pair_bus() -> MachineBus {
+        let mut bus = bus(0x8023);
+        for (address, value) in [(0x1000, 0x2027), (0x2000, 0x3027), (0x3020, 0x5027)] {
+            put(&mut bus, address, value);
+        }
+        put(&mut bus, 0x8028, 0x0000_9b00_0000_0001);
+        put(&mut bus, 0x8030, 0x0000_9300_0000_0002);
+        bus.set_execution_mode(crate::ExecutionMode::Parallel);
+        bus
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn iretq_pair_is_side_effect_free_and_uses_fresh_mapping() {
+        let mut bus = pair_bus();
+        let cs = GuestPhysicalAddress::new(0x8028);
+        let ss = GuestPhysicalAddress::new(0x8030);
+        let before_generation = bus.physical_memory().code_page_generation(cs).unwrap();
+        let before_tables: Vec<_> = [0x1000, 0x2000, 0x3020, 0x5000]
+            .into_iter()
+            .map(|a| {
+                bus.physical_memory()
+                    .load_u64(GuestPhysicalAddress::new(a))
+                    .unwrap()
+            })
+            .collect();
+        let ((probe, effects), accesses) = crate::ram_storage::traced(|| {
+            probe_pair(&bus, true, DATA_LINEAR + 0x28, DATA_LINEAR + 0x30)
+        });
+        assert_eq!(effects, 0);
+        assert!(
+            accesses.contains(&(0x8028, 8)),
+            "CS read reached the RAM primitive"
+        );
+        assert!(
+            accesses.contains(&(0x8030, 8)),
+            "SS read reached the RAM primitive"
+        );
+        if let Some(pair) = probe.or_else(|| maybe_pair(&bus)) {
+            assert_eq!(pair, (0x9b00_0000_0001, 0x9300_0000_0002));
+        }
+        assert_eq!(
+            bus.physical_memory().code_page_generation(cs).unwrap(),
+            before_generation
+        );
+        assert_eq!(
+            bus.physical_memory().load_u64(cs).unwrap(),
+            0x9b00_0000_0001
+        );
+        assert_eq!(
+            bus.physical_memory().load_u64(ss).unwrap(),
+            0x9300_0000_0002
+        );
+        assert_eq!(
+            before_tables,
+            [0x1000, 0x2000, 0x3020, 0x5000]
+                .into_iter()
+                .map(|a| bus
+                    .physical_memory()
+                    .load_u64(GuestPhysicalAddress::new(a))
+                    .unwrap())
+                .collect::<Vec<_>>()
+        );
+
+        put(&mut bus, 0x9028, 0x9b00_0000_0011);
+        put(&mut bus, 0x9030, 0x9300_0000_0012);
+        put(&mut bus, 0x5000, 0x9023);
+        let generation = bus
+            .physical_memory()
+            .code_page_generation(GuestPhysicalAddress::new(0x9028))
+            .unwrap();
+        if let Some(pair) = maybe_pair(&bus) {
+            assert_eq!(pair, (0x9b00_0000_0011, 0x9300_0000_0012));
+        }
+        assert_eq!(
+            bus.physical_memory()
+                .code_page_generation(GuestPhysicalAddress::new(0x9028))
+                .unwrap(),
+            generation
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "host smoke: ARM permits all bounded exclusive stores to fail spuriously"]
+    fn iretq_pair_arm64_host_success_smoke() {
+        let bus = pair_bus();
+        let ram = bus.physical_memory();
+        let pages = [0x1000, 0x2000, 0x3000, 0x5000, 0x8000];
+        let before = pages.map(|page| {
+            ram.code_page_generation(GuestPhysicalAddress::new(page))
+                .unwrap()
+        });
+        let mut successful = None;
+        for _ in 0..4096 {
+            let (pair, effects) = probe_pair(&bus, true, DATA_LINEAR + 0x28, DATA_LINEAR + 0x30);
+            assert_eq!(effects, 0);
+            if pair.is_some() {
+                successful = pair;
+                break;
+            }
+        }
+        assert_eq!(
+            successful
+                .expect("inconclusive host smoke: no exclusive store succeeded in 4096 attempts"),
+            (0x9b00_0000_0001, 0x9300_0000_0002)
+        );
+        assert_eq!(
+            ram.load_u64(GuestPhysicalAddress::new(0x8028)).unwrap(),
+            0x9b00_0000_0001
+        );
+        assert_eq!(
+            ram.load_u64(GuestPhysicalAddress::new(0x8030)).unwrap(),
+            0x9300_0000_0002
+        );
+        assert_eq!(
+            pages.map(|page| ram
+                .code_page_generation(GuestPhysicalAddress::new(page))
+                .unwrap()),
+            before
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn iretq_pair_refuses_untracked_or_effectful_cases() {
+        let cs = DATA_LINEAR + 0x28;
+        let ss = DATA_LINEAR + 0x30;
+        for (entry, value) in [
+            (0x1000, 0x2007),
+            (0x2000, 0x3007),
+            (0x3020, 0x5007),
+            (0x5000, 0x8003),
+        ] {
+            let mut bus = pair_bus();
+            put(&mut bus, entry, value);
+            assert_eq!(
+                probe_pair(&bus, true, cs, ss),
+                (None, 0),
+                "A=0 at {entry:#x}"
+            );
+            assert_eq!(
+                bus.physical_memory()
+                    .load_u64(GuestPhysicalAddress::new(entry))
+                    .unwrap(),
+                value
+            );
+        }
+        for descriptor in [0x8028, 0x8030] {
+            let mut bus = pair_bus();
+            let value = bus
+                .physical_memory()
+                .load_u64(GuestPhysicalAddress::new(descriptor))
+                .unwrap()
+                & !(1 << 40);
+            put(&mut bus, descriptor, value);
+            assert_eq!(probe_pair(&bus, true, cs, ss), (None, 0));
+            assert_eq!(
+                bus.physical_memory()
+                    .load_u64(GuestPhysicalAddress::new(descriptor))
+                    .unwrap(),
+                value
+            );
+        }
+        let mut bus = pair_bus();
+        assert_eq!(probe_pair(&bus, false, cs, ss), (None, 0));
+        assert_eq!(probe_pair(&bus, true, cs + 1, ss), (None, 0));
+        assert_eq!(probe_pair(&bus, true, cs, DATA_LINEAR + 0x1000), (None, 0));
+        put(&mut bus, 0x5000, 0x5023); // descriptor frame aliases the leaf table
+        put(&mut bus, 0x5028, 0x9b00_0000_0001);
+        put(&mut bus, 0x5030, 0x9300_0000_0002);
+        assert_eq!(probe_pair(&bus, true, cs, ss), (None, 0));
+        let mut interleaved = pair_bus();
+        interleaved.set_execution_mode(crate::ExecutionMode::Interleaved);
+        assert_eq!(probe_pair(&interleaved, true, cs, ss), (None, 0));
+    }
+
+    #[test]
+    fn verification_qword_parallel_aligned_uses_supervisor_walk_without_scope() {
+        let mut bus = bus(0x8003); // Present supervisor-only descriptor page.
+        let value = 0x00af_9200_0000_ffff;
+        put(&mut bus, 0x8000, value);
+        bus.set_execution_mode(crate::ExecutionMode::Parallel);
+        let ram = bus.physical_memory();
+        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
+        let gate = TestDescriptorGate::default();
+        let mut notify = |_| {};
+        let mut memory = set_loop_adapter(ram, None, paging, 0, &mut notify, None, None);
+        memory.descriptor_gate = Some(&gate);
+        let result = memory
+            .read_verification_descriptor_qword(DATA_LINEAR, user_context().descriptor_table());
+        assert_eq!(result.unwrap(), value);
+        assert!(!gate.0.get());
+        assert!(memory.descriptor_scope.is_none());
+        assert!(memory.descriptor_gate.is_some());
+        assert_ne!(
+            ram.load_u64(GuestPhysicalAddress::new(0x5000)).unwrap() & 0x20,
+            0
+        );
+    }
+
+    #[test]
+    fn verification_qword_unaligned_falls_back_to_descriptor_gate() {
+        let mut bus = bus(0x8007);
+        put(&mut bus, 0x8000, 0x0807_0605_0403_0201);
+        put(&mut bus, 0x8008, 0x100f_0e0d_0c0b_0a09);
+        bus.set_execution_mode(crate::ExecutionMode::Parallel);
+        let ram = bus.physical_memory();
+        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
+        let gate = TestDescriptorGate::default();
+        let mut notify = |_| {};
+        let mut memory = set_loop_adapter(ram, None, paging, 0, &mut notify, None, None);
+        memory.descriptor_gate = Some(&gate);
+        assert_eq!(
+            memory
+                .read_verification_descriptor_qword(DATA_LINEAR + 1, context().descriptor_table())
+                .unwrap(),
+            0x0908_0706_0504_0302
+        );
+        assert!(gate.0.get());
+        memory.finish_descriptor_scope();
+        assert!(!gate.0.get());
+    }
+
+    #[test]
+    fn verification_qword_interleaved_keeps_descriptor_gate() {
+        let mut bus = bus(0x8007);
+        put(&mut bus, 0x8000, 0x1234);
+        let ram = bus.physical_memory();
+        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
+        let gate = TestDescriptorGate::default();
+        let mut notify = |_| {};
+        let mut memory = set_loop_adapter(ram, None, paging, 0, &mut notify, None, None);
+        memory.descriptor_gate = Some(&gate);
+        assert_eq!(
+            memory
+                .read_verification_descriptor_qword(DATA_LINEAR, context().descriptor_table())
+                .unwrap(),
+            0x1234
+        );
+        assert!(gate.0.get());
+        memory.finish_descriptor_scope();
+        assert!(!gate.0.get());
+    }
+
+    #[test]
+    fn verification_qword_width_restriction_is_not_bypassed() {
+        let mut bus = bus(0x8007);
+        bus.set_execution_mode(crate::ExecutionMode::Parallel);
+        let ram = bus.physical_memory();
+        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
+        let gate = TestDescriptorGate::default();
+        let mut notify = |_| {};
+        let mut memory = set_loop_adapter(ram, None, paging, 0, &mut notify, None, None);
+        memory.descriptor_gate = Some(&gate);
+        memory.dword_read_profile = true;
+        assert!(
+            memory
+                .read_verification_descriptor_qword(DATA_LINEAR, context().descriptor_table())
+                .is_err()
+        );
+        assert!(!gate.0.get());
+    }
+
+    #[test]
+    fn verification_qword_crossing_page_keeps_descriptor_gate() {
+        let mut bus = bus(0x8007);
+        put(&mut bus, 0x5008, 0x9007);
+        bus.set_execution_mode(crate::ExecutionMode::Parallel);
+        let ram = bus.physical_memory();
+        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
+        let gate = TestDescriptorGate::default();
+        let mut notify = |_| {};
+        let mut memory = set_loop_adapter(ram, None, paging, 0, &mut notify, None, None);
+        memory.descriptor_gate = Some(&gate);
+        assert_eq!(
+            memory
+                .read_verification_descriptor_qword(
+                    DATA_LINEAR + 4092,
+                    context().descriptor_table()
+                )
+                .unwrap(),
+            0
+        );
+        assert!(gate.0.get());
+        memory.finish_descriptor_scope();
+        assert!(!gate.0.get());
+    }
+
+    #[test]
+    fn verification_qword_parallel_not_present_keeps_supervisor_fault() {
+        let mut bus = bus(0);
+        bus.set_execution_mode(crate::ExecutionMode::Parallel);
+        let ram = bus.physical_memory();
+        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
+        let gate = TestDescriptorGate::default();
+        let mut notify = |_| {};
+        let mut memory = set_loop_adapter(ram, None, paging, 0, &mut notify, None, None);
+        memory.descriptor_gate = Some(&gate);
+        let result = memory
+            .read_verification_descriptor_qword(DATA_LINEAR, user_context().descriptor_table());
+        assert!(matches!(
+            result,
+            Err(MemoryError::Architectural(ArchitecturalFault {
+                vector: 14,
+                error_code: Some(0),
+                linear_address: Some(DATA_LINEAR)
+            }))
+        ));
+        assert!(!gate.0.get());
+        assert!(memory.descriptor_scope.is_none());
+    }
+
+    #[test]
+    fn verification_qword_matches_gated_result_and_walk_effects() {
+        fn run(
+            pte: u64,
+            verification: bool,
+        ) -> (Result<u64, MemoryError>, Vec<u64>, Vec<GuestPhysicalRange>) {
+            let mut bus = bus(pte);
+            put(&mut bus, 0x8000, 0x00af_9200_0000_ffff);
+            bus.set_execution_mode(crate::ExecutionMode::Parallel);
+            let ram = bus.physical_memory();
+            let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
+            let gate = TestDescriptorGate::default();
+            let mut writes = Vec::new();
+            let mut notify = |range| writes.push(range);
+            let mut memory = set_loop_adapter(ram, None, paging, 0, &mut notify, None, None);
+            memory.descriptor_gate = Some(&gate);
+            let context = user_context().descriptor_table();
+            let result = if verification {
+                memory.read_verification_descriptor_qword(DATA_LINEAR, context)
+            } else {
+                memory.read_integer(DATA_LINEAR, context, od_isa::OperandSize::Qword)
+            };
+            memory.finish_descriptor_scope();
+            drop(memory);
+            let entries = [0x1000, 0x2000, 0x3020, 0x5000]
+                .into_iter()
+                .map(|address| ram.load_u64(GuestPhysicalAddress::new(address)).unwrap())
+                .collect();
+            (result, entries, writes)
+        }
+        for pte in [0x8003, 0] {
+            assert_eq!(run(pte, true), run(pte, false));
+        }
+    }
+
     #[test]
     fn a_shared_descriptor_delivery_rejects_its_own_remap_and_notifies_after_release() {
         let mut bus = bus(0x8007);
@@ -7947,7 +8552,8 @@ mod tests {
             }
         }
 
-        let (bus, _) = lapic_bus(1);
+        let (mut bus, _) = lapic_bus(1);
+        bus.set_execution_mode(crate::ExecutionMode::Parallel);
         let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
         let gate = TestDescriptorGate::default();
         let mmio = CountingMmio(std::cell::Cell::new(0));
@@ -7963,6 +8569,13 @@ mod tests {
         );
         let mut bytes = [0; 8];
         memory.descriptor_gate = Some(&gate);
+        assert!(
+            memory
+                .read_verification_descriptor_qword(DATA_LINEAR, context().descriptor_table())
+                .is_err()
+        );
+        assert!(!gate.0.get());
+        assert_eq!(mmio.0.get(), 0);
         assert!(
             memory
                 .read(DATA_LINEAR, context().descriptor_table(), &mut bytes)
@@ -13146,7 +13759,7 @@ mod pit_word_watch_tests {
 
 #[cfg(test)]
 mod pit_dword_watch_tests {
-    use super::SetPortWatch;
+    use super::{SetPortWatch, filtered_page_fault_signature_matches};
     use od_isa::PortIo;
 
     #[derive(Default)]
@@ -13190,5 +13803,26 @@ mod pit_dword_watch_tests {
             assert_eq!(watch.inner.dwords, [(port, 0xdead_beef)]);
             assert_eq!(watch.pit_written, noted, "{port:#x}");
         }
+    }
+
+    #[test]
+    fn page_fault_signature_filter_is_cpl3_read_not_present_and_exact_bytes_only() {
+        let signature = [0x41, 0x0f, 0xb6, 0x46, 0x10];
+        assert!(filtered_page_fault_signature_matches(
+            true, 14, 4, &signature, &signature
+        ));
+        assert!(!filtered_page_fault_signature_matches(
+            false, 14, 4, &signature, &signature
+        ));
+        assert!(!filtered_page_fault_signature_matches(
+            true, 14, 5, &signature, &signature
+        ));
+        assert!(!filtered_page_fault_signature_matches(
+            true,
+            14,
+            4,
+            &[0x41, 0x0f, 0xb6, 0x46, 0x18],
+            &signature,
+        ));
     }
 }

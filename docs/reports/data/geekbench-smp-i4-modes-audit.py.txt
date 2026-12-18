@@ -1,0 +1,66 @@
+from pathlib import Path
+import hashlib
+import json
+import re
+import statistics
+import sys
+
+base = Path(__file__).resolve().parent
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def run(mode, timestamp):
+    if not re.fullmatch(r'\d{6}', timestamp) or int(timestamp[:2]) > 23 or int(timestamp[2:4]) > 59 or int(timestamp[4:]) > 59:
+        raise ValueError(f'invalid HHMMSS: {timestamp}')
+    vcpus = 4 if mode == 'parallel' else 1
+    path = Path('work/debian-bench/runs') / f'20261214-{timestamp}-firmware-geekbench-{vcpus}vcpu'
+    proof = json.loads((path / 'smp-order-proof.json').read_text())
+    log = (path / 'smp-order-events.jsonl').read_bytes()
+    events = [json.loads(line) for line in log.splitlines()]
+    raw = (path / 'com1-live.txt').read_bytes()
+    summary = json.loads((path / 'summary.json').read_text())
+    assert proof['run_id'] == path.name and proof['uid'] == 501 and proof['nice'] == -5
+    assert proof['control'] == mode and proof['endpoint'] == 'navigation'
+    assert proof['quantum'] is None
+    assert proof['quantum_source'] == ('native_default' if mode == 'parallel' else None)
+    assert proof['watch_all_hit'] is False
+    assert proof['events_sha256'] == sha(log) and proof['com1_sha256'] == sha(raw)
+    assert [e['event'] for e in events] == ['launch', 'heading', 'marker', 'marker', 'stop']
+    for key in ['runner_sha256', 'run_id', 'pid', 'uid', 'nice', 'control', 'endpoint', 'quantum', 'quantum_source', 'watch_all_hit']:
+        assert proof[key] == events[0][key]
+    assert [e['name'] for e in events[1:4]] == ['Single-Core', 'File Compression', 'Navigation']
+    for event in events[1:4]:
+        assert 0 < event['complete_bytes'] <= len(raw)
+        prefix = raw[:event['complete_bytes']]
+        assert prefix.endswith(b'\n') and event['complete_sha256'] == sha(prefix)
+        assert prefix.splitlines()[-1].strip().decode() in (event['name'], 'Running ' + event['name'])
+    assert raw.endswith(b'\n')
+    headings = [line.strip() for line in raw.splitlines() if line.strip() in (b'Single-Core', b'Multi-Core')]
+    running = [match.group(1).decode('ascii', 'replace') for line in raw.splitlines() if (match := re.match(rb'^\s*Running ([^\r\n]+)$', line))]
+    assert headings == [b'Single-Core'] and running == ['File Compression', 'Navigation']
+    launch = events[0]['launch_mono_ns']
+    observed = [event['observed_mono_ns'] for event in events[1:4]]
+    assert launch <= observed[0] <= observed[1] < observed[2] <= events[-1]['stop_mono_ns']
+    assert all(b - a < 300_000_000_000 for a, b in zip([launch] + observed, observed))
+    assert events[-1]['valid'] is True and events[-1]['reason'] == 'endpoint' and events[-1]['runner_exit'] == -15
+    assert events[-1]['com1_sha256'] == sha(raw) and len(raw) == events[-1]['com1_bytes']
+    assert proof['runner_sha256'] == sha((base / 'runner-I4').read_bytes()) == events[-1]['runner_sha256_after']
+    assert summary['exit'] == 143 and summary['completed'] is False
+    assert summary['vcpus'] == vcpus
+    return dict(variant='I4', ns=observed[2] - observed[1], proof=proof, events=events,
+                inputs=[summary[k] for k in ['kernel_sha256', 'initrd_sha256', 'budget', 'runner']])
+
+def main():
+    if len(sys.argv) != 7 or len(set(sys.argv[1:])) != 6:
+        sys.exit('usage: audit-i4-modes.py DEFAULT TSO PARALLEL PARALLEL TSO DEFAULT (HHMMSS)')
+    modes = ['default', 'tso', 'parallel', 'parallel', 'tso', 'default']
+    rows = [run(mode, timestamp) for mode, timestamp in zip(modes, sys.argv[1:])]
+    assert all(row['inputs'] == rows[0]['inputs'] for row in rows)
+    for mode in ('default', 'tso', 'parallel'):
+        times = [row['ns'] / 1e9 for row in rows if row['proof']['control'] == mode]
+        print(mode, 'seconds', times, 'median', statistics.median(times))
+    (base / 'i4-modes.json').write_text(json.dumps(rows, indent=2) + '\n')
+
+if __name__ == '__main__':
+    main()

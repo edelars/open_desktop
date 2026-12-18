@@ -1,0 +1,318 @@
+[
+  {
+    "variant": "W",
+    "ns": 88278164209,
+    "proof": {
+      "run_id": "20261214-004430-firmware-geekbench-4vcpu",
+      "pid": 6426,
+      "uid": 501,
+      "nice": -5,
+      "control": "parallel",
+      "endpoint": "navigation",
+      "quantum": null,
+      "quantum_source": "native_default",
+      "watch_all_hit": false,
+      "runner_sha256": "bae1f6a2bf5acb8ddd080df63152cd425e4195fc33de62ca8c472973f30eb7af",
+      "events_sha256": "ca35f927a38d9ea6303ab17be765265011b99b930e478c8467039956d009297b",
+      "com1_sha256": "2f7f7f71b974b149de88f37092f238b0c6427f397045b6c51faf47d4e7158b54"
+    },
+    "events": [
+      {
+        "control": "parallel",
+        "endpoint": "navigation",
+        "event": "launch",
+        "launch_mono_ns": 39778083,
+        "nice": -5,
+        "pid": 6426,
+        "quantum": null,
+        "quantum_source": "native_default",
+        "run_id": "20261214-004430-firmware-geekbench-4vcpu",
+        "runner_sha256": "bae1f6a2bf5acb8ddd080df63152cd425e4195fc33de62ca8c472973f30eb7af",
+        "uid": 501,
+        "watch_all_hit": false
+      },
+      {
+        "complete_bytes": 31604,
+        "complete_sha256": "be44f5defa1ff11703f18613667e1b4a2dd358a3a98e018f18864eb80fc082d1",
+        "event": "heading",
+        "name": "Single-Core",
+        "observed_mono_ns": 8697290916
+      },
+      {
+        "complete_bytes": 31632,
+        "complete_sha256": "71d665a32b94aa507806bd5c122b6ec38d2c180643bee1b56181bf6aaa518874",
+        "event": "marker",
+        "name": "File Compression",
+        "observed_mono_ns": 8697290916
+      },
+      {
+        "complete_bytes": 31654,
+        "complete_sha256": "2f7f7f71b974b149de88f37092f238b0c6427f397045b6c51faf47d4e7158b54",
+        "event": "marker",
+        "name": "Navigation",
+        "observed_mono_ns": 96975455125
+      },
+      {
+        "com1_bytes": 31654,
+        "com1_sha256": "2f7f7f71b974b149de88f37092f238b0c6427f397045b6c51faf47d4e7158b54",
+        "event": "stop",
+        "reason": "endpoint",
+        "runner_exit": -15,
+        "runner_sha256_after": "bae1f6a2bf5acb8ddd080df63152cd425e4195fc33de62ca8c472973f30eb7af",
+        "stop_mono_ns": 97074180208,
+        "valid": true
+      }
+    ],
+    "summary": {
+      "exit": 143,
+      "vcpus": 4,
+      "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+      "runner": {
+        "path": "work/debian-bench/smp_order_control_runner.py",
+        "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+        "profile": "debug"
+      },
+      "budget": 1200000000000,
+      "completed": false,
+      "retired": null
+    }
+  },
+  {
+    "variant": "X",
+    "ns": 84661170416,
+    "proof": {
+      "run_id": "20261214-004611-firmware-geekbench-4vcpu",
+      "pid": 8250,
+      "uid": 501,
+      "nice": -5,
+      "control": "parallel",
+      "endpoint": "navigation",
+      "quantum": null,
+      "quantum_source": "native_default",
+      "watch_all_hit": false,
+      "runner_sha256": "e9e0c8620f313628d793bea4e34cc8f735658dfd6d5db17648e6a1118578d957",
+      "events_sha256": "5dcd5a65b4f715d28591be7999e7b7aab75dd781a25a9216bd6f0991759f43d1",
+      "com1_sha256": "2e05d6182a3ca17bfde47f5b6b4ca088b6074d7998a2b9491373a524d109ad78"
+    },
+    "events": [
+      {
+        "control": "parallel",
+        "endpoint": "navigation",
+        "event": "launch",
+        "launch_mono_ns": 31701750,
+        "nice": -5,
+        "pid": 8250,
+        "quantum": null,
+        "quantum_source": "native_default",
+        "run_id": "20261214-004611-firmware-geekbench-4vcpu",
+        "runner_sha256": "e9e0c8620f313628d793bea4e34cc8f735658dfd6d5db17648e6a1118578d957",
+        "uid": 501,
+        "watch_all_hit": false
+      },
+      {
+        "complete_bytes": 31605,
+        "complete_sha256": "48f39c41041bb12a5535e91816a23bc1f0dc8e8b2181487cdd3f9235b9f0246f",
+        "event": "heading",
+        "name": "Single-Core",
+        "observed_mono_ns": 7733869750
+      },
+      {
+        "complete_bytes": 31633,
+        "complete_sha256": "8e04d34eeae85afa7091acbf9c1d73db2a91735fdb93d8c8d345fd6a6f1a548a",
+        "event": "marker",
+        "name": "File Compression",
+        "observed_mono_ns": 7733869750
+      },
+      {
+        "complete_bytes": 31655,
+        "complete_sha256": "2e05d6182a3ca17bfde47f5b6b4ca088b6074d7998a2b9491373a524d109ad78",
+        "event": "marker",
+        "name": "Navigation",
+        "observed_mono_ns": 92395040166
+      },
+      {
+        "com1_bytes": 31655,
+        "com1_sha256": "2e05d6182a3ca17bfde47f5b6b4ca088b6074d7998a2b9491373a524d109ad78",
+        "event": "stop",
+        "reason": "endpoint",
+        "runner_exit": -15,
+        "runner_sha256_after": "e9e0c8620f313628d793bea4e34cc8f735658dfd6d5db17648e6a1118578d957",
+        "stop_mono_ns": 92487995166,
+        "valid": true
+      }
+    ],
+    "summary": {
+      "exit": 143,
+      "vcpus": 4,
+      "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+      "runner": {
+        "path": "work/debian-bench/smp_order_control_runner.py",
+        "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+        "profile": "debug"
+      },
+      "budget": 1200000000000,
+      "completed": false,
+      "retired": null
+    }
+  },
+  {
+    "variant": "X",
+    "ns": 90641950666,
+    "proof": {
+      "run_id": "20261214-004750-firmware-geekbench-4vcpu",
+      "pid": 9272,
+      "uid": 501,
+      "nice": -5,
+      "control": "parallel",
+      "endpoint": "navigation",
+      "quantum": null,
+      "quantum_source": "native_default",
+      "watch_all_hit": false,
+      "runner_sha256": "e9e0c8620f313628d793bea4e34cc8f735658dfd6d5db17648e6a1118578d957",
+      "events_sha256": "ed262fd262df606d78bc064c6f32d4dc87e8126ded1ea347b700f3db361e58b4",
+      "com1_sha256": "89ef5651d168aacbee2b50b23f89c8b99161b7d98b8774c11b10e43fd25189db"
+    },
+    "events": [
+      {
+        "control": "parallel",
+        "endpoint": "navigation",
+        "event": "launch",
+        "launch_mono_ns": 29861041,
+        "nice": -5,
+        "pid": 9272,
+        "quantum": null,
+        "quantum_source": "native_default",
+        "run_id": "20261214-004750-firmware-geekbench-4vcpu",
+        "runner_sha256": "e9e0c8620f313628d793bea4e34cc8f735658dfd6d5db17648e6a1118578d957",
+        "uid": 501,
+        "watch_all_hit": false
+      },
+      {
+        "complete_bytes": 31605,
+        "complete_sha256": "a08cecd8728cfb771344ac4004702972a441646e071b295b09ffa5f28de41378",
+        "event": "heading",
+        "name": "Single-Core",
+        "observed_mono_ns": 8013318250
+      },
+      {
+        "complete_bytes": 31633,
+        "complete_sha256": "2cd5ed6bec156801ed8f7d3ca5872fee2cefbc8d671356312bd53fd8f073fe27",
+        "event": "marker",
+        "name": "File Compression",
+        "observed_mono_ns": 8013318250
+      },
+      {
+        "complete_bytes": 31655,
+        "complete_sha256": "89ef5651d168aacbee2b50b23f89c8b99161b7d98b8774c11b10e43fd25189db",
+        "event": "marker",
+        "name": "Navigation",
+        "observed_mono_ns": 98655268916
+      },
+      {
+        "com1_bytes": 31655,
+        "com1_sha256": "89ef5651d168aacbee2b50b23f89c8b99161b7d98b8774c11b10e43fd25189db",
+        "event": "stop",
+        "reason": "endpoint",
+        "runner_exit": -15,
+        "runner_sha256_after": "e9e0c8620f313628d793bea4e34cc8f735658dfd6d5db17648e6a1118578d957",
+        "stop_mono_ns": 98754212458,
+        "valid": true
+      }
+    ],
+    "summary": {
+      "exit": 143,
+      "vcpus": 4,
+      "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+      "runner": {
+        "path": "work/debian-bench/smp_order_control_runner.py",
+        "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+        "profile": "debug"
+      },
+      "budget": 1200000000000,
+      "completed": false,
+      "retired": null
+    }
+  },
+  {
+    "variant": "W",
+    "ns": 87030705958,
+    "proof": {
+      "run_id": "20261214-004932-firmware-geekbench-4vcpu",
+      "pid": 10166,
+      "uid": 501,
+      "nice": -5,
+      "control": "parallel",
+      "endpoint": "navigation",
+      "quantum": null,
+      "quantum_source": "native_default",
+      "watch_all_hit": false,
+      "runner_sha256": "bae1f6a2bf5acb8ddd080df63152cd425e4195fc33de62ca8c472973f30eb7af",
+      "events_sha256": "5ca58b5e828680bf3136760eb6a8a5a06595183ed86f34c1b3eab07a3fe9d434",
+      "com1_sha256": "911bd7ad8dae4d9f82ede29f313b0d4555d41491d09e38ea383dced9b5dd7f0b"
+    },
+    "events": [
+      {
+        "control": "parallel",
+        "endpoint": "navigation",
+        "event": "launch",
+        "launch_mono_ns": 30295166,
+        "nice": -5,
+        "pid": 10166,
+        "quantum": null,
+        "quantum_source": "native_default",
+        "run_id": "20261214-004932-firmware-geekbench-4vcpu",
+        "runner_sha256": "bae1f6a2bf5acb8ddd080df63152cd425e4195fc33de62ca8c472973f30eb7af",
+        "uid": 501,
+        "watch_all_hit": false
+      },
+      {
+        "complete_bytes": 31604,
+        "complete_sha256": "878d6a720443438a3249762ba8e8dd179d11fc45e4bc4cf52955ba93cf3a7856",
+        "event": "heading",
+        "name": "Single-Core",
+        "observed_mono_ns": 8363152750
+      },
+      {
+        "complete_bytes": 31632,
+        "complete_sha256": "0c3828373dc859153543fbfcfa7147c2bb4fe70b2999db2845452af976ed6751",
+        "event": "marker",
+        "name": "File Compression",
+        "observed_mono_ns": 8363152750
+      },
+      {
+        "complete_bytes": 31654,
+        "complete_sha256": "911bd7ad8dae4d9f82ede29f313b0d4555d41491d09e38ea383dced9b5dd7f0b",
+        "event": "marker",
+        "name": "Navigation",
+        "observed_mono_ns": 95393858708
+      },
+      {
+        "com1_bytes": 31654,
+        "com1_sha256": "911bd7ad8dae4d9f82ede29f313b0d4555d41491d09e38ea383dced9b5dd7f0b",
+        "event": "stop",
+        "reason": "endpoint",
+        "runner_exit": -15,
+        "runner_sha256_after": "bae1f6a2bf5acb8ddd080df63152cd425e4195fc33de62ca8c472973f30eb7af",
+        "stop_mono_ns": 95492847666,
+        "valid": true
+      }
+    ],
+    "summary": {
+      "exit": 143,
+      "vcpus": 4,
+      "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+      "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+      "runner": {
+        "path": "work/debian-bench/smp_order_control_runner.py",
+        "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+        "profile": "debug"
+      },
+      "budget": 1200000000000,
+      "completed": false,
+      "retired": null
+    }
+  }
+]

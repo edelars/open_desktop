@@ -1,0 +1,39 @@
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -1029,6 +1029,7 @@
+                 std::hint::spin_loop();
+             }
+         }
++        let mut gathering_loser_spun = false;
+         loop {
+             if self.finish.load(SEQ) {
+                 if gathering {
+@@ -1088,6 +1089,28 @@
+                     #[cfg(test)]
+                     if gathering && let Some(hook) = self.config.cohort_lost {
+                         hook(cpu);
++                    }
++                    if gathering && !gathering_loser_spun {
++                        gathering_loser_spun = true;
++                        static LOSER_US: OnceLock<u64> = OnceLock::new();
++                        let limit = *LOSER_US.get_or_init(|| {
++                            std::env::var("OD_GATHER_LOSER_US")
++                                .ok()
++                                .and_then(|value| value.parse::<u64>().ok())
++                                .filter(|value| matches!(value, 0 | 2 | 4 | 8 | 12 | 20))
++                                .unwrap_or(0)
++                        });
++                        if limit != 0 {
++                            let spin_until = Instant::now() + Duration::from_micros(limit);
++                            while self.split_owner.load(SEQ) != NO_OWNER
++                                && !self.stop_all.load(SEQ)
++                                && !self.finish.load(SEQ)
++                                && Instant::now() < deadline
++                                && Instant::now() < spin_until
++                            {
++                                std::hint::spin_loop();
++                            }
++                        }
+                     }
+                     while self.split_owner.load(SEQ) != NO_OWNER {
+                         if self.finish.load(SEQ) {

@@ -664,6 +664,45 @@ impl RamStorage {
         Some(unsafe { self.base().add(at) })
     }
 
+    /// One attempt validates a pair of atomic reads with a same-value exclusive store.
+    /// The store leaves the descriptor unchanged and is not a guest write.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn try_iretq_pair(&self, cs_offset: usize, ss_offset: usize) -> Option<(u64, u64)> {
+        let cs_ptr = self.operand_ptr(cs_offset, 8)?;
+        let ss_ptr = self.operand_ptr(ss_offset, 8)?;
+        let cs_value: u64;
+        let ss_value: u64;
+        let status: u32;
+        trace(self.lead + cs_offset, self.lead, 8);
+        trace(self.lead + ss_offset, self.lead, 8);
+        // SAFETY: operand_ptr checked both 8-byte ranges and host alignment; the stable
+        // allocation remains alive throughout this call. All accesses are host-atomic and no
+        // Rust references to the bytes are made. Early outputs cannot overlap inputs or each
+        // other; STLXR writes the identical CS value only when its reservation survived.
+        ram_unsafe! {
+            std::arch::asm!(
+                "dmb ish",
+                "ldaxr {cs_value}, [{cs_ptr}]",
+                "ldar {ss_value}, [{ss_ptr}]",
+                "dmb ish",
+                "stlxr {status:w}, {cs_value}, [{cs_ptr}]",
+                "dmb ish",
+                cs_ptr = in(reg) cs_ptr,
+                ss_ptr = in(reg) ss_ptr,
+                cs_value = out(reg) cs_value,
+                ss_value = out(reg) ss_value,
+                status = out(reg) status,
+                options(nostack),
+            );
+        }
+        if status == 0 {
+            trace(self.lead + cs_offset, self.lead, 8);
+            Some((cs_value, ss_value))
+        } else {
+            None
+        }
+    }
+
     /// Host address of the first usable byte and the usable length, for host memory management
     /// (wiring pages in physical memory). The caller must not read or write through the address.
     pub(crate) fn host_range(&self) -> (*mut u8, usize) {
@@ -702,6 +741,34 @@ mod tests {
 
     fn storage(len: usize, lead: usize) -> RamStorage {
         RamStorage::new_zeroed(len, lead).unwrap()
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn iretq_pair_snapshots_concurrent_marker_updates() {
+        let ram = storage(64, 0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 1..=50_000u64 {
+                    ram.store_u64(0x28, n * 2 - 1, Ordering::SeqCst);
+                    ram.store_u64(0x30, n, Ordering::SeqCst);
+                    ram.store_u64(0x28, n * 2, Ordering::SeqCst);
+                }
+            });
+            for _ in 0..100_000 {
+                if let Some((cs, ss)) = ram.try_iretq_pair(0x28, 0x30) {
+                    if cs & 1 == 0 {
+                        assert_eq!(ss, cs / 2, "even marker snapshot");
+                    } else {
+                        let next = (cs + 1) / 2;
+                        assert!(
+                            ss == next || ss + 1 == next,
+                            "odd marker snapshot: {cs}, {ss}"
+                        );
+                    }
+                }
+            }
+        });
     }
 
     /// S6-41c: the operand pointer is the host address of the offset, naturally aligned for its

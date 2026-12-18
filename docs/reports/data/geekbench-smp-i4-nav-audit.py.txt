@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Audit native-default four-vCPU I4 Navigation diagnostic logs.
+
+From the project root: audit-i4-nav.py latest | HHMMSS HHMMSS HHMMSS.
+The three-run form writes i4-nav.json beside this script after all checks pass.
+"""
+import hashlib
+import json
+from pathlib import Path
+import re
+import statistics
+import sys
+
+BASE = Path(__file__).resolve().parent
+RUNS = Path('work/debian-bench/runs')
+SIGNATURE = '410fb64610a8010f85f8feffff'
+SUFFIX = '-firmware-geekbench-4vcpu'
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def check(path, expected_runner, expected_wrapper):
+    events_raw = (path / 'single-navigation-fault-events.jsonl').read_bytes()
+    assert events_raw.endswith(b'\n')
+    events = [json.loads(line) for line in events_raw.splitlines()]
+    raw = (path / 'com1-live.txt').read_bytes()
+    summary = json.loads((path / 'summary.json').read_text())
+    assert [e['event'] for e in events] == ['launch', 'marker', 'marker', 'marker', 'terminal_marker', 'stop']
+    launch, *rest = events
+    markers = rest[:4]
+    stop = rest[4]
+    assert launch['run_id'] == path.name and launch['uid'] == 501 and launch['nice'] == -5
+    assert isinstance(launch['pid'], int) and launch['pid'] > 0
+    assert launch['parallel_quantum'] == 65536 and launch['quantum_source'] == 'native_default'
+    assert launch['runner_sha256'] == expected_runner == stop['runner_sha256_after']
+    assert [(e['kind'], e['name']) for e in markers] == [('heading', 'Single-Core'), ('running', 'File Compression'), ('running', 'Navigation'), ('running', 'HTML5 Browser')]
+    assert [e['ordinal'] for e in markers[:3]] == [1, 2, 3]
+    assert markers[3]['reason'] == 'next_running'
+    assert raw.endswith(b'\n')
+    previous_bytes = 0
+    for event in markers:
+        size = event['complete_bytes']
+        assert isinstance(size, int) and previous_bytes < size <= len(raw)
+        prefix = raw[:size]
+        assert prefix.endswith(b'\n') and event['complete_sha256'] == sha(prefix)
+        last = prefix.splitlines()[-1].strip().decode('ascii')
+        assert last == (event['name'] if event['kind'] == 'heading' else 'Running ' + event['name'])
+        previous_bytes = size
+    headings = [line.strip() for line in raw.splitlines() if line.strip() in (b'Single-Core', b'Multi-Core')]
+    running = [m.group(1).decode('ascii', 'replace') for line in raw.splitlines() if (m := re.match(rb'^\s*Running ([^\r\n]+)$', line))]
+    assert headings == [b'Single-Core'] and running == ['File Compression', 'Navigation', 'HTML5 Browser']
+    assert not re.search(rb'segfault|kernel panic|\boops:|^\s*ODBENCH-END\b', raw, re.IGNORECASE | re.MULTILINE)
+    assert stop['reason'] == stop['trigger_reason'] == 'next_running'
+    assert stop['runner_exit'] == -15 and stop['natural_exit'] is False and stop['final_valid'] is True
+    assert stop['com1_bytes'] == len(raw) and stop['com1_sha256'] == sha(raw)
+    times = [event['observed_mono_ns'] for event in markers]
+    assert launch['launch_mono_ns'] <= times[0] <= times[1] < times[2] < times[3] <= stop['observed_mono_ns']
+    assert all(b - a < 300_000_000_000 for a, b in zip([launch['launch_mono_ns']] + times, times))
+    assert summary['path'] == 'firmware' and summary['mode'] == 'geekbench'
+    assert summary['vcpus'] == 4 and summary['budget'] == 6000000000000
+    assert summary['page_fault_signature'] == SIGNATURE
+    assert summary['exit'] == 143 and summary['completed'] is False
+    assert summary['stop_exit_kind'] is None and summary['stop_exit_detail'] is None
+    assert summary['runner']['sha256'] == expected_wrapper
+    return dict(variant='I4', run_id=path.name,
+                file_ns=times[2] - times[1], navigation_ns=times[3] - times[2],
+                runner_sha256=expected_runner, events_sha256=sha(events_raw), com1_sha256=sha(raw),
+                events=events, inputs=[summary[k] for k in ['kernel_sha256', 'initrd_sha256', 'budget', 'runner', 'page_fault_signature']])
+
+def main():
+    args = sys.argv[1:]
+    if args == ['latest']:
+        candidates = sorted(p for p in RUNS.glob('20261214-*' + SUFFIX) if (p / 'single-navigation-fault-events.jsonl').is_file())
+        if not candidates: raise ValueError('no matching diagnostic run')
+        paths = candidates[-1:]
+    elif len(args) == 3 and len(set(args)) == 3:
+        if any(not re.fullmatch(r'\d{6}', t) or int(t[:2]) > 23 or int(t[2:4]) > 59 or int(t[4:]) > 59 for t in args):
+            raise ValueError('expected three distinct valid HHMMSS IDs')
+        paths = [RUNS / ('20261214-' + t + SUFFIX) for t in args]
+    else:
+        raise ValueError('usage: audit-i4-nav.py latest | HHMMSS HHMMSS HHMMSS')
+    runner = sha((BASE / 'runner-I4').read_bytes())
+    wrapper = sha((BASE / 'navigation-i4.py').read_bytes())
+    rows = [check(path, runner, wrapper) for path in paths]
+    assert all(row['inputs'] == rows[0]['inputs'] for row in rows)
+    for row in rows:
+        print(row['run_id'], 'File→Navigation', row['file_ns'] / 1e9, 'Navigation→HTML5', row['navigation_ns'] / 1e9)
+    if len(rows) == 3:
+        for field in ('file_ns', 'navigation_ns'):
+            print(field, 'median_seconds', statistics.median(row[field] for row in rows) / 1e9)
+        (BASE / 'i4-nav.json').write_text(json.dumps(rows, indent=2) + '\n')
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (AssertionError, ValueError, OSError, KeyError, json.JSONDecodeError) as exc:
+        sys.exit(f'audit failed: {exc or type(exc).__name__}')

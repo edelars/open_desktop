@@ -2303,6 +2303,36 @@ mod tests {
     }
 
     #[test]
+    fn m1b2_ap_trampoline_sets_cr4_osxsave_and_hands_off_to_long_mode() {
+        let mut patches = trampoline(CELLS_AT as u32);
+        let protected = patches
+            .iter_mut()
+            .find(|(at, _)| *at == PROTECTED_AT)
+            .unwrap();
+        // `mov eax, 0x6B0` -> `mov eax, 0x406B8` (adds CR4.DE and CR4.OSXSAVE).
+        assert_eq!(&protected.1[6..11], &[0xB8, 0xB0, 0x06, 0x00, 0x00]);
+        protected.1[7..11].copy_from_slice(&0x406B8u32.to_le_bytes());
+        let mut board = board_with(2, &patches);
+        board
+            .local_apic_of(0)
+            .unwrap()
+            .write_icr(0, 1, sipi(SIPI_VECTOR))
+            .unwrap();
+        board.apply_pending_startup(1).unwrap();
+        let run = run_legacy(&mut board, 1, LEGACY_STEPS, &mut || false).unwrap();
+        assert!(run.entered_long_mode);
+        assert_eq!(
+            run.executed.retired,
+            LEGACY_STEPS - 1,
+            "the hand-over happens before the 64-bit jump"
+        );
+        let ap = board.vcpu(1).unwrap();
+        assert!(ap.legacy.is_none());
+        assert_eq!(ap.state.cr4, Some(0x406B8));
+        assert_eq!(ap.state.rip, COMPAT_AT);
+    }
+
+    #[test]
     fn m1b_ap_long64_handoff_executes_observed_ltr_m16() {
         let mut board = board();
         let mut gdtr = vec![0x2f, 0];

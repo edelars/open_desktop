@@ -1,0 +1,291 @@
+{
+  "run_id": "20261213-010939-firmware-geekbench-1vcpu",
+  "pid": 64084,
+  "stop_reason": "remover_cap",
+  "markers": [
+    "object",
+    "background",
+    "horizon",
+    "remover"
+  ],
+  "usable": [
+    {
+      "stage": "remover",
+      "offset_s": 1,
+      "main_total": 3056,
+      "direct_anon_inclusive": 2366,
+      "anonymous_exclusive": 2351,
+      "named_exclusive": 705,
+      "top_named_exclusive": [
+        [
+          "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_horizon_cvtsi_B) + 8192,38980,...  [0x1051b1680,0x1051b8ec4,...]",
+          185
+        ],
+        [
+          "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNCNvMs8_NtB4_14firmware_boardNtB1C_19LoadedFirmwareBoard44run_linux_boot_cpl0_set_with_post_iret_indexsa_0s4_0NCB1u_s7_0EB4_  (in od_runner_horizon_cvtsi_B) + 5368,3840,...  [0x1053ec678,0x1053ec080,...]",
+          121
+        ],
+        [
+          "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner_horizon_cvtsi_B) + 1296,1384,...  [0x1053025d0,0x105302628,...]",
+          34
+        ],
+        [
+          "_RNvNtCs1WOBxRXFfi4_6od_isa6sse_fp12arith_lane32  (in od_runner_horizon_cvtsi_B) + 140,20,...  [0x104fd094c,0x104fd08d4,...]",
+          26
+        ],
+        [
+          "_RINvNtCs1WOBxRXFfi4_6od_isa7execute32run_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1d_  (in od_runner_horizon_cvtsi_B) + 44,1460,...  [0x10512642c,0x1051269b4,...]",
+          24
+        ],
+        [
+          "_RNvNtCs1WOBxRXFfi4_6od_isa7execute24sse_fp_arith_from_narrow  (in od_runner_horizon_cvtsi_B) + 476,316,...  [0x104fae6c4,0x104fae624,...]",
+          18
+        ],
+        [
+          "_RNvNtCs1WOBxRXFfi4_6od_isa6sse_fp5arith  (in od_runner_horizon_cvtsi_B) + 204,580,...  [0x104fd54d8,0x104fd5650,...]",
+          17
+        ],
+        [
+          "_RNvMs4_NtCs1WOBxRXFfi4_6od_isa12binary_floatNtB5_8Binary3225add_finite_aligned_result  (in od_runner_horizon_cvtsi_B) + 860,156,...  [0x104fcaf1c,0x104fcac5c,...]",
+          12
+        ]
+      ],
+      "top_named_inclusive_nonadditive": [
+        [
+          "start  (in dyld)",
+          690
+        ],
+        [
+          "main  (in od_runner_horizon_cvtsi_B)",
+          690
+        ],
+        [
+          "_RINvNtNtCs1SSuMAdGM58_3std3sys9backtrace28___rust_begin_short_backtraceFENtNtB6_7process8ExitCodeB19_ECs6pPmmVRhgNn_9od_runner  (in od_runner_horizon_cvtsi_B)",
+          690
+        ],
+        [
+          "_RNvCs6pPmmVRhgNn_9od_runner4main  (in od_runner_horizon_cvtsi_B)",
+          690
+        ],
+        [
+          "_RNvNtCs6pPmmVRhgNn_9od_runner13firmware_boot3run  (in od_runner_horizon_cvtsi_B)",
+          690
+        ],
+        [
+          "_RNvNtCs6pPmmVRhgNn_9od_runner13firmware_boot4boot  (in od_runner_horizon_cvtsi_B)",
+          690
+        ],
+        [
+          "_RNvNtCs9ROs9QW5bsZ_10od_machine12linux_direct32run_firmware_unified_guest_inner  (in od_runner_horizon_cvtsi_B)",
+          690
+        ],
+        [
+          "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine14firmware_boardNtB5_19LoadedFirmwareBoard44run_linux_boot_cpl0_set_with_post_iret_index  (in od_runner_horizon_cvtsi_B)",
+          690
+        ]
+      ],
+      "top_direct_pcs": [
+        [
+          "0x10ceb6c0c",
+          10
+        ],
+        [
+          "0x10cd31718",
+          9
+        ],
+        [
+          "0x10cc317bc",
+          8
+        ],
+        [
+          "0x10cc31824",
+          8
+        ],
+        [
+          "0x10cd33684",
+          8
+        ],
+        [
+          "0x10cebc0e4",
+          8
+        ],
+        [
+          "0x10cc3339c",
+          7
+        ],
+        [
+          "0x10cd31c90",
+          7
+        ],
+        [
+          "0x10ceb5c30",
+          7
+        ],
+        [
+          "0x10ceb718c",
+          7
+        ]
+      ],
+      "direct_64k_cluster": [
+        1547,
+        4511708824,
+        4511770884
+      ],
+      "direct_96k_cluster": [
+        1548,
+        4511700548,
+        4511770884
+      ]
+    },
+    {
+      "stage": "remover",
+      "offset_s": 60,
+      "main_total": 3087,
+      "direct_anon_inclusive": 3087,
+      "anonymous_exclusive": 3068,
+      "named_exclusive": 19,
+      "top_named_exclusive": [
+        [
+          "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr  (in od_runner_horizon_cvtsi_B)",
+          5
+        ],
+        [
+          "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine9fill_fast  (in od_runner_horizon_cvtsi_B)",
+          4
+        ],
+        [
+          "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner_horizon_cvtsi_B)",
+          2
+        ],
+        [
+          "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory6locate  (in od_runner_horizon_cvtsi_B)",
+          2
+        ],
+        [
+          "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine13note_leaf_ref  (in od_runner_horizon_cvtsi_B)",
+          2
+        ],
+        [
+          "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo5lanes  (in od_runner_horizon_cvtsi_B)",
+          1
+        ],
+        [
+          "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo14fast_translate  (in od_runner_horizon_cvtsi_B)",
+          1
+        ],
+        [
+          "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo10mem_helper  (in od_runner_horizon_cvtsi_B)",
+          1
+        ]
+      ],
+      "top_named_inclusive_nonadditive": [
+        [
+          "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo15cross128_helper  (in od_runner_horizon_cvtsi_B)",
+          15
+        ],
+        [
+          "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo8cross128  (in od_runner_horizon_cvtsi_B)",
+          15
+        ],
+        [
+          "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo7read128  (in od_runner_horizon_cvtsi_B)",
+          15
+        ],
+        [
+          "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo5lanes  (in od_runner_horizon_cvtsi_B)",
+          8
+        ],
+        [
+          "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine14stabilize_walk  (in od_runner_horizon_cvtsi_B)",
+          7
+        ],
+        [
+          "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo14fast_translate  (in od_runner_horizon_cvtsi_B)",
+          6
+        ],
+        [
+          "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine9fill_fast  (in od_runner_horizon_cvtsi_B)",
+          6
+        ],
+        [
+          "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr  (in od_runner_horizon_cvtsi_B)",
+          5
+        ]
+      ],
+      "top_direct_pcs": [
+        [
+          "0x10cebb87c",
+          14
+        ],
+        [
+          "0x10cc317bc",
+          13
+        ],
+        [
+          "0x10cebf890",
+          11
+        ],
+        [
+          "0x10cd33d30",
+          10
+        ],
+        [
+          "0x10ceb9950",
+          10
+        ],
+        [
+          "0x10cebc664",
+          10
+        ],
+        [
+          "0x10cebf26c",
+          10
+        ],
+        [
+          "0x10cec0054",
+          10
+        ],
+        [
+          "0x10cec04dc",
+          10
+        ],
+        [
+          "0x10cc317c4",
+          9
+        ]
+      ],
+      "direct_64k_cluster": [
+        1988,
+        4511711528,
+        4511771060
+      ],
+      "direct_96k_cluster": [
+        1990,
+        4511697068,
+        4511771060
+      ]
+    }
+  ],
+  "unusable": [
+    {
+      "stage": "horizon",
+      "offset_s": 450,
+      "error": "not_reached"
+    },
+    {
+      "stage": "horizon",
+      "offset_s": 1250,
+      "error": "not_reached"
+    },
+    {
+      "stage": "horizon",
+      "offset_s": 2450,
+      "error": "not_reached"
+    },
+    {
+      "stage": "horizon",
+      "offset_s": 3650,
+      "error": "not_reached"
+    }
+  ]
+}

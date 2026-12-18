@@ -1,0 +1,89 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -11008,7 +11008,7 @@
+     /// the low quadword of v0 into the home and zeroes its high quadword (CVTPD2PS).
+     /// The exit label is the current epoch's (see `xmm_flush_invalidate`).
+     fn fp_finish(&mut self, dst: u8, nan_bail: bool, zero_high: bool, in_place: bool) {
+-        self.fp_finish_impl(dst, nan_bail, zero_high, in_place, None);
++        self.fp_finish_impl(dst, nan_bail, zero_high, in_place, None, false);
+     }
+ 
+     fn fp_finish_impl(
+@@ -11018,6 +11018,7 @@
+         zero_high: bool,
+         in_place: bool,
+         scalar_ftz: Option<SseFpShape>,
++        may_skip_fp_restore: bool,
+     ) {
+         let exit = self.exit_before();
+         let home = Self::xmm_home(dst);
+@@ -11032,8 +11033,22 @@
+             }};
+         }
+         asm.emit(a64::mrs_fpsr(13));
+-        asm.emit(a64::msr_fpcr(14));
+-        asm.emit(a64::msr_fpsr(15));
++        if may_skip_fp_restore {
++            // x12 records whether the preparation changed host FP state. x9 is scratch;
++            // compare the complete status without changing NZCV or the saved x15.
++            let restore = asm.label();
++            let restored = asm.label();
++            asm.cbnz_to(true, 12, restore);
++            asm.emit(a64::eor_reg(true, 9, 13, 15));
++            asm.cbz_to(true, 9, restored);
++            asm.bind(restore);
++            asm.emit(a64::msr_fpcr(14));
++            asm.emit(a64::msr_fpsr(15));
++            asm.bind(restored);
++        } else {
++            asm.emit(a64::msr_fpcr(14));
++            asm.emit(a64::msr_fpsr(15));
++        }
+         // The exceptions the host detected: only inexact is committed (as MXCSR.PE). Any other
+         // one has an x86 response the host does not reproduce (unmasked delivery, underflow
+         // tininess, invalid): the general step decides it. IOC covers signaling NaNs; IDC
+@@ -11524,6 +11539,7 @@
+             // With default host FPCR and no NaN, operand classification leaves FPSR alone.
+             // QC does not affect FP exceptions; existing IXC is harmless only with guest PE set.
+             let slow = self.asm.label();
++            let fast = self.asm.label();
+             let ready = self.asm.label();
+             self.asm.cbnz_to(true, 14, slow);
+             self.asm.cbnz_to(true, 10, slow);
+@@ -11533,14 +11549,18 @@
+             self.asm.tbnz_to(12, 14, slow);
+             self.asm
+                 .emit(a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap());
+-            self.asm.cbz_to(true, 13, ready);
++            self.asm.cbz_to(true, 13, fast);
+             self.asm.emit(a64::eor_imm(true, 13, 13, 0x10).unwrap());
+             self.asm.cbnz_to(true, 13, slow);
+             self.asm.tbz_to(12, 5, slow);
+-            self.asm.b_to(ready);
++            self.asm.b_to(fast);
+             self.asm.bind(slow);
+             self.asm.emit(a64::msr_fpsr(31));
+             self.fp_set_rounding();
++            self.asm.emit(a64::movz(true, 12, 1, 0));
++            self.asm.b_to(ready);
++            self.asm.bind(fast);
++            self.asm.emit(a64::movz(true, 12, 0, 0));
+             self.asm.bind(ready);
+         } else {
+             self.asm.emit(a64::msr_fpsr(31));
+@@ -11609,7 +11629,14 @@
+             kind,
+             SseFpArithKind::Min | SseFpArithKind::Max | SseFpArithKind::Div
+         );
+-        self.fp_finish_impl(dst, nan_bail, false, true, scalar_ftz.then_some(shape));
++        self.fp_finish_impl(
++            dst,
++            nan_bail,
++            false,
++            true,
++            scalar_ftz.then_some(shape),
++            packed_fast_fp,
++        );
+     }
+ 
+     fn fp_arith_src1(

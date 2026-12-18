@@ -1,0 +1,693 @@
+{
+  "manifest": {
+    "runners": {
+      "BMW": "eee7203f4ae51adce3179843f16058a2eb7ab2171fb6bb9fd73d52e695ff184b",
+      "SSE14": "b4a4f0379fcdc9548efe3e812f75b22846b6b29f8f9e1053c031b360f8d86d44"
+    },
+    "inputs": {
+      "normal": {
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "source": "b439ed87fee93cefdb68434e025b6dfa10b9d7b018610d8422b445bac035f801",
+        "init": "c5cc023d4a1b7c46caa5c83f668e70e051dcd7ff6b0ec181ab553dcfa934e541",
+        "initrd": "a45903c8319a117f51f54a260c8ac6b14444d5a8c69fb3e10d7069e0128b9458",
+        "esp": "4db0019bf5c6010dcb9ed5a3ae4e280920948fae6106148e9726a890167bf201",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+      },
+      "dual": {
+        "firmware": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+        "kernel": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "source": "18a04aebc003dc60385b1c85099331241027952390b06d664283585d100c0440",
+        "init": "dbe863f2b1476e084753f84810ef0b763a7570dae4a0ebd20349317e7c959bc1",
+        "initrd": "c42c78d18296f2b6b2e11ffb19b0fc7eaa57dd9f378907256ff6543bb8c2c90a",
+        "esp": "afe7aa3bac5cac38fc1350865e2ff01ee02929df9dc2bfd10cbc905c1b940b37",
+        "seed": "0d7f3544315793a2bae61ebdd4dd09f3eadc363df0df11fc4a89e4f8eae8d065"
+      }
+    },
+    "iterations": 400000
+  },
+  "rows": [
+    {
+      "name": "dual-1-1-BMW",
+      "mode": "dual",
+      "label": "BMW",
+      "series": 1,
+      "position": 1,
+      "pid": 83707,
+      "interval_ns": 8874197167,
+      "children_cpu_seconds": 10.529553,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 40896,
+        "flags": 582,
+        "checksum": "dc7f9a2d7e6cb503",
+        "retired": 2798322726
+      },
+      "data_sha256": "a64704c7df769bb77a814993ef5945797d9580c2fde3cac6294ca9fb35094fc5",
+      "log_sha256": "c1d88c554ffdb723fd757a1c699fdefdc05f6decdb12b9c694ea6f74ef66a75c",
+      "com1_sha256": "97b2526613dab0b21b15e1417dae319552ec21efd26838c820344f924c62d068"
+    },
+    {
+      "name": "dual-1-2-SSE14",
+      "mode": "dual",
+      "label": "SSE14",
+      "series": 1,
+      "position": 2,
+      "pid": 83932,
+      "interval_ns": 505641500,
+      "children_cpu_seconds": 2.1800570000000006,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 40896,
+        "flags": 582,
+        "checksum": "dc7f9a2d7e6cb503",
+        "retired": 2798322726
+      },
+      "data_sha256": "584447462448a4d0815faf6f0cf3a4463c2b16f4dae5c94a096023bcaf3ff2c8",
+      "log_sha256": "6ab12d1ac31292ff3ce210ac69bba0e81c8e13038720dc682edf7c27a72cd105",
+      "com1_sha256": "97b2526613dab0b21b15e1417dae319552ec21efd26838c820344f924c62d068"
+    },
+    {
+      "name": "dual-1-3-SSE14",
+      "mode": "dual",
+      "label": "SSE14",
+      "series": 1,
+      "position": 3,
+      "pid": 83943,
+      "interval_ns": 555154375,
+      "children_cpu_seconds": 2.2434739999999995,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 40896,
+        "flags": 582,
+        "checksum": "dc7f9a2d7e6cb503",
+        "retired": 2798322726
+      },
+      "data_sha256": "b09547f4f1116aaca725f8f50abc80aa34f08dcb88a6a2dd432d704674f9d748",
+      "log_sha256": "005a46f1a0c8e7da43942209eea1c1d930b1199838aaac16b368e8cec6d86d26",
+      "com1_sha256": "97b2526613dab0b21b15e1417dae319552ec21efd26838c820344f924c62d068"
+    },
+    {
+      "name": "dual-1-4-BMW",
+      "mode": "dual",
+      "label": "BMW",
+      "series": 1,
+      "position": 4,
+      "pid": 84038,
+      "interval_ns": 8977420542,
+      "children_cpu_seconds": 10.64685,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 40896,
+        "flags": 582,
+        "checksum": "dc7f9a2d7e6cb503",
+        "retired": 2798322726
+      },
+      "data_sha256": "d38a13977b3d5d5f7074656e8af6005e8aba56f0f66e5aad50234b9cba992acf",
+      "log_sha256": "4e50da09a49f27311626d2e6a6bf3f15555728a0d3d545f1cb71c84d79b95bd8",
+      "com1_sha256": "97b2526613dab0b21b15e1417dae319552ec21efd26838c820344f924c62d068"
+    },
+    {
+      "name": "dual-2-1-BMW",
+      "mode": "dual",
+      "label": "BMW",
+      "series": 2,
+      "position": 1,
+      "pid": 84462,
+      "interval_ns": 8943897041,
+      "children_cpu_seconds": 10.578823000000002,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 40896,
+        "flags": 582,
+        "checksum": "dc7f9a2d7e6cb503",
+        "retired": 2798322726
+      },
+      "data_sha256": "ce777f1e3f3f3f43f1145a7744abc80e7f9a5980e1eb2392502aae16689b5fca",
+      "log_sha256": "2a2a6fcb11605b3b6d4868883530a192a8f5b5acaf113324618112b0a5ba9e1c",
+      "com1_sha256": "97b2526613dab0b21b15e1417dae319552ec21efd26838c820344f924c62d068"
+    },
+    {
+      "name": "dual-2-2-SSE14",
+      "mode": "dual",
+      "label": "SSE14",
+      "series": 2,
+      "position": 2,
+      "pid": 84774,
+      "interval_ns": 507411291,
+      "children_cpu_seconds": 2.1542440000000043,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 40896,
+        "flags": 582,
+        "checksum": "dc7f9a2d7e6cb503",
+        "retired": 2798322726
+      },
+      "data_sha256": "258bd48e4ad6af466560fe861c8e11242d831639cd9cd5d1c39ff893ac17d344",
+      "log_sha256": "a46077bb8f8258b5bc05e293661895c54b1e6f1a2d37713cfb48f4271d8894b9",
+      "com1_sha256": "97b2526613dab0b21b15e1417dae319552ec21efd26838c820344f924c62d068"
+    },
+    {
+      "name": "dual-2-3-SSE14",
+      "mode": "dual",
+      "label": "SSE14",
+      "series": 2,
+      "position": 3,
+      "pid": 84866,
+      "interval_ns": 514991917,
+      "children_cpu_seconds": 2.1307820000000026,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 40896,
+        "flags": 582,
+        "checksum": "dc7f9a2d7e6cb503",
+        "retired": 2798322726
+      },
+      "data_sha256": "8cfbbe2ee5a4764beb092e9fff456562d9d702a57e50c34aedc6b961519973f4",
+      "log_sha256": "639740157764fe6ef81278bce6ff69a78cde9bc9c65ad1c75a15788f5ada2fc9",
+      "com1_sha256": "97b2526613dab0b21b15e1417dae319552ec21efd26838c820344f924c62d068"
+    },
+    {
+      "name": "dual-2-4-BMW",
+      "mode": "dual",
+      "label": "BMW",
+      "series": 2,
+      "position": 4,
+      "pid": 84874,
+      "interval_ns": 8906563250,
+      "children_cpu_seconds": 10.528372,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 40896,
+        "flags": 582,
+        "checksum": "dc7f9a2d7e6cb503",
+        "retired": 2798322726
+      },
+      "data_sha256": "6c7ba0346af49b49e290577541d28412004c5153d145587a3eeb612691bf6c02",
+      "log_sha256": "5eb9a3d07bee380c08db4feef22fdb86b4564f5bf59a5551f0d0955cd8465191",
+      "com1_sha256": "97b2526613dab0b21b15e1417dae319552ec21efd26838c820344f924c62d068"
+    },
+    {
+      "name": "normal-1-1-BMW",
+      "mode": "normal",
+      "label": "BMW",
+      "series": 1,
+      "position": 1,
+      "pid": 85061,
+      "interval_ns": 503157000,
+      "children_cpu_seconds": 2.1467909999999994,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 8064,
+        "flags": 582,
+        "checksum": "dbff5a2d7d92c843",
+        "retired": 2798322726
+      },
+      "data_sha256": "d02c89758c525c751f10ea829fb781bce95d16877bc569498ca2ea114d15ee67",
+      "log_sha256": "b18e64678d9cab8d39722d36409e5f74702072a99e4b86e8cefaa877dfd79fbc",
+      "com1_sha256": "8cf674209d6b9566bfda4a4f57519563fe57a18287e8cb3eaeaba9efed3b9724"
+    },
+    {
+      "name": "normal-1-2-SSE14",
+      "mode": "normal",
+      "label": "SSE14",
+      "series": 1,
+      "position": 2,
+      "pid": 85161,
+      "interval_ns": 507193916,
+      "children_cpu_seconds": 2.134807999999996,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 8064,
+        "flags": 582,
+        "checksum": "dbff5a2d7d92c843",
+        "retired": 2798322726
+      },
+      "data_sha256": "c2feb92f1764c49e7c76c4d62f92ccafcc12dd0d33f0a29246de3a851a9a2d7a",
+      "log_sha256": "46ebbde2f80af41bbb39232bc402732e78f74c0d44570b702742abc3bd5aa17f",
+      "com1_sha256": "8cf674209d6b9566bfda4a4f57519563fe57a18287e8cb3eaeaba9efed3b9724"
+    },
+    {
+      "name": "normal-1-3-SSE14",
+      "mode": "normal",
+      "label": "SSE14",
+      "series": 1,
+      "position": 3,
+      "pid": 85167,
+      "interval_ns": 507625000,
+      "children_cpu_seconds": 2.1564450000000015,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 8064,
+        "flags": 582,
+        "checksum": "dbff5a2d7d92c843",
+        "retired": 2798322726
+      },
+      "data_sha256": "de9cddd251d3b063b666b5cc9a6b647c6004909524e601098d47f75d1f645fe2",
+      "log_sha256": "cff21f495c35f8d3134902669393d16f35f3e4626bfe5a3b42e31f810a1fd7cc",
+      "com1_sha256": "8cf674209d6b9566bfda4a4f57519563fe57a18287e8cb3eaeaba9efed3b9724"
+    },
+    {
+      "name": "normal-1-4-BMW",
+      "mode": "normal",
+      "label": "BMW",
+      "series": 1,
+      "position": 4,
+      "pid": 85263,
+      "interval_ns": 507006041,
+      "children_cpu_seconds": 2.1304029999999994,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 8064,
+        "flags": 582,
+        "checksum": "dbff5a2d7d92c843",
+        "retired": 2798322726
+      },
+      "data_sha256": "a875d7a35bf1b3e1562e118dbd65dbd9bdfc61e442529984b972bcb64e8c8e15",
+      "log_sha256": "834d026678ddd4aed5f14602c85712734ae4ebc0a106884de48ad778dc05f928",
+      "com1_sha256": "8cf674209d6b9566bfda4a4f57519563fe57a18287e8cb3eaeaba9efed3b9724"
+    },
+    {
+      "name": "normal-2-1-BMW",
+      "mode": "normal",
+      "label": "BMW",
+      "series": 2,
+      "position": 1,
+      "pid": 85269,
+      "interval_ns": 503266208,
+      "children_cpu_seconds": 2.114718999999996,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 8064,
+        "flags": 582,
+        "checksum": "dbff5a2d7d92c843",
+        "retired": 2798322726
+      },
+      "data_sha256": "3d2bd9daa8df1a5909d512e95f9bb22dc16b65fdf7c47d033abab427170264e9",
+      "log_sha256": "7fafe67d0b744eea048057d2dce2b7b0795f82b7cf1a4b1b2efa09c124858c26",
+      "com1_sha256": "8cf674209d6b9566bfda4a4f57519563fe57a18287e8cb3eaeaba9efed3b9724"
+    },
+    {
+      "name": "normal-2-2-SSE14",
+      "mode": "normal",
+      "label": "SSE14",
+      "series": 2,
+      "position": 2,
+      "pid": 85275,
+      "interval_ns": 503112291,
+      "children_cpu_seconds": 2.1287730000000016,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 8064,
+        "flags": 582,
+        "checksum": "dbff5a2d7d92c843",
+        "retired": 2798322726
+      },
+      "data_sha256": "82417bce1186a646954d885de5fabed313c28f177ce9c1fd372ebc82fe4a2e92",
+      "log_sha256": "43a53e9c8f87b7d71b19dc3192d304a401474fc588cfd0a28d8368e909645fa2",
+      "com1_sha256": "8cf674209d6b9566bfda4a4f57519563fe57a18287e8cb3eaeaba9efed3b9724"
+    },
+    {
+      "name": "normal-2-3-SSE14",
+      "mode": "normal",
+      "label": "SSE14",
+      "series": 2,
+      "position": 3,
+      "pid": 85309,
+      "interval_ns": 506108917,
+      "children_cpu_seconds": 2.141747000000004,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 8064,
+        "flags": 582,
+        "checksum": "dbff5a2d7d92c843",
+        "retired": 2798322726
+      },
+      "data_sha256": "09ea268512e29ccb52661181ba8f6dfd24f145488c81eb457def08b65a9eab57",
+      "log_sha256": "1fbdf8ba297bdd531f9cb00200f85b8925a03a652fde86a88047516b51e5382a",
+      "com1_sha256": "8cf674209d6b9566bfda4a4f57519563fe57a18287e8cb3eaeaba9efed3b9724"
+    },
+    {
+      "name": "normal-2-4-BMW",
+      "mode": "normal",
+      "label": "BMW",
+      "series": 2,
+      "position": 4,
+      "pid": 85372,
+      "interval_ns": 503103375,
+      "children_cpu_seconds": 2.1287359999999915,
+      "guest_state": {
+        "gpr": [
+          4353,
+          4354,
+          4355,
+          140729855842488,
+          140729855841608,
+          4357,
+          4358,
+          140729855841824,
+          4360,
+          400000,
+          400000,
+          4363,
+          4364,
+          4365,
+          4366,
+          4367
+        ],
+        "xmm_hex": "0000404091e4ebfecdd0272a390c1366000080bfa1b4bb8e9de0f7fac9dc23360000000000001c40adb0878a99ecf3c6000000000000f0bf7d40575aa9bc8396e5e8ffc2d1242b3e0d10676a794c53a6b5b88f92e1f4fbcedd20373a091c637645485fa2b1848b9eedf0c7cad92c330615186f7241545baebd80979ae9fcc3d625283f0211646b7e4d50a7aab98c93e6f5f8cfd221343b0e1d60777a495ca3b685889fe2f1c4cbde2d30070a196c73465558afb281949beefdc0d7da293c031665687f4251a4abbe8d90e7eaf9ccd32635380f1261747b4e5da0b7ba899ce3f6c5c8df2231040b1e6d70474a59acb3869598eff2c1d4db2e3d00171a697c4356",
+        "mxcsr": 8064,
+        "flags": 582,
+        "checksum": "dbff5a2d7d92c843",
+        "retired": 2798322726
+      },
+      "data_sha256": "6d62dd1589591672983855286347ee800a9b47ba340f09fb55eb68ea9b6aae7e",
+      "log_sha256": "f251a0cedf0978d4b7e020935083de851ab13aa162203d71b07e3b152a6aebd6",
+      "com1_sha256": "8cf674209d6b9566bfda4a4f57519563fe57a18287e8cb3eaeaba9efed3b9724"
+    }
+  ],
+  "comparisons": {
+    "dual-1": {
+      "bmw_ns": [
+        8874197167,
+        8977420542
+      ],
+      "sse14_ns": [
+        505641500,
+        555154375
+      ],
+      "bmw_median_ns": 8925808854.5,
+      "sse14_median_ns": 530397937.5,
+      "change_percent": -94.0577045044764
+    },
+    "dual-2": {
+      "bmw_ns": [
+        8943897041,
+        8906563250
+      ],
+      "sse14_ns": [
+        507411291,
+        514991917
+      ],
+      "bmw_median_ns": 8925230145.5,
+      "sse14_median_ns": 511201604.0,
+      "change_percent": -94.27239863100066
+    },
+    "normal-1": {
+      "bmw_ns": [
+        503157000,
+        507006041
+      ],
+      "sse14_ns": [
+        507193916,
+        507625000
+      ],
+      "bmw_median_ns": 505081520.5,
+      "sse14_median_ns": 507409458.0,
+      "change_percent": 0.46090332065513717
+    },
+    "normal-2": {
+      "bmw_ns": [
+        503266208,
+        503103375
+      ],
+      "sse14_ns": [
+        503112291,
+        506108917
+      ],
+      "bmw_median_ns": 503184791.5,
+      "sse14_median_ns": 504610604.0,
+      "change_percent": 0.2833576300566687
+    }
+  }
+}

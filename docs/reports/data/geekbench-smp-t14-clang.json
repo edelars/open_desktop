@@ -1,0 +1,273 @@
+{
+  "endpoint": "clang",
+  "runs": [
+    {
+      "id": "094241",
+      "variant": "I4",
+      "release_sha256": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+      "pid": 6392,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "7cde1d6a5b7a3b3a45ae9a6f97431272d3837ce960e24901196d9319a0fc752f",
+      "proof_sha256": "9d18914de2261db784a87c63aa392157ff2ac6a64f44ba0568247b1c4e40ae50",
+      "interval_ns": {
+        "File Compression": 90735229083,
+        "Navigation": 47753711375,
+        "HTML5 Browser": 10443422250,
+        "PDF Renderer": 40189397333,
+        "Photo Library": 97395289334
+      },
+      "total_ns": 286517049375,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "6b617bd435586afddd4dcfd6146dde0fcf601036d637819edb1781606bb5f133",
+      "com1_sha256": "8f2956d632e0fb90798ae94e8e11660946133242aaeace733af9fa7c57d0b00f"
+    },
+    {
+      "id": "094740",
+      "variant": "T14",
+      "release_sha256": "74118845d234a22632b72f256ce5793a7367bafa87bb12f6e2acb638d3b93125",
+      "pid": 9955,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "b57cca8b7d15b564d425754d0d3713eab16c6f60e93facfe7713b47118135d8e",
+      "proof_sha256": "a02ddaee3ba81fb86a6bfe17830bd18997b360ebb855a03fbe40416d13354a65",
+      "interval_ns": {
+        "File Compression": 65977190834,
+        "Navigation": 43221094333,
+        "HTML5 Browser": 9608870667,
+        "PDF Renderer": 39204919291,
+        "Photo Library": 96333078459
+      },
+      "total_ns": 254345153584,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "2a4ae9d01c7ddfefe7a0a8d459ff4ddf736bd2ec8450b47f7d73141242a0629e",
+      "com1_sha256": "ca6f7bfe72fa0927a938a99eb9f539e00896cd066652a274b9fbf80bad89b415"
+    },
+    {
+      "id": "095207",
+      "variant": "T14",
+      "release_sha256": "74118845d234a22632b72f256ce5793a7367bafa87bb12f6e2acb638d3b93125",
+      "pid": 12912,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "da80ce18d020da9dd1d726ff77f659ea1d54769849680b131c6297eef3929ada",
+      "proof_sha256": "0502fd33d0112b8de89267ccbd61392b144dca81a0597d04dd6e63b5270253e8",
+      "interval_ns": {
+        "File Compression": 65204730583,
+        "Navigation": 42881873542,
+        "HTML5 Browser": 9411322208,
+        "PDF Renderer": 38982253959,
+        "Photo Library": 91117218708
+      },
+      "total_ns": 247597399000,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "d1df752ce1e966ae8152be79ed4ecc1af07bb6abc1d831d4976d3c76b1af45b8",
+      "com1_sha256": "d69f1f45b8bdc5e36699d8cdcf858b5fcc1c73abd8590a092d885b91464d4cc2"
+    },
+    {
+      "id": "095626",
+      "variant": "I4",
+      "release_sha256": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+      "pid": 16240,
+      "uid": 501,
+      "nice": -5,
+      "summary_sha256": "e81fbc5c7d72eec0e8ff391b74ca8322ecb77332832a24acd60a5b3fe5d6dd45",
+      "proof_sha256": "56fabe7fcb3703478f44c49f9dda74d16be36c2ecc310e02850a21fbf764ba38",
+      "interval_ns": {
+        "File Compression": 84916253375,
+        "Navigation": 46394848041,
+        "HTML5 Browser": 9471932584,
+        "PDF Renderer": 38290721208,
+        "Photo Library": 91640010083
+      },
+      "total_ns": 270713765291,
+      "inputs": {
+        "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+        "initrd_sha256": "18050198f6ac9df563c293df475a70fe1e704f6e6a8f42717e456789189bc2a6",
+        "budget": 1200000000000,
+        "runner": {
+          "path": "work/debian-bench/smp_order_control_runner.py",
+          "sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+          "profile": "debug"
+        }
+      },
+      "events_sha256": "4cad17e3c4b9316801f6d062521e87f13bddeca4c2a5cc27f9faaa65232e702d",
+      "com1_sha256": "d30c65915932de78a8ee432e4ad3f10432a097dca7e9a54e4c276a6775fcc194"
+    }
+  ],
+  "release_sha256": {
+    "I4": "cfc2cdcd7acda9391f8a7e989ce3db2318e7f9e5e0d899593bb7715b4448dfe9",
+    "T14": "74118845d234a22632b72f256ce5793a7367bafa87bb12f6e2acb638d3b93125"
+  },
+  "wrapper_sha256": "d054016eeb315de164d92e8c3bb55b03b2501892c92daddda93cfbf15f322d34",
+  "total": {
+    "i4_ns": [
+      286517049375,
+      270713765291
+    ],
+    "t14_ns": [
+      254345153584,
+      247597399000
+    ],
+    "i4_median_ns": 278615407333.0,
+    "t14_median_ns": 250971276292.0,
+    "change_percent": -9.92196781420629,
+    "i4_range_ns": [
+      270713765291,
+      286517049375
+    ],
+    "t14_range_ns": [
+      247597399000,
+      254345153584
+    ],
+    "nonoverlap": true,
+    "difference_exceeds_each_span": true,
+    "direct_pairs_improve": true,
+    "pass": true
+  },
+  "sections": {
+    "File Compression": {
+      "i4_ns": [
+        90735229083,
+        84916253375
+      ],
+      "t14_ns": [
+        65977190834,
+        65204730583
+      ],
+      "i4_median_ns": 87825741229.0,
+      "t14_median_ns": 65590960708.5,
+      "change_percent": -25.316928965648277,
+      "i4_range_ns": [
+        84916253375,
+        90735229083
+      ],
+      "t14_range_ns": [
+        65204730583,
+        65977190834
+      ],
+      "nonoverlap": true,
+      "difference_exceeds_each_span": true
+    },
+    "Navigation": {
+      "i4_ns": [
+        47753711375,
+        46394848041
+      ],
+      "t14_ns": [
+        43221094333,
+        42881873542
+      ],
+      "i4_median_ns": 47074279708.0,
+      "t14_median_ns": 43051483937.5,
+      "change_percent": -8.545634251768163,
+      "i4_range_ns": [
+        46394848041,
+        47753711375
+      ],
+      "t14_range_ns": [
+        42881873542,
+        43221094333
+      ],
+      "nonoverlap": true,
+      "difference_exceeds_each_span": true
+    },
+    "HTML5 Browser": {
+      "i4_ns": [
+        10443422250,
+        9471932584
+      ],
+      "t14_ns": [
+        9608870667,
+        9411322208
+      ],
+      "i4_median_ns": 9957677417.0,
+      "t14_median_ns": 9510096437.5,
+      "change_percent": -4.494833089650784,
+      "i4_range_ns": [
+        9471932584,
+        10443422250
+      ],
+      "t14_range_ns": [
+        9411322208,
+        9608870667
+      ],
+      "nonoverlap": false,
+      "difference_exceeds_each_span": false
+    },
+    "PDF Renderer": {
+      "i4_ns": [
+        40189397333,
+        38290721208
+      ],
+      "t14_ns": [
+        39204919291,
+        38982253959
+      ],
+      "i4_median_ns": 39240059270.5,
+      "t14_median_ns": 39093586625.0,
+      "change_percent": -0.37327325244412846,
+      "i4_range_ns": [
+        38290721208,
+        40189397333
+      ],
+      "t14_range_ns": [
+        38982253959,
+        39204919291
+      ],
+      "nonoverlap": false,
+      "difference_exceeds_each_span": false
+    },
+    "Photo Library": {
+      "i4_ns": [
+        97395289334,
+        91640010083
+      ],
+      "t14_ns": [
+        96333078459,
+        91117218708
+      ],
+      "i4_median_ns": 94517649708.5,
+      "t14_median_ns": 93725148583.5,
+      "change_percent": -0.8384689287600167,
+      "i4_range_ns": [
+        91640010083,
+        97395289334
+      ],
+      "t14_range_ns": [
+        91117218708,
+        96333078459
+      ],
+      "nonoverlap": false,
+      "difference_exceeds_each_span": false
+    }
+  },
+  "pass": true
+}

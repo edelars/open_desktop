@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Create a bounded later-prefix trio from the verified MHZ laboratory scripts."""
+import argparse
+import ast
+import hashlib
+from pathlib import Path
+
+LAB = Path('/private/tmp/od-iret-1214')
+SOURCES = {
+    'runner': 'b7c3ce6c4080274c8c202e4a958b32ce637186b396e72025074fb455c5fa9af9',
+    'watch': '7385b18a5aced3ff9d03cd5b3c5c8b86ce8d1d38794f91661bf6f65346ab97da',
+    'audit': 'f2e2d724530ddfa514659d66210b2cf0348b8eee6e3e8ed6dcf96ccb04210db4',
+}
+STEPS = {
+    'mor': (12, 'HDR'),
+    'mhdr': (13, 'Photo Filter'),
+    'mpf': (14, 'Ray Tracer'),
+    'mrt': (15, 'Structure from Motion'),
+}
+
+
+def replace_exact(text, before, after, count=1):
+    if text.count(before) != count:
+        raise ValueError(f'unexpected baseline occurrence count: {before!r}')
+    return text.replace(before, after)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('prefix', choices=tuple(STEPS))
+    args = ap.parse_args()
+    count, terminal = STEPS[args.prefix]
+    result = {}
+    for kind, expected in SOURCES.items():
+        source = LAB / f'mhz-{kind}.py'
+        raw = source.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != expected:
+            raise ValueError(f'{source}: baseline SHA mismatch')
+        text = raw.decode('utf-8')
+        if kind == 'runner':
+            text = replace_exact(text, 'MULTI = SINGLE[:11]', f'MULTI = SINGLE[:{count}]')
+            text = replace_exact(text, "('running', 'Object Remover')", f"('running', {terminal!r})", 2)
+        elif kind == 'watch':
+            text = replace_exact(text, 'MULTI=SINGLE[:11]', f'MULTI=SINGLE[:{count}]')
+        else:
+            text = replace_exact(text, 'SINGLE[:11]', f'SINGLE[:{count}]', 2)
+            text = replace_exact(text, 'mhz-runner.py', f'{args.prefix}-runner.py', 2)
+            text = replace_exact(text, "e.get('name')=='Object Remover'", f"e.get('name')=={terminal!r}")
+            text = replace_exact(text, "boundary(raw,e,'Running Object Remover')", f"boundary(raw,e,'Running {terminal}')")
+            text = replace_exact(text, 'mhz-audit:', f'{args.prefix}-audit:')
+        ast.parse(text, filename=f'{args.prefix}-{kind}.py')
+        result[LAB / f'{args.prefix}-{kind}.py'] = text.encode('utf-8')
+    if any(path.exists() or path.is_symlink() for path in result):
+        raise FileExistsError('one or more output paths already exist')
+    for path, data in result.items():
+        with path.open('xb') as out:
+            out.write(data)
+        path.chmod(0o755)
+        print(f'{path.name} sha256={hashlib.sha256(data).hexdigest()}')
+
+
+if __name__ == '__main__':
+    main()

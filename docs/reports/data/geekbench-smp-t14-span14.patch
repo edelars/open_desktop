@@ -1,0 +1,283 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -197,11 +197,39 @@
+     mode: CodeMode,
+ }
+ 
++/// Conservative bounds of all entries installed since this array was last flushed.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct TlbSpan {
++    lo: usize,
++    hi: usize,
++}
++
++impl TlbSpan {
++    const EMPTY: Self = Self {
++        lo: TLB_SIZE,
++        hi: 0,
++    };
++
++    fn include(&mut self, index: usize) {
++        self.lo = self.lo.min(index);
++        self.hi = self.hi.max(index + 1);
++    }
++
++    fn clear(&mut self, entries: &mut [TlbEntry]) {
++        if self.lo < self.hi {
++            entries[self.lo..self.hi].fill(EMPTY_TLB);
++        }
++        *self = Self::EMPTY;
++    }
++}
++
+ /// One cached translation context (TLBs and the lookup table of one [`SlotKey`]).
+ struct Slot {
+     key: Option<SlotKey>,
+     rtlb: Box<[TlbEntry]>,
+     wtlb: Box<[TlbEntry]>,
++    rtlb_span: TlbSpan,
++    wtlb_span: TlbSpan,
+     mtlb: Box<[TlbEntry]>,
+     lookup: Box<[LookupEntry]>,
+     lookup_page: Box<[u64]>,
+@@ -216,6 +244,8 @@
+             key: None,
+             rtlb: vec![EMPTY_TLB; TLB_SIZE].into_boxed_slice(),
+             wtlb: vec![EMPTY_TLB; TLB_SIZE].into_boxed_slice(),
++            rtlb_span: TlbSpan::EMPTY,
++            wtlb_span: TlbSpan::EMPTY,
+             mtlb: vec![EMPTY_TLB; MTLB_SIZE].into_boxed_slice(),
+             lookup: vec![EMPTY_LOOKUP; LOOKUP_ENTRIES].into_boxed_slice(),
+             lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
+@@ -225,8 +255,8 @@
+         }
+     }
+     fn flush(&mut self) {
+-        self.rtlb.fill(EMPTY_TLB);
+-        self.wtlb.fill(EMPTY_TLB);
++        self.rtlb_span.clear(&mut self.rtlb);
++        self.wtlb_span.clear(&mut self.wtlb);
+         self.mtlb.fill(EMPTY_TLB);
+         self.lookup.fill(EMPTY_LOOKUP);
+     }
+@@ -1309,6 +1339,8 @@
+     ctx: Box<TurboCtx>,
+     rtlb: Box<[TlbEntry]>,
+     wtlb: Box<[TlbEntry]>,
++    rtlb_span: TlbSpan,
++    wtlb_span: TlbSpan,
+     /// The device translation cache of the active context: linear pages whose walk ended in a
+     /// device window. `frame` is the guest physical page, `addend` the `MTLB_*` marks; entries
+     /// live and die as those of `rtlb` do (leaf references, flushes, context slots).
+@@ -1759,6 +1791,8 @@
+             ctx,
+             rtlb,
+             wtlb,
++            rtlb_span: TlbSpan::EMPTY,
++            wtlb_span: TlbSpan::EMPTY,
+             mtlb: vec![EMPTY_TLB; MTLB_SIZE].into_boxed_slice(),
+             lookup,
+             lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
+@@ -1943,9 +1977,9 @@
+             WtlbFlush::Code => self.stats.wtlb_flushes_code += 1,
+         }
+         self.wtlb_pages.clear();
+-        self.wtlb.fill(EMPTY_TLB);
++        self.wtlb_span.clear(&mut self.wtlb);
+         for slot in &mut self.slots {
+-            slot.wtlb.fill(EMPTY_TLB);
++            slot.wtlb_span.clear(&mut slot.wtlb);
+         }
+     }
+ 
+@@ -2007,8 +2041,8 @@
+             self.detached_upper_watches.clear();
+             self.detached_upper_watch_set.clear();
+         }
+-        self.rtlb.fill(EMPTY_TLB);
+-        self.wtlb.fill(EMPTY_TLB);
++        self.rtlb_span.clear(&mut self.rtlb);
++        self.wtlb_span.clear(&mut self.wtlb);
+         self.mtlb.fill(EMPTY_TLB);
+         self.wtlb_pages.clear();
+         self.lookup.fill(EMPTY_LOOKUP);
+@@ -2676,6 +2710,8 @@
+         let slot = &mut self.slots[index];
+         std::mem::swap(&mut self.rtlb, &mut slot.rtlb);
+         std::mem::swap(&mut self.wtlb, &mut slot.wtlb);
++        std::mem::swap(&mut self.rtlb_span, &mut slot.rtlb_span);
++        std::mem::swap(&mut self.wtlb_span, &mut slot.wtlb_span);
+         std::mem::swap(&mut self.mtlb, &mut slot.mtlb);
+         std::mem::swap(&mut self.lookup, &mut slot.lookup);
+         std::mem::swap(&mut self.lookup_page, &mut slot.lookup_page);
+@@ -4199,10 +4235,12 @@
+         self.stats.tlb_fills += 1;
+         let reference = if write {
+             self.wtlb[index] = entry;
++            self.wtlb_span.include(index);
+             self.note_write_page(page, linear_page);
+             LeafRef::Tlb(&mut self.wtlb[index])
+         } else {
+             self.rtlb[index] = entry;
++            self.rtlb_span.include(index);
+             LeafRef::Tlb(&mut self.rtlb[index])
+         };
+         self.note_leaf_ref(entry.leaf, reference);
+@@ -4264,10 +4302,12 @@
+         self.stats.tlb_fills += 1;
+         let reference = if write {
+             self.wtlb[index] = entry;
++            self.wtlb_span.include(index);
+             self.note_write_page(page, linear_page);
+             LeafRef::Tlb(&mut self.wtlb[index])
+         } else {
+             self.rtlb[index] = entry;
++            self.rtlb_span.include(index);
+             LeafRef::Tlb(&mut self.rtlb[index])
+         };
+         self.note_leaf_ref(entry.leaf, reference);
+@@ -9921,8 +9961,121 @@
+             leaf: frame,
+             ..EMPTY_TLB
+         };
++        engine.rtlb_span.include(slot);
+         let entry = std::ptr::addr_of_mut!(engine.rtlb[slot]);
+         engine.note_leaf_ref(frame, LeafRef::Tlb(entry));
++    }
++
++    #[test]
++    fn tlb_span_edges_collision_and_refill_clear_conservatively() {
++        let mut entries = vec![EMPTY_TLB; TLB_SIZE];
++        let mut span = TlbSpan::EMPTY;
++        for index in [0, TLB_SIZE - 1] {
++            entries[index] = TlbEntry {
++                tag: index as u64,
++                ..EMPTY_TLB
++            };
++            span.include(index);
++        }
++        assert_eq!((span.lo, span.hi), (0, TLB_SIZE));
++        // Individual invalidation and replacement of a colliding tag never narrow bounds.
++        entries[0] = EMPTY_TLB;
++        entries[TLB_SIZE - 1].tag += TLB_SIZE as u64;
++        span.include(TLB_SIZE - 1);
++        assert_eq!((span.lo, span.hi), (0, TLB_SIZE));
++        span.clear(&mut entries);
++        assert!(entries.iter().all(|entry| entry.tag == u64::MAX));
++        assert_eq!(span, TlbSpan::EMPTY);
++        entries[TLB_SIZE - 1] = TlbEntry {
++            tag: 42,
++            ..EMPTY_TLB
++        };
++        span.include(TLB_SIZE - 1);
++        assert_eq!((span.lo, span.hi), (TLB_SIZE - 1, TLB_SIZE));
++        span.clear(&mut entries);
++        assert_eq!(entries[TLB_SIZE - 1].tag, u64::MAX);
++        assert_eq!(span, TlbSpan::EMPTY);
++    }
++
++    #[test]
++    fn tlb_span_sparse_leaf_invalidation_then_full_flush() {
++        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
++        assert!(watch(&mut engine, &ram, 4).0);
++        for index in [7, 2000] {
++            reference(&mut engine, 4, index);
++        }
++        assert_eq!((engine.rtlb_span.lo, engine.rtlb_span.hi), (7, 2001));
++        engine.table_written(&ram, 4, 0, 8);
++        assert_eq!(engine.rtlb[7].tag, u64::MAX);
++        assert_eq!(engine.rtlb[2000].tag, u64::MAX);
++        assert_eq!((engine.rtlb_span.lo, engine.rtlb_span.hi), (7, 2001));
++        reference(&mut engine, 4, 31);
++        engine.flush_translations(&ram);
++        assert!(engine.rtlb.iter().all(|e| e.tag == u64::MAX));
++        assert_eq!(engine.rtlb_span, TlbSpan::EMPTY);
++        assert!(!ram.code_watch_any(GuestPhysicalAddress::new(4 << 12)));
++    }
++
++    #[test]
++    fn tlb_span_follows_slot_swaps_and_write_flush() {
++        let (ram, mut engine) = fixture(crate::ExecutionMode::Parallel);
++        let state = LongModeState::default();
++        let paging = |n: u64| {
++            Long64ProbeConfig::new(
++                0x8000_0033,
++                (n + 1) << 12,
++                1 << 5,
++                (1 << 8) | (1 << 10) | (1 << 11),
++            )
++            .unwrap()
++        };
++        for n in 0..4 {
++            engine.check_paging(&state, &paging(n), CodeMode::Supervisor);
++            let index = 10 + n as usize * 100;
++            engine.rtlb[index] = TlbEntry {
++                tag: index as u64,
++                ..EMPTY_TLB
++            };
++            engine.wtlb[index] = TlbEntry {
++                tag: index as u64,
++                ..EMPTY_TLB
++            };
++            engine.rtlb_span.include(index);
++            engine.wtlb_span.include(index);
++        }
++        assert_eq!((engine.rtlb_span.lo, engine.rtlb_span.hi), (310, 311));
++        for slot in &engine.slots {
++            assert_eq!(slot.rtlb_span.hi, slot.rtlb_span.lo + 1);
++            assert_eq!(slot.wtlb_span, slot.rtlb_span);
++            assert_ne!(slot.wtlb[slot.wtlb_span.lo].tag, u64::MAX);
++        }
++        engine.flush_write_tlb(WtlbFlush::Code);
++        assert_eq!(engine.wtlb_span, TlbSpan::EMPTY);
++        assert!(
++            engine
++                .slots
++                .iter()
++                .all(|slot| slot.wtlb_span == TlbSpan::EMPTY
++                    && slot.wtlb.iter().all(|e| e.tag == u64::MAX))
++        );
++        assert_eq!(engine.rtlb[310].tag, 310);
++        assert!(
++            engine
++                .slots
++                .iter()
++                .all(|slot| slot.rtlb[slot.rtlb_span.lo].tag != u64::MAX)
++        );
++        // Reuse an LRU slot after the write flush, then flush all contexts.
++        engine.check_paging(&state, &paging(4), CodeMode::Supervisor);
++        engine.flush_translations(&ram);
++        assert_eq!(engine.rtlb_span, TlbSpan::EMPTY);
++        assert!(
++            engine
++                .slots
++                .iter()
++                .all(|slot| slot.rtlb_span == TlbSpan::EMPTY
++                    && slot.rtlb.iter().all(|e| e.tag == u64::MAX))
++        );
+     }
+ 
+     #[test]
+--- a/crates/od-machine/src/turbo/tests_fast_paths.rs
++++ b/crates/od-machine/src/turbo/tests_fast_paths.rs
+@@ -573,6 +573,10 @@
+     engine.wtlb[9] = entry(0x400 + 9, 0x1009);
+     engine.slots[0].wtlb[3] = entry(0x800 + 3, 0x1003);
+     engine.slots[2].wtlb[5] = entry(5, 0x2005);
++    engine.wtlb_span.include(3);
++    engine.wtlb_span.include(9);
++    engine.slots[0].wtlb_span.include(3);
++    engine.slots[2].wtlb_span.include(5);
+     for frame in 0..(1u64 << 16) {
+         engine.note_write_page(0x10_0000 + frame, frame);
+     }
+--- a/crates/od-machine/src/turbo/revocation_tests.rs
++++ b/crates/od-machine/src/turbo/revocation_tests.rs
+@@ -117,6 +117,7 @@
+     let fresh_trace = read_trace(&memory, &paging);
+     assert!(!engine.fill(&memory, 0x5000, &fresh_trace, true));
+     assert_eq!(engine.wtlb[index].tag, 0x5000 >> 12);
++    assert!(engine.wtlb_span.lo <= index && index < engine.wtlb_span.hi);
+     let host = engine.wtlb[index].addend.wrapping_add(0x5000);
+     assert_eq!(
+         host,

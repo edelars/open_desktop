@@ -1,0 +1,54 @@
+"""Check last-reporter buckets against validated fixed-work launches."""
+from pathlib import Path
+import ast, hashlib, json, re, statistics
+root = Path(__file__).resolve().parent
+rows = json.loads((root/'W2-S220-observed.json').read_text())
+assert [r['point'] for r in rows] == 'S220 P220 P221 S221 S222 P222 P223 S223'.split()
+for r in rows:
+    log = (root/('scale-'+r['point'])/'log').read_bytes()
+    assert hashlib.sha256(log).hexdigest()==r['log_sha256']
+    lines = log.decode().splitlines()
+    def records(prefix): return [x for x in lines if x.startswith(prefix)]
+    start, = records('PF_PROBE phase=start')
+    end, = records('PF_PROBE phase=end')
+    assert int(end.split('workers=')[1])==r['workers']
+    r['phase_ns']=int(end.split('elapsed_ns=')[1].split()[0])
+    data=[]
+    for line in records('OD-PF-QWAIT cpu='):
+        pairs=re.findall(r'([a-z_]+)=(\[[^\]]+\]|\([^)]+\)|\d+)',line)
+        c={k:ast.literal_eval(v) for k,v in pairs}
+        assert c['cas']==c['cas_to_ready'][0]==c['complete']+c['empty_postscan']+c['missed']
+        assert c['complete']==sum(c['last_peer'])==c['last_to_ready'][0]==sum(t[0] for t in c['cas_to_last'])
+        assert len(c['cas_to_last'])==5 and len(c['signal_to_quiet'])==3
+        assert sum(t[1] for t in c['cas_to_last'])+c['last_to_ready'][1]<=c['cas_to_ready'][1]
+        for j in range(3):
+            assert c['signal_to_quiet'][j][0]<=c['cas_to_last'][j+1][0]
+        for t in c['cas_to_last']+c['signal_to_quiet']+[c['cas_to_ready'],c['last_to_ready']]:
+            assert len(t)==3 and t[0]>=0 and t[1]>=t[2]>=0
+        gate, = records('OD-PF-GATE cpu='+str(c['cpu'])+' ')
+        for field in ['acquired','owner_parks','losses']:
+            c[field]=ast.literal_eval(re.search(r' '+field+r'=(\[[^\]]+\])',gate)[1])[1]
+        data.append(c)
+    assert sorted(c['cpu'] for c in data)==[0,1,2,3]
+    r['wait']=sorted(data,key=lambda c:c['cpu'])
+(root/'qwait.json').write_text(json.dumps(rows,indent=2)+'\n')
+
+def metrics(row):
+    cpus=row['wait']
+    d={k:sum(c[k] for c in cpus) for k in ('cas','complete','empty_postscan','missed','edge','acquired','owner_parks','losses')}
+    d['total_ms']=sum(c['cas_to_ready'][1] for c in cpus)/1e6
+    d['residual_ms']=sum(c['last_to_ready'][1] for c in cpus)/1e6
+    d['last_ms']=sum(sum(t[1] for t in c['cas_to_last']) for c in cpus)/1e6
+    d['matched_ms']=d['last_ms']+d['residual_ms']
+    d['matched_pct']=100*d['matched_ms']/d['total_ms']
+    d['residual_pct']=100*d['residual_ms']/d['matched_ms']
+    for key, labels in [('cas_to_last',['loser','stop','kick','rest','sleep']),('signal_to_quiet',['stop_tail','kick_tail','dispatch_tail'])]:
+        for j,label in enumerate(labels):
+            d[label+'_n']=sum(c[key][j][0] for c in cpus)
+            d[label+'_ms']=sum(c[key][j][1] for c in cpus)/1e6
+    return d
+for mode in 'SP':
+    a=[metrics(r) for r in rows if r['point'].startswith(mode)]
+    for k in a[0]:
+        vals=[r[k] for r in a]
+        print(mode,k,round(statistics.median(vals),3),[round(v,3) for v in vals])

@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Audit all raw SSEVM ABBA runs; timestamps are externally observed completed LF lines."""
+import hashlib
+import json
+from pathlib import Path
+import re
+import statistics
+import sys
+from check import verify
+
+LAB=Path(__file__).resolve().parent
+ROOT=Path.cwd().resolve()
+OUT=LAB/'runs'
+ORDER=('BMW','SSE14','SSE14','BMW')
+RUNNERS={'BMW':LAB.parent/'runner-BMW','SSE14':LAB.parent/'runner-SSE14'}
+
+def sha(path):
+    h=hashlib.sha256()
+    with path.open('rb') as f:
+        for c in iter(lambda:f.read(1024*1024),b''):h.update(c)
+    return h.hexdigest()
+
+def check(name,mode,series,pos,label,manifest):
+    dest=OUT/name;data_file=dest/'data.json';d=json.loads(data_file.read_bytes())
+    if (d['name'],d['mode'],d['series'],d['position'],d['label'])!=(name,mode,series,pos,label):raise ValueError('point identity mismatch')
+    if d['validation']!='passed' or d['returncode']!=0 or 'error' in d:raise ValueError('point not successful')
+    if d['sha_before']!=manifest['runners'][label] or d['sha_after']!=manifest['runners'][label]:raise ValueError('runner SHA mismatch')
+    if d['input_sha']!=manifest['inputs'][mode]:raise ValueError('input SHA mismatch')
+    guest=LAB/f'guest-{mode}'
+    esp=dest/'esp.raw';working=dest/'working.raw'
+    cmd=list(map(str,[RUNNERS[label],'boot-firmware','--image',ROOT/'work/debian-bench/firmware.bin',
+        '--disk',esp,'--disk',working,'--disk-write-cache',working,'--nvme-pci',
+        '--nvram-in',guest/'seed.nv','--nvram-out',dest/'nvram.out','--com1-out',dest/'com1.bin',
+        '--com1-live',dest/'com1-live.txt','--budget',20_000_000_000,'--ram-mib',2048,
+        '--cpu-loop','unified','--guest','windows','--msr-unknown','gp']))
+    if d['cmd']!=cmd or sha(esp)!=manifest['inputs'][mode]['esp']:raise ValueError('runner command or ESP mismatch')
+    if d['cpu_scope']!='rusage_children_runner_and_exec_wrapper' or d['children_user_seconds']<0 or d['children_system_seconds']<0:raise ValueError('invalid CPU scope')
+    raw=(dest/'com1.bin').read_bytes();live=(dest/'com1-live.txt').read_bytes();log=(dest/'log').read_bytes()
+    if raw!=live or sha(dest/'com1.bin')!=d['com1_sha256'] or sha(dest/'log')!=d['log_sha256']:raise ValueError('raw SHA mismatch')
+    identity=re.findall(rb'^SSEVM-IDENTITY pid=(\d+) uid=(\d+) euid=(\d+) nice=(-?\d+)$',log,re.M)
+    if len(identity)!=1 or tuple(map(int,identity[0]))!=(d['pid'],501,501,-5):raise ValueError('PID/UID/nice mismatch')
+    state=verify(raw,log,mode)
+    if state!=d['state']:raise ValueError('snapshot differs')
+    events=d['events']
+    if ([e['name'] for e in events]!=['OD-SSE start','OD-SSE end'] or
+        not all(isinstance(e.get('read_id'),int) and e['read_id']>0 for e in events) or
+        events[0]['read_id']>=events[1]['read_id'] or events[0]['observed_ns']>=events[1]['observed_ns']):
+        raise ValueError('invalid timed boundaries or shared read')
+    last=0
+    for event in events:
+        n=event['complete_bytes']
+        if not last<n<=len(raw) or not raw[:n].endswith(b'\n') or hashlib.sha256(raw[:n]).hexdigest()!=event['complete_sha256'] or raw[:n].splitlines()[-1].strip().decode()!=event['name']:
+            raise ValueError('boundary prefix mismatch')
+        last=n
+    return {'name':name,'mode':mode,'label':label,'series':series,'position':pos,'pid':d['pid'],
+            'interval_ns':events[1]['observed_ns']-events[0]['observed_ns'],
+            'children_cpu_seconds':d['children_user_seconds']+d['children_system_seconds'],
+            'guest_state':state,'data_sha256':sha(data_file),'log_sha256':d['log_sha256'],'com1_sha256':d['com1_sha256']}
+
+def main():
+    if sys.argv[1:]:raise ValueError('usage: audit.py')
+    manifest=json.loads((OUT/'manifest.json').read_text())
+    if manifest['iterations']!=400000:raise ValueError('wrong workload size')
+    for k,p in RUNNERS.items():
+        if sha(p)!=manifest['runners'][k]:raise ValueError('runner changed since launch')
+    for mode in ('dual','normal'):
+        g=LAB/f'guest-{mode}'
+        paths={'firmware':ROOT/'work/debian-bench/firmware.bin','kernel':ROOT/'work/debian-bench/out/vmlinuz',
+               'source':g/'init.c','init':g/'init','initrd':g/'initrd.img','esp':g/'esp.raw','seed':g/'seed.nv'}
+        if {k:sha(p) for k,p in paths.items()}!=manifest['inputs'][mode]:raise ValueError('prepared input changed')
+    rows=[check(f'{mode}-{series}-{pos}-{label}',mode,series,pos,label,manifest)
+          for mode in ('dual','normal') for series in (1,2) for pos,label in enumerate(ORDER,1)]
+    comparisons={}
+    for mode in ('dual','normal'):
+        for series in (1,2):
+            group=[r for r in rows if r['mode']==mode and r['series']==series]
+            a=[r['interval_ns'] for r in group if r['label']=='BMW'];b=[r['interval_ns'] for r in group if r['label']=='SSE14']
+            comparisons[f'{mode}-{series}']={'bmw_ns':a,'sse14_ns':b,'bmw_median_ns':statistics.median(a),'sse14_median_ns':statistics.median(b),
+                'change_percent':(statistics.median(b)/statistics.median(a)-1)*100}
+    with (LAB/'audit.json').open('x') as f:json.dump({'manifest':manifest,'rows':rows,'comparisons':comparisons},f,indent=2);f.write('\n')
+    print('audited 16 runs:',LAB/'audit.json')
+
+if __name__=='__main__':
+    try:main()
+    except (OSError,ValueError,KeyError,TypeError,AssertionError) as e:
+        print(f'ssevm audit: {type(e).__name__}: {e}',file=sys.stderr);sys.exit(1)

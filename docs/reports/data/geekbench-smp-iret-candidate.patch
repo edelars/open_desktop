@@ -1,0 +1,722 @@
+--- a/crates/od-isa/src/execute.rs
++++ b/crates/od-isa/src/execute.rs
+@@ -68939,7 +68939,35 @@
+         return Ok(IretqCpl0::NotModeled);
+     }
+     let user = rpl == 3;
+-    let cs_raw = read_gdt_raw_descriptor(gdtr, memory, context, cs_selector)?;
++    // The backend may provide a coherent pair only if neither read has side effects. Failed
++    // speculative selector/address checks and a declined snapshot leave the ordered path intact.
++    let descriptor_pair = (|| {
++        if state.nmi_blocked
++            || ss_selector & 0xfffc == 0
++            || ss_selector & 4 != 0
++            || (ss_selector & 3) as u8 != rpl
++        {
++            return None;
++        }
++        let cs_address = gdt_raw_descriptor_address(gdtr, cs_selector).ok()?;
++        let ss_address = gdt_raw_descriptor_address(gdtr, ss_selector).ok()?;
++        let (cs, ss) = memory.try_read_accessed_iretq_pair(
++            cs_address,
++            ss_address,
++            context.descriptor_table(),
++        )?;
++        if cs & (1 << 40) == 0 || ss & (1 << 40) == 0 {
++            return None;
++        }
++        Some((
++            (cs_address, cs.to_le_bytes()),
++            (ss_address, ss.to_le_bytes()),
++        ))
++    })();
++    let cs_raw = match descriptor_pair {
++        Some((cs, _)) => cs,
++        None => read_gdt_raw_descriptor(gdtr, memory, context, cs_selector)?,
++    };
+     let cs_access = cs_raw.1[5];
+     let cs_flags = cs_raw.1[6] >> 4;
+     if cs_access & 0x10 == 0 || cs_access & 0x08 == 0 {
+@@ -69003,7 +69031,10 @@
+         if (ss_selector & 3) as u8 != rpl {
+             return Err(selector_fault(13, ss_selector));
+         }
+-        let raw = read_gdt_raw_descriptor(gdtr, memory, context, ss_selector)?;
++        let raw = match descriptor_pair {
++            Some((_, ss)) => ss,
++            None => read_gdt_raw_descriptor(gdtr, memory, context, ss_selector)?,
++        };
+         let access = raw.1[5];
+         if access & 0x10 == 0 || access & 0x08 != 0 || access & 0x02 == 0 {
+             return Err(selector_fault(13, ss_selector));
+@@ -69408,6 +69439,14 @@
+     context: AccessContext,
+     selector: u16,
+ ) -> Result<(u64, [u8; 8]), MemoryError> {
++    let address = gdt_raw_descriptor_address(gdtr, selector)?;
++    let raw = memory
++        .read_integer(address, context.descriptor_table(), OperandSize::Qword)?
++        .to_le_bytes();
++    Ok((address, raw))
++}
++
++fn gdt_raw_descriptor_address(gdtr: crate::state::Gdtr, selector: u16) -> Result<u64, MemoryError> {
+     let offset = u64::from(selector & !7);
+     if offset + 7 > u64::from(gdtr.limit) {
+         return Err(selector_fault(13, selector));
+@@ -69422,10 +69461,7 @@
+     if !canonical(address) || !canonical(last) {
+         return Err(selector_fault(13, selector));
+     }
+-    let raw = memory
+-        .read_integer(address, context.descriptor_table(), OperandSize::Qword)?
+-        .to_le_bytes();
+-    Ok((address, raw))
++    Ok(address)
+ }
+ 
+ pub(crate) fn selector_fault(vector: u8, selector: u16) -> MemoryError {
+--- a/crates/od-isa/src/memory.rs
++++ b/crates/od-isa/src/memory.rs
+@@ -466,6 +466,21 @@
+         Ok(u64::from_le_bytes(bytes))
+     }
+ 
++    /// Attempt a side-effect-free snapshot of two IRETQ descriptor qwords. `Some` is allowed
++    /// only for ordinary RAM under one common, valid translation with no pending walk effects,
++    /// when both descriptors already have their Accessed bit set and the pair is a coherent
++    /// snapshot under concurrent writers. The backend must preserve the descriptor access rights
++    /// and must not perform MMIO, guest writes, A/D updates, or observable callbacks. `None` has
++    /// no effects and asks the caller to use the ordinary ordered descriptor reads and faults.
++    fn try_read_accessed_iretq_pair(
++        &mut self,
++        _cs_address: u64,
++        _ss_address: u64,
++        _context: AccessContext,
++    ) -> Option<(u64, u64)> {
++        None
++    }
++
+     /// Read the single descriptor qword used by VERR/VERW. The default retains the ordinary
+     /// descriptor-table read; a specialized backend must preserve its faults and side effects.
+     fn read_verification_descriptor_qword(
+--- a/crates/od-isa/tests/cpl0_profile_set.rs
++++ b/crates/od-isa/tests/cpl0_profile_set.rs
+@@ -4727,6 +4727,8 @@
+     /// S4-39d: the page privilege of every read and of every stored write, in order.
+     read_privileges: Vec<PrivilegeLevel>,
+     write_privileges: Vec<PrivilegeLevel>,
++    pair_result: Option<(u64, u64)>,
++    pair_calls: Vec<(u64, u64, AccessContext, usize)>,
+ }
+ 
+ impl LretqMemory {
+@@ -4742,6 +4744,8 @@
+             fail_write_number: None,
+             read_privileges: Vec::new(),
+             write_privileges: Vec::new(),
++            pair_result: None,
++            pair_calls: Vec::new(),
+         }
+     }
+ 
+@@ -4767,6 +4771,17 @@
+ }
+ 
+ impl GuestMemory for LretqMemory {
++    fn try_read_accessed_iretq_pair(
++        &mut self,
++        cs_address: u64,
++        ss_address: u64,
++        context: AccessContext,
++    ) -> Option<(u64, u64)> {
++        self.pair_calls
++            .push((cs_address, ss_address, context, self.reads.len()));
++        self.pair_result
++    }
++
+     fn fetch(&mut self, address: u64, _: AccessContext) -> Result<u8, MemoryError> {
+         self.code
+             .get(address.wrapping_sub(RIP) as usize)
+@@ -6456,6 +6471,166 @@
+ 
+ fn unsupported_cf() -> RunExit {
+     RunExit::Unsupported { opcode: 0xcf }
++}
++
++fn iret_pair_stack_reads() -> Vec<(u64, usize, AccessOrigin)> {
++    (0..5)
++        .map(|index| (STACK + index * 8, 8, AccessOrigin::Explicit))
++        .collect()
++}
++
++#[test]
++fn iretq_pair_snapshot_follows_five_stack_reads_without_repeating_them() {
++    let (mut state, mut memory) = default_iretq();
++    let (mut reference_state, mut reference_memory) = default_iretq();
++    memory.pair_result = Some((CODE64, DATA_DESCRIPTOR));
++    let expected = run_iretq(&mut reference_state, &mut reference_memory);
++    let result = run_iretq(&mut state, &mut memory);
++    assert_eq!(exit(&result), exit(&expected));
++    assert_eq!(result.instructions_executed, 1);
++    assert_eq!(state, reference_state);
++    assert_eq!(memory.ram, reference_memory.ram);
++    assert_eq!(memory.reads, iret_pair_stack_reads());
++    assert_eq!(memory.writes, 0);
++    assert_eq!(memory.pair_calls.len(), 1);
++    let (cs, ss, context, reads_before) = memory.pair_calls[0];
++    assert_eq!((cs, ss), (IRETQ_CS_SLOT, IRETQ_SS_SLOT));
++    assert_eq!(context.origin, AccessOrigin::DescriptorTable);
++    assert_eq!(context.page_privilege(), PrivilegeLevel::Ring0);
++    assert_eq!(reads_before, 5);
++}
++
++#[test]
++fn iretq_pair_unaccessed_descriptor_falls_back_before_writing_accessed() {
++    for cs_unaccessed in [true, false] {
++        let cs = if cs_unaccessed {
++            CODE64 & !(1u64 << 40)
++        } else {
++            CODE64
++        };
++        let ss = if cs_unaccessed {
++            DATA_DESCRIPTOR
++        } else {
++            DATA_DESCRIPTOR & !(1u64 << 40)
++        };
++        let (mut state, mut memory) = default_iretq();
++        memory.put(IRETQ_CS_SLOT, cs);
++        memory.put(IRETQ_SS_SLOT, ss);
++        // Deliberately violate the optional backend's A=1 promise to test the ISA guard.
++        memory.pair_result = Some((cs, ss));
++        let (mut reference_state, mut reference_memory) = default_iretq();
++        reference_memory.put(IRETQ_CS_SLOT, cs);
++        reference_memory.put(IRETQ_SS_SLOT, ss);
++        let expected = run_iretq(&mut reference_state, &mut reference_memory);
++        let result = run_iretq(&mut state, &mut memory);
++        assert_eq!(exit(&result), exit(&expected));
++        assert_eq!(result.instructions_executed, 1);
++        assert_eq!(state, reference_state);
++        assert_eq!(memory.ram, reference_memory.ram);
++        assert_eq!(memory.reads, reference_memory.reads);
++        assert_eq!(memory.write_log, reference_memory.write_log);
++        assert_eq!(memory.writes, 1);
++        assert_eq!(memory.pair_calls.len(), 1);
++        assert_eq!(memory.pair_calls[0].3, 5);
++    }
++}
++
++#[test]
++fn iretq_pair_invalid_cs_or_ss_keeps_fault_order_and_no_commit() {
++    for (cs, ss, vector, selector) in [
++        (DATA_DESCRIPTOR, DATA_DESCRIPTOR, 13, 0x10),
++        (DATA_DESCRIPTOR, CODE64, 13, 0x10),
++        (CODE64, CODE64, 13, 0x18),
++    ] {
++        let (mut state, mut memory) = default_iretq();
++        memory.put(IRETQ_CS_SLOT, cs);
++        memory.put(IRETQ_SS_SLOT, ss);
++        memory.pair_result = Some((cs, ss));
++        let before = state.clone();
++        let ram_before = memory.ram.clone();
++        let (mut reference_state, mut reference_memory) = default_iretq();
++        reference_memory.put(IRETQ_CS_SLOT, cs);
++        reference_memory.put(IRETQ_SS_SLOT, ss);
++        let expected = run_iretq(&mut reference_state, &mut reference_memory);
++        let result = run_iretq(&mut state, &mut memory);
++        assert_eq!(exit(&result), &selector_fault_exit(vector, selector));
++        assert_eq!(exit(&result), exit(&expected));
++        assert_eq!(result.instructions_executed, 0);
++        assert_eq!(state, before);
++        assert_eq!(state, reference_state);
++        assert_eq!(memory.ram, ram_before);
++        assert_eq!(memory.writes, 0);
++        assert_eq!(memory.reads, iret_pair_stack_reads());
++        assert_eq!(memory.pair_calls.len(), 1);
++        assert_eq!(memory.pair_calls[0].3, 5);
++    }
++}
++
++#[test]
++fn iretq_pair_invalid_cs_precedes_out_of_limit_ss() {
++    let (mut state, mut memory) = default_iretq();
++    state.gdtr.as_mut().unwrap().limit = 0x17;
++    memory.put(IRETQ_CS_SLOT, DATA_DESCRIPTOR);
++    memory.pair_result = Some((DATA_DESCRIPTOR, CODE64));
++    let before = state.clone();
++    let ram_before = memory.ram.clone();
++    let result = run_iretq(&mut state, &mut memory);
++    assert_eq!(exit(&result), &selector_fault_exit(13, 0x10));
++    assert_eq!(result.instructions_executed, 0);
++    assert_eq!(state, before);
++    assert_eq!(memory.ram, ram_before);
++    assert_eq!(memory.writes, 0);
++    assert!(memory.pair_calls.is_empty());
++    let mut reads = iret_pair_stack_reads();
++    reads.push((IRETQ_CS_SLOT, 8, AccessOrigin::DescriptorTable));
++    assert_eq!(memory.reads, reads);
++}
++
++#[test]
++fn iretq_pair_blocked_nmi_preserves_ordinary_reads() {
++    let (mut state, mut memory) = default_iretq();
++    state.nmi_blocked = true;
++    memory.pair_result = Some((CODE64, DATA_DESCRIPTOR));
++    let result = run_iretq(&mut state, &mut memory);
++    assert_eq!(result.instructions_executed, 1);
++    assert!(!state.nmi_blocked);
++    assert!(memory.pair_calls.is_empty());
++    let mut expected_reads = iret_pair_stack_reads();
++    expected_reads.extend([
++        (IRETQ_CS_SLOT, 8, AccessOrigin::DescriptorTable),
++        (IRETQ_SS_SLOT, 8, AccessOrigin::DescriptorTable),
++    ]);
++    assert_eq!(memory.reads, expected_reads);
++    assert_eq!(memory.writes, 0);
++}
++
++#[test]
++fn iretq_pair_decline_preserves_cs_and_ss_memory_fault_order() {
++    for ss_fault in [false, true] {
++        let (mut state, mut memory) = default_iretq();
++        if ss_fault {
++            memory.put(STACK + 32, 0x1018);
++            state.gdtr.as_mut().unwrap().limit = 0x1fff;
++            memory.fault_pages.push(LRETQ_GDT + 0x1000);
++        } else {
++            memory.fault_pages.push(LRETQ_GDT);
++        }
++        let before = state.clone();
++        let ram_before = memory.ram.clone();
++        let result = run_iretq(&mut state, &mut memory);
++        assert!(matches!(exit(&result), RunExit::Fault(fault) if fault.vector == 14));
++        assert_eq!(state, before);
++        assert_eq!(memory.ram, ram_before);
++        assert_eq!(memory.writes, 0);
++        let mut reads = iret_pair_stack_reads();
++        reads.push((IRETQ_CS_SLOT, 8, AccessOrigin::DescriptorTable));
++        if ss_fault {
++            reads.push((LRETQ_GDT + 0x1018, 8, AccessOrigin::DescriptorTable));
++        }
++        assert_eq!(memory.reads, reads);
++        assert_eq!(memory.pair_calls.len(), 1);
++        assert_eq!(memory.pair_calls[0].3, 5);
++    }
+ }
+ 
+ #[test]
+--- a/crates/od-machine/src/bus.rs
++++ b/crates/od-machine/src/bus.rs
+@@ -1207,6 +1207,11 @@
+ /// and then asks again: the instruction of the loser has had no effect, so it starts over.
+ pub(crate) trait SplitLockGate {
+     fn acquire(&self) -> Result<(), String>;
++
++    /// Whether this gate permits the IRETQ read-only pair.
++    fn allows_iretq_read_pair(&self) -> bool {
++        false
++    }
+ 
+     /// A descriptor transaction needs the same quiescence as a split operand.
+     fn acquire_for_descriptor(&self) -> Result<(), String> {
+--- a/crates/od-machine/src/paged_memory_adapter.rs
++++ b/crates/od-machine/src/paged_memory_adapter.rs
+@@ -7282,6 +7282,68 @@
+ }
+ 
+ impl<'a> GuestMemory for PagedMovMemoryAdapter<'a> {
++    #[cfg(target_arch = "aarch64")]
++    fn try_read_accessed_iretq_pair(
++        &mut self,
++        cs_address: u64,
++        ss_address: u64,
++        context: AccessContext,
++    ) -> Option<(u64, u64)> {
++        if context.origin != AccessOrigin::DescriptorTable
++            || context.mode != InstructionMode::Long64
++            || !self
++                .descriptor_gate
++                .is_some_and(|gate| gate.allows_iretq_read_pair())
++            || self.descriptor_scope.is_some()
++            || self.capture_effects
++            || self.capture_page_fault_trace
++            || !self.large_ram_profile
++            || !self.cpl0_set_cross_page_read
++            || self.dword_read_profile
++            || self.word_read_profile
++            || self.physical_memory().execution_mode() != crate::ExecutionMode::Parallel
++            || cs_address & 7 != 0
++            || ss_address & 7 != 0
++            || cs_address >> 12 != ss_address >> 12
++        {
++            return None;
++        }
++        if let Some(walks) = self.walks {
++            walks.note_read();
++        }
++        let ram = self.physical_memory();
++        let (translation, trace) = translate_long64_2m_ram_read_only_with_trace(
++            ram,
++            &self.paging,
++            self.instruction_rip,
++            GuestLinearAddress::new(cs_address),
++            context,
++            AccessKind::Read,
++        );
++        let (cs_physical, tables) = translation.ok()?;
++        if trace.is_empty()
++            || trace
++                .entries()
++                .iter()
++                .take(trace.len())
++                .any(|entry| entry.is_none_or(|entry| entry.entry_value & (1 << 5) == 0))
++        {
++            return None;
++        }
++        let frame = cs_physical.get() & !0xfff;
++        // A pair store must never alias an entry used by its own walk.
++        if tables
++            .into_iter()
++            .flatten()
++            .any(|table| table.get() & !0xfff == frame)
++        {
++            return None;
++        }
++        let ss_physical = GuestPhysicalAddress::new(frame | (ss_address & 0xfff));
++        let (cs, ss) = ram.try_iretq_pair(cs_physical, ss_physical)?;
++        (cs & (1 << 40) != 0 && ss & (1 << 40) != 0).then_some((cs, ss))
++    }
++
+     fn read_verification_descriptor_qword(
+         &mut self,
+         address: u64,
+@@ -7895,6 +7957,197 @@
+         fn release(&self) {
+             assert!(self.0.replace(false));
+         }
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    struct PairProbeGate(bool);
++
++    #[cfg(target_arch = "aarch64")]
++    impl crate::bus::SplitLockGate for PairProbeGate {
++        fn acquire(&self) -> Result<(), String> {
++            panic!("the speculative probe must not acquire")
++        }
++        fn release(&self) {
++            panic!("the speculative probe must not release")
++        }
++        fn allows_iretq_read_pair(&self) -> bool {
++            self.0
++        }
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    fn probe_pair(
++        bus: &MachineBus,
++        allowed: bool,
++        cs: u64,
++        ss: u64,
++    ) -> (Option<(u64, u64)>, usize) {
++        let gate = PairProbeGate(allowed);
++        let effects = std::cell::Cell::new(0usize);
++        let mut notify = |_| effects.set(effects.get() + 1);
++        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
++        let mut memory = set_loop_adapter(
++            bus.physical_memory(),
++            None,
++            paging,
++            0,
++            &mut notify,
++            None,
++            None,
++        );
++        memory.descriptor_gate = Some(&gate);
++        let result = memory.try_read_accessed_iretq_pair(cs, ss, user_context().descriptor_table());
++        assert!(memory.descriptor_scope.is_none());
++        assert!(memory.descriptor_gate.is_some());
++        (result, effects.get())
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    fn maybe_pair(bus: &MachineBus) -> Option<(u64, u64)> {
++        // An exclusive store can fail spuriously. Check every successful attempt; do not require
++        // a host to make a reservation succeed within an arbitrary number of attempts.
++        (0..256).find_map(|_| {
++            let (result, effects) = probe_pair(bus, true, DATA_LINEAR + 0x28, DATA_LINEAR + 0x30);
++            assert_eq!(effects, 0);
++            result
++        })
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    fn pair_bus() -> MachineBus {
++        let mut bus = bus(0x8023);
++        for (address, value) in [(0x1000, 0x2027), (0x2000, 0x3027), (0x3020, 0x5027)] {
++            put(&mut bus, address, value);
++        }
++        put(&mut bus, 0x8028, 0x0000_9b00_0000_0001);
++        put(&mut bus, 0x8030, 0x0000_9300_0000_0002);
++        bus.set_execution_mode(crate::ExecutionMode::Parallel);
++        bus
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn iretq_pair_is_side_effect_free_and_uses_fresh_mapping() {
++        let mut bus = pair_bus();
++        let cs = GuestPhysicalAddress::new(0x8028);
++        let ss = GuestPhysicalAddress::new(0x8030);
++        let before_generation = bus.physical_memory().code_page_generation(cs).unwrap();
++        let before_tables: Vec<_> = [0x1000, 0x2000, 0x3020, 0x5000]
++            .into_iter()
++            .map(|a| {
++                bus.physical_memory()
++                    .load_u64(GuestPhysicalAddress::new(a))
++                    .unwrap()
++            })
++            .collect();
++        let ((probe, effects), accesses) = crate::ram_storage::traced(|| {
++            probe_pair(&bus, true, DATA_LINEAR + 0x28, DATA_LINEAR + 0x30)
++        });
++        assert_eq!(effects, 0);
++        assert!(
++            accesses.contains(&(0x8028, 8)),
++            "CS read reached the RAM primitive"
++        );
++        assert!(
++            accesses.contains(&(0x8030, 8)),
++            "SS read reached the RAM primitive"
++        );
++        if let Some(pair) = probe.or_else(|| maybe_pair(&bus)) {
++            assert_eq!(pair, (0x9b00_0000_0001, 0x9300_0000_0002));
++        }
++        assert_eq!(
++            bus.physical_memory().code_page_generation(cs).unwrap(),
++            before_generation
++        );
++        assert_eq!(
++            bus.physical_memory().load_u64(cs).unwrap(),
++            0x9b00_0000_0001
++        );
++        assert_eq!(
++            bus.physical_memory().load_u64(ss).unwrap(),
++            0x9300_0000_0002
++        );
++        assert_eq!(
++            before_tables,
++            [0x1000, 0x2000, 0x3020, 0x5000]
++                .into_iter()
++                .map(|a| bus
++                    .physical_memory()
++                    .load_u64(GuestPhysicalAddress::new(a))
++                    .unwrap())
++                .collect::<Vec<_>>()
++        );
++
++        put(&mut bus, 0x9028, 0x9b00_0000_0011);
++        put(&mut bus, 0x9030, 0x9300_0000_0012);
++        put(&mut bus, 0x5000, 0x9023);
++        let generation = bus
++            .physical_memory()
++            .code_page_generation(GuestPhysicalAddress::new(0x9028))
++            .unwrap();
++        if let Some(pair) = maybe_pair(&bus) {
++            assert_eq!(pair, (0x9b00_0000_0011, 0x9300_0000_0012));
++        }
++        assert_eq!(
++            bus.physical_memory()
++                .code_page_generation(GuestPhysicalAddress::new(0x9028))
++                .unwrap(),
++            generation
++        );
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn iretq_pair_refuses_untracked_or_effectful_cases() {
++        let cs = DATA_LINEAR + 0x28;
++        let ss = DATA_LINEAR + 0x30;
++        for (entry, value) in [
++            (0x1000, 0x2007),
++            (0x2000, 0x3007),
++            (0x3020, 0x5007),
++            (0x5000, 0x8003),
++        ] {
++            let mut bus = pair_bus();
++            put(&mut bus, entry, value);
++            assert_eq!(
++                probe_pair(&bus, true, cs, ss),
++                (None, 0),
++                "A=0 at {entry:#x}"
++            );
++            assert_eq!(
++                bus.physical_memory()
++                    .load_u64(GuestPhysicalAddress::new(entry))
++                    .unwrap(),
++                value
++            );
++        }
++        for descriptor in [0x8028, 0x8030] {
++            let mut bus = pair_bus();
++            let value = bus
++                .physical_memory()
++                .load_u64(GuestPhysicalAddress::new(descriptor))
++                .unwrap()
++                & !(1 << 40);
++            put(&mut bus, descriptor, value);
++            assert_eq!(probe_pair(&bus, true, cs, ss), (None, 0));
++            assert_eq!(
++                bus.physical_memory()
++                    .load_u64(GuestPhysicalAddress::new(descriptor))
++                    .unwrap(),
++                value
++            );
++        }
++        let mut bus = pair_bus();
++        assert_eq!(probe_pair(&bus, false, cs, ss), (None, 0));
++        assert_eq!(probe_pair(&bus, true, cs + 1, ss), (None, 0));
++        assert_eq!(probe_pair(&bus, true, cs, DATA_LINEAR + 0x1000), (None, 0));
++        put(&mut bus, 0x5000, 0x5023); // descriptor frame aliases the leaf table
++        put(&mut bus, 0x5028, 0x9b00_0000_0001);
++        put(&mut bus, 0x5030, 0x9300_0000_0002);
++        assert_eq!(probe_pair(&bus, true, cs, ss), (None, 0));
++        let mut interleaved = pair_bus();
++        interleaved.set_execution_mode(crate::ExecutionMode::Interleaved);
++        assert_eq!(probe_pair(&interleaved, true, cs, ss), (None, 0));
+     }
+ 
+     #[test]
+--- a/crates/od-machine/src/parallel_run.rs
++++ b/crates/od-machine/src/parallel_run.rs
+@@ -1358,6 +1358,10 @@
+ }
+ 
+ impl SplitLockGate for WorkerGate<'_, '_> {
++    fn allows_iretq_read_pair(&self) -> bool {
++        !self.preserve_owner_kick
++    }
++
+     fn acquire(&self) -> Result<(), String> {
+         self.shared
+             .acquire_exclusive(self.cpu, true, self.preserve_owner_kick)
+--- a/crates/od-machine/src/physical_memory.rs
++++ b/crates/od-machine/src/physical_memory.rs
+@@ -1369,6 +1369,33 @@
+             return None;
+         }
+         region.backing.as_ref()?.operand_ptr(offset, 8)
++    }
++
++    /// One bounded pair read from a single ordinary RAM page.
++    #[cfg(target_arch = "aarch64")]
++    pub(crate) fn try_iretq_pair(
++        &self,
++        cs: GuestPhysicalAddress,
++        ss: GuestPhysicalAddress,
++    ) -> Option<(u64, u64)> {
++        if cs.get() & 7 != 0 || ss.get() & 7 != 0 || cs.get() >> 12 != ss.get() >> 12 {
++            return None;
++        }
++        let page = GuestPhysicalAddress::new(cs.get() & !0xfff);
++        let (index, _) = self.locate_index(page, 0x1000).ok()?;
++        let region = &self.regions[index];
++        if region.spec.kind != MemoryRegionKind::Ram {
++            return None;
++        }
++        let (cs_index, cs_offset) = self.locate_index(cs, 8).ok()?;
++        let (ss_index, ss_offset) = self.locate_index(ss, 8).ok()?;
++        if cs_index != index || ss_index != index {
++            return None;
++        }
++        region
++            .backing
++            .as_ref()?
++            .try_iretq_pair(cs_offset, ss_offset)
+     }
+ 
+     /// The turbo engine: whether a logged write to a watched page is waiting to be taken.
+--- a/crates/od-machine/src/ram_storage.rs
++++ b/crates/od-machine/src/ram_storage.rs
+@@ -664,6 +664,45 @@
+         Some(unsafe { self.base().add(at) })
+     }
+ 
++    /// One attempt validates a pair of atomic reads with a same-value exclusive store.
++    /// The store leaves the descriptor unchanged and is not a guest write.
++    #[cfg(target_arch = "aarch64")]
++    pub(crate) fn try_iretq_pair(&self, cs_offset: usize, ss_offset: usize) -> Option<(u64, u64)> {
++        let cs_ptr = self.operand_ptr(cs_offset, 8)?;
++        let ss_ptr = self.operand_ptr(ss_offset, 8)?;
++        let cs_value: u64;
++        let ss_value: u64;
++        let status: u32;
++        trace(self.lead + cs_offset, self.lead, 8);
++        trace(self.lead + ss_offset, self.lead, 8);
++        // SAFETY: operand_ptr checked both 8-byte ranges and host alignment; the stable
++        // allocation remains alive throughout this call. All accesses are host-atomic and no
++        // Rust references to the bytes are made. Early outputs cannot overlap inputs or each
++        // other; STLXR writes the identical CS value only when its reservation survived.
++        ram_unsafe! {
++            std::arch::asm!(
++                "dmb ish",
++                "ldaxr {cs_value}, [{cs_ptr}]",
++                "ldar {ss_value}, [{ss_ptr}]",
++                "dmb ish",
++                "stlxr {status:w}, {cs_value}, [{cs_ptr}]",
++                "dmb ish",
++                cs_ptr = in(reg) cs_ptr,
++                ss_ptr = in(reg) ss_ptr,
++                cs_value = out(reg) cs_value,
++                ss_value = out(reg) ss_value,
++                status = out(reg) status,
++                options(nostack),
++            );
++        }
++        if status == 0 {
++            trace(self.lead + cs_offset, self.lead, 8);
++            Some((cs_value, ss_value))
++        } else {
++            None
++        }
++    }
++
+     /// Host address of the first usable byte and the usable length, for host memory management
+     /// (wiring pages in physical memory). The caller must not read or write through the address.
+     pub(crate) fn host_range(&self) -> (*mut u8, usize) {
+@@ -702,6 +741,34 @@
+ 
+     fn storage(len: usize, lead: usize) -> RamStorage {
+         RamStorage::new_zeroed(len, lead).unwrap()
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    #[test]
++    fn iretq_pair_snapshots_concurrent_marker_updates() {
++        let ram = storage(64, 0);
++        std::thread::scope(|scope| {
++            scope.spawn(|| {
++                for n in 1..=50_000u64 {
++                    ram.store_u64(0x28, n * 2 - 1, Ordering::SeqCst);
++                    ram.store_u64(0x30, n, Ordering::SeqCst);
++                    ram.store_u64(0x28, n * 2, Ordering::SeqCst);
++                }
++            });
++            for _ in 0..100_000 {
++                if let Some((cs, ss)) = ram.try_iretq_pair(0x28, 0x30) {
++                    if cs & 1 == 0 {
++                        assert_eq!(ss, cs / 2, "even marker snapshot");
++                    } else {
++                        let next = (cs + 1) / 2;
++                        assert!(
++                            ss == next || ss + 1 == next,
++                            "odd marker snapshot: {cs}, {ss}"
++                        );
++                    }
++                }
++            }
++        });
+     }
+ 
+     /// S6-41c: the operand pointer is the host address of the offset, naturally aligned for its

@@ -1,0 +1,120 @@
+{
+  "raw_sha256": "342ff28b0fcfc81f466ef6f8217017c3b812a9d333ef065dedf1e521d5a4b676",
+  "uid": 501,
+  "nice": -5,
+  "explicit_quantum": 65536,
+  "runs": [
+    {
+      "run_id": "20261213-151957-firmware-geekbench-4vcpu",
+      "variant": "Q4",
+      "interval_ns": [
+        102479872791
+      ],
+      "runner_sha256": "c0b08936d62d7640491bb730b0b47d45faf69e590e029239e220cc067d881d36",
+      "events_sha256": "1191cec5659d1f19e516173efb26f0f984951159b81025fb915702a40ca7069c",
+      "com1_sha256": "4f72e4004a087cf099ff144da132a2c0f7a6b6fafb8c3bf90fde58962793261e",
+      "proof_sha256": "4edbcd6b34aba77f76d8ca09d3f0780e4d3bb6aa6ae603c7e4a50b4861daa895",
+      "summary_sha256": "beb20f60e403b35ed837f499d2194342acb4f33b9fb5a0ba4cb429de385b88b3"
+    },
+    {
+      "run_id": "20261213-152156-firmware-geekbench-4vcpu",
+      "variant": "T13",
+      "interval_ns": [
+        81836518542
+      ],
+      "runner_sha256": "6baa90faf1cfe8067f0ece24f71cce61242bb1a8d3f7001a8f6328e9f18b5b5a",
+      "events_sha256": "aea72115f60855aba8f28ffa1474f8e72822f01a43d3af7ae78486568c7eab86",
+      "com1_sha256": "27aa439a1d772fe0c5484c6da5dc2e2a18f1b8eec71b8a54d35b76c8371efffc",
+      "proof_sha256": "e2622871a61c247c6d86f815b20b39d6f1d5b4c1acab06ab69edad289aa5210c",
+      "summary_sha256": "080285680cd94f462c110ecb7ae8c3023cdaca8a17f47c758afdf0494128ee7b"
+    },
+    {
+      "run_id": "20261213-152334-firmware-geekbench-4vcpu",
+      "variant": "T13",
+      "interval_ns": [
+        74613018375
+      ],
+      "runner_sha256": "6baa90faf1cfe8067f0ece24f71cce61242bb1a8d3f7001a8f6328e9f18b5b5a",
+      "events_sha256": "14c7a5384cf7a558ee23078f27d535b1025287570e8d4958f6cb50bc86e0f9a7",
+      "com1_sha256": "ef39614fbb0c28411f146be12654feb84298942a4c8c28def1219d3677b6220f",
+      "proof_sha256": "2508bd51d3d30c40a0d836738de11b2d0cd174496c72c7fa0ba5dfaf562d36cf",
+      "summary_sha256": "089e014fedaeb7d6b2174d18ce1fa4ef6a8796a7c219099d34eb524803df6b21"
+    },
+    {
+      "run_id": "20261213-152504-firmware-geekbench-4vcpu",
+      "variant": "Q4",
+      "interval_ns": [
+        95983030959
+      ],
+      "runner_sha256": "c0b08936d62d7640491bb730b0b47d45faf69e590e029239e220cc067d881d36",
+      "events_sha256": "1ec79db2a0f63f73bd8c54e69b7d14235e7d70d6e69c81d4725484e933a2ab5e",
+      "com1_sha256": "6566faa5f4c1da77178dba853bf036f55777e7957a9245d9f2d1ee902895373a",
+      "proof_sha256": "d8d94d95b9dbe3348a9a7160f88b07f4b506257e8c52dadc8224e1fbae11f361",
+      "summary_sha256": "0448fd256e290ff12cbca284d3eff1ebcf4bb7d58fbc91cf2034e7cc414dc108"
+    },
+    {
+      "run_id": "20261213-152739-firmware-geekbench-4vcpu",
+      "variant": "Q4",
+      "interval_ns": [
+        96926927167,
+        50578533166,
+        11027563042,
+        46140855750,
+        111222332167
+      ],
+      "runner_sha256": "c0b08936d62d7640491bb730b0b47d45faf69e590e029239e220cc067d881d36",
+      "events_sha256": "a63a1ab2b335b7cee67553cae8e79a903cd68090d285455eeaec41d2b043435e",
+      "com1_sha256": "78f79aa40ecf1e1896ec1ef9a67d01fefc2e2d3832ec512bb6b053e78bfe04d8",
+      "proof_sha256": "710de22c482b5aed5304dccac276966af3f2da260c534a9628d515c35eeb5440",
+      "summary_sha256": "8de8300dca03434be99c6ca34e7f7730fbc22f21aede1af2cb0b237ce9dc0b84"
+    },
+    {
+      "run_id": "20261213-153310-firmware-geekbench-4vcpu",
+      "variant": "T13",
+      "interval_ns": [
+        74564097834,
+        47380252333,
+        11051878333,
+        45804897750,
+        104484228834
+      ],
+      "runner_sha256": "6baa90faf1cfe8067f0ece24f71cce61242bb1a8d3f7001a8f6328e9f18b5b5a",
+      "events_sha256": "2c2cafa0dbfdb2cc5a43e974af52cff7525d748d7a89f3a0d625191c2450b3a8",
+      "com1_sha256": "eb2a0eb8afcc02341428d175c2841bd57a0d70600e16d68cde615435a6a05f1b",
+      "proof_sha256": "74d67033136de69bb9fd1f43e80da7b0ccd57da49f27df805613d87449a05669",
+      "summary_sha256": "4325268c8d02e3bd1dfc71f06a5a275b24681b8435eac2febf050d5c21d8c60b"
+    },
+    {
+      "run_id": "20261213-153809-firmware-geekbench-4vcpu",
+      "variant": "T13",
+      "interval_ns": [
+        74752040334,
+        46973864708,
+        11529829625,
+        53410009333,
+        116973890375
+      ],
+      "runner_sha256": "6baa90faf1cfe8067f0ece24f71cce61242bb1a8d3f7001a8f6328e9f18b5b5a",
+      "events_sha256": "7d6f2382462f50aeef3d266595a82961a65fe0c1ef8ac4520f965d2f6f3ef0ec",
+      "com1_sha256": "c63b5981fec7d74a74e4e5feefd06bfd3e6365fede6d33d120947124cc6040f4",
+      "proof_sha256": "42e9c0a79582e871d5620223f9af00e746c3b10639c4060db2e5a3f3c3049eec",
+      "summary_sha256": "8700c02034df79ae5a65c968995ce3b19d1df8a0a5340767f61c9afffb04a118"
+    },
+    {
+      "run_id": "20261213-154330-firmware-geekbench-4vcpu",
+      "variant": "Q4",
+      "interval_ns": [
+        94938060542,
+        49941366000,
+        11087055125,
+        49039474458,
+        103295771625
+      ],
+      "runner_sha256": "c0b08936d62d7640491bb730b0b47d45faf69e590e029239e220cc067d881d36",
+      "events_sha256": "199153eecef898f4ff1bc2ded45a4b23172e753d6f54c247ee5d2491d4bcebb7",
+      "com1_sha256": "92690b6a88a7fcfe22374b3beb4d512c44e8292090be21e7a528b3a942b84084",
+      "proof_sha256": "ced86176eaaee77983c35545f8c089498a81e22451e3a048f202ae06f784e3a8",
+      "summary_sha256": "ce2a03b5b647084bc4ae4c9e1a48ca651e21052de21519c2d503d29516679cad"
+    }
+  ]
+}

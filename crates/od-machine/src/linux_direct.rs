@@ -1808,6 +1808,8 @@ pub struct FirmwareUnifiedRun {
     /// CR2 and the error code of the first `#PF` delivered to the guest, recorded only with a
     /// marker (S7-31e).
     pub first_page_fault: Option<FirmwareUnifiedPageFault>,
+    /// At most one CPL3 page fault per vCPU matching an opt-in instruction signature.
+    pub page_fault_signature_snapshots: Vec<crate::PageFaultSignatureSnapshot>,
     /// The CPU state the run stopped in (S7-31g, diagnostics).
     pub final_state: FirmwareUnifiedState,
     /// The interrupt state the run stopped in (S7-31m).
@@ -2380,6 +2382,7 @@ pub fn run_firmware_unified_guest_with_msr_unknown_as_stop(
         msr_windows_unknown_as_stop,
         None,
         None,
+        None,
     )
 }
 
@@ -2410,6 +2413,7 @@ pub fn run_firmware_unified_guest_with_quantum_hook(
         guest,
         true,
         Some(&mut hook),
+        None,
         None,
     )
 }
@@ -2445,7 +2449,61 @@ pub fn run_firmware_unified_guest_with_parallel_frames(
         true,
         None,
         Some(frames),
+        None,
     )
+}
+
+/// Run a parallel firmware guest with Turbo enabled and capture at most one CPL3 user-read,
+/// not-present page fault (error code 4) per vCPU whose faulting instruction bytes match
+/// `signature` exactly. The report is returned after all workers join; on a worker error or panic,
+/// this API returns an error without any partial snapshots. Pointer-window reads are best-effort
+/// and may observe peer writes after the original faulting page-table walk was captured.
+pub fn run_firmware_unified_guest_with_page_fault_signature(
+    board: &mut LoadedFirmwareBoard,
+    instruction_budget: u64,
+    guest: UnifiedGuest,
+    signature: &[u8],
+    msr_windows_unknown_as_stop: bool,
+) -> Result<FirmwareUnifiedRun, crate::FirmwareBoardError> {
+    let turbo_enabled = board.has_turbo_for_all_vcpus();
+    if !page_fault_signature_capture_allowed(
+        guest,
+        board.vcpu_count(),
+        board.execution_mode(),
+        turbo_enabled,
+        signature.len(),
+    ) {
+        return Err(crate::FirmwareBoardError::Config(
+            "page-fault signature capture requires parallel Turbo Windows and 1..=15 signature bytes",
+        ));
+    }
+    run_firmware_unified_guest_inner(
+        board,
+        instruction_budget,
+        None,
+        Vec::new(),
+        None,
+        false,
+        guest,
+        msr_windows_unknown_as_stop,
+        None,
+        None,
+        Some(signature),
+    )
+}
+
+fn page_fault_signature_capture_allowed(
+    guest: UnifiedGuest,
+    vcpu_count: usize,
+    execution_mode: crate::ExecutionMode,
+    turbo_enabled: bool,
+    signature_len: usize,
+) -> bool {
+    guest == UnifiedGuest::Windows
+        && vcpu_count >= 2
+        && execution_mode == crate::ExecutionMode::Parallel
+        && turbo_enabled
+        && (1..=15).contains(&signature_len)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2460,6 +2518,7 @@ fn run_firmware_unified_guest_inner(
     msr_windows_unknown_as_stop: bool,
     hook: Option<&mut dyn FnMut(&LoadedFirmwareBoard, crate::QuantumProgress)>,
     frames: Option<&crate::ParallelFrameObserver<'_>>,
+    page_fault_signature: Option<&[u8]>,
 ) -> Result<FirmwareUnifiedRun, crate::FirmwareBoardError> {
     if !board.has_firmware_entry() || !board.has_linux_profile() {
         return Err(crate::FirmwareBoardError::Config(
@@ -2579,6 +2638,7 @@ fn run_firmware_unified_guest_inner(
     if op_histogram {
         board.enable_op_histogram();
     }
+    let mut page_fault_signature_snapshots = Vec::new();
     let result = if windows && board.vcpu_count() > 1 {
         // The legacy AP dispatcher runs before the AP reaches long mode, so its CPUID source must
         // already match the Windows profile that the per-vCPU quantum will expose later.
@@ -2605,6 +2665,7 @@ fn run_firmware_unified_guest_inner(
                         instruction_budget,
                         frames,
                         msr_windows_unknown_as_stop,
+                        page_fault_signature,
                     )?;
                 parallel_quantum = Some(report.quantum);
                 if frames.is_some() {
@@ -2668,6 +2729,9 @@ fn run_firmware_unified_guest_inner(
                 let mut cpl3 = Vec::with_capacity(local.len());
                 for mut entry in local {
                     cpl3.push(entry.cpl3_retired);
+                    if let Some(snapshot) = entry.smp.page_fault_signature_snapshot.take() {
+                        page_fault_signature_snapshots.push(snapshot);
+                    }
                     observations.exceptions += entry.smp.exceptions;
                     observations.page_faults += entry.smp.page_faults;
                     observations.general_protection_faults += entry.smp.general_protection_faults;
@@ -2934,6 +2998,7 @@ fn run_firmware_unified_guest_inner(
         rip_fetch_error,
         rip_walk,
         first_page_fault,
+        page_fault_signature_snapshots,
         final_state,
         interrupts,
         marker_rip,
@@ -3105,6 +3170,31 @@ mod tests {
             }),
             ("entry_state_invalid", "entry_state")
         );
+    }
+
+    #[test]
+    fn page_fault_signature_capture_requires_parallel_turbo_windows() {
+        assert!(page_fault_signature_capture_allowed(
+            UnifiedGuest::Windows,
+            4,
+            crate::ExecutionMode::Parallel,
+            true,
+            5,
+        ));
+        assert!(!page_fault_signature_capture_allowed(
+            UnifiedGuest::Windows,
+            4,
+            crate::ExecutionMode::Interleaved,
+            true,
+            5,
+        ));
+        assert!(!page_fault_signature_capture_allowed(
+            UnifiedGuest::Windows,
+            4,
+            crate::ExecutionMode::Parallel,
+            false,
+            5,
+        ));
     }
 
     const BLOB: &[u8] =

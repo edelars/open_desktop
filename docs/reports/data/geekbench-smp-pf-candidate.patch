@@ -1,0 +1,126 @@
+--- a/crates/od-machine/src/physical_memory.rs
++++ b/crates/od-machine/src/physical_memory.rs
+@@ -1682,6 +1682,15 @@
+         }
+     }
+ 
++    /// Whether this engine can currently use write translations in a turbo quantum.
++    pub(crate) fn code_watch_quantum_active(&self, engine: usize) -> bool {
++        assert!(
++            engine < WATCH_ENGINE_COUNT,
++            "turbo engine index out of range"
++        );
++        self.code_watch_epoch[engine].load(Ordering::SeqCst) & 1 != 0
++    }
++
+     /// A target is safe for sequence `sequence` when it has acknowledged the post-flush snapshot,
+     /// or when it was already outside a quantum after that sequence was published.
+     pub(crate) fn code_watch_revocation_satisfied(&self, engine: usize, sequence: u64) -> bool {
+@@ -1693,7 +1702,7 @@
+         if self.code_watch_revoke_ack[engine].load(Ordering::SeqCst) >= sequence.min(target) {
+             return true;
+         }
+-        self.code_watch_epoch[engine].load(Ordering::SeqCst) & 1 == 0
++        !self.code_watch_quantum_active(engine)
+     }
+ 
+     pub(crate) fn code_watch_revocation_peer_state(&self, engine: usize) -> (u64, u64) {
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -2332,7 +2332,12 @@
+             return;
+         };
+         for peer in 0..crate::physical_memory::WATCH_ENGINE_COUNT {
+-            if peer != self.engine_index && ram.watch_pending_for(peer) {
++            // An even epoch skips only the callback; the journal and acknowledgement remain
++            // untouched. Every new quantum drains before executing, including after callbacks.
++            if peer != self.engine_index
++                && ram.watch_pending_for(peer)
++                && ram.code_watch_quantum_active(peer)
++            {
+                 kick_peer(peer);
+             }
+         }
+--- a/crates/od-machine/src/turbo/tests_smp.rs
++++ b/crates/od-machine/src/turbo/tests_smp.rs
+@@ -3623,6 +3623,80 @@
+ }
+ 
+ #[test]
++fn inactive_pending_peer_is_not_kicked_and_drains_on_next_run() {
++    let mut machine = Machine::new(106);
++    machine.bus.set_execution_mode(ExecutionMode::Parallel);
++    let original = 0x1111_2222_3333_4444u64;
++    let replacement = 0x5555_6666_7777_8888u64;
++    let mut code = vec![0x48, 0xB8];
++    code.extend_from_slice(&original.to_le_bytes());
++    code.push(0xF4);
++    machine.code(CODE, &code);
++    let engine_a = engine(&machine, 0);
++    let mut engine_b = engine(&machine, 1);
++    run_turbo(&mut machine, &mut engine_b, 1);
++    assert_eq!(machine.state.gpr[Register::Rax as usize], original);
++
++    let memory = machine.bus.physical_memory();
++    let sequence = memory.set_code_watch_for(0, at(DATA_PTR), true);
++    assert_eq!(memory.code_watch_revocation_snapshot(1), Some(sequence));
++    memory
++        .store_bytes(at(CODE + 2), &replacement.to_le_bytes(), |_| {})
++        .unwrap();
++    assert!(memory.watch_pending_for(1));
++    let kicks = std::sync::Mutex::new(Vec::new());
++    let kick = |peer| kicks.lock().unwrap().push(peer);
++    engine_a.kick_pending_peers(memory, Some(&kick));
++    assert!(
++        kicks.lock().unwrap().is_empty(),
++        "inactive peers are not kicked"
++    );
++    assert!(
++        memory.watch_pending_for(1),
++        "skipping a kick must not drain"
++    );
++    assert_eq!(memory.code_watch_revocation_snapshot(1), Some(sequence));
++    assert!(memory.code_watch_revocation_satisfied(1, sequence));
++
++    {
++        let _quantum = memory.begin_code_watch_quantum(1);
++        assert!(!memory.code_watch_revocation_satisfied(1, sequence));
++        engine_a.kick_pending_peers(memory, Some(&kick));
++        assert_eq!(
++            *kicks.lock().unwrap(),
++            vec![1],
++            "active pending peer is kicked"
++        );
++        assert!(
++            memory.watch_pending_for(1),
++            "a kick is not an acknowledgement"
++        );
++        assert_eq!(memory.code_watch_revocation_snapshot(1), Some(sequence));
++    }
++    assert!(memory.watch_pending_for(1));
++    let drained = engine_b.stats.revocations_drained;
++    machine.state.rip = CODE;
++    machine.state.gpr[Register::Rax as usize] = 0;
++    machine.state.activity = Some(CpuActivity::Running);
++    run_turbo(&mut machine, &mut engine_b, 1);
++    assert_eq!(
++        machine.state.gpr[Register::Rax as usize],
++        replacement,
++        "the next real run must drain the code journal before execution"
++    );
++    let memory = machine.bus.physical_memory();
++    assert_eq!(memory.code_watch_revocation_snapshot(1), None);
++    assert!(!memory.watch_pending_for(1));
++    assert_eq!(engine_b.stats.revocations_drained, drained + 1);
++    engine_b.drain_code_watch(memory);
++    assert_eq!(
++        engine_b.stats.revocations_drained,
++        drained + 1,
++        "a second drain must not acknowledge the same revocation again"
++    );
++}
++
++#[test]
+ fn sibling_code_write_is_seen_by_the_translated_engine() {
+     let mut machine = Machine::new(101);
+     let original: u64 = 0x1111_2222_3333_4444;

@@ -1,0 +1,4426 @@
+[
+  {
+    "sample": "smp-single-asset-early.txt",
+    "sha256": "e652ec0b86cbea320f4d522205569d2a14e2649e1c92f9da27b9902ebb9546df",
+    "vcpus": [
+      {
+        "vcpu": 0,
+        "total": 3351,
+        "anonymous_exclusive": 1,
+        "named_exclusive": 3350,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 3169
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 139
+          },
+          {
+            "symbol": "mach_timebase_info  (in libsystem_kernel.dylib)",
+            "count": 30
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 5
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 3
+          },
+          {
+            "symbol": "DYLD-STUB$$mach_timebase_info  (in libsystem_c.dylib)",
+            "count": 1
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner_hdr_slow)",
+            "count": 1
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 1
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 1
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 3164
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 139
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 36
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 5
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 2
+          },
+          {
+            "kind": "other",
+            "vm_owner": "Worker::run",
+            "count": 1
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 1
+          },
+          {
+            "kind": "mutexlock",
+            "vm_owner": "_RNvMNtCs9ROs9QW5bsZ_10od_machine22uart_ioapic_irq_sourceNtB2_19UartIoapicIrqSource6sample",
+            "count": 1
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "_RNvXs5_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_10WorkerGateNtNtB7_3bus13SplitLockGate7release",
+            "count": 1
+          },
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 1
+          }
+        ],
+        "remaining_category_count": 0
+      },
+      {
+        "vcpu": 1,
+        "total": 3351,
+        "anonymous_exclusive": 0,
+        "named_exclusive": 3351,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 3150
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 134
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 63
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 2
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 1
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 1
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 3145
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 134
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 64
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 5
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 1
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer",
+            "count": 1
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 1
+          }
+        ],
+        "remaining_category_count": 0
+      },
+      {
+        "vcpu": 2,
+        "total": 3351,
+        "anonymous_exclusive": 0,
+        "named_exclusive": 3351,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 3178
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 137
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 33
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 2
+          },
+          {
+            "symbol": "_RNvMs0_NtCs9ROs9QW5bsZ_10od_machine4vcpuNtB5_4Vcpu13apply_startup  (in od_runner_hdr_slow)",
+            "count": 1
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 3173
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 137
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 33
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 5
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 1
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvMs0_NtCs9ROs9QW5bsZ_10od_machine4vcpuNtB5_4Vcpu13apply_startup",
+            "count": 1
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 1
+          }
+        ],
+        "remaining_category_count": 0
+      },
+      {
+        "vcpu": 3,
+        "total": 3351,
+        "anonymous_exclusive": 3138,
+        "named_exclusive": 213,
+        "top_named_exclusive": [
+          {
+            "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_hdr_slow)",
+            "count": 33
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 19
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 15
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 14
+          },
+          {
+            "symbol": "_platform_memmove  (in libsystem_platform.dylib)",
+            "count": 6
+          },
+          {
+            "symbol": "_RINvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB6_6Worker4callKb1_EB8_  (in od_runner_hdr_slow)",
+            "count": 5
+          },
+          {
+            "symbol": "_RNvMs4_NtCs1WOBxRXFfi4_6od_isa12binary_floatNtB5_8Binary3217divide_raw_result  (in od_runner_hdr_slow)",
+            "count": 4
+          },
+          {
+            "symbol": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr  (in od_runner_hdr_slow)",
+            "count": 4
+          },
+          {
+            "symbol": "_RNvMsb_NtCs1WOBxRXFfi4_6od_isa7executeNtB5_14Cpl0ProfileSet21windows_msr_admission  (in od_runner_hdr_slow)",
+            "count": 4
+          },
+          {
+            "symbol": "_RNvNtCs1WOBxRXFfi4_6od_isa6sse_fp12arith_lane32  (in od_runner_hdr_slow)",
+            "count": 3
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 3138
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_",
+            "count": 34
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_",
+            "count": 28
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute17step_sse_fp_arithNtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEBU_",
+            "count": 14
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtCs9ROs9QW5bsZ_10od_machine10local_apic19dispatch_due_locked",
+            "count": 10
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum",
+            "count": 6
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvNtNtCs9ROs9QW5bsZ_10od_machine5turbo3jit15compile_limited",
+            "count": 5
+          },
+          {
+            "kind": "other",
+            "vm_owner": "Worker::call",
+            "count": 5
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle3tpr",
+            "count": 4
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loop",
+            "count": 4
+          }
+        ],
+        "remaining_category_count": 103
+      }
+    ]
+  },
+  {
+    "sample": "smp-single-asset-middle.txt",
+    "sha256": "7e055f2618bddcb3f2c11ad128be7a2be7c46bcf5ed904a86273b9c5f7f134b5",
+    "vcpus": [
+      {
+        "vcpu": 0,
+        "total": 3362,
+        "anonymous_exclusive": 0,
+        "named_exclusive": 3362,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 3279
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 32
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 32
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 10
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 2
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 2
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner_hdr_slow)",
+            "count": 1
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 1
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 1
+          },
+          {
+            "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine14firmware_board22deliver_pending_nmi_of  (in od_runner_hdr_slow)",
+            "count": 1
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 3271
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 34
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 32
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 8
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 4
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 3
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 2
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource7wake_ns",
+            "count": 2
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 2
+          },
+          {
+            "kind": "other",
+            "vm_owner": "Worker::run",
+            "count": 1
+          }
+        ],
+        "remaining_category_count": 3
+      },
+      {
+        "vcpu": 1,
+        "total": 3362,
+        "anonymous_exclusive": 1,
+        "named_exclusive": 3361,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 3274
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 67
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 11
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 6
+          },
+          {
+            "symbol": "DYLD-STUB$$mach_timebase_info  (in libsystem_c.dylib)",
+            "count": 1
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 1
+          },
+          {
+            "symbol": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker3run  (in od_runner_hdr_slow)",
+            "count": 1
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 3264
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 67
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 10
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 7
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource11wake_ns_for",
+            "count": 6
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 3
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 2
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 1
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_",
+            "count": 1
+          },
+          {
+            "kind": "other",
+            "vm_owner": "Worker::run",
+            "count": 1
+          }
+        ],
+        "remaining_category_count": 0
+      },
+      {
+        "vcpu": 2,
+        "total": 3362,
+        "anonymous_exclusive": 0,
+        "named_exclusive": 3362,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 3270
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 67
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 15
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 3
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 3
+          },
+          {
+            "symbol": "DYLD-STUB$$mach_timebase_info  (in libsystem_c.dylib)",
+            "count": 1
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 1
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 1
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner_hdr_slow)",
+            "count": 1
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 3257
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 68
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 17
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 13
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 1
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource11wake_ns_for",
+            "count": 1
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle7for_cpu",
+            "count": 1
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 1
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 1
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 1
+          }
+        ],
+        "remaining_category_count": 1
+      },
+      {
+        "vcpu": 3,
+        "total": 3362,
+        "anonymous_exclusive": 3111,
+        "named_exclusive": 251,
+        "top_named_exclusive": [
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 26
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 25
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 19
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 17
+          },
+          {
+            "symbol": "_platform_memmove  (in libsystem_platform.dylib)",
+            "count": 16
+          },
+          {
+            "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_hdr_slow)",
+            "count": 11
+          },
+          {
+            "symbol": "_xzm_free  (in libsystem_malloc.dylib)",
+            "count": 9
+          },
+          {
+            "symbol": "DYLD-STUB$$pthread_mutex_unlock  (in od_runner_hdr_slow)",
+            "count": 8
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner_hdr_slow)",
+            "count": 6
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loop  (in od_runner_hdr_slow)",
+            "count": 6
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 3110
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum",
+            "count": 32
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_",
+            "count": 20
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_",
+            "count": 13
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtCs9ROs9QW5bsZ_10od_machine10local_apic19dispatch_due_locked",
+            "count": 13
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMNtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB2_5Inner8catch_up",
+            "count": 10
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loop",
+            "count": 8
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute17step_sse_fp_arithNtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEBU_",
+            "count": 6
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary",
+            "count": 6
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 6
+          }
+        ],
+        "remaining_category_count": 138
+      }
+    ]
+  },
+  {
+    "sample": "smp-single-clang.txt",
+    "sha256": "4f9b17a274fbdbf5a630689e2edeaa6cfa9219b140796c4f182c601b06c621b7",
+    "vcpus": [
+      {
+        "vcpu": 0,
+        "total": 3147,
+        "anonymous_exclusive": 4,
+        "named_exclusive": 3143,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 2555
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 369
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 124
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 30
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 12
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 9
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner_hdr_slow)",
+            "count": 7
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 6
+          },
+          {
+            "symbol": "mach_timebase_info  (in libsystem_kernel.dylib)",
+            "count": 5
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec3now  (in od_runner_hdr_slow)",
+            "count": 4
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 2549
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 377
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 144
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 12
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource7wake_ns",
+            "count": 8
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 6
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 6
+          },
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 4
+          },
+          {
+            "kind": "other",
+            "vm_owner": "Worker::run",
+            "count": 3
+          },
+          {
+            "kind": "mutexlock",
+            "vm_owner": "_RNvMNtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB2_5Inner8catch_up",
+            "count": 3
+          }
+        ],
+        "remaining_category_count": 35
+      },
+      {
+        "vcpu": 1,
+        "total": 3147,
+        "anonymous_exclusive": 1110,
+        "named_exclusive": 2037,
+        "top_named_exclusive": [
+          {
+            "symbol": "_RNvMsg_NtCs1WOBxRXFfi4_6od_isa11long_decodeINtB5_5FetchNtNtNtCs9ROs9QW5bsZ_10od_machine5turbo3jit8CodePageE6decodeBX_  (in od_runner_hdr_slow)",
+            "count": 250
+          },
+          {
+            "symbol": "sys_icache_invalidate  (in libsystem_platform.dylib)",
+            "count": 147
+          },
+          {
+            "symbol": "_xzm_free  (in libsystem_malloc.dylib)",
+            "count": 83
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine19register_code_pages  (in od_runner_hdr_slow)",
+            "count": 83
+          },
+          {
+            "symbol": "pthread_jit_write_protect_np  (in libsystem_pthread.dylib)",
+            "count": 81
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine5turbo3jit15compile_limited  (in od_runner_hdr_slow)",
+            "count": 69
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12keep_decodes  (in od_runner_hdr_slow)",
+            "count": 60
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine9mark_code  (in od_runner_hdr_slow)",
+            "count": 60
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner_hdr_slow)",
+            "count": 50
+          },
+          {
+            "symbol": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr  (in od_runner_hdr_slow)",
+            "count": 48
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 1109
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvNtNtCs9ROs9QW5bsZ_10od_machine5turbo3jit15compile_limited",
+            "count": 372
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMsg_NtCs1WOBxRXFfi4_6od_isa11long_decodeINtB5_5FetchNtNtNtCs9ROs9QW5bsZ_10od_machine5turbo3jit8CodePageE6decodeBX_",
+            "count": 257
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine13resolve_links",
+            "count": 103
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine19register_code_pages",
+            "count": 101
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12keep_decodes",
+            "count": 78
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvMs5_NtCs6zY7rJBZy9D_5alloc7raw_vecNtB5_11RawVecInner11finish_growCs9ROs9QW5bsZ_10od_machine",
+            "count": 70
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine9mark_code",
+            "count": 61
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables",
+            "count": 50
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr",
+            "count": 48
+          }
+        ],
+        "remaining_category_count": 898
+      },
+      {
+        "vcpu": 2,
+        "total": 3147,
+        "anonymous_exclusive": 2,
+        "named_exclusive": 3145,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 2558
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 357
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 135
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 33
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner_hdr_slow)",
+            "count": 16
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 11
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 8
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec3now  (in od_runner_hdr_slow)",
+            "count": 6
+          },
+          {
+            "symbol": "mach_timebase_info  (in libsystem_kernel.dylib)",
+            "count": 5
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 5
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 2550
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 374
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 152
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource11wake_ns_for",
+            "count": 18
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 8
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 7
+          },
+          {
+            "kind": "other",
+            "vm_owner": "Worker::run",
+            "count": 6
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 6
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 5
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle11pending_nmi",
+            "count": 4
+          }
+        ],
+        "remaining_category_count": 17
+      },
+      {
+        "vcpu": 3,
+        "total": 3147,
+        "anonymous_exclusive": 3,
+        "named_exclusive": 3144,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 2574
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 355
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 126
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 34
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner_hdr_slow)",
+            "count": 13
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 9
+          },
+          {
+            "symbol": "DYLD-STUB$$mach_timebase_info  (in libsystem_c.dylib)",
+            "count": 8
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 4
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 4
+          },
+          {
+            "symbol": "mach_timebase_info  (in libsystem_kernel.dylib)",
+            "count": 3
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 2565
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 363
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 147
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource11wake_ns_for",
+            "count": 15
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 13
+          },
+          {
+            "kind": "other",
+            "vm_owner": "Worker::run",
+            "count": 9
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 9
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 4
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 4
+          },
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 3
+          }
+        ],
+        "remaining_category_count": 15
+      }
+    ]
+  },
+  {
+    "sample": "smp-single-object-early.txt",
+    "sha256": "ffd5066ccca368262bcfe92244a3167d31f2f98ab52ff072610b782e27840f0a",
+    "vcpus": [
+      {
+        "vcpu": 0,
+        "total": 2944,
+        "anonymous_exclusive": 4,
+        "named_exclusive": 2940,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 2696
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 122
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 49
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 36
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 10
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner_hdr_slow)",
+            "count": 5
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 4
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 3
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec3now  (in od_runner_hdr_slow)",
+            "count": 3
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 3
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 2630
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 126
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 66
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 53
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 15
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 9
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 8
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource7wake_ns",
+            "count": 5
+          },
+          {
+            "kind": "other",
+            "vm_owner": "Worker::run",
+            "count": 4
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible",
+            "count": 4
+          }
+        ],
+        "remaining_category_count": 24
+      },
+      {
+        "vcpu": 1,
+        "total": 2944,
+        "anonymous_exclusive": 1,
+        "named_exclusive": 2943,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 2703
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 127
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 43
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 27
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 8
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 7
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 5
+          },
+          {
+            "symbol": "mach_timebase_info  (in libsystem_kernel.dylib)",
+            "count": 4
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec3now  (in od_runner_hdr_slow)",
+            "count": 4
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 4
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 2628
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 131
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 75
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 52
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 11
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 7
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource11wake_ns_for",
+            "count": 7
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 7
+          },
+          {
+            "kind": "mutexlock",
+            "vm_owner": "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource11wake_ns_for",
+            "count": 3
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 3
+          }
+        ],
+        "remaining_category_count": 20
+      },
+      {
+        "vcpu": 2,
+        "total": 2944,
+        "anonymous_exclusive": 3,
+        "named_exclusive": 2941,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 2717
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 92
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 58
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 36
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 7
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 5
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner_hdr_slow)",
+            "count": 5
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 5
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec3now  (in od_runner_hdr_slow)",
+            "count": 3
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier  (in od_runner_hdr_slow)",
+            "count": 3
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 2635
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 97
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 82
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 66
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource11wake_ns_for",
+            "count": 16
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 10
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 9
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 5
+          },
+          {
+            "kind": "other",
+            "vm_owner": "Worker::run",
+            "count": 4
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 3
+          }
+        ],
+        "remaining_category_count": 17
+      },
+      {
+        "vcpu": 3,
+        "total": 2944,
+        "anonymous_exclusive": 1724,
+        "named_exclusive": 1220,
+        "top_named_exclusive": [
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 160
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 147
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 78
+          },
+          {
+            "symbol": "_platform_memmove  (in libsystem_platform.dylib)",
+            "count": 62
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 47
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 42
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner_hdr_slow)",
+            "count": 41
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loop  (in od_runner_hdr_slow)",
+            "count": 38
+          },
+          {
+            "symbol": "_xzm_free  (in libsystem_malloc.dylib)",
+            "count": 29
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 27
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 1724
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum",
+            "count": 101
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_",
+            "count": 93
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtCs9ROs9QW5bsZ_10od_machine10local_apic19dispatch_due_locked",
+            "count": 85
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loop",
+            "count": 50
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary",
+            "count": 41
+          },
+          {
+            "kind": "mutexlock",
+            "vm_owner": "_RNvMNtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB2_5Inner8catch_up",
+            "count": 27
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive",
+            "count": 26
+          },
+          {
+            "kind": "mutexlock",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 26
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer",
+            "count": 23
+          }
+        ],
+        "remaining_category_count": 748
+      }
+    ]
+  },
+  {
+    "sample": "smp-single-photo.txt",
+    "sha256": "38dd9e7c3e4881ba216ec0d01c2e1b539622826d5f9490054ba3855428b17ecb",
+    "vcpus": [
+      {
+        "vcpu": 0,
+        "total": 3172,
+        "anonymous_exclusive": 2,
+        "named_exclusive": 3170,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 2283
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 427
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 185
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 109
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 33
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 24
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 21
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 15
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 11
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner_hdr_slow)",
+            "count": 9
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 2053
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 437
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 231
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 211
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 61
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 33
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource7wake_ns",
+            "count": 14
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 14
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 14
+          },
+          {
+            "kind": "other",
+            "vm_owner": "Worker::run",
+            "count": 11
+          }
+        ],
+        "remaining_category_count": 93
+      },
+      {
+        "vcpu": 1,
+        "total": 3172,
+        "anonymous_exclusive": 1484,
+        "named_exclusive": 1688,
+        "top_named_exclusive": [
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 166
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 159
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 104
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 100
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 95
+          },
+          {
+            "symbol": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_  (in od_runner_hdr_slow)",
+            "count": 67
+          },
+          {
+            "symbol": "_platform_memmove  (in libsystem_platform.dylib)",
+            "count": 58
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 50
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner_hdr_slow)",
+            "count": 50
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 49
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 1483
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_",
+            "count": 131
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum",
+            "count": 86
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "_RNvXs5_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_10WorkerGateNtNtB7_3bus13SplitLockGate7release",
+            "count": 84
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs1WOBxRXFfi4_6od_isa7execute33step_configured_with_profile_modeKb0_NtNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter21PagedMovMemoryAdapterEB1e_",
+            "count": 79
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtCs9ROs9QW5bsZ_10od_machine10local_apic19dispatch_due_locked",
+            "count": 71
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive",
+            "count": 52
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary",
+            "count": 51
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 40
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loop",
+            "count": 31
+          }
+        ],
+        "remaining_category_count": 1064
+      },
+      {
+        "vcpu": 2,
+        "total": 3172,
+        "anonymous_exclusive": 2,
+        "named_exclusive": 3170,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 2353
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 442
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 169
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 96
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 19
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 15
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 11
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner_hdr_slow)",
+            "count": 11
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec3now  (in od_runner_hdr_slow)",
+            "count": 9
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 7
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 2066
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 457
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 290
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 190
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 38
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource11wake_ns_for",
+            "count": 35
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 18
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 14
+          },
+          {
+            "kind": "other",
+            "vm_owner": "Worker::run",
+            "count": 8
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource11wake_ns_for",
+            "count": 7
+          }
+        ],
+        "remaining_category_count": 49
+      },
+      {
+        "vcpu": 3,
+        "total": 3172,
+        "anonymous_exclusive": 21,
+        "named_exclusive": 3151,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 2334
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 434
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 153
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 109
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 25
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 14
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 14
+          },
+          {
+            "symbol": "mach_timebase_info  (in libsystem_kernel.dylib)",
+            "count": 7
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec3now  (in od_runner_hdr_slow)",
+            "count": 7
+          },
+          {
+            "symbol": "DYLD-STUB$$mach_timebase_info  (in libsystem_c.dylib)",
+            "count": 5
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 2052
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 441
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 283
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 179
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource11wake_ns_for",
+            "count": 46
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 39
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 22
+          },
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 20
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 11
+          },
+          {
+            "kind": "other",
+            "vm_owner": "Worker::run",
+            "count": 7
+          }
+        ],
+        "remaining_category_count": 72
+      }
+    ]
+  },
+  {
+    "sample": "smp-multi-1-file-compression.txt",
+    "sha256": "3b12eb5b6830bdd2c4ae397fa452f8617bee07728588395e650a4aa03c369f95",
+    "vcpus": [
+      {
+        "vcpu": 0,
+        "total": 2434,
+        "anonymous_exclusive": 3,
+        "named_exclusive": 2431,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 2228
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 112
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 31
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 23
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 9
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 8
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner_hdr_slow)",
+            "count": 3
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 2
+          },
+          {
+            "symbol": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12would_accept  (in od_runner_hdr_slow)",
+            "count": 2
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 2
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 2194
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 114
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 34
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 33
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 11
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 7
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 7
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 4
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource7wake_ns",
+            "count": 3
+          },
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 3
+          }
+        ],
+        "remaining_category_count": 24
+      },
+      {
+        "vcpu": 1,
+        "total": 2434,
+        "anonymous_exclusive": 4,
+        "named_exclusive": 2430,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 2233
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 105
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 42
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 29
+          },
+          {
+            "symbol": "mach_timebase_info  (in libsystem_kernel.dylib)",
+            "count": 4
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 3
+          },
+          {
+            "symbol": "_RNvMNtNtNtNtCs1SSuMAdGM58_3std3sys3pal4unix4timeNtB2_8Timespec12sub_timespec  (in od_runner_hdr_slow)",
+            "count": 3
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier  (in od_runner_hdr_slow)",
+            "count": 3
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 2
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 2
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 2191
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 106
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 48
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 43
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 10
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 8
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource11wake_ns_for",
+            "count": 6
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle8eligible",
+            "count": 4
+          },
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 4
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 3
+          }
+        ],
+        "remaining_category_count": 11
+      },
+      {
+        "vcpu": 2,
+        "total": 2434,
+        "anonymous_exclusive": 1,
+        "named_exclusive": 2433,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 2249
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 93
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 40
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 25
+          },
+          {
+            "symbol": "__fcntl  (in libsystem_kernel.dylib)",
+            "count": 6
+          },
+          {
+            "symbol": "clock_gettime  (in libsystem_c.dylib)",
+            "count": 4
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 3
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 3
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier  (in od_runner_hdr_slow)",
+            "count": 2
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 2
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 2199
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 94
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 50
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 45
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB4_18PitIoapicIrqSource11wake_ns_for",
+            "count": 11
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker11board_wakes",
+            "count": 10
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvXs7_NtCsiFL1FPueZwM_7od_host15persistent_nvmeNtB5_21PersistentNvmeBackendNtNtNtCs9ROs9QW5bsZ_10od_machine4nvme7backend11NvmeBackend5flush",
+            "count": 3
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNCNvNtNtCs9ROs9QW5bsZ_10od_machine4nvme2io5write0B7_",
+            "count": 3
+          },
+          {
+            "kind": "semaphore_signal",
+            "vm_owner": "SharedState::sleep",
+            "count": 2
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 2
+          }
+        ],
+        "remaining_category_count": 15
+      },
+      {
+        "vcpu": 3,
+        "total": 2434,
+        "anonymous_exclusive": 1470,
+        "named_exclusive": 964,
+        "top_named_exclusive": [
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 134
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 126
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 60
+          },
+          {
+            "symbol": "_platform_memmove  (in libsystem_platform.dylib)",
+            "count": 59
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 36
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner_hdr_slow)",
+            "count": 29
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 28
+          },
+          {
+            "symbol": "_xzm_free  (in libsystem_malloc.dylib)",
+            "count": 28
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loop  (in od_runner_hdr_slow)",
+            "count": 26
+          },
+          {
+            "symbol": "DYLD-STUB$$pthread_mutex_unlock  (in od_runner_hdr_slow)",
+            "count": 22
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 1470
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_",
+            "count": 78
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum",
+            "count": 72
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtCs9ROs9QW5bsZ_10od_machine10local_apic19dispatch_due_locked",
+            "count": 68
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loop",
+            "count": 41
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary",
+            "count": 29
+          },
+          {
+            "kind": "mutexlock",
+            "vm_owner": "_RNvMNtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB2_5Inner8catch_up",
+            "count": 22
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 21
+          },
+          {
+            "kind": "mutexlock",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 21
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 20
+          }
+        ],
+        "remaining_category_count": 592
+      }
+    ]
+  },
+  {
+    "sample": "smp-mid-1-file-compression.txt",
+    "sha256": "5a79abc04cc7ea209c09b22169c06918e8fa0033b6da1b5c117248ffb9a97d34",
+    "vcpus": [
+      {
+        "vcpu": 0,
+        "total": 2380,
+        "anonymous_exclusive": 573,
+        "named_exclusive": 1807,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 575
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 177
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 123
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 109
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 76
+          },
+          {
+            "symbol": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr  (in od_runner_hdr_slow)",
+            "count": 73
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 57
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner_hdr_slow)",
+            "count": 57
+          },
+          {
+            "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo14fast_translate  (in od_runner_hdr_slow)",
+            "count": 43
+          },
+          {
+            "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo10mem_helper  (in od_runner_hdr_slow)",
+            "count": 32
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 568
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 161
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 135
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 124
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 76
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr",
+            "count": 73
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables",
+            "count": 57
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 55
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 49
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvNtCs9ROs9QW5bsZ_10od_machine5turbo14fast_translate",
+            "count": 43
+          }
+        ],
+        "remaining_category_count": 1039
+      },
+      {
+        "vcpu": 1,
+        "total": 2380,
+        "anonymous_exclusive": 671,
+        "named_exclusive": 1709,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 476
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 246
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 120
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 115
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner_hdr_slow)",
+            "count": 68
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 60
+          },
+          {
+            "symbol": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr  (in od_runner_hdr_slow)",
+            "count": 58
+          },
+          {
+            "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo10mem_helper  (in od_runner_hdr_slow)",
+            "count": 46
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine13note_leaf_ref  (in od_runner_hdr_slow)",
+            "count": 42
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 40
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 667
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 235
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 187
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 126
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 68
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables",
+            "count": 68
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr",
+            "count": 58
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 47
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 46
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvNtCs9ROs9QW5bsZ_10od_machine5turbo10mem_helper",
+            "count": 46
+          }
+        ],
+        "remaining_category_count": 832
+      },
+      {
+        "vcpu": 2,
+        "total": 2380,
+        "anonymous_exclusive": 628,
+        "named_exclusive": 1752,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 517
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 271
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 94
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner_hdr_slow)",
+            "count": 88
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 83
+          },
+          {
+            "symbol": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr  (in od_runner_hdr_slow)",
+            "count": 68
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 66
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 49
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine13note_leaf_ref  (in od_runner_hdr_slow)",
+            "count": 35
+          },
+          {
+            "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo14fast_translate  (in od_runner_hdr_slow)",
+            "count": 32
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 625
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 255
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 217
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 117
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables",
+            "count": 88
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr",
+            "count": 68
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 67
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 51
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_",
+            "count": 37
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 37
+          }
+        ],
+        "remaining_category_count": 818
+      },
+      {
+        "vcpu": 3,
+        "total": 2380,
+        "anonymous_exclusive": 534,
+        "named_exclusive": 1846,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 500
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 425
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 163
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 102
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner_hdr_slow)",
+            "count": 62
+          },
+          {
+            "symbol": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr  (in od_runner_hdr_slow)",
+            "count": 52
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 51
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 48
+          },
+          {
+            "symbol": "_RNvNtCs9ROs9QW5bsZ_10od_machine5turbo14fast_translate  (in od_runner_hdr_slow)",
+            "count": 34
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine9fill_fast  (in od_runner_hdr_slow)",
+            "count": 30
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 529
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 423
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 162
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 158
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 107
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 78
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables",
+            "count": 62
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr",
+            "count": 52
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 49
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 45
+          }
+        ],
+        "remaining_category_count": 715
+      }
+    ]
+  },
+  {
+    "sample": "smp-extra-4-2912197538205958.txt",
+    "sha256": "cdbe0890e95bb58daf4c615e21600c56d7fa54911247958042c5a29af94298b5",
+    "vcpus": [
+      {
+        "vcpu": 0,
+        "total": 2395,
+        "anonymous_exclusive": 402,
+        "named_exclusive": 1993,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 759
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 255
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 193
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 104
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 98
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 73
+          },
+          {
+            "symbol": "_platform_memmove  (in libsystem_platform.dylib)",
+            "count": 30
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 30
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine16drain_code_watch  (in od_runner_hdr_slow)",
+            "count": 22
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 21
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 398
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 169
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 165
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 161
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 104
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive",
+            "count": 95
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 79
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses",
+            "count": 77
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 53
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum",
+            "count": 52
+          }
+        ],
+        "remaining_category_count": 1042
+      },
+      {
+        "vcpu": 1,
+        "total": 2395,
+        "anonymous_exclusive": 886,
+        "named_exclusive": 1509,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 513
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 244
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 138
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 127
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 51
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine16drain_code_watch  (in od_runner_hdr_slow)",
+            "count": 40
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 37
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 27
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 20
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 20
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 883
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 219
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 191
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 127
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 126
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState17acquire_exclusive",
+            "count": 53
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine16drain_code_watch",
+            "count": 50
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 47
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 45
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_",
+            "count": 36
+          }
+        ],
+        "remaining_category_count": 618
+      },
+      {
+        "vcpu": 2,
+        "total": 2395,
+        "anonymous_exclusive": 335,
+        "named_exclusive": 2060,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 803
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 249
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 232
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 176
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 82
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 81
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine16drain_code_watch  (in od_runner_hdr_slow)",
+            "count": 65
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 33
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 29
+          },
+          {
+            "symbol": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker3run  (in od_runner_hdr_slow)",
+            "count": 20
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 335
+          },
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 332
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 237
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 232
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 169
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 73
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine16drain_code_watch",
+            "count": 70
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 68
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes",
+            "count": 48
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "Worker::call",
+            "count": 47
+          }
+        ],
+        "remaining_category_count": 784
+      },
+      {
+        "vcpu": 3,
+        "total": 2395,
+        "anonymous_exclusive": 1235,
+        "named_exclusive": 1160,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 410
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 246
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 123
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine16drain_code_watch  (in od_runner_hdr_slow)",
+            "count": 61
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 54
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 39
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 33
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 16
+          },
+          {
+            "symbol": "_platform_memset  (in libsystem_platform.dylib)",
+            "count": 12
+          },
+          {
+            "symbol": "semaphore_signal_trap  (in libsystem_kernel.dylib)",
+            "count": 10
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 1232
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 247
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 166
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 111
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 107
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine16drain_code_watch",
+            "count": 73
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 34
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 30
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes",
+            "count": 19
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle12take_startup",
+            "count": 18
+          }
+        ],
+        "remaining_category_count": 358
+      }
+    ]
+  },
+  {
+    "sample": "smp-catch-5-photo-library.txt",
+    "sha256": "4199142a34a053a842756cff633f87c18dfe055ab2eb07629b8fa029d5a93c31",
+    "vcpus": [
+      {
+        "vcpu": 0,
+        "total": 2208,
+        "anonymous_exclusive": 358,
+        "named_exclusive": 1850,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 841
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 253
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 232
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 79
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 78
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 49
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 25
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop  (in od_runner_hdr_slow)",
+            "count": 18
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 17
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loop  (in od_runner_hdr_slow)",
+            "count": 16
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 356
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 234
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 233
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 224
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses",
+            "count": 74
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "Worker::call",
+            "count": 71
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 67
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 67
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 50
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer",
+            "count": 46
+          }
+        ],
+        "remaining_category_count": 786
+      },
+      {
+        "vcpu": 1,
+        "total": 2208,
+        "anonymous_exclusive": 351,
+        "named_exclusive": 1857,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 827
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 380
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 177
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 64
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 61
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 60
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 27
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop  (in od_runner_hdr_slow)",
+            "count": 20
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 20
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loop  (in od_runner_hdr_slow)",
+            "count": 15
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 362
+          },
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 348
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 317
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 252
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 73
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 62
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 57
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes",
+            "count": 43
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "Worker::call",
+            "count": 41
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 39
+          }
+        ],
+        "remaining_category_count": 614
+      },
+      {
+        "vcpu": 2,
+        "total": 2208,
+        "anonymous_exclusive": 377,
+        "named_exclusive": 1831,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 795
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 360
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 179
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 76
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 69
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 57
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop  (in od_runner_hdr_slow)",
+            "count": 20
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 20
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 19
+          },
+          {
+            "symbol": "_platform_memmove  (in libsystem_platform.dylib)",
+            "count": 13
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 368
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 351
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 298
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 226
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 76
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 73
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 59
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes",
+            "count": 46
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle14dispatch_timer",
+            "count": 39
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 38
+          }
+        ],
+        "remaining_category_count": 634
+      },
+      {
+        "vcpu": 3,
+        "total": 2208,
+        "anonymous_exclusive": 385,
+        "named_exclusive": 1823,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 825
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 335
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 148
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 89
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 70
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 64
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 23
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop  (in od_runner_hdr_slow)",
+            "count": 19
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 18
+          },
+          {
+            "symbol": "_RINvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB6_6Worker4callKb1_EB8_  (in od_runner_hdr_slow)",
+            "count": 15
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 380
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 339
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 322
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 218
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 71
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 69
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 53
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtCs9ROs9QW5bsZ_10od_machine10local_apicNtB5_15LocalApicHandle21timer_register_writes",
+            "count": 45
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "Worker::call",
+            "count": 45
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum",
+            "count": 33
+          }
+        ],
+        "remaining_category_count": 633
+      }
+    ]
+  },
+  {
+    "sample": "smp-catch-6-clang.txt",
+    "sha256": "9e8b0bb54884bb16baac62ea7554c73acc5a41daaf6026427d2dfc5f471a9c6e",
+    "vcpus": [
+      {
+        "vcpu": 0,
+        "total": 2326,
+        "anonymous_exclusive": 959,
+        "named_exclusive": 1367,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 473
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 170
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 124
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 58
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 51
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 51
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 29
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner_hdr_slow)",
+            "count": 21
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner_hdr_slow)",
+            "count": 19
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantum12quantum_loop  (in od_runner_hdr_slow)",
+            "count": 19
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 955
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 155
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 139
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 100
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 51
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 51
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "Worker::call",
+            "count": 43
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_",
+            "count": 36
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 35
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs2_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_17ScopedBoardSourceNtNtB7_10irq_source14BoardIrqSource30stable_between_device_accesses",
+            "count": 33
+          }
+        ],
+        "remaining_category_count": 728
+      },
+      {
+        "vcpu": 1,
+        "total": 2326,
+        "anonymous_exclusive": 893,
+        "named_exclusive": 1433,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 481
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 198
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 89
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 57
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 49
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 43
+          },
+          {
+            "symbol": "_RNvMsg_NtCs1WOBxRXFfi4_6od_isa11long_decodeINtB5_5FetchNtNtNtCs9ROs9QW5bsZ_10od_machine5turbo3jit8CodePageE6decodeBX_  (in od_runner_hdr_slow)",
+            "count": 29
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner_hdr_slow)",
+            "count": 29
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 29
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 25
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 890
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 187
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 182
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 123
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 58
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 53
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 45
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvNtNtCs9ROs9QW5bsZ_10od_machine5turbo3jit15compile_limited",
+            "count": 34
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_",
+            "count": 34
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum",
+            "count": 32
+          }
+        ],
+        "remaining_category_count": 688
+      },
+      {
+        "vcpu": 2,
+        "total": 2326,
+        "anonymous_exclusive": 949,
+        "named_exclusive": 1377,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 428
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 171
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 102
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 70
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 57
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables  (in od_runner_hdr_slow)",
+            "count": 54
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 46
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine14stabilize_walk  (in od_runner_hdr_slow)",
+            "count": 22
+          },
+          {
+            "symbol": "_RNvMsa_NtCs9ROs9QW5bsZ_10od_machine15physical_memoryNtB5_14PhysicalMemory22ram_only_page_host_ptr  (in od_runner_hdr_slow)",
+            "count": 21
+          },
+          {
+            "symbol": "_RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine17run_with_boundary  (in od_runner_hdr_slow)",
+            "count": 21
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 949
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 166
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 158
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 123
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 71
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMs8_NtCs9ROs9QW5bsZ_10od_machine5turboNtB5_11TurboEngine12watch_tables",
+            "count": 55
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 34
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 31
+          },
+          {
+            "kind": "mutexdrop",
+            "vm_owner": "Worker::call",
+            "count": 28
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_",
+            "count": 25
+          }
+        ],
+        "remaining_category_count": 686
+      },
+      {
+        "vcpu": 3,
+        "total": 2326,
+        "anonymous_exclusive": 923,
+        "named_exclusive": 1403,
+        "top_named_exclusive": [
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 486
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 189
+          },
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 82
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 61
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 50
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 45
+          },
+          {
+            "symbol": "_RNvMsg_NtCs1WOBxRXFfi4_6od_isa11long_decodeINtB5_5FetchNtNtNtCs9ROs9QW5bsZ_10od_machine5turbo3jit8CodePageE6decodeBX_  (in od_runner_hdr_slow)",
+            "count": 32
+          },
+          {
+            "symbol": "_platform_memmove  (in libsystem_platform.dylib)",
+            "count": 20
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 20
+          },
+          {
+            "symbol": "sys_icache_invalidate  (in libsystem_platform.dylib)",
+            "count": 17
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 917
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 184
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 170
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 140
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 82
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 46
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvNtNtCs9ROs9QW5bsZ_10od_machine5turbo3jit15compile_limited",
+            "count": 37
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 34
+          },
+          {
+            "kind": "other",
+            "vm_owner": "turbo: _RNvMsg_NtCs1WOBxRXFfi4_6od_isa11long_decodeINtB5_5FetchNtNtNtCs9ROs9QW5bsZ_10od_machine5turbo3jit8CodePageE6decodeBX_",
+            "count": 32
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum",
+            "count": 32
+          }
+        ],
+        "remaining_category_count": 652
+      }
+    ]
+  },
+  {
+    "sample": "smp-catch-7-text-processing.txt",
+    "sha256": "3f1a04f8c862e12338dbf66175a9515e14cf72bbb573da82bea4565626692f08",
+    "vcpus": [
+      {
+        "vcpu": 0,
+        "total": 2206,
+        "anonymous_exclusive": 355,
+        "named_exclusive": 1851,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 756
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 302
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 152
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 134
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 88
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 54
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 53
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 42
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 17
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 17
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 667
+          },
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 354
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 137
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 136
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 89
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 58
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 56
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 45
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 36
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 28
+          }
+        ],
+        "remaining_category_count": 600
+      },
+      {
+        "vcpu": 1,
+        "total": 2206,
+        "anonymous_exclusive": 352,
+        "named_exclusive": 1854,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 847
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 277
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 198
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 90
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 66
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 58
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 39
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 35
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 21
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 15
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 744
+          },
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 351
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 183
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 103
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 95
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 93
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 56
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 44
+          },
+          {
+            "kind": "clock",
+            "vm_owner": "SharedState::sleep",
+            "count": 41
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum",
+            "count": 30
+          }
+        ],
+        "remaining_category_count": 466
+      },
+      {
+        "vcpu": 2,
+        "total": 2206,
+        "anonymous_exclusive": 360,
+        "named_exclusive": 1846,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 814
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 289
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 181
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 85
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 56
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 46
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 45
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 27
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 22
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 15
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 718
+          },
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 355
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 157
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 98
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 93
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 86
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvXs0_NtCs9ROs9QW5bsZ_10od_machine21pit_ioapic_irq_sourceNtB5_18PitIoapicIrqSourceNtNtB7_10irq_source14BoardIrqSource16next_deadline_ns",
+            "count": 39
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 38
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum",
+            "count": 32
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 31
+          }
+        ],
+        "remaining_category_count": 559
+      },
+      {
+        "vcpu": 3,
+        "total": 2206,
+        "anonymous_exclusive": 287,
+        "named_exclusive": 1919,
+        "top_named_exclusive": [
+          {
+            "symbol": "semaphore_wait_trap  (in libsystem_kernel.dylib)",
+            "count": 1083
+          },
+          {
+            "symbol": "__psynch_mutexwait  (in libsystem_kernel.dylib)",
+            "count": 234
+          },
+          {
+            "symbol": "semaphore_timedwait_trap  (in libsystem_kernel.dylib)",
+            "count": 132
+          },
+          {
+            "symbol": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState5sleep  (in od_runner_hdr_slow)",
+            "count": 95
+          },
+          {
+            "symbol": "__psynch_mutexdrop  (in libsystem_kernel.dylib)",
+            "count": 42
+          },
+          {
+            "symbol": "pthread_mutex_unlock  (in libsystem_pthread.dylib)",
+            "count": 41
+          },
+          {
+            "symbol": "pthread_mutex_lock  (in libsystem_pthread.dylib)",
+            "count": 40
+          },
+          {
+            "symbol": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum  (in od_runner_hdr_slow)",
+            "count": 23
+          },
+          {
+            "symbol": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_  (in od_runner_hdr_slow)",
+            "count": 22
+          },
+          {
+            "symbol": "mach_absolute_time  (in libsystem_kernel.dylib)",
+            "count": 17
+          }
+        ],
+        "top_categories": [
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "SharedState::sleep",
+            "count": 963
+          },
+          {
+            "kind": "other",
+            "vm_owner": "<no named VM parent>",
+            "count": 284
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState7barrier",
+            "count": 121
+          },
+          {
+            "kind": "semaphore_wait",
+            "vm_owner": "_RNvMs4_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_11SharedState31refresh_device_lines_until_stop",
+            "count": 114
+          },
+          {
+            "kind": "sleep",
+            "vm_owner": "SharedState::sleep",
+            "count": 102
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs6_NtCs9ROs9QW5bsZ_10od_machine12parallel_runNtB5_6Worker25publish_parallel_deadline",
+            "count": 72
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "Worker::call",
+            "count": 41
+          },
+          {
+            "kind": "mutexwait",
+            "vm_owner": "_RNvMs2_NtNtCs9ROs9QW5bsZ_10od_machine14firmware_board12vcpu_quantumNtB5_16ThreadQuantumEnv18pump_uart_transmit",
+            "count": 32
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RNvNtNtCs9ROs9QW5bsZ_10od_machine14firmware_board15windows_quantum24run_windows_vcpu_quantum",
+            "count": 30
+          },
+          {
+            "kind": "other",
+            "vm_owner": "_RINvNtCs9ROs9QW5bsZ_10od_machine20paged_memory_adapter22run_cpl0_set_loop_implKb0_KB1f_KB1f_NCNvNtNtB4_14firmware_board12vcpu_quantum12quantum_loops2_0NCB1u_s4_0EB4_",
+            "count": 28
+          }
+        ],
+        "remaining_category_count": 419
+      }
+    ]
+  }
+]
