@@ -12,6 +12,7 @@ mod finish_cmd;
 mod lock;
 mod prepare;
 mod run_cmd;
+mod snapshot;
 
 use od_install::state::{InstallState, StateError};
 use od_install::{BundleLayout, InstallPhase};
@@ -40,6 +41,7 @@ pub fn run(args: &[String]) -> ExitCode {
         "run" => run_cmd::run(rest),
         "finish" => finish_cmd::finish(rest),
         "status" => finish_cmd::status(rest),
+        "snapshot" => snapshot::run(rest),
         _ => emit_failure(Failure::usage(format!("unknown subcommand {verb}"))),
     }
 }
@@ -163,6 +165,7 @@ pub(crate) fn emit_phase(
 /// The options of one subcommand: values by name and the switches that were given.
 pub(crate) struct Options {
     values: BTreeMap<&'static str, String>,
+    repeated: Vec<String>,
     switches: Vec<&'static str>,
 }
 
@@ -174,14 +177,32 @@ impl Options {
         values: &[&'static str],
         switches: &[&'static str],
     ) -> Result<Self, Failure> {
+        Self::parse_with_repeated(args, values, switches, None)
+    }
+    pub fn parse_with_repeated(
+        args: &[String],
+        values: &[&'static str],
+        switches: &[&'static str],
+        repeated: Option<&str>,
+    ) -> Result<Self, Failure> {
         let mut parsed = Self {
             values: BTreeMap::new(),
+            repeated: Vec::new(),
             switches: Vec::new(),
         };
         let mut index = 0;
         while index < args.len() {
             let name = args[index].as_str();
-            if let Some(switch) = switches.iter().find(|candidate| **candidate == name) {
+            if repeated == Some(name) {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| Failure::usage(format!("{name} needs a value")))?;
+                if parsed.repeated.len() >= 3 {
+                    return Err(Failure::usage("at most three data disks"));
+                }
+                parsed.repeated.push(value.clone());
+                index += 2;
+            } else if let Some(switch) = switches.iter().find(|candidate| **candidate == name) {
                 if parsed.switches.contains(switch) {
                     return Err(Failure::usage(format!("{name} is given twice")));
                 }
@@ -200,6 +221,10 @@ impl Options {
             }
         }
         Ok(parsed)
+    }
+
+    pub fn repeated(&self) -> &[String] {
+        &self.repeated
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {

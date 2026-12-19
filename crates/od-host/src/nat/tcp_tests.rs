@@ -2302,3 +2302,42 @@ fn mutated_tcp_conversations_never_panic_leak_a_socket_or_lose_count_of_a_frame(
         "the stream really reached TCP: {c:?}"
     );
 }
+
+#[test]
+fn external_rx_transfer_does_not_resume_rto_until_nic_consumes() {
+    let mut rig = Rig::new();
+    rig.open();
+    let epoch = od_machine::SpscFrameEpoch::new();
+    let (producer, mut consumer) = epoch.ring();
+    rig.b.begin_external_epoch(producer.delivered());
+    rig.stream(0).lock().unwrap().inbound.extend(pattern(100));
+    rig.tick(Duration::from_millis(1));
+    let t = rig.now;
+    let mut frame = [0u8; NET_MAX_FRAME];
+    let len = rig.b.poll_external(&mut frame).expect("TCP data");
+    producer
+        .try_push(epoch.generation(), &frame[..len])
+        .unwrap();
+    // The internal queue is now empty, but the guest has not received the frame.
+    for seconds in [1u64, 2, 5, 10] {
+        rig.b.set_external_rx_occupancy(
+            producer.queued(),
+            producer.current_queued(),
+            producer.delivered(),
+        );
+        rig.at(t, Duration::from_secs(seconds));
+    }
+    assert_eq!(rig.counters().tcp_retransmits, 0);
+    assert_eq!(rig.flows(), 1);
+    assert!(consumer.poll_into(&mut frame).is_some());
+    rig.b.set_external_rx_occupancy(
+        producer.queued(),
+        producer.current_queued(),
+        producer.delivered(),
+    );
+    rig.at(t, Duration::from_millis(10_500));
+    assert!(rig.replies().is_empty());
+    rig.at(t, Duration::from_secs(11));
+    assert_eq!(rig.tcp_replies().len(), 1);
+    assert_eq!(rig.counters().tcp_retransmits, 1);
+}

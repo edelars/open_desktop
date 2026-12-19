@@ -40,8 +40,10 @@ struct ControlV2Options {
     let firmwareOwnerConInTest: Bool
     let stage11AgentProbeTest: Bool
     let iosurfaceBootstrapFD: Int32?
+    let usbStorageFD: Int32?
     /// `--windows-helper PATH`: the `od-runner` of profile 128. Without it the helper is `od-runner` next to this executable, and
     /// without that file the profile is not offered (`CONFIGURE` answers `unsupported`).
+    let natMAC: String?
     let windowsHelperPath: String?
     /// `--windows-firmware PATH`: the firmware image for `run` (`--firmware` of the helper). Without it the bundle resource
     /// `Contents/Resources/Firmware/firmware.bin` next to `Contents/Helpers/`; without that file `START` answers `io_error`.
@@ -70,6 +72,8 @@ struct ControlV2Options {
         var firmwareOwnerConInTest = false
         var stage11AgentProbeTest = false
         var iosurfaceBootstrapFD: Int32?
+        var usbStorageFD: Int32?
+        var natMAC: String?
         var windowsHelperPath: String?
         var windowsFirmwarePath: String?
         var windowsInstallTestCOM1Completion = false
@@ -122,11 +126,19 @@ struct ControlV2Options {
             case "--firmware-owner-test-image":
                 firmwareOwnerTestImagePath = value
             case "--iosurface-bootstrap-fd": iosurfaceBootstrapFD = try descriptor(value)
+            case "--usb-storage-fd":
+                guard usbStorageFD == nil else { throw ControlV2UsageError(message: usage) }
+                usbStorageFD = try descriptor(value)
             case "--windows-stop-grace-ms":
                 guard let milliseconds = UInt32(value), (10...60_000).contains(milliseconds) else {
                     throw ControlV2UsageError(message: "--windows-stop-grace-ms must be 10..60000")
                 }
                 windowsStopGraceMs = milliseconds
+            case "--nat-mac":
+                guard natMAC == nil, NATIdentity.valid(value) else {
+                    throw ControlV2UsageError(message: "--nat-mac must be one valid lowercase local MAC")
+                }
+                natMAC = value
             case "--windows-helper":
                 guard windowsHelperPath == nil, value.hasPrefix("/") else {
                     throw ControlV2UsageError(message: "--windows-helper must be given once, as an absolute path")
@@ -164,7 +176,7 @@ struct ControlV2Options {
         guard !windowsInstallTestCOM1Completion || windowsHelperPath != nil || WindowsMachineRunner.siblingHelperPath().map(WindowsMachineRunner.isExecutableFile) == true else {
             throw ControlV2UsageError(message: "--windows-install-test-com1-completion needs the od-runner helper")
         }
-        let descriptors = [socketFD] + [displayFD, inputFD, agentTestFD, iosurfaceBootstrapFD].compactMap { $0 }
+        let descriptors = [socketFD] + [displayFD, inputFD, agentTestFD, iosurfaceBootstrapFD, usbStorageFD].compactMap { $0 }
         guard Set(descriptors).count == descriptors.count else {
             throw ControlV2UsageError(message: "descriptors of control, display, input and agent test must differ")
         }
@@ -175,6 +187,13 @@ struct ControlV2Options {
             try validateAgentTestSocket(agentTestFD)
             guard fcntl(agentTestFD, F_GETFL) >= 0 else {
                 throw ControlV2UsageError(message: "--agent-test-inject descriptor flags are unavailable")
+            }
+        }
+        if let usbStorageFD {
+            var socketType: Int32 = 0
+            var size = socklen_t(MemoryLayout<Int32>.size)
+            guard getsockopt(usbStorageFD, SOL_SOCKET, SO_TYPE, &socketType, &size) == 0, socketType == SOCK_STREAM else {
+                throw ControlV2UsageError(message: "--usb-storage-fd must be a stream socket")
             }
         }
         try validateBundlePath(bundle)
@@ -190,8 +209,8 @@ struct ControlV2Options {
                                 agentTestShutdownTimeoutMs: agentTestShutdownTimeoutMs,
                                 firmwareOwnerTestImagePath: firmwareOwnerTestImagePath,
                                 firmwareOwnerConInTest: firmwareOwnerConInTest,
-                                stage11AgentProbeTest: stage11AgentProbeTest, iosurfaceBootstrapFD: iosurfaceBootstrapFD,
-                                windowsHelperPath: windowsHelperPath,
+                                stage11AgentProbeTest: stage11AgentProbeTest, iosurfaceBootstrapFD: iosurfaceBootstrapFD, usbStorageFD: usbStorageFD,
+                                natMAC: natMAC, windowsHelperPath: windowsHelperPath,
                                 windowsFirmwarePath: windowsFirmwarePath,
                                 windowsInstallTestCOM1Completion: windowsInstallTestCOM1Completion,
                                 windowsStopGraceMs: windowsStopGraceMs)
@@ -871,6 +890,7 @@ enum ControlV2Host {
             configuration.firmwarePath = options.windowsFirmwarePath ?? WindowsMachineRunner.bundledFirmwarePath()
             if let grace = options.windowsStopGraceMs { configuration.stopGraceSeconds = Double(grace) / 1000 }
             configuration.displayFD = options.displayFD
+            configuration.usbStorageFD = options.usbStorageFD
             windows = WindowsMachineRunner(configuration: configuration)
         }
         // INPUT_TRANSPORT_V2 ACCEPT carries GUEST_DELIVERY, which depends on the profile: with a helper it waits for CONFIGURE.
@@ -879,7 +899,7 @@ enum ControlV2Host {
         let lifecycle = Lifecycle(runner: runner, lockFailure: lockFailure, hostMemoryBytes: physicalMemoryBytes(),
                                   bundlePath: options.bundlePath, hasDetachedAgentInjection: options.agentTestFD != nil,
                                   allowStage11AgentProbe: options.stage11AgentProbeTest,
-                                  agentConfiguration: agentConfiguration, enableFileDrop: true, windows: windows)
+                                  agentConfiguration: agentConfiguration, enableFileDrop: true, windows: windows, natMAC: options.natMAC)
         let connection = ControlV2Connection(fd: socketFD, lifecycle: lifecycle, runner: runner, input: input,
                                              agent: nil, agentChannel: nil, startupAgentFactory: agentFactory,
                                              startupAgentFD: options.agentTestFD, agentConfiguration: agentConfiguration)

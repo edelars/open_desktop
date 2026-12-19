@@ -400,6 +400,7 @@ private final class FakeWindows: WindowsInstallControlling {
     var runActive = false
     /// The end of the run child, handed out by `pollRun`.
     var runExit: WindowsRunExit?
+    var stopExit: WindowsRunExit?
 
     /// A copy of the table of `od_install::start::decide_start` (crates/od-install/src/start.rs) for the test; the crate is the original.
     /// nil is `TargetUnknown` (the state of the target is unknown where it decides): the fake's `status` then fails.
@@ -457,20 +458,25 @@ private final class FakeWindows: WindowsInstallControlling {
         guard runActive, let runExit else { return ([], nil) }
         return ([], runExit)
     }
-    func stopRun() -> WindowsRunExit { runActive = false; return WindowsRunExit(exit: HelperProcess.Exit(code: 0, signal: 0), result: nil, stderrTail: "") }
+    func stopRun() -> WindowsRunExit {
+        runActive = false
+        return stopExit ?? WindowsRunExit(exit: HelperProcess.Exit(code: 0, signal: 0), result: nil, stderrTail: "")
+    }
 }
 
 final class WindowsLifecycleXCTests: XCTestCase {
     private func make(_ status: WindowsInstallStatus, bootMedia: UInt8 = 1, pristine: Bool? = true,
-                      vcpuCount: UInt16 = 2) throws -> (Lifecycle, FakeWindows, FakeProfileRunner) {
+                      vcpuCount: UInt16 = 2, network: UInt8 = 0, natMAC: String? = nil,
+                      dataDisks: [String] = []) throws -> (Lifecycle, FakeWindows, FakeProfileRunner) {
         let windows = FakeWindows()
         windows.status = status
         windows.pristine = pristine
         let runner = FakeProfileRunner()
-        let lifecycle = Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30, windows: windows)
+        let lifecycle = Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30, windows: windows, natMAC: natMAC)
         _ = try send(lifecycle, .hello, id: 0)
-        let configure = ControlV2Configure(machineProfile: 128, memoryMiB: 4096, vcpuCount: vcpuCount, displayScreens: 1, bootMedia: bootMedia,
-                                           disks: [.init(source: 1, format: 1, writable: 1, name: Array("system.raw".utf8))])
+        let configure = ControlV2Configure(machineProfile: 128, memoryMiB: 4096, vcpuCount: vcpuCount, displayScreens: 1, network: network, bootMedia: bootMedia,
+                                           disks: [.init(source: 1, format: 1, writable: 1, name: Array("system.raw".utf8))]
+                                               + dataDisks.map { .init(source: 1, format: 1, writable: 1, name: Array($0.utf8)) })
         let output = try send(lifecycle, .configure(configure), id: 1)
         let responses = try output.frames.map { try ControlV2Response.parse($0) }
         XCTAssertTrue(responses.contains { if case .ack = $0 { return true } else { return false } }, "\(responses)")
@@ -501,6 +507,19 @@ final class WindowsLifecycleXCTests: XCTestCase {
             let (lifecycle, _, _) = try make(status, bootMedia: media)
             XCTAssertEqual(lifecycle.guestDelivery, expected, note)
         }
+    }
+
+    func testNATRequiresMACAndIsOnlyPassedForNetworkOne() throws {
+        let status = WindowsInstallStatus(phase: .absent)
+        let (missing, missingWindows, _) = try make(status, bootMedia: 0, network: 1)
+        XCTAssertEqual(try firstError(try send(missing, .start(operationID: 0), id: 2))?.code, ControlV2ErrorCode.unsupported.rawValue)
+        XCTAssertTrue(missingWindows.startedWith.isEmpty)
+        let (enabled, enabledWindows, _) = try make(status, bootMedia: 0, network: 1, natMAC: "02ae1908d5ee")
+        XCTAssertNil(try firstError(try send(enabled, .start(operationID: 0), id: 2)))
+        XCTAssertEqual(enabledWindows.startedWith.first?.natMAC, "02ae1908d5ee")
+        let (disabled, disabledWindows, _) = try make(status, bootMedia: 0, natMAC: "02ae1908d5ee")
+        XCTAssertNil(try firstError(try send(disabled, .start(operationID: 0), id: 2)))
+        XCTAssertNil(disabledWindows.startedWith.first?.natMAC)
     }
 
     func testStartPassesTheModeAndRefusesAMediumWithoutAPreparation() throws {
@@ -812,6 +831,54 @@ final class WindowsLifecycleXCTests: XCTestCase {
         let known = try firstError(try send(lifecycle, .finishInstall, id: 3))
         XCTAssertEqual(known?.code, ControlV2ErrorCode.installIncomplete.rawValue)
         XCTAssertEqual(known?.aux0, 5)
+    }
+
+    func testConfiguredDataDisksReachEachInstalledRun() throws {
+        let names = ["data-one.raw", "data-two.raw"]
+        let (lifecycle, windows, _) = try make(WindowsInstallStatus(phase: .absent), bootMedia: 0, dataDisks: names)
+        XCTAssertNil(try firstError(try send(lifecycle, .start(operationID: 0), id: 2)))
+        XCTAssertNil(try firstError(try send(lifecycle, .stop(operationID: 0), id: 3)))
+        XCTAssertNil(try firstError(try send(lifecycle, .start(operationID: 0), id: 4)))
+        XCTAssertEqual(windows.startedWith.map(\.dataDisks), [names, names])
+    }
+
+    func testStopReportsNVMeFlushFailureAfterCleanup() throws {
+        let (lifecycle, windows, runner) = try make(WindowsInstallStatus(phase: .absent), bootMedia: 0)
+        XCTAssertNil(try firstError(try send(lifecycle, .start(operationID: 0), id: 2)))
+        windows.stopExit = WindowsRunExit(exit: HelperProcess.Exit(code: 1, signal: 0),
+                                         result: WindowsHelperResult(ok: false, exitCode: 1, outcome: "nvme_flush_failed", errorCode: "nvme_flush"),
+                                         stderrTail: "")
+        let output = try send(lifecycle, .stop(operationID: 0), id: 3)
+        let list = try responses(output)
+        guard list.count == 2, case .stateChanged(let change) = list[0], case .error(let report) = list[1] else {
+            return XCTFail("state then error: \(list)")
+        }
+        XCTAssertEqual(change.to, ControlV2State.failed.rawValue)
+        XCTAssertEqual(change.reason, ControlV2Reason.hostFailure.rawValue)
+        XCTAssertEqual(report.code, ControlV2ErrorCode.hostFailure.rawValue)
+        XCTAssertEqual(report.flags & ControlV2ErrorReport.flagFatal, ControlV2ErrorReport.flagFatal)
+        XCTAssertEqual(output.exitStatus, VMHostExitStatus.failed)
+        XCTAssertEqual(lifecycle.state, .failed)
+        XCTAssertFalse(windows.runActive)
+        XCTAssertTrue(runner.calls.contains("stop"))
+    }
+
+    func testSpontaneousNVMeFlushFailureIsFatal() throws {
+        let (lifecycle, windows, runner) = try make(WindowsInstallStatus(phase: .absent), bootMedia: 0)
+        XCTAssertNil(try firstError(try send(lifecycle, .start(operationID: 0), id: 2)))
+        windows.runExit = WindowsRunExit(exit: HelperProcess.Exit(code: 1, signal: 0),
+                                        result: WindowsHelperResult(ok: false, exitCode: 1, errorCode: "nvme_flush"), stderrTail: "")
+        let output = lifecycle.serviceWindows()
+        let list = try responses(output)
+        guard list.count == 2, case .stateChanged(let change) = list[0], case .error(let report) = list[1] else {
+            return XCTFail("state then error: \(list)")
+        }
+        XCTAssertEqual(change.reason, ControlV2Reason.hostFailure.rawValue)
+        XCTAssertEqual(report.code, ControlV2ErrorCode.hostFailure.rawValue)
+        XCTAssertEqual(output.exitStatus, VMHostExitStatus.failed)
+        XCTAssertEqual(lifecycle.state, .failed)
+        XCTAssertFalse(windows.runActive)
+        XCTAssertTrue(runner.calls.contains("stop"))
     }
 
     func testPauseResumeAndShutdownAreRefusedForProfile128() throws {

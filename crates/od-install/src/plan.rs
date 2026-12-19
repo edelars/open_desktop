@@ -59,8 +59,8 @@ pub enum Topology {
     ManualInstall,
     /// Two NVMe: [payload, target], as the S8-24 `launch-boot` does.
     Installed,
-    /// One NVMe: the target alone. This is the installed system of the
-    /// product (it deletes the payload disk after the installation), but it is
+    /// One to four NVMe: the target followed by up to three data disks. This is the installed
+    /// system of the product (it deletes the payload disk after installation), but it is
     /// not verified (ISSUE-782): a start without the payload disk has not been
     /// shown to boot Windows. [`Topology::Installed`] stays for the
     /// verification pipeline.
@@ -119,10 +119,11 @@ pub struct ManualInstallPaths {
 /// The files of a launch of an installed system.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BootPaths {
-    /// The payload disk to attach first; `None` starts with the target alone
+    /// The payload disk to attach first; `None` starts with the target and optional data disks
     /// ([`Topology::InstalledTargetOnly`]).
     pub payload: Option<PathBuf>,
     pub target: PathBuf,
+    pub data_disks: Vec<PathBuf>,
     pub nvram_in: PathBuf,
     pub tpm_state_in: PathBuf,
 }
@@ -162,6 +163,7 @@ impl BundleLayout {
         BootPaths {
             payload,
             target: self.system_disk(),
+            data_disks: Vec::new(),
             nvram_in: self.nvram(),
             tpm_state_in: self.tpm_state(),
         }
@@ -215,6 +217,39 @@ impl RunFiles {
     }
 }
 
+/// Canonical local unicast address used by the Windows NAT route.
+pub fn parse_nat_mac(value: &str) -> Option<[u8; 6]> {
+    if value.len() != 12
+        || !value
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return None;
+    }
+    let mut mac = [0; 6];
+    for (index, byte) in mac.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    valid_nat_mac(mac).then_some(mac)
+}
+fn valid_nat_mac(mac: [u8; 6]) -> bool {
+    mac[0] == 0x02 && mac != [0x02, 0x4f, 0x44, 0, 0, 2]
+}
+
+/// A private additional disk's single-component name.
+pub fn valid_data_disk_name(name: &str) -> bool {
+    let Some(slug) = name
+        .strip_prefix("data-")
+        .and_then(|s| s.strip_suffix(".raw"))
+    else {
+        return false;
+    };
+    (1..=64).contains(&slug.len())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
 /// Knobs of a launch. [`LaunchOptions::new`] gives the defaults of the pipeline.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchOptions {
@@ -224,6 +259,8 @@ pub struct LaunchOptions {
     pub budget: Option<u64>,
     /// Number of Windows virtual CPUs (`--vcpus`); product launch plans allow 2 or 4.
     pub vcpus: u32,
+    /// Optional local MAC for the NAT device.
+    pub nat_mac: Option<[u8; 6]>,
     /// `--reset-restarts`: how many guest resets one run survives. **For the
     /// installation modes** (it ends the run of a guest that resets forever;
     /// at most [`MAX_RESET_RESTARTS`]; required there, [`PlanError::RestartLimitRequired`]).
@@ -237,7 +274,7 @@ pub struct LaunchOptions {
     pub ram_mib: u32,
     /// The bounded native Compat32 diagnostic with statistics.
     pub turbo_compat32: bool,
-    /// The experimental NVMe write cache on the target (installation only).
+    /// Opt-in NVMe target write cache during installation; installed product disks are cached independently.
     pub target_write_cache: bool,
     /// Wire the guest RAM into physical memory (`--lock-memory`): the host then neither swaps nor
     /// compresses it. On by default for the Windows machine; a host that cannot wire a range
@@ -262,6 +299,8 @@ pub struct LaunchOptions {
     /// `--frame-shm-fd N`: the inherited frame shared memory (same contract and
     /// state as `input_fd`, slice I-4).
     pub frame_shm_fd: Option<i32>,
+    /// Session USB storage control stream (never persisted).
+    pub usb_storage_fd: Option<i32>,
 }
 
 impl LaunchOptions {
@@ -269,6 +308,7 @@ impl LaunchOptions {
         Self {
             budget: Some(budget),
             vcpus: DEFAULT_VCPUS,
+            nat_mac: None,
             reset_restarts: Some(DEFAULT_RESET_RESTARTS),
             ram_mib: DEFAULT_RAM_MIB,
             turbo_compat32: false,
@@ -279,6 +319,7 @@ impl LaunchOptions {
             xhci: false,
             input_fd: None,
             frame_shm_fd: None,
+            usb_storage_fd: None,
         }
     }
 }
@@ -306,6 +347,8 @@ pub enum PlanError {
     ZeroRam,
     /// The Windows product launch accepts only the configured 2- or 4-vCPU profiles.
     InvalidVcpuCount(u32),
+    InvalidNatMac,
+    InvalidDataDisks,
     TooManyRestarts,
     /// The target write cache on a launch of an installed system.
     OptionNotForInstalled(&'static str),
@@ -347,6 +390,8 @@ impl fmt::Display for PlanError {
             Self::PathHasComma(path) => {
                 write!(f, "disk path {} contains a comma", path.display())
             }
+            Self::InvalidNatMac => f.write_str("invalid NAT MAC"),
+            Self::InvalidDataDisks => f.write_str("invalid additional disk list"),
             Self::NonUtf8Path(path) => write!(f, "path {} is not UTF-8", path.display()),
             Self::RelativePath(path) => write!(f, "path {} is not absolute", path.display()),
             Self::MissingTpmStateOut => {
@@ -387,7 +432,11 @@ pub fn plan_install(
     files: &RunFiles,
     options: &LaunchOptions,
 ) -> Result<LaunchPlan, PlanError> {
-    if options.xhci || options.input_fd.is_some() || options.frame_shm_fd.is_some() {
+    if options.xhci
+        || options.input_fd.is_some()
+        || options.frame_shm_fd.is_some()
+        || options.usb_storage_fd.is_some()
+    {
         return Err(PlanError::UnattendedHasNoInput);
     }
     if options.reset_restarts.is_none() {
@@ -400,7 +449,7 @@ pub fn plan_install(
             DiskRole::Target => Some((role, &paths.target, false)),
             DiskRole::Payload => Some((role, &paths.payload, false)),
             // Not a disk; `INSTALL_DISK_ORDER` never lists it.
-            DiskRole::Nvram => None,
+            DiskRole::Nvram | DiskRole::Data => None,
         })
         .map(|(role, path, read_only)| PlannedDisk {
             role,
@@ -449,7 +498,7 @@ pub fn plan_manual_install(
         .filter_map(|role| match role {
             DiskRole::InstallMedia => Some((role, &paths.media, !options.install_media_write)),
             DiskRole::Target => Some((role, &paths.target, false)),
-            DiskRole::Payload | DiskRole::Nvram => None,
+            DiskRole::Payload | DiskRole::Nvram | DiskRole::Data => None,
         })
         .map(|(role, path, read_only)| PlannedDisk {
             role,
@@ -486,8 +535,9 @@ pub fn plan_manual_install(
 }
 
 /// An installed system: [payload, target] when there is a payload disk
-/// (`Topology::Installed`), the target alone otherwise
-/// (`Topology::InstalledTargetOnly`, unverified), with the saved TPM state.
+/// (`Topology::Installed`), the target and optional data disks otherwise
+/// (`Topology::InstalledTargetOnly`, unverified), with the saved TPM state. Product disks all use
+/// write cache by default; changing that policy requires an explicit decision by the owner.
 pub fn plan_installed(
     tools: Tools<'_>,
     paths: &BootPaths,
@@ -521,6 +571,30 @@ pub fn plan_installed(
         path: paths.target.clone(),
         read_only: false,
     });
+    if paths.data_disks.len() > 3
+        || (!paths.data_disks.is_empty()
+            && (paths.payload.is_some()
+                || paths.target.file_name().and_then(|n| n.to_str()) != Some("system.raw")))
+    {
+        return Err(PlanError::InvalidDataDisks);
+    }
+    for (i, path) in paths.data_disks.iter().enumerate() {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|name| valid_data_disk_name(name));
+        if name.is_none()
+            || path.parent() != paths.target.parent()
+            || paths.data_disks[..i].iter().any(|p| p == path)
+        {
+            return Err(PlanError::InvalidDataDisks);
+        }
+        disks.push(PlannedDisk {
+            role: DiskRole::Data,
+            path: path.clone(),
+            read_only: false,
+        });
+    }
     let topology = if paths.payload.is_some() {
         Topology::Installed
     } else {
@@ -536,6 +610,14 @@ pub fn plan_installed(
         Some(&paths.tpm_state_in),
     )?;
     push_turbo(&mut argv, options);
+    if paths.payload.is_none() {
+        // Product policy: every installed NVMe uses write cache. Only an explicit owner decision
+        // may change this default; the payload-based verification topology remains unchanged.
+        for disk in &disks {
+            argv.push("--disk-write-cache".to_owned());
+            argv.push(text(&disk.path)?);
+        }
+    }
     Ok(LaunchPlan {
         topology,
         disks,
@@ -580,6 +662,9 @@ fn common_argv(
     {
         return Err(PlanError::TooManyRestarts);
     }
+    if options.nat_mac.is_some_and(|mac| !valid_nat_mac(mac)) {
+        return Err(PlanError::InvalidNatMac);
+    }
     let mut argv = vec![
         text(tools.runner)?,
         "boot-firmware".to_owned(),
@@ -599,6 +684,10 @@ fn common_argv(
         options.ram_mib.to_string(),
         "--nvme-pci".to_owned(),
     ];
+    if let Some(mac) = options.nat_mac {
+        argv.push("--nat-mac".into());
+        argv.push(mac.iter().map(|b| format!("{b:02x}")).collect());
+    }
     if options.lock_memory {
         argv.push("--lock-memory".to_owned());
     }
@@ -606,7 +695,14 @@ fn common_argv(
         if disk.path.to_string_lossy().contains(',') {
             return Err(PlanError::PathHasComma(disk.path.clone()));
         }
-        argv.push("--disk".to_owned());
+        argv.push(
+            if disk.role == DiskRole::Data {
+                "--data-disk"
+            } else {
+                "--disk"
+            }
+            .to_owned(),
+        );
         let path = text(&disk.path)?;
         argv.push(if disk.read_only {
             format!("{path},ro")
@@ -722,7 +818,11 @@ fn push_execution_mode(argv: &mut Vec<String>, topology: Topology) {
 
 /// `--xhci` and the channel descriptors, with their combination rules.
 fn push_xhci(argv: &mut Vec<String>, options: &LaunchOptions) -> Result<(), PlanError> {
-    let channels = [options.input_fd, options.frame_shm_fd];
+    let channels = [
+        options.input_fd,
+        options.frame_shm_fd,
+        options.usb_storage_fd,
+    ];
     if !options.xhci {
         return if channels.iter().any(Option::is_some) {
             Err(PlanError::ChannelWithoutXhci)
@@ -744,6 +844,10 @@ fn push_xhci(argv: &mut Vec<String>, options: &LaunchOptions) -> Result<(), Plan
     }
     if let Some(fd) = options.frame_shm_fd {
         argv.push("--frame-shm-fd".to_owned());
+        argv.push(fd.to_string());
+    }
+    if let Some(fd) = options.usb_storage_fd {
+        argv.push("--usb-storage-fd".to_owned());
         argv.push(fd.to_string());
     }
     Ok(())

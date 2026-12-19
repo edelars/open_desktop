@@ -25,6 +25,15 @@ pub enum InterruptStatus {
     Stall,
 }
 
+/// Non-blocking bulk transfer result. Pending consumes no OUT bytes; Complete on OUT
+/// must contain an empty vector. Complete on IN returns at most the requested bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UsbBulk {
+    Pending,
+    Stall,
+    Complete(Vec<u8>),
+}
+
 /// An event from the host's input devices (contract sections 10.3, 10.4 and 16). Keyboard keys are
 /// USB HID Usage IDs of the Keyboard/Keypad page (0x07), not PS/2 scan codes; the pointer is
 /// absolute, 0..=32767 on both axes.
@@ -83,6 +92,16 @@ pub trait UsbDevice: Send {
     /// A control transfer: the 8 setup bytes (bmRequestType, bRequest, wValue, wIndex, wLength)
     /// and the OUT data of the data stage (empty without one). SET_ADDRESS never arrives here.
     fn control(&mut self, setup: &[u8; 8], out_data: &[u8]) -> ControlResponse;
+
+    /// Submit one complete OUT transfer without blocking.
+    fn bulk_out(&mut self, _data: &[u8]) -> UsbBulk {
+        UsbBulk::Stall
+    }
+
+    /// Poll for at most `max_len` bytes without blocking.
+    fn bulk_in(&mut self, _max_len: usize) -> UsbBulk {
+        UsbBulk::Stall
+    }
 
     /// The state of the Interrupt IN endpoint. Called again until it is not `Nak`.
     fn interrupt_in(&mut self) -> InterruptStatus;

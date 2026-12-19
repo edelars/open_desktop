@@ -16,7 +16,9 @@ use super::hid_descriptors::HidKind;
 use super::ports::Port;
 use super::regs::{self, MAX_PORTS, MAX_SLOTS};
 use super::ring::{EventRing, MAX_SEGMENT_TRBS, MIN_SEGMENT_TRBS};
-use super::slots::{DCI_EP0, DCI_INTERRUPT_IN, Endpoint, EndpointState, Slot, SlotState};
+use super::slots::{
+    DCI_BULK_IN, DCI_BULK_OUT, DCI_EP0, DCI_INTERRUPT_IN, Endpoint, EndpointState, Slot, SlotState,
+};
 use super::trace::{self, XhciTrace, XhciTraceEvent};
 use super::transfers::{
     self, Disposition, Execution, PlannedEvent, Position, Scan, ScanStop, TRANSFER_BUDGET, TdKind,
@@ -166,7 +168,7 @@ impl Hw {
             ring: None,
             erst_load_pending: false,
             slots: [Slot::disabled(); MAX_SLOTS],
-            ports: [Port::new(); MAX_PORTS],
+            ports: [Port::new(), Port::new(), Port::storage(false)],
         }
     }
 }
@@ -213,6 +215,9 @@ impl Signals {
 #[derive(Debug)]
 pub(crate) struct XhciState {
     config: XhciConfig,
+    storage_enabled: bool,
+    storage_connected: bool,
+    bulk_out_held: [Option<Vec<u8>>; MAX_SLOTS],
     clock: VirtualClockHandle,
     pci: Type0Config,
     hw: Hw,
@@ -289,6 +294,9 @@ impl XhciState {
     ) -> Self {
         Self {
             config,
+            storage_enabled: false,
+            storage_connected: false,
+            bulk_out_held: std::array::from_fn(|_| None),
             clock,
             pci: Self::initial_pci(),
             hw: Hw::new(),
@@ -367,6 +375,8 @@ impl XhciState {
     fn platform_reset(&mut self) {
         self.record_controller_reset();
         self.hw = Hw::new();
+        self.hw.ports[2] = Port::storage(self.storage_connected);
+        self.bulk_out_held.fill_with(|| None);
         self.devices
             .0
             .iter_mut()
@@ -494,7 +504,13 @@ impl XhciState {
         let hw = &self.hw;
         match offset {
             0x00 => regs::CAPLENGTH | (regs::HCIVERSION << 16),
-            0x04 => regs::HCSPARAMS1,
+            0x04 => {
+                if self.storage_enabled {
+                    regs::HCSPARAMS1 + (1 << 24)
+                } else {
+                    regs::HCSPARAMS1
+                }
+            }
             0x08 | 0x0C | 0x1C => 0,
             0x10 => regs::HCCPARAMS1,
             0x14 => regs::DBOFF,
@@ -517,10 +533,14 @@ impl XhciState {
             regs::DCBAAP => hw.dcbaap as u32,
             0x54 => (hw.dcbaap >> 32) as u32,
             regs::CONFIG => u32::from(hw.max_slots_en),
-            regs::PORT_BASE..=0x43F => {
+            regs::PORT_BASE..=0x44F => {
                 let port = ((offset - regs::PORT_BASE) / regs::PORT_STRIDE) as usize;
                 if (offset - regs::PORT_BASE) % regs::PORT_STRIDE == 0 {
-                    hw.ports[port].portsc()
+                    if port < 2 || self.storage_enabled {
+                        hw.ports[port].portsc()
+                    } else {
+                        0
+                    }
                 } else {
                     0
                 }
@@ -536,7 +556,13 @@ impl XhciState {
             0x1034 => (hw.erstba >> 32) as u32,
             regs::ERDP => (hw.erdp as u32) | if hw.ehb { regs::ERDP_EHB } else { 0 },
             0x103C => (hw.erdp >> 32) as u32,
-            regs::XECP..=0x3FFF => regs::extended_capability(offset),
+            regs::XECP..=0x3FFF => {
+                if offset == regs::XECP + 8 && self.storage_enabled {
+                    0x0000_0301
+                } else {
+                    regs::extended_capability(offset)
+                }
+            }
             // Doorbells read 0; every other offset inside BAR0 is undefined and reads 0.
             _ => 0,
         }
@@ -631,9 +657,21 @@ impl XhciState {
                 hw.dcbaap = (hw.dcbaap & 0xFFFF_FFFF) | (u64::from(value) << 32);
             }
             regs::CONFIG if stopped => self.hw.max_slots_en = value as u8,
-            regs::PORT_BASE..=0x43F => {
+            regs::PORT_BASE..=0x44F => {
                 if (offset - regs::PORT_BASE) % regs::PORT_STRIDE == 0 {
                     let port = ((offset - regs::PORT_BASE) / regs::PORT_STRIDE) as usize;
+                    if port == 2 && !self.storage_enabled {
+                        return;
+                    }
+                    if port == 2 && value & (1 << 4) != 0 {
+                        self.bulk_out_held.fill_with(|| None);
+                        for slot in &mut self.hw.slots {
+                            if slot.port == 3 {
+                                slot.bulk_waiting = 0;
+                                slot.pending &= !((1 << DCI_BULK_OUT) | (1 << DCI_BULK_IN));
+                            }
+                        }
+                    }
                     let reset_ns = self.config.port_reset_ns;
                     if let Some(newly_changed) = self.hw.ports[port].write(value, now, reset_ns) {
                         self.devices.0[port].reset();
@@ -716,6 +754,8 @@ impl XhciState {
             // configuration, the configuration of the model and the diagnostics stay.
             self.record_controller_reset();
             self.hw = Hw::new();
+            self.hw.ports[2] = Port::storage(self.storage_connected);
+            self.bulk_out_held.fill_with(|| None);
             self.devices
                 .0
                 .iter_mut()
@@ -785,12 +825,13 @@ impl XhciState {
         let usable = match dci {
             // EP0 of a Default slot carries the descriptor requests sent to address 0.
             1 => slot_state.is_addressable(),
-            3 => slot_state == SlotState::Configured,
+            2 | 3 | 5 => slot_state == SlotState::Configured,
             _ => false,
         };
-        if !usable || stream_id != 0 {
+        if !usable || slot.port == 0 || stream_id != 0 {
             return false;
         }
+        slot.bulk_waiting &= !(1 << dci);
         match slot.endpoint_mut(dci) {
             Some(endpoint) if endpoint.state == EndpointState::Stopped => {
                 endpoint.state = EndpointState::Running;
@@ -972,6 +1013,7 @@ impl XhciState {
                 ports: &mut hw.ports,
                 devices: &mut self.devices.0,
                 max_slots_enabled: hw.max_slots_en,
+                port_count: if self.storage_enabled { MAX_PORTS } else { 2 },
                 dcbaap: hw.dcbaap,
                 dma: &mut *dma,
             };
@@ -979,6 +1021,26 @@ impl XhciState {
                 self.fault(HseCause::ContextDma);
                 return;
             };
+            if result.code == CC_SUCCESS
+                && trb.slot_id() > 0
+                && (trb.slot_id() as usize) <= MAX_SLOTS
+            {
+                let index = trb.slot_id() as usize - 1;
+                let affected = match trb.trb_type() {
+                    TRB_TYPE_CONFIGURE_ENDPOINT => result.changed_endpoints,
+                    TRB_TYPE_STOP_ENDPOINT
+                    | TRB_TYPE_RESET_ENDPOINT
+                    | TRB_TYPE_SET_TR_DEQUEUE_POINTER => 1u32 << ((trb.0[3] >> 16) & 0x1f),
+                    super::trb::TRB_TYPE_RESET_DEVICE | super::trb::TRB_TYPE_DISABLE_SLOT => {
+                        u32::MAX
+                    }
+                    _ => 0,
+                };
+                self.hw.slots[index].bulk_waiting &= !affected;
+                if affected & (1 << DCI_BULK_OUT) != 0 {
+                    self.bulk_out_held[index] = None;
+                }
+            }
             let ns = self.now_ns();
             self.trace.record(XhciTraceEvent {
                 ns,
@@ -1217,7 +1279,7 @@ impl XhciState {
     /// Executes the transfer rings of every endpoint with pending work.
     fn run_transfers(&mut self, dma: &mut dyn GuestDma) {
         for index in 0..MAX_SLOTS {
-            for dci in [DCI_EP0, DCI_INTERRUPT_IN] {
+            for dci in [DCI_EP0, DCI_INTERRUPT_IN, DCI_BULK_OUT, DCI_BULK_IN] {
                 if self.hw.slots[index].pending & (1 << dci) != 0 {
                     self.run_endpoint(dma, index, dci);
                     if self.hw.hse {
@@ -1252,8 +1314,10 @@ impl XhciState {
             let first_td = budget == TRANSFER_BUDGET;
             let scan = if dci == DCI_EP0 {
                 transfers::scan_control(dma, &endpoint, &mut budget)
-            } else {
+            } else if dci == DCI_INTERRUPT_IN {
                 transfers::scan_interrupt(dma, &endpoint, &mut budget)
+            } else {
+                transfers::scan_bulk(dma, &endpoint, &mut budget)
             };
             let execution = match scan {
                 Err(ScanStop::Dma) => {
@@ -1309,7 +1373,8 @@ impl XhciState {
                     // endpoint stops being work until the device has a report
                     // ([`Self::arm_ready_endpoints`]): a driver that always keeps a TD on the
                     // endpoint must not make every quantum of every vCPU service the controller.
-                    if td.kind() == TdKind::InterruptIn
+                    if dci == DCI_INTERRUPT_IN
+                        && td.kind() == TdKind::InterruptIn
                         && usable
                         && self.devices.0[port].interrupt_in() == InterruptStatus::Nak
                     {
@@ -1329,9 +1394,17 @@ impl XhciState {
                     let device = &mut *self.devices.0[port];
                     let execution = match td.kind() {
                         TdKind::Control => transfers::execute_control(dma, &td, device, usable),
-                        TdKind::InterruptIn => {
+                        TdKind::InterruptIn if dci == DCI_INTERRUPT_IN => {
                             transfers::execute_interrupt(dma, &td, device, usable)
                         }
+                        TdKind::InterruptIn => transfers::execute_bulk(
+                            dma,
+                            &td,
+                            device,
+                            usable,
+                            dci == DCI_BULK_IN,
+                            &mut self.bulk_out_held[index],
+                        ),
                     };
                     // A control request says what the driver asked next (and whether it stalled):
                     // without it a device that stops being ready has no visible cause.
@@ -1571,7 +1644,13 @@ impl XhciState {
             return false;
         };
         match execution.disposition {
-            Disposition::Retry => return false,
+            Disposition::Retry => {
+                if dci == DCI_BULK_IN || dci == DCI_BULK_OUT {
+                    slot.pending &= !(1 << dci);
+                    slot.bulk_waiting |= 1 << dci;
+                }
+                return false;
+            }
             Disposition::Done(position) => {
                 endpoint.dequeue = position.pointer;
                 endpoint.dcs = position.dcs;
@@ -1704,7 +1783,7 @@ impl XhciHandle {
         port: usize,
         mut device: Box<dyn UsbDevice>,
     ) -> Result<(), InvalidPort> {
-        if !(1..=MAX_PORTS).contains(&port) {
+        if !(1..=2).contains(&port) {
             return Err(InvalidPort(port));
         }
         device.reset();
@@ -1715,6 +1794,75 @@ impl XhciHandle {
         drop(state);
         self.signals.notify_host();
         Ok(())
+    }
+
+    /// Advertise the optional empty USB 2 root port before the guest starts.
+    pub fn enable_storage_port(&self) {
+        let mut state = lock(&self.state);
+        if !state.hw.running {
+            state.storage_enabled = true;
+        }
+    }
+
+    pub fn connect_storage(&self, mut device: Box<dyn UsbDevice>) -> Result<(), InvalidPort> {
+        let mut state = lock(&self.state);
+        if !state.storage_enabled || state.storage_connected {
+            return Err(InvalidPort(3));
+        }
+        device.reset();
+        state.devices.0[2] = device;
+        state.storage_connected = true;
+        if state.hw.ports[2].set_connected(true) {
+            state.hw.pcd = true;
+        }
+        state.kick();
+        drop(state);
+        self.signals.notify_host();
+        Ok(())
+    }
+
+    pub fn disconnect_storage(&self) {
+        let mut state = lock(&self.state);
+        if !state.storage_connected {
+            return;
+        }
+        state.bulk_out_held.fill_with(|| None);
+        state.devices.0[2].reset();
+        state.devices.0[2] = Box::new(NullDevice::default());
+        state.storage_connected = false;
+        state.hw.ports[2].set_connected(false);
+        for slot in &mut state.hw.slots {
+            if slot.port == 3 {
+                slot.pending = 0;
+                slot.bulk_waiting = 0;
+                // Keep the slot allocated for Disable Slot, but never associate it with a
+                // subsequently attached device at the same physical port.
+                slot.port = 0;
+            }
+        }
+        state.hw.pcd = true;
+        state.publish_port_deadline();
+        state.kick();
+        drop(state);
+        self.signals.notify_host();
+    }
+
+    /// Retry pending storage transfers after the backend becomes ready.
+    pub fn notify_storage(&self) {
+        let mut state = lock(&self.state);
+        if !state.storage_connected {
+            return;
+        }
+        for slot in &mut state.hw.slots {
+            if slot.port == 3 && slot.state == SlotState::Configured {
+                let ready = slot.bulk_waiting;
+                slot.bulk_waiting = 0;
+                slot.pending |= ready;
+            }
+        }
+        state.kick();
+        drop(state);
+        self.signals.notify_host();
     }
 
     /// The guest wrote an xHCI register (a doorbell, ERDP, USBCMD, a port) or the host queued an

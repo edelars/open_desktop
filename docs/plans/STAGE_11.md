@@ -383,6 +383,10 @@
 
 ### S11-06. Библиотека машин: список, запуск, пауза, остановка, удаление, события
 
+**Дополнение 2026-12-11.** Для остановленной Windows VM реализовано [управление дополнительными NVMe](../specs/VM_BUNDLE.md#24-дополнительные-nvme-в-windows). Порядок дисков задаёт существующий массив в конфигурации. Проведены проверки создания, отключения без потери файла, повторного подключения, удаления и изоляции от установщика. [Проверка на установленной Windows](../KNOWN_ISSUES.md#issue-nvme-data-windows) остаётся открытой. Для установленной ОС кэш записи включён на всех NVMe. Политика закреплена в [ADR-0034](../decisions/ADR-0034-windows-install-from-iso-route.md#политика-дисков). Изменять её без прямого указания владельца проекта нельзя.
+
+**Дополнение 2026-12-11.** Для остановленной `windows-x64` добавлен [менеджер снимков](../specs/VM_BUNDLE.md#23-снимки-остановленной-windows-vm). Доступны список, создание, переименование, восстановление и удаление. [Проверки и ограничения](../reports/STAGE_11_REPORT.md#снимки-остановленной-windows-vm). Общая приёмка S11-06 остаётся отдельной задачей.
+
 - [ ] Принято после ревью.
 - **Текущий статус (2026-11-06):** S11-06a закоммичен (`4789d7f`); S11-06b реализован и ревьюирован, закоммичен (`fa0ec52`), **не принят**. Ручной чеклист не выполнен. Детали и расхождения — в [отчёте](../reports/STAGE_11_REPORT.md).
 - **Статус зависимости (2026-11-27):** S11-02, S11-04 и S11-05a приняты; зависимость S11-06 разблокирована. Сама S11-06 остаётся не принятой, ручной чеклист не выполнен.
@@ -789,6 +793,8 @@
 
 ### S11-32. Модель NIC, совместимая с Intel 82540EM
 
+**2026-12-11.** [Экспериментальный путь Windows](../reports/STAGE_11_REPORT.md#экспериментальная-сеть-windows) связывает UI, VMHost, runner, NIC и worker NAT. Предыдущие ограничения ниже относятся к проверке BAR2. Приёмка S11-31e, S11-32, S11-33 и S8-40 остаётся отдельной.
+
 - [x] Bounded BAR2 implementation and contract reviewed PASS 2026-12-01 (gpt-6.1-sol/high); full S11-32 remains open.
 - **Текущий статус:** opt-in BAR2 reset-path slice implemented and tested; no Linux or Windows guest was run. Driver recognition and network delivery remain unverified and are S11-33 evidence, not a prerequisite for this code/spec review. Details: [NIC_DEVICE.md](../specs/NIC_DEVICE.md), [STAGE_11_REPORT.md](../reports/STAGE_11_REPORT.md#s11-32-модель-nic-совместимая-с-intel-82540em), [ISSUE-674](../KNOWN_ISSUES.md).
 - **Contract/source:** Intel SDM doc 317453-006 rev. 4.0 (March 2009), §4.1/Table 4-2 pp.73–74 (BAR size), §4.1/Table 4-3 p.77 (Command.IO bit 0; Table 4-4 p.78 is PCI Status), and §13.2.2. Implemented BAR2 at config offset `0x18`, 8-byte sizing mask `0xFFFF_FFF9`, Command.IO gating, relocation/probe, and IOADDR/IODATA at offsets `+0/+4` aliasing BAR0 state. Decode is only `[base, base+7]`; the manual's separate 32-byte window statement is recorded as unresolved, and offsets 8–31 are not claimed compatible.
@@ -858,6 +864,8 @@
 - **Не делать:** не писать код.
 
 ### S11-51. Scope USB-классов и печати
+
+**2026-12-11.** Реализовано [подключение одного накопителя](../specs/USB_PRINT_SCOPE.md#8-как-подключить-накопитель-к-windows) в работающую Windows VM. По умолчанию разрешено чтение, запись требует отдельного подтверждения при каждом подключении. [Результаты проверки](../reports/STAGE_11_REPORT.md#usb-накопители-в-windows). Общий проброс устройств и приёмка на реальном носителе остаются вне подтверждённого объёма.
 
 - [ ] Принято после ревью. После S11-62 («после основного набора»).
 - **Текущий статус (2026-11-06):** scope написан ([`USB_PRINT_SCOPE.md`](../specs/USB_PRINT_SCOPE.md)); два ревью Opus пройдены, замечания исправлены; подтверждение владельца по путям печати и USB-классам не получено, **не принят**. Детали — в [отчёте](../reports/STAGE_11_REPORT.md).

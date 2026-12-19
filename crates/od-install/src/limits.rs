@@ -32,6 +32,7 @@ pub enum DiskRole {
     InstallMedia,
     Target,
     Payload,
+    Data,
     /// The UEFI variable store file; not a disk, but it must not be one.
     Nvram,
 }
@@ -42,6 +43,7 @@ impl fmt::Display for DiskRole {
             Self::InstallMedia => "installation medium",
             Self::Target => "target disk",
             Self::Payload => "payload disk",
+            Self::Data => "data disk",
             Self::Nvram => "NVRAM file",
         })
     }

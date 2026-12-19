@@ -562,6 +562,93 @@ impl HostFileStorage {
             .map(|lock| (lock.identity.dev, lock.identity.ino))
     }
 
+    /// Open a bundle data disk through an owned, non-symlink directory and keep its
+    /// directory-relative identity as the writer anchor throughout the session.
+    #[cfg(target_os = "macos")]
+    pub fn open_bundle_data_disk(path: &Path) -> Result<Self, WriterOpenError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir_path = path
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing disk directory"))?;
+        if dir_path.file_name().and_then(|n| n.to_str()) != Some("disks") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a bundle disks directory",
+            )
+            .into());
+        }
+        let root_path = dir_path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "missing bundle directory")
+        })?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid disk name"))?;
+        let name = entry_name(name)?;
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(root_path)?;
+        let dir_name = entry_name("disks")?;
+        let dir = openat_file(
+            root.as_fd(),
+            &dir_name,
+            O_RDONLY | O_NOFOLLOW | O_CLOEXEC | libc::O_DIRECTORY,
+            0,
+        )?;
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        for meta in [root.metadata()?, dir.metadata()?] {
+            if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "bundle directory is not protected",
+                )
+                .into());
+            }
+        }
+        let file = openat_file(
+            dir.as_fd(),
+            &name,
+            O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
+            0,
+        )
+        .map_err(symlink_to_not_regular)?;
+        let metadata = file.metadata()?;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        if !metadata.is_file()
+            || metadata.uid() != uid
+            || metadata.nlink() != 1
+            || !(GIB..=1023 * GIB).contains(&metadata.len())
+            || metadata.len() % 512 != 0
+        {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid data disk metadata").into(),
+            );
+        }
+        let system =
+            entry_identity_at(dir.as_fd(), &entry_name("system.raw")?)?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "system disk unavailable")
+            })?;
+        if FileIdentity::of(&metadata) == system {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "data disk aliases system disk",
+            )
+            .into());
+        }
+        let anchor = Anchor::At {
+            dir: dir.as_fd().try_clone_to_owned()?,
+            name,
+        };
+        Self {
+            file,
+            writable: true,
+            lock: None,
+        }
+        .acquire_writer_lock(anchor)
+    }
+
     /// Opens an existing regular file for reading and writing and takes the
     /// exclusive writer lock (`flock(LOCK_EX | LOCK_NB)`) on the opened file.
     ///
@@ -1933,5 +2020,51 @@ mod tests {
             );
             let _ = &mut ro;
         }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundle_data_disk_rejects_links_unprotected_directories_and_bad_sizes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = TempDir::new();
+        let root = temp.path("machine.odvm");
+        let disks = root.join("disks");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&disks).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&disks, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(disks.join("system.raw"), b"system").unwrap();
+        let path = disks.join("data-a.raw");
+        let file = File::create(&path).unwrap();
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for size in [0, GIB - 512, GIB + 1, 1023 * GIB + 512] {
+            file.set_len(size).unwrap();
+            assert!(
+                HostFileStorage::open_bundle_data_disk(&path).is_err(),
+                "{size}"
+            );
+        }
+        for size in [GIB, 1023 * GIB] {
+            file.set_len(size).unwrap();
+            drop(HostFileStorage::open_bundle_data_disk(&path).unwrap());
+        }
+        file.set_len(GIB).unwrap();
+        let locked = HostFileStorage::open_bundle_data_disk(&path).unwrap();
+        assert!(matches!(
+            HostFileStorage::open_bundle_data_disk(&path),
+            Err(WriterOpenError::WriterBusy)
+        ));
+        drop(locked);
+        let link = disks.join("data-link.raw");
+        symlink(&path, &link).unwrap();
+        assert!(HostFileStorage::open_bundle_data_disk(&link).is_err());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        assert!(HostFileStorage::open_bundle_data_disk(&path).is_err());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::set_permissions(&disks, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(HostFileStorage::open_bundle_data_disk(&path).is_err());
+        std::fs::set_permissions(&disks, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_file(disks.join("system.raw")).unwrap();
+        assert!(HostFileStorage::open_bundle_data_disk(&path).is_err());
     }
 }

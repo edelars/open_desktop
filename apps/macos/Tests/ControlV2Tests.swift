@@ -543,6 +543,12 @@ final class ControlV2XCTests: XCTestCase {
             edit(&value)
             return value
         }
+        let dataDisk = ControlV2Configure.Disk(source: 1, format: 1, writable: 1, name: Array("data-one.raw".utf8))
+        XCTAssertNil(windows { $0.disks.append(dataDisk) }.validate(allowWindowsX64: true))
+        XCTAssertNotNil(windows { $0.disks[0].name = Array("data-one.raw".utf8) }.validate(allowWindowsX64: true))
+        XCTAssertNotNil(windows { $0.disks += [dataDisk, dataDisk] }.validate(allowWindowsX64: true))
+        XCTAssertNotNil(windows { $0.disks.append(.init(source: 2, format: 1, writable: 1, name: [])) }.validate(allowWindowsX64: true))
+        XCTAssertNotNil(windows { $0.disks.append(.init(source: 1, format: 1, writable: 0, name: Array("data-one.raw".utf8))) }.validate(allowWindowsX64: true))
         XCTAssertNil(windows().validate(allowWindowsX64: true))
         XCTAssertNil(windows { $0.vcpuCount = 4 }.validate(allowWindowsX64: true))
         // The VMHost does not accept the profile until slice 6: without the flag it is an unknown profile (offset 0).
@@ -551,7 +557,8 @@ final class ControlV2XCTests: XCTestCase {
         XCTAssertEqual(windows { $0.vcpuCount = 1 }.validate(allowWindowsX64: true)?.aux0, 8)
         XCTAssertEqual(windows { $0.vcpuCount = 3 }.validate(allowWindowsX64: true)?.aux0, 8)
         XCTAssertEqual(windows { $0.displayScreens = 2 }.validate(allowWindowsX64: true)?.aux0, 10)
-        XCTAssertEqual(windows { $0.network = 1 }.validate(allowWindowsX64: true)?.aux0, 12)
+        XCTAssertNil(windows { $0.network = 1 }.validate(allowWindowsX64: true))
+        XCTAssertEqual(windows { $0.network = 2 }.validate(allowWindowsX64: true)?.aux0, 12)
         XCTAssertEqual(windows { $0.audio = 1 }.validate(allowWindowsX64: true)?.aux0, 13)
         XCTAssertEqual(windows { $0.clipboardSync = 1 }.validate(allowWindowsX64: true)?.aux0, 14)
         XCTAssertEqual(windows { $0.disks = [] }.validate(allowWindowsX64: true)?.aux0, 16)

@@ -446,6 +446,7 @@ pub(crate) fn run_windows_interleaved_with_hook_and_msr_unknown_as_stop(
                 stop_on_pit_write: parts.pit_ioapic_source.is_some(),
                 nvme: parts.nvme.clone(),
                 xhci: parts.xhci.clone(),
+                nic: parts.nic.clone(),
                 #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
                 nvme_scalar: false,
                 uart_irq_source: parts.uart_irq_source,
@@ -1119,6 +1120,7 @@ mod tests {
             pit_ioapic_source,
             nvme,
             xhci,
+            nic,
             uart_irq_source,
             uart_ioapic_source,
             rdtsc_clock,
@@ -1139,6 +1141,7 @@ mod tests {
             stop_on_pit_write: false,
             nvme,
             xhci,
+            nic,
             #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
             nvme_scalar: false,
             uart_irq_source,
@@ -2760,6 +2763,7 @@ mod tests {
                 stop_on_pit_write: false,
                 nvme: parts.nvme.clone(),
                 xhci: parts.xhci.clone(),
+                nic: parts.nic.clone(),
                 #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
                 nvme_scalar: false,
                 uart_irq_source: parts.uart_irq_source,

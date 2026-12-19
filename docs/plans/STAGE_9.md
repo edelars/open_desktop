@@ -456,6 +456,8 @@ S9-24…27 принимаются локально по codec/contract tests и 
 
 ### S9-33. Подключить API, VMHost и минимальное управление
 
+**Дополнение 2026-12-11.** Реализован отдельный путь [снимков остановленной Windows VM](../specs/VM_BUNDLE.md#23-снимки-остановленной-windows-vm) через VMHost и установочный runner. Он сохраняет файлы выключенной машины. Требования S9-33 к checkpoint работающей VM, suspend/resume и журналу операций остаются открыты.
+
 - [ ] Принято после ревью.
 - **Где:** `od-host`, `include/open_desktop/`, `apps/vmhost/Sources/`, `protocols/control/`, минимальные UI actions.
 - **Сделать:** команды и события отдельных S9-02 операций, IDs, progress, committed/uncertain outcome, compatibility errors и recovery query. Использовать существующий C ABI/versioning; нормативные bytes/headers в их владельцах.

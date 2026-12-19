@@ -679,8 +679,8 @@ public struct ControlV2Configure: Equatable {
         return nil
     }
 
-    /// Profile 128 (INSTALL_MESSAGES.md section 6): 4096...65536 MiB, two or four vCPUs, one screen, no network, audio, clipboard or shared
-    /// folders, exactly one writable image inside the bundle, `boot_media` 0 or 1. The first violation answers; `aux0` is the offset.
+    /// Profile 128 (INSTALL_MESSAGES.md section 6): 4096...65536 MiB, two or four vCPUs, one screen, optional NAT, no audio, clipboard or shared
+    /// folders, a system image and up to three data images inside the bundle, `boot_media` 0 or 1. The first violation answers; `aux0` is the offset.
     func validateWindowsX64() -> ControlV2ValueError? {
         func config(_ offset: Int, _ what: String) -> ControlV2ValueError {
             ControlV2ValueError(.invalidConfig, aux0: UInt64(offset), detail: what)
@@ -688,19 +688,23 @@ public struct ControlV2Configure: Equatable {
         guard (4_096...65_536).contains(memoryMiB) else { return config(4, "memory_mib") }
         guard vcpuCount == 2 || vcpuCount == 4 else { return config(8, "vcpu_count") }
         guard displayScreens == 1 else { return config(10, "display_screens") }
-        guard network == 0 else { return config(12, "network") }
+        guard network <= 1 else { return config(12, "network") }
         guard audio == 0 else { return config(13, "audio") }
         guard clipboardSync == 0 else { return config(14, "clipboard_sync") }
         guard bootMedia <= 1 else { return config(15, "boot_media") }
-        guard disks.count == 1 else { return config(16, "disk_count") }
+        guard (1...BundleConfigLimits.maxDisks).contains(disks.count) else { return config(16, "disk_count") }
         guard sharedFolders.isEmpty else { return config(17, "shared_folder_count") }
-        let disk = disks[0]
-        let base = Self.disksOffset
-        guard disk.source == 1 else { return config(base, "disk source") }
-        guard disk.format == 1 else { return config(base + 1, "disk format") }
-        guard disk.writable == 1 else { return config(base + 2, "disk writable") }
-        guard ControlV2Names.isValidDiskName(disk.name) else {
-            return ControlV2ValueError(.invalidName, aux0: UInt64(base + 4), detail: "disk name")
+        var seen = Set<[UInt8]>()
+        for (index, disk) in disks.enumerated() {
+            let base = Self.disksOffset + index * Self.diskSlotLength
+            guard disk.source == 1 else { return config(base, "disk source") }
+            guard disk.format == 1 else { return config(base + 1, "disk format") }
+            guard disk.writable == 1 else { return config(base + 2, "disk writable") }
+            guard ControlV2Names.isValidDiskName(disk.name), let name = String(bytes: disk.name, encoding: .utf8),
+                  (index == 0 ? name == BundleConfigLimits.windowsDiskName : BundleConfigLimits.isWindowsDataDiskName(name)) else {
+                return ControlV2ValueError(.invalidName, aux0: UInt64(base + 4), detail: "disk name")
+            }
+            guard seen.insert(disk.name).inserted else { return config(base + 4, "duplicate disk name") }
         }
         return nil
     }

@@ -63,6 +63,8 @@ struct Request {
     layout: BundleLayout,
     memory_mib: u32,
     vcpus: u32,
+    nat_mac: Option<[u8; 6]>,
+    data_disks: Vec<String>,
     completion_source_com1: bool,
     completion_source_given: bool,
     reset_restarts: Option<u32>,
@@ -70,6 +72,7 @@ struct Request {
     lock_fd: Option<i32>,
     input_fd: Option<i32>,
     frame_shm_fd: Option<i32>,
+    usb_storage_fd: Option<i32>,
     firmware: Option<PathBuf>,
     /// `--com1-live FILE` (a diagnostic, not passed by VMHost): the guest's COM1 streamed into a new file.
     com1_live: Option<PathBuf>,
@@ -79,18 +82,20 @@ struct Request {
 }
 
 fn parse(args: &[String]) -> Result<Request, Failure> {
-    let options = Options::parse(
+    let options = Options::parse_with_repeated(
         args,
         &[
             "--bundle",
             "--memory-mib",
             "--vcpus",
+            "--nat-mac",
             "--completion-source",
             "--reset-restarts",
             "--budget",
             "--lock-fd",
             "--input-fd",
             "--frame-shm-fd",
+            "--usb-storage-fd",
             "--firmware",
             "--com1-live",
         ],
@@ -102,9 +107,21 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
             "--parallel",
             "--fast-storage",
         ],
+        Some("--data-disk"),
     )?;
+    let data_disks = options.repeated().to_vec();
+    for (index, name) in data_disks.iter().enumerate() {
+        if !od_install::plan::valid_data_disk_name(name) || data_disks[..index].contains(name) {
+            return Err(Failure::usage("invalid or duplicate --data-disk name"));
+        }
+    }
     let layout = options.bundle()?;
-    options.distinct_fds(&["--lock-fd", "--input-fd", "--frame-shm-fd"])?;
+    options.distinct_fds(&[
+        "--lock-fd",
+        "--input-fd",
+        "--frame-shm-fd",
+        "--usb-storage-fd",
+    ])?;
     let completion_source_com1 = match options.get("--completion-source") {
         None | Some("payload") => false,
         Some("com1") => true,
@@ -145,6 +162,14 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         layout,
         memory_mib,
         vcpus,
+        data_disks,
+        nat_mac: options
+            .get("--nat-mac")
+            .map(|value| {
+                od_install::plan::parse_nat_mac(value)
+                    .ok_or_else(|| Failure::usage("invalid --nat-mac"))
+            })
+            .transpose()?,
         completion_source_com1,
         completion_source_given: options.has_value("--completion-source"),
         reset_restarts,
@@ -152,6 +177,7 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         lock_fd: options.fd("--lock-fd")?,
         input_fd: options.fd("--input-fd")?,
         frame_shm_fd: options.fd("--frame-shm-fd")?,
+        usb_storage_fd: options.fd("--usb-storage-fd")?,
         firmware,
         com1_live: options
             .get("--com1-live")
@@ -362,8 +388,10 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
     options.budget = request.budget;
     options.ram_mib = request.memory_mib;
     options.vcpus = request.vcpus;
+    options.nat_mac = request.nat_mac;
     options.input_fd = request.input_fd;
     options.frame_shm_fd = request.frame_shm_fd;
+    options.usb_storage_fd = request.usb_storage_fd;
     let fast_storage = request.fast_storage;
     if fast_storage {
         validate_private_install_media(layout)?;
@@ -430,7 +458,21 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
                     ));
                 }
             }
-            plan_installed(tools, &layout.product_boot_paths(), &files, &options)
+            for name in &request.data_disks {
+                let path = layout.root().join("disks").join(name);
+                let checked = od_host::storage_io::HostFileStorage::open_bundle_data_disk(&path)
+                    .map_err(|error| {
+                        Failure::new("data_disk_invalid", EXIT_FAILED, format!("{name}: {error}"))
+                    })?;
+                drop(checked);
+            }
+            let mut paths = layout.product_boot_paths();
+            paths.data_disks = request
+                .data_disks
+                .iter()
+                .map(|name| layout.root().join("disks").join(name))
+                .collect();
+            plan_installed(tools, &paths, &files, &options)
         }
     }
     .map_err(plan_failure)?;
@@ -683,6 +725,7 @@ enum Outcome {
     Sigterm,
     BudgetExhausted,
     ResetLimitExhausted,
+    NvmeFlushFailure,
     /// The machine stopped for another reason, or the child left no report.
     RunnerError {
         report: bool,
@@ -700,7 +743,9 @@ impl Outcome {
         } else {
             report
         };
-        if boot["host_stop"] == true || report["host_stop"] == true {
+        if report["error"]["kind"] == "nvme_flush" || boot["error"]["kind"] == "nvme_flush" {
+            Self::NvmeFlushFailure
+        } else if boot["host_stop"] == true || report["host_stop"] == true {
             Self::Sigterm
         } else if report["status"] == "reset_limit_exhausted" {
             Self::ResetLimitExhausted
@@ -723,6 +768,7 @@ impl Outcome {
             Self::Sigterm => "sigterm",
             Self::BudgetExhausted => "budget_exhausted",
             Self::ResetLimitExhausted => "reset_limit_exhausted",
+            Self::NvmeFlushFailure => "nvme_flush_failed",
             Self::RunnerError { .. } => "runner_error",
         }
     }
@@ -733,7 +779,7 @@ impl Outcome {
             Self::Sigterm => FailureCode::HostStop,
             Self::BudgetExhausted => FailureCode::BudgetExhausted,
             Self::ResetLimitExhausted => FailureCode::ResetLimitExhausted,
-            Self::RunnerError { report: true } | Self::GuestShutdown => {
+            Self::RunnerError { report: true } | Self::GuestShutdown | Self::NvmeFlushFailure => {
                 FailureCode::StopNotShutdown
             }
             Self::RunnerError { report: false } => FailureCode::RunnerExited,
@@ -750,10 +796,23 @@ fn finish_run(
     restarts: u64,
     report: Option<&Value>,
 ) -> Result<ExitCode, Failure> {
-    let _ = report;
+    let (result, code) = finish_run_result(request, layout, state, outcome, restarts, report)?;
+    emit(result);
+    Ok(ExitCode::from(code))
+}
+
+fn finish_run_result(
+    request: &Request,
+    layout: &BundleLayout,
+    state: Option<InstallState>,
+    outcome: Outcome,
+    restarts: u64,
+    _report: Option<&Value>,
+) -> Result<(Value, u8), Failure> {
     let mut phase_name = "none";
     let mut failure: Option<(&'static str, String)> = None;
     if let Some(mut state) = state {
+        let mut recorded = true;
         for _ in 0..restarts.min(u64::from(MAX_RESET_RESTARTS)) {
             if state.record_restart(unix_now()).is_err() {
                 break;
@@ -768,8 +827,9 @@ fn finish_run(
                         failure = Some((code, message));
                     }
                     Settled::Unrecorded(message) => {
-                        // Nothing new reached the disk: the file still says `installing`.
-                        phase_name = "installing";
+                        // A failed atomic replacement may have taken effect; do not assert a phase.
+                        phase_name = "unknown";
+                        recorded = false;
                         failure = Some(("io_error", message));
                     }
                 }
@@ -777,17 +837,24 @@ fn finish_run(
             InstallMode::Manual => {
                 // The phase stays `installing`: the user may continue (or finish).
                 phase_name = "installing";
-                state
-                    .write(&layout.install_state())
-                    .map_err(|error| state_failure(&error))?;
+                if let Err(error) = state.write(&layout.install_state()) {
+                    if outcome != Outcome::NvmeFlushFailure {
+                        return Err(state_failure(&error));
+                    }
+                    diag(format_args!(
+                        "the installation state could not be written after NVMe flush failure: {error}"
+                    ));
+                    phase_name = "unknown";
+                    recorded = false;
+                }
             }
         }
-        emit_phase(phase_name, 0, state.attempt, state.restarts, &[]);
-        sync_dir(&layout.install_dir());
+        if recorded {
+            emit_phase(phase_name, 0, state.attempt, state.restarts, &[]);
+            sync_dir(&layout.install_dir());
+        }
     }
-    let (result, code) = result_line(outcome, failure, phase_name, restarts);
-    emit(result);
-    Ok(ExitCode::from(code))
+    Ok(result_line(outcome, failure, phase_name, restarts))
 }
 
 /// The `result` line of a `run` that started the machine and its exit code: 0 for a guest `Shutdown`
@@ -799,6 +866,14 @@ fn result_line(
     restarts: u64,
 ) -> (Value, u8) {
     let (ok, code, error) = match (outcome, failure) {
+        (Outcome::NvmeFlushFailure, _) => (
+            false,
+            EXIT_FAILED,
+            Some((
+                "nvme_flush",
+                "a cached disk could not be synchronized".to_owned(),
+            )),
+        ),
         (Outcome::Sigterm, _) => (
             false,
             EXIT_STOPPED,
@@ -842,7 +917,7 @@ fn result_line(
 enum Settled {
     Completed,
     Failed(&'static str, String),
-    /// The guest's evidence is good but the new state could not be written (`io_error`).
+    /// The state transition could not be recorded; the persisted phase is unknown.
     Unrecorded(String),
 }
 
@@ -894,17 +969,17 @@ fn settle_unattended(
         None => (outcome.failure_code(), failure_message(outcome).to_owned()),
     };
     let record = StateFailure::new(code, &message);
-    match state.fail(record, now) {
-        Ok(()) => {
-            if let Err(error) = state.write(&layout.install_state()) {
-                diag(format_args!(
-                    "the failed state could not be written: {error}"
-                ));
-            }
-        }
-        Err(error) => diag(format_args!(
+    if let Err(error) = state.fail(record, now) {
+        diag(format_args!(
             "the failed state could not be recorded: {error}"
-        )),
+        ));
+        return Settled::Unrecorded(format!("the failed state could not be recorded: {error}"));
+    }
+    if let Err(error) = state.write(&layout.install_state()) {
+        diag(format_args!(
+            "the failed state could not be written: {error}"
+        ));
+        return Settled::Unrecorded(format!("the failed state could not be written: {error}"));
     }
     Settled::Failed(code.as_str(), message)
 }
@@ -914,6 +989,7 @@ fn failure_message(outcome: Outcome) -> &'static str {
         Outcome::Sigterm => "stopped by the host",
         Outcome::BudgetExhausted => "the instruction budget ended before the guest shut down",
         Outcome::ResetLimitExhausted => "the guest reset more often than allowed",
+        Outcome::NvmeFlushFailure => "a cached disk could not be synchronized",
         Outcome::RunnerError { report: true } | Outcome::GuestShutdown => {
             "the machine stopped for a reason other than a shutdown"
         }
@@ -977,6 +1053,40 @@ mod tests {
     }
 
     #[test]
+    fn data_disk_arguments_are_bounded_unique_basenames() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        let bundle = layout.root().to_string_lossy().into_owned();
+        let parse_names = |names: &[&str]| {
+            let mut args = vec!["--bundle".to_owned(), bundle.clone()];
+            for name in names {
+                args.push("--data-disk".into());
+                args.push((*name).into());
+            }
+            parse(&args)
+        };
+        assert_eq!(
+            parse_names(&["data-a.raw", "data-b.raw", "data-c.raw"])
+                .unwrap()
+                .data_disks
+                .len(),
+            3
+        );
+        for bad in [
+            &["data-a.raw", "data-a.raw"][..],
+            &["data-a.raw", "data-b.raw", "data-c.raw", "data-d.raw"],
+            &["../data-a.raw"],
+            &["data-.raw"],
+            &["data-A.raw"],
+            &["system.raw"],
+        ] {
+            assert!(parse_names(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_names(&[&format!("data-{}.raw", "a".repeat(64))]).is_ok());
+        assert!(parse_names(&[&format!("data-{}.raw", "a".repeat(65))]).is_err());
+    }
+
+    #[test]
     fn vcpu_count_defaults_to_two_and_accepts_only_two_or_four() {
         let scratch = Scratch::new();
         let _layout = private_bundle(&scratch);
@@ -1003,6 +1113,45 @@ mod tests {
                 value.into(),
             ]);
             assert!(result.is_err(), "accepted --vcpus {value}");
+        }
+    }
+
+    #[test]
+    fn nat_mac_is_optional_and_strictly_validated() {
+        let scratch = Scratch::new();
+        let _layout = private_bundle(&scratch);
+        let bundle = scratch
+            .0
+            .join("machine.odvm")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            parse(&["--bundle".into(), bundle.clone()])
+                .unwrap()
+                .nat_mac
+                .is_none()
+        );
+        assert_eq!(
+            parse(&[
+                "--bundle".into(),
+                bundle.clone(),
+                "--nat-mac".into(),
+                "021122334455".into()
+            ])
+            .unwrap()
+            .nat_mac,
+            Some([2, 17, 34, 51, 68, 85])
+        );
+        for mac in ["02112233445A", "011122334455", "024f44000002", "0200"] {
+            assert!(
+                parse(&[
+                    "--bundle".into(),
+                    bundle.clone(),
+                    "--nat-mac".into(),
+                    mac.into()
+                ])
+                .is_err()
+            );
         }
     }
 
@@ -1080,6 +1229,20 @@ mod tests {
         fs::set_permissions(layout.install_dir(), fs::Permissions::from_mode(0o700)).unwrap();
         fs::hard_link(layout.install_media(), scratch.0.join("media-alias.raw")).unwrap();
         assert!(validate_private_install_media(&layout).is_err());
+    }
+
+    #[test]
+    fn nvme_flush_failure_takes_priority_over_host_stop() {
+        for report in [
+            json!({"host_stop": true, "error": {"kind":"nvme_flush"}}),
+            json!({"host_stop": true, "terminal_boot": {"host_stop":true, "error":{"kind":"nvme_flush"}}}),
+        ] {
+            let outcome = Outcome::classify(Some(&report), status());
+            assert_eq!(outcome, Outcome::NvmeFlushFailure);
+            let (result, code) = result_line(outcome, None, "none", 0);
+            assert_eq!(code, EXIT_FAILED);
+            assert_eq!(result["error"]["code"], "nvme_flush");
+        }
     }
 
     #[test]
@@ -1225,6 +1388,33 @@ mod tests {
                 clean_install: true
             })
         ));
+    }
+
+    #[test]
+    fn nvme_flush_failure_survives_state_write_failure_in_both_install_modes() {
+        for mut state in [manual_state(), unattended_state()] {
+            let scratch = Scratch::new();
+            let layout = private_bundle(&scratch);
+            // A directory at the state-file path makes atomic replacement fail even as root.
+            fs::create_dir(layout.install_state()).unwrap();
+            state.begin_attempt(1_001).unwrap();
+            let bundle = layout.root().to_string_lossy().into_owned();
+            let request = parse(&["--bundle".into(), bundle]).unwrap();
+            let (result, code) = finish_run_result(
+                &request,
+                &layout,
+                Some(state),
+                Outcome::NvmeFlushFailure,
+                1,
+                None,
+            )
+            .unwrap();
+            assert_eq!(code, EXIT_FAILED);
+            assert_eq!(result["error"]["code"], "nvme_flush");
+            assert_eq!(result["outcome"], "nvme_flush_failed");
+            assert_eq!(result["phase"], "unknown");
+            assert!(layout.install_state().is_dir());
+        }
     }
 
     #[test]

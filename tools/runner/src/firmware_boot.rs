@@ -274,7 +274,7 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
                     [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot] [--tpm [--tpm-log] [--tpm-state-in <file>] [--tpm-state-out <new file>]] [--xhci [--xhci-keys <list> | --xhci-keys-at <retired>:<list> ... | --input-fd <n>]] [--frame-shm-fd <n> [--frame-interval-ms <ms>]] [--nvram-reboot-out <file>] \
                     [--reboot-cycles <n> [--reboot-kind cold|warm]] [--reset-restarts <n>|unlimited] \
                     [--nvram-in <file>] [--nvram-out <file>] \
-                    [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci] [--disk-write-cache <path>] [--nvme-mdts <1..8>]] \
+                    [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci] [--disk-write-cache <path> ...] [--nvme-mdts <1..8>]] \
                     [--cpu-loop firmware|unified [--guest linux|windows] [--msr-unknown gp|stop]] [--vcpus <1..4>] [--parallel] [--lock-memory] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] [--turbo-compat32] \
                     [--page-fault-signature <hex-bytes>] \
                     [--device-errors stop|log[:<n>]] [--cr0-log <n>] \
@@ -284,7 +284,7 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
 \x20\x20--disk <path>,ro: the file is opened read-only under a shared lock and the namespace is \
 write protected: the guest sees NSATTR bit 0 and every Write is refused with Namespace is Write \
 Protected (docs/specs/NVME_DEVICE.md 14.6); the file is never modified.\n\
-\x20\x20--disk-write-cache <path>: opt in to caching one matching writable disk; terminal flush errors fail the run.\n\
+\x20\x20--disk-write-cache <path>: opt in per writable disk (up to four); every cached disk is flushed at the boundary.\n\
 \x20\x20--disk with --nvram-reboot-out: the second boot reopens the disk after the first \
 board is dropped, so the writer lock (LOCK_EX) is released between the two boots \
 (limitation until S8-23).\n\
@@ -427,6 +427,7 @@ struct Options {
     /// S7-32: `--nvme-pci` (unified loop with an NVMe source): the controller is a PCI function
     /// (slot 4, BAR0 0xFC004000) instead of the firmware's fixed window.
     nvme_pci: bool,
+    nat_mac: Option<[u8; 6]>,
     /// `--nvme-mdts <1..8>` (with an NVMe source): the controller's MDTS, 8 by default.
     nvme_mdts: Option<u8>,
     com1_out: String,
@@ -460,7 +461,8 @@ struct Options {
     /// S8-21: `--disk <path>,ro`: shared read lease and a write-protected namespace.
     disk_read_only: bool,
     extra_disks: Vec<(String, bool)>,
-    disk_write_cache: Option<usize>,
+    data_disks: Vec<String>,
+    disk_write_cache: Vec<usize>,
     tpm: bool,
     /// S7-32 slice W: `--tpm-log` (with `--tpm`): the report carries the CRB command log.
     tpm_log: bool,
@@ -477,6 +479,7 @@ struct Options {
     /// `--frame-shm-fd N` (unified Windows, 2..=4 vCPUs): the shared-memory frame channel
     /// (EXECUTOR_CHANNELS_V1 section 3), and `--frame-interval-ms` its shortest real-time period.
     frame_shm_fd: Option<i32>,
+    usb_storage_fd: Option<i32>,
     frame_interval: std::time::Duration,
     /// S7-26: boot, reset in process and boot again this many times (`--fv-app reboot`).
     reboot_cycles: Option<u64>,
@@ -708,6 +711,22 @@ fn apply_unified(config: &mut FirmwareBoardConfig) {
         .get_or_insert(RTC_BASE_UNIX_SECONDS);
 }
 
+fn data_disk_identity(name: &str) -> od_machine::NvmeConfig {
+    let hash = sha256_hex(name.as_bytes());
+    let mut config = od_machine::NvmeConfig::default();
+    config.serial[..3].copy_from_slice(b"ODD");
+    config.serial[3..].copy_from_slice(&hash.as_bytes()[..17]);
+    for i in 1..16 {
+        config.subsystem_uuid[i] =
+            u8::from_str_radix(&hash[2 * (i - 1)..2 * i], 16).expect("sha256 hex");
+        config.namespace_uuid[i] =
+            u8::from_str_radix(&hash[32 + 2 * (i - 1)..32 + 2 * i], 16).expect("sha256 hex");
+    }
+    config.subsystem_uuid[0] = 0xd1;
+    config.namespace_uuid[0] = 0xd2;
+    config
+}
+
 fn board_config(
     fv_app: Option<FirmwareFvApp>,
     reboot: bool,
@@ -894,6 +913,7 @@ pub fn run(args: &[String]) -> ExitCode {
     };
     let mut config = board_config(options.fv_app, options.nvram_reboot_out.is_some(), tpm);
     config.vcpu_count = options.vcpus;
+    config.nic = options.nat_mac.map(|mac| od_machine::NicConfig { mac });
     if options.unified {
         apply_unified(&mut config);
     }
@@ -917,9 +937,17 @@ pub fn run(args: &[String]) -> ExitCode {
             .map(|index| {
                 let mut identity = od_machine::NvmeConfig::default();
                 if index > 0 {
-                    identity.serial[11] = b'1' + index as u8;
-                    identity.subsystem_uuid[0] ^= index as u8;
-                    identity.namespace_uuid[0] ^= index as u8;
+                    if let Some(path) = options.data_disks.get(index - 1) {
+                        let name = Path::new(path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .expect("validated data name");
+                        identity = data_disk_identity(name);
+                    } else {
+                        identity.serial[11] = b'1' + index as u8;
+                        identity.subsystem_uuid[0] ^= index as u8;
+                        identity.namespace_uuid[0] ^= index as u8;
+                    }
                 }
                 // `--nvme-mdts` applies to every controller.
                 if let Some(mdts) = options.nvme_mdts {
@@ -984,7 +1012,8 @@ pub fn run(args: &[String]) -> ExitCode {
         restart: 0,
         retained_backends: Vec::new(),
         extra_disks: options.extra_disks.clone(),
-        disk_write_cache: options.disk_write_cache,
+        data_disks: options.data_disks.clone(),
+        disk_write_cache: options.disk_write_cache.clone(),
         scheduled_xhci: options.scheduled_xhci.clone(),
         stop_on_sigterm: options.stop_on_sigterm,
         com1_live: None,
@@ -992,6 +1021,7 @@ pub fn run(args: &[String]) -> ExitCode {
         input: None,
         frame: None,
         epoch: None,
+        usb_storage_fd: options.usb_storage_fd,
     };
     // The headers are checked before the guest starts: a bad channel is a refusal (code 3).
     if options.input_fd.is_some() || options.frame_shm_fd.is_some() {
@@ -2241,7 +2271,8 @@ struct Diagnostics {
     restart: u32,
     retained_backends: Vec<(Box<dyn od_machine::NvmeBackend + Send>, bool)>,
     extra_disks: Vec<(String, bool)>,
-    disk_write_cache: Option<usize>,
+    data_disks: Vec<String>,
+    disk_write_cache: Vec<usize>,
     scheduled_xhci: Vec<(u64, u8, bool)>,
     /// `--stop-on-sigterm`: the unified loop ends with a guest-like shutdown after SIGTERM.
     stop_on_sigterm: bool,
@@ -2254,6 +2285,7 @@ struct Diagnostics {
     frame: Option<std::sync::Arc<std::sync::Mutex<crate::frame_channel::FrameChannel>>>,
     /// The published epoch both channels share; told about every new board by `boot`.
     epoch: Option<crate::published_epoch::SharedEpoch>,
+    usb_storage_fd: Option<i32>,
 }
 
 /// Whether a launch is a candidate of the parallel multi-vCPU Windows loop with the install route's
@@ -2261,7 +2293,7 @@ struct Diagnostics {
 /// where the phase journal, `--reset-restarts` and the channels are supported. **One definition**
 /// for the argument parser and for `boot`.
 fn is_parallel_candidate(parallel: bool, vcpus: usize, extra_disks: usize) -> bool {
-    cfg!(feature = "s8-20-nvme-fixture") && parallel && (2..=4).contains(&vcpus) && extra_disks <= 2
+    cfg!(feature = "s8-20-nvme-fixture") && parallel && (2..=4).contains(&vcpus) && extra_disks <= 3
 }
 
 /// `--com1-live` is a file of its own: not the image and not `--com1-out`, by what the paths name
@@ -2504,6 +2536,47 @@ fn attach_disk(
             4,
         ),
     })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn attach_data_disk(
+    nvme: &od_machine::NvmeHandle,
+    path: &str,
+    write_cache: bool,
+) -> Result<(), (Value, u8)> {
+    let file = od_host::storage_io::HostFileStorage::open_bundle_data_disk(Path::new(path))
+        .map_err(|e| {
+            (
+                failure("invalid_input", "data_disk", format!("{path}: {e}")),
+                3,
+            )
+        })?;
+    let result = if write_cache {
+        od_host::persistent_nvme::attach_persistent_nvme_storage_with_write_cache(nvme, file)
+    } else {
+        od_host::persistent_nvme::attach_persistent_nvme_storage(nvme, file)
+    };
+    result.map_err(|e| {
+        (
+            failure("invalid_input", "data_disk", format!("{path}: {e:?}")),
+            3,
+        )
+    })
+}
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn attach_data_disk(
+    _nvme: &od_machine::NvmeHandle,
+    _path: &str,
+    _write_cache: bool,
+) -> Result<(), (Value, u8)> {
+    Err((
+        failure(
+            "invalid_input",
+            "data_disk",
+            "data disks need macOS arm64".to_owned(),
+        ),
+        3,
+    ))
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -2831,6 +2904,34 @@ impl<'a> XhciWatch<'a> {
     }
 }
 
+/// Flush every selected controller, including after an earlier failure.
+fn flush_cached_disks(
+    indices: &[usize],
+    mut flush: impl FnMut(usize) -> Result<(), String>,
+) -> Vec<(usize, Option<String>)> {
+    indices
+        .iter()
+        .map(|&index| (index, flush(index).err()))
+        .collect()
+}
+
+fn mark_cache_flush(report: &mut Value, results: &[(usize, Option<String>)]) {
+    let entry = |(ordinal, error): &(usize, Option<String>)| {
+        let mut value = json!({"ordinal": ordinal, "terminal_flush": if error.is_some() { "error" } else { "ok" }});
+        if let Some(error) = error {
+            value["error"] = json!(error);
+        }
+        value
+    };
+    if let Some(first) = results.first() {
+        report["nvme_write_cache"] = entry(first);
+    }
+    if results.len() > 1 {
+        report["nvme_write_cache_extra"] =
+            json!(results[1..].iter().map(entry).collect::<Vec<_>>());
+    }
+}
+
 fn boot(
     image: &[u8],
     config: &FirmwareBoardConfig,
@@ -2869,6 +2970,50 @@ fn boot(
             3,
         ));
     }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut nat_worker = if let Some(nic) = config.nic {
+        let (endpoint, worker) =
+            od_host::nat::worker::start(nic.mac, board.host_wake()).map_err(|error| {
+                (
+                    failure("loader_error", "nat_start", format!("{error:?}")),
+                    4,
+                )
+            })?;
+        board
+            .nic()
+            .ok_or_else(|| {
+                (
+                    failure("loader_error", "nat_attach", "NIC missing".to_owned()),
+                    4,
+                )
+            })?
+            .attach_backend(Box::new(endpoint))
+            .map_err(|error| {
+                (
+                    failure("loader_error", "nat_attach", format!("{error:?}")),
+                    4,
+                )
+            })?;
+        Some(worker)
+    } else {
+        None
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let mut usb_channel = if let Some(fd) = diagnostics.usb_storage_fd {
+        let xhci = board.xhci().ok_or_else(|| {
+            (
+                failure("loader_error", "usb_storage", "xHCI missing".to_owned()),
+                4,
+            )
+        })?;
+        Some(
+            crate::usb_storage_channel::UsbStorageChannel::start(fd, xhci)
+                .map_err(|error| (failure("loader_error", "usb_storage", error.to_string()), 4))?,
+        )
+    } else {
+        None
+    };
     #[cfg(feature = "s8-20-nvme-fixture")]
     if !diagnostics.scheduled_xhci.is_empty() {
         board
@@ -2919,18 +3064,27 @@ fn boot(
                 &board.nvme().expect("runner enabled the NVMe controller"),
                 path,
                 read_only,
-                diagnostics.disk_write_cache == Some(0),
+                diagnostics.disk_write_cache.contains(&0),
             )?;
         }
         for (index, (path, read_only)) in diagnostics.extra_disks.iter().enumerate() {
-            attach_disk(
-                &board
-                    .nvme_at(index + 1)
-                    .expect("runner enabled each NVMe controller"),
-                path,
-                *read_only,
-                diagnostics.disk_write_cache == Some(index + 1),
-            )?;
+            let handle = board
+                .nvme_at(index + 1)
+                .expect("runner enabled each NVMe controller");
+            if diagnostics.data_disks.get(index).is_some_and(|p| p == path) {
+                attach_data_disk(
+                    &handle,
+                    path,
+                    diagnostics.disk_write_cache.contains(&(index + 1)),
+                )?;
+            } else {
+                attach_disk(
+                    &handle,
+                    path,
+                    *read_only,
+                    diagnostics.disk_write_cache.contains(&(index + 1)),
+                )?;
+            }
         }
     }
     // Hashes of the inputs the stop snapshot records (only computed when it is requested).
@@ -3659,18 +3813,20 @@ fn boot(
             }
         })
     };
-    let flush_error = if let Some(index) = diagnostics.disk_write_cache {
+    let flush_results = flush_cached_disks(&diagnostics.disk_write_cache, |index| {
         board
             .nvme_at(index)
             .expect("cached NVMe controller exists")
             .flush_backend()
-            .err()
-            .map(|error| format!("{error:?}"))
-    } else {
-        None
-    };
+            .map_err(|error| format!("{error:?}"))
+    });
+    let flush_error = flush_results
+        .iter()
+        .filter_map(|(ordinal, error)| error.as_ref().map(|e| format!("disk {ordinal}: {e}")))
+        .collect::<Vec<_>>();
     let flush_failure = |mut value: Value, code| {
-        if let Some(error) = &flush_error {
+        mark_cache_flush(&mut value, &flush_results);
+        if !flush_error.is_empty() {
             value["pre_flush_status"] = value["status"].clone();
             value["pre_flush_exit"] = value["exit"].clone();
             if !value["error"].is_null() {
@@ -3678,7 +3834,7 @@ fn boot(
             }
             value["status"] = json!("run_error");
             value["exit"] = json!("run_error");
-            value["error"] = json!({"kind": "nvme_flush", "detail": error});
+            value["error"] = json!({"kind": "nvme_flush", "detail": flush_error.join("; ")});
             (value, 5)
         } else {
             (value, code)
@@ -3863,12 +4019,7 @@ fn boot(
         "page_fault": report.page_fault.map(|fault| format!("{fault:?}")),
         "memory_error": report.memory_error.map(|error| format!("{error:?}")),
     });
-    if let Some(ordinal) = diagnostics
-        .disk_write_cache
-        .filter(|_| flush_error.is_none())
-    {
-        result["nvme_write_cache"] = json!({"ordinal": ordinal, "terminal_flush": "ok"});
-    }
+    mark_cache_flush(&mut result, &flush_results);
     if !diagnostics.extra_disks.is_empty() {
         let mut disks = Vec::new();
         if let Some(NvmeSource::Disk { path, read_only }) = nvme {
@@ -3957,6 +4108,27 @@ fn boot(
             od_machine::UnifiedGuest::Linux => "linux",
             od_machine::UnifiedGuest::Windows => "windows",
         });
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(worker) = nat_worker.take() {
+        worker.stop().map_err(|_| {
+            (
+                failure("run_error", "nat_worker", "NAT worker panicked".to_owned()),
+                5,
+            )
+        })?;
+        if let Some(nic) = board.nic() {
+            let device = nic.counters();
+            if let Some(net) = nic.backend_counters() {
+                result["network"] = json!({"tx_frames": net.tx_frames, "rx_frames": net.rx_frames,
+                    "tx_bytes": net.tx_bytes, "rx_bytes": net.rx_bytes, "resets": net.resets,
+                    "drop_tx_queue_full": net.drop_tx_queue_full, "drop_rx_queue_full": net.drop_rx_queue_full,
+                    "drop_runt": net.drop_runt, "drop_oversize": net.drop_oversize,
+                    "arp_replies": net.arp_replies, "dhcp_offers": net.dhcp_offers, "dhcp_acks": net.dhcp_acks,
+                    "dns_queries": net.dns_queries, "tcp_opened": net.tcp_opened, "udp_flows_opened": net.udp_flows_opened,
+                    "nic_tx_descriptors": device.tx_descriptors, "nic_rx_descriptors": device.rx_descriptors});
+            }
+        }
     }
     result["ram_bytes"] = json!(config.ram_bytes);
     if config.nvme_pci {
@@ -4070,8 +4242,24 @@ fn boot(
             )
         };
     }
-    if flush_error.is_some() {
+    if !flush_error.is_empty() {
         return Err(flush_failure(result, code));
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(mut channel) = usb_channel.take() {
+        // Only a genuine guest shutdown is safe to return to the host. SIGTERM is injected
+        // as ACPI S5 and does not establish that Windows flushed/unmounted the volume.
+        let clean = code == 0
+            && matches!(report.exit, PagedProbeExit::Stopped)
+            && report.stop_reason == Some(MachineStopReason::Shutdown)
+            && !host_stop_issued.load(std::sync::atomic::Ordering::Acquire)
+            && !stop_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+            && !crate::host_stop::parent_exited();
+        channel
+            .stop(clean)
+            .map_err(|error| (failure("run_error", "usb_storage", error.to_string()), 5))?;
     }
     Ok(BootRun {
         board,
@@ -4096,7 +4284,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut framebuffer_out = None;
     let mut nvme_image = None;
     let mut disks: Vec<&String> = Vec::new();
-    let mut disk_write_cache = None;
+    let mut data_disks: Vec<String> = Vec::new();
+    let mut disk_write_cache = Vec::new();
     let mut tpm = false;
     let mut stop_on_sigterm = false;
     let mut stop_on_parent_exit = false;
@@ -4104,6 +4293,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut idle_pacing: Option<IdlePacing> = None;
     let mut input_fd: Option<i32> = None;
     let mut frame_shm_fd: Option<i32> = None;
+    let mut usb_storage_fd: Option<i32> = None;
     let mut frame_interval_ms: Option<u64> = None;
     let mut xhci = false;
     let mut xhci_keys: Option<Vec<(u8, bool)>> = None;
@@ -4135,6 +4325,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut msr_windows_unknown_gp: Option<bool> = None;
     let mut ram_mib: Option<u64> = None;
     let mut nvme_pci = false;
+    let mut nat_mac = None;
     let mut nvme_mdts: Option<u8> = None;
     let mut device_errors: Option<Option<u64>> = None;
     let mut cr0_log: Option<usize> = None;
@@ -4226,9 +4417,19 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--acpi-out" if acpi_out.is_none() => acpi_out = Some(value.clone()),
             "--nvme-image" if nvme_image.is_none() => nvme_image = Some(value.clone()),
             "--disk" => disks.push(value),
-            "--disk-write-cache" if disk_write_cache.is_none() => {
-                disk_write_cache = Some(value.clone())
+            "--disk-write-cache" if disk_write_cache.len() < 4 => {
+                disk_write_cache.push(value.clone())
             }
+            "--usb-storage-fd" if usb_storage_fd.is_none() => {
+                usb_storage_fd = Some(
+                    value
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|fd| *fd > 2)
+                        .ok_or_else(|| "invalid --usb-storage-fd".to_owned())?,
+                );
+            }
+            "--data-disk" if data_disks.len() < 3 => data_disks.push(value.clone()),
             "--input-fd" if input_fd.is_none() => {
                 input_fd = Some(value.parse::<i32>().ok().filter(|fd| *fd > 2).ok_or_else(
                     || format!("invalid --input-fd '{value}'; expected a descriptor above 2"),
@@ -4406,6 +4607,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--framebuffer-max-bytes" if framebuffer_max_bytes.is_none() => {
                 framebuffer_max_bytes = Some(parse_positive(name, value)?);
+            }
+            "--nat-mac" if nat_mac.is_none() => {
+                nat_mac = Some(
+                    od_install::plan::parse_nat_mac(value)
+                        .ok_or_else(|| "invalid --nat-mac".to_owned())?,
+                );
             }
             "--cpu-loop" if cpu_loop.is_none() => match value.as_str() {
                 "unified" => cpu_loop = Some(true),
@@ -4607,41 +4814,78 @@ fn parse(args: &[String]) -> Result<Options, String> {
         _ => None,
     };
     let (first_disks, rest_disks) = if cfg!(feature = "s8-20-nvme-fixture") && disks.len() > 1 {
-        if disks.len() > 4 {
-            return Err("at most four --disk options".to_owned());
+        if disks.len() > 3 {
+            return Err("at most three --disk options".to_owned());
         }
         disks.split_at(1)
     } else {
         (disks.as_slice(), &[][..])
     };
-    let extra_disks: Vec<(String, bool)> = rest_disks
+    let mut extra_disks: Vec<(String, bool)> = rest_disks
         .iter()
         .map(|disk| parse_disks(&[*disk]).map(|value| value.expect("one disk")))
         .collect::<Result<_, _>>()?;
+    if !data_disks.is_empty() {
+        if !cfg!(feature = "s8-20-nvme-fixture") {
+            return Err("--data-disk requires the multi-NVMe feature".to_owned());
+        }
+        if disks.len() != 1 || nvme_image.is_some() {
+            return Err("--data-disk requires exactly one system --disk".to_owned());
+        }
+        for (i, path) in data_disks.iter().enumerate() {
+            let p = Path::new(path);
+            if !p.is_absolute()
+                || p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_none_or(|n| !od_install::plan::valid_data_disk_name(n))
+                || data_disks[..i].contains(path)
+                || path.contains(',')
+            {
+                return Err("invalid or duplicate --data-disk".to_owned());
+            }
+            extra_disks.push((path.clone(), false));
+        }
+    }
     let (disk, disk_read_only) = match parse_disks(first_disks)? {
         Some((path, read_only)) => (Some(path), read_only),
         None => (None, false),
     };
-    let disk_write_cache = if let Some(path) = disk_write_cache {
-        if reboot_cycles.is_some() || nvram_reboot_out.is_some() {
-            return Err("--disk-write-cache does not support legacy reboot modes".to_owned());
+    if !data_disks.is_empty() {
+        let system = disk
+            .as_deref()
+            .map(Path::new)
+            .ok_or_else(|| "missing system disk".to_owned())?;
+        if disk_read_only
+            || !system.is_absolute()
+            || system.file_name().and_then(|n| n.to_str()) != Some("system.raw")
+            || data_disks
+                .iter()
+                .any(|path| Path::new(path).parent() != system.parent())
+        {
+            return Err(
+                "--data-disk requires a writable system.raw in the same disks directory".to_owned(),
+            );
         }
+    }
+    if !disk_write_cache.is_empty() && (reboot_cycles.is_some() || nvram_reboot_out.is_some()) {
+        return Err("--disk-write-cache does not support legacy reboot modes".to_owned());
+    }
+    let mut cache_ordinals = Vec::new();
+    for path in &disk_write_cache {
         let matches: Vec<_> = disk
             .iter()
             .map(|p| (p, disk_read_only))
             .chain(extra_disks.iter().map(|(p, ro)| (p, *ro)))
             .enumerate()
-            .filter(|(_, (p, _))| *p == &path)
+            .filter(|(_, (p, _))| *p == path)
             .collect();
-        if matches.len() != 1 || matches[0].1.1 {
-            return Err(
-                "--disk-write-cache must match exactly one writable --disk path".to_owned(),
-            );
+        if matches.len() != 1 || matches[0].1.1 || cache_ordinals.contains(&matches[0].0) {
+            return Err("each --disk-write-cache must name one distinct writable disk".to_owned());
         }
-        Some(matches[0].0)
-    } else {
-        None
-    };
+        cache_ordinals.push(matches[0].0);
+    }
+    cache_ordinals.sort_unstable();
+    let disk_write_cache = cache_ordinals;
     if disk.is_some() && nvme_image.is_some() {
         return Err("--disk and --nvme-image are mutually exclusive".to_owned());
     }
@@ -4716,6 +4960,18 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     if nvme_mdts.is_some() && disk.is_none() && nvme_image.is_none() {
         return Err("--nvme-mdts requires --nvme-image or --disk".to_owned());
+    }
+    if nat_mac.is_some()
+        && (!cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            || !unified
+            || guest != Some(od_machine::UnifiedGuest::Windows)
+            || !nvme_pci
+            || !matches!(vcpus, Some(2 | 4)))
+    {
+        return Err(
+            "--nat-mac requires macOS arm64 unified Windows, --nvme-pci and --vcpus 2 or 4"
+                .to_owned(),
+        );
     }
     if nvme_pci && !(unified && (disk.is_some() || nvme_image.is_some())) {
         return Err("--nvme-pci requires --cpu-loop unified and --nvme-image or --disk".to_owned());
@@ -4815,6 +5071,21 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if parallel && (cr0_log.is_some() || (phase_log.is_some() && !parallel_candidate)) {
         return Err("--parallel does not support --cr0-log or --phase-log".to_owned());
     }
+    if usb_storage_fd.is_some()
+        && (!cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            || !unified
+            || guest != Some(od_machine::UnifiedGuest::Windows)
+            || !matches!(vcpus, 2 | 4)
+            || !xhci)
+    {
+        return Err(
+            "--usb-storage-fd requires macOS arm64 unified Windows with xHCI and 2 or 4 vCPUs"
+                .to_owned(),
+        );
+    }
+    if usb_storage_fd.is_some() && (usb_storage_fd == input_fd || usb_storage_fd == frame_shm_fd) {
+        return Err("--usb-storage-fd conflicts with another channel".to_owned());
+    }
     if input_fd.is_some() && input_fd == frame_shm_fd {
         return Err("--input-fd and --frame-shm-fd name the same descriptor".to_owned());
     }
@@ -4865,6 +5136,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         msr_windows_unknown_gp: msr_windows_unknown_gp.unwrap_or(false),
         ram_mib,
         nvme_pci,
+        nat_mac,
         nvme_mdts,
         com1_out,
         budget: budget.ok_or_else(|| format!("--budget is required; usage: {USAGE}"))?,
@@ -4884,6 +5156,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         disk,
         disk_read_only,
         extra_disks,
+        data_disks,
         disk_write_cache,
         tpm,
         tpm_log,
@@ -4892,6 +5165,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         scheduled_xhci,
         input_fd,
         frame_shm_fd,
+        usb_storage_fd,
         frame_interval: frame_interval_ms.map_or(
             crate::frame_channel::DEFAULT_INTERVAL,
             std::time::Duration::from_millis,
@@ -5781,6 +6055,42 @@ mod tests {
         ]);
         given.extend(args(extra));
         given
+    }
+
+    #[test]
+    fn nat_option_requires_the_supported_windows_pci_topology() {
+        let base = [
+            "--guest",
+            "windows",
+            "--nvme-pci",
+            "--disk",
+            "/tmp/disk.raw",
+            "--nat-mac",
+            "021122334455",
+        ];
+        let mut valid = unified_with(&base);
+        valid.extend(args(&["--vcpus", "2"]));
+        assert_eq!(
+            parse(&valid).is_ok(),
+            cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        );
+        for count in ["1", "3", "5"] {
+            let mut invalid = unified_with(&base);
+            invalid.extend(args(&["--vcpus", count]));
+            assert!(parse(&invalid).is_err());
+        }
+        let bad_mac = unified_with(&[
+            "--guest",
+            "windows",
+            "--nvme-pci",
+            "--disk",
+            "/tmp/disk.raw",
+            "--vcpus",
+            "2",
+            "--nat-mac",
+            "02112233445A",
+        ]);
+        assert!(parse(&bad_mac).is_err());
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -7117,14 +7427,207 @@ mod tests {
             parsed(&["--disk", "target", "--disk-write-cache", "target"])
                 .unwrap()
                 .disk_write_cache,
-            Some(0)
+            vec![0]
         );
         assert!(parsed(&["--disk", "target,ro", "--disk-write-cache", "target"]).is_err());
         assert!(parsed(&["--disk", "target", "--disk-write-cache", "other"]).is_err());
         assert_eq!(
             parsed(&["--disk", "target"]).unwrap().disk_write_cache,
-            None
+            Vec::<usize>::new()
         );
+    }
+
+    #[test]
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    fn write_cache_flags_are_bounded_unique_and_match_every_data_disk() {
+        let base = [
+            "--budget",
+            "1",
+            "--vcpus",
+            "2",
+            "--nvme-pci",
+            "--parallel",
+            "--reset-restarts",
+            "unlimited",
+            "--disk",
+            "/vm/disks/system.raw",
+            "--data-disk",
+            "/vm/disks/data-a.raw",
+            "--data-disk",
+            "/vm/disks/data-b.raw",
+            "--data-disk",
+            "/vm/disks/data-c.raw",
+        ];
+        let mut all = base.to_vec();
+        all.extend([
+            "--disk-write-cache",
+            "/vm/disks/data-c.raw",
+            "--disk-write-cache",
+            "/vm/disks/system.raw",
+            "--disk-write-cache",
+            "/vm/disks/data-b.raw",
+            "--disk-write-cache",
+            "/vm/disks/data-a.raw",
+        ]);
+        assert_eq!(
+            unified_with_args(&all).unwrap().disk_write_cache,
+            vec![0, 1, 2, 3]
+        );
+        let mut duplicate = base.to_vec();
+        duplicate.extend([
+            "--disk-write-cache",
+            "/vm/disks/data-a.raw",
+            "--disk-write-cache",
+            "/vm/disks/data-a.raw",
+        ]);
+        assert!(unified_with_args(&duplicate).is_err());
+        let mut unknown = base.to_vec();
+        unknown.extend(["--disk-write-cache", "/vm/disks/data-missing.raw"]);
+        assert!(unified_with_args(&unknown).is_err());
+        let mut too_many = all.clone();
+        too_many.extend(["--disk-write-cache", "/vm/disks/system.raw"]);
+        assert!(unified_with_args(&too_many).is_err());
+        assert!(
+            parse(&args(&[
+                "--image",
+                "r",
+                "--com1-out",
+                "c",
+                "--budget",
+                "1",
+                "--disk",
+                "x,ro",
+                "--disk-write-cache",
+                "x"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn terminal_flush_attempts_all_cached_disks_and_reports_every_result() {
+        let mut called = Vec::new();
+        let outcomes = flush_cached_disks(&[0, 1, 2, 3], |ordinal| {
+            called.push(ordinal);
+            if ordinal == 0 || ordinal == 2 {
+                Err(format!("failure-{ordinal}"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(called, vec![0, 1, 2, 3]);
+        let mut report = json!({});
+        mark_cache_flush(&mut report, &outcomes);
+        assert_eq!(report["nvme_write_cache"]["ordinal"], 0);
+        assert_eq!(report["nvme_write_cache"]["terminal_flush"], "error");
+        assert_eq!(
+            report["nvme_write_cache_extra"].as_array().unwrap().len(),
+            3
+        );
+        assert_eq!(report["nvme_write_cache_extra"][0]["terminal_flush"], "ok");
+        assert_eq!(report["nvme_write_cache_extra"][1]["error"], "failure-2");
+        assert_eq!(report["nvme_write_cache_extra"][2]["ordinal"], 3);
+        let mut empty = json!({});
+        mark_cache_flush(&mut empty, &[]);
+        assert!(empty.get("nvme_write_cache").is_none());
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        feature = "s8-20-nvme-fixture"
+    ))]
+    #[test]
+    fn four_cached_controllers_are_all_flushed_on_terminal_failure() {
+        struct FlushProbe {
+            index: usize,
+            seen: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        }
+        impl od_machine::NvmeBackend for FlushProbe {
+            fn sector_count(&self) -> u64 {
+                16
+            }
+            fn read_sectors(
+                &mut self,
+                _: u64,
+                _: &mut [u8],
+            ) -> Result<(), od_machine::BackendError> {
+                Ok(())
+            }
+            fn write_sectors(&mut self, _: u64, _: &[u8]) -> Result<(), od_machine::BackendError> {
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), od_machine::BackendError> {
+                self.seen.lock().unwrap().push(self.index);
+                if self.index == 1 {
+                    Err(od_machine::BackendError::Io)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let dir = TempDir::new("nvme-four-terminal");
+        let rom = rom_with_code_and_minor(&[0xf4], u16::MAX);
+        let mut config = board_config(None, false, None);
+        apply_unified(&mut config);
+        config.nvme_pci = true;
+        config.nvme = vec![
+            od_machine::NvmeConfig::default(),
+            data_disk_identity("data-a.raw"),
+            data_disk_identity("data-b.raw"),
+            data_disk_identity("data-c.raw"),
+        ];
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let backends = (0..4)
+            .map(|index| {
+                (
+                    Box::new(FlushProbe {
+                        index,
+                        seen: seen.clone(),
+                    }) as Box<dyn od_machine::NvmeBackend + Send>,
+                    false,
+                )
+            })
+            .collect();
+        let mut diagnostics = Diagnostics {
+            disk_write_cache: vec![0, 1, 2, 3],
+            retained_backends: backends,
+            extra_disks: vec![
+                ("a".into(), false),
+                ("b".into(), false),
+                ("c".into(), false),
+            ],
+            ..Diagnostics::default()
+        };
+        let outcome = boot(
+            &rom,
+            &config,
+            100,
+            dir.join("com1").to_str().unwrap(),
+            Some(NvmeSource::Disk {
+                path: "system",
+                read_only: false,
+            }),
+            &[],
+            &mut diagnostics,
+            None,
+            None,
+            &[],
+            None,
+            &[],
+        );
+        let Err((report, code)) = outcome else {
+            panic!("a failed flush must fail the boot");
+        };
+        assert_eq!(code, 5);
+        assert_eq!(report["error"]["kind"], "nvme_flush");
+        assert_eq!(*seen.lock().unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(report["nvme_write_cache"]["terminal_flush"], "ok");
+        assert_eq!(
+            report["nvme_write_cache_extra"][0]["terminal_flush"],
+            "error"
+        );
+        assert_eq!(report["nvme_write_cache_extra"][2]["terminal_flush"], "ok");
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -7154,7 +7657,7 @@ mod tests {
         let mut config = board_config(None, false, None);
         config.nvme.push(Default::default());
         let mut diagnostics = Diagnostics {
-            disk_write_cache: Some(0),
+            disk_write_cache: vec![0],
             retained_backends: vec![(Box::new(FailingFlush), false)],
             stop_snapshot: Some(dir.join("stop.json").to_string_lossy().into_owned()),
             journal_config: Some(JournalConfig {
@@ -7872,6 +8375,78 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    fn windows_data_disks_accept_three_with_restart_and_reject_legacy_four() {
+        let base = [
+            "--budget",
+            "1",
+            "--vcpus",
+            "2",
+            "--nvme-pci",
+            "--parallel",
+            "--reset-restarts",
+            "unlimited",
+            "--disk",
+            "/vm/disks/system.raw",
+        ];
+        let mut args = base.to_vec();
+        args.extend([
+            "--data-disk",
+            "/vm/disks/data-a.raw",
+            "--data-disk",
+            "/vm/disks/data-b.raw",
+            "--data-disk",
+            "/vm/disks/data-c.raw",
+        ]);
+        let parsed = unified_with_args(&args).unwrap();
+        assert_eq!(parsed.data_disks.len(), 3);
+        assert_eq!(parsed.extra_disks.len(), 3);
+        for bad in [
+            "/vm/disks/system.raw",
+            "/vm/disks/data-UP.raw",
+            "../data-ok.raw",
+        ] {
+            let mut invalid = base.to_vec();
+            invalid.extend(["--data-disk", bad]);
+            assert!(unified_with_args(&invalid).is_err());
+        }
+        let mut duplicate = base.to_vec();
+        duplicate.extend([
+            "--data-disk",
+            "/vm/disks/data-a.raw",
+            "--data-disk",
+            "/vm/disks/data-a.raw",
+        ]);
+        assert!(unified_with_args(&duplicate).is_err());
+        let mut cached = base.to_vec();
+        cached.extend([
+            "--data-disk",
+            "/vm/disks/data-a.raw",
+            "--disk-write-cache",
+            "/vm/disks/data-a.raw",
+        ]);
+        assert_eq!(
+            unified_with_args(&cached).unwrap().disk_write_cache,
+            vec![1]
+        );
+        let mut legacy = base.to_vec();
+        legacy.extend(["--disk", "a", "--disk", "b", "--disk", "c"]);
+        assert!(unified_with_args(&legacy).is_err());
+    }
+
+    #[test]
+    fn data_disk_identity_is_stable_independent_of_ordinal() {
+        let a = data_disk_identity("data-a.raw");
+        let b = data_disk_identity("data-b.raw");
+        let again = data_disk_identity("data-a.raw");
+        assert_eq!(a.serial, again.serial);
+        assert_eq!(a.namespace_uuid, again.namespace_uuid);
+        assert_ne!(a.serial, b.serial);
+        assert_ne!(a.serial, od_machine::NvmeConfig::default().serial);
+        assert_ne!(a.namespace_uuid, b.namespace_uuid);
+    }
+
+    #[test]
     fn stop_on_sigterm_and_an_unlimited_budget_are_parsed() {
         let options =
             unified_with_args(&["--budget", "unlimited", "--stop-on-sigterm", "--vcpus", "2"])
@@ -8270,6 +8845,37 @@ mod tests {
                 "--parallel",
                 "--turbo-order",
                 "tso"
+            ])
+            .is_err()
+        );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn usb_storage_channel_needs_no_input_channel() {
+        let options = unified_with_args(&[
+            "--budget",
+            "1",
+            "--vcpus",
+            "2",
+            "--xhci",
+            "--usb-storage-fd",
+            "8",
+        ])
+        .unwrap();
+        assert_eq!(options.usb_storage_fd, Some(8));
+        assert_eq!(options.input_fd, None);
+        assert!(
+            unified_with_args(&[
+                "--budget",
+                "1",
+                "--vcpus",
+                "2",
+                "--xhci",
+                "--usb-storage-fd",
+                "8",
+                "--input-fd",
+                "8"
             ])
             .is_err()
         );

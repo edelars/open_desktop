@@ -190,6 +190,7 @@ struct QuantumEnv<'a> {
     stop_on_pit_write: bool,
     irq_epoch: Option<&'a std::sync::Arc<std::sync::atomic::AtomicU64>>,
     windows_interleaved: bool,
+    nic: Option<&'a crate::nic_e1000::NicHandle>,
 }
 
 /// What a vCPU has to have before a quantum can run (checked before anything changes).
@@ -247,6 +248,7 @@ fn quantum_loop(
         stop_on_pit_write,
         irq_epoch,
         windows_interleaved,
+        nic,
     } = env;
     // CR2 is a cell of the vCPU between calls and the state's during the call (S4-38L5c).
     let prior_cr2 = vcpu.state.cr2;
@@ -320,6 +322,7 @@ fn quantum_loop(
     let timer_devices_seen = Cell::new(None);
     let mut stop_without_turbo = || {
         stop()
+            || nic.is_some_and(crate::nic_e1000::NicHandle::wakeup_pending)
             || rdtsc_read.get()
             || uart.holding_occupied()
             || {
@@ -579,6 +582,7 @@ impl LoadedFirmwareBoard {
                 stop_on_pit_write: linux,
                 irq_epoch: None,
                 windows_interleaved: false,
+                nic: None,
             },
             inputs,
             budget,
@@ -650,6 +654,7 @@ pub(crate) struct ThreadQuantumEnv<'a> {
     pub(crate) nvme: Vec<crate::NvmeHandle>,
     /// The xHCI and its INTx line when the board has the controller (see [`Self::service_xhci`]).
     pub(crate) xhci: Option<crate::xhci::irq_source::XhciIntxLine>,
+    pub(crate) nic: Option<crate::nic_e1000::irq_source::NicIntxLine>,
     #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
     pub(crate) nvme_scalar: bool,
     pub(crate) uart_irq_source: Option<&'a UartPicIrqSource>,
@@ -745,6 +750,14 @@ impl ThreadQuantumEnv<'_> {
         if served || xhci.level_may_have_changed() {
             line.publish_waiting();
         }
+    }
+
+    pub(crate) fn service_nic(&self) {
+        let Some(line) = &self.nic else {
+            return;
+        };
+        line.nic().service_ram(self.bus.physical_memory(), |_| {});
+        line.publish_waiting();
     }
 
     /// Take the outstanding device-time requests from the shared board.
@@ -885,6 +898,7 @@ pub(crate) fn run_shared_set_quantum(
         }
     }
     env.service_xhci();
+    env.service_nic();
     if let Some(pending) = nvme_pending.as_deref_mut() {
         let continuation = *pending;
         if continuation
@@ -923,10 +937,11 @@ pub(crate) fn run_shared_set_quantum(
             rdtsc_clock: env.rdtsc_clock,
             parallel_time: env.parallel_time.as_deref(),
             check_acpi_stop: true,
-            stop_after_mmio: nvme_pending.is_some() || env.xhci.is_some(),
+            stop_after_mmio: nvme_pending.is_some() || env.xhci.is_some() || env.nic.is_some(),
             stop_on_pit_write: env.stop_on_pit_write,
             irq_epoch,
             windows_interleaved,
+            nic: env.nic.as_ref().map(|line| line.nic()),
         },
         inputs,
         budget,
@@ -984,6 +999,7 @@ pub(crate) fn run_shared_set_quantum(
     if mmio_written {
         env.service_xhci();
     }
+    env.service_nic();
     *machine_stop = env.machine_stop_request();
     Ok(executed)
 }

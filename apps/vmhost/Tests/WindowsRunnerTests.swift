@@ -27,7 +27,7 @@ final class WindowsRunnerXCTests: XCTestCase {
         return path
     }
 
-    private func makeRunner(_ helper: String, displayFD: Int32? = nil) -> WindowsMachineRunner {
+    private func makeRunner(_ helper: String, displayFD: Int32? = nil, usbFD: Int32? = nil) -> WindowsMachineRunner {
         var configuration = WindowsMachineRunner.Configuration(helperPath: helper, bundlePath: directory.path)
         configuration.useWatchdog = false
         let firmware = directory.appendingPathComponent("firmware.bin").path
@@ -35,6 +35,7 @@ final class WindowsRunnerXCTests: XCTestCase {
         configuration.firmwarePath = firmware
         configuration.keepExecutorDescriptor = true
         configuration.displayFD = displayFD
+        configuration.usbStorageFD = usbFD
         configuration.frameIntervalNs = 0
         return WindowsMachineRunner(configuration: configuration)
     }
@@ -87,6 +88,69 @@ final class WindowsRunnerXCTests: XCTestCase {
         XCTAssertTrue(arguments.contains("--vcpus 4"), arguments)
         XCTAssertFalse(arguments.contains("--input-fd"), "unattended execution creates no input or shared memory channel: \(arguments)")
         _ = runner.stopRun()
+    }
+
+    func testUSBChannelOnlyGoesToInteractiveRunner() throws {
+        var sockets: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets), 0)
+        defer { sockets.forEach { close($0) } }
+        for (name, mode, expected) in [("interactive", InstallMode.manual, true), ("unattended", .unattended, false)] {
+            let output = directory.appendingPathComponent("usb-" + name).path
+            let helper = try script("echo \"$@\" > \"\(output)\"\nexec sleep 30")
+            let runner = makeRunner(helper, usbFD: sockets[1])
+            try runner.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: mode))
+            waitFor("helper arguments") { FileManager.default.fileExists(atPath: output) }
+            let args = try String(contentsOfFile: output, encoding: .utf8)
+            XCTAssertEqual(args.contains("--usb-storage-fd 8"), expected, args)
+            _ = runner.stopRun()
+        }
+    }
+
+    func testOnlyRunReceivesConfiguredNATMAC() throws {
+        let out = directory.path
+        let helper = try script("echo \"$@\" > \"\(out)/nat-args\"\nexec sleep 30")
+        let runner = makeRunner(helper)
+        try runner.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: .unattended, natMAC: "02ae1908d5ee"))
+        waitFor("the helper started") { FileManager.default.fileExists(atPath: out + "/nat-args") }
+        let arguments = try String(contentsOfFile: out + "/nat-args", encoding: .utf8)
+        XCTAssertTrue(arguments.contains("windows-install run"), arguments)
+        XCTAssertTrue(arguments.contains("--nat-mac 02ae1908d5ee"), arguments)
+        _ = runner.stopRun()
+    }
+
+    func testDataDisksArePassedInOrderOnlyToInstalledSystem() throws {
+        for (label, mode) in [("installed", nil), ("install", InstallMode.manual)] as [(String, InstallMode?)] {
+            let output = directory.appendingPathComponent("data-args-" + label).path
+            let helper = try script("echo \"$@\" > \"\(output)\"\nexec sleep 30")
+            let runner = makeRunner(helper)
+            try runner.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: mode,
+                                                  dataDisks: ["data-one.raw", "data-two.raw"]))
+            waitFor("helper arguments") { FileManager.default.fileExists(atPath: output) }
+            let args = try String(contentsOfFile: output, encoding: .utf8)
+            if mode == nil { XCTAssertTrue(args.contains("--data-disk data-one.raw --data-disk data-two.raw"), args) }
+            else { XCTAssertFalse(args.contains("--data-disk"), args) }
+            _ = runner.stopRun()
+        }
+    }
+
+    func testStopRunPreservesFinalFlushFailureResult() throws {
+        let ready = directory.appendingPathComponent("flush-ready").path
+        try #"{"event":"result","ok":false,"exit_code":1,"outcome":"nvme_flush_failed","error":{"code":"nvme_flush"}}"#
+            .write(toFile: ready + ".json", atomically: true, encoding: .utf8)
+        let helper = try script("""
+        trap 'cat "\(ready).json"; exit 1' TERM
+        echo ready > "\(ready)"
+        while :; do sleep 0.05; done
+        """)
+        let runner = makeRunner(helper)
+        try runner.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: nil))
+        waitFor("helper ready") { FileManager.default.fileExists(atPath: ready) }
+        let end = runner.stopRun()
+        XCTAssertEqual(end.exit.code, 1)
+        XCTAssertEqual(end.result?.outcome, "nvme_flush_failed")
+        XCTAssertEqual(end.result?.errorCode, "nvme_flush")
+        XCTAssertTrue(end.nvmeFlushFailed)
+        XCTAssertFalse(runner.isRunActive)
     }
 
     func testRunPassesWindowsSetupEnvironmentForBothVcpuCounts() throws {

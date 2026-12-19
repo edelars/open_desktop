@@ -8,6 +8,7 @@
 //! with inspect, export/import and salvage on top of it. This crate never
 //! imports `od-host`; a host layer implements [`io::StorageBackend`].
 
+pub mod cold_snapshot;
 pub mod install_media;
 pub mod io;
 pub mod raw;

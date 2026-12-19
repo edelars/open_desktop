@@ -35,6 +35,7 @@ mod test_frames;
 #[cfg(test)]
 mod test_io;
 mod udp;
+pub mod worker;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -91,6 +92,8 @@ pub struct NatBackend {
     tx_queue: FrameQueue,
     /// L3: frames for the guest, not yet taken by the NIC.
     rx_queue: FrameQueue,
+    external_rx_queued: usize,
+    external_rx_delivered: u64,
     /// Admission and limits of every flow (L4, L5, L6); the state of a flow lives in its handler.
     flows: FlowTable<()>,
     dns: DnsService,
@@ -136,6 +139,8 @@ impl NatBackend {
             policy,
             tx_queue: FrameQueue::new(NET_TX_QUEUE_LIMIT),
             rx_queue: FrameQueue::new(NET_RX_QUEUE_LIMIT),
+            external_rx_queued: 0,
+            external_rx_delivered: 0,
             flows: FlowTable::new(),
             dns: DnsService::new(resolver),
             counters: NetCounters::default(),
@@ -154,6 +159,37 @@ impl NatBackend {
         self.udp.deny_sockets();
         self.echo.deny_sockets();
         self
+    }
+
+    // The threaded route admits one transient TX frame; RX admission accounts for the ring.
+    fn with_external_queues(guest_mac: Mac) -> Result<Self, GuestMacError> {
+        let mut backend = Self::new(guest_mac)?;
+        backend.tx_queue = FrameQueue::new(1);
+        backend.rx_queue = FrameQueue::new(NET_RX_QUEUE_LIMIT);
+        Ok(backend)
+    }
+
+    fn begin_external_epoch(&mut self, delivered_baseline: u64) {
+        self.external_rx_queued = 0;
+        self.external_rx_delivered = delivered_baseline;
+    }
+
+    fn set_external_rx_occupancy(&mut self, physical: usize, current: usize, delivered: u64) {
+        self.rx_queue
+            .set_limit(NET_RX_QUEUE_LIMIT.saturating_sub(physical));
+        self.external_rx_queued = current;
+        if self.external_rx_delivered != delivered {
+            self.external_rx_delivered = delivered;
+            self.shared.rx_progress.popped();
+        }
+    }
+
+    /// Move a frame between backend-owned queues, not to the guest.
+    fn poll_external(&mut self, buf: &mut [u8]) -> Option<usize> {
+        let len = self.rx_queue.pop_into(buf)?;
+        bump(&mut self.counters.rx_frames);
+        self.counters.rx_bytes = self.counters.rx_bytes.saturating_add(len as u64);
+        Some(len)
     }
 
     /// The handlers' view of the backend: a handler's own state and the shared context.
@@ -204,10 +240,10 @@ impl NatBackend {
     /// Serves the host sockets and the timers of the handlers: connection completion, data between
     /// the host and the guest, retransmission, idle expiry. Never blocks.
     pub fn service_at(&mut self, now: Instant) {
-        let stalled = self
-            .shared
-            .rx_progress
-            .stalled_for(now, self.rx_queue.is_empty());
+        let stalled = self.shared.rx_progress.stalled_for(
+            now,
+            self.rx_queue.is_empty() && self.external_rx_queued == 0,
+        );
         let (handlers, mut ctx) = self.handler_parts(stalled);
         handlers.tcp.service(&mut ctx, now);
         handlers.udp.service(&mut ctx, now);

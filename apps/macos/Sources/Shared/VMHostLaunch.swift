@@ -110,6 +110,7 @@ public enum VMHostLaunch {
         benchmarkAck: (parent: Int32, child: Int32)? = nil,
         windowLifecycleTrigger: (parent: Int32, child: Int32)? = nil,
         iosurfaceBootstrap: (parent: Int32, child: Int32)? = nil,
+        usbStorage: (parent: Int32, child: Int32)? = nil,
         closeOtherDescriptors: Bool = false
     ) throws -> pid_t {
         bootstrapSpawnLock.lock()
@@ -145,13 +146,14 @@ public enum VMHostLaunch {
         var temporaries: [Int32] = []
         defer { temporaries.forEach { Darwin.close($0) } }
         var arguments = [path, "--socket-fd", String(targetFD)] + extraArguments
-        if input != nil || display != nil || benchmarkAck != nil || windowLifecycleTrigger != nil || iosurfaceBootstrap != nil {
+        if input != nil || display != nil || benchmarkAck != nil || windowLifecycleTrigger != nil || iosurfaceBootstrap != nil || usbStorage != nil {
             var mappings: [(source: Int32, target: Int32)] = [(childFD, targetFD)]
             if let input { mappings.append((input.child, childInputFD)) }
             if let display { mappings.append((display.child, childDisplayFD)) }
             if let benchmarkAck { mappings.append((benchmarkAck.child, childBenchmarkAckFD)) }
             if let windowLifecycleTrigger { mappings.append((windowLifecycleTrigger.child, childWindowLifecycleFD)) }
             if let iosurfaceBootstrap { mappings.append((iosurfaceBootstrap.child, childIOSurfaceBootstrapFD)) }
+            if let usbStorage { mappings.append((usbStorage.child, 9)) }
             // The child ends could sit on 3-8 and be overwritten by the first dup2: move them above 9 first. The copies
             // are closed in the child after the dup2 and in this process after the spawn.
             var sources: [Int32] = []
@@ -174,6 +176,7 @@ public enum VMHostLaunch {
             if let benchmarkAck { originals += [benchmarkAck.child, benchmarkAck.parent] }
             if let windowLifecycleTrigger { originals += [windowLifecycleTrigger.child, windowLifecycleTrigger.parent] }
             if let iosurfaceBootstrap { originals += [iosurfaceBootstrap.child, iosurfaceBootstrap.parent] }
+            if let usbStorage { originals += [usbStorage.child, usbStorage.parent] }
             for descriptor in originals where !targets.contains(descriptor) {
                 _ = posix_spawn_file_actions_addclose(&actions, descriptor)
             }
@@ -188,6 +191,7 @@ public enum VMHostLaunch {
                 arguments += ["--display-window-lifecycle-trigger-fd", String(childWindowLifecycleFD)]
             }
             if iosurfaceBootstrap != nil { arguments += ["--iosurface-bootstrap-fd", String(childIOSurfaceBootstrapFD)] }
+            if usbStorage != nil { arguments += ["--usb-storage-fd", "9"] }
         } else {
             guard posix_spawn_file_actions_adddup2(&actions, childFD, targetFD) == 0 else {
                 throw VMHostLaunchError.spawnFailed

@@ -389,6 +389,8 @@ struct ControlV2ClientCore {
 
 public struct ControlClientLaunch {
     public var vmhostPath: String
+    public var natMAC: String?
+    public var usbStorage: (parent: Int32, child: Int32)?
     /// Absolute path of the bundle directory (`--bundle`, VM_BUNDLE 7 item 1).
     public var bundlePath: String
     /// Create the frame-transport socketpair (`--display-fd 5`); the parent end is taken with `takeDisplaySocket()`.
@@ -402,10 +404,12 @@ public struct ControlClientLaunch {
     public var iosurfaceStaleEndpointTest: NSXPCListenerEndpoint?
     public var iosurfaceTimeoutTest: String?
 
-    public init(vmhostPath: String, bundlePath: String, displayChannel: Bool = true, inputChannel: Bool = false,
+    public init(vmhostPath: String, bundlePath: String, displayChannel: Bool = true, inputChannel: Bool = false, natMAC: String? = nil, usbStorage: (parent: Int32, child: Int32)? = nil,
                 iosurfaceBrokerRelayTest: Bool = false, iosurfaceBrokerAdversaryTest: Bool = false,
                 iosurfaceBrokerCrossService: String? = nil, iosurfaceStaleEndpointTest: NSXPCListenerEndpoint? = nil, iosurfaceTimeoutTest: String? = nil) {
         self.vmhostPath = vmhostPath
+        self.natMAC = natMAC
+        self.usbStorage = usbStorage
         self.bundlePath = bundlePath
         self.displayChannel = displayChannel
         self.inputChannel = inputChannel
@@ -499,11 +503,11 @@ public final class ControlClientV2 {
         }
         let child: pid_t
         do {
-            let arguments = ["--control-v2", "--bundle", launch.bundlePath]
+            let arguments = ["--control-v2", "--bundle", launch.bundlePath] + (launch.natMAC.map { ["--nat-mac", $0] } ?? [])
             child = try VMHostLaunch.spawnHelper(
                 path: launch.vmhostPath, extraArguments: arguments,
                 parentFD: control.parent, childFD: control.child, input: input, inputVersion: 2, display: display,
-                iosurfaceBootstrap: bootstrap, closeOtherDescriptors: true)
+                iosurfaceBootstrap: bootstrap, usbStorage: launch.usbStorage, closeOtherDescriptors: true)
         } catch {
             closeAll()
             throw error

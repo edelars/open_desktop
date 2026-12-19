@@ -98,7 +98,7 @@ extension Lifecycle {
     func windowsStartChecks(_ configuration: ControlV2Configure) -> ControlV2ValueError? {
         // The disk gate does not apply (ADR-0034, D10) and `boot_media = 1` is allowed. The rest of 7.3 keeps its order.
         let unsupported: [(Bool, UInt64, String)] = [
-            (configuration.network != 0, 12, "network"), (configuration.audio != 0, 13, "audio"),
+            (configuration.network == 1 && natMAC == nil, 12, "network MAC"), (configuration.audio != 0, 13, "audio"),
             (configuration.clipboardSync != 0, 14, "clipboard_sync"), (!configuration.sharedFolders.isEmpty, 17, "shared folders"),
         ]
         if let first = unsupported.first(where: { $0.0 }) {
@@ -341,7 +341,8 @@ extension Lifecycle {
             isInstallation = false
         }
         let options = WindowsRunOptions(memoryMiB: UInt32(configuration.memoryMiB), vcpuCount: configuration.vcpuCount,
-                                        installMode: isInstallation ? mode : nil)
+                                        installMode: isInstallation ? mode : nil, natMAC: configuration.network == 1 ? natMAC : nil,
+                                        dataDisks: configuration.disks.dropFirst().map { String(decoding: $0.name, as: UTF8.self) })
         do {
             try windows.startRun(options)
         } catch {
@@ -429,6 +430,11 @@ extension Lifecycle {
                 frames.append(phaseFrame(.failed, attempt: run.attempt, restarts: run.restarts, reason: clean ? .hostStop : .runnerExited, requestID: requestID))
             }
         }
+        if ended.nvmeFlushFailed {
+            var failed = failure(kind: .stop, requestID: requestID, detail: "NVMe write cache could not be flushed")
+            failed.result.frames = frames + failed.result.frames
+            return failed
+        }
         var accepted = accept(.stop, requestID: requestID, after: frames + transition(to: .stopped, reason: .user, requestID: requestID))
         accepted.result.exitStatus = VMHostExitStatus.ok
         return accepted
@@ -472,16 +478,24 @@ extension Lifecycle {
         }
         pendingRunEvents = []
         guard let exit else { return LifecycleOutput(frames: frames) }
-        return LifecycleOutput(frames: frames + windowsRunEnded(exit))
+        let ended = windowsRunEnded(exit)
+        return LifecycleOutput(frames: frames + ended.frames, exitStatus: ended.exitStatus)
     }
 
     /// The machine ended without a STOP: STATE_CHANGED to `stopped` after the phase event (INSTALL_MESSAGES.md 3).
-    private func windowsRunEnded(_ exit: WindowsRunExit) -> [ControlV2Frame] {
+    private func windowsRunEnded(_ exit: WindowsRunExit) -> LifecycleOutput {
         let run = installRun
         installRun = nil
         _ = windows?.stopRun() // the child is over; this only releases the channels and the link
         try? runner.stop()
         var frames: [ControlV2Frame] = []
+        if exit.nvmeFlushFailed {
+            if let run, run.mode == .unattended, !run.completedSent {
+                frames.append(phaseFrame(.failed, attempt: run.attempt, restarts: run.restarts, reason: .runnerExited, requestID: 0))
+            }
+            let failure = hostFailure(detail: "NVMe write cache could not be flushed")
+            return LifecycleOutput(frames: frames + failure.frames, exitStatus: failure.exitStatus)
+        }
         let guestShutdown = exit.exit.exitedNormally && exit.exit.code == 0
             && (exit.result?.outcome == nil || exit.result?.outcome == "guest_shutdown" || exit.result?.outcome == "sigterm")
         var reason: ControlV2Reason = guestShutdown ? .guestShutdown : .hostFailure
@@ -500,6 +514,6 @@ extension Lifecycle {
         }
         // The manual mode and the installed system: no phase event, the phase stays as it is.
         frames += transition(to: .stopped, reason: reason, requestID: 0)
-        return frames
+        return LifecycleOutput(frames: frames)
     }
 }

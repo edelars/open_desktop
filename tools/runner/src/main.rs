@@ -45,6 +45,8 @@ mod state_files;
 mod stop_snapshot;
 mod test_cli;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod usb_storage_channel;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod windows_install;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

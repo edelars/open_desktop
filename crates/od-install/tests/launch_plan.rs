@@ -135,6 +135,7 @@ fn installed_argv_equals_the_python_boot_argv() {
         let paths = BootPaths {
             payload: Some("/R/run-1/boot-payload.raw".into()),
             target: "/R/run-1/target.raw".into(),
+            data_disks: Vec::new(),
             nvram_in: "/R/run-1/install-launch/nvram-final.bin".into(),
             tpm_state_in: "/R/run-1/install-launch/tpm-final.bin".into(),
         };
@@ -182,10 +183,14 @@ fn target_only_start_is_a_separate_unverified_state() {
     );
     assert_eq!(alone.disks.len(), 1);
     assert_eq!(alone.disks[0].path, layout.system_disk());
-    // The only difference is the missing payload disk.
+    // Product startup omits the payload and enables the target cache; the legacy fixture does neither.
     let mut expected = with_payload.argv.clone();
     let at = expected.iter().position(|a| a == "/V/payload.raw").unwrap();
     expected.drain(at - 1..=at);
+    expected.extend([
+        "--disk-write-cache".to_owned(),
+        "/V/Win.odvm/disks/system.raw".to_owned(),
+    ]);
     assert_eq!(alone.argv, expected);
     assert!(
         alone
@@ -652,7 +657,7 @@ fn fast_install_storage_changes_only_media_mode_and_target_cache() {
 }
 
 #[test]
-fn the_write_cache_is_for_the_installation_only_and_every_plan_runs_in_the_parallel_loop() {
+fn installation_cache_option_is_install_only_and_every_plan_runs_in_the_parallel_loop() {
     let layout = BundleLayout::new("/V/Win.odvm");
     let files = RunFiles::in_bundle(&layout);
     let options = LaunchOptions::new(1);
@@ -695,5 +700,187 @@ fn the_write_cache_is_for_the_installation_only_and_every_plan_runs_in_the_paral
         Some(PlanError::OptionNotForInstalled(
             "writable installation media"
         ))
+    );
+}
+
+#[test]
+fn nat_mac_is_optional_validated_and_passed_in_every_windows_topology() {
+    use od_install::plan::parse_nat_mac;
+    let mac = parse_nat_mac("021122334455").unwrap();
+    for invalid in [
+        "011122334455",
+        "02112233445A",
+        "024f44000002",
+        "02112233445",
+        "ff1122334455",
+    ] {
+        assert!(parse_nat_mac(invalid).is_none(), "{invalid}");
+    }
+    let files = RunFiles::in_dir(Path::new("/R/run"));
+    let layout = BundleLayout::new("/R/Win.odvm");
+    let mut opts = LaunchOptions::new(100);
+    let without = plan_install(tools(), &layout.install_paths(), &files, &opts).unwrap();
+    assert!(!without.argv.iter().any(|arg| arg == "--nat-mac"));
+    opts.nat_mac = Some(mac);
+    let plans = [
+        plan_install(tools(), &layout.install_paths(), &files, &opts).unwrap(),
+        plan_manual_install(
+            tools(),
+            &ManualInstallPaths {
+                media: "/R/media.raw".into(),
+                target: "/R/target.raw".into(),
+                nvram_in: "/R/nvram.bin".into(),
+                tpm_state_in: None,
+            },
+            &files,
+            &opts,
+        )
+        .unwrap(),
+        plan_installed(
+            tools(),
+            &layout.boot_paths(Some("/R/payload.raw".into())),
+            &files,
+            &opts,
+        )
+        .unwrap(),
+    ];
+    for plan in plans {
+        assert!(
+            plan.argv
+                .windows(2)
+                .any(|pair| pair == ["--nat-mac", "021122334455"])
+        );
+    }
+    opts.nat_mac = Some([1, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        plan_install(tools(), &layout.install_paths(), &files, &opts).unwrap_err(),
+        PlanError::InvalidNatMac
+    );
+}
+
+#[test]
+fn usb_storage_channel_is_passed_only_to_supported_windows_plans() {
+    let files = RunFiles::in_dir(Path::new("/R/run"));
+    let layout = BundleLayout::new("/R/Win.odvm");
+    let manual_paths = ManualInstallPaths {
+        media: "/R/media.raw".into(),
+        target: "/R/target.raw".into(),
+        nvram_in: "/R/nvram.bin".into(),
+        tpm_state_in: None,
+    };
+    let boot_paths = layout.boot_paths(Some("/R/payload.raw".into()));
+    let defaults = LaunchOptions::new(100);
+    let manual =
+        |options: &LaunchOptions| plan_manual_install(tools(), &manual_paths, &files, options);
+    let installed = |options: &LaunchOptions| plan_installed(tools(), &boot_paths, &files, options);
+
+    for plan in [manual(&defaults).unwrap(), installed(&defaults).unwrap()] {
+        assert!(!plan.argv.iter().any(|arg| arg == "--usb-storage-fd"));
+    }
+    let connected = LaunchOptions {
+        input_fd: Some(5),
+        frame_shm_fd: Some(6),
+        usb_storage_fd: Some(7),
+        ..defaults.clone()
+    };
+    for plan in [manual(&connected).unwrap(), installed(&connected).unwrap()] {
+        assert_eq!(plan.argv.iter().filter(|arg| *arg == "--xhci").count(), 1);
+        for (flag, value) in [
+            ("--input-fd", "5"),
+            ("--frame-shm-fd", "6"),
+            ("--usb-storage-fd", "7"),
+        ] {
+            assert_eq!(plan.argv.iter().filter(|arg| *arg == flag).count(), 1);
+            assert_eq!(value_of(&plan.argv, flag), Some(value));
+        }
+    }
+    for fd in [2, 5, 6] {
+        let conflict = LaunchOptions {
+            usb_storage_fd: Some(fd),
+            ..connected.clone()
+        };
+        assert_eq!(manual(&conflict).unwrap_err(), PlanError::BadChannelFd(fd));
+        assert_eq!(
+            installed(&conflict).unwrap_err(),
+            PlanError::BadChannelFd(fd)
+        );
+    }
+    let unattended = LaunchOptions {
+        usb_storage_fd: Some(7),
+        ..defaults
+    };
+    assert_eq!(
+        plan_install(tools(), &layout.install_paths(), &files, &unattended).unwrap_err(),
+        PlanError::UnattendedHasNoInput
+    );
+}
+
+#[test]
+fn additional_data_disks_follow_the_system_and_are_installed_only() {
+    let layout = BundleLayout::new("/R/Win.odvm");
+    let files = RunFiles::in_bundle(&layout);
+    let options = LaunchOptions::new(100);
+    let mut paths = layout.product_boot_paths();
+    for count in 0..=3 {
+        paths.data_disks = (0..count)
+            .map(|n| layout.root().join(format!("disks/data-disk{n}.raw")))
+            .collect();
+        let plan = plan_installed(tools(), &paths, &files, &options).unwrap();
+        assert_eq!(plan.disks.len(), 1 + count);
+        assert_eq!(plan.disks[0].role, DiskRole::Target);
+        assert_eq!(
+            value_of(&plan.argv, "--disk"),
+            Some("/R/Win.odvm/disks/system.raw")
+        );
+        assert_eq!(
+            plan.argv.iter().filter(|s| *s == "--data-disk").count(),
+            count
+        );
+        assert!(
+            plan.disks[1..]
+                .iter()
+                .all(|disk| disk.role == DiskRole::Data && !disk.read_only)
+        );
+        let cached: Vec<&str> = plan
+            .argv
+            .windows(2)
+            .filter(|pair| pair[0] == "--disk-write-cache")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        let expected: Vec<&str> = plan
+            .disks
+            .iter()
+            .map(|disk| disk.path.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            cached, expected,
+            "all installed disks are cached in controller order"
+        );
+    }
+    paths
+        .data_disks
+        .push(layout.root().join("disks/data-fourth.raw"));
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+        PlanError::InvalidDataDisks
+    );
+    paths.data_disks = vec![
+        layout.root().join("disks/data-ok.raw"),
+        layout.root().join("disks/data-ok.raw"),
+    ];
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+        PlanError::InvalidDataDisks
+    );
+    paths.data_disks = vec![layout.root().join("disks/data-Upper.raw")];
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+        PlanError::InvalidDataDisks
+    );
+    paths.data_disks = vec![layout.root().join("disks/data-ok.raw")];
+    paths.payload = Some("/R/payload.raw".into());
+    assert_eq!(
+        plan_installed(tools(), &paths, &files, &options).unwrap_err(),
+        PlanError::InvalidDataDisks
     );
 }

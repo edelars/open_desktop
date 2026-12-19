@@ -140,10 +140,12 @@ pub(crate) fn adopt(layout: &BundleLayout, fd: i32) -> Result<File, Failure> {
 
 /// The bundle's lock: its own or the caller's.
 pub(crate) fn take(layout: &BundleLayout, inherited: Option<i32>) -> Result<File, Failure> {
-    match inherited {
+    let file = match inherited {
         Some(fd) => adopt(layout, fd),
         None => acquire(layout),
-    }
+    }?;
+    super::snapshot::ensure_no_pending(layout)?;
+    Ok(file)
 }
 
 /// Lets a child process inherit the lock descriptor (it is `O_CLOEXEC` when this process opened it),

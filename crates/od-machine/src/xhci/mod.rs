@@ -13,6 +13,7 @@ mod ports;
 mod regs;
 mod ring;
 mod slots;
+mod storage;
 #[cfg(test)]
 mod tests;
 mod trace;
@@ -23,8 +24,13 @@ pub use controller::{
     HidDevices, HseCause, InvalidPort, XhciConfig, XhciDevice, XhciHandle, XhciPciFunction,
     XhciServiceReport, XhciSnapshot,
 };
-pub use device::{ControlResponse, InputEvent, InputQueueFull, InterruptStatus, UsbDevice};
+pub use device::{
+    ControlResponse, InputEvent, InputQueueFull, InterruptStatus, UsbBulk, UsbDevice,
+};
 pub use hid::HidHandle;
+pub use storage::{
+    USB_STORAGE_MAX_READ, UsbMassStorage, UsbStorageBackend, UsbStorageError, UsbStorageRead,
+};
 pub use trace::{TRACE_CAPACITY, XhciTraceEvent};
 
 /// BAR0 of PCI function 00:05.0: 64-bit non-prefetchable memory, 16 KiB, programmed at board

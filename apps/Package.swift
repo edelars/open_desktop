@@ -87,7 +87,8 @@ let package = Package(
         .executableTarget(
             name: "OpenDesktop",
             dependencies: ["ODShared", "ODDisplay", "ODLocalization"],
-            path: "macos/Sources/App"
+            path: "macos/Sources/App",
+            linkerSettings: [.linkedFramework("DiskArbitration"), .linkedFramework("IOKit")]
         ),
         // S11-10: AppKit/Metal display window, Metal presenter and the input channel, shared by the application and the smoke viewer.
         // The files stay in `macos/Sources` next to the viewer (no move); what the other targets use is `package` access.

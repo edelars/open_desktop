@@ -2088,3 +2088,218 @@ fn reenumeration_after_hcrst_opens_the_interrupt_report_session() {
     assert_eq!(records[1].slot, slot as u8);
     assert_eq!(records[1].at, MARKER + 0x40);
 }
+
+#[test]
+fn storage_hotplug_and_bulk_retry_deliver_chained_data() {
+    use crate::UsbBulk;
+    #[derive(Default)]
+    struct BulkState {
+        address: u8,
+        ready: bool,
+        outs: Vec<Vec<u8>>,
+    }
+    struct BulkDevice(Arc<Mutex<BulkState>>);
+    impl UsbDevice for BulkDevice {
+        fn address(&self) -> u8 {
+            self.0.lock().unwrap().address
+        }
+        fn set_address(&mut self, address: u8) {
+            self.0.lock().unwrap().address = address;
+        }
+        fn reset(&mut self) {
+            self.0.lock().unwrap().address = 0;
+        }
+        fn control(&mut self, _: &[u8; 8], _: &[u8]) -> ControlResponse {
+            ControlResponse::Ack
+        }
+        fn interrupt_in(&mut self) -> InterruptStatus {
+            InterruptStatus::Nak
+        }
+        fn take_interrupt_report(&mut self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn bulk_out(&mut self, data: &[u8]) -> UsbBulk {
+            let mut state = self.0.lock().unwrap();
+            if !state.ready {
+                return UsbBulk::Pending;
+            }
+            state.outs.push(data.to_vec());
+            UsbBulk::Complete(Vec::new())
+        }
+        fn bulk_in(&mut self, _: usize) -> UsbBulk {
+            UsbBulk::Complete(vec![9, 8, 7])
+        }
+    }
+    let script = Arc::new(Mutex::new(BulkState::default()));
+    let mut rig = rig();
+    assert_eq!(rig.dword(4) >> 24, 2);
+    rig.xhci.enable_storage_port();
+    assert_eq!(rig.dword(4) >> 24, 3);
+    assert_eq!(rig.dword(portsc(3)) & 1, 0);
+    rig.start();
+    rig.xhci
+        .connect_storage(Box::new(BulkDevice(script.clone())))
+        .unwrap();
+    rig.service();
+    assert_eq!(rig.events().len(), 1);
+    assert_ne!(rig.dword(portsc(3)) & 1, 0);
+    rig.set_dword(portsc(3), PORTSC_CSC);
+    let slot = address_a_device(&mut rig, 3, EP0_RING);
+    write_input(
+        &mut rig,
+        1 | (1 << 2) | (1 << 5),
+        slot_ctx(3, 5),
+        [0; 8],
+        [0; 8],
+    );
+    for (dci, context) in [
+        (2u64, ep_ctx(2, 512, INTERRUPT_RING, 0)),
+        (5, ep_ctx(6, 512, BIG_RING, 0)),
+    ] {
+        let bytes: Vec<u8> = context.iter().flat_map(|word| word.to_le_bytes()).collect();
+        rig.mem_write(INPUT + 32 * (dci + 1), &bytes);
+    }
+    rig.command_ok(pointer_command(TRB_TYPE_CONFIGURE_ENDPOINT, INPUT, slot, 0));
+    rig.mem_write(BUF, &[1, 2]);
+    rig.mem_write(BUF2, &[3, 4]);
+    rig.put_ring(
+        INTERRUPT_RING,
+        &[normal_trb(BUF, 2, CH), normal_trb(BUF2, 2, IOC)],
+    );
+    rig.ring_endpoint(slot, 2);
+    rig.service();
+    assert!(rig.transfer_events().is_empty());
+    // While OUT is pending, IN completes and is stopped and reconfigured. None of these
+    // operations may consume the OUT snapshot or its wake-up registration.
+    rig.mem_write(BUF, &[0xff, 0xff]);
+    rig.put_ring(BIG_RING, &[normal_trb(BUF + 0x100, 8, IOC | ISP)]);
+    rig.ring_endpoint(slot, 5);
+    rig.service();
+    let events = rig.transfer_events();
+    assert_eq!(events[0].code, CC_SHORT_PACKET);
+    assert_eq!(rig.mem_read(BUF + 0x100, 3), [9, 8, 7]);
+    rig.stop_endpoint(slot, 5);
+    write_input(&mut rig, 1 | (1 << 5), slot_ctx(3, 5), [0; 8], [0; 8]);
+    rig.mem_write(INPUT, &(1u32 << 5).to_le_bytes());
+    let context = ep_ctx(6, 512, BIG_RING + 0x100, 0);
+    let bytes: Vec<u8> = context.iter().flat_map(|word| word.to_le_bytes()).collect();
+    rig.mem_write(INPUT + 32 * 6, &bytes);
+    rig.command_ok(pointer_command(TRB_TYPE_CONFIGURE_ENDPOINT, INPUT, slot, 0));
+    script.lock().unwrap().ready = true;
+    rig.xhci.notify_storage();
+    rig.service();
+    assert_eq!(script.lock().unwrap().outs, vec![vec![1, 2, 3, 4]]);
+    assert_eq!(rig.transfer_events()[0].code, CC_SUCCESS);
+    rig.xhci.disconnect_storage();
+    rig.service();
+    assert_eq!(rig.dword(portsc(3)) & 1, 0);
+    assert_eq!(rig.events().len(), 1);
+}
+
+#[test]
+fn mass_storage_read_write_protect_and_reconnect_via_real_xhci_rings() {
+    use crate::{UsbMassStorage, UsbStorageBackend, UsbStorageError, UsbStorageRead};
+    struct Memory {
+        reply: Option<UsbStorageRead>,
+    }
+    impl UsbStorageBackend for Memory {
+        fn request_read(
+            &mut self,
+            generation: u64,
+            offset: u64,
+            len: usize,
+        ) -> Result<bool, UsbStorageError> {
+            self.reply = Some(UsbStorageRead {
+                generation,
+                data: Ok((0..len).map(|i| (offset as usize + i) as u8).collect()),
+            });
+            Ok(true)
+        }
+        fn poll_read(&mut self) -> Option<UsbStorageRead> {
+            self.reply.take()
+        }
+        fn reset(&mut self, _: u64) {
+            self.reply = None;
+        }
+        fn eject(&mut self) {}
+    }
+    fn disk() -> Box<dyn UsbDevice> {
+        Box::new(UsbMassStorage::new(Box::new(Memory { reply: None }), 4096, 512).unwrap())
+    }
+    fn cbw(op: u8, len: u32, direction: u8) -> Vec<u8> {
+        let mut cbw = vec![0; 31];
+        cbw[..4].copy_from_slice(b"USBC");
+        cbw[4..8].copy_from_slice(&42u32.to_le_bytes());
+        cbw[8..12].copy_from_slice(&len.to_le_bytes());
+        cbw[12] = direction;
+        cbw[14] = 10;
+        cbw[15] = op;
+        cbw[23] = 1;
+        cbw
+    }
+    fn out(rig: &mut Rig, slot: u32, at: u64, data: &[u8]) {
+        rig.mem_write(BUF, data);
+        rig.put_trb(INTERRUPT_RING + at, normal_trb(BUF, data.len() as u32, IOC));
+        rig.ring_endpoint(slot, 2);
+        rig.service();
+        assert_eq!(rig.transfer_events()[0].code, CC_SUCCESS);
+    }
+    fn input(rig: &mut Rig, slot: u32, at: u64, len: usize) -> Vec<u8> {
+        rig.put_trb(BIG_RING + at, normal_trb(BUF2, len as u32, IOC | ISP));
+        rig.ring_endpoint(slot, 5);
+        rig.service();
+        assert_eq!(rig.transfer_events()[0].code, CC_SUCCESS);
+        rig.mem_read(BUF2, len)
+    }
+    let mut rig = rig();
+    rig.xhci.enable_storage_port();
+    rig.start();
+    rig.xhci.connect_storage(disk()).unwrap();
+    rig.service();
+    rig.events();
+    rig.set_dword(portsc(3), PORTSC_CSC);
+    let slot = address_a_device(&mut rig, 3, EP0_RING);
+    rig.put_ring(EP0_RING, &[set_configuration(0), status_trb(true, IOC)]);
+    rig.ring_endpoint(slot, EP0);
+    rig.service();
+    assert_eq!(rig.transfer_events()[0].code, CC_SUCCESS);
+    write_input(
+        &mut rig,
+        1 | (1 << 2) | (1 << 5),
+        slot_ctx(3, 5),
+        [0; 8],
+        [0; 8],
+    );
+    for (dci, context) in [
+        (2u64, ep_ctx(2, 512, INTERRUPT_RING, 0)),
+        (5, ep_ctx(6, 512, BIG_RING, 0)),
+    ] {
+        let bytes: Vec<u8> = context.iter().flat_map(|word| word.to_le_bytes()).collect();
+        rig.mem_write(INPUT + 32 * (dci + 1), &bytes);
+    }
+    rig.command_ok(pointer_command(TRB_TYPE_CONFIGURE_ENDPOINT, INPUT, slot, 0));
+    out(&mut rig, slot, 0, &cbw(0x28, 512, 0x80));
+    assert_eq!(
+        input(&mut rig, slot, 0, 512),
+        (0..512).map(|i| i as u8).collect::<Vec<_>>()
+    );
+    let csw = input(&mut rig, slot, 16, 13);
+    assert_eq!(&csw[..4], b"USBS");
+    assert_eq!(csw[12], 0);
+    out(&mut rig, slot, 16, &cbw(0x2a, 512, 0));
+    out(&mut rig, slot, 32, &[0x55; 512]);
+    assert_eq!(input(&mut rig, slot, 32, 13)[12], 1);
+    rig.xhci.disconnect_storage();
+    rig.service();
+    rig.events();
+    rig.xhci.connect_storage(disk()).unwrap();
+    rig.service();
+    rig.events();
+    rig.ring_endpoint(slot, 2);
+    rig.xhci.notify_storage();
+    rig.service();
+    assert!(
+        rig.transfer_events().is_empty(),
+        "old slot cannot reach replacement device"
+    );
+}

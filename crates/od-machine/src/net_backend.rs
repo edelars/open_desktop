@@ -153,6 +153,7 @@ pub struct FrameQueue {
     lens: Box<[u16]>,
     head: usize,
     len: usize,
+    limit: usize,
 }
 
 /// Why [`FrameQueue::push`] refused a frame.
@@ -171,11 +172,17 @@ impl FrameQueue {
             lens: vec![0u16; capacity].into_boxed_slice(),
             head: 0,
             len: 0,
+            limit: capacity,
         }
     }
 
     pub fn capacity(&self) -> usize {
         self.lens.len()
+    }
+
+    /// Set the admission limit without reallocating or discarding already queued frames.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.min(self.capacity());
     }
 
     pub fn len(&self) -> usize {
@@ -191,7 +198,7 @@ impl FrameQueue {
         if frame.len() > NET_MAX_FRAME {
             return Err(PushError::TooLong);
         }
-        if self.len == self.capacity() {
+        if self.len >= self.limit {
             return Err(PushError::Full);
         }
         let slot = (self.head + self.len) % self.capacity();
@@ -326,6 +333,35 @@ pub struct SpscFrameProducer {
 }
 
 impl SpscFrameProducer {
+    /// Observational occupancy, for a sole producer that enforces an aggregate queue bound.
+    pub fn queued(&self) -> usize {
+        self.shared
+            .tail
+            .load(Ordering::Acquire)
+            .wrapping_sub(self.shared.head.load(Ordering::Acquire))
+            .min(NET_RX_QUEUE_LIMIT)
+    }
+    /// Frames actually delivered to the consumer, excluding stale frames drained after reset.
+    pub fn delivered(&self) -> u64 {
+        self.shared.delivered.load(Ordering::Acquire)
+    }
+
+    /// Current-generation queued frames. Stale slots still occupy physical space but must not
+    /// make a new generation appear backpressured. Called only by the sole producer.
+    pub fn current_queued(&self) -> usize {
+        let generation = self.shared.epoch.generation.load(Ordering::Acquire);
+        let head = self.shared.head.load(Ordering::Acquire);
+        let tail = self.shared.tail.load(Ordering::Acquire);
+        let count = tail.wrapping_sub(head).min(NET_RX_QUEUE_LIMIT);
+        (0..count)
+            .filter(|offset| {
+                self.shared.slots[head.wrapping_add(*offset) % NET_RX_QUEUE_LIMIT]
+                    .generation
+                    .load(Ordering::Relaxed)
+                    == generation
+            })
+            .count()
+    }
     /// Wake `wake` after every frame published (a sleeping guest under
     /// [`crate::IdlePacing::Realtime`] has a frame to receive).
     pub fn with_host_wake(mut self, wake: Arc<crate::HostWake>) -> Self {
@@ -399,6 +435,10 @@ pub struct SpscFrameConsumer {
 }
 
 impl SpscFrameConsumer {
+    /// Current shared generation, including resets with no queued frames.
+    pub fn generation(&self) -> u64 {
+        self.shared.epoch.generation.load(Ordering::Acquire)
+    }
     /// Copies the next current-generation frame. Buffers shorter than 1514 bytes leave it queued.
     /// Stale frames are drained even when the supplied buffer is short.
     pub fn poll_into(&mut self, output: &mut [u8]) -> Option<SpscReceivedFrame> {
@@ -437,7 +477,7 @@ impl SpscFrameConsumer {
             }
 
             self.advance_head(head);
-            self.shared.delivered.fetch_add(1, Ordering::Relaxed);
+            self.shared.delivered.fetch_add(1, Ordering::Release);
             return Some(SpscReceivedFrame { len, generation });
         }
         None
@@ -632,6 +672,26 @@ mod tests {
         queue.push(&[]).unwrap();
         let mut buf = [0u8; NET_MAX_FRAME];
         assert_eq!(queue.pop_into(&mut buf), Some(0));
+    }
+
+    #[test]
+    fn producer_observes_delivery_and_excludes_stale_slots_from_current_generation() {
+        let mut epoch = SpscFrameEpoch::new();
+        let (producer, mut consumer) = epoch.ring();
+        let frame = [7u8; NET_MIN_FRAME];
+        let mut output = [0u8; NET_MAX_FRAME];
+        producer.try_push(epoch.generation(), &frame).unwrap();
+        assert!(consumer.poll_into(&mut output).is_some());
+        assert_eq!(producer.delivered(), 1);
+        producer.try_push(epoch.generation(), &frame).unwrap();
+        epoch.reset();
+        assert_eq!(producer.queued(), 1);
+        assert_eq!(producer.current_queued(), 0);
+        producer.try_push(epoch.generation(), &frame).unwrap();
+        assert_eq!(producer.current_queued(), 1);
+        assert!(consumer.poll_into(&mut output).is_some());
+        assert_eq!(producer.delivered(), 2);
+        assert_eq!(producer.current_queued(), 0);
     }
 
     #[test]

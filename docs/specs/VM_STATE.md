@@ -6,6 +6,8 @@
 
 ## 1. Участники полного состояния VM
 
+В macOS UI отдельно доступны [снимки остановленной Windows VM](VM_BUNDLE.md#23-снимки-остановленной-windows-vm). Они возвращают постоянные файлы той же машины к выбранной версии с последующей загрузкой. Требования к сохранению работающей машины ниже остаются в силе.
+
 Полный checkpoint профиля `full-windows-vm` ([профили](STORAGE_FORMAT.md#2-профили)) охватывает одним consistency cut: все vCPU, RAM, device/DMA writers, interrupts, virtual time, pending/completed I/O и persistent generations дисков, UEFI variables и vTPM. Derived state (JIT cache, TLB, native pointers, host handles) не сохраняется и воссоздаётся с новыми generations.
 
 ## 2. Инвентаризация prerequisites (S9-01)

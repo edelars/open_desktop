@@ -347,6 +347,7 @@ pub struct MachineBus {
     /// The opt-in NIC's one relocatable I/O BAR binding. Its active range also lives in `ports`
     /// so normal PIO dispatch does not perform a separate PCI decode lookup per access.
     nic_pio_device: Option<usize>,
+    nic_pio_handle: Option<crate::nic_e1000::NicHandle>,
     nic_pio_binding: Option<PortRegionBinding>,
     nic_pio_status: NicPioMappingStatus,
     /// PERF-04: how many times a guest instruction reached a device through the set-step
@@ -434,6 +435,7 @@ impl MachineBus {
     pub(crate) fn register_nic_pio_slot(
         &mut self,
         device_index: usize,
+        nic: crate::nic_e1000::NicHandle,
     ) -> Result<(), BusBuildError> {
         if device_index >= exclusive_devices(&mut self.devices).len() {
             return Err(BusBuildError::InvalidDeviceIndex(device_index));
@@ -445,6 +447,7 @@ impl MachineBus {
             .try_reserve(1)
             .map_err(|_| BusBuildError::PortAllocationFailed)?;
         self.nic_pio_device = Some(device_index);
+        self.nic_pio_handle = Some(nic);
         self.nic_pio_status = NicPioMappingStatus::Disabled;
         Ok(())
     }
@@ -912,6 +915,7 @@ pub(crate) struct MachineBusSetStepIo<'a> {
     /// parallel runner.
     gate: Option<&'a dyn SplitLockGate>,
     ports: &'a [PortRegionBinding],
+    shared_nic_pio: Option<(usize, &'a crate::nic_e1000::NicHandle)>,
     mmio: &'a [MmioBinding],
     mmio_lens: &'a [u64],
     windows: &'a [crate::page_walk::MmioWindow],
@@ -1026,6 +1030,37 @@ impl<'a> MachineBusSetStepIo<'a> {
     ) -> Result<R, DeviceTableBusy> {
         self.device_accesses.fetch_add(1, AtomicOrdering::Relaxed);
         self.devices.with(f)
+    }
+
+    // Called while holding the device table lock; PCI writes use the same lock. Keep the
+    // ordinary no-NIC path allocation and lock free.
+    fn current_shared_ports(&self) -> Option<Vec<PortRegionBinding>> {
+        let (index, nic) = self.shared_nic_pio?;
+        let mut ports: Vec<_> = self
+            .ports
+            .iter()
+            .copied()
+            .filter(|p| p.device_index != index)
+            .collect();
+        let snapshot = nic.pci_snapshot();
+        let base = snapshot.io_bar2_base;
+        if snapshot.io_enabled && base != 0 && base <= u32::from(u16::MAX) - 7 && base & 7 == 0 {
+            if let Ok(range) = PortRange::new(
+                PortAddress::new(base as u16),
+                crate::nic_e1000::NIC_PCI_IO_BAR_BYTES,
+            ) {
+                if !ports.iter().any(|p| {
+                    u32::from(range.start.0) < p.range.end()
+                        && u32::from(p.range.start.0) < range.end()
+                }) {
+                    ports.push(PortRegionBinding {
+                        range,
+                        device_index: index,
+                    });
+                }
+            }
+        }
+        Some(ports)
     }
 
     /// The same view with the gate of the split `LOCK` of the vCPU thread (S6-34 step 8).
@@ -1447,8 +1482,9 @@ impl PortIo for SetStepPortIo<'_, '_> {
     type Error = BusAccessError;
 
     fn read_u8(&mut self, port: u16) -> Result<u8, Self::Error> {
-        let ports = self.0.ports;
         self.with_devices(|devices| {
+            let dynamic = self.0.current_shared_ports();
+            let ports = dynamic.as_deref().unwrap_or(self.0.ports);
             read_port_from(devices, ports, PortAddress::new(port), AccessWidth::Byte)
         })
         .or_else(|error| self.0.absorb_port(error, port, AccessWidth::Byte, None))
@@ -1456,8 +1492,9 @@ impl PortIo for SetStepPortIo<'_, '_> {
     }
 
     fn write_u8(&mut self, port: u16, value: u8) -> Result<(), Self::Error> {
-        let ports = self.0.ports;
         self.with_devices(|devices| {
+            let dynamic = self.0.current_shared_ports();
+            let ports = dynamic.as_deref().unwrap_or(self.0.ports);
             write_port_to(
                 devices,
                 ports,
@@ -1474,8 +1511,9 @@ impl PortIo for SetStepPortIo<'_, '_> {
     }
 
     fn read_u16(&mut self, port: u16) -> Result<u16, Self::Error> {
-        let ports = self.0.ports;
         self.with_devices(|devices| {
+            let dynamic = self.0.current_shared_ports();
+            let ports = dynamic.as_deref().unwrap_or(self.0.ports);
             read_port_from(devices, ports, PortAddress::new(port), AccessWidth::Word)
         })
         .or_else(|error| self.0.absorb_port(error, port, AccessWidth::Word, None))
@@ -1483,8 +1521,9 @@ impl PortIo for SetStepPortIo<'_, '_> {
     }
 
     fn write_u16(&mut self, port: u16, value: u16) -> Result<(), Self::Error> {
-        let ports = self.0.ports;
         self.with_devices(|devices| {
+            let dynamic = self.0.current_shared_ports();
+            let ports = dynamic.as_deref().unwrap_or(self.0.ports);
             write_port_to(
                 devices,
                 ports,
@@ -1501,16 +1540,18 @@ impl PortIo for SetStepPortIo<'_, '_> {
     }
 
     fn read_u32(&mut self, port: u16) -> Result<u32, Self::Error> {
-        let ports = self.0.ports;
         self.with_devices(|devices| {
+            let dynamic = self.0.current_shared_ports();
+            let ports = dynamic.as_deref().unwrap_or(self.0.ports);
             read_port_from(devices, ports, PortAddress::new(port), AccessWidth::Dword)
         })
         .or_else(|error| self.0.absorb_port(error, port, AccessWidth::Dword, None))
     }
 
     fn write_u32(&mut self, port: u16, value: u32) -> Result<(), Self::Error> {
-        let ports = self.0.ports;
         self.with_devices(|devices| {
+            let dynamic = self.0.current_shared_ports();
+            let ports = dynamic.as_deref().unwrap_or(self.0.ports);
             write_port_to(
                 devices,
                 ports,
@@ -1566,6 +1607,7 @@ impl MachineBus {
                 )),
                 gate: None,
                 ports,
+                shared_nic_pio: None,
                 mmio,
                 mmio_lens,
                 windows: firmware_set_windows
@@ -1598,6 +1640,7 @@ impl MachineBus {
                 devices: DeviceTable::Shared(&self.devices),
                 gate: None,
                 ports: &self.ports,
+                shared_nic_pio: self.nic_pio_device.zip(self.nic_pio_handle.as_ref()),
                 mmio: &self.mmio,
                 mmio_lens: &self.mmio_lens,
                 windows: self
@@ -2255,6 +2298,7 @@ impl MachineBus {
             firmware_set_windows: None,
             ports,
             nic_pio_device: None,
+            nic_pio_handle: None,
             nic_pio_binding: None,
             nic_pio_status: NicPioMappingStatus::Unconfigured,
             device_accesses: Arc::new(AtomicU64::new(0)),

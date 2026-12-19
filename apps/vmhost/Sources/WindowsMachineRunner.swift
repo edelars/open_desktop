@@ -251,12 +251,18 @@ struct WindowsRunOptions {
     var vcpuCount: UInt16 = 2
     /// The mode of the installation that this run belongs to (nil: the installed system).
     var installMode: InstallMode?
+    var natMAC: String? = nil
+    var dataDisks: [String] = []
 }
 
 struct WindowsRunExit {
     var exit: HelperProcess.Exit
     var result: WindowsHelperResult?
     var stderrTail: String
+
+    var nvmeFlushFailed: Bool {
+        result?.outcome == "nvme_flush_failed" || result?.errorCode == "nvme_flush"
+    }
 }
 
 /// What `Lifecycle` needs of the helper. `WindowsMachineRunner` is the real one.
@@ -312,6 +318,7 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         var finishTimeoutSeconds: Double = 120
         /// `--display-fd` of the process, the frame link to the UI.
         var displayFD: Int32?
+        var usbStorageFD: Int32?
         /// The reading of the frame memory is limited to this rate (EXECUTOR_CHANNELS_V1 section 3: 30 Hz).
         var frameIntervalNs: UInt64 = 33_000_000
         var useWatchdog = true
@@ -525,6 +532,10 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         // the start of the watchdog (the watchdog stays as the insurance with the hard limit).
         var arguments = baseArguments("run") + ["--memory-mib", String(options.memoryMiB), "--vcpus", String(options.vcpuCount),
                                                   "--stop-on-sigterm", "--stop-on-parent-exit", "--firmware", firmware] + lockArguments
+        if let mac = options.natMAC { arguments += ["--nat-mac", mac] }
+        if options.installMode == nil {
+            for name in options.dataDisks { arguments += ["--data-disk", name] }
+        }
         if wantsInput { arguments += ["--input-fd", "6", "--frame-shm-fd", "7"] }
         // The limit of guest restarts belongs to the installation modes only; the installed system runs under the executor's own policy.
         if options.installMode != nil { arguments += ["--reset-restarts", "32"] }
@@ -535,6 +546,10 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         // never for the installed system.
         if configuration.com1Completion, options.installMode == .unattended { arguments += ["--completion-source", "com1"] }
         var inherit = lockInherit
+        if wantsInput, let usb = configuration.usbStorageFD {
+            arguments += ["--usb-storage-fd", "8"]
+            inherit.append(HelperProcess.Inherit(source: usb, target: 8))
+        }
         if let input { inherit.append(HelperProcess.Inherit(source: input.readFD, target: 6)) }
         if let frames { inherit.append(HelperProcess.Inherit(source: frames.executorFD, target: 7)) }
         let process = try spawn(arguments: arguments, inherit: inherit, environmentDefaults: Self.runEnvironmentDefaults)
