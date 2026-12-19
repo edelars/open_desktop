@@ -15054,6 +15054,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     (Some(0xf2), false) => SseFpMiscKind::Cvtsd2ss,
                     _ => return Err(unsupported(self.length)),
                 }),
+                // VCVTDQ2PD (F3), VCVTPD2DQ (F2) and VCVTTPD2DQ (66): Intel SDM
+                // Vol. 2A pp. 3-244..3-247, 3-256..3-259, 3-263..3-266.
+                0xe6 => Some(match (prefixes.group1, prefixes.operand_override) {
+                    (Some(0xf3), false) => SseFpMiscKind::Cvtdq2pd,
+                    (Some(0xf2), false) => SseFpMiscKind::Cvtpd2dq,
+                    (None, true) => SseFpMiscKind::Cvttpd2dq,
+                    _ => return Err(unsupported(self.length)),
+                }),
                 // VUCOMISS/VUCOMISD (0F 2E) and VCOMISS/VCOMISD (0F 2F): pp selects
                 // the scalar width through the shape below.
                 0x2e | 0x2f => Some(match (prefixes.group1, prefixes.operand_override) {
@@ -15385,8 +15393,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 SseFpMiscKind::Cvtdq2ps | SseFpMiscKind::Cvtps2dq | SseFpMiscKind::Cvttps2dq => {
                     SseFpShape::Packed32
                 }
-                SseFpMiscKind::Cvtps2pd => SseFpShape::Packed32,
-                SseFpMiscKind::Cvtpd2ps => SseFpShape::Packed64,
+                SseFpMiscKind::Cvtps2pd | SseFpMiscKind::Cvtdq2pd => SseFpShape::Packed32,
+                SseFpMiscKind::Cvtpd2ps | SseFpMiscKind::Cvtpd2dq | SseFpMiscKind::Cvttpd2dq => {
+                    SseFpShape::Packed64
+                }
                 SseFpMiscKind::Cvtss2sd => SseFpShape::Scalar32,
                 SseFpMiscKind::Cvtsd2ss => SseFpShape::Scalar64,
                 SseFpMiscKind::Comi | SseFpMiscKind::Ucomi => {
@@ -15813,7 +15823,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | SseFpMiscKind::Cvtps2dq
                     | SseFpMiscKind::Cvttps2dq
                     | SseFpMiscKind::Cvtps2pd
+                    | SseFpMiscKind::Cvtdq2pd
                     | SseFpMiscKind::Cvtpd2ps
+                    | SseFpMiscKind::Cvtpd2dq
+                    | SseFpMiscKind::Cvttpd2dq
                     | SseFpMiscKind::Comi
                     | SseFpMiscKind::Ucomi
             ) && src1 != 0
@@ -44427,7 +44440,6 @@ mod tests {
             &[0xf2, 0xf2, 0x0f, 0xe6, 0xc1][..],       // repeated mandatory prefix
             &[0x41, 0xf2, 0x0f, 0xe6, 0xc1][..],       // reordered REX
             &[0x66, 0xf2, 0x0f, 0xe6, 0xc1][..],       // additional prefix
-            &[0xc5, 0xf9, 0xe6, 0xc1][..],             // VEX
             &[0x62, 0xf1, 0x7d, 0x08, 0xe6, 0xc1][..], // EVEX
         ] {
             assert!(
@@ -44671,7 +44683,6 @@ mod tests {
             &[0x66, 0x66, 0x0f, 0xe6, 0xc1][..],       // repeated mandatory prefix
             &[0x41, 0x66, 0x0f, 0xe6, 0xc1][..],       // reordered REX
             &[0xf2, 0x66, 0x0f, 0xe6, 0xc1][..],       // additional prefix
-            &[0xc5, 0xfd, 0xe6, 0xc1][..],             // VEX
             &[0x62, 0xf1, 0x7d, 0x08, 0xe6, 0xc1][..], // EVEX
         ] {
             assert!(
@@ -44682,6 +44693,117 @@ mod tests {
                 "{bytes:02x?}"
             );
         }
+    }
+
+    #[test]
+    fn vex_e6_conversions_decode_with_their_prefixes_and_reserved_vvvv() {
+        for (bytes, kind, shape, bits) in [
+            (
+                &[0xc5, 0xfa, 0xe6, 0xe9][..],
+                SseFpMiscKind::Cvtdq2pd,
+                SseFpShape::Packed32,
+                128,
+            ),
+            (
+                &[0xc5, 0xfb, 0xe6, 0xe9],
+                SseFpMiscKind::Cvtpd2dq,
+                SseFpShape::Packed64,
+                128,
+            ),
+            (
+                &[0xc5, 0xf9, 0xe6, 0xe9],
+                SseFpMiscKind::Cvttpd2dq,
+                SseFpShape::Packed64,
+                128,
+            ),
+            (
+                &[0xc5, 0xfe, 0xe6, 0xe9],
+                SseFpMiscKind::Cvtdq2pd,
+                SseFpShape::Packed32,
+                256,
+            ),
+            (
+                &[0xc5, 0xff, 0xe6, 0xe9],
+                SseFpMiscKind::Cvtpd2dq,
+                SseFpShape::Packed64,
+                256,
+            ),
+            (
+                &[0xc5, 0xfd, 0xe6, 0xe9],
+                SseFpMiscKind::Cvttpd2dq,
+                SseFpShape::Packed64,
+                256,
+            ),
+        ] {
+            let instruction = Memory::new(bytes).decode().unwrap();
+            assert_eq!(instruction.length as usize, bytes.len(), "{bytes:02x?}");
+            assert_eq!(
+                instruction.operation,
+                Operation::VexFpMisc {
+                    kind,
+                    shape,
+                    bits,
+                    destination: 5,
+                    src1: 0,
+                    source: Sse3Source::Register(1),
+                    immediate: 0,
+                },
+                "{bytes:02x?}"
+            );
+        }
+        // WIG: the three-byte C4 VEX prefix ignores W, as the two-byte C5 form does.
+        let instruction = Memory::new(&[0xc4, 0xe1, 0xf9, 0xe6, 0xe9])
+            .decode()
+            .unwrap();
+        assert_eq!(instruction.length, 5);
+        assert!(matches!(
+            instruction.operation,
+            Operation::VexFpMisc {
+                kind: SseFpMiscKind::Cvttpd2dq,
+                ..
+            }
+        ));
+        // A memory source keeps the VEX operation.
+        assert!(matches!(
+            Memory::new(&[0xc5, 0xf9, 0xe6, 0x01])
+                .decode()
+                .unwrap()
+                .operation,
+            Operation::VexFpMisc {
+                kind: SseFpMiscKind::Cvttpd2dq,
+                source: Sse3Source::Memory(_),
+                ..
+            }
+        ));
+        // VEX.vvvv is reserved: any value other than 1111b is Unsupported with opcode 0xE6.
+        for bytes in [
+            &[0xc5, 0xf1, 0xe6, 0xe9][..], // VCVTTPD2DQ with vvvv = 1110b
+            &[0xc5, 0xf2, 0xe6, 0xe9],     // VCVTDQ2PD with vvvv = 1110b
+            &[0xc5, 0xf3, 0xe6, 0xe9],     // VCVTPD2DQ with vvvv = 1110b
+        ] {
+            assert_eq!(
+                Memory::new(bytes).decode(),
+                Err(DecodeError::Unsupported {
+                    opcode: Opcode {
+                        map: OpcodeMap::Escape0f,
+                        byte: 0xe6,
+                    },
+                    length: 4,
+                }),
+                "{bytes:02x?}"
+            );
+        }
+        // 0F E6 without a mandatory prefix is still refused at the opcode.
+        assert_eq!(
+            Memory::new(&[0xc5, 0xf8, 0xe6, 0xe9]).decode(),
+            Err(DecodeError::Unsupported {
+                opcode: Opcode {
+                    map: OpcodeMap::Escape0f,
+                    byte: 0xe6,
+                },
+                length: 3,
+            })
+        );
     }
 
     #[test]

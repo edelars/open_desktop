@@ -39,6 +39,24 @@ m64 — в допущенных формах `general_steps=0`; полный `tu
 против ~6,8 с (общий шаг) на 300 000 итераций. Остальные broadcast-формы
 (BROADCASTSS/SD/F128/I128) по-прежнему идут через общий шаг.
 
+Коррекция E6 (2026-12-19, [ISSUE-887](../KNOWN_ISSUES.md#issue-887)):
+VEX `F3/F2/66 0F E6` (`VCVTDQ2PD`, `VCVTPD2DQ`, `VCVTTPD2DQ`) декодируются
+и исполняются общим шагом интерпретатора (128-битные — существующим ядром
+`sse_fp::misc` по лейну, 256-битные — асимметричным путём `step_vex_fp`);
+`VEX.vvvv` обязан быть `1111b`, `W = 1` допускается (WIG). VEX.128 обнуляет
+верхние 128 бит назначения; VEX.256 сужающие формы сохраняют оба набора
+результатов в битах 127:0 и обнуляют биты 255:128. При unmasked IE IE подавляет
+PE из другой лейны при фиксации MXCSR.
+Turbo оставляет формы общему шагу. Проверки: `long_decode::tests::vex_e6_conversions_*`
+и `crates/od-isa/tests/turbo_avx.rs` (`vex128_cvttpd2dq_*`, `vex128_cvtpd2dq_*`,
+`vex256_e6_conversions_*`, `vex_e6_conversions_memory_*`); unit test
+`execute::tests::vex256_double_to_int_unmasked_invalid_suppresses_precision_in_either_lane`
+проверяет приоритет IE над PE в обеих перестановках лейн. Живой повтор загрузки
+Windows не выполнялся. ISSUE-888 исправлен: unmasked IE/DE подавляет
+post-computation OE/UE/PE, тогда как post-only OE/UE не подавляет PE другой
+лейны; направленная проверка описана в
+[реестре проблем](../KNOWN_ISSUES.md#issue-888).
+
 ## Что есть сейчас
 
 - Гостевой SSE-стейт — `SseState { xmm: [[u8;16];16], mxcsr }` (`od-isa/src/state.rs`).

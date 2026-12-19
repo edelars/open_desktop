@@ -97,6 +97,31 @@ fn get_f32(bytes: &[u8; 16], lane: usize) -> f32 {
     ))
 }
 
+fn f64x2(a: f64, b: f64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&a.to_bits().to_le_bytes());
+    out[8..].copy_from_slice(&b.to_bits().to_le_bytes());
+    out
+}
+
+fn get_f64(bytes: &[u8; 16], lane: usize) -> f64 {
+    f64::from_bits(u64::from_le_bytes(
+        bytes[lane * 8..lane * 8 + 8].try_into().unwrap(),
+    ))
+}
+
+fn i32x4(a: i32, b: i32, c: i32, d: i32) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    for (i, v) in [a, b, c, d].iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn get_i32(bytes: &[u8; 16], lane: usize) -> i32 {
+    i32::from_le_bytes(bytes[lane * 4..lane * 4 + 4].try_into().unwrap())
+}
+
 /// VADDPS xmm0, xmm1, xmm2 (C5 F0 58 C2) decode + execute; upper half zeroed.
 #[test]
 fn vex128_addps_decodes_and_zeroes_upper() {
@@ -497,6 +522,221 @@ fn vex256_cvtpd2ps_narrows_into_low() {
         [1.5, 2.5, 3.5, 4.5]
     );
     assert_eq!(s.ymm_hi[0], [0; 16]);
+}
+
+/// VCVTTPD2DQ xmm5, xmm1 (c5 f9 e6 e9): the CPL3 instruction from the Windows
+/// 11 boot log (Run(Unsupported { opcode: 230 })). The conversion truncates both
+/// doubles toward zero into bits 63:0 and zeroes bits 127:64 and 255:128.
+#[test]
+fn vex128_cvttpd2dq_truncates_and_zeroes_upper() {
+    let code = [0xc5, 0xf9, 0xe6, 0xe9];
+    let decoded = long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+        .expect("VCVTTPD2DQ xmm5, xmm1 decodes");
+    assert!(matches!(
+        decoded.operation,
+        Operation::VexFpMisc {
+            kind: od_isa::long_decode::SseFpMiscKind::Cvttpd2dq,
+            shape: od_isa::long_decode::SseFpShape::Packed64,
+            bits: 128,
+            destination: 5,
+            src1: 0,
+            source: Sse3Source::Register(1),
+            ..
+        }
+    ));
+    let mut state = state_with(0);
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[1] = f64x2(1.9, -2.9);
+        sse.xmm[5] = [0xaa; 16];
+        sse.ymm_hi[5] = [0xbb; 16];
+    }
+    let mut mem = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(get_i32(&sse.xmm[5], 0), 1);
+    assert_eq!(get_i32(&sse.xmm[5], 1), -2);
+    assert_eq!(&sse.xmm[5][8..], &[0; 8], "bits 127:64 are zero");
+    assert_eq!(sse.ymm_hi[5], [0; 16], "VEX.128 zeroes bits 255:128");
+    assert_eq!(
+        sse.mxcsr,
+        0x1f80 | 0x20,
+        "the inexact results set PE only (all exceptions are masked)"
+    );
+    assert_eq!(state.rip, CODE + 4);
+}
+
+/// VCVTPD2DQ xmm5, xmm1 (c5 fb e6 e9) rounds by MXCSR.RC; VCVTDQ2PD xmm5, xmm1
+/// (c5 fa e6 e9) widens only the low two dwords and zeroes bits 255:128.
+#[test]
+fn vex128_cvtpd2dq_rounds_and_cvtdq2pd_widens() {
+    // VCVTPD2DQ: nearest-even is the default; 1.5 -> 2, 2.5 -> 2 (not truncation).
+    let code = [0xc5, 0xfb, 0xe6, 0xe9];
+    let mut state = state_with(0);
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[1] = f64x2(1.5, 2.5);
+        sse.xmm[5] = [0xaa; 16];
+        sse.ymm_hi[5] = [0xbb; 16];
+    }
+    let mut mem = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(get_i32(&sse.xmm[5], 0), 2);
+    assert_eq!(get_i32(&sse.xmm[5], 1), 2);
+    assert_eq!(&sse.xmm[5][8..], &[0; 8]);
+    assert_eq!(sse.ymm_hi[5], [0; 16]);
+
+    // MXCSR.RC = 11b (toward zero): 1.5 -> 1, 2.5 -> 2.
+    let mut state = state_with(0);
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.mxcsr = 0x1f80 | (3 << 13);
+        sse.xmm[1] = f64x2(1.5, 2.5);
+    }
+    let mut mem = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(get_i32(&sse.xmm[5], 0), 1);
+    assert_eq!(get_i32(&sse.xmm[5], 1), 2);
+    assert_eq!(sse.mxcsr, 0x1f80 | (3 << 13) | 0x20, "PE sticks");
+
+    // VCVTDQ2PD xmm5, xmm1: two signed dwords -> two doubles; high source bytes ignored.
+    let code = [0xc5, 0xfa, 0xe6, 0xe9];
+    let mut state = state_with(0);
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[1] = i32x4(7, -9, 0x7777, -0x7777);
+        sse.xmm[5] = [0xaa; 16];
+        sse.ymm_hi[5] = [0xbb; 16];
+    }
+    let mut mem = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(get_f64(&sse.xmm[5], 0), 7.0);
+    assert_eq!(get_f64(&sse.xmm[5], 1), -9.0);
+    assert_eq!(sse.ymm_hi[5], [0; 16], "VEX.128 zeroes bits 255:128");
+}
+
+/// The 256-bit VCVTDQ2PD/VCVTPD2DQ/VCVTTPD2DQ forms: widening reads one 128-bit
+/// source into both lanes; narrowing reads both source lanes and zeroes bits 255:128.
+#[test]
+fn vex256_e6_conversions_match_the_legacy_kernels() {
+    // VCVTDQ2PD ymm5, xmm1 (c5 fe e6 e9).
+    let code = [0xc5, 0xfe, 0xe6, 0xe9];
+    let mut state = state_with(0);
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[1] = i32x4(1, -2, 3, -4);
+        sse.xmm[5] = [0xaa; 16];
+        sse.ymm_hi[5] = [0xbb; 16];
+    }
+    let mut mem = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(get_f64(&sse.xmm[5], 0), 1.0);
+    assert_eq!(get_f64(&sse.xmm[5], 1), -2.0);
+    assert_eq!(get_f64(&sse.ymm_hi[5], 0), 3.0);
+    assert_eq!(get_f64(&sse.ymm_hi[5], 1), -4.0);
+
+    // VCVTPD2DQ xmm5, ymm1 (c5 ff e6 e9): round-to-nearest-even per lane.
+    let code = [0xc5, 0xff, 0xe6, 0xe9];
+    let mut state = state_with(0);
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[1] = f64x2(1.5, 2.5);
+        sse.ymm_hi[1] = f64x2(3.5, 4.5);
+        sse.xmm[5] = [0xaa; 16];
+        sse.ymm_hi[5] = [0xbb; 16];
+    }
+    let mut mem = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(
+        [0, 1, 2, 3].map(|lane| get_i32(&sse.xmm[5], lane)),
+        [2, 2, 4, 4]
+    );
+    assert_eq!(
+        sse.ymm_hi[5], [0; 16],
+        "the narrowing result zeroes the high lane"
+    );
+
+    // VCVTTPD2DQ xmm5, ymm1 (c5 fd e6 e9): truncation per lane.
+    let code = [0xc5, 0xfd, 0xe6, 0xe9];
+    let mut state = state_with(0);
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[1] = f64x2(1.9, -2.9);
+        sse.ymm_hi[1] = f64x2(3.1, -4.1);
+        sse.ymm_hi[5] = [0xbb; 16];
+    }
+    let mut mem = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(
+        [0, 1, 2, 3].map(|lane| get_i32(&sse.xmm[5], lane)),
+        [1, -2, 3, -4]
+    );
+    assert_eq!(sse.ymm_hi[5], [0; 16]);
+}
+
+/// Memory sources of the E6 conversions read exactly the VEX operand size (m64,
+/// m128, m256) at an unaligned address, with no 16-byte alignment requirement.
+#[test]
+fn vex_e6_conversions_memory_sources_read_the_exact_operand() {
+    // VCVTDQ2PD xmm0, m64 (c5 fa e6 00): the last 8 bytes of the RAM image only
+    // fit an 8-byte read; a 16-byte read would fail.
+    let code = [0xc5, 0xfa, 0xe6, 0x00];
+    let addr = 0x22000 - 8;
+    let mut state = state_with(0);
+    state.gpr[Register::Rax as usize] = addr;
+    let mut mem = Ram::new(CODE, &code);
+    mem.fill(addr, &i32x4(5, -6, 0, 0)[..8]);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(get_f64(&sse.xmm[0], 0), 5.0);
+    assert_eq!(get_f64(&sse.xmm[0], 1), -6.0);
+
+    // VCVTTPD2DQ xmm0, m128 (c5 f9 e6 00) at an unaligned address.
+    let code = [0xc5, 0xf9, 0xe6, 0x00];
+    let addr = 0x22000 - 17;
+    let mut state = state_with(0);
+    state.gpr[Register::Rax as usize] = addr;
+    let mut mem = Ram::new(CODE, &code);
+    mem.fill(addr, &f64x2(3.9, -4.9));
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(get_i32(&sse.xmm[0], 0), 3);
+    assert_eq!(get_i32(&sse.xmm[0], 1), -4);
+    assert_eq!(&sse.xmm[0][8..], &[0; 8]);
+
+    // VCVTTPD2DQ xmm0, m256 (c5 fd e6 00): the last 32 bytes of the image.
+    let code = [0xc5, 0xfd, 0xe6, 0x00];
+    let addr = 0x22000 - 32;
+    let mut state = state_with(0);
+    state.gpr[Register::Rax as usize] = addr;
+    let mut mem = Ram::new(CODE, &code);
+    let mut src = [0u8; 32];
+    src[..16].copy_from_slice(&f64x2(1.9, -2.9));
+    src[16..].copy_from_slice(&f64x2(3.9, -4.9));
+    mem.fill(addr, &src);
+    let outcome = execute::step(&mut state, &mut mem, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(
+        [0, 1, 2, 3].map(|lane| get_i32(&sse.xmm[0], lane)),
+        [1, -2, 3, -4]
+    );
+    assert_eq!(sse.ymm_hi[0], [0; 16]);
 }
 
 /// A5: XSAVE/XRSTOR round-trip of the YMM upper halves + header, XGETBV result,

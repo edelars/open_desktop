@@ -73684,7 +73684,8 @@ fn step_vex_fp(
             let Some(cr4) = state.cr4 else {
                 return Ok(StepOutcome::Unsupported { opcode });
             };
-            state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags_acc2;
+            let flags = vex_exception_flags(flags_acc2, mxcsr);
+            state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags;
             return fault(if cr4 & CR4_OSXMMEXCPT != 0 { 19 } else { 6 });
         }
         let sse = state.sse.as_mut().expect("checked above");
@@ -73695,7 +73696,7 @@ fn step_vex_fp(
             sse.ymm_hi[d] = outs[1];
         } else {
             // Narrowing: destination low 128 = outs[0][0..8] ++ outs[1][0..8]
-            // (each kernel run zeroes its own high half), ymm_hi zeroed.
+            // (the high 64 bits hold the second lane's result); ymm_hi is zeroed.
             sse.xmm[d][..8].copy_from_slice(&outs[0][..8]);
             sse.xmm[d][8..].copy_from_slice(&outs[1][..8]);
             sse.ymm_hi[d] = [0; 16];
@@ -73746,6 +73747,20 @@ fn step_vex_fp(
     }
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
+}
+
+/// Any unmasked pre-computation exception suppresses new post-computation flags
+/// across the packed operand; retain all pre flags. Post exceptions from distinct
+/// elements (such as OE and PE) remain independently sticky.
+fn vex_exception_flags(flags: u32, mxcsr: u32) -> u32 {
+    let pre = crate::sse_fp::MXCSR_IE | crate::sse_fp::MXCSR_DE | crate::sse_fp::MXCSR_ZE;
+    let post = crate::sse_fp::MXCSR_OE | crate::sse_fp::MXCSR_UE | crate::sse_fp::MXCSR_PE;
+    let unmasked_pre = flags & pre & !((mxcsr >> 7) & 0x7);
+    if unmasked_pre != 0 {
+        flags & !post
+    } else {
+        flags
+    }
 }
 
 /// TURBO_NEON_DIRECT N2: a VEX FMA3 form. Gates and operand access mirror the generic
@@ -82026,6 +82041,68 @@ mod tests {
     use crate::Register;
     use crate::memory::{AccessKind, page_fault_error_code};
     use crate::state::{Gdtr, SseState, X87State};
+
+    #[test]
+    fn vex256_double_to_int_unmasked_invalid_suppresses_precision_in_either_lane() {
+        for kind in [SseFpMiscKind::Cvtpd2dq, SseFpMiscKind::Cvttpd2dq] {
+            for invalid_in_high_lane in [false, true] {
+                let mut state = LongModeState::default();
+                state.rip = 0x1000;
+                state.cr4 = Some((1 << 18) | (1 << 10) | (1 << 9));
+                state.sse = Some(SseState {
+                    xmm: [[0; 16]; 16],
+                    ymm_hi: [[0; 16]; 16],
+                    mxcsr: 0x1f80 & !(1 << 7),
+                });
+                let sse = state.sse.as_mut().unwrap();
+                let lane = |a: f64, b: f64| {
+                    let mut bytes = [0; 16];
+                    bytes[..8].copy_from_slice(&a.to_bits().to_le_bytes());
+                    bytes[8..].copy_from_slice(&b.to_bits().to_le_bytes());
+                    bytes
+                };
+                sse.xmm[1] = lane(1.5, 2.0);
+                sse.ymm_hi[1] = lane(3.5, 4.0);
+                let invalid = lane(f64::NAN, 2.0);
+                if invalid_in_high_lane {
+                    sse.ymm_hi[1] = invalid;
+                } else {
+                    sse.xmm[1] = invalid;
+                }
+                sse.xmm[5] = [0xaa; 16];
+                sse.ymm_hi[5] = [0xbb; 16];
+
+                let mut memory = Memory::new(&[]);
+                let outcome = step_vex_fp(
+                    &mut state,
+                    &mut memory,
+                    AccessContext::default(),
+                    (
+                        FpForm::Misc(kind, 0),
+                        SseFpShape::Packed64,
+                        256,
+                        5,
+                        0,
+                        Sse3Source::Register(1),
+                    ),
+                    0xe6,
+                    0x1004,
+                )
+                .unwrap();
+                assert!(
+                    matches!(
+                        outcome,
+                        StepOutcome::Fault(ArchitecturalFault { vector: 19, .. })
+                    ),
+                    "kind={kind:?}, invalid_in_high_lane={invalid_in_high_lane}: {outcome:?}"
+                );
+                let sse = state.sse.as_ref().unwrap();
+                assert_eq!(sse.mxcsr & 0x3f, 1, "only IE is reported");
+                assert_eq!(sse.xmm[5], [0xaa; 16]);
+                assert_eq!(sse.ymm_hi[5], [0xbb; 16]);
+            }
+        }
+    }
 
     pub(super) struct Memory {
         code: Vec<u8>,
@@ -186996,6 +187073,119 @@ mod tests {
             assert!(memory.fetches.is_empty());
             assert!(memory.accesses.is_empty());
         }
+    }
+
+    #[test]
+    fn vex256_cvtpd2ps_cross_half_exception_precedence_and_sticky_flags() {
+        let lane = |a: f64, b: f64| {
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&a.to_bits().to_le_bytes());
+            bytes[8..].copy_from_slice(&b.to_bits().to_le_bytes());
+            bytes
+        };
+        let run = |low: [u8; 16], high: [u8; 16], mxcsr: u32| {
+            let mut state = LongModeState::default();
+            state.rip = 0x1000;
+            state.cr4 = Some((1 << 18) | (1 << 10) | (1 << 9));
+            state.sse = Some(SseState {
+                xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
+            state.sse.as_mut().unwrap().xmm[1] = low;
+            state.sse.as_mut().unwrap().ymm_hi[1] = high;
+            state.sse.as_mut().unwrap().xmm[5] = [0xaa; 16];
+            state.sse.as_mut().unwrap().ymm_hi[5] = [0xbb; 16];
+            let mut memory = Memory::new(&[]);
+            let outcome = step_vex_fp(
+                &mut state,
+                &mut memory,
+                AccessContext::default(),
+                (
+                    FpForm::Misc(SseFpMiscKind::Cvtpd2ps, 0),
+                    SseFpShape::Packed64,
+                    256,
+                    5,
+                    0,
+                    Sse3Source::Register(1),
+                ),
+                0x5a,
+                0x1004,
+            )
+            .unwrap();
+            (outcome, state)
+        };
+        let assert_fault = |outcome: StepOutcome, state: LongModeState, expected: u32| {
+            assert!(matches!(
+                outcome,
+                StepOutcome::Fault(ArchitecturalFault { vector: 19, .. })
+            ));
+            let sse = state.sse.as_ref().unwrap();
+            assert_eq!(sse.mxcsr & 0x3f, expected);
+            assert_eq!(state.rip, 0x1000);
+            assert_eq!(sse.xmm[5], [0xaa; 16]);
+            assert_eq!(sse.ymm_hi[5], [0xbb; 16]);
+        };
+
+        // Unmasked OE and PE from separate halves both remain sticky, regardless
+        // of order. Old sticky flags survive.
+        for overflow_low in [false, true] {
+            let (low, high) = if overflow_low {
+                (lane(1e300, 1.0), lane(1.1, 2.0))
+            } else {
+                (lane(1.1, 2.0), lane(1e300, 1.0))
+            };
+            let (outcome, state) = run(low, high, (0x1f80 & !(1 << 10)) | 0x6);
+            assert_fault(outcome, state, 0x6 | (1 << 3) | (1 << 5));
+        }
+
+        // Likewise, unmasked UE in one half does not erase PE in the other.
+        for underflow_low in [false, true] {
+            let (low, high) = if underflow_low {
+                (lane(1e-300, 1.0), lane(1.1, 2.0))
+            } else {
+                (lane(1.1, 2.0), lane(1e-300, 1.0))
+            };
+            let (outcome, state) = run(low, high, 0x1f80 & !(1 << 11));
+            assert_fault(outcome, state, (1 << 4) | (1 << 5));
+        }
+
+        // An unmasked pre-computation IE suppresses post-computation OE/PE.
+        let snan = f64::from_bits(0x7ff0_0000_0000_0001);
+        let subnormal = f64::from_bits(1);
+        let (outcome, state) = run(lane(snan, 1.0), lane(1e300, 1.1), 0x1f80 & !(1 << 7));
+        assert_fault(outcome, state, 1);
+
+        // IE and DE are both pre-computation exceptions; retain both when
+        // unmasked, but suppress post-computation flags from the other half.
+        let (outcome, state) = run(
+            lane(snan, 1.0),
+            lane(subnormal, 1e300),
+            0x1f80 & !((1 << 7) | (1 << 8)),
+        );
+        assert_fault(outcome, state, 0x3);
+        let (outcome, state) = run(
+            lane(subnormal, 1e300),
+            lane(snan, 1.0),
+            0x1f80 & !((1 << 7) | (1 << 8)),
+        );
+        assert_fault(outcome, state, 0x3);
+
+        // An unmasked denormal operand does the same; DAZ converts it to zero
+        // and therefore allows the unmasked overflow from the other half.
+        let subnormal = f64::from_bits(1);
+        let (outcome, state) = run(lane(subnormal, 1.0), lane(1e300, 1.1), 0x1f80 & !(1 << 8));
+        assert_fault(outcome, state, 1 << 1);
+        let (outcome, state) = run(
+            lane(subnormal, 1.0),
+            lane(1e300, 1.1),
+            (0x1f80 & !(1 << 10)) | (1 << 6),
+        );
+        assert_fault(outcome, state, (1 << 3) | (1 << 5));
+
+        // With IE masked, its sticky flag does not suppress an unmasked OE.
+        let (outcome, state) = run(lane(snan, 1.0), lane(1e300, 1.1), 0x1f80 & !(1 << 10));
+        assert_fault(outcome, state, 1 | (1 << 3) | (1 << 5));
     }
 }
 

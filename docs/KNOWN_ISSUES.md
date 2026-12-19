@@ -12,6 +12,25 @@
 
 ## Записи
 
+<a id="issue-888"></a>
+### ISSUE-888 — Решена: VEX.256 `VCVTPD2PS` неверно фиксировал post-computation flags при unmasked pre-computation exception
+
+- **Дата и компонент.** 2026-12-19, `crates/od-isa/src/execute.rs` (`step_vex_fp`, асимметричные конверсии).
+- **Наблюдение и последствия.** Код асимметричной ветви объединял flags от двух 128-битных вызовов `sse_fp::misc` через OR. Поэтому post-computation OE/UE/PE из одной половины могли пережить unmasked pre-computation IE/DE из другой, хотя они должны подавляться для packed operand. Для post-computation исключений OE/UE сами по себе не подавляют PE другого элемента.
+- **Исправление.** При fault в packed асимметричных конверсиях новый пост-флаговый набор OE/UE/PE очищается, если присутствует любой unmasked pre-флаг IE/DE/ZE; уже возникшие IE/DE/ZE сохраняются. Post-only комбинации оставляют OE/UE/PE всех элементов.
+- **Источник.** Intel 64 and IA-32 Architectures Software Developer’s Manual, Vol. 1, §11.5.3.2–3, document 253665-086US (December 2024), [PDF, p. 284](https://cdrdv2-public.intel.com/843827/253665-sdm-vol-1-dec-24.pdf#page=284).
+- **Проверка.** `execute::tests::vex256_cvtpd2ps_cross_half_exception_precedence_and_sticky_flags` направленно проверяет обе перестановки OE/PE и UE/PE, unmasked IE/DE в обеих перестановках, masked IE, DAZ, старые sticky flags, отсутствие записи результата и неизменный RIP. `cargo test --offline -p od-isa --lib vex256_cvtpd2ps_cross_half_exception_precedence_and_sticky_flags` прошёл.
+- **Статус.** Решена 2026-12-19. Проверена по семантике ядра и целевыми unit-тестами; сравнение с физическим процессором не выполнялось.
+
+<a id="issue-887"></a>
+### ISSUE-887 — Решена: VEX-декодер отвергал `VCVTTPD2DQ` (`0F E6`) при загрузке Windows
+
+- **Дата и компонент.** 2026-12-19, `crates/od-isa/src/long_decode.rs` (`decode_vex_after_first`), `crates/od-isa/src/execute.rs` (`step_vex_fp`).
+- **Наблюдение и последствия.** Запуск установки Windows 11 в `~/Documents/Open Desktop/Windows 11.odvm` (2026-12-19 07:53) завершился `run_error`: `VcpuQuantum { cpu: 3, detail: "Run(Unsupported { opcode: 230 }); page_fault: None; memory_error: None" }`. В `logs/stop.json` vCPU 3 в CPL3, RIP `0x7ffdaa43b931`, байты `c5 f9 e6 e9` (`VCVTTPD2DQ xmm5, xmm1`); `logs/phase.jsonl` — 20 450 265 934 инструкции и 4 528 524 кванта до остановки; `install/state.json` — фаза `installing`. VEX-декодер принимал `0F 5B` и `0F 5A` с конверсиями, но `0F E6` с `66`/`F2`/`F3` не входил в таблицу `misc` и падал в `Unsupported { opcode: 0xE6 }` (230); legacy-формы `F3/F2/66 0F E6` при этом декодировались. `step_vex_fp` уже содержал асимметричный путь для `Cvtdq2pd`/`Cvtpd2dq`/`Cvttpd2dq`, но до него исполнение не доходило.
+- **Исправление.** В таблицу `misc` VEX-декодера добавлены `0xE6`: `VCVTDQ2PD` (F3, `Packed32`), `VCVTPD2DQ` (F2, `Packed64`) и `VCVTTPD2DQ` (66, `Packed64`); `VEX.vvvv` обязан быть `1111b` (`src1 == 0`), как у остальных VEX-конверсий; форма с `W = 1` допускается (WIG). 128-битные формы исполняет существующее ядро `sse_fp::misc` по лейну, 256-битные — существующий асимметричный путь `step_vex_fp`; VEX.128 обнуляет биты 255:128, а VEX.256 сужающие формы записывают результат в биты 127:0 (включая 127:64) и обнуляют 255:128. При unmasked IE IE подавляет PE из другой лейны при фиксации MXCSR. Turbo оставляет эти формы общему шагу, как остальные `VexFpMisc` кроме CMP/COMI.
+- **Проверка.** `cargo test --offline -p od-isa --lib long_decode::tests` — 456 passed (новый `vex_e6_conversions_decode_with_their_prefixes_and_reserved_vvvv` и обновлённые тесты соседних legacy-форм); полный `cargo test --offline -p od-isa --lib` ранее дал 2842 passed, 1 ignored; новый направленный unit test `execute::tests::vex256_double_to_int_unmasked_invalid_suppresses_precision_in_either_lane` прошёл отдельно (оба вида narrowing и NaN в каждой лейне); `cargo test --offline -p od-isa --test turbo_avx` — 28 passed (новые `vex128_cvttpd2dq_truncates_and_zeroes_upper`, `vex128_cvtpd2dq_rounds_and_cvtdq2pd_widens`, `vex256_e6_conversions_match_the_legacy_kernels`, `vex_e6_conversions_memory_sources_read_the_exact_operand`); `cargo test --offline -p od-isa --test s2_37_cvt_int` — 36 passed; `cargo fmt --all -- --check` и `cargo check --workspace --all-targets --offline` прошли. Живой повтор установки Windows после исправления не выполнялся.
+- **Статус.** Решена 2026-12-19. Следующий шаг — повторный запуск установки Windows 11 и разбор следующей границы, если она появится. Описание реализации — [TURBO_AVX](plans/TURBO_AVX.md).
+
 <a id="issue-881"></a>
 ### ISSUE-881 — Решена: AP-трамплин Windows отвергался на `MOV CR4` с `CR4.OSXSAVE`
 
