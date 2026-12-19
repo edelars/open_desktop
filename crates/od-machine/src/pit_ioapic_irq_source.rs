@@ -614,7 +614,7 @@ mod tests {
     #[test]
     fn owned_deadline_reader_tracks_real_pit_through_uart_nvme_nic_chain() {
         use crate::irq_source::BoardIrqSource;
-        use crate::nic_e1000::irq_source::NicIoapicIrqSource;
+        use crate::nic_e1000::irq_source::{NicIntxLine, NicIoapicIrqSource};
         use crate::nic_e1000::{NicConfig, NicDevice};
         use crate::nvme::irq_source::NvmeIoapicIrqSource;
         use crate::uart_ioapic_irq_source::UartIoapicIrqSource;
@@ -629,7 +629,7 @@ mod tests {
             mac: [0x02, 0, 0, 0, 0, 1],
         })
         .unwrap();
-        let chain = NicIoapicIrqSource::new(Box::new(nvme_source), nic, io);
+        let chain = NicIoapicIrqSource::new(Box::new(nvme_source), NicIntxLine::new(nic, io));
         let reader = chain.deadline_reader().expect("PIT-backed chain opts in");
         drop(chain);
         assert_eq!(reader(), None);

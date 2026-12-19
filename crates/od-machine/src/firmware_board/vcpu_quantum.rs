@@ -1480,6 +1480,7 @@ mod tests {
                 stop_on_pit_write: false,
                 nvme: Vec::new(),
                 xhci: None,
+                nic: None,
                 nvme_scalar: false,
                 uart_irq_source: Some(&$pic_source),
                 uart_ioapic_source: Some(&$io_source),
