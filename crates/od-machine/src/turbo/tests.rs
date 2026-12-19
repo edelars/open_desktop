@@ -11814,6 +11814,65 @@ fn vex_moves_match_the_general_step() {
     assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
     assert_eq!(out.turbo.fp.as_ref().unwrap().sse.ymm_hi[3], [0; 16]);
 
+    // VMOVNTDQ is decoded to the aligned packed-move operation and is admitted
+    // by the existing VEX move template. Check both widths and memory orders.
+    for (name, code, bits, seed) in [
+        (
+            "vmovntdq128",
+            &[0xc5, 0xf9, 0xe7, 0x0b][..],
+            128u32,
+            0xb11u64,
+        ),
+        (
+            "vmovntdq256",
+            &[0xc5, 0xfd, 0xe7, 0x0b][..],
+            256u32,
+            0xb12u64,
+        ),
+    ] {
+        let placed = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(seed);
+            machine.state.gpr[usize::from(RBX)] = DATA_PTR;
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.xmm[1] = [0xa5; 16];
+            fp.sse.ymm_hi[1] = [0x5a; 16];
+            put(&machine.bus, DATA_PTR, &[0xcc; 32]);
+        };
+        let (relaxed, tso) = Case::new(name, seed, &prepare)
+            .program(code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [relaxed, tso] {
+            assert_eq!(out.retired, 1, "{name}: {:?}", out.stats);
+            assert_eq!(out.stats.general_steps, 0, "{name}: {:?}", out.stats);
+            assert_eq!(get_qword(&out.turbo.bus, DATA_PTR), 0xa5a5_a5a5_a5a5_a5a5);
+            assert_eq!(
+                get_qword(&out.turbo.bus, DATA_PTR + 8),
+                0xa5a5_a5a5_a5a5_a5a5
+            );
+            assert_eq!(
+                get_qword(&out.turbo.bus, DATA_PTR + 16),
+                if bits == 256 {
+                    0x5a5a_5a5a_5a5a_5a5a
+                } else {
+                    0xcccc_cccc_cccc_cccc
+                }
+            );
+            assert_eq!(
+                get_qword(&out.turbo.bus, DATA_PTR + 24),
+                if bits == 256 {
+                    0x5a5a_5a5a_5a5a_5a5a
+                } else {
+                    0xcccc_cccc_cccc_cccc
+                }
+            );
+        }
+    }
+
     // VMOVSS xmm0, xmm0, xmm1 (dst == src1) and VMOVSD xmm2, xmm3, xmm2 (dst == src):
     // the merge reads both operands before writing the destination.
     for (name, dst, src1, src, double, seed) in [

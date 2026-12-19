@@ -4,6 +4,7 @@
 
 use od_isa::execute::{self, StepOutcome};
 use od_isa::long_decode::{self, Operation, Sse3Source};
+use od_isa::memory::ArchitecturalFault;
 use od_isa::state::SseState;
 use od_isa::{AccessContext, GuestMemory, LongModeState, MemoryError, Register};
 
@@ -330,6 +331,101 @@ fn vex256_moves_and_logic() {
     assert_eq!(get_f32(&s3.xmm[0], 1), 8.0);
     assert_eq!(get_f32(&s3.xmm[0], 3), 6.0);
     assert_eq!(s3.ymm_hi[0], [0; 16]);
+}
+
+#[test]
+fn vex_movntdq_stores_aligned_128_and_256_bit_operands() {
+    for (code, bits) in [
+        (&[0xc5, 0xf9, 0xe7, 0x0b][..], 128usize),
+        (&[0xc5, 0xfd, 0xe7, 0x0b][..], 256usize),
+    ] {
+        let mut state = state_with(0);
+        state.gpr[Register::Rbx as usize] = DATA;
+        state.rflags = 0x8d7;
+        {
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[1] = [0xa5; 16];
+            sse.ymm_hi[1] = [0x5a; 16];
+        }
+        let before_sse = state.sse.clone();
+        let mut memory = Ram::new(CODE, code);
+        memory.fill(DATA, &[0xcc; 32]);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+        assert_eq!(state.rip, CODE + code.len() as u64);
+        assert_eq!(state.rflags, 0x8d7);
+        assert_eq!(state.sse, before_sse);
+        assert_eq!(
+            &memory.bytes[DATA as usize..DATA as usize + 16],
+            &[0xa5; 16]
+        );
+        assert_eq!(
+            &memory.bytes[DATA as usize + 16..DATA as usize + 32],
+            if bits == 256 {
+                &[0x5a; 16]
+            } else {
+                &[0xcc; 16]
+            }
+        );
+    }
+
+    // The 128-bit form requires only 16-byte alignment.
+    let code = [0xc5, 0xf9, 0xe7, 0x0b];
+    let mut state = state_with(0);
+    state.gpr[Register::Rbx as usize] = DATA + 8;
+    let before = state.clone();
+    let mut memory = Ram::new(CODE, &code);
+    memory.fill(DATA, &[0xcc; 32]);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(
+        outcome,
+        StepOutcome::Fault(ArchitecturalFault {
+            vector: 13,
+            error_code: Some(0),
+            ..
+        })
+    ));
+    assert_eq!(state, before);
+    assert_eq!(
+        &memory.bytes[DATA as usize..DATA as usize + 32],
+        &[0xcc; 32]
+    );
+
+    // A 256-bit non-temporal store requires 32-byte alignment and faults before
+    // changing either memory or architectural state.
+    let code = [0xc5, 0xfd, 0xe7, 0x0b];
+    let mut state = state_with(0);
+    state.gpr[Register::Rbx as usize] = DATA + 16;
+    let before = state.clone();
+    let mut memory = Ram::new(CODE, &code);
+    memory.fill(DATA, &[0xcc; 64]);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(
+        outcome,
+        StepOutcome::Fault(ArchitecturalFault {
+            vector: 13,
+            error_code: Some(0),
+            ..
+        })
+    ));
+    assert_eq!(state, before);
+    assert_eq!(
+        &memory.bytes[DATA as usize..DATA as usize + 64],
+        &[0xcc; 64]
+    );
+
+    // The XCR0 YMM gate faults before an otherwise unmapped store address is touched.
+    let mut state = state_with(0);
+    state.xcr0 = Some(0b010);
+    state.gpr[Register::Rbx as usize] = 0x8000_0000;
+    let before = state.clone();
+    let mut memory = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(
+        outcome,
+        StepOutcome::Fault(ArchitecturalFault { vector: 6, .. })
+    ));
+    assert_eq!(state, before);
 }
 
 /// VPADDQ ymm0, ymm1, ymm2 (C4 E1 FD D4 C2-ish, 3-byte VEX with W0) and
@@ -685,6 +781,97 @@ fn vex256_e6_conversions_match_the_legacy_kernels() {
         [1, -2, 3, -4]
     );
     assert_eq!(sse.ymm_hi[5], [0; 16]);
+}
+
+#[test]
+fn vex_roundsd_uses_src1_for_merge_and_src2_for_rounding() {
+    // VROUNDSD xmm2, xmm0, xmm1, 3: the merge source and scalar source differ.
+    // imm[1:0]=3 truncates, imm[3]=0 allows masked PE to become sticky.
+    let code = [0xc4, 0xe3, 0x79, 0x0b, 0xd1, 0x03];
+    let mut state = state_with(0);
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[0] = f64x2(-17.0, 77.25);
+        sse.xmm[1] = f64x2(1.9, -33.0);
+        sse.xmm[2] = [0xaa; 16];
+        sse.ymm_hi[2] = [0xbb; 16];
+    }
+    let mut memory = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(get_f64(&sse.xmm[2], 0), 1.0);
+    assert_eq!(
+        get_f64(&sse.xmm[2], 1),
+        77.25,
+        "upper qword comes from src1"
+    );
+    assert_eq!(sse.ymm_hi[2], [0; 16], "VEX.128 zeroes the YMM upper half");
+    assert_eq!(sse.mxcsr & 0x3f, 1 << 5, "inexact truncation sets PE");
+    assert_eq!(state.rip, CODE + 6);
+
+    // Destination may alias src1: preserve its old upper qword before writing low.
+    let code = [0xc4, 0xe3, 0x69, 0x0b, 0xd1, 0x0b]; // VROUNDSD xmm2,xmm2,xmm1,11
+    let mut state = state_with(0);
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[2] = f64x2(400.0, -18.5);
+        sse.xmm[1] = f64x2(2.9, 90.0);
+        sse.mxcsr |= 1 << 5; // previous sticky PE must survive suppression
+    }
+    let mut memory = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(
+        get_f64(&sse.xmm[2], 0),
+        2.0,
+        "imm[1:0]=3 truncates toward zero"
+    );
+    assert_eq!(get_f64(&sse.xmm[2], 1), -18.5);
+    assert_eq!(
+        sse.mxcsr & 0x3f,
+        1 << 5,
+        "imm[3] suppresses new PE but preserves sticky PE"
+    );
+
+    // Destination may also alias src2; read the scalar source before commit.
+    let code = [0xc4, 0xe3, 0x71, 0x0b, 0xd2, 0x03]; // VROUNDSD xmm2,xmm1,xmm2,3
+    let mut state = state_with(0);
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[1] = f64x2(-1.0, 64.125);
+        sse.xmm[2] = f64x2(-2.9, 88.0);
+    }
+    let mut memory = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(get_f64(&sse.xmm[2], 0), -2.0);
+    assert_eq!(get_f64(&sse.xmm[2], 1), 64.125);
+}
+
+#[test]
+fn vex_roundsd_memory_reads_unaligned_m64_and_merges_src1() {
+    // VROUNDSD xmm0, xmm1, m64, 3: check a 16-byte-unaligned operand and an
+    // exact 8-byte read at the end of the RAM image.
+    let code = [0xc4, 0xe3, 0x71, 0x0b, 0x00, 0x03];
+    for address in [0x22000 - 9, 0x22000 - 8] {
+        let mut state = state_with(0);
+        state.gpr[Register::Rax as usize] = address;
+        state.sse.as_mut().unwrap().xmm[1] = f64x2(1.0, -9.75);
+        let mut memory = Ram::new(CODE, &code);
+        memory.fill(address, &1.9f64.to_bits().to_le_bytes());
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{outcome:?}, addr={address:#x}"
+        );
+        let sse = state.sse.as_ref().unwrap();
+        assert_eq!(get_f64(&sse.xmm[0], 0), 1.0);
+        assert_eq!(get_f64(&sse.xmm[0], 1), -9.75);
+        assert_eq!(sse.ymm_hi[0], [0; 16]);
+    }
 }
 
 /// Memory sources of the E6 conversions read exactly the VEX operand size (m64,

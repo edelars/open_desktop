@@ -181,6 +181,9 @@ pub enum SseFpArithKind {
 /// UCOMISD pp. 4-733..4-734, UCOMISS pp. 4-735..4-736 (edition 325462-093US).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SseFpMiscKind {
+    /// VEX `66 0F 3A 0B /r ib`: scalar binary64 rounding with independent
+    /// `src1` merge input. Executed through the existing `sse_fp::round` core.
+    Roundsd,
     /// `0F C2 /r ib`: the predicate is imm8 bits 2:0 (bits 7:3 are reserved: the executor refuses them).
     Cmp,
     /// `0F 2F`: ordered compare of the low elements into ZF, PF, CF (a quiet NaN is invalid too).
@@ -3683,8 +3686,8 @@ pub enum Operation {
         immediate: u8,
     },
     /// TURBO_AVX A3: a VEX-encoded packed move (VMOVAPS/VMOVUPS/VMOVAPD/VMOVUPD/
-    /// VMOVDQA/VMOVDQU, load or store; `aligned` faults #GP(0) on misalignment).
-    /// A load zeroes the top half at 128 bits; a store writes only `bits`.
+    /// VMOVDQA/VMOVDQU/VMOVNTDQ, load or store; `aligned` faults #GP(0) on
+    /// misalignment). A load zeroes the top half at 128 bits; a store writes only `bits`.
     VexMove128 {
         bits: u32,
         store: bool,
@@ -14887,7 +14890,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
         // Maps 2 (0F38) and 3 (0F3A) carry only the cross-lane forms of A4b; the
         // arith/misc/logic/move tables below are map-1 forms and simply won't match
         // their opcodes there (the cross table is consulted first when it matches).
-        let bits = vex.bits();
+        // VROUNDSD is VEX.LIG: either L encoding denotes its 128-bit scalar form.
+        // W is also ignored (WIG).
+        let vex_roundsd = vex.map == 3 && vex.pp == 1 && opcode_byte == 0x0b;
+        let bits = if vex_roundsd { 128 } else { vex.bits() };
         // VEX.128 VPCLMULQDQ requires PCLMULQDQ and AVX; VEX.256 requires
         // the separate VPCLMULQDQ feature. Both share the unmasked lane operation.
         if vex.map == 3 && vex.pp == 1 && opcode_byte == 0x44 {
@@ -15038,7 +15044,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else {
             None
         };
-        let misc = if vex.map == 1 {
+        let misc = if vex_roundsd {
+            Some(SseFpMiscKind::Roundsd)
+        } else if vex.map == 1 {
             match opcode_byte {
                 0xc2 => Some(SseFpMiscKind::Cmp),
                 0x5b => Some(match (prefixes.group1, prefixes.operand_override) {
@@ -15108,6 +15116,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
                         _ => return Err(unsupported(self.length)),
                     };
                     Some((opcode_byte == 0x7f, aligned))
+                }
+                // VMOVNTDQ is a memory-only aligned store; VEX.vvvv is reserved
+                // (checked below), L selects 128/256 bits, and W is ignored.
+                0xe7 if prefixes.operand_override && prefixes.group1.is_none() => {
+                    Some((true, true))
                 }
                 _ => None,
             }
@@ -15399,6 +15412,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 }
                 SseFpMiscKind::Cvtss2sd => SseFpShape::Scalar32,
                 SseFpMiscKind::Cvtsd2ss => SseFpShape::Scalar64,
+                SseFpMiscKind::Roundsd => SseFpShape::Scalar64,
                 SseFpMiscKind::Comi | SseFpMiscKind::Ucomi => {
                     if prefixes.operand_override {
                         SseFpShape::Scalar64
@@ -15618,6 +15632,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     xmm: destination,
                     mem: memory,
                 },
+                Sse3Source::Register(_) if opcode_byte == 0xe7 => {
+                    return Err(unsupported(self.length));
+                }
                 Sse3Source::Register(rm) => Operation::VexMoveReg {
                     bits,
                     destination: if store { rm } else { destination },
@@ -15812,7 +15829,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
         } else {
             let kind = misc.expect("misc table matched above");
-            let immediate = if kind == SseFpMiscKind::Cmp {
+            let immediate = if matches!(kind, SseFpMiscKind::Cmp | SseFpMiscKind::Roundsd) {
                 self.byte()?
             } else {
                 0
@@ -44804,6 +44821,80 @@ mod tests {
                 length: 3,
             })
         );
+    }
+
+    #[test]
+    fn vex_roundsd_decodes_three_operands_and_treats_l_and_w_as_ignored() {
+        for (bytes, encoded_bits) in [
+            (&[0xc4, 0xe3, 0x71, 0x0b, 0xd1, 0x03][..], 128),
+            // VEX.L=1, W=1 are both ignored by VROUNDSD (LIG/WIG).
+            (&[0xc4, 0xe3, 0xf5, 0x0b, 0xd1, 0x03], 256),
+        ] {
+            let instruction = Memory::new(bytes).decode().unwrap();
+            assert_eq!(instruction.length as usize, bytes.len());
+            assert_eq!(
+                instruction.vex.unwrap().bits(),
+                encoded_bits,
+                "raw encoded L bit"
+            );
+            assert_eq!(
+                instruction.operation,
+                Operation::VexFpMisc {
+                    kind: SseFpMiscKind::Roundsd,
+                    shape: SseFpShape::Scalar64,
+                    bits: 128,
+                    destination: 2,
+                    src1: 1,
+                    source: Sse3Source::Register(1),
+                    immediate: 3,
+                }
+            );
+        }
+        let mut memory = Memory::new(&[0xc4, 0xe3, 0x71, 0x0b, 0x10, 0x03]);
+        assert!(matches!(
+            memory.decode().unwrap().operation,
+            Operation::VexFpMisc {
+                kind: SseFpMiscKind::Roundsd,
+                bits: 128,
+                source: Sse3Source::Memory(_),
+                src1: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn vex_movntdq_decodes_only_memory_forms_with_reserved_vvvv_and_wig() {
+        for (bytes, bits) in [
+            (&[0xc5, 0xf9, 0xe7, 0x09][..], 128),
+            (&[0xc5, 0xfd, 0xe7, 0x09][..], 256),
+            // VEX.W is ignored for VMOVNTDQ.
+            (&[0xc4, 0xe1, 0xfd, 0xe7, 0x09][..], 256),
+        ] {
+            let mut memory = Memory::new(bytes);
+            let instruction = memory.decode().unwrap();
+            assert_eq!(instruction.length as usize, bytes.len());
+            assert!(matches!(
+                instruction.operation,
+                Operation::VexMove128 {
+                    bits: decoded_bits,
+                    store: true,
+                    aligned: true,
+                    xmm: 1,
+                    ..
+                } if decoded_bits == bits
+            ));
+        }
+
+        // VEX.vvvv is reserved (all ones in its encoded form), and r/m must be memory.
+        for bytes in [
+            &[0xc5, 0xe5, 0xe7, 0x09][..], // encoded vvvv != 1111b
+            &[0xc5, 0xfd, 0xe7, 0xc1][..], // register r/m is not a legal store destination
+            &[0xc5, 0xf8, 0xe7, 0x09][..], // missing 66 mandatory prefix
+        ] {
+            let mut memory = Memory::new(bytes);
+            assert!(memory.decode().is_err(), "{bytes:02x?}");
+        }
     }
 
     #[test]

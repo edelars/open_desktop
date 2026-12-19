@@ -51,25 +51,59 @@ Turbo оставляет формы общему шагу. Проверки: `lo
 и `crates/od-isa/tests/turbo_avx.rs` (`vex128_cvttpd2dq_*`, `vex128_cvtpd2dq_*`,
 `vex256_e6_conversions_*`, `vex_e6_conversions_memory_*`); unit test
 `execute::tests::vex256_double_to_int_unmasked_invalid_suppresses_precision_in_either_lane`
-проверяет приоритет IE над PE в обеих перестановках лейн. Живой повтор загрузки
-Windows не выполнялся. ISSUE-888 исправлен: unmasked IE/DE подавляет
+проверяет приоритет IE над PE в обеих перестановках лейн. В диагностическом
+запуске Windows 11 от 2026-12-19 runner завершился по host `SIGTERM` после
+77 225 503 764 инструкций и 10 848 857 квантов, без терминальных ошибок
+(`page_fault=null`, `memory_error=null`); установка осталась в `installing`.
+Полное завершение Windows и прохождение конкретного RIP не подтверждены.
+Счётчики NVMe системного диска: 652 команды записи, 9792 записанных сектора.
+ISSUE-888 исправлен: unmasked IE/DE подавляет
 post-computation OE/UE/PE, тогда как post-only OE/UE не подавляет PE другой
 лейны; направленная проверка описана в
 [реестре проблем](../KNOWN_ISSUES.md#issue-888).
 
+Коррекция `VROUNDSD` (2026-12-19, [ISSUE-889](../KNOWN_ISSUES.md#issue-889)):
+добавлена VEX-форма `66 0F 3A 0B /r ib` с LIG/WIG и эффективной шириной 128 бит.
+Исполнение использует существующее `sse_fp::round`: imm[2] выбирает MXCSR.RC,
+imm[3] подавляет PE, старший qword XMM копируется из SRC1, а YMM-high обнуляется.
+Unmasked IE по SNaN доставляет `#XM` без фиксации destination/RIP; double
+subnormal не вызывает DE, DAZ учитывается. Проверки decoder, `step_vex_fp` и
+интеграционные тесты пакета `od-isa` (`turbo_avx`, общий interpreter, не Turbo-путь)
+перечислены в [ISSUE-889](../KNOWN_ISSUES.md#issue-889).
+Полный `od-isa --lib` прошёл (2848 passed, 1 ignored), `turbo_avx` — 31 passed;
+`cargo fmt --all -- --check` и workspace `cargo check --all-targets --offline`
+также прошли.
+Повторный GUI-запуск Windows после коррекции остановился на новой границе
+`VMOVNTDQ` (`Unsupported opcode 231`; [ISSUE-890](../KNOWN_ISSUES.md#issue-890)).
+Этот запуск не подтверждает достижение исходного RIP `VROUNDSD`.
+
+Коррекция `VMOVNTDQ` (2026-12-19, [ISSUE-890](../KNOWN_ISSUES.md#issue-890)):
+добавлены VEX.128/256 `66 0F E7 /r` memory-only формы. W игнорируется,
+`vvvv=1111b` обязателен; выравнивание 16/32 байта проверяется до обращения к
+операнду, а 256-битная aligned запись передаётся adapter одним 32-байтным
+операндом. Adapter проверяет права/трансляцию и физический диапазон, затем
+фиксирует запись с уведомлением dirty/code-page tracking; аппаратная
+межпроцессорная 32-байтная атомарность не заявляется. В Turbo инструкция
+использует существующий `SseForm::VexMove128` template. Проверки decoder,
+interpreter и adapter перечислены в [ISSUE-890](../KNOWN_ISSUES.md#issue-890);
+Turbo differential test проверяет VEX.128/256 template в Relaxed и TSO
+(general_steps=0). GUI-запуск после реализации начат 2026-12-19 примерно в
+10:19 local. Через более чем шесть минут Windows оставалась на экране
+`Please wait` со статусом `installing`; runner оставался жив и использовал около
+386% CPU. `Unsupported opcode 231` не повторился, но исполнение прежнего RIP не
+прослежено и завершение установки не подтверждено. Это наблюдение не доказывает
+зависание или остановку VM.
+
 ## Что есть сейчас
 
-- Гостевой SSE-стейт — `SseState { xmm: [[u8;16];16], mxcsr }` (`od-isa/src/state.rs`).
-  256-битного состояния нет: YMM-регистров в модели нет вообще.
-- Декодер VEX/EVEX не принимает: байты `C4/C5/62` в первом байте дают
-  `DecodeError` (тесты в `long_decode.rs` пинят это поведение для VEX-форм MOVSS и др.).
-- Исполнителя VEX нет: все SSE-шаги работают с 128-битными векторами
-  (`step_sse_fp_arith`, `step_sse2_int`, `step_sse41`, `step_sse_logic_permute`,
-  `step_sse41_fp`, `sse_fp::arith/misc/convert`).
-- CPUID: AVX [28], XSAVE [26], OSXSAVE [27] в ECX не объявлены ни в одном профиле
-  (`cpuid.rs`); CR4.OSXSAVE в CPL0-политике запрещён. Гость AVX не увидит, пока
-  не появятся XCR0/OSXSAVE и XSAVE-семейство.
-- Turbo: шаблоны SSE живут на 128-битных домашних регистрах v16..v31 (S3).
+- `SseState` хранит XMM и верхние 128 бит YMM (`ymm_hi`), а также MXCSR.
+- Декодер и общий шаг VEX поддерживают перечисленные выше подмножества AVX;
+  покрытие не является полной реализацией AVX/AVX2. Среди исправленных Windows-
+  границ — `VROUNDSD`, VEX E6-конверсии и `VMOVNTDQ`.
+- Turbo исполняет поддержанные VEX-формы через существующие шаблоны SSE; для
+  `VMOVNTDQ` направленный differential test подтверждает шаблон
+  `SseForm::VexMove128` (`general_steps=0`). Проверка полного AVX/AVX2 покрытия,
+  профилей CPUID и guest OS остаётся вне этого среза.
 
 ## Архитектурные решения (предварительные, фиксируются по срезам)
 

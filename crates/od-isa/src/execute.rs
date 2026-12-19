@@ -75315,14 +75315,27 @@ fn step_vex_move(
             }
             let sse = state.sse.as_mut().expect("checked above");
             let d = usize::from(xmm);
-            // Lane-wise accesses in 16-byte pieces: the paged adapters cap a
-            // single access width below 32 bytes (the full-range check above
-            // already walked both pages, so the split stays atomic here).
+            // The memory adapter performs translation and permission checks for
+            // each actual access. Keep the existing two-lane behavior for reads
+            // and unaligned stores; aligned 256-bit stores use one full-width
+            // GuestMemory write below.
             if store {
-                if let Err(error) = memory.write(address, context, &sse.xmm[d]) {
+                if bits == 256 && aligned {
+                    // Aligned 256-bit stores are issued as one operand write.
+                    // The address-width check above is not a page preflight;
+                    // GuestMemory validates translation/permissions and commits
+                    // this operand without partial data. This does not promise
+                    // inter-CPU 32-byte atomic visibility.
+                    let mut bytes = [0; 32];
+                    bytes[..16].copy_from_slice(&sse.xmm[d]);
+                    bytes[16..].copy_from_slice(&sse.ymm_hi[d]);
+                    if let Err(error) = memory.write(address, context, &bytes) {
+                        return report_memory_error(error);
+                    }
+                } else if let Err(error) = memory.write(address, context, &sse.xmm[d]) {
                     return report_memory_error(error);
                 }
-                if bits == 256 {
+                if bits == 256 && !(store && aligned) {
                     if let Err(error) = memory.write(address + 16, context, &sse.ymm_hi[d]) {
                         return report_memory_error(error);
                     }
@@ -82041,6 +82054,171 @@ mod tests {
     use crate::Register;
     use crate::memory::{AccessKind, page_fault_error_code};
     use crate::state::{Gdtr, SseState, X87State};
+
+    #[test]
+    fn vex_roundsd_precision_suppression_rc_daz_and_invalid_fault() {
+        let execute_round = |source: f64, immediate: u8, mxcsr: u32| {
+            let mut state = LongModeState::default();
+            state.rip = 0x1000;
+            state.cr4 = Some((1 << 18) | (1 << 10) | (1 << 9));
+            state.sse = Some(SseState {
+                xmm: [[0; 16]; 16],
+                ymm_hi: [[0; 16]; 16],
+                mxcsr,
+            });
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[0][..8].copy_from_slice(&source.to_bits().to_le_bytes());
+            sse.xmm[1][..8].copy_from_slice(&19.25f64.to_bits().to_le_bytes());
+            sse.xmm[1][8..].copy_from_slice(&19.25f64.to_bits().to_le_bytes());
+            sse.xmm[2] = [0xaa; 16];
+            sse.ymm_hi[2] = [0xbb; 16];
+            let mut memory = Memory::new(&[]);
+            let outcome = step_vex_fp(
+                &mut state,
+                &mut memory,
+                AccessContext::default(),
+                (
+                    FpForm::Misc(SseFpMiscKind::Roundsd, immediate),
+                    SseFpShape::Scalar64,
+                    128,
+                    2,
+                    1,
+                    Sse3Source::Register(0),
+                ),
+                0x0b,
+                0x1006,
+            )
+            .unwrap();
+            (outcome, state)
+        };
+
+        // A signaling NaN raises IE even when imm[3] suppresses PE. #XM leaves
+        // destination and RIP unchanged while recording the sticky IE flag.
+        for immediate in [3, 11] {
+            let snan = f64::from_bits(0x7ff0_0000_0000_0001);
+            let (outcome, state) = execute_round(snan, immediate, (0x1f80 & !(1 << 7)) | (1 << 2));
+            assert!(matches!(
+                outcome,
+                StepOutcome::Fault(ArchitecturalFault { vector: 19, .. })
+            ));
+            let sse = state.sse.as_ref().unwrap();
+            assert_eq!(sse.mxcsr & 0x3f, (1 << 2) | 1, "old ZE and new IE survive");
+            assert_eq!(sse.xmm[2], [0xaa; 16]);
+            assert_eq!(sse.ymm_hi[2], [0xbb; 16]);
+            assert_eq!(state.rip, 0x1000);
+        }
+
+        // With PE unmasked, imm[3]=0 faults on an inexact result while imm[3]=1
+        // suppresses that PE. Neither setting suppresses the SNaN IE above.
+        let pe_unmasked = 0x1f80 & !(1 << 12);
+        let (outcome, state) = execute_round(1.9, 3, pe_unmasked);
+        assert!(matches!(
+            outcome,
+            StepOutcome::Fault(ArchitecturalFault { vector: 19, .. })
+        ));
+        assert_eq!(state.sse.as_ref().unwrap().mxcsr & 0x3f, 1 << 5);
+        assert_eq!(state.sse.as_ref().unwrap().xmm[2], [0xaa; 16]);
+        assert_eq!(state.rip, 0x1000);
+
+        let (outcome, state) = execute_round(1.9, 11, pe_unmasked);
+        assert!(matches!(outcome, StepOutcome::Advanced));
+        assert_eq!(state.sse.as_ref().unwrap().mxcsr & 0x3f, 0);
+        assert_eq!(state.rip, 0x1006);
+
+        // imm[2] selects MXCSR.RC. Toward zero turns 1.9 into 1, while an
+        // immediate-selected nearest-even mode would produce 2.
+        let mxcsr_rc_toward_zero = (0x1f80 & !(3 << 13)) | (3 << 13);
+        let (outcome, state) = execute_round(1.9, 4, mxcsr_rc_toward_zero);
+        assert!(matches!(outcome, StepOutcome::Advanced));
+        let sse = state.sse.as_ref().unwrap();
+        assert_eq!(f64::from_le_bytes(sse.xmm[2][..8].try_into().unwrap()), 1.0);
+        assert_eq!(sse.mxcsr & 0x3f, 1 << 5);
+
+        // A double subnormal never raises DE for VROUNDSD. DAZ changes the
+        // input to zero, which also removes the inexact PE from rounding it.
+        for (daz, expected_flags) in [(false, 1 << 5), (true, 0)] {
+            let mxcsr = 0x1f80 | if daz { 1 << 6 } else { 0 };
+            let (outcome, state) = execute_round(f64::from_bits(1), 3, mxcsr);
+            assert!(matches!(outcome, StepOutcome::Advanced));
+            let sse = state.sse.as_ref().unwrap();
+            assert_eq!(sse.mxcsr & 0x3f, expected_flags, "DAZ={daz}");
+            assert_eq!(f64::from_le_bytes(sse.xmm[2][..8].try_into().unwrap()), 0.0);
+            assert_eq!(
+                f64::from_le_bytes(sse.xmm[2][8..].try_into().unwrap()),
+                19.25
+            );
+            assert_eq!(sse.ymm_hi[2], [0; 16]);
+            assert_eq!(state.rip, 0x1006);
+        }
+    }
+
+    #[test]
+    fn vex_movntdq_uses_one_aligned_store_and_faults_without_state_commit() {
+        let code = [0xc5, 0xfd, 0xe7, 0x0b]; // VMOVNTDQ [rbx], ymm1
+        let initial_ram = (0u8..32).collect::<Vec<_>>();
+        let mut state = LongModeState::default();
+        state.rip = 0x2000;
+        state.gpr[Register::Rbx as usize] = 0x1000;
+        state.rflags = 0x8d7;
+        state.sse = Some(SseState {
+            xmm: [[0; 16]; 16],
+            ymm_hi: [[0; 16]; 16],
+            mxcsr: 0x1f80,
+        });
+        state.sse.as_mut().unwrap().xmm[1] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[1] = [0x5a; 16];
+        let before_sse = state.sse.clone();
+        let mut memory = Memory::at(&code, 0x2000);
+        memory.bytes.copy_from_slice(&initial_ram);
+
+        let outcome = step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+        assert_eq!(state.rip, 0x2004);
+        assert_eq!(state.rflags, 0x8d7);
+        assert_eq!(state.sse, before_sse, "stores do not modify vector state");
+        assert_eq!(memory.accesses, [(AccessKind::Write, 0x1000, 32)]);
+        assert_eq!(&memory.bytes[..16], &[0xa5; 16]);
+        assert_eq!(&memory.bytes[16..], &[0x5a; 16]);
+
+        // Misalignment is #GP(0) before data access; state and RAM remain unchanged.
+        let mut state = state;
+        state.rip = 0x2000;
+        state.gpr[Register::Rbx as usize] = 0x1008;
+        let before = state.clone();
+        let mut memory = Memory::at(&code, 0x2000);
+        memory.bytes.copy_from_slice(&initial_ram);
+        let outcome = step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(
+            outcome,
+            StepOutcome::Fault(ArchitecturalFault {
+                vector: 13,
+                error_code: Some(0),
+                ..
+            })
+        ));
+        assert_eq!(state, before);
+        assert!(memory.accesses.is_empty());
+        assert_eq!(memory.bytes, initial_ram);
+
+        // A backend refusal is reported before RIP commits and is issued as one
+        // full-width GuestMemory write, never as two independently committed lanes.
+        let mut state = before.clone();
+        state.gpr[Register::Rbx as usize] = 0x1000;
+        let before_denied = state.clone();
+        let mut memory = Memory::at(&code, 0x2000);
+        memory.bytes.copy_from_slice(&initial_ram);
+        memory.deny_writes = true;
+        assert!(matches!(
+            step(&mut state, &mut memory, AccessContext::default()),
+            Err(MemoryError::PermissionDenied {
+                address: 0x1000,
+                access: AccessKind::Write,
+            })
+        ));
+        assert_eq!(state, before_denied);
+        assert_eq!(memory.accesses, [(AccessKind::Write, 0x1000, 32)]);
+        assert_eq!(memory.bytes, initial_ram);
+    }
 
     #[test]
     fn vex256_double_to_int_unmasked_invalid_suppresses_precision_in_either_lane() {

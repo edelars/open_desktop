@@ -6584,9 +6584,9 @@ impl<'a> PagedMovMemoryAdapter<'a> {
         self.access_with(address, context, operation, true)
     }
 
-    /// A 16-byte explicit operand (SSE loads and stores) of the large-RAM CPL0 set, at any CPL:
-    /// CPL3 since the glibc TLS vector operations (stage 6), CPL0 since S7-32 (`bootmgfw.efi`
-    /// loads XMM registers from its data at CPL0).
+    /// Explicit vector operands of the large-RAM CPL0 set, at any CPL: 16-byte SSE accesses
+    /// since CPL3 glibc TLS vector operations (stage 6), plus aligned 32-byte VEX stores.
+    /// CPL0 support dates from S7-32 (`bootmgfw.efi` loads XMM registers from its data at CPL0).
     fn supports_vector(&self, context: AccessContext) -> bool {
         self.large_ram_profile
             && self.cpl0_set_cross_page_read
@@ -7639,6 +7639,12 @@ impl<'a> GuestMemory for PagedMovMemoryAdapter<'a> {
             && self.supports_vector(context)
         {
             return self.access_vector(address, context, VectorRamAccess::Write(vector));
+        }
+        if let Ok(vector) = <&[u8; 32]>::try_from(source)
+            && self.supports_vector(context)
+            && address & 31 == 0
+        {
+            return self.access_vector(address, context, VectorRamAccess::Write256(vector));
         }
         // The two store profiles are exclusive: a narrow-capable adapter never keeps the
         // dword-only store width (S4-38L3).
@@ -9443,6 +9449,126 @@ mod tests {
                 0x60
             );
         }
+    }
+
+    #[test]
+    fn cpl3_vector_32_byte_store_preflights_permissions_and_physical_span() {
+        let user = AccessContext {
+            privilege: PrivilegeLevel::Ring3,
+            ..context()
+        };
+
+        // A CPL3 write to a supervisor page must fault before any operand byte is committed.
+        let physical = cpl3_vector_test_memory(RAM_LEN, [(0x5000, 0x7003), (0x5008, 0x9007)]);
+        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
+        let mut committed = |_| {};
+        let mut memory = set_loop_adapter(
+            &physical,
+            None,
+            paging,
+            0x400000,
+            &mut committed,
+            None,
+            None,
+        );
+        let result = GuestMemory::write(&mut memory, DATA_LINEAR + 0x80, user, &[0xa5; 32]);
+        assert_eq!(
+            result,
+            Err(MemoryError::Architectural(ArchitecturalFault {
+                vector: 14,
+                error_code: Some(7),
+                linear_address: Some(DATA_LINEAR + 0x80),
+            }))
+        );
+        assert_eq!(
+            physical
+                .load_u64(GuestPhysicalAddress::new(0x7080))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            physical
+                .load_u64(GuestPhysicalAddress::new(0x7088))
+                .unwrap(),
+            0
+        );
+
+        // The linear range is aligned and fits in one page, but its physical span crosses
+        // the end of the RAM region after the first 16 bytes. The adapter must refuse the
+        // complete operand before changing that valid prefix.
+        let physical = cpl3_vector_test_memory(0x8ff0, [(0x5000, 0x8007), (0x5008, 0x9007)]);
+        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
+        let mut committed = |_| {};
+        let mut memory = set_loop_adapter(
+            &physical,
+            None,
+            paging,
+            0x400000,
+            &mut committed,
+            None,
+            None,
+        );
+        let result = GuestMemory::write(&mut memory, DATA_LINEAR + 0xfe0, user, &[0x5a; 32]);
+        assert!(matches!(result, Err(MemoryError::Backend(_))));
+        assert!(matches!(
+            memory.access_error,
+            Some(TrackedAccessError::OperandPhysical { .. })
+        ));
+        let mut prefix = [0xff; 16];
+        physical
+            .load_bytes(GuestPhysicalAddress::new(0x8fe0), &mut prefix)
+            .unwrap();
+        assert_eq!(prefix, [0; 16]);
+    }
+
+    #[test]
+    fn cpl3_vector_32_byte_store_commits_one_tracked_operand() {
+        let physical = cpl3_vector_test_memory(RAM_LEN, [(0x5000, 0x7007), (0x5008, 0x9007)]);
+        let paging = Long64ProbeConfig::new(CR0, ROOT, CR4, EFER).unwrap();
+        let user = AccessContext {
+            privilege: PrivilegeLevel::Ring3,
+            ..context()
+        };
+        let mut writes = Vec::new();
+        let mut committed = |range| writes.push(range);
+        let mut memory = set_loop_adapter(
+            &physical,
+            None,
+            paging,
+            0x400000,
+            &mut committed,
+            None,
+            None,
+        );
+        let source: [u8; 32] = core::array::from_fn(|index| index as u8 ^ 0xa5);
+        let generation_before = physical
+            .code_page_generation(GuestPhysicalAddress::new(0x7080))
+            .unwrap();
+        GuestMemory::write(&mut memory, DATA_LINEAR + 0x80, user, &source).unwrap();
+        let mut actual = [0; 32];
+        physical
+            .load_bytes(GuestPhysicalAddress::new(0x7080), &mut actual)
+            .unwrap();
+        assert_eq!(actual, source);
+        assert_eq!(
+            physical
+                .load_u64(GuestPhysicalAddress::new(0x5000))
+                .unwrap()
+                & 0x60,
+            0x60,
+            "the leaf accessed and dirty bits are set"
+        );
+        assert_eq!(
+            physical
+                .code_page_generation(GuestPhysicalAddress::new(0x7080))
+                .unwrap(),
+            generation_before + 1
+        );
+        drop(memory);
+        assert!(
+            writes
+                .contains(&GuestPhysicalRange::new(GuestPhysicalAddress::new(0x7080), 32).unwrap())
+        );
     }
 
     #[test]
