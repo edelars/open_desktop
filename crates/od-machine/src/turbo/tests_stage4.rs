@@ -251,6 +251,559 @@ fn popcnt_matches_the_general_step() {
     check_templates_at_order(&["popcnt"], 4, &[], false, crate::turbo::MemoryOrder::Tso);
 }
 
+/// TURBO_NEON_DIRECT N1: TZCNT/LZCNT in generated code against the general step (zero
+/// sources included); the 16-bit forms have no template and ride the general step in both.
+#[test]
+fn tzcnt_lzcnt_matches_the_general_step() {
+    check_templates_at_order_count(
+        &["tzcnt"],
+        8,
+        &[],
+        false,
+        crate::turbo::MemoryOrder::Relaxed,
+        true,
+    );
+    check_templates_at_order_count(
+        &["tzcnt"],
+        4,
+        &[],
+        false,
+        crate::turbo::MemoryOrder::Tso,
+        true,
+    );
+}
+
+/// F3 bit scans use CPUID on each run, including a cached block reused with a different profile.
+#[test]
+fn count_scan_profile_controls_direct_path() {
+    for opcode in [0xbc, 0xbd] {
+        for count_cpuid in [false, true] {
+            let program = [0xf3, 0x0f, opcode, 0xc1, 0xf4];
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &program);
+                machine.sse(1);
+                machine.count_cpuid = count_cpuid;
+                machine.state.gpr[0] = 0xfeed;
+                machine.state.gpr[1] = 0;
+            };
+            let outcome = Case::new("count scan CPUID", 1, &prepare)
+                .program(&program)
+                .run()
+                .unwrap();
+            assert_eq!(outcome.state.gpr[0], if count_cpuid { 32 } else { 0xfeed });
+            assert_eq!(
+                outcome.state.rflags & (CF | ZF),
+                if count_cpuid { CF } else { ZF }
+            );
+            if count_cpuid {
+                assert_eq!(outcome.stats.general_steps, 1);
+            } else {
+                assert!(outcome.stats.general_steps >= 2);
+            }
+        }
+    }
+}
+
+/// TURBO_NEON_DIRECT N1: the direct BMI forms in generated code against the general step
+/// (BEXTR with a random control exercises the template bail path too); PDEP/PEXT ride the
+/// general step in both engines.
+#[test]
+fn bmi_forms_match_the_general_step() {
+    check_templates(&["bmi"], 8);
+    check_templates_at_order(&["bmi"], 4, &[], false, crate::turbo::MemoryOrder::Tso);
+    check_templates(&["bmi_slow"], 8);
+}
+
+/// BZHI exits Turbo before execution, then retires through the general step at CPL0 and CPL3.
+#[test]
+fn bzhi_general_step_fallback_at_both_privileges() {
+    for user in [false, true] {
+        for memory_source in [false, true] {
+            let code = [
+                0xc4,
+                0xe2,
+                0xf0,
+                0xf5,
+                if memory_source { 0x02 } else { 0xc2 },
+            ];
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &code);
+                machine.state.cr4 = Some(CR4); // OSXSAVE clear.
+                machine.state.xcr0 = Some(0);
+                machine.state.gpr[1] = 5;
+                machine.state.gpr[2] = if memory_source { DATA_PTR } else { u64::MAX };
+                put_qword(&machine.bus, DATA_PTR, u64::MAX);
+            };
+            let case = Case::new("BZHI general step", 1, &prepare)
+                .program(&code)
+                .budget(1)
+                .calls(1)
+                .fresh();
+            let case = if user { case.user() } else { case };
+            let (relaxed, tso) = case.check_both_orders();
+            for outcome in [&relaxed, &tso] {
+                assert_eq!(outcome.state.gpr[0], 31);
+                assert_eq!(outcome.stats.general_steps, 1);
+                assert_eq!(outcome.state.rflags & (CF | ZF | SF | OF), 0);
+            }
+        }
+    }
+}
+
+/// TURBO_NEON_DIRECT N2: the seed-0x10003 lane pattern (denormal multiplicands; lane 0
+/// sums to an inexact denormal, so the host UFC bails the whole form to the general step
+/// by the FpArith policy — states still compare equal).
+#[test]
+fn fma_denormal_lanes_bail_like_the_general_step() {
+    let dst = [0xf1, 0, 0, 0, 0, 0, 0, 0, 0xff, 0x7f, 0, 0, 0, 0, 0, 0];
+    let src1 = [
+        0x80, 0, 0, 0, 0, 0, 0, 0, 0x35, 0x48, 0x99, 0x31, 0x5c, 0xd4, 0xd3, 0x8d,
+    ];
+    // vfmadd132ps xmm7, xmm1, xmm1 (src1 == rm): a=xmm7, b=c=xmm1.
+    let code: &[u8] = &[0xc4, 0xe2, 0x71, 0x98, 0xf9, 0xf4];
+    let placed = code.to_vec();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[7] = dst;
+        fp.sse.xmm[1] = src1;
+    };
+    let out = Case::new("fma denormal lanes", 1, &prepare)
+        .program(code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 1);
+    assert_eq!(
+        out.stats.retired, 0,
+        "inexact denormal lane bails: {:?}",
+        out.stats
+    );
+}
+
+/// TURBO_NEON_DIRECT N2: directed FMA3 cases (denormal products, every rounding mode):
+/// the fused result and MXCSR of both paths must agree bit for bit.
+#[test]
+fn fma_directed_cases_match_the_general_step() {
+    fn words32(words: [u32; 4]) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[4 * lane..4 * lane + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+    for rc in 0..4u32 {
+        for (name, dst, src1, rm, in_code) in [
+            (
+                "finite packed",
+                words32([0x4000_0000, 0x4040_0000, 0x4080_0000, 0x40a0_0000]),
+                words32([0x40e0_0000, 0x4100_0000, 0x4110_0000, 0x4120_0000]),
+                words32([0x4130_0000, 0x4140_0000, 0x4150_0000, 0x4160_0000]),
+                true,
+            ),
+            (
+                "denormal product",
+                words32([0x0080_0000, 0x3f80_0001, 0x4000_0000, 0x0080_0001]),
+                words32([0x0000_0001, 0, 0x8000_0000, 0x3f80_0000]),
+                words32([0x0080_0000, 0x4000_0000, 0x3f00_0000, 0x4000_0000]),
+                // Lane 0 underflows to a denormal: the host UFC bail leaves it to the
+                // general step (the FpArith policy), so nothing retires in the template.
+                false,
+            ),
+            (
+                "tiny cancellation",
+                words32([0x3f80_0800, 0x4b00_0000, 0x0080_0000, 0x3f80_0000]),
+                words32([0xbf80_0000, 0xcb00_0000, 0x0000_0001, 0x3f80_0000]),
+                words32([0x3f80_0800, 0x3f80_0000, 0x4000_0000, 0x4000_0000]),
+                true,
+            ),
+        ] {
+            let code: &[u8] = &[0xc4, 0xe2, 0x71, 0x98, 0xc2, 0xf4];
+            let placed = code.to_vec();
+            let prepare = move |machine: &mut Machine| {
+                machine.code(CODE, &placed);
+                machine.sse(29);
+                let fp = machine.fp.as_mut().unwrap();
+                fp.sse.mxcsr = 0x1f80 | (rc << 13);
+                fp.sse.xmm[0] = dst;
+                fp.sse.xmm[1] = src1;
+                fp.sse.xmm[2] = rm;
+            };
+            let out = Case::new(format!("fma {name} rc={rc}"), 1, &prepare)
+                .program(code)
+                .budget(1)
+                .calls(1)
+                .fresh()
+                .check();
+            assert_eq!(out.retired, 1, "{name} rc={rc}");
+            assert_eq!(
+                out.stats.retired,
+                u64::from(in_code),
+                "{name} rc={rc}: {:?}",
+                out.stats
+            );
+        }
+    }
+}
+
+/// TURBO_NEON_DIRECT N2: the fma63 shape (Fnmsub PD-256 memory) with denormal lanes whose
+/// exact result is a denormal rounding — the host UFC/IXC must bail to the general step.
+#[test]
+fn fma256_denormal_memory_case_bails_like_the_general_step() {
+    let words64 = |words: [u64; 4]| {
+        let mut bytes = [0u8; 32];
+        for (lane, word) in words.iter().enumerate() {
+            bytes[8 * lane..8 * lane + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    };
+    let dst = words64([0x0000_0000_0000_00e1, 0x0000_0000_0000_7fff, 0, 0]);
+    let src1 = words64([0x0000_0000_0000_00db, 0x0000_0000_0000_0092, 0, 0]);
+    let rm = words64([
+        0xe8b2_ef0f_2429_46ec,
+        0x3303_9c7c_30f0_9478,
+        0x51ae_2495_845a_8827,
+        0x307b_1e92_f9d2_660a,
+    ]);
+    // vfnmsub132pd ymm1, ymm14, [rbx-3744]
+    let code: &[u8] = &[0xc4, 0xe2, 0x8d, 0x9e, 0x8b, 0x60, 0xf1, 0xff, 0xff, 0xf4];
+    let placed = code.to_vec();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.code(DATA_PTR, &rm);
+        machine.code(DATA_PTR + 32, &[0; 32]);
+        machine.sse(29);
+        machine.state.gpr[Register::Rbx as usize] = DATA_PTR + 3744;
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[1][..16].copy_from_slice(&dst[..16]);
+        fp.sse.xmm[14][..16].copy_from_slice(&src1[..16]);
+    };
+    let out = Case::new("fma256 denormal memory", 1, &prepare)
+        .program(code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 1);
+    assert_eq!(
+        out.stats.retired, 0,
+        "denormal inexact lane must bail: {:?}",
+        out.stats
+    );
+}
+
+#[test]
+fn crypto_memory_alignment_matches_general_step() {
+    for (code, commits) in [
+        (&[0x66, 0x0f, 0x3a, 0x44, 0x03, 0][..], false),
+        (&[0x66, 0x0f, 0x38, 0xdc, 0x03][..], false),
+        (&[0x0f, 0x38, 0xc8, 0x03][..], false),
+        (&[0xc4, 0xe3, 0x71, 0x44, 0x03, 0][..], true),
+        (&[0xc4, 0xe2, 0x71, 0xdc, 0x03][..], true),
+    ] {
+        let placed = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            machine.state.gpr[od_isa::Register::Rbx as usize] = DATA_PTR + 1;
+        };
+        let out = Case::new("crypto memory alignment", 1, &prepare)
+            .program(code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, u64::from(commits), "{code:02x?}");
+    }
+}
+
+#[test]
+fn pclmul_directed_case() {
+    let qwords = |lo: u64, hi: u64| {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&lo.to_le_bytes());
+        bytes[8..].copy_from_slice(&hi.to_le_bytes());
+        bytes
+    };
+    directed_fp_case(
+        "pclmulqdq imm0",
+        7,
+        &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00, 0xf4],
+        qwords(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210),
+        qwords(0x8000_0000_0000_0001, 0x00ff_00ff_00ff_00ff),
+        0x1f80,
+        true,
+    );
+}
+
+#[test]
+fn evex_xcr0_gate_distinguishes_vex_and_evex() {
+    for (code, xcr0, commits) in [
+        (&[0x62, 0xf3, 0x75, 0x08, 0x44, 0xc2, 0][..], 7, false),
+        (&[0x62, 0xf3, 0x75, 0x08, 0x44, 0xc2, 0][..], 0xe7, true),
+        (&[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0][..], 7, true),
+    ] {
+        let placed = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.sse(29);
+            machine.state.xcr0 = Some(xcr0);
+        };
+        let out = Case::new("evex xcr0 gate", 1, &prepare)
+            .program(code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.stats.retired, u64::from(commits), "xcr0={xcr0:x}");
+    }
+}
+
+/// TURBO_NEON_DIRECT N4 (review B1): a VEX.128 AES form zeroes `ymm_hi[dst]` in both
+/// engines even when the upper half was dirty.
+#[test]
+fn vaes128_zeroes_ymm_hi_like_the_general_step() {
+    let code: &[u8] = &[0xc4, 0xe2, 0x71, 0xdc, 0xc2, 0xf4];
+    let placed = code.to_vec();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[1] = [7u8; 16];
+        fp.sse.xmm[2] = [9u8; 16];
+        fp.sse.ymm_hi[0] = [0xa5; 16];
+    };
+    let out = Case::new("vaes128 zero hi", 1, &prepare)
+        .program(code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 1);
+    assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+}
+
+#[test]
+fn vcvtph2ps256_same_register_preserves_all_source_halves() {
+    // VCVTPH2PS ymm0, xmm0; both output halves must come from the original XMM0.
+    let code: &[u8] = &[0xc4, 0xe2, 0x7d, 0x13, 0xc0];
+    let placed = code.to_vec();
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        for (i, half) in [
+            0x3c00u16, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700, 0x4800,
+        ]
+        .iter()
+        .enumerate()
+        {
+            fp.sse.xmm[0][i * 2..i * 2 + 2].copy_from_slice(&half.to_le_bytes());
+        }
+        fp.sse.ymm_hi[0] = [0xa5; 16];
+    };
+    let out = Case::new("vcvtph2ps alias", 1, &prepare)
+        .program(code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 1);
+    assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+    let sse = &out.turbo.fp.as_ref().unwrap().sse;
+    for (index, expected) in [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+        .iter()
+        .enumerate()
+    {
+        let lane = if index < 4 {
+            &sse.xmm[0]
+        } else {
+            &sse.ymm_hi[0]
+        };
+        let offset = (index % 4) * 4;
+        assert_eq!(
+            u32::from_le_bytes(lane[offset..offset + 4].try_into().unwrap()),
+            expected.to_bits()
+        );
+    }
+}
+
+/// TURBO_NEON_DIRECT N3: CVTPS2PH forms commit in generated code on in-range inputs
+/// (VEX.128 and VEX.256 registers) with a dirty ymm_hi[dst].
+#[test]
+fn vcvtps2ph_commits_in_generated_code() {
+    let singles: [u8; 16] = {
+        let mut v = [0u8; 16];
+        for (i, s) in [0x3f80_0001u32, 0xbf80_0001, 0x4000_0000, 0xc000_0000]
+            .iter()
+            .enumerate()
+        {
+            v[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
+        }
+        v
+    };
+    let cases: [(&[u8], [u8; 16], [u8; 16], u32); 3] = [
+        (
+            &[0xc4, 0xe3, 0x79, 0x1d, 0xc8, 0x02],
+            singles,
+            [0xa5; 16],
+            0x1f80,
+        ),
+        (
+            &[0xc4, 0xe3, 0x7d, 0x1d, 0xc8, 0x00],
+            singles,
+            [0xa5; 16],
+            0x1f80,
+        ),
+        (
+            &[0xc4, 0xe3, 0x79, 0x1d, 0xc8, 0xfc],
+            singles,
+            [0xa5; 16],
+            0x5f80,
+        ),
+    ];
+    for (code, data, sentinel, mxcsr) in cases {
+        let placed = code.to_vec();
+        let prepare = move |machine: &mut Machine| {
+            machine.code(CODE, &placed);
+            machine.code(DATA_PTR, &data);
+            machine.code(DATA_PTR + 16, &data);
+            machine.state.gpr[od_isa::Register::Rbx as usize] = DATA_PTR;
+            machine.sse(29);
+            let fp = machine.fp.as_mut().unwrap();
+            fp.sse.mxcsr = mxcsr;
+            fp.sse.xmm[1] = data;
+            fp.sse.ymm_hi[1] = data;
+            fp.sse.ymm_hi[0] = sentinel;
+        };
+        let out = Case::new("vcvtps2ph commit", 1, &prepare)
+            .program(code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1);
+        assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+    }
+}
+
+/// TURBO_EVEX E2: VPDPWSSD 256 in generated code on simple exact values
+/// (the family failure that prompted this: lo-lane lanes 2/3).
+#[test]
+fn vpdpwssd256_commits_in_generated_code() {
+    // vpdpwssd ymm1, ymm2, ymm3 (EVEX.256.66.0F38.W0 52): dst=1, src1=2, rm=3.
+    let code: &[u8] = &[0x62, 0xf2, 0x6d, 0x28, 0x52, 0xcb];
+    let placed = code.to_vec();
+    let words = |v: [i16; 8]| {
+        let mut out = [0u8; 16];
+        for (i, w) in v.iter().enumerate() {
+            out[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    };
+    let dpack = |v: [i32; 4]| {
+        let mut out = [0u8; 16];
+        for (i, w) in v.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    };
+    let prepare = move |machine: &mut Machine| {
+        machine.code(CODE, &placed);
+        machine.sse(29);
+        let fp = machine.fp.as_mut().unwrap();
+        fp.sse.mxcsr = 0x1f80;
+        fp.sse.xmm[1] = dpack([10, 20, 30, 40]);
+        fp.sse.ymm_hi[1] = dpack([50, 60, 70, 80]);
+        fp.sse.xmm[2] = words([100, -200, 300, -400, 32767, -32768, 1, -1]);
+        fp.sse.ymm_hi[2] = words([1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000]);
+        fp.sse.xmm[3] = words([2, 3, -4, 5, 2, 2, 100, 100]);
+        fp.sse.ymm_hi[3] = words([1, 1, 1, 1, 1, 1, 1, 1]);
+    };
+    let out = Case::new("vpdpwssd256 commit", 1, &prepare)
+        .program(code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 1);
+    assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+    let sse = &out.turbo.fp.as_ref().unwrap().sse;
+    // lo: 10+200-600=-390, 20-1200-2000=-3180, 30+65534-65536=28, 40+100-100=40
+    assert_eq!(sse.xmm[1], dpack([-390, -3180, 28, 40]));
+    // hi: 50+1000+2000=3050, 60+3000+4000=7060, 70+5000+6000=11070, 80+7000+8000=15080
+    assert_eq!(sse.ymm_hi[1], dpack([3050, 7060, 11070, 15080]));
+}
+
+#[test]
+fn evex_forms_match_the_general_step() {
+    check_templates(&["evex"], 12);
+}
+
+#[test]
+fn fma4_forms_match_the_general_step() {
+    check_templates(&["fma4"], 32);
+}
+
+#[test]
+fn sha_forms_match_the_general_step() {
+    check_templates(&["sha"], 12);
+}
+
+#[test]
+fn f16c_forms_match_the_general_step() {
+    check_templates(&["f16c"], 48);
+    check_templates(&["f16c_store"], 8);
+}
+
+#[test]
+fn vnni_forms_match_the_general_step() {
+    check_templates(&["vnni"], 12);
+    check_templates_at_order(&["vnni"], 6, &[], false, crate::turbo::MemoryOrder::Tso);
+}
+
+#[test]
+fn aes_forms_match_the_general_step() {
+    check_templates(&["aes", "aesimc"], 12);
+    check_templates_at_order(
+        &["aes", "aesimc"],
+        6,
+        &[],
+        false,
+        crate::turbo::MemoryOrder::Tso,
+    );
+    check_templates(&["aes_slow"], 8);
+}
+
+#[test]
+fn pclmul_forms_match_the_general_step() {
+    check_templates(&["pclmul"], 12);
+    check_templates_at_order(&["pclmul"], 6, &[], false, crate::turbo::MemoryOrder::Tso);
+}
+
+/// TURBO_NEON_DIRECT N2: FMA3 in generated code against the general step (the harness
+/// randomizes MXCSR within the admitted mask most of the time; NaN lanes bail to the
+/// general step in both engines by construction).
+#[test]
+fn fma_forms_match_the_general_step() {
+    // A product of two random bit patterns overflows or underflows a lane on most seeds,
+    // so these variants (deterministic seeds) never commit on random data — their lanes
+    // still compare through the general step, and the directed cases pin the committing
+    // paths. (Precedent: the SQRT-memory slow variants of `sse_fp2`.)
+    let slow = [
+        "fma 60", "fma 65", "fma 70", "fma 71", "fma 96", "fma 99", "fma 141", "fma 145",
+        "fma 153", "fma 154", "fma 157", "fma 166",
+    ];
+    check_templates_except(&["fma"], 8, &slow);
+    check_templates_at_order(&["fma"], 8, &slow, false, crate::turbo::MemoryOrder::Tso);
+}
+
 // ---- shifts -----------------------------------------------------------------------------------
 
 /// The shifts of `shift_any`: memory forms of every kind, width and count (by CL with counts 0,

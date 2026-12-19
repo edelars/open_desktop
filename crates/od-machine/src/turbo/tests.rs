@@ -290,6 +290,7 @@ struct Machine {
     /// the set has no FP member.
     fp: Option<GuestFpState>,
     fp_sse_declared: bool,
+    count_cpuid: bool,
     /// ADR-0023 slice C5a: the set has the user-mode member (the CPL3 entry), see
     /// [`Machine::user`].
     user: bool,
@@ -619,6 +620,7 @@ impl Machine {
             device_accesses,
             fp: None,
             fp_sse_declared: false,
+            count_cpuid: false,
             user: false,
             msrs: None,
             lapic: None,
@@ -795,7 +797,7 @@ const FP_CPUID: od_isa::cpuid::CpuidProfile = od_isa::cpuid::CpuidProfile::X8664
 /// member over `fp` when given, with `user` the user-mode member (the CPL3 entry, ADR-0023 slice
 /// C5a), with `msrs` the SYSCALL member and its cells (slice C5b).
 fn with_set<R>(
-    fp: Option<&RefCell<GuestFpState>>,
+    fp: Option<(&RefCell<GuestFpState>, bool)>,
     fp_sse_declared: bool,
     user: bool,
     msrs: Option<&MsrCells>,
@@ -816,8 +818,10 @@ fn with_set<R>(
         .with_rdtsc()
         .with_popf_cpl0();
     let set = match fp {
-        Some(cell) => set
-            .with_cpuid(if fp_sse_declared {
+        Some((cell, count_cpuid)) => set
+            .with_cpuid(if count_cpuid {
+                &od_isa::cpuid::CpuidProfile::OdX8664V2Windows
+            } else if fp_sse_declared {
                 &od_isa::cpuid::CpuidProfile::X8664V1Stage4AExt2
             } else {
                 &FP_CPUID
@@ -901,7 +905,7 @@ fn run_reference(machine: &mut Machine, budget: u64) -> PagedCpl0SetReport {
     let link = cr8_link(machine, &cell);
     let cr8 = link.as_ref().map(|_| &cell);
     let report = with_set(
-        fp.as_ref(),
+        fp.as_ref().map(|cell| (cell, machine.count_cpuid)),
         machine.fp_sse_declared,
         machine.user,
         msrs.as_ref(),
@@ -984,7 +988,7 @@ fn run_turbo_with_stop(
     };
     let fast_quantum = machine.fast_quantum;
     let mut report = with_set(
-        fp.as_ref(),
+        fp.as_ref().map(|cell| (cell, machine.count_cpuid)),
         machine.fp_sse_declared,
         machine.user,
         msrs.as_ref(),
@@ -2837,6 +2841,159 @@ impl Asm {
         self.bytes.extend(out);
     }
 
+    /// TURBO_NEON_DIRECT N1: a three-byte VEX form with explicit map (2 or 3), pp code and
+    /// W bit, L=0 (BMI GPR forms; `enc_vex38` is map 2/W=0 only).
+    #[allow(clippy::too_many_arguments)]
+    fn enc_vex3w(
+        &mut self,
+        map: u8,
+        pp: u8,
+        w: bool,
+        opcode: u8,
+        reg: u8,
+        src1: u8,
+        rm: Rm,
+        imm: &[u8],
+    ) {
+        self.enc_vex3wl(map, pp, w, false, opcode, reg, src1, rm, imm);
+    }
+
+    /// TURBO_NEON_DIRECT N2: `enc_vex3w` with an explicit VEX.L bit.
+    #[allow(clippy::too_many_arguments)]
+    fn enc_vex3wl(
+        &mut self,
+        map: u8,
+        pp: u8,
+        w: bool,
+        l256: bool,
+        opcode: u8,
+        reg: u8,
+        src1: u8,
+        rm: Rm,
+        imm: &[u8],
+    ) {
+        let (b, x) = match rm {
+            Rm::R(r) | Rm::M(r, _) => (r >> 3, 0),
+            Rm::Sib(base, index, _, _) => (base >> 3, index >> 3),
+            Rm::Abs(_) | Rm::Rip(_) => (0, 0),
+        };
+        let re = if reg >= 8 { 0 } else { 0x80 };
+        let xe = if x == 0 { 0x40 } else { 0 };
+        let be = if b == 0 { 0x20 } else { 0 };
+        let mut out = vec![
+            0xc4,
+            re | xe | be | map,
+            (u8::from(w) << 7) | ((!src1 & 0xf) << 3) | (u8::from(l256) << 2) | pp,
+            opcode,
+        ];
+        let reg3 = (reg & 7) << 3;
+        match rm {
+            Rm::R(r) => out.push(0xC0 | reg3 | (r & 7)),
+            Rm::M(base, disp) => {
+                let _ = x;
+                let (mode, bytes) = disp_mode(disp, base);
+                out.push(mode << 6 | reg3 | if base & 7 == 4 { 4 } else { base & 7 });
+                if base & 7 == 4 {
+                    out.push(0x24);
+                }
+                out.extend(bytes);
+            }
+            Rm::Sib(base, index, scale, disp) => {
+                let (mode, bytes) = disp_mode(disp, base);
+                out.push(mode << 6 | reg3 | 4);
+                out.push(scale << 6 | (index & 7) << 3 | (base & 7));
+                out.extend(bytes);
+            }
+            Rm::Abs(disp) => {
+                out.push(reg3 | 4);
+                out.push(0x25);
+                out.extend(disp.to_le_bytes());
+            }
+            Rm::Rip(target) => {
+                out.push(reg3 | 5);
+                let end = self.pc() + out.len() as u64 + 4 + imm.len() as u64;
+                out.extend((target.wrapping_sub(end) as i32).to_le_bytes());
+            }
+        }
+        out.extend_from_slice(imm);
+        self.bytes.extend(out);
+    }
+
+    /// TURBO_EVEX E2: an EVEX-encoded instruction (aaa=0, no broadcast): the
+    /// ModRM/SIB/disp encoding mirrors `enc_vex3wl`, with `disp8` pre-divided by
+    /// the EVEX displacement factor where it fits (the decoder scales it back);
+    /// a small disp that is not divisible passes through and is scaled by the
+    /// decoder anyway — both engines see the same bytes, so the comparison is
+    /// unaffected, only the effective address differs from `mem()`'s intent.
+    #[allow(clippy::too_many_arguments)]
+    fn enc_evex(
+        &mut self,
+        map: u8,
+        pp: u8,
+        w: bool,
+        l256: bool,
+        opcode: u8,
+        reg: u8,
+        src1: u8,
+        rm: Rm,
+        imm: &[u8],
+    ) {
+        let (b, x) = match rm {
+            Rm::R(r) | Rm::M(r, _) => (r >> 3, 0),
+            Rm::Sib(base, index, _, _) => (base >> 3, index >> 3),
+            Rm::Abs(_) | Rm::Rip(_) => (0, 0),
+        };
+        let re = if reg >= 8 { 0 } else { 0x80 };
+        let xe = if x == 0 { 0x40 } else { 0 };
+        let be = if b == 0 { 0x20 } else { 0 };
+        let factor: i32 = if l256 { 32 } else { 16 };
+        let scale_disp = |disp: i32| -> i32 {
+            if disp % factor == 0 && (-128..128).contains(&(disp / factor)) {
+                disp / factor
+            } else {
+                disp
+            }
+        };
+        let mut out = vec![
+            0x62,
+            re | xe | be | 0x10 | map,
+            (u8::from(w) << 7) | ((!src1 & 0xf) << 3) | 0x04 | pp,
+            (u8::from(l256) << 5) | 0x08,
+            opcode,
+        ];
+        let reg3 = (reg & 7) << 3;
+        match rm {
+            Rm::R(r) => out.push(0xC0 | reg3 | (r & 7)),
+            Rm::M(base, disp) => {
+                let _ = x;
+                let (mode, bytes) = disp_mode(scale_disp(disp), base);
+                out.push(mode << 6 | reg3 | if base & 7 == 4 { 4 } else { base & 7 });
+                if base & 7 == 4 {
+                    out.push(0x24);
+                }
+                out.extend(bytes);
+            }
+            Rm::Sib(base, index, scale, disp) => {
+                let (mode, bytes) = disp_mode(scale_disp(disp), base);
+                out.push(mode << 6 | reg3 | 4);
+                out.push(scale << 6 | (index & 7) << 3 | (base & 7));
+                out.extend(bytes);
+            }
+            Rm::Abs(disp) => {
+                out.push(reg3 | 4);
+                out.push(0x25);
+                out.extend(disp.to_le_bytes());
+            }
+            Rm::Rip(target) => {
+                out.push(reg3 | 5);
+                let end = self.pc() + out.len() as u64 + 4 + imm.len() as u64;
+                out.extend((target.wrapping_sub(end) as i32).to_le_bytes());
+            }
+        }
+        out.extend_from_slice(imm);
+        self.bytes.extend(out);
+    }
+
     /// An operation of `size` bytes: `extra` prefixes, then 66 for a word; REX.W for a qword.
     fn op(&mut self, extra: &[u8], size: u8, opcode: &[u8], reg: u8, rm: Rm, imm: &[u8]) {
         let mut prefixes = extra.to_vec();
@@ -3014,6 +3171,7 @@ fn defined_after(instructions: &[od_isa::long_decode::Instruction], mut defined:
     use od_isa::long_decode::{Operand, Operation};
     for instruction in instructions {
         defined = match instruction.operation {
+            Operation::BitScan { .. } if instruction.prefixes.group1 == Some(0xf3) => CF | ZF,
             Operation::Shift {
                 count: Operand::Immediate(count),
                 ..
@@ -5450,6 +5608,340 @@ fn popcnt(asm: &mut Asm, rng: &mut Rng, v: u64) {
     asm.op(&[0xF3], size, &[0x0F, 0xB8], dst, src, &[]);
 }
 
+/// TURBO_NEON_DIRECT N1: TZCNT/LZCNT r32/r64 (the F3 forms of 0F BC/BD): variants 0..5
+/// TZCNT, 6..11 LZCNT; each kind in dword/qword register and memory forms, zero sources now
+/// and then. (The 16-bit forms stay with the general step — no template admission.)
+fn tzcnt(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let kind: u8 = if v < 6 { 0xbc } else { 0xbd };
+    let size = [4u8, 8][((v % 6) / 3) as usize];
+    let dst = free(rng);
+    let src = if v % 3 == 0 {
+        let src = free(rng);
+        if rng.chance(25) {
+            asm.mov_imm(src, 0);
+        }
+        Rm::R(src)
+    } else {
+        mem(rng, size)
+    };
+    asm.op(&[0xF3], size, &[0x0F, kind], dst, src, &[]);
+}
+
+/// TURBO_NEON_DIRECT N1: the direct BMI forms (ANDN/BLS*/BEXTR/SARX/SHLX/SHRX/RORX/MULX):
+/// kind = v % 10, size = [4, 8][(v / 10) % 2], memory source for v >= 20.
+fn bmi(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let size = [4u8, 8][((v / 10) % 2) as usize];
+    let w = size == 8;
+    let dst = free(rng);
+    let aux = free(rng);
+    let src = if v >= 20 {
+        mem(rng, size)
+    } else {
+        Rm::R(free(rng))
+    };
+    match v % 10 {
+        0 => asm.enc_vex3w(2, 0, w, 0xf2, dst, aux, src, &[]),
+        1 => asm.enc_vex3w(2, 0, w, 0xf3, 3, dst, src, &[]),
+        2 => asm.enc_vex3w(2, 0, w, 0xf3, 2, dst, src, &[]),
+        3 => asm.enc_vex3w(2, 0, w, 0xf3, 1, dst, src, &[]),
+        4 => {
+            // BEXTR control partly in range (template commits) and partly out (bail path).
+            let control = (rng.below(40) << 8) | rng.below(40);
+            asm.mov_imm(aux, control);
+            asm.enc_vex3w(2, 0, w, 0xf7, dst, aux, src, &[]);
+        }
+        5 => asm.enc_vex3w(2, 2, w, 0xf7, dst, aux, src, &[]),
+        6 => asm.enc_vex3w(2, 1, w, 0xf7, dst, aux, src, &[]),
+        7 => asm.enc_vex3w(2, 3, w, 0xf7, dst, aux, src, &[]),
+        8 => asm.enc_vex3w(3, 3, w, 0xf0, dst, 0, src, &[rng.below(64) as u8]),
+        _ => asm.enc_vex3w(2, 3, w, 0xf6, dst, aux, src, &[]),
+    }
+}
+
+/// TURBO_NEON_DIRECT N1: PDEP/PEXT (no Turbo template; the general step executes).
+fn bmi_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let size = [4u8, 8][((v / 2) % 2) as usize];
+    let w = size == 8;
+    let dst = free(rng);
+    let aux = free(rng);
+    let src = if v >= 4 {
+        mem(rng, size)
+    } else {
+        Rm::R(free(rng))
+    };
+    if v % 2 == 0 {
+        asm.enc_vex3w(2, 3, w, 0xf5, dst, aux, src, &[]);
+    } else {
+        asm.enc_vex3w(2, 2, w, 0xf5, dst, aux, src, &[]);
+    }
+}
+
+/// TURBO_NEON_DIRECT N2: FMA3 forms over the full grid: kind = v % 4, form = (v / 4) % 3,
+/// shape = (v / 12) % 4 (PS/PD/SS/SD), L bit = (v / 48) % 2 (packed only), memory = (v / 96) % 2
+/// (scalar memory via `mem`, packed-128 via `mem(16)`, packed-256 via aligned `mem128`).
+fn fma(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let base: u8 = match (v % 4, (v / 4) % 3) {
+        (0, 0) => 0x98,
+        (0, 1) => 0xa8,
+        (0, _) => 0xb8,
+        (1, 0) => 0x9a,
+        (1, 1) => 0xaa,
+        (1, _) => 0xba,
+        (2, 0) => 0x9c,
+        (2, 1) => 0xac,
+        (2, _) => 0xbc,
+        (_, 0) => 0x9e,
+        (_, 1) => 0xae,
+        _ => 0xbe,
+    };
+    let shape = (v / 12) % 4;
+    let scalar = shape >= 2;
+    let w = shape % 2 == 1;
+    let opcode = base + u8::from(scalar);
+    let l256 = !scalar && (v / 48) % 2 == 1;
+    let dst = rng.below(16) as u8;
+    let src1 = rng.below(16) as u8;
+    let src = if (v / 96) % 2 == 1 {
+        if scalar {
+            mem(rng, if w { 8 } else { 4 })
+        } else if l256 {
+            mem128(rng, true)
+        } else {
+            mem(rng, 16)
+        }
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    asm.enc_vex3wl(2, 1, w, l256, opcode, dst, src1, src, &[]);
+}
+
+/// TURBO_NEON_DIRECT N6: PCLMULQDQ forms: imm = v % 4, memory source for v >= 4.
+fn pclmul(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let dst = rng.below(16) as u8;
+    let src = if v >= 4 {
+        mem(rng, 16)
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    asm.enc(
+        &[0x66],
+        false,
+        false,
+        &[0x0F, 0x3A, 0x44],
+        dst,
+        src,
+        &[[0u8, 1, 16, 17][(v % 4) as usize]],
+    );
+}
+
+/// TURBO_NEON_DIRECT N4: AES Enc-family forms: kind = v % 4 (ENC/ENCLAST/DEC/DECLAST),
+/// form = (v / 4) % 3 (legacy-128, VEX-128, VEX-256), memory for v >= 12.
+fn aes(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let opcode = [0xdc, 0xdd, 0xde, 0xdf][(v % 4) as usize];
+    let dst = rng.below(16) as u8;
+    match (v / 4) % 3 {
+        0 => {
+            let src = if v >= 12 {
+                mem(rng, 16)
+            } else {
+                Rm::R(rng.below(16) as u8)
+            };
+            asm.enc(&[0x66], false, false, &[0x0F, 0x38, opcode], dst, src, &[]);
+        }
+        form => {
+            let src1 = rng.below(16) as u8;
+            let src = if v >= 12 {
+                if form == 2 {
+                    mem128(rng, true)
+                } else {
+                    mem(rng, 16)
+                }
+            } else {
+                Rm::R(rng.below(16) as u8)
+            };
+            asm.enc_vex3wl(2, 1, false, form == 2, opcode, dst, src1, src, &[]);
+        }
+    }
+}
+
+/// TURBO_NEON_DIRECT N4: AESIMC forms (legacy and VEX-128): memory for v >= 2.
+fn aesimc(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let dst = rng.below(16) as u8;
+    let src = if v >= 2 {
+        mem(rng, 16)
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    if v % 2 == 0 {
+        asm.enc(&[0x66], false, false, &[0x0F, 0x38, 0xdb], dst, src, &[]);
+    } else {
+        asm.enc_vex3wl(2, 1, false, false, 0xdb, dst, 0, src, &[]);
+    }
+}
+
+/// TURBO_NEON_DIRECT N4: AESKEYGENASSIST (no Turbo template; the general step runs it):
+/// legacy/VEX register and memory forms.
+fn aes_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let dst = rng.below(16) as u8;
+    let src = if v >= 2 {
+        mem(rng, 16)
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    if v % 2 == 0 {
+        asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x3A, 0xdf],
+            dst,
+            src,
+            &[0x36],
+        );
+    } else {
+        asm.enc_vex3wl(3, 1, false, false, 0xdf, dst, 0, src, &[0x36]);
+    }
+}
+
+/// TURBO_EVEX E2: EVEX forms (unmasked only — masked/broadcast stay general):
+/// v % 80 (kind = v % 5 in the order VPOPCNTQ/VPDPBUSD/VPDPBUSDS/VPDPWSSD/
+/// VPCLMULQDQ, 256-bit when (v / 5) % 2 == 1, memory r/m when (v / 10) % 2 == 1;
+/// VPCLMULQDQ imm cycles {0, 1, 16, 17} by (v / 20) % 4).
+fn evex(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let dst = rng.below(16) as u8;
+    let src1 = rng.below(16) as u8;
+    let l256 = (v / 5) % 2 == 1;
+    let src = if (v / 10) % 2 == 1 {
+        if l256 { mem256(rng) } else { mem(rng, 16) }
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    match v % 5 {
+        0 => asm.enc_evex(2, 1, true, l256, 0x55, dst, 0, src, &[]),
+        1 => asm.enc_evex(2, 1, false, l256, 0x50, dst, src1, src, &[]),
+        2 => asm.enc_evex(2, 1, false, l256, 0x51, dst, src1, src, &[]),
+        3 => asm.enc_evex(2, 1, false, l256, 0x52, dst, src1, src, &[]),
+        _ => asm.enc_evex(
+            3,
+            1,
+            false,
+            l256,
+            0x44,
+            dst,
+            src1,
+            src,
+            &[[0u8, 1, 16, 17][((v / 20) % 4) as usize]],
+        ),
+    }
+}
+
+/// TURBO_NEON_DIRECT N2b: AMD FMA4 forms: v % 64 (kind = v % 4 in the order
+/// FMADD/FMSUB/FNMADD/FNMSUB, shape = (v / 4) % 4 as PS/PD/SS/SD, VEX.W (imm reg
+/// is src2, r/m is src3) when (v / 16) % 2 == 1, memory r/m when (v / 32) % 2
+/// == 1; all 64 combinations are distinct variants).
+fn fma4(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let base: u8 = match v % 4 {
+        0 => 0x68,
+        1 => 0x6c,
+        2 => 0x78,
+        _ => 0x7c,
+    };
+    let opcode = base + ((v / 4) % 4) as u8;
+    let scalar = (v / 4) % 4 >= 2;
+    let w = (v / 16) % 2 == 1;
+    let dst = rng.below(16) as u8;
+    let src1 = rng.below(16) as u8;
+    let imm_reg = rng.below(16) as u8;
+    let src = if v / 32 % 2 == 1 {
+        if scalar {
+            mem(rng, if opcode & 1 == 1 { 8 } else { 4 })
+        } else {
+            mem(rng, 16)
+        }
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    asm.enc_vex3wl(3, 1, w, false, opcode, dst, src1, src, &[imm_reg << 4]);
+}
+
+/// TURBO_NEON_DIRECT N5: SHA-NI forms: v % 28 (kind = v % 7 in the order
+/// SHA1RNDS4/SHA1NEXTE/SHA1MSG1/SHA1MSG2/SHA256RNDS2/SHA256MSG1/SHA256MSG2,
+/// memory source when v / 7 % 2 == 1, SHA1RNDS4 imm8 = (v / 7) % 4).
+fn sha(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    // SHA256RNDS2 (kind 4) always targets xmm0: the implicit-operand snapshot
+    // aliasing case pinned by the plan's N5 directed criterion.
+    let dst = if v % 7 == 4 { 0 } else { rng.below(16) as u8 };
+    let src = if v / 7 % 2 == 1 {
+        mem(rng, 16)
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    let imm = ((v / 7) % 4) as u8;
+    match v % 7 {
+        0 => asm.enc(&[], false, false, &[0x0F, 0x3A, 0xCC], dst, src, &[imm]),
+        1 => asm.enc(&[], false, false, &[0x0F, 0x38, 0xC8], dst, src, &[]),
+        2 => asm.enc(&[], false, false, &[0x0F, 0x38, 0xC9], dst, src, &[]),
+        3 => asm.enc(&[], false, false, &[0x0F, 0x38, 0xCA], dst, src, &[]),
+        4 => asm.enc(&[], false, false, &[0x0F, 0x38, 0xCB], dst, src, &[]),
+        5 => asm.enc(&[], false, false, &[0x0F, 0x38, 0xCC], dst, src, &[]),
+        _ => asm.enc(&[], false, false, &[0x0F, 0x38, 0xCD], dst, src, &[]),
+    }
+}
+
+/// F16C register and memory forms across both vector lengths and rounding modes.
+fn f16c(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let reg_field = rng.below(16) as u8;
+    let wide = v & 2 != 0;
+    let narrow = v & 4 != 0;
+    let rm = if v & 1 == 0 || narrow {
+        Rm::R(rng.below(16) as u8)
+    } else {
+        mem(rng, if wide { 16 } else { 8 })
+    };
+    let imm = ((v / 8) & 7) as u8;
+    if narrow {
+        asm.enc_vex3wl(3, 1, false, wide, 0x1d, reg_field, 0, rm, &[imm]);
+    } else {
+        asm.enc_vex3wl(2, 1, false, wide, 0x13, reg_field, 0, rm, &[]);
+    }
+}
+
+/// F16C narrowing memory destinations use the general executor.
+fn f16c_store(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let wide = v & 1 != 0;
+    let source = rng.below(16) as u8;
+    let dst = mem(rng, if wide { 16 } else { 8 });
+    asm.enc_vex3wl(
+        3,
+        1,
+        false,
+        wide,
+        0x1d,
+        source,
+        0,
+        dst,
+        &[((v / 2) & 7) as u8],
+    );
+}
+
+/// TURBO_NEON_DIRECT N7: VPDPBUSD forms: form = v % 4 (VEX-128 reg, VEX-256 reg,
+/// VEX-128 mem, VEX-256 mem).
+fn vnni(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let dst = rng.below(16) as u8;
+    let src1 = rng.below(16) as u8;
+    let l256 = v % 4 >= 2;
+    let src = if v % 4 % 2 == 1 {
+        if l256 {
+            mem128(rng, true)
+        } else {
+            mem(rng, 16)
+        }
+    } else {
+        Rm::R(rng.below(16) as u8)
+    };
+    asm.enc_vex3wl(2, 1, false, l256, 0x50, dst, src1, src, &[]);
+}
+
 /// S7-32 J1a: MOVNTDQA xmm, m128 (an aligned operand).
 fn movntdqa(asm: &mut Asm, rng: &mut Rng, _: u64) {
     let xmm = rng.below(16) as u8;
@@ -6971,6 +7463,101 @@ const TEMPLATES: &[Template] = &[
         jit: yes,
         emit: popcnt,
     },
+    // TURBO_NEON_DIRECT N1: TZCNT/LZCNT.
+    Template {
+        name: "tzcnt",
+        variants: 12,
+        jit: yes,
+        emit: tzcnt,
+    },
+    // TURBO_NEON_DIRECT N1: BMI direct forms + PDEP/PEXT (general step).
+    Template {
+        name: "bmi",
+        variants: 40,
+        jit: yes,
+        emit: bmi,
+    },
+    Template {
+        name: "bmi_slow",
+        variants: 8,
+        jit: no,
+        emit: bmi_slow,
+    },
+    // TURBO_NEON_DIRECT N2: FMA3 (kind/form/shape/L/mem grid: 144 semantic combinations
+    // in 192 numbered variants — the scalar ones repeat across the irrelevant L bit).
+    Template {
+        name: "fma",
+        variants: 192,
+        jit: yes,
+        emit: fma,
+    },
+    // TURBO_NEON_DIRECT N6: PCLMULQDQ.
+    Template {
+        name: "pclmul",
+        variants: 8,
+        jit: yes,
+        emit: pclmul,
+    },
+    // TURBO_NEON_DIRECT N4: AES rounds + AESKEYGENASSIST (general step).
+    Template {
+        name: "aes",
+        variants: 24,
+        jit: yes,
+        emit: aes,
+    },
+    Template {
+        name: "aesimc",
+        variants: 4,
+        jit: yes,
+        emit: aesimc,
+    },
+    Template {
+        name: "aes_slow",
+        variants: 4,
+        jit: no,
+        emit: aes_slow,
+    },
+    // TURBO_NEON_DIRECT N7: VPDPBUSD.
+    Template {
+        name: "vnni",
+        variants: 4,
+        jit: yes,
+        emit: vnni,
+    },
+    // TURBO_NEON_DIRECT N3: F16C conversions.
+    Template {
+        name: "f16c",
+        variants: 64,
+        jit: yes,
+        emit: f16c,
+    },
+    Template {
+        name: "f16c_store",
+        variants: 16,
+        jit: no,
+        emit: f16c_store,
+    },
+    // TURBO_NEON_DIRECT N5: SHA-NI forms.
+    Template {
+        name: "sha",
+        variants: 28,
+        jit: yes,
+        emit: sha,
+    },
+    // TURBO_NEON_DIRECT N2b: AMD FMA4 forms.
+    Template {
+        name: "fma4",
+        variants: 64,
+        jit: yes,
+        emit: fma4,
+    },
+    // TURBO_EVEX E2: unmasked EVEX forms.
+    Template {
+        name: "evex",
+        variants: 80,
+        jit: yes,
+        emit: evex,
+    },
     Template {
         name: "movntdqa",
         variants: 1,
@@ -7253,12 +7840,24 @@ fn run_program_at_order(
     budget: u64,
     order: super::MemoryOrder,
 ) -> Result<Outcome, String> {
+    run_program_at_order_count(name, seed, rip, program, budget, order, false)
+}
+
+fn run_program_at_order_count(
+    name: &str,
+    seed: u64,
+    rip: u64,
+    program: &[u8],
+    budget: u64,
+    order: super::MemoryOrder,
+    count_cpuid: bool,
+) -> Result<Outcome, String> {
     let prepare = |machine: &mut Machine| {
         machine.code(CODE + (rip & 0x7FFF), program);
         machine.state.rip = rip;
         randomize(machine, &mut Rng::new(seed ^ 0x5EED));
-        // The set of the board's Windows run: with the FP member (S7-32).
         machine.sse(seed);
+        machine.count_cpuid = count_cpuid;
     };
     Case::new(name, seed, &prepare)
         .program(program)
@@ -7450,6 +8049,17 @@ fn check_templates_at_order(
     user: bool,
     order: super::MemoryOrder,
 ) {
+    check_templates_at_order_count(names, seeds, slow, user, order, false);
+}
+
+fn check_templates_at_order_count(
+    names: &[&str],
+    seeds: u64,
+    slow: &[&str],
+    user: bool,
+    order: super::MemoryOrder,
+    count_cpuid: bool,
+) {
     let mut failures = Vec::new();
     let mut never_generated = Vec::new();
     // At CPL3: whether any run of the families retired a CPL3 instruction in generated code (also
@@ -7469,7 +8079,15 @@ fn check_templates_at_order(
                         &case, seed, CODE, &program, 100_000, iopl, order,
                     )
                 } else {
-                    run_program_at_order(&case, seed, CODE, &program, 100_000, order)
+                    run_program_at_order_count(
+                        &case,
+                        seed,
+                        CODE,
+                        &program,
+                        100_000,
+                        order,
+                        count_cpuid,
+                    )
                 };
                 match result {
                     // At CPL3: to the `#GP(0)` of the final HLT, whose handler HLT ends the call,
@@ -7712,7 +8330,13 @@ fn the_definedness_before_a_shift_by_cl_is_applied_first() {
 
 #[test]
 fn bit_tests_scans_multiplies_and_divides_match_the_general_step() {
-    check_templates(&["bit", "bitscan", "mul", "divide"], 4);
+    // REP BSF in this neutral profile leaves Turbo before the instruction; its
+    // Windows-profile count path is checked by tzcnt_lzcnt_matches_the_general_step.
+    check_templates_except(
+        &["bit", "bitscan", "mul", "divide"],
+        4,
+        &["bitscan 2", "bitscan 5", "bitscan 8", "bitscan 11"],
+    );
 }
 
 #[test]

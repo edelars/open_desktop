@@ -1151,6 +1151,7 @@ pub fn run_one(bytes: &[u8], cpl: u8, iopl: u8, cr4: u64) -> Run {
 /// it is listed), the cells of the set, the FP cell, the write log and the port calls.
 pub fn outcome_fields(run: &Run) -> Vec<(&'static str, String)> {
     let LongModeState {
+        opmask: _,
         gpr,
         rip,
         rflags,

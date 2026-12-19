@@ -11635,3 +11635,12 @@ fn mulss_memory_unmasked_executor_matches_raw_u32_oracle_matrix() {
     }
     assert_eq!(executions, 14 * 4 * 64 * 16 * 2);
 }
+#[test]
+fn integer_state_rejects_nonzero_opmask() {
+    for index in 0..8 {
+        let mut state = LongModeState::default();
+        state.opmask[index] = 1;
+        assert!(IntegerState::try_from(&state).is_err());
+        assert!(IntegerState::from_cpu_for(&state, Profile::LongIntegerV1).is_err());
+    }
+}

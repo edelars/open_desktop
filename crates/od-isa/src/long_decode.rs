@@ -1407,6 +1407,109 @@ fn flags_stack_size(prefixes: Prefixes) -> Option<OperandSize> {
     )
 }
 
+/// TURBO_NEON_DIRECT N1: the VEX-encoded BMI1/BMI2 general-register forms (assembler-verified
+/// encodings, clang x86_64): ANDN `66`-free VEX.0F38.F2 pp=0, the BLS group VEX.0F38.F3 pp=0 with
+/// the ModRM.reg digit (1=BLSR, 2=BLSMSK, 3=BLSI), BEXTR VEX.0F38.F7 pp=0, SARX/SHLX/SHRX the
+/// F7 pp=F3/66/F2 spellings, BZHI/PDEP/PEXT VEX.0F38.F5 pp=0/F2/F3, MULX VEX.0F38.F6 pp=F2 and RORX
+/// VEX.0F3A.F0 pp=F2 — all VEX.L=0, VEX.W selects r32/r64.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BmiKind {
+    /// `ANDN dst, src1, src`: dst = !src1 & src (SF/ZF defined, CF/OF clear).
+    Andn,
+    /// `BLSI dst, src`: dst = src & -src (flags defined).
+    Blsi,
+    /// `BLSMSK dst, src`: dst = src ^ (src - 1) (flags defined, ZF always clear).
+    Blsmsk,
+    /// `BLSR dst, src`: dst = src & (src - 1) (flags defined).
+    Blsr,
+    /// `BEXTR dst, src, control` (ZF defined, CF/OF clear).
+    Bextr,
+    /// `BZHI dst, src, index`: clear bits at and above index.
+    Bzhi,
+    /// `SARX dst, src, count` (no flags).
+    Sarx,
+    /// `SHLX dst, src, count` (no flags).
+    Shlx,
+    /// `SHRX dst, src, count` (no flags).
+    Shrx,
+    /// `RORX dst, src, imm8` (no flags).
+    Rorx,
+    /// `MULX dst_high, dst_low, src`: full unsigned product split (no flags).
+    Mulx,
+    /// `PDEP dst, src, mask`: deposit bits of src at mask positions (no flags).
+    Pdep,
+    /// `PEXT dst, src, mask`: extract bits of src at mask positions (no flags).
+    Pext,
+}
+
+/// TURBO_NEON_DIRECT N2: the FMA3 operation selected by the 0F38 opcode group
+/// (assembler-verified encodings: FMADD 98/99·A8/A9·B8/B9, FMSUB 9A/9B·AA/AB·BA/BB,
+/// FNMADD 9C/9D·AC/AD·BC/BD, FNMSUB 9E/9F·AE/AF·BE/BF for 132/213/231; even opcode =
+/// packed, odd = scalar, VEX.W selects double).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FmaKind {
+    Fmadd,
+    Fmsub,
+    Fnmadd,
+    Fnmsub,
+    Fmaddsub,
+    Fmsubadd,
+}
+
+/// Which FMA3 operand the ModRM.reg destination plays: 132 (first multiplicand),
+/// 213 (second multiplicand) or 231 (addend). The other two roles are VEX.vvvv and
+/// the r/m operand in encoding order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FmaForm {
+    /// `dst = dst * src2 + src1`
+    Form132,
+    /// `dst = src1 * dst + src2`
+    Form213,
+    /// `dst = src1 * src2 + dst`
+    Form231,
+}
+
+/// TURBO_NEON_DIRECT N5: the SHA-NI instructions (legacy encodings, no mandatory
+/// prefix): `0F3A CC` SHA1RNDS4 (imm8[1:0] function), `0F38 C8-CD` the rest.
+/// TURBO_EVEX E1: the EVEX-only families of the first slice (128/256-bit only).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvexKind {
+    Vpopcntq,
+    Vpdpbusd,
+    Vpdpbusds,
+    Vpdpwssd,
+    Vpdpwssds,
+    Vpclmulqdq,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShaKind {
+    Sha1Rnds4,
+    Sha1Nexte,
+    Sha1Msg1,
+    Sha1Msg2,
+    Sha256Rnds2,
+    Sha256Msg1,
+    Sha256Msg2,
+}
+
+/// TURBO_NEON_DIRECT N4: the AES-round operation (legacy AESENC-family and VAES).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AesKind {
+    /// `AESENC`: MixColumns(ShiftRows(SubBytes(state))) ^ key.
+    Enc,
+    /// `AESENCLAST`: ShiftRows(SubBytes(state)) ^ key.
+    Enclast,
+    /// `AESDEC`: InvMixColumns(InvShiftRows(InvSubBytes(state))) ^ key.
+    Dec,
+    /// `AESDECLAST`: InvShiftRows(InvSubBytes(state)) ^ key.
+    Declast,
+    /// `AESIMC`: InvMixColumns(state) (state is the r/m operand).
+    Imc,
+    /// `AESKEYGENASSIST`: the SDM assist words (see `step_aes`).
+    Keygenassist,
+}
+
 /// TURBO_AVX A4b: the cross-lane VEX forms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VexCrossKind {
@@ -3427,6 +3530,89 @@ pub enum Operation {
         operand: Sse41Operand,
         immediate: u8,
     },
+    /// TURBO_NEON_DIRECT N6: `PCLMULQDQ xmm, xmm/m128, imm8` (`66 0F 3A 44 /r ib`): the
+    /// carryless product of the qwords selected by imm8[1:0] (bit 1 = destination high,
+    /// bit 0 = source high) into the full destination. Decoded by the SSE4.1 fallback;
+    /// executed through `step_pclmulqdq`. Only imm8 bits 0 and 4 select operands.
+    Pclmulqdq {
+        dst: u8,
+        src: Sse3Source,
+        immediate: u8,
+    },
+    /// TURBO_NEON_DIRECT N4: an AES round form (legacy `66 0F38 DB-DF` / `66 0F3A DF`
+    /// or VEX VAES). For Enc-family kinds `src1` is the state operand (legacy: the
+    /// destination itself, `src1` None; VEX: VEX.vvvv); for Imc/Keygenassist the state
+    /// is the r/m operand. `immediate` is the keygenassist imm8, else 0.
+    Aes {
+        kind: AesKind,
+        bits: u32,
+        vex: bool,
+        destination: u8,
+        src1: Option<u8>,
+        source: Sse3Source,
+        immediate: u8,
+    },
+    /// TURBO_NEON_DIRECT N7: `VPDPBUSD dst, src1, src2` (VEX.66.0F38.W0 50): per dword
+    /// lane, `dst += sum of unsigned(src1 bytes) * signed(src2 bytes)` over groups of 4.
+    Vpdpbusd {
+        bits: u32,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
+    },
+    /// VEX F16C conversions. For narrowing with a memory destination,
+    /// `destination` names the source register and `source` carries the memory
+    /// destination. All register forms use `destination` and `source` normally.
+    F16c {
+        to_half: bool,
+        wide: bool,
+        vex: bool,
+        destination: u8,
+        source: Sse3Source,
+        immediate: u8,
+    },
+    /// TURBO_NEON_DIRECT N5: a SHA-NI form (legacy SSE only, no VEX encoding):
+    /// `destination` is ModRM.reg (both source and destination except where the
+    /// pseudocode reads it as SRC1), `source` the r/m operand, `immediate` the
+    /// SHA1RNDS4 function selector (0..3), else 0. SHA256RNDS2 also reads the
+    /// implicit XMM0 operand in `step_sha`.
+    Sha {
+        kind: ShaKind,
+        destination: u8,
+        source: Sse3Source,
+        immediate: u8,
+    },
+    /// TURBO_EVEX E1: an EVEX-encoded form (`docs/plans/TURBO_EVEX.md`): only the
+    /// VPOPCNTQ/VPDPBUSD/VPDPBUSDS/VPDPWSSD/VPCLMULQDQ families at VL 128/256 in
+    /// this slice. `writemask` is the aaa field (0 = no writemask), `zeroing` the
+    /// z bit, `broadcast` the b bit (memory source element broadcast).
+    /// TURBO_NEON_DIRECT N2b: an AMD FMA4 form (VEX `0F3A`, pp=66, VL=128 only):
+    /// `dst = kind(src1 * src2 +/- src3)` where `src1` is VEX.vvvv, the r/m
+    /// operand and the imm8[7:4] register are src2/src3 in an order selected by
+    /// VEX.W (`imm_is_src2` true: imm reg is src2, r/m is src3; false: swapped).
+    /// Encoding and operand roles verified against the LLVM assembler/decoder
+    /// tables (X86InstrFMA.td); no AMD hardware oracle was available, scalar
+    /// upper bits follow src3 (recorded in KNOWN_ISSUES).
+    Fma4 {
+        kind: FmaKind,
+        shape: SseFpShape,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
+        imm_reg: u8,
+        imm_is_src2: bool,
+    },
+    Evex {
+        kind: EvexKind,
+        bits: u32,
+        destination: u8,
+        src1: Option<u8>,
+        source: Sse3Source,
+        immediate: u8,
+        writemask: u8,
+        zeroing: bool,
+        broadcast: bool,
+    },
     /// S2-39 (integer SSE2 remainder): the integer SSE2 forms the narrow register profile does not carry (see
     /// [`Sse2IntKind`]): the packed integer arithmetic, logic, compare, pack/unpack, shift-by-XMM-count and shuffle
     /// forms with an XMM or any 16-byte aligned memory source, MOVD/MOVQ between XMM and general registers or memory,
@@ -3687,6 +3873,30 @@ pub enum Operation {
     Crc32 {
         dst: RegisterView,
         src: Operand,
+    },
+    /// TURBO_NEON_DIRECT N1: a VEX-encoded BMI1/BMI2 form (`Operation::Bmi`). `dst` is the
+    /// ModRM.reg operand (32- or 64-bit by VEX.W; for MULX the high half destination);
+    /// `aux` is the VEX.vvvv operand (src1 for ANDN, count for the shifts, control for
+    /// BEXTR, index for BZHI, mask for PDEP/PEXT, the low half destination for MULX) and the destination
+    /// itself for the BLS group; `src` is the r/m operand; `immediate` carries the RORX
+    /// count and is 0 elsewhere. MULX's other multiplicand is implicit EDX/RDX (SDM).
+    Bmi {
+        kind: BmiKind,
+        dst: RegisterView,
+        aux: Option<RegisterView>,
+        src: Operand,
+        immediate: u8,
+    },
+    /// TURBO_NEON_DIRECT N2: a VEX FMA3 form. `destination` is ModRM.reg, `src1` is
+    /// VEX.vvvv, `source` is the r/m operand; `form` assigns the roles (see [`FmaForm`]).
+    Fma {
+        kind: FmaKind,
+        form: FmaForm,
+        shape: SseFpShape,
+        bits: u32,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
     },
     /// S2-54 slice C: x87 `FISTTP m16int/m32int/m64int` (`DF /1`, `DB /1`, `DD /1`): store ST(0) as a
     /// signed integer with truncation and pop. `memory.size` is Word, Dword or Qword. Decoded only
@@ -4152,9 +4362,8 @@ pub enum Operation {
         dst: Operand,
         offset: BitOffset,
     },
-    /// BSF/BSR register and memory source forms. `F3 0F BC` (REP BSF, prefix ignored as on a
-    /// CPU without BMI1) decodes to the same operation (S4-38L4g) and executes only inside
-    /// the CPL0 profile set; no other F3/F2/LOCK form decodes.
+    /// BSF/BSR register and memory source forms. F3 forms share this operation; the executor
+    /// selects TZCNT/LZCNT or legacy REP BSF/BSR according to the CPUID profile.
     BitScan {
         kind: BitScanKind,
         dst: RegisterView,
@@ -5022,6 +5231,27 @@ impl Instruction {
             // PTEST: ZF and CF come from the operands, AF, OF, PF and SF are cleared (SDM), so all six
             // arithmetic flags are defined afterwards. PCMPxSTRx (S2-56 slice B) writes CF, ZF, SF, OF and
             // resets AF and PF: all six are defined as well.
+            // BLS*/ANDN/BZHI define CF/ZF/SF/OF (AF/PF undefined per SDM);
+            // BEXTR defines CF/ZF/OF (AF/SF/PF undefined); other BMI2 forms leave flags alone.
+            Operation::Bmi {
+                kind:
+                    BmiKind::Blsi
+                    | BmiKind::Blsmsk
+                    | BmiKind::Blsr
+                    | BmiKind::Andn
+                    | BmiKind::Bzhi,
+                ..
+            } => FlagEffects {
+                defined: crate::CF | crate::ZF | crate::SF | crate::OF,
+                undefined: crate::PF | crate::AF,
+            },
+            Operation::Bmi {
+                kind: BmiKind::Bextr,
+                ..
+            } => FlagEffects {
+                defined: crate::CF | crate::ZF | crate::OF,
+                undefined: crate::AF | crate::SF | crate::PF,
+            },
             Operation::BitScan { .. }
             | Operation::Popcnt { .. }
             | Operation::Sse41 {
@@ -5361,6 +5591,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
             let first = self.byte()?;
             if matches!(first, 0xc4 | 0xc5) {
                 return self.decode_vex_after_first(first);
+            }
+            // TURBO_EVEX E1: a leading 0x62 byte is the EVEX prefix (in 64-bit
+            // mode; in Compatibility32 it stays the legacy BOUND path below).
+            if first == 0x62 {
+                return self.decode_evex_after_first();
             }
             pending = Some(first);
         }
@@ -8516,21 +8751,39 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     && prefix_bytes[0] == 0xf3
                     && prefix_bytes[1] == prefixes.rex.unwrap()
                     && prefixes.rex.unwrap() & 0x0b == 0);
-        // S4-38L4g: `F3 0F BC /r` (optionally with one REX byte right before the opcode) is
-        // decoded as BSF with an ignored REP prefix, which is the architectural behaviour of
-        // this encoding on a CPU without BMI1. The 16-bit, segment and address-override forms
-        // stay outside; execution is admitted only inside the CPL0 profile set.
+        // F3-prefixed BSF/BSR share the decoded form with TZCNT/LZCNT. The executor selects
+        // the interpretation from the corresponding CPUID feature. Segment and address-size
+        // overrides remain outside this admitted slice.
         let rep_bsf = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0xbc
             && prefixes.group1 == Some(0xf3)
             && prefixes.segment.is_none()
-            && !prefixes.operand_override
             && !prefixes.address_override
             && (prefix_count == 1 && prefixes.rex.is_none()
                 || prefix_count == 2
                     && prefixes.rex.is_some()
                     && prefix_bytes[0] == 0xf3
-                    && prefix_bytes[1] == prefixes.rex.unwrap());
+                    && prefix_bytes[1] == prefixes.rex.unwrap()
+                || prefix_count == 2
+                    && prefixes.rex.is_none()
+                    && prefixes.operand_override
+                    && (prefix_bytes[0] == 0xf3 && prefix_bytes[1] == 0x66
+                        || prefix_bytes[0] == 0x66 && prefix_bytes[1] == 0xf3));
+        let rep_bsr = opcode.map == OpcodeMap::Escape0f
+            && opcode.byte == 0xbd
+            && prefixes.group1 == Some(0xf3)
+            && prefixes.segment.is_none()
+            && !prefixes.address_override
+            && (prefix_count == 1 && prefixes.rex.is_none()
+                || prefix_count == 2
+                    && prefixes.rex.is_some()
+                    && prefix_bytes[0] == 0xf3
+                    && prefix_bytes[1] == prefixes.rex.unwrap()
+                || prefix_count == 2
+                    && prefixes.rex.is_none()
+                    && prefixes.operand_override
+                    && (prefix_bytes[0] == 0xf3 && prefix_bytes[1] == 0x66
+                        || prefix_bytes[0] == 0x66 && prefix_bytes[1] == 0xf3));
         // S4-38L9b: exactly `F3 90` (no other prefix, no REX, two bytes in total) is PAUSE.
         // Every other prefixed `90` form keeps the refusal below.
         let pause = opcode.map == OpcodeMap::Primary
@@ -8580,6 +8833,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 && !rep_ret
                 && !rep_jcc
                 && !rep_bsf
+                && !rep_bsr
                 && !rep_stosb
                 && !rep_stos
                 && !rep_lods
@@ -14430,6 +14684,157 @@ impl<M: GuestMemory> Fetch<'_, M> {
     /// scanned: a VEX prefix must be the first byte (any legacy prefix before it is
     /// #UD on hardware; here the peek in `decode_general` only fires at offset 0, and
     /// a stray legacy-prefixed C4/C5 falls through to the profile decoder's refusal).
+    /// TURBO_EVEX E1: decode an EVEX-prefixed form for the five families of
+    /// `docs/plans/TURBO_EVEX.md` (VL 128/256, registers 0..16, masks and
+    /// broadcast decoded; everything else is `Unsupported`). Field layout and
+    /// extension-bit roles (R'/V'/X-as-rm-bit4) verified against capstone.
+    fn decode_evex_after_first(&mut self) -> Result<Instruction, DecodeError> {
+        let p0 = self.byte()?;
+        let p1 = self.byte()?;
+        let p2 = self.byte()?;
+        let unsupported = |length: u8| DecodeError::Unsupported {
+            opcode: Opcode {
+                map: OpcodeMap::Escape0f,
+                byte: 0x62,
+            },
+            length,
+        };
+        // P0[3:2] are reserved (must be 0); mm = P0[1:0]; P1[2] must be 1.
+        let mm = p0 & 3;
+        if p0 & 0x0c != 0 || mm == 0 || p1 & 4 == 0 {
+            return Err(unsupported(self.length));
+        }
+        let w = p1 & 0x80 != 0;
+        let pp = p1 & 3;
+        let zeroing = p2 & 0x80 != 0;
+        let ll = (p2 >> 5) & 3;
+        let broadcast = p2 & 0x10 != 0;
+        let writemask = p2 & 7;
+        if zeroing && writemask == 0 {
+            return Err(unsupported(self.length));
+        }
+        // Register extension bits (stored inverted): R = reg bit3, R' = reg bit4,
+        // X = SIB.index bit3 / r/m-register bit4, B = r/m bit3 (or SIB.base bit3),
+        // V' (P2 bit3) = vvvv bit4.
+        let reg_ext3 = p0 & 0x80 == 0;
+        let reg_ext4 = p0 & 0x10 == 0;
+        let rm_ext4 = p0 & 0x40 == 0;
+        let src1 = (((!(p1 >> 3)) & 0xf) | u8::from(p2 & 0x08 == 0) << 4) as u16;
+        let opcode_byte = self.byte()?;
+        let opcode = Opcode {
+            map: match mm {
+                1 => OpcodeMap::Escape0f,
+                2 => OpcodeMap::Escape0f38,
+                _ => OpcodeMap::Escape0f3a,
+            },
+            byte: opcode_byte,
+        };
+        let unsupported = |length: u8| DecodeError::Unsupported { opcode, length };
+        let kind = match (mm, pp, w, opcode_byte) {
+            (2, 1, true, 0x55) => EvexKind::Vpopcntq,
+            (2, 1, false, 0x50) => EvexKind::Vpdpbusd,
+            (2, 1, false, 0x51) => EvexKind::Vpdpbusds,
+            (2, 1, false, 0x52) => EvexKind::Vpdpwssd,
+            (3, 1, _, 0x44) => EvexKind::Vpclmulqdq,
+            _ => return Err(unsupported(self.length)),
+        };
+        // VL: 00 = 128, 01 = 256; 10 (512, no zmm state yet) and 11 (reserved).
+        if ll >= 2 {
+            return Err(unsupported(self.length));
+        }
+        // VPOPCNTQ is unary: the vvvv field is reserved (stored all-ones, i.e.
+        // the decoded register number is 0 in both the low nibble and V').
+        if kind == EvexKind::Vpopcntq && src1 != 0 {
+            return Err(unsupported(self.length));
+        }
+        if src1 >= 16 && kind != EvexKind::Vpopcntq {
+            return Err(unsupported(self.length));
+        }
+        if kind == EvexKind::Vpclmulqdq && (broadcast || writemask != 0 || zeroing) {
+            return Err(unsupported(self.length));
+        }
+        let vex = Vex {
+            re: !reg_ext3,
+            x: p0 & 0x40 != 0,
+            b: p0 & 0x20 != 0,
+            w,
+            map: mm,
+            l: ll == 1,
+            pp,
+            src1: (src1 & 0xf) as u8,
+        };
+        let prefixes = vex.legacy_prefixes();
+        let rex = prefixes.rex.unwrap_or(0);
+        let modrm = self.byte()?;
+        let destination = ((modrm >> 3) & 7) | ((rex & 4) << 1) | (u8::from(reg_ext4) << 4);
+        if destination >= 16 {
+            return Err(unsupported(self.length));
+        }
+        let source = if modrm >> 6 == 3 {
+            if broadcast {
+                return Err(unsupported(self.length));
+            }
+            let rm = (modrm & 7) | ((rex & 1) << 3) | (u8::from(rm_ext4) << 4);
+            if rm >= 16 {
+                return Err(unsupported(self.length));
+            }
+            Sse3Source::Register(rm)
+        } else {
+            let mut memory = match self.rm_operand(modrm, prefixes, OperandSize::Qword)? {
+                Operand::Memory(memory) => memory,
+                _ => return Err(unsupported(self.length)),
+            };
+            // EVEX disp8*N: a disp8 displacement scales by the vector length in
+            // bytes (or by the broadcast element size under EVEX.b).
+            if modrm >> 6 == 1 {
+                let n: i64 = if broadcast {
+                    match kind {
+                        EvexKind::Vpopcntq => 8,
+                        _ => 4,
+                    }
+                } else if vex.l {
+                    32
+                } else {
+                    16
+                };
+                memory.displacement *= n;
+            }
+            Sse3Source::Memory(memory)
+        };
+        let immediate = if kind == EvexKind::Vpclmulqdq {
+            self.byte()?
+        } else {
+            0
+        };
+        Ok(Instruction {
+            vex: None,
+            length: self.length,
+            opcode,
+            prefixes,
+            operand_size: OperandSize::Qword,
+            address_size: if prefixes.address_override {
+                OperandSize::Dword
+            } else {
+                OperandSize::Qword
+            },
+            operation: Operation::Evex {
+                kind,
+                bits: vex.bits(),
+                destination,
+                src1: if kind == EvexKind::Vpopcntq {
+                    None
+                } else {
+                    Some(src1 as u8)
+                },
+                source,
+                immediate,
+                writemask,
+                zeroing,
+                broadcast,
+            },
+        })
+    }
+
     fn decode_vex_after_first(&mut self, first: u8) -> Result<Instruction, DecodeError> {
         let vex = if first == 0xc5 {
             let b = self.byte()?;
@@ -14483,6 +14888,140 @@ impl<M: GuestMemory> Fetch<'_, M> {
         // arith/misc/logic/move tables below are map-1 forms and simply won't match
         // their opcodes there (the cross table is consulted first when it matches).
         let bits = vex.bits();
+        // VEX.128 VPCLMULQDQ requires PCLMULQDQ and AVX; VEX.256 requires
+        // the separate VPCLMULQDQ feature. Both share the unmasked lane operation.
+        if vex.map == 3 && vex.pp == 1 && opcode_byte == 0x44 {
+            let modrm = self.byte()?;
+            let rex = prefixes.rex.unwrap_or(0);
+            let destination = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+            let source = if modrm >> 6 == 3 {
+                Sse3Source::Register((modrm & 7) | ((rex & 1) << 3))
+            } else {
+                let Operand::Memory(memory) =
+                    self.rm_operand(modrm, prefixes, OperandSize::Qword)?
+                else {
+                    return Err(unsupported(self.length));
+                };
+                Sse3Source::Memory(memory)
+            };
+            let immediate = self.byte()?;
+            return Ok(Instruction {
+                vex: Some(vex),
+                length: self.length,
+                opcode,
+                prefixes,
+                operand_size: OperandSize::Qword,
+                address_size: if prefixes.address_override {
+                    OperandSize::Dword
+                } else {
+                    OperandSize::Qword
+                },
+                operation: Operation::Evex {
+                    kind: EvexKind::Vpclmulqdq,
+                    bits,
+                    destination,
+                    src1: Some(vex.src1),
+                    source,
+                    immediate,
+                    writemask: 0,
+                    zeroing: false,
+                    broadcast: false,
+                },
+            });
+        }
+        // TURBO_NEON_DIRECT N2: FMA3 table (map 2, pp=66; even opcode packed, odd scalar,
+        // VEX.W double). Scalar forms have no 256-bit spelling.
+        // TURBO_NEON_DIRECT N2b: AMD FMA4 table (map 3, pp=66; opcode groups
+        // 68-6B FMADD, 6C-6F FMSUB, 78-7B FNMADD, 7C-7F FNMSUB; within a group
+        // &3: 0=PS, 1=PD, 2=SS, 3=SD. VEX.W selects which of r/m and imm8[7:4]
+        // holds src2 vs src3 (verified against the LLVM assembler encodings).
+        let fma4 = if vex.map == 3 && vex.pp == 1 {
+            let kind = match opcode_byte {
+                0x68..=0x6b => Some(FmaKind::Fmadd),
+                0x6c..=0x6f => Some(FmaKind::Fmsub),
+                0x78..=0x7b => Some(FmaKind::Fnmadd),
+                0x7c..=0x7f => Some(FmaKind::Fnmsub),
+                _ => None,
+            };
+            kind.map(|kind| {
+                let shape = match opcode_byte & 3 {
+                    0 => SseFpShape::Packed32,
+                    1 => SseFpShape::Packed64,
+                    2 => SseFpShape::Scalar32,
+                    _ => SseFpShape::Scalar64,
+                };
+                (kind, shape)
+            })
+        } else {
+            None
+        };
+        let fma = if vex.map == 2 && vex.pp == 1 {
+            let m = match opcode_byte {
+                0x96 => Some((FmaKind::Fmaddsub, FmaForm::Form132)),
+                0xa6 => Some((FmaKind::Fmaddsub, FmaForm::Form213)),
+                0xb6 => Some((FmaKind::Fmaddsub, FmaForm::Form231)),
+                0x97 => Some((FmaKind::Fmsubadd, FmaForm::Form132)),
+                0xa7 => Some((FmaKind::Fmsubadd, FmaForm::Form213)),
+                0xb7 => Some((FmaKind::Fmsubadd, FmaForm::Form231)),
+                0x98 | 0x99 => Some((FmaKind::Fmadd, FmaForm::Form132)),
+                0xa8 | 0xa9 => Some((FmaKind::Fmadd, FmaForm::Form213)),
+                0xb8 | 0xb9 => Some((FmaKind::Fmadd, FmaForm::Form231)),
+                0x9a | 0x9b => Some((FmaKind::Fmsub, FmaForm::Form132)),
+                0xaa | 0xab => Some((FmaKind::Fmsub, FmaForm::Form213)),
+                0xba | 0xbb => Some((FmaKind::Fmsub, FmaForm::Form231)),
+                0x9c | 0x9d => Some((FmaKind::Fnmadd, FmaForm::Form132)),
+                0xac | 0xad => Some((FmaKind::Fnmadd, FmaForm::Form213)),
+                0xbc | 0xbd => Some((FmaKind::Fnmadd, FmaForm::Form231)),
+                0x9e | 0x9f => Some((FmaKind::Fnmsub, FmaForm::Form132)),
+                0xae | 0xaf => Some((FmaKind::Fnmsub, FmaForm::Form213)),
+                0xbe | 0xbf => Some((FmaKind::Fnmsub, FmaForm::Form231)),
+                _ => None,
+            };
+            m.map(|(kind, form)| {
+                let scalar =
+                    opcode_byte & 1 == 1 && !matches!(kind, FmaKind::Fmaddsub | FmaKind::Fmsubadd);
+                let shape = match (scalar, vex.w) {
+                    (false, false) => SseFpShape::Packed32,
+                    (false, true) => SseFpShape::Packed64,
+                    (true, false) => SseFpShape::Scalar32,
+                    (true, true) => SseFpShape::Scalar64,
+                };
+                (kind, form, shape)
+            })
+        } else {
+            None
+        };
+        // Scalar FMA3/FMA4 ignores VEX.L; packed FMA4 256 remains outside this slice.
+        if matches!(fma4, Some((_, shape)) if shape.is_packed()) && vex.l {
+            return Err(unsupported(self.length));
+        }
+        // TURBO_NEON_DIRECT N4: VAES forms (map 2, pp=66; IM C and KEYGENASSIST are
+        // 128-bit only — VEX.L=1 is refused like the other reserved forms).
+        let aes = if vex.pp == 1 {
+            match (vex.map, opcode_byte) {
+                (2, 0xdb) if !vex.l => Some(AesKind::Imc),
+                (2, 0xdc) => Some(AesKind::Enc),
+                (2, 0xdd) => Some(AesKind::Enclast),
+                (2, 0xde) => Some(AesKind::Dec),
+                (2, 0xdf) => Some(AesKind::Declast),
+                (3, 0xdf) if !vex.l => Some(AesKind::Keygenassist),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // TURBO_NEON_DIRECT N7: VPDPBUSD (map 2, pp=66, W=0; the EVEX form is out of scope).
+        let vnni = vex.map == 2 && vex.pp == 1 && !vex.w && (0x50..=0x53).contains(&opcode_byte);
+        // TURBO_NEON_DIRECT N3: VCVTPH2PS (map 2, pp=66, W=0) / VCVTPS2PH (map 3, pp=66, W=0).
+        let f16c = if vex.pp == 1 && !vex.w {
+            match (vex.map, opcode_byte) {
+                (2, 0x13) => Some(false),
+                (3, 0x1d) => Some(true),
+                _ => None,
+            }
+        } else {
+            None
+        };
         // FP arithmetic table (mirror decode_sse_fp_arith). Map-1 only: in maps
         // 2/3 these opcodes are the cross-lane forms (e.g. 0F38 59 is not VMULPD).
         let arith = if vex.map == 1 {
@@ -14724,6 +15263,81 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else {
             None
         };
+        // TURBO_NEON_DIRECT N1: VEX-encoded BMI1/BMI2 general-register forms (encodings
+        // assembler-verified at [`BmiKind`]): VEX.L=0, VEX.W selects r32/r64, general-register
+        // operands — handled here because the tables below read XMM-shaped sources. The BLS
+        // group takes its digit from ModRM.reg with VEX.R in the no-extension spelling.
+        let bmi_candidate = !vex.l
+            && ((vex.map == 2
+                && matches!(
+                    (opcode_byte, vex.pp),
+                    (0xf2, 0)
+                        | (0xf3, 0)
+                        | (0xf5, 0)
+                        | (0xf5, 2)
+                        | (0xf5, 3)
+                        | (0xf6, 3)
+                        | (0xf7, 0..=3)
+                ))
+                || (vex.map == 3 && opcode_byte == 0xf0 && vex.pp == 3));
+        if bmi_candidate {
+            let size = if vex.w {
+                OperandSize::Qword
+            } else {
+                OperandSize::Dword
+            };
+            let rex = prefixes.rex.unwrap_or(0);
+            let modrm = self.byte()?;
+            let digit = (modrm >> 3) & 7;
+            let reg_view = |enc: u8| RegisterView::low(Register::from_encoding(enc).unwrap(), size);
+            let reg_enc = digit | ((rex & 4) << 1);
+            let (kind, dst, aux) = match (vex.map, opcode_byte, vex.pp) {
+                (2, 0xf2, _) => (BmiKind::Andn, reg_view(reg_enc), Some(reg_view(vex.src1))),
+                (2, 0xf3, _) => {
+                    if !vex.re {
+                        return Err(unsupported(self.length));
+                    }
+                    let kind = match digit {
+                        1 => BmiKind::Blsr,
+                        2 => BmiKind::Blsmsk,
+                        3 => BmiKind::Blsi,
+                        _ => return Err(unsupported(self.length)),
+                    };
+                    (kind, reg_view(vex.src1), None)
+                }
+                (2, 0xf5, 0) => (BmiKind::Bzhi, reg_view(reg_enc), Some(reg_view(vex.src1))),
+                (2, 0xf5, 2) => (BmiKind::Pext, reg_view(reg_enc), Some(reg_view(vex.src1))),
+                (2, 0xf5, 3) => (BmiKind::Pdep, reg_view(reg_enc), Some(reg_view(vex.src1))),
+                (2, 0xf6, _) => (BmiKind::Mulx, reg_view(reg_enc), Some(reg_view(vex.src1))),
+                (2, 0xf7, 0) => (BmiKind::Bextr, reg_view(reg_enc), Some(reg_view(vex.src1))),
+                (2, 0xf7, 1) => (BmiKind::Shlx, reg_view(reg_enc), Some(reg_view(vex.src1))),
+                (2, 0xf7, 2) => (BmiKind::Sarx, reg_view(reg_enc), Some(reg_view(vex.src1))),
+                (2, 0xf7, _) => (BmiKind::Shrx, reg_view(reg_enc), Some(reg_view(vex.src1))),
+                (3, 0xf0, _) => (BmiKind::Rorx, reg_view(reg_enc), None),
+                _ => unreachable!("bmi_candidate matched above"),
+            };
+            let src = self.rm_operand(modrm, prefixes, size)?;
+            let immediate = if kind == BmiKind::Rorx {
+                self.byte()?
+            } else {
+                0
+            };
+            return Ok(Instruction {
+                length: self.length,
+                vex: Some(vex),
+                opcode,
+                prefixes,
+                operand_size: size,
+                address_size: OperandSize::Qword,
+                operation: Operation::Bmi {
+                    kind,
+                    dst,
+                    aux,
+                    src,
+                    immediate,
+                },
+            });
+        }
         if prefixes.group1.is_some()
             && move128.is_none()
             && logic.is_none()
@@ -14818,6 +15432,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
         } else if zero_upper.is_some() || mxcsr_vex {
             SseFpShape::Packed64
+        } else if let Some((_, _, shape)) = fma {
+            shape
+        } else if aes.is_some() || vnni || f16c.is_some() || fma4.is_some() {
+            SseFpShape::Packed64
         } else {
             return Err(unsupported(self.length));
         };
@@ -14865,6 +15483,104 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 destination: src1,
                 source,
                 immediate,
+            }
+        } else if let Some(to_half) = f16c {
+            // Unary conversions: the VEX.vvvv field is reserved (must be all ones).
+            if src1 != 0 {
+                return Err(unsupported(self.length));
+            }
+            let immediate = if to_half { self.byte()? } else { 0 };
+            // VCVTPS2PH encodes its source in ModRM.reg and destination in r/m.
+            // For memory destinations, destination holds the source register and
+            // source carries the memory operand; register forms use the usual roles.
+            let (destination, source) = if to_half {
+                match source {
+                    Sse3Source::Register(rm) => (rm, Sse3Source::Register(destination)),
+                    Sse3Source::Memory(_) => (destination, source),
+                }
+            } else {
+                (destination, source)
+            };
+            Operation::F16c {
+                to_half,
+                wide: vex.l,
+                vex: true,
+                destination,
+                source,
+                immediate,
+            }
+        } else if vnni && opcode_byte != 0x50 {
+            let kind = match opcode_byte {
+                0x51 => EvexKind::Vpdpbusds,
+                0x52 => EvexKind::Vpdpwssd,
+                0x53 => EvexKind::Vpdpwssds,
+                _ => unreachable!(),
+            };
+            Operation::Evex {
+                kind,
+                bits,
+                destination,
+                src1: Some(src1),
+                source,
+                immediate: 0,
+                writemask: 0,
+                zeroing: false,
+                broadcast: false,
+            }
+        } else if vnni {
+            Operation::Vpdpbusd {
+                bits,
+                destination,
+                src1,
+                source,
+            }
+        } else if let Some(kind) = aes {
+            // IM C / KEYGENASSIST have no VEX.vvvv operand: the field must be all ones.
+            if matches!(kind, AesKind::Imc | AesKind::Keygenassist) && src1 != 0 {
+                return Err(unsupported(self.length));
+            }
+            let immediate = if kind == AesKind::Keygenassist {
+                self.byte()?
+            } else {
+                0
+            };
+            Operation::Aes {
+                kind,
+                bits,
+                vex: true,
+                destination,
+                src1: if matches!(kind, AesKind::Imc | AesKind::Keygenassist) {
+                    None
+                } else {
+                    Some(src1)
+                },
+                source,
+                immediate,
+            }
+        } else if let Some((kind, fma4_shape)) = fma4 {
+            // imm8[3:0] is reserved zero; imm8[7:4] is the fourth-operand register.
+            let immediate = self.byte()?;
+            if immediate & 0x0f != 0 {
+                return Err(unsupported(self.length));
+            }
+            Operation::Fma4 {
+                kind,
+                shape: fma4_shape,
+                destination,
+                src1,
+                source,
+                imm_reg: immediate >> 4,
+                imm_is_src2: vex.w,
+            }
+        } else if let Some((kind, form, _)) = fma {
+            Operation::Fma {
+                kind,
+                form,
+                shape,
+                bits: if shape.is_packed() { bits } else { 128 },
+                destination,
+                src1,
+                source,
             }
         } else if let Some(kind) = arith {
             if kind == SseFpArithKind::Sqrt && shape.is_packed() && src1 != 0 {
@@ -15842,6 +16558,172 @@ impl<M: GuestMemory> Fetch<'_, M> {
             byte: self.byte()?,
         };
         let rex = prefixes.rex.unwrap_or(0);
+        // TURBO_NEON_DIRECT N6: PCLMULQDQ (`66 0F 3A 44 /r ib`) beside the SSE4.1 table.
+        if opcode.map == OpcodeMap::Escape0f3a && opcode.byte == 0x44 {
+            if !prefixes.operand_override
+                || prefixes.group1.is_some()
+                || matches!(prefixes.segment, Some(0x64 | 0x65))
+            {
+                return Ok(None);
+            }
+            let modrm = self.byte()?;
+            if locked {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            let src = if modrm >> 6 == 3 {
+                Sse3Source::Register((modrm & 7) | ((rex & 1) << 3))
+            } else {
+                let Operand::Memory(memory) =
+                    self.rm_operand(modrm, prefixes, OperandSize::Qword)?
+                else {
+                    return Ok(None);
+                };
+                Sse3Source::Memory(memory)
+            };
+            let immediate = self.byte()?;
+            return Ok(Some(Instruction {
+                vex: None,
+                length: self.length,
+                opcode,
+                prefixes,
+                operand_size: OperandSize::Qword,
+                address_size: if prefixes.address_override {
+                    OperandSize::Dword
+                } else {
+                    OperandSize::Qword
+                },
+                operation: Operation::Pclmulqdq {
+                    dst: ((modrm >> 3) & 7) | ((rex & 4) << 1),
+                    src,
+                    immediate,
+                },
+            }));
+        }
+        // TURBO_NEON_DIRECT N5: the SHA-NI forms beside the SSE4.1 table (no `66`
+        // prefix: `0F3A CC` SHA1RNDS4 with imm8, `0F38 C8-CD` the rest).
+        let sha_kind = match (opcode.map, opcode.byte) {
+            (OpcodeMap::Escape0f3a, 0xcc) => Some(ShaKind::Sha1Rnds4),
+            (OpcodeMap::Escape0f38, 0xc8) => Some(ShaKind::Sha1Nexte),
+            (OpcodeMap::Escape0f38, 0xc9) => Some(ShaKind::Sha1Msg1),
+            (OpcodeMap::Escape0f38, 0xca) => Some(ShaKind::Sha1Msg2),
+            (OpcodeMap::Escape0f38, 0xcb) => Some(ShaKind::Sha256Rnds2),
+            (OpcodeMap::Escape0f38, 0xcc) => Some(ShaKind::Sha256Msg1),
+            (OpcodeMap::Escape0f38, 0xcd) => Some(ShaKind::Sha256Msg2),
+            _ => None,
+        };
+        if let Some(kind) = sha_kind {
+            if prefixes.operand_override
+                || prefixes.group1.is_some()
+                || matches!(prefixes.segment, Some(0x64 | 0x65))
+            {
+                return Ok(None);
+            }
+            let modrm = self.byte()?;
+            if locked {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            let src = if modrm >> 6 == 3 {
+                Sse3Source::Register((modrm & 7) | ((rex & 1) << 3))
+            } else {
+                let Operand::Memory(memory) =
+                    self.rm_operand(modrm, prefixes, OperandSize::Qword)?
+                else {
+                    return Ok(None);
+                };
+                Sse3Source::Memory(memory)
+            };
+            let immediate = if kind == ShaKind::Sha1Rnds4 {
+                self.byte()?
+            } else {
+                0
+            };
+            return Ok(Some(Instruction {
+                vex: None,
+                length: self.length,
+                opcode,
+                prefixes,
+                operand_size: OperandSize::Qword,
+                address_size: if prefixes.address_override {
+                    OperandSize::Dword
+                } else {
+                    OperandSize::Qword
+                },
+                operation: Operation::Sha {
+                    kind,
+                    destination: ((modrm >> 3) & 7) | ((rex & 4) << 1),
+                    source: src,
+                    immediate,
+                },
+            }));
+        }
+        // TURBO_NEON_DIRECT N4: the legacy AES forms beside the SSE4.1 table
+        // (`66 0F38 DB-DF`, `66 0F3A DF` with imm8 for KEYGENASSIST).
+        let aes_kind = match (opcode.map, opcode.byte) {
+            (OpcodeMap::Escape0f38, 0xdb) => Some(AesKind::Imc),
+            (OpcodeMap::Escape0f38, 0xdc) => Some(AesKind::Enc),
+            (OpcodeMap::Escape0f38, 0xdd) => Some(AesKind::Enclast),
+            (OpcodeMap::Escape0f38, 0xde) => Some(AesKind::Dec),
+            (OpcodeMap::Escape0f38, 0xdf) => Some(AesKind::Declast),
+            (OpcodeMap::Escape0f3a, 0xdf) => Some(AesKind::Keygenassist),
+            _ => None,
+        };
+        if let Some(kind) = aes_kind {
+            if !prefixes.operand_override
+                || prefixes.group1.is_some()
+                || matches!(prefixes.segment, Some(0x64 | 0x65))
+            {
+                return Ok(None);
+            }
+            let modrm = self.byte()?;
+            if locked {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            let src = if modrm >> 6 == 3 {
+                Sse3Source::Register((modrm & 7) | ((rex & 1) << 3))
+            } else {
+                let Operand::Memory(memory) =
+                    self.rm_operand(modrm, prefixes, OperandSize::Qword)?
+                else {
+                    return Ok(None);
+                };
+                Sse3Source::Memory(memory)
+            };
+            let immediate = if kind == AesKind::Keygenassist {
+                self.byte()?
+            } else {
+                0
+            };
+            return Ok(Some(Instruction {
+                vex: None,
+                length: self.length,
+                opcode,
+                prefixes,
+                operand_size: OperandSize::Qword,
+                address_size: if prefixes.address_override {
+                    OperandSize::Dword
+                } else {
+                    OperandSize::Qword
+                },
+                operation: Operation::Aes {
+                    kind,
+                    bits: 128,
+                    vex: false,
+                    destination: ((modrm >> 3) & 7) | ((rex & 4) << 1),
+                    src1: None,
+                    source: src,
+                    immediate,
+                },
+            }));
+        }
         let Some(kind) = Sse41Kind::from_opcode(opcode.map, opcode.byte, rex & 8 != 0) else {
             return Ok(None);
         };
@@ -18059,6 +18941,7 @@ impl Operation {
                 visit(memory);
             }
             Self::VexFpArith { source, .. }
+            | Self::Fma { source, .. }
             | Self::VexFpMisc { source, .. }
             | Self::VexLogicPermute { source, .. }
             | Self::VexSse2Int { source, .. }
@@ -18067,6 +18950,21 @@ impl Operation {
             | Self::VexMoveScalar { source, .. }
             | Self::VexCvtFromInt { source, .. }
             | Self::VexCvtToInt { source, .. } => {
+                if let Sse3Source::Memory(memory) = source {
+                    visit(memory);
+                }
+            }
+            Self::Pclmulqdq { src, .. } => {
+                if let Sse3Source::Memory(memory) = src {
+                    visit(memory);
+                }
+            }
+            Self::Aes { source, .. }
+            | Self::Vpdpbusd { source, .. }
+            | Self::F16c { source, .. }
+            | Self::Sha { source, .. }
+            | Self::Fma4 { source, .. }
+            | Self::Evex { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
                     visit(memory);
                 }
@@ -18159,6 +19057,11 @@ impl Operation {
                 }
             }
             Self::BitScan { src, .. } => {
+                if let Operand::Memory(memory) = src {
+                    visit(memory);
+                }
+            }
+            Self::Bmi { src, .. } => {
                 if let Operand::Memory(memory) = src {
                     visit(memory);
                 }
@@ -18721,6 +19624,9 @@ impl Operation {
             | Self::ConditionalMove { .. }
             | Self::Popcnt { .. }
             | Self::Crc32 { .. }
+            | Self::Pclmulqdq { .. }
+            | Self::Aes { .. }
+            | Self::Sha { .. }
             | Self::Mul { .. }
             | Self::Divide { .. }
             | Self::FarJump(_)
@@ -19190,6 +20096,16 @@ pub(crate) fn decode_general(
             if Ssse3IntKind::from_opcode(opcode.map, byte).is_some() =>
         {
             fetch.decode_ssse3_int()
+        }
+        // TURBO_NEON_DIRECT N6: PCLMULQDQ (`66 0F 3A 44`), decoded beside the SSE4.1 table.
+        (OpcodeMap::Escape0f3a, 0x44) => fetch.decode_sse41(),
+        // TURBO_NEON_DIRECT N5: the SHA-NI forms, beside the SSE4.1 table.
+        (OpcodeMap::Escape0f38, 0xc8..=0xcd) | (OpcodeMap::Escape0f3a, 0xcc) => {
+            fetch.decode_sse41()
+        }
+        // TURBO_NEON_DIRECT N4: the legacy AES forms, decoded beside the SSE4.1 table.
+        (OpcodeMap::Escape0f38, 0xdb..=0xdf) | (OpcodeMap::Escape0f3a, 0xdf) => {
+            fetch.decode_sse41()
         }
         // S2-55 slice A: the integer SSE4.1 forms (and, S2-56, PCMPGTQ).
         (OpcodeMap::Escape0f38 | OpcodeMap::Escape0f3a, byte)
@@ -33920,14 +34836,12 @@ mod tests {
             );
         }
         // S4-38L4g: `F3 0F BC` decodes as BSF (REP ignored); every other REP/REPNE/LOCK or
-        // prefix-mixed form and LZCNT-shaped `F3 0F BD` stay unsupported.
+        // prefix-mixed form stays unsupported. TURBO_NEON_DIRECT N1: `F3 0F BD` (LZCNT) and
+        // the 66/F3 word forms decode too (count semantics live in `commit_bit_scan`).
         for bytes in [
-            &[0xf3, 0x0f, 0xbd, 0xc1][..],
             &[0xf2, 0x0f, 0xbc, 0xc1][..],
             &[0xf0, 0x0f, 0xbc, 0xc1][..],
             &[0xf0, 0xf3, 0x0f, 0xbc, 0xc1][..],
-            &[0x66, 0xf3, 0x0f, 0xbc, 0xc1][..],
-            &[0xf3, 0x66, 0x0f, 0xbc, 0xc1][..],
             &[0x48, 0xf3, 0x0f, 0xbc, 0xc1][..],
             &[0xf3, 0x64, 0x0f, 0xbc, 0xc1][..],
             &[0xf3, 0x67, 0x0f, 0xbc, 0xc1][..],
@@ -33959,6 +34873,871 @@ mod tests {
                 "{bytes:02x?}"
             );
         }
+        // TURBO_NEON_DIRECT N1: LZCNT (`F3 0F BD`) and the 66-prefixed word forms of both
+        // count instructions decode as BitScan with the F3 prefix preserved for the executor.
+        for (bytes, kind, size) in [
+            (
+                &[0xf3, 0x0f, 0xbd, 0xc1][..],
+                BitScanKind::Reverse,
+                OperandSize::Dword,
+            ),
+            (
+                &[0xf3, 0x48, 0x0f, 0xbd, 0xc1][..],
+                BitScanKind::Reverse,
+                OperandSize::Qword,
+            ),
+            (
+                &[0x66, 0xf3, 0x0f, 0xbc, 0xc1][..],
+                BitScanKind::Forward,
+                OperandSize::Word,
+            ),
+            (
+                &[0xf3, 0x66, 0x0f, 0xbd, 0xc1][..],
+                BitScanKind::Reverse,
+                OperandSize::Word,
+            ),
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("count form decodes");
+            assert_eq!(decoded.prefixes.group1, Some(0xf3));
+            assert!(
+                matches!(
+                    decoded.operation,
+                    Operation::BitScan { kind: k, dst, .. } if k == kind && dst.size() == size
+                ),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bzhi_decode_distinguishes_bmi_f5_encodings() {
+        for (third, kind, size) in [
+            (0x70, BmiKind::Bzhi, OperandSize::Dword),
+            (0xf0, BmiKind::Bzhi, OperandSize::Qword),
+            (0x72, BmiKind::Pext, OperandSize::Dword),
+            (0x73, BmiKind::Pdep, OperandSize::Dword),
+        ] {
+            for modrm in [0xc2, 0x02] {
+                let insn = Memory::new(&[0xc4, 0xe2, third, 0xf5, modrm])
+                    .decode()
+                    .unwrap();
+                assert!(
+                    matches!(insn.operation, Operation::Bmi { kind: k, dst, aux: Some(index), src, .. }
+                    if k == kind && dst.size() == size && index.register() == Register::Rcx
+                        && matches!((modrm, src), (0xc2, Operand::Register(_)) | (0x02, Operand::Memory(_))))
+                );
+            }
+        }
+        for third in [0x71, 0x74] {
+            // reserved pp=66; VEX.L=1
+            assert!(matches!(
+                Memory::new(&[0xc4, 0xe2, third, 0xf5, 0xc2]).decode(),
+                Err(DecodeError::Unsupported { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn bmi_vex_forms_decode_assembler_bytes_and_reject_bad_shapes() {
+        // Bytes assembler-verified (clang x86_64, intel syntax in comments).
+        use BmiKind as K;
+        for (bytes, kind, dst, aux, size) in [
+            (
+                &[0xc4, 0xe2, 0x70, 0xf2, 0xc2][..],
+                K::Andn,
+                Register::Rax,
+                Some(Register::Rcx),
+                OperandSize::Dword,
+            ), // andn eax,ecx,edx
+            (
+                &[0xc4, 0xe2, 0xf0, 0xf2, 0xc2][..],
+                K::Andn,
+                Register::Rax,
+                Some(Register::Rcx),
+                OperandSize::Qword,
+            ), // andn rax,rcx,rdx
+            (
+                &[0xc4, 0xe2, 0x78, 0xf3, 0xda][..],
+                K::Blsi,
+                Register::Rax,
+                None,
+                OperandSize::Dword,
+            ), // blsi eax,edx
+            (
+                &[0xc4, 0xe2, 0x78, 0xf3, 0xd2][..],
+                K::Blsmsk,
+                Register::Rax,
+                None,
+                OperandSize::Dword,
+            ), // blsmsk eax,edx
+            (
+                &[0xc4, 0xe2, 0x78, 0xf3, 0xca][..],
+                K::Blsr,
+                Register::Rax,
+                None,
+                OperandSize::Dword,
+            ), // blsr eax,edx
+            (
+                &[0xc4, 0xe2, 0x70, 0xf7, 0xc2][..],
+                K::Bextr,
+                Register::Rax,
+                Some(Register::Rcx),
+                OperandSize::Dword,
+            ), // bextr eax,edx,ecx
+            (
+                &[0xc4, 0xe2, 0x72, 0xf7, 0xc2][..],
+                K::Sarx,
+                Register::Rax,
+                Some(Register::Rcx),
+                OperandSize::Dword,
+            ), // sarx eax,edx,ecx
+            (
+                &[0xc4, 0xe2, 0xf1, 0xf7, 0xc2][..],
+                K::Shlx,
+                Register::Rax,
+                Some(Register::Rcx),
+                OperandSize::Qword,
+            ), // shlx rax,rdx,rcx
+            (
+                &[0xc4, 0xe2, 0x73, 0xf7, 0xc2][..],
+                K::Shrx,
+                Register::Rax,
+                Some(Register::Rcx),
+                OperandSize::Dword,
+            ), // shrx eax,edx,ecx
+            (
+                &[0xc4, 0xe2, 0x73, 0xf6, 0xc2][..],
+                K::Mulx,
+                Register::Rax,
+                Some(Register::Rcx),
+                OperandSize::Dword,
+            ), // mulx eax,ecx,edx
+            (
+                &[0xc4, 0xe2, 0xf3, 0xf6, 0xc2][..],
+                K::Mulx,
+                Register::Rax,
+                Some(Register::Rcx),
+                OperandSize::Qword,
+            ), // mulx rax,rcx,rdx
+            (
+                &[0xc4, 0xe2, 0x73, 0xf5, 0xc2][..],
+                K::Pdep,
+                Register::Rax,
+                Some(Register::Rcx),
+                OperandSize::Dword,
+            ), // pdep eax,ecx,edx
+            (
+                &[0xc4, 0xe2, 0xf2, 0xf5, 0xc2][..],
+                K::Pext,
+                Register::Rax,
+                Some(Register::Rcx),
+                OperandSize::Qword,
+            ), // pext rax,rcx,rdx
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("BMI form decodes");
+            assert_eq!(
+                decoded.operation,
+                Operation::Bmi {
+                    kind,
+                    dst: RegisterView::low(dst, size),
+                    aux: aux.map(|reg| RegisterView::low(reg, size)),
+                    src: Operand::Register(RegisterView::low(Register::Rdx, size)),
+                    immediate: 0,
+                },
+                "{bytes:02x?}"
+            );
+        }
+        // RORX carries the imm8 count.
+        for (bytes, size, immediate) in [
+            (
+                &[0xc4, 0xe3, 0x7b, 0xf0, 0xc2, 0x03][..],
+                OperandSize::Dword,
+                3u8,
+            ),
+            (
+                &[0xc4, 0xe3, 0xfb, 0xf0, 0xc2, 0x09][..],
+                OperandSize::Qword,
+                9,
+            ),
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("RORX decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::Bmi { kind: K::Rorx, dst, aux: None, src: _, immediate: imm }
+                    if dst.size() == size && imm == immediate
+            ));
+        }
+        // Memory source: andn eax, ecx, [rdx].
+        let decoded = Memory::new(&[0xc4, 0xe2, 0x70, 0xf2, 0x02])
+            .decode()
+            .unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::Bmi {
+                kind: K::Andn,
+                src: Operand::Memory(m),
+                ..
+            } if m.size == OperandSize::Dword
+        ));
+        // VEX.L=1, a BLS digit outside 1..=3 and VEX.R-extension on the BLS group stay refused.
+        for bytes in [
+            &[0xc4, 0xe2, 0x74, 0xf2, 0xc2][..], // andn with L=1
+            &[0xc4, 0xe2, 0x78, 0xf3, 0xc2][..], // bls digit 0
+            &[0xc4, 0x62, 0x78, 0xf3, 0xda][..], // bls with VEX.R extension
+        ] {
+            assert!(
+                matches!(
+                    Memory::new(bytes).decode(),
+                    Err(DecodeError::Unsupported { .. })
+                ),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fma3_vex_forms_decode_assembler_bytes_and_reject_scalar_l() {
+        // Bytes assembler-verified (clang x86_64): dst=xmm0, src1=xmm5, rm=xmm2.
+        use FmaForm as F;
+        use FmaKind as K;
+        for (bytes, kind, form, shape) in [
+            (
+                &[0xc4, 0xe2, 0x55, 0x98, 0xc2][..],
+                K::Fmadd,
+                F::Form132,
+                SseFpShape::Packed32,
+            ),
+            (
+                &[0xc4, 0xe2, 0xd1, 0x98, 0xc2][..],
+                K::Fmadd,
+                F::Form132,
+                SseFpShape::Packed64,
+            ),
+            (
+                &[0xc4, 0xe2, 0x51, 0x99, 0xc2][..],
+                K::Fmadd,
+                F::Form132,
+                SseFpShape::Scalar32,
+            ),
+            (
+                &[0xc4, 0xe2, 0xd1, 0x99, 0xc2][..],
+                K::Fmadd,
+                F::Form132,
+                SseFpShape::Scalar64,
+            ),
+            (
+                &[0xc4, 0xe2, 0x55, 0xa8, 0xc2][..],
+                K::Fmadd,
+                F::Form213,
+                SseFpShape::Packed32,
+            ),
+            (
+                &[0xc4, 0xe2, 0x55, 0xb8, 0xc2][..],
+                K::Fmadd,
+                F::Form231,
+                SseFpShape::Packed32,
+            ),
+            (
+                &[0xc4, 0xe2, 0x55, 0x9a, 0xc2][..],
+                K::Fmsub,
+                F::Form132,
+                SseFpShape::Packed32,
+            ),
+            (
+                &[0xc4, 0xe2, 0x51, 0xab, 0xc2][..],
+                K::Fmsub,
+                F::Form213,
+                SseFpShape::Scalar32,
+            ),
+            (
+                &[0xc4, 0xe2, 0xd1, 0xbb, 0xc2][..],
+                K::Fmsub,
+                F::Form231,
+                SseFpShape::Scalar64,
+            ),
+            (
+                &[0xc4, 0xe2, 0x55, 0x9c, 0xc2][..],
+                K::Fnmadd,
+                F::Form132,
+                SseFpShape::Packed32,
+            ),
+            (
+                &[0xc4, 0xe2, 0xd1, 0xac, 0xc2][..],
+                K::Fnmadd,
+                F::Form213,
+                SseFpShape::Packed64,
+            ),
+            (
+                &[0xc4, 0xe2, 0x51, 0xbd, 0xc2][..],
+                K::Fnmadd,
+                F::Form231,
+                SseFpShape::Scalar32,
+            ),
+            (
+                &[0xc4, 0xe2, 0x55, 0x9e, 0xc2][..],
+                K::Fnmsub,
+                F::Form132,
+                SseFpShape::Packed32,
+            ),
+            (
+                &[0xc4, 0xe2, 0xd1, 0xaf, 0xc2][..],
+                K::Fnmsub,
+                F::Form213,
+                SseFpShape::Scalar64,
+            ),
+            (
+                &[0xc4, 0xe2, 0xd1, 0xbe, 0xc2][..],
+                K::Fnmsub,
+                F::Form231,
+                SseFpShape::Packed64,
+            ),
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("FMA3 form decodes");
+            assert!(
+                matches!(
+                    decoded.operation,
+                    Operation::Fma { kind: k, form: f, shape: s, destination: 0, src1: 5, source: Sse3Source::Register(2), .. }
+                        if k == kind && f == form && s == shape
+                ),
+                "{bytes:02x?} (got {:?})",
+                decoded.operation
+            );
+        }
+        assert!(matches!(
+            Memory::new(&[0xc4, 0xe2, 0x55, 0x99, 0xc2]).decode(),
+            Ok(Instruction {
+                operation: Operation::Fma {
+                    shape: SseFpShape::Scalar32,
+                    bits: 128,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(matches!(
+            Memory::new(&[0xc4, 0xe2, 0x50, 0x99, 0xc2]).decode(),
+            Err(DecodeError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn pclmulqdq_decodes_assembler_bytes_and_ignores_unused_imm_bits() {
+        // Bytes assembler-verified (clang x86_64): pclmulqdq xmm0, xmm1, imm / [rax].
+        for (bytes, src, immediate) in [
+            (
+                &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00][..],
+                Sse3Source::Register(1),
+                0u8,
+            ),
+            (
+                &[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x01][..],
+                Sse3Source::Register(1),
+                1,
+            ),
+            (
+                &[0x66, 0x0f, 0x3a, 0x44, 0xc2, 0x01][..],
+                Sse3Source::Register(2),
+                0x01,
+            ),
+        ] {
+            let decoded = Memory::new(bytes)
+                .decode_general()
+                .expect("PCLMULQDQ decodes");
+            assert_eq!(
+                decoded.operation,
+                Operation::Pclmulqdq {
+                    dst: 0,
+                    src,
+                    immediate,
+                },
+                "{bytes:02x?}"
+            );
+        }
+        let decoded = Memory::new(&[0x66, 0x0f, 0x3a, 0x44, 0x00, 0x01])
+            .decode_general()
+            .unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::Pclmulqdq {
+                dst: 0,
+                src: Sse3Source::Memory(_),
+                immediate: 0x01,
+            }
+        ));
+        assert!(
+            Memory::new(&[0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x20])
+                .decode_general()
+                .is_ok()
+        );
+        for bytes in [&[0xf0, 0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00][..]] {
+            assert!(
+                matches!(
+                    Memory::new(bytes).decode_general(),
+                    Err(DecodeError::Invalid { .. })
+                ),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn aes_forms_decode_assembler_bytes_and_reject_256_imc_keygen() {
+        // Bytes assembler-verified (clang x86_64).
+        use AesKind as K;
+        for (bytes, kind) in [
+            (&[0x66, 0x0f, 0x38, 0xdc, 0xc1][..], K::Enc),
+            (&[0x66, 0x0f, 0x38, 0xdd, 0xc1][..], K::Enclast),
+            (&[0x66, 0x0f, 0x38, 0xde, 0xc1][..], K::Dec),
+            (&[0x66, 0x0f, 0x38, 0xdf, 0xc1][..], K::Declast),
+            (&[0x66, 0x0f, 0x38, 0xdb, 0xc1][..], K::Imc),
+        ] {
+            let decoded = Memory::new(bytes).decode_general().expect("AES decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::Aes { kind: k, bits: 128, vex: false, destination: 0, src1: None, source: Sse3Source::Register(1), immediate: 0 }
+                    if k == kind
+            ));
+        }
+        let decoded = Memory::new(&[0x66, 0x0f, 0x3a, 0xdf, 0xc1, 0x36])
+            .decode_general()
+            .unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::Aes {
+                kind: K::Keygenassist,
+                immediate: 0x36,
+                ..
+            }
+        ));
+        // VAES: 128 and 256 Enc-family, 128 IMC / KEYGENASSIST.
+        for (bytes, kind, bits) in [
+            (&[0xc4, 0xe2, 0x71, 0xdc, 0xc2][..], K::Enc, 128u32),
+            (&[0xc4, 0xe2, 0x75, 0xdc, 0xc2][..], K::Enc, 256),
+            (&[0xc4, 0xe2, 0x71, 0xdd, 0xc2][..], K::Enclast, 128),
+            (&[0xc4, 0xe2, 0x75, 0xde, 0xc2][..], K::Dec, 256),
+            (&[0xc4, 0xe2, 0x71, 0xdf, 0xc2][..], K::Declast, 128),
+            (&[0xc4, 0xe2, 0x79, 0xdb, 0xc1][..], K::Imc, 128),
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("VAES decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::Aes { kind: k, bits: b, vex: true, destination: 0, .. }
+                    if k == kind && b == bits
+            ));
+        }
+        for bytes in [
+            &[0xc4, 0xe2, 0x7d, 0xdb, 0xc1][..],       // VAESIMC with L=1
+            &[0xc4, 0xe3, 0x7d, 0xdf, 0xc1, 0x36][..], // VAESKEYGENASSIST with L=1
+        ] {
+            assert!(
+                matches!(
+                    Memory::new(bytes).decode(),
+                    Err(DecodeError::Unsupported { .. })
+                ),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn vpdpbusd_decodes_assembler_bytes() {
+        // Bytes assembler-verified ({vex} vpdpbusd): dst=xmm0, src1=xmm1, rm=xmm2/[rax].
+        for (bytes, bits) in [
+            (&[0xc4, 0xe2, 0x71, 0x50, 0xc2][..], 128u32),
+            (&[0xc4, 0xe2, 0x75, 0x50, 0xc2][..], 256),
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("VPDPBUSD decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::Vpdpbusd { bits: b, destination: 0, src1: 1, source: Sse3Source::Register(2) }
+                    if b == bits
+            ));
+        }
+        let decoded = Memory::new(&[0xc4, 0xe2, 0x71, 0x50, 0x00])
+            .decode()
+            .unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::Vpdpbusd {
+                source: Sse3Source::Memory(_),
+                ..
+            }
+        ));
+        // VEX.W=1 is not a VPDPBUSD spelling.
+        assert!(matches!(
+            Memory::new(&[0xc4, 0xe2, 0xf1, 0x50, 0xc2]).decode(),
+            Err(DecodeError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn fma_alternating_decodes_all_orders() {
+        for (opcode, kind, form) in [
+            (0x96, FmaKind::Fmaddsub, FmaForm::Form132),
+            (0xa6, FmaKind::Fmaddsub, FmaForm::Form213),
+            (0xb6, FmaKind::Fmaddsub, FmaForm::Form231),
+            (0x97, FmaKind::Fmsubadd, FmaForm::Form132),
+            (0xa7, FmaKind::Fmsubadd, FmaForm::Form213),
+            (0xb7, FmaKind::Fmsubadd, FmaForm::Form231),
+        ] {
+            for (prefix, shape) in [(0x79, SseFpShape::Packed32), (0xf9, SseFpShape::Packed64)] {
+                let decoded = Memory::new(&[0xc4, 0xe2, prefix, opcode, 0xc1])
+                    .decode()
+                    .unwrap();
+                assert!(
+                    matches!(decoded.operation, Operation::Fma { kind: k, form: f, shape: sh, .. } if k == kind && f == form && sh == shape)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn f16c_decodes_assembler_bytes() {
+        // VEX.128/256 VCVTPH2PS and VCVTPS2PH use opposite ModRM roles.
+        for (bytes, to_half, wide, vex) in [
+            (&[0xc4, 0xe2, 0x79, 0x13, 0xc1][..], false, false, true),
+            (&[0xc4, 0xe2, 0x7d, 0x13, 0xc1][..], false, true, true),
+        ] {
+            let decoded = Memory::new(bytes)
+                .decode_general()
+                .expect("CVTPH2PS decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::F16c { to_half: t, wide: w, vex: v, destination: 0, source: Sse3Source::Register(1), immediate: 0 }
+                    if t == to_half && w == wide && v == vex
+            ));
+        }
+        for (bytes, wide) in [
+            (&[0xc4, 0xe3, 0x79, 0x1d, 0xc8, 0x02][..], false),
+            (&[0xc4, 0xe3, 0x7d, 0x1d, 0xc8, 0x03][..], true),
+        ] {
+            let decoded = Memory::new(bytes)
+                .decode_general()
+                .expect("CVTPS2PH decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::F16c { to_half: true, wide: w, vex: _, destination: 0, source: Sse3Source::Register(1), immediate: 2 | 3 }
+                    if w == wide
+            ));
+        }
+        // These opcodes have no legacy SSE encoding.
+        for bytes in [
+            &[0x66, 0x0f, 0x38, 0x13, 0xc1][..],
+            &[0x66, 0x0f, 0x3a, 0x1d, 0xc1, 0][..],
+        ] {
+            assert!(Memory::new(bytes).decode_general().is_err());
+        }
+        let store = Memory::new(&[0xc4, 0xe3, 0x79, 0x1d, 0x08, 0])
+            .decode_general()
+            .unwrap();
+        assert!(matches!(
+            store.operation,
+            Operation::F16c {
+                to_half: true,
+                destination: 1,
+                source: Sse3Source::Memory(_),
+                ..
+            }
+        ));
+        // Memory source decodes to Sse3Source::Memory.
+        let decoded = Memory::new(&[0xc4, 0xe2, 0x79, 0x13, 0x00])
+            .decode_general()
+            .unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::F16c {
+                source: Sse3Source::Memory(_),
+                ..
+            }
+        ));
+        // imm[7:3] is ignored and imm[2] selects MXCSR rounding.
+        for immediate in [0x04, 0xfc] {
+            assert!(matches!(
+                Memory::new(&[0xc4, 0xe3, 0x79, 0x1d, 0xc1, immediate]).decode_general(),
+                Ok(Instruction { operation: Operation::F16c { immediate: i, .. }, .. }) if i == immediate
+            ));
+        }
+        assert!(matches!(
+            Memory::new(&[0xc4, 0xe2, 0x71, 0x13, 0xc1]).decode_general(),
+            Err(DecodeError::Unsupported { .. })
+        ));
+        // VEX.W=1 is not an F16C spelling.
+        assert!(matches!(
+            Memory::new(&[0xc4, 0xe2, 0xf9, 0x13, 0xc1]).decode_general(),
+            Err(DecodeError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn sha_decodes_assembler_bytes() {
+        // TURBO_NEON_DIRECT N5, assembler-verified bytes (dst=xmm0, src=xmm1/[rax]).
+        for (bytes, kind) in [
+            (&[0x0f, 0x3a, 0xcc, 0xc1, 0x02][..], ShaKind::Sha1Rnds4),
+            (&[0x0f, 0x38, 0xc8, 0xc1][..], ShaKind::Sha1Nexte),
+            (&[0x0f, 0x38, 0xc9, 0xc1][..], ShaKind::Sha1Msg1),
+            (&[0x0f, 0x38, 0xca, 0xc1][..], ShaKind::Sha1Msg2),
+            (&[0x0f, 0x38, 0xcb, 0xc1][..], ShaKind::Sha256Rnds2),
+            (&[0x0f, 0x38, 0xcc, 0xc1][..], ShaKind::Sha256Msg1),
+            (&[0x0f, 0x38, 0xcd, 0xc1][..], ShaKind::Sha256Msg2),
+        ] {
+            let decoded = Memory::new(bytes).decode_general().expect("SHA decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::Sha { kind: k, destination: 0, source: Sse3Source::Register(1), .. }
+                    if k == kind
+            ));
+        }
+        let decoded = Memory::new(&[0x0f, 0x38, 0xcb, 0x00])
+            .decode_general()
+            .unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::Sha {
+                source: Sse3Source::Memory(_),
+                ..
+            }
+        ));
+        // The 66 prefix is not a SHA spelling; high immediate bits are ignored.
+        assert!(matches!(
+            Memory::new(&[0x66, 0x0f, 0x38, 0xcb, 0xc1]).decode_general(),
+            Err(DecodeError::Unsupported { .. })
+        ));
+        assert!(
+            Memory::new(&[0x0f, 0x3a, 0xcc, 0xc1, 0x04])
+                .decode_general()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn evex_decodes_assembler_bytes() {
+        // TURBO_EVEX E1: bytes verified with capstone (VPOPCNTQ by SDM layout:
+        // EVEX.66.0F38.W1 55, vvvv reserved all-ones; regs 0-15 only here).
+        for (bytes, kind, src1) in [
+            // (bytes, kind, src1) — VPOPCNTQ unary has src1 = None.
+            (
+                &[0x62, 0xf2, 0xfd, 0x08, 0x55, 0xc1][..],
+                EvexKind::Vpopcntq,
+                None,
+            ),
+            (
+                &[0x62, 0xf2, 0x75, 0x08, 0x50, 0xc2][..],
+                EvexKind::Vpdpbusd,
+                Some(1),
+            ),
+            (
+                &[0x62, 0xf2, 0x75, 0x08, 0x51, 0xc2][..],
+                EvexKind::Vpdpbusds,
+                Some(1),
+            ),
+            (
+                &[0x62, 0xf2, 0x75, 0x08, 0x52, 0xc2][..],
+                EvexKind::Vpdpwssd,
+                Some(1),
+            ),
+            (
+                &[0x62, 0xf3, 0x75, 0x08, 0x44, 0xc2, 0x11][..],
+                EvexKind::Vpclmulqdq,
+                Some(1),
+            ),
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("EVEX form decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::Evex { kind: k, bits: 128, destination: 0, src1: s1, writemask: 0, zeroing: false, broadcast: false, .. }
+                    if k == kind && s1 == src1
+            ));
+        }
+        // Masked + zeroing + 256-bit: vpopcntq ymm0{k3}{z}, ymm1.
+        let decoded = Memory::new(&[0x62, 0xf2, 0xfd, 0xab, 0x55, 0xc1])
+            .decode()
+            .unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::Evex {
+                kind: EvexKind::Vpopcntq,
+                bits: 256,
+                writemask: 3,
+                zeroing: true,
+                ..
+            }
+        ));
+        // Memory + broadcast: vpopcntdq xmm0, [rax] with b=1.
+        let decoded = Memory::new(&[0x62, 0xf2, 0xfd, 0x18, 0x55, 0x00])
+            .decode()
+            .unwrap();
+        assert!(matches!(
+            decoded.operation,
+            Operation::Evex {
+                broadcast: true,
+                source: Sse3Source::Memory(_),
+                ..
+            }
+        ));
+        // 512-bit (L'L=2) has no zmm state yet: Unsupported.
+        assert!(matches!(
+            Memory::new(&[0x62, 0xf2, 0xfd, 0x48, 0x55, 0xc1]).decode(),
+            Err(DecodeError::Unsupported { .. })
+        ));
+        // Unknown EVEX opcode (VPADDD is not in E1): Unsupported.
+        assert!(matches!(
+            Memory::new(&[0x62, 0xf2, 0x75, 0x08, 0xfe, 0xc1]).decode(),
+            Err(DecodeError::Unsupported { .. })
+        ));
+        // Reserved EVEX bits: P0[3:2] != 0, mm = 0, P1[2] = 0, L'L = 3.
+        for bytes in [
+            &[0x62, 0xf6, 0xfd, 0x08, 0x55, 0xc1][..],
+            &[0x62, 0xf0, 0xfd, 0x08, 0x55, 0xc1][..],
+            &[0x62, 0xf2, 0xf9, 0x08, 0x55, 0xc1][..],
+            &[0x62, 0xf2, 0xfd, 0x68, 0x55, 0xc1][..],
+        ] {
+            assert!(
+                matches!(
+                    Memory::new(bytes).decode(),
+                    Err(DecodeError::Unsupported { .. })
+                ),
+                "{bytes:02x?}"
+            );
+        }
+        // Destination register >= 16 (R' extension), VPOPCNTQ vvvv != 0,
+        // broadcast with a register source, broadcast on VPCLMULQDQ.
+        for bytes in [
+            &[0x62, 0xe2, 0xfd, 0x08, 0x55, 0xc1][..],
+            &[0x62, 0xf2, 0xf5, 0x08, 0x55, 0xc1][..],
+            &[0x62, 0xf2, 0xfd, 0x18, 0x55, 0xc1][..],
+            &[0x62, 0xf3, 0x75, 0x18, 0x44, 0xc2, 0x00][..],
+        ] {
+            assert!(
+                matches!(
+                    Memory::new(bytes).decode(),
+                    Err(DecodeError::Unsupported { .. })
+                ),
+                "{bytes:02x?}"
+            );
+        }
+        assert!(
+            Memory::new(&[0x62, 0xf3, 0x75, 0x08, 0x44, 0xc2, 0x02])
+                .decode()
+                .is_ok()
+        );
+        for p2 in [0x09, 0x88, 0x89] {
+            assert!(
+                Memory::new(&[0x62, 0xf3, 0x75, p2, 0x44, 0xc2, 0])
+                    .decode()
+                    .is_err()
+            );
+        }
+        assert!(
+            Memory::new(&[0xc4, 0xe3, 0x71, 0x44, 0xc2, 0xff])
+                .decode()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn fma4_decodes_assembler_bytes() {
+        // TURBO_NEON_DIRECT N2b: bytes assembler-verified (clang x86_64, Intel
+        // syntax shown in comments); VEX.W selects imm-reg = src2 (r/m = src3)
+        // when set, r/m = src2 (imm reg = src3) when clear.
+        for (bytes, kind, shape, src1, imm_reg, imm_is_src2, mem) in [
+            // vfmaddps xmm1, xmm2, xmm3, xmm4
+            (
+                &[0xc4, 0xe3, 0xe9, 0x68, 0xcc, 0x30][..],
+                FmaKind::Fmadd,
+                SseFpShape::Packed32,
+                2u8,
+                3u8,
+                true,
+                false,
+            ),
+            // vfmaddps xmm1, xmm2, xmm3, [rax]
+            (
+                &[0xc4, 0xe3, 0xe9, 0x68, 0x08, 0x30][..],
+                FmaKind::Fmadd,
+                SseFpShape::Packed32,
+                2,
+                3,
+                true,
+                true,
+            ),
+            // vfmaddps xmm1, xmm2, [rax], xmm4
+            (
+                &[0xc4, 0xe3, 0x69, 0x68, 0x08, 0x40][..],
+                FmaKind::Fmadd,
+                SseFpShape::Packed32,
+                2,
+                4,
+                false,
+                true,
+            ),
+            // vfmaddss xmm1, xmm2, xmm3, xmm4
+            (
+                &[0xc4, 0xe3, 0xe9, 0x6a, 0xcc, 0x30][..],
+                FmaKind::Fmadd,
+                SseFpShape::Scalar32,
+                2,
+                3,
+                true,
+                false,
+            ),
+            // vfmaddsd xmm1, xmm2, [rax], xmm4
+            (
+                &[0xc4, 0xe3, 0x69, 0x6b, 0x08, 0x40][..],
+                FmaKind::Fmadd,
+                SseFpShape::Scalar64,
+                2,
+                4,
+                false,
+                true,
+            ),
+            // vfnmsubsd xmm1, xmm2, xmm3, xmm4
+            (
+                &[0xc4, 0xe3, 0xe9, 0x7f, 0xcc, 0x30][..],
+                FmaKind::Fnmsub,
+                SseFpShape::Scalar64,
+                2,
+                3,
+                true,
+                false,
+            ),
+        ] {
+            let decoded = Memory::new(bytes).decode().expect("FMA4 decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::Fma4 { kind: k, shape: s, destination: 1, src1: v, imm_reg: ir, imm_is_src2: w, .. }
+                    if k == kind && s == shape && v == src1 && ir == imm_reg && w == imm_is_src2
+            ));
+            assert_eq!(
+                matches!(
+                    decoded.operation,
+                    Operation::Fma4 {
+                        source: Sse3Source::Memory(_),
+                        ..
+                    }
+                ),
+                mem,
+                "{bytes:02x?}"
+            );
+        }
+        assert!(matches!(
+            Memory::new(&[0xc4, 0xe3, 0xed, 0x6a, 0xcc, 0x30]).decode(),
+            Ok(Instruction {
+                operation: Operation::Fma4 {
+                    shape: SseFpShape::Scalar32,
+                    ..
+                },
+                ..
+            })
+        ));
+        // The packed 256-bit FMA4 form remains out of this slice; low imm bits are reserved.
+        assert!(matches!(
+            Memory::new(&[0xc4, 0xe3, 0xed, 0x68, 0xcc, 0x30]).decode(),
+            Err(DecodeError::Unsupported { .. })
+        ));
+        assert!(matches!(
+            Memory::new(&[0xc4, 0xe3, 0xe9, 0x68, 0xcc, 0x31]).decode(),
+            Err(DecodeError::Unsupported { .. })
+        ));
     }
 
     #[test]
@@ -39069,6 +40848,7 @@ mod tests {
             let mut memory = Memory::new(&bytes);
             assert!(memory.decode().is_ok());
             let mut state = crate::LongModeState {
+                opmask: [0; 8],
                 syscall: None,
                 cr2: None,
                 tr: None,

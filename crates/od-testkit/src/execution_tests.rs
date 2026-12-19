@@ -10987,6 +10987,7 @@ fn movsb_rejects_prefixes_and_other_string_widths_without_commit() {
         &[0xf3, 0x66, 0xa4][..],
     ] {
         let mut state = LongModeState {
+            opmask: [0; 8],
             syscall: None,
             cr2: None,
             tr: None,

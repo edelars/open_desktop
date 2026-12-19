@@ -286,6 +286,10 @@ pub struct LongModeState {
     /// state for AVX). `None` in profiles that do not model it (treated as the reset
     /// value 1 = x87 only by the VEX/XSAVE gates).
     pub xcr0: Option<u64>,
+    /// TURBO_EVEX E1: opmask registers k0..k7 (EVEX writemasks). Zero at reset;
+    /// lives on the long-mode state (not `SseState`, whose literals are
+    /// pervasive) until Turbo hosting moves it into the FP context block.
+    pub opmask: [u16; 8],
     /// Architectural CR2 value carried by profiles that model page-fault state.
     pub cr2: Option<u64>,
     /// Optional authoritative CR3 value carried only by explicit paging profiles.
@@ -506,6 +510,7 @@ impl Default for LongModeState {
             cr0: None,
             cr4: None,
             xcr0: None,
+            opmask: [0; 8],
             cr2: None,
             cr3: None,
             syscall: None,
@@ -589,6 +594,7 @@ pub enum FragmentAdapterError {
     UnsupportedGsCache(FsDescriptorCache),
     UnsupportedX87,
     UnsupportedSse,
+    UnsupportedOpmask,
     UnsupportedStiShadow(StiShadow),
     UnsupportedActivity(CpuActivity),
     InstructionPointerOutOfRange(u64),
@@ -610,6 +616,9 @@ impl TryFrom<&LongModeState> for FragmentState {
     type Error = FragmentAdapterError;
 
     fn try_from(state: &LongModeState) -> Result<Self, Self::Error> {
+        if state.opmask.iter().any(|&value| value != 0) {
+            return Err(FragmentAdapterError::UnsupportedOpmask);
+        }
         if state.syscall.is_some() {
             return Err(FragmentAdapterError::UnsupportedSyscallState);
         }
@@ -800,6 +809,18 @@ mod tests {
     }
 
     #[test]
+    fn fragment_adapter_rejects_nonzero_opmask() {
+        for index in 0..8 {
+            let mut state = LongModeState::default();
+            state.opmask[index] = 1;
+            assert_eq!(
+                FragmentState::try_from(&state),
+                Err(FragmentAdapterError::UnsupportedOpmask)
+            );
+        }
+    }
+
+    #[test]
     fn fragment_adapter_rejects_cr0_state_instead_of_dropping_it() {
         let mut state = LongModeState::default();
         state.cr0 = Some(0x8001_0033);
@@ -972,6 +993,7 @@ mod tests {
                     OperandSize::Qword,
                 ] {
                     let mut state = LongModeState {
+                        opmask: [0; 8],
                         syscall: None,
                         cr2: None,
                         tr: None,

@@ -220,6 +220,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::Bswap { .. }
         | Operation::Bit { .. }
         | Operation::BitScan { .. }
+        | Operation::Bmi { .. }
         | Operation::Arithmetic { .. }
         | Operation::Logic { .. }
         | Operation::Mul { .. }
@@ -599,6 +600,14 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::VexSse2Int { .. }
         | Operation::VexCross { .. }
         | Operation::VexShiftImm { .. }
+        | Operation::Fma { .. }
+        | Operation::Pclmulqdq { .. }
+        | Operation::Aes { .. }
+        | Operation::Vpdpbusd { .. }
+        | Operation::F16c { .. }
+        | Operation::Sha { .. }
+        | Operation::Evex { .. }
+        | Operation::Fma4 { .. }
         | Operation::SseCvtFromInt { .. }
         | Operation::SseCvtToInt { .. }
         | Operation::Sse41Fp { .. }

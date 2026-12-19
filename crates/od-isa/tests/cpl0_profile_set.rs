@@ -6423,14 +6423,27 @@ fn rep_bsf_non_zero_source_clears_zf_and_keeps_other_gprs() {
 }
 
 #[test]
+fn rep_word_bsf_and_bsr_fall_back_without_count_features() {
+    for (code, source, expected) in [
+        (&[0x66, 0xf3, 0x0f, 0xbc, 0xc1][..], 0, 0x1234_5678),
+        (&[0x66, 0xf3, 0x0f, 0xbc, 0xc1][..], 0x10, 0x1234_0004),
+        (&[0xf3, 0x0f, 0xbd, 0xc1][..], 0, 0x1234_5678),
+        (&[0xf3, 0x0f, 0xbd, 0xc1][..], 0x10, 4),
+    ] {
+        let (state, result) = run_bsf(code, 0x1234_5678, source);
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(state.gpr[0], expected, "{code:02x?}");
+        assert_eq!(state.rflags & ZF != 0, source == 0, "{code:02x?}");
+    }
+}
+
+#[test]
 fn rep_bsf_lookalikes_stay_unsupported_without_mutation() {
     for code in [
         &[0xf2u8, 0x0f, 0xbc, 0xc0][..], // REPNE
         &[0xf0, 0xf3, 0x0f, 0xbc, 0xc0], // LOCK, then REP
         &[0xf3, 0xf0, 0x0f, 0xbc, 0xc0], // REP, then LOCK
         &[0xf0, 0x0f, 0xbc, 0xc0],       // LOCK alone
-        &[0x66, 0xf3, 0x0f, 0xbc, 0xc0], // 16-bit form
-        &[0xf3, 0x0f, 0xbd, 0xc0],       // LZCNT-shaped, not modelled
         &[0xf3, 0xf3, 0x0f, 0xbc, 0xc0], // duplicate REP
         &[0x48, 0xf3, 0x0f, 0xbc, 0xc0], // REX before REP is ignored by hardware
         &[0xf3, 0x64, 0x0f, 0xbc, 0xc0], // segment override
