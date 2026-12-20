@@ -3862,14 +3862,15 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
-    /// A7.2d: VEX.128 implicit-length SSE4.2 string compare. `first` is
-    /// ModRM.reg (the first string source); VEX.vvvv is reserved, and `source`
-    /// is ModRM.r/m. Results go to ECX or XMM0 according to `kind`.
+    /// A7.2d: VEX.128 SSE4.2 string compare. `first` is ModRM.reg (the first
+    /// string source); VEX.vvvv is reserved, and `source` is ModRM.r/m. The
+    /// explicit-length W bit is retained in `wide`; implicit forms ignore it.
     VexSse42String {
         kind: Sse41Kind,
         first: u8,
         source: Sse3Source,
         immediate: u8,
+        wide: bool,
     },
     VexSse41Reduce {
         kind: Sse41Kind,
@@ -15122,8 +15123,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
-        // VPCMPISTRM/I use the mandatory 66 prefix in map 0F3A.
-        if vex.map == 3 && matches!(opcode_byte, 0x62 | 0x63) && vex.pp != 1 {
+        // PCMPxSTRM/I use the mandatory 66 prefix in map 0F3A.
+        if vex.map == 3 && matches!(opcode_byte, 0x60..=0x63) && vex.pp != 1 {
             return Err(DecodeError::Invalid {
                 opcode,
                 length: self.length,
@@ -15500,6 +15501,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         let vex_sse42_string = if vex.map == 3 && vex.pp == 1 {
             match opcode_byte {
+                0x60 => Some(Sse41Kind::Pcmpestrm),
+                0x61 => Some(Sse41Kind::Pcmpestri),
                 0x62 => Some(Sse41Kind::Pcmpistrm),
                 0x63 => Some(Sse41Kind::Pcmpistri),
                 _ => None,
@@ -16219,6 +16222,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 first: destination,
                 source,
                 immediate,
+                wide: vex.w,
             }
         } else if let Some(kind) = vex_sse41_reduce {
             if src1 != 0 || vex.l {

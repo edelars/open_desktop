@@ -420,6 +420,7 @@ fn a7_2d_vpcmpistr_i_m_decode_controls_flags_and_outputs() {
                         first: 2,
                         source: Sse3Source::Register(3),
                         immediate: actual_immediate,
+                    wide: false,
                     } if actual == kind && actual_immediate == immediate
                 ),
                 "{code:02x?}: {:?}",
@@ -475,6 +476,104 @@ fn a7_2d_vpcmpistr_i_m_decode_controls_flags_and_outputs() {
             )
             .is_ok()
         );
+    }
+}
+
+#[test]
+fn a7_2d_vpcmpestr_i_m_lengths_w_widths_and_controls() {
+    use od_isa::long_decode::Sse41Kind;
+
+    const ARITH_FLAGS: u64 = 0x8d5;
+    let first = [
+        b'a', b'b', 0, b'd', b'e', b'f', b'g', b'h', b'i', b'j', b'k', b'l', b'm', b'n', b'o', b'p',
+    ];
+    let second = [
+        b'x', b'b', b'y', b'd', 0, b'f', b'g', b'h', b'i', b'j', b'k', b'l', b'm', b'n', b'o', b'p',
+    ];
+    let preserved = 1 << 10 | 1 << 9 | 1 << 21;
+
+    for (opcode, kind) in [(0x61, Sse41Kind::Pcmpestri), (0x60, Sse41Kind::Pcmpestrm)] {
+        for wide in [false, true] {
+            for immediate in 0u8..=u8::MAX {
+                let p1 = 0x79 | (u8::from(wide) << 7);
+                let code = [0xc4, 0xe3, p1, opcode, 0xd3, immediate];
+                let decoded =
+                    long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                        .unwrap_or_else(|error| panic!("{code:02x?}: {error:?}"));
+                assert_eq!(decoded.length, code.len() as u8);
+                assert!(
+                    matches!(
+                        decoded.operation,
+                        Operation::VexSse42String {
+                            kind: actual,
+                            first: 2,
+                            source: Sse3Source::Register(3),
+                            immediate: actual_immediate,
+                            wide: actual_wide,
+                        } if actual == kind && actual_immediate == immediate && actual_wide == wide
+                    ),
+                    "{code:02x?}: {:?}",
+                    decoded.operation
+                );
+
+                let n = if immediate & 1 != 0 { 8 } else { 16 };
+                let pairs = [
+                    (0i64, 0i64),
+                    (1, -1),
+                    (n as i64 - 1, -(n as i64 - 1)),
+                    (n as i64, -(n as i64)),
+                    (n as i64 + 5, -(n as i64 + 5)),
+                    (i32::MIN as i64, i32::MAX as i64),
+                    (i64::MIN, i64::MAX),
+                ];
+                for (length1, length2) in pairs {
+                    let raw_length = |length: i64| {
+                        if wide {
+                            length as u64
+                        } else {
+                            0xdead_beef_0000_0000 | u64::from(length as i32 as u32)
+                        }
+                    };
+                    let effective = if wide {
+                        (length1, length2)
+                    } else {
+                        (i64::from(length1 as i32), i64::from(length2 as i32))
+                    };
+                    let (index, mask, flags) =
+                        execute::pcmp_string_result(first, second, immediate, Some(effective));
+                    let mut state = state_with(CR4_OSXSAVE);
+                    state.sse.as_mut().unwrap().xmm[2] = first;
+                    state.sse.as_mut().unwrap().xmm[3] = second;
+                    state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+                    state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+                    state.gpr[Register::Rax as usize] = raw_length(length1);
+                    state.gpr[Register::Rdx as usize] = raw_length(length2);
+                    state.gpr[Register::Rcx as usize] = u64::MAX;
+                    state.rflags = preserved | ARITH_FLAGS;
+                    let mut memory = Ram::new(CODE, &code);
+                    let outcome =
+                        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+                    assert!(
+                        matches!(outcome, StepOutcome::Advanced),
+                        "{code:02x?}: {outcome:?}"
+                    );
+                    assert_eq!(
+                        state.rflags & ARITH_FLAGS,
+                        flags,
+                        "{code:02x?}, {effective:?}"
+                    );
+                    assert_eq!(state.rflags & !ARITH_FLAGS, preserved, "{code:02x?}");
+                    if kind == Sse41Kind::Pcmpestri {
+                        assert_eq!(state.gpr[Register::Rcx as usize], u64::from(index));
+                        assert_eq!(state.sse.as_ref().unwrap().xmm[0], [0xa5; 16]);
+                    } else {
+                        let sse = state.sse.as_ref().unwrap();
+                        assert_eq!(sse.xmm[0], mask);
+                        assert_eq!(sse.ymm_hi[0], [0; 16]);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -592,6 +691,9 @@ fn a7_2d_vpcmpistr_memory_alias_and_invalid_admission() {
         [0xc4, 0xe3, 0x78, 0x62, 0x00, 0x00], // wrong mandatory pp
         [0xc4, 0xe3, 0x71, 0x62, 0x00, 0x00], // reserved vvvv != 1111
         [0xc4, 0xe3, 0x7d, 0x62, 0x00, 0x00], // L=1 is #UD for PCMPISTRM
+        [0xc4, 0xe3, 0x78, 0x60, 0x00, 0x00], // explicit form wrong mandatory pp
+        [0xc4, 0xe3, 0x71, 0x61, 0x00, 0x00], // explicit form reserved vvvv != 1111
+        [0xc4, 0xe3, 0x7d, 0x60, 0x00, 0x00], // explicit form L=1 is #UD
     ] {
         assert!(
             matches!(
@@ -638,6 +740,108 @@ fn a7_2d_vpcmpistr_memory_alias_and_invalid_admission() {
         gate_memory.reads.is_empty(),
         "XCR0 #UD must precede m128 read"
     );
+}
+
+#[test]
+fn a7_2d_vpcmpestr_memory_alias_and_fault_atomicity() {
+    const ARITH_FLAGS: u64 = 0x8d5;
+    // Zero bytes match the zero-filled test memory, making the selected result
+    // nonzero and proving the ModRM.reg source really came from XMM2.
+    let first = [0; 16];
+
+    // RBX carries the address so RAX/RDX can retain explicit signed lengths.
+    for (opcode, wide) in [(0x61, false), (0x61, true), (0x60, false), (0x60, true)] {
+        let p1 = 0x79 | (u8::from(wide) << 7);
+        let code = [0xc4, 0xe3, p1, opcode, 0x13, 0x42];
+        let len1 = if wide { i64::MIN } else { -3 };
+        let len2 = if wide { 5 } else { 0x1234_0000_0000_0005i64 };
+        let raw = |length: i64| {
+            if wide {
+                length as u64
+            } else {
+                0xface_cafe_0000_0000 | u64::from(length as i32 as u32)
+            }
+        };
+        let effective = if wide {
+            (len1, len2)
+        } else {
+            (i64::from(len1 as i32), i64::from(len2 as i32))
+        };
+        let expected = execute::pcmp_string_result(first, [0; 16], 0x42, Some(effective));
+        assert_ne!(expected.2 & 1, 0, "fixture must produce a selected result");
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[2] = first;
+        state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+        state.gpr[Register::Rax as usize] = raw(len1);
+        state.gpr[Register::Rdx as usize] = raw(len2);
+        state.gpr[Register::Rbx as usize] = DATA + 3;
+        state.gpr[Register::Rcx as usize] = u64::MAX;
+        state.rflags = (1 << 10) | (1 << 9) | ARITH_FLAGS;
+        let preserved = state.rflags & !ARITH_FLAGS;
+        let mut memory = FpReadTraceMemory::new(&code, None);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(memory.reads, [(DATA + 3, 16)]);
+        assert_eq!(state.rflags & ARITH_FLAGS, expected.2);
+        assert_eq!(state.rflags & !ARITH_FLAGS, preserved);
+        if opcode == 0x61 {
+            assert_eq!(state.gpr[Register::Rcx as usize], u64::from(expected.0));
+            assert_eq!(state.sse.as_ref().unwrap().xmm[0], [0xa5; 16]);
+        } else {
+            let sse = state.sse.as_ref().unwrap();
+            assert_eq!(sse.xmm[0], expected.1);
+            assert_eq!(sse.ymm_hi[0], [0; 16]);
+        }
+
+        let mut fault_state = state_with(CR4_OSXSAVE);
+        fault_state.sse.as_mut().unwrap().xmm[2] = first;
+        fault_state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+        fault_state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+        fault_state.gpr[Register::Rax as usize] = raw(len1);
+        fault_state.gpr[Register::Rdx as usize] = raw(len2);
+        fault_state.gpr[Register::Rbx as usize] = DATA + 7;
+        fault_state.gpr[Register::Rcx as usize] = 0xfeed_face_dead_beef;
+        fault_state.rflags = preserved | ARITH_FLAGS;
+        let before = fault_state.clone();
+        let mut faulting = FpReadTraceMemory::new(&code, Some(DATA + 15));
+        let outcome =
+            execute::step(&mut fault_state, &mut faulting, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14));
+        assert_eq!(faulting.reads, [(DATA + 7, 16)]);
+        assert_eq!(
+            fault_state, before,
+            "#PF must preserve output, flags, and RIP"
+        );
+    }
+
+    // Explicit-length mask output aliases its first source in XMM0. It must be
+    // captured before the result is written to XMM0.
+    let alias_code = [0xc4, 0xe3, 0xf9, 0x60, 0xc1, 0x40];
+    let alias_first = *b"abcdefghijklmnop";
+    let alias_second = *b"abcdeFghijklmnop";
+    let alias_expected =
+        execute::pcmp_string_result(alias_first, alias_second, 0x40, Some((16, 16)));
+    let mut alias_state = state_with(CR4_OSXSAVE);
+    alias_state.sse.as_mut().unwrap().xmm[0] = alias_first;
+    alias_state.sse.as_mut().unwrap().xmm[1] = alias_second;
+    alias_state.sse.as_mut().unwrap().ymm_hi[0] = [0xff; 16];
+    alias_state.gpr[Register::Rax as usize] = 16;
+    alias_state.gpr[Register::Rdx as usize] = 16;
+    let mut alias_memory = Ram::new(CODE, &alias_code);
+    assert!(matches!(
+        execute::step(
+            &mut alias_state,
+            &mut alias_memory,
+            AccessContext::default()
+        )
+        .unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(alias_state.sse.as_ref().unwrap().xmm[0], alias_expected.1);
+    assert_eq!(alias_state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
 }
 
 fn f32x4(a: f32, b: f32, c: f32, d: f32) -> [u8; 16] {
@@ -1309,7 +1513,7 @@ fn vex_without_osxsave_is_ud() {
 /// missing gate or incorrect ordering becomes a recorded guest read.
 #[test]
 fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
-    let forms: [&[u8]; 50] = [
+    let forms: [&[u8]; 52] = [
         &[0xc5, 0xf0, 0x58, 0x00],       // VADDPS xmm0,xmm1,[rax] -> VexFpArith
         &[0xc5, 0xf8, 0x10, 0x00],       // VMOVUPS xmm0,[rax] -> VexMove128
         &[0xc5, 0xf0, 0x57, 0x00],       // VXORPS xmm0,xmm1,[rax] -> VexLogicPermute
@@ -1360,6 +1564,8 @@ fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
         &[0xc4, 0xe3, 0x71, 0x41, 0x00, 0x33], // VDPPD xmm0,xmm1,m128,imm8
         &[0xc4, 0xe3, 0x79, 0x63, 0x00, 0x00], // VPCMPISTRI xmm0,m128,imm8
         &[0xc4, 0xe3, 0x79, 0x62, 0x00, 0x00], // VPCMPISTRM xmm0,m128,imm8
+        &[0xc4, 0xe3, 0x79, 0x61, 0x00, 0x00], // VPCMPESTRI xmm0,m128,imm8, W=0
+        &[0xc4, 0xe3, 0xf9, 0x60, 0x00, 0x00], // VPCMPESTRM xmm0,m128,imm8, W=1
     ];
 
     for code in forms {

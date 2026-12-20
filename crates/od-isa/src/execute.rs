@@ -51921,13 +51921,14 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         first,
         source,
         immediate,
+        wide,
     } = instruction.operation
     {
         return step_vex_sse42_string(
             state,
             memory,
             context,
-            (kind, first, source, immediate),
+            (kind, first, source, immediate, wide),
             next_rip,
         );
     }
@@ -76062,14 +76063,14 @@ fn step_vex_ssse3_int(
     Ok(StepOutcome::Advanced)
 }
 
-/// A7.2d: AVX.128 implicit-length string compares. ModRM.reg is the first
+/// A7.2d: AVX.128 explicit- and implicit-length string compares. ModRM.reg is the first
 /// source, VEX.vvvv is reserved, and ModRM.r/m is the second source. The
 /// legacy string core snapshots both inputs before committing XMM0/ECX and flags.
 fn step_vex_sse42_string(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
     context: AccessContext,
-    (kind, first, source, immediate): (Sse41Kind, u8, Sse3Source, u8),
+    (kind, first, source, immediate, wide): (Sse41Kind, u8, Sse3Source, u8, bool),
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     if let Some(outcome) = vex_osxsave_gate(state) {
@@ -76087,10 +76088,12 @@ fn step_vex_sse42_string(
         memory,
         context,
         (kind, first, operand, immediate),
-        false,
+        wide,
         next_rip,
     )?;
-    if matches!(outcome, StepOutcome::Advanced) && kind == Sse41Kind::Pcmpistrm {
+    if matches!(outcome, StepOutcome::Advanced)
+        && matches!(kind, Sse41Kind::Pcmpestrm | Sse41Kind::Pcmpistrm)
+    {
         state
             .sse
             .as_mut()
