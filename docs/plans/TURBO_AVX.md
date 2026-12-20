@@ -828,6 +828,17 @@ semantics follow the Intel SDM rev. 090 Vol. 2B `PMOVSX` entry in the
 CPUID remains unchanged; this is interpreter coverage, not Geekbench dispatch
 or performance evidence.
 
+The preceding AVX2 widening evidence also closes `VPMOVSXBD` memory forms:
+`VEX.128/256.66.0F38.WIG 21 /r` reads exactly m32/m64 and sign-extends four/eight
+bytes into four/eight dword lanes. The existing direct test now records the
+unaligned exact-width reads, checks both valid widths and W values, verifies
+alias and extended R/B register forms, and injects a second-half m64 #PF with
+no destination or RIP commit. Reserved `vvvv` and missing XCR0 each produce
+`#UD` before data access. The encoding and source widths follow the Intel
+SDM rev. 090 Vol. 2B `PMOVSX` entry in the
+[official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+CPUID remains unchanged; this is direct interpreter coverage only.
+
 The next A7.2e slice closes `VPSLLVD` count-vector memory coverage. The exact
 forms are `VEX.128/256.66.0F38.W0 47 /r`: ModRM.reg is the destination,
 `VEX.vvvv` is the data source, and ModRM.r/m is the XMM/m128 or YMM/m256 count
