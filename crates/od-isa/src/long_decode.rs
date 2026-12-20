@@ -3860,6 +3860,11 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
+    VexSse41Reduce {
+        kind: Sse41Kind,
+        destination: u8,
+        source: Sse3Source,
+    },
     /// AVX.128 packed byte/word-to-wider-element conversion with reserved vvvv.
     VexSse41Widen {
         sign_extend: bool,
@@ -15075,6 +15080,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        if vex.map == 2 && opcode_byte == 0x41 && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         if vex.map == 3 && opcode_byte == 0x0e && vex.pp != 1 {
             return Err(DecodeError::Invalid {
                 opcode,
@@ -15437,6 +15448,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         let vex_sse41_blendw = if vex.map == 3 && vex.pp == 1 && opcode_byte == 0x0e {
             Some(Sse41Kind::Pblendw)
+        } else {
+            None
+        };
+        let vex_sse41_reduce = if vex.map == 2 && vex.pp == 1 && opcode_byte == 0x41 {
+            Some(Sse41Kind::Phminposuw)
         } else {
             None
         };
@@ -15968,6 +15984,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             || vex_sse41_compare.is_some()
             || vex_sse41_pack.is_some()
             || vex_sse41_blendw.is_some()
+            || vex_sse41_reduce.is_some()
             || vex_sse41_widen_bytes.is_some()
         {
             if prefixes.operand_override {
@@ -16105,6 +16122,18 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 src1,
                 source,
                 immediate,
+            }
+        } else if let Some(kind) = vex_sse41_reduce {
+            if src1 != 0 || vex.l {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            Operation::VexSse41Reduce {
+                kind,
+                destination,
+                source,
             }
         } else if let Some((sign_extend, source_element_bytes, destination_element_bytes)) =
             vex_sse41_widen_bytes
@@ -19798,6 +19827,7 @@ impl Operation {
             | Self::VexSse2Int { source, .. }
             | Self::VexSsse3Int { source, .. }
             | Self::VexSse41Binary { source, .. }
+            | Self::VexSse41Reduce { source, .. }
             | Self::VexSse41Widen { source, .. }
             | Self::VexCross { source, .. }
             | Self::VexAvx2 { source, .. }

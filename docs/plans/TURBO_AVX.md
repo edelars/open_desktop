@@ -609,6 +609,14 @@ Proposed gates:
    exact m128 reads, and crossing-page #PF no-commit coverage. Wrong pp faults
    before access and L=1 stays Unsupported. No CPUID change. See Intel SDM
    rev. 090, Vol. 2B, [PBLENDW/VPBLENDW, pp. 4-235–4-237](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+   The following unary reduction `VPHMINPOSUW` uses VEX.128.66.0F38.WIG 41
+   `/r`, with reserved `vvvv=1111` and L=0 only. It returns the unsigned word
+   minimum and the lowest winning lane index, clearing the remaining result
+   bits and YMM upper half. Tests sweep all eight winner positions, duplicate
+   minima, unsigned high-bit ordering, aliases, high registers, WIG, exact
+   unaligned m128 reads and #PF atomicity; invalid pp/vvvv/L #UD before access.
+   No flags or CPUID change. See Intel SDM rev. 090, Vol. 2B VPHMINPOSUW entry
+   (https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
