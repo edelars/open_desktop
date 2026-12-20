@@ -15515,6 +15515,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 })
             })
         };
+        // AVX memory-source VBROADCAST floating forms require pp=66. Treat the
+        // same map/opcode with another mandatory prefix as architectural #UD,
+        // rather than letting the unmatched prefix fall through to Unsupported.
+        if vex.map == 2 && matches!(opcode_byte, 0x18..=0x1a) && !prefixes.operand_override {
+            return Err(invalid(self.length));
+        }
         // TURBO_AVX A4b: cross-lane forms, routings assembler-verified (clang x86_64):
         // VPERMILPS/PD imm8 are 0F3A 04/05 (66); 0F C6 is VSHUFPS/PD (logic table);
         // VPERMILPS/PD reg are 66 0F38 0C/0D W0; VPERMPS is 66 0F38.W0 16 and VPERMD
@@ -16190,6 +16196,20 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | VexCrossKind::Vtestps
                     | VexCrossKind::Vtestpd
             ) && src1 != 0
+            {
+                return Err(invalid(self.length));
+            }
+            // AVX floating-point broadcasts from memory are W=0 only. SD and
+            // F128 additionally require L=1; their L=0 encodings are #UD.
+            // VBROADCASTF128 has no AVX register-source encoding (the
+            // register-source broadcast forms belong to AVX2 where defined).
+            if matches!(
+                kind,
+                VexCrossKind::Broadcastss | VexCrossKind::Broadcastsd | VexCrossKind::Broadcastf128
+            ) && (vex.w
+                || (kind != VexCrossKind::Broadcastss && bits != 256)
+                || (kind == VexCrossKind::Broadcastf128
+                    && matches!(source, Sse3Source::Register(_))))
             {
                 return Err(invalid(self.length));
             }

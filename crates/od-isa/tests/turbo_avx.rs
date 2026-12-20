@@ -917,6 +917,9 @@ fn vex_without_osxsave_is_ud() {
         &[0xc5, 0xf0, 0x12, 0x00][..],       // VMOVLPS xmm0,xmm1,m64
         &[0xc5, 0xf8, 0x13, 0x00][..],       // VMOVLPS m64,xmm0
         &[0xc4, 0x61, 0x7a, 0x2d, 0x00][..], // VCVTSS2SI r8d,m32
+        &[0xc4, 0xe2, 0x79, 0x18, 0x00][..], // VBROADCASTSS xmm0,m32
+        &[0xc4, 0xe2, 0x7d, 0x19, 0x00][..], // VBROADCASTSD ymm0,m64
+        &[0xc4, 0xe2, 0x7d, 0x1a, 0x00][..], // VBROADCASTF128 ymm0,m128
     ] {
         let mut state = LongModeState::default();
         state.rip = CODE;
@@ -965,7 +968,7 @@ fn vex_without_osxsave_is_ud() {
 /// missing gate or incorrect ordering becomes a recorded guest read.
 #[test]
 fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
-    let forms: [&[u8]; 15] = [
+    let forms: [&[u8]; 18] = [
         &[0xc5, 0xf0, 0x58, 0x00],       // VADDPS xmm0,xmm1,[rax] -> VexFpArith
         &[0xc5, 0xf8, 0x10, 0x00],       // VMOVUPS xmm0,[rax] -> VexMove128
         &[0xc5, 0xf0, 0x57, 0x00],       // VXORPS xmm0,xmm1,[rax] -> VexLogicPermute
@@ -973,6 +976,9 @@ fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
         &[0xc4, 0xe1, 0x74, 0x15, 0x00], // VUNPCKHPS ymm0,ymm1,[rax] L=1
         &[0xc5, 0xf1, 0xfe, 0x00],       // VPADDD xmm0,xmm1,[rax] -> VexSse2Int
         &[0xc4, 0xe2, 0x79, 0x18, 0x00], // VBROADCASTSS xmm0,[rax] -> VexCross
+        &[0xc4, 0xe2, 0x7d, 0x18, 0x00], // VBROADCASTSS ymm0,[rax]
+        &[0xc4, 0xe2, 0x7d, 0x19, 0x00], // VBROADCASTSD ymm0,[rax]
+        &[0xc4, 0xe2, 0x7d, 0x1a, 0x00], // VBROADCASTF128 ymm0,[rax]
         &[0xc4, 0xe2, 0x71, 0x40, 0x00], // VPMULLD xmm0,xmm1,[rax] -> VexAvx2
         &[0xc4, 0xe3, 0x71, 0x22, 0x00, 0x00], // VPINSRD xmm0,xmm1,[rax],0
         &[0xc4, 0xe2, 0x71, 0x50, 0x00], // VPDPBUSD xmm0,xmm1,[rax] -> VNNI
@@ -8341,6 +8347,149 @@ fn vex_broadcastss_unaligned_memory_executes() {
             expect,
             "high lane {lane}"
         );
+    }
+}
+
+/// A7.2c memory-source floating broadcasts use the architectural m32/m64/m128
+/// operand widths, replicate bits without FP effects, and accept unaligned
+/// addresses at CPL0. This checks guest-memory request sizes and makes no claim
+/// about physical bus access width.
+#[test]
+fn a7_2c_memory_float_broadcasts_replicate_exact_operands() {
+    let cases: [(&[u8], usize, Vec<u8>, usize); 4] = [
+        (
+            &[0xc4, 0xe2, 0x79, 0x18, 0x00], // VBROADCASTSS xmm0,m32
+            4,
+            0x4433_2211u32.to_le_bytes().repeat(4),
+            16,
+        ),
+        (
+            &[0xc4, 0xe2, 0x7d, 0x18, 0x00], // VBROADCASTSS ymm0,m32
+            4,
+            0x8877_6655u32.to_le_bytes().repeat(8),
+            32,
+        ),
+        (
+            &[0xc4, 0xe2, 0x7d, 0x19, 0x00], // VBROADCASTSD ymm0,m64
+            8,
+            0x8877_6655_4433_2211u64.to_le_bytes().repeat(4),
+            32,
+        ),
+        (
+            &[0xc4, 0xe2, 0x7d, 0x1a, 0x00], // VBROADCASTF128 ymm0,m128
+            16,
+            (0u8..16).collect::<Vec<_>>().repeat(2),
+            32,
+        ),
+    ];
+
+    for (code, source_width, expected, result_width) in cases {
+        for offset in [0, 1] {
+            let mut state = state_with(CR4_OSXSAVE);
+            state.gpr[Register::Rax as usize] = DATA + offset;
+            state.rflags = 0x8d7;
+            state.sse.as_mut().unwrap().mxcsr = 0x3f80;
+            state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+            state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+
+            let source = expected[..source_width].to_vec();
+            let mut memory = LogicTraceMemory {
+                code: code.to_vec(),
+                data_base: DATA,
+                data: vec![0; 64],
+                reads: Vec::new(),
+                fail_at: None,
+            };
+            memory.data[offset as usize..offset as usize + source.len()].copy_from_slice(&source);
+
+            let outcome = execute::step(
+                &mut state,
+                &mut memory,
+                AccessContext {
+                    privilege: od_isa::PrivilegeLevel::Ring0,
+                    ..AccessContext::default()
+                },
+            )
+            .unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Advanced),
+                "{code:02x?}: {outcome:?}"
+            );
+            assert_eq!(memory.reads, vec![(DATA + offset, source_width)]);
+            let sse = state.sse.as_ref().unwrap();
+            let result = [sse.xmm[0].as_slice(), sse.ymm_hi[0].as_slice()].concat();
+            assert_eq!(&result[..result_width], expected.as_slice(), "{code:02x?}");
+            if result_width == 16 {
+                assert_eq!(sse.ymm_hi[0], [0; 16], "VEX.128 clears upper YMM");
+            }
+            assert_eq!(sse.mxcsr, 0x3f80, "broadcast does not affect MXCSR");
+            assert_eq!(state.rflags, 0x8d7, "broadcast does not affect flags");
+        }
+    }
+}
+
+#[test]
+fn a7_2c_memory_float_broadcast_invalid_encodings_and_faults_are_atomic() {
+    let invalid_codes: [&[u8]; 9] = [
+        &[0xc4, 0xe2, 0xf9, 0x18, 0x00], // W=1
+        &[0xc4, 0xe2, 0x69, 0x18, 0x00], // reserved vvvv != 1111
+        &[0xc4, 0xe2, 0x78, 0x18, 0x00], // pp=00
+        &[0xc4, 0xe2, 0x7a, 0x19, 0x00], // pp=F3
+        &[0xc4, 0xe2, 0x7b, 0x1a, 0x00], // pp=F2
+        &[0xc4, 0xe2, 0x79, 0x19, 0x00], // VBROADCASTSD L=0
+        &[0xc4, 0xe2, 0x79, 0x1a, 0x00], // VBROADCASTF128 L=0
+        &[0xc4, 0xe2, 0x7d, 0x1a, 0xc0], // VBROADCASTF128 register source
+        &[0xc4, 0xe2, 0xf9, 0x1a, 0x00], // F128 W=1
+    ];
+    for code in invalid_codes {
+        assert!(
+            matches!(
+                long_decode::decode(&mut Ram::new(CODE, code), CODE, AccessContext::default()),
+                Err(long_decode::DecodeError::Invalid { .. })
+            ),
+            "{code:02x?} must decode Invalid/#UD"
+        );
+
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = u64::MAX;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(state, before, "{code:02x?}: #UD must preserve state");
+        assert!(
+            memory.reads.is_empty(),
+            "{code:02x?}: invalid form read data"
+        );
+    }
+
+    for (code, width) in [
+        (&[0xc4, 0xe2, 0x79, 0x18, 0x00][..], 4usize),
+        (&[0xc4, 0xe2, 0x7d, 0x19, 0x00][..], 8usize),
+        (&[0xc4, 0xe2, 0x7d, 0x1a, 0x00][..], 16usize),
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = DATA;
+        state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+        let before = state.clone();
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data: vec![0; 32],
+            reads: Vec::new(),
+            fail_at: Some(DATA + width as u64 - 1),
+        };
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14 && fault.linear_address == Some(DATA + width as u64 - 1)),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(memory.reads, vec![(DATA, width)]);
+        assert_eq!(state, before, "#PF must not commit vector state or RIP");
     }
 }
 

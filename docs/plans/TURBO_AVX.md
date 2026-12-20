@@ -408,6 +408,15 @@ Proposed gates:
    reserved-vvvv/register #UD, page-fault atomicity and OSXSAVE/XCR0 order;
    its implementation-dependent wider physical loads are not constrained by
    the architectural operand test.
+   Memory-source VBROADCASTSS (XMM/m32 and YMM/m32), VBROADCASTSD (YMM/m64),
+   and VBROADCASTF128 (YMM/m128) now have direct lane-pattern, exact
+   architectural read-width, aligned/unaligned, upper-zero, #PF no-commit,
+   reserved-vvvv/W/L/register-form, and OSXSAVE/XCR0-before-access coverage.
+   The tests constrain guest-visible architectural operand/read widths without
+   making a physical bus-access claim. AVX2 register-source VBROADCASTSS/SD
+   remain outside this AVX memory-form slice; CPUID is unchanged.
+   Encoding/ownership is pinned to Intel SDM rev. 090, Vol. 2 entry VBROADCAST:
+   [combined manual](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2056).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
