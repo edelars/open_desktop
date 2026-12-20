@@ -76168,7 +76168,10 @@ fn step_vex_cross(
             }
         }
         K::PermilpdReg => {
-            // The index qword's bit 1 selects (bit 0 is ignored, Intel SDM).
+            // Intel SDM rev. 090's variable-version operation pseudocode uses
+            // bit 1 of each index qword (bits 1/65/129/193). Its descriptive
+            // paragraph says bit 0, which conflicts with that pseudocode and
+            // the control diagram; follow the explicit operation bit positions.
             for lane in 0..if wide { 4 } else { 2 } {
                 let sel = (((get64(&raw, lane) >> 1) & 1) as usize) + (lane / 2) * 2;
                 put64(&mut out, lane, get64(&first, sel));

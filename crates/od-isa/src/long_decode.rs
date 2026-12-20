@@ -15521,6 +15521,15 @@ impl<M: GuestMemory> Fetch<'_, M> {
         if vex.map == 2 && matches!(opcode_byte, 0x18..=0x1a) && !prefixes.operand_override {
             return Err(invalid(self.length));
         }
+        // VPERMIL register-control and immediate-control forms are W=0 with
+        // mandatory pp=66. Reject matching map/opcode candidates with another
+        // prefix or W bit as architectural #UD before reading an operand.
+        if (vex.map == 2 && matches!(opcode_byte, 0x0c | 0x0d)
+            || vex.map == 3 && matches!(opcode_byte, 0x04 | 0x05))
+            && (!prefixes.operand_override || vex.w)
+        {
+            return Err(invalid(self.length));
+        }
         // TURBO_AVX A4b: cross-lane forms, routings assembler-verified (clang x86_64):
         // VPERMILPS/PD imm8 are 0F3A 04/05 (66); 0F C6 is VSHUFPS/PD (logic table);
         // VPERMILPS/PD reg are 66 0F38 0C/0D W0; VPERMPS is 66 0F38.W0 16 and VPERMD

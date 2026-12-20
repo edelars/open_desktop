@@ -417,6 +417,22 @@ Proposed gates:
    remain outside this AVX memory-form slice; CPUID is unchanged.
    Encoding/ownership is pinned to Intel SDM rev. 090, Vol. 2 entry VBROADCAST:
    [combined manual](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2056).
+   VPERMILPS/PD register and immediate control forms now have all 256
+   immediate values covered at both widths, low-bit variable selectors with
+   ignored high bits and distinct lane choices, aliasing, exact m128/m256
+   operand ranges (including the interpreter's two 16-byte reads for m256),
+   unaligned access, #PF no-commit, and OSXSAVE/XCR0 gates. Variable PD control
+   uses bit 1 of each control qword (bits 1/65/129/193); a regression uses
+   values where bits 0 and 1 differ. The pinned SDM prose says bit 0, but its
+   operation pseudocode and control diagram use bit 1; the implementation
+   follows the explicit pseudocode ([descriptive paragraph, p.2556](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2556),
+   [operation pseudocode, p.2559](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2559)).
+   Wrong pp/W and immediate reserved-vvvv encodings decode Invalid/#UD before
+   data access. The valid VPMADDUBSW and VBLENDPS/PD sibling opcodes under
+   neighboring maps remain untouched. CPUID is unchanged.
+   Encoding, selector bits and in-lane boundaries follow Intel SDM rev. 090:
+   [VPERMILPD operation pseudocode](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2559),
+   [VPERMILPS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2564).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
