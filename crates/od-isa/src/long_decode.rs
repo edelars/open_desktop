@@ -3850,6 +3850,14 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
+    /// A7.2d: VEX.128 SSE4.1 packed min/max forms. `src1` is VEX.vvvv and
+    /// `source` is ModRM.r/m; the valid 256-bit AVX2 siblings stay unsupported.
+    VexSse41MinMax {
+        kind: Sse41Kind,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
+    },
     /// TURBO_AVX A4b: a VEX cross-lane AVX2 form (VPERMILPS/PD, VPERMPS/PD, VPERM2F128,
     /// VINSERTF128, VEXTRACTF128, VBROADCASTSS/SD/F128/I128, VPMOVMSKB wide). Semantics
     /// are 256-bit (not two independent 128-bit lanes) except where the kind says
@@ -15043,6 +15051,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // The packed SSE4.1 min/max VEX forms use mandatory 66. Other pp
+        // combinations for these opcode bytes are illegal (#UD).
+        if vex.map == 2 && matches!(opcode_byte, 0x38..=0x3f) && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // These SSSE3 forms have only the mandatory-66 map-0F38 encodings;
         // other pp combinations are #UD before decoding/accessing r/m.
         if vex.map == 2
@@ -15361,6 +15377,21 @@ impl<M: GuestMemory> Fetch<'_, M> {
             (2, 1, 0x0b) => Some(Ssse3IntKind::Pmulhrsw),
             (3, 1, 0x0f) => Some(Ssse3IntKind::Palignr),
             _ => None,
+        };
+        let vex_sse41_minmax = if vex.map == 2 && vex.pp == 1 {
+            match opcode_byte {
+                0x38 => Some(Sse41Kind::Pminsb),
+                0x39 => Some(Sse41Kind::Pminsd),
+                0x3a => Some(Sse41Kind::Pminuw),
+                0x3b => Some(Sse41Kind::Pminud),
+                0x3c => Some(Sse41Kind::Pmaxsb),
+                0x3d => Some(Sse41Kind::Pmaxsd),
+                0x3e => Some(Sse41Kind::Pmaxuw),
+                0x3f => Some(Sse41Kind::Pmaxud),
+                _ => None,
+            }
+        } else {
+            None
         };
         // TURBO_NEON_DIRECT N3: VCVTPH2PS (map 2, pp=66, W=0) / VCVTPS2PH (map 3, pp=66, W=0).
         let f16c = if vex.pp == 1 && !vex.w {
@@ -15866,7 +15897,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
             } else {
                 SseFpShape::Packed32
             }
-        } else if cross.is_some() || avx2.is_some() || vex_ssse3.is_some() {
+        } else if cross.is_some()
+            || avx2.is_some()
+            || vex_ssse3.is_some()
+            || vex_sse41_minmax.is_some()
+        {
             if prefixes.operand_override {
                 SseFpShape::Packed64
             } else {
@@ -15955,6 +15990,18 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 src1,
                 source,
                 immediate,
+            }
+        } else if let Some(kind) = vex_sse41_minmax {
+            if vex.l {
+                // The corresponding 256-bit forms are valid AVX2 encodings,
+                // but are outside the AVX.128 implementation contract.
+                return Err(unsupported(self.length));
+            }
+            Operation::VexSse41MinMax {
+                kind,
+                destination,
+                src1,
+                source,
             }
         } else if let Some(to_half) = f16c {
             // Unary conversions: the VEX.vvvv field is reserved (must be all ones).
@@ -19627,6 +19674,7 @@ impl Operation {
             | Self::VexLogicPermute { source, .. }
             | Self::VexSse2Int { source, .. }
             | Self::VexSsse3Int { source, .. }
+            | Self::VexSse41MinMax { source, .. }
             | Self::VexCross { source, .. }
             | Self::VexAvx2 { source, .. }
             | Self::VexShiftImm { source, .. }

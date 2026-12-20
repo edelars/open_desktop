@@ -40396,6 +40396,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexLogicPermute { .. }
                                 | Operation::VexSse2Int { .. }
                                 | Operation::VexSsse3Int { .. }
+                                | Operation::VexSse41MinMax { .. }
                                 | Operation::VexCross { .. }
                                 | Operation::VexAvx2 { .. }
                                 | Operation::VexShiftImm { .. }
@@ -51293,6 +51294,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
+        | Operation::VexSse41MinMax { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
         | Operation::VexPinsrd { .. }
@@ -51889,6 +51891,21 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             memory,
             context,
             (kind, destination, src1, source, immediate),
+            next_rip,
+        );
+    }
+    if let Operation::VexSse41MinMax {
+        kind,
+        destination,
+        src1,
+        source,
+    } = instruction.operation
+    {
+        return step_vex_sse41_minmax(
+            state,
+            memory,
+            context,
+            (kind, destination, src1, source),
             next_rip,
         );
     }
@@ -66380,6 +66397,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
+        | Operation::VexSse41MinMax { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
         | Operation::VexPinsrd { .. }
@@ -75968,6 +75986,64 @@ fn step_vex_ssse3_int(
         .sse
         .as_mut()
         .expect("VEX SSSE3 state was prevalidated");
+    sse.xmm[usize::from(destination)] = result;
+    sse.ymm_hi[usize::from(destination)] = [0; 16];
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// A7.2d: AVX.128 packed SSE4.1 min/max. VEX.vvvv is SRC1 and ModRM.r/m
+/// is SRC2; unlike the legacy SSE path, VEX memory operands are unaligned.
+fn step_vex_sse41_minmax(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, destination, src1, source): (Sse41Kind, u8, u8, Sse3Source),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_gate(state, 128) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse2_gate_fault(state) {
+        return Ok(outcome);
+    }
+
+    let first = state
+        .sse
+        .as_ref()
+        .expect("VEX SSE4.1 state was prevalidated")
+        .xmm[usize::from(src1)];
+    let second = match source {
+        Sse3Source::Register(index) => {
+            state
+                .sse
+                .as_ref()
+                .expect("VEX SSE4.1 state was prevalidated")
+                .xmm[usize::from(index)]
+        }
+        Sse3Source::Memory(operand) => {
+            let address = match operand.linear_address_48(state, next_rip) {
+                Ok(address) => address,
+                Err(fault) => return Ok(StepOutcome::Fault(fault)),
+            };
+            let mut bytes = [0; 16];
+            if let Err(error) = operand.access_range_address_48(state, next_rip, bytes.len()) {
+                return report_memory_error(error);
+            }
+            if let Err(error) = memory.read(address, context, &mut bytes) {
+                return report_memory_error(error);
+            }
+            bytes
+        }
+    };
+    let result = sse41_vector_result(kind, first, second, [0; 16], 0);
+    let sse = state
+        .sse
+        .as_mut()
+        .expect("VEX SSE4.1 state was prevalidated");
     sse.xmm[usize::from(destination)] = result;
     sse.ymm_hi[usize::from(destination)] = [0; 16];
     state.rip = next_rip;

@@ -521,6 +521,17 @@ Proposed gates:
    and second-page #PF without destination/RIP commit. No flags or CPUID bits
    change. Encoding and operation follow Intel SDM rev. 090 Vol. 2B
    [PALIGNR/VPALIGNR, p. 1503](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1503).
+   The following A7.2d slice implements VEX.128 `VPMINSB`, `VPMINSD`,
+   `VPMINUW`, `VPMINUD`, `VPMAXSB`, `VPMAXSD`, `VPMAXUW`, and `VPMAXUD`
+   (map 0F38, pp=66, WIG, L=0). ModRM.reg is the destination, VEX.vvvv is
+   SRC1, and ModRM.r/m is SRC2; each byte/word/dword lane selects its signed
+   or unsigned minimum/maximum without saturation or flag effects. Tests cover
+   all eight opcode mappings, signed/unsigned sign-bit contrasts, both W
+   values, high R/B and vvvv extensions, upper-zeroing, unaligned exact m128
+   reads and second-page #PF atomicity. Wrong pp encodings #UD before access;
+   valid L=1 AVX2 siblings remain Unsupported. CPUID is unchanged. Encoding
+   and operation semantics follow Intel SDM rev. 090 Vol. 2B entries for
+   [VPMAXSB/SD/UW/UD and VPMINSB/SD/UW/UD, Vol. 2B pp. 4-316–4-349](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1601).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and

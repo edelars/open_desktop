@@ -12408,3 +12408,204 @@ fn a7_2d_vpshufb_wrong_pp_is_ud_and_v256_stays_unsupported() {
     assert!(memory.reads.is_empty());
     assert!(memory.writes.is_empty());
 }
+
+#[test]
+fn a7_2d_vex128_sse41_minmax_covers_all_signed_and_unsigned_forms() {
+    use long_decode::Sse41Kind as Kind;
+
+    let forms = [
+        (0x38, Kind::Pminsb, 1, true, false),
+        (0x39, Kind::Pminsd, 4, true, false),
+        (0x3a, Kind::Pminuw, 2, false, false),
+        (0x3b, Kind::Pminud, 4, false, false),
+        (0x3c, Kind::Pmaxsb, 1, true, true),
+        (0x3d, Kind::Pmaxsd, 4, true, true),
+        (0x3e, Kind::Pmaxuw, 2, false, true),
+        (0x3f, Kind::Pmaxud, 4, false, true),
+    ];
+    let first = [
+        0x80, 0x7f, 0x01, 0xff, 0x00, 0x80, 0xfe, 0x02, 0xff, 0x00, 0x80, 0x7f, 0x11, 0xee, 0x44,
+        0xbb,
+    ];
+    let second = [
+        0x80, 0x80, 0xff, 0x01, 0x00, 0x80, 0x02, 0xfe, 0x00, 0xff, 0x7f, 0x80, 0x11, 0xee, 0x44,
+        0xbb,
+    ];
+    let expected =
+        |kind: Kind, width: usize, signed: bool, maximum: bool, a: &[u8; 16], b: &[u8; 16]| {
+            let mut result = [0u8; 16];
+            for lane in 0..16 / width {
+                let start = lane * width;
+                let left_bits = (0..width).fold(0u64, |bits, index| {
+                    bits | (u64::from(a[start + index]) << (index * 8))
+                });
+                let right_bits = (0..width).fold(0u64, |bits, index| {
+                    bits | (u64::from(b[start + index]) << (index * 8))
+                });
+                let sign = 1u64 << (width * 8 - 1);
+                let left = if signed {
+                    ((left_bits ^ sign) as i64) - sign as i64
+                } else {
+                    left_bits as i64
+                };
+                let right = if signed {
+                    ((right_bits ^ sign) as i64) - sign as i64
+                } else {
+                    right_bits as i64
+                };
+                let choose_left = if maximum {
+                    left >= right
+                } else {
+                    left <= right
+                };
+                let chosen = if choose_left { left_bits } else { right_bits };
+                for index in 0..width {
+                    result[start + index] = (chosen >> (index * 8)) as u8;
+                }
+            }
+            let _ = kind;
+            result
+        };
+
+    for (opcode, kind, width, signed, maximum) in forms {
+        let wanted = expected(kind, width, signed, maximum, &first, &second);
+        for (w, pp_w) in [(false, 0x71), (true, 0xf1)] {
+            let code = [0xc4, 0xe2, pp_w, opcode, 0xc2]; // xmm0 = xmm1 min/max xmm2
+            let decoded =
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                    .expect("VEX.128 SSE4.1 min/max decodes");
+            assert_eq!(decoded.vex.unwrap().w, w);
+            assert!(matches!(decoded.operation, Operation::VexSse41MinMax {
+                kind: decoded_kind, destination: 0, src1: 1, source: Sse3Source::Register(2)
+            } if decoded_kind == kind));
+
+            let mut state = state_with(CR4_OSXSAVE);
+            state.rflags = 0x8d7;
+            state.sse.as_mut().unwrap().xmm[1] = first;
+            state.sse.as_mut().unwrap().xmm[2] = second;
+            state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+            let flags = state.rflags;
+            let mxcsr = state.sse.as_ref().unwrap().mxcsr;
+            let mut memory = Ram::new(CODE, &code);
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Advanced),
+                "{code:02x?}: {outcome:?}"
+            );
+            assert_eq!(state.sse.as_ref().unwrap().xmm[0], wanted, "{code:02x?}");
+            assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+            assert_eq!(state.rflags, flags);
+            assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr);
+        }
+
+        // Memory-source form is unaligned and reads exactly the architectural m128.
+        let code = [0xc4, 0xe2, 0x71, opcode, 0x00]; // xmm0 = xmm1 min/max [rax]
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = DATA + 3;
+        state.sse.as_mut().unwrap().xmm[1] = first;
+        let mut contents = vec![0u8; 0x40];
+        contents[3..19].copy_from_slice(&second);
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data: contents,
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(memory.reads, vec![(DATA + 3, 16)]);
+        assert_eq!(state.sse.as_ref().unwrap().xmm[0], wanted, "{code:02x?}");
+    }
+
+    for (destination, modrm) in [(1, 0xca), (2, 0xd2)] {
+        // dst=SRC1, dst=SRC2
+        let code = [0xc4, 0xe2, 0x71, 0x38, modrm];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[1] = first;
+        state.sse.as_mut().unwrap().xmm[2] = second;
+        let mut memory = Ram::new(CODE, &code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(
+            state.sse.as_ref().unwrap().xmm[destination],
+            expected(Kind::Pminsb, 1, true, false, &first, &second)
+        );
+    }
+
+    // Extended ModRM.reg and r/m plus VEX.vvvv address three high XMMs.
+    let code = [0xc4, 0x02, 0x29, 0x38, 0xc1]; // xmm8 = xmm10 min signed-byte xmm9
+    let decoded = long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+        .expect("extended min/max registers decode");
+    assert!(matches!(
+        decoded.operation,
+        Operation::VexSse41MinMax {
+            kind: Kind::Pminsb,
+            destination: 8,
+            src1: 10,
+            source: Sse3Source::Register(9)
+        }
+    ));
+    let mut state = state_with(CR4_OSXSAVE);
+    state.sse.as_mut().unwrap().xmm[10] = first;
+    state.sse.as_mut().unwrap().xmm[9] = second;
+    let mut memory = Ram::new(CODE, &code);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(
+        state.sse.as_ref().unwrap().xmm[8],
+        expected(Kind::Pminsb, 1, true, false, &first, &second)
+    );
+
+    // A fault in the second page must not commit destination or RIP.
+    let code = [0xc4, 0xe2, 0x71, 0x38, 0x00]; // xmm0 = xmm1 min signed-byte [rax]
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA + 0xffb;
+    state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+    state.sse.as_mut().unwrap().xmm[1] = first;
+    state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+    let before = state.clone();
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: vec![0; 0x100],
+        reads: Vec::new(),
+        fail_at: Some(DATA + 0x1000),
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault)
+        if fault.vector == 14 && fault.error_code == Some(0) && fault.linear_address == Some(DATA + 0x1000)));
+    assert_eq!(memory.reads, vec![(DATA + 0xffb, 16)]);
+    assert_eq!(state, before);
+}
+
+#[test]
+fn a7_2d_vex128_sse41_minmax_rejects_wrong_pp_and_v256_without_access() {
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fff8;
+    let before = state.clone();
+    for pp in [0x70, 0x72, 0x73] {
+        let code = [0xc4, 0xe2, pp, 0x38, 0x00];
+        let mut memory = VexAdmissionMemory::new(&code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+        assert!(memory.writes.is_empty());
+    }
+
+    let code = [0xc4, 0xe2, 0x75, 0x38, 0x00]; // valid AVX2 VPMINSB ymm form
+    let mut memory = VexAdmissionMemory::new(&code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Unsupported { opcode: 0x38 }));
+    assert_eq!(state, before);
+    assert!(memory.reads.is_empty());
+    assert!(memory.writes.is_empty());
+}
