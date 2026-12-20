@@ -52043,7 +52043,14 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         memory: operand,
     } = instruction.operation
     {
-        return step_sse2_maskmov(state, memory, context, (data, mask, operand), next_rip);
+        return step_sse2_maskmov(
+            state,
+            memory,
+            context,
+            (data, mask, operand),
+            next_rip,
+            instruction.vex.is_some(),
+        );
     }
     if let Operation::FisttpMemory { memory: operand } = instruction.operation {
         return step_fisttp(
@@ -71757,20 +71764,29 @@ fn sse2_gate_fault(state: &LongModeState) -> Option<StepOutcome> {
     None
 }
 
-/// S2-39: MASKMOVDQU (`66 0F F7 /r`, Intel SDM Vol. 2B p. 4-1). After [`sse2_gate_fault`] the implicit operand
-/// `[rdi]` (`[edi]` with the `67` prefix; the default segment DS and the DS/ES/CS/SS overrides have a zero base in
-/// 64-bit mode; FS/GS overrides are refused before this step)
-/// gets the canonical check of its 16 bytes and the range check, with no alignment rule ("The memory location does not
-/// need to be aligned on a natural boundary"). The bytes of the data register whose mask byte has bit 7 set are then
-/// stored by one 16-byte write of the merged value (see below); a fault of any of the 16 bytes is taken whatever the
-/// mask, and then nothing is written. No flag, MXCSR or XMM register changes.
+/// S2-39: legacy and VEX MASKMOVDQU (`66 0F F7 /r`, VEX.128 form per SDM rev. 090 Vol. 2B p. 4-1).
+/// Legacy uses [`sse2_gate_fault`] and the existing model's 8-byte #AC check; VEX first checks OSXSAVE/XCR0 and does
+/// not impose an alignment check. Both validate the complete implicit `[rdi]` (`[edi]` with `67`) range. The current
+/// GuestMemory model uses a full-span read as a page-walk probe for masked stores, followed by one merged 16-byte write
+/// for nonzero masks; for a zero VEX mask it performs the probe but no data write. This keeps the model's chosen
+/// all-byte fault behavior without claiming architectural fault suppression or physical non-temporal/WC behavior.
+/// VEX segment overrides remain unsupported by the VEX prefix parser. No flag, MXCSR or XMM register changes.
 fn step_sse2_maskmov(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
     context: AccessContext,
     (data, mask, operand): (u8, u8, MemoryOperand),
     next_rip: u64,
+    vex: bool,
 ) -> Result<StepOutcome, MemoryError> {
+    if vex {
+        if let Some(outcome) = vex_osxsave_gate(state) {
+            return Ok(outcome);
+        }
+        if let Some(outcome) = vex_xcr0_gate(state, 128) {
+            return Ok(outcome);
+        }
+    }
     if let Some(outcome) = sse2_gate_fault(state) {
         return Ok(outcome);
     }
@@ -71784,14 +71800,28 @@ fn step_sse2_maskmov(
     // The alignment check of the physical oracle for this form is on 8 bytes (the 16-byte store is checked as two
     // quadwords): ADR-0023 decision 4 (Table 7-7; SSE Type 4/5: #AC for 2-, 4- and 8-byte accesses only) takes
     // #AC(0) on 8 bytes, before any memory access (a point of the oracle check, ISSUE-724).
-    if let Some(fault) = alignment_check_fault(state, context, address, 8) {
-        return Ok(StepOutcome::Fault(fault));
+    if !vex {
+        if let Some(fault) = alignment_check_fault(state, context, address, 8) {
+            return Ok(StepOutcome::Fault(fault));
+        }
     }
     let sse = state
         .sse
         .as_ref()
         .expect("MASKMOVDQU state was prevalidated");
     let (bytes, selector) = (sse.xmm[usize::from(data)], sse.xmm[usize::from(mask)]);
+    if vex && selector.iter().all(|byte| byte & 0x80 == 0) {
+        // The chosen model still validates the entire implicit destination
+        // with the same read-as-page-walk probe used for partial masks. Fault
+        // suppression for masked-off bytes is implementation dependent, but
+        // an all-zero VEX mask performs no data write.
+        let mut probe = [0; 16];
+        if let Err(error) = memory.read(address, context, &mut probe) {
+            return report_memory_error(write_intent(error));
+        }
+        state.rip = next_rip;
+        return Ok(StepOutcome::Advanced);
+    }
     // The physical oracle faults when any of the 16 bytes would fault, whatever the mask (a mask of zero included), and
     // then writes nothing. One 16-byte write of the merged value gives that: the bytes of a partial mask are first read
     // (the read stands for the write's page walk, so its fault is reported as a write fault), a full mask needs no read.

@@ -412,8 +412,17 @@ Proposed gates:
    access, invalid pp/W/register-r/m #UD and OSXSAVE/XCR0 ordering. This follows
    Intel SDM rev. 090 Vol. 2C `VMASKMOVPS/PD` (p. 2461); it does not constrain
    completion order or rollback between active store lanes after a fault.
-   VMASKMOVDQU remains a separate, unimplemented form with its distinct
-   implicit-address and masked-fault contract.
+   VEX VMASKMOVDQU now has a separate register-only 128-bit slice with R/B
+   extensions, reserved-vvvv/L/pp/ModRM checks, WIG, RDI/EDI addressing,
+   OSXSAVE/XCR0 gates and no alignment check. The interpreter retains the
+   existing full-16-byte validation model: masked stores use a full-span
+   read-as-page-walk probe and a merged write; an all-zero VEX mask probes but
+   performs no data write. Fault suppression for masked-off bytes is
+   implementation-dependent, so this is a documented model choice. GuestMemory
+   does not model the non-temporal/WC hint or ordering. VEX segment overrides
+   remain unsupported by the prefix parser and fail closed; FS/GS base semantics
+   are not claimed. This follows Intel SDM rev. 090 Vol. 2B `MASKMOVDQU`
+   (Vol. 2B 4-1; [combined manual pp. 1286–1287](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1286)).
    VLDDQU now has an unaligned memory-only load slice for both widths, WIG,
    reserved-vvvv/register #UD, page-fault atomicity and OSXSAVE/XCR0 order;
    its implementation-dependent wider physical loads are not constrained by

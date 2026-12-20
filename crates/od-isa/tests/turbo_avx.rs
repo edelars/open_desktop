@@ -1011,6 +1011,7 @@ fn vex_without_osxsave_is_ud() {
         &[0xc4, 0xe2, 0x75, 0x2d, 0x00][..],       // VMASKMOVPD ymm0,[rax],ymm1
         &[0xc4, 0xe2, 0x71, 0x2e, 0x00][..],       // VMASKMOVPS [rax],xmm1,xmm0
         &[0xc4, 0xe2, 0x75, 0x2f, 0x00][..],       // VMASKMOVPD [rax],ymm1,xmm0
+        &[0xc4, 0xe1, 0xf9, 0xf7, 0xc1][..],       // VMASKMOVDQU xmm0,xmm1 (WIG)
     ] {
         let mut state = LongModeState::default();
         state.rip = CODE;
@@ -1059,7 +1060,7 @@ fn vex_without_osxsave_is_ud() {
 /// missing gate or incorrect ordering becomes a recorded guest read.
 #[test]
 fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
-    let forms: [&[u8]; 29] = [
+    let forms: [&[u8]; 30] = [
         &[0xc5, 0xf0, 0x58, 0x00],       // VADDPS xmm0,xmm1,[rax] -> VexFpArith
         &[0xc5, 0xf8, 0x10, 0x00],       // VMOVUPS xmm0,[rax] -> VexMove128
         &[0xc5, 0xf0, 0x57, 0x00],       // VXORPS xmm0,xmm1,[rax] -> VexLogicPermute
@@ -1089,6 +1090,7 @@ fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
         &[0xc4, 0xe2, 0x75, 0x2d, 0x00], // VMASKMOVPD ymm0,[rax],ymm1
         &[0xc4, 0xe2, 0x71, 0x2e, 0x00], // VMASKMOVPS [rax],xmm1,xmm0
         &[0xc4, 0xe2, 0x75, 0x2f, 0x00], // VMASKMOVPD [rax],ymm1,xmm0
+        &[0xc4, 0xe1, 0xf9, 0xf7, 0xc1], // VMASKMOVDQU xmm0,xmm1 (WIG)
     ];
 
     for code in forms {
@@ -11047,4 +11049,161 @@ fn a7_2c_vmaskmov_load_aliases_mask_and_uses_extended_registers() {
         vec![(DATA, 4), (DATA + 4, 4), (DATA + 8, 4), (DATA + 12, 4)]
     );
     assert_eq!(&memory.data[..16], &vector);
+}
+
+#[test]
+fn a7_2c_vmaskmovdqu_wig_store_mask_and_unaligned_contract() {
+    for w in [false, true] {
+        let p1 = 0x79 | (u8::from(w) << 7); // pp=66, reserved vvvv, L=0; W is ignored
+        let code = [0xc4, 0xe1, p1, 0xf7, 0xca]; // data xmm1, mask xmm2, implicit [rdi]
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rdi as usize] = DATA + 3;
+        state.rflags |= 1 << 18; // CPL3 AC must not impose an alignment check for VEX MASKMOVDQU.
+        let mut source = [0x20; 16];
+        let mut mask = [0x01; 16];
+        for lane in [1usize, 5, 15] {
+            source[lane] = 0xa0 + lane as u8;
+            mask[lane] = if lane & 1 == 0 { 0xff } else { 0x80 };
+        }
+        for lane in [0usize, 2, 4, 8, 10, 12] {
+            mask[lane] = 0x7f; // sign bit clear although low bits are nonzero.
+        }
+        state.sse.as_mut().unwrap().xmm[1] = source;
+        state.sse.as_mut().unwrap().xmm[2] = mask;
+        let mut memory = MaskMoveTraceMemory::new(&code, DATA, 0x100, None);
+        memory.data[..64].fill(0x55);
+        let mut expected = memory.data.clone();
+        for lane in 0..16 {
+            if mask[lane] & 0x80 != 0 {
+                expected[3 + lane] = source[lane];
+            }
+        }
+        let mxcsr_before = state.sse.as_ref().unwrap().mxcsr;
+        let flags_before = state.rflags;
+        let context = AccessContext {
+            privilege: od_isa::PrivilegeLevel::Ring3,
+            ..AccessContext::default()
+        };
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, context).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(memory.reads, vec![(DATA + 3, 16)]);
+        assert_eq!(memory.writes, vec![(DATA + 3, 16)]);
+        assert_eq!(memory.data, expected);
+        assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr_before);
+        assert_eq!(state.rflags, flags_before);
+    }
+}
+
+#[test]
+fn a7_2c_vmaskmovdqu_zero_mask_writes_nothing_but_keeps_range_fault_model() {
+    let code = [0xc4, 0xe1, 0x79, 0xf7, 0xca];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rdi as usize] = DATA + 7;
+    state.sse.as_mut().unwrap().xmm[2] = [0x7f; 16]; // no MSBs, varied low bits
+    let mut memory = MaskMoveTraceMemory::new(&code, DATA, 0x100, None);
+    memory.data.fill(0x5a);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(memory.reads, vec![(DATA + 7, 16)]);
+    assert!(memory.writes.is_empty());
+
+    // Fault suppression for a zero mask is implementation-dependent. The
+    // current full-span page-walk model can still fault but never writes.
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rdi as usize] = DATA;
+    state.sse.as_mut().unwrap().xmm[2] = [0; 16];
+    let mut memory = MaskMoveTraceMemory::new(&code, DATA, 0x100, Some(DATA + 9));
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault)
+        if fault.vector == 14 && fault.error_code == Some(2)));
+    assert_eq!(memory.reads, vec![(DATA, 16)]);
+    assert!(memory.writes.is_empty());
+
+    // A zero mask does not imply architectural fault suppression. This model
+    // still checks the complete 16-byte implicit range before the no-write exit.
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rdi as usize] = 0x0000_7fff_ffff_fff8;
+    state.sse.as_mut().unwrap().xmm[2] = [0; 16];
+    let before = state.clone();
+    let mut memory = VexAdmissionMemory::new(&code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 13));
+    assert_eq!(state, before);
+    assert!(memory.reads.is_empty());
+    assert!(memory.writes.is_empty());
+}
+
+#[test]
+fn a7_2c_vmaskmovdqu_uses_edi_and_extended_registers() {
+    // Leading 67 selects zero-extended EDI. High RDI bits must not participate.
+    let code = [0x67, 0xc4, 0xe1, 0x79, 0xf7, 0xca];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rdi as usize] = (0xdead_beef_u64 << 32) | (DATA + 3);
+    state.sse.as_mut().unwrap().xmm[1] = [0x3c; 16];
+    state.sse.as_mut().unwrap().xmm[2] = [0xff; 16];
+    let mut memory = MaskMoveTraceMemory::new(&code, DATA, 0x100, None);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(memory.writes, vec![(DATA + 3, 16)]);
+    assert_eq!(&memory.data[3..19], &[0x3c; 16]);
+
+    // R and B extend the two XMM register operands independently.
+    let code = [0xc4, 0x41, 0x79, 0xf7, 0xc1]; // data xmm8, mask xmm9
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rdi as usize] = DATA;
+    state.sse.as_mut().unwrap().xmm[8] = [0x66; 16];
+    state.sse.as_mut().unwrap().xmm[9] = [0x80; 16];
+    let mut memory = MaskMoveTraceMemory::new(&code, DATA, 0x100, None);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(memory.writes, vec![(DATA, 16)]);
+    assert_eq!(&memory.data[..16], &[0x66; 16]);
+}
+
+#[test]
+fn a7_2c_vmaskmovdqu_gates_and_invalid_encodings_precede_memory() {
+    let valid = [0xc4, 0xe1, 0xf9, 0xf7, 0xca]; // W=1 is a valid WIG encoding
+    // The tracked public runner path supplies CR4.OSXSAVE=0; the shared
+    // `vex_without_osxsave_is_ud` matrix also contains this exact valid VEX form.
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b001); // missing XCR0.SSE and XCR0.YMM
+    state.gpr[Register::Rdi as usize] = 0x0000_7fff_ffff_fff8;
+    let before = state.clone();
+    let mut memory = VexAdmissionMemory::new(&valid);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+    assert_eq!(state, before);
+    assert!(memory.reads.is_empty());
+    assert!(memory.writes.is_empty());
+
+    for code in [
+        &[0xc4, 0xe1, 0x78, 0xf7, 0xca][..], // wrong pp=00
+        &[0xc4, 0xe1, 0x7a, 0xf7, 0xca][..], // wrong pp=F3
+        &[0xc4, 0xe1, 0x7b, 0xf7, 0xca][..], // wrong pp=F2
+        &[0xc4, 0xe1, 0x7d, 0xf7, 0xca][..], // L=1
+        &[0xc4, 0xe1, 0xfd, 0xf7, 0xca][..], // L=1, W=1, reserved vvvv
+        &[0xc4, 0xe1, 0x71, 0xf7, 0xca][..], // reserved vvvv is not 1111b
+        &[0xc4, 0xe1, 0x79, 0xf7, 0x08][..], // ModRM memory form is #UD
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rdi as usize] = 0x0000_7fff_ffff_fff8;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(state, before, "{code:02x?}");
+        assert!(memory.reads.is_empty(), "{code:02x?}");
+        assert!(memory.writes.is_empty(), "{code:02x?}");
+    }
 }

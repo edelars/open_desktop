@@ -3683,10 +3683,10 @@ pub enum Operation {
         operand: Sse41Operand,
         immediate: u8,
     },
-    /// S2-39 (MASKMOVDQU, `66 0F F7 /r` with a register ModRM): the bytes of XMM `data` (ModRM.reg) whose byte of XMM `mask`
-    /// (ModRM.r/m) has its most significant bit set are stored at DS:DI/EDI/RDI. `memory` is the implicit `[rdi]` operand
-    /// (address size 32 with the `67` prefix). Decoded through [`decode_sse2_int`] (fallback of [`decode`]); executed
-    /// through `step_sse2_maskmov`.
+    /// MASKMOVDQU, legacy `66 0F F7 /r` or AVX `VEX.128.66.0F.WIG F7 /r` with register ModRM: bytes of XMM `data`
+    /// (ModRM.reg) whose byte of XMM `mask` (ModRM.r/m) has its most significant bit set are stored at DS:DI/EDI/RDI.
+    /// `memory` is the implicit `[rdi]` operand (address size 32 with the `67` prefix). The VEX form additionally has
+    /// OSXSAVE/XCR0 execution gates; the store model is shared with the legacy form.
     Sse2Maskmov {
         data: u8,
         mask: u8,
@@ -15051,6 +15051,52 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // AVX VMASKMOVDQU is VEX.128.66.0F.WIG F7 /r with a register-only
+        // ModRM, reserved vvvv, and the legacy implicit DS:DI/EDI/RDI store
+        // address. W is intentionally ignored; L=1 is an architectural #UD.
+        if vex.map == 1 && opcode_byte == 0xf7 {
+            if vex.pp != 1 || vex.l {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            let modrm = self.byte()?;
+            if modrm >> 6 != 3 || vex.src1 != 0 {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            let data = ((modrm >> 3) & 7) | (u8::from(!vex.re) << 3);
+            let mask = (modrm & 7) | u8::from(!vex.b) * 8;
+            let address_size = if address_override {
+                OperandSize::Dword
+            } else {
+                OperandSize::Qword
+            };
+            return Ok(Instruction {
+                vex: Some(vex),
+                length: self.length,
+                opcode,
+                prefixes,
+                operand_size: OperandSize::Qword,
+                address_size,
+                operation: Operation::Sse2Maskmov {
+                    data,
+                    mask,
+                    memory: MemoryOperand {
+                        base: AddressBase::Register(Register::Rdi),
+                        index: None,
+                        scale: 1,
+                        displacement: 0,
+                        address_size,
+                        size: OperandSize::Qword,
+                        segment: MemorySegment::Flat,
+                    },
+                },
+            });
+        }
         // Immediate and variable VBLENDPS/PD are `66`-prefixed map-0F3A
         // forms. Rev. 090 lists only those pp variants; variable forms also
         // require W=0 while immediate forms are WIG.
@@ -18837,7 +18883,7 @@ pub fn decode(
 fn vex_addr32_form_is_audited(operation: &Operation) -> bool {
     matches!(
         operation,
-        Operation::Vpdpbusd { .. } | Operation::Vpdpbusds { .. }
+        Operation::Vpdpbusd { .. } | Operation::Vpdpbusds { .. } | Operation::Sse2Maskmov { .. }
     )
 }
 
