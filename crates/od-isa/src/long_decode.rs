@@ -15047,7 +15047,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         if vex.map == 2
             && matches!(
                 opcode_byte,
-                0x00 | 0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a
+                0x00 | 0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a | 0x0b
             )
             && vex.pp != 1
         {
@@ -15351,6 +15351,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 0x08 => Some(Ssse3IntKind::Psignb),
                 0x09 => Some(Ssse3IntKind::Psignw),
                 0x0a => Some(Ssse3IntKind::Psignd),
+                0x0b => Some(Ssse3IntKind::Pmulhrsw),
                 _ => None,
             }
         } else {

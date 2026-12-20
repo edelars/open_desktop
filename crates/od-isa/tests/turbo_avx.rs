@@ -12038,6 +12038,170 @@ fn a7_2d_vpmaddubsw_bad_pp_and_wide_sibling_fault_before_commit() {
 }
 
 #[test]
+fn a7_2d_vpmulhrsw_rounds_high_signed_products_without_saturation() {
+    use long_decode::Ssse3IntKind as Kind;
+
+    fn words(values: [i16; 8]) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        for (lane, value) in values.into_iter().enumerate() {
+            bytes[lane * 2..lane * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn expected(values: [i16; 8], factors: [i16; 8]) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        for lane in 0..8 {
+            let product = i32::from(values[lane]) * i32::from(factors[lane]);
+            let rounded_high = ((product + 0x4000) >> 15) as i16;
+            bytes[lane * 2..lane * 2 + 2].copy_from_slice(&rounded_high.to_le_bytes());
+        }
+        bytes
+    }
+
+    // Products exercise +16383/+16384, -16384/-16383, a negative half-way
+    // case (-49152 rounds to -1), an ordinary exact product and INT16_MIN^2.
+    let values = [1, 1, -1, -1, 0, -3, i16::MIN, i16::MAX];
+    let factors = [16383, 16384, 16384, 16383, 10923, 16384, i16::MIN, 2];
+    let wanted = expected(values, factors);
+    assert_eq!(i16::from_le_bytes([wanted[0], wanted[1]]), 0);
+    assert_eq!(i16::from_le_bytes([wanted[2], wanted[3]]), 1);
+    assert_eq!(i16::from_le_bytes([wanted[4], wanted[5]]), 0);
+    assert_eq!(i16::from_le_bytes([wanted[6], wanted[7]]), 0);
+    assert_eq!(i16::from_le_bytes([wanted[8], wanted[9]]), 0);
+    assert_eq!(i16::from_le_bytes([wanted[10], wanted[11]]), -1);
+    assert_eq!(i16::from_le_bytes([wanted[12], wanted[13]]), i16::MIN);
+
+    for (w, prefix_w) in [(false, 0x71), (true, 0xf1)] {
+        let code = [0xc4, 0xe2, prefix_w, 0x0b, 0xc2]; // dst xmm0, src1 xmm1, src2 xmm2
+        let decoded =
+            long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                .expect("VEX.128 VPMULHRSW decodes");
+        assert_eq!(decoded.vex.unwrap().w, w);
+        assert!(matches!(
+            decoded.operation,
+            Operation::VexSsse3Int {
+                kind: Kind::Pmulhrsw,
+                destination: 0,
+                src1: 1,
+                source: Sse3Source::Register(2),
+            }
+        ));
+        let mut state = state_with(CR4_OSXSAVE);
+        state.rflags = 0x8d7;
+        state.sse.as_mut().unwrap().xmm[1] = words(values);
+        state.sse.as_mut().unwrap().xmm[2] = words(factors);
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+        let flags_before = state.rflags;
+        let mut memory = Ram::new(CODE, &code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(state.sse.as_ref().unwrap().xmm[0], wanted);
+        assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+        assert_eq!(state.rflags, flags_before);
+    }
+
+    let memory_code = [0xc4, 0xe2, 0x71, 0x0b, 0x00]; // src1 xmm1, src2 [rax]
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA + 3;
+    state.sse.as_mut().unwrap().xmm[1] = words(values);
+    let mut memory = LogicTraceMemory {
+        code: memory_code.to_vec(),
+        data_base: DATA,
+        data: vec![0; 0x100],
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    memory.data[3..19].copy_from_slice(&words(factors));
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    assert_eq!(memory.reads, vec![(DATA + 3, 16)]);
+    assert_eq!(state.sse.as_ref().unwrap().xmm[0], wanted);
+
+    for (code, value_register, factor_register) in [
+        ([0xc4, 0xe2, 0x79, 0x0b, 0xc2], 0, 2), // dst aliases SRC1
+        ([0xc4, 0xe2, 0x71, 0x0b, 0xc0], 1, 0), // dst aliases SRC2
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[value_register] = words(values);
+        state.sse.as_mut().unwrap().xmm[factor_register] = words(factors);
+        let value_before = state.sse.as_ref().unwrap().xmm[value_register];
+        let factor_before = state.sse.as_ref().unwrap().xmm[factor_register];
+        let read_words = |bytes: [u8; 16]| {
+            std::array::from_fn(|lane| i16::from_le_bytes([bytes[2 * lane], bytes[2 * lane + 1]]))
+        };
+        let expected = expected(read_words(value_before), read_words(factor_before));
+        let mut memory = Ram::new(CODE, &code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(state.sse.as_ref().unwrap().xmm[0], expected);
+    }
+
+    // R/B extensions select destination xmm8, SRC1 xmm10, SRC2 xmm9.
+    let code = [0xc4, 0x02, 0x29, 0x0b, 0xc1];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.sse.as_mut().unwrap().xmm[10] = words(values);
+    state.sse.as_mut().unwrap().xmm[9] = words(factors);
+    let mut memory = Ram::new(CODE, &code);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(state.sse.as_ref().unwrap().xmm[8], wanted);
+}
+
+#[test]
+fn a7_2d_vpmulhrsw_bad_pp_and_wide_sibling_fault_before_commit() {
+    for pp in [0x70, 0x72, 0x73] {
+        let code = [0xc4, 0xe2, pp, 0x0b, 0x00];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fff8;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+        assert!(memory.writes.is_empty());
+    }
+
+    let wide = [0xc4, 0xe2, 0x75, 0x0b, 0x00]; // valid AVX2 VEX.256 sibling
+    let mut state = state_with(CR4_OSXSAVE);
+    let before = state.clone();
+    let mut memory = VexAdmissionMemory::new(&wide);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Unsupported { opcode: 0x0b }));
+    assert_eq!(state, before);
+    assert!(memory.reads.is_empty());
+    assert!(memory.writes.is_empty());
+
+    let code = [0xc4, 0xe2, 0x71, 0x0b, 0x00]; // VPMULHRSW xmm0,xmm1,[rax]
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA + 0xffb;
+    state.sse.as_mut().unwrap().xmm[1] = [0x11; 16];
+    state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+    state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+    let before = state.clone();
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: vec![0; 0x100],
+        reads: Vec::new(),
+        fail_at: Some(DATA + 0x1000),
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault)
+        if fault.vector == 14 && fault.error_code == Some(0) && fault.linear_address == Some(DATA + 0x1000)));
+    assert_eq!(memory.reads, vec![(DATA + 0xffb, 16)]);
+    assert_eq!(state, before);
+}
+
+#[test]
 fn a7_2d_vpshufb_wrong_pp_is_ud_and_v256_stays_unsupported() {
     let valid128 = [0xc4, 0xe2, 0x71, 0x00, 0x00];
     let mut state = state_with(0);

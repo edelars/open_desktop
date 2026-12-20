@@ -503,6 +503,15 @@ Proposed gates:
    and second-page #PF without destination/RIP commit. CPUID remains unchanged.
    Encoding and arithmetic follow Intel SDM rev. 090 Vol. 2B
    [VPMADDUBSW, p. 1596](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1596).
+   The next VEX.128 SSSE3 slice adds `VPMULHRSW` (map 0F38, pp=66, WIG,
+   L=0), with signed-word SRC1/SRC2 and modulo-i16 rounded-high products.
+   Tests pin both signs around half-way boundaries, non-saturating products,
+   INT16_MIN squared wrapping to 0x8000, W=0/1, aliases, extended registers,
+   upper-zeroing, unaligned exact m128 reads and second-page #PF atomicity.
+   Wrong pp faults before data access, while the valid L=1 AVX2 sibling stays
+   Unsupported; flags and CPUID are unchanged. Encoding and arithmetic follow
+   Intel SDM rev. 090 Vol. 2B
+   [VPMULHRSW, p. 1660](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1660).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
