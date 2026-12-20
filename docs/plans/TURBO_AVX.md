@@ -435,6 +435,14 @@ Proposed gates:
    fault. Symmetric low/high-half tests cover both VCVTPS2DQ and VADDPS, while
    the existing VCVTPD2DQ regression covers the other conversion route. CPUID
    remains unchanged; the broader AVX contract is still incomplete.
+   Packed `VCMPPS`/`VCMPPD` now cover all 32 VEX predicates for PS/PD and
+   VEX.128/256. The truth-mask and quiet-NaN signaling tables are checked
+   against Intel SDM rev. 090. Nonzero imm8[7:5] is rejected as
+   `Unsupported` without synthesizing #UD because the SDM reserves those bits
+   but does not define that fault. Directed checks cover aliases, WIG, exact
+   m128/m256 reads, page-crossing fault atomicity, mixed IE/DE aggregation,
+   and OSXSAVE/XCR0 ordering. CPUID remains unchanged; this is not a profile
+   completeness or performance claim.
 3. **A7.3 guest reachability and feature gate:** audit and record the completeness
    of the already-exposed CPUID.1 AVX/XSAVE/OSXSAVE and XCR0 SSE/YMM contract as
    part of the same candidate profile; do not assume the AVX base is complete just

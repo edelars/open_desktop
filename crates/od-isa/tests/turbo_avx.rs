@@ -625,6 +625,7 @@ fn a7_2b_public_cpuid_cr4_contract_enables_vex_fault_priority() {
     for code in [
         &[0xc4, 0xe3, 0xf9, 0x08, 0x00, 0x03][..], // VROUNDPS xmm0,[rax],3; W=1
         &[0xc4, 0xe3, 0xf1, 0x0a, 0x00, 0x03][..], // VROUNDSS xmm0,xmm1,[rax],3; W=1
+        &[0xc4, 0xe1, 0x70, 0xc2, 0x18, 0x00][..], // VCMPPS xmm3,xmm1,[rax],EQ
     ] {
         let mut state = state_with(CR4_OSXSAVE);
         state.activity = Some(od_isa::CpuActivity::Running);
@@ -870,7 +871,7 @@ fn vex_without_osxsave_is_ud() {
 /// missing gate or incorrect ordering becomes a recorded guest read.
 #[test]
 fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
-    let forms: [&[u8]; 11] = [
+    let forms: [&[u8]; 13] = [
         &[0xc5, 0xf0, 0x58, 0x00],       // VADDPS xmm0,xmm1,[rax] -> VexFpArith
         &[0xc5, 0xf8, 0x10, 0x00],       // VMOVUPS xmm0,[rax] -> VexMove128
         &[0xc5, 0xf0, 0x57, 0x00],       // VXORPS xmm0,xmm1,[rax] -> VexLogicPermute
@@ -882,6 +883,8 @@ fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
         &[0xc4, 0x61, 0x7a, 0x2d, 0x00], // VCVTSS2SI r8d,m32 -> VexCvtToInt
         &[0xc4, 0xe3, 0x79, 0x08, 0x00, 0x03], // VROUNDPS xmm0,[rax],imm8
         &[0xc4, 0xe3, 0x71, 0x0a, 0x00, 0x03], // VROUNDSS xmm0,xmm1,[rax],imm8
+        &[0xc4, 0xe1, 0x70, 0xc2, 0x18, 0x00], // VCMPPS xmm3,xmm1,[rax],EQ
+        &[0xc4, 0xe1, 0x75, 0xc2, 0x18, 0x00], // VCMPPD ymm3,ymm1,[rax],EQ
     ];
 
     for code in forms {
@@ -4366,6 +4369,415 @@ fn vex_round_memory_widths_fault_atomically_and_reserved_vvvv_is_ud() {
         );
         assert_eq!(state, before);
         assert!(memory.reads.is_empty());
+    }
+}
+
+#[test]
+fn vex_packed_compare_exhausts_all_32_predicates_and_signaling_modes() {
+    const TRUTH: [u8; 32] = [
+        0b0010, 0b0001, 0b0011, 0b1000, 0b1101, 0b1110, 0b1100, 0b0111, 0b1010, 0b1001, 0b1011,
+        0b0000, 0b0101, 0b0110, 0b0100, 0b1111, 0b0010, 0b0001, 0b0011, 0b1000, 0b1101, 0b1110,
+        0b1100, 0b0111, 0b1010, 0b1001, 0b1011, 0b0000, 0b0101, 0b0110, 0b0100, 0b1111,
+    ];
+    const SIGNALING_QNAN: [u8; 16] = [1, 2, 5, 6, 9, 10, 13, 14, 16, 19, 20, 23, 24, 27, 28, 31];
+    assert_eq!(TRUTH[8], 0b1010, "EQ_UQ is true for equal and unordered");
+    assert_eq!(TRUTH[24], 0b1010, "EQ_US is true for equal and unordered");
+    let pairs32 = [
+        (1.0f32.to_bits() as u64, 2.0f32.to_bits() as u64),
+        (2.0f32.to_bits() as u64, 2.0f32.to_bits() as u64),
+        (3.0f32.to_bits() as u64, 2.0f32.to_bits() as u64),
+        (0x7fc0_0001, 1.0f32.to_bits() as u64),
+    ];
+    let pairs64 = [
+        (1.0f64.to_bits(), 2.0f64.to_bits()),
+        (2.0f64.to_bits(), 2.0f64.to_bits()),
+        (3.0f64.to_bits(), 2.0f64.to_bits()),
+        (0x7ff8_0000_0000_0001, 1.0f64.to_bits()),
+    ];
+    let write_lane = |vector: &mut [u8; 16], double: bool, lane: usize, bits: u64| {
+        let width = if double { 8 } else { 4 };
+        vector[lane * width..(lane + 1) * width].copy_from_slice(&bits.to_le_bytes()[..width]);
+    };
+    let check_lane = |vector: &[u8; 16], double: bool, lane: usize, expected: bool| {
+        let width = if double { 8 } else { 4 };
+        let mut bytes = [0; 8];
+        bytes[..width].copy_from_slice(&vector[lane * width..(lane + 1) * width]);
+        let actual = u64::from_le_bytes(bytes);
+        assert_eq!(
+            actual,
+            if expected {
+                u64::MAX >> (64 - width * 8)
+            } else {
+                0
+            }
+        );
+    };
+
+    for double in [false, true] {
+        for wide in [false, true] {
+            for w in [false, true] {
+                let pp = u8::from(double);
+                let p1 = (u8::from(w) << 7) | (0b1110 << 3) | (u8::from(wide) << 2) | pp;
+                let elements = if double { 2 } else { 4 };
+                let batches = if double && !wide { 2 } else { 1 };
+                let high_base = if double { 2 } else { 0 };
+                for predicate in 0u8..32 {
+                    for batch in 0..batches {
+                        let low_base = if double { batch * 2 } else { 0 };
+                        let code = [0xc4, 0xe1, p1, 0xc2, 0xda, predicate];
+                        let decoded = long_decode::decode(
+                            &mut Ram::new(CODE, &code),
+                            CODE,
+                            AccessContext::default(),
+                        )
+                        .expect("VCMPPS/PD valid predicate encoding");
+                        assert!(
+                            matches!(
+                                decoded.operation,
+                                Operation::VexFpMisc {
+                                    kind: od_isa::long_decode::SseFpMiscKind::Cmp,
+                                    shape,
+                                    bits,
+                                    destination: 3,
+                                    src1: 1,
+                                    source: Sse3Source::Register(2),
+                                    immediate,
+                                } if shape == if double { od_isa::long_decode::SseFpShape::Packed64 } else { od_isa::long_decode::SseFpShape::Packed32 }
+                                    && bits == if wide { 256 } else { 128 }
+                                    && immediate == predicate
+                            ),
+                            "{code:02x?}: {decoded:?}"
+                        );
+
+                        let mut state = state_with(0);
+                        {
+                            let sse = state.sse.as_mut().unwrap();
+                            for lane in 0..elements {
+                                let (a, b) = if double {
+                                    pairs64[low_base + lane]
+                                } else {
+                                    pairs32[lane]
+                                };
+                                write_lane(&mut sse.xmm[1], double, lane, a);
+                                write_lane(&mut sse.xmm[2], double, lane, b);
+                                if wide {
+                                    let (a, b) = if double {
+                                        pairs64[high_base + lane]
+                                    } else {
+                                        pairs32[lane]
+                                    };
+                                    write_lane(&mut sse.ymm_hi[1], double, lane, a);
+                                    write_lane(&mut sse.ymm_hi[2], double, lane, b);
+                                }
+                            }
+                            sse.xmm[3] = [0xa5; 16];
+                            sse.ymm_hi[3] = [0x5a; 16];
+                        }
+                        let mut memory = Ram::new(CODE, &code);
+                        let mut snan_state = state.clone();
+                        let outcome =
+                            execute::step(&mut state, &mut memory, AccessContext::default())
+                                .unwrap();
+                        assert!(
+                            matches!(outcome, StepOutcome::Advanced),
+                            "{code:02x?}: {outcome:?}"
+                        );
+                        let sse = state.sse.as_ref().unwrap();
+                        for lane in 0..elements {
+                            check_lane(
+                                &sse.xmm[3],
+                                double,
+                                lane,
+                                TRUTH[predicate as usize]
+                                    & (1 << if double { low_base + lane } else { lane })
+                                    != 0,
+                            );
+                            if wide {
+                                check_lane(
+                                    &sse.ymm_hi[3],
+                                    double,
+                                    lane,
+                                    TRUTH[predicate as usize]
+                                        & (1 << if double { high_base + lane } else { lane })
+                                        != 0,
+                                );
+                            }
+                        }
+                        let qnan_present = !double || wide || batch == 1;
+                        let qnan_signals = qnan_present && SIGNALING_QNAN.contains(&predicate);
+                        assert_eq!(
+                            sse.mxcsr & 1,
+                            u32::from(qnan_signals),
+                            "QNaN IE: {code:02x?}"
+                        );
+                        if !wide {
+                            assert_eq!(sse.ymm_hi[3], [0; 16], "VEX.128 zeroes YMM upper state");
+                        }
+
+                        // SNaN signals IE for all 32 predicates. Its relation is
+                        // unordered, so the result bit follows the table's bit 3.
+                        {
+                            let sse = snan_state.sse.as_mut().unwrap();
+                            let snan = if double {
+                                0x7ff0_0000_0000_0001
+                            } else {
+                                0x7f80_0001
+                            };
+                            write_lane(&mut sse.xmm[1], double, 0, snan);
+                            write_lane(
+                                &mut sse.xmm[2],
+                                double,
+                                0,
+                                if double {
+                                    1.0f64.to_bits()
+                                } else {
+                                    1.0f32.to_bits() as u64
+                                },
+                            );
+                            if wide {
+                                write_lane(&mut sse.ymm_hi[1], double, 0, snan);
+                                write_lane(
+                                    &mut sse.ymm_hi[2],
+                                    double,
+                                    0,
+                                    if double {
+                                        1.0f64.to_bits()
+                                    } else {
+                                        1.0f32.to_bits() as u64
+                                    },
+                                );
+                            }
+                        }
+                        let mut memory = Ram::new(CODE, &code);
+                        let outcome =
+                            execute::step(&mut snan_state, &mut memory, AccessContext::default())
+                                .unwrap();
+                        assert!(
+                            matches!(outcome, StepOutcome::Advanced),
+                            "SNaN {code:02x?}: {outcome:?}"
+                        );
+                        let sse = snan_state.sse.as_ref().unwrap();
+                        assert_eq!(sse.mxcsr & 1, 1, "SNaN always signals: {code:02x?}");
+                        check_lane(
+                            &sse.xmm[3],
+                            double,
+                            0,
+                            TRUTH[predicate as usize] & 0b1000 != 0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vex_packed_compare_aliases_reserved_immediates_and_memory_widths() {
+    // Destination aliases src1: comparison is evaluated from the original
+    // register value before the all-ones mask is committed.
+    let code = [0xc4, 0xe1, 0x60, 0xc2, 0xda, 0x01]; // VCMPPS xmm3,xmm3,xmm2,LT_OS
+    let mut state = state_with(0);
+    state.sse.as_mut().unwrap().xmm[3] = f32x4(1.0, 9.0, 8.0, 7.0);
+    state.sse.as_mut().unwrap().xmm[2] = f32x4(2.0, 0.0, 0.0, 0.0);
+    let mut memory = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    assert_eq!(
+        &state.sse.as_ref().unwrap().xmm[3][..4],
+        &u32::MAX.to_le_bytes()
+    );
+
+    // Destination aliases src2; operand order is still src1 < src2.
+    let code = [0xc4, 0xe1, 0x70, 0xc2, 0xd2, 0x01]; // VCMPPS xmm2,xmm1,xmm2,LT_OS
+    let mut state = state_with(0);
+    state.sse.as_mut().unwrap().xmm[1] = f32x4(1.0, 0.0, 0.0, 0.0);
+    state.sse.as_mut().unwrap().xmm[2] = f32x4(2.0, 0.0, 0.0, 0.0);
+    let mut memory = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    assert_eq!(
+        &state.sse.as_ref().unwrap().xmm[2][..4],
+        &u32::MAX.to_le_bytes()
+    );
+
+    // High predicate bits are reserved in the SDM, but no architectural #UD is
+    // specified. Refuse them as Unsupported before touching the memory source.
+    for high in [0x20, 0x40, 0x80, 0xe0] {
+        let code = [0xc4, 0xe1, 0x70, 0xc2, 0x18, high | 1];
+        let mut state = state_with(0);
+        state.gpr[Register::Rax as usize] = DATA;
+        let before = state.clone();
+        let mut memory = FpReadTraceMemory::new(&code, None);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Unsupported { opcode: 0xc2 }),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty(), "{code:02x?}");
+    }
+
+    // The unaligned memory source is exactly m128/m256. The 32-byte helper
+    // records two 16-byte fragments but validates and faults the whole span.
+    for (double, wide, w, expected_width) in [
+        (false, false, false, 16usize),
+        (true, false, false, 16),
+        (false, true, false, 32),
+        (true, true, true, 32),
+    ] {
+        let pp = u8::from(double);
+        let p1 = (u8::from(w) << 7) | 0x70 | (u8::from(wide) << 2) | pp;
+        let code = [0xc4, 0xe1, p1, 0xc2, 0x18, 0x00]; // equality against zero-filled memory
+        let addr = DATA + 4096 - expected_width as u64 / 2 + 1;
+        let mut state = state_with(0);
+        state.gpr[Register::Rax as usize] = addr;
+        let mut memory = FpReadTraceMemory::new(&code, None);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{code:02x?}: {outcome:?}"
+        );
+        let reads = if expected_width == 32 {
+            vec![(addr, 16), (addr + 16, 16)]
+        } else {
+            vec![(addr, expected_width)]
+        };
+        assert_eq!(memory.reads, reads, "{code:02x?}");
+        let sse = state.sse.as_ref().unwrap();
+        assert!(sse.xmm[3].iter().all(|byte| *byte == 0xff));
+        if wide {
+            assert!(sse.ymm_hi[3].iter().all(|byte| *byte == 0xff));
+        } else {
+            assert_eq!(sse.ymm_hi[3], [0; 16]);
+        }
+
+        let mut state = state_with(0);
+        state.gpr[Register::Rax as usize] = addr;
+        let before = state.clone();
+        let mut memory = FpReadTraceMemory::new(&code, Some(addr + expected_width as u64 - 1));
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault)
+                if fault.vector == 14
+                    && fault.error_code == Some(0)
+                    && fault.linear_address == Some(addr + expected_width as u64 - 1)),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(memory.reads, reads, "{code:02x?}");
+        assert_eq!(
+            state, before,
+            "#PF must not commit compare mask or MXCSR: {code:02x?}"
+        );
+    }
+
+    // VCMPSS retains the legacy-slice predicate limit until the scalar VEX
+    // predicate contract and merge behavior are covered independently.
+    let code = [0xc4, 0xe1, 0x72, 0xc2, 0x18, 8];
+    let mut state = state_with(0);
+    state.gpr[Register::Rax as usize] = DATA;
+    let before = state.clone();
+    let mut memory = FpReadTraceMemory::new(&code, None);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Unsupported { opcode: 0xc2 }));
+    assert_eq!(state, before);
+    assert!(memory.reads.is_empty());
+}
+
+#[test]
+fn vex_packed_compare_unmasked_ie_and_mixed_ymm_exception_aggregation() {
+    let run = |state: &mut LongModeState, memory: &mut Ram| {
+        execute::run_with_cpuid_profile(
+            state,
+            memory,
+            execute::RunConfig {
+                instruction_budget: 1,
+                stop_rip: None,
+                context: AccessContext::default(),
+            },
+            &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+            || false,
+        )
+    };
+    let cr4 = (1 << 5) | CR4_OSXSAVE | CR4_OSFXSR | (1 << 10);
+
+    // QNaN raises IE only for a signaling predicate; SNaN raises IE for every
+    // predicate. Unmasked IE raises #XM without committing destination or RIP.
+    for (predicate, source_bits, should_fault) in [
+        (0x00, 0x7fc0_0001u32, false),
+        (0x01, 0x7fc0_0001u32, true),
+        (0x00, 0x7f80_0001u32, true),
+    ] {
+        let code = [0xc4, 0xe1, 0x70, 0xc2, 0xda, predicate];
+        let mut state = state_with(0);
+        state.activity = Some(od_isa::CpuActivity::Running);
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        state.cr4 = Some(cr4);
+        state.xcr0 = Some(0b111);
+        state.sse.as_mut().unwrap().mxcsr = 0x1f80 & !(1 << 7);
+        state.sse.as_mut().unwrap().xmm[1] = f32x4(f32::from_bits(source_bits), 0.0, 0.0, 0.0);
+        state.sse.as_mut().unwrap().xmm[2] = f32x4(1.0, 0.0, 0.0, 0.0);
+        state.sse.as_mut().unwrap().xmm[3] = [0xa5; 16];
+        let before_rip = state.rip;
+        let mut memory = Ram::new(CODE, &code);
+        let result = run(&mut state, &mut memory);
+        if should_fault {
+            assert!(
+                matches!(result.exit, execute::RunExit::Fault(ref f) if f.vector == 19),
+                "{code:02x?}: {result:?}"
+            );
+            assert_eq!(state.sse.as_ref().unwrap().mxcsr & 1, 1);
+            assert_eq!(state.sse.as_ref().unwrap().xmm[3], [0xa5; 16]);
+            assert_eq!(state.rip, before_rip);
+        } else {
+            assert!(
+                matches!(result.exit, execute::RunExit::InstructionBudgetExhausted),
+                "{code:02x?}: {result:?}"
+            );
+            assert_eq!(state.sse.as_ref().unwrap().mxcsr & 1, 0);
+            assert_eq!(state.rip, before_rip + 6);
+        }
+    }
+
+    // In each orientation, one YMM half contributes IE (SNaN) and the other
+    // contributes DE (ordered denormal comparison). Both flags accumulate on
+    // #XM and no half of the destination mask is committed.
+    for snan_in_high in [false, true] {
+        let code = [0xc4, 0xe1, 0x74, 0xc2, 0xda, 0x01]; // VCMPPS ymm3,ymm1,ymm2,LT_OS
+        let mut state = state_with(0);
+        state.activity = Some(od_isa::CpuActivity::Running);
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        state.cr4 = Some(cr4);
+        state.xcr0 = Some(0b111);
+        state.sse.as_mut().unwrap().mxcsr = 0x1f80 & !(1 << 7) & !(1 << 8);
+        state.sse.as_mut().unwrap().xmm[3] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[3] = [0x5a; 16];
+        if snan_in_high {
+            state.sse.as_mut().unwrap().xmm[1] = f32x4(f32::from_bits(1), 1.0, 1.0, 1.0);
+            state.sse.as_mut().unwrap().xmm[2] = f32x4(2.0, 2.0, 2.0, 2.0);
+            state.sse.as_mut().unwrap().ymm_hi[1] =
+                f32x4(f32::from_bits(0x7f80_0001), 1.0, 1.0, 1.0);
+            state.sse.as_mut().unwrap().ymm_hi[2] = f32x4(2.0, 2.0, 2.0, 2.0);
+        } else {
+            state.sse.as_mut().unwrap().xmm[1] = f32x4(f32::from_bits(0x7f80_0001), 1.0, 1.0, 1.0);
+            state.sse.as_mut().unwrap().xmm[2] = f32x4(2.0, 2.0, 2.0, 2.0);
+            state.sse.as_mut().unwrap().ymm_hi[1] = f32x4(f32::from_bits(1), 1.0, 1.0, 1.0);
+            state.sse.as_mut().unwrap().ymm_hi[2] = f32x4(2.0, 2.0, 2.0, 2.0);
+        }
+        let before_rip = state.rip;
+        let mut memory = Ram::new(CODE, &code);
+        let result = run(&mut state, &mut memory);
+        assert!(
+            matches!(result.exit, execute::RunExit::Fault(ref f) if f.vector == 19),
+            "{code:02x?}: {result:?}"
+        );
+        assert_eq!(
+            state.sse.as_ref().unwrap().mxcsr & 3,
+            3,
+            "both pre-computation flags survive"
+        );
+        assert_eq!(state.sse.as_ref().unwrap().xmm[3], [0xa5; 16]);
+        assert_eq!(state.sse.as_ref().unwrap().ymm_hi[3], [0x5a; 16]);
+        assert_eq!(state.rip, before_rip);
     }
 }
 

@@ -160,7 +160,7 @@ does not certify these operations for a feature bit.
 | `VCVTDQ2PD xmm/ymm, xmm/m64/m128` | `F3.0F E6`; WIG; L=0/1 | Unary, ModRM.reg=dst, r/m source is half-width integer vector; vvvv reserved. | `VexFpMisc`; exact narrow-source memory width needs test. |
 | `VCVTPS2PD xmm, xmm/m64`; `VCVTPS2PD ymm, xmm/m128` | `0F 5A`; WIG; L=0/1 | Unary; VEX.vvvv=1111b; source width 64/128 bits, destination width 128/256 bits. | `VexFpMisc`; exact-width reads, normal/subnormal/NaN behavior, DAZ/DE, upper zero and #PF atomicity now have directed coverage. |
 | `VCVTPD2PS xmm, xmm/m128`; `VCVTPD2PS xmm, ymm/m256` | `66.0F 5A`; WIG; L=0/1 | Unary; VEX.vvvv=1111b; source width 128/256 bits, XMM destination carries 64/128 result bits and zeroes the remainder. | `VexFpMisc`; all MXCSR rounding modes, range/NaN exceptions, both source widths and #PF atomicity now have directed coverage. |
-| `VCMPPS/PD xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8` | `0F C2` (PS), `66.0F C2` (PD); WIG; L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; imm8 predicate selects comparison. | `VexFpMisc`; representative predicates only, defined predicate and ignored upper-bit behavior need full directed coverage. |
+| `VCMPPS/PD xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8` | `VEX.NDS.128/256.0F.WIG C2` (PS), `VEX.NDS.128/256.66.0F.WIG C2` (PD); L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; imm8[4:0] selects one of 32 predicates; [7:5] reserved. Each true lane is all ones, false is zero; VEX.128 clears YMM upper state. | `VexFpMisc` + `sse_fp::compare_mask_lane`; all 32 predicates across PS/PD and L=0/1, WIG, operand order/aliases, QNaN signaling matrix, SNaN IE, m128/m256 #PF atomicity and unmasked mixed-lane IE/DE are directed. Nonzero reserved imm8[7:5] remains fail-closed Unsupported because SDM does not specify a #UD. Intel SDM rev. 090, VCMPPS/VCMPPD entries. |
 | `VCMPSS/SD xmm, xmm, xmm/m32/m64, imm8` | `F3.0F C2` (SS), `F2.0F C2` (SD); WIG; LIG (recommended L=0) | NDS scalar compare with merge source in vvvv; imm8 predicate. | `VexFpMisc`; scalar merge and full predicate table not exhaustive. |
 | `VDPPS xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8`; `VDPPD xmm, xmm, xmm/m128, imm8` | `66.0F3A 40` (DPPS), `66.0F3A 41` (DPPD); WIG; DPPS L=0/1, DPPD L=0 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; immediate controls multiply/add masks. | No VEX decoder route in current matcher. |
 | `VROUNDPS xmm/ymm, xmm/ymm/m128/m256, imm8`; `VROUNDPD` | `VEX.128/256.66.0F3A.WIG 08` (PS), `09` (PD); L=0/1 | Unary, ModRM.reg=dst, r/m=source; vvvv reserved (`1111b`); memory width is 16/32 bytes. Imm[1:0]=explicit RC; imm[2]=Round Select (1 uses MXCSR.RC); imm[3]=suppress PE; imm[7:4] ignored. | `VexFpMisc` + `step_vex_fp` + `sse_fp::round`; W=0/1 and L=0/1, all 256 imm values × four MXCSR.RC values, signed zero/qNaN/sNaN, PE suppression and exact m128/m256 fault atomicity are covered. |
@@ -708,3 +708,23 @@ passed. Incremental `graphify update .` completed with 93,104 nodes and 271,705
 edges. These checks establish interpreter and control-state correctness, not
 performance. A7.2b's remaining Table 14-2 comparison/conversion/dot forms and
 A7.1's global AVX-base completeness gate remain open.
+
+## A7.2b packed VCMP slice (2026-12-20)
+
+The packed `VCMPPS`/`VCMPPD` path now implements all 32 VEX predicates from
+imm8[4:0]. Tests cover all predicates in PS/PD and VEX.128/256, both operand
+orders, aliases, WIG encodings, QNaN signaling distinctions and SNaN invalid
+behavior. Each true lane writes an all-ones mask and each false lane writes
+zero; VEX.128 clears YMM upper state. Exact m128/m256 source widths, unaligned
+reads, page-crossing #PF no-commit, mixed-lane unmasked IE/DE aggregation, and
+OSXSAVE/XCR0 precedence have directed coverage.
+
+Intel SDM rev. 090 defines imm8[4:0] as the predicate and marks [7:5]
+reserved in the [VCMPPS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=876)
+and [VCMPPD](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=873)
+entries. Because the entries do not specify a #UD for nonzero reserved bits,
+the interpreter returns fail-closed `Unsupported` before operand access and
+does not synthesize a guest fault. Scalar VCMP predicates above 7 also remain
+fail-closed pending their separate merge-semantics slice. CPUID remains
+unchanged. This is interpreter-correctness coverage only; AVX profile
+completeness and workload acceleration are not claimed.

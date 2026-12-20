@@ -1206,28 +1206,41 @@ macro_rules! compare_lane {
 compare_lane!(compare_lane32, Binary32, u32, 1 << 31);
 compare_lane!(compare_lane64, Binary64, u64, 1 << 63);
 
-/// Whether the CMPxx predicate (imm8 bits 2:0: EQ, LT, LE, UNORD, NEQ, NLT, NLE, ORD) holds for a relation.
+/// Whether the VEX CMP predicate (imm8[4:0]) holds for a relation. Legacy SSE callers pass only 0–7.
 fn predicate_holds(predicate: u8, relation: BinaryComparisonRelation) -> bool {
-    use BinaryComparisonRelation::{Equal, Less, Unordered};
-    match predicate & 7 {
-        0 => relation == Equal,
-        1 => relation == Less,
-        2 => matches!(relation, Less | Equal),
-        3 => relation == Unordered,
-        4 => relation != Equal,
-        5 => relation != Less,
-        6 => !matches!(relation, Less | Equal),
-        _ => relation != Unordered,
+    use BinaryComparisonRelation::{Equal, Greater, Less, Unordered};
+    match predicate & 0x1f {
+        0 | 16 => relation == Equal,
+        8 | 24 => matches!(relation, Equal | Unordered),
+        1 | 17 => relation == Less,
+        2 | 18 => matches!(relation, Less | Equal),
+        3 | 19 => relation == Unordered,
+        4 | 20 => relation != Equal,
+        5 | 21 => relation != Less,
+        6 | 22 => !matches!(relation, Less | Equal),
+        7 | 23 => relation != Unordered,
+        9 | 25 => matches!(relation, Less | Unordered),
+        10 | 26 => matches!(relation, Less | Equal | Unordered),
+        11 | 27 => false,
+        12 | 28 => matches!(relation, Less | Greater),
+        13 | 29 => matches!(relation, Greater | Equal),
+        14 | 30 => relation == Greater,
+        15 | 31 => true,
+        _ => unreachable!("predicate is masked to five bits"),
     }
 }
 
-/// Whether a predicate signals invalid for a quiet NaN operand too (the "S" predicates LT, LE, NLT, NLE).
+/// Whether the VCMP predicate signals invalid for a quiet NaN operand. Every predicate signals for an SNaN;
+/// the `_S` forms below also signal for a QNaN.
 const fn predicate_signals(predicate: u8) -> bool {
-    matches!(predicate & 7, 1 | 2 | 5 | 6)
+    matches!(
+        predicate & 0x1f,
+        1 | 2 | 5 | 6 | 9 | 10 | 13 | 14 | 16 | 19 | 20 | 23 | 24 | 27 | 28 | 31
+    )
 }
 
 /// The instruction forms outside the four arithmetic operations that write a vector: CMPPS/CMPPD/CMPSS/CMPSD
-/// (`immediate` bits 2:0 select the predicate; the caller refuses the reserved bits 7:3), CVTDQ2PS, CVTPS2DQ
+/// (legacy `immediate` bits 2:0 or VEX bits 4:0 select the predicate; the caller refuses reserved high bits), CVTDQ2PS, CVTPS2DQ
 /// and CVTTPS2DQ (`shape` is the packed binary32 shape: the elements are 32 bits wide in both formats).
 /// S2-37 (remainder): CVTPS2PD, CVTPD2PS, CVTSS2SD and CVTSD2SS (`shape` is the one the prefix selects, see
 /// [`convert`]) and RCPPS, RCPSS, RSQRTPS and RSQRTSS (see [`reciprocal`]).

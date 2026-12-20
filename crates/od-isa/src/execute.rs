@@ -73547,8 +73547,15 @@ fn step_vex_fp(
     if reads_mxcsr && mxcsr & crate::sse_fp::MXCSR_RESERVED != 0 {
         return Ok(StepOutcome::Unsupported { opcode });
     }
-    if matches!(form, FpForm::Misc(SseFpMiscKind::Cmp, immediate) if immediate > 7) {
-        return Ok(StepOutcome::Unsupported { opcode });
+    if let FpForm::Misc(SseFpMiscKind::Cmp, immediate) = form {
+        // The packed VEX forms use imm8[4:0]; Intel reserves [7:5] but does
+        // not specify a guest #UD for nonzero values. Scalar predicates above
+        // 7 remain fail-closed until the scalar VCMP slice is implemented.
+        if immediate & 0xe0 != 0
+            || (matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64) && immediate > 7)
+        {
+            return Ok(StepOutcome::Unsupported { opcode });
+        }
     }
     // VCOMISS/VCOMISD/VUCOMISS/VUCOMISD write EFLAGS from the low-element
     // relation (the legacy step's early path in `step_sse_fp_arith`): no

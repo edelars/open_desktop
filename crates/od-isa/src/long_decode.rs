@@ -190,7 +190,7 @@ pub enum SseFpMiscKind {
     /// VEX `66 0F 3A 0B /r ib`: scalar binary64 rounding with independent
     /// `src1` merge input. Executed through the existing `sse_fp::round` core.
     Roundsd,
-    /// `0F C2 /r ib`: the predicate is imm8 bits 2:0 (bits 7:3 are reserved: the executor refuses them).
+    /// `0F C2 /r ib`: legacy forms use imm8[2:0]; VEX forms use imm8[4:0] (imm8[7:5] reserved).
     Cmp,
     /// `0F 2F`: ordered compare of the low elements into ZF, PF, CF (a quiet NaN is invalid too).
     Comi,
