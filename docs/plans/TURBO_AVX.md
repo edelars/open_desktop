@@ -494,6 +494,15 @@ Proposed gates:
    before access and #PF no-commit. L=1 AVX2 siblings remain Unsupported;
    CPUID is unchanged. Encoding and operation roles follow Intel SDM rev. 090
    Vol. 2B [PSIGNB/PSIGNW/PSIGND, p. 1724](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1724).
+   The next VEX.128 SSSE3 slice adds `VPMADDUBSW` (map 0F38, pp=66, WIG,
+   L=0): VEX.vvvv/SRC1 provides unsigned bytes and ModRM.r/m/SRC2 provides
+   signed bytes. Adjacent products are summed and saturated to signed words.
+   Tests include both saturation endpoints, mixed/non-saturating products,
+   operand-order discriminators, W=0/1, aliases, extended registers, upper
+   zeroing, unaligned exact m128 reads, pp #UD before access, L=1 Unsupported,
+   and second-page #PF without destination/RIP commit. CPUID remains unchanged.
+   Encoding and arithmetic follow Intel SDM rev. 090 Vol. 2B
+   [VPMADDUBSW, p. 1596](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1596).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
