@@ -16027,6 +16027,18 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && prefixes.operand_override
             && prefixes.group1.is_none()
             && matches!(opcode_byte, 0x71..=0x73);
+        // Opcode 72 has only the VEX.66 immediate dword-shift forms. Once
+        // the opcode is recognized, another pp is an illegal encoding, not
+        // an unimplemented operation.
+        if vex.map == 1
+            && opcode_byte == 0x72
+            && (!prefixes.operand_override || prefixes.group1.is_some())
+        {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         let shape = if let Some(kind) = arith {
             let shape = match (prefixes.group1, prefixes.operand_override) {
                 (None, false) => SseFpShape::Packed32,
@@ -16149,12 +16161,17 @@ impl<M: GuestMemory> Fetch<'_, M> {
             let destination = ((modrm >> 3) & 7) | ((rex & 4) << 1);
             (modrm, source, destination)
         };
-        if shift_group && opcode_byte == 0x73 {
+        if shift_group && matches!(opcode_byte, 0x72 | 0x73) {
             let digit = (modrm >> 3) & 7;
-            // The 0F 73 immediate qword/byte shifts are register-only. For
-            // VPSRLQ, /2 is the fixed opcode extension; the other 0F 73
-            // extensions remain the documented /3, /6 and /7 siblings.
-            if modrm >> 6 != 3 || !matches!(digit, 2 | 3 | 6 | 7) {
+            // The immediate dword/qword/byte shifts are register-only NDD
+            // forms. VPSRLD/VPSRAD share opcode 72 with VPSLLD at /6; the
+            // opcode-73 qword/byte siblings use /2, /3, /6, and /7.
+            let valid_digit = if opcode_byte == 0x72 {
+                matches!(digit, 2 | 4 | 6)
+            } else {
+                matches!(digit, 2 | 3 | 6 | 7)
+            };
+            if modrm >> 6 != 3 || !valid_digit {
                 return Err(DecodeError::Invalid {
                     opcode,
                     length: self.length,

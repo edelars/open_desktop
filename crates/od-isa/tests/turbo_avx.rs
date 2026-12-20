@@ -9048,6 +9048,224 @@ fn vex_shift_imm_saturation_and_invalid_digit() {
 }
 
 #[test]
+fn a7_2e_vpsrld_vpsrad_immediate_widths_counts_and_encoding() {
+    use od_isa::long_decode::VexShiftImmKind as SK;
+
+    let encode = |kind: SK, bits: u32, w: bool, destination: u8, source: u8, count: u8| {
+        let digit = match kind {
+            SK::Psrld => 2,
+            SK::Psrad => 4,
+            _ => unreachable!("only the paired dword right shifts are encoded here"),
+        };
+        let vex2 = if source >= 8 { 0xc1 } else { 0xe1 };
+        let vex3 =
+            (u8::from(w) << 7) | ((!destination & 0x0f) << 3) | (u8::from(bits == 256) << 2) | 1; // pp=66
+        [
+            0xc4,
+            vex2,
+            vex3,
+            0x72,
+            0xc0 | (digit << 3) | (source & 7),
+            count,
+        ]
+    };
+    let source_lanes = [
+        i32::MIN,
+        -0x4000_0001,
+        -1,
+        0,
+        1,
+        0x4000_0000,
+        i32::MAX,
+        i32::MIN + 1,
+    ];
+    let counts = [0, 1, 31, 32, 33, 63, 255];
+
+    for kind in [SK::Psrld, SK::Psrad] {
+        for bits in [128, 256] {
+            for w in [false, true] {
+                for count in counts {
+                    let destination = 12;
+                    let source = 10;
+                    let code = encode(kind, bits, w, destination, source, count);
+                    let decoded = long_decode::decode(
+                        &mut Ram::new(CODE, &code),
+                        CODE,
+                        AccessContext::default(),
+                    )
+                    .expect("VPSRLD/VPSRAD register-only NDD form decodes");
+                    assert!(matches!(
+                        decoded.operation,
+                        Operation::VexShiftImm {
+                            kind: decoded_kind,
+                            bits: decoded_bits,
+                            destination: decoded_destination,
+                            source: Sse3Source::Register(decoded_source),
+                            immediate,
+                        } if decoded_kind == kind
+                            && decoded_bits == bits
+                            && decoded_destination == destination
+                            && decoded_source == source
+                            && immediate == count
+                    ));
+
+                    let mut state = state_with(0);
+                    state.rflags = 0x8d5;
+                    state.sse.as_mut().unwrap().mxcsr = 0x1f80;
+                    // Store complete, distinct source lanes rather than a repeated byte pattern.
+                    for (lane, value) in source_lanes.iter().take(4).enumerate() {
+                        state.sse.as_mut().unwrap().xmm[source as usize][lane * 4..lane * 4 + 4]
+                            .copy_from_slice(&value.to_le_bytes());
+                    }
+                    for (lane, value) in source_lanes.iter().skip(4).enumerate() {
+                        state.sse.as_mut().unwrap().ymm_hi[source as usize][lane * 4..lane * 4 + 4]
+                            .copy_from_slice(&value.to_le_bytes());
+                    }
+                    state.sse.as_mut().unwrap().xmm[destination as usize] = [0xa5; 16];
+                    state.sse.as_mut().unwrap().ymm_hi[destination as usize] = [0x5a; 16];
+                    let before_flags = state.rflags;
+                    let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+                    let mut memory = Ram::new(CODE, &code);
+                    assert!(matches!(
+                        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                        StepOutcome::Advanced
+                    ));
+
+                    let lane_count = (bits / 32) as usize;
+                    let expected = |value: i32| match kind {
+                        SK::Psrld => {
+                            if count >= 32 {
+                                0
+                            } else {
+                                ((value as u32) >> count) as i32
+                            }
+                        }
+                        SK::Psrad => {
+                            if count >= 32 {
+                                if value < 0 { -1 } else { 0 }
+                            } else {
+                                value >> count
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    let sse = state.sse.as_ref().unwrap();
+                    for lane in 0..lane_count {
+                        let input = source_lanes[lane];
+                        let (output, output_lane) = if lane < 4 {
+                            (&sse.xmm[destination as usize], lane)
+                        } else {
+                            (&sse.ymm_hi[destination as usize], lane - 4)
+                        };
+                        let got = i32::from_le_bytes(
+                            output[output_lane * 4..output_lane * 4 + 4]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        assert_eq!(
+                            got,
+                            expected(input),
+                            "{kind:?} L={bits} W={w} count={count} lane={lane}"
+                        );
+                    }
+                    if bits == 128 {
+                        assert_eq!(sse.ymm_hi[destination as usize], [0; 16]);
+                    }
+                    assert_eq!(state.rflags, before_flags);
+                    assert_eq!(sse.mxcsr, before_mxcsr);
+                }
+            }
+        }
+    }
+
+    // Destination aliases the register source for both opcode extensions.
+    for kind in [SK::Psrld, SK::Psrad] {
+        let code = encode(kind, 256, true, 7, 7, 1);
+        let mut state = state_with(0);
+        let source = [i32::MIN, -1, 0, i32::MAX, -2, 1, 0, 2];
+        for (lane, value) in source.iter().take(4).enumerate() {
+            state.sse.as_mut().unwrap().xmm[7][lane * 4..lane * 4 + 4]
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        for (lane, value) in source.iter().skip(4).enumerate() {
+            state.sse.as_mut().unwrap().ymm_hi[7][lane * 4..lane * 4 + 4]
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        let mut memory = Ram::new(CODE, &code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        let expected = |value: i32| match kind {
+            SK::Psrld => ((value as u32) >> 1) as i32,
+            SK::Psrad => value >> 1,
+            _ => unreachable!(),
+        };
+        for (lane, value) in source.iter().enumerate() {
+            let bytes = if lane < 4 {
+                &state.sse.as_ref().unwrap().xmm[7]
+            } else {
+                &state.sse.as_ref().unwrap().ymm_hi[7]
+            };
+            let lane = lane % 4;
+            assert_eq!(
+                i32::from_le_bytes(bytes[lane * 4..lane * 4 + 4].try_into().unwrap()),
+                expected(*value)
+            );
+        }
+    }
+
+    // The operand form is register-only and the ModRM.reg field is an opcode extension.
+    for code in [
+        [0xc4, 0xe1, 0x61, 0x72, 0xd8, 1], // unassigned /3
+        [0xc4, 0xe1, 0x61, 0x72, 0xe8, 1], // unassigned /5
+        [0xc4, 0xe1, 0x60, 0x72, 0xd0, 1], // wrong pp
+        [0xc4, 0xe1, 0x62, 0x72, 0xd0, 1], // F3 pp
+        [0xc4, 0xe1, 0x63, 0x72, 0xd0, 1], // F2 pp
+        [0xc4, 0xe1, 0x61, 0x72, 0x10, 1], // ModRM.mod != 11
+    ] {
+        assert!(
+            matches!(
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default()),
+                Err(long_decode::DecodeError::Invalid { .. })
+            ),
+            "malformed register-only shift must be rejected: {code:02x?}"
+        );
+    }
+
+    let bad_memory_code = [0xc4, 0xe1, 0x61, 0x72, 0x10, 1]; // VPSRLD with ModRM.mod=00
+    let mut bad_state = state_with(0);
+    bad_state.gpr[Register::Rax as usize] = DATA;
+    let before_bad = bad_state.clone();
+    let mut bad_memory = LogicTraceMemory {
+        code: bad_memory_code.to_vec(),
+        data_base: DATA,
+        data: vec![0x80; 16],
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    let outcome = execute::step(&mut bad_state, &mut bad_memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+    assert!(
+        bad_memory.reads.is_empty(),
+        "invalid memory form must not read data"
+    );
+    assert_eq!(bad_state, before_bad);
+
+    let code = encode(SK::Psrld, 256, false, 3, 2, 1);
+    let mut gated = state_with(CR4_OSXSAVE);
+    gated.xcr0 = Some(0b010);
+    let before = gated.clone();
+    let mut memory = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut gated, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+    assert_eq!(
+        gated, before,
+        "missing YMM state rejects before instruction effects"
+    );
+}
+
+#[test]
 fn a7_2e_vpsrlq_immediate_width_counts_aliases_and_gates() {
     use od_isa::long_decode::VexShiftImmKind as SK;
 

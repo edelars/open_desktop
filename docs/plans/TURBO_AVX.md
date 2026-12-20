@@ -814,6 +814,18 @@ without reading guest data. The source form, width ownership and edge behavior
 match the Intel SDM rev. 090 Vol. 2B `PSRLQ` entry. No CPUID or Turbo template
 changed; these checks do not establish target dispatch or performance.
 
+The paired A7.2e immediate dword shifts now have direct VEX evidence:
+`VPSRLD` is `VEX.NDD.128/256.66.0F.WIG 72 /2 ib`, and `VPSRAD` uses `/4`.
+For both, ModRM.mod must be `11b`; the destination is `VEX.vvvv`, ModRM.reg
+is the opcode extension, and ModRM.r/m is a register source. The new directed
+test covers both widths, W=0/1, counts 0/1/31/32/33/63/255, signed and unsigned
+results, alias/high-register cases, and unchanged flags/MXCSR. It also exposed
+and closes a decoder gap: opcode 72 had accepted memory ModRM forms; these now
+raise `#UD` before data access. Source form and count behavior follow the Intel
+SDM rev. 090 Vol. 2B `PSRLD` and `PSRAD` entries in the
+[official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+CPUID and Turbo templates remain unchanged.
+
 The next kernel-specific A7.2e slice adds direct memory coverage for
 `VPMOVSXDQ ymm, m128` (`VEX.256.66.0F38.WIG 25 /r`). Both W values are accepted;
 the decoder requires reserved `vvvv=1111b`, and L=1 selects the YMM result.
