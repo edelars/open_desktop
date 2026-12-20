@@ -1061,7 +1061,7 @@ fn vex_without_osxsave_is_ud() {
 /// missing gate or incorrect ordering becomes a recorded guest read.
 #[test]
 fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
-    let forms: [&[u8]; 46] = [
+    let forms: [&[u8]; 47] = [
         &[0xc5, 0xf0, 0x58, 0x00],       // VADDPS xmm0,xmm1,[rax] -> VexFpArith
         &[0xc5, 0xf8, 0x10, 0x00],       // VMOVUPS xmm0,[rax] -> VexMove128
         &[0xc5, 0xf0, 0x57, 0x00],       // VXORPS xmm0,xmm1,[rax] -> VexLogicPermute
@@ -1108,6 +1108,7 @@ fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
         &[0xc4, 0xe3, 0x71, 0x0e, 0x00, 0xff], // VPBLENDW xmm0,xmm1,m128,imm8
         &[0xc4, 0xe2, 0x79, 0x41, 0x00], // VPHMINPOSUW xmm0,m128
         &[0xc4, 0xe3, 0x71, 0x4c, 0x00, 0x80], // VPBLENDVB xmm0,xmm1,m128,xmm8
+        &[0xc4, 0xe3, 0x71, 0x42, 0x00, 0xff], // VMPSADBW xmm0,xmm1,m128,imm8
     ];
 
     for code in forms {
@@ -14526,6 +14527,180 @@ fn a7_2d_vpblendvb_alias_extended_memory_fault_and_invalid_forms() {
             assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
         } else {
             assert!(matches!(outcome, StepOutcome::Unsupported { opcode: 0x4c }));
+        }
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+    }
+}
+
+#[test]
+fn a7_2d_vmpsadbw_exhausts_controls_and_ignores_high_immediate_bits() {
+    let src1: [u8; 16] =
+        std::array::from_fn(|index| (index as u8).wrapping_mul(37).wrapping_add(11));
+    let src2: [u8; 16] =
+        std::array::from_fn(|index| (index as u8).wrapping_mul(29).wrapping_add(43));
+
+    for (w, prefix_w) in [(false, 0x71), (true, 0xf1)] {
+        for immediate in 0..=u8::MAX {
+            let code = [0xc4, 0xe3, prefix_w, 0x42, 0xc2, immediate];
+            let decoded =
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                    .expect("VEX.128 VMPSADBW decodes");
+            assert_eq!(decoded.length, 6);
+            assert!(matches!(decoded.operation, Operation::VexSse41Binary {
+                kind: long_decode::Sse41Kind::Mpsadbw,
+                destination: 0,
+                src1: 1,
+                source: Sse3Source::Register(2),
+                immediate: decoded_imm
+            } if decoded_imm == immediate));
+            assert_eq!(decoded.vex.unwrap().w, w);
+
+            let block1 = usize::from((immediate >> 2) & 1) * 4;
+            let block2 = usize::from(immediate & 3) * 4;
+            let mut expected = [0u8; 16];
+            for lane in 0..8 {
+                let sum: u16 = (0..4)
+                    .map(|byte| src1[block1 + lane + byte].abs_diff(src2[block2 + byte]) as u16)
+                    .sum();
+                expected[lane * 2..lane * 2 + 2].copy_from_slice(&sum.to_le_bytes());
+            }
+
+            let mut state = state_with(CR4_OSXSAVE);
+            state.rflags = 0x8d7;
+            state.sse.as_mut().unwrap().xmm[1] = src1;
+            state.sse.as_mut().unwrap().xmm[2] = src2;
+            state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+            let flags_before = state.rflags;
+            let mxcsr_before = state.sse.as_ref().unwrap().mxcsr;
+            let mut memory = Ram::new(CODE, &code);
+            assert!(matches!(
+                execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                StepOutcome::Advanced
+            ));
+            assert_eq!(
+                state.sse.as_ref().unwrap().xmm[0],
+                expected,
+                "imm={immediate:02x}"
+            );
+            assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+            assert_eq!(state.rflags, flags_before);
+            assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr_before);
+        }
+    }
+}
+
+#[test]
+fn a7_2d_vmpsadbw_alias_extended_memory_fault_and_invalid_forms() {
+    let src1: [u8; 16] = std::array::from_fn(|index| 0xf0u8.wrapping_sub(index as u8 * 7));
+    let src2: [u8; 16] = std::array::from_fn(|index| 0x13u8.wrapping_add(index as u8 * 11));
+    let immediate = 0xa5;
+    let expected = || {
+        let block1 = usize::from((immediate >> 2) & 1) * 4;
+        let block2 = usize::from(immediate & 3) * 4;
+        let mut result = [0; 16];
+        for lane in 0..8 {
+            let sum: u16 = (0..4)
+                .map(|byte| src1[block1 + lane + byte].abs_diff(src2[block2 + byte]) as u16)
+                .sum();
+            result[lane * 2..lane * 2 + 2].copy_from_slice(&sum.to_le_bytes());
+        }
+        result
+    };
+
+    for (destination, rm) in [(1u8, 2u8), (2, 2)] {
+        let code = [
+            0xc4,
+            0xe3,
+            0x71,
+            0x42,
+            0xc0 | (destination << 3) | rm,
+            immediate,
+        ];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[1] = src1;
+        state.sse.as_mut().unwrap().xmm[2] = src2;
+        let mut memory = Ram::new(CODE, &code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(
+            state.sse.as_ref().unwrap().xmm[usize::from(destination)],
+            expected()
+        );
+    }
+
+    // Extended destination, VEX.vvvv source, and ModRM.r/m source registers.
+    let code = [0xc4, 0x03, 0x31, 0x42, 0xd3, immediate];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.sse.as_mut().unwrap().xmm[9] = src1;
+    state.sse.as_mut().unwrap().xmm[11] = src2;
+    let mut memory = Ram::new(CODE, &code);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(state.sse.as_ref().unwrap().xmm[10], expected());
+
+    let code = [0xc4, 0xe3, 0x71, 0x42, 0x00, immediate];
+    let address = DATA + 3;
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = address;
+    state.sse.as_mut().unwrap().xmm[1] = src1;
+    let mut data = vec![0; 0x40];
+    data[3..19].copy_from_slice(&src2);
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data,
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(memory.reads, vec![(address, 16)]);
+    assert_eq!(state.sse.as_ref().unwrap().xmm[0], expected());
+
+    let mut fault_state = state_with(CR4_OSXSAVE);
+    fault_state.gpr[Register::Rax as usize] = DATA + 0xff8;
+    fault_state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+    fault_state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+    fault_state.sse.as_mut().unwrap().xmm[1] = src1;
+    let before = fault_state.clone();
+    let mut fault_memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: vec![0; 0x1000],
+        reads: Vec::new(),
+        fail_at: Some(DATA + 0x1000),
+    };
+    let outcome = execute::step(
+        &mut fault_state,
+        &mut fault_memory,
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault)
+        if fault.vector == 14 && fault.error_code == Some(0) && fault.linear_address == Some(DATA + 0x1000)));
+    assert_eq!(fault_memory.reads, vec![(DATA + 0xff8, 16)]);
+    assert_eq!(fault_state, before);
+
+    for (bad_code, should_be_ud) in [
+        ([0xc4, 0xe3, 0x70, 0x42, 0x00, 0xff], true), // wrong pp
+        ([0xc4, 0xe3, 0x75, 0x42, 0x00, 0xff], false), // valid AVX2 L=1
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fff8;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&bad_code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        if should_be_ud {
+            assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        } else {
+            assert!(matches!(outcome, StepOutcome::Unsupported { opcode: 0x42 }));
         }
         assert_eq!(state, before);
         assert!(memory.reads.is_empty());

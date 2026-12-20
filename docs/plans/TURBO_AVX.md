@@ -626,6 +626,16 @@ Proposed gates:
    no-commit. W=1 faults #UD, L=1 remains Unsupported as the valid AVX2
    sibling, and flags/CPUID are unchanged. See Intel SDM rev. 090 Vol. 2B,
    [VPBLENDVB, pp. 4-233–4-234](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1518).
+   The next immediate-control form adds VEX.128 `VMPSADBW` (`VEX.NDS.128.66.0F3A.WIG
+   42 /r ib`): VEX.vvvv supplies SRC1/block1, ModRM.r/m supplies SRC2/block2,
+   and imm8[2] and imm8[1:0] select their respective four-byte bases. Each of
+   eight output words sums four unsigned-byte absolute differences between a
+   sliding SRC1 window and the fixed SRC2 block; imm8[7:3] is ignored in the
+   128-bit form. Tests exhaust all imm8 values under both WIG values and cover
+   source order, aliases, extended registers, unaligned exact m128, #PF
+   no-commit and wrong-pp #UD. L=1 remains Unsupported as the valid AVX2
+   sibling; flags and CPUID are unchanged. See Intel SDM rev. 090 Vol. 2B,
+   [MPSADBW, pp. 4-133–4-140](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and

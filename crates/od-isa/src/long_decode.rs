@@ -15098,6 +15098,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        if vex.map == 3 && opcode_byte == 0x42 && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         if vex.map == 2 && matches!(opcode_byte, 0x20 | 0x22..=0x24 | 0x30..=0x35) && vex.pp != 1 {
             return Err(DecodeError::Invalid {
                 opcode,
@@ -15459,6 +15465,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         let vex_sse41_blendvb = if vex.map == 3 && vex.pp == 1 && !vex.w && opcode_byte == 0x4c {
             Some(Sse41Kind::Pblendvb)
+        } else {
+            None
+        };
+        let vex_sse41_mpsadbw = if vex.map == 3 && vex.pp == 1 && opcode_byte == 0x42 {
+            Some(Sse41Kind::Mpsadbw)
         } else {
             None
         };
@@ -15996,6 +16007,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             || vex_sse41_pack.is_some()
             || vex_sse41_blendw.is_some()
             || vex_sse41_blendvb.is_some()
+            || vex_sse41_mpsadbw.is_some()
             || vex_sse41_reduce.is_some()
             || vex_sse41_widen_bytes.is_some()
         {
@@ -16136,6 +16148,18 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 immediate,
             }
         } else if let Some(kind) = vex_sse41_blendvb {
+            if vex.l {
+                return Err(unsupported(self.length));
+            }
+            let immediate = self.byte()?;
+            Operation::VexSse41Binary {
+                kind,
+                destination,
+                src1,
+                source,
+                immediate,
+            }
+        } else if let Some(kind) = vex_sse41_mpsadbw {
             if vex.l {
                 return Err(unsupported(self.length));
             }
