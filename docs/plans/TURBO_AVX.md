@@ -594,6 +594,14 @@ Proposed gates:
    MXCSR changes. Wrong pp faults before access; L=1 stays Unsupported as the
    valid AVX2 sibling. No CPUID change. See Intel SDM rev. 090, Vol. 2B,
    [PCMPEQQ and PCMPGTQ entries](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+   The next isolated binary slice adds AVX.128 `VPACKUSDW`, opcode 2B:
+   `vvvv` supplies SRC1, ModRM.r/m supplies SRC2, and signed dword lanes clamp
+   to unsigned words with four SRC1 results in the low half and four SRC2
+   results in the high half. Tests cover saturation boundaries, operand order,
+   aliases, high registers, WIG, exact unaligned m128 and crossing-page #PF
+   atomicity; wrong pp faults before access and L=1 remains Unsupported. No
+   CPUID change. See Intel SDM rev. 090, Vol. 2B, VPACKUSDW entry
+   (https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and

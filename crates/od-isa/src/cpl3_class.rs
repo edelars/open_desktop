@@ -601,8 +601,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
-        | Operation::VexSse41MinMax { .. }
-        | Operation::VexSse41Compare { .. }
+        | Operation::VexSse41Binary { .. }
         | Operation::VexSse41Widen { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }

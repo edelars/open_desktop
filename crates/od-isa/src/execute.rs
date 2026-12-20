@@ -40396,8 +40396,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexLogicPermute { .. }
                                 | Operation::VexSse2Int { .. }
                                 | Operation::VexSsse3Int { .. }
-                                | Operation::VexSse41MinMax { .. }
-                                | Operation::VexSse41Compare { .. }
+                                | Operation::VexSse41Binary { .. }
                                 | Operation::VexSse41Widen { .. }
                                 | Operation::VexCross { .. }
                                 | Operation::VexAvx2 { .. }
@@ -51296,8 +51295,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
-        | Operation::VexSse41MinMax { .. }
-        | Operation::VexSse41Compare { .. }
+        | Operation::VexSse41Binary { .. }
         | Operation::VexSse41Widen { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
@@ -51898,22 +51896,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             next_rip,
         );
     }
-    if let Operation::VexSse41MinMax {
-        kind,
-        destination,
-        src1,
-        source,
-    } = instruction.operation
-    {
-        return step_vex_sse41_binary(
-            state,
-            memory,
-            context,
-            (kind, destination, src1, source),
-            next_rip,
-        );
-    }
-    if let Operation::VexSse41Compare {
+    if let Operation::VexSse41Binary {
         kind,
         destination,
         src1,
@@ -66438,8 +66421,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
-        | Operation::VexSse41MinMax { .. }
-        | Operation::VexSse41Compare { .. }
+        | Operation::VexSse41Binary { .. }
         | Operation::VexSse41Widen { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
