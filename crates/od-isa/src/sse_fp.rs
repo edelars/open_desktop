@@ -1258,6 +1258,7 @@ pub(crate) fn misc(
         | SseFpMiscKind::Roundpd
         | SseFpMiscKind::Roundss
         | SseFpMiscKind::Roundsd => return round(shape, destination, source, immediate, mxcsr),
+        SseFpMiscKind::Dppd => return dot_product(shape, destination, source, immediate, mxcsr),
         SseFpMiscKind::Cvtps2pd
         | SseFpMiscKind::Cvtpd2ps
         | SseFpMiscKind::Cvtss2sd
@@ -1332,6 +1333,7 @@ pub(crate) fn misc(
             | SseFpMiscKind::Roundpd
             | SseFpMiscKind::Roundss
             | SseFpMiscKind::Roundsd
+            | SseFpMiscKind::Dppd
             | SseFpMiscKind::Rcp
             | SseFpMiscKind::Rsqrt => unreachable!("handled above"),
         });

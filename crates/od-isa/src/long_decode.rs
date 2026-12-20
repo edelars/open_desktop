@@ -190,6 +190,8 @@ pub enum SseFpMiscKind {
     /// VEX `66 0F 3A 0B /r ib`: scalar binary64 rounding with independent
     /// `src1` merge input. Executed through the existing `sse_fp::round` core.
     Roundsd,
+    /// VEX `66 0F 3A 41 /r ib`: packed binary64 dot product with VEX.vvvv as SRC1.
+    Dppd,
     /// `0F C2 /r ib`: legacy forms use imm8[2:0]; VEX forms use imm8[4:0] (imm8[7:5] reserved).
     Cmp,
     /// `0F 2F`: ordered compare of the low elements into ZF, PF, CF (a quiet NaN is invalid too).
@@ -15098,6 +15100,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        if vex.map == 3 && opcode_byte == 0x41 && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         if vex.map == 3 && opcode_byte == 0x42 && vex.pp != 1 {
             return Err(DecodeError::Invalid {
                 opcode,
@@ -15528,6 +15536,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 0x0a => SseFpMiscKind::Roundss,
                 _ => SseFpMiscKind::Roundsd,
             })
+        } else if vex.map == 3 && vex.pp == 1 && opcode_byte == 0x41 {
+            Some(SseFpMiscKind::Dppd)
         } else if vex.map == 1 {
             match opcode_byte {
                 0xc2 => Some(SseFpMiscKind::Cmp),
@@ -15974,6 +15984,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 SseFpMiscKind::Roundpd => SseFpShape::Packed64,
                 SseFpMiscKind::Roundss => SseFpShape::Scalar32,
                 SseFpMiscKind::Roundsd => SseFpShape::Scalar64,
+                SseFpMiscKind::Dppd => SseFpShape::Packed64,
                 SseFpMiscKind::Comi | SseFpMiscKind::Ucomi => {
                     if prefixes.operand_override {
                         SseFpShape::Scalar64
@@ -16692,11 +16703,15 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | SseFpMiscKind::Roundpd
                     | SseFpMiscKind::Roundss
                     | SseFpMiscKind::Roundsd
+                    | SseFpMiscKind::Dppd
             ) {
                 self.byte()?
             } else {
                 0
             };
+            if kind == SseFpMiscKind::Dppd && vex.l {
+                return Err(invalid(self.length));
+            }
             if matches!(
                 kind,
                 SseFpMiscKind::Roundps

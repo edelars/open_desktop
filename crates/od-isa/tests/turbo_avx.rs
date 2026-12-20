@@ -1061,7 +1061,7 @@ fn vex_without_osxsave_is_ud() {
 /// missing gate or incorrect ordering becomes a recorded guest read.
 #[test]
 fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
-    let forms: [&[u8]; 47] = [
+    let forms: [&[u8]; 48] = [
         &[0xc5, 0xf0, 0x58, 0x00],       // VADDPS xmm0,xmm1,[rax] -> VexFpArith
         &[0xc5, 0xf8, 0x10, 0x00],       // VMOVUPS xmm0,[rax] -> VexMove128
         &[0xc5, 0xf0, 0x57, 0x00],       // VXORPS xmm0,xmm1,[rax] -> VexLogicPermute
@@ -1109,6 +1109,7 @@ fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
         &[0xc4, 0xe2, 0x79, 0x41, 0x00], // VPHMINPOSUW xmm0,m128
         &[0xc4, 0xe3, 0x71, 0x4c, 0x00, 0x80], // VPBLENDVB xmm0,xmm1,m128,xmm8
         &[0xc4, 0xe3, 0x71, 0x42, 0x00, 0xff], // VMPSADBW xmm0,xmm1,m128,imm8
+        &[0xc4, 0xe3, 0x71, 0x41, 0x00, 0x33], // VDPPD xmm0,xmm1,m128,imm8
     ];
 
     for code in forms {
@@ -14701,6 +14702,270 @@ fn a7_2d_vmpsadbw_alias_extended_memory_fault_and_invalid_forms() {
             assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
         } else {
             assert!(matches!(outcome, StepOutcome::Unsupported { opcode: 0x42 }));
+        }
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+    }
+}
+
+#[test]
+fn a7_2d_vdppd_exhausts_product_output_and_ignored_controls() {
+    let src1 = [2.0f64.to_le_bytes(), 3.0f64.to_le_bytes()].concat();
+    let src2 = [4.0f64.to_le_bytes(), 5.0f64.to_le_bytes()].concat();
+
+    for (w, prefix_w) in [(false, 0x71), (true, 0xf1)] {
+        for immediate in 0..=u8::MAX {
+            let code = [0xc4, 0xe3, prefix_w, 0x41, 0xc2, immediate];
+            let decoded =
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                    .expect("VEX.128 DPPD decodes");
+            assert_eq!(decoded.length, 6);
+            assert!(matches!(decoded.operation, Operation::VexFpMisc {
+                kind: long_decode::SseFpMiscKind::Dppd,
+                shape: long_decode::SseFpShape::Packed64,
+                bits: 128,
+                destination: 0,
+                src1: 1,
+                source: Sse3Source::Register(2),
+                immediate: decoded_imm
+            } if decoded_imm == immediate));
+            assert_eq!(decoded.vex.unwrap().w, w);
+
+            let mut dot = 0.0f64;
+            if immediate & (1 << 4) != 0 {
+                dot += 2.0 * 4.0;
+            }
+            if immediate & (1 << 5) != 0 {
+                dot += 3.0 * 5.0;
+            }
+            let expected: [u8; 16] = [
+                if immediate & 1 != 0 { dot } else { 0.0 }.to_le_bytes(),
+                if immediate & 2 != 0 { dot } else { 0.0 }.to_le_bytes(),
+            ]
+            .concat()
+            .try_into()
+            .unwrap();
+
+            let mut state = state_with(CR4_OSXSAVE);
+            state.rflags = 0x8d7;
+            state.sse.as_mut().unwrap().xmm[1] = src1.clone().try_into().unwrap();
+            state.sse.as_mut().unwrap().xmm[2] = src2.clone().try_into().unwrap();
+            state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+            let flags_before = state.rflags;
+            let mxcsr_before = state.sse.as_ref().unwrap().mxcsr;
+            let mut memory = Ram::new(CODE, &code);
+            assert!(matches!(
+                execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                StepOutcome::Advanced
+            ));
+            assert_eq!(
+                state.sse.as_ref().unwrap().xmm[0],
+                expected,
+                "imm={immediate:02x}"
+            );
+            assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+            assert_eq!(state.rflags, flags_before);
+            assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr_before);
+        }
+    }
+}
+
+#[test]
+fn a7_2d_vdppd_alias_memory_fault_nan_and_invalid_forms() {
+    const CR4_BASE: u64 = 1 << 5;
+    const CR4_OSXMMEXCPT: u64 = 1 << 10;
+    let run_public = |state: &mut LongModeState, code: &[u8]| {
+        state.activity = Some(od_isa::CpuActivity::Running);
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        state.cr4 = Some(CR4_BASE | CR4_OSFXSR | CR4_OSXSAVE | CR4_OSXMMEXCPT);
+        state.xcr0 = Some(0b111);
+        let mut memory = Ram::new(CODE, code);
+        execute::run_with_cpuid_profile(
+            state,
+            &mut memory,
+            execute::RunConfig {
+                instruction_budget: 1,
+                stop_rip: None,
+                context: AccessContext::default(),
+            },
+            &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+            || false,
+        )
+    };
+    let src1_values = [2.0f64, 3.0f64];
+    let src2_values = [4.0f64, 5.0f64];
+    let src1: [u8; 16] = [src1_values[0].to_le_bytes(), src1_values[1].to_le_bytes()]
+        .concat()
+        .try_into()
+        .unwrap();
+    let src2: [u8; 16] = [src2_values[0].to_le_bytes(), src2_values[1].to_le_bytes()]
+        .concat()
+        .try_into()
+        .unwrap();
+    let expected_for = |imm: u8| {
+        let mut dot = 0.0f64;
+        if imm & (1 << 4) != 0 {
+            dot += src1_values[0] * src2_values[0];
+        }
+        if imm & (1 << 5) != 0 {
+            dot += src1_values[1] * src2_values[1];
+        }
+        let result: [u8; 16] = [
+            if imm & 1 != 0 { dot } else { 0.0 }.to_le_bytes(),
+            if imm & 2 != 0 { dot } else { 0.0 }.to_le_bytes(),
+        ]
+        .concat()
+        .try_into()
+        .unwrap();
+        result
+    };
+
+    for (destination, rm) in [(1u8, 2u8), (2, 2)] {
+        let code = [0xc4, 0xe3, 0x71, 0x41, 0xc0 | (destination << 3) | rm, 0x33];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[1] = src1;
+        state.sse.as_mut().unwrap().xmm[2] = src2;
+        let mut memory = Ram::new(CODE, &code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(
+            state.sse.as_ref().unwrap().xmm[usize::from(destination)],
+            expected_for(0x33)
+        );
+    }
+
+    // Extended destination, VEX.vvvv SRC1 and ModRM.r/m SRC2.
+    let code = [0xc4, 0x03, 0x31, 0x41, 0xd3, 0x33];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.sse.as_mut().unwrap().xmm[9] = src1;
+    state.sse.as_mut().unwrap().xmm[11] = src2;
+    let mut memory = Ram::new(CODE, &code);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(state.sse.as_ref().unwrap().xmm[10], expected_for(0x33));
+
+    let code = [0xc4, 0xe3, 0x71, 0x41, 0x00, 0x33];
+    let address = DATA + 3;
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = address;
+    state.sse.as_mut().unwrap().xmm[1] = src1;
+    let mut data = vec![0; 0x40];
+    data[3..19].copy_from_slice(&src2);
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data,
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(memory.reads, vec![(address, 16)]);
+    assert_eq!(state.sse.as_ref().unwrap().xmm[0], expected_for(0x33));
+
+    let mut fault_state = state_with(CR4_OSXSAVE);
+    fault_state.gpr[Register::Rax as usize] = DATA + 0xff8;
+    fault_state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+    fault_state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+    fault_state.sse.as_mut().unwrap().xmm[1] = src1;
+    let before = fault_state.clone();
+    let mut fault_memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: vec![0; 0x1000],
+        reads: Vec::new(),
+        fail_at: Some(DATA + 0x1000),
+    };
+    let outcome = execute::step(
+        &mut fault_state,
+        &mut fault_memory,
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault)
+        if fault.vector == 14 && fault.error_code == Some(0) && fault.linear_address == Some(DATA + 0x1000)));
+    assert_eq!(fault_memory.reads, vec![(DATA + 0xff8, 16)]);
+    assert_eq!(fault_state, before);
+
+    // The selected SNaN product raises IE; the unselected SNaN is not evaluated.
+    let signaling_nan = 0x7ff0_0000_0000_0001u64.to_le_bytes();
+    let mut nan_state = state_with(CR4_OSXSAVE | CR4_OSXMMEXCPT);
+    nan_state.sse.as_mut().unwrap().mxcsr &= !(1 << 7); // unmask IE
+    nan_state.sse.as_mut().unwrap().xmm[1][..8].copy_from_slice(&signaling_nan);
+    nan_state.sse.as_mut().unwrap().xmm[1][8..].copy_from_slice(&3.0f64.to_le_bytes());
+    nan_state.sse.as_mut().unwrap().xmm[2] = src2;
+    let unmasked_code = [0xc4, 0xe3, 0x71, 0x41, 0xc2, 0x11]; // multiply low, output low
+    let before_destination = nan_state.sse.as_ref().unwrap().xmm[0];
+    let before_rip = nan_state.rip;
+    let outcome = run_public(&mut nan_state, &unmasked_code);
+    assert!(
+        matches!(outcome.exit, execute::RunExit::Fault(ref fault) if fault.vector == 19),
+        "selected SNaN should raise #XM, got {outcome:?}"
+    );
+    assert_eq!(nan_state.sse.as_ref().unwrap().mxcsr & 1, 1); // sticky IE
+    assert_eq!(nan_state.sse.as_ref().unwrap().xmm[0], before_destination);
+    assert_eq!(nan_state.rip, before_rip);
+
+    nan_state.sse.as_mut().unwrap().mxcsr &= !1; // clear sticky IE, leave IE unmasked
+    let unselected_code = [0xc4, 0xe3, 0x71, 0x41, 0xc2, 0x01]; // no product selected
+    let outcome = run_public(&mut nan_state, &unselected_code);
+    assert!(matches!(
+        outcome.exit,
+        execute::RunExit::InstructionBudgetExhausted
+    ));
+    assert_eq!(nan_state.sse.as_ref().unwrap().mxcsr & 1, 0);
+
+    // Preserve masked multiply-stage OE/PE when the later dot-product add
+    // raises an unmasked IE. Generic packed-operation aggregation would erase
+    // the already-prioritized flags from the first stage.
+    let mut staged_state = state_with(CR4_OSXSAVE | CR4_OSXMMEXCPT);
+    staged_state.sse.as_mut().unwrap().mxcsr = 0x1f00; // IE unmasked; OE/PE masked
+    staged_state.sse.as_mut().unwrap().xmm[1] =
+        [f64::MAX.to_le_bytes(), f64::NEG_INFINITY.to_le_bytes()]
+            .concat()
+            .try_into()
+            .unwrap();
+    staged_state.sse.as_mut().unwrap().xmm[2] = [2.0f64.to_le_bytes(), 1.0f64.to_le_bytes()]
+        .concat()
+        .try_into()
+        .unwrap();
+    let staged_code = [0xc4, 0xe3, 0x71, 0x41, 0xc2, 0x33];
+    let outcome = run_public(&mut staged_state, &staged_code);
+    assert!(matches!(
+        outcome.exit,
+        execute::RunExit::Fault(ref fault) if fault.vector == 19
+    ));
+    assert_eq!(staged_state.sse.as_ref().unwrap().mxcsr, 0x1f29);
+
+    // With IE masked, the selected SNaN commits and IE becomes sticky; payload is unspecified.
+    let mut masked_state = state_with(CR4_OSXSAVE | CR4_OSXMMEXCPT);
+    masked_state.sse.as_mut().unwrap().xmm[1][..8].copy_from_slice(&signaling_nan);
+    masked_state.sse.as_mut().unwrap().xmm[1][8..].copy_from_slice(&3.0f64.to_le_bytes());
+    masked_state.sse.as_mut().unwrap().xmm[2] = src2;
+    let outcome = run_public(&mut masked_state, &unmasked_code);
+    assert!(matches!(
+        outcome.exit,
+        execute::RunExit::InstructionBudgetExhausted
+    ));
+    assert_eq!(masked_state.sse.as_ref().unwrap().mxcsr & 1, 1);
+
+    for (bad_code, should_be_ud) in [
+        ([0xc4, 0xe3, 0x70, 0x41, 0x00, 0x33], true), // wrong pp
+        ([0xc4, 0xe3, 0x75, 0x41, 0x00, 0x33], true), // L=1 is explicitly #UD
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fff8;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&bad_code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        if should_be_ud {
+            assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
         }
         assert_eq!(state, before);
         assert!(memory.reads.is_empty());

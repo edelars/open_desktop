@@ -73971,7 +73971,16 @@ fn step_vex_fp(
         let Some(cr4) = state.cr4 else {
             return Ok(StepOutcome::Unsupported { opcode });
         };
-        let flags = vex_exception_flags(flags_acc, mxcsr);
+        // VDPPD's kernel evaluates products and then the dot-product sum in
+        // separate priority stages. It has already suppressed only the
+        // post-computation flags that lose to an unmasked pre exception; do
+        // not re-aggregate across stages and erase masked OE/UE/PE from an
+        // earlier multiply when a later add raises IE.
+        let flags = if matches!(form, FpForm::Misc(SseFpMiscKind::Dppd, _)) {
+            flags_acc
+        } else {
+            vex_exception_flags(flags_acc, mxcsr)
+        };
         state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags;
         return fault(if cr4 & CR4_OSXMMEXCPT != 0 { 19 } else { 6 });
     }

@@ -636,6 +636,14 @@ Proposed gates:
    no-commit and wrong-pp #UD. L=1 remains Unsupported as the valid AVX2
    sibling; flags and CPUID are unchanged. See Intel SDM rev. 090 Vol. 2B,
    [MPSADBW, pp. 4-133–4-140](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+   The following AVX.128 `VDPPD` slice uses `VEX.NDS.128.66.0F3A.WIG 41
+   /r ib`: vvvv is SRC1 and ModRM.r/m is SRC2; imm8[4:5] select the two
+   products, whose sum is written to imm8-selected output qwords [0:1], with
+   disabled outputs zero. Bits [3:2] and [7:6] are ignored; L=1 is #UD. Tests
+   exhaust imm8, exercise aliases and unaligned m128/#PF atomicity, and verify
+   selected versus unselected SNaN invalid exceptions without depending on
+   NaN payload forwarding. No flags or CPUID change. See Intel SDM rev. 090,
+   Vol. 2A, [DPPD/VDPPD, pp. 3-335–3-336](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
