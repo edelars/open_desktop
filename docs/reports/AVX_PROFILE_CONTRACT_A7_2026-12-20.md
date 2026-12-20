@@ -302,7 +302,7 @@ correctness coverage, not a performance claim or AVX-base certification.
 | Exact VEX forms | Map/opcode/pp/W/L | ModRM and vvvv contract | Local route / validation |
 | --- | --- | --- | --- |
 | `VMOVMSKPS r32, xmm/ymm`; `VMOVMSKPD r32, xmm/ymm` | `0F 50` (PS), `66.0F 50` (PD); WIG; L=0/1 | ModRM.reg is GPR destination; r/m is vector source and must be register; vvvv reserved. | No VEX decoder route in the current move/cross tables. |
-| `VLDDQU xmm/ymm, m128/m256` | `F2.0F F0 /r`; WIG; L=0/1 | Memory source only; vvvv reserved; unaligned load semantics. | No complete route/test evidence confirmed. |
+| `VLDDQU xmm, m128`; `VLDDQU ymm, m256` | `F2.0F.WIG F0 /r`; L=0/1 | Memory source only; ModRM.mod=3 invalid; VEX.vvvv reserved; unaligned load. VEX.128 zeroes upper YMM. | `VexMove128` unaligned load route; exact architectural data width/result, aligned and unaligned CPL0, WIG, register/bad-vvvv/pp #UD, page fault atomicity, OSXSAVE/XCR0 tests. Does not claim physical bus accesses are limited to operand width. |
 | `VMOVNTPS m128/m256, xmm/ymm`; `VMOVNTPD` | `0F 2B` (PS), `66.0F 2B` (PD); WIG; L=0/1 | Memory destination only; vvvv reserved; non-temporal aligned store constraints. | No VEX decoder route for opcode 2B in the current map-1 move table. |
 | `VMOVNTDQ m128, xmm`; `VMOVNTDQ m256, ymm` | `66.0F E7 /r`; WIG; L=0/1 | Memory destination only; vvvv reserved; 16-byte alignment for m128 and 32-byte alignment for m256. | `VexMove128` store branch has an E7 route; width/alignment/fault tests remain incomplete. |
 | `VMOVDQA xmm/ymm, xmm/ymm/m128/m256`; `VMOVDQA m128/m256, xmm/ymm` | `66.0F 6F` load, `66.0F 7F` store; WIG; L=0/1 | VEX.vvvv reserved; aligned register/memory move. | `VexMove128/Reg`; all lengths/alignment-fault forms not fully tested. |
@@ -935,6 +935,24 @@ CPUID and performance claims remain unchanged.
 
 Source: Intel SDM rev. 090 Vol. 2, `VTESTPS`/`VTESTPD` entries in the
 [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf), Vol. 2C5-771.
+
+## A7.2c VLDDQU slice (2026-12-20)
+
+VLDDQU supports `VEX.128/256.F2.0F.WIG F0 /r`: ModRM.reg is the destination,
+ModRM.r/m is memory, VEX.vvvv must be 1111b, and W is ignored. L selects the
+16- or 32-byte architectural operand. The operation is unaligned; the 128-bit
+form zeroes upper YMM state. Register ModRM forms and invalid vvvv/pp forms
+produce #UD before a data read.
+
+Tests use aligned and unaligned data at CPL0, distinguishable bytes at both
+widths, W=0/1, and verify result/upper-zero and unchanged RFLAGS/MXCSR. A fault
+inside the architectural operand preserves destination and RIP. OSXSAVE and
+XCR0 failures are checked before data access. The traced guest-memory API calls
+exercise the operand range; they do not make a physical-bus-width claim because
+the SDM permits implementation-dependent wider fetches for VLDDQU.
+
+Source: Intel SDM rev. 090 Vol. 2A, `LDDQU` entry (Vol. 2A 3-538) in the
+[official combined SDM, PDF p. 1238](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1238).
 
 ## A7.2c variable VBLENDVPS/PD slice (2026-12-20)
 

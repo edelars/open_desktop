@@ -404,6 +404,10 @@ Proposed gates:
    propagation remains untested because no supported tracked AVX admission
    profile accepts VPTEST. VTESTPS/PD now have a direct sign-bit-only flags,
    alias, memory-fault and gate slice. AVX masked moves remain separate work.
+   VLDDQU now has an unaligned memory-only load slice for both widths, WIG,
+   reserved-vvvv/register #UD, page-fault atomicity and OSXSAVE/XCR0 order;
+   its implementation-dependent wider physical loads are not constrained by
+   the architectural operand test.
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and

@@ -3730,7 +3730,7 @@ pub enum Operation {
         immediate: u8,
     },
     /// TURBO_AVX A3: a VEX-encoded packed move (VMOVAPS/VMOVUPS/VMOVAPD/VMOVUPD/
-    /// VMOVDQA/VMOVDQU/VMOVNTDQ, load or store; `aligned` faults #GP(0) on
+    /// VMOVDQA/VMOVDQU/VMOVNTDQ/VLDDQU, load or store; `aligned` faults #GP(0) on
     /// misalignment). A load zeroes the top half at 128 bits; a store writes only `bits`.
     VexMove128 {
         bits: u32,
@@ -15037,6 +15037,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        if vex.map == 1 && opcode_byte == 0xf0 && vex.pp != 3 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // Immediate and variable VBLENDPS/PD are `66`-prefixed map-0F3A
         // forms. Rev. 090 lists only those pp variants; variable forms also
         // require W=0 while immediate forms are WIG.
@@ -15330,6 +15336,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
         // TURBO_AVX A3: packed moves (0F 10/11/28/29 loads/stores, 66 0F 6F/7F movdqa/qu).
         let move128 = if vex.map == 1 {
             match opcode_byte {
+                // VLDDQU is an unaligned memory-only load. Its F2 pp is
+                // checked above; W is ignored and L selects 16/32 bytes.
+                0xf0 => Some((false, false)),
                 // F2/F3-prefixed 0F 10 is the scalar merge move (claimed below), not a packed move.
                 0x10 if prefixes.group1.is_some() => None,
                 // F2/F3-prefixed 0F 11 is the scalar merge/store move (claimed below).
@@ -15958,7 +15967,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
         } else if let Some((store, aligned)) = move128 {
             if src1 != 0 {
-                return Err(unsupported(self.length));
+                return if opcode_byte == 0xf0 {
+                    Err(invalid(self.length))
+                } else {
+                    Err(unsupported(self.length))
+                };
             }
             // Loads take the register field as destination; stores invert it.
             // A register r/m operand is the register-copy form.
@@ -15970,6 +15983,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     xmm: destination,
                     mem: memory,
                 },
+                Sse3Source::Register(_) if opcode_byte == 0xf0 => {
+                    return Err(invalid(self.length));
+                }
                 Sse3Source::Register(_) if opcode_byte == 0xe7 => {
                     return Err(unsupported(self.length));
                 }
