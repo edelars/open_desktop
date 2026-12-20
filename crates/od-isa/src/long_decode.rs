@@ -15285,7 +15285,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         // VCVTSI2SS/SD (F3/F2 0F 2A): three-operand scalar convert from an
         // integer register/memory operand (`wide` = VEX.W selects r/m64).
-        let cvt_from_int = if vex.map == 1 && opcode_byte == 0x2a {
+        // VEX.L=1 is fail-closed because Intel documents cross-generation
+        // unpredictable behavior; it is not decoded as an architectural #UD.
+        let cvt_from_int = if vex.map == 1 && opcode_byte == 0x2a && !vex.l {
             match prefixes.group1 {
                 Some(0xf3) => Some(false),
                 Some(0xf2) => Some(true),

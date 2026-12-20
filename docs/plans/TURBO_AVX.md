@@ -380,6 +380,13 @@ Proposed gates:
    exception masks, source widths, XCR0 order and #PF atomicity. The paired
    double-to-dword tests pin L=0 m128 versus L=1 m256 while preserving the XMM
    result, and test masked indefinite and opposite-half IE/PE combinations.
+   The next scalar integer-to-FP sub-slice covers VCVTSI2SS/VCVTSI2SD W0/W1
+   register and memory source widths, MXCSR-directed precision ties around
+   2^24/2^53, signed extrema, merge/alias and upper-zero behavior, masked and
+   unmasked PE, exact-width memory reads/#PF atomicity and XCR0 ordering. VEX.L=1
+   is rejected as Unsupported because Intel documents cross-generation
+   unpredictable behavior; the implementation does not claim an architectural
+   #UD for that encoding. No CPUID feature bits changed.
    The `-2^31` signed boundary is checked in isolation with IE clear for both
    rounding and truncation; mixed-half unmasked-IE/opposite-half-PE faults are
    currently verified for L=1 only.
