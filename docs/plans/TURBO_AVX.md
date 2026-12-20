@@ -771,3 +771,13 @@ unaligned exact-width write-only m128 destination plus no retirement on a
 destination #PF. Invalid L/W/vvvv and missing XCR0 are rejected before the
 destination write. CPUID remains unchanged; this does not prove dispatch or
 retirement in Geekbench and is not a performance result.
+
+The following A7.2e sub-slice closes the `VPBROADCASTD` scalar m32 source
+form, using the existing `Broadcastd` decoder/executor route. The accepted
+`VEX.128/256.66.0F38.W0 58 /r` forms keep VEX.vvvv reserved and read exactly
+one unaligned m32 value before replicating it into four or eight dword lanes.
+Directed tests cover both lengths, upper-YMM zeroing for L=0, exact four-byte
+read traces, a source #PF with no destination/RIP commit, and pp/W/vvvv and
+XCR0 rejection before memory access. The decoder now classifies wrong pp and
+W as architectural #UD before operand access. CPUID remains unchanged; the
+static ELF's runtime retirement path is still unobserved.

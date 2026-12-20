@@ -15808,6 +15808,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
         if vex.map == 2 && matches!(opcode_byte, 0x18..=0x1a) && !prefixes.operand_override {
             return Err(invalid(self.length));
         }
+        // VPBROADCASTD is only `66.0F38.W0 58 /r`; reject other pp/W forms
+        // before decoding the source operand so malformed m32 forms cannot
+        // fall through to an internal Unsupported result.
+        if vex.map == 2 && opcode_byte == 0x58 && (!prefixes.operand_override || vex.w) {
+            return Err(invalid(self.length));
+        }
         // The AVX VMASKMOVPS/PD forms use pp=66 and W=0. Reject aliases with
         // another mandatory prefix or W=1 before decoding/accessing operands.
         if vex.map == 2

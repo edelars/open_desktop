@@ -1140,7 +1140,7 @@ counter proved the instruction retired on the completed guest path.
 | `VPXOR` | VEX.256.66.0F.WIG `EF /r` | AVX2 | YMM/YMM-or-m256 | No dedicated YMM integer logical-form test identified. |
 | `VPCMPEQD` | VEX.256.66.0F.WIG `76 /r` | AVX2 | YMM/YMM-or-m256, all-ones/zero dword lanes | Directed compare batch covers `PCMPEQB/W/D` and `PCMPGTB/W/D` at L=0/1. |
 | `VPCMPGTD` | VEX.256.66.0F.WIG `66 /r` | AVX2 | YMM/YMM-or-m256, signed dword compare | Directed compare batch covers both widths and signed edge cases. |
-| `VPBROADCASTD` | VEX.256.66.0F38.W0 `58 /r` | AVX2 | broadcast XMM or m32 scalar to YMM | Named test proves XMM source; kernel also has m32 form, whose direct test evidence still needs confirmation. |
+| `VPBROADCASTD` | VEX.256.66.0F38.W0 `58 /r` | AVX2 | broadcast XMM or m32 scalar to YMM | Existing cross-form test covers L=1 XMM-register source; `a7_2e_vpbroadcastd_m32_reads_exactly_and_rejects_bad_forms` covers unaligned exact m32 reads at L=0/1, lane replication, fault atomicity, XCR0 and invalid-field no-access. Static target presence still lacks per-opcode retirement proof. |
 | `VPBROADCASTQ` | VEX.256.66.0F38.W0 `59 /r` | AVX2 | broadcast XMM or m64 scalar to YMM | `vex_pbroadcastq_register_and_memory_forms` covers 128/256 register and m64 forms; no kernel-retirement evidence. |
 | `VPDPBUSDS` | VEX.256.66.0F38.W0 `51 /r` | AVX-VNNI | YMM accumulator, unsigned-byte src1, signed-byte r/m | `vex256_vpdpbusds_saturates_dword_accumulators_and_obeys_xcr0` covers opcode 51. |
 | `VPERM2I128` | VEX.256.66.0F3A.W0 `46 /r ib` | AVX2 | two YMM sources; imm8 selects/zeros 128-bit halves | Named test covers a selected register immediate. |
@@ -1191,8 +1191,10 @@ surface. The handler's missing AVX2 predicate makes this especially important.
 
 `VEXTRACTI128` now has a distinct AVX2 decode kind and directed interpreter
 coverage. First remaining closure candidates, ordered by kernel dependency
-and missing direct evidence, are `VPBROADCASTD` m32; `VPSRAVD`; then YMM
-integer `VPAND/VPANDN/VPXOR` and qword shift rows. `VPBROADCASTQ` already has
+and missing direct evidence, are `VPSRAVD`; then YMM integer
+`VPAND/VPANDN/VPXOR` and qword shift rows. `VPBROADCASTD` has direct
+register-source coverage at L=1 and m32 source coverage at L=0/1; target
+retirement remains unobserved. `VPBROADCASTQ` already has
 direct register and m64 evidence, but still needs correlation to this kernel's
 runtime path if retirement-level proof is required.
 For all static rows, instruction presence is not retirement evidence. The

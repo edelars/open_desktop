@@ -9423,6 +9423,110 @@ fn avx2_broadcastd_and_integer_alias_cross_forms_execute() {
 }
 
 #[test]
+fn a7_2e_vpbroadcastd_m32_reads_exactly_and_rejects_bad_forms() {
+    let scalar = 0x89ab_cdefu32;
+    let bytes = scalar.to_le_bytes();
+    // VEX.128 and VEX.256, both with unaligned m32 source [rax].
+    for (code, width) in [
+        (&[0xc4, 0xe2, 0x79, 0x58, 0x00][..], 128),
+        (&[0xc4, 0xe2, 0x7d, 0x58, 0x00][..], 256),
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.gpr[Register::Rax as usize] = DATA + 1;
+        state.rflags = 0x8d5;
+        state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+        let mut memory = MaskMoveTraceMemory::new(code, DATA + 1, 32, None);
+        memory.data[..4].copy_from_slice(&bytes);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{width}: {outcome:?}"
+        );
+        assert_eq!(memory.reads, vec![(DATA + 1, 4)], "{width}");
+        assert!(memory.writes.is_empty(), "{width}");
+        let sse = state.sse.as_ref().unwrap();
+        for lane in 0..4 {
+            assert_eq!(
+                &sse.xmm[0][lane * 4..lane * 4 + 4],
+                &bytes,
+                "{width}, lane {lane}"
+            );
+        }
+        if width == 128 {
+            assert_eq!(sse.ymm_hi[0], [0; 16]);
+        } else {
+            for lane in 0..4 {
+                assert_eq!(
+                    &sse.ymm_hi[0][lane * 4..lane * 4 + 4],
+                    &bytes,
+                    "{width}, upper lane {lane}"
+                );
+            }
+        }
+        assert_eq!(state.rflags, 0x8d5);
+        assert_eq!(sse.mxcsr, 0x1f80);
+    }
+
+    // An exact m32 read that faults must preserve both vector halves and RIP.
+    let code = [0xc4, 0xe2, 0x7d, 0x58, 0x00];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.gpr[Register::Rax as usize] = DATA + 1;
+    state.rflags = 0x8d5;
+    state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+    state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+    let before_xmm = state.sse.as_ref().unwrap().xmm;
+    let before_ymm_hi = state.sse.as_ref().unwrap().ymm_hi;
+    let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+    let mut memory = MaskMoveTraceMemory::new(&code, DATA + 1, 32, Some(DATA + 3));
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14));
+    assert_eq!(memory.reads, vec![(DATA + 1, 4)]);
+    assert!(memory.writes.is_empty());
+    assert_eq!(state.rip, CODE);
+    assert_eq!(state.rflags, 0x8d5);
+    assert_eq!(state.sse.as_ref().unwrap().xmm, before_xmm);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi, before_ymm_hi);
+    assert_eq!(state.sse.as_ref().unwrap().mxcsr, before_mxcsr);
+
+    // Invalid mandatory prefixes, W=1, and reserved-vvvv encodings are #UD
+    // before a guest-data read. This also checks the exact no-touch boundary.
+    for bad in [
+        &[0xc4, 0xe2, 0x7c, 0x58, 0x00][..], // pp=00
+        &[0xc4, 0xe2, 0x7e, 0x58, 0x00][..], // pp=F3
+        &[0xc4, 0xe2, 0x7f, 0x58, 0x00][..], // pp=F2
+        &[0xc4, 0xe2, 0xfd, 0x58, 0x00][..], // W=1
+        &[0xc4, 0xe2, 0x75, 0x58, 0x00][..], // vvvv != 1111b
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.gpr[Register::Rax as usize] = DATA + 1;
+        let mut memory = MaskMoveTraceMemory::new(bad, DATA + 1, 32, None);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{bad:02x?}: {outcome:?}"
+        );
+        assert!(memory.reads.is_empty(), "{bad:02x?}");
+        assert!(memory.writes.is_empty(), "{bad:02x?}");
+        assert_eq!(state.rip, CODE);
+    }
+
+    // AVX state admission precedes the scalar-memory source read.
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b011);
+    state.gpr[Register::Rax as usize] = DATA + 1;
+    let mut memory = MaskMoveTraceMemory::new(&code, DATA + 1, 32, None);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+    assert!(memory.reads.is_empty());
+    assert!(memory.writes.is_empty());
+    assert_eq!(state.rip, CODE);
+}
+
+#[test]
 fn avx2_integer_widen_multiply_and_variable_shift_execute() {
     // AVX2 VEX.256 forms: vpmovsxbd ymm0,xmm2; vpmovsxdq ymm3,xmm4;
     // vpmulld ymm5,ymm6,ymm7; vpmuldq ymm8,ymm9,ymm10; vpsllvd ymm11,ymm12,ymm13.
