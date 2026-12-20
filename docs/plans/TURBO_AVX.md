@@ -571,6 +571,14 @@ Proposed gates:
    atomicity. Invalid pp/vvvv faults before access and L=1 stays Unsupported;
    no flags or CPUID change. Encoding and semantics follow Intel SDM rev. 090
    Vol. 2B [PMOVSXBQ/PMOVZXBQ, pp. 4-352–4-371](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1637).
+   The next narrow slice adds `VPMOVZXBD` opcode 31, the unsigned counterpart
+   to the existing VPMOVSXBD. It zero-extends the low four bytes from XMM or
+   exact m32 into four dwords; the upper twelve XMM source bytes are ignored.
+   Tests cover 00/7f/80/ff, aliases, extended registers, WIG, upper-zeroing,
+   no flag changes, unaligned/guard-edge m32 and crossing-page #PF atomicity.
+   Invalid pp/vvvv faults before memory and the valid VEX.256 AVX2 sibling is
+   Unsupported. No CPUID change. Encoding and semantics follow Intel SDM rev.
+   090 Vol. 2B [PMOVZXBD, pp. 4-362–4-371](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1647).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
