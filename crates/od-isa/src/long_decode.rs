@@ -15068,7 +15068,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             });
         }
         if vex.map == 2
-            && matches!(opcode_byte, 0x20 | 0x23 | 0x24 | 0x30 | 0x33 | 0x34)
+            && matches!(opcode_byte, 0x20 | 0x22..=0x24 | 0x30 | 0x32..=0x34)
             && vex.pp != 1
         {
             return Err(DecodeError::Invalid {
@@ -15413,9 +15413,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
         let vex_sse41_widen_bytes = if vex.map == 2 && vex.pp == 1 {
             match opcode_byte {
                 0x20 => Some((true, 1, 2)),
+                0x22 => Some((true, 1, 8)),
                 0x23 => Some((true, 2, 4)),
                 0x24 => Some((true, 2, 8)),
                 0x30 => Some((false, 1, 2)),
+                0x32 => Some((false, 1, 8)),
                 0x33 => Some((false, 2, 4)),
                 0x34 => Some((false, 2, 8)),
                 _ => None,

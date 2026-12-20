@@ -563,6 +563,14 @@ Proposed gates:
    missing SSE and missing YMM. No flags or CPUID change. Encoding and
    semantics follow Intel SDM rev. 090 Vol. 2B
    [PMOVSXWQ/PMOVZXWQ, pp. 4-352–4-371](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1637).
+   The next pair `VPMOVSXBQ`/`VPMOVZXBQ` uses opcodes 22/32; its register
+   source consumes only two low XMM bytes and memory is exactly m16. These
+   two signed/unsigned bytes widen to qwords. Tests cover 00/7f/80/ff across
+   both lanes, poisoned unused source bytes, aliases, high R/B, WIG,
+   upper-zeroing, unaligned/guard-edge exact m16 reads and crossing-page #PF
+   atomicity. Invalid pp/vvvv faults before access and L=1 stays Unsupported;
+   no flags or CPUID change. Encoding and semantics follow Intel SDM rev. 090
+   Vol. 2B [PMOVSXBQ/PMOVZXBQ, pp. 4-352–4-371](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1637).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
