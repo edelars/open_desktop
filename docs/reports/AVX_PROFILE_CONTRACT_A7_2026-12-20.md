@@ -354,7 +354,8 @@ fields, memory width, exception and CPUID checks.
 | `VPAND`, `VPANDN`, `VPOR`, `VPXOR` | `66.0F.WIG DB`, `DF`, `EB`, `EF /r`; L=0; NDS binary | `VexSse2Int`; selected bitwise tests. |
 | `VPCMPEQB/W/D`, `VPCMPGTB/W/D` | `66.0F.WIG 74/75/76` (equal B/W/D), `64/65/66` (signed greater-than B/W/D); L=0 AVX and valid L=1 AVX2; NDS binary, ModRM.reg=dst, vvvv=src1, r/m=src2 | `a7_2d_vex_sse2_integer_compares_decode_execute_and_fault_atomically` runs all six exact opcodes at L=0/1 and W=0/1; checks equality and signed boundaries, aliases, unchanged flags/MXCSR, unaligned exact m128/m256 reads and page-crossing fault no-commit. Wrong pp is refused before operand reads as internal `Unsupported`; architectural #UD classification remains open. |
 | `VPMADDWD`, `VPMULUDQ`, `VPMULLW`, `VPMULHUW`, `VPMULHW`, `VPSADBW` | `66.0F.WIG F5`, `F4`, `D5`, `E4`, `E5`, `F6 /r`; L=0; NDS binary | Candidate routes exist, but direct per-form lane, overflow/signedness and fault evidence remains incomplete; randomized `od-machine` comparisons are not per-form proof. |
-| `VPAVGB/W`, `VPMINUB/SW`, `VPMAXUB/SW` | `66.0F.WIG E0/E3`, `DA/EA`, `DE/EE /r`; L=0; NDS binary | Candidate route exists; direct per-form average/min/max arithmetic and boundary/fault matrix remains incomplete. |
+| `VPAVGB/W` | `66.0F.WIG E0/E3 /r`; L=0 AVX, valid L=1 AVX2; NDS binary | `a7_2d_vex_unsigned_averages_decode_execute_and_fault_atomically` covers both exact opcodes, widths, WIG, rounded-up edge values, aliases, unaligned m128/m256 and #PF no-commit. |
+| `VPMINUB/SW`, `VPMAXUB/SW` | `66.0F.WIG DA/EA`, `DE/EE /r`; L=0; NDS binary | Candidate route exists; direct per-form signedness/choice and boundary/fault matrix remains incomplete. |
 | `VPADDSB/W`, `VPADDUSB/USW`, `VPSUBSB/W`, `VPSUBUSB/USW` | `66.0F.WIG EC/ED`, `DC/DD`, `E8/E9`, `D8/D9 /r`; L=0 AVX, valid L=1 AVX2; NDS binary, ModRM.reg=dst, vvvv=src1, r/m=src2 | `a7_2d_vex_sse2_saturating_add_sub_forms_decode_execute_and_fault_atomically` exercises all eight forms at L=0/1 and W=0/1 with signed/unsigned clamp edges, aliases, exact m128/m256 reads and #PF no-commit. |
 | `VPADDB/W/D`, `VPSUBB/W/D` | `66.0F.WIG FC/FD/FE` for add B/W/D; `F8/F9/FA` for sub B/W/D; L=0 AVX, valid L=1 AVX2; NDS binary | Covered by `a7_2d_vex_sse2_wrapping_add_sub_forms_decode_execute_and_fault_atomically`; Q forms have their own row. |
 | `VPADDQ`, `VPSUBQ` | `66.0F.WIG D4/FB /r`; L=0 AVX, valid L=1 AVX2; NDS binary | Dedicated qword cases in `a7_2d_vex_sse2_wrapping_add_sub_forms_decode_execute_and_fault_atomically`. |
@@ -581,11 +582,12 @@ allows them. These rows do not certify those local decoder constraints.
 | --- | --- | --- | --- | --- |
 | `PUNPCKLBW/LWD/LDQ/LQDQ`, `PUNPCKHBW/HWD/HDQ/HQDQ` | AVX | AVX2 | `Sse2IntKind`; two-lane executor; `a7_2d_vex_sse2_pack_unpack_forms_decode_execute_and_fault_atomically` covers all eight exact opcodes at L=0/1 and W=0/1, register/m128/m256, aliases/high R/B, independent lane/order results and page-crossing fault atomicity | Result, width and owner coverage is closed for this group. `VPUNPCKLBW` wrong-pp forms are now architectural #UD before ModRM/data access; other wrong-pp rows retain their independently recorded classification. |
 | `PACKSSWB`, `PACKSSDW`, `PACKUSWB` | AVX | AVX2 | Same table-driven test covers all three exact opcodes at L=0/1 and W=0/1, signed/unsigned saturation, source-order layout, aliases/high R/B, m128/m256 widths and page-crossing fault no-commit | Result, width and owner coverage is closed for this group. Wrong-pp classification remains the same open decoder gap. |
-| `PMINUB`, `PAND`, `PANDN`, `PAVGB/W`, `PSRAW/D`, `PMULHUW`, `PMULHW`, `PMAXUB`, `PMINSW`, `POR`, `PMAXSW`, `PXOR`, `PSLLW/D/Q`, `PSRLW/D/Q`, `PMULLW`, `PMULUDQ`, `PMADDWD`, `PSADBW`, `PSHUFD`, `PSHUFHW`, `PSHUFLW` | AVX | AVX2 | Candidate operations exist in `Sse2IntKind`; `step_vex_sse2_int`; selected randomized differential cases in `od-machine` are not per-form directed proof | Partial; local enum is not yet reconciled against all SDM rows and every form. |
+| `PMINUB`, `PAND`, `PANDN`, `PSRAW/D`, `PMULHUW`, `PMULHW`, `PMAXUB`, `PMINSW`, `POR`, `PMAXSW`, `PXOR`, `PSLLW/D/Q`, `PSRLW/D/Q`, `PMULLW`, `PMULUDQ`, `PMADDWD`, `PSADBW`, `PSHUFD`, `PSHUFHW`, `PSHUFLW` | AVX | AVX2 | Candidate operations exist in `Sse2IntKind`; `step_vex_sse2_int`; selected randomized differential cases in `od-machine` are not per-form directed proof | Partial; local enum is not yet reconciled against all SDM rows and every form. |
 | `PCMPGTB/W/D`, `PCMPEQB/W/D` | AVX | AVX2 | `a7_2d_vex_sse2_integer_compares_decode_execute_and_fault_atomically` | Exact six-opcode result/width/fault evidence is present; wrong-pp architectural classification is still open. |
 | `PADDB/W/D`, `PSUBB/W/D` | AVX | AVX2 | `a7_2d_vex_sse2_wrapping_add_sub_forms_decode_execute_and_fault_atomically` | Six byte/word/dword wrapping forms have L0/L1 result, width and fault evidence. |
 | `PADDQ`, `PSUBQ` | AVX | AVX2 | `a7_2d_vex_sse2_wrapping_add_sub_forms_decode_execute_and_fault_atomically` | Two qword wrapping forms have L0/L1 result, width and fault evidence. |
 | `PADDSB/W`, `PADDUSB/W`, `PSUBSB/W`, `PSUBUSB/W` | AVX | AVX2 | `a7_2d_vex_sse2_saturating_add_sub_forms_decode_execute_and_fault_atomically` | All eight byte/word saturation forms have L0/L1 result, signed/unsigned boundaries, width and fault evidence; signed add/sub cover positive and negative overflow. |
+| `PAVGB/W` | AVX | AVX2 | `a7_2d_vex_unsigned_averages_decode_execute_and_fault_atomically` | Both unsigned byte/word average forms have L0/L1 result, rounded-up edges, aliases, width and fault evidence. |
 | `PHADDW`, `PHADDSW`, `PHADDD`, `PHSUBW`, `PHSUBSW`, `PHSUBD`, `PMADDUBSW`, `PALIGNR`, `PSHUFB`, `PMULHRSW`, `PSIGNB/W/D`, `PABSB/W/D`, `MPSADBW`, `PBLENDVB`, `PBLENDW` | AVX | AVX2 | `VexCrossKind` plus separate SSSE3/SSE4.1 kinds; named A7.2d tests cover listed forms | Partial at full family level; per-form direct tests exist but not every separate lane/memory/invalid contract is certified here. |
 | `PCMPEQQ` | AVX | AVX2 | `a7_2d_vex128_qword_compare_forms_are_binary_signed_and_transactional`, `a7_2d_vpcmpgtq_is_strict_and_compares_full_signed_qwords`, `a7_2d_qword_compare_invalid_prefix_and_wide_forms_fail_closed` | VEX.128 result/invalid-field contract has direct evidence; VEX.256 is valid AVX2 and explicitly fail-closed as Unsupported. |
 | `PACKUSDW` | AVX | AVX2 | `a7_2d_vpackusdw_saturates_and_packs_src1_low_src2_high` plus `a7_2d_vpackusdw_invalid_prefix_and_wide_sibling_fail_closed` | VEX.128 result/invalid/fault/alias contract has direct evidence; VEX.256 is valid AVX2 and explicitly fail-closed as Unsupported. |
@@ -1022,8 +1024,8 @@ cargo test -p od-isa --test turbo_avx a7_2d_vex_sse2_wrapping_add_sub_forms_deco
 
 Wrapping and saturation add/sub forms now have separate directed tables. The
 saturation vectors include positive and negative overflow for signed add/sub,
-unsigned add overflow, and unsigned subtract underflow. Averages, multiply,
-SAD and remaining shifts/logical rows stay partial until their own
+unsigned add overflow, and unsigned subtract underflow. Multiply, SAD and
+remaining shifts/logical/min-max rows stay partial until their own
 operation-specific edge matrices are recorded. Wrong-pp classification remains
 unresolved for those rows and is not inferred from valid-form tests.
 
@@ -1056,3 +1058,26 @@ remain separate and fail-closed.
 
 Source: Intel SDM rev. 090, `VPADDSB/W`, `VPADDUSB/USW`, `VPSUBSB/W`,
 `VPSUBUSB/USW` entries in the [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1494); opcode 60 invalid-pp rule follows Vol. 2A §§2.3.6.3 and 2.3.7.
+
+
+## A7.2d unsigned SSE2 average coverage checkpoint (2026-12-20)
+
+The test `a7_2d_vex_unsigned_averages_decode_execute_and_fault_atomically`
+covers `VPAVGB` (`66.0F.WIG E0 /r`) and `VPAVGW` (`66.0F.WIG E3 /r`). The
+Intel SDM rev. 090 lists VEX.128 XMM/XMM-or-m128 forms as AVX and VEX.256
+YMM/YMM-or-m256 forms as AVX2. ModRM.reg is destination, VEX.vvvv is src1,
+and ModRM.r/m is src2. Each unsigned byte or word lane computes
+`(src1 + src2 + 1) >> 1`, so odd sums round upward. W is ignored and VEX.128
+zeros the upper YMM half.
+
+The directed matrix exercises both opcodes at L=0/1 and W=0/1, including
+zero, odd-sum rounding, maximum values, both destination aliases, exact
+unaligned memory widths, page-crossing fault atomicity, unchanged flags and
+MXCSR. Reproduce with:
+
+```sh
+cargo test -p od-isa --test turbo_avx a7_2d_vex_unsigned_averages_decode_execute_and_fault_atomically --offline
+```
+
+Source: Intel SDM rev. 090, `VPAVGB`/`VPAVGW` entries in the
+[official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1514).
