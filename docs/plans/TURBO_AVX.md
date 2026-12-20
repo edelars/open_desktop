@@ -579,6 +579,13 @@ Proposed gates:
    Invalid pp/vvvv faults before memory and the valid VEX.256 AVX2 sibling is
    Unsupported. No CPUID change. Encoding and semantics follow Intel SDM rev.
    090 Vol. 2B [PMOVZXBD, pp. 4-362–4-371](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1647).
+   The final widening gap adds `VPMOVZXDQ` opcode 35, zero-extending the low
+   two dwords from XMM or exact m64 to qwords. Tests cover boundary bit
+   patterns, poisoned high source bytes, aliases and extended registers, WIG,
+   upper-zeroing, unaligned/guard-edge m64 and crossing-page #PF atomicity.
+   Invalid pp/vvvv faults before memory; the valid VEX.256 AVX2 sibling stays
+   Unsupported. No CPUID change. See Intel SDM rev. 090 Vol. 2B
+   [PMOVZXDQ, pp. 4-362–4-371](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1647).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and

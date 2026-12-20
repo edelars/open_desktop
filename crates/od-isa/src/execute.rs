@@ -76128,16 +76128,28 @@ fn step_vex_sse41_widen(
     let destination_element_bytes = usize::from(destination_element_bytes);
     for lane in 0..16 / destination_element_bytes {
         let start = lane * usize::from(source_element_bytes);
-        let source_value = if source_element_bytes == 1 {
-            i64::from(bytes[start])
-        } else {
-            i64::from(u16::from_le_bytes([bytes[start], bytes[start + 1]]))
+        let source_value = match source_element_bytes {
+            1 => i64::from(bytes[start]),
+            2 => i64::from(u16::from_le_bytes([bytes[start], bytes[start + 1]])),
+            4 => i64::from(u32::from_le_bytes([
+                bytes[start],
+                bytes[start + 1],
+                bytes[start + 2],
+                bytes[start + 3],
+            ])),
+            _ => unreachable!("widening source element width was validated by decode"),
         };
         let value = if sign_extend {
-            if source_element_bytes == 1 {
-                i64::from(bytes[start] as i8)
-            } else {
-                i64::from(i16::from_le_bytes([bytes[start], bytes[start + 1]]))
+            match source_element_bytes {
+                1 => i64::from(bytes[start] as i8),
+                2 => i64::from(i16::from_le_bytes([bytes[start], bytes[start + 1]])),
+                4 => i64::from(i32::from_le_bytes([
+                    bytes[start],
+                    bytes[start + 1],
+                    bytes[start + 2],
+                    bytes[start + 3],
+                ])),
+                _ => unreachable!("widening source element width was validated by decode"),
             }
         } else {
             source_value
