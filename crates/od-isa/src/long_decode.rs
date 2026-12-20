@@ -15455,6 +15455,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
         // AVX-VNNI byte dot products (map 2, pp=66, W=0). VEX opcode 50 wraps;
         // opcode 51 saturates. The word-dword forms remain separate EVEX operations.
         let vnni = vex.map == 2 && vex.pp == 1 && !vex.w && (0x50..=0x53).contains(&opcode_byte);
+        // Opcode 47 has only the 66-prefixed VEX variable-left-shift forms;
+        // other pp values are reserved encodings, not a generic unsupported op.
+        if vex.map == 2 && opcode_byte == 0x47 && vex.pp != 1 {
+            return Err(invalid(self.length));
+        }
         let avx2 = if vex.map == 2 && vex.pp == 1 {
             match opcode_byte {
                 0x21 => Some(VexAvx2Kind::Pmovsxbd),

@@ -883,6 +883,13 @@ fn get_i32(bytes: &[u8; 16], lane: usize) -> i32 {
     i32::from_le_bytes(bytes[lane * 4..lane * 4 + 4].try_into().unwrap())
 }
 
+fn dword_bytes(values: &[u32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
 /// VADDPS xmm0, xmm1, xmm2 (C5 F0 58 C2) decode + execute; upper half zeroed.
 #[test]
 fn vex128_addps_decodes_and_zeroes_upper() {
@@ -10090,6 +10097,207 @@ fn avx2_integer_widen_multiply_and_variable_shift_execute() {
     let sse = state.sse.as_ref().unwrap();
     assert_eq!(sse.xmm[11], i32x4(1, 2, i32::MIN, 0));
     assert_eq!(sse.ymm_hi[11], i32x4(12, 32, 0, 96));
+}
+
+#[test]
+fn a7_2e_vpsllvd_reads_exact_count_width_and_faults_atomically() {
+    let address = DATA + 3; // deliberately unaligned m128/m256 count source
+    let data128 = [1u32, 3, 0x1234_5678, 0x8000_0001];
+    let counts128 = [0u32, 1, 5, 31];
+    let data256 = [
+        1u32,
+        3,
+        0x1234_5678,
+        0x8000_0001,
+        0x7fff_ffff,
+        0x8000_0000,
+        u32::MAX,
+        0x1020_3040,
+    ];
+    let counts256 = [0u32, 1, 5, 31, 32, 33, 3, 31];
+
+    for (bits, p1, data, counts, expected, trace) in [
+        (
+            128u32,
+            0x71u8,
+            data128.to_vec(),
+            counts128.to_vec(),
+            vec![1u32, 6, 0x468a_cf00, 0x8000_0000],
+            vec![(address, 16)],
+        ),
+        (
+            256u32,
+            0x75u8,
+            data256.to_vec(),
+            counts256.to_vec(),
+            vec![1u32, 6, 0x468a_cf00, 0x8000_0000, 0, 0, 0xffff_fff8, 0],
+            vec![(address, 16), (address + 16, 16)],
+        ),
+    ] {
+        let code = [0xc4, 0xe2, p1, 0x47, 0x00]; // VPSLLVD xmm/ymm0,xmm/ymm1,[rax]
+        let decoded =
+            long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                .expect("VPSLLVD count-memory form decodes");
+        assert!(matches!(
+            decoded.operation,
+            Operation::VexAvx2 {
+                kind: long_decode::VexAvx2Kind::Psllvd,
+                bits: decoded_bits,
+                destination: 0,
+                src1: 1,
+                source: Sse3Source::Memory(_),
+            } if decoded_bits == bits
+        ));
+
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.gpr[Register::Rax as usize] = address;
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0xaa; 16];
+        state.sse.as_mut().unwrap().xmm[1][..16].copy_from_slice(&dword_bytes(&data[..4]));
+        if bits == 256 {
+            state.sse.as_mut().unwrap().ymm_hi[1].copy_from_slice(&dword_bytes(&data[4..]));
+        }
+        state.rflags = 0x8d7;
+        let flags_before = state.rflags;
+        let mxcsr_before = state.sse.as_ref().unwrap().mxcsr;
+        let mut count_bytes = Vec::new();
+        for count in counts {
+            count_bytes.extend_from_slice(&count.to_le_bytes());
+        }
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: address,
+            data: count_bytes,
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(memory.reads, trace);
+        let mut expected_bytes = Vec::new();
+        for lane in expected {
+            expected_bytes.extend_from_slice(&lane.to_le_bytes());
+        }
+        let sse = state.sse.as_ref().unwrap();
+        let mut actual = Vec::new();
+        actual.extend_from_slice(&sse.xmm[0]);
+        if bits == 256 {
+            actual.extend_from_slice(&sse.ymm_hi[0]);
+        } else {
+            assert_eq!(sse.ymm_hi[0], [0; 16]);
+        }
+        assert_eq!(actual, expected_bytes);
+        assert_eq!(state.rflags, flags_before);
+        assert_eq!(sse.mxcsr, mxcsr_before);
+    }
+
+    // A YMM count-vector fault in its second 128-bit half leaves the entire
+    // destination and RIP untouched; the trace exposes both attempted chunks.
+    let code = [0xc4, 0xe2, 0x75, 0x47, 0x00];
+    let counts = dword_bytes(&counts256);
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.gpr[Register::Rax as usize] = address;
+    state.sse.as_mut().unwrap().xmm[1].copy_from_slice(&dword_bytes(&data256[..4]));
+    state.sse.as_mut().unwrap().ymm_hi[1].copy_from_slice(&dword_bytes(&data256[4..]));
+    state.sse.as_mut().unwrap().xmm[0] = [0x55; 16];
+    state.sse.as_mut().unwrap().ymm_hi[0] = [0xaa; 16];
+    let before = state.clone();
+    let fault_address = address + 24;
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: address,
+        data: counts,
+        reads: Vec::new(),
+        fail_at: Some(fault_address),
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(
+        outcome,
+        StepOutcome::Fault(ref fault)
+            if fault.vector == 14 && fault.linear_address == Some(fault_address)
+    ));
+    assert_eq!(memory.reads, vec![(address, 16), (address + 16, 16)]);
+    assert_eq!(state, before);
+
+    // VEX.vvvv is a live data source: destination/source aliasing and extended
+    // YMM indices are exercised with the count vector still in memory.
+    for (code, destination, data_register) in [
+        (&[0xc4, 0xe2, 0x6d, 0x47, 0x10][..], 2usize, 2usize),
+        (&[0xc4, 0x62, 0x35, 0x47, 0x00][..], 8usize, 9usize),
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.gpr[Register::Rax as usize] = address;
+        state.sse.as_mut().unwrap().xmm[data_register].copy_from_slice(&dword_bytes(&data256[..4]));
+        state.sse.as_mut().unwrap().ymm_hi[data_register]
+            .copy_from_slice(&dword_bytes(&data256[4..]));
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: address,
+            data: dword_bytes(&counts256),
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(memory.reads, vec![(address, 16), (address + 16, 16)]);
+        let sse = state.sse.as_ref().unwrap();
+        let mut actual = Vec::new();
+        actual.extend_from_slice(&sse.xmm[destination]);
+        actual.extend_from_slice(&sse.ymm_hi[destination]);
+        let expected = [1u32, 6, 0x468a_cf00, 0x8000_0000, 0, 0, 0xffff_fff8, 0];
+        assert_eq!(actual, dword_bytes(&expected));
+    }
+
+    // W=1 is a valid VPSLLVQ sibling but outside this interpreter route; its
+    // refusal must happen before the count vector is read. Wrong pp is #UD.
+    for (code, expected_ud) in [
+        ([0xc4, 0xe2, 0xf5, 0x47, 0x00], false),
+        ([0xc4, 0xe2, 0x74, 0x47, 0x00], true),
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.gpr[Register::Rax as usize] = address;
+        let before = state.clone();
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: address,
+            data: vec![0; 32],
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        if expected_ud {
+            assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        } else {
+            assert!(matches!(outcome, StepOutcome::Unsupported { .. }));
+        }
+        assert!(memory.reads.is_empty());
+        assert_eq!(state, before);
+    }
+
+    // Missing XCR0.YMM raises #UD before the count-memory access.
+    let code = [0xc4, 0xe2, 0x75, 0x47, 0x00];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b010);
+    state.gpr[Register::Rax as usize] = address;
+    let before = state.clone();
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: address,
+        data: vec![0; 32],
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+    assert!(memory.reads.is_empty());
+    assert_eq!(state, before);
 }
 
 #[test]

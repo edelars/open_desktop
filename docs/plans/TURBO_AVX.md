@@ -827,3 +827,18 @@ semantics follow the Intel SDM rev. 090 Vol. 2B `PMOVSX` entry in the
 [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
 CPUID remains unchanged; this is interpreter coverage, not Geekbench dispatch
 or performance evidence.
+
+The next A7.2e slice closes `VPSLLVD` count-vector memory coverage. The exact
+forms are `VEX.128/256.66.0F38.W0 47 /r`: ModRM.reg is the destination,
+`VEX.vvvv` is the data source, and ModRM.r/m is the XMM/m128 or YMM/m256 count
+vector. Counts of 32 or greater zero the corresponding dword result. The
+directed test checks both widths, unaligned exact 16/32-byte reads, lane-local
+counts through 31/32/33, destination/source aliasing, extended registers, and
+a fault in the second m256 read with no destination or RIP commit. W=1 names
+the valid AVX2 `VPSLLVQ` sibling and is refused as Unsupported before memory
+access; wrong pp is #UD before access. Missing XCR0 also produces #UD before
+the count read. Encoding and semantics follow the Intel SDM rev. 090 Vol. 2C
+`VPSLLVW/VPSLLVD/VPSLLVQ` entry in the
+[official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+CPUID remains unchanged; direct interpreter coverage is not Geekbench dispatch
+or performance evidence.
