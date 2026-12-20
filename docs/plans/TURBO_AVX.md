@@ -389,6 +389,15 @@ Proposed gates:
    with page-crossing fault no-commit. A known VEX.vvvv violation for this form
    is classified as architectural Invalid (#UD); other reserved-field decoder
    behavior is unchanged. The profile remains feature-off for AVX2/VNNI.
+   VCVTPS2PD and VCVTPD2PS now have exact VEX.128/256 WIG, reserved-vvvv and
+   asymmetric operand-width coverage. Widening checks exact values, signed zero,
+   infinities, quiet/signaling NaNs, subnormal/DAZ/DE, and no spurious PE;
+   narrowing checks all MXCSR rounding modes, ties, overflow/tiny outcomes,
+   NaNs, and masked/unmasked IE/OE/UE/PE. Exact unaligned source reads and
+   cross-page #PF no-commit are covered at 8/16/32-byte widths, along with the
+   VEX.128/YMM upper-zero rule and VEX.256 destination layout. The matched
+   forms classify reserved-vvvv encodings as Invalid/#UD. AVX/AVX2/VNNI CPUID
+   claims remain unchanged; this is interpreter correctness coverage only.
    Review also found that generic VEX.256 execution had accumulated
    post-computation precision flags alongside an unmasked pre-computation
    invalid in a different 128-bit half. The shared exception combiner now

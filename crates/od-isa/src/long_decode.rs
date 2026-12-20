@@ -16048,6 +16048,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
             {
                 return Err(if kind == SseFpMiscKind::Cvtdq2ps {
                     invalid(self.length)
+                } else if matches!(kind, SseFpMiscKind::Cvtps2pd | SseFpMiscKind::Cvtpd2ps) {
+                    // Both packed precision-conversion forms reserve VEX.vvvv=1111b;
+                    // a matched form with another value is architecturally #UD.
+                    invalid(self.length)
                 } else {
                     unsupported(self.length)
                 });

@@ -158,8 +158,8 @@ does not certify these operations for a feature bit.
 | `VCVTPD2DQ xmm, xmm/m128`; `VCVTTPD2DQ` | `F2.0F.WIG E6` (round per MXCSR), `66.0F.WIG E6` (truncate); L=0 | Unary, ModRM.reg=dst XMM, r/m=XMM/m128 source; vvvv reserved and must encode 1111b. Result is two dwords in low 64 bits; bits 127:64 and upper YMM are zero. | `VexFpMisc`; tie rounding, truncation, upper zero, WIG, 16-byte memory width, and isolated signed lower-bound cases pass. Mixed-half unmasked IE/PE fault coverage is L=1 only. |
 | `VCVTPD2DQ xmm, ymm/m256`; `VCVTTPD2DQ` | Same pp/map/opcode as preceding row; WIG; L=1 | L selects four-double YMM/m256 source, result remains XMM with four dwords; vvvv reserved and must encode 1111b; upper YMM is zero. | `VexFpMisc`; four-lane result, 32-byte source, signed bounds/indefinite, and low/high unmasked-IE vs opposite-half PE tests pass. |
 | `VCVTDQ2PD xmm/ymm, xmm/m64/m128` | `F3.0F E6`; WIG; L=0/1 | Unary, ModRM.reg=dst, r/m source is half-width integer vector; vvvv reserved. | `VexFpMisc`; exact narrow-source memory width needs test. |
-| `VCVTPS2PD xmm/ymm, xmm/m64/m128` | `0F 5A`; NP; WIG; L=0/1 | Unary; source is half as wide as destination; vvvv reserved. | `VexFpMisc`; exact width and exception behavior incomplete. |
-| `VCVTPD2PS xmm, xmm/m128`; `VCVTPD2PS xmm, ymm/m256` | `66.0F 5A`; WIG; L=0/1 | Unary; L chooses source vector width while destination is XMM; vvvv reserved. | `VexFpMisc`; both source widths need directed coverage. |
+| `VCVTPS2PD xmm, xmm/m64`; `VCVTPS2PD ymm, xmm/m128` | `0F 5A`; WIG; L=0/1 | Unary; VEX.vvvv=1111b; source width 64/128 bits, destination width 128/256 bits. | `VexFpMisc`; exact-width reads, normal/subnormal/NaN behavior, DAZ/DE, upper zero and #PF atomicity now have directed coverage. |
+| `VCVTPD2PS xmm, xmm/m128`; `VCVTPD2PS xmm, ymm/m256` | `66.0F 5A`; WIG; L=0/1 | Unary; VEX.vvvv=1111b; source width 128/256 bits, XMM destination carries 64/128 result bits and zeroes the remainder. | `VexFpMisc`; all MXCSR rounding modes, range/NaN exceptions, both source widths and #PF atomicity now have directed coverage. |
 | `VCMPPS/PD xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8` | `0F C2` (PS), `66.0F C2` (PD); WIG; L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; imm8 predicate selects comparison. | `VexFpMisc`; representative predicates only, defined predicate and ignored upper-bit behavior need full directed coverage. |
 | `VCMPSS/SD xmm, xmm, xmm/m32/m64, imm8` | `F3.0F C2` (SS), `F2.0F C2` (SD); WIG; LIG (recommended L=0) | NDS scalar compare with merge source in vvvv; imm8 predicate. | `VexFpMisc`; scalar merge and full predicate table not exhaustive. |
 | `VDPPS xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8`; `VDPPD xmm, xmm, xmm/m128, imm8` | `66.0F3A 40` (DPPS), `66.0F3A 41` (DPPD); WIG; DPPS L=0/1, DPPD L=0 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; immediate controls multiply/add masks. | No VEX decoder route in current matcher. |
@@ -218,6 +218,24 @@ sources are accepted; exact 16/32-byte reads that cross a page and fault leave
 destination and MXCSR unchanged. A malformed reserved-vvvv encoding now
 classifies this known form as Invalid (#UD). Source: [Intel SDM rev. 090 Vol. 2A,
 CVTDQ2PS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=913).
+
+The paired VCVTPS2PD/VCVTPD2PS forms follow Intel SDM rev. 090 Vol. 2A:
+`0F 5A` is WIG VCVTPS2PD (L=0 reads XMM/m64 and writes XMM; L=1 reads
+XMM/m128 and writes YMM), while `66 0F 5A` is WIG VCVTPD2PS (L=0 reads
+XMM/m128, L=1 reads YMM/m256; both write XMM and zero all result bits above
+the converted pair/vector). Both reserve VEX.vvvv=1111b; a matched encoding
+with another value classifies as Invalid/#UD. VCVTPS2PD is exact for normal
+inputs and raises DE for a subnormal source unless DAZ converts it to signed
+zero; signaling NaNs raise IE, quiet NaNs do not, and exact widening does not
+invent PE. VCVTPD2PS uses MXCSR.RC and covers ties, overflow, tiny results,
+quiet/signaling NaNs, masked sticky flags and unmasked IE/OE/UE/PE. The mixed
+YMM cases also check low/high lane composition and exception aggregation.
+Unaligned memory operands are accepted; each exact-width source is read before
+destination/MXCSR commit, with an injected page fault preserving both. The
+shared VEX XCR0 YMM gate is checked before the memory operand; the shared
+CR4.OSXSAVE gate has its general regression in `vex_without_osxsave_is_ud`.
+Sources: [Intel SDM rev. 090 Vol. 2A, CVTPD2PS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=920),
+[CVTPS2PD](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=930).
 
 ### Exact-form worksheet: Table 14-3 moves, logic and blends
 
