@@ -15740,9 +15740,9 @@ fn a7_2d_vex_sse2_pack_unpack_forms_decode_execute_and_fault_atomically() {
             );
         }
 
-        // The current narrow decoder fails closed on all alternate pp values
-        // before a memory source can be read. Keep the internal Unsupported
-        // result explicit until architectural #UD classification is confirmed.
+        // Alternate pp values are rejected before a memory source can be read.
+        // Opcode 60 has the architecture-confirmed #UD guard; the remaining
+        // rows still fail closed internally as Unsupported.
         for pp in [0x00, 0x02, 0x03] {
             let bad_pp = [0xc4, 0xe1, 0x70 | pp, opcode, 0x00];
             let mut bad_state = state_with(CR4_OSXSAVE);
@@ -15751,10 +15751,17 @@ fn a7_2d_vex_sse2_pack_unpack_forms_decode_execute_and_fault_atomically() {
             let mut bad_memory = FpReadTraceMemory::new(&bad_pp, None);
             let outcome =
                 execute::step(&mut bad_state, &mut bad_memory, AccessContext::default()).unwrap();
-            assert!(
-                matches!(outcome, StepOutcome::Unsupported { opcode: value } if value == opcode),
-                "{bad_pp:02x?}: {outcome:?}"
-            );
+            if opcode == 0x60 {
+                assert!(
+                    matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+                    "{bad_pp:02x?}: expected #UD, got {outcome:?}"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, StepOutcome::Unsupported { opcode: value } if value == opcode),
+                    "{bad_pp:02x?}: {outcome:?}"
+                );
+            }
             assert_eq!(bad_state, before, "{bad_pp:02x?} must not commit");
             assert!(
                 bad_memory.reads.is_empty(),
@@ -16273,6 +16280,286 @@ fn a7_2d_vex_sse2_wrapping_add_sub_forms_decode_execute_and_fault_atomically() {
                 fault_state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
                 fault_state.sse.as_mut().unwrap().xmm[1] = operand(element, 0, true);
                 fault_state.sse.as_mut().unwrap().ymm_hi[1] = operand(element, 1, true);
+                let before = fault_state.clone();
+                let mut fault_memory = FpReadTraceMemory::new(&memory_code, Some(PAGE_BOUNDARY));
+                let outcome = execute::step(
+                    &mut fault_state,
+                    &mut fault_memory,
+                    AccessContext::default(),
+                )
+                .unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Fault(ref fault)
+                        if fault.vector == 14 && fault.linear_address == Some(PAGE_BOUNDARY)),
+                    "{memory_code:02x?}: {outcome:?}"
+                );
+                assert_eq!(
+                    fault_memory.reads,
+                    if wide {
+                        vec![(fault_address, 16), (PAGE_BOUNDARY, 16)]
+                    } else {
+                        vec![(fault_address, 16)]
+                    },
+                    "{memory_code:02x?} fault read trace"
+                );
+                assert_eq!(fault_state, before, "{memory_code:02x?} #PF no commit");
+            }
+        }
+    }
+}
+
+#[test]
+fn a7_2d_vex_punpcklbw_rejects_non_66_pp_before_memory_access() {
+    for p1 in [0x78, 0x7a, 0x7b] {
+        // pp=00, F3, F2; only 66 is defined for VEX.0F60.
+        let code = [0xc4, 0xe1, p1, 0x60, 0x00]; // VPUNPCKLBW xmm0,xmm1,[rax] shape.
+        let mut state = state_with(CR4_OSXSAVE);
+        state.rip = CODE;
+        state.gpr[Register::Rax as usize] = u64::MAX;
+        let before = state.clone();
+        let mut memory = FpReadTraceMemory::new(&code, None);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(
+            state, before,
+            "{code:02x?} invalid pp must not change state"
+        );
+        assert!(
+            memory.reads.is_empty(),
+            "{code:02x?} read guest data before #UD"
+        );
+    }
+}
+
+#[test]
+fn a7_2d_vex_sse2_saturating_add_sub_forms_decode_execute_and_fault_atomically() {
+    use od_isa::sse2_int::Sse2IntKind as K;
+    const PAGE_BOUNDARY: u64 = 0x30000;
+    let forms = [
+        (0xec, K::Paddsb, 1usize, 0u8),
+        (0xed, K::Paddsw, 2usize, 0u8),
+        (0xdc, K::Paddusb, 1usize, 1u8),
+        (0xdd, K::Paddusw, 2usize, 1u8),
+        (0xe8, K::Psubsb, 1usize, 2u8),
+        (0xe9, K::Psubsw, 2usize, 2u8),
+        (0xd8, K::Psubusb, 1usize, 3u8),
+        (0xd9, K::Psubusw, 2usize, 3u8),
+    ];
+    let input = |element: usize, lane: usize, first: bool, mode: u8| {
+        let mut bytes = [0u8; 16];
+        let signed = mode == 0 || mode == 2;
+        let bits = element * 8;
+        let signed_min = -(1i64 << (bits - 1));
+        let signed_max = (1i64 << (bits - 1)) - 1;
+        let unsigned_max = if bits == 16 {
+            u16::MAX as i64
+        } else {
+            u8::MAX as i64
+        };
+        let signed_a = [
+            signed_max, signed_min, -1, signed_min, 0, signed_max, signed_min, 1,
+        ];
+        let signed_b = [1, 1, 1, 1, signed_min, -1, signed_min, -1];
+        let unsigned_a = [unsigned_max, 0, 200, 10, 0, unsigned_max, 1, 100];
+        let unsigned_b = [1, 1, 100, 200, unsigned_max, unsigned_max, 200, 100];
+        for i in 0..16 / element {
+            let index = (i + lane * 2) % 8;
+            let value = if signed {
+                if first {
+                    signed_a[index]
+                } else {
+                    signed_b[index]
+                }
+            } else if first {
+                unsigned_a[index]
+            } else {
+                unsigned_b[index]
+            };
+            let start = i * element;
+            bytes[start..start + element].copy_from_slice(&(value as u64).to_le_bytes()[..element]);
+        }
+        (bytes, signed_min, signed_max, unsigned_max)
+    };
+    let expected = |element: usize, first: [u8; 16], second: [u8; 16], mode: u8| {
+        let mut result = [0u8; 16];
+        let signed = mode == 0 || mode == 2;
+        let add = mode == 0 || mode == 1;
+        let bits = element * 8;
+        let min = -(1i64 << (bits - 1));
+        let max = (1i64 << (bits - 1)) - 1;
+        let unsigned_max = if bits == 16 {
+            u16::MAX as i64
+        } else {
+            u8::MAX as i64
+        };
+        for i in 0..16 / element {
+            let start = i * element;
+            let mut a_bytes = [0u8; 8];
+            let mut b_bytes = [0u8; 8];
+            a_bytes[..element].copy_from_slice(&first[start..start + element]);
+            b_bytes[..element].copy_from_slice(&second[start..start + element]);
+            let raw_a = u64::from_le_bytes(a_bytes);
+            let raw_b = u64::from_le_bytes(b_bytes);
+            let value = if signed {
+                let shift = 64 - bits;
+                let a = ((raw_a << shift) as i64) >> shift;
+                let b = ((raw_b << shift) as i64) >> shift;
+                if add {
+                    a.saturating_add(b).clamp(min, max)
+                } else {
+                    a.saturating_sub(b).clamp(min, max)
+                }
+            } else if add {
+                (raw_a as i64 + raw_b as i64).min(unsigned_max)
+            } else {
+                (raw_a as i64 - raw_b as i64).max(0)
+            };
+            result[start..start + element]
+                .copy_from_slice(&(value as u64).to_le_bytes()[..element]);
+        }
+        result
+    };
+
+    for (opcode, kind, element, mode) in forms {
+        let (_, signed_min, signed_max, unsigned_max) = input(element, 0, true, mode);
+        assert!(signed_min < signed_max && unsigned_max > 0);
+        for bits in [128u32, 256] {
+            let wide = bits == 256;
+            for w in [false, true] {
+                let p1 = (if wide { 0x04 } else { 0 }) | 0x71 | (u8::from(w) << 7);
+                let code = [0xc4, 0xe1, p1, opcode, 0xc2];
+                let decoded =
+                    long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                        .unwrap_or_else(|error| panic!("{code:02x?}: {error:?}"));
+                assert!(
+                    matches!(decoded.operation,
+                        Operation::VexSse2Int {
+                            kind: actual_kind,
+                            bits: actual_bits,
+                            destination: 0,
+                            src1: 1,
+                            source: Sse3Source::Register(2),
+                            immediate: 0,
+                        } if actual_kind == kind && actual_bits == bits),
+                    "{code:02x?}: {:?}",
+                    decoded.operation
+                );
+                let (src1_low, _, _, _) = input(element, 0, true, mode);
+                let (src2_low, _, _, _) = input(element, 0, false, mode);
+                let (src1_high, _, _, _) = input(element, 1, true, mode);
+                let (src2_high, _, _, _) = input(element, 1, false, mode);
+                let mut state = state_with(CR4_OSXSAVE);
+                state.rflags = 0x8d7;
+                {
+                    let sse = state.sse.as_mut().unwrap();
+                    sse.xmm[1] = src1_low;
+                    sse.xmm[2] = src2_low;
+                    sse.ymm_hi[1] = src1_high;
+                    sse.ymm_hi[2] = src2_high;
+                    sse.ymm_hi[0] = [0xa5; 16];
+                }
+                let flags = state.rflags;
+                let mxcsr = state.sse.as_ref().unwrap().mxcsr;
+                let outcome = execute::step(
+                    &mut state,
+                    &mut Ram::new(CODE, &code),
+                    AccessContext::default(),
+                )
+                .unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Advanced),
+                    "{code:02x?}: {outcome:?}"
+                );
+                assert_eq!(
+                    state.sse.as_ref().unwrap().xmm[0],
+                    expected(element, src1_low, src2_low, mode),
+                    "{code:02x?} low saturation"
+                );
+                assert_eq!(
+                    state.sse.as_ref().unwrap().ymm_hi[0],
+                    if wide {
+                        expected(element, src1_high, src2_high, mode)
+                    } else {
+                        [0; 16]
+                    },
+                    "{code:02x?} high saturation/upper zero"
+                );
+                assert_eq!(state.rflags, flags, "{code:02x?} flags");
+                assert_eq!(
+                    state.sse.as_ref().unwrap().mxcsr,
+                    mxcsr,
+                    "{code:02x?} MXCSR"
+                );
+
+                for (destination, modrm) in [(1usize, 0xca), (2usize, 0xd2)] {
+                    let alias_code = [0xc4, 0xe1, 0x71, opcode, modrm];
+                    let mut alias_state = state_with(CR4_OSXSAVE);
+                    alias_state.sse.as_mut().unwrap().xmm[1] = src1_low;
+                    alias_state.sse.as_mut().unwrap().xmm[2] = src2_low;
+                    let outcome = execute::step(
+                        &mut alias_state,
+                        &mut Ram::new(CODE, &alias_code),
+                        AccessContext::default(),
+                    )
+                    .unwrap();
+                    assert!(
+                        matches!(outcome, StepOutcome::Advanced),
+                        "{alias_code:02x?}"
+                    );
+                    assert_eq!(
+                        alias_state.sse.as_ref().unwrap().xmm[destination],
+                        expected(element, src1_low, src2_low, mode),
+                        "{alias_code:02x?} alias"
+                    );
+                }
+
+                let memory_code = [0xc4, 0xe1, p1, opcode, 0x00];
+                let mut memory_state = state_with(CR4_OSXSAVE);
+                memory_state.gpr[0] = DATA + 1;
+                memory_state.sse.as_mut().unwrap().xmm[1] = src1_low;
+                memory_state.sse.as_mut().unwrap().ymm_hi[1] = src1_high;
+                let mut memory = FpReadTraceMemory::new(&memory_code, None);
+                let outcome =
+                    execute::step(&mut memory_state, &mut memory, AccessContext::default())
+                        .unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Advanced),
+                    "{memory_code:02x?}"
+                );
+                assert_eq!(
+                    memory.reads,
+                    if wide {
+                        vec![(DATA + 1, 16), (DATA + 17, 16)]
+                    } else {
+                        vec![(DATA + 1, 16)]
+                    },
+                    "{memory_code:02x?} exact unaligned read"
+                );
+                assert_eq!(
+                    memory_state.sse.as_ref().unwrap().xmm[0],
+                    expected(element, src1_low, [0; 16], mode),
+                    "{memory_code:02x?} memory low"
+                );
+                assert_eq!(
+                    memory_state.sse.as_ref().unwrap().ymm_hi[0],
+                    if wide {
+                        expected(element, src1_high, [0; 16], mode)
+                    } else {
+                        [0; 16]
+                    },
+                    "{memory_code:02x?} memory high/upper zero"
+                );
+
+                let fault_address = PAGE_BOUNDARY - if wide { 16 } else { 8 };
+                let mut fault_state = state_with(CR4_OSXSAVE);
+                fault_state.gpr[0] = fault_address;
+                fault_state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+                fault_state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+                fault_state.sse.as_mut().unwrap().xmm[1] = src1_low;
+                fault_state.sse.as_mut().unwrap().ymm_hi[1] = src1_high;
                 let before = fault_state.clone();
                 let mut fault_memory = FpReadTraceMemory::new(&memory_code, Some(PAGE_BOUNDARY));
                 let outcome = execute::step(

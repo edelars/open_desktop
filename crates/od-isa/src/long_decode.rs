@@ -15071,6 +15071,16 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // VPUNPCKLBW is the only VEX opcode 60 form: it requires mandatory
+        // 66. The legacy no-prefix 0F 60 form is MMX, which VEX cannot encode;
+        // pp=00 therefore has no VEX instruction and is #UD (SDM §§2.3.6.3,
+        // 2.3.7). Reject all non-66 pp values before ModRM/address decoding.
+        if vex.map == 1 && opcode_byte == 0x60 && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // VPTEST is only the 66-prefixed form in map 0F38; other pp values
         // are illegal encodings and must reach the guest as #UD.
         if vex.map == 2 && opcode_byte == 0x17 && vex.pp != 1 {
