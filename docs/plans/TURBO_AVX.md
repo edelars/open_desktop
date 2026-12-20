@@ -374,7 +374,15 @@ Proposed gates:
    CPUID.1:ECX.OSXSAVE now follows CR4.OSXSAVE dynamically while XSAVE remains
    profile-owned; public tests cover XGETBV and VEX #UD/#XM priority without
    enabling new CPUID feature bits or CR4 writes. The bounded targeted harness
-   passes. Remaining A7.2b opcode groups and the rest of A7.2 are still open.
+   passes. The packed and scalar VCMP slices also cover all 32 predicates,
+   signaling/quiet NaN behavior, merge/upper-zero, EFLAGS preservation, exact
+   memory widths and fault/OSXSAVE/XCR0 ordering. The scalar COMI/UCOMI slice
+   covers all four SS/SD ordered/unordered forms, flags, QNaN/SNaN differences,
+   DE/DAZ, reserved-vvvv #UD and unmasked IE delivery (#XM vs #UD); sticky
+   MXCSR exception flags are retained while EFLAGS remains unchanged on the
+   unmasked exception. VEX.vvvv misencoding was corrected from Unsupported to
+   architectural Invalid/#UD. CPUID is unchanged and A7.1 remains open.
+   Remaining A7.2b opcode groups and the rest of A7.2 are still open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
    VCVTPD2DQ/VCVTTPD2DQ VEX.128/256 rounding or truncation, signed bounds,
    exception masks, source widths, XCR0 order and #PF atomicity. The paired

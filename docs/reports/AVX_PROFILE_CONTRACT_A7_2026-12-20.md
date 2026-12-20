@@ -175,7 +175,8 @@ does not certify these operations for a feature bit.
 | `VCVTSS2SD xmm, xmm, xmm/m32`; `VCVTSD2SS xmm, xmm, xmm/m64` | `F3.0F.WIG 5A` (SS→SD); `F2.0F.WIG 5A` (SD→SS); LIG, software encodes L=0 | NDS: ModRM.reg=dst, VEX.vvvv=merge source, r/m=scalar source; bits above the converted element through XMM merge from vvvv, YMM high zeroes. | `VexFpMisc`; register/m32/m64 widths, WIG, L=0, merge/upper-zero, rounding, NaN/subnormal flags and exact-width #PF atomicity now have directed tests. L=1 remains Unsupported because SDM warns of cross-generation unpredictable behavior. |
 | `VCVTSS2SI r32/r64, xmm/m32`; `VCVTSD2SI r32/r64, xmm/m64` (MXCSR rounding) | `VEX.LIG.F3.0F.W0/W1 2D` (SS), `VEX.LIG.F2.0F.W0/W1 2D` (SD); canonical L=0 | ModRM.reg=GPR destination; r/m=XMM/memory source; VEX.vvvv must be `1111b`; W selects r32/r64 destination. W0 writes a dword and zero-extends the GPR. | `VexCvtToInt`; all four W0/W1 × SS/SD forms, MXCSR modes, exact m32/m64 reads, signed bounds/indefinite, IE/PE masks, W0 zero-extension, #PF atomicity and XCR0 ordering pass. Invalid vvvv is architectural #UD; L=1 stays Unsupported as SDM-unpredictable. |
 | `VCVTTSS2SI r32/r64, xmm/m32`; `VCVTTSD2SI r32/r64, xmm/m64` (truncate) | `VEX.LIG.F3.0F.W0/W1 2C` (SS), `VEX.LIG.F2.0F.W0/W1 2C` (SD); canonical L=0 | Same operand direction and reserved-vvvv contract as the MXCSR-rounded conversions; W selects GPR width. Truncation is toward zero independent of MXCSR.RC. | `VexCvtToInt`; truncate-vs-round tests across RC modes, signed bounds, NaN/Inf, precision flag, exact source width and #PF no-commit pass. Invalid vvvv is architectural #UD; L=1 stays Unsupported as SDM-unpredictable. |
-| `VUCOMISS xmm, xmm/m32`; `VUCOMISD xmm, xmm/m64`; `VCOMISS`; `VCOMISD` | `0F.WIG 2E` (UCOMI), `2F` (COMI); `66` pp for SD; LIG (recommended 0) | ModRM.reg and r/m are the two XMM/memory sources; VEX.vvvv reserved; writes arithmetic flags per each compare instruction. | `VexFpMisc` route; exact NaN/flags/MXCSR priority and memory cases need directed tests. |
+| `VUCOMISS xmm, xmm/m32`; `VCOMISS xmm, xmm/m32` | `VEX.LIG.NP.0F.WIG 2E` (UCOMI), `2F` (COMI); L=0 canonical; L=1 is unpredictable and rejected as Unsupported | ModRM.reg=src1, r/m=XMM or exact m32 src2; vvvv must encode 1111b or #UD. ZF/PF/CF encode unordered/greater/less/equal; OF/SF/AF clear; unrelated RFLAGS preserved. UCOMI signals IE for SNaN; COMI for QNaN and SNaN. | `VexFpMisc` / `step_vex_fp`; relation flags, NaNs, DE/DAZ, reserved-vvvv #UD, OSXMMEXCPT delivery, exact m32 reads and #PF atomicity pass directed tests. |
+| `VUCOMISD xmm, xmm/m64`; `VCOMISD xmm, xmm/m64` | `VEX.LIG.66.0F.WIG 2E` (UCOMI), `2F` (COMI); L=0 canonical; L=1 is unpredictable and rejected as Unsupported | Same source/flags contract as SS, with low 64-bit operands and exact m64 source width; vvvv must encode 1111b or #UD. | `VexFpMisc` / `step_vex_fp`; relation flags, NaNs, DE/DAZ, reserved-vvvv #UD, OSXMMEXCPT delivery, exact m64 reads and #PF atomicity pass directed tests. |
 
 These scalar forms use XMM state even though SDM describes their L field as
 ignored. The common AVX XCR0 gate remains required; encoding L=0 is the safe
@@ -751,3 +752,29 @@ warning in the [CMPSD entry](https://cdrdv2-public.intel.com/874240/325462-090-s
 and [CMPSS entry](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=890).
 CPUID remains unchanged; this does not complete the global AVX profile
 contract or claim workload acceleration.
+
+## A7.2b scalar COMI/UCOMI slice (2026-12-20)
+
+The scalar `VCOMISS`/`VUCOMISS` and `VCOMISD`/`VUCOMISD` forms now have
+directed coverage through the public decoder and interpreter. Intel SDM rev.
+090 specifies map 0F, opcodes 2F (COMI) and 2E (UCOMI), no mandatory prefix for
+single precision and 66 for double precision, WIG, and LIG. ModRM.reg is the
+first XMM source and ModRM.r/m is the second XMM or m32/m64 source. VEX.vvvv
+must encode 1111b; another value is #UD. L=0 is the canonical encoding; L=1
+is documented as unpredictable across processor generations, so this runner
+returns `Unsupported` without fabricating a guest #UD.
+
+Tests cover less/equal/greater/unordered flags, clearing OF/SF/AF while
+preserving unrelated RFLAGS, QNaN/SNaN signaling differences, subnormal DE
+with DAZ both clear and set, WIG, exact unaligned memory widths, and
+page-crossing #PF without architectural commit. With an unmasked invalid
+exception, MXCSR sticky IE is updated while its controls are preserved;
+EFLAGS and vector state remain unchanged. OSXMMEXCPT selects #XM when set and
+#UD when clear. OSXSAVE/XCR0 gating takes precedence over memory access.
+
+Sources: Intel SDM rev. 090 Vol. 2 entries [UCOMISS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2017),
+[COMISS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=902),
+[UCOMISD](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2015), and
+[COMISD](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=899).
+This interpreter slice does not change CPUID and is not a workload performance
+claim; A7.1 profile completeness remains open.

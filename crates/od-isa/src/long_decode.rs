@@ -16088,6 +16088,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     // These packed unary VEX forms reserve VEX.vvvv=1111b; a
                     // matched form with another value is architecturally #UD.
                     invalid(self.length)
+                } else if matches!(kind, SseFpMiscKind::Comi | SseFpMiscKind::Ucomi) {
+                    // VCOMI/VUCOMI reserve VEX.vvvv=1111b; Intel specifies
+                    // #UD for any other value instead of a decoder Unsupported.
+                    invalid(self.length)
                 } else {
                     unsupported(self.length)
                 });
