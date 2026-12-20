@@ -40397,7 +40397,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexSse2Int { .. }
                                 | Operation::VexSsse3Int { .. }
                                 | Operation::VexSse41MinMax { .. }
-                                | Operation::VexSse41WidenBytes { .. }
+                                | Operation::VexSse41Widen { .. }
                                 | Operation::VexCross { .. }
                                 | Operation::VexAvx2 { .. }
                                 | Operation::VexShiftImm { .. }
@@ -51296,7 +51296,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
         | Operation::VexSse41MinMax { .. }
-        | Operation::VexSse41WidenBytes { .. }
+        | Operation::VexSse41Widen { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
         | Operation::VexPinsrd { .. }
@@ -51911,17 +51911,18 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             next_rip,
         );
     }
-    if let Operation::VexSse41WidenBytes {
+    if let Operation::VexSse41Widen {
         sign_extend,
+        source_element_bytes,
         destination,
         source,
     } = instruction.operation
     {
-        return step_vex_sse41_widen_bytes(
+        return step_vex_sse41_widen(
             state,
             memory,
             context,
-            (sign_extend, destination, source),
+            (sign_extend, source_element_bytes, destination, source),
             next_rip,
         );
     }
@@ -66414,7 +66415,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
         | Operation::VexSse41MinMax { .. }
-        | Operation::VexSse41WidenBytes { .. }
+        | Operation::VexSse41Widen { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
         | Operation::VexPinsrd { .. }
@@ -76067,12 +76068,12 @@ fn step_vex_sse41_minmax(
     Ok(StepOutcome::Advanced)
 }
 
-/// A7.2d: AVX.128 VPMOVSXBW/VPMOVZXBW, reading the low eight source bytes.
-fn step_vex_sse41_widen_bytes(
+/// A7.2d: AVX.128 byte/word widening, reading the low eight source bytes.
+fn step_vex_sse41_widen(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
     context: AccessContext,
-    (sign_extend, destination, source): (bool, u8, Sse3Source),
+    (sign_extend, source_element_bytes, destination, source): (bool, u8, u8, Sse3Source),
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     if let Some(outcome) = vex_osxsave_gate(state) {
@@ -76109,13 +76110,28 @@ fn step_vex_sse41_widen_bytes(
         }
     }
     let mut result = [0u8; 16];
-    for (lane, byte) in bytes.into_iter().enumerate() {
-        let word = if sign_extend {
-            i16::from(byte as i8)
+    let destination_element_bytes = usize::from(source_element_bytes) * 2;
+    for lane in 0..8 / usize::from(source_element_bytes) {
+        let start = lane * usize::from(source_element_bytes);
+        let source_value = if source_element_bytes == 1 {
+            i64::from(bytes[start])
         } else {
-            i16::from(byte)
+            i64::from(u16::from_le_bytes([bytes[start], bytes[start + 1]]))
         };
-        result[lane * 2..lane * 2 + 2].copy_from_slice(&word.to_le_bytes());
+        let value = if sign_extend {
+            if source_element_bytes == 1 {
+                i64::from(bytes[start] as i8)
+            } else {
+                i64::from(i16::from_le_bytes([bytes[start], bytes[start + 1]]))
+            }
+        } else {
+            source_value
+        };
+        match destination_element_bytes {
+            2 => result[lane * 2..lane * 2 + 2].copy_from_slice(&(value as i16).to_le_bytes()),
+            4 => result[lane * 4..lane * 4 + 4].copy_from_slice(&(value as i32).to_le_bytes()),
+            _ => unreachable!("widening source element width was validated by decode"),
+        }
     }
     let sse = state
         .sse

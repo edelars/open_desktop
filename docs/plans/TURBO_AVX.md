@@ -543,6 +543,15 @@ Proposed gates:
    access, and valid L=1 AVX2 forms remain Unsupported. Flags and CPUID are
    unchanged. Encoding and semantics follow Intel SDM rev. 090 Vol. 2B
    [PMOVSXBW/PMOVZXBW, pp. 4-352–4-371](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1637).
+   The paired `VPMOVSXWD`/`VPMOVZXWD` slice uses opcodes 23/33 with the same
+   VEX.128 unary contract and exact m64 source, widening four low words to
+   four dwords. Signed and unsigned results are tested for 0000/7fff/8000/ffff,
+   with poisoned unused XMM words, aliases, extended registers, WIG, upper
+   zeroing, unaligned/page-edge exact reads and #PF atomicity. Bad pp/vvvv
+   faults before memory access, L=1 remains Unsupported, and the existing
+   VEX gate now explicitly tests missing SSE and YMM state before m64 access.
+   No flags or CPUID change. Encoding and semantics use the same Intel SDM
+   rev. 090 [PMOVSXBW/PMOVZXBW/PMOVSXWD/PMOVZXWD entries, pp. 4-352–4-371](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1637).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and

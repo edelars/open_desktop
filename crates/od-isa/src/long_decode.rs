@@ -3858,9 +3858,10 @@ pub enum Operation {
         src1: u8,
         source: Sse3Source,
     },
-    /// AVX.128 VPMOVSXBW/VPMOVZXBW: unary XMM/m64 source with reserved vvvv.
-    VexSse41WidenBytes {
+    /// AVX.128 packed byte/word-to-wider-element conversion with reserved vvvv.
+    VexSse41Widen {
         sign_extend: bool,
+        source_element_bytes: u8,
         destination: u8,
         source: Sse3Source,
     },
@@ -15065,7 +15066,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
-        if vex.map == 2 && matches!(opcode_byte, 0x20 | 0x30) && vex.pp != 1 {
+        if vex.map == 2 && matches!(opcode_byte, 0x20 | 0x23 | 0x30 | 0x33) && vex.pp != 1 {
             return Err(DecodeError::Invalid {
                 opcode,
                 length: self.length,
@@ -15407,8 +15408,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         let vex_sse41_widen_bytes = if vex.map == 2 && vex.pp == 1 {
             match opcode_byte {
-                0x20 => Some(true),
-                0x30 => Some(false),
+                0x20 => Some((true, 1)),
+                0x23 => Some((true, 2)),
+                0x30 => Some((false, 1)),
+                0x33 => Some((false, 2)),
                 _ => None,
             }
         } else {
@@ -16025,7 +16028,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 src1,
                 source,
             }
-        } else if let Some(sign_extend) = vex_sse41_widen_bytes {
+        } else if let Some((sign_extend, source_element_bytes)) = vex_sse41_widen_bytes {
             if src1 != 0 {
                 return Err(DecodeError::Invalid {
                     opcode,
@@ -16036,8 +16039,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 // The valid 256-bit AVX2 variants are outside this implementation slice.
                 return Err(unsupported(self.length));
             }
-            Operation::VexSse41WidenBytes {
+            Operation::VexSse41Widen {
                 sign_extend,
+                source_element_bytes,
                 destination,
                 source,
             }
@@ -19713,7 +19717,7 @@ impl Operation {
             | Self::VexSse2Int { source, .. }
             | Self::VexSsse3Int { source, .. }
             | Self::VexSse41MinMax { source, .. }
-            | Self::VexSse41WidenBytes { source, .. }
+            | Self::VexSse41Widen { source, .. }
             | Self::VexCross { source, .. }
             | Self::VexAvx2 { source, .. }
             | Self::VexShiftImm { source, .. }

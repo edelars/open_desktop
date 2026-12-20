@@ -1061,7 +1061,7 @@ fn vex_without_osxsave_is_ud() {
 /// missing gate or incorrect ordering becomes a recorded guest read.
 #[test]
 fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
-    let forms: [&[u8]; 32] = [
+    let forms: [&[u8]; 34] = [
         &[0xc5, 0xf0, 0x58, 0x00],       // VADDPS xmm0,xmm1,[rax] -> VexFpArith
         &[0xc5, 0xf8, 0x10, 0x00],       // VMOVUPS xmm0,[rax] -> VexMove128
         &[0xc5, 0xf0, 0x57, 0x00],       // VXORPS xmm0,xmm1,[rax] -> VexLogicPermute
@@ -1094,6 +1094,8 @@ fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
         &[0xc4, 0xe1, 0xf9, 0xf7, 0xc1], // VMASKMOVDQU xmm0,xmm1 (WIG)
         &[0xc4, 0xe2, 0x79, 0x20, 0x00], // VPMOVSXBW xmm0,m64
         &[0xc4, 0xe2, 0x79, 0x30, 0x00], // VPMOVZXBW xmm0,m64
+        &[0xc4, 0xe2, 0x79, 0x23, 0x00], // VPMOVSXWD xmm0,m64
+        &[0xc4, 0xe2, 0x79, 0x33, 0x00], // VPMOVZXWD xmm0,m64
     ];
 
     for code in forms {
@@ -12633,8 +12635,8 @@ fn a7_2d_vex128_pmovsxzx_bw_extend_only_low_m64() {
                 long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
                     .expect("VEX.128 byte-to-word widening decodes");
             assert_eq!(decoded.vex.unwrap().w, w);
-            assert!(matches!(decoded.operation, Operation::VexSse41WidenBytes {
-                sign_extend: decoded_sign, destination: 0, source: Sse3Source::Register(1)
+            assert!(matches!(decoded.operation, Operation::VexSse41Widen {
+                sign_extend: decoded_sign, source_element_bytes: 1, destination: 0, source: Sse3Source::Register(1)
             } if decoded_sign == sign_extend));
 
             let mut state = state_with(CR4_OSXSAVE);
@@ -12675,8 +12677,9 @@ fn a7_2d_vex128_pmovsxzx_bw_extend_only_low_m64() {
         .expect("extended widening registers decode");
     assert!(matches!(
         decoded.operation,
-        Operation::VexSse41WidenBytes {
+        Operation::VexSse41Widen {
             sign_extend: true,
+            source_element_bytes: 1,
             destination: 8,
             source: Sse3Source::Register(9)
         }
@@ -12814,5 +12817,173 @@ fn a7_2d_pmovsxzx_bw_xcr0_gate_precedes_m64_read() {
         assert_eq!(state, before);
         assert!(memory.reads.is_empty());
         assert!(memory.writes.is_empty());
+    }
+}
+
+#[test]
+fn a7_2d_vex128_pmovsxzx_wd_extend_low_four_words() {
+    let input_words = [0x0000u16, 0x7fff, 0x8000, 0xffff];
+    let mut input = [0u8; 8];
+    let mut sign_expected = [0u8; 16];
+    let mut zero_expected = [0u8; 16];
+    for (lane, word) in input_words.into_iter().enumerate() {
+        input[lane * 2..lane * 2 + 2].copy_from_slice(&word.to_le_bytes());
+        let signed = i32::from(word as i16);
+        let unsigned = i32::from(word);
+        sign_expected[lane * 4..lane * 4 + 4].copy_from_slice(&signed.to_le_bytes());
+        zero_expected[lane * 4..lane * 4 + 4].copy_from_slice(&unsigned.to_le_bytes());
+    }
+
+    for (opcode, sign_extend, expected) in
+        [(0x23, true, sign_expected), (0x33, false, zero_expected)]
+    {
+        for (w, prefix_w) in [(false, 0x79), (true, 0xf9)] {
+            let code = [0xc4, 0xe2, prefix_w, opcode, 0xc1]; // dst xmm0, source xmm1
+            let decoded =
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                    .expect("VEX.128 word-to-dword widening decodes");
+            assert_eq!(decoded.vex.unwrap().w, w);
+            assert!(matches!(decoded.operation, Operation::VexSse41Widen {
+                sign_extend: decoded_sign, source_element_bytes: 2, destination: 0,
+                source: Sse3Source::Register(1)
+            } if decoded_sign == sign_extend));
+            let mut state = state_with(CR4_OSXSAVE);
+            state.rflags = 0x8d7;
+            state.sse.as_mut().unwrap().xmm[1][..8].copy_from_slice(&input);
+            state.sse.as_mut().unwrap().xmm[1][8..].fill(0xff); // poison ignored words
+            state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+            let flags = state.rflags;
+            let mxcsr = state.sse.as_ref().unwrap().mxcsr;
+            let mut memory = Ram::new(CODE, &code);
+            assert!(matches!(
+                execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                StepOutcome::Advanced
+            ));
+            assert_eq!(state.sse.as_ref().unwrap().xmm[0], expected);
+            assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+            assert_eq!(state.rflags, flags);
+            assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr);
+        }
+
+        // Destination aliases the low-eight-byte XMM source.
+        let code = [0xc4, 0xe2, 0x79, opcode, 0xc0];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[0][..8].copy_from_slice(&input);
+        let mut memory = Ram::new(CODE, &code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(state.sse.as_ref().unwrap().xmm[0], expected);
+    }
+
+    // Extended destination/source XMM indices execute with VEX.R/B.
+    let code = [0xc4, 0x02, 0x79, 0x23, 0xc1]; // xmm8 = sign-extend xmm9 words
+    let mut state = state_with(CR4_OSXSAVE);
+    state.sse.as_mut().unwrap().xmm[9][..8].copy_from_slice(&input);
+    let mut memory = Ram::new(CODE, &code);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(state.sse.as_ref().unwrap().xmm[8], sign_expected);
+
+    for opcode in [0x23, 0x33] {
+        // Unaligned exact m64 read.
+        let code = [0xc4, 0xe2, 0x79, opcode, 0x00];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = DATA + 3;
+        let mut data = vec![0x55; 0x1000];
+        data[3..11].copy_from_slice(&input);
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data,
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(memory.reads, vec![(DATA + 3, 8)]);
+        assert_eq!(
+            state.sse.as_ref().unwrap().xmm[0],
+            if opcode == 0x23 {
+                sign_expected
+            } else {
+                zero_expected
+            }
+        );
+
+        // m64 ending at page boundary is accepted with no overread.
+        state.rip = CODE;
+        state.gpr[Register::Rax as usize] = DATA + 0xff8;
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data: vec![0; 0x1000],
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(memory.reads, vec![(DATA + 0xff8, 8)]);
+
+        // Crossing-page #PF leaves destination and RIP unchanged.
+        state.rip = CODE;
+        state.gpr[Register::Rax as usize] = DATA + 0xffd;
+        state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+        let before = state.clone();
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data: vec![0; 0x1000],
+            reads: Vec::new(),
+            fail_at: Some(DATA + 0x1000),
+        };
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault)
+            if fault.vector == 14 && fault.error_code == Some(0) && fault.linear_address == Some(DATA + 0x1000)));
+        assert_eq!(memory.reads, vec![(DATA + 0xffd, 8)]);
+        assert_eq!(state, before);
+    }
+}
+
+#[test]
+fn a7_2d_pmovsxzx_wd_reserved_and_wide_encodings_fail_closed() {
+    for opcode in [0x23, 0x33] {
+        for pp in [0x78, 0x7a, 0x7b] {
+            let code = [0xc4, 0xe2, pp, opcode, 0x00];
+            let mut state = state_with(CR4_OSXSAVE);
+            state.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fff8;
+            let before = state.clone();
+            let mut memory = VexAdmissionMemory::new(&code);
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+            assert_eq!(state, before);
+            assert!(memory.reads.is_empty());
+        }
+        let bad_vvvv = [0xc4, 0xe2, 0x71, opcode, 0x00];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fff8;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&bad_vvvv);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+
+        let wide = [0xc4, 0xe2, 0x7d, opcode, 0x00];
+        let mut state = state_with(CR4_OSXSAVE);
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&wide);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Unsupported { opcode: value } if value == opcode));
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
     }
 }
