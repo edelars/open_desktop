@@ -1558,6 +1558,10 @@ pub enum VexCrossKind {
     Broadcastf128,
     /// `66 0F38.W0 59` VPBROADCASTQ from a register low qword or memory qword.
     Broadcastq,
+    /// `66 0F3A 0C /r ib` VBLENDPS: imm8 bit per dword selects src2 when set.
+    Blendps,
+    /// `66 0F3A 0D /r ib` VBLENDPD: imm8 bit per qword selects src2 when set.
+    Blendpd,
     /// `66 0F38 5A` VBROADCASTI128.
     Broadcasti128,
     /// `66 0F D7` VPMOVMSKB r32/r64, ymm (mask over the full width).
@@ -14992,6 +14996,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // VBLENDPS/PD are both `66`-prefixed map-0F3A forms. Intel SDM rev.
+        // 090's opcode table defines no pp=00/F2/F3 variant for these opcodes.
+        if vex.map == 3 && matches!(opcode_byte, 0x0c | 0x0d) && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // VEX.128.66.0F3A 22 /r ib: VPINSRD. VEX.W and VEX.L are reserved
         // for this form; unlike the legacy encoding, vvvv supplies the merge
         // source and the destination's upper YMM half is cleared on commit.
@@ -15477,6 +15489,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else if vex.map == 3 {
             match (opcode_byte, prefixes.operand_override) {
                 (0x01, true) if vex.w => Some(VexCrossKind::Permpd),
+                (0x0c, true) => Some(VexCrossKind::Blendps),
+                (0x0d, true) => Some(VexCrossKind::Blendpd),
                 (0x04, true) => Some(VexCrossKind::PermilpsImm),
                 (0x05, true) => Some(VexCrossKind::PermilpdImm),
                 (0x06, true) => Some(VexCrossKind::Perm2f128),
@@ -16073,6 +16087,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 VexCrossKind::PermilpsImm
                     | VexCrossKind::PermilpdImm
                     | VexCrossKind::Permpd
+                    | VexCrossKind::Blendps
+                    | VexCrossKind::Blendpd
                     | VexCrossKind::Perm2f128
                     | VexCrossKind::Perm2i128
                     | VexCrossKind::Insertf128
@@ -24774,8 +24790,9 @@ mod tests {
                 "{bytes:02x?}"
             );
         }
-        // Scalar moves are 128-bit operations; VEX.L is ignored.
-        let mut memory = Memory::new(&[0xc5, 0xff, 0x10, 0x03]);
+        // Canonical scalar moves use L=0; L=1 is unpredictable and is not
+        // assigned an architectural #UD by the decoder.
+        let mut memory = Memory::new(&[0xc5, 0xfb, 0x10, 0x03]);
         assert!(matches!(
             memory.decode().unwrap().operation,
             Operation::VexMoveScalar {
@@ -24786,7 +24803,7 @@ mod tests {
                 source: Sse3Source::Memory(_),
             }
         ));
-        let mut memory = Memory::new(&[0xc5, 0xff, 0x10, 0xca]);
+        let mut memory = Memory::new(&[0xc5, 0xfb, 0x10, 0xca]);
         assert_eq!(
             memory.decode().unwrap().operation,
             Operation::VexMoveScalar {
@@ -24797,7 +24814,7 @@ mod tests {
                 source: Sse3Source::Register(2),
             }
         );
-        let mut memory = Memory::new(&[0xc5, 0xff, 0x11, 0xca]);
+        let mut memory = Memory::new(&[0xc5, 0xfb, 0x11, 0xca]);
         assert_eq!(
             memory.decode().unwrap().operation,
             Operation::VexMoveScalar {
@@ -24808,10 +24825,15 @@ mod tests {
                 source: Sse3Source::Register(1),
             }
         );
-        let mut memory = Memory::new(&[0xc5, 0xff, 0x2a, 0xc1]);
+        let mut memory = Memory::new(&[0xc5, 0xfb, 0x2a, 0xc1]);
         assert!(matches!(
             memory.decode().unwrap().operation,
             Operation::VexCvtFromInt { bits: 128, .. }
+        ));
+        let mut memory = Memory::new(&[0xc5, 0xff, 0x10, 0x03]);
+        assert!(matches!(
+            memory.decode(),
+            Err(DecodeError::Unsupported { .. })
         ));
         let mut memory = Memory::new(&[0xc4, 0xe1, 0x7b, 0x11, 0x03]);
         assert!(matches!(
