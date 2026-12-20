@@ -51914,6 +51914,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
     if let Operation::VexSse41Widen {
         sign_extend,
         source_element_bytes,
+        destination_element_bytes,
         destination,
         source,
     } = instruction.operation
@@ -51922,7 +51923,13 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             state,
             memory,
             context,
-            (sign_extend, source_element_bytes, destination, source),
+            (
+                sign_extend,
+                source_element_bytes,
+                destination_element_bytes,
+                destination,
+                source,
+            ),
             next_rip,
         );
     }
@@ -76068,12 +76075,18 @@ fn step_vex_sse41_minmax(
     Ok(StepOutcome::Advanced)
 }
 
-/// A7.2d: AVX.128 byte/word widening, reading the low eight source bytes.
+/// A7.2d: AVX.128 byte/word widening; BW/WD read eight source bytes, WQ reads four.
 fn step_vex_sse41_widen(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
     context: AccessContext,
-    (sign_extend, source_element_bytes, destination, source): (bool, u8, u8, Sse3Source),
+    (sign_extend, source_element_bytes, destination_element_bytes, destination, source): (
+        bool,
+        u8,
+        u8,
+        u8,
+        Sse3Source,
+    ),
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     if let Some(outcome) = vex_osxsave_gate(state) {
@@ -76087,6 +76100,8 @@ fn step_vex_sse41_widen(
     }
 
     let mut bytes = [0u8; 8];
+    let source_bytes =
+        16 / usize::from(destination_element_bytes) * usize::from(source_element_bytes);
     match source {
         Sse3Source::Register(index) => {
             let xmm = &state
@@ -76094,24 +76109,24 @@ fn step_vex_sse41_widen(
                 .as_ref()
                 .expect("VEX SSE4.1 state was prevalidated")
                 .xmm[usize::from(index)];
-            bytes.copy_from_slice(&xmm[..8]);
+            bytes[..source_bytes].copy_from_slice(&xmm[..source_bytes]);
         }
         Sse3Source::Memory(operand) => {
             let address = match operand.linear_address_48(state, next_rip) {
                 Ok(address) => address,
                 Err(fault) => return Ok(StepOutcome::Fault(fault)),
             };
-            if let Err(error) = operand.access_range_address_48(state, next_rip, bytes.len()) {
+            if let Err(error) = operand.access_range_address_48(state, next_rip, source_bytes) {
                 return report_memory_error(error);
             }
-            if let Err(error) = memory.read(address, context, &mut bytes) {
+            if let Err(error) = memory.read(address, context, &mut bytes[..source_bytes]) {
                 return report_memory_error(error);
             }
         }
     }
     let mut result = [0u8; 16];
-    let destination_element_bytes = usize::from(source_element_bytes) * 2;
-    for lane in 0..8 / usize::from(source_element_bytes) {
+    let destination_element_bytes = usize::from(destination_element_bytes);
+    for lane in 0..16 / destination_element_bytes {
         let start = lane * usize::from(source_element_bytes);
         let source_value = if source_element_bytes == 1 {
             i64::from(bytes[start])
@@ -76130,6 +76145,7 @@ fn step_vex_sse41_widen(
         match destination_element_bytes {
             2 => result[lane * 2..lane * 2 + 2].copy_from_slice(&(value as i16).to_le_bytes()),
             4 => result[lane * 4..lane * 4 + 4].copy_from_slice(&(value as i32).to_le_bytes()),
+            8 => result[lane * 8..lane * 8 + 8].copy_from_slice(&value.to_le_bytes()),
             _ => unreachable!("widening source element width was validated by decode"),
         }
     }

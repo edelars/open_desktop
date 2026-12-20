@@ -3862,6 +3862,7 @@ pub enum Operation {
     VexSse41Widen {
         sign_extend: bool,
         source_element_bytes: u8,
+        destination_element_bytes: u8,
         destination: u8,
         source: Sse3Source,
     },
@@ -15066,7 +15067,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
-        if vex.map == 2 && matches!(opcode_byte, 0x20 | 0x23 | 0x30 | 0x33) && vex.pp != 1 {
+        if vex.map == 2
+            && matches!(opcode_byte, 0x20 | 0x23 | 0x24 | 0x30 | 0x33 | 0x34)
+            && vex.pp != 1
+        {
             return Err(DecodeError::Invalid {
                 opcode,
                 length: self.length,
@@ -15408,10 +15412,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         let vex_sse41_widen_bytes = if vex.map == 2 && vex.pp == 1 {
             match opcode_byte {
-                0x20 => Some((true, 1)),
-                0x23 => Some((true, 2)),
-                0x30 => Some((false, 1)),
-                0x33 => Some((false, 2)),
+                0x20 => Some((true, 1, 2)),
+                0x23 => Some((true, 2, 4)),
+                0x24 => Some((true, 2, 8)),
+                0x30 => Some((false, 1, 2)),
+                0x33 => Some((false, 2, 4)),
+                0x34 => Some((false, 2, 8)),
                 _ => None,
             }
         } else {
@@ -16028,7 +16034,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 src1,
                 source,
             }
-        } else if let Some((sign_extend, source_element_bytes)) = vex_sse41_widen_bytes {
+        } else if let Some((sign_extend, source_element_bytes, destination_element_bytes)) =
+            vex_sse41_widen_bytes
+        {
             if src1 != 0 {
                 return Err(DecodeError::Invalid {
                     opcode,
@@ -16042,6 +16050,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             Operation::VexSse41Widen {
                 sign_extend,
                 source_element_bytes,
+                destination_element_bytes,
                 destination,
                 source,
             }
