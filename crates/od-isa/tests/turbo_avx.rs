@@ -9040,6 +9040,245 @@ fn vex_shift_imm_saturation_and_invalid_digit() {
     );
 }
 
+#[test]
+fn a7_2e_vpsrlq_immediate_width_counts_aliases_and_gates() {
+    use od_isa::long_decode::VexShiftImmKind as SK;
+
+    let values = [
+        u64::MAX,
+        0x8000_0000_0000_0001,
+        0x0123_4567_89ab_cdef,
+        0xfedc_ba98_7654_3210,
+    ];
+    let qwords = |values: &[u64]| {
+        let mut bytes = Vec::with_capacity(values.len() * 8);
+        for value in values {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    };
+
+    // VEX.NDD.256.66.0F.WIG 73 /2 ib: vvvv is the destination, ModRM.reg
+    // is fixed /2, and ModRM.r/m is a YMM register source (not memory).
+    for p1 in [0x75, 0xf5] {
+        // W=0 and W=1 are both accepted (WIG).
+        for count in [0u8, 1, 63, 64, 65, 0xff] {
+            let code = [0xc4, 0xe1, p1, 0x73, 0xd2, count]; // ymm1 = ymm2 >> count
+            let decoded =
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                    .expect("VPSRLQ immediate register form decodes");
+            assert!(matches!(
+                decoded.operation,
+                Operation::VexShiftImm {
+                    kind: SK::Psrlq,
+                    bits: 256,
+                    destination: 1,
+                    source: Sse3Source::Register(2),
+                    immediate,
+                } if immediate == count
+            ));
+
+            let mut state = state_with(CR4_OSXSAVE);
+            state.xcr0 = Some(0b110);
+            state.rflags = 0x8d7;
+            state.sse.as_mut().unwrap().mxcsr = 0x1f80;
+            state.sse.as_mut().unwrap().xmm[1] = [0x55; 16];
+            state.sse.as_mut().unwrap().ymm_hi[1] = [0xaa; 16];
+            state.sse.as_mut().unwrap().xmm[2].copy_from_slice(&qwords(&values[..2]));
+            state.sse.as_mut().unwrap().ymm_hi[2].copy_from_slice(&qwords(&values[2..]));
+            let flags_before = state.rflags;
+            let mxcsr_before = state.sse.as_ref().unwrap().mxcsr;
+            let mut memory = Ram::new(CODE, &code);
+            assert!(matches!(
+                execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                StepOutcome::Advanced
+            ));
+            let actual = state.sse.as_ref().unwrap();
+            for lane in 0..4 {
+                let bytes = if lane < 2 {
+                    &actual.xmm[1]
+                } else {
+                    &actual.ymm_hi[1]
+                };
+                let local_lane = lane % 2;
+                let got = u64::from_le_bytes(
+                    bytes[local_lane * 8..local_lane * 8 + 8]
+                        .try_into()
+                        .unwrap(),
+                );
+                let expected = if count >= 64 {
+                    0
+                } else {
+                    values[lane] >> count
+                };
+                assert_eq!(got, expected, "p1={p1:#04x}, count={count}, lane={lane}");
+            }
+            assert_eq!(state.rflags, flags_before);
+            assert_eq!(actual.mxcsr, mxcsr_before);
+        }
+    }
+
+    // The destination may alias the ModRM.r/m source; immediate shifts have
+    // no separate merge source because VEX.vvvv names the destination.
+    let alias = [0xc4, 0xe1, 0x6d, 0x73, 0xd2, 1]; // ymm2 = ymm2 >> 1
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.sse.as_mut().unwrap().xmm[2].copy_from_slice(&qwords(&values[..2]));
+    state.sse.as_mut().unwrap().ymm_hi[2].copy_from_slice(&qwords(&values[2..]));
+    let mut memory = Ram::new(CODE, &alias);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    for lane in 0..4 {
+        let bytes = if lane < 2 {
+            &state.sse.as_ref().unwrap().xmm[2]
+        } else {
+            &state.sse.as_ref().unwrap().ymm_hi[2]
+        };
+        let got = u64::from_le_bytes(
+            bytes[(lane % 2) * 8..(lane % 2) * 8 + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(got, values[lane] >> 1);
+    }
+
+    // Extended VEX.vvvv destination and ModRM.r/m source registers.
+    let high_regs = [0xc4, 0x41, 0xb5, 0x73, 0xd2, 1]; // ymm9 = ymm10 >> 1, W=1
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.sse.as_mut().unwrap().xmm[10].copy_from_slice(&qwords(&values[..2]));
+    state.sse.as_mut().unwrap().ymm_hi[10].copy_from_slice(&qwords(&values[2..]));
+    let mut memory = Ram::new(CODE, &high_regs);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(
+        state.sse.as_ref().unwrap().xmm[9],
+        qwords(&values[..2])
+            .chunks_exact(8)
+            .map(|lane| (u64::from_le_bytes(lane.try_into().unwrap()) >> 1).to_le_bytes())
+            .flatten()
+            .collect::<Vec<_>>()[..]
+    );
+    assert_eq!(
+        state.sse.as_ref().unwrap().ymm_hi[9],
+        qwords(&values[2..])
+            .chunks_exact(8)
+            .map(|lane| (u64::from_le_bytes(lane.try_into().unwrap()) >> 1).to_le_bytes())
+            .flatten()
+            .collect::<Vec<_>>()[..]
+    );
+
+    // The 128-bit sibling is AVX, and clears the destination's YMM-high state.
+    let xmm_code = [0xc5, 0xf1, 0x73, 0xd2, 1]; // xmm1 = xmm2 >> 1
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.sse.as_mut().unwrap().xmm[1] = [0xaa; 16];
+    state.sse.as_mut().unwrap().ymm_hi[1] = [0xbb; 16];
+    state.sse.as_mut().unwrap().xmm[2].copy_from_slice(&qwords(&values[..2]));
+    let mut memory = Ram::new(CODE, &xmm_code);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(
+        state.sse.as_ref().unwrap().xmm[1],
+        qwords(&values[..2])
+            .chunks_exact(8)
+            .flat_map(|lane| (u64::from_le_bytes(lane.try_into().unwrap()) >> 1).to_le_bytes())
+            .collect::<Vec<_>>()
+            .as_slice()
+    );
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[1], [0; 16]);
+
+    // Keep the other 0F 73 extensions admitted: /3=PSRLDQ, /6=PSLLQ and
+    // /7=PSLLDQ are siblings, not VPSRLQ. /3 and /7 also execute in
+    // vex_shift_imm_forms; exercise /6 here as well.
+    for (digit, expected_kind) in [(3, SK::Psrldq), (6, SK::Psllq), (7, SK::Pslldq)] {
+        let modrm = 0xc2 | (digit << 3);
+        let code = [0xc4, 0xe1, 0x75, 0x73, modrm, 1];
+        let decoded =
+            long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                .expect("other documented 0F 73 extension remains admitted");
+        assert!(matches!(
+            decoded.operation,
+            Operation::VexShiftImm {
+                kind,
+                bits: 256,
+                destination: 1,
+                source: Sse3Source::Register(2),
+                immediate: 1,
+            } if kind == expected_kind
+        ));
+    }
+    let psllq = [0xc4, 0xe1, 0x75, 0x73, 0xf2, 1]; // ymm1 = ymm2 << 1 (/6)
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.sse.as_mut().unwrap().xmm[2].copy_from_slice(&qwords(&values[..2]));
+    state.sse.as_mut().unwrap().ymm_hi[2].copy_from_slice(&qwords(&values[2..]));
+    let mut memory = Ram::new(CODE, &psllq);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    let shifted = [
+        &state.sse.as_ref().unwrap().xmm[1],
+        &state.sse.as_ref().unwrap().ymm_hi[1],
+    ];
+    for (half, bytes) in shifted.into_iter().enumerate() {
+        for lane in 0..2 {
+            let got = u64::from_le_bytes(bytes[lane * 8..lane * 8 + 8].try_into().unwrap());
+            assert_eq!(got, values[half * 2 + lane].wrapping_shl(1));
+        }
+    }
+
+    // Opcode 73 /2 is register-only. Invalid pp, ModRM.mod, or extension
+    // combinations become #UD without a data read; W is WIG and both L values
+    // are valid widths, so neither is an invalid-field case.
+    for malformed in [
+        [0xc4, 0xe1, 0x74, 0x73, 0x12, 1], // pp=none, apparent memory operand
+        [0xc4, 0xe1, 0x76, 0x73, 0x12, 1], // pp=F3
+        [0xc4, 0xe1, 0x77, 0x73, 0x12, 1], // pp=F2
+        [0xc4, 0xe1, 0x75, 0x73, 0x12, 1], // mod=00, /2: memory is forbidden
+        [0xc4, 0xe1, 0x75, 0x73, 0xc2, 1], // /0 is not an opcode-73 extension
+    ] {
+        assert!(
+            matches!(
+                long_decode::decode(
+                    &mut Ram::new(CODE, &malformed),
+                    CODE,
+                    AccessContext::default()
+                ),
+                Err(long_decode::DecodeError::Invalid { .. })
+            ),
+            "{malformed:02x?}"
+        );
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.gpr[Register::Rdx as usize] = DATA;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&malformed);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+        assert!(memory.writes.is_empty());
+    }
+
+    // A valid YMM operation is still rejected before execution if XCR0 lacks
+    // YMM state; the operand is register-only, so no data-memory access occurs.
+    let mut gated = state_with(CR4_OSXSAVE);
+    gated.xcr0 = Some(0b010);
+    let before = gated.clone();
+    let mut memory = Ram::new(CODE, &high_regs);
+    let outcome = execute::step(&mut gated, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+    assert_eq!(gated, before);
+}
+
 /// VPABSD from memory (C4 E2 79 1E 00 = `vpabsd xmm0, [rax]`): AVX memory operands
 /// are unaligned-tolerant; magnitudes execute at misaligned and aligned addresses alike.
 #[test]

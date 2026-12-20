@@ -15083,6 +15083,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // The VEX packed-immediate shift groups 71/72/73 have mandatory 66.
+        // Reject other pp encodings before attempting ModRM/address decode.
+        if vex.map == 1 && matches!(opcode_byte, 0x71..=0x73) && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // VPUNPCKLBW is the only VEX opcode 60 form: it requires mandatory
         // 66. The legacy no-prefix 0F 60 form is MMX, which VEX cannot encode;
         // pp=00 therefore has no VEX instruction and is #UD (SDM §§2.3.6.3,
@@ -16136,6 +16144,18 @@ impl<M: GuestMemory> Fetch<'_, M> {
             let destination = ((modrm >> 3) & 7) | ((rex & 4) << 1);
             (modrm, source, destination)
         };
+        if shift_group && opcode_byte == 0x73 {
+            let digit = (modrm >> 3) & 7;
+            // The 0F 73 immediate qword/byte shifts are register-only. For
+            // VPSRLQ, /2 is the fixed opcode extension; the other 0F 73
+            // extensions remain the documented /3, /6 and /7 siblings.
+            if modrm >> 6 != 3 || !matches!(digit, 2 | 3 | 6 | 7) {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+        }
         let operation = if shift_group {
             use VexShiftImmKind as SK;
             let digit = (modrm >> 3) & 7;

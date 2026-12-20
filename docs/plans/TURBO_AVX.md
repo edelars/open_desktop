@@ -802,3 +802,14 @@ access, with RFLAGS and MXCSR preserved. The forms and their AVX2 ownership
 match the Intel SDM rev. 090 Vol. 2B `PAND`, `PANDN` and `PXOR` entries. No
 CPUID bit or Turbo template changed; direct interpreter coverage does not
 establish target-kernel dispatch or a performance result.
+
+The next A7.2e slice adds a direct immediate-shift test for `VPSRLQ`:
+`VEX.NDD.128/256.66.0F.WIG 73 /2 ib`. The destination is encoded in
+`VEX.vvvv`; `ModRM.reg` is the fixed `/2` extension and `ModRM.r/m` must be a
+register source. Both L widths are valid, W is ignored, and counts at least 64
+produce zero. The test exercises L=1 AVX2 with W=0/1 at counts 0, 1, 63, 64,
+65 and 255, plus L=0 AVX behavior, aliasing, high registers, flags/MXCSR and
+XCR0. Invalid pp, a memory ModRM form and an invalid extension produce `#UD`
+without reading guest data. The source form, width ownership and edge behavior
+match the Intel SDM rev. 090 Vol. 2B `PSRLQ` entry. No CPUID or Turbo template
+changed; these checks do not establish target dispatch or performance.
