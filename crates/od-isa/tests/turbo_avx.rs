@@ -3266,6 +3266,401 @@ fn vex_immediate_blends_invalid_pp_and_xcr0_gate_before_memory_access() {
 }
 
 #[test]
+fn vex_variable_blends_exhaust_mask_registers_and_ignored_imm_nibble() {
+    use long_decode::VexCrossKind as Kind;
+
+    for (opcode, kind, element_bytes) in [
+        (0x4a, Kind::Blendvps, 4usize),
+        (0x4b, Kind::Blendvpd, 8usize),
+    ] {
+        for wide in [false, true] {
+            let vector_bytes = if wide { 32 } else { 16 };
+            for mask_register in 0..16u8 {
+                for ignored_low_nibble in 0..16u8 {
+                    let immediate = (mask_register << 4) | ignored_low_nibble;
+                    let code = [
+                        0xc4,
+                        0xe3,
+                        0x71 | (u8::from(wide) << 2),
+                        opcode,
+                        0xc2,
+                        immediate,
+                    ];
+                    let mut state = state_with(CR4_OSXSAVE);
+                    for byte in 0..32 {
+                        state.sse.as_mut().unwrap().xmm[1][byte % 16] = 0x10 + byte as u8;
+                        state.sse.as_mut().unwrap().xmm[2][byte % 16] = 0x80 + byte as u8;
+                        state.sse.as_mut().unwrap().ymm_hi[1][byte % 16] = 0x10 + byte as u8;
+                        state.sse.as_mut().unwrap().ymm_hi[2][byte % 16] = 0x80 + byte as u8;
+                    }
+                    {
+                        let sse = state.sse.as_mut().unwrap();
+                        for lane in 0..vector_bytes / element_bytes {
+                            let selected = (usize::from(mask_register) + lane) & 1 != 0;
+                            let start = lane * element_bytes;
+                            let high = start + element_bytes - 1;
+                            if wide && start >= 16 {
+                                if selected {
+                                    sse.ymm_hi[usize::from(mask_register)][high - 16] |= 0x80;
+                                }
+                            } else if selected {
+                                sse.xmm[usize::from(mask_register)][high] |= 0x80;
+                            }
+                        }
+                    }
+                    let src1 = [
+                        state.sse.as_ref().unwrap().xmm[1],
+                        state.sse.as_ref().unwrap().ymm_hi[1],
+                    ]
+                    .concat();
+                    let src2 = [
+                        state.sse.as_ref().unwrap().xmm[2],
+                        state.sse.as_ref().unwrap().ymm_hi[2],
+                    ]
+                    .concat();
+                    let mask = [
+                        state.sse.as_ref().unwrap().xmm[usize::from(mask_register)],
+                        state.sse.as_ref().unwrap().ymm_hi[usize::from(mask_register)],
+                    ]
+                    .concat();
+                    let mxcsr_before = state.sse.as_ref().unwrap().mxcsr;
+                    let flags_before = state.rflags;
+                    let mut memory = Ram::new(CODE, &code);
+                    assert!(matches!(
+                        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                        StepOutcome::Advanced
+                    ));
+                    let sse = state.sse.as_ref().unwrap();
+                    assert_eq!(
+                        sse.xmm[0],
+                        expected_variable_blend_lane_bytes(
+                            &src1[..16],
+                            &src2[..16],
+                            &mask[..16],
+                            16,
+                            element_bytes
+                        ),
+                        "opcode={opcode:02x} L={wide} imm={immediate:02x}"
+                    );
+                    assert_eq!(
+                        sse.ymm_hi[0],
+                        if wide {
+                            expected_variable_blend_lane_bytes(
+                                &src1[16..],
+                                &src2[16..],
+                                &mask[16..],
+                                16,
+                                element_bytes,
+                            )
+                        } else {
+                            [0; 16]
+                        },
+                        "opcode={opcode:02x} L={wide} imm={immediate:02x}"
+                    );
+                    assert_eq!(sse.mxcsr, mxcsr_before);
+                    assert_eq!(state.rflags, flags_before);
+                    let decoded = long_decode::decode(
+                        &mut Ram::new(CODE, &code),
+                        CODE,
+                        AccessContext::default(),
+                    )
+                    .unwrap();
+                    assert!(matches!(
+                        decoded.operation,
+                        Operation::VexCross {
+                            kind: decoded_kind,
+                            bits,
+                            immediate: imm,
+                            src1: 1,
+                            destination: 0,
+                            source: Sse3Source::Register(2),
+                        } if decoded_kind == kind && bits == if wide { 256 } else { 128 } && imm == immediate
+                    ));
+                }
+            }
+        }
+    }
+
+    // Destination may alias either data source; inputs are sampled before commit.
+    for (p1, modrm, dest_is_masked_src2) in [(0x79, 0xc2, false), (0x71, 0xc0, true)] {
+        for opcode in [0x4a, 0x4b] {
+            let code = [0xc4, 0xe3, p1, opcode, modrm, 0x3f];
+            let mut state = state_with(CR4_OSXSAVE);
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[1] = [0x12; 16];
+            sse.xmm[2] = [0x84; 16];
+            sse.xmm[0] = if dest_is_masked_src2 {
+                [0x84; 16]
+            } else {
+                [0x12; 16]
+            };
+            sse.xmm[3] = [0x80; 16];
+            let (src1, src2) = if dest_is_masked_src2 {
+                (sse.xmm[1], sse.xmm[0])
+            } else {
+                (sse.xmm[0], sse.xmm[2])
+            };
+            let expected = expected_variable_blend_lane_bytes(
+                &src1,
+                &src2,
+                &sse.xmm[3],
+                16,
+                if opcode == 0x4a { 4 } else { 8 },
+            );
+            let mut memory = Ram::new(CODE, &code);
+            assert!(matches!(
+                execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                StepOutcome::Advanced
+            ));
+            assert_eq!(state.sse.as_ref().unwrap().xmm[0], expected);
+        }
+    }
+}
+
+fn expected_variable_blend_lane_bytes(
+    src1: &[u8],
+    src2: &[u8],
+    mask: &[u8],
+    vector_bytes: usize,
+    element_bytes: usize,
+) -> [u8; 16] {
+    let mut output = [0; 16];
+    for lane in 0..vector_bytes / element_bytes {
+        let start = lane * element_bytes;
+        let source = if mask[start + element_bytes - 1] & 0x80 != 0 {
+            src2
+        } else {
+            src1
+        };
+        output[start..start + element_bytes].copy_from_slice(&source[start..start + element_bytes]);
+    }
+    output
+}
+
+#[test]
+fn vex_variable_blends_memory_are_unaligned_exact_and_fault_atomic() {
+    for (opcode, element_bytes) in [(0x4a, 4usize), (0x4b, 8usize)] {
+        for wide in [false, true] {
+            let vector_bytes = if wide { 32 } else { 16 };
+            let address = DATA + 1;
+            let code = [0xc4, 0xe3, 0x71 | (u8::from(wide) << 2), opcode, 0x00, 0xaf];
+            let data = (0..vector_bytes)
+                .map(|n| 0xa0 + n as u8)
+                .collect::<Vec<_>>();
+            let mut state = state_with(CR4_OSXSAVE);
+            state.gpr[Register::Rax as usize] = address;
+            state.sse.as_mut().unwrap().xmm[0] = [0x55; 16];
+            state.sse.as_mut().unwrap().xmm[1] = [0x11; 16];
+            state.sse.as_mut().unwrap().ymm_hi[1] = [0x22; 16];
+            state.sse.as_mut().unwrap().xmm[10] = [0; 16];
+            state.sse.as_mut().unwrap().ymm_hi[10] = [0; 16];
+            for lane in 0..vector_bytes / element_bytes {
+                if lane % 2 == 1 {
+                    let offset = lane * element_bytes;
+                    if offset >= 16 {
+                        state.sse.as_mut().unwrap().ymm_hi[10][offset - 16 + element_bytes - 1] =
+                            0x80;
+                    } else {
+                        state.sse.as_mut().unwrap().xmm[10][offset + element_bytes - 1] = 0x80;
+                    }
+                }
+            }
+            let src1 = [
+                state.sse.as_ref().unwrap().xmm[1],
+                state.sse.as_ref().unwrap().ymm_hi[1],
+            ]
+            .concat();
+            let mask = [
+                state.sse.as_ref().unwrap().xmm[10],
+                state.sse.as_ref().unwrap().ymm_hi[10],
+            ]
+            .concat();
+            let flags_before = state.rflags;
+            let mxcsr_before = state.sse.as_ref().unwrap().mxcsr;
+            let mut memory = LogicTraceMemory {
+                code: code.to_vec(),
+                data_base: address,
+                data: data.clone(),
+                reads: Vec::new(),
+                fail_at: None,
+            };
+            assert!(matches!(
+                execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                StepOutcome::Advanced
+            ));
+            assert_eq!(
+                memory.reads,
+                if wide {
+                    vec![(address, 16), (address + 16, 16)]
+                } else {
+                    vec![(address, 16)]
+                }
+            );
+            assert_eq!(
+                state.sse.as_ref().unwrap().xmm[0],
+                expected_variable_blend_lane_bytes(
+                    &src1[..16],
+                    &data[..16],
+                    &mask[..16],
+                    16,
+                    element_bytes
+                )
+            );
+            assert_eq!(
+                state.sse.as_ref().unwrap().ymm_hi[0],
+                if wide {
+                    expected_variable_blend_lane_bytes(
+                        &src1[16..],
+                        &data[16..],
+                        &mask[16..],
+                        16,
+                        element_bytes,
+                    )
+                } else {
+                    [0; 16]
+                }
+            );
+            assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr_before);
+            assert_eq!(state.rflags, flags_before);
+
+            let mut fault_state = state_with(CR4_OSXSAVE);
+            fault_state.gpr[Register::Rax as usize] = address;
+            fault_state.sse.as_mut().unwrap().xmm[0] = [0x33; 16];
+            fault_state.sse.as_mut().unwrap().ymm_hi[0] = [0x44; 16];
+            let before = fault_state.clone();
+            let fault_address = address + vector_bytes as u64 - 1;
+            let mut fault_memory = LogicTraceMemory {
+                code: code.to_vec(),
+                data_base: address,
+                data,
+                reads: Vec::new(),
+                fail_at: Some(fault_address),
+            };
+            let outcome = execute::step(
+                &mut fault_state,
+                &mut fault_memory,
+                AccessContext::default(),
+            )
+            .unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14 && fault.linear_address == Some(fault_address))
+            );
+            assert_eq!(fault_state.sse, before.sse);
+            assert_eq!(fault_state.rip, before.rip);
+            assert_eq!(
+                fault_memory.reads,
+                if wide {
+                    vec![(address, 16), (address + 16, 16)]
+                } else {
+                    vec![(address, 16)]
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn vex_variable_blends_reject_bad_w_pp_and_gate_xcr0_before_memory() {
+    const CR4_BASE: u64 = 1 << 5;
+    for opcode in [0x4a, 0x4b] {
+        for pp in [0u8, 2, 3] {
+            let code = [0xc4, 0xe3, 0x70 | pp, opcode, 0x00, 0xff];
+            assert!(
+                matches!(
+                    long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default()),
+                    Err(long_decode::DecodeError::Invalid { .. })
+                ),
+                "{code:02x?}"
+            );
+            let mut state = LongModeState::default();
+            state.rip = CODE;
+            state.activity = Some(od_isa::CpuActivity::Running);
+            state.sti_shadow = Some(od_isa::StiShadow::Clear);
+            state.cr4 = Some(CR4_BASE | CR4_OSFXSR | CR4_OSXSAVE);
+            state.xcr0 = Some(0b111);
+            state.sse = Some(SseState {
+                xmm: [[0x5a; 16]; 16],
+                ymm_hi: [[0xa5; 16]; 16],
+                mxcsr: 0x1f80,
+            });
+            let before = state.clone();
+            let mut memory = VexAdmissionMemory::new(&code);
+            let result = execute::run_with_cpuid_profile(
+                &mut state,
+                &mut memory,
+                execute::RunConfig {
+                    instruction_budget: 1,
+                    stop_rip: None,
+                    context: AccessContext::default(),
+                },
+                &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+                || false,
+            );
+            assert!(
+                matches!(result.exit, execute::RunExit::Fault(ref fault) if fault.vector == 6),
+                "{code:02x?}: {result:?}"
+            );
+            assert_eq!(result.instructions_executed, 0);
+            assert_eq!(state, before);
+            assert!(memory.reads.is_empty());
+            assert!(memory.writes.is_empty());
+        }
+
+        let code = [0xc4, 0xe3, 0xf1, opcode, 0x00, 0xff];
+        assert!(
+            matches!(
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default()),
+                Err(long_decode::DecodeError::Invalid { .. })
+            ),
+            "{code:02x?}"
+        );
+        let mut invalid_w_state = LongModeState::default();
+        invalid_w_state.rip = CODE;
+        invalid_w_state.activity = Some(od_isa::CpuActivity::Running);
+        invalid_w_state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        invalid_w_state.cr4 = Some(CR4_BASE | CR4_OSFXSR | CR4_OSXSAVE);
+        invalid_w_state.xcr0 = Some(0b111);
+        invalid_w_state.sse = Some(SseState {
+            xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0xa5; 16]; 16],
+            mxcsr: 0x1f80,
+        });
+        let invalid_w_before = invalid_w_state.clone();
+        let mut invalid_w_memory = VexAdmissionMemory::new(&code);
+        let invalid_w_result = execute::run_with_cpuid_profile(
+            &mut invalid_w_state,
+            &mut invalid_w_memory,
+            execute::RunConfig {
+                instruction_budget: 1,
+                stop_rip: None,
+                context: AccessContext::default(),
+            },
+            &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+            || false,
+        );
+        assert!(
+            matches!(invalid_w_result.exit, execute::RunExit::Fault(ref fault) if fault.vector == 6)
+        );
+        assert_eq!(invalid_w_result.instructions_executed, 0);
+        assert_eq!(invalid_w_state, invalid_w_before);
+        assert!(invalid_w_memory.reads.is_empty());
+        assert!(invalid_w_memory.writes.is_empty());
+
+        let code = [0xc4, 0xe3, 0x75, opcode, 0x00, 0xff];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b011);
+        state.gpr[Register::Rax as usize] = DATA;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+        assert!(memory.writes.is_empty());
+    }
+}
+
+#[test]
 fn vex_logic_memory_is_unaligned_exact_and_fault_atomic_before_commit() {
     let narrow_code = [0xc4, 0xe1, 0x71, 0x54, 0x00]; // vandpd xmm0,xmm1,[rax]
     let address = DATA + 1;

@@ -76154,6 +76154,34 @@ fn step_vex_cross(
                 put64(&mut out, lane, get64(source, lane));
             }
         }
+        K::Blendvps => {
+            let mask_register = usize::from(immediate >> 4);
+            let mut mask = [0u8; 32];
+            mask[..16].copy_from_slice(&sse.xmm[mask_register]);
+            mask[16..].copy_from_slice(&sse.ymm_hi[mask_register]);
+            for lane in 0..if wide { 8 } else { 4 } {
+                let source = if get32(&mask, lane) & 0x8000_0000 != 0 {
+                    &perm_data[..]
+                } else {
+                    &first[..]
+                };
+                put32(&mut out, lane, get32(source, lane));
+            }
+        }
+        K::Blendvpd => {
+            let mask_register = usize::from(immediate >> 4);
+            let mut mask = [0u8; 32];
+            mask[..16].copy_from_slice(&sse.xmm[mask_register]);
+            mask[16..].copy_from_slice(&sse.ymm_hi[mask_register]);
+            for lane in 0..if wide { 4 } else { 2 } {
+                let source = if get64(&mask, lane) & 0x8000_0000_0000_0000 != 0 {
+                    &perm_data[..]
+                } else {
+                    &first[..]
+                };
+                put64(&mut out, lane, get64(source, lane));
+            }
+        }
         K::Perm2f128 | K::Perm2i128 => {
             // imm8[1:0] / imm8[5:4] select each destination half (Intel SDM Vol. 2B
             // "VPERM2F128"): 00 = src1.lo, 01 = src1.hi, 10 = src2.lo, 11 = src2.hi;

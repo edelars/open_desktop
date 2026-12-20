@@ -1562,6 +1562,10 @@ pub enum VexCrossKind {
     Blendps,
     /// `66 0F3A 0D /r ib` VBLENDPD: imm8 bit per qword selects src2 when set.
     Blendpd,
+    /// `66 0F3A.W0 4A /r /is4` VBLENDVPS: imm8[7:4] selects a vector mask register.
+    Blendvps,
+    /// `66 0F3A.W0 4B /r /is4` VBLENDVPD: imm8[7:4] selects a vector mask register.
+    Blendvpd,
     /// `66 0F38 5A` VBROADCASTI128.
     Broadcasti128,
     /// `66 0F D7` VPMOVMSKB r32/r64, ymm (mask over the full width).
@@ -14996,9 +15000,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
-        // VBLENDPS/PD are both `66`-prefixed map-0F3A forms. Intel SDM rev.
-        // 090's opcode table defines no pp=00/F2/F3 variant for these opcodes.
-        if vex.map == 3 && matches!(opcode_byte, 0x0c | 0x0d) && vex.pp != 1 {
+        // Immediate and variable VBLENDPS/PD are `66`-prefixed map-0F3A
+        // forms. Rev. 090 lists only those pp variants; variable forms also
+        // require W=0 while immediate forms are WIG.
+        if vex.map == 3
+            && matches!(opcode_byte, 0x0c | 0x0d | 0x4a | 0x4b)
+            && (vex.pp != 1 || (matches!(opcode_byte, 0x4a | 0x4b) && vex.w))
+        {
             return Err(DecodeError::Invalid {
                 opcode,
                 length: self.length,
@@ -15491,6 +15499,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 (0x01, true) if vex.w => Some(VexCrossKind::Permpd),
                 (0x0c, true) => Some(VexCrossKind::Blendps),
                 (0x0d, true) => Some(VexCrossKind::Blendpd),
+                (0x4a, true) if !vex.w => Some(VexCrossKind::Blendvps),
+                (0x4b, true) if !vex.w => Some(VexCrossKind::Blendvpd),
                 (0x04, true) => Some(VexCrossKind::PermilpsImm),
                 (0x05, true) => Some(VexCrossKind::PermilpdImm),
                 (0x06, true) => Some(VexCrossKind::Perm2f128),
@@ -16089,6 +16099,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | VexCrossKind::Permpd
                     | VexCrossKind::Blendps
                     | VexCrossKind::Blendpd
+                    | VexCrossKind::Blendvps
+                    | VexCrossKind::Blendvpd
                     | VexCrossKind::Perm2f128
                     | VexCrossKind::Perm2i128
                     | VexCrossKind::Insertf128

@@ -397,9 +397,11 @@ Proposed gates:
    no-commit. Immediate VBLENDPS/PD are now directly covered for all 256
    imm8 values, source order/aliases, both widths and W values, unaligned
    m128/m256 memory, #PF no-commit, invalid-pp and XCR0 ordering. Variable
-   VBLENDVPS/PD, VPTEST and AVX masked moves remain separate work; aligned
-   packed-move alignment faults and complete R/B memory-address cases also
-   remain open.
+   VBLENDVPS/PD now cover the SDM `66.0F3A.W0 4A/4B /is4` forms, all mask
+   register selectors and ignored low-nibble values, per-lane sign-bit
+   selection, aliases, memory faults and XCR0 ordering. VPTEST and AVX masked
+   moves remain separate work; aligned packed-move alignment faults and
+   complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
    VCVTPD2DQ/VCVTTPD2DQ VEX.128/256 rounding or truncation, signed bounds,
    exception masks, source widths, XCR0 order and #PF atomicity. The paired
