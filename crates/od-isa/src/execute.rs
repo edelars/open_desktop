@@ -40395,6 +40395,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexZeroUpper { .. }
                                 | Operation::VexLogicPermute { .. }
                                 | Operation::VexSse2Int { .. }
+                                | Operation::VexSsse3Int { .. }
                                 | Operation::VexCross { .. }
                                 | Operation::VexAvx2 { .. }
                                 | Operation::VexShiftImm { .. }
@@ -51291,6 +51292,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexZeroUpper { .. }
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
+        | Operation::VexSsse3Int { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
         | Operation::VexPinsrd { .. }
@@ -51871,6 +51873,21 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             memory,
             context,
             (kind, bits, destination, src1, source, immediate),
+            next_rip,
+        );
+    }
+    if let Operation::VexSsse3Int {
+        kind,
+        destination,
+        src1,
+        source,
+    } = instruction.operation
+    {
+        return step_vex_ssse3_int(
+            state,
+            memory,
+            context,
+            (kind, destination, src1, source),
             next_rip,
         );
     }
@@ -66361,6 +66378,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexZeroUpper { .. }
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
+        | Operation::VexSsse3Int { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
         | Operation::VexPinsrd { .. }
@@ -75887,6 +75905,64 @@ fn step_vex_sse2_int(
     } else {
         sse.ymm_hi[d] = [0; 16];
     }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// A7.2d: AVX.128 VPSHUFB. VEX.vvvv is the byte-data input and ModRM.r/m
+/// supplies the byte-control vector. Unlike the legacy SSSE3 form, this VEX
+/// memory operand is unaligned; it is still one architectural 16-byte read.
+fn step_vex_ssse3_int(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, destination, data_source, control_source): (Ssse3IntKind, u8, u8, Sse3Source),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_gate(state, 128) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse2_gate_fault(state) {
+        return Ok(outcome);
+    }
+
+    let data = state
+        .sse
+        .as_ref()
+        .expect("VEX SSSE3 state was prevalidated")
+        .xmm[usize::from(data_source)];
+    let mut controls = [0u8; 16];
+    match control_source {
+        Sse3Source::Register(index) => {
+            controls = state
+                .sse
+                .as_ref()
+                .expect("VEX SSSE3 state was prevalidated")
+                .xmm[usize::from(index)];
+        }
+        Sse3Source::Memory(operand) => {
+            let address = match operand.linear_address_48(state, next_rip) {
+                Ok(address) => address,
+                Err(fault) => return Ok(StepOutcome::Fault(fault)),
+            };
+            if let Err(error) = operand.access_range_address_48(state, next_rip, controls.len()) {
+                return report_memory_error(error);
+            }
+            if let Err(error) = memory.read(address, context, &mut controls) {
+                return report_memory_error(error);
+            }
+        }
+    }
+    let result = ssse3_int_result(kind, data, controls, 0);
+    let sse = state
+        .sse
+        .as_mut()
+        .expect("VEX SSSE3 state was prevalidated");
+    sse.xmm[usize::from(destination)] = result;
+    sse.ymm_hi[usize::from(destination)] = [0; 16];
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
 }

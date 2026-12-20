@@ -600,6 +600,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::VexZeroUpper { .. }
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
+        | Operation::VexSsse3Int { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
         | Operation::VexPinsrd { .. }

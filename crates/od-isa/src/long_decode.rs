@@ -3840,6 +3840,16 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
+    /// A7.2d: the AVX 128-bit VPSHUFB form. `src1` is the shuffled byte data
+    /// and `source` is the byte-control vector; the AVX2 256-bit
+    /// sibling is kept outside this operation until its feature contract is
+    /// audited.
+    VexSsse3Int {
+        kind: Ssse3IntKind,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
+    },
     /// TURBO_AVX A4b: a VEX cross-lane AVX2 form (VPERMILPS/PD, VPERMPS/PD, VPERM2F128,
     /// VINSERTF128, VEXTRACTF128, VBROADCASTSS/SD/F128/I128, VPMOVMSKB wide). Semantics
     /// are 256-bit (not two independent 128-bit lanes) except where the kind says
@@ -15033,6 +15043,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // VPSHUFB has only the mandatory-66 map-0F38 form. Treat other pp
+        // combinations as architectural #UD before decoding/accessing r/m.
+        if vex.map == 2 && opcode_byte == 0x00 && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         if vex.map == 2 && matches!(opcode_byte, 0x0e | 0x0f) && vex.pp != 1 {
             return Err(DecodeError::Invalid {
                 opcode,
@@ -15313,6 +15331,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else {
             None
         };
+        // The VEX.128 form is AVX-owned; its valid VEX.256 sibling requires
+        // AVX2 and remains explicitly Unsupported in this slice.
+        let vpshufb = vex.map == 2 && vex.pp == 1 && opcode_byte == 0x00;
         // TURBO_NEON_DIRECT N3: VCVTPH2PS (map 2, pp=66, W=0) / VCVTPS2PH (map 3, pp=66, W=0).
         let f16c = if vex.pp == 1 && !vex.w {
             match (vex.map, opcode_byte) {
@@ -15817,7 +15838,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             } else {
                 SseFpShape::Packed32
             }
-        } else if cross.is_some() || avx2.is_some() {
+        } else if cross.is_some() || avx2.is_some() || vpshufb {
             if prefixes.operand_override {
                 SseFpShape::Packed64
             } else {
@@ -15890,6 +15911,16 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 destination: src1,
                 source,
                 immediate,
+            }
+        } else if vpshufb {
+            if vex.l {
+                return Err(unsupported(self.length));
+            }
+            Operation::VexSsse3Int {
+                kind: Ssse3IntKind::Pshufb,
+                destination,
+                src1,
+                source,
             }
         } else if let Some(to_half) = f16c {
             // Unary conversions: the VEX.vvvv field is reserved (must be all ones).
@@ -19561,6 +19592,7 @@ impl Operation {
             | Self::VexFpMisc { source, .. }
             | Self::VexLogicPermute { source, .. }
             | Self::VexSse2Int { source, .. }
+            | Self::VexSsse3Int { source, .. }
             | Self::VexCross { source, .. }
             | Self::VexAvx2 { source, .. }
             | Self::VexShiftImm { source, .. }

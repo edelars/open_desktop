@@ -462,6 +462,15 @@ Proposed gates:
    follow Intel SDM rev. 090 [VPERM2F128](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2538),
    [VINSERTF128](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2450), and
    [VEXTRACTF128](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2215).
+   A7.2d's first slice adds AVX.128 VPSHUFB with the ModRM.reg destination,
+   VEX.vvvv byte data and ModRM.r/m byte controls. Tests cover both WIG values,
+   bit-7 zeroing, ignored control bits 6:4, all low-nibble selectors, aliases,
+   VEX.R/B extensions, VEX.128 upper-zeroing, one unaligned 16-byte memory read,
+   page-fault no-commit and OSXSAVE/XCR0-before-access. Wrong pp encodings are
+   #UD. The valid VEX.256 sibling remains Unsupported because it is AVX2-owned;
+   no CPUID/profile bits change. Encoding, AVX versus AVX2 ownership and lane
+   semantics follow Intel SDM rev. 090 Vol. 2B `PSHUFB` (VPSHUFB entry and
+   operation, combined manual [pp. 1707–1708](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1707)).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
