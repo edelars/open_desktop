@@ -402,8 +402,9 @@ Proposed gates:
    selection, aliases, memory faults and XCR0 ordering. VPTEST now has direct
    flags, alias, memory-fault and gate coverage; tracked `rflags_defined`
    propagation remains untested because no supported tracked AVX admission
-   profile accepts VPTEST. VTESTPS/PD and AVX masked
-   moves remain separate work. Aligned packed-move alignment faults and
+   profile accepts VPTEST. VTESTPS/PD now have a direct sign-bit-only flags,
+   alias, memory-fault and gate slice. AVX masked moves remain separate work.
+   Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
    VCVTPD2DQ/VCVTTPD2DQ VEX.128/256 rounding or truncation, signed bounds,

@@ -76092,6 +76092,37 @@ fn step_vex_cross(
         state.rip = next_rip;
         return Ok(StepOutcome::Advanced);
     }
+    if matches!(kind, K::Vtestps | K::Vtestpd) {
+        let element_bytes = if kind == K::Vtestps { 4 } else { 8 };
+        let sign_bit = 1u8 << 7;
+        let mut intersection_signs_are_zero = true;
+        let mut source_outside_destination_signs_are_zero = true;
+        for lane_start in (0..raw.len()).step_by(element_bytes) {
+            let sign_byte_index = lane_start + element_bytes - 1;
+            let src1_sign = if sign_byte_index < 16 {
+                sse.xmm[usize::from(destination)][sign_byte_index] & sign_bit
+            } else {
+                sse.ymm_hi[usize::from(destination)][sign_byte_index - 16] & sign_bit
+            };
+            let src2_sign = raw[lane_start + element_bytes - 1] & sign_bit;
+            intersection_signs_are_zero &= src1_sign & src2_sign == 0;
+            source_outside_destination_signs_are_zero &= src2_sign & !src1_sign == 0;
+        }
+        let status_mask = crate::CF | crate::PF | crate::AF | crate::ZF | crate::SF | crate::OF;
+        state.rflags = (state.rflags & !status_mask)
+            | if source_outside_destination_signs_are_zero {
+                crate::CF
+            } else {
+                0
+            }
+            | if intersection_signs_are_zero {
+                crate::ZF
+            } else {
+                0
+            };
+        state.rip = next_rip;
+        return Ok(StepOutcome::Advanced);
+    }
     let (low1, high1) = (sse.xmm[usize::from(src1)], sse.ymm_hi[usize::from(src1)]);
     // `first` is the vvvv operand (src1); `raw` is the r/m operand. PERMIL/PERM*
     // permute `raw` (the r/m source) by index vectors in vvvv (Perm*Reg) or imm8,
@@ -76340,6 +76371,7 @@ fn step_vex_cross(
             return Ok(StepOutcome::Advanced);
         }
         K::Vptest => unreachable!("VPTEST returned after updating RFLAGS above"),
+        K::Vtestps | K::Vtestpd => unreachable!("VTEST returned after updating RFLAGS above"),
     }
     let sse = state.sse.as_mut().expect("checked above");
     sse.xmm[d].copy_from_slice(&out[..16]);
