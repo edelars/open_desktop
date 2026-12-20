@@ -383,6 +383,12 @@ Proposed gates:
    The `-2^31` signed boundary is checked in isolation with IE clear for both
    rounding and truncation; mixed-half unmasked-IE/opposite-half-PE faults are
    currently verified for L=1 only.
+   VCVTDQ2PS now has exact VEX.128/256 WIG and reserved-vvvv checks, all four
+   MXCSR rounding modes around ±2^24 and signed dword extremes, sticky masked
+   and unmasked PE coverage across both YMM halves, and unaligned memory reads
+   with page-crossing fault no-commit. A known VEX.vvvv violation for this form
+   is classified as architectural Invalid (#UD); other reserved-field decoder
+   behavior is unchanged. The profile remains feature-off for AVX2/VNNI.
    Review also found that generic VEX.256 execution had accumulated
    post-computation precision flags alongside an unmasked pre-computation
    invalid in a different 128-bit half. The shared exception combiner now

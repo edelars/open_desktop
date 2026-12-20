@@ -153,7 +153,7 @@ does not certify these operations for a feature bit.
 
 | Exact VEX forms | Map/opcode/pp/W/L | ModRM and vvvv contract | Local route / validation |
 | --- | --- | --- | --- |
-| `VCVTDQ2PS xmm/ymm, xmm/ymm/m128/m256` | `0F 5B`; NP; WIG; L=0/1 | Unary, ModRM.reg=dst, r/m=source; vvvv reserved. | `VexFpMisc`; representative conversion test only. |
+| `VCVTDQ2PS xmm, xmm/m128`; `ymm, ymm/m256` | `0F 5B`; NP; WIG; L=0/1 | Unary, ModRM.reg=dst, r/m=source; VEX.vvvv reserved and must encode 1111b. XMM source/destination at L=0, YMM at L=1. | `VexFpMisc`; WIG and reserved-vvvv #UD, ±2^24/halfway/signed extremes under all four MXCSR modes, PE stickiness, L=0 upper zero, L=1 masked/unmasked mixed-half PE, unaligned m128/m256 and page-crossing #PF no-commit cases pass. |
 | `VCVTPS2DQ xmm/ymm, xmm/ymm/m128/m256`; `VCVTTPS2DQ` | `66.0F 5B` (round per MXCSR), `F3.0F 5B` (truncate); WIG; L=0/1 | Unary, ModRM.reg=dst, r/m=source; vvvv reserved. | `VexFpMisc`; directed rounding, signed bounds, m128/m256 widths, XCR0 order, and second-half #PF no-commit tests pass. Unmasked IE suppresses PE from either YMM half on the first #XM; this row remains partial for the full AVX contract. |
 | `VCVTPD2DQ xmm, xmm/m128`; `VCVTTPD2DQ` | `F2.0F.WIG E6` (round per MXCSR), `66.0F.WIG E6` (truncate); L=0 | Unary, ModRM.reg=dst XMM, r/m=XMM/m128 source; vvvv reserved and must encode 1111b. Result is two dwords in low 64 bits; bits 127:64 and upper YMM are zero. | `VexFpMisc`; tie rounding, truncation, upper zero, WIG, 16-byte memory width, and isolated signed lower-bound cases pass. Mixed-half unmasked IE/PE fault coverage is L=1 only. |
 | `VCVTPD2DQ xmm, ymm/m256`; `VCVTTPD2DQ` | Same pp/map/opcode as preceding row; WIG; L=1 | L selects four-double YMM/m256 source, result remains XMM with four dwords; vvvv reserved and must encode 1111b; upper YMM is zero. | `VexFpMisc`; four-lane result, 32-byte source, signed bounds/indefinite, and low/high unmasked-IE vs opposite-half PE tests pass. |
@@ -207,6 +207,17 @@ The directed mixed-half cases use the L=1 form for each instruction, with an
 unmasked out-of-range conversion in either half and masked inexact conversions
 in the opposite half. Sources: [Intel SDM rev. 090 Vol. 2A, CVTPD2DQ](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=914),
 [CVTTPD2DQ](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=945).
+
+The VCVTDQ2PS sub-slice follows Intel SDM rev. 090 Vol. 2A `CVTDQ2PS`:
+VEX.128.0F.WIG 5B converts four signed dwords from XMM/m128, while
+VEX.256.0F.WIG 5B converts eight from YMM/m256; both forms use MXCSR.RC, can
+raise PE, and require VEX.vvvv=1111b. Tests cover exact values at ±2^24, halfway
+integers just outside that range, signed 32-bit extremes, all four rounding
+modes, sticky PE, and both halves of VEX.256 masked/unmasked PE. Unaligned
+sources are accepted; exact 16/32-byte reads that cross a page and fault leave
+destination and MXCSR unchanged. A malformed reserved-vvvv encoding now
+classifies this known form as Invalid (#UD). Source: [Intel SDM rev. 090 Vol. 2A,
+CVTDQ2PS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=913).
 
 ### Exact-form worksheet: Table 14-3 moves, logic and blends
 

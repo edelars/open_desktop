@@ -16046,7 +16046,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | SseFpMiscKind::Ucomi
             ) && src1 != 0
             {
-                return Err(unsupported(self.length));
+                return Err(if kind == SseFpMiscKind::Cvtdq2ps {
+                    invalid(self.length)
+                } else {
+                    unsupported(self.length)
+                });
             }
             Operation::VexFpMisc {
                 kind,
