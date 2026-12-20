@@ -14982,10 +14982,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
             },
             byte: opcode_byte,
         };
-        // VUNPCKL/HPS use pp=00 and VUNPCKL/HPD use pp=01. Intel SDM rev.
-        // 090 Appendix B lists no 14/15 opcode at pp=10 (F3) or pp=11 (F2),
-        // and §2.3.7 requires #UD for an illegal opcode/prefix combination.
-        if vex.map == 1 && matches!(opcode_byte, 0x14 | 0x15) && vex.pp >= 2 {
+        // VUNPCKL/HPS and the AND/ANDN/OR/XOR family use pp=00 for PS and
+        // pp=01 for PD. Intel SDM rev. 090 Appendix B lists no matching VEX
+        // opcodes at pp=10 (F3) or pp=11 (F2), and §2.3.7 requires #UD for an
+        // illegal opcode/prefix combination.
+        if vex.map == 1 && matches!(opcode_byte, 0x14 | 0x15 | 0x54..=0x57) && vex.pp >= 2 {
             return Err(DecodeError::Invalid {
                 opcode,
                 length: self.length,

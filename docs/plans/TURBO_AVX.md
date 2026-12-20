@@ -391,8 +391,10 @@ Proposed gates:
    The first A7.2c sub-slices now include direct FP VUNPCK and scalar/partial
    VMOV. The partial move slice covers exact-width LPS/LPD/HPS/HPD load/store,
    LHPS/HLPS register merges, scalar SS/SD widths, reserved-vvvv/L #UD rules,
-   upper zeroing, aliasing and page-crossing load atomicity. Logical forms,
-   blends, VPTEST and AVX masked moves remain separate work; aligned packed
+   upper zeroing, aliasing and page-crossing load atomicity. The packed
+   bitwise AND/ANDN/OR/XOR PS/PD slice is now directly covered for exact
+   pp/W/L, Boolean results, aliases, unaligned m128/m256 reads and #PF
+   no-commit. Blends, VPTEST and AVX masked moves remain separate work; aligned packed
    move alignment faults and complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
    VCVTPD2DQ/VCVTTPD2DQ VEX.128/256 rounding or truncation, signed bounds,
