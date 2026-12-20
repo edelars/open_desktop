@@ -772,6 +772,22 @@ destination #PF. Invalid L/W/vvvv and missing XCR0 are rejected before the
 destination write. CPUID remains unchanged; this does not prove dispatch or
 retirement in Geekbench and is not a performance result.
 
+The paired `VINSERTI128` path now has direct selector and memory evidence:
+`VEX.256.66.0F3A.W0 38 /r ib`, L=1 only, uses ModRM.reg for the YMM
+destination, `VEX.vvvv` for the YMM merge source, and ModRM.r/m for an XMM or
+exact m128 inserted source. `imm8[0]` selects the half to replace; bits 7:1 are
+ignored. `a7_2e_vinserti128_memory_selector_and_fault_contract` sweeps all
+256 immediates, checks both destination/source aliases and extended R/B
+registers, and verifies unaligned m128 exact-read/no-write plus second-half
+#PF no-commit. Invalid L/W/pp and missing XCR0 fault before the memory read;
+`vvvv` remains a live merge source. The decoder route already existed; its
+map3/op38 wrong-pp path now returns architectural #UD instead of Unsupported.
+Encoding and semantics follow the Intel SDM rev. 090 Vol. 2C `VINSERTI128`
+entry in the
+[official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+CPUID and Turbo templates remain unchanged, and direct interpreter coverage
+does not show kernel retirement or performance.
+
 The following A7.2e sub-slice closes the `VPBROADCASTD` scalar m32 source
 form, using the existing `Broadcastd` decoder/executor route. The accepted
 `VEX.128/256.66.0F38.W0 58 /r` forms keep VEX.vvvv reserved and read exactly

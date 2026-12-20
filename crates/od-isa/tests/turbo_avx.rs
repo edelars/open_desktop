@@ -10103,6 +10103,221 @@ fn avx2_broadcastd_and_integer_alias_cross_forms_execute() {
 }
 
 #[test]
+fn a7_2e_vinserti128_memory_selector_and_fault_contract() {
+    use long_decode::VexCrossKind;
+
+    let merge_low: [u8; 16] = std::array::from_fn(|index| (0x10 + index) as u8);
+    let merge_high: [u8; 16] = std::array::from_fn(|index| (0x40 + index) as u8);
+    let inserted: [u8; 16] = std::array::from_fn(|index| (0x80 + index) as u8);
+    // All 256 imm8 values prove bit 0 selects the lane and bits 7:1 are ignored.
+    for immediate in 0u8..=u8::MAX {
+        let code = [0xc4, 0xe3, 0x5d, 0x38, 0xdd, immediate];
+        let decoded =
+            long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                .expect("VINSERTI128 register form decodes");
+        assert!(matches!(
+            decoded.operation,
+            Operation::VexCross {
+                kind: VexCrossKind::Inserti128,
+                bits: 256,
+                destination: 3,
+                src1: 4,
+                source: Sse3Source::Register(5),
+                immediate: decoded_immediate,
+            } if decoded_immediate == immediate
+        ));
+
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.rflags = 0x8d5;
+        {
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[4] = merge_low;
+            sse.ymm_hi[4] = merge_high;
+            sse.xmm[5] = inserted;
+            sse.xmm[3] = [0xa5; 16];
+            sse.ymm_hi[3] = [0x5a; 16];
+        }
+        let before_flags = state.rflags;
+        let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+        let outcome = execute::step(
+            &mut state,
+            &mut Ram::new(CODE, &code),
+            AccessContext::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "imm={immediate:#04x}: {outcome:?}"
+        );
+        let sse = state.sse.as_ref().unwrap();
+        assert_eq!(
+            sse.xmm[3],
+            if immediate & 1 == 0 {
+                inserted
+            } else {
+                merge_low
+            },
+            "imm={immediate:#04x} low half"
+        );
+        assert_eq!(
+            sse.ymm_hi[3],
+            if immediate & 1 == 0 {
+                merge_high
+            } else {
+                inserted
+            },
+            "imm={immediate:#04x} high half"
+        );
+        assert_eq!(state.rflags, before_flags);
+        assert_eq!(sse.mxcsr, before_mxcsr);
+    }
+
+    // R/B extensions are independent; vvvv remains the live YMM merge input.
+    let extended = [0xc4, 0x43, 0x1d, 0x38, 0xca, 0x01];
+    let decoded = long_decode::decode(
+        &mut Ram::new(CODE, &extended),
+        CODE,
+        AccessContext::default(),
+    )
+    .expect("extended VINSERTI128 register form decodes");
+    assert!(matches!(
+        decoded.operation,
+        Operation::VexCross {
+            kind: VexCrossKind::Inserti128,
+            destination: 9,
+            src1: 12,
+            source: Sse3Source::Register(10),
+            immediate: 1,
+            ..
+        }
+    ));
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.sse.as_mut().unwrap().xmm[12] = merge_low;
+    state.sse.as_mut().unwrap().ymm_hi[12] = merge_high;
+    state.sse.as_mut().unwrap().xmm[10] = inserted;
+    let outcome = execute::step(
+        &mut state,
+        &mut Ram::new(CODE, &extended),
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    assert_eq!(state.sse.as_ref().unwrap().xmm[9], merge_low);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[9], inserted);
+
+    // Destination aliasing the merge source preserves the untouched half.
+    let alias_merge = [0xc4, 0xe3, 0x65, 0x38, 0xdd, 0x00]; // dst=vvvv=3, rm=5
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.sse.as_mut().unwrap().xmm[3] = merge_low;
+    state.sse.as_mut().unwrap().ymm_hi[3] = merge_high;
+    state.sse.as_mut().unwrap().xmm[5] = inserted;
+    let outcome = execute::step(
+        &mut state,
+        &mut Ram::new(CODE, &alias_merge),
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    assert_eq!(state.sse.as_ref().unwrap().xmm[3], inserted);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[3], merge_high);
+
+    // Destination also aliases the XMM source; the old low half is captured first.
+    let alias_source = [0xc4, 0xe3, 0x5d, 0x38, 0xed, 0x01]; // dst=rm=5, merge=4
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.sse.as_mut().unwrap().xmm[4] = merge_low;
+    state.sse.as_mut().unwrap().ymm_hi[4] = merge_high;
+    state.sse.as_mut().unwrap().xmm[5] = inserted;
+    let outcome = execute::step(
+        &mut state,
+        &mut Ram::new(CODE, &alias_source),
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    assert_eq!(state.sse.as_ref().unwrap().xmm[5], merge_low);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[5], inserted);
+
+    // Unaligned m128 is read once, exactly 16 bytes, with no guest writes.
+    let memory_code = [0xc4, 0xe3, 0x1d, 0x38, 0x18, 0x01]; // dst=3, merge=12, m128=[rax], high half
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.rflags = 0x8d5;
+    state.gpr[Register::Rax as usize] = DATA + 1;
+    state.sse.as_mut().unwrap().xmm[12] = merge_low;
+    state.sse.as_mut().unwrap().ymm_hi[12] = merge_high;
+    let before_flags = state.rflags;
+    let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+    let mut memory = MaskMoveTraceMemory::new(&memory_code, DATA + 1, 32, None);
+    memory.data[..16].copy_from_slice(&inserted);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(memory.reads, vec![(DATA + 1, 16)]);
+    assert!(memory.writes.is_empty());
+    assert_eq!(state.sse.as_ref().unwrap().xmm[3], merge_low);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[3], inserted);
+    assert_eq!(state.rflags, before_flags);
+    assert_eq!(state.sse.as_ref().unwrap().mxcsr, before_mxcsr);
+
+    // A fault in the second half of m128 leaves the full vector and RIP unchanged.
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.rflags = 0x8d5;
+    state.gpr[Register::Rax as usize] = DATA + 1;
+    state.sse.as_mut().unwrap().xmm[12] = merge_low;
+    state.sse.as_mut().unwrap().ymm_hi[12] = merge_high;
+    state.sse.as_mut().unwrap().xmm[3] = [0xa5; 16];
+    state.sse.as_mut().unwrap().ymm_hi[3] = [0x5a; 16];
+    let before = state.clone();
+    let mut memory = MaskMoveTraceMemory::new(&memory_code, DATA + 1, 32, Some(DATA + 9));
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(
+        outcome,
+        StepOutcome::Fault(ref fault)
+            if fault.vector == 14 && fault.linear_address == Some(DATA + 9)
+    ));
+    assert_eq!(memory.reads, vec![(DATA + 1, 16)]);
+    assert!(memory.writes.is_empty());
+    assert_eq!(state, before);
+
+    // Invalid L/W/pp and missing XCR0 reject before reading the m128 source.
+    for bad in [
+        [0xc4, 0x63, 0x19, 0x38, 0x18, 0x00], // L=0
+        [0xc4, 0x63, 0x9d, 0x38, 0x18, 0x00], // W=1
+        [0xc4, 0x63, 0x1c, 0x38, 0x18, 0x00], // pp=00
+        [0xc4, 0x63, 0x1e, 0x38, 0x18, 0x00], // pp=F3
+        [0xc4, 0x63, 0x1f, 0x38, 0x18, 0x00], // pp=F2
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.gpr[Register::Rax as usize] = DATA + 1;
+        let before = state.clone();
+        let mut memory = MaskMoveTraceMemory::new(&bad, DATA + 1, 32, None);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{bad:02x?}: {outcome:?}"
+        );
+        assert!(memory.reads.is_empty());
+        assert!(memory.writes.is_empty());
+        assert_eq!(state, before);
+    }
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b011); // no YMM state
+    state.gpr[Register::Rax as usize] = DATA + 1;
+    let before = state.clone();
+    let mut memory = MaskMoveTraceMemory::new(&memory_code, DATA + 1, 32, None);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+    assert!(memory.reads.is_empty());
+    assert!(memory.writes.is_empty());
+    assert_eq!(state, before);
+}
+
+#[test]
 fn a7_2e_vpbroadcastd_m32_reads_exactly_and_rejects_bad_forms() {
     let scalar = 0x89ab_cdefu32;
     let bytes = scalar.to_le_bytes();

@@ -15861,7 +15861,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             return Err(invalid(self.length));
         }
         if vex.map == 3
-            && matches!(opcode_byte, 0x06 | 0x18 | 0x19 | 0x39)
+            && matches!(opcode_byte, 0x06 | 0x18 | 0x19 | 0x38 | 0x39)
             && (!prefixes.operand_override || vex.w)
         {
             return Err(invalid(self.length));
