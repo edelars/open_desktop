@@ -387,6 +387,12 @@ Proposed gates:
    is rejected as Unsupported because Intel documents cross-generation
    unpredictable behavior; the implementation does not claim an architectural
    #UD for that encoding. No CPUID feature bits changed.
+   The scalar float-to-GPR sub-slice covers the four VCVT[T]SS/SD2SI forms
+   across W0/W1, MXCSR rounding versus truncation, signed bounds/indefinite,
+   NaN/Inf IE and PE, zero-extension of W0 writes, exact m32/m64 reads, source
+   #PF atomicity and XCR0/OSXSAVE gates. Reserved VEX.vvvv now decodes as
+   architectural Invalid (#UD); VEX.L=1 remains Unsupported per Intel's
+   unpredictable-encoding note. CPUID advertisement remains unchanged.
    The `-2^31` signed boundary is checked in isolation with IE clear for both
    rounding and truncation; mixed-half unmasked-IE/opposite-half-PE faults are
    currently verified for L=1 only.

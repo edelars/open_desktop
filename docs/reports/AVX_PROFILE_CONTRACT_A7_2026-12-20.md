@@ -173,8 +173,8 @@ does not certify these operations for a feature bit.
 | `VCVTSI2SS xmm, xmm, r32/m32`; `VCVTSI2SS xmm, xmm, r64/m64` | `VEX.NDS.LIG.F3.0F.W0 2A /r` (r32/m32), `W1` (r64/m64); canonical L=0 | ModRM.reg=destination XMM, vvvv=merge source, r/m=signed GPR or memory integer source; W selects input width. Low dword is converted, XMM[127:32] merges from vvvv, YMM[255:128] zeroes. | `VexCvtFromInt`; W0/W1 register and memory widths, all MXCSR rounding modes, signed edges, aliases, PE, #PF atomicity and XCR0 ordering pass. L=1 is unpredictable per SDM and rejected as `Unsupported`, not reported as #UD. |
 | `VCVTSI2SD xmm, xmm, r32/m32`; `VCVTSI2SD xmm, xmm, r64/m64` | `VEX.NDS.LIG.F2.0F.W0 2A /r` (r32/m32), `W1` (r64/m64); canonical L=0 | ModRM.reg=destination XMM, vvvv=merge source, r/m=signed GPR or memory integer source; W selects input width. Low qword is converted, XMM[127:64] merges from vvvv, YMM[255:128] zeroes. | `VexCvtFromInt`; W0/W1 register and memory widths, 2^53 precision tie and MXCSR rounding, signed edges, aliases, unmasked PE, #PF atomicity and XCR0 ordering pass. L=1 is unpredictable per SDM and rejected as `Unsupported`, not reported as #UD. |
 | `VCVTSS2SD xmm, xmm, xmm/m32`; `VCVTSD2SS xmm, xmm, xmm/m64` | `F3.0F.WIG 5A` (SS→SD); `F2.0F.WIG 5A` (SD→SS); LIG, software encodes L=0 | NDS: ModRM.reg=dst, VEX.vvvv=merge source, r/m=scalar source; bits above the converted element through XMM merge from vvvv, YMM high zeroes. | `VexFpMisc`; register/m32/m64 widths, WIG, L=0, merge/upper-zero, rounding, NaN/subnormal flags and exact-width #PF atomicity now have directed tests. L=1 remains Unsupported because SDM warns of cross-generation unpredictable behavior. |
-| `VCVTSS2SI r32/r64, xmm/m32`; `VCVTSD2SI r32/r64, xmm/m64` (MXCSR rounding) | `F3.0F.W0/W1 2D` (SS), `F2.0F.W0/W1 2D` (SD); LIG (recommended 0) | ModRM.reg=GPR destination; r/m=XMM/memory source; VEX.vvvv reserved; W selects GPR destination size. | `VexCvtToInt` route; MXCSR rounding, W and memory forms need coverage. |
-| `VCVTTSS2SI r32/r64, xmm/m32`; `VCVTTSD2SI r32/r64, xmm/m64` (truncate) | `F3.0F.W0/W1 2C` (SS), `F2.0F.W0/W1 2C` (SD); LIG (recommended 0) | Same operand direction and reserved vvvv as the rounding conversions above; W selects GPR width. | `VexCvtToInt` route; truncation boundary/fault cases need coverage. |
+| `VCVTSS2SI r32/r64, xmm/m32`; `VCVTSD2SI r32/r64, xmm/m64` (MXCSR rounding) | `VEX.LIG.F3.0F.W0/W1 2D` (SS), `VEX.LIG.F2.0F.W0/W1 2D` (SD); canonical L=0 | ModRM.reg=GPR destination; r/m=XMM/memory source; VEX.vvvv must be `1111b`; W selects r32/r64 destination. W0 writes a dword and zero-extends the GPR. | `VexCvtToInt`; all four W0/W1 × SS/SD forms, MXCSR modes, exact m32/m64 reads, signed bounds/indefinite, IE/PE masks, W0 zero-extension, #PF atomicity and XCR0 ordering pass. Invalid vvvv is architectural #UD; L=1 stays Unsupported as SDM-unpredictable. |
+| `VCVTTSS2SI r32/r64, xmm/m32`; `VCVTTSD2SI r32/r64, xmm/m64` (truncate) | `VEX.LIG.F3.0F.W0/W1 2C` (SS), `VEX.LIG.F2.0F.W0/W1 2C` (SD); canonical L=0 | Same operand direction and reserved-vvvv contract as the MXCSR-rounded conversions; W selects GPR width. Truncation is toward zero independent of MXCSR.RC. | `VexCvtToInt`; truncate-vs-round tests across RC modes, signed bounds, NaN/Inf, precision flag, exact source width and #PF no-commit pass. Invalid vvvv is architectural #UD; L=1 stays Unsupported as SDM-unpredictable. |
 | `VUCOMISS xmm, xmm/m32`; `VUCOMISD xmm, xmm/m64`; `VCOMISS`; `VCOMISD` | `0F.WIG 2E` (UCOMI), `2F` (COMI); `66` pp for SD; LIG (recommended 0) | ModRM.reg and r/m are the two XMM/memory sources; VEX.vvvv reserved; writes arithmetic flags per each compare instruction. | `VexFpMisc` route; exact NaN/flags/MXCSR priority and memory cases need directed tests. |
 
 These scalar forms use XMM state even though SDM describes their L field as
@@ -194,6 +194,20 @@ generations; this is fail-closed handling, not an architectural #UD claim.
 The common public OSXSAVE #UD path is covered by `vex_without_osxsave_is_ud`.
 Sources: [Intel SDM rev. 090 Vol. 2A, CVTSI2SS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=939),
 [CVTSI2SD](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=937).
+
+The scalar float-to-GPR sub-slice follows Intel SDM rev. 090 Vol. 2A
+`CVTSS2SI`, `CVTSD2SI`, `CVTTSS2SI`, and `CVTTSD2SI`: opcode `0F 2D` uses
+MXCSR.RC, opcode `0F 2C` truncates toward zero, F3/F2 selects SS/SD, and W
+selects the r32/r64 destination in 64-bit mode. ModRM.reg names the GPR
+destination and ModRM.r/m names XMM or m32/m64; vvvv must be `1111b` or the
+encoding is #UD. The directed harness checks both W widths, W0 zero-extension,
+all rounding controls versus truncation, signed limits/indefinite, NaN and
+infinity IE, inexact PE and unmasked #XM non-commit, exact source widths,
+page-crossing #PF with no GPR/MXCSR change, and OSXSAVE/XCR0 gates. L=1 remains
+Unsupported because Intel describes it as unpredictable across processor
+generations. Sources: [CVTSS2SI, SDM rev. 090](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=942),
+[CVTSD2SI](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=933),
+[CVTTSD2SI](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=954).
 
 These rows remain an implementation worksheet, not a feature certification.
 Every entry marked incomplete must be matched against the exact Vol. 2

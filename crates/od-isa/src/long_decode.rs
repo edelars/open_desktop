@@ -15834,7 +15834,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
         } else if let Some(double) = cvt_to_int {
             if src1 != 0 {
-                return Err(unsupported(self.length));
+                // Intel specifies VEX.vvvv as reserved for these GPR-result
+                // forms; a non-1111 encoding is an architectural #UD.
+                return Err(invalid(self.length));
             }
             Operation::VexCvtToInt {
                 double,
