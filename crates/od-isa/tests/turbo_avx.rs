@@ -15427,3 +15427,339 @@ fn a7_2d_vdppd_alias_memory_fault_nan_and_invalid_forms() {
         assert!(memory.reads.is_empty());
     }
 }
+
+#[test]
+fn a7_2d_vex_sse2_pack_unpack_forms_decode_execute_and_fault_atomically() {
+    use od_isa::sse2_int::Sse2IntKind as K;
+    const PAGE_BOUNDARY: u64 = 0x30000;
+
+    let forms = [
+        (0x60, K::Punpcklbw),
+        (0x61, K::Punpcklwd),
+        (0x62, K::Punpckldq),
+        (0x6c, K::Punpcklqdq),
+        (0x68, K::Punpckhbw),
+        (0x69, K::Punpckhwd),
+        (0x6a, K::Punpckhdq),
+        (0x6d, K::Punpckhqdq),
+        (0x63, K::Packsswb),
+        (0x6b, K::Packssdw),
+        (0x67, K::Packuswb),
+    ];
+
+    let input_lane = |opcode: u8, lane: usize, source: bool| -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        if opcode == 0x63 || opcode == 0x67 {
+            let values = if source {
+                [300i16, -200, 2, 127, 128, 255, 256, -1]
+            } else {
+                [-300i16, -128, -1, 0, 1, 127, 128, 400]
+            };
+            for (i, value) in values.into_iter().enumerate() {
+                let lane_value = value.wrapping_add((lane as i16) * 3);
+                bytes[i * 2..i * 2 + 2].copy_from_slice(&lane_value.to_le_bytes());
+            }
+        } else if opcode == 0x6b {
+            let values = if source {
+                [40_000i32, -40_000, -1, 32_767]
+            } else {
+                [-50_000i32, -32_768, 32_768, 0]
+            };
+            for (i, value) in values.into_iter().enumerate() {
+                let lane_value = value.wrapping_add((lane as i32) * 11);
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&lane_value.to_le_bytes());
+            }
+        } else {
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = (lane as u8)
+                    .wrapping_mul(0x40)
+                    .wrapping_add((source as u8).wrapping_mul(0x19))
+                    .wrapping_add(i as u8);
+            }
+        }
+        bytes
+    };
+
+    let expected_lane = |opcode: u8, first: [u8; 16], second: [u8; 16]| -> [u8; 16] {
+        let mut out = [0u8; 16];
+        match opcode {
+            0x63 | 0x67 => {
+                for i in 0..8 {
+                    let a = i16::from_le_bytes([first[2 * i], first[2 * i + 1]]);
+                    let b = i16::from_le_bytes([second[2 * i], second[2 * i + 1]]);
+                    let clamp = |value: i16| -> u8 {
+                        if opcode == 0x63 {
+                            value.clamp(-128, 127) as i8 as u8
+                        } else {
+                            value.clamp(0, 255) as u8
+                        }
+                    };
+                    out[i] = clamp(a);
+                    out[8 + i] = clamp(b);
+                }
+            }
+            0x6b => {
+                for i in 0..4 {
+                    let a = i32::from_le_bytes(first[4 * i..4 * i + 4].try_into().unwrap());
+                    let b = i32::from_le_bytes(second[4 * i..4 * i + 4].try_into().unwrap());
+                    let a = a.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                    let b = b.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                    out[2 * i..2 * i + 2].copy_from_slice(&a.to_le_bytes());
+                    out[8 + 2 * i..8 + 2 * i + 2].copy_from_slice(&b.to_le_bytes());
+                }
+            }
+            _ => {
+                let (element, high) = match opcode {
+                    0x60 | 0x68 => (1, opcode == 0x68),
+                    0x61 | 0x69 => (2, opcode == 0x69),
+                    0x62 | 0x6a => (4, opcode == 0x6a),
+                    0x6c | 0x6d => (8, opcode == 0x6d),
+                    _ => unreachable!("listed PUNPCK/PACK opcode"),
+                };
+                let elements = 16 / element;
+                let start = if high { elements / 2 } else { 0 };
+                for i in 0..elements / 2 {
+                    let source_element = start + i;
+                    let out_element = i * 2;
+                    out[out_element * element..(out_element + 1) * element].copy_from_slice(
+                        &first[source_element * element..(source_element + 1) * element],
+                    );
+                    out[(out_element + 1) * element..(out_element + 2) * element].copy_from_slice(
+                        &second[source_element * element..(source_element + 1) * element],
+                    );
+                }
+            }
+        }
+        out
+    };
+
+    for (opcode, kind) in forms {
+        for bits in [128u32, 256] {
+            let wide = bits == 256;
+            for w in [false, true] {
+                // Use three-byte VEX so WIG is tested independently of L for every form.
+                let p1 = (if wide { 0x04 } else { 0 }) | 0x71 | (u8::from(w) << 7);
+                let code = [0xc4, 0xe1, p1, opcode, 0xc2];
+                let decoded =
+                    long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                        .unwrap_or_else(|error| panic!("{code:02x?}: {error:?}"));
+                assert!(
+                    matches!(decoded.operation,
+                    Operation::VexSse2Int {
+                        kind: actual_kind,
+                        bits: actual_bits,
+                        destination: 0,
+                        src1: 1,
+                        source: Sse3Source::Register(2),
+                        ..
+                    } if actual_kind == kind && actual_bits == bits),
+                    "{code:02x?}: {:?}",
+                    decoded.operation
+                );
+
+                let mut state = state_with(CR4_OSXSAVE);
+                state.rflags = 0x8d7;
+                {
+                    let sse = state.sse.as_mut().unwrap();
+                    sse.xmm[1] = input_lane(opcode, 0, false);
+                    sse.xmm[2] = input_lane(opcode, 0, true);
+                    sse.ymm_hi[1] = input_lane(opcode, 1, false);
+                    sse.ymm_hi[2] = input_lane(opcode, 1, true);
+                    sse.ymm_hi[0] = [0xa5; 16];
+                }
+                let before_flags = state.rflags;
+                let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+                let mut memory = Ram::new(CODE, &code);
+                let outcome =
+                    execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Advanced),
+                    "{code:02x?}: {outcome:?}"
+                );
+                let sse = state.sse.as_ref().unwrap();
+                assert_eq!(
+                    sse.xmm[0],
+                    expected_lane(
+                        opcode,
+                        input_lane(opcode, 0, false),
+                        input_lane(opcode, 0, true)
+                    ),
+                    "{code:02x?} low lane"
+                );
+                assert_eq!(
+                    sse.ymm_hi[0],
+                    if wide {
+                        expected_lane(
+                            opcode,
+                            input_lane(opcode, 1, false),
+                            input_lane(opcode, 1, true),
+                        )
+                    } else {
+                        [0; 16]
+                    },
+                    "{code:02x?} high lane/zeroing"
+                );
+                assert_eq!(state.rflags, before_flags, "{code:02x?} flags");
+                assert_eq!(sse.mxcsr, before_mxcsr, "{code:02x?} MXCSR");
+
+                // A real memory-source encoding reads exactly m128 for L=0 and m256 as
+                // two ordered 16-byte lane reads for L=1, even at an unaligned address.
+                let memory_code = [0xc4, 0xe1, p1, opcode, 0x00];
+                let mut memory_state = state_with(CR4_OSXSAVE);
+                memory_state.gpr[0] = DATA + 3;
+                memory_state.sse.as_mut().unwrap().xmm[1] = input_lane(opcode, 0, false);
+                memory_state.sse.as_mut().unwrap().ymm_hi[1] = input_lane(opcode, 1, false);
+                let mut traced = FpReadTraceMemory::new(&memory_code, None);
+                let outcome =
+                    execute::step(&mut memory_state, &mut traced, AccessContext::default())
+                        .unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Advanced),
+                    "{memory_code:02x?}: {outcome:?}"
+                );
+                assert_eq!(
+                    traced.reads,
+                    if wide {
+                        vec![(DATA + 3, 16), (DATA + 19, 16)]
+                    } else {
+                        vec![(DATA + 3, 16)]
+                    },
+                    "{memory_code:02x?} exact unaligned read"
+                );
+                let memory_sse = memory_state.sse.as_ref().unwrap();
+                assert_eq!(
+                    memory_sse.xmm[0],
+                    expected_lane(opcode, input_lane(opcode, 0, false), [0; 16]),
+                    "{memory_code:02x?} memory low lane"
+                );
+                assert_eq!(
+                    memory_sse.ymm_hi[0],
+                    if wide {
+                        expected_lane(opcode, input_lane(opcode, 1, false), [0; 16])
+                    } else {
+                        [0; 16]
+                    },
+                    "{memory_code:02x?} memory high lane/zeroing"
+                );
+
+                // Cross a page boundary inside the source operand. For VEX.256,
+                // the low-lane read completes and the high-lane read faults; the
+                // architectural destination and RIP must still remain unchanged.
+                let fault_address = PAGE_BOUNDARY - if wide { 16 } else { 8 };
+                let mut fault_state = state_with(CR4_OSXSAVE);
+                fault_state.gpr[0] = fault_address;
+                fault_state.sse.as_mut().unwrap().xmm[0] = [0x6d; 16];
+                fault_state.sse.as_mut().unwrap().ymm_hi[0] = [0xb2; 16];
+                fault_state.sse.as_mut().unwrap().xmm[1] = input_lane(opcode, 0, false);
+                fault_state.sse.as_mut().unwrap().ymm_hi[1] = input_lane(opcode, 1, false);
+                let before = fault_state.clone();
+                let mut fault_memory = FpReadTraceMemory::new(&memory_code, Some(PAGE_BOUNDARY));
+                let outcome = execute::step(
+                    &mut fault_state,
+                    &mut fault_memory,
+                    AccessContext::default(),
+                )
+                .unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14 && fault.linear_address == Some(PAGE_BOUNDARY)),
+                    "{memory_code:02x?}: {outcome:?}"
+                );
+                assert_eq!(
+                    fault_state, before,
+                    "{memory_code:02x?} #PF must not commit destination/RIP"
+                );
+                assert_eq!(
+                    fault_memory.reads,
+                    if wide {
+                        vec![(fault_address, 16), (PAGE_BOUNDARY, 16)]
+                    } else {
+                        vec![(fault_address, 16)]
+                    },
+                    "{memory_code:02x?} fault read sequence"
+                );
+            }
+        }
+
+        // The high-register form uses R/B to select xmm8/xmm10 and vvvv to
+        // select xmm9. It is an additional proof of the common VEX field map.
+        let extended_code = [0xc4, 0x01, 0x31, opcode, 0xc2];
+        let mut extended_state = state_with(CR4_OSXSAVE);
+        extended_state.sse.as_mut().unwrap().xmm[9] = input_lane(opcode, 0, false);
+        extended_state.sse.as_mut().unwrap().xmm[10] = input_lane(opcode, 0, true);
+        let mut extended_memory = Ram::new(CODE, &extended_code);
+        let outcome = execute::step(
+            &mut extended_state,
+            &mut extended_memory,
+            AccessContext::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{extended_code:02x?}: {outcome:?}"
+        );
+        assert_eq!(
+            extended_state.sse.as_ref().unwrap().xmm[8],
+            expected_lane(
+                opcode,
+                input_lane(opcode, 0, false),
+                input_lane(opcode, 0, true),
+            ),
+            "{extended_code:02x?} R/B/vvvv register extension"
+        );
+
+        for (destination, modrm) in [(1usize, 0xca), (2usize, 0xd2)] {
+            let alias_code = [0xc4, 0xe1, 0x71, opcode, modrm];
+            let mut alias_state = state_with(CR4_OSXSAVE);
+            alias_state.sse.as_mut().unwrap().xmm[1] = input_lane(opcode, 0, false);
+            alias_state.sse.as_mut().unwrap().xmm[2] = input_lane(opcode, 0, true);
+            alias_state.sse.as_mut().unwrap().ymm_hi[destination] = [0xa5; 16];
+            let mut alias_memory = Ram::new(CODE, &alias_code);
+            let outcome = execute::step(
+                &mut alias_state,
+                &mut alias_memory,
+                AccessContext::default(),
+            )
+            .unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Advanced),
+                "{alias_code:02x?}: {outcome:?}"
+            );
+            let alias_sse = alias_state.sse.as_ref().unwrap();
+            assert_eq!(
+                alias_sse.xmm[destination],
+                expected_lane(
+                    opcode,
+                    input_lane(opcode, 0, false),
+                    input_lane(opcode, 0, true),
+                ),
+                "{alias_code:02x?} dst alias"
+            );
+            assert_eq!(
+                alias_sse.ymm_hi[destination], [0; 16],
+                "{alias_code:02x?} upper zero"
+            );
+        }
+
+        // The current narrow decoder fails closed on all alternate pp values
+        // before a memory source can be read. Keep the internal Unsupported
+        // result explicit until architectural #UD classification is confirmed.
+        for pp in [0x00, 0x02, 0x03] {
+            let bad_pp = [0xc4, 0xe1, 0x70 | pp, opcode, 0x00];
+            let mut bad_state = state_with(CR4_OSXSAVE);
+            bad_state.gpr[0] = DATA;
+            let before = bad_state.clone();
+            let mut bad_memory = FpReadTraceMemory::new(&bad_pp, None);
+            let outcome =
+                execute::step(&mut bad_state, &mut bad_memory, AccessContext::default()).unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Unsupported { opcode: value } if value == opcode),
+                "{bad_pp:02x?}: {outcome:?}"
+            );
+            assert_eq!(bad_state, before, "{bad_pp:02x?} must not commit");
+            assert!(
+                bad_memory.reads.is_empty(),
+                "{bad_pp:02x?} read operand before refusal"
+            );
+        }
+    }
+}
