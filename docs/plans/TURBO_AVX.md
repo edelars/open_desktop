@@ -471,6 +471,19 @@ Proposed gates:
    no CPUID/profile bits change. Encoding, AVX versus AVX2 ownership and lane
    semantics follow Intel SDM rev. 090 Vol. 2B `PSHUFB` (VPSHUFB entry and
    operation, combined manual [pp. 1707–1708](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1707)).
+   The next A7.2d slice adds the VEX.128 `VPHADDW`, `VPHADDD`, `VPHADDSW`,
+   `VPHSUBW`, `VPHSUBD` and `VPHSUBSW` forms (map 0F38, pp=66, WIG, L=0).
+   VEX.vvvv/SRC1 contributes adjacent-pair results to the low half and
+   ModRM.r/m/SRC2 contributes results to the high half; the SW forms use
+   signed saturation, while W/D forms wrap at element width. Register and
+   exact unaligned m128 source forms are covered, including source aliases,
+   R/B/X extensions, W=0/1, source-order-sensitive values, saturation and
+   wrapping boundaries, invalid mandatory prefixes before data access, and
+   second-page #PF with no destination/RIP commit. The valid L=1 AVX2 siblings
+   remain Unsupported, and CPUID is unchanged. These encodings and operation
+   order follow Intel SDM rev. 090 Vol. 2B entries `PHADDW/PHADDD`,
+   `PHADDSW`, `PHSUBW/PHSUBD`, and `PHSUBSW` (combined manual
+   [Vol. 2B entries, pp. 1577–1588](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1577); this range includes the separate PHADDSW entry before PHADDW/PHADDD and the PHSUB entries).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and

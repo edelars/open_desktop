@@ -75909,14 +75909,14 @@ fn step_vex_sse2_int(
     Ok(StepOutcome::Advanced)
 }
 
-/// A7.2d: AVX.128 VPSHUFB. VEX.vvvv is the byte-data input and ModRM.r/m
-/// supplies the byte-control vector. Unlike the legacy SSSE3 form, this VEX
-/// memory operand is unaligned; it is still one architectural 16-byte read.
+/// A7.2d: selected AVX.128 SSSE3 forms. VEX.vvvv is SRC1 and ModRM.r/m is
+/// SRC2; VPSHUFB uses SRC1 as byte data and SRC2 as byte controls. VEX memory
+/// operands are unaligned and read exactly one architectural 16-byte vector.
 fn step_vex_ssse3_int(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
     context: AccessContext,
-    (kind, destination, data_source, control_source): (Ssse3IntKind, u8, u8, Sse3Source),
+    (kind, destination, first_source, second_source): (Ssse3IntKind, u8, u8, Sse3Source),
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     if let Some(outcome) = vex_osxsave_gate(state) {
@@ -75929,15 +75929,15 @@ fn step_vex_ssse3_int(
         return Ok(outcome);
     }
 
-    let data = state
+    let first = state
         .sse
         .as_ref()
         .expect("VEX SSSE3 state was prevalidated")
-        .xmm[usize::from(data_source)];
-    let mut controls = [0u8; 16];
-    match control_source {
+        .xmm[usize::from(first_source)];
+    let mut second = [0u8; 16];
+    match second_source {
         Sse3Source::Register(index) => {
-            controls = state
+            second = state
                 .sse
                 .as_ref()
                 .expect("VEX SSSE3 state was prevalidated")
@@ -75948,15 +75948,15 @@ fn step_vex_ssse3_int(
                 Ok(address) => address,
                 Err(fault) => return Ok(StepOutcome::Fault(fault)),
             };
-            if let Err(error) = operand.access_range_address_48(state, next_rip, controls.len()) {
+            if let Err(error) = operand.access_range_address_48(state, next_rip, second.len()) {
                 return report_memory_error(error);
             }
-            if let Err(error) = memory.read(address, context, &mut controls) {
+            if let Err(error) = memory.read(address, context, &mut second) {
                 return report_memory_error(error);
             }
         }
     }
-    let result = ssse3_int_result(kind, data, controls, 0);
+    let result = ssse3_int_result(kind, first, second, 0);
     let sse = state
         .sse
         .as_mut()

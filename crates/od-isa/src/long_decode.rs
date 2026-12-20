@@ -3840,10 +3840,9 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
-    /// A7.2d: the AVX 128-bit VPSHUFB form. `src1` is the shuffled byte data
-    /// and `source` is the byte-control vector; the AVX2 256-bit
-    /// sibling is kept outside this operation until its feature contract is
-    /// audited.
+    /// A7.2d: selected AVX.128 SSSE3 forms. `src1` is VEX.vvvv/SRC1 and
+    /// `source` is ModRM.r/m/SRC2; VPSHUFB uses SRC2 as its control vector.
+    /// Their 256-bit AVX2 siblings stay unsupported.
     VexSsse3Int {
         kind: Ssse3IntKind,
         destination: u8,
@@ -15043,9 +15042,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
-        // VPSHUFB has only the mandatory-66 map-0F38 form. Treat other pp
-        // combinations as architectural #UD before decoding/accessing r/m.
-        if vex.map == 2 && opcode_byte == 0x00 && vex.pp != 1 {
+        // These SSSE3 forms have only the mandatory-66 map-0F38 encodings;
+        // other pp combinations are #UD before decoding/accessing r/m.
+        if vex.map == 2
+            && matches!(opcode_byte, 0x00 | 0x01 | 0x02 | 0x03 | 0x05 | 0x06 | 0x07)
+            && vex.pp != 1
+        {
             return Err(DecodeError::Invalid {
                 opcode,
                 length: self.length,
@@ -15331,9 +15333,22 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else {
             None
         };
-        // The VEX.128 form is AVX-owned; its valid VEX.256 sibling requires
-        // AVX2 and remains explicitly Unsupported in this slice.
-        let vpshufb = vex.map == 2 && vex.pp == 1 && opcode_byte == 0x00;
+        // These VEX.128 SSSE3 forms are AVX-owned; their valid VEX.256 siblings
+        // require AVX2 and remain explicitly Unsupported in this slice.
+        let vex_ssse3 = if vex.map == 2 && vex.pp == 1 {
+            match opcode_byte {
+                0x00 => Some(Ssse3IntKind::Pshufb),
+                0x01 => Some(Ssse3IntKind::Phaddw),
+                0x02 => Some(Ssse3IntKind::Phaddd),
+                0x03 => Some(Ssse3IntKind::Phaddsw),
+                0x05 => Some(Ssse3IntKind::Phsubw),
+                0x06 => Some(Ssse3IntKind::Phsubd),
+                0x07 => Some(Ssse3IntKind::Phsubsw),
+                _ => None,
+            }
+        } else {
+            None
+        };
         // TURBO_NEON_DIRECT N3: VCVTPH2PS (map 2, pp=66, W=0) / VCVTPS2PH (map 3, pp=66, W=0).
         let f16c = if vex.pp == 1 && !vex.w {
             match (vex.map, opcode_byte) {
@@ -15838,7 +15853,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             } else {
                 SseFpShape::Packed32
             }
-        } else if cross.is_some() || avx2.is_some() || vpshufb {
+        } else if cross.is_some() || avx2.is_some() || vex_ssse3.is_some() {
             if prefixes.operand_override {
                 SseFpShape::Packed64
             } else {
@@ -15912,12 +15927,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 source,
                 immediate,
             }
-        } else if vpshufb {
+        } else if let Some(kind) = vex_ssse3 {
             if vex.l {
                 return Err(unsupported(self.length));
             }
             Operation::VexSsse3Int {
-                kind: Ssse3IntKind::Pshufb,
+                kind,
                 destination,
                 src1,
                 source,
