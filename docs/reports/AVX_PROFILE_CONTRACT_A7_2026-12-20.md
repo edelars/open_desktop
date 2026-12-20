@@ -110,8 +110,8 @@ not claims that local execution covers all edge cases.
 | `VMOVLHPS xmm1, xmm2, xmm3`; `VMOVHLPS xmm1, xmm2, xmm3` | `0F 16` and `0F 12` respectively; NP; WIG; L=0; ModRM.r/m must be register | Register-only forms use vvvv and r/m as distinct sources; memory encodings belong to HPS/LPS forms above. | No VEX decoder route in the current map-1 move table. |
 | `VMOVDDUP xmm, xmm/m64`; `VMOVDDUP ymm, ymm/m256` | `F2.0F 12 /r`; WIG; L=0/1 | VEX.vvvv reserved; duplicate each selected 64-bit value within its 128-bit lane. | No VEX decoder route in current map-1 move table. |
 | `VMOVSLDUP xmm/ymm, xmm/ymm/m128/m256`; `VMOVSHDUP xmm/ymm, xmm/ymm/m128/m256` | `F3.0F 12` (`SLDUP`), `F3.0F 16` (`SHDUP`); WIG; L=0/1 | VEX.vvvv reserved; dword duplication is lane-local. | No VEX decoder route in current map-1 move table. |
-| `VUNPCKLPS xmm/ymm, xmm/ymm, xmm/ymm/m128/m256`; `VUNPCKHPS` | `0F 14` low, `0F 15` high; NP; WIG; L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2. | `VexLogicPermute`; only sampled unpack tests. |
-| `VUNPCKLPD xmm/ymm, xmm/ymm, xmm/ymm/m128/m256`; `VUNPCKHPD` | `66.0F 14` low, `66.0F 15` high; WIG; L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2. | `VexLogicPermute`; only sampled unpack tests. |
+| `VUNPCKLPS xmm, xmm, xmm/m128`; `ymm, ymm, ymm/m256`; same for `VUNPCKHPS` | `VEX.128/256.NP.0F.WIG 14` (low), `15` (high); L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; both register sources use XMM/YMM by L. VEX.128 zeroes upper YMM; VEX.256 unpacks independently within each 128-bit lane. | `VexLogicPermute` / `step_vex_logic_perm`; exact register cases for both forms and widths, WIG values, destination alias, unaligned m128/m256, second-half #PF atomicity, OSXSAVE/XCR0-before-read and no MXCSR/RFLAGS changes pass. F2/F3 pp combinations decode Invalid/#UD before operand access under the SDM illegal-opcode rule. |
+| `VUNPCKLPD xmm, xmm, xmm/m128`; `ymm, ymm, ymm/m256`; same for `VUNPCKHPD` | `VEX.128/256.66.0F.WIG 14` (low), `15` (high); L=0/1 | Same NDS roles as PS, with qword elements; each YMM 128-bit lane unpacks its own low/high qwords. | Same route and directed coverage, including distinct lane values and exact unaligned m128/m256 source reads. |
 
 Source for this worksheet: Intel SDM rev. 090, Vol. 2 entries `MOVUPS`,
 `MOVUPD`, `MOVAPS`, `MOVAPD`, `MOVSS`, `MOVSD`, `MOVLPS`, `MOVHPS`,
@@ -456,7 +456,7 @@ listed edge tests are required before that form can count toward a CPUID bit.
 
 | Exact worksheet family and current route | Existing direct test evidence (VEX-specific unless identified as prerequisite-only) | Row-level gaps to close before certification |
 | --- | --- | --- |
-| Table 14-1 move/unpack (`VexMove128` / `step_vex_move`; `VUNPCK*` maps to `VexLogicPermute`) | `vex256_moves_and_logic`, `vex_movdqu_unaligned_load_store`, `vex_movntdq_stores_aligned_128_and_256_bit_operands`; scalar merge coverage in `vex_scalar_merge_xcr0_gate` | Align/misalignment #GP versus unaligned acceptance; ModRM memory-only restrictions; reserved vvvv versus merge source for each opcode; L=0/1 and scalar LIG behavior; page-crossing read/write and destination preservation; VEX.R/B extensions; partial move upper-state and all `LPS/LPD/HPS/HPD` register vs m64 forms. There is no direct FP VUNPCK L/H test among the cited tests; integer PUNPCK probe coverage is separate and does not establish these AVX-base FP rows. Existing tests do not establish all these per mnemonic. |
+| Table 14-1 move/unpack (`VexMove128` / `step_vex_move`; `VUNPCK*` maps to `VexLogicPermute`) | `vex256_moves_and_logic`, `vex_movdqu_unaligned_load_store`, `vex_movntdq_stores_aligned_128_and_256_bit_operands`; direct FP unpack cases in `vex_fp_unpacks_decode_and_interleave_each_128_bit_lane` and `vex_fp_unpacks_read_unaligned_memory_exactly_and_fault_atomically` | Remaining move gaps: alignment/misalignment #GP; ModRM memory-only restrictions; reserved-vvvv versus merge/source for each opcode; page-crossing read/write and destination preservation; VEX.R/B extensions; partial-move upper state and all `LPS/LPD/HPS/HPD` m64 forms. VUNPCK now has exact PS/PD low/high register semantics, L/W encodings, aliasing, memory widths, unaligned acceptance, fault atomicity, and XCR0/OSXSAVE ordering; integer PUNPCK coverage remains separate evidence. |
 | Table 14-2 packed/scalar FP (`VexFpArith` / `VexFpMisc`; `step_vex_fp`) | `vex128_addps_decodes_and_zeroes_upper`, `vex256_addps_writes_both_lanes`; test names for selected conversions and rounds below | Missing direct VEX coverage for most listed opcodes and PD forms; prove exact reserved vvvv and W/L policy, immediate constraints, MXCSR rounding/flags/masks, NaN and signed-zero rules, scalar lane merge, and source-width fault atomicity. `VHADD/VHSUB/VADDSUB/VDPPS/VRCP/VRSQRT` must not be considered covered from ADDPS. |
 | Table 14-2 comparisons/conversions/rounding (`VexFpMisc`; `step_vex_fp`) | `vex256_cvtpd2ps_narrows_into_low`, `vex128_cvttpd2dq_truncates_and_zeroes_upper`, `vex128_cvtpd2dq_rounds_and_cvtdq2pd_widens`, `vex256_e6_conversions_match_the_legacy_kernels`, `vex_roundsd_uses_src1_for_merge_and_src2_for_rounding`, `vex_roundsd_memory_reads_unaligned_m64_and_merges_src1`, `vex_e6_conversions_memory_sources_read_the_exact_operand` | Add direct VCMP predicate/immediate cases (including ignored upper imm bits); all conversion directions, packed widths, signed boundaries, indefinite/exception results, MXCSR modes, NaN/EFLAGS for COMI/UCOMI; exact GPR width and reserved vvvv for scalar/GPR forms; memory source exact-width/page-fault cases. Current tests cover selected forms only. |
 | Table 14-3 logical/move, `VBLEND*`, `VSHUF*` and `VPTEST` (`step_vex_sse2_int`, `step_vex_cross`, selected move route) | `vex256_moves_and_logic`; `vex_permute_oracle_cases` covers selected permutation forms | VEX blends, immediate and variable blends, VPTEST flags, `/is4` source selection and memory/register admissibility lack complete direct coverage. Check W policy and reserved vvvv per row, upper-zero/merge result, every immediate selector, and source fault before architectural state commit. |
@@ -778,3 +778,31 @@ Sources: Intel SDM rev. 090 Vol. 2 entries [UCOMISS](https://cdrdv2-public.intel
 [COMISD](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=899).
 This interpreter slice does not change CPUID and is not a workload performance
 claim; A7.1 profile completeness remains open.
+
+## A7.2c direct FP VUNPCK slice (2026-12-20)
+
+`VUNPCKLPS/HPS` and `VUNPCKLPD/HPD` execute through the existing
+`VexLogicPermute` route. The rev. 090 SDM form table defines PS as
+`VEX.128/256.NP.0F.WIG 14/15` and PD as `VEX.128/256.66.0F.WIG 14/15`.
+ModRM.reg is the destination, VEX.vvvv is src1, and ModRM.r/m is src2. L
+selects XMM/m128 or YMM/m256, and W is ignored. The VEX.256 operation is
+lane-local: each 128-bit half independently interleaves its low or high
+elements; VEX.128 clears the upper YMM state. These are bitwise copies and do
+not read or modify MXCSR or RFLAGS.
+
+Directed exact-byte tests cover all four mnemonics with L=0/1 and W=0/1,
+distinct inputs in both YMM halves, destination/src1 aliasing, unaligned
+m128/m256 sources, exact 16-byte lane reads, second-half #PF with full state
+preservation, and OSXSAVE/XCR0 rejection before data access. F2/F3 pp variants
+are illegal encodings and decode Invalid/#UD before data access. Intel SDM
+rev. 090 §2.3.6.3/Table 2-12 assigns pp=10 to F3 and pp=11 to F2; §2.3.7
+requires #UD for an illegal opcode, and Appendix B lists op14/15 unpack forms
+only at pp=00/01.
+
+Sources: Intel SDM rev. 090, [VUNPCKHPS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2030),
+[VUNPCKLPS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2038),
+and [Vol. 1 alignment rules](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=381),
+[VEX.pp and illegal-opcode rules](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=631).
+The VUNPCKPD entries are in the same pinned combined SDM. This is interpreter
+correctness evidence only; AVX profile completeness and performance claims
+remain unchanged.

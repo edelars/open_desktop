@@ -383,6 +383,13 @@ Proposed gates:
    unmasked exception. VEX.vvvv misencoding was corrected from Unsupported to
    architectural Invalid/#UD. CPUID is unchanged and A7.1 remains open.
    Remaining A7.2b opcode groups and the rest of A7.2 are still open.
+   A7.2c begins with direct floating-point VUNPCKL/HPS and VUNPCKL/HPD
+   coverage through `VexLogicPermute`: exact NP/66 pp, WIG, VEX.128/256 lane
+   semantics, aliases, unaligned m128/m256 reads, #PF no-commit, and
+   OSXSAVE/XCR0 ordering. F2/F3 pp combinations decode Invalid/#UD before
+   memory access under Intel SDM rev. 090 §2.3.7's illegal-opcode rule.
+   VUNPCK is only this first A7.2c sub-slice; moves, logical
+   forms, blends, VPTEST and AVX masked moves remain separate work.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
    VCVTPD2DQ/VCVTTPD2DQ VEX.128/256 rounding or truncation, signed bounds,
    exception masks, source widths, XCR0 order and #PF atomicity. The paired

@@ -14959,6 +14959,15 @@ impl<M: GuestMemory> Fetch<'_, M> {
             },
             byte: opcode_byte,
         };
+        // VUNPCKL/HPS use pp=00 and VUNPCKL/HPD use pp=01. Intel SDM rev.
+        // 090 Appendix B lists no 14/15 opcode at pp=10 (F3) or pp=11 (F2),
+        // and §2.3.7 requires #UD for an illegal opcode/prefix combination.
+        if vex.map == 1 && matches!(opcode_byte, 0x14 | 0x15) && vex.pp >= 2 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // VEX.128.66.0F3A 22 /r ib: VPINSRD. VEX.W and VEX.L are reserved
         // for this form; unlike the legacy encoding, vvvv supplies the merge
         // source and the destination's upper YMM half is cleared on commit.
@@ -15342,6 +15351,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
             None
         };
         // TURBO_AVX A3: logic/permute (AND/ANDN/OR/XOR 54-57, SHUFPS C6, UNPCK* 14/15).
+        // VEX.pp is part of the 14/15 unpack family: pp=00 selects PS and
+        // pp=01 selects PD. Illegal F2/F3 combinations returned #UD above.
         let logic = if vex.map == 1 {
             match (opcode_byte, prefixes.operand_override) {
                 (0x54, _) => Some(SseLogicPermuteKind::And),
