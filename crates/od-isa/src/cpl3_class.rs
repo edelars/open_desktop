@@ -602,6 +602,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
         | Operation::VexSse41MinMax { .. }
+        | Operation::VexSse41WidenBytes { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
         | Operation::VexPinsrd { .. }

@@ -40397,6 +40397,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexSse2Int { .. }
                                 | Operation::VexSsse3Int { .. }
                                 | Operation::VexSse41MinMax { .. }
+                                | Operation::VexSse41WidenBytes { .. }
                                 | Operation::VexCross { .. }
                                 | Operation::VexAvx2 { .. }
                                 | Operation::VexShiftImm { .. }
@@ -51295,6 +51296,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
         | Operation::VexSse41MinMax { .. }
+        | Operation::VexSse41WidenBytes { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
         | Operation::VexPinsrd { .. }
@@ -51906,6 +51908,20 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             memory,
             context,
             (kind, destination, src1, source),
+            next_rip,
+        );
+    }
+    if let Operation::VexSse41WidenBytes {
+        sign_extend,
+        destination,
+        source,
+    } = instruction.operation
+    {
+        return step_vex_sse41_widen_bytes(
+            state,
+            memory,
+            context,
+            (sign_extend, destination, source),
             next_rip,
         );
     }
@@ -66398,6 +66414,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
         | Operation::VexSse41MinMax { .. }
+        | Operation::VexSse41WidenBytes { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
         | Operation::VexPinsrd { .. }
@@ -76040,6 +76057,66 @@ fn step_vex_sse41_minmax(
         }
     };
     let result = sse41_vector_result(kind, first, second, [0; 16], 0);
+    let sse = state
+        .sse
+        .as_mut()
+        .expect("VEX SSE4.1 state was prevalidated");
+    sse.xmm[usize::from(destination)] = result;
+    sse.ymm_hi[usize::from(destination)] = [0; 16];
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// A7.2d: AVX.128 VPMOVSXBW/VPMOVZXBW, reading the low eight source bytes.
+fn step_vex_sse41_widen_bytes(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (sign_extend, destination, source): (bool, u8, Sse3Source),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_gate(state, 128) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse2_gate_fault(state) {
+        return Ok(outcome);
+    }
+
+    let mut bytes = [0u8; 8];
+    match source {
+        Sse3Source::Register(index) => {
+            let xmm = &state
+                .sse
+                .as_ref()
+                .expect("VEX SSE4.1 state was prevalidated")
+                .xmm[usize::from(index)];
+            bytes.copy_from_slice(&xmm[..8]);
+        }
+        Sse3Source::Memory(operand) => {
+            let address = match operand.linear_address_48(state, next_rip) {
+                Ok(address) => address,
+                Err(fault) => return Ok(StepOutcome::Fault(fault)),
+            };
+            if let Err(error) = operand.access_range_address_48(state, next_rip, bytes.len()) {
+                return report_memory_error(error);
+            }
+            if let Err(error) = memory.read(address, context, &mut bytes) {
+                return report_memory_error(error);
+            }
+        }
+    }
+    let mut result = [0u8; 16];
+    for (lane, byte) in bytes.into_iter().enumerate() {
+        let word = if sign_extend {
+            i16::from(byte as i8)
+        } else {
+            i16::from(byte)
+        };
+        result[lane * 2..lane * 2 + 2].copy_from_slice(&word.to_le_bytes());
+    }
     let sse = state
         .sse
         .as_mut()

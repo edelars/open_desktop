@@ -532,6 +532,17 @@ Proposed gates:
    valid L=1 AVX2 siblings remain Unsupported. CPUID is unchanged. Encoding
    and operation semantics follow Intel SDM rev. 090 Vol. 2B entries for
    [VPMAXSB/SD/UW/UD and VPMINSB/SD/UW/UD, Vol. 2B pp. 4-316–4-349](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1601).
+   The next widening sub-slice implements VEX.128 `VPMOVSXBW` and `VPMOVZXBW`
+   (map 0F38, pp=66, WIG, opcode 20/30, L=0). Both are unary: VEX.vvvv is
+   reserved, ModRM.reg is the XMM destination, and ModRM.r/m supplies an XMM
+   register or exactly m64. Only the low eight bytes are sign-extended or
+   zero-extended to eight words; the upper YMM half is zeroed. Tests include
+   00/7f/80/ff boundaries, poisoned unused XMM bytes, aliases, high R/B
+   registers, unaligned exact m64 reads at a page edge, and #PF without
+   destination/RIP commit. W=0/1 is accepted, bad pp/vvvv faults before data
+   access, and valid L=1 AVX2 forms remain Unsupported. Flags and CPUID are
+   unchanged. Encoding and semantics follow Intel SDM rev. 090 Vol. 2B
+   [PMOVSXBW/PMOVZXBW, pp. 4-352–4-371](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1637).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and

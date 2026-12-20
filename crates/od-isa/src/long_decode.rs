@@ -3858,6 +3858,12 @@ pub enum Operation {
         src1: u8,
         source: Sse3Source,
     },
+    /// AVX.128 VPMOVSXBW/VPMOVZXBW: unary XMM/m64 source with reserved vvvv.
+    VexSse41WidenBytes {
+        sign_extend: bool,
+        destination: u8,
+        source: Sse3Source,
+    },
     /// TURBO_AVX A4b: a VEX cross-lane AVX2 form (VPERMILPS/PD, VPERMPS/PD, VPERM2F128,
     /// VINSERTF128, VEXTRACTF128, VBROADCASTSS/SD/F128/I128, VPMOVMSKB wide). Semantics
     /// are 256-bit (not two independent 128-bit lanes) except where the kind says
@@ -15059,6 +15065,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        if vex.map == 2 && matches!(opcode_byte, 0x20 | 0x30) && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // These SSSE3 forms have only the mandatory-66 map-0F38 encodings;
         // other pp combinations are #UD before decoding/accessing r/m.
         if vex.map == 2
@@ -15388,6 +15400,15 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 0x3d => Some(Sse41Kind::Pmaxsd),
                 0x3e => Some(Sse41Kind::Pmaxuw),
                 0x3f => Some(Sse41Kind::Pmaxud),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let vex_sse41_widen_bytes = if vex.map == 2 && vex.pp == 1 {
+            match opcode_byte {
+                0x20 => Some(true),
+                0x30 => Some(false),
                 _ => None,
             }
         } else {
@@ -15901,6 +15922,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             || avx2.is_some()
             || vex_ssse3.is_some()
             || vex_sse41_minmax.is_some()
+            || vex_sse41_widen_bytes.is_some()
         {
             if prefixes.operand_override {
                 SseFpShape::Packed64
@@ -16001,6 +16023,22 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 kind,
                 destination,
                 src1,
+                source,
+            }
+        } else if let Some(sign_extend) = vex_sse41_widen_bytes {
+            if src1 != 0 {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            if vex.l {
+                // The valid 256-bit AVX2 variants are outside this implementation slice.
+                return Err(unsupported(self.length));
+            }
+            Operation::VexSse41WidenBytes {
+                sign_extend,
+                destination,
                 source,
             }
         } else if let Some(to_half) = f16c {
@@ -19675,6 +19713,7 @@ impl Operation {
             | Self::VexSse2Int { source, .. }
             | Self::VexSsse3Int { source, .. }
             | Self::VexSse41MinMax { source, .. }
+            | Self::VexSse41WidenBytes { source, .. }
             | Self::VexCross { source, .. }
             | Self::VexAvx2 { source, .. }
             | Self::VexShiftImm { source, .. }
