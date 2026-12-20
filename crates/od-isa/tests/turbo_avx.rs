@@ -16060,3 +16060,243 @@ fn a7_2d_vex_sse2_integer_compares_decode_execute_and_fault_atomically() {
         }
     }
 }
+
+#[test]
+fn a7_2d_vex_sse2_wrapping_add_sub_forms_decode_execute_and_fault_atomically() {
+    use od_isa::sse2_int::Sse2IntKind as K;
+    const PAGE_BOUNDARY: u64 = 0x30000;
+    let forms = [
+        (0xfc, K::Paddb, 1usize, true),
+        (0xfd, K::Paddw, 2usize, true),
+        (0xfe, K::Paddd, 4usize, true),
+        (0xd4, K::Paddq, 8usize, true),
+        (0xf8, K::Psubb, 1usize, false),
+        (0xf9, K::Psubw, 2usize, false),
+        (0xfa, K::Psubd, 4usize, false),
+        (0xfb, K::Psubq, 8usize, false),
+    ];
+    let operand = |element: usize, lane: usize, first: bool| {
+        let mut bytes = [0u8; 16];
+        let max = if element == 8 {
+            u64::MAX
+        } else {
+            (1u64 << (element * 8)) - 1
+        };
+        for i in 0..16 / element {
+            let lane_bias = (lane * 3 + i) as u64;
+            let value = if first {
+                match i % 4 {
+                    0 => max,
+                    1 => 0,
+                    2 => max / 2,
+                    _ => 1 + lane_bias,
+                }
+            } else {
+                match i % 4 {
+                    0 => 1 + lane_bias,
+                    1 => 1,
+                    2 => max / 2 + 1,
+                    _ => max,
+                }
+            };
+            let start = i * element;
+            bytes[start..start + element].copy_from_slice(&value.to_le_bytes()[..element]);
+        }
+        bytes
+    };
+    let expected = |element: usize, first: [u8; 16], second: [u8; 16], add: bool| {
+        let mut result = [0u8; 16];
+        for i in 0..16 / element {
+            let start = i * element;
+            let mut a = [0u8; 8];
+            let mut b = [0u8; 8];
+            a[..element].copy_from_slice(&first[start..start + element]);
+            b[..element].copy_from_slice(&second[start..start + element]);
+            let a = u64::from_le_bytes(a);
+            let b = u64::from_le_bytes(b);
+            let mask = if element == 8 {
+                u64::MAX
+            } else {
+                (1u64 << (element * 8)) - 1
+            };
+            let value = if add {
+                a.wrapping_add(b) & mask
+            } else {
+                a.wrapping_sub(b) & mask
+            };
+            result[start..start + element].copy_from_slice(&value.to_le_bytes()[..element]);
+        }
+        result
+    };
+
+    for (opcode, kind, element, add) in forms {
+        for bits in [128u32, 256] {
+            let wide = bits == 256;
+            for w in [false, true] {
+                let p1 = (if wide { 0x04 } else { 0 }) | 0x71 | (u8::from(w) << 7);
+                let code = [0xc4, 0xe1, p1, opcode, 0xc2]; // dst=xmm0, src1=xmm1, src2=xmm2
+                let decoded =
+                    long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                        .unwrap_or_else(|error| panic!("{code:02x?}: {error:?}"));
+                assert!(
+                    matches!(decoded.operation,
+                        Operation::VexSse2Int {
+                            kind: actual_kind,
+                            bits: actual_bits,
+                            destination: 0,
+                            src1: 1,
+                            source: Sse3Source::Register(2),
+                            immediate: 0,
+                        } if actual_kind == kind && actual_bits == bits),
+                    "{code:02x?}: {:?}",
+                    decoded.operation
+                );
+
+                let mut state = state_with(CR4_OSXSAVE);
+                state.rflags = 0x8d7;
+                {
+                    let sse = state.sse.as_mut().unwrap();
+                    sse.xmm[1] = operand(element, 0, true);
+                    sse.xmm[2] = operand(element, 0, false);
+                    sse.ymm_hi[1] = operand(element, 1, true);
+                    sse.ymm_hi[2] = operand(element, 1, false);
+                    sse.ymm_hi[0] = [0xa5; 16];
+                }
+                let before_flags = state.rflags;
+                let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+                let outcome = execute::step(
+                    &mut state,
+                    &mut Ram::new(CODE, &code),
+                    AccessContext::default(),
+                )
+                .unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Advanced),
+                    "{code:02x?}: {outcome:?}"
+                );
+                let sse = state.sse.as_ref().unwrap();
+                assert_eq!(
+                    sse.xmm[0],
+                    expected(
+                        element,
+                        operand(element, 0, true),
+                        operand(element, 0, false),
+                        add
+                    ),
+                    "{code:02x?} low result"
+                );
+                assert_eq!(
+                    sse.ymm_hi[0],
+                    if wide {
+                        expected(
+                            element,
+                            operand(element, 1, true),
+                            operand(element, 1, false),
+                            add,
+                        )
+                    } else {
+                        [0; 16]
+                    },
+                    "{code:02x?} high result/upper zero"
+                );
+                assert_eq!(state.rflags, before_flags, "{code:02x?} flags");
+                assert_eq!(sse.mxcsr, before_mxcsr, "{code:02x?} MXCSR");
+
+                for (destination, modrm) in [(1usize, 0xca), (2usize, 0xd2)] {
+                    let alias_code = [0xc4, 0xe1, 0x71, opcode, modrm];
+                    let mut alias_state = state_with(CR4_OSXSAVE);
+                    alias_state.sse.as_mut().unwrap().xmm[1] = operand(element, 0, true);
+                    alias_state.sse.as_mut().unwrap().xmm[2] = operand(element, 0, false);
+                    let outcome = execute::step(
+                        &mut alias_state,
+                        &mut Ram::new(CODE, &alias_code),
+                        AccessContext::default(),
+                    )
+                    .unwrap();
+                    assert!(
+                        matches!(outcome, StepOutcome::Advanced),
+                        "{alias_code:02x?}: {outcome:?}"
+                    );
+                    assert_eq!(
+                        alias_state.sse.as_ref().unwrap().xmm[destination],
+                        expected(
+                            element,
+                            operand(element, 0, true),
+                            operand(element, 0, false),
+                            add
+                        ),
+                        "{alias_code:02x?} alias"
+                    );
+                }
+
+                let memory_code = [0xc4, 0xe1, p1, opcode, 0x00];
+                let mut memory_state = state_with(CR4_OSXSAVE);
+                memory_state.gpr[0] = DATA + 1;
+                memory_state.sse.as_mut().unwrap().xmm[1] = operand(element, 0, true);
+                memory_state.sse.as_mut().unwrap().ymm_hi[1] = operand(element, 1, true);
+                let mut traced = FpReadTraceMemory::new(&memory_code, None);
+                let outcome =
+                    execute::step(&mut memory_state, &mut traced, AccessContext::default())
+                        .unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Advanced),
+                    "{memory_code:02x?}: {outcome:?}"
+                );
+                assert_eq!(
+                    traced.reads,
+                    if wide {
+                        vec![(DATA + 1, 16), (DATA + 17, 16)]
+                    } else {
+                        vec![(DATA + 1, 16)]
+                    },
+                    "{memory_code:02x?} exact unaligned read"
+                );
+                assert_eq!(
+                    memory_state.sse.as_ref().unwrap().xmm[0],
+                    expected(element, operand(element, 0, true), [0; 16], add),
+                    "{memory_code:02x?} memory low"
+                );
+                assert_eq!(
+                    memory_state.sse.as_ref().unwrap().ymm_hi[0],
+                    if wide {
+                        expected(element, operand(element, 1, true), [0; 16], add)
+                    } else {
+                        [0; 16]
+                    },
+                    "{memory_code:02x?} memory high/upper zero"
+                );
+
+                let fault_address = PAGE_BOUNDARY - if wide { 16 } else { 8 };
+                let mut fault_state = state_with(CR4_OSXSAVE);
+                fault_state.gpr[0] = fault_address;
+                fault_state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+                fault_state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+                fault_state.sse.as_mut().unwrap().xmm[1] = operand(element, 0, true);
+                fault_state.sse.as_mut().unwrap().ymm_hi[1] = operand(element, 1, true);
+                let before = fault_state.clone();
+                let mut fault_memory = FpReadTraceMemory::new(&memory_code, Some(PAGE_BOUNDARY));
+                let outcome = execute::step(
+                    &mut fault_state,
+                    &mut fault_memory,
+                    AccessContext::default(),
+                )
+                .unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Fault(ref fault)
+                        if fault.vector == 14 && fault.linear_address == Some(PAGE_BOUNDARY)),
+                    "{memory_code:02x?}: {outcome:?}"
+                );
+                assert_eq!(
+                    fault_memory.reads,
+                    if wide {
+                        vec![(fault_address, 16), (PAGE_BOUNDARY, 16)]
+                    } else {
+                        vec![(fault_address, 16)]
+                    },
+                    "{memory_code:02x?} fault read trace"
+                );
+                assert_eq!(fault_state, before, "{memory_code:02x?} #PF no commit");
+            }
+        }
+    }
+}
