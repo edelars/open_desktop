@@ -791,3 +791,14 @@ widths, count edges including 31/32/33 and `0xffffffff`, data/count destination
 aliases, unaligned exact m128/m256 reads, fault atomicity, malformed pp/W
 no-access, and XCR0 admission. The decoder and executor do not change CPUID;
 this does not establish guest dispatch or performance.
+
+The following A7.2e slice adds direct VEX.256 integer logical evidence for
+`VPAND` (`66.0F.WIG DB /r`), `VPANDN` (`DF /r`) and `VPXOR` (`EF /r`). All
+three use L=1, destination ModRM.reg, live `VEX.vvvv` src1 and YMM/m256
+ModRM.r/m src2; `VPANDN` is `~src1 & src2`. The directed `od-isa` test covers
+W=0/1, source aliases/order, high registers, unaligned exact m256 reads,
+second-half #PF no-commit, wrong mandatory pp and missing XCR0 before data
+access, with RFLAGS and MXCSR preserved. The forms and their AVX2 ownership
+match the Intel SDM rev. 090 Vol. 2B `PAND`, `PANDN` and `PXOR` entries. No
+CPUID bit or Turbo template changed; direct interpreter coverage does not
+establish target-kernel dispatch or a performance result.

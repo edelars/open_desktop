@@ -1136,9 +1136,9 @@ counter proved the instruction retired on the completed guest path.
 | `VPADDD` | VEX.256.66.0F.WIG `FE /r` | AVX2 | YMM/YMM-or-m256, wrapping dword add | New directed wrapping table covers L=1 for all widths. |
 | `VPADDQ` | VEX.256.66.0F.WIG `D4 /r` | AVX2 | YMM/YMM-or-m256, wrapping qword add | Directed wrapping table covers L=1. |
 | `VPSUBD` | VEX.256.66.0F.WIG `FA /r` | AVX2 | YMM/YMM-or-m256, wrapping dword subtract | Directed wrapping table covers L=1. |
-| `VPAND` | VEX.256.66.0F.WIG `DB /r` | AVX2 | YMM/YMM-or-m256 | No dedicated real-byte AVX2 logical-form test identified in the targeted test lookup. |
-| `VPANDN` | VEX.256.66.0F.WIG `DF /r` | AVX2 | YMM/YMM-or-m256; `~src1 & src2` | No dedicated YMM integer logical-form test identified. |
-| `VPXOR` | VEX.256.66.0F.WIG `EF /r` | AVX2 | YMM/YMM-or-m256 | No dedicated YMM integer logical-form test identified. |
+| `VPAND` | VEX.256.66.0F.WIG `DB /r` | AVX2 | L=1; dst=ModRM.reg, src1=vvvv, src2=ModRM.r/m YMM/m256; pp=66, WIG | `a7_2e_vex256_integer_logicals_cover_order_aliases_and_exact_memory`: register and unaligned m256 source, high half, aliases, W=0/1, flags/MXCSR unchanged, exact two-half read trace, second-half #PF no-commit, wrong pp and missing XCR0 no-read. |
+| `VPANDN` | VEX.256.66.0F.WIG `DF /r` | AVX2 | Same fields; `~src1 & src2` | Same test uses asymmetric operands to pin ANDN source order. `vvvv` is a live src1 field for all three forms; there is no invalid/reserved-vvvv encoding. |
+| `VPXOR` | VEX.256.66.0F.WIG `EF /r` | AVX2 | Same fields | Same test includes extended YMM8–10 register indices and confirms both YMM halves. |
 | `VPCMPEQD` | VEX.256.66.0F.WIG `76 /r` | AVX2 | YMM/YMM-or-m256, all-ones/zero dword lanes | Directed compare batch covers `PCMPEQB/W/D` and `PCMPGTB/W/D` at L=0/1. |
 | `VPCMPGTD` | VEX.256.66.0F.WIG `66 /r` | AVX2 | YMM/YMM-or-m256, signed dword compare | Directed compare batch covers both widths and signed edge cases. |
 | `VPBROADCASTD` | VEX.256.66.0F38.W0 `58 /r` | AVX2 | broadcast XMM or m32 scalar to YMM | Existing cross-form test covers L=1 XMM-register source; `a7_2e_vpbroadcastd_m32_reads_exactly_and_rejects_bad_forms` covers unaligned exact m32 reads at L=0/1, lane replication, fault atomicity, XCR0 and invalid-field no-access. Static target presence still lacks per-opcode retirement proof. |

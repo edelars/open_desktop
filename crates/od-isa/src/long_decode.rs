@@ -15074,6 +15074,15 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // VEX VPAND/VPANDN/VPXOR use mandatory 66 in map 0F. Their legacy
+        // no-prefix forms are MMX and cannot be represented by VEX; reject
+        // wrong pp before decoding a possible memory operand.
+        if vex.map == 1 && matches!(opcode_byte, 0xdb | 0xdf | 0xef) && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // VPUNPCKLBW is the only VEX opcode 60 form: it requires mandatory
         // 66. The legacy no-prefix 0F 60 form is MMX, which VEX cannot encode;
         // pp=00 therefore has no VEX instruction and is #UD (SDM §§2.3.6.3,
