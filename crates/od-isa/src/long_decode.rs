@@ -15045,7 +15045,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
         // These SSSE3 forms have only the mandatory-66 map-0F38 encodings;
         // other pp combinations are #UD before decoding/accessing r/m.
         if vex.map == 2
-            && matches!(opcode_byte, 0x00 | 0x01 | 0x02 | 0x03 | 0x05 | 0x06 | 0x07)
+            && matches!(
+                opcode_byte,
+                0x00 | 0x01 | 0x02 | 0x03 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a
+            )
             && vex.pp != 1
         {
             return Err(DecodeError::Invalid {
@@ -15344,6 +15347,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 0x05 => Some(Ssse3IntKind::Phsubw),
                 0x06 => Some(Ssse3IntKind::Phsubd),
                 0x07 => Some(Ssse3IntKind::Phsubsw),
+                0x08 => Some(Ssse3IntKind::Psignb),
+                0x09 => Some(Ssse3IntKind::Psignw),
+                0x0a => Some(Ssse3IntKind::Psignd),
                 _ => None,
             }
         } else {

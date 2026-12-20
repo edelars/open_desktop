@@ -11604,6 +11604,273 @@ fn a7_2d_vphadd_vphsub_bad_pp_and_wide_sibling_fail_closed() {
 }
 
 #[test]
+fn a7_2d_vpsign_vex128_all_widths_use_vvvv_data_and_rm_sign_control() {
+    use long_decode::Ssse3IntKind as Kind;
+
+    fn words(values: [i16; 8]) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        for (index, value) in values.into_iter().enumerate() {
+            bytes[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn dwords(values: [i32; 4]) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        for (index, value) in values.into_iter().enumerate() {
+            bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn expected_bytes(values: [i8; 16], controls: [i8; 16]) -> [u8; 16] {
+        std::array::from_fn(|lane| match controls[lane].cmp(&0) {
+            std::cmp::Ordering::Less => values[lane].wrapping_neg() as u8,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => values[lane] as u8,
+        })
+    }
+
+    fn expected_words(values: [i16; 8], controls: [i16; 8]) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        for lane in 0..8 {
+            let result = match controls[lane].cmp(&0) {
+                std::cmp::Ordering::Less => values[lane].wrapping_neg(),
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => values[lane],
+            };
+            bytes[lane * 2..lane * 2 + 2].copy_from_slice(&result.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn expected_dwords(values: [i32; 4], controls: [i32; 4]) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        for lane in 0..4 {
+            let result = match controls[lane].cmp(&0) {
+                std::cmp::Ordering::Less => values[lane].wrapping_neg(),
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => values[lane],
+            };
+            bytes[lane * 4..lane * 4 + 4].copy_from_slice(&result.to_le_bytes());
+        }
+        bytes
+    }
+
+    let bytes = [
+        i8::MIN,
+        -7,
+        22,
+        i8::MIN,
+        99,
+        -88,
+        0,
+        12,
+        -99,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+    ];
+    let byte_controls = [
+        0,
+        1,
+        i8::MAX,
+        -1,
+        i8::MIN,
+        0,
+        4,
+        -4,
+        1,
+        -1,
+        0,
+        7,
+        -9,
+        2,
+        -2,
+        1,
+    ];
+    let word_values = [i16::MIN, -7, 22, i16::MIN, 999, -888, 0, 120];
+    let word_controls = [0, 1, i16::MAX, -1, i16::MIN, 0, 4, -4];
+    let dword_values = [i32::MIN, -7, 22, i32::MIN];
+    let dword_controls = [0, 1, i32::MAX, i32::MIN];
+    let forms = [
+        (
+            0x08,
+            Kind::Psignb,
+            bytes.iter().map(|v| *v as u8).collect::<Vec<_>>(),
+            byte_controls.iter().map(|v| *v as u8).collect::<Vec<_>>(),
+            expected_bytes(bytes, byte_controls),
+        ),
+        (
+            0x09,
+            Kind::Psignw,
+            words(word_values).to_vec(),
+            words(word_controls).to_vec(),
+            expected_words(word_values, word_controls),
+        ),
+        (
+            0x0a,
+            Kind::Psignd,
+            dwords(dword_values).to_vec(),
+            dwords(dword_controls).to_vec(),
+            expected_dwords(dword_values, dword_controls),
+        ),
+    ];
+
+    for (opcode, kind, value_bytes, control_bytes, wanted) in forms {
+        for (w, prefix_w) in [(false, 0x71), (true, 0xf1)] {
+            let code = [0xc4, 0xe2, prefix_w, opcode, 0xc2]; // dst xmm0, data xmm1, sign xmm2
+            let decoded =
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                    .expect("VEX.128 VPSIGN decodes");
+            assert_eq!(decoded.vex.unwrap().w, w);
+            assert!(matches!(
+                decoded.operation,
+                Operation::VexSsse3Int {
+                    kind: decoded_kind,
+                    destination: 0,
+                    src1: 1,
+                    source: Sse3Source::Register(2),
+                } if decoded_kind == kind
+            ));
+            let mut state = state_with(CR4_OSXSAVE);
+            state.sse.as_mut().unwrap().xmm[1] = value_bytes.clone().try_into().unwrap();
+            state.sse.as_mut().unwrap().xmm[2] = control_bytes.clone().try_into().unwrap();
+            state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+            let mut memory = Ram::new(CODE, &code);
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Advanced),
+                "{code:02x?}: {outcome:?}"
+            );
+            assert_eq!(state.sse.as_ref().unwrap().xmm[0], wanted, "{code:02x?}");
+            assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+        }
+
+        // The r/m source is the sign vector; this unaligned path reads exactly m128.
+        let code = [0xc4, 0xe2, 0x71, opcode, 0x00]; // data xmm1, sign [rax]
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = DATA + 3;
+        state.sse.as_mut().unwrap().xmm[1] = value_bytes.clone().try_into().unwrap();
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data: vec![0; 0x100],
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        memory.data[3..19].copy_from_slice(&control_bytes);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(memory.reads, vec![(DATA + 3, 16)]);
+        assert_eq!(state.sse.as_ref().unwrap().xmm[0], wanted, "{code:02x?}");
+    }
+
+    // Destination aliases either the value (vvvv) or sign-control (r/m) source.
+    for (code, value_register, control_register) in [
+        ([0xc4, 0xe2, 0x79, 0x08, 0xc2], 0, 2),
+        ([0xc4, 0xe2, 0x71, 0x08, 0xc0], 1, 0),
+    ] {
+        let values = bytes.iter().map(|v| *v as u8).collect::<Vec<_>>();
+        let controls = byte_controls.iter().map(|v| *v as u8).collect::<Vec<_>>();
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[value_register] = values.clone().try_into().unwrap();
+        state.sse.as_mut().unwrap().xmm[control_register] = controls.clone().try_into().unwrap();
+        let before_value = state.sse.as_ref().unwrap().xmm[value_register];
+        let before_control = state.sse.as_ref().unwrap().xmm[control_register];
+        let value = std::array::from_fn(|i| before_value[i] as i8);
+        let control = std::array::from_fn(|i| before_control[i] as i8);
+        let wanted = expected_bytes(value, control);
+        let mut memory = Ram::new(CODE, &code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(state.sse.as_ref().unwrap().xmm[0], wanted);
+    }
+
+    // R and B extend destination and r/m registers; vvvv extends the data input.
+    let code = [0xc4, 0x02, 0x29, 0x08, 0xc1]; // xmm8 = xmm10 signed by xmm9
+    let mut state = state_with(CR4_OSXSAVE);
+    state.sse.as_mut().unwrap().xmm[10] = bytes
+        .iter()
+        .map(|v| *v as u8)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    state.sse.as_mut().unwrap().xmm[9] = byte_controls
+        .iter()
+        .map(|v| *v as u8)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let mut memory = Ram::new(CODE, &code);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(
+        state.sse.as_ref().unwrap().xmm[8],
+        expected_bytes(bytes, byte_controls)
+    );
+}
+
+#[test]
+fn a7_2d_vpsign_rejects_bad_pp_and_wide_siblings_and_faults_atomically() {
+    for opcode in [0x08, 0x09, 0x0a] {
+        for pp in [0x70, 0x72, 0x73] {
+            let code = [0xc4, 0xe2, pp, opcode, 0x00];
+            let mut state = state_with(CR4_OSXSAVE);
+            state.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fff8;
+            let before = state.clone();
+            let mut memory = VexAdmissionMemory::new(&code);
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+            assert_eq!(state, before);
+            assert!(memory.reads.is_empty());
+            assert!(memory.writes.is_empty());
+        }
+
+        let code = [0xc4, 0xe2, 0x75, opcode, 0x00]; // valid AVX2 VEX.256 sibling
+        let mut state = state_with(CR4_OSXSAVE);
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Unsupported { opcode: op } if op == opcode));
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+        assert!(memory.writes.is_empty());
+    }
+
+    let code = [0xc4, 0xe2, 0x71, 0x08, 0x00]; // VPSIGNB xmm0,xmm1,[rax]
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA + 0xffb;
+    state.sse.as_mut().unwrap().xmm[1] = [0x11; 16];
+    state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+    state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+    let before = state.clone();
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: vec![0; 0x100],
+        reads: Vec::new(),
+        fail_at: Some(DATA + 0x1000),
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault)
+        if fault.vector == 14 && fault.error_code == Some(0) && fault.linear_address == Some(DATA + 0x1000)));
+    assert_eq!(memory.reads, vec![(DATA + 0xffb, 16)]);
+    assert_eq!(state, before);
+}
+
+#[test]
 fn a7_2d_vpshufb_wrong_pp_is_ud_and_v256_stays_unsupported() {
     let valid128 = [0xc4, 0xe2, 0x71, 0x00, 0x00];
     let mut state = state_with(0);

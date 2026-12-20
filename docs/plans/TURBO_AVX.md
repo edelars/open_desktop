@@ -484,6 +484,16 @@ Proposed gates:
    order follow Intel SDM rev. 090 Vol. 2B entries `PHADDW/PHADDD`,
    `PHADDSW`, `PHSUBW/PHSUBD`, and `PHSUBSW` (combined manual
    [Vol. 2B entries, pp. 1577–1588](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1577); this range includes the separate PHADDSW entry before PHADDW/PHADDD and the PHSUB entries).
+   The next VEX.128 SSSE3 slice adds `VPSIGNB/W/D` (map 0F38, pp=66,
+   WIG, L=0): VEX.vvvv/SRC1 supplies values, ModRM.r/m/SRC2 supplies
+   same-width signed controls, and ModRM.reg is the destination. A zero
+   control clears the element, a positive control preserves it, and a negative
+   control wraps its two's-complement negation (including INT_MIN). Tests
+   cover each width and opcode, control sign classes, both aliases, extended
+   registers, W=0/1, unaligned exact m128 reads, upper-zeroing, invalid pp
+   before access and #PF no-commit. L=1 AVX2 siblings remain Unsupported;
+   CPUID is unchanged. Encoding and operation roles follow Intel SDM rev. 090
+   Vol. 2B [PSIGNB/PSIGNW/PSIGND, p. 1724](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1724).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
