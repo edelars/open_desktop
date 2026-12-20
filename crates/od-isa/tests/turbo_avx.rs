@@ -898,6 +898,394 @@ fn vex_reserved_vvvv_memory_form_is_ud_before_operand_access() {
     }
 }
 
+#[test]
+fn a7_2b_vcvtss2sd_cvtsd2ss_decode_scalar_l_and_wig_contract() {
+    use od_isa::long_decode::{SseFpMiscKind as Kind, SseFpShape as Shape};
+
+    let cases: [(&[u8], Kind, Shape); 4] = [
+        (&[0xc5, 0xf2, 0x5a, 0xc2], Kind::Cvtss2sd, Shape::Scalar32),
+        (
+            &[0xc4, 0xe1, 0xf2, 0x5a, 0xc2],
+            Kind::Cvtss2sd,
+            Shape::Scalar32,
+        ), // W=1
+        (&[0xc5, 0xf3, 0x5a, 0xc2], Kind::Cvtsd2ss, Shape::Scalar64),
+        (
+            &[0xc4, 0xe1, 0xf3, 0x5a, 0xc2],
+            Kind::Cvtsd2ss,
+            Shape::Scalar64,
+        ), // W=1
+    ];
+    for (code, kind, shape) in cases {
+        let decoded =
+            long_decode::decode(&mut Ram::new(CODE, code), CODE, AccessContext::default())
+                .unwrap_or_else(|error| panic!("{code:02x?}: {error:?}"));
+        assert!(
+            matches!(
+                decoded.operation,
+                Operation::VexFpMisc {
+                    kind: actual_kind,
+                    shape: actual_shape,
+                    bits: 128,
+                    destination: 0,
+                    src1: 1,
+                    source: Sse3Source::Register(2),
+                    ..
+                } if actual_kind == kind && actual_shape == shape
+            ),
+            "{code:02x?}: {:?}",
+            decoded.operation
+        );
+    }
+
+    // Intel marks scalar VEX.L as ignored, but specifically warns that L=1
+    // can behave unpredictably across processors. Keep the decoder fail-closed.
+    for code in [
+        [0xc5, 0xf6, 0x5a, 0xc2], // VCVTSS2SD, L=1
+        [0xc5, 0xf7, 0x5a, 0xc2], // VCVTSD2SS, L=1
+    ] {
+        assert!(
+            matches!(
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default()),
+                Err(long_decode::DecodeError::Unsupported { .. })
+            ),
+            "{code:02x?} must remain outside the scalar profile"
+        );
+    }
+}
+
+#[test]
+fn a7_2b_vcvtss2sd_vcvtsd2ss_merge_rounding_zero_and_nan_semantics() {
+    let cvtss2sd = [0xc5, 0xf2, 0x5a, 0xc2]; // xmm0,xmm1,xmm2/m32
+    let mut widening = state_with(CR4_OSXSAVE);
+    widening.sse.as_mut().unwrap().xmm[1][8..]
+        .copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    widening.sse.as_mut().unwrap().xmm[2] = f32x4(1.25, 17.0, 18.0, 19.0);
+    widening.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+    widening.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+    let mut memory = Ram::new(CODE, &cvtss2sd);
+    let outcome = execute::step(&mut widening, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(
+        get_f64(&widening.sse.as_ref().unwrap().xmm[0], 0).to_bits(),
+        1.25f64.to_bits()
+    );
+    assert_eq!(
+        &widening.sse.as_ref().unwrap().xmm[0][8..],
+        &0x1122_3344_5566_7788u64.to_le_bytes()
+    );
+    assert_eq!(widening.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+
+    for (bits, daz, expected_flags, expected_result) in [
+        (
+            1u32,
+            false,
+            1u32 << 1,
+            f64::from(f32::from_bits(1)).to_bits(),
+        ),
+        (0x8000_0001u32, true, 0, 1u64 << 63),
+        (0x7fc0_1234u32, false, 0, 0),
+        (0x7f80_0001u32, false, 1, 0),
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[1][8..]
+            .copy_from_slice(&0x8877_6655_4433_2211u64.to_le_bytes());
+        state.sse.as_mut().unwrap().xmm[2] = f32x4(f32::from_bits(bits), 2.0, 3.0, 4.0);
+        if daz {
+            state.sse.as_mut().unwrap().mxcsr |= 1 << 6;
+        }
+        let mut memory = Ram::new(CODE, &cvtss2sd);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{bits:08x}: {outcome:?}"
+        );
+        assert_eq!(
+            state.sse.as_ref().unwrap().mxcsr & 0x3f,
+            expected_flags,
+            "{bits:08x}"
+        );
+        if expected_result != 0 {
+            assert_eq!(
+                get_f64(&state.sse.as_ref().unwrap().xmm[0], 0).to_bits(),
+                expected_result
+            );
+        } else if bits & 0x7f80_0000 == 0x7f80_0000 {
+            let result = get_f64(&state.sse.as_ref().unwrap().xmm[0], 0);
+            assert!(result.is_nan());
+            assert_ne!(result.to_bits() & (1 << 51), 0, "QNaN/SNaN result is quiet");
+        }
+        assert_eq!(
+            &state.sse.as_ref().unwrap().xmm[0][8..],
+            &0x8877_6655_4433_2211u64.to_le_bytes()
+        );
+    }
+
+    let cvtsd2ss = [0xc5, 0xf3, 0x5a, 0xc2]; // xmm0,xmm1,xmm2/m64
+    let tie = 1.0 + 2f64.powi(-24);
+    let cases = [
+        (0, tie, 0x3f80_0000),
+        (1, tie, 0x3f80_0000),
+        (2, tie, 0x3f80_0001),
+        (3, tie, 0x3f80_0000),
+        (0, -tie, 0xbf80_0000),
+        (1, -tie, 0xbf80_0001),
+        (2, -tie, 0xbf80_0000),
+        (3, -tie, 0xbf80_0000),
+    ];
+    for (rc, input, expected_bits) in cases {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[1] = [0; 16];
+        state.sse.as_mut().unwrap().xmm[1][4..].copy_from_slice(&[
+            0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc,
+        ]);
+        state.sse.as_mut().unwrap().xmm[2] = f64x2(input, 99.0);
+        state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+        state.sse.as_mut().unwrap().mxcsr = 0x1f80 | (rc << 13);
+        let mut memory = Ram::new(CODE, &cvtsd2ss);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "RC={rc}: {outcome:?}"
+        );
+        let sse = state.sse.as_ref().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(sse.xmm[0][..4].try_into().unwrap()),
+            expected_bits,
+            "RC={rc} input={input}"
+        );
+        assert_eq!(&sse.xmm[0][4..], &sse.xmm[1][4..], "merge source");
+        assert_eq!(sse.ymm_hi[0], [0; 16]);
+        assert_ne!(sse.mxcsr & (1 << 5), 0, "inexact tie sets PE");
+    }
+
+    for (input_bits, expected_bits) in [(0u64, 0u32), (1u64 << 63, 1u32 << 31)] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[1] = [0x61; 16];
+        state.sse.as_mut().unwrap().xmm[2][..8].copy_from_slice(&input_bits.to_le_bytes());
+        let mut memory = Ram::new(CODE, &cvtsd2ss);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+        assert_eq!(
+            u32::from_le_bytes(state.sse.as_ref().unwrap().xmm[0][..4].try_into().unwrap()),
+            expected_bits,
+            "signed zero must retain its sign"
+        );
+    }
+
+    for (bits, invalid) in [
+        (0x7ff8_0000_0000_1234u64, false), // QNaN
+        (0x7ff0_0000_0000_0001u64, true),  // SNaN
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[1] = [0x44; 16];
+        state.sse.as_mut().unwrap().xmm[2][..8].copy_from_slice(&bits.to_le_bytes());
+        let mut memory = Ram::new(CODE, &cvtsd2ss);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+        let result = f32::from_bits(u32::from_le_bytes(
+            state.sse.as_ref().unwrap().xmm[0][..4].try_into().unwrap(),
+        ));
+        assert!(result.is_nan());
+        assert_ne!(result.to_bits() & (1 << 22), 0, "NaN result is quiet");
+        assert_eq!(state.sse.as_ref().unwrap().mxcsr & 1 != 0, invalid);
+    }
+}
+
+#[test]
+fn a7_2b_vcvt_scalar_memory_width_faults_and_masked_exceptions() {
+    const PAGE_BOUNDARY: u64 = 0x30000;
+    const MXCSR_DE: u32 = 1 << 1;
+    const MXCSR_IE: u32 = 1;
+    const MXCSR_OE: u32 = 1 << 3;
+    const MXCSR_UE: u32 = 1 << 4;
+    const MXCSR_PE: u32 = 1 << 5;
+    let forms: [(&[u8], usize); 2] = [
+        (&[0xc5, 0xf2, 0x5a, 0x00], 4), // VCVTSS2SD xmm0,xmm1,m32
+        (&[0xc5, 0xf3, 0x5a, 0x00], 8), // VCVTSD2SS xmm0,xmm1,m64
+    ];
+    for (code, width) in forms {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = DATA + 1;
+        state.sse.as_mut().unwrap().xmm[1] = [0x31; 16];
+        let mut memory = FpReadTraceMemory::new(code, None);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(memory.reads, vec![(DATA + 1, width)], "{code:02x?}");
+
+        let start = PAGE_BOUNDARY - (width as u64 / 2);
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = start;
+        state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+        state.sse.as_mut().unwrap().mxcsr |= MXCSR_IE;
+        let before = state.clone();
+        let mut memory = FpReadTraceMemory::new(code, Some(PAGE_BOUNDARY));
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14 && fault.error_code == Some(0) && fault.linear_address == Some(PAGE_BOUNDARY)),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(memory.reads, vec![(start, width)]);
+        assert_eq!(state, before, "fault must precede destination/MXCSR commit");
+    }
+
+    // Masked conversion exceptions produce the expected result classes and sticky flags.
+    let cvtsd2ss = [0xc5, 0xf3, 0x5a, 0xc2];
+    let cases = [
+        (f64::from_bits(0x7ff0_0000_0000_0001), MXCSR_IE),
+        (f64::MAX, MXCSR_OE | MXCSR_PE),
+        (2f64.powi(-150), MXCSR_UE | MXCSR_PE),
+        (f64::from_bits(1), MXCSR_DE | MXCSR_UE | MXCSR_PE),
+        (1.0 + 2f64.powi(-24), MXCSR_PE),
+    ];
+    for (value, expected_flags) in cases {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[2] = f64x2(value, 0.0);
+        let mut memory = Ram::new(CODE, &cvtsd2ss);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{value:?}: {outcome:?}"
+        );
+        assert_eq!(
+            state.sse.as_ref().unwrap().mxcsr & 0x3f,
+            expected_flags,
+            "{value:?}"
+        );
+        let converted = f32::from_bits(u32::from_le_bytes(
+            state.sse.as_ref().unwrap().xmm[0][..4].try_into().unwrap(),
+        ));
+        match value.to_bits() {
+            bits if bits == f64::from_bits(0x7ff0_0000_0000_0001).to_bits() => {
+                assert!(converted.is_nan());
+                assert_ne!(converted.to_bits() & (1 << 22), 0, "SNaN result is quiet");
+            }
+            bits if bits == f64::MAX.to_bits() => assert_eq!(converted, f32::INFINITY),
+            bits if bits == 2f64.powi(-150).to_bits() || bits == f64::from_bits(1).to_bits() => {
+                assert_eq!(converted.to_bits(), 0, "tiny positive value rounds to +0");
+            }
+            bits if bits == (1.0 + 2f64.powi(-24)).to_bits() => {
+                assert_eq!(converted.to_bits(), 1.0f32.to_bits(), "nearest-even tie");
+            }
+            _ => unreachable!("all masked conversion cases have an expected result"),
+        }
+    }
+}
+
+#[test]
+fn a7_2b_vcvt_scalar_unmasked_exceptions_fault_before_commit() {
+    const CR4_BASE: u64 = 1 << 5;
+    const CR4_OSXMMEXCPT: u64 = 1 << 10;
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    const MXCSR_IE: u32 = 1;
+    const MXCSR_DE: u32 = 1 << 1;
+    const MXCSR_OE: u32 = 1 << 3;
+    const MXCSR_UE: u32 = 1 << 4;
+    const MXCSR_PE: u32 = 1 << 5;
+    let code = [0xc5, 0xf3, 0x5a, 0xc2];
+    let tie = 1.0 + 2f64.powi(-24);
+    let cases = [
+        (f64::from_bits(0x7ff0_0000_0000_0001), 7, MXCSR_IE),
+        (f64::from_bits(1), 8, MXCSR_DE),
+        (f64::MAX, 10, MXCSR_OE | MXCSR_PE),
+        (2f64.powi(-150), 11, MXCSR_UE),
+        (tie, 12, MXCSR_PE),
+    ];
+    for (value, unmask_bit, expected_flags) in cases {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.activity = Some(od_isa::CpuActivity::Running);
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        state.cr4 = Some(CR4_BASE | CR4_OSFXSR | CR4_OSXSAVE | CR4_OSXMMEXCPT);
+        state.xcr0 = Some(0b111);
+        state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+        state.sse.as_mut().unwrap().xmm[1] = [0x37; 16];
+        state.sse.as_mut().unwrap().xmm[2] = f64x2(value, 0.0);
+        state.sse.as_mut().unwrap().mxcsr = 0x1f80 & !(1 << unmask_bit);
+        let before = state.clone();
+        let mut memory = Ram::new(CODE, &code);
+        let result = execute::run_with_cpuid_profile(
+            &mut state,
+            &mut memory,
+            execute::RunConfig {
+                instruction_budget: 1,
+                stop_rip: None,
+                context: AccessContext::default(),
+            },
+            &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+            || false,
+        );
+        assert!(
+            matches!(result.exit, execute::RunExit::Fault(ref fault) if fault.vector == 19),
+            "{value:?}: {result:?}"
+        );
+        assert_eq!(result.instructions_executed, 0);
+        assert_eq!(state.rip, before.rip);
+        assert_eq!(
+            state.sse.as_ref().unwrap().xmm[0],
+            before.sse.as_ref().unwrap().xmm[0]
+        );
+        assert_eq!(
+            state.sse.as_ref().unwrap().ymm_hi[0],
+            before.sse.as_ref().unwrap().ymm_hi[0]
+        );
+        assert_eq!(
+            state.sse.as_ref().unwrap().mxcsr & 0x3f,
+            expected_flags,
+            "{value:?}"
+        );
+    }
+
+    // The widening scalar has only the pre-computation IE/DE exceptions.
+    let widening_code = [0xc5, 0xf2, 0x5a, 0xc2];
+    for (source_bits, unmask_bit, expected_flag) in
+        [(0x7f80_0001u32, 7, MXCSR_IE), (1u32, 8, MXCSR_DE)]
+    {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.activity = Some(od_isa::CpuActivity::Running);
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        state.cr4 = Some(CR4_BASE | CR4_OSFXSR | CR4_OSXSAVE | CR4_OSXMMEXCPT);
+        state.xcr0 = Some(0b111);
+        state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+        state.sse.as_mut().unwrap().xmm[1][8..]
+            .copy_from_slice(&0x4433_2211_8877_6655u64.to_le_bytes());
+        state.sse.as_mut().unwrap().xmm[2] = f32x4(f32::from_bits(source_bits), 2.0, 3.0, 4.0);
+        state.sse.as_mut().unwrap().mxcsr = 0x1f80 & !(1 << unmask_bit);
+        let before = state.clone();
+        let mut memory = Ram::new(CODE, &widening_code);
+        let result = execute::run_with_cpuid_profile(
+            &mut state,
+            &mut memory,
+            execute::RunConfig {
+                instruction_budget: 1,
+                stop_rip: None,
+                context: AccessContext::default(),
+            },
+            &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+            || false,
+        );
+        assert!(
+            matches!(result.exit, execute::RunExit::Fault(ref fault) if fault.vector == 19),
+            "{source_bits:08x}: {result:?}"
+        );
+        assert_eq!(state.rip, before.rip);
+        assert_eq!(
+            state.sse.as_ref().unwrap().xmm[0],
+            before.sse.as_ref().unwrap().xmm[0]
+        );
+        assert_eq!(
+            state.sse.as_ref().unwrap().ymm_hi[0],
+            before.sse.as_ref().unwrap().ymm_hi[0]
+        );
+        assert_eq!(state.sse.as_ref().unwrap().mxcsr & 0x3f, expected_flag);
+    }
+}
+
 /// A memory operand: VADDPS xmm0, xmm1, [rax] with rax=DATA (32B not needed for 128).
 #[test]
 fn vex128_addps_memory_source() {

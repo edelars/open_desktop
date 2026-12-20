@@ -171,7 +171,7 @@ does not certify these operations for a feature bit.
 | Exact forms | Map/opcode/pp/W/L | Operand/vvvv contract | Current route / validation |
 | --- | --- | --- | --- |
 | `VCVTSI2SS xmm, xmm, r32/m32`; `VCVTSI2SS xmm, xmm, r64/m64`; `VCVTSI2SD` variants | `F3.0F.W0 2A /r` for r32, `F3.0F.W1 2A /r` for r64; `F2` pp for SD; LIG (recommended 0) | NDS: ModRM.reg=dst XMM, vvvv=merge source, r/m=GPR/memory integer input; W selects input integer width. | `VexCvtFromInt` route; exact W, GPR-extension and memory cases are not exhaustive. |
-| `VCVTSS2SD xmm, xmm, xmm/m32`; `VCVTSD2SS xmm, xmm, xmm/m64` | `F3.0F.WIG 5A` (SS→SD); `F2.0F.WIG 5A` (SD→SS); LIG (recommended 0) | NDS: ModRM.reg=dst, vvvv=merge source, r/m=scalar source; upper destination lanes merge as specified by SDM. | `VexFpMisc` route; selected scalar conversion tests only. |
+| `VCVTSS2SD xmm, xmm, xmm/m32`; `VCVTSD2SS xmm, xmm, xmm/m64` | `F3.0F.WIG 5A` (SS→SD); `F2.0F.WIG 5A` (SD→SS); LIG, software encodes L=0 | NDS: ModRM.reg=dst, VEX.vvvv=merge source, r/m=scalar source; bits above the converted element through XMM merge from vvvv, YMM high zeroes. | `VexFpMisc`; register/m32/m64 widths, WIG, L=0, merge/upper-zero, rounding, NaN/subnormal flags and exact-width #PF atomicity now have directed tests. L=1 remains Unsupported because SDM warns of cross-generation unpredictable behavior. |
 | `VCVTSS2SI r32/r64, xmm/m32`; `VCVTSD2SI r32/r64, xmm/m64` (MXCSR rounding) | `F3.0F.W0/W1 2D` (SS), `F2.0F.W0/W1 2D` (SD); LIG (recommended 0) | ModRM.reg=GPR destination; r/m=XMM/memory source; VEX.vvvv reserved; W selects GPR destination size. | `VexCvtToInt` route; MXCSR rounding, W and memory forms need coverage. |
 | `VCVTTSS2SI r32/r64, xmm/m32`; `VCVTTSD2SI r32/r64, xmm/m64` (truncate) | `F3.0F.W0/W1 2C` (SS), `F2.0F.W0/W1 2C` (SD); LIG (recommended 0) | Same operand direction and reserved vvvv as the rounding conversions above; W selects GPR width. | `VexCvtToInt` route; truncation boundary/fault cases need coverage. |
 | `VUCOMISS xmm, xmm/m32`; `VUCOMISD xmm, xmm/m64`; `VCOMISS`; `VCOMISD` | `0F.WIG 2E` (UCOMI), `2F` (COMI); `66` pp for SD; LIG (recommended 0) | ModRM.reg and r/m are the two XMM/memory sources; VEX.vvvv reserved; writes arithmetic flags per each compare instruction. | `VexFpMisc` route; exact NaN/flags/MXCSR priority and memory cases need directed tests. |
@@ -236,6 +236,20 @@ shared VEX XCR0 YMM gate is checked before the memory operand; the shared
 CR4.OSXSAVE gate has its general regression in `vex_without_osxsave_is_ud`.
 Sources: [Intel SDM rev. 090 Vol. 2A, CVTPD2PS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=920),
 [CVTPS2PD](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=930).
+
+The scalar VCVTSS2SD/VCVTSD2SS pair follows Intel SDM rev. 090 Vol. 2A:
+`F3 0F.WIG 5A` and `F2 0F.WIG 5A` are VEX.NDS forms with LIG. ModRM.reg is the
+destination, VEX.vvvv is the merge source, and ModRM.r/m is XMM or exactly m32
+(SS→SD) / m64 (SD→SS). L=0 is the required software encoding convention; the
+SDM says L=1 can be unpredictable across processor generations, so the local
+decoder leaves it Unsupported. VCVTSS2SD writes the converted binary64 low
+qword; VCVTSD2SS writes the converted binary32 low dword. Both copy all
+remaining bits through XMM from VEX.vvvv and zero YMM[255:128]. W=0/1 is
+accepted as WIG. Tests cover ties under all MXCSR rounding modes, signed zero,
+QNaN/SNaN, subnormals/DAZ/DE, masked exceptions and unmasked IE/DE/OE/UE/PE,
+plus exact unaligned m32/m64 access and #PF without destination or MXCSR
+commit. Sources: [Intel SDM rev. 090 Vol. 2A, CVTSS2SD](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=940),
+[CVTSD2SS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=935).
 
 ### Exact-form worksheet: Table 14-3 moves, logic and blends
 

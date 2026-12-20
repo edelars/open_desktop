@@ -398,6 +398,13 @@ Proposed gates:
    VEX.128/YMM upper-zero rule and VEX.256 destination layout. The matched
    forms classify reserved-vvvv encodings as Invalid/#UD. AVX/AVX2/VNNI CPUID
    claims remain unchanged; this is interpreter correctness coverage only.
+   The scalar VCVTSS2SD/VCVTSD2SS pair now has WIG/LIG exact-form and
+   VEX.NDS merge-source tests, register/m32/m64 access checks, all rounding
+   modes for narrowing ties, signed zero/NaN/subnormal handling, and masked
+   plus unmasked exception tests. L=1 remains fail-closed Unsupported because
+   Intel warns it may be unpredictable across processor generations. Faults
+   on each exact scalar memory source preserve destination/MXCSR. CPUID is
+   unchanged; remaining scalar and packed AVX forms are not certified.
    Review also found that generic VEX.256 execution had accumulated
    post-computation precision flags alongside an unmasked pre-computation
    invalid in a different 128-bit half. The shared exception combiner now
