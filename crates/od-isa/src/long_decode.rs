@@ -3743,6 +3743,21 @@ pub enum Operation {
         src: u8,
         mem: MemoryOperand,
     },
+    /// TURBO_AVX A7.2c: 64-bit partial VMOVLPS/LPD/VMOVHPS/HPD memory loads and
+    /// the register-only VMOVLHPS/VMOVHLPS merge forms. `form` selects which
+    /// 64-bit half comes from `source`; the other half comes from `src1`.
+    VexMovePartial {
+        form: VexMovePartialForm,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
+    },
+    /// TURBO_AVX A7.2c: 64-bit VMOVLPS/LPD/VMOVHPS/HPD memory store.
+    VexMovePartialStore {
+        high: bool,
+        src: u8,
+        mem: MemoryOperand,
+    },
     /// TURBO_AVX: a VEX packed-move register copy (VMOVAPS/UPS/APD/UPD/DQA/DQU
     /// xmm/ymm, xmm/ymm): `source` copied to `destination`; at 128 bits the
     /// destination's upper half is zeroed.
@@ -4554,6 +4569,14 @@ pub enum Operation {
     /// A far JMP through a code-segment selector: `EA ptr16:32` and `FF /5` in compatibility mode,
     /// `FF /5` in 64-bit mode. Executed at CPL3 only (`compatibility32::far_jump_cpl3`).
     FarJump(crate::compatibility32::FarJumpTarget),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VexMovePartialForm {
+    LowLoad,
+    HighLoad,
+    HighToLow,
+    LowToHigh,
 }
 
 /// Exact register-only FCOMI-family encodings admitted by the bounded x87
@@ -15310,6 +15333,29 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else {
             None
         };
+        // AVX partial 64-bit moves (0F 12/13/16/17). Opcodes 12/16 use
+        // register merge forms with pp=00; their memory-load forms also admit
+        // pp=66 (VMOVLPD/HPD). Opcodes 13/17 are memory-only stores.
+        let move_partial = if vex.map == 1 && prefixes.group1.is_none() {
+            match (opcode_byte, prefixes.operand_override) {
+                (0x12, false) => Some(VexMovePartialForm::LowLoad),
+                (0x12, true) => Some(VexMovePartialForm::LowLoad),
+                (0x16, false) => Some(VexMovePartialForm::HighLoad),
+                (0x16, true) => Some(VexMovePartialForm::HighLoad),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let move_partial_store = if vex.map == 1 && prefixes.group1.is_none() {
+            match opcode_byte {
+                0x13 => Some(false),
+                0x17 => Some(true),
+                _ => None,
+            }
+        } else {
+            None
+        };
         // VCVTSI2SS/SD (F3/F2 0F 2A): three-operand scalar convert from an
         // integer register/memory operand (`wide` = VEX.W selects r/m64).
         // VEX.L=1 is fail-closed because Intel documents cross-generation
@@ -15529,6 +15575,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
         if prefixes.group1.is_some()
             && move128.is_none()
             && logic.is_none()
+            && move_partial.is_none()
+            && move_partial_store.is_none()
             && sse2_kind.is_none()
             && cross.is_none()
         {
@@ -15596,7 +15644,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 return Err(unsupported(self.length));
             }
             shape
-        } else if move128.is_some() || logic.is_some() {
+        } else if move128.is_some()
+            || move_partial.is_some()
+            || move_partial_store.is_some()
+            || logic.is_some()
+        {
             // Packed shapes by pp: PS is the default lane width for logic kinds that
             // are width-free, UNPCKPD/SHUFPD need 66 (already in the kind).
             if prefixes.operand_override {
@@ -15795,6 +15847,50 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 src1,
                 source,
             }
+        } else if let Some(form) = move_partial {
+            if vex.l {
+                return Err(invalid(self.length));
+            }
+            match source {
+                Sse3Source::Memory(memory) => Operation::VexMovePartial {
+                    form,
+                    destination,
+                    src1,
+                    source: Sse3Source::Memory(memory),
+                },
+                Sse3Source::Register(rm) => {
+                    if prefixes.operand_override {
+                        // 66 0F 12/16 register forms are not VMOVLPD/HPD encodings.
+                        return Err(invalid(self.length));
+                    }
+                    let form = if opcode_byte == 0x12 {
+                        VexMovePartialForm::HighToLow
+                    } else {
+                        VexMovePartialForm::LowToHigh
+                    };
+                    Operation::VexMovePartial {
+                        form,
+                        destination,
+                        src1,
+                        source: Sse3Source::Register(rm),
+                    }
+                }
+            }
+        } else if let Some(high) = move_partial_store {
+            if vex.l {
+                return Err(invalid(self.length));
+            }
+            if src1 != 0 {
+                return Err(invalid(self.length));
+            }
+            match source {
+                Sse3Source::Memory(mem) => Operation::VexMovePartialStore {
+                    high,
+                    src: destination,
+                    mem,
+                },
+                Sse3Source::Register(_) => return Err(invalid(self.length)),
+            }
         } else if let Some((store, aligned)) = move128 {
             if src1 != 0 {
                 return Err(unsupported(self.length));
@@ -15819,10 +15915,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 },
             }
         } else if let Some(double) = move_scalar {
-            // L is ignored for scalar moves. Memory loads reserve vvvv;
-            // register forms use it as the merge source.
-            if matches!(source, Sse3Source::Memory(_)) && src1 != 0 {
+            // The SDM warns that scalar L=1 can be unpredictable across processor
+            // generations; keep it fail-closed without reporting guest #UD.
+            if vex.l {
                 return Err(unsupported(self.length));
+            }
+            // Memory loads reserve vvvv; register forms use it as the merge source.
+            if matches!(source, Sse3Source::Memory(_)) && src1 != 0 {
+                return Err(invalid(self.length));
             }
             Operation::VexMoveScalar {
                 double,
@@ -15832,6 +15932,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 source,
             }
         } else if let Some(double) = move_scalar_store {
+            // L=1 is documented as potentially unpredictable for these scalar moves.
+            if vex.l {
+                return Err(unsupported(self.length));
+            }
             match source {
                 // Register r/m: the merge form with the destination in r/m and
                 // the source element in ModRM.reg.
@@ -15846,7 +15950,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 // 256-bit encoding does not exist.
                 Sse3Source::Memory(mem) => {
                     if src1 != 0 {
-                        return Err(unsupported(self.length));
+                        return Err(invalid(self.length));
                     }
                     Operation::VexMoveScalarStore {
                         double,
@@ -19255,6 +19359,7 @@ impl Operation {
             | Self::VexAvx2 { source, .. }
             | Self::VexShiftImm { source, .. }
             | Self::VexMoveScalar { source, .. }
+            | Self::VexMovePartial { source, .. }
             | Self::VexCvtFromInt { source, .. }
             | Self::VexCvtToInt { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
@@ -19277,7 +19382,9 @@ impl Operation {
                     visit(memory);
                 }
             }
-            Self::VexMove128 { mem, .. } | Self::VexMoveScalarStore { mem, .. } => visit(mem),
+            Self::VexMove128 { mem, .. }
+            | Self::VexMoveScalarStore { mem, .. }
+            | Self::VexMovePartialStore { mem, .. } => visit(mem),
             Self::VexMoveReg { .. } | Self::VexZeroUpper { .. } => {}
             Self::Xsave { area, .. } | Self::Xrstor { area, .. } => visit(area),
             Self::Xgetbv | Self::Xsetbv => {}

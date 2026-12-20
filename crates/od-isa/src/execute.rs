@@ -40387,6 +40387,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexMove128 { .. }
                                 | Operation::VexMoveScalar { .. }
                                 | Operation::VexMoveScalarStore { .. }
+                                | Operation::VexMovePartial { .. }
+                                | Operation::VexMovePartialStore { .. }
                                 | Operation::VexMoveReg { .. }
                                 | Operation::VexCvtFromInt { .. }
                                 | Operation::VexCvtToInt { .. }
@@ -51281,6 +51283,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexMove128 { .. }
         | Operation::VexMoveScalar { .. }
         | Operation::VexMoveScalarStore { .. }
+        | Operation::VexMovePartial { .. }
+        | Operation::VexMovePartialStore { .. }
         | Operation::VexMoveReg { .. }
         | Operation::VexCvtFromInt { .. }
         | Operation::VexCvtToInt { .. }
@@ -51812,6 +51816,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::VexMove128 { .. }
             | Operation::VexMoveScalar { .. }
             | Operation::VexMoveScalarStore { .. }
+            | Operation::VexMovePartial { .. }
+            | Operation::VexMovePartialStore { .. }
             | Operation::VexMoveReg { .. }
             | Operation::VexCvtFromInt { .. }
             | Operation::VexCvtToInt { .. }
@@ -66336,6 +66342,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexMove128 { .. }
         | Operation::VexMoveScalar { .. }
         | Operation::VexMoveScalarStore { .. }
+        | Operation::VexMovePartial { .. }
+        | Operation::VexMovePartialStore { .. }
         | Operation::VexMoveReg { .. }
         | Operation::VexCvtFromInt { .. }
         | Operation::VexCvtToInt { .. }
@@ -75267,6 +75275,85 @@ fn step_vex_move(
             let mut bytes = [0u8; 8];
             bytes[..n].copy_from_slice(&sse.xmm[usize::from(src)][..n]);
             if let Err(error) = memory.write(address, context, &bytes[..n]) {
+                return report_memory_error(error);
+            }
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        Op::VexMovePartial {
+            form,
+            destination,
+            src1,
+            source,
+        } => {
+            use long_decode::VexMovePartialForm as Form;
+            let mut source_bytes = [0u8; 16];
+            match source {
+                Sse3Source::Register(index) => {
+                    let sse = state.sse.as_ref().expect("VEX move state was prevalidated");
+                    source_bytes = sse.xmm[usize::from(index)];
+                }
+                Sse3Source::Memory(mem) => {
+                    let address = match mem.linear_address_48(state, next_rip) {
+                        Ok(a) => a,
+                        Err(fault) => return Ok(StepOutcome::Fault(fault)),
+                    };
+                    if let Err(error) = mem.access_range_address_48(state, next_rip, 8) {
+                        return report_memory_error(error);
+                    }
+                    if let Some(fault) = alignment_check_fault(state, context, address, 8) {
+                        return Ok(StepOutcome::Fault(fault));
+                    }
+                    if let Err(error) = memory.read(address, context, &mut source_bytes[..8]) {
+                        return report_memory_error(error);
+                    }
+                }
+            }
+            let sse = state.sse.as_mut().expect("checked above");
+            let merge = sse.xmm[usize::from(src1)];
+            let mut result = [0u8; 16];
+            match form {
+                Form::LowLoad => {
+                    result[..8].copy_from_slice(&source_bytes[..8]);
+                    result[8..].copy_from_slice(&merge[8..]);
+                }
+                Form::HighLoad => {
+                    result[..8].copy_from_slice(&merge[..8]);
+                    result[8..].copy_from_slice(&source_bytes[..8]);
+                }
+                Form::HighToLow => {
+                    result[..8].copy_from_slice(&source_bytes[8..]);
+                    result[8..].copy_from_slice(&merge[8..]);
+                }
+                Form::LowToHigh => {
+                    result[..8].copy_from_slice(&merge[..8]);
+                    result[8..].copy_from_slice(&source_bytes[..8]);
+                }
+            }
+            let d = usize::from(destination);
+            sse.xmm[d] = result;
+            sse.ymm_hi[d] = [0; 16];
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        Op::VexMovePartialStore { high, src, mem } => {
+            let address = match mem.linear_address_48(state, next_rip) {
+                Ok(a) => a,
+                Err(fault) => return Ok(StepOutcome::Fault(fault)),
+            };
+            if let Err(error) = mem.access_range_address_48(state, next_rip, 8) {
+                return report_memory_error(error);
+            }
+            if let Some(fault) = alignment_check_fault(state, context, address, 8) {
+                return Ok(StepOutcome::Fault(fault));
+            }
+            let sse = state.sse.as_ref().expect("checked above");
+            let lane = if high {
+                &sse.xmm[usize::from(src)][8..]
+            } else {
+                &sse.xmm[usize::from(src)][..8]
+            };
+            if let Err(error) = memory.write(address, context, lane) {
                 return report_memory_error(error);
             }
             state.rip = next_rip;

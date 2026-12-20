@@ -592,6 +592,8 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::VexMove128 { .. }
         | Operation::VexMoveScalar { .. }
         | Operation::VexMoveScalarStore { .. }
+        | Operation::VexMovePartial { .. }
+        | Operation::VexMovePartialStore { .. }
         | Operation::VexMoveReg { .. }
         | Operation::VexCvtFromInt { .. }
         | Operation::VexCvtToInt { .. }

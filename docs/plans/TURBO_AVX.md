@@ -388,8 +388,12 @@ Proposed gates:
    semantics, aliases, unaligned m128/m256 reads, #PF no-commit, and
    OSXSAVE/XCR0 ordering. F2/F3 pp combinations decode Invalid/#UD before
    memory access under Intel SDM rev. 090 §2.3.7's illegal-opcode rule.
-   VUNPCK is only this first A7.2c sub-slice; moves, logical
-   forms, blends, VPTEST and AVX masked moves remain separate work.
+   The first A7.2c sub-slices now include direct FP VUNPCK and scalar/partial
+   VMOV. The partial move slice covers exact-width LPS/LPD/HPS/HPD load/store,
+   LHPS/HLPS register merges, scalar SS/SD widths, reserved-vvvv/L #UD rules,
+   upper zeroing, aliasing and page-crossing load atomicity. Logical forms,
+   blends, VPTEST and AVX masked moves remain separate work; aligned packed
+   move alignment faults and complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
    VCVTPD2DQ/VCVTTPD2DQ VEX.128/256 rounding or truncation, signed bounds,
    exception masks, source widths, XCR0 order and #PF atomicity. The paired

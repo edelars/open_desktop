@@ -80,6 +80,12 @@ struct FpReadTraceMemory {
     fail_at: Option<u64>,
 }
 
+struct FaultingWriteMemory {
+    code: Vec<u8>,
+    writes: Vec<(u64, usize)>,
+    fault_at: u64,
+}
+
 impl FpReadTraceMemory {
     fn new(code: &[u8], fail_at: Option<u64>) -> Self {
         Self {
@@ -87,6 +93,36 @@ impl FpReadTraceMemory {
             reads: Vec::new(),
             fail_at,
         }
+    }
+}
+
+impl GuestMemory for FaultingWriteMemory {
+    fn fetch(&mut self, address: u64, _: AccessContext) -> Result<u8, MemoryError> {
+        let offset = address
+            .checked_sub(CODE)
+            .ok_or_else(|| MemoryError::Backend("fetch below VEX code".into()))?
+            as usize;
+        self.code
+            .get(offset)
+            .copied()
+            .ok_or_else(|| MemoryError::Backend("fetch past VEX code".into()))
+    }
+
+    fn read(&mut self, _: u64, _: AccessContext, _: &mut [u8]) -> Result<(), MemoryError> {
+        Err(MemoryError::Backend("unexpected read in VEX store".into()))
+    }
+
+    fn write(&mut self, address: u64, _: AccessContext, data: &[u8]) -> Result<(), MemoryError> {
+        self.writes.push((address, data.len()));
+        Err(MemoryError::Architectural(ArchitecturalFault {
+            vector: 14,
+            error_code: Some(0),
+            linear_address: Some(self.fault_at),
+        }))
+    }
+
+    fn mfence(&mut self, _: AccessContext) -> Result<(), MemoryError> {
+        Ok(())
     }
 }
 
@@ -823,6 +859,8 @@ fn vex_without_osxsave_is_ud() {
     for code in [
         &[0xc5, 0xf0, 0x58, 0x00][..],       // VADDPS xmm0,xmm1,[rax]
         &[0xc4, 0xe1, 0x70, 0x14, 0x00][..], // VUNPCKLPS xmm0,xmm1,[rax]
+        &[0xc5, 0xf0, 0x12, 0x00][..],       // VMOVLPS xmm0,xmm1,m64
+        &[0xc5, 0xf8, 0x13, 0x00][..],       // VMOVLPS m64,xmm0
         &[0xc4, 0x61, 0x7a, 0x2d, 0x00][..], // VCVTSS2SI r8d,m32
     ] {
         let mut state = LongModeState::default();
@@ -7607,6 +7645,324 @@ fn vex_scalar_merge_xcr0_gate() {
             );
             assert_eq!(get_f32(&state.sse.as_ref().unwrap().xmm[0], 0), -1.0);
         }
+    }
+}
+
+#[test]
+fn vex_partial_moves_preserve_lanes_use_exact_width_and_zero_ymm_upper() {
+    use long_decode::VexMovePartialForm as Form;
+
+    let execute_load = |code: &[u8], merge: [u8; 16], data: [u8; 8]| {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = DATA + 1; // unaligned m64 is legal
+        {
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[1] = merge;
+            sse.xmm[0] = [0x77; 16];
+            sse.ymm_hi[0] = [0x88; 16];
+        }
+        let mut memory = Ram::new(CODE, code);
+        memory.fill(DATA + 1, &data);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+        state
+    };
+    let merge = [0x10; 16];
+    let data = [0x20; 8];
+    for (code, form, expected) in [
+        (
+            &[0xc5, 0xf0, 0x12, 0x00][..],
+            Form::LowLoad,
+            [0x20; 8].into_iter().chain([0x10; 8]).collect::<Vec<_>>(),
+        ),
+        (
+            &[0xc5, 0xf1, 0x12, 0x00][..],
+            Form::LowLoad,
+            [0x20; 8].into_iter().chain([0x10; 8]).collect::<Vec<_>>(),
+        ),
+        (
+            &[0xc5, 0xf0, 0x16, 0x00][..],
+            Form::HighLoad,
+            [0x10; 8].into_iter().chain([0x20; 8]).collect::<Vec<_>>(),
+        ),
+        (
+            &[0xc5, 0xf1, 0x16, 0x00][..],
+            Form::HighLoad,
+            [0x10; 8].into_iter().chain([0x20; 8]).collect::<Vec<_>>(),
+        ),
+    ] {
+        let decoded =
+            long_decode::decode(&mut Ram::new(CODE, code), CODE, AccessContext::default()).unwrap();
+        assert!(
+            matches!(decoded.operation, Operation::VexMovePartial { form: f, .. } if f == form)
+        );
+        let state = execute_load(code, merge, data);
+        let sse = state.sse.as_ref().unwrap();
+        assert_eq!(sse.xmm[0].as_slice(), expected.as_slice());
+        assert_eq!(sse.ymm_hi[0], [0; 16]);
+    }
+
+    // Register-only aliases: VMOVHLPS takes source-high to dest-low; VMOVLHPS
+    // takes src1-low to dest-low and ModRM.r/m-low to dest-high.
+    for (code, expected) in [
+        (
+            &[0xc5, 0xf0, 0x12, 0xc2][..],
+            [0x33; 8].into_iter().chain([0x44; 8]).collect::<Vec<_>>(),
+        ),
+        (
+            &[0xc5, 0xf0, 0x16, 0xc2][..],
+            [0x11; 8].into_iter().chain([0x22; 8]).collect::<Vec<_>>(),
+        ),
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        {
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[1] = [0x11; 8]
+                .into_iter()
+                .chain([0x44; 8])
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            sse.xmm[2] = [0x22; 8]
+                .into_iter()
+                .chain([0x33; 8])
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            sse.ymm_hi[0] = [0x88; 16];
+        }
+        let mut memory = Ram::new(CODE, code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+        let sse = state.sse.as_ref().unwrap();
+        assert_eq!(sse.xmm[0].as_slice(), expected.as_slice());
+        assert_eq!(sse.ymm_hi[0], [0; 16]);
+    }
+    // destination aliases src1 and ModRM.r/m; both operands are read before commit.
+    let code = [0xc5, 0xf0, 0x16, 0xc9];
+    let mut alias = state_with(CR4_OSXSAVE);
+    alias.sse.as_mut().unwrap().xmm[1] = [0x11; 8]
+        .into_iter()
+        .chain([0x44; 8])
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let mut memory = Ram::new(CODE, &code);
+    assert!(matches!(
+        execute::step(&mut alias, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    let alias_expected: [u8; 16] = [0x11; 8]
+        .into_iter()
+        .chain([0x11; 8])
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert_eq!(alias.sse.as_ref().unwrap().xmm[1], alias_expected);
+    assert_eq!(alias.sse.as_ref().unwrap().ymm_hi[1], [0; 16]);
+
+    // VEX.R/B can name extended XMM registers on the NDS register form.
+    let extended = [0xc4, 0x41, 0x30, 0x16, 0xc1]; // vmovhps xmm8, xmm9, xmm9
+    let decoded = long_decode::decode(
+        &mut Ram::new(CODE, &extended),
+        CODE,
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        decoded.operation,
+        Operation::VexMovePartial {
+            destination: 8,
+            src1: 9,
+            source: Sse3Source::Register(9),
+            ..
+        }
+    ));
+
+    // Low/high stores transfer exactly eight bytes from the selected source half.
+    for (code, expected) in [
+        (&[0xc5, 0xf8, 0x13, 0x08][..], [0x31; 8]),
+        (&[0xc5, 0xf8, 0x17, 0x08][..], [0x42; 8]),
+        (&[0xc5, 0xf9, 0x13, 0x08][..], [0x31; 8]),
+        (&[0xc5, 0xf9, 0x17, 0x08][..], [0x42; 8]),
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = DATA + 1;
+        {
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[1] = [0x31; 8]
+                .into_iter()
+                .chain([0x42; 8])
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+        }
+        let mut memory = Ram::new(CODE, code);
+        memory.fill(DATA, &[0xcc; 10]);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+        assert_eq!(
+            &memory.bytes[DATA as usize + 1..DATA as usize + 9],
+            &expected
+        );
+        assert_eq!(memory.bytes[DATA as usize], 0xcc);
+        assert_eq!(memory.bytes[DATA as usize + 9], 0xcc);
+    }
+}
+
+#[test]
+fn vex_partial_move_fault_gate_and_invalid_forms_are_side_effect_free() {
+    let code = [0xc5, 0xf0, 0x12, 0x00]; // vmovlps xmm0, xmm1, [rax]
+    let mut state = state_with(CR4_OSXSAVE);
+    let crossing = DATA + 0xffc;
+    state.gpr[Register::Rax as usize] = crossing;
+    state.sse.as_mut().unwrap().xmm[0] = [0x55; 16];
+    state.sse.as_mut().unwrap().ymm_hi[0] = [0x66; 16];
+    let before = state.clone();
+    let mut memory = FpReadTraceMemory::new(&code, Some(crossing + 4));
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(
+        matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14 && fault.error_code == Some(0) && fault.linear_address == Some(crossing + 4)),
+        "{outcome:?}"
+    );
+    assert_eq!(memory.reads, [(crossing, 8)]);
+    assert_eq!(state.sse, before.sse);
+    assert_eq!(state.rip, before.rip);
+
+    let store_code = [0xc5, 0xf8, 0x13, 0x00]; // vmovlps m64, xmm0
+    let mut store_state = state_with(CR4_OSXSAVE);
+    store_state.gpr[Register::Rax as usize] = crossing;
+    store_state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+    let store_before = store_state.clone();
+    let mut store_memory = FaultingWriteMemory {
+        code: store_code.to_vec(),
+        writes: Vec::new(),
+        fault_at: crossing + 4,
+    };
+    let store_outcome = execute::step(
+        &mut store_state,
+        &mut store_memory,
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(
+        matches!(store_outcome, StepOutcome::Fault(ref fault) if fault.vector == 14 && fault.error_code == Some(0) && fault.linear_address == Some(crossing + 4)),
+        "{store_outcome:?}"
+    );
+    assert_eq!(store_memory.writes, [(crossing, 8)]);
+    assert_eq!(store_state.sse, store_before.sse);
+    assert_eq!(store_state.rip, store_before.rip);
+
+    // The XCR0 gate is checked before operand access (the shared OSXSAVE gate
+    // is already covered by `vex_scalar_merge_xcr0_gate`).
+    for xcr0 in [Some(0b001), Some(0b011)] {
+        let mut gated = state_with(CR4_OSXSAVE);
+        gated.xcr0 = xcr0;
+        gated.gpr[Register::Rax as usize] = DATA;
+        let mut trace = VexAdmissionMemory::new(&code);
+        let outcome = execute::step(&mut gated, &mut trace, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{outcome:?}"
+        );
+        assert!(trace.reads.is_empty());
+        assert!(trace.writes.is_empty());
+    }
+
+    for invalid in [
+        &[0xc5, 0xf1, 0x12, 0xc2][..], // 66-prefixed register VMOVLPD is not a register form
+        &[0xc5, 0x80, 0x13, 0x08][..], // store requires reserved vvvv=1111
+        &[0xc5, 0xf0, 0x13, 0xc8][..], // stores require a memory destination
+        &[0xc5, 0xf4, 0x12, 0xc2][..], // VEX.L=1 is architecturally #UD
+        &[0xc5, 0xf2, 0x10, 0x00][..], // VMOVSS m32 load requires reserved vvvv
+        &[0xc5, 0xf2, 0x11, 0x08][..], // VMOVSS m32 store requires reserved vvvv
+    ] {
+        assert!(
+            matches!(
+                long_decode::decode(&mut Ram::new(CODE, invalid), CODE, AccessContext::default()),
+                Err(long_decode::DecodeError::Invalid { .. })
+            ),
+            "{invalid:02x?}"
+        );
+    }
+    for unpredictable in [
+        &[0xc5, 0xfe, 0x10, 0x00][..], // VMOVSS memory load with L=1
+        &[0xc5, 0xfe, 0x11, 0x08][..], // VMOVSS memory store with L=1
+        &[0xc5, 0xff, 0x10, 0x00][..], // VMOVSD memory load with L=1
+    ] {
+        assert!(
+            matches!(
+                long_decode::decode(
+                    &mut Ram::new(CODE, unpredictable),
+                    CODE,
+                    AccessContext::default()
+                ),
+                Err(long_decode::DecodeError::Unsupported { .. })
+            ),
+            "unpredictable scalar L=1 must fail closed without a guest #UD: {unpredictable:02x?}"
+        );
+    }
+}
+
+#[test]
+fn vex_scalar_memory_moves_use_scalar_width_and_clear_upper_xmm_on_load() {
+    for (code, width) in [
+        (&[0xc5, 0xfa, 0x10, 0x00][..], 4usize), // vmovss xmm0, m32
+        (&[0xc5, 0xfb, 0x10, 0x00][..], 8usize), // vmovsd xmm0, m64
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = DATA;
+        state.sse.as_mut().unwrap().xmm[0] = [0xaa; 16];
+        let mut memory = FpReadTraceMemory::new(code, None);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+        assert_eq!(memory.reads, [(DATA, width)]);
+        assert_eq!(
+            &state.sse.as_ref().unwrap().xmm[0][width..],
+            &[0; 16][..16 - width]
+        );
+        assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+    }
+
+    for (code, width) in [
+        (&[0xc5, 0xfa, 0x11, 0x08][..], 4usize), // vmovss m32, xmm1
+        (&[0xc5, 0xfb, 0x11, 0x08][..], 8usize), // vmovsd m64, xmm1
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = DATA;
+        state.sse.as_mut().unwrap().xmm[1] = [0x5a; 16];
+        let before_sse = state.sse.clone();
+        let mut memory = Ram::new(CODE, code);
+        memory.fill(DATA, &[0xcc; 10]);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+        assert_eq!(
+            &memory.bytes[DATA as usize..DATA as usize + width],
+            &[0x5a; 16][..width]
+        );
+        assert_eq!(memory.bytes[DATA as usize + width], 0xcc);
+        assert_eq!(state.sse, before_sse);
+    }
+
+    for (code, width) in [
+        (&[0xc5, 0xf2, 0x11, 0xc2][..], 4usize), // vmovss xmm2, xmm1, xmm0
+        (&[0xc5, 0xf3, 0x11, 0xc2][..], 8usize), // vmovsd xmm2, xmm1, xmm0
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        {
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[0] = [0x22; 16];
+            sse.xmm[1] = [0x11; 16];
+        }
+        let mut memory = Ram::new(CODE, code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        let result = &state.sse.as_ref().unwrap().xmm[2];
+        assert_eq!(&result[..width], &[0x22; 16][..width]);
+        assert_eq!(&result[width..], &[0x11; 16][..16 - width]);
+        assert_eq!(state.sse.as_ref().unwrap().ymm_hi[2], [0; 16]);
     }
 }
 
