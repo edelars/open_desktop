@@ -620,6 +620,32 @@ fn a7_2b_public_cpuid_cr4_contract_enables_vex_fault_priority() {
     );
     assert_eq!(state, before);
 
+    // ROUND packed and scalar forms share the same OSXSAVE-first gate. The
+    // inaccessible source proves that #UD is raised before the scalar m32 read.
+    for code in [
+        &[0xc4, 0xe3, 0xf9, 0x08, 0x00, 0x03][..], // VROUNDPS xmm0,[rax],3; W=1
+        &[0xc4, 0xe3, 0xf1, 0x0a, 0x00, 0x03][..], // VROUNDSS xmm0,xmm1,[rax],3; W=1
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.activity = Some(od_isa::CpuActivity::Running);
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        state.cr4 = Some(CR4_BASE | CR4_OSFXSR);
+        state.xcr0 = Some(0b111);
+        state.gpr[Register::Rax as usize] = u64::MAX;
+        let before = state.clone();
+        let mut memory = Ram::new(CODE, code);
+        let result = run(
+            &mut state,
+            &mut memory,
+            &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+        );
+        assert!(
+            matches!(result.exit, execute::RunExit::Fault(ref fault) if fault.vector == 6),
+            "{code:02x?}: {result:?}"
+        );
+        assert_eq!(state, before, "{code:02x?}");
+    }
+
     // CPUID.1 keeps XSAVE capability bit 26 profile-owned and reflects
     // CR4.OSXSAVE dynamically in bit 27.
     let mut state = state_with(CR4_OSXSAVE);
@@ -844,7 +870,7 @@ fn vex_without_osxsave_is_ud() {
 /// missing gate or incorrect ordering becomes a recorded guest read.
 #[test]
 fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
-    let forms: [&[u8]; 9] = [
+    let forms: [&[u8]; 11] = [
         &[0xc5, 0xf0, 0x58, 0x00],       // VADDPS xmm0,xmm1,[rax] -> VexFpArith
         &[0xc5, 0xf8, 0x10, 0x00],       // VMOVUPS xmm0,[rax] -> VexMove128
         &[0xc5, 0xf0, 0x57, 0x00],       // VXORPS xmm0,xmm1,[rax] -> VexLogicPermute
@@ -854,6 +880,8 @@ fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
         &[0xc4, 0xe3, 0x71, 0x22, 0x00, 0x00], // VPINSRD xmm0,xmm1,[rax],0
         &[0xc4, 0xe2, 0x71, 0x50, 0x00], // VPDPBUSD xmm0,xmm1,[rax] -> VNNI
         &[0xc4, 0x61, 0x7a, 0x2d, 0x00], // VCVTSS2SI r8d,m32 -> VexCvtToInt
+        &[0xc4, 0xe3, 0x79, 0x08, 0x00, 0x03], // VROUNDPS xmm0,[rax],imm8
+        &[0xc4, 0xe3, 0x71, 0x0a, 0x00, 0x03], // VROUNDSS xmm0,xmm1,[rax],imm8
     ];
 
     for code in forms {
@@ -3883,6 +3911,461 @@ fn vex_roundsd_memory_reads_unaligned_m64_and_merges_src1() {
         assert_eq!(get_f64(&sse.xmm[0], 0), 1.0);
         assert_eq!(get_f64(&sse.xmm[0], 1), -9.75);
         assert_eq!(sse.ymm_hi[0], [0; 16]);
+    }
+}
+
+/// VROUND* imm8 is an eight-bit control byte, but only bits 3:0 are defined:
+/// RC[1:0], MXCSR.RC select [2], and precision-exception suppression [3].
+/// Exercise every imm8 value against all four MXCSR.RC values for each form.
+#[test]
+fn vex_round_family_exhausts_imm8_controls_and_all_forms() {
+    let round_mode = |immediate: u8, mxcsr_rc: u8| {
+        if immediate & 4 != 0 {
+            mxcsr_rc
+        } else {
+            immediate & 3
+        }
+    };
+    let rounded = |mode: u8, negative: bool| -> f64 {
+        match (mode, negative) {
+            (0, false) | (2, false) => 2.0,
+            (0, true) | (1, true) => -2.0,
+            (1, false) | (3, false) => 1.0,
+            (2, true) | (3, true) => -1.0,
+            _ => unreachable!(),
+        }
+    };
+
+    for opcode in 0x08..=0x0b {
+        for immediate in 0u8..=u8::MAX {
+            for mxcsr_rc in 0u8..4 {
+                let scalar = opcode >= 0x0a;
+                let double = opcode == 0x09 || opcode == 0x0b;
+                // Packed VEX.vvvv is reserved (encoded 1111 => decoded src1=0);
+                // scalar forms use XMM0 as their merge source. VROUNDS* are LIG
+                // and scalar forms always operate on XMM state.
+                let src1 = if scalar { 0 } else { 0 };
+                let vex_p1 = 1 | ((!src1 & 0xf) << 3);
+                let code = [0xc4, 0xe3, vex_p1, opcode, 0xd1, immediate];
+                let mut state = state_with(0);
+                {
+                    let sse = state.sse.as_mut().unwrap();
+                    let mxcsr = (0x1f80 & !(3 << 13)) | (u32::from(mxcsr_rc) << 13);
+                    sse.mxcsr = mxcsr;
+                    sse.xmm[1] = if double {
+                        f64x2(1.75, -1.75)
+                    } else {
+                        f32x4(1.75, -1.75, 0.0, -0.0)
+                    };
+                    sse.xmm[0] = if double {
+                        f64x2(-13.25, 42.5)
+                    } else {
+                        f32x4(-13.25, 42.5, 7.5, -8.25)
+                    };
+                    sse.xmm[2] = [0xa5; 16];
+                    sse.ymm_hi[2] = [0x5a; 16];
+                }
+                let mut memory = Ram::new(CODE, &code);
+                let outcome = execute::step(&mut state, &mut memory, AccessContext::default())
+                    .expect("VROUND register form");
+                assert!(
+                    matches!(outcome, StepOutcome::Advanced),
+                    "{code:02x?}: {outcome:?}"
+                );
+                let sse = state.sse.as_ref().unwrap();
+                let mode = round_mode(immediate, mxcsr_rc);
+                let expected_pos = rounded(mode, false);
+                let expected_neg = rounded(mode, true);
+                if double {
+                    assert_eq!(get_f64(&sse.xmm[2], 0), expected_pos, "{code:02x?}");
+                    if scalar {
+                        assert_eq!(get_f64(&sse.xmm[2], 1), 42.5, "scalar merge {code:02x?}");
+                    } else {
+                        assert_eq!(get_f64(&sse.xmm[2], 1), expected_neg, "{code:02x?}");
+                    }
+                } else {
+                    assert_eq!(get_f32(&sse.xmm[2], 0), expected_pos as f32, "{code:02x?}");
+                    if scalar {
+                        assert_eq!(get_f32(&sse.xmm[2], 1), 42.5, "scalar merge {code:02x?}");
+                    } else {
+                        assert_eq!(get_f32(&sse.xmm[2], 1), expected_neg as f32, "{code:02x?}");
+                        assert_eq!(get_f32(&sse.xmm[2], 2), 0.0, "{code:02x?}");
+                        assert_eq!(
+                            get_f32(&sse.xmm[2], 3).to_bits(),
+                            (-0.0f32).to_bits(),
+                            "{code:02x?}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    sse.ymm_hi[2], [0; 16],
+                    "all forms clear upper YMM: {code:02x?}"
+                );
+                let expected_pe = u32::from(immediate & 8 == 0) << 5;
+                assert_eq!(sse.mxcsr & 0x3f, expected_pe, "PE control {code:02x?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn vex_round_family_256_width_special_values_and_unmasked_exceptions() {
+    // VROUNDPS ymm2,ymm1,imm8: both 128-bit halves are rounded and all 256-bit
+    // destination state is explicit. Scalar SS/SD also preserve signed zero,
+    // leave qNaN quiet, and quiet sNaN with IE even when PE suppression is set.
+    let code = [0xc4, 0xe3, 0x7d, 0x08, 0xd1, 0x08];
+    let mut state = state_with(0);
+    state.sse.as_mut().unwrap().xmm[1] = f32x4(1.25, -1.25, 2.0, -0.0);
+    state.sse.as_mut().unwrap().ymm_hi[1] = f32x4(1.75, -1.75, 3.0, -0.0);
+    let mut memory = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(sse.xmm[2], f32x4(1.0, -1.0, 2.0, -0.0));
+    assert_eq!(sse.ymm_hi[2], f32x4(2.0, -2.0, 3.0, -0.0));
+
+    // VROUNDPD.256 executes real nonzero data in both YMM halves too.
+    let code = [0xc4, 0xe3, 0x7d, 0x09, 0xd1, 0x03];
+    let mut state = state_with(0);
+    state.sse.as_mut().unwrap().xmm[1] = f64x2(1.75, -1.75);
+    state.sse.as_mut().unwrap().ymm_hi[1] = f64x2(2.25, -2.25);
+    let mut memory = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(sse.xmm[2], f64x2(1.0, -1.0));
+    assert_eq!(sse.ymm_hi[2], f64x2(2.0, -2.0));
+
+    // imm[3] suppresses only PE. It cannot suppress IE from an sNaN, and an
+    // unmasked IE faults before destination commit.
+    for (opcode, source, immediate, byte_width) in [
+        (
+            0x08,
+            f32x4(f32::from_bits(0x7f80_0001), 1.25, 0.0, -0.0),
+            0x08,
+            4,
+        ),
+        (
+            0x09,
+            f64x2(f64::from_bits(0x7ff0_0000_0000_0001), 1.25),
+            0x08,
+            8,
+        ),
+        (
+            0x0a,
+            f32x4(f32::from_bits(0x7f80_0001), 22.5, 0.0, 0.0),
+            0x08,
+            4,
+        ),
+        (
+            0x0b,
+            f64x2(f64::from_bits(0x7ff0_0000_0000_0001), 22.5),
+            0x08,
+            8,
+        ),
+    ] {
+        let src1 = opcode >= 0x0a;
+        let vex = 1 | ((!u8::from(src1) & 0xf) << 3);
+        let code = [0xc4, 0xe3, vex, opcode, 0xd1, immediate];
+        let mut state = state_with(0);
+        state.activity = Some(od_isa::CpuActivity::Running);
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        state.cr4 = Some((1 << 5) | CR4_OSXSAVE | CR4_OSFXSR | (1 << 10));
+        state.xcr0 = Some(0b111);
+        {
+            let sse = state.sse.as_mut().unwrap();
+            sse.mxcsr = 0x1f80 & !(1 << 7); // IE unmasked, PE masked
+            sse.xmm[1] = source;
+            sse.xmm[0] = [0x33; 16];
+            sse.xmm[2] = [0xa5; 16];
+            sse.ymm_hi[2] = [0x5a; 16];
+        }
+        let before_rip = state.rip;
+        let mut memory = Ram::new(CODE, &code);
+        let result = execute::run_with_cpuid_profile(
+            &mut state,
+            &mut memory,
+            execute::RunConfig {
+                instruction_budget: 1,
+                stop_rip: None,
+                context: AccessContext::default(),
+            },
+            &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+            || false,
+        );
+        assert!(
+            matches!(result.exit, execute::RunExit::Fault(ref f) if f.vector == 19),
+            "op {opcode:#x}: {result:?}"
+        );
+        let sse = state.sse.as_ref().unwrap();
+        assert_eq!(
+            sse.mxcsr & 0x3f,
+            1,
+            "bit3 does not suppress IE (w={byte_width})"
+        );
+        assert_eq!(sse.xmm[2], [0xa5; 16], "destination must not commit");
+        assert_eq!(sse.ymm_hi[2], [0x5a; 16]);
+        assert_eq!(state.rip, before_rip);
+    }
+}
+
+#[test]
+fn vex_round_family_nan_signed_zero_and_precision_mask_contract() {
+    for opcode in 0x08..=0x0b {
+        let scalar = opcode >= 0x0a;
+        let double = opcode == 0x09 || opcode == 0x0b;
+        let encoded_src1 = 0; // scalar merge comes from XMM0; r/m source is XMM1
+        let p1 = 1 | ((!encoded_src1 & 0xf) << 3);
+        let code = [0xc4, 0xe3, p1, opcode, 0xd1, 0x00];
+
+        // Quiet NaNs remain quiet without IE; signed zero retains its sign.
+        let mut state = state_with(0);
+        {
+            let sse = state.sse.as_mut().unwrap();
+            if double {
+                sse.xmm[1] = f64x2(f64::from_bits(0x7ff8_0000_0000_1234), -0.0);
+                sse.xmm[0] = f64x2(19.5, -17.25);
+            } else {
+                sse.xmm[1] = f32x4(f32::from_bits(0x7fc0_1234), -0.0, 0.0, 0.0);
+                sse.xmm[0] = f32x4(19.5, -17.25, 0.0, 0.0);
+            }
+        }
+        let mut memory = Ram::new(CODE, &code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{code:02x?}: {outcome:?}"
+        );
+        let sse = state.sse.as_ref().unwrap();
+        if double {
+            assert_eq!(get_f64(&sse.xmm[2], 0).to_bits(), 0x7ff8_0000_0000_1234);
+            if !scalar {
+                assert_eq!(get_f64(&sse.xmm[2], 1).to_bits(), (-0.0f64).to_bits());
+            } else {
+                assert_eq!(get_f64(&sse.xmm[2], 1), -17.25);
+            }
+        } else {
+            assert_eq!(get_f32(&sse.xmm[2], 0).to_bits(), 0x7fc0_1234);
+            if !scalar {
+                assert_eq!(get_f32(&sse.xmm[2], 1).to_bits(), (-0.0f32).to_bits());
+            } else {
+                assert_eq!(get_f32(&sse.xmm[2], 1), -17.25);
+            }
+        }
+        assert_eq!(
+            sse.mxcsr & 0x3f,
+            0,
+            "quiet NaN and signed zero have no flags"
+        );
+
+        // Nearest-even ties are checked in both precisions and for scalar
+        // merge forms: ±1.5 and ±2.5 select the even integer ±2.
+        let code_tie = [0xc4, 0xe3, p1, opcode, 0xd1, 0x00];
+        let mut state = state_with(0);
+        if double {
+            state.sse.as_mut().unwrap().xmm[1] = f64x2(1.5, -2.5);
+            state.sse.as_mut().unwrap().xmm[0] = f64x2(7.5, -8.5);
+        } else {
+            state.sse.as_mut().unwrap().xmm[1] = f32x4(1.5, 2.5, -1.5, -2.5);
+            state.sse.as_mut().unwrap().xmm[0] = f32x4(7.5, -8.5, 0.0, 0.0);
+        }
+        let mut memory = Ram::new(CODE, &code_tie);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced));
+        let sse = state.sse.as_ref().unwrap();
+        if double {
+            assert_eq!(get_f64(&sse.xmm[2], 0), 2.0);
+            assert_eq!(get_f64(&sse.xmm[2], 1), if scalar { -8.5 } else { -2.0 });
+        } else {
+            assert_eq!(get_f32(&sse.xmm[2], 0), 2.0);
+            assert_eq!(get_f32(&sse.xmm[2], 1), if scalar { -8.5 } else { 2.0 });
+            if !scalar {
+                assert_eq!(get_f32(&sse.xmm[2], 2), -2.0);
+                assert_eq!(get_f32(&sse.xmm[2], 3), -2.0);
+            }
+        }
+
+        // A scalar low-lane -0 stays negative while upper XMM bits merge from
+        // VEX.vvvv; packed signed-zero behavior is asserted above.
+        if scalar {
+            let mut state = state_with(0);
+            if double {
+                state.sse.as_mut().unwrap().xmm[1] = f64x2(-0.0, 9.0);
+                state.sse.as_mut().unwrap().xmm[0] = f64x2(3.0, -17.25);
+            } else {
+                state.sse.as_mut().unwrap().xmm[1] = f32x4(-0.0, 9.0, 8.0, 7.0);
+                state.sse.as_mut().unwrap().xmm[0] = f32x4(3.0, -17.25, 6.0, 5.0);
+            }
+            let mut memory = Ram::new(CODE, &code);
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(matches!(outcome, StepOutcome::Advanced));
+            let sse = state.sse.as_ref().unwrap();
+            if double {
+                assert_eq!(get_f64(&sse.xmm[2], 0).to_bits(), (-0.0f64).to_bits());
+                assert_eq!(get_f64(&sse.xmm[2], 1), -17.25);
+            } else {
+                assert_eq!(get_f32(&sse.xmm[2], 0).to_bits(), (-0.0f32).to_bits());
+                assert_eq!(get_f32(&sse.xmm[2], 1), -17.25);
+            }
+        }
+
+        // Masked sNaN is quieted and sets IE even though PE is suppressed.
+        let mut state = state_with(0);
+        if double {
+            state.sse.as_mut().unwrap().xmm[1] = f64x2(f64::from_bits(0x7ff0_0000_0000_0001), -0.0);
+        } else {
+            state.sse.as_mut().unwrap().xmm[1] = f32x4(f32::from_bits(0x7f80_0001), -0.0, 0.0, 0.0);
+        }
+        let mut code_snan = code;
+        code_snan[5] = 0x08;
+        let mut memory = Ram::new(CODE, &code_snan);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{code_snan:02x?}: {outcome:?}"
+        );
+        let sse = state.sse.as_ref().unwrap();
+        if double {
+            assert_eq!(get_f64(&sse.xmm[2], 0).to_bits(), 0x7ff8_0000_0000_0001);
+        } else {
+            assert_eq!(get_f32(&sse.xmm[2], 0).to_bits(), 0x7fc0_0001);
+        }
+        assert_eq!(sse.mxcsr & 0x3f, 1, "PE suppression does not suppress IE");
+
+        // Unmasked PE traps with bit3 clear; bit3 suppresses PE only. Use the
+        // public CPUID/CR4 path so OSXMMEXCPT and XCR0 are checked architecturally.
+        for (immediate, should_fault) in [(0x00, true), (0x08, false)] {
+            let code = [0xc4, 0xe3, p1, opcode, 0xd1, immediate];
+            let mut state = state_with(0);
+            state.activity = Some(od_isa::CpuActivity::Running);
+            state.sti_shadow = Some(od_isa::StiShadow::Clear);
+            state.cr4 = Some((1 << 5) | CR4_OSXSAVE | CR4_OSFXSR | (1 << 10));
+            state.xcr0 = Some(0b111);
+            {
+                let sse = state.sse.as_mut().unwrap();
+                sse.mxcsr = 0x1f80 & !(1 << 12);
+                sse.xmm[1] = if double {
+                    f64x2(1.25, 2.0)
+                } else {
+                    f32x4(1.25, 2.0, 3.0, 4.0)
+                };
+                sse.xmm[0] = if double {
+                    f64x2(9.5, 8.5)
+                } else {
+                    f32x4(9.5, 8.5, 7.5, 6.5)
+                };
+                sse.xmm[2] = [0xa5; 16];
+                sse.ymm_hi[2] = [0x5a; 16];
+            }
+            let before_rip = state.rip;
+            let mut memory = Ram::new(CODE, &code);
+            let result = execute::run_with_cpuid_profile(
+                &mut state,
+                &mut memory,
+                execute::RunConfig {
+                    instruction_budget: 1,
+                    stop_rip: None,
+                    context: AccessContext::default(),
+                },
+                &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+                || false,
+            );
+            if should_fault {
+                assert!(
+                    matches!(result.exit, execute::RunExit::Fault(ref f) if f.vector == 19),
+                    "{code:02x?}: {result:?}"
+                );
+                assert_eq!(state.sse.as_ref().unwrap().mxcsr & 0x3f, 1 << 5);
+                assert_eq!(state.sse.as_ref().unwrap().xmm[2], [0xa5; 16]);
+                assert_eq!(state.sse.as_ref().unwrap().ymm_hi[2], [0x5a; 16]);
+                assert_eq!(state.rip, before_rip);
+            } else {
+                assert!(
+                    matches!(result.exit, execute::RunExit::InstructionBudgetExhausted),
+                    "{code:02x?}: {result:?}"
+                );
+                assert_eq!(state.sse.as_ref().unwrap().mxcsr & 0x3f, 0);
+                assert_eq!(state.rip, before_rip + 6);
+                assert_eq!(state.sse.as_ref().unwrap().ymm_hi[2], [0; 16]);
+            }
+        }
+    }
+}
+
+#[test]
+fn vex_round_memory_widths_fault_atomically_and_reserved_vvvv_is_ud() {
+    for (opcode, l, w, expected_width) in [
+        (0x08, false, false, 16usize),
+        (0x08, true, false, 32),
+        (0x09, false, false, 16),
+        (0x09, true, false, 32),
+        (0x0a, false, false, 4),
+        (0x0a, true, false, 4), // scalar LIG, both encodings denote the XMM form
+        (0x0b, false, false, 8),
+        (0x0b, true, false, 8),
+        (0x08, false, true, 16),
+        (0x09, true, true, 32),
+        (0x0a, true, true, 4),
+        (0x0b, false, true, 8),
+    ] {
+        let scalar = opcode >= 0x0a;
+        let p1 = (u8::from(w) << 7) | 1 | ((!u8::from(scalar) & 0xf) << 3) | (u8::from(l) << 2);
+        let code = [0xc4, 0xe3, p1, opcode, 0x00, 0x03]; // destination XMM0, [rax]
+        let addr = 0x22000 - expected_width as u64 - 3;
+        let mut state = state_with(0);
+        state.gpr[Register::Rax as usize] = addr;
+        state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+        let mut memory = FpReadTraceMemory::new(&code, None);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{code:02x?}: {outcome:?}"
+        );
+        let expected_reads = if expected_width == 32 {
+            vec![(addr, 16), (addr + 16, 16)]
+        } else {
+            vec![(addr, expected_width)]
+        };
+        assert_eq!(memory.reads, expected_reads, "{code:02x?}");
+        assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+
+        let mut state = state_with(0);
+        state.gpr[Register::Rax as usize] = addr;
+        state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+        let before = state.clone();
+        let mut memory = FpReadTraceMemory::new(&code, Some(addr + expected_width as u64 - 1));
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(
+            state, before,
+            "page fault must leave destination/MXCSR/RIP unchanged: {code:02x?}"
+        );
+        assert_eq!(memory.reads, expected_reads, "{code:02x?}");
+    }
+
+    // Packed vvvv is reserved. Malformed VEX.66.0F3A ROUND encodings are #UD
+    // before a memory operand is touched.
+    for code in [
+        &[0xc4, 0xe3, 0x71, 0x08, 0x00, 0x03][..], // VROUNDPS with vvvv != 1111
+        &[0xc4, 0xe3, 0x78, 0x08, 0x00, 0x03][..], // wrong pp
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b111);
+        state.gpr[Register::Rax as usize] = u64::MAX;
+        let before = state.clone();
+        let mut memory = FpReadTraceMemory::new(code, None);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
     }
 }
 

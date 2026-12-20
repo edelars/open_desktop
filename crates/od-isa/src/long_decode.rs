@@ -181,6 +181,12 @@ pub enum SseFpArithKind {
 /// UCOMISD pp. 4-733..4-734, UCOMISS pp. 4-735..4-736 (edition 325462-093US).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SseFpMiscKind {
+    /// VEX `66 0F 3A 08 /r ib`: packed binary32 rounding, VEX.vvvv reserved.
+    Roundps,
+    /// VEX `66 0F 3A 09 /r ib`: packed binary64 rounding, VEX.vvvv reserved.
+    Roundpd,
+    /// VEX `66 0F 3A 0A /r ib`: scalar binary32 rounding with independent `src1` merge input.
+    Roundss,
     /// VEX `66 0F 3A 0B /r ib`: scalar binary64 rounding with independent
     /// `src1` merge input. Executed through the existing `sse_fp::round` core.
     Roundsd,
@@ -15009,10 +15015,17 @@ impl<M: GuestMemory> Fetch<'_, M> {
         // Maps 2 (0F38) and 3 (0F3A) carry only the cross-lane forms of A4b; the
         // arith/misc/logic/move tables below are map-1 forms and simply won't match
         // their opcodes there (the cross table is consulted first when it matches).
-        // VROUNDSD is VEX.LIG: either L encoding denotes its 128-bit scalar form.
-        // W is also ignored (WIG).
-        let vex_roundsd = vex.map == 3 && vex.pp == 1 && opcode_byte == 0x0b;
-        let bits = if vex_roundsd { 128 } else { vex.bits() };
+        // VROUNDPS/PD/SS/SD are VEX.66.0F3A.WIG. Packed forms use L as the
+        // vector width; scalar forms are LIG and always operate on XMM state.
+        let vex_round = vex.map == 3 && (0x08..=0x0b).contains(&opcode_byte);
+        if vex_round && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
+        let vex_round_scalar = vex_round && opcode_byte >= 0x0a;
+        let bits = if vex_round_scalar { 128 } else { vex.bits() };
         // VEX.128 VPCLMULQDQ requires PCLMULQDQ and AVX; VEX.256 requires
         // the separate VPCLMULQDQ feature. Both share the unmasked lane operation.
         if vex.map == 3 && vex.pp == 1 && opcode_byte == 0x44 {
@@ -15176,8 +15189,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else {
             None
         };
-        let misc = if vex_roundsd {
-            Some(SseFpMiscKind::Roundsd)
+        let misc = if vex_round {
+            Some(match opcode_byte {
+                0x08 => SseFpMiscKind::Roundps,
+                0x09 => SseFpMiscKind::Roundpd,
+                0x0a => SseFpMiscKind::Roundss,
+                _ => SseFpMiscKind::Roundsd,
+            })
         } else if vex.map == 1 {
             match opcode_byte {
                 0xc2 => Some(SseFpMiscKind::Cmp),
@@ -15550,6 +15568,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 }
                 SseFpMiscKind::Cvtss2sd => SseFpShape::Scalar32,
                 SseFpMiscKind::Cvtsd2ss => SseFpShape::Scalar64,
+                SseFpMiscKind::Roundps => SseFpShape::Packed32,
+                SseFpMiscKind::Roundpd => SseFpShape::Packed64,
+                SseFpMiscKind::Roundss => SseFpShape::Scalar32,
                 SseFpMiscKind::Roundsd => SseFpShape::Scalar64,
                 SseFpMiscKind::Comi | SseFpMiscKind::Ucomi => {
                     if prefixes.operand_override {
@@ -16031,14 +16052,23 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
         } else {
             let kind = misc.expect("misc table matched above");
-            let immediate = if matches!(kind, SseFpMiscKind::Cmp | SseFpMiscKind::Roundsd) {
+            let immediate = if matches!(
+                kind,
+                SseFpMiscKind::Cmp
+                    | SseFpMiscKind::Roundps
+                    | SseFpMiscKind::Roundpd
+                    | SseFpMiscKind::Roundss
+                    | SseFpMiscKind::Roundsd
+            ) {
                 self.byte()?
             } else {
                 0
             };
             if matches!(
                 kind,
-                SseFpMiscKind::Cvtdq2ps
+                SseFpMiscKind::Roundps
+                    | SseFpMiscKind::Roundpd
+                    | SseFpMiscKind::Cvtdq2ps
                     | SseFpMiscKind::Cvtps2dq
                     | SseFpMiscKind::Cvttps2dq
                     | SseFpMiscKind::Cvtps2pd
@@ -16052,9 +16082,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
             {
                 return Err(if kind == SseFpMiscKind::Cvtdq2ps {
                     invalid(self.length)
-                } else if matches!(kind, SseFpMiscKind::Cvtps2pd | SseFpMiscKind::Cvtpd2ps) {
-                    // Both packed precision-conversion forms reserve VEX.vvvv=1111b;
-                    // a matched form with another value is architecturally #UD.
+                } else if matches!(kind, SseFpMiscKind::Cvtps2pd | SseFpMiscKind::Cvtpd2ps)
+                    || matches!(kind, SseFpMiscKind::Roundps | SseFpMiscKind::Roundpd)
+                {
+                    // These packed unary VEX forms reserve VEX.vvvv=1111b; a
+                    // matched form with another value is architecturally #UD.
                     invalid(self.length)
                 } else {
                     unsupported(self.length)

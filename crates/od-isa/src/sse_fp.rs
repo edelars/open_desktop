@@ -1241,7 +1241,10 @@ pub(crate) fn misc(
 ) -> FpOutcome {
     debug_assert_eq!(mxcsr & MXCSR_RESERVED, 0);
     match kind {
-        SseFpMiscKind::Roundsd => return round(shape, destination, source, immediate, mxcsr),
+        SseFpMiscKind::Roundps
+        | SseFpMiscKind::Roundpd
+        | SseFpMiscKind::Roundss
+        | SseFpMiscKind::Roundsd => return round(shape, destination, source, immediate, mxcsr),
         SseFpMiscKind::Cvtps2pd
         | SseFpMiscKind::Cvtpd2ps
         | SseFpMiscKind::Cvtss2sd
@@ -1312,6 +1315,9 @@ pub(crate) fn misc(
             | SseFpMiscKind::Cvttps2pi
             | SseFpMiscKind::Cvtpd2pi
             | SseFpMiscKind::Cvttpd2pi
+            | SseFpMiscKind::Roundps
+            | SseFpMiscKind::Roundpd
+            | SseFpMiscKind::Roundss
             | SseFpMiscKind::Roundsd
             | SseFpMiscKind::Rcp
             | SseFpMiscKind::Rsqrt => unreachable!("handled above"),

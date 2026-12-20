@@ -73610,6 +73610,11 @@ fn step_vex_fp(
             _
         )
     ) && wide;
+    let wide_round = wide
+        && matches!(
+            form,
+            FpForm::Misc(SseFpMiscKind::Roundps | SseFpMiscKind::Roundpd, _)
+        );
     let lane_count = if wide && shape.is_packed() && !asym_convert {
         2
     } else {
@@ -73625,6 +73630,22 @@ fn step_vex_fp(
             }
         }
         Sse3Source::Memory(operand) => {
+            if wide_round {
+                match read_sse_fp_memory_wide(
+                    state,
+                    memory,
+                    context,
+                    operand,
+                    (32, false),
+                    next_rip,
+                ) {
+                    Ok(bytes) => {
+                        raw_lanes.push(bytes[..16].try_into().unwrap());
+                        raw_lanes.push(bytes[16..].try_into().unwrap());
+                    }
+                    Err(done) => return done,
+                }
+            }
             if asym_convert
                 && matches!(
                     form,
@@ -73653,7 +73674,7 @@ fn step_vex_fp(
                 }
             }
             for lane in 0..lane_count {
-                if asym_convert && raw_lanes.len() > lane {
+                if (asym_convert || wide_round) && raw_lanes.len() > lane {
                     continue;
                 }
                 let access = if asym_convert {

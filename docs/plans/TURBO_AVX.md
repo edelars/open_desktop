@@ -418,6 +418,16 @@ Proposed gates:
    Intel warns it may be unpredictable across processor generations. Faults
    on each exact scalar memory source preserve destination/MXCSR. CPUID is
    unchanged; remaining scalar and packed AVX forms are not certified.
+   The VROUNDPS/PD/SS/SD sub-slice now covers VEX.66.0F3A.WIG 08–0B, packed
+   L=0/1, scalar LIG, reserved-versus-merge vvvv, W=0/1, and exact memory
+   widths. All 256 imm8 values run under all four MXCSR.RC values for every
+   form; dedicated cases cover signed zero, qNaN/sNaN, PE suppression without
+   IE suppression, masked/unmasked PE, upper-zero/merge, #PF no-commit and
+   OSXSAVE/XCR0 #UD ordering. Control fields follow the official Intel
+   [319433-024 reference, pp. 1034–1036](https://www.intel.com/content/dam/develop/external/us/en/documents/319433-024-697869.pdf#page=1034):
+   bits 1:0 explicit RC, bit 2 selects MXCSR.RC, bit 3 suppresses PE, and bits
+   7:4 are ignored. CPUID remains unchanged; this does not certify the full AVX
+   base contract or claim workload acceleration.
    Review also found that generic VEX.256 execution had accumulated
    post-computation precision flags alongside an unmasked pre-computation
    invalid in a different 128-bit half. The shared exception combiner now
