@@ -1,9 +1,16 @@
 """Tests of the sample classification of tools/bench/debian_bench.py (no machine is started)."""
 from __future__ import annotations
 
+import contextlib
+import io
+import os
+import sys
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
-from debian_bench import sample_completed, stop_kind
+from debian_bench import main, run_completion_fields, run_native, sample_completed, stop_kind
 
 END = "ODBENCH-BEGIN mode=disk\nODBENCH-END mode=disk seconds=42 status=0\n"
 
@@ -37,6 +44,91 @@ class SampleCompletedTests(unittest.TestCase):
         )
         self.assertFalse(sample_completed(0, "shutdown", "ODBENCH-END mode=none seconds=1 status=0\n", "disk"))
         self.assertFalse(sample_completed(0, "shutdown", "ODBENCH-BEGIN mode=disk\n", "disk"))
+
+
+class HostTimeoutTests(unittest.TestCase):
+    def test_natural_child_completion_keeps_outputs_and_is_not_a_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            command = [
+                sys.executable,
+                "-c",
+                "import sys; print('child stdout'); print('child stderr', file=sys.stderr)",
+            ]
+            exit_code, timed_out, forced_kill = run_native(command, out, 2)
+            self.assertEqual(exit_code, 0)
+            self.assertFalse(timed_out)
+            self.assertFalse(forced_kill)
+            self.assertIn("child stdout", (out / "stdout.txt").read_text())
+            self.assertIn("child stderr", (out / "stderr.txt").read_text())
+            self.assertEqual(
+                run_completion_fields(exit_code, "shutdown", END, "disk", timed_out),
+                {"host_timeout": False, "completed": True, "stop_exit_kind": "shutdown"},
+            )
+
+    def test_timeout_terms_child_and_persists_its_final_output_but_disqualifies_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            command = [
+                sys.executable,
+                "-c",
+                "import signal,time; signal.signal(signal.SIGTERM, lambda *_: "
+                "(print('term handled', flush=True), exit(0))); "
+                "print('ready', flush=True); time.sleep(30)",
+            ]
+            with mock.patch("debian_bench.HOST_TIMEOUT_GRACE_S", 2):
+                exit_code, timed_out, forced_kill = run_native(command, out, 0.5)
+            stdout = (out / "stdout.txt").read_text()
+            self.assertEqual(exit_code, 0)
+            self.assertTrue(timed_out)
+            self.assertFalse(forced_kill)
+            self.assertIn("term handled", stdout)
+            self.assertEqual(
+                run_completion_fields(exit_code, "shutdown", END, "disk", timed_out),
+                {"host_timeout": True, "completed": False, "stop_exit_kind": "host-timeout"},
+            )
+
+    def test_unresponsive_child_is_killed_and_reaped_after_grace(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            pid_file = out / "child.pid"
+            command = [
+                sys.executable,
+                "-c",
+                "import os,signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "open(os.environ['PID_FILE'],'w').write(str(os.getpid())); "
+                "print('ready', flush=True); time.sleep(30)",
+            ]
+            with mock.patch.dict(os.environ, {"PID_FILE": str(pid_file)}), mock.patch(
+                "debian_bench.HOST_TIMEOUT_GRACE_S", 0.15
+            ):
+                exit_code, timed_out, forced_kill = run_native(command, out, 0.5)
+            self.assertTrue(timed_out)
+            self.assertTrue(forced_kill)
+            child_pid = int(pid_file.read_text())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+            self.assertIn("ready", (out / "stdout.txt").read_text())
+
+    def test_cancellation_reaps_child_without_classifying_it_as_timeout(self) -> None:
+        process = mock.MagicMock()
+        process.poll.side_effect = [None, None]
+        process.wait.side_effect = [KeyboardInterrupt(), -15]
+        with tempfile.TemporaryDirectory() as temp, mock.patch(
+            "debian_bench.subprocess.Popen", return_value=process
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                run_native(["fake-runner"], Path(temp), None)
+        process.terminate.assert_called_once_with()
+        self.assertEqual(process.wait.call_count, 2)
+        self.assertFalse(run_completion_fields(0, "shutdown", END, "disk", False)["host_timeout"])
+
+    def test_linux_direct_rejects_firmware_host_timeout_without_using_timeout_s(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+            main(["--path", "linux-direct", "--host-timeout-s", "10", "--timeout-s", "123"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("requires --path firmware", stderr.getvalue())
 
 
 if __name__ == "__main__":

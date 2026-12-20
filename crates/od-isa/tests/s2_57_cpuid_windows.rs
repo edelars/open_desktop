@@ -347,14 +347,14 @@ fn run_cpuid(leaf: u32, code: &[u8]) -> [u32; 4] {
 }
 
 #[test]
-fn cpuid_in_long64_returns_the_table_byte_for_byte() {
+fn cpuid_in_long64_reflects_state_dependent_osxsave() {
     // Order of the result: EAX, EBX, ECX, EDX. TURBO_AVX A5: maximum basic leaf 0xD.
     assert_eq!(cpuid_leaf(0), [0xd, 0x756e_6547, 0x6c65_746e, 0x4965_6e69]);
     // EDX: the target table (S7-32 decision 2026-11-25) plus DE, MCE, MTRR, MCA, CLFSH (slice I);
     // EBX: CLFLUSH line size 8 * 8 = 64 bytes in bits 15:8.
     assert_eq!(
         cpuid_leaf(1),
-        [0x0009_06c0, 0x800, 0x3e98_3203, 0x0789_f3fd]
+        [0x0009_06c0, 0x800, 0x3698_3203, 0x0789_f3fd]
     );
     assert_eq!(cpuid_leaf(0x8000_0000), [0x8000_0008, 0, 0, 0]);
     // EDX: SYSCALL, NX, LM.
@@ -378,13 +378,14 @@ fn cpuid_in_long64_returns_the_table_byte_for_byte() {
     assert_eq!(cpuid_subleaf(4, 2), [0x0000_0143, 0x02c0_003f, 0x7ff, 0]);
     assert_eq!(cpuid_subleaf(4, 3), [0x0000_0163, 0x03c0_003f, 0xfff, 0x6]);
     assert_eq!(cpuid_subleaf(4, 4), [0, 0, 0, 0]);
-    // BMI1/BMI2/SHA are in subleaf 0; AVX-VNNI is in subleaf 1 EAX.
+    // BMI1/BMI2/SHA are in subleaf 0. AVX-VNNI stays clear in subleaf 1 because the
+    // available AVX-VNNI kernel also executes AVX2 forms and the profile does not declare AVX2.
     // Subleaf 0 ECX[4] is OSPKE and stays clear.
     assert_eq!(
         cpuid_subleaf(7, 0),
         [1, (1 << 3) | (1 << 8) | (1 << 29), 0, 0]
     );
-    assert_eq!(cpuid_subleaf(7, 1), [1 << 4, 0, 0, 0]);
+    assert_eq!(cpuid_subleaf(7, 1), [0, 0, 0, 0]);
     assert_eq!(cpuid_subleaf(7, 2), [0, 0, 0, 0]);
     // Unlisted leaves: four zeros (no serial number, no MONITOR/MWAIT leaf, no leaf
     // above the maximum, no hypervisor leaves, no invariant TSC).

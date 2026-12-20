@@ -57,6 +57,9 @@ DEFAULT_BUDGET = {"disk": 20_000_000_000, "geekbench": 150_000_000_000}
 # The timeout is the safety net above the budget at the measured rate (~2M guest instructions
 # per host second): 20e9 -> 4 h, 150e9 -> 48 h. The budget is the intended limit.
 DEFAULT_TIMEOUT_S = {"disk": 14_400, "geekbench": 172_800}
+# A separate wall-clock cap for firmware runs. Unlike the instruction budget, it starts only
+# after image preparation, immediately before the native runner is spawned.
+HOST_TIMEOUT_GRACE_S = 30
 # The stop kinds that mean the guest ended by itself (poweroff) rather than on a refusal.
 COMPLETED_STOPS = ("shutdown", "halted")
 END_LINE = re.compile(r"ODBENCH-END mode=(\S+) seconds=(\d+) status=(\d+)")
@@ -118,7 +121,59 @@ def sample_completed(exit_code: int, exit_kind: str | None, console: str, mode: 
     return end is not None and end.group(1) == mode and int(end.group(3)) == 0
 
 
-def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget: int, timeout_s: int) -> tuple[int, str, str | None, str | None, dict]:
+def run_completion_fields(exit_code: int, exit_kind: str | None, console: str, mode: str,
+                          host_timed_out: bool) -> dict[str, bool | str | None]:
+    """Classify the report without allowing a timeout stop to look like a completed sample."""
+    return {
+        "host_timeout": host_timed_out,
+        "completed": not host_timed_out and sample_completed(exit_code, exit_kind, console, mode),
+        "stop_exit_kind": "host-timeout" if host_timed_out else exit_kind,
+    }
+
+
+def terminate_and_reap(process: subprocess.Popen, grace_s: int) -> bool:
+    """Stop and reap a live child; return whether a KILL was required."""
+    if process.poll() is not None:
+        process.wait()
+        return False
+    try:
+        process.terminate()
+    except ProcessLookupError:
+        pass
+    try:
+        process.wait(timeout=grace_s)
+        return False
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        process.wait()
+        return True
+
+
+def run_native(command: list[str], out_dir: Path, host_timeout_s: int | None) -> tuple[int, bool, bool]:
+    """Run one native child, TERM at the optional cap, then KILL after a finite grace period."""
+    timed_out = False
+    forced_kill = False
+    deadline = None if host_timeout_s is None else time.monotonic() + host_timeout_s
+    with (out_dir / "stdout.txt").open("wb") as stdout, (out_dir / "stderr.txt").open("wb") as stderr:
+        process = subprocess.Popen(command, stdout=stdout, stderr=stderr)
+        try:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            exit_code = process.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            forced_kill = terminate_and_reap(process, HOST_TIMEOUT_GRACE_S)
+            exit_code = process.wait()
+        finally:
+            if process.poll() is None:
+                terminate_and_reap(process, HOST_TIMEOUT_GRACE_S)
+    return exit_code, timed_out, forced_kill
+
+
+def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget: int, timeout_s: int,
+                 host_timeout_s: int | None) -> tuple[int, str, str | None, str | None, dict, bool, bool]:
     """Boot through the UEFI firmware (unified loop, Turbo). Returns exit, console, stop kind, detail, report."""
     uuid = (ARTIFACTS / "rootfs.uuid").read_text().strip()
     esp = out_dir / "esp.raw"
@@ -167,14 +222,15 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
           if args.page_fault_signature is not None else []),
         *(["--turbo-stats"] if args.turbo_stats else []),
         *(["--turbo-profile"] if args.turbo_profile else []),
+        *(["--stop-snapshot"] if args.stop_snapshot else []),
+        *(["--stop-on-sigterm"] if host_timeout_s is not None else []),
     ]
     # Several disks with the parallel loop need the multi-NVMe board (the runner and the
     # firmware built with the s8-20-nvme-fixture feature); one vCPU runs interleaved.
     if args.vcpus > 1:
         command += ["--parallel", "--vcpus", str(args.vcpus)]
     print(" ".join(command), flush=True)
-    with (out_dir / "stdout.txt").open("wb") as stdout, (out_dir / "stderr.txt").open("wb") as stderr:
-        result = subprocess.run(command, stdout=stdout, stderr=stderr)
+    exit_code, host_timed_out, forced_kill = run_native(command, out_dir, host_timeout_s)
     report = {}
     stdout_text = (out_dir / "stdout.txt").read_text(errors="replace")
     for line in reversed(stdout_text.splitlines()):
@@ -187,7 +243,12 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
     console = com1.read_bytes().decode("utf-8", "replace") if com1.exists() else ""
     reason = report.get("stop_reason")
     exit_kind = "shutdown" if reason == "Shutdown" else (str(reason).lower() if reason else None)
-    return result.returncode, console, exit_kind, (str(reason) if reason else None), report
+    if host_timed_out:
+        exit_kind = "host-timeout"
+        reason = f"host timeout after {host_timeout_s}s; " + (
+            "runner killed after TERM grace" if forced_kill else "runner stopped after TERM"
+        )
+    return exit_code, console, exit_kind, (str(reason) if reason else None), report, host_timed_out, forced_kill
 
 
 def run_linux_direct(args: argparse.Namespace, out_dir: Path, working: Path, budget: int, timeout_s: int) -> tuple[int, str, str | None, str | None, dict]:
@@ -243,7 +304,13 @@ def main(argv: list[str] | None = None) -> int:
     # Measured on the Debian image: 65536 is 1.4-1.7x faster than 1024 (1/2/4 vCPU).
     parser.add_argument("--quantum", type=int, default=65_536)
     parser.add_argument("--timeout-s", type=int, default=None,
-                        help=f"default: {DEFAULT_TIMEOUT_S} (parallel loop only)")
+                        help=f"default: {DEFAULT_TIMEOUT_S} (linux-direct only)")
+    parser.add_argument(
+        "--host-timeout-s",
+        type=int,
+        default=None,
+        help="firmware unified loop only: wall-clock cap from native runner start; TERM, then KILL after 30 s",
+    )
     parser.add_argument(
         "--cpuid-profile",
         choices=("stage4a-apic-sse2", "od-v2", "stage4a-apic", "stage4a"),
@@ -273,6 +340,11 @@ def main(argv: list[str] | None = None) -> int:
         help="firmware diagnostic: capture the first matching CPL3 #PF (hex instruction bytes)",
     )
     parser.add_argument(
+        "--stop-snapshot",
+        action="store_true",
+        help="firmware diagnostic: write a read-only machine snapshot at terminal stops except clean shutdown",
+    )
+    parser.add_argument(
         "--com1-live",
         action="store_true",
         help="firmware path: stream COM1 into com1-live.txt while the guest runs (watch progress)",
@@ -296,6 +368,15 @@ def main(argv: list[str] | None = None) -> int:
             or any(char not in "0123456789abcdefABCDEF" for char in signature)
         ):
             parser.error("--page-fault-signature must contain 1 to 15 bytes of hex")
+    if args.stop_snapshot and args.path != "firmware":
+        parser.error("--stop-snapshot requires --path firmware")
+    if args.host_timeout_s is not None:
+        if args.host_timeout_s <= 0:
+            parser.error("--host-timeout-s must be a positive number of seconds")
+        if args.path != "firmware":
+            parser.error("--host-timeout-s requires --path firmware")
+        if args.vcpus < 2:
+            parser.error("--host-timeout-s requires firmware --vcpus 2 or 4 for native --stop-on-sigterm")
     budget = args.budget if args.budget is not None else DEFAULT_BUDGET[args.mode]
     timeout_s = args.timeout_s if args.timeout_s is not None else DEFAULT_TIMEOUT_S[args.mode]
 
@@ -318,11 +399,26 @@ def main(argv: list[str] | None = None) -> int:
         report_path.unlink()
 
     began = time.monotonic()
-    run = run_firmware if args.path == "firmware" else run_linux_direct
-    exit_code, console, exit_kind, exit_detail, report = run(args, out_dir, working, budget, timeout_s)
+    host_timed_out = False
+    forced_kill = False
+    if args.path == "firmware":
+        (
+            exit_code,
+            console,
+            exit_kind,
+            exit_detail,
+            report,
+            host_timed_out,
+            forced_kill,
+        ) = run_firmware(args, out_dir, working, budget, timeout_s, args.host_timeout_s)
+    else:
+        exit_code, console, exit_kind, exit_detail, report = run_linux_direct(
+            args, out_dir, working, budget, timeout_s
+        )
     wall = time.monotonic() - began
     (out_dir / "console.txt").write_text(console)
-    completed = sample_completed(exit_code, exit_kind, console, args.mode)
+    completion = run_completion_fields(exit_code, exit_kind, console, args.mode, host_timed_out)
+    completed = completion["completed"]
     geekbench = [line for line in console.splitlines() if "Geekbench" in line or "score" in line.lower()]
     fio = [line for line in console.splitlines() if "ODBENCH-FIO" in line or line.count(";") >= 10]
     summary = {
@@ -340,10 +436,14 @@ def main(argv: list[str] | None = None) -> int:
         "nonce": f"bench-{args.mode}",
         "budget": budget,
         "timeout_s": timeout_s if args.path == "linux-direct" else None,
+        "host_timeout": completion["host_timeout"],
+        "host_timeout_s": args.host_timeout_s,
+        "host_timeout_grace_s": HOST_TIMEOUT_GRACE_S if host_timed_out else None,
+        "host_timeout_forced_kill": forced_kill,
         "rootfs_write_cache": not args.no_write_cache,
         "exit": exit_code,
         "completed": completed,
-        "stop_exit_kind": exit_kind,
+        "stop_exit_kind": completion["stop_exit_kind"],
         "stop_exit_detail": exit_detail,
         "host_wall_seconds": round(wall, 3),
         "retired": report.get("retired"),

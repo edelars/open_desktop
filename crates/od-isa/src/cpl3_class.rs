@@ -599,11 +599,14 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexCross { .. }
+        | Operation::VexAvx2 { .. }
+        | Operation::VexPinsrd { .. }
         | Operation::VexShiftImm { .. }
         | Operation::Fma { .. }
         | Operation::Pclmulqdq { .. }
         | Operation::Aes { .. }
         | Operation::Vpdpbusd { .. }
+        | Operation::Vpdpbusds { .. }
         | Operation::F16c { .. }
         | Operation::Sha { .. }
         | Operation::Evex { .. }

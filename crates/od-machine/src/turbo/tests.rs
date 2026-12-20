@@ -4976,6 +4976,19 @@ fn sse_vex128(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// VEX.128 VPINSRD must remain on the general step until a measured template
+/// is added; vary register and memory r/m operands, including extended GPRs.
+fn vex_pinsrd(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let dst = rng.below(16) as u8;
+    let src1 = rng.below(16) as u8;
+    let source = if v & 1 == 0 {
+        Rm::R(rng.below(16) as u8)
+    } else {
+        mem(rng, 4)
+    };
+    asm.enc_vex3w(3, 1, false, 0x22, dst, src1, source, &[rng.value() as u8]);
+}
+
 /// A 32-byte-aligned memory operand for the VEX.256 forms (the interpreter
 /// requires 32-byte alignment for packed 256-bit memory operands).
 fn mem256(rng: &mut Rng) -> Rm {
@@ -7319,6 +7332,12 @@ const TEMPLATES: &[Template] = &[
         variants: 56,
         jit: yes,
         emit: sse_vex128,
+    },
+    Template {
+        name: "vex_pinsrd",
+        variants: 8,
+        jit: no,
+        emit: vex_pinsrd,
     },
     // TURBO_AVX A6: VEX.256 packed FP forms (28 variants).
     Template {
@@ -14025,6 +14044,11 @@ fn vex128_forms_match_the_general_step() {
         &["sse_vex256 22", "sse_vex256 23"],
     );
     check_templates_at_order(&["sse_vex128"], 6, &[], false, super::MemoryOrder::Tso);
+}
+
+#[test]
+fn vex_pinsrd_uses_general_step_and_matches_the_reference() {
+    check_templates(&["vex_pinsrd"], 8);
 }
 
 /// TURBO_AVX A6 (256-bit): directed VEX.256 FP cases commit in generated code

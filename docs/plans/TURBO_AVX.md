@@ -142,7 +142,7 @@ Turbo differential test проверяет VEX.128/256 template в Relaxed и TS
 | A1 | Декодер VEX (2- и 3-байтный) в `Fetch::decode` (первый байт + pending pushback, без лишних fetch); `Vex` в `Instruction`; EVEX по-прежнему отказ | выполнен в `8393203` (вместе с A2/A3) |
 | A2 | Исполнение VEX FP-арифметики/сравнений/конверсий (128 и 256, lane-wise через legacy-ядра `sse_fp`), zeroing верха на 128, гейт OSXSAVE (#UD) до legacy-гейтов | выполнен в `8393203`; тесты `turbo_avx` (decode+execute, zeroing, OSXSAVE #UD, memory) |
 | A3 | VEX moves (VMOVDQA/UPS/APS/APD/UPS load/store 128/256, VMOVSS/SD merge) и logic/permute (AND/ANDN/OR/XOR/SHUF/UNPCK lane-wise) | выполнен в `8393203` |
-| A4 | VEX.256 целочисленных AVX2-форм: lane-local SSE2-int на 256 через `sse2_int::apply` дважды; PACK*/UNPCK* и кросс-лейновые VPERM*/INSERTF128/BROADCAST/VPMOVMSKB-256 — следующий под-срез A4b (256-битная семантика отличается от двух 128) | lane-local выполнен; кросс-лейновые формы не декодируются (отказ) до A4b |
+| A4 | VEX.256 целочисленные формы: lane-local SSE2-int через две 128-битные lane операции; PACK имеет явный полный source-order путь, эквивалентный двум 128-битным результатам; UNPCK остаётся lane-local | принятые формы выполняются общим шагом; полный AVX2 контракт не заявляется |
 | A5 | Профили и CPUID: члены AVX в CPL0-set/bare (по готовности A2–A4), CR4.OSXSAVE допустим в политиках, CPUID leaf1 ECX AVX/XSAVE/OSXSAVE + leaf D/XCR0 при наличии XSAVE-исполнителя; XSAVE/XRSTOR-семейство — минимум XGETBV/XSAVE/XRSTOR для SSE+YMM областей, если гость их требует | тесты профилей/CPUID; golden-прогоны без регрессий (гость без AVX не меняется)  Выполнено: XSAVE/XRSTOR/XGETBV/XSETBV, XCR0 в состоянии, CPUID Windows-профиля (ECX 26/27/28, max leaf 0xD, leaf D subleaf0/1), гейт XCR0.SSE (все VEX-формы) и XCR0.YMM (256-битные) в интерпретаторе и Turbo; C1-baseline +1 кодировка (XSETBV) |
 | A6 | Turbo: VEX.128 формы в домашних регистрах (тот же путь, что legacy, + сброс хая при записи home), VEX.256 — парами лоу/хай; замеры по правилам проекта (K3200/W120 до/после при наличии SSE-нагрузки; иначе — синтетика + честная фиксация отсутствия эффекта как в S3) | дифференциальные семейства в harness Turbo; замеры записаны в план/отчёт; при отсутствии эффекта — фиксация как в S3  Выполнено: VEX.128 FP-семейство и VEX.256 FP arith/cmp/sqrt (лоу в home, хай в scratch v0/v1 против ctx.ymm_hi, один preserve/finish на обе лейны; memory-формы грузят обе половины одним переводом до preserve/flags); дифференциал `sse_vex256` + направленные кейсы; синтетический замер Turbo против общего шага — см. «Проверка A6» |
 
@@ -186,8 +186,8 @@ Turbo differential test проверяет VEX.128/256 template в Relaxed и TS
   `sse_vexmove`/`sse_vexshift`/`sse_vexpabs`/`sse_vexint`): VEX moves идут
   array-путём legacy Move128 (+`ctx.ymm_hi` половина, unaligned-256 с
   page-crossing уходит в общий шаг), scalar-merge — scratch-коммитом v0,
-  SSE2-int — NEON `vec3` по лейнам (PACK только 128: 256-лейаут кросс-лейновый,
-  остаётся общему шагу), shift-by-count — GP-цикл legacy ShiftCount, imm-сдвиги —
+  SSE2-int — NEON `vec3` по лейнам; PACK-256 остаётся на общем шаге без Turbo-шаблона,
+  shift-by-count — GP-цикл legacy ShiftCount, imm-сдвиги —
   NEON imm-сдвигами (byte-сдвиги — GP-пара по лейну), VPABS — NEON ABS.
   Отдельных замеров для этих семейств нет и ускорение не заявляется (тот же
   синтетический приём применим при необходимости); на общем шаге остаются
@@ -224,3 +224,195 @@ Turbo differential test проверяет VEX.128/256 template в Relaxed и TS
   набор; вероятен выборочный путь (только лоу-резиденты + хай в scratch) — решается замером.
 - **Профили:** объявление AVX в CPUID без исполнителя всех форм опасно (гость пойдёт в
   `Unsupported`). Порядок A5 — после A2–A4, по формам.
+
+## Коррекция VPINSRD (2026-12-19, ISSUE-861)
+
+Добавлена только VEX.128 `VPINSRD xmm, xmm, r/m32, imm8` в декодер и общий шаг
+`od-isa`. Декодер проверяет `66 0F3A 22 /r ib`, `W=0`, `L=0`, учитывает VEX.R
+для XMM назначения и VEX.B для GPR/базы; исполнитель копирует `vvvv`, заменяет
+DWORD lane `imm8[1:0]`, а на commit обнуляет YMM-high. Для memory-формы проверки
+адреса, alignment и чтение завершаются до изменения XMM/YMM/RIP. OSXSAVE/XCR0.SSE
+и SSE execution gates выполняются до чтения источника. Turbo намеренно оставляет
+форму общему шагу; JIT-шаблон и performance claim не добавлены.
+
+Направленные проверки: `od-isa/tests/turbo_avx.rs` проверяет расширенные
+регистры, merge из vvvv, lane selection, upper-zero, `[r13]`, memory-fault
+atomicity, reserved W/L и XCR0 #UD; Turbo differential-тест подтверждает общий
+шаг и отсутствие JIT-admission. Результаты и ограничения — в
+[`TURBO_AVX_VPINSRD_2026-12-19`](../reports/TURBO_AVX_VPINSRD_2026-12-19.md).
+
+## AVX-VNNI profile gate correction (2026-12-19, ISSUE-861)
+
+The Windows profile no longer advertises CPUID.07H:1 EAX[4] (AVX-VNNI). Static
+inspection of the local Geekbench ELF shows its `AVXVNNI_WeightsHandler` selection
+tests `is_avxvnni_available()` and enters that handler when true; the predicate checks
+XCR0 mask `0x6` and CPUID.07H:1 EAX[4], but does not check CPUID.07H:0 EBX[5]
+(AVX2). The selected kernel contains AVX-VNNI `VPDPBUSDS` and AVX2 `VPBROADCASTD`;
+it also contains VEX.128 `VPINSRD`, which requires AVX and is supported by the preceding
+interpreter slice. Since this profile does not advertise AVX2, exposing
+AVX-VNNI alone can select a kernel whose full instruction subset is not declared.
+
+The profile keeps leaf 7.0 BMI1/BMI2/SHA and all other existing fields unchanged.
+AVX2 remains clear; no interpreter or JIT AVX2 support is implied. The matching ELF
+hash, relevant addresses, profile values, and test result are recorded in
+[`TURBO_AVX_VPINSRD_2026-12-19`](../reports/TURBO_AVX_VPINSRD_2026-12-19.md).
+
+## Geekbench AVX2 kernel subset prototype (2026-12-20)
+
+The interpreter now decodes and executes the AVX2 forms observed in
+`gemmNT_lowp_avxvnni`: VPMOVSXBD, VPMOVSXDQ, VPMULLD, VPMULDQ, VPSLLVD,
+VPBROADCASTD, VPERM2I128, and VINSERTI128. The integer permute/insert forms share
+the bit-selection implementation with their already-supported F128 equivalents.
+Directed tests cover YMM lanes, source/destination extensions, memory reads and
+fault-before-commit, reserved VEX fields, and invalid L/W forms. These operations
+remain interpreter-only; Turbo's default fallback is retained pending a separate
+differential gate.
+
+Long-mode VEX decoding preserves a single leading address-size override (`67`)
+only for the audited VPDPBUSD/VPDPBUSDS memory forms, so those operands use one
+32-bit effective-address calculation before the full 32-byte linear read. Other
+legacy-prefix-before-VEX combinations remain refused, and other VEX addr32 forms
+remain `Unsupported`: existing split readers may add 16 to a 32-bit displacement
+instead of the already-computed linear address. The focused real-byte test covers
+both dot-product opcodes, SIB base/index plus displacement, the 4-GiB boundary,
+second-half fault atomicity, and rejection of the VXORPS example from Sol review.
+
+VEX AVX-VNNI `VPDPBUSDS` (opcode 51) is decoded as a distinct operation and uses
+signed saturating dword accumulation; opcode 50 remains wrapping `VPDPBUSD`.
+Directed tests cover positive and negative saturation in both YMM halves, XCR0
+`#UD`, W rejection, and a second-lane memory fault before destination commit.
+Turbo fallback differential coverage now runs all nine observed kernel forms
+through the `od-machine` `Case` harness and verifies `general_steps == 9` with
+`retired == 0`, showing that none entered a Turbo template. The focused test
+`geekbench_avx2_vnni_kernel_forms_fall_back_to_general_step` passes. This is
+semantic/fallback coverage only; no template or guest acceleration is claimed.
+
+This is a kernel-specific semantic prototype, not AVX2 profile certification.
+The Windows profile keeps AVX2 CPUID.07H:0 EBX[5] and AVX-VNNI CPUID.07H:1 EAX[4]
+clear. Existing A4b cross-lane gaps and the rest of the profile's AVX2 contract
+remain unaudited, so Geekbench does not dispatch this candidate and these changes
+make no guest-section performance claim.
+
+## A7 global AVX2 and AVX-VNNI contract (inventory and staged proposal, 2026-12-20)
+
+The current Windows profile reports CPUID.07H:0 EBX=`0x20000108` (BMI1/BMI2/SHA;
+AVX2 bit 5 clear) and CPUID.07H:1 EAX=`0`. Leaf 1 has AVX/OSXSAVE/XSAVE and the
+existing state model exposes XCR0 SSE/YMM. Geekbench's static ELF dispatch checks
+leaf 7.1 EAX[4] and XCR0 mask `0x6` for `AVXVNNI_WeightsHandler`, but omits leaf
+7.0 EBX[5]; the selected `gemmNT_lowp_avxvnni` function includes AVX2 as well as
+AVX-VNNI forms. The guest-visible profile therefore stays fail-closed until the
+complete declared contract is both implemented and covered.
+
+Current interpreter support is a collection of slices, not a global feature
+contract:
+
+- VEX.256 SSE2 integer kinds in `Sse2IntKind` use lane-local execution, with an
+  explicit PACK result layout. A4b cross and lane-routing kinds include selected
+  permutes, inserts/extracts, broadcasts, VPABS and VPMOVMSKB. This is partial
+  family coverage.
+- The Geekbench kernel subset adds VPMOVSXBD, VPMOVSXDQ, VPMULLD, VPMULDQ and
+  VPSLLVD; the cross table also contains VPBROADCASTD, VPERM2I128 and VINSERTI128.
+- VEX AVX-VNNI opcodes 50/51 have distinct wrapping/saturating byte-dword general
+  semantics. Opcodes 52/53 route to the existing `EvexKind` executor path; validate
+  their VEX form, semantics and feature ownership against the pinned SDM before
+  treating that path as coverage. Newer AVX-VNNI-INT8 byte-dot-product forms are a
+  separate feature family and must not be folded into this bit's contract.
+- Not yet certified are the rest of AVX2's extended integer surface: all widening
+  and narrowing sign/zero-extension forms, the remaining variable shifts and
+  compares/min/max/blends, horizontal/byte-shuffle and cross-lane families,
+  gather/masked memory forms and each form's restart/fault contract. This list is
+  a family estimate; A7.1 must reconcile every CPUID-owned form against the Intel
+  instruction table and the local decoder rather than treat examples as exhaustive.
+
+The focused PACKSSWB and PUNPCKLBW probes accepted VEX.256 and matched the expected
+128-bit lane behavior; PACK is explicitly assembled in full source order. Earlier
+comments that called PACK/UNPCK cross-lane and unsupported were stale and are
+corrected. No instruction semantics or profile bits changed in this audit.
+
+Proposed gates:
+
+1. **A7.1 inventory:** the in-progress
+   [AVX_PROFILE_CONTRACT_A7_2026-12-20.md](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md)
+   pins Intel SDM combined revision 090 plus the exact 319433-052/059
+   extension-reference revisions, and records the AVX2 promoted/VEX-only and
+   AVX-VNNI-family inventory against local decoder/executor/test ownership.
+   It now includes exact-form worksheets for AVX-base Tables 14-1 through
+   14-7 and a family-level #UD/fault/test gap ledger. A7.1 remains incomplete:
+   some forms and feature-owned semantics still need per-entry encoding and
+   test reconciliation. The unresolved cells are explicit and fail-closed;
+   A7.2 must close each per-form encoding, prefix, fault and test cell before
+   A7.3 can expose any new CPUID feature bit. AVX
+   base, AVX2, AVX-VNNI, AVX-VNNI-INT8 and AVX-VNNI-INT16 are separate
+   contracts; EVEX and
+   AVX-512 remain outside these VEX feature gates.
+   Sol completed bounded documentation reviews of the current Table 14-1/2,
+   14-3/4/6, 14-5/7, AES/PCLMUL and gap-ledger sections. Those reviewed cells
+   passed after the recorded corrections; A7.1's full-form completeness gate
+   remains open.
+2. **A7.2 interpreter completeness:** implement each required form family in
+   the bounded slices and row-level evidence checklist in the A7.1 report's
+   “Row-level reconciliation and remaining evidence” and “Proposed A7.2
+   vertical slices” sections. Begin with VEX admission/state ordering, then
+   close AVX FP, moves/logic/permutations, and VEX.128 integer promotions before
+   the separate kernel-subset and remaining AVX2 work. Add per-form oracle
+   cases for register aliases, upper-zero/merge behavior, W/L/vvvv/#UD
+   constraints, XCR0/OSXSAVE ordering, memory effective addresses, alignment,
+   fault atomicity and gather restart semantics. Require no `Unsupported` for
+   any form advertised by the candidate profile.
+   The first bounded A7.2a sub-slice now classifies the audited reserved-field
+   and VEX map/W/L/ModRM violations as architectural #UD and checks OSXSAVE/
+   XCR0 rejection before operand memory access across eight routed step
+   families. The legal unimplemented VPINSRQ sibling remains `Unsupported`.
+   The targeted suite, fmt and `od-isa` all-target check pass. This sub-slice
+   passed independent Sol review; remaining A7.2a matrix rows stay open, and
+   CPUID bits are unchanged.
+   A7.2b's first arithmetic/unary sub-slice adds exact-byte decode and execution
+   coverage for packed ADD/SUB/MUL/DIV/SQRT/MIN/MAX plus scalar SS/SD merge,
+   MXCSR rounding and sticky flags, exact memory widths, and second-half #PF
+   no-commit. A public CPUID-profile path now admits only the canonical CR4
+   base plus OSFXSR/OSXMMEXCPT/OSXSAVE when CPUID.1:ECX.XSAVE is declared.
+   CPUID.1:ECX.OSXSAVE now follows CR4.OSXSAVE dynamically while XSAVE remains
+   profile-owned; public tests cover XGETBV and VEX #UD/#XM priority without
+   enabling new CPUID feature bits or CR4 writes. The bounded targeted harness
+   passes. Remaining A7.2b opcode groups and the rest of A7.2 are still open.
+   The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
+   VCVTPD2DQ/VCVTTPD2DQ VEX.128/256 rounding or truncation, signed bounds,
+   exception masks, source widths, XCR0 order and #PF atomicity. The paired
+   double-to-dword tests pin L=0 m128 versus L=1 m256 while preserving the XMM
+   result, and test masked indefinite and opposite-half IE/PE combinations.
+   The `-2^31` signed boundary is checked in isolation with IE clear for both
+   rounding and truncation; mixed-half unmasked-IE/opposite-half-PE faults are
+   currently verified for L=1 only.
+   Review also found that generic VEX.256 execution had accumulated
+   post-computation precision flags alongside an unmasked pre-computation
+   invalid in a different 128-bit half. The shared exception combiner now
+   applies Intel SDM `FP::Prioritize_Exceptions` before raising the first SIMD
+   fault. Symmetric low/high-half tests cover both VCVTPS2DQ and VADDPS, while
+   the existing VCVTPD2DQ regression covers the other conversion route. CPUID
+   remains unchanged; the broader AVX contract is still incomplete.
+3. **A7.3 guest reachability and feature gate:** audit and record the completeness
+   of the already-exposed CPUID.1 AVX/XSAVE/OSXSAVE and XCR0 SSE/YMM contract as
+   part of the same candidate profile; do not assume the AVX base is complete just
+   because its bits are currently set. Resolve gaps or de-advertise incomplete
+   AVX-base bits before adding extensions. Add a controlled same-firmware
+   CPUID/XGETBV probe plus static disassembly coverage for the selected ELF
+   handler. The candidate profile exposes AVX2 leaf 7.0 EBX[5] and AVX-VNNI leaf
+   7.1 EAX[4] together because Geekbench gates the handler on VNNI/XCR0 but then
+   executes AVX2. Keep new extension bits clear until the full AVX base and
+   extension contracts are implemented and covered. AVX-VNNI-INT8 leaf 7.1 EDX[4]
+   is a separately gated family.
+4. **A7.4 measured Turbo work:** profile a candidate-dispatched guest section,
+   then add templates only for measured hot GEMM forms after interpreter parity.
+   Compare candidate/baseline in alternating ABBA/BAAB windows through the exact
+   Multi Asset markers, verify process `nice=-5`, and keep the metric labeled as
+   whole-section latency. Acceptance remains Astra's gate: no single regression
+   above 5%, at least 5% median improvement with paired wins outside the baseline
+   range. No result counts until the guest selects the candidate and the workload
+   completes the needed measurement window.
+
+The current evidence does not yet prove dynamic execution of the AVX-VNNI handler:
+the Windows profile keeps its dispatch bit clear. The full workload replay reached
+all 32 workload markers but ended with a failed Geekbench Browser upload and no
+score lines; it is neither dynamic evidence for the handler nor a performance
+sample. The two prior Asset Compression windows are section-level observations
+only and do not establish GEMM as the hotspot.

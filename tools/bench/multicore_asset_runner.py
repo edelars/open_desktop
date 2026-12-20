@@ -22,17 +22,20 @@ def arguments(args):
               '--com1-out':1, '--com1-live':1, '--budget':1, '--ram-mib':1, '--cpu-loop':1,
               '--guest':1, '--msr-unknown':1, '--page-fault-signature':1, '--vcpus':1}
     flags = {'--nvme-pci', '--parallel'}
+    optional_flags = {'--stop-snapshot'}
     if not args or args[0] != 'boot-firmware': raise ValueError('boot-firmware required')
     found = {}; i = 1
     while i < len(args):
         key = args[i]
-        if key in flags:
+        if key in flags or key in optional_flags:
             found.setdefault(key, []).append(True); i += 1
         elif key in values and i + 1 < len(args) and not args[i+1].startswith('--'):
             found.setdefault(key, []).append(args[i+1]); i += 2
         else: raise ValueError('unexpected or malformed runner argument')
     if any(len(found.get(k, [])) != n for k,n in values.items()) or any(len(found.get(k, [])) != 1 for k in flags):
         raise ValueError('missing or duplicate argument')
+    if any(len(found.get(k, [])) > 1 for k in optional_flags):
+        raise ValueError('duplicate optional argument')
     for key, expected in {'--budget':'6000000000000', '--ram-mib':'4096', '--cpu-loop':'unified',
                           '--guest':'windows', '--msr-unknown':'gp', '--page-fault-signature':SIGNATURE,
                           '--vcpus':'4'}.items():
@@ -44,7 +47,9 @@ def arguments(args):
         or Path(found['--disk-write-cache'][0]) != out/'working.raw'
         or Path(found['--nvram-in'][0]) != out/'seed.nv'):
         raise ValueError('invalid run disk or seed paths')
-    fresh = (live, out/'com1.bin', out/'nvram.out', out/'multicore-asset-events.jsonl', out/'multicore-asset-observation.txt')
+    fresh = (live, out/'com1.bin', out/'nvram.out', out/'multicore-asset-events.jsonl',
+             out/'multicore-asset-observation.txt',
+             *((out/'stop-snapshot.json',) if found.get('--stop-snapshot') else ()))
     if any(p.exists() or p.is_symlink() for p in fresh): raise ValueError('output path is not fresh')
     return live
 
@@ -83,7 +88,11 @@ def main():
     launch = time.monotonic(); reason = None; child = None; processed = b''; stage = 0; section_since = None; drain_since = None
     observed = []; terminal_item = None
     try:
-        child = subprocess.Popen([str(runner), *args], env=env)
+        runner_args = [*args]
+        if '--stop-snapshot' in runner_args:
+            runner_args.remove('--stop-snapshot')
+            runner_args += ['--stop-snapshot', str(com.parent/'stop-snapshot.json')]
+        child = subprocess.Popen([str(runner), *runner_args], env=env)
         priority = os.getpriority(os.PRIO_PROCESS, child.pid)
         record({'event':'launch', 'run_id':out.name, 'pid':child.pid, 'uid':os.getuid(), 'nice':priority,
                 'runner_sha256':runner_sha, 'launch_mono_ns':int(launch*10**9)})

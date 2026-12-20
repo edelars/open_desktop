@@ -133,8 +133,10 @@ const NEUTRAL_EXT1_EDX: u32 = 0x2010_0800;
 const WINDOWS_LEAF1_EAX: u32 = 0x0009_06C0;
 /// CPUID.01H:ECX of the Windows profile: SSE3 [0] (S2-54), SSSE3 [9] (S2-54), CMPXCHG16B [13]
 /// (S2-51), SSE4_1 [19] (S2-55), SSE4_2 [20] (S2-56), POPCNT [23] (S2-56) and, since TURBO_AVX
-/// A5, XSAVE [26], OSXSAVE [27] and AVX [28] (the interpreter executes the VEX forms and
-/// XSAVE/XRSTOR/XGETBV; XCR0 itself is not writable by guests in this model). Bit numbers
+/// A5, XSAVE [26] and AVX [28] (the interpreter executes the VEX forms and
+/// XSAVE/XRSTOR/XGETBV; XCR0 itself is not writable by guests in this model).
+/// OSXSAVE [27] is state-dependent: the CPUID instruction path reflects
+/// LongModeState.CR4.OSXSAVE, while this query is the profile template. Bit numbers
 /// from the Intel SDM (Vol. 1, "Leaf 01H Version and Features Returned in ECX"). Not declared:
 /// MONITOR [3], VMX [5], the hypervisor bit [31] and every other bit (ADR-0013,
 /// decisions 3 and 4).
@@ -194,11 +196,13 @@ const WINDOWS_LEAF1_EBX: u32 = 8 << 8;
 /// TURBO_NEON_DIRECT N9 (owner decision 2026-12-11): LZCNT [5] joins the word.
 const WINDOWS_EXT1_ECX: u32 = (1 << 0) | (1 << 5) | (1 << 8);
 /// CPUID.07H subleaf 0 of the Windows profile (TURBO_NEON_DIRECT N9, owner decision
-/// 2026-12-11): EBX BMI1 [3], BMI2 [8], SHA [29]; subleaf 1 EAX AVX-VNNI [4].
+/// 2026-12-11): EBX BMI1 [3], BMI2 [8], SHA [29]. Subleaf 1 stays zero: Geekbench's
+/// AVX-VNNI kernel dispatch checks AVX-VNNI and XCR0 but its kernel also uses AVX2 forms,
+/// while this profile intentionally does not declare AVX2.
 /// Subleaf 0 EAX reports 1; other feature bits and subleaves above 1 stay 0. Bit numbers from the Intel SDM
 /// (Vol. 1, "Leaf 07H"). The maximum basic leaf already covers 7 (0xD, XSAVE).
 const WINDOWS_LEAF7_EBX: u32 = (1 << 3) | (1 << 8) | (1 << 29);
-const WINDOWS_LEAF7_1_EAX: u32 = 1 << 4;
+const WINDOWS_LEAF7_1_EAX: u32 = 0;
 /// CPUID.80000001H:EDX of the Windows profile: SYSCALL [11], NX [20] and LM [29] (`0x20100800`, the
 /// target table's; bit numbers from the Intel SDM rev. 093, Vol. 1, Table 21-90). NX was deferred by
 /// the owner until S4-10 was accepted (2026-11-21), and S4-10 was accepted by the owner on
@@ -1263,8 +1267,9 @@ mod tests {
             0x1 + 0x20 + 0x100,
             "LAHF/SAHF, LZCNT (N9), PREFETCHW"
         );
-        // TURBO_NEON_DIRECT N9: leaf 7 subleaf 0 declares BMI1/BMI2/SHA (EBX) and
-        // AVX-VNNI in subleaf 1 EAX; subleaf 0 ECX[4] (OSPKE) stays clear.
+        // TURBO_NEON_DIRECT N9: leaf 7 subleaf 0 declares BMI1/BMI2/SHA (EBX).
+        // AVX-VNNI remains clear in subleaf 1 because its available kernel also requires
+        // AVX2, which this profile does not advertise; subleaf 0 ECX[4] (OSPKE) stays clear.
         assert_eq!(
             p.query(7, 0),
             CpuidResult {
@@ -1277,7 +1282,7 @@ mod tests {
         assert_eq!(
             p.query(7, 1),
             CpuidResult {
-                eax: 1 << 4,
+                eax: 0,
                 ..CpuidResult::default()
             }
         );

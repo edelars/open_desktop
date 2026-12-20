@@ -768,6 +768,37 @@ fn vnni_forms_match_the_general_step() {
     check_templates_at_order(&["vnni"], 6, &[], false, crate::turbo::MemoryOrder::Tso);
 }
 
+/// AVX2 and AVX-VNNI kernel forms remain on the interpreter fallback until a
+/// separate template and full-profile certification stage admits them.
+#[test]
+fn geekbench_avx2_vnni_kernel_forms_fall_back_to_general_step() {
+    let code = [
+        0xc4, 0xe2, 0x7d, 0x21, 0xc2, // vpmovsxbd ymm0, xmm2
+        0xc4, 0xe2, 0x7d, 0x25, 0xdb, // vpmovsxdq ymm3, xmm3
+        0xc4, 0xe2, 0x4d, 0x40, 0xe7, // vpmulld ymm4, ymm6, ymm7
+        0xc4, 0xe2, 0x4d, 0x28, 0xc2, // vpmuldq ymm0, ymm6, ymm2
+        0xc4, 0xe2, 0x4d, 0x47, 0xc2, // vpsllvd ymm0, ymm6, ymm2
+        0xc4, 0x62, 0x7d, 0x58, 0xe0, // vpbroadcastd ymm12, xmm0
+        0xc4, 0xe3, 0x75, 0x46, 0xca, 0x21, // vperm2i128 ymm1, ymm1, ymm2, 0x21
+        0xc4, 0xe3, 0x5d, 0x38, 0xdd, 0x01, // vinserti128 ymm3, ymm4, xmm5, 1
+        0xc4, 0xe2, 0x75, 0x51, 0xc2, // vpdpbusds ymm0, ymm1, ymm2
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0x861);
+        machine.state.xcr0 = Some(0b110);
+    };
+    let outcome = Case::new("Geekbench AVX2/VNNI kernel fallback", 0x861, &prepare)
+        .program(&code)
+        .budget(9)
+        .calls(1)
+        .fresh()
+        .run()
+        .expect("Turbo must match the general interpreter");
+    assert_eq!(outcome.stats.retired, 0, "{:?}", outcome.stats);
+    assert_eq!(outcome.stats.general_steps, 9, "{:?}", outcome.stats);
+}
+
 #[test]
 fn aes_forms_match_the_general_step() {
     check_templates(&["aes", "aesimc"], 12);

@@ -32514,8 +32514,16 @@ fn run_configured_with_profile_mode<const NO_PROFILES: bool, M: GuestMemory>(
             };
         }
     }
+    let cpuid_cr4_state = state.cr0.is_none()
+        && state.cr4.is_some_and(cpuid_profile_admits_avx_cr4)
+        && profiles.cpuid.is_some_and(|selection| {
+            selection.query(1, 0).ecx & (1 << 26) != 0 // CPUID.1:ECX.XSAVE
+        });
     if (state.cr0.is_some() && profiles.cr0.is_none() && control_policy.is_none())
-        || (state.cr4.is_some() && profiles.cr4.is_none() && control_policy.is_none())
+        || (state.cr4.is_some()
+            && profiles.cr4.is_none()
+            && control_policy.is_none()
+            && !cpuid_cr4_state)
         || (state.cr3.is_some() && profiles.mov_cr3.is_none() && profiles.cpu_owned_cr3.is_none())
         || (state.cr3.is_none() && profiles.mov_cr3.is_some())
         || ((profiles.cr0.is_some_and(is_mov_cr3_cr0) || profiles.cr4.is_some_and(is_mov_cr3_cr4))
@@ -32859,6 +32867,16 @@ fn run_configured_with_profile_mode<const NO_PROFILES: bool, M: GuestMemory>(
             };
         }
     }
+}
+
+/// A CPUID-profile run may model the small CR4 subset needed by SSE/AVX when
+/// CPUID.1:ECX.XSAVE is declared. It does not admit CR4 writes: those still
+/// require a dedicated CR4 profile. Requiring the canonical base plus only
+/// OSFXSR/OSXMMEXCPT/OSXSAVE prevents this exception from becoming a general
+/// control-register policy.
+fn cpuid_profile_admits_avx_cr4(value: u64) -> bool {
+    const AVX_CR4_BITS: u64 = (1 << 9) | (1 << 10) | (1 << 18);
+    value & !AVX_CR4_BITS == Cr4Profile::BASE
 }
 
 pub fn step(
@@ -39716,8 +39734,16 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             return Ok(StepOutcome::Unsupported { opcode: 0x0f });
         }
     }
+    let cpuid_cr4_state = state.cr0.is_none()
+        && state.cr4.is_some_and(cpuid_profile_admits_avx_cr4)
+        && cpuid_profile.is_some_and(|selection| {
+            selection.query(1, 0).ecx & (1 << 26) != 0 // CPUID.1:ECX.XSAVE
+        });
     if (state.cr0.is_some() && cr0_profile.is_none() && control_policy.is_none())
-        || (state.cr4.is_some() && cr4_profile.is_none() && control_policy.is_none())
+        || (state.cr4.is_some()
+            && cr4_profile.is_none()
+            && control_policy.is_none()
+            && !cpuid_cr4_state)
         || (state.cr3.is_some() != (mov_cr3_profile.is_some() || cpu_owned_cr3.is_some()))
         || ((cr0_profile.is_some_and(is_mov_cr3_cr0) || cr4_profile.is_some_and(is_mov_cr3_cr4))
             != mov_cr3_profile.is_some())
@@ -40368,6 +40394,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexLogicPermute { .. }
                                 | Operation::VexSse2Int { .. }
                                 | Operation::VexCross { .. }
+                                | Operation::VexAvx2 { .. }
                                 | Operation::VexShiftImm { .. }
                                 | Operation::Xsave { .. }
                                 | Operation::Xrstor { .. }
@@ -46622,10 +46649,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 opcode: instruction.opcode.byte,
             });
         };
-        let result = cpuid.query(
-            state.gpr[Register::Rax as usize] as u32,
-            state.gpr[Register::Rcx as usize] as u32,
-        );
+        let leaf = state.gpr[Register::Rax as usize] as u32;
+        let subleaf = state.gpr[Register::Rcx as usize] as u32;
+        let result = cpuid_state_result(state, leaf, cpuid.query(leaf, subleaf));
         state.gpr[Register::Rax as usize] = u64::from(result.eax);
         state.gpr[Register::Rbx as usize] = u64::from(result.ebx);
         state.gpr[Register::Rcx as usize] = u64::from(result.ecx);
@@ -51262,11 +51288,14 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexCross { .. }
+        | Operation::VexAvx2 { .. }
+        | Operation::VexPinsrd { .. }
         | Operation::VexShiftImm { .. }
         | Operation::Fma { .. }
         | Operation::Pclmulqdq { .. }
         | Operation::Aes { .. }
         | Operation::Vpdpbusd { .. }
+        | Operation::Vpdpbusds { .. }
         | Operation::F16c { .. }
         | Operation::Sha { .. }
         | Operation::Evex { .. }
@@ -51669,6 +51698,23 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             memory,
             context,
             (bits, destination, src1, source),
+            false,
+            next_rip,
+        );
+    }
+    if let Operation::Vpdpbusds {
+        bits,
+        destination,
+        src1,
+        source,
+    } = instruction.operation
+    {
+        return step_vpdpbusd(
+            state,
+            memory,
+            context,
+            (bits, destination, src1, source),
+            true,
             next_rip,
         );
     }
@@ -51837,6 +51883,37 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             memory,
             context,
             (kind, bits, destination, src1, source, immediate),
+            next_rip,
+        );
+    }
+    if let Operation::VexAvx2 {
+        kind,
+        bits,
+        destination,
+        src1,
+        source,
+    } = instruction.operation
+    {
+        return step_vex_avx2(
+            state,
+            memory,
+            context,
+            (kind, bits, destination, src1, source),
+            next_rip,
+        );
+    }
+    if let Operation::VexPinsrd {
+        destination,
+        src1,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_pinsrd(
+            state,
+            memory,
+            context,
+            (destination, src1, source, immediate),
             next_rip,
         );
     }
@@ -52797,7 +52874,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::Fma { .. } => unreachable!("FMA forms commit in step_fma above"),
         Operation::Pclmulqdq { .. } => unreachable!("PCLMULQDQ commits in step_pclmulqdq above"),
         Operation::Aes { .. } => unreachable!("AES forms commit in step_aes above"),
-        Operation::Vpdpbusd { .. } => unreachable!("VPDPBUSD commits in step_vpdpbusd above"),
+        Operation::Vpdpbusd { .. } | Operation::Vpdpbusds { .. } => {
+            unreachable!("VEX VPDPBUSD/S commits in step_vpdpbusd above")
+        }
         Operation::F16c { .. } => unreachable!("F16C forms commit in step_f16c above"),
         Operation::Sha { .. } => unreachable!("SHA forms commit in step_sha above"),
         Operation::Evex { .. } => unreachable!("EVEX forms commit in step_evex above"),
@@ -66264,6 +66343,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexLogicPermute { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexCross { .. }
+        | Operation::VexAvx2 { .. }
+        | Operation::VexPinsrd { .. }
         | Operation::VexShiftImm { .. } => {
             unreachable!("VEX operations commit in the VEX steps")
         }
@@ -70585,11 +70666,24 @@ fn write_implicit_division(
     }
 }
 
+/// Apply state-dependent CPUID.1:ECX.OSXSAVE to any profile template.
+/// Intel SDM Vol. 1 CPUID feature flags: ECX[27] reflects CR4.OSXSAVE;
+/// XSAVE capability ECX[26] remains profile-owned.
+fn cpuid_state_result(state: &LongModeState, leaf: u32, mut result: CpuidResult) -> CpuidResult {
+    if leaf == 1 {
+        if result.ecx & (1 << 26) != 0 && state.cr4.is_some_and(|cr4| cr4 & (1 << 18) != 0) {
+            result.ecx |= 1 << 27;
+        } else {
+            result.ecx &= !(1 << 27);
+        }
+    }
+    result
+}
+
 fn execute_cpuid_leaf(state: &mut LongModeState, profile: CpuidProfile, next_rip: u64) {
-    let result = profile.query(
-        state.gpr[Register::Rax as usize] as u32,
-        state.gpr[Register::Rcx as usize] as u32,
-    );
+    let leaf = state.gpr[Register::Rax as usize] as u32;
+    let subleaf = state.gpr[Register::Rcx as usize] as u32;
+    let result = cpuid_state_result(state, leaf, profile.query(leaf, subleaf));
     state.gpr[Register::Rax as usize] = u64::from(result.eax);
     state.gpr[Register::Rbx as usize] = u64::from(result.ebx);
     state.gpr[Register::Rcx as usize] = u64::from(result.ecx);
@@ -73729,7 +73823,8 @@ fn step_vex_fp(
         let Some(cr4) = state.cr4 else {
             return Ok(StepOutcome::Unsupported { opcode });
         };
-        state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags_acc;
+        let flags = vex_exception_flags(flags_acc, mxcsr);
+        state.sse.as_mut().expect("checked above").mxcsr = mxcsr | flags;
         return fault(if cr4 & CR4_OSXMMEXCPT != 0 { 19 } else { 6 });
     }
     let sse = state.sse.as_mut().expect("checked above");
@@ -73749,9 +73844,12 @@ fn step_vex_fp(
     Ok(StepOutcome::Advanced)
 }
 
-/// Any unmasked pre-computation exception suppresses new post-computation flags
-/// across the packed operand; retain all pre flags. Post exceptions from distinct
-/// elements (such as OE and PE) remain independently sticky.
+/// Intel SDM Rev. 090 Vol. 1 §11.5.3 and the ISA pseudocode
+/// `FP::Prioritize_Exceptions` apply pre/post priority after SIMD element flags
+/// are combined: an unmasked IE/DE/ZE suppresses newly computed OE/UE/PE flags
+/// across the packed operand, while all pre-computation flags remain sticky.
+/// Without an unmasked pre exception, post exceptions from distinct elements
+/// (such as OE and PE) remain independently sticky.
 fn vex_exception_flags(flags: u32, mxcsr: u32) -> u32 {
     let pre = crate::sse_fp::MXCSR_IE | crate::sse_fp::MXCSR_DE | crate::sse_fp::MXCSR_ZE;
     let post = crate::sse_fp::MXCSR_OE | crate::sse_fp::MXCSR_UE | crate::sse_fp::MXCSR_PE;
@@ -74849,6 +74947,7 @@ fn step_vpdpbusd(
     memory: &mut impl GuestMemory,
     context: AccessContext,
     (bits, destination, src1, source): (u32, u8, u8, Sse3Source),
+    saturating: bool,
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     if let Some(outcome) = vex_osxsave_gate(state) {
@@ -74877,15 +74976,20 @@ fn step_vpdpbusd(
             }
         }
         Sse3Source::Memory(operand) => {
-            for lane in 0..lane_count {
-                let mut op = operand;
-                if lane == 1 {
-                    op.displacement = op.displacement.wrapping_add(16);
+            match read_sse_fp_memory_wide(
+                state,
+                memory,
+                context,
+                operand,
+                ((bits / 8) as u64, false),
+                next_rip,
+            ) {
+                Ok(raw) => {
+                    for lane in 0..lane_count {
+                        rm_lanes.push(raw[lane * 16..lane * 16 + 16].try_into().unwrap());
+                    }
                 }
-                match read_sse_fp_memory(state, memory, context, op, (16, false), next_rip) {
-                    Ok(raw) => rm_lanes.push(raw),
-                    Err(done) => return done,
-                }
+                Err(done) => return done,
             }
         }
     }
@@ -74896,12 +75000,18 @@ fn step_vpdpbusd(
         let signed = rm_lanes[lane];
         let mut out = [0u8; 16];
         for group in 0..4 {
-            let mut sum = i32::from_le_bytes(acc[group * 4..group * 4 + 4].try_into().unwrap());
+            let accumulator = i32::from_le_bytes(acc[group * 4..group * 4 + 4].try_into().unwrap());
+            let mut dot = 0i32;
             for j in 0..4 {
                 let a = i32::from(unsigned[group * 4 + j]);
                 let b = i32::from(signed[group * 4 + j] as i8);
-                sum = sum.wrapping_add(a.wrapping_mul(b));
+                dot += a * b;
             }
+            let sum = if saturating {
+                accumulator.saturating_add(dot)
+            } else {
+                accumulator.wrapping_add(dot)
+            };
             out[group * 4..group * 4 + 4].copy_from_slice(&sum.to_le_bytes());
         }
         results.push(out);
@@ -75547,10 +75657,9 @@ fn step_vex_sse2_int(
         (sse.xmm[usize::from(src1)], sse.ymm_hi[usize::from(src1)])
     };
     let mut results: Vec<[u8; 16]> = Vec::with_capacity(lane_count);
-    // TURBO_AVX A4b: PACK* and UNPCK* have true 256-bit semantics (not two
-    // independent 128-bit runs): PACK puts dst-lo, src-lo, dst-hi, src-hi in
-    // quarters; UNPCK interleaves within each lane is actually lane-local for
-    // UNPCK* (AVX UNPCK operates per 128-bit lane) — only PACK differs.
+    // VEX.256 PACK is assembled in architectural source order: dst-lo, src-lo,
+    // dst-hi, src-hi. This is equivalent to two independent 128-bit PACK results;
+    // UNPCK is lane-local and uses the ordinary per-lane path below.
     use crate::sse2_int::Sse2IntKind as K;
     let is_pack = matches!(kind, K::Packsswb | K::Packuswb | K::Packssdw);
     if is_pack && lane_count == 2 {
@@ -75635,6 +75744,135 @@ fn step_vex_sse2_int(
     Ok(StepOutcome::Advanced)
 }
 
+/// AVX2 integer forms used by the low precision Geekbench kernel. The guest profile
+/// remains fail-closed until the full advertised AVX2 contract is implemented.
+fn step_vex_avx2(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, bits, destination, src1, source): (
+        crate::long_decode::VexAvx2Kind,
+        u32,
+        u8,
+        u8,
+        Sse3Source,
+    ),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_gate(state, bits) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+    let wide = bits == 256;
+    let source_bytes = match kind {
+        crate::long_decode::VexAvx2Kind::Pmovsxbd => (bits / 32) as usize,
+        crate::long_decode::VexAvx2Kind::Pmovsxdq => (bits / 16) as usize,
+        crate::long_decode::VexAvx2Kind::Pmulld
+        | crate::long_decode::VexAvx2Kind::Pmuldq
+        | crate::long_decode::VexAvx2Kind::Psllvd => bits as usize / 8,
+    };
+    let mut raw = [0u8; 32];
+    match source {
+        Sse3Source::Register(index) => {
+            let sse = state.sse.as_ref().expect("VEX AVX2 state was prevalidated");
+            raw[..16].copy_from_slice(&sse.xmm[usize::from(index)]);
+            if matches!(
+                kind,
+                crate::long_decode::VexAvx2Kind::Pmulld
+                    | crate::long_decode::VexAvx2Kind::Pmuldq
+                    | crate::long_decode::VexAvx2Kind::Psllvd
+            ) && wide
+            {
+                raw[16..].copy_from_slice(&sse.ymm_hi[usize::from(index)]);
+            }
+        }
+        Sse3Source::Memory(operand) => match read_sse_fp_memory_wide(
+            state,
+            memory,
+            context,
+            operand,
+            (source_bytes as u64, false),
+            next_rip,
+        ) {
+            Ok(bytes) => raw[..source_bytes].copy_from_slice(&bytes[..source_bytes]),
+            Err(done) => return done,
+        },
+    }
+    let sse = state.sse.as_ref().expect("checked above");
+    let first_low = sse.xmm[usize::from(src1)];
+    let first_high = sse.ymm_hi[usize::from(src1)];
+    let mut out = [0u8; 32];
+    match kind {
+        crate::long_decode::VexAvx2Kind::Pmovsxbd => {
+            for lane in 0..bits as usize / 32 {
+                let value = (raw[lane] as i8) as i32;
+                out[lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        crate::long_decode::VexAvx2Kind::Pmovsxdq => {
+            for lane in 0..bits as usize / 64 {
+                let start = lane * 4;
+                let value = i32::from_le_bytes(raw[start..start + 4].try_into().unwrap()) as i64;
+                out[lane * 8..lane * 8 + 8].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        crate::long_decode::VexAvx2Kind::Pmulld => {
+            for lane in 0..bits as usize / 32 {
+                let start = lane * 4;
+                let a = i32::from_le_bytes(if lane < 4 {
+                    first_low[start..start + 4].try_into().unwrap()
+                } else {
+                    first_high[start - 16..start - 12].try_into().unwrap()
+                });
+                let b = i32::from_le_bytes(raw[start..start + 4].try_into().unwrap());
+                out[start..start + 4].copy_from_slice(&a.wrapping_mul(b).to_le_bytes());
+            }
+        }
+        crate::long_decode::VexAvx2Kind::Pmuldq => {
+            for lane in 0..bits as usize / 64 {
+                let dword_lane = lane * 2;
+                let start = dword_lane * 4;
+                let a_bytes = if dword_lane < 4 {
+                    &first_low[start..start + 4]
+                } else {
+                    &first_high[start - 16..start - 12]
+                };
+                let a = i32::from_le_bytes(a_bytes.try_into().unwrap()) as i64;
+                let b = i32::from_le_bytes(raw[start..start + 4].try_into().unwrap()) as i64;
+                out[lane * 8..lane * 8 + 8].copy_from_slice(&a.wrapping_mul(b).to_le_bytes());
+            }
+        }
+        crate::long_decode::VexAvx2Kind::Psllvd => {
+            for lane in 0..bits as usize / 32 {
+                let start = lane * 4;
+                let value = u32::from_le_bytes(if lane < 4 {
+                    first_low[start..start + 4].try_into().unwrap()
+                } else {
+                    first_high[start - 16..start - 12].try_into().unwrap()
+                });
+                let count = u32::from_le_bytes(raw[start..start + 4].try_into().unwrap());
+                let result = if count >= 32 { 0 } else { value << count };
+                out[start..start + 4].copy_from_slice(&result.to_le_bytes());
+            }
+        }
+    }
+    let sse = state.sse.as_mut().expect("checked above");
+    let dst = usize::from(destination);
+    sse.xmm[dst].copy_from_slice(&out[..16]);
+    sse.ymm_hi[dst] = if wide {
+        out[16..].try_into().unwrap()
+    } else {
+        [0; 16]
+    };
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
 /// TURBO_AVX A4b: a VEX cross-lane form. Memory operands: the full source width
 /// (32 bytes at 256 bits for permute-index/source forms, the element for
 /// broadcasts, 16 bytes for INSERT/EXTRACT's 128-bit operand), read/written with
@@ -75666,10 +75904,10 @@ fn step_vex_cross(
     let wide = bits == 256;
     // Source bytes: register form lanes, or memory of the operand width.
     let src_bytes_len = match kind {
-        K::Broadcastss => 4,
+        K::Broadcastss | K::Broadcastd => 4,
         K::Broadcastq => 8,
         K::Broadcastsd => 8,
-        K::Broadcastf128 | K::Broadcasti128 | K::Insertf128 | K::Extractf128 => 16,
+        K::Broadcastf128 | K::Broadcasti128 | K::Insertf128 | K::Inserti128 | K::Extractf128 => 16,
         _ => {
             if wide {
                 32
@@ -75783,7 +76021,7 @@ fn step_vex_cross(
                 put64(&mut out, lane, get64(&perm_data, sel));
             }
         }
-        K::Perm2f128 => {
+        K::Perm2f128 | K::Perm2i128 => {
             // imm8[1:0] / imm8[5:4] select each destination half (Intel SDM Vol. 2B
             // "VPERM2F128"): 00 = src1.lo, 01 = src1.hi, 10 = src2.lo, 11 = src2.hi;
             // imm8[3] / imm8[7] zero the respective half instead of the selection.
@@ -75806,7 +76044,7 @@ fn step_vex_cross(
                 pick((immediate >> 4) & 3)
             });
         }
-        K::Insertf128 => {
+        K::Insertf128 | K::Inserti128 => {
             out = first;
             if immediate & 1 != 0 {
                 out[16..32].copy_from_slice(&raw[..16]);
@@ -75869,6 +76107,12 @@ fn step_vex_cross(
                 put32(&mut out, lane, v);
             }
         }
+        K::Broadcastd => {
+            let v = get32(&raw, 0);
+            for lane in 0..(bits as usize / 32) {
+                put32(&mut out, lane, v);
+            }
+        }
         K::Broadcastsd => {
             let v = get64(&raw, 0);
             for lane in 0..4 {
@@ -75915,6 +76159,62 @@ fn step_vex_cross(
     } else {
         sse.ymm_hi[d] = [0; 16];
     }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// VEX.128 VPINSRD: merge the selected dword from vvvv with r/m32, then
+/// atomically commit the low XMM result and zero the destination's YMM high half.
+fn step_vex_pinsrd(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (destination, src1, source, immediate): (u8, u8, crate::long_decode::Sse41Operand, u8),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use crate::long_decode::Sse41Operand as Operand;
+
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_gate(state, 128) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+
+    let inserted = match source {
+        Operand::Gpr(encoding) => {
+            state.gpr[Register::from_encoding(encoding).expect("valid GPR encoding") as usize]
+                as u32
+        }
+        Operand::Memory(operand) => {
+            let address = match operand.linear_address_48(state, next_rip) {
+                Ok(address) => address,
+                Err(fault) => return Ok(StepOutcome::Fault(fault)),
+            };
+            if let Err(error) = operand.access_range_address_48(state, next_rip, 4) {
+                return report_memory_error(error);
+            }
+            if let Some(fault) = alignment_check_fault(state, context, address, 4) {
+                return Ok(StepOutcome::Fault(fault));
+            }
+            let mut bytes = [0u8; 4];
+            if let Err(error) = memory.read(address, context, &mut bytes) {
+                return report_memory_error(error);
+            }
+            u32::from_le_bytes(bytes)
+        }
+        Operand::Xmm(_) => unreachable!("VPINSRD r/m32 cannot name an XMM register"),
+    };
+
+    let sse = state.sse.as_mut().expect("VEX state was prevalidated");
+    let mut result = sse.xmm[usize::from(src1)];
+    let lane = usize::from(immediate & 3);
+    result[lane * 4..lane * 4 + 4].copy_from_slice(&inserted.to_le_bytes());
+    sse.xmm[usize::from(destination)] = result;
+    sse.ymm_hi[usize::from(destination)] = [0; 16];
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
 }
