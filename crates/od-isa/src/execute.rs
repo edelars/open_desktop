@@ -40397,6 +40397,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexSse2Int { .. }
                                 | Operation::VexSsse3Int { .. }
                                 | Operation::VexSse41Binary { .. }
+                                | Operation::VexSse42String { .. }
                                 | Operation::VexSse41Reduce { .. }
                                 | Operation::VexSse41Widen { .. }
                                 | Operation::VexCross { .. }
@@ -51297,6 +51298,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
         | Operation::VexSse41Binary { .. }
+        | Operation::VexSse42String { .. }
         | Operation::VexSse41Reduce { .. }
         | Operation::VexSse41Widen { .. }
         | Operation::VexCross { .. }
@@ -51911,6 +51913,21 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             memory,
             context,
             (kind, destination, src1, source, immediate),
+            next_rip,
+        );
+    }
+    if let Operation::VexSse42String {
+        kind,
+        first,
+        source,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_sse42_string(
+            state,
+            memory,
+            context,
+            (kind, first, source, immediate),
             next_rip,
         );
     }
@@ -66439,6 +66456,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
         | Operation::VexSse41Binary { .. }
+        | Operation::VexSse42String { .. }
         | Operation::VexSse41Reduce { .. }
         | Operation::VexSse41Widen { .. }
         | Operation::VexCross { .. }
@@ -76044,8 +76062,44 @@ fn step_vex_ssse3_int(
     Ok(StepOutcome::Advanced)
 }
 
-/// A7.2d: AVX.128 packed SSE4.1 min/max. VEX.vvvv is SRC1 and ModRM.r/m
-/// is SRC2; unlike the legacy SSE path, VEX memory operands are unaligned.
+/// A7.2d: AVX.128 implicit-length string compares. ModRM.reg is the first
+/// source, VEX.vvvv is reserved, and ModRM.r/m is the second source. The
+/// legacy string core snapshots both inputs before committing XMM0/ECX and flags.
+fn step_vex_sse42_string(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, first, source, immediate): (Sse41Kind, u8, Sse3Source, u8),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_gate(state, 128) {
+        return Ok(outcome);
+    }
+    let operand = match source {
+        Sse3Source::Register(index) => Sse41Operand::Xmm(index),
+        Sse3Source::Memory(memory) => Sse41Operand::Memory(memory),
+    };
+    let outcome = step_sse41(
+        state,
+        memory,
+        context,
+        (kind, first, operand, immediate),
+        false,
+        next_rip,
+    )?;
+    if matches!(outcome, StepOutcome::Advanced) && kind == Sse41Kind::Pcmpistrm {
+        state
+            .sse
+            .as_mut()
+            .expect("VEX SSE4.2 state was prevalidated")
+            .ymm_hi[0] = [0; 16];
+    }
+    Ok(outcome)
+}
+
 fn step_vex_sse41_binary(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,

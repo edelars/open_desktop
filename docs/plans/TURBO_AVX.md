@@ -747,3 +747,16 @@ all 32 workload markers but ended with a failed Geekbench Browser upload and no
 score lines; it is neither dynamic evidence for the handler nor a performance
 sample. The two prior Asset Compression windows are section-level observations
 only and do not establish GEMM as the hotspot.
+
+A7.2d now has a VEX.128 implicit-length string-comparison slice for
+`VPCMPISTRI/M` (opcodes `63`/`62`). It reuses the existing string core only after
+VEX OSXSAVE/XCR0 admission. The exact-byte suite exhausts all 256 imm8 values
+for both output forms, including imm8[7] (ignored), and checks WIG, flags,
+ECX-zero-extension, XMM0 aliasing, YMM upper-zero for mask output, unaligned
+exact m128 reads, #PF no-commit, and invalid pp/vvvv/L no-access behavior.
+`PCMPESTRI/M` remains outside this slice. Intel SDM rev. 090 Vol. 2B entries
+[PCMPISTRI/M (printed pp. 4-267–4-270)](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1554)
+define VEX.128, reserved vvvv, L=0,
+source/result/flag rules, and unaligned m128 behavior; the control tables list
+bits 0–6, leaving bit 7 without an architectural effect. No CPUID or performance
+claim changes.

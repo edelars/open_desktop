@@ -3862,6 +3862,15 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
+    /// A7.2d: VEX.128 implicit-length SSE4.2 string compare. `first` is
+    /// ModRM.reg (the first string source); VEX.vvvv is reserved, and `source`
+    /// is ModRM.r/m. Results go to ECX or XMM0 according to `kind`.
+    VexSse42String {
+        kind: Sse41Kind,
+        first: u8,
+        source: Sse3Source,
+        immediate: u8,
+    },
     VexSse41Reduce {
         kind: Sse41Kind,
         destination: u8,
@@ -5391,7 +5400,8 @@ impl Instruction {
                     | Sse41Kind::Pcmpistrm
                     | Sse41Kind::Pcmpistri,
                 ..
-            } => FlagEffects {
+            }
+            | Operation::VexSse42String { .. } => FlagEffects {
                 defined: crate::ARITHMETIC_FLAGS,
                 undefined: 0,
             },
@@ -15112,6 +15122,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // VPCMPISTRM/I use the mandatory 66 prefix in map 0F3A.
+        if vex.map == 3 && matches!(opcode_byte, 0x62 | 0x63) && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         if vex.map == 2 && matches!(opcode_byte, 0x20 | 0x22..=0x24 | 0x30..=0x35) && vex.pp != 1 {
             return Err(DecodeError::Invalid {
                 opcode,
@@ -15478,6 +15495,15 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         let vex_sse41_mpsadbw = if vex.map == 3 && vex.pp == 1 && opcode_byte == 0x42 {
             Some(Sse41Kind::Mpsadbw)
+        } else {
+            None
+        };
+        let vex_sse42_string = if vex.map == 3 && vex.pp == 1 {
+            match opcode_byte {
+                0x62 => Some(Sse41Kind::Pcmpistrm),
+                0x63 => Some(Sse41Kind::Pcmpistri),
+                _ => None,
+            }
         } else {
             None
         };
@@ -16019,6 +16045,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             || vex_sse41_blendw.is_some()
             || vex_sse41_blendvb.is_some()
             || vex_sse41_mpsadbw.is_some()
+            || vex_sse42_string.is_some()
             || vex_sse41_reduce.is_some()
             || vex_sse41_widen_bytes.is_some()
         {
@@ -16179,6 +16206,17 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 kind,
                 destination,
                 src1,
+                source,
+                immediate,
+            }
+        } else if let Some(kind) = vex_sse42_string {
+            if src1 != 0 || vex.l {
+                return Err(invalid(self.length));
+            }
+            let immediate = self.byte()?;
+            Operation::VexSse42String {
+                kind,
+                first: destination,
                 source,
                 immediate,
             }
@@ -19890,6 +19928,7 @@ impl Operation {
             | Self::VexSse2Int { source, .. }
             | Self::VexSsse3Int { source, .. }
             | Self::VexSse41Binary { source, .. }
+            | Self::VexSse42String { source, .. }
             | Self::VexSse41Reduce { source, .. }
             | Self::VexSse41Widen { source, .. }
             | Self::VexCross { source, .. }
