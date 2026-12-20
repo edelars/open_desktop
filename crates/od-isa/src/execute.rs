@@ -51881,13 +51881,14 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         destination,
         src1,
         source,
+        immediate,
     } = instruction.operation
     {
         return step_vex_ssse3_int(
             state,
             memory,
             context,
-            (kind, destination, src1, source),
+            (kind, destination, src1, source, immediate),
             next_rip,
         );
     }
@@ -75916,7 +75917,13 @@ fn step_vex_ssse3_int(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
     context: AccessContext,
-    (kind, destination, first_source, second_source): (Ssse3IntKind, u8, u8, Sse3Source),
+    (kind, destination, first_source, second_source, immediate): (
+        Ssse3IntKind,
+        u8,
+        u8,
+        Sse3Source,
+        u8,
+    ),
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     if let Some(outcome) = vex_osxsave_gate(state) {
@@ -75956,7 +75963,7 @@ fn step_vex_ssse3_int(
             }
         }
     }
-    let result = ssse3_int_result(kind, first, second, 0);
+    let result = ssse3_int_result(kind, first, second, immediate);
     let sse = state
         .sse
         .as_mut()

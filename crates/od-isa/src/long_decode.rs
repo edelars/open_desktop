@@ -3848,6 +3848,7 @@ pub enum Operation {
         destination: u8,
         src1: u8,
         source: Sse3Source,
+        immediate: u8,
     },
     /// TURBO_AVX A4b: a VEX cross-lane AVX2 form (VPERMILPS/PD, VPERMPS/PD, VPERM2F128,
     /// VINSERTF128, VEXTRACTF128, VBROADCASTSS/SD/F128/I128, VPMOVMSKB wide). Semantics
@@ -15056,6 +15057,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // PALIGNR has only the mandatory-66 map-0F3A form.
+        if vex.map == 3 && opcode_byte == 0x0f && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         if vex.map == 2 && matches!(opcode_byte, 0x0e | 0x0f) && vex.pp != 1 {
             return Err(DecodeError::Invalid {
                 opcode,
@@ -15338,24 +15346,21 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         // These VEX.128 SSSE3 forms are AVX-owned; their valid VEX.256 siblings
         // require AVX2 and remain explicitly Unsupported in this slice.
-        let vex_ssse3 = if vex.map == 2 && vex.pp == 1 {
-            match opcode_byte {
-                0x00 => Some(Ssse3IntKind::Pshufb),
-                0x01 => Some(Ssse3IntKind::Phaddw),
-                0x02 => Some(Ssse3IntKind::Phaddd),
-                0x03 => Some(Ssse3IntKind::Phaddsw),
-                0x04 => Some(Ssse3IntKind::Pmaddubsw),
-                0x05 => Some(Ssse3IntKind::Phsubw),
-                0x06 => Some(Ssse3IntKind::Phsubd),
-                0x07 => Some(Ssse3IntKind::Phsubsw),
-                0x08 => Some(Ssse3IntKind::Psignb),
-                0x09 => Some(Ssse3IntKind::Psignw),
-                0x0a => Some(Ssse3IntKind::Psignd),
-                0x0b => Some(Ssse3IntKind::Pmulhrsw),
-                _ => None,
-            }
-        } else {
-            None
+        let vex_ssse3 = match (vex.map, vex.pp, opcode_byte) {
+            (2, 1, 0x00) => Some(Ssse3IntKind::Pshufb),
+            (2, 1, 0x01) => Some(Ssse3IntKind::Phaddw),
+            (2, 1, 0x02) => Some(Ssse3IntKind::Phaddd),
+            (2, 1, 0x03) => Some(Ssse3IntKind::Phaddsw),
+            (2, 1, 0x04) => Some(Ssse3IntKind::Pmaddubsw),
+            (2, 1, 0x05) => Some(Ssse3IntKind::Phsubw),
+            (2, 1, 0x06) => Some(Ssse3IntKind::Phsubd),
+            (2, 1, 0x07) => Some(Ssse3IntKind::Phsubsw),
+            (2, 1, 0x08) => Some(Ssse3IntKind::Psignb),
+            (2, 1, 0x09) => Some(Ssse3IntKind::Psignw),
+            (2, 1, 0x0a) => Some(Ssse3IntKind::Psignd),
+            (2, 1, 0x0b) => Some(Ssse3IntKind::Pmulhrsw),
+            (3, 1, 0x0f) => Some(Ssse3IntKind::Palignr),
+            _ => None,
         };
         // TURBO_NEON_DIRECT N3: VCVTPH2PS (map 2, pp=66, W=0) / VCVTPS2PH (map 3, pp=66, W=0).
         let f16c = if vex.pp == 1 && !vex.w {
@@ -15939,11 +15944,17 @@ impl<M: GuestMemory> Fetch<'_, M> {
             if vex.l {
                 return Err(unsupported(self.length));
             }
+            let immediate = if kind == Ssse3IntKind::Palignr {
+                self.byte()?
+            } else {
+                0
+            };
             Operation::VexSsse3Int {
                 kind,
                 destination,
                 src1,
                 source,
+                immediate,
             }
         } else if let Some(to_half) = f16c {
             // Unary conversions: the VEX.vvvv field is reserved (must be all ones).

@@ -11249,6 +11249,7 @@ fn a7_2d_vpshufb_vex128_controls_bytes_and_zeroes_upper() {
                 destination: 0,
                 src1: 1,
                 source: Sse3Source::Register(2),
+                ..
             }
         ));
 
@@ -11472,6 +11473,7 @@ fn a7_2d_vphadd_vphsub_vex128_all_forms_keep_source_order_and_wig() {
                     destination: 0,
                     src1: 1,
                     source: Sse3Source::Register(2),
+                    ..
                 } if decoded_kind == kind
             ));
             let mut state = state_with(CR4_OSXSAVE);
@@ -11735,6 +11737,7 @@ fn a7_2d_vpsign_vex128_all_widths_use_vvvv_data_and_rm_sign_control() {
                     destination: 0,
                     src1: 1,
                     source: Sse3Source::Register(2),
+                    ..
                 } if decoded_kind == kind
             ));
             let mut state = state_with(CR4_OSXSAVE);
@@ -11924,6 +11927,7 @@ fn a7_2d_vpmaddubsw_vex128_uses_unsigned_src1_and_signed_rm_pairs() {
                 destination: 0,
                 src1: 1,
                 source: Sse3Source::Register(2),
+                ..
             }
         ));
         let mut state = state_with(CR4_OSXSAVE);
@@ -12085,6 +12089,7 @@ fn a7_2d_vpmulhrsw_rounds_high_signed_products_without_saturation() {
                 destination: 0,
                 src1: 1,
                 source: Sse3Source::Register(2),
+                ..
             }
         ));
         let mut state = state_with(CR4_OSXSAVE);
@@ -12181,6 +12186,168 @@ fn a7_2d_vpmulhrsw_bad_pp_and_wide_sibling_fault_before_commit() {
     assert!(memory.writes.is_empty());
 
     let code = [0xc4, 0xe2, 0x71, 0x0b, 0x00]; // VPMULHRSW xmm0,xmm1,[rax]
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA + 0xffb;
+    state.sse.as_mut().unwrap().xmm[1] = [0x11; 16];
+    state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+    state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+    let before = state.clone();
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: vec![0; 0x100],
+        reads: Vec::new(),
+        fail_at: Some(DATA + 0x1000),
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault)
+        if fault.vector == 14 && fault.error_code == Some(0) && fault.linear_address == Some(DATA + 0x1000)));
+    assert_eq!(memory.reads, vec![(DATA + 0xffb, 16)]);
+    assert_eq!(state, before);
+}
+
+#[test]
+fn a7_2d_vpalignr_vex128_exhausts_imm8_and_source_order() {
+    use long_decode::Ssse3IntKind as Kind;
+
+    let source1 = std::array::from_fn::<_, 16, _>(|lane| 0x80 + lane as u8);
+    let source2 = std::array::from_fn::<_, 16, _>(|lane| 0x10 + lane as u8);
+
+    for (w, prefix_w) in [(false, 0x71), (true, 0xf1)] {
+        for immediate in 0..=255u8 {
+            let code = [0xc4, 0xe3, prefix_w, 0x0f, 0xc2, immediate];
+            let decoded =
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                    .expect("VEX.128 PALIGNR decodes");
+            assert_eq!(decoded.vex.unwrap().w, w);
+            assert!(matches!(
+                decoded.operation,
+                Operation::VexSsse3Int {
+                    kind: Kind::Palignr,
+                    destination: 0,
+                    src1: 1,
+                    source: Sse3Source::Register(2),
+                    immediate: encoded,
+                } if encoded == immediate
+            ));
+
+            let mut concatenated = [0u8; 32];
+            concatenated[..16].copy_from_slice(&source2);
+            concatenated[16..].copy_from_slice(&source1);
+            let expected = std::array::from_fn(|lane| {
+                concatenated
+                    .get(usize::from(immediate) + lane)
+                    .copied()
+                    .unwrap_or(0)
+            });
+            let mut state = state_with(CR4_OSXSAVE);
+            state.rflags = 0x8d7;
+            state.sse.as_mut().unwrap().xmm[1] = source1;
+            state.sse.as_mut().unwrap().xmm[2] = source2;
+            state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+            let flags_before = state.rflags;
+            let mut memory = Ram::new(CODE, &code);
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Advanced),
+                "imm={immediate}: {outcome:?}"
+            );
+            assert_eq!(
+                state.sse.as_ref().unwrap().xmm[0],
+                expected,
+                "imm={immediate}"
+            );
+            assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+            assert_eq!(state.rflags, flags_before);
+        }
+    }
+
+    // Unaligned exact m128 source2; imm=8 spans the end of SRC2 and start of SRC1.
+    let code = [0xc4, 0xe3, 0x71, 0x0f, 0x00, 8];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA + 3;
+    state.sse.as_mut().unwrap().xmm[1] = source1;
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: vec![0; 0x100],
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    memory.data[3..19].copy_from_slice(&source2);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    assert_eq!(memory.reads, vec![(DATA + 3, 16)]);
+    let expected = std::array::from_fn(|lane| {
+        let index = 8 + lane;
+        if index < 16 {
+            source2[index]
+        } else {
+            source1[index - 16]
+        }
+    });
+    assert_eq!(state.sse.as_ref().unwrap().xmm[0], expected);
+
+    for (code, src1_register, src2_register, immediate) in [
+        ([0xc4, 0xe3, 0x79, 0x0f, 0xc2, 8], 0, 2, 8), // dst aliases SRC1; both contribute
+        ([0xc4, 0xe3, 0x71, 0x0f, 0xc0, 8], 1, 0, 8), // dst aliases SRC2; both contribute
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[src1_register] = source1;
+        state.sse.as_mut().unwrap().xmm[src2_register] = source2;
+        let mut concat = [0u8; 32];
+        concat[..16].copy_from_slice(&source2);
+        concat[16..].copy_from_slice(&source1);
+        let expected =
+            std::array::from_fn(|lane| concat.get(immediate + lane).copied().unwrap_or(0));
+        let mut memory = Ram::new(CODE, &code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(state.sse.as_ref().unwrap().xmm[0], expected);
+    }
+
+    // R/B extensions select destination xmm8, SRC1 xmm10 and SRC2 xmm9.
+    let code = [0xc4, 0x03, 0x29, 0x0f, 0xc1, 17];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.sse.as_mut().unwrap().xmm[10] = source1;
+    state.sse.as_mut().unwrap().xmm[9] = source2;
+    let mut memory = Ram::new(CODE, &code);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    let expected = std::array::from_fn(|lane| source1.get(1 + lane).copied().unwrap_or(0));
+    assert_eq!(state.sse.as_ref().unwrap().xmm[8], expected);
+}
+
+#[test]
+fn a7_2d_vpalignr_wrong_pp_wide_sibling_and_memory_fault() {
+    for pp in [0x70, 0x72, 0x73] {
+        let code = [0xc4, 0xe3, pp, 0x0f, 0x00, 8];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fff8;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+        assert!(memory.writes.is_empty());
+    }
+
+    let wide = [0xc4, 0xe3, 0x75, 0x0f, 0x00, 8]; // valid AVX2 VEX.256 sibling
+    let mut state = state_with(CR4_OSXSAVE);
+    let before = state.clone();
+    let mut memory = VexAdmissionMemory::new(&wide);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Unsupported { opcode: 0x0f }));
+    assert_eq!(state, before);
+    assert!(memory.reads.is_empty());
+    assert!(memory.writes.is_empty());
+
+    let code = [0xc4, 0xe3, 0x71, 0x0f, 0x00, 16]; // PALIGNR xmm0,xmm1,[rax],16
     let mut state = state_with(CR4_OSXSAVE);
     state.gpr[Register::Rax as usize] = DATA + 0xffb;
     state.sse.as_mut().unwrap().xmm[1] = [0x11; 16];

@@ -512,6 +512,15 @@ Proposed gates:
    Unsupported; flags and CPUID are unchanged. Encoding and arithmetic follow
    Intel SDM rev. 090 Vol. 2B
    [VPMULHRSW, p. 1660](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1660).
+   The next VEX.128 SSSE3 slice adds `VPALIGNR` (map 0F3A, pp=66, WIG,
+   L=0) with an imm8. Its 32-byte temporary is `[SRC2, SRC1]`; each result
+   byte reads at `imm8 + lane`, with indices beyond 31 zero-filled. Tests
+   exhaust all 256 immediates under both W values and cover boundaries,
+   source order, aliases, extended registers, unaligned exact m128 reads,
+   VEX.128 upper-zeroing, wrong-pp #UD before memory access, L=1 Unsupported,
+   and second-page #PF without destination/RIP commit. No flags or CPUID bits
+   change. Encoding and operation follow Intel SDM rev. 090 Vol. 2B
+   [PALIGNR/VPALIGNR, p. 1503](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1503).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
