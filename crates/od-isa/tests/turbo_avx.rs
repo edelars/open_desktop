@@ -10452,6 +10452,173 @@ fn vextractf128_store_needs_no_read() {
     assert_eq!(&mem.0.bytes[DATA as usize..DATA as usize + 16], &[7u8; 16]);
 }
 
+#[test]
+fn a7_2e_vextracti128_decodes_selects_and_stores_exactly() {
+    use long_decode::VexCrossKind;
+
+    // VEX.256.66.0F3A.W0 39 /r ib: source YMM0, register destination XMM1.
+    let code = [0xc4, 0xe3, 0x7d, 0x39, 0xc1, 0x00];
+    let decoded = long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+        .expect("VEXTRACTI128 decodes");
+    assert!(matches!(
+        decoded.operation,
+        Operation::VexCross {
+            kind: VexCrossKind::Extracti128,
+            bits: 256,
+            destination: 0,
+            source: Sse3Source::Register(1),
+            immediate: 0,
+            ..
+        }
+    ));
+
+    let low: [u8; 16] = std::array::from_fn(|index| (0x20 + index) as u8);
+    let high: [u8; 16] = std::array::from_fn(|index| (0x80 + index) as u8);
+    for immediate in 0u8..=u8::MAX {
+        let code = [0xc4, 0xe3, 0x7d, 0x39, 0xc1, immediate];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.rflags = 0x8d5;
+        {
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[0] = low;
+            sse.ymm_hi[0] = high;
+            sse.xmm[1] = [0xa5; 16];
+            sse.ymm_hi[1] = [0x5a; 16];
+        }
+        let outcome = execute::step(
+            &mut state,
+            &mut Ram::new(CODE, &code),
+            AccessContext::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "imm={immediate:#04x}: {outcome:?}"
+        );
+        let sse = state.sse.as_ref().unwrap();
+        assert_eq!(sse.xmm[1], if immediate & 1 == 0 { low } else { high });
+        assert_eq!(sse.ymm_hi[1], [0; 16], "imm={immediate:#04x}");
+        assert_eq!(state.rflags, 0x8d5, "imm={immediate:#04x}");
+        assert_eq!(sse.mxcsr, 0x1f80, "imm={immediate:#04x}");
+    }
+
+    // R and B extend the YMM source and XMM destination independently.
+    let high_registers = [0xc4, 0x43, 0x7d, 0x39, 0xc1, 0x01];
+    let decoded = long_decode::decode(
+        &mut Ram::new(CODE, &high_registers),
+        CODE,
+        AccessContext::default(),
+    )
+    .expect("extended register form decodes");
+    assert!(matches!(
+        decoded.operation,
+        Operation::VexCross {
+            kind: VexCrossKind::Extracti128,
+            destination: 8,
+            source: Sse3Source::Register(9),
+            ..
+        }
+    ));
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.sse.as_mut().unwrap().xmm[8] = low;
+    state.sse.as_mut().unwrap().ymm_hi[8] = high;
+    let outcome = execute::step(
+        &mut state,
+        &mut Ram::new(CODE, &high_registers),
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(state.sse.as_ref().unwrap().xmm[9], high);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[9], [0; 16]);
+
+    // Aliasing source/destination must capture the YMM source before upper zeroing.
+    let alias = [0xc4, 0xe3, 0x7d, 0x39, 0xc0, 0x01];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.sse.as_mut().unwrap().xmm[0] = low;
+    state.sse.as_mut().unwrap().ymm_hi[0] = high;
+    let outcome = execute::step(
+        &mut state,
+        &mut Ram::new(CODE, &alias),
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(state.sse.as_ref().unwrap().xmm[0], high);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+
+    // The memory form writes exactly 16 unaligned bytes and never reads its destination.
+    let memory_code = [0xc4, 0xe3, 0x7d, 0x39, 0x00, 0x01]; // vextracti128 [rax], ymm0, 1
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.gpr[Register::Rax as usize] = DATA + 1;
+    state.sse.as_mut().unwrap().xmm[0] = low;
+    state.sse.as_mut().unwrap().ymm_hi[0] = high;
+    let mut memory = MaskMoveTraceMemory::new(&memory_code, DATA + 1, 32, None);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert!(memory.reads.is_empty());
+    assert_eq!(memory.writes, vec![(DATA + 1, 16)]);
+    assert_eq!(&memory.data[..16], &high);
+    assert_eq!(&memory.data[16..], &[0; 16]);
+
+    // A destination page fault does not retire or alter CPU state.
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.gpr[Register::Rax as usize] = DATA + 1;
+    state.rflags = 0x8d5;
+    state.sse.as_mut().unwrap().xmm[0] = low;
+    state.sse.as_mut().unwrap().ymm_hi[0] = high;
+    let before_xmm = state.sse.as_ref().unwrap().xmm;
+    let before_ymm_hi = state.sse.as_ref().unwrap().ymm_hi;
+    let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+    let mut memory = MaskMoveTraceMemory::new(&memory_code, DATA + 1, 32, Some(DATA + 9));
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14));
+    assert!(memory.reads.is_empty());
+    assert_eq!(memory.writes, vec![(DATA + 1, 16)]);
+    assert_eq!(state.rip, CODE);
+    assert_eq!(state.rflags, 0x8d5);
+    assert_eq!(state.sse.as_ref().unwrap().xmm, before_xmm);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi, before_ymm_hi);
+    assert_eq!(state.sse.as_ref().unwrap().mxcsr, before_mxcsr);
+
+    // Invalid L/W/vvvv and missing XCR0 are rejected before the store is attempted.
+    for bad in [
+        &[0xc4, 0xe3, 0x79, 0x39, 0x00, 0x00][..], // L=0
+        &[0xc4, 0xe3, 0xfd, 0x39, 0x00, 0x00][..], // W=1
+        &[0xc4, 0xe3, 0x75, 0x39, 0x00, 0x00][..], // vvvv != 1111b
+        &[0xc4, 0xe3, 0x7c, 0x39, 0x00, 0x00][..], // pp=00
+        &[0xc4, 0xe3, 0x7e, 0x39, 0x00, 0x00][..], // pp=F3
+        &[0xc4, 0xe3, 0x7f, 0x39, 0x00, 0x00][..], // pp=F2
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.gpr[Register::Rax as usize] = DATA + 1;
+        let mut memory = MaskMoveTraceMemory::new(bad, DATA + 1, 32, None);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{bad:02x?}: {outcome:?}"
+        );
+        assert!(memory.reads.is_empty());
+        assert!(memory.writes.is_empty());
+        assert_eq!(state.rip, CODE);
+    }
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b011); // missing YMM state
+    state.gpr[Register::Rax as usize] = DATA + 1;
+    let mut memory = MaskMoveTraceMemory::new(&memory_code, DATA + 1, 32, None);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+    assert!(memory.reads.is_empty());
+    assert!(memory.writes.is_empty());
+    assert_eq!(state.rip, CODE);
+}
+
 /// The scalar merge (VMOVSS register form) runs the full XCR0 gate: without modelled
 /// SSE or YMM it is #UD(6) even though it writes only XMM (it zeroes bits 255:128).
 #[test]

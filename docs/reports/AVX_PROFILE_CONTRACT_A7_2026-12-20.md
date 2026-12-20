@@ -1130,7 +1130,7 @@ counter proved the instruction retired on the completed guest path.
 | --- | --- | --- | --- | --- |
 | `VMOVDQU` | VEX.256.F3.0F.WIG `6F/7F /r` | AVX | YMM load/store, memory width 32B | AVX move tests exist; this target's dynamic retirement is not isolated. |
 | `VSHUFPS` | VEX.256.0F.WIG `C6 /r ib` | AVX | two YMM sources, 32B r/m | General VEX shuffle coverage exists; no target retirement evidence. |
-| `VEXTRACTI128` | VEX.256.66.0F3A.W0 `39 /r ib` | AVX2 | YMM source, XMM or m128 destination | No direct integer-extract row/test found; FP extract is not evidence for this opcode. |
+| `VEXTRACTI128` | VEX.256.66.0F3A.W0 `39 /r ib` | AVX2 | ModRM.reg is YMM source; ModRM.r/m is XMM or m128 destination; imm[0] selects half and high bits are ignored | `a7_2e_vextracti128_decodes_selects_and_stores_exactly` covers all 256 immediates, extended R/B registers, aliasing, upper-zero, exact unaligned write-only m128, store fault, and invalid pp/L/W/vvvv. Static target presence still lacks per-opcode retirement proof. |
 | `VINSERTI128` | VEX.256.66.0F3A.W0 `38 /r ib` | AVX2 | YMM merge source, XMM or m128 r/m | Named in `avx2_broadcastd_and_integer_alias_cross_forms_execute`; selected register form only. |
 | `VPADDD` | VEX.256.66.0F.WIG `FE /r` | AVX2 | YMM/YMM-or-m256, wrapping dword add | New directed wrapping table covers L=1 for all widths. |
 | `VPADDQ` | VEX.256.66.0F.WIG `D4 /r` | AVX2 | YMM/YMM-or-m256, wrapping qword add | Directed wrapping table covers L=1. |
@@ -1189,8 +1189,9 @@ For A7.3 the advertised AVX2 bit must cover the full AVX2-owned surface, not
 just the rows above, and AVX-VNNI must cover its complete feature-owned opcode
 surface. The handler's missing AVX2 predicate makes this especially important.
 
-First concrete closure candidates, ordered by kernel dependency and missing
-direct evidence, are: `VEXTRACTI128`; `VPBROADCASTD` m32; `VPSRAVD`; then YMM
+`VEXTRACTI128` now has a distinct AVX2 decode kind and directed interpreter
+coverage. First remaining closure candidates, ordered by kernel dependency
+and missing direct evidence, are `VPBROADCASTD` m32; `VPSRAVD`; then YMM
 integer `VPAND/VPANDN/VPXOR` and qword shift rows. `VPBROADCASTQ` already has
 direct register and m64 evidence, but still needs correlation to this kernel's
 runtime path if retirement-level proof is required.

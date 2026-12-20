@@ -1550,6 +1550,8 @@ pub enum VexCrossKind {
     Inserti128,
     /// `0F3A 19` VEXTRACTF128 dst128/mem128, src256, imm8.
     Extractf128,
+    /// `66 0F3A.W0 39` VEXTRACTI128 dst128/mem128, src256, imm8.
+    Extracti128,
     /// `0F38 18` VBROADCASTSS ymm, xmm/m32.
     Broadcastss,
     /// `66 0F38 19` VBROADCASTSD ymm, xmm/m64.
@@ -15824,7 +15826,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             return Err(invalid(self.length));
         }
         if vex.map == 3
-            && matches!(opcode_byte, 0x06 | 0x18 | 0x19)
+            && matches!(opcode_byte, 0x06 | 0x18 | 0x19 | 0x39)
             && (!prefixes.operand_override || vex.w)
         {
             return Err(invalid(self.length));
@@ -15875,6 +15877,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 (0x18, true) => Some(VexCrossKind::Insertf128),
                 (0x38, true) => Some(VexCrossKind::Inserti128),
                 (0x19, true) => Some(VexCrossKind::Extractf128),
+                (0x39, true) => Some(VexCrossKind::Extracti128),
                 _ => None,
             }
         } else if vex.map == 1 {
@@ -16624,6 +16627,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | VexCrossKind::Insertf128
                     | VexCrossKind::Inserti128
                     | VexCrossKind::Extractf128
+                    | VexCrossKind::Extracti128
             ) {
                 self.byte()?
             } else {
@@ -16638,6 +16642,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | VexCrossKind::PermilpdImm
                     | VexCrossKind::Permpd
                     | VexCrossKind::Extractf128
+                    | VexCrossKind::Extracti128
                     | VexCrossKind::Broadcastss
                     | VexCrossKind::Broadcastsd
                     | VexCrossKind::Broadcastf128
@@ -16675,6 +16680,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 VexCrossKind::Perm2f128
                     | VexCrossKind::Insertf128
                     | VexCrossKind::Extractf128
+                    | VexCrossKind::Extracti128
                     | VexCrossKind::Perm2i128
             ) && (bits == 128 || vex.w)
             {

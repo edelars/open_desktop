@@ -761,3 +761,13 @@ no-commit, and invalid pp/vvvv/L no-access behavior. Intel SDM rev. 090 Vol. 2B
 (printed pp. 4-254–4-260)](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf)
 define the forms, control and flags; the control tables list bits 0–6, leaving
 bit 7 without an architectural effect. No CPUID or performance claim changes.
+
+A7.2e's first kernel-specific AVX2 operation now has a separate VEX
+`VEXTRACTI128` decode kind (`VEX.256.66.0F3A.W0 39 /r ib`) while sharing the
+validated extract/store execution semantics with `VEXTRACTF128`. The directed
+test sweeps all 256 immediate values, checks the 128-bit source-half selection,
+extended R/B registers, register alias and YMM-upper zeroing, and verifies an
+unaligned exact-width write-only m128 destination plus no retirement on a
+destination #PF. Invalid L/W/vvvv and missing XCR0 are rejected before the
+destination write. CPUID remains unchanged; this does not prove dispatch or
+retirement in Geekbench and is not a performance result.

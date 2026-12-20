@@ -76496,7 +76496,12 @@ fn step_vex_cross(
         K::Broadcastss | K::Broadcastd => 4,
         K::Broadcastq => 8,
         K::Broadcastsd => 8,
-        K::Broadcastf128 | K::Broadcasti128 | K::Insertf128 | K::Inserti128 | K::Extractf128 => 16,
+        K::Broadcastf128
+        | K::Broadcasti128
+        | K::Insertf128
+        | K::Inserti128
+        | K::Extractf128
+        | K::Extracti128 => 16,
         _ => {
             if wide {
                 32
@@ -76521,11 +76526,11 @@ fn step_vex_cross(
             }
         }
         Sse3Source::Memory(operand) => {
-            // VEXTRACTF128's memory operand is a destination: never read it (a write-only
+            // VEXTRACTF128/I128's memory operand is a destination: never read it (a write-only
             // backend must not see a read, and the general step writes without reading).
             // Every other cross operand is a source read at its full width, unaligned
             // (AVX permute/broadcast operands carry no alignment requirement).
-            if kind != K::Extractf128 {
+            if !matches!(kind, K::Extractf128 | K::Extracti128) {
                 match read_sse_fp_memory_wide(
                     state,
                     memory,
@@ -76746,7 +76751,7 @@ fn step_vex_cross(
                 out[..16].copy_from_slice(&raw[..16]);
             }
         }
-        K::Extractf128 => {
+        K::Extractf128 | K::Extracti128 => {
             // SDM: reg field = source YMM, r/m = destination (register or memory).
             // `destination` here is the reg-field register (the source); the lane is
             // taken from it, not from vvvv.
