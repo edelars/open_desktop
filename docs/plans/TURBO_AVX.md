@@ -433,6 +433,16 @@ Proposed gates:
    Encoding, selector bits and in-lane boundaries follow Intel SDM rev. 090:
    [VPERMILPD operation pseudocode](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2559),
    [VPERMILPS](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2564).
+   VPERM2F128, VINSERTF128, and VEXTRACTF128 now have direct AVX interpreter
+   coverage: only VEX.256.W0 forms are admitted; exhaustive immediate tests
+   cover selector/zero bits and ignored bits. Tests exercise aliasing, R/B
+   extended registers, unaligned m256/m128 operands with exact 16-byte guest
+   reads/writes, page-fault no-commit for loads and store, and XCR0/OSXSAVE
+   rejection before operand access. VEXTRACTF128 memory destination is
+   write-only; its failed store leaves RIP unchanged. Encoding and behavior
+   follow Intel SDM rev. 090 [VPERM2F128](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2538),
+   [VINSERTF128](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2450), and
+   [VEXTRACTF128](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2215).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and

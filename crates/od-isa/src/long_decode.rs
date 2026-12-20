@@ -15530,6 +15530,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
         {
             return Err(invalid(self.length));
         }
+        if vex.map == 3
+            && matches!(opcode_byte, 0x06 | 0x18 | 0x19)
+            && (!prefixes.operand_override || vex.w)
+        {
+            return Err(invalid(self.length));
+        }
         // TURBO_AVX A4b: cross-lane forms, routings assembler-verified (clang x86_64):
         // VPERMILPS/PD imm8 are 0F3A 04/05 (66); 0F C6 is VSHUFPS/PD (logic table);
         // VPERMILPS/PD reg are 66 0F38 0C/0D W0; VPERMPS is 66 0F38.W0 16 and VPERMD
@@ -16222,9 +16228,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
             {
                 return Err(invalid(self.length));
             }
-            // VPERM2F128 exists only as VEX.256.W0 (Intel SDM Vol. 2B).
-            if matches!(kind, VexCrossKind::Perm2f128 | VexCrossKind::Perm2i128)
-                && (bits == 128 || vex.w)
+            // The AVX cross-lane F128 forms exist only as VEX.256.W0.
+            if matches!(
+                kind,
+                VexCrossKind::Perm2f128
+                    | VexCrossKind::Insertf128
+                    | VexCrossKind::Extractf128
+                    | VexCrossKind::Perm2i128
+            ) && (bits == 128 || vex.w)
             {
                 return Err(invalid(self.length));
             }

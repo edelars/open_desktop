@@ -924,6 +924,9 @@ fn vex_without_osxsave_is_ud() {
         &[0xc4, 0xe2, 0x75, 0x0d, 0x00][..],       // VPERMILPD ymm0,ymm1,m256
         &[0xc4, 0xe3, 0x79, 0x04, 0x00, 0x1b][..], // VPERMILPS xmm0,m128,imm
         &[0xc4, 0xe3, 0x7d, 0x05, 0x00, 0x0f][..], // VPERMILPD ymm0,m256,imm
+        &[0xc4, 0xe3, 0x75, 0x06, 0x00, 0x21][..], // VPERM2F128 ymm0,ymm1,m256,imm
+        &[0xc4, 0xe3, 0x75, 0x18, 0x00, 0x01][..], // VINSERTF128 ymm0,ymm1,m128,imm
+        &[0xc4, 0xe3, 0x7d, 0x19, 0x08, 0x01][..], // VEXTRACTF128 m128,ymm1,imm
     ] {
         let mut state = LongModeState::default();
         state.rip = CODE;
@@ -972,7 +975,7 @@ fn vex_without_osxsave_is_ud() {
 /// missing gate or incorrect ordering becomes a recorded guest read.
 #[test]
 fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
-    let forms: [&[u8]; 22] = [
+    let forms: [&[u8]; 25] = [
         &[0xc5, 0xf0, 0x58, 0x00],       // VADDPS xmm0,xmm1,[rax] -> VexFpArith
         &[0xc5, 0xf8, 0x10, 0x00],       // VMOVUPS xmm0,[rax] -> VexMove128
         &[0xc5, 0xf0, 0x57, 0x00],       // VXORPS xmm0,xmm1,[rax] -> VexLogicPermute
@@ -987,6 +990,9 @@ fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
         &[0xc4, 0xe2, 0x75, 0x0d, 0x00], // VPERMILPD ymm0,ymm1,m256
         &[0xc4, 0xe3, 0x79, 0x04, 0x00, 0x1b], // VPERMILPS xmm0,m128,imm
         &[0xc4, 0xe3, 0x7d, 0x05, 0x00, 0x0f], // VPERMILPD ymm0,m256,imm
+        &[0xc4, 0xe3, 0x75, 0x06, 0x00, 0x21], // VPERM2F128 ymm0,ymm1,m256,imm
+        &[0xc4, 0xe3, 0x75, 0x18, 0x00, 0x01], // VINSERTF128 ymm0,ymm1,m128,imm
+        &[0xc4, 0xe3, 0x7d, 0x19, 0x08, 0x01], // VEXTRACTF128 m128,ymm1,imm
         &[0xc4, 0xe2, 0x71, 0x40, 0x00], // VPMULLD xmm0,xmm1,[rax] -> VexAvx2
         &[0xc4, 0xe3, 0x71, 0x22, 0x00, 0x00], // VPINSRD xmm0,xmm1,[rax],0
         &[0xc4, 0xe2, 0x71, 0x50, 0x00], // VPDPBUSD xmm0,xmm1,[rax] -> VNNI
@@ -10284,4 +10290,322 @@ fn vex_cross_invalid_encodings_refused() {
     assert!(
         long_decode::decode(&mut Ram::new(CODE, &valid), CODE, AccessContext::default()).is_ok()
     );
+}
+
+#[test]
+fn a7_2c_perm2f128_exhausts_selectors_and_zero_overrides() {
+    for immediate in 0u8..=255 {
+        let code = [0xc4, 0xe3, 0x75, 0x06, 0xc2, immediate];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.rflags = 0x8d7;
+        state.sse.as_mut().unwrap().mxcsr = 0x3f80;
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[1] = [0x11; 16];
+        sse.ymm_hi[1] = [0x12; 16];
+        sse.xmm[2] = [0x21; 16];
+        sse.ymm_hi[2] = [0x22; 16];
+        let mut memory = Ram::new(CODE, &code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{code:02x?}: {outcome:?}"
+        );
+        let low = if immediate & 0x08 != 0 {
+            [0; 16]
+        } else {
+            match immediate & 3 {
+                0 => [0x11; 16],
+                1 => [0x12; 16],
+                2 => [0x21; 16],
+                _ => [0x22; 16],
+            }
+        };
+        let high = if immediate & 0x80 != 0 {
+            [0; 16]
+        } else {
+            match (immediate >> 4) & 3 {
+                0 => [0x11; 16],
+                1 => [0x12; 16],
+                2 => [0x21; 16],
+                _ => [0x22; 16],
+            }
+        };
+        let sse = state.sse.as_ref().unwrap();
+        assert_eq!(
+            sse.xmm[0], low,
+            "low selector/zero override {immediate:02x}"
+        );
+        assert_eq!(
+            sse.ymm_hi[0], high,
+            "high selector/zero override {immediate:02x}"
+        );
+        assert_eq!(state.rflags, 0x8d7);
+        assert_eq!(sse.mxcsr, 0x3f80);
+    }
+
+    // Alias destination with src1 while the other input stays distinct.
+    let code = [0xc4, 0xe3, 0x75, 0x06, 0xca, 0x21];
+    let mut state = state_with(CR4_OSXSAVE);
+    let sse = state.sse.as_mut().unwrap();
+    sse.xmm[1] = [0x11; 16];
+    sse.ymm_hi[1] = [0x12; 16];
+    sse.xmm[2] = [0x21; 16];
+    sse.ymm_hi[2] = [0x22; 16];
+    let mut memory = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(state.sse.as_ref().unwrap().xmm[1], [0x12; 16]);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[1], [0x21; 16]);
+}
+
+#[test]
+fn a7_2c_insert_extract_f128_exhaust_imm_and_preserve_store_semantics() {
+    for immediate in 0u8..=255 {
+        let insert = [0xc4, 0xe3, 0x75, 0x18, 0xc2, immediate];
+        let mut state = state_with(CR4_OSXSAVE);
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[1] = [0x11; 16];
+        sse.ymm_hi[1] = [0x12; 16];
+        sse.xmm[2] = [0x21; 16];
+        let mut memory = Ram::new(CODE, &insert);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{insert:02x?}: {outcome:?}"
+        );
+        let sse = state.sse.as_ref().unwrap();
+        if immediate & 1 == 0 {
+            assert_eq!(sse.xmm[0], [0x21; 16]);
+            assert_eq!(sse.ymm_hi[0], [0x12; 16]);
+        } else {
+            assert_eq!(sse.xmm[0], [0x11; 16]);
+            assert_eq!(sse.ymm_hi[0], [0x21; 16]);
+        }
+
+        let extract = [0xc4, 0xe3, 0x7d, 0x19, 0xca, immediate];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[1] = [0x31; 16];
+        state.sse.as_mut().unwrap().ymm_hi[1] = [0x32; 16];
+        let mut memory = Ram::new(CODE, &extract);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{extract:02x?}: {outcome:?}"
+        );
+        let sse = state.sse.as_ref().unwrap();
+        assert_eq!(
+            sse.xmm[2],
+            if immediate & 1 == 0 {
+                [0x31; 16]
+            } else {
+                [0x32; 16]
+            }
+        );
+        assert_eq!(
+            sse.ymm_hi[2], [0; 16],
+            "extract register dest zeroes YMM high"
+        );
+    }
+
+    // VINSERTF128 m128 source is unaligned and has an exact 16-byte read.
+    let code = [0xc4, 0xe3, 0x75, 0x18, 0x00, 0x01];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA + 1;
+    state.sse.as_mut().unwrap().xmm[1] = [0x11; 16];
+    state.sse.as_mut().unwrap().ymm_hi[1] = [0x12; 16];
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: vec![0; 64],
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    memory.data[1..17].fill(0x31);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(memory.reads, vec![(DATA + 1, 16)]);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0x31; 16]);
+
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA;
+    state.sse.as_mut().unwrap().xmm[1] = [0x11; 16];
+    state.sse.as_mut().unwrap().ymm_hi[1] = [0x12; 16];
+    let before = state.clone();
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: vec![0; 64],
+        reads: Vec::new(),
+        fail_at: Some(DATA + 15),
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14));
+    assert_eq!(memory.reads, vec![(DATA, 16)]);
+    assert_eq!(
+        state, before,
+        "m128 INSERT #PF must not commit destination or RIP"
+    );
+
+    // VINSERTF128 permits the destination to alias the r/m register source.
+    let code = [0xc4, 0xe3, 0x75, 0x18, 0xd2, 0x01];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.sse.as_mut().unwrap().xmm[1] = [0x11; 16];
+    state.sse.as_mut().unwrap().ymm_hi[1] = [0x12; 16];
+    state.sse.as_mut().unwrap().xmm[2] = [0x21; 16];
+    let mut memory = Ram::new(CODE, &code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(state.sse.as_ref().unwrap().xmm[2], [0x11; 16]);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[2], [0x21; 16]);
+
+    // VPERM2F128 m256 succeeds unaligned with exact operand bytes.
+    let code = [0xc4, 0xe3, 0x75, 0x06, 0x00, 0x21];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA + 1;
+    state.sse.as_mut().unwrap().xmm[1] = [0x11; 16];
+    state.sse.as_mut().unwrap().ymm_hi[1] = [0x12; 16];
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: vec![0; 64],
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    memory.data[1..17].fill(0x31);
+    memory.data[17..33].fill(0x32);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(memory.reads, vec![(DATA + 1, 16), (DATA + 17, 16)]);
+    assert_eq!(state.sse.as_ref().unwrap().xmm[0], [0x12; 16]);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0x31; 16]);
+
+    // VPERM2F128 m256 source reads exactly the YMM operand, in two 16-byte
+    // guest-memory chunks; a second-half #PF commits neither output nor RIP.
+    let code = [0xc4, 0xe3, 0x75, 0x06, 0x00, 0x21];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA + 1;
+    state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+    state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+    let before = state.clone();
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: vec![0; 64],
+        reads: Vec::new(),
+        fail_at: Some(DATA + 1 + 31),
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14));
+    assert_eq!(memory.reads, vec![(DATA + 1, 16), (DATA + 17, 16)]);
+    assert_eq!(state, before, "m256 #PF must not commit destination or RIP");
+
+    // VEXTRACTF128 store never reads and commits exactly m128; a faulting store
+    // leaves RIP unchanged and reports the write fault.
+    let code = [0xc4, 0xe3, 0x7d, 0x19, 0x08, 0x01];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA + 1;
+    state.sse.as_mut().unwrap().ymm_hi[1] = [0x42; 16];
+    let mut memory = WriteOnlyMem(Ram::new(CODE, &code));
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(
+        &memory.0.bytes[DATA as usize + 1..DATA as usize + 17],
+        &[0x42; 16]
+    );
+
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA + 1;
+    state.sse.as_mut().unwrap().ymm_hi[1] = [0x42; 16];
+    let before = state.clone();
+    let mut memory = FaultingWriteMemory {
+        code: code.to_vec(),
+        writes: Vec::new(),
+        fault_at: DATA + 1,
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14));
+    assert_eq!(memory.writes, vec![(DATA + 1, 16)]);
+    assert_eq!(state, before, "extract store #PF must not advance RIP");
+}
+
+#[test]
+fn a7_2c_f128_forms_reject_invalid_prefixes_before_data_access() {
+    let invalid: [&[u8]; 10] = [
+        &[0xc4, 0xe3, 0x71, 0x06, 0x00, 0x21], // PERM2F128 L=0
+        &[0xc4, 0xe3, 0xf5, 0x06, 0x00, 0x21], // PERM2F128 W=1
+        &[0xc4, 0xe3, 0x71, 0x18, 0x00, 0x01], // INSERTF128 L=0
+        &[0xc4, 0xe3, 0xf5, 0x18, 0x00, 0x01], // INSERTF128 W=1
+        &[0xc4, 0xe3, 0x79, 0x19, 0x08, 0x01], // EXTRACTF128 L=0
+        &[0xc4, 0xe3, 0xfd, 0x19, 0x08, 0x01], // EXTRACTF128 W=1
+        &[0xc4, 0xe3, 0x76, 0x06, 0x00, 0x21], // PERM2F128 pp=F3
+        &[0xc4, 0xe3, 0x77, 0x18, 0x00, 0x01], // INSERTF128 pp=F2
+        &[0xc4, 0xe3, 0x7a, 0x19, 0x08, 0x01], // EXTRACTF128 pp=F3
+        &[0xc4, 0xe3, 0x75, 0x19, 0x08, 0x01], // EXTRACTF128 vvvv != 1111
+    ];
+    for code in invalid {
+        assert!(
+            matches!(
+                long_decode::decode(&mut Ram::new(CODE, code), CODE, AccessContext::default()),
+                Err(long_decode::DecodeError::Invalid { .. })
+            ),
+            "{code:02x?} must be Invalid/#UD"
+        );
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = u64::MAX;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(state, before, "{code:02x?}: invalid form changed state");
+        assert!(
+            memory.reads.is_empty(),
+            "{code:02x?}: invalid form read data"
+        );
+        assert!(
+            memory.writes.is_empty(),
+            "{code:02x?}: invalid form wrote data"
+        );
+    }
+}
+
+#[test]
+fn a7_2c_f128_forms_use_vex_r_b_extended_registers() {
+    // R and B are both extended: destination/source registers are 8/9/10.
+    let perm2 = [0xc4, 0x03, 0x35, 0x06, 0xc2, 0x21];
+    let mut state = state_with(CR4_OSXSAVE);
+    let sse = state.sse.as_mut().unwrap();
+    sse.xmm[9] = [0x11; 16];
+    sse.ymm_hi[9] = [0x12; 16];
+    sse.xmm[10] = [0x21; 16];
+    sse.ymm_hi[10] = [0x22; 16];
+    let mut memory = Ram::new(CODE, &perm2);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(state.sse.as_ref().unwrap().xmm[8], [0x12; 16]);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[8], [0x21; 16]);
+
+    let insert = [0xc4, 0x03, 0x35, 0x18, 0xc2, 0x01];
+    let mut state = state_with(CR4_OSXSAVE);
+    let sse = state.sse.as_mut().unwrap();
+    sse.xmm[9] = [0x31; 16];
+    sse.ymm_hi[9] = [0x32; 16];
+    sse.xmm[10] = [0x41; 16];
+    let mut memory = Ram::new(CODE, &insert);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(state.sse.as_ref().unwrap().xmm[8], [0x31; 16]);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[8], [0x41; 16]);
+
+    let extract = [0xc4, 0x03, 0x7d, 0x19, 0xd1, 0x01];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.sse.as_mut().unwrap().xmm[10] = [0x51; 16];
+    state.sse.as_mut().unwrap().ymm_hi[10] = [0x52; 16];
+    let mut memory = Ram::new(CODE, &extract);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(state.sse.as_ref().unwrap().xmm[9], [0x52; 16]);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[9], [0; 16]);
 }
