@@ -1081,3 +1081,126 @@ cargo test -p od-isa --test turbo_avx a7_2d_vex_unsigned_averages_decode_execute
 
 Source: Intel SDM rev. 090, `VPAVGB`/`VPAVGW` entries in the
 [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1514).
+
+
+## A7.2e kernel-first static inventory (2026-12-20)
+
+### Artifact and dispatch boundary
+
+The local Geekbench ELF used for this inventory is
+`work/debian-bench/geekbench/geekbench_x86_64`, SHA-256
+`b5e4ca20ed954cd8fc88a9225c74e3fc30ff5fca16aba2447d73af406123e6fa`.
+Graphify has no symbol node for the foreign ELF, so Graphify was used
+to locate the project-side report and AVX tests, then `nm`/`objdump` supplied
+the bounded binary evidence below.
+
+The relevant path is `convolution_2d_prepare`
+(`0x4f6390`, size `0x1247`) → feature selection →
+`AVXVNNI_WeightsHandler::execute_gemmlp_on_weights`
+(`0x4fbd00`, size `0x39a`) → `gemmNT_lowp_avxvnni`
+(`0x5445e0`, size `0x1775`). The handler directly calls the kernel at
+`0x4fbf9c`. The preparation branch checks AMX INT8, AVX-512 VNNI, AVX-VNNI,
+then AVX2 (`0x4f6e7c`, `0x4f6ecc`, `0x4f6f1c`, `0x4f6f69` respectively); a
+true AVX-VNNI check constructs the handler, while false falls through to AVX2.
+No separate hot numeric helper callee was found in the kernel body. Reachable
+allocation/copy/cleanup and error paths call the usual allocator, memory and
+exception runtime functions; those are not additional SIMD kernels.
+
+The ELF's `CPUFeatures::get_avxvnni()` is at `0x5e85e0` (size `0x39`). It
+first calls `xcr0_bitcheck(0x6)` at `0x5e85e6`, then checks the maximum basic
+leaf at `0x5e85f3` and CPUID(7,1).EAX[4] at `0x5e8607`. The helper at
+`0x61a0c0` checks CPUID.1:ECX.OSXSAVE[27] before XGETBV and requires XCR0 mask
+`0x6`. The predicate does not check CPUID(7,0).EBX[5] (AVX2). Thus this
+handler predicate can select a body that contains AVX2 instructions without
+first requiring the AVX2 feature bit. The repository's guest profile must
+remain fail-closed until
+the complete advertised AVX2 and VNNI contracts are truthful; this static
+finding is not authorization to change either bit.
+
+### YMM forms present in the selected kernel
+
+The table records unique YMM VEX instruction forms present in the kernel's
+disassembly. `WIG` means both W values are accepted; `W0` means W=1 is not a
+valid form. Vector-vector forms also accept the listed ModRM.r/m memory form
+where the SDM specifies it; memory rows call out narrower scalar/widening
+operands. “Static only” means the ELF contains the form, not that a workload
+counter proved the instruction retired on the completed guest path.
+
+| Mnemonic | VEX form / opcode | Owner | Static operand facts | Existing directed evidence / gap |
+| --- | --- | --- | --- | --- |
+| `VMOVDQU` | VEX.256.F3.0F.WIG `6F/7F /r` | AVX | YMM load/store, memory width 32B | AVX move tests exist; this target's dynamic retirement is not isolated. |
+| `VSHUFPS` | VEX.256.0F.WIG `C6 /r ib` | AVX | two YMM sources, 32B r/m | General VEX shuffle coverage exists; no target retirement evidence. |
+| `VEXTRACTI128` | VEX.256.66.0F3A.W0 `39 /r ib` | AVX2 | YMM source, XMM or m128 destination | No direct integer-extract row/test found; FP extract is not evidence for this opcode. |
+| `VINSERTI128` | VEX.256.66.0F3A.W0 `38 /r ib` | AVX2 | YMM merge source, XMM or m128 r/m | Named in `avx2_broadcastd_and_integer_alias_cross_forms_execute`; selected register form only. |
+| `VPADDD` | VEX.256.66.0F.WIG `FE /r` | AVX2 | YMM/YMM-or-m256, wrapping dword add | New directed wrapping table covers L=1 for all widths. |
+| `VPADDQ` | VEX.256.66.0F.WIG `D4 /r` | AVX2 | YMM/YMM-or-m256, wrapping qword add | Directed wrapping table covers L=1. |
+| `VPSUBD` | VEX.256.66.0F.WIG `FA /r` | AVX2 | YMM/YMM-or-m256, wrapping dword subtract | Directed wrapping table covers L=1. |
+| `VPAND` | VEX.256.66.0F.WIG `DB /r` | AVX2 | YMM/YMM-or-m256 | No dedicated real-byte AVX2 logical-form test identified in the targeted test lookup. |
+| `VPANDN` | VEX.256.66.0F.WIG `DF /r` | AVX2 | YMM/YMM-or-m256; `~src1 & src2` | No dedicated YMM integer logical-form test identified. |
+| `VPXOR` | VEX.256.66.0F.WIG `EF /r` | AVX2 | YMM/YMM-or-m256 | No dedicated YMM integer logical-form test identified. |
+| `VPCMPEQD` | VEX.256.66.0F.WIG `76 /r` | AVX2 | YMM/YMM-or-m256, all-ones/zero dword lanes | Directed compare batch covers `PCMPEQB/W/D` and `PCMPGTB/W/D` at L=0/1. |
+| `VPCMPGTD` | VEX.256.66.0F.WIG `66 /r` | AVX2 | YMM/YMM-or-m256, signed dword compare | Directed compare batch covers both widths and signed edge cases. |
+| `VPBROADCASTD` | VEX.256.66.0F38.W0 `58 /r` | AVX2 | broadcast XMM or m32 scalar to YMM | Named test proves XMM source; kernel also has m32 form, whose direct test evidence still needs confirmation. |
+| `VPBROADCASTQ` | VEX.256.66.0F38.W0 `59 /r` | AVX2 | broadcast XMM or m64 scalar to YMM | `vex_pbroadcastq_register_and_memory_forms` covers 128/256 register and m64 forms; no kernel-retirement evidence. |
+| `VPDPBUSDS` | VEX.256.66.0F38.W0 `51 /r` | AVX-VNNI | YMM accumulator, unsigned-byte src1, signed-byte r/m | `vex256_vpdpbusds_saturates_dword_accumulators_and_obeys_xcr0` covers opcode 51. |
+| `VPERM2I128` | VEX.256.66.0F3A.W0 `46 /r ib` | AVX2 | two YMM sources; imm8 selects/zeros 128-bit halves | Named test covers a selected register immediate. |
+| `VPMOVSXBD` | VEX.256.66.0F38.WIG `21 /r` | AVX2 | XMM or m64 source; sign-extend 8 bytes to 8 dwords | Named widening test proves register execution; source width is 8B. |
+| `VPMOVSXDQ` | VEX.256.66.0F38.WIG `25 /r` | AVX2 | XMM or m128 source; sign-extend 4 dwords to 4 qwords | Named widening test proves register execution; no direct m128 memory/fault execution was identified. |
+| `VPMULDQ` | VEX.256.66.0F38.WIG `28 /r` | AVX2 | signed even dword lanes produce qwords | Named AVX2 integer test covers register form; W=1 decode is accepted. |
+| `VPMULLD` | VEX.256.66.0F38.WIG `40 /r` | AVX2 | low 32 bits of dword products | Named AVX2 integer test covers register form; W=1 decode is accepted. |
+| `VPSLLVD` | VEX.256.66.0F38.W0 `47 /r` | AVX2 | per-dword counts from vector or m256 | Named AVX2 integer test covers register form; exact memory-source/fault and W behavior remain to reconcile. |
+| `VPSRAD` | VEX.256.66.0F.WIG `72 /4 ib` | AVX2 | per-lane arithmetic immediate shift | Existing tests cover selected immediate cases; full target form/edge matrix not established here. |
+| `VPSRLD` | VEX.256.66.0F.WIG `72 /2 ib` | AVX2 | per-lane logical immediate shift | Existing tests cover selected immediate cases; full target form/edge matrix not established here. |
+| `VPSRLQ` | VEX.256.66.0F.WIG `73 /2 ib` | AVX2 | per-lane logical qword immediate shift | Directed AVX2 YMM qword immediate-shift proof not identified. |
+| `VPSRAVD` | VEX.256.66.0F38.W0 `46 /r` | AVX2 | per-dword arithmetic counts from vector or m256 | No direct `VPSRAVD` test identified; distinct from the tested `VPSLLVD`. |
+
+The same function also contains these XMM-width forms. Shared families are
+listed separately here to make AVX versus AVX2 ownership explicit:
+
+| XMM form | Encoding key | Owner | Operand form |
+| --- | --- | --- | --- |
+| `VPADDD` | `66.0F.WIG FE /r` | AVX | XMM/XMM-or-m128 wrapping dword add. |
+| `VPBROADCASTD` | `66.0F38.W0 58 /r` | AVX2 | XMM register or m32 scalar source. |
+| `VPSLLVD` | `66.0F38.W0 47 /r` | AVX2 | XMM data plus XMM/m128 counts. |
+| `VPXOR` | `66.0F.WIG EF /r` | AVX | XMM/XMM-or-m128 bitwise XOR. |
+| `VMOVD` | `66.0F.W0 6E/7E /r` | AVX | XMM↔r/m32 transfer; vvvv reserved. |
+| `VMOVQ` | `66.0F.W1 6E/7E /r`; `66.0F.WIG D6 /r` | AVX | XMM↔r64 transfer; vvvv reserved for all forms; D6 stores XMM low qword to m64. |
+| `VMOVDQA` | `66.0F.WIG 6F/7F /r` | AVX | XMM↔XMM/m128 aligned move. |
+| `VPEXTRD` | `66.0F3A.W0 16 /r ib` | AVX | XMM lane to r32/m32; vvvv reserved. |
+| `VPINSRD` | `66.0F3A.W0 22 /r ib` | AVX | XMM merge source plus r32/m32; vvvv is source1. |
+| `VPSHUFD` | `66.0F.WIG 70 /r ib` | AVX | XMM or m128 data plus immediate; vvvv reserved. |
+| `VPACKSSWB` | `66.0F.WIG 63 /r` | AVX | XMM/XMM-or-m128 signed saturating pack. |
+| `VPACKSSDW` | `66.0F.WIG 6B /r` | AVX | XMM/XMM-or-m128 signed saturating pack. |
+
+This table intentionally excludes XMM forms from the YMM count above. `VPINSRD`
+has its own directed AVX test. The current target-oriented tests directly
+exercise VPADDD/VPSHUFD and several AVX2 forms; they do not establish that all
+of these helper forms retired on the selected guest branch.
+
+### Feature sibling boundary and triage
+
+The target contains `VPDPBUSDS` (opcode 51), not `VPDPBUSD` (opcode 50).
+Opcode 50 is a separate sibling contract; opcodes 52/53 are the separate
+word-dot-product `VPDPWSSD/VPDPWSSDS` forms. Newer byte-dot-product forms
+also have their own feature assignments. Keep each exact pp/opcode and
+feature-owner pair separate instead of assigning a feature from mnemonic
+similarity.
+For A7.3 the advertised AVX2 bit must cover the full AVX2-owned surface, not
+just the rows above, and AVX-VNNI must cover its complete feature-owned opcode
+surface. The handler's missing AVX2 predicate makes this especially important.
+
+First concrete closure candidates, ordered by kernel dependency and missing
+direct evidence, are: `VEXTRACTI128`; `VPBROADCASTD` m32; `VPSRAVD`; then YMM
+integer `VPAND/VPANDN/VPXOR` and qword shift rows. `VPBROADCASTQ` already has
+direct register and m64 evidence, but still needs correlation to this kernel's
+runtime path if retirement-level proof is required.
+For all static rows, instruction presence is not retirement evidence. The
+current full guest run reached workload markers but supplied no per-opcode
+retirement or handler-selection trace, so it cannot establish which branch
+forms execute. No profile bit or performance claim changes in this inventory.
+
+Evidence commands: `shasum -a 256 work/debian-bench/geekbench/geekbench_x86_64`,
+`nm -S -C work/debian-bench/geekbench/geekbench_x86_64`, and
+`objdump -d -M intel work/debian-bench/geekbench/geekbench_x86_64`. Graphify
+query for the foreign ELF symbol returned no symbol node; code discovery was
+limited to project-side test/report nodes before inspecting this saved binary.
