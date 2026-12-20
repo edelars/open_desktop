@@ -16624,9 +16624,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 immediate,
             }
         } else if let Some(kind) = avx2 {
-            let unary = matches!(kind, VexAvx2Kind::Pmovsxbd | VexAvx2Kind::Pmovsxdq);
-            if unary && src1 != 0 {
-                return Err(unsupported(self.length));
+            if src1 != 0 {
+                match kind {
+                    VexAvx2Kind::Pmovsxdq => return Err(invalid(self.length)),
+                    VexAvx2Kind::Pmovsxbd => return Err(unsupported(self.length)),
+                    _ => {}
+                }
             }
             let source_bytes = match kind {
                 VexAvx2Kind::Pmovsxbd => (bits / 32) as u64,

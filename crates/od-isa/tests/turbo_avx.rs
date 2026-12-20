@@ -10398,6 +10398,141 @@ fn avx2_memory_widen_reads_exact_source_before_commit_and_rejects_reserved_encod
 }
 
 #[test]
+fn a7_2e_vpmovsxdq_ymm_m128_reads_exactly_and_faults_before_commit() {
+    // VPMOVSXDQ ymm0, m128 [rax]: four signed dwords become four qwords.
+    // W is ignored, and the architectural source width stays exactly 16 bytes.
+    let address = DATA + 3; // deliberately unaligned
+    let dwords = [i32::MIN, -1, i32::MAX, 0x0102_0304];
+    let mut source = Vec::new();
+    let mut expected = [0u8; 32];
+    for (lane, value) in dwords.into_iter().enumerate() {
+        source.extend_from_slice(&value.to_le_bytes());
+        expected[lane * 8..lane * 8 + 8].copy_from_slice(&(i64::from(value)).to_le_bytes());
+    }
+
+    for p1 in [0x7d, 0xfd] {
+        let code = [0xc4, 0xe2, p1, 0x25, 0x00];
+        let decoded =
+            long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                .expect("VPMOVSXDQ YMM,m128 decodes for both W values");
+        assert!(matches!(
+            decoded.operation,
+            Operation::VexAvx2 {
+                kind: long_decode::VexAvx2Kind::Pmovsxdq,
+                bits: 256,
+                destination: 0,
+                source: Sse3Source::Memory(_),
+                ..
+            }
+        ));
+
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.gpr[Register::Rax as usize] = address;
+        state.rflags = 0x8d7;
+        state.sse.as_mut().unwrap().xmm[0] = [0x55; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0xaa; 16];
+        let flags_before = state.rflags;
+        let mxcsr_before = state.sse.as_ref().unwrap().mxcsr;
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: address,
+            data: source.clone(),
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(memory.reads, vec![(address, 16)]);
+        let sse = state.sse.as_ref().unwrap();
+        let mut actual = [0u8; 32];
+        actual[..16].copy_from_slice(&sse.xmm[0]);
+        actual[16..].copy_from_slice(&sse.ymm_hi[0]);
+        assert_eq!(actual, expected);
+        assert_eq!(state.rflags, flags_before);
+        assert_eq!(sse.mxcsr, mxcsr_before);
+    }
+
+    // The register source is XMM-width even though the destination is YMM.
+    // Destination/source aliases and VEX.R/B extensions use the captured source.
+    for (code, destination, source_register) in [
+        (&[0xc4, 0xe2, 0x7d, 0x25, 0xd2][..], 2usize, 2usize),
+        (&[0xc4, 0x42, 0x7d, 0x25, 0xc2][..], 8usize, 10usize),
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[source_register].copy_from_slice(&source);
+        if destination != source_register {
+            sse.xmm[destination] = [0x55; 16];
+            sse.ymm_hi[destination] = [0xaa; 16];
+        } else {
+            sse.ymm_hi[destination] = [0xaa; 16];
+        }
+        let mut memory = Ram::new(CODE, code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        let sse = state.sse.as_ref().unwrap();
+        let mut actual = [0u8; 32];
+        actual[..16].copy_from_slice(&sse.xmm[destination]);
+        actual[16..].copy_from_slice(&sse.ymm_hi[destination]);
+        assert_eq!(actual, expected);
+    }
+
+    // A fault in the second half of the architectural m128 read preserves the
+    // entire destination and RIP; the interpreter issues one 16-byte read.
+    let fault_address = address + 8;
+    let code = [0xc4, 0xe2, 0xfd, 0x25, 0x00];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.gpr[Register::Rax as usize] = address;
+    state.sse.as_mut().unwrap().xmm[0] = [0x66; 16];
+    state.sse.as_mut().unwrap().ymm_hi[0] = [0x77; 16];
+    let before = state.clone();
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: address,
+        data: source,
+        reads: Vec::new(),
+        fail_at: Some(fault_address),
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(
+        outcome,
+        StepOutcome::Fault(ref fault)
+            if fault.vector == 14 && fault.linear_address == Some(fault_address)
+    ));
+    assert_eq!(memory.reads, vec![(address, 16)]);
+    assert_eq!(state, before);
+
+    // The reserved-vvvv #UD and missing-XCR0 #UD both precede the m128 read.
+    for (bad_code, xcr0) in [
+        ([0xc4, 0xe2, 0x75, 0x25, 0x00], 0b110),
+        ([0xc4, 0xe2, 0xfd, 0x25, 0x00], 0b010),
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(xcr0);
+        state.gpr[Register::Rax as usize] = address;
+        let before = state.clone();
+        let mut memory = LogicTraceMemory {
+            code: bad_code.to_vec(),
+            data_base: address,
+            data: vec![0; 16],
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert!(memory.reads.is_empty());
+        assert_eq!(state, before);
+    }
+}
+
+#[test]
 fn vex256_vpdpbusds_saturates_dword_accumulators_and_obeys_xcr0() {
     // {vex} vpdpbusds ymm0, ymm1, ymm2: signed saturation applies to the
     // accumulator plus each four-byte dot product, independently per dword lane.

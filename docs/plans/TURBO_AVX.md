@@ -813,3 +813,17 @@ XCR0. Invalid pp, a memory ModRM form and an invalid extension produce `#UD`
 without reading guest data. The source form, width ownership and edge behavior
 match the Intel SDM rev. 090 Vol. 2B `PSRLQ` entry. No CPUID or Turbo template
 changed; these checks do not establish target dispatch or performance.
+
+The next kernel-specific A7.2e slice adds direct memory coverage for
+`VPMOVSXDQ ymm, m128` (`VEX.256.66.0F38.WIG 25 /r`). Both W values are accepted;
+the decoder requires reserved `vvvv=1111b`, and L=1 selects the YMM result.
+The interpreter reads one exact, unaligned 16-byte source and sign-extends its
+four dwords to four qwords. `a7_2e_vpmovsxdq_ymm_m128_reads_exactly_and_faults_before_commit`
+checks both W values, INT32 boundary lanes, register aliasing and extended
+R/B indices, a fault in the second half of the m128 read with unchanged
+destination/RIP, and reserved-vvvv or missing-XCR0 #UD before data access.
+The four input dwords include `INT32_MIN` and `INT32_MAX`. Source form and
+semantics follow the Intel SDM rev. 090 Vol. 2B `PMOVSX` entry in the
+[official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+CPUID remains unchanged; this is interpreter coverage, not Geekbench dispatch
+or performance evidence.

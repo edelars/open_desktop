@@ -1146,7 +1146,7 @@ counter proved the instruction retired on the completed guest path.
 | `VPDPBUSDS` | VEX.256.66.0F38.W0 `51 /r` | AVX-VNNI | YMM accumulator, unsigned-byte src1, signed-byte r/m | `vex256_vpdpbusds_saturates_dword_accumulators_and_obeys_xcr0` covers opcode 51. |
 | `VPERM2I128` | VEX.256.66.0F3A.W0 `46 /r ib` | AVX2 | two YMM sources; imm8 selects/zeros 128-bit halves | Named test covers a selected register immediate. |
 | `VPMOVSXBD` | VEX.256.66.0F38.WIG `21 /r` | AVX2 | XMM or m64 source; sign-extend 8 bytes to 8 dwords | Named widening test proves register execution; source width is 8B. |
-| `VPMOVSXDQ` | VEX.256.66.0F38.WIG `25 /r` | AVX2 | XMM or m128 source; sign-extend 4 dwords to 4 qwords | Named widening test proves register execution; no direct m128 memory/fault execution was identified. |
+| `VPMOVSXDQ` | VEX.256.66.0F38.WIG `25 /r` | AVX2 | XMM or m128 source; sign-extend exactly 4 dwords to 4 qwords | `a7_2e_vpmovsxdq_ymm_m128_reads_exactly_and_faults_before_commit` covers W=0/1, unaligned exact-16-byte m128 reads, four input dwords including INT32_MIN/MAX, XMM alias and extended R/B register forms, second-half #PF no-commit, reserved-vvvv #UD before data access, and missing-XCR0 #UD before data access. |
 | `VPMULDQ` | VEX.256.66.0F38.WIG `28 /r` | AVX2 | signed even dword lanes produce qwords | Named AVX2 integer test covers register form; W=1 decode is accepted. |
 | `VPMULLD` | VEX.256.66.0F38.WIG `40 /r` | AVX2 | low 32 bits of dword products | Named AVX2 integer test covers register form; W=1 decode is accepted. |
 | `VPSLLVD` | VEX.256.66.0F38.W0 `47 /r` | AVX2 | per-dword counts from vector or m256 | Named AVX2 integer test covers register form; exact memory-source/fault and W behavior remain to reconcile. |
