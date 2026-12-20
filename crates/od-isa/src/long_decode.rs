@@ -3850,13 +3850,15 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
-    /// A7.2d: VEX.128 SSE4.1 packed min/max forms. `src1` is VEX.vvvv and
-    /// `source` is ModRM.r/m; the valid 256-bit AVX2 siblings stay unsupported.
+    /// A7.2d: VEX.128 SSE4.1 binary forms. `src1` is VEX.vvvv and `source` is
+    /// ModRM.r/m; blend forms additionally use `immediate`. Valid 256-bit
+    /// AVX2 siblings stay unsupported.
     VexSse41Binary {
         kind: Sse41Kind,
         destination: u8,
         src1: u8,
         source: Sse3Source,
+        immediate: u8,
     },
     /// AVX.128 packed byte/word-to-wider-element conversion with reserved vvvv.
     VexSse41Widen {
@@ -15073,6 +15075,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        if vex.map == 3 && opcode_byte == 0x0e && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         if vex.map == 2 && matches!(opcode_byte, 0x20 | 0x22..=0x24 | 0x30..=0x35) && vex.pp != 1 {
             return Err(DecodeError::Invalid {
                 opcode,
@@ -15424,6 +15432,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         let vex_sse41_pack = if vex.map == 2 && vex.pp == 1 && opcode_byte == 0x2b {
             Some(Sse41Kind::Packusdw)
+        } else {
+            None
+        };
+        let vex_sse41_blendw = if vex.map == 3 && vex.pp == 1 && opcode_byte == 0x0e {
+            Some(Sse41Kind::Pblendw)
         } else {
             None
         };
@@ -15954,6 +15967,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             || vex_sse41_minmax.is_some()
             || vex_sse41_compare.is_some()
             || vex_sse41_pack.is_some()
+            || vex_sse41_blendw.is_some()
             || vex_sse41_widen_bytes.is_some()
         {
             if prefixes.operand_override {
@@ -16056,6 +16070,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 destination,
                 src1,
                 source,
+                immediate: 0,
             }
         } else if let Some(kind) = vex_sse41_compare {
             if vex.l {
@@ -16066,6 +16081,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 destination,
                 src1,
                 source,
+                immediate: 0,
             }
         } else if let Some(kind) = vex_sse41_pack {
             if vex.l {
@@ -16076,6 +16092,19 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 destination,
                 src1,
                 source,
+                immediate: 0,
+            }
+        } else if let Some(kind) = vex_sse41_blendw {
+            if vex.l {
+                return Err(unsupported(self.length));
+            }
+            let immediate = self.byte()?;
+            Operation::VexSse41Binary {
+                kind,
+                destination,
+                src1,
+                source,
+                immediate,
             }
         } else if let Some((sign_extend, source_element_bytes, destination_element_bytes)) =
             vex_sse41_widen_bytes
