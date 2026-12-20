@@ -76018,6 +76018,22 @@ fn step_vex_cross(
     if let Some(outcome) = sse_fp_gate(state) {
         return Ok(outcome);
     }
+    if matches!(
+        kind,
+        K::MaskmovpsLoad | K::MaskmovpdLoad | K::MaskmovpsStore | K::MaskmovpdStore
+    ) {
+        return step_vex_maskmov(
+            state,
+            memory,
+            context,
+            kind,
+            bits,
+            destination,
+            src1,
+            source,
+            next_rip,
+        );
+    }
     let wide = bits == 256;
     // Source bytes: register form lanes, or memory of the operand width.
     let src_bytes_len = match kind {
@@ -76375,6 +76391,9 @@ fn step_vex_cross(
         }
         K::Vptest => unreachable!("VPTEST returned after updating RFLAGS above"),
         K::Vtestps | K::Vtestpd => unreachable!("VTEST returned after updating RFLAGS above"),
+        K::MaskmovpsLoad | K::MaskmovpdLoad | K::MaskmovpsStore | K::MaskmovpdStore => {
+            unreachable!("VMASKMOV returned through the sparse lane executor above")
+        }
     }
     let sse = state.sse.as_mut().expect("checked above");
     sse.xmm[d].copy_from_slice(&out[..16]);
@@ -76382,6 +76401,91 @@ fn step_vex_cross(
         sse.ymm_hi[d].copy_from_slice(&out[16..]);
     } else {
         sse.ymm_hi[d] = [0; 16];
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// Executes AVX VMASKMOVPS/PD using one memory operation per active element.
+/// Mask-off lanes never form or validate an effective address, which preserves
+/// the architectural no-access guarantee at faults and across unmapped pages.
+fn step_vex_maskmov(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    kind: crate::long_decode::VexCrossKind,
+    bits: u32,
+    destination: u8,
+    mask_register: u8,
+    source: Sse3Source,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use crate::long_decode::VexCrossKind as K;
+    let (is_load, element_bytes) = match kind {
+        K::MaskmovpsLoad => (true, 4usize),
+        K::MaskmovpdLoad => (true, 8usize),
+        K::MaskmovpsStore => (false, 4usize),
+        K::MaskmovpdStore => (false, 8usize),
+        _ => unreachable!("only VMASKMOV forms use the sparse lane executor"),
+    };
+    let Sse3Source::Memory(operand) = source else {
+        unreachable!("decoder rejects VMASKMOV register r/m forms")
+    };
+    let vector_bytes = (bits / 8) as usize;
+    let lane_count = vector_bytes / element_bytes;
+    let sse = state.sse.as_ref().expect("VEX state was gated");
+    let mut mask = [0u8; 32];
+    mask[..16].copy_from_slice(&sse.xmm[usize::from(mask_register)]);
+    if bits == 256 {
+        mask[16..].copy_from_slice(&sse.ymm_hi[usize::from(mask_register)]);
+    }
+    let mut data = [0u8; 32];
+    if !is_load {
+        data[..16].copy_from_slice(&sse.xmm[usize::from(destination)]);
+        if bits == 256 {
+            data[16..].copy_from_slice(&sse.ymm_hi[usize::from(destination)]);
+        }
+    }
+    let mut loaded = [0u8; 32];
+
+    for lane in 0..lane_count {
+        let lane_start = lane * element_bytes;
+        if mask[lane_start + element_bytes - 1] & 0x80 == 0 {
+            continue;
+        }
+        // Add the lane displacement to the decoded addressing expression and
+        // validate only this active element through the common range checker.
+        let mut lane_operand = operand;
+        lane_operand.displacement = lane_operand.displacement.wrapping_add(lane_start as i64);
+        lane_operand.size = if element_bytes == 4 {
+            crate::OperandSize::Dword
+        } else {
+            crate::OperandSize::Qword
+        };
+        let address = match lane_operand.access_range_address_48(state, next_rip, element_bytes) {
+            Ok(address) => address,
+            Err(error) => return report_memory_error(error),
+        };
+        let range = lane_start..lane_start + element_bytes;
+        if is_load {
+            if let Err(error) = memory.read(address, context, &mut loaded[range.clone()]) {
+                return report_memory_error(error);
+            }
+        } else if let Err(error) = memory.write(address, context, &data[range]) {
+            // Earlier active stores may already have completed. Intel does not
+            // specify their order/rollback on a later active-lane fault.
+            return report_memory_error(error);
+        }
+    }
+
+    if is_load {
+        let sse = state.sse.as_mut().expect("VEX state was gated");
+        sse.xmm[usize::from(destination)].copy_from_slice(&loaded[..16]);
+        sse.ymm_hi[usize::from(destination)].copy_from_slice(if bits == 256 {
+            &loaded[16..32]
+        } else {
+            &[0; 16]
+        });
     }
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)

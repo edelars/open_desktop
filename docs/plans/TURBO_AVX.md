@@ -403,7 +403,17 @@ Proposed gates:
    flags, alias, memory-fault and gate coverage; tracked `rflags_defined`
    propagation remains untested because no supported tracked AVX admission
    profile accepts VPTEST. VTESTPS/PD now have a direct sign-bit-only flags,
-   alias, memory-fault and gate slice. AVX masked moves remain separate work.
+   alias, memory-fault and gate slice. VMASKMOVPS/PD loads and stores now have
+   a dedicated sparse-lane slice for both element sizes and vector widths:
+   only sign-active lanes access memory, inactive loads zero and inactive
+   stores leave memory untouched. Tests cover all-zero masks over inaccessible
+   addresses, inactive page-crossing lanes, active-lane #PF, load
+   destination/RIP preservation, store off-lane preservation, unaligned
+   access, invalid pp/W/register-r/m #UD and OSXSAVE/XCR0 ordering. This follows
+   Intel SDM rev. 090 Vol. 2C `VMASKMOVPS/PD` (p. 2461); it does not constrain
+   completion order or rollback between active store lanes after a fault.
+   VMASKMOVDQU remains a separate, unimplemented form with its distinct
+   implicit-address and masked-fault contract.
    VLDDQU now has an unaligned memory-only load slice for both widths, WIG,
    reserved-vvvv/register #UD, page-fault atomicity and OSXSAVE/XCR0 order;
    its implementation-dependent wider physical loads are not constrained by

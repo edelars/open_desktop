@@ -94,6 +94,86 @@ struct LogicTraceMemory {
     fail_at: Option<u64>,
 }
 
+struct MaskMoveTraceMemory {
+    code: Vec<u8>,
+    base: u64,
+    data: Vec<u8>,
+    reads: Vec<(u64, usize)>,
+    writes: Vec<(u64, usize)>,
+    fault_at: Option<u64>,
+}
+
+impl MaskMoveTraceMemory {
+    fn new(code: &[u8], base: u64, size: usize, fault_at: Option<u64>) -> Self {
+        Self {
+            code: code.to_vec(),
+            base,
+            data: vec![0; size],
+            reads: Vec::new(),
+            writes: Vec::new(),
+            fault_at,
+        }
+    }
+
+    fn check_fault(&self, address: u64, len: usize) -> Result<(), MemoryError> {
+        if let Some(fault_address) = self
+            .fault_at
+            .filter(|fault| address <= *fault && *fault < address.saturating_add(len as u64))
+        {
+            return Err(MemoryError::Architectural(ArchitecturalFault {
+                vector: 14,
+                error_code: Some(0),
+                linear_address: Some(fault_address),
+            }));
+        }
+        Ok(())
+    }
+
+    fn range(&self, address: u64, len: usize) -> Result<std::ops::Range<usize>, MemoryError> {
+        let start = address
+            .checked_sub(self.base)
+            .ok_or_else(|| MemoryError::Backend("masked access below backing memory".into()))?
+            as usize;
+        let end = start
+            .checked_add(len)
+            .filter(|end| *end <= self.data.len())
+            .ok_or_else(|| MemoryError::Backend("masked access outside backing memory".into()))?;
+        Ok(start..end)
+    }
+}
+
+impl GuestMemory for MaskMoveTraceMemory {
+    fn fetch(&mut self, address: u64, _: AccessContext) -> Result<u8, MemoryError> {
+        let offset = address
+            .checked_sub(CODE)
+            .ok_or_else(|| MemoryError::Backend("fetch below VEX code".into()))?
+            as usize;
+        self.code
+            .get(offset)
+            .copied()
+            .ok_or_else(|| MemoryError::Backend("fetch past VEX code".into()))
+    }
+
+    fn read(&mut self, address: u64, _: AccessContext, out: &mut [u8]) -> Result<(), MemoryError> {
+        self.reads.push((address, out.len()));
+        self.check_fault(address, out.len())?;
+        out.copy_from_slice(&self.data[self.range(address, out.len())?]);
+        Ok(())
+    }
+
+    fn write(&mut self, address: u64, _: AccessContext, bytes: &[u8]) -> Result<(), MemoryError> {
+        self.writes.push((address, bytes.len()));
+        self.check_fault(address, bytes.len())?;
+        let range = self.range(address, bytes.len())?;
+        self.data[range].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn mfence(&mut self, _: AccessContext) -> Result<(), MemoryError> {
+        Ok(())
+    }
+}
+
 impl GuestMemory for LogicTraceMemory {
     fn fetch(&mut self, address: u64, _: AccessContext) -> Result<u8, MemoryError> {
         let offset = address
@@ -927,6 +1007,10 @@ fn vex_without_osxsave_is_ud() {
         &[0xc4, 0xe3, 0x75, 0x06, 0x00, 0x21][..], // VPERM2F128 ymm0,ymm1,m256,imm
         &[0xc4, 0xe3, 0x75, 0x18, 0x00, 0x01][..], // VINSERTF128 ymm0,ymm1,m128,imm
         &[0xc4, 0xe3, 0x7d, 0x19, 0x08, 0x01][..], // VEXTRACTF128 m128,ymm1,imm
+        &[0xc4, 0xe2, 0x71, 0x2c, 0x00][..],       // VMASKMOVPS xmm0,[rax],xmm1
+        &[0xc4, 0xe2, 0x75, 0x2d, 0x00][..],       // VMASKMOVPD ymm0,[rax],ymm1
+        &[0xc4, 0xe2, 0x71, 0x2e, 0x00][..],       // VMASKMOVPS [rax],xmm1,xmm0
+        &[0xc4, 0xe2, 0x75, 0x2f, 0x00][..],       // VMASKMOVPD [rax],ymm1,xmm0
     ] {
         let mut state = LongModeState::default();
         state.rip = CODE;
@@ -975,7 +1059,7 @@ fn vex_without_osxsave_is_ud() {
 /// missing gate or incorrect ordering becomes a recorded guest read.
 #[test]
 fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
-    let forms: [&[u8]; 25] = [
+    let forms: [&[u8]; 29] = [
         &[0xc5, 0xf0, 0x58, 0x00],       // VADDPS xmm0,xmm1,[rax] -> VexFpArith
         &[0xc5, 0xf8, 0x10, 0x00],       // VMOVUPS xmm0,[rax] -> VexMove128
         &[0xc5, 0xf0, 0x57, 0x00],       // VXORPS xmm0,xmm1,[rax] -> VexLogicPermute
@@ -1001,6 +1085,10 @@ fn vex_xcr0_gate_precedes_memory_access_across_step_families() {
         &[0xc4, 0xe3, 0x71, 0x0a, 0x00, 0x03], // VROUNDSS xmm0,xmm1,[rax],imm8
         &[0xc4, 0xe1, 0x70, 0xc2, 0x18, 0x00], // VCMPPS xmm3,xmm1,[rax],EQ
         &[0xc4, 0xe1, 0x75, 0xc2, 0x18, 0x00], // VCMPPD ymm3,ymm1,[rax],EQ
+        &[0xc4, 0xe2, 0x71, 0x2c, 0x00], // VMASKMOVPS xmm0,[rax],xmm1
+        &[0xc4, 0xe2, 0x75, 0x2d, 0x00], // VMASKMOVPD ymm0,[rax],ymm1
+        &[0xc4, 0xe2, 0x71, 0x2e, 0x00], // VMASKMOVPS [rax],xmm1,xmm0
+        &[0xc4, 0xe2, 0x75, 0x2f, 0x00], // VMASKMOVPD [rax],ymm1,xmm0
     ];
 
     for code in forms {
@@ -10608,4 +10696,355 @@ fn a7_2c_f128_forms_use_vex_r_b_extended_registers() {
     assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
     assert_eq!(state.sse.as_ref().unwrap().xmm[9], [0x52; 16]);
     assert_eq!(state.sse.as_ref().unwrap().ymm_hi[9], [0; 16]);
+}
+
+#[test]
+fn a7_2c_vmaskmov_ps_pd_load_store_matrix_is_sparse_and_lane_exact() {
+    for (opcode, element_bytes, is_load) in [
+        (0x2c, 4usize, true),
+        (0x2d, 8usize, true),
+        (0x2e, 4usize, false),
+        (0x2f, 8usize, false),
+    ] {
+        for wide in [false, true] {
+            let bits = if wide { 256 } else { 128 };
+            let lane_count = bits as usize / 8 / element_bytes;
+            let p1 = 0x71 | if wide { 0x04 } else { 0 };
+            let code = [0xc4, 0xe2, p1, opcode, 0x00]; // mask xmm1/ymm1, [rax]
+            let mut state = state_with(CR4_OSXSAVE);
+            state.gpr[Register::Rax as usize] = DATA + 1; // deliberately unaligned
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[0] = [0xa5; 16];
+            sse.ymm_hi[0] = [0xb6; 16];
+            for lane in 0..lane_count {
+                let start = lane * element_bytes;
+                // Sign controls activity; vary every other mask bit independently.
+                let active = lane % 2 == 0;
+                let non_sign = (lane as u8).wrapping_mul(19) | 1;
+                if start < 16 {
+                    sse.xmm[1][start..start + element_bytes].fill(non_sign);
+                    sse.xmm[1][start + element_bytes - 1] =
+                        (non_sign & 0x7f) | if active { 0x80 } else { 0 };
+                    sse.xmm[0][start..start + element_bytes].fill(0x40 + lane as u8);
+                } else {
+                    let lane_offset = start - 16;
+                    sse.ymm_hi[1][lane_offset..lane_offset + element_bytes].fill(non_sign);
+                    sse.ymm_hi[1][lane_offset + element_bytes - 1] =
+                        (non_sign & 0x7f) | if active { 0x80 } else { 0 };
+                    sse.ymm_hi[0][lane_offset..lane_offset + element_bytes].fill(0x60 + lane as u8);
+                }
+            }
+            let mask = if wide {
+                [sse.xmm[1], sse.ymm_hi[1]].concat()
+            } else {
+                sse.xmm[1].to_vec()
+            };
+            let source = if wide {
+                [sse.xmm[0], sse.ymm_hi[0]].concat()
+            } else {
+                sse.xmm[0].to_vec()
+            };
+            let mut memory = MaskMoveTraceMemory::new(&code, DATA, 0x2000, None);
+            for byte in 0..32 {
+                memory.data[1 + byte] = 0x10 + byte as u8;
+            }
+            let original = memory.data.clone();
+            let before_xmm = sse.xmm[0];
+            let before_hi = sse.ymm_hi[0];
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Advanced),
+                "{code:02x?}: {outcome:?}"
+            );
+            let mut expected_accesses = Vec::new();
+            let mut expected_data = original.clone();
+            let mut expected_loaded = vec![0; bits as usize / 8];
+            for lane in 0..lane_count {
+                let start = lane * element_bytes;
+                let active = mask[start + element_bytes - 1] & 0x80 != 0;
+                if !active {
+                    continue;
+                }
+                let address = DATA + 1 + start as u64;
+                expected_accesses.push((address, element_bytes));
+                if is_load {
+                    expected_loaded[start..start + element_bytes]
+                        .copy_from_slice(&original[1 + start..1 + start + element_bytes]);
+                } else {
+                    expected_data[1 + start..1 + start + element_bytes]
+                        .copy_from_slice(&source[start..start + element_bytes]);
+                }
+            }
+            if is_load {
+                assert_eq!(memory.reads, expected_accesses, "{code:02x?}");
+                assert!(memory.writes.is_empty(), "{code:02x?}");
+                let sse = state.sse.as_ref().unwrap();
+                assert_eq!(&sse.xmm[0][..], &expected_loaded[..16], "{code:02x?}");
+                assert_eq!(
+                    sse.ymm_hi[0],
+                    if wide {
+                        expected_loaded[16..32].try_into().unwrap()
+                    } else {
+                        [0; 16]
+                    },
+                    "{code:02x?}"
+                );
+                assert_ne!(
+                    sse.xmm[0], before_xmm,
+                    "fixture should change loaded result"
+                );
+                if wide {
+                    assert_ne!(sse.ymm_hi[0], before_hi);
+                }
+            } else {
+                assert!(memory.reads.is_empty(), "{code:02x?}");
+                assert_eq!(memory.writes, expected_accesses, "{code:02x?}");
+                assert_eq!(memory.data, expected_data, "inactive store lanes changed");
+                let sse = state.sse.as_ref().unwrap();
+                assert_eq!(sse.xmm[0], before_xmm);
+                assert_eq!(sse.ymm_hi[0], before_hi);
+            }
+            assert_eq!(state.rip, CODE + code.len() as u64);
+        }
+    }
+}
+
+#[test]
+fn a7_2c_vmaskmov_zero_and_inactive_page_lanes_do_not_access_memory() {
+    for (opcode, element_bytes, is_store) in [
+        (0x2c, 4usize, false),
+        (0x2d, 8usize, false),
+        (0x2e, 4usize, true),
+        (0x2f, 8usize, true),
+    ] {
+        for wide in [false, true] {
+            let p1 = 0x71 | if wide { 0x04 } else { 0 };
+            let code = [0xc4, 0xe2, p1, opcode, 0x00];
+            // A canonical address that the backend treats as unmapped must be
+            // irrelevant when every mask sign bit is clear.
+            let mut state = state_with(CR4_OSXSAVE);
+            state.gpr[Register::Rax as usize] = 0xffff_ffff_ffff_f000;
+            state.sse.as_mut().unwrap().xmm[1] = [0x01; 16];
+            state.sse.as_mut().unwrap().ymm_hi[1] = [0x7f; 16];
+            let before = state.clone();
+            let mut memory =
+                MaskMoveTraceMemory::new(&code, DATA, 0x2000, Some(0xffff_ffff_ffff_f000));
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Advanced),
+                "{code:02x?}: {outcome:?}"
+            );
+            assert!(memory.reads.is_empty());
+            assert!(memory.writes.is_empty());
+            if is_store {
+                let mut expected = before.clone();
+                expected.rip = CODE + code.len() as u64;
+                assert_eq!(state, expected, "{code:02x?}");
+            } else {
+                assert_eq!(state.sse.as_ref().unwrap().xmm[0], [0; 16]);
+                assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+            }
+
+            // Lane zero is mapped and selected; the next lane begins at the
+            // inaccessible page. The inactive lane must neither fault nor be
+            // sent to the memory backend.
+            let mut boundary = state_with(CR4_OSXSAVE);
+            let base = DATA + 0x1000 - element_bytes as u64;
+            boundary.gpr[Register::Rax as usize] = base;
+            let sse = boundary.sse.as_mut().unwrap();
+            sse.xmm[1] = [0; 16];
+            sse.ymm_hi[1] = [0; 16];
+            sse.xmm[1][element_bytes - 1] = 0x80;
+            let mut memory = MaskMoveTraceMemory::new(&code, DATA, 0x2000, Some(DATA + 0x1000));
+            let outcome =
+                execute::step(&mut boundary, &mut memory, AccessContext::default()).unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Advanced),
+                "{code:02x?}: {outcome:?}"
+            );
+            assert_eq!(memory.reads.len() + memory.writes.len(), 1, "{code:02x?}");
+            assert_eq!(
+                if is_store {
+                    &memory.writes
+                } else {
+                    &memory.reads
+                },
+                &[(base, element_bytes)],
+                "{code:02x?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a7_2c_vmaskmov_active_faults_preserve_load_destination_and_store_offlanes() {
+    for (opcode, element_bytes, is_store) in [
+        (0x2c, 4usize, false),
+        (0x2d, 8usize, false),
+        (0x2e, 4usize, true),
+        (0x2f, 8usize, true),
+    ] {
+        for wide in [false, true] {
+            let bits = if wide { 256 } else { 128 };
+            let lane_count = bits as usize / 8 / element_bytes;
+            let target_lane = lane_count - 1;
+            let p1 = 0x71 | if wide { 0x04 } else { 0 };
+            let code = [0xc4, 0xe2, p1, opcode, 0x00];
+            let mut state = state_with(CR4_OSXSAVE);
+            state.gpr[Register::Rax as usize] = DATA;
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[0] = [0x55; 16];
+            sse.ymm_hi[0] = [0x66; 16];
+            sse.xmm[1] = [0; 16];
+            sse.ymm_hi[1] = [0; 16];
+            if !is_store {
+                sse.xmm[1][element_bytes - 1] = 0x80; // an earlier active load succeeds
+            }
+            let target_start = target_lane * element_bytes;
+            if target_start < 16 {
+                sse.xmm[1][target_start + element_bytes - 1] = 0x80;
+            } else {
+                sse.ymm_hi[1][target_start - 16 + element_bytes - 1] = 0x80;
+            }
+            let before_xmm = sse.xmm[0];
+            let before_hi = sse.ymm_hi[0];
+            let before_rip = state.rip;
+            let before_state = state.clone();
+            let fault_at = DATA + target_start as u64;
+            let mut memory = MaskMoveTraceMemory::new(&code, DATA, 0x2000, Some(fault_at));
+            memory.data.fill(0x31);
+            let original = memory.data.clone();
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Fault(ref fault)
+                    if fault.vector == 14 && fault.linear_address == Some(fault_at)),
+                "{code:02x?}: {outcome:?}"
+            );
+            assert_eq!(state.rip, before_rip, "faulting instruction advanced RIP");
+            let sse = state.sse.as_ref().unwrap();
+            assert_eq!(sse.xmm[0], before_xmm, "fault changed XMM destination/data");
+            assert_eq!(
+                sse.ymm_hi[0], before_hi,
+                "fault changed YMM destination/data"
+            );
+            if is_store {
+                assert_eq!(memory.writes, vec![(fault_at, element_bytes)]);
+                assert!(memory.reads.is_empty());
+                for lane in 0..lane_count {
+                    if lane == target_lane {
+                        continue;
+                    }
+                    let start = lane * element_bytes;
+                    assert_eq!(
+                        &memory.data[start..start + element_bytes],
+                        &original[start..start + element_bytes],
+                        "inactive lane {lane} changed"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    memory.reads,
+                    vec![(DATA, element_bytes), (fault_at, element_bytes)]
+                );
+                assert!(memory.writes.is_empty());
+                assert_eq!(
+                    state, before_state,
+                    "later #PF committed earlier loaded lanes"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a7_2c_vmaskmov_invalid_encodings_are_ud_before_memory_access() {
+    for opcode in [0x2c, 0x2d, 0x2e, 0x2f] {
+        for p1 in [0x70, 0x72, 0x73, 0xf1] {
+            // pp != 66 or W=1
+            let code = [0xc4, 0xe2, p1, opcode, 0x00];
+            let mut state = state_with(CR4_OSXSAVE);
+            state.gpr[Register::Rax as usize] = u64::MAX;
+            let before = state.clone();
+            let mut memory = VexAdmissionMemory::new(&code);
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+                "{code:02x?}: {outcome:?}"
+            );
+            assert_eq!(state, before, "{code:02x?}");
+            assert!(memory.reads.is_empty());
+            assert!(memory.writes.is_empty());
+        }
+        let code = [0xc4, 0xe2, 0x71, opcode, 0xc0]; // ModRM.r/m register, not memory
+        let mut state = state_with(CR4_OSXSAVE);
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(state, before, "{code:02x?}");
+        assert!(memory.reads.is_empty());
+        assert!(memory.writes.is_empty());
+    }
+}
+
+#[test]
+fn a7_2c_vmaskmov_load_aliases_mask_and_uses_extended_registers() {
+    let code = [0xc4, 0x42, 0x79, 0x2c, 0x00]; // VMASKMOVPS xmm8,[r8],xmm0
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::R8 as usize] = DATA;
+    state.sse.as_mut().unwrap().xmm[0] = [0xff; 16];
+    let mut memory = MaskMoveTraceMemory::new(&code, DATA, 0x100, None);
+    for (index, byte) in memory.data.iter_mut().enumerate() {
+        *byte = index as u8 ^ 0x9b;
+    }
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(
+        memory.reads,
+        vec![(DATA, 4), (DATA + 4, 4), (DATA + 8, 4), (DATA + 12, 4)]
+    );
+    assert_eq!(&state.sse.as_ref().unwrap().xmm[8][..], &memory.data[..16]);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[8], [0; 16]);
+
+    // Destination and mask alias in the architectural encoding: snapshot the
+    // old mask before committing the zero-filled/loaded destination.
+    let code = [0xc4, 0xe2, 0x79, 0x2c, 0x00]; // xmm0 mask and destination
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA;
+    state.sse.as_mut().unwrap().xmm[0] = [0; 16];
+    state.sse.as_mut().unwrap().xmm[0][3] = 0x80;
+    let mut memory = MaskMoveTraceMemory::new(&code, DATA, 0x100, None);
+    memory.data[..16].fill(0x42);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    let mut expected = [0; 16];
+    expected[0..4].fill(0x42);
+    assert_eq!(state.sse.as_ref().unwrap().xmm[0], expected);
+
+    // Store data and mask may name the same register. Each lane's sign bit
+    // still comes from the original mask snapshot while the same bytes are
+    // used as the lane's store data.
+    let code = [0xc4, 0xe2, 0x79, 0x2e, 0x00];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA;
+    let mut vector = [0x21; 16];
+    for lane in 0..4 {
+        vector[lane * 4 + 3] = 0x80 + lane as u8;
+    }
+    state.sse.as_mut().unwrap().xmm[0] = vector;
+    let mut memory = MaskMoveTraceMemory::new(&code, DATA, 0x100, None);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(
+        memory.writes,
+        vec![(DATA, 4), (DATA + 4, 4), (DATA + 8, 4), (DATA + 12, 4)]
+    );
+    assert_eq!(&memory.data[..16], &vector);
 }

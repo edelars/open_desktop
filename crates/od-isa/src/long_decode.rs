@@ -1572,6 +1572,14 @@ pub enum VexCrossKind {
     Vtestps,
     /// `66 0F38.W0 0F /r` VTESTPD: ModRM.reg and r/m are the two input vectors.
     Vtestpd,
+    /// `66 0F38.W0 2C /r` VMASKMOVPS load; r/m is a sparse memory source.
+    MaskmovpsLoad,
+    /// `66 0F38.W0 2D /r` VMASKMOVPD load; r/m is a sparse memory source.
+    MaskmovpdLoad,
+    /// `66 0F38.W0 2E /r` VMASKMOVPS store; r/m is a sparse memory destination.
+    MaskmovpsStore,
+    /// `66 0F38.W0 2F /r` VMASKMOVPD store; r/m is a sparse memory destination.
+    MaskmovpdStore,
     /// `66 0F38 5A` VBROADCASTI128.
     Broadcasti128,
     /// `66 0F D7` VPMOVMSKB r32/r64, ymm (mask over the full width).
@@ -15521,6 +15529,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
         if vex.map == 2 && matches!(opcode_byte, 0x18..=0x1a) && !prefixes.operand_override {
             return Err(invalid(self.length));
         }
+        // The AVX VMASKMOVPS/PD forms use pp=66 and W=0. Reject aliases with
+        // another mandatory prefix or W=1 before decoding/accessing operands.
+        if vex.map == 2
+            && matches!(opcode_byte, 0x2c..=0x2f)
+            && (!prefixes.operand_override || vex.w)
+        {
+            return Err(invalid(self.length));
+        }
         // VPERMIL register-control and immediate-control forms are W=0 with
         // mandatory pp=66. Reject matching map/opcode candidates with another
         // prefix or W bit as architectural #UD before reading an operand.
@@ -15562,6 +15578,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 (0x1c, true, _) => Some(VexCrossKind::Pabsb),
                 (0x1d, true, _) => Some(VexCrossKind::Pabsw),
                 (0x1e, true, _) => Some(VexCrossKind::Pabsd),
+                (0x2c, true, false) => Some(VexCrossKind::MaskmovpsLoad),
+                (0x2d, true, false) => Some(VexCrossKind::MaskmovpdLoad),
+                (0x2e, true, false) => Some(VexCrossKind::MaskmovpsStore),
+                (0x2f, true, false) => Some(VexCrossKind::MaskmovpdStore),
                 _ => None,
             }
         } else if vex.map == 3 {
@@ -16244,6 +16264,18 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
             // VPMOVMSKB takes a register source only.
             if kind == VexCrossKind::Pmovmskb && matches!(source, Sse3Source::Memory(_)) {
+                return Err(invalid(self.length));
+            }
+            // VMASKMOVPS/PD only encode memory in ModRM.r/m. The register
+            // source/destination forms would be #UD and must not reach execution.
+            if matches!(
+                kind,
+                VexCrossKind::MaskmovpsLoad
+                    | VexCrossKind::MaskmovpdLoad
+                    | VexCrossKind::MaskmovpsStore
+                    | VexCrossKind::MaskmovpdStore
+            ) && matches!(source, Sse3Source::Register(_))
+            {
                 return Err(invalid(self.length));
             }
             // VPERMPS/VPERMD/VPERMPD exist only as 256-bit forms (Intel SDM Vol. 2B);
