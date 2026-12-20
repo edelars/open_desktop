@@ -3858,6 +3858,12 @@ pub enum Operation {
         src1: u8,
         source: Sse3Source,
     },
+    VexSse41Compare {
+        kind: Sse41Kind,
+        destination: u8,
+        src1: u8,
+        source: Sse3Source,
+    },
     /// AVX.128 packed byte/word-to-wider-element conversion with reserved vvvv.
     VexSse41Widen {
         sign_extend: bool,
@@ -15067,6 +15073,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        if vex.map == 2 && matches!(opcode_byte, 0x29 | 0x37) && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         if vex.map == 2 && matches!(opcode_byte, 0x20 | 0x22..=0x24 | 0x30..=0x35) && vex.pp != 1 {
             return Err(DecodeError::Invalid {
                 opcode,
@@ -15402,6 +15414,15 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 0x3d => Some(Sse41Kind::Pmaxsd),
                 0x3e => Some(Sse41Kind::Pmaxuw),
                 0x3f => Some(Sse41Kind::Pmaxud),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let vex_sse41_compare = if vex.map == 2 && vex.pp == 1 {
+            match opcode_byte {
+                0x29 => Some(Sse41Kind::Pcmpeqq),
+                0x37 => Some(Sse41Kind::Pcmpgtq),
                 _ => None,
             }
         } else {
@@ -15932,6 +15953,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             || avx2.is_some()
             || vex_ssse3.is_some()
             || vex_sse41_minmax.is_some()
+            || vex_sse41_compare.is_some()
             || vex_sse41_widen_bytes.is_some()
         {
             if prefixes.operand_override {
@@ -16030,6 +16052,16 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 return Err(unsupported(self.length));
             }
             Operation::VexSse41MinMax {
+                kind,
+                destination,
+                src1,
+                source,
+            }
+        } else if let Some(kind) = vex_sse41_compare {
+            if vex.l {
+                return Err(unsupported(self.length));
+            }
+            Operation::VexSse41Compare {
                 kind,
                 destination,
                 src1,
@@ -19727,6 +19759,7 @@ impl Operation {
             | Self::VexSse2Int { source, .. }
             | Self::VexSsse3Int { source, .. }
             | Self::VexSse41MinMax { source, .. }
+            | Self::VexSse41Compare { source, .. }
             | Self::VexSse41Widen { source, .. }
             | Self::VexCross { source, .. }
             | Self::VexAvx2 { source, .. }

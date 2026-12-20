@@ -40397,6 +40397,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexSse2Int { .. }
                                 | Operation::VexSsse3Int { .. }
                                 | Operation::VexSse41MinMax { .. }
+                                | Operation::VexSse41Compare { .. }
                                 | Operation::VexSse41Widen { .. }
                                 | Operation::VexCross { .. }
                                 | Operation::VexAvx2 { .. }
@@ -51296,6 +51297,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
         | Operation::VexSse41MinMax { .. }
+        | Operation::VexSse41Compare { .. }
         | Operation::VexSse41Widen { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
@@ -51903,7 +51905,22 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         source,
     } = instruction.operation
     {
-        return step_vex_sse41_minmax(
+        return step_vex_sse41_binary(
+            state,
+            memory,
+            context,
+            (kind, destination, src1, source),
+            next_rip,
+        );
+    }
+    if let Operation::VexSse41Compare {
+        kind,
+        destination,
+        src1,
+        source,
+    } = instruction.operation
+    {
+        return step_vex_sse41_binary(
             state,
             memory,
             context,
@@ -66422,6 +66439,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
         | Operation::VexSse41MinMax { .. }
+        | Operation::VexSse41Compare { .. }
         | Operation::VexSse41Widen { .. }
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
@@ -76019,7 +76037,7 @@ fn step_vex_ssse3_int(
 
 /// A7.2d: AVX.128 packed SSE4.1 min/max. VEX.vvvv is SRC1 and ModRM.r/m
 /// is SRC2; unlike the legacy SSE path, VEX memory operands are unaligned.
-fn step_vex_sse41_minmax(
+fn step_vex_sse41_binary(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
     context: AccessContext,
