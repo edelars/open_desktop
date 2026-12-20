@@ -628,11 +628,12 @@ SDM instruction forms; `vvvv` and W constraints are instruction-specific.
 | `VPMOVMSKB ymm` | VEX.256 source register, GPR result; no memory source form | AVX2 + AVX base; XCR0[2:1] | `VexCrossKind::Pmovmskb`; memory source rejected; directed VEX tests | Partial; exact W/L and GPR-width rules require per-form test evidence. |
 | `VPSLLDQ ymm`, `VPSRLDQ ymm` | VEX.256 immediate byte shifts, 128-bit lane-local behavior | AVX2 + AVX base; XCR0[2:1] | `VexShiftImmKind` has `Pslldq` and `Psrldq`; targeted shift tests | Partial; check all W/L, imm8 and lane behavior cases. |
 | `VPBLENDD` | VEX.128/256, immediate element mask, two data sources | AVX2 + AVX base; XCR0[2:1] | no dedicated current route identified in `VexCrossKind` or `VexAvx2Kind` | Missing/unverified. |
-| `VPSLLVD/Q`, `VPSRLVD/Q`, `VPSRAVD` | VEX.128/256 variable per-lane shifts; source vector, count vector or memory, destination | AVX2 + AVX base; XCR0[2:1] | `VexAvx2Kind` has `VPSLLVD` only; decoder currently rejects W=1 for that kind | Partial; `VPSLLVQ`, logical right and arithmetic right forms absent. Exact WIG/W0 per form must follow Vol. 2. |
+| `VPSLLVD/Q`, `VPSRLVD/Q`, `VPSRAVD` | VEX.128/256 variable per-lane shifts; source vector, count vector or memory, destination | AVX2 + AVX base; XCR0[2:1] | `VPSLLVD` and `VPSRAVD` have distinct `VexAvx2Kind` routes; `VPSRAVD` is W0, VEX.vvvv is data and r/m is count | Partial; `VPSLLVQ` and logical-right forms remain absent; remaining forms require their own exact SDM contracts. |
 | `VGATHERDPD/QPD`, `VGATHERDPS/QPS`, `VPGATHERDD/DQ/QD/QQ` | VEX.128/256 indexed memory gather, VSIB; ModRM.reg is a read/write destination and VEX.vvvv is a separate read/write mask vector | AVX2 + AVX base; XCR0[2:1] | no gather operation route identified in current VEX decoder | Missing; element-by-element faults and restart state are part of the contract. |
 | `VPERM2I128` | VEX.256, two vector sources, imm8 selects/zeros 128-bit lanes | AVX2 + AVX base; XCR0[2:1] | `VexCrossKind::Perm2i128`; targeted tests exist | Partial; source form and all imm8 controls still require full directed coverage. |
 | VEX.256 `VPMOVSXBD`, `VPMOVSXDQ`, `VPMULLD`, `VPMULDQ` | VEX.256 AVX2 forms; the corresponding VEX.128 legacy-instruction promotions are AVX-owned; widening memory source is narrower than destination | AVX2 for L=1; AVX for L=0; AVX base + XCR0[2:1] | `VexAvx2Kind` currently includes these four kinds and tests the AVX2 forms | Implemented AVX2 subset; still needs per-form opcode/W/L, memory-width, `vvvv`, and #UD matrix validation. |
-| VEX.128/256 `VPSLLVD` | Variable per-lane dword shift; ModRM.reg destination, VEX.vvvv data source, ModRM.r/m count vector or memory | AVX2 + AVX base; XCR0[2:1] | `VexAvx2Kind::Psllvd`; targeted tests | Implemented subset; exact W constraint and memory/fault forms require remaining audit. |
+| VEX.128/256 `VPSLLVD` | Variable per-lane logical dword shift; ModRM.reg destination, VEX.vvvv data source, ModRM.r/m count vector or memory | AVX2 + AVX base; XCR0[2:1] | `VexAvx2Kind::Psllvd`; targeted tests | Implemented subset; exact W constraint and memory/fault forms require remaining audit. |
+| VEX.128/256 `VPSRAVD` | VEX.128/256.66.0F38.W0 `46 /r`; per-dword arithmetic right shift with lane-local counts | AVX2 + AVX base; XCR0[2:1] | `VexAvx2Kind::Psravd`; directed test covers both widths, source aliases, sign-fill counts, memory widths and fault/gate ordering | Implemented semantic subset; no CPUID change or kernel-retirement claim. |
 
 This table is not a performance claim. The full AVX2 CPUID bit owns all
 architecturally enumerated AVX2 VEX forms, including forms not present in the
@@ -1152,7 +1153,7 @@ counter proved the instruction retired on the completed guest path.
 | `VPSRAD` | VEX.256.66.0F.WIG `72 /4 ib` | AVX2 | per-lane arithmetic immediate shift | Existing tests cover selected immediate cases; full target form/edge matrix not established here. |
 | `VPSRLD` | VEX.256.66.0F.WIG `72 /2 ib` | AVX2 | per-lane logical immediate shift | Existing tests cover selected immediate cases; full target form/edge matrix not established here. |
 | `VPSRLQ` | VEX.256.66.0F.WIG `73 /2 ib` | AVX2 | per-lane logical qword immediate shift | Directed AVX2 YMM qword immediate-shift proof not identified. |
-| `VPSRAVD` | VEX.256.66.0F38.W0 `46 /r` | AVX2 | per-dword arithmetic counts from vector or m256 | No direct `VPSRAVD` test identified; distinct from the tested `VPSLLVD`. |
+| `VPSRAVD` | VEX.256.66.0F38.W0 `46 /r` | AVX2 | ModRM.reg destination; VEX.vvvv signed dword data; r/m count vector or exact m256 | Static ELF emits only YMM forms at `0x54595b` and `0x545b3e`. The directed test covers both widths, per-lane counts including >=32 sign fill, aliases, exact unaligned m128/m256 reads, #PF no-commit, invalid W/pp no-access, and XCR0 gate. |
 
 The same function also contains these XMM-width forms. Shared families are
 listed separately here to make AVX versus AVX2 ownership explicit:
@@ -1190,9 +1191,10 @@ just the rows above, and AVX-VNNI must cover its complete feature-owned opcode
 surface. The handler's missing AVX2 predicate makes this especially important.
 
 `VEXTRACTI128` now has a distinct AVX2 decode kind and directed interpreter
-coverage. First remaining closure candidates, ordered by kernel dependency
-and missing direct evidence, are `VPSRAVD`; then YMM integer
-`VPAND/VPANDN/VPXOR` and qword shift rows. `VPBROADCASTD` has direct
+coverage. The VPSRAVD semantic slice now has direct L=0 and L=1 tests; the
+target ELF itself contains only the YMM form. First remaining closure
+candidates, ordered by kernel dependency and missing direct evidence, are YMM
+integer `VPAND/VPANDN/VPXOR` and qword shift rows. `VPBROADCASTD` has direct
 register-source coverage at L=1 and m32 source coverage at L=0/1; target
 retirement remains unobserved. `VPBROADCASTQ` already has
 direct register and m64 evidence, but still needs correlation to this kernel's

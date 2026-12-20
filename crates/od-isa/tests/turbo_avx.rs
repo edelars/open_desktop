@@ -9638,6 +9638,195 @@ fn avx2_integer_widen_multiply_and_variable_shift_execute() {
 }
 
 #[test]
+fn a7_2e_vpsravd_shifts_signed_dwords_and_reads_exact_count_width() {
+    // VPSRAVD is an AVX2-only form at both widths: VEX.128/256.66.0F38.W0 46 /r.
+    // ModRM.reg is the destination, vvvv is data, and r/m supplies counts.
+    let code128 = [0xc4, 0xe2, 0x71, 0x46, 0xc2]; // vpsravd xmm0,xmm1,xmm2
+    let code256 = [0xc4, 0xe2, 0x75, 0x46, 0xc2]; // vpsravd ymm0,ymm1,ymm2
+    let code128_mem = [0xc4, 0xe2, 0x71, 0x46, 0x00]; // vpsravd xmm0,xmm1,[rax]
+    let code256_mem = [0xc4, 0xe2, 0x75, 0x46, 0x00]; // vpsravd ymm0,ymm1,[rax]
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.rflags = 0x8d7;
+    state.sse.as_mut().unwrap().xmm[1] = i32x4(i32::MIN, -9, i32::MAX, -1);
+    state.sse.as_mut().unwrap().xmm[2] = i32x4(0, 1, 31, 32);
+    state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+    let flags_before = state.rflags;
+    let mut memory = Ram::new(CODE, &code128);
+    let decoded = long_decode::decode(&mut memory, CODE, AccessContext::default())
+        .expect("VPSRAVD XMM form decodes");
+    assert!(matches!(
+        decoded.operation,
+        Operation::VexAvx2 {
+            kind: long_decode::VexAvx2Kind::Psravd,
+            bits: 128,
+            destination: 0,
+            src1: 1,
+            source: Sse3Source::Register(2),
+        }
+    ));
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(
+        state.sse.as_ref().unwrap().xmm[0],
+        i32x4(i32::MIN, -5, 0, -1)
+    );
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+    assert_eq!(state.rflags, flags_before);
+
+    // Distinct YMM lanes and per-lane counts cover sign-fill, count 31 and
+    // counts >=32 (including a high-bit count), rather than just low-half shifts.
+    state.rip = CODE;
+    state.sse.as_mut().unwrap().xmm[1] = i32x4(i32::MIN, -9, i32::MAX, -1);
+    state.sse.as_mut().unwrap().ymm_hi[1] = i32x4(i32::MIN + 1, 0x4000_0000, -33, 17);
+    state.sse.as_mut().unwrap().xmm[2] = i32x4(0, 1, 31, 32);
+    state.sse.as_mut().unwrap().ymm_hi[2] = i32x4(u32::MAX as i32, 33, 1, 30);
+    state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+    let mut memory = Ram::new(CODE, &code256);
+    let decoded = long_decode::decode(&mut memory, CODE, AccessContext::default())
+        .expect("VPSRAVD YMM form decodes");
+    assert!(matches!(
+        decoded.operation,
+        Operation::VexAvx2 {
+            kind: long_decode::VexAvx2Kind::Psravd,
+            bits: 256,
+            destination: 0,
+            src1: 1,
+            source: Sse3Source::Register(2),
+        }
+    ));
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    let sse = state.sse.as_ref().unwrap();
+    assert_eq!(sse.xmm[0], i32x4(i32::MIN, -5, 0, -1));
+    assert_eq!(sse.ymm_hi[0], i32x4(-1, 0, -17, 0));
+    assert_eq!(state.rflags, flags_before);
+
+    // A destination alias of the vvvv source must use the original data lanes.
+    let alias = [0xc4, 0xe2, 0x71, 0x46, 0xca]; // vpsravd xmm1,xmm1,xmm2
+    state.rip = CODE;
+    state.sse.as_mut().unwrap().xmm[1] = i32x4(-16, 8, -1, i32::MIN);
+    state.sse.as_mut().unwrap().xmm[2] = i32x4(2, 1, 32, 31);
+    let mut memory = Ram::new(CODE, &alias);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(state.sse.as_ref().unwrap().xmm[1], i32x4(-4, 4, -1, -1));
+
+    // The r/m count register may also be the destination; counts are captured
+    // before the vector result overwrites it.
+    let alias_counts = [0xc4, 0xe2, 0x71, 0x46, 0xd2]; // vpsravd xmm2,xmm1,xmm2
+    state.rip = CODE;
+    state.sse.as_mut().unwrap().xmm[1] = i32x4(-64, 64, i32::MIN, 9);
+    state.sse.as_mut().unwrap().xmm[2] = i32x4(2, 1, 31, 33);
+    let mut memory = Ram::new(CODE, &alias_counts);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(state.sse.as_ref().unwrap().xmm[2], i32x4(-16, 32, -1, 0));
+
+    // Memory r/m is an unaligned, full-width count vector (m128 at L=0,
+    // m256 at L=1); faults leave the destination and RIP untouched.
+    for (code, bits, expected_width) in [
+        (&code128_mem[..], 128, 16usize),
+        (&code256_mem[..], 256, 32usize),
+    ] {
+        let mut memory_state = state_with(CR4_OSXSAVE);
+        memory_state.xcr0 = Some(0b110);
+        memory_state.rip = CODE;
+        memory_state.gpr[Register::Rax as usize] = DATA + 3;
+        memory_state.sse.as_mut().unwrap().xmm[1] = i32x4(-7, 12, i32::MIN, i32::MAX);
+        memory_state.sse.as_mut().unwrap().ymm_hi[1] = i32x4(-33, 17, -1, 1);
+        memory_state.sse.as_mut().unwrap().xmm[0] = [0x55; 16];
+        memory_state.sse.as_mut().unwrap().ymm_hi[0] = [0xaa; 16];
+        let before = memory_state.clone();
+        let expected_reads = if bits == 128 {
+            vec![(DATA + 3, 16)]
+        } else {
+            vec![(DATA + 3, 16), (DATA + 19, 16)]
+        };
+        let mut traced = FpReadTraceMemory::new(code, None);
+        let outcome =
+            execute::step(&mut memory_state, &mut traced, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{bits}: {outcome:?}"
+        );
+        assert_eq!(traced.reads, expected_reads);
+        assert_eq!(
+            memory_state.sse.as_ref().unwrap().xmm[0],
+            i32x4(-7, 12, i32::MIN, i32::MAX)
+        );
+        assert_eq!(
+            memory_state.sse.as_ref().unwrap().ymm_hi[0],
+            if bits == 128 {
+                [0; 16]
+            } else {
+                i32x4(-33, 17, -1, 1)
+            }
+        );
+
+        let mut fault_state = before.clone();
+        let mut fault_memory =
+            FpReadTraceMemory::new(code, Some(DATA + 3 + expected_width as u64 - 1));
+        let outcome = execute::step(
+            &mut fault_state,
+            &mut fault_memory,
+            AccessContext::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14));
+        assert_eq!(fault_memory.reads, expected_reads);
+        assert_eq!(fault_state, before);
+    }
+
+    // W=1 and a non-66 mandatory prefix are architectural #UD, checked before
+    // a memory count source can be read. VEX.vvvv is a real data source.
+    for malformed in [
+        &[0xc4, 0xe2, 0xf1, 0x46, 0x00][..], // W=1
+        &[0xc4, 0xe2, 0x70, 0x46, 0x00][..], // pp=none
+    ] {
+        assert!(matches!(
+            long_decode::decode(
+                &mut Ram::new(CODE, malformed),
+                CODE,
+                AccessContext::default()
+            ),
+            Err(long_decode::DecodeError::Invalid { .. })
+        ));
+        let mut invalid_state = state_with(CR4_OSXSAVE);
+        invalid_state.xcr0 = Some(0b110);
+        invalid_state.gpr[Register::Rax as usize] = DATA;
+        let before = invalid_state.clone();
+        let mut trace = VexAdmissionMemory::new(malformed);
+        let outcome =
+            execute::step(&mut invalid_state, &mut trace, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert_eq!(invalid_state, before);
+        assert!(trace.reads.is_empty());
+    }
+
+    // Missing XMM/YMM state also faults before touching the memory count vector.
+    for memory_code in [&code128_mem[..], &code256_mem[..]] {
+        let mut gated = state_with(CR4_OSXSAVE);
+        gated.xcr0 = Some(0b001);
+        gated.gpr[Register::Rax as usize] = DATA;
+        let before = gated.clone();
+        let mut trace = VexAdmissionMemory::new(memory_code);
+        let outcome = execute::step(&mut gated, &mut trace, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert_eq!(gated, before);
+        assert!(trace.reads.is_empty());
+    }
+}
+
+#[test]
 fn avx2_memory_widen_reads_exact_source_before_commit_and_rejects_reserved_encodings() {
     // vpmovsxbd ymm0, m64 [rax]: YMM elements sign-extend the eight input bytes.
     let code = [0xc4, 0xe2, 0x7d, 0x21, 0x00];

@@ -1605,6 +1605,7 @@ pub enum VexAvx2Kind {
     Pmulld,
     Pmuldq,
     Psllvd,
+    Psravd,
 }
 
 /// TURBO_AVX (remaining forms): a VEX shift-by-immediate (`66 0F 71/72/73` groups):
@@ -15443,6 +15444,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 0x25 => Some(VexAvx2Kind::Pmovsxdq),
                 0x28 => Some(VexAvx2Kind::Pmuldq),
                 0x40 => Some(VexAvx2Kind::Pmulld),
+                0x46 if !vex.w => Some(VexAvx2Kind::Psravd),
                 0x47 if !vex.w => Some(VexAvx2Kind::Psllvd),
                 _ => None,
             }
@@ -15812,6 +15814,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
         // before decoding the source operand so malformed m32 forms cannot
         // fall through to an internal Unsupported result.
         if vex.map == 2 && opcode_byte == 0x58 && (!prefixes.operand_override || vex.w) {
+            return Err(invalid(self.length));
+        }
+        // VPSRAVD is only 66.0F38.W0; reject malformed prefix fields before
+        // decoding a memory operand so they cannot be reported as unsupported.
+        if vex.map == 2 && opcode_byte == 0x46 && (!prefixes.operand_override || vex.w) {
             return Err(invalid(self.length));
         }
         // The AVX VMASKMOVPS/PD forms use pp=66 and W=0. Reject aliases with
@@ -16595,9 +16602,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
             let source_bytes = match kind {
                 VexAvx2Kind::Pmovsxbd => (bits / 32) as u64,
                 VexAvx2Kind::Pmovsxdq => (bits / 16) as u64,
-                VexAvx2Kind::Pmulld | VexAvx2Kind::Pmuldq | VexAvx2Kind::Psllvd => {
-                    (bits / 8) as u64
-                }
+                VexAvx2Kind::Pmulld
+                | VexAvx2Kind::Pmuldq
+                | VexAvx2Kind::Psllvd
+                | VexAvx2Kind::Psravd => (bits / 8) as u64,
             };
             let source = match source {
                 Sse3Source::Memory(mut mem) => {

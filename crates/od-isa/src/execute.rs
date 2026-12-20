@@ -76347,7 +76347,8 @@ fn step_vex_avx2(
         crate::long_decode::VexAvx2Kind::Pmovsxdq => (bits / 16) as usize,
         crate::long_decode::VexAvx2Kind::Pmulld
         | crate::long_decode::VexAvx2Kind::Pmuldq
-        | crate::long_decode::VexAvx2Kind::Psllvd => bits as usize / 8,
+        | crate::long_decode::VexAvx2Kind::Psllvd
+        | crate::long_decode::VexAvx2Kind::Psravd => bits as usize / 8,
     };
     let mut raw = [0u8; 32];
     match source {
@@ -76359,6 +76360,7 @@ fn step_vex_avx2(
                 crate::long_decode::VexAvx2Kind::Pmulld
                     | crate::long_decode::VexAvx2Kind::Pmuldq
                     | crate::long_decode::VexAvx2Kind::Psllvd
+                    | crate::long_decode::VexAvx2Kind::Psravd
             ) && wide
             {
                 raw[16..].copy_from_slice(&sse.ymm_hi[usize::from(index)]);
@@ -76430,6 +76432,23 @@ fn step_vex_avx2(
                 });
                 let count = u32::from_le_bytes(raw[start..start + 4].try_into().unwrap());
                 let result = if count >= 32 { 0 } else { value << count };
+                out[start..start + 4].copy_from_slice(&result.to_le_bytes());
+            }
+        }
+        crate::long_decode::VexAvx2Kind::Psravd => {
+            for lane in 0..bits as usize / 32 {
+                let start = lane * 4;
+                let value = i32::from_le_bytes(if lane < 4 {
+                    first_low[start..start + 4].try_into().unwrap()
+                } else {
+                    first_high[start - 16..start - 12].try_into().unwrap()
+                });
+                let count = u32::from_le_bytes(raw[start..start + 4].try_into().unwrap());
+                let result = if count >= 32 {
+                    if value < 0 { -1 } else { 0 }
+                } else {
+                    value >> count
+                };
                 out[start..start + 4].copy_from_slice(&result.to_le_bytes());
             }
         }

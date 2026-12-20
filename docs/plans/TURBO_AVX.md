@@ -781,3 +781,13 @@ read traces, a source #PF with no destination/RIP commit, and pp/W/vvvv and
 XCR0 rejection before memory access. The decoder now classifies wrong pp and
 W as architectural #UD before operand access. CPUID remains unchanged; the
 static ELF's runtime retirement path is still unobserved.
+
+The next kernel-specific A7.2e slice adds `VPSRAVD` as a distinct AVX2
+`VEX.128/256.66.0F38.W0 46 /r` operation, separate from `VPSLLVD` (`47 /r`).
+`VEX.vvvv` supplies signed dword data and ModRM.r/m supplies the lane-local
+count vector. Counts above 31 fill each result lane with the source sign bit;
+VEX.128 clears destination YMM-high state. Directed evidence covers both
+widths, count edges including 31/32/33 and `0xffffffff`, data/count destination
+aliases, unaligned exact m128/m256 reads, fault atomicity, malformed pp/W
+no-access, and XCR0 admission. The decoder and executor do not change CPUID;
+this does not establish guest dispatch or performance.
