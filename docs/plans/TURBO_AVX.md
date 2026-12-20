@@ -443,6 +443,13 @@ Proposed gates:
    m128/m256 reads, page-crossing fault atomicity, mixed IE/DE aggregation,
    and OSXSAVE/XCR0 ordering. CPUID remains unchanged; this is not a profile
    completeness or performance claim.
+   Scalar `VCMPSS`/`VCMPSD` now use the same full 32-predicate table with
+   exact NDS src1 merge behavior, m32/m64 source widths and VEX.128 upper-zero.
+   Directed coverage includes all relation classes, QNaN/SNaN exception rules,
+   WIG, aliases, EFLAGS preservation, #PF atomicity, #XM no-commit, and
+   OSXSAVE/XCR0 gate ordering. Reserved immediate high bits remain Unsupported;
+   L=1 stays Unsupported because the SDM marks it unpredictable. CPUID and
+   benchmark claims remain unchanged; the global AVX base audit is still open.
 3. **A7.3 guest reachability and feature gate:** audit and record the completeness
    of the already-exposed CPUID.1 AVX/XSAVE/OSXSAVE and XCR0 SSE/YMM contract as
    part of the same candidate profile; do not assume the AVX base is complete just

@@ -73548,12 +73548,10 @@ fn step_vex_fp(
         return Ok(StepOutcome::Unsupported { opcode });
     }
     if let FpForm::Misc(SseFpMiscKind::Cmp, immediate) = form {
-        // The packed VEX forms use imm8[4:0]; Intel reserves [7:5] but does
-        // not specify a guest #UD for nonzero values. Scalar predicates above
-        // 7 remain fail-closed until the scalar VCMP slice is implemented.
-        if immediate & 0xe0 != 0
-            || (matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64) && immediate > 7)
-        {
+        // VEX VCMP forms use imm8[4:0]; Intel reserves [7:5] but does not
+        // specify a guest #UD for nonzero values, so refuse those encodings
+        // without inventing a fault. Scalar predicates 0–31 are implemented.
+        if immediate & 0xe0 != 0 {
             return Ok(StepOutcome::Unsupported { opcode });
         }
     }
