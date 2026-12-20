@@ -76082,7 +76082,16 @@ fn step_vex_sse41_binary(
             bytes
         }
     };
-    let result = sse41_vector_result(kind, first, second, [0; 16], immediate);
+    let mask = if kind == Sse41Kind::Pblendvb {
+        state
+            .sse
+            .as_ref()
+            .expect("VEX SSE4.1 state was prevalidated")
+            .xmm[usize::from(immediate >> 4)]
+    } else {
+        [0; 16]
+    };
+    let result = sse41_vector_result(kind, first, second, mask, immediate);
     let sse = state
         .sse
         .as_mut()

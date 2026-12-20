@@ -617,6 +617,15 @@ Proposed gates:
    unaligned m128 reads and #PF atomicity; invalid pp/vvvv/L #UD before access.
    No flags or CPUID change. See Intel SDM rev. 090, Vol. 2B VPHMINPOSUW entry
    (https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+   The separate AVX.128 `VPBLENDVB` form is `VEX.NDS.128.66.0F3A.W0 4C
+   /r /is4`: ModRM.reg is the destination, VEX.vvvv is SRC1, ModRM.r/m is
+   SRC2, and imm8[7:4] selects the mask XMM register while imm8[3:0] is
+   ignored. Each mask byte's high bit selects SRC2; otherwise the result byte
+   comes from SRC1. Tests cover all 16 mask selectors and ignored nibbles,
+   data/mask aliases, extended registers, exact unaligned m128 and #PF
+   no-commit. W=1 faults #UD, L=1 remains Unsupported as the valid AVX2
+   sibling, and flags/CPUID are unchanged. See Intel SDM rev. 090 Vol. 2B,
+   [VPBLENDVB, pp. 4-233–4-234](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1518).
    Aligned packed-move alignment faults and
    complete R/B memory-address cases also remain open.
    The packed FP-to-int conversion sub-slices cover VCVTPS2DQ/VCVTTPS2DQ and
