@@ -1566,6 +1566,8 @@ pub enum VexCrossKind {
     Blendvps,
     /// `66 0F3A.W0 4B /r /is4` VBLENDVPD: imm8[7:4] selects a vector mask register.
     Blendvpd,
+    /// `66 0F38.WIG 17 /r` VPTEST: ModRM.reg and r/m are the two input vectors.
+    Vptest,
     /// `66 0F38 5A` VBROADCASTI128.
     Broadcasti128,
     /// `66 0F D7` VPMOVMSKB r32/r64, ymm (mask over the full width).
@@ -5353,6 +5355,13 @@ impl Instruction {
             }
             | Operation::VexFpMisc {
                 kind: SseFpMiscKind::Comi | SseFpMiscKind::Ucomi,
+                ..
+            } => FlagEffects {
+                defined: crate::ARITHMETIC_FLAGS,
+                undefined: 0,
+            },
+            Operation::VexCross {
+                kind: VexCrossKind::Vptest,
                 ..
             } => FlagEffects {
                 defined: crate::ARITHMETIC_FLAGS,
@@ -15000,6 +15009,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // VPTEST is only the 66-prefixed form in map 0F38; other pp values
+        // are illegal encodings and must reach the guest as #UD.
+        if vex.map == 2 && opcode_byte == 0x17 && vex.pp != 1 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // Immediate and variable VBLENDPS/PD are `66`-prefixed map-0F3A
         // forms. Rev. 090 lists only those pp variants; variable forms also
         // require W=0 while immediate forms are WIG.
@@ -15482,6 +15499,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 (0x0c, true, false) => Some(VexCrossKind::PermilpsReg),
                 (0x0d, true, false) => Some(VexCrossKind::PermilpdReg),
                 (0x16, true, false) => Some(VexCrossKind::Permps),
+                (0x17, true, _) => Some(VexCrossKind::Vptest),
                 (0x36, true, false) => Some(VexCrossKind::Permd),
                 (0x18, true, _) => Some(VexCrossKind::Broadcastss),
                 (0x19, true, _) => Some(VexCrossKind::Broadcastsd),
@@ -16130,6 +16148,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | VexCrossKind::Pabsw
                     | VexCrossKind::Pabsd
                     | VexCrossKind::Pmovmskb
+                    | VexCrossKind::Vptest
             ) && src1 != 0
             {
                 return Err(invalid(self.length));

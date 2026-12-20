@@ -51884,13 +51884,17 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         immediate,
     } = instruction.operation
     {
-        return step_vex_cross(
+        let outcome = step_vex_cross(
             state,
             memory,
             context,
             (kind, bits, destination, src1, source, immediate),
             next_rip,
-        );
+        )?;
+        if matches!(outcome, StepOutcome::Advanced) {
+            *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
+        }
+        return Ok(outcome);
     }
     if let Operation::VexAvx2 {
         kind,
@@ -76065,6 +76069,29 @@ fn step_vex_cross(
         }
     }
     let sse = state.sse.as_ref().expect("checked above");
+    if kind == K::Vptest {
+        let mut intersection_is_zero = true;
+        let mut src2_outside_src1_is_zero = true;
+        for (index, src2_byte) in raw.iter().copied().enumerate() {
+            let src1_byte = if index < 16 {
+                sse.xmm[usize::from(destination)][index]
+            } else {
+                sse.ymm_hi[usize::from(destination)][index - 16]
+            };
+            intersection_is_zero &= src1_byte & src2_byte == 0;
+            src2_outside_src1_is_zero &= src2_byte & !src1_byte == 0;
+        }
+        let status_mask = crate::CF | crate::PF | crate::AF | crate::ZF | crate::SF | crate::OF;
+        state.rflags = (state.rflags & !status_mask)
+            | if src2_outside_src1_is_zero {
+                crate::CF
+            } else {
+                0
+            }
+            | if intersection_is_zero { crate::ZF } else { 0 };
+        state.rip = next_rip;
+        return Ok(StepOutcome::Advanced);
+    }
     let (low1, high1) = (sse.xmm[usize::from(src1)], sse.ymm_hi[usize::from(src1)]);
     // `first` is the vvvv operand (src1); `raw` is the r/m operand. PERMIL/PERM*
     // permute `raw` (the r/m source) by index vectors in vvvv (Perm*Reg) or imm8,
@@ -76312,6 +76339,7 @@ fn step_vex_cross(
             state.rip = next_rip;
             return Ok(StepOutcome::Advanced);
         }
+        K::Vptest => unreachable!("VPTEST returned after updating RFLAGS above"),
     }
     let sse = state.sse.as_mut().expect("checked above");
     sse.xmm[d].copy_from_slice(&out[..16]);

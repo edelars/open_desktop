@@ -62,7 +62,7 @@ and test evidence; any row marked partial or unverified remains a profile gate.
 | **14-1 packed/scalar moves and unpack:** `VMOVUPS`, `VMOVSS`, `VMOVUPD`, `VMOVSD`, `VMOVLPS/LPD`, `VMOVHPS/HPD`, `VMOVLHPS`, `VMOVHLPS`, `VMOVDDUP`, `VMOVSLDUP`, `VUNPCKLPS/LPD`, `VUNPCKHPS/HPD`, `VMOVAPS`, `VMOVSHDUP`, `VMOVAPD` | AVX + XCR0 SSE/YMM, `0F` map with opcode/prefix from each legacy mnemonic. Scalar and partial-lane moves are VEX.128 only; packed entries marked yes in both columns have L=0/1. Load/store direction and vvvv-reserved vs merge/source roles are per Vol.2 form. | `VexMove128/Reg/Scalar/ScalarStore`; tests cover representative VMOVDQU, MOVNTDQ, scalar moves, not every listed form. | Partial; lane merge, alignment, register/memory, reserved-vvvv and width cases remain per-form work. |
 | **14-2 packed arithmetic, vector:** `VSQRTPS/PD`, `VRSQRTPS`, `VRCPPS`, `VADDPS/PD`, `VSUBPS/PD`, `VMULPS/PD`, `VDIVPS/PD`, `VCVTPS2PD`, `VCVTPD2PS`, `VCVTDQ2PS`, `VCVTPS2DQ`, `VCVTTPS2DQ`, `VCVTTPD2DQ`, `VCVTPD2DQ`, `VCVTDQ2PD`, `VMINPS/PD`, `VMAXPS/PD`, `VHADDPS/PD`, `VHSUBPS/PD`, `VCMPPS/PD`, `VADDSUBPS/PD`, `VDPPS`, `VROUNDPS/PD` | AVX + XCR0. Most packed arithmetic forms have VEX.128/256; map/pp selects opcode types, ModRM.reg is destination and ModRM.r/m is source2; three-source forms use vvvv=src1. Unary sqrt/reciprocal forms reserve vvvv; compare/DP/round forms carry imm8; 0F3A is used by imm forms. Per-form SDM Vol.2 entry controls exact pp/W/L and scalar-size conversions. | `VexFpArith` and `VexFpMisc` + `step_vex_fp`; ROUND forms have exact encoding, immediate-field and fault tests. | Partial; no claim that all arithmetic/exception encodings are covered. |
 | **14-5 scalar arithmetic and conversions:** `VCVTSI2SS/SD`, `VCVTTSS/SD2SI`, `VCVTSS/SD2SI`, `VUCOMISS/SD`, `VRSQRTSS`, `VRCPSS`, `VCOMISS/SD`, `VADDSS/SD`, `VSUBSS/SD`, `VMULSS/SD`, `VDIVSS/SD`, `VSQRTSS/SD`, `VCVTSS2SD`, `VCVTSD2SS`, `VMINSS/SD`, `VMAXSS/SD` | AVX + XCR0, VEX.128 scalar. Opcode map/prefix chooses SS/SD; scalar L is LIG or constrained to L=0; vvvv is merge/source for vector destinations and reserved for GPR/flags outputs; GPR conversion variants change ModRM direction and W sizing. | `VexCvtFromInt`, `VexCvtToInt`, `VexFpArith`, `VexMoveScalar`; selected directed tests. | Partial; VCVTSI2SS/SD and VCVTSS2SD/VCVTSD2SS have directed W/rounding/merge/memory/fault coverage. Other Table 14-5 forms still need row-level validation. |
-| **14-3 packed moves and data processing:** `VMOVAPS/APD/DQA`, `VMOVUPS/UPD/DQU`, `VMOVMSKPS/PD`, `VLDDQU`, `VMOVNTPS/PD/DQ`, `VMOVSHDUP/SLDUP/DDUP`, `VUNPCKHPD/HPS/LPD/LPS`, `VBLENDPS/PD`, `VSHUFPD/PS`, `VBLENDVPS/PD`, `VPTEST`, `VXORPS/PD`, `VORPS/PD`, `VANDNPD/NPS`, `VANDPD/PS` | AVX + XCR0; Table14-3 gives VEX.128/256 for these packed forms. `VPTEST` writes flags; blends use immediate or extra mask source as specified; normal logical forms use destination/vvvv/rm. Aligned vs unaligned/non-temporal memory rules are separate per opcode. | `VexMove128/Reg`, `VexLogicPermute`, `VexCross` and common move/logic steps; directed bitwise logic tests now cover all PS/PD Boolean forms and widths. | Partial; VLDDQU, blends and VPTEST still need exact route/test verification. |
+| **14-3 packed moves and data processing:** `VMOVAPS/APD/DQA`, `VMOVUPS/UPD/DQU`, `VMOVMSKPS/PD`, `VLDDQU`, `VMOVNTPS/PD/DQ`, `VMOVSHDUP/SLDUP/DDUP`, `VUNPCKHPD/HPS/LPD/LPS`, `VBLENDPS/PD`, `VSHUFPD/PS`, `VBLENDVPS/PD`, `VPTEST`, `VXORPS/PD`, `VORPS/PD`, `VANDNPD/NPS`, `VANDPD/PS` | AVX + XCR0; Table14-3 gives VEX.128/256 for these packed forms. `VPTEST` writes flags; blends use immediate or extra mask source as specified; normal logical forms use destination/vvvv/rm. Aligned vs unaligned/non-temporal memory rules are separate per opcode. | `VexMove128/Reg`, `VexLogicPermute`, `VexCross` and common move/logic steps; bitwise logic and both immediate/variable blend families have direct tests. | Partial; `VLDDQU` and remaining move/data-processing forms still need exact route/test verification. |
 | **14-3 with Table14-18 AVX2-width exception:** `VMOVNTDQA` | VEX.128 is AVX-owned; VEX.256 is AVX2-owned. Non-temporal aligned memory form; exact opcode and vvvv reserved value from the Vol.2 entry. | No VEX route/test established for all widths. | Partial; must not group the 256-bit form under AVX base. |
 | **14-4/14-6 AVX new forms:** `VBROADCASTF128`, `VBROADCASTSD`, `VBROADCASTSS` memory-source forms, `VMASKMOVPS/PD` load and store, `VEXTRACTF128`, `VINSERTF128`, `VPERMILPD` register and imm8 forms, `VPERMILPS` register and imm8 forms, `VPERM2F128`, `VTESTPS/PD`, `VZEROALL`, `VZEROUPPER` | AVX + XCR0; broadcast rows here are memory-source forms (XMM-register broadcast forms are AVX2). `VBROADCASTF128` is `66.0F38 1A`, `VBROADCASTSD` `66.0F38 19`, `VBROADCASTSS` `66.0F38 18`; `VINSERTF128`/`VEXTRACTF128` are `66.0F3A 18/19 /r ib`; `VPERM2F128` is `66.0F3A 06 /r ib`; `VPERMILPS/PD` register-control forms are `66.0F38 0C/0D /r`, immediate forms are `66.0F3A 04/05 /r ib`. Widths are as explicitly listed (mostly VEX.256; masked move and VPERMIL/VTEST include VEX.128). Immediate forms add imm8; VEX.vvvv is reserved for broadcasts/extract/zero and source-bearing for permutes/mask moves. Memory destinations occur for extracts and masked stores. | `VexCross`, `VexZeroUpper`, and handlers; tests cover selected broadcasts, permutes, extract/insert and zeroing. No mask-move route confirmed. | Partial; masked memory suppression/fault behavior and flags/operand restrictions remain open. |
 | **14-5 SSE/SSE2 VEX.128 integer forms:** `VPAND/PANDN/POR/PXOR`, `VPCMPEQB/W/D`, `VPCMPGTB/W/D`, `VPADDQ`, `VPSUBQ`, `VPMADDWD`, `VPAVGB/W`, `VPMULUDQ`, `VPMULLW`, `VPMULHUW/HW`, `VPSUBSW`, `VPADDSW`, `VPSADBW`, `VPADDUSB/USW`, `VPADDSB`, `VPSUBUSB/USW/SB`, `VPMINUB/SW`, `VPMAXUB/SW`, `VPADDB/W/D/Q`, `VPSUBB/W/D/Q`, immediate and variable `VPSLLW/D/Q`, `VPSRLW/D/Q`, `VPSRAW/D`, `VPSLLDQ`, `VPSRLDQ` | AVX state. VEX.128 only for these rows in Table14-5; most use 0F/66, ModRM.reg destination, vvvv src1 and ModRM.r/m src2. Immediate shifts instead encode destination in VEX.vvvv and use ModRM.reg as opcode extension; variable shifts use NDS and an XMM/m128 count. | `VexSse2Int`/`step_vex_sse2_int` contains a partial kind filter; tests cover examples, not the whole list. | Partial; unimplemented VEX.128 rows keep the AVX base profile uncertified. |
@@ -311,7 +311,7 @@ correctness coverage, not a performance claim or AVX-base certification.
 | `VSHUFPS xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8`; `VSHUFPD` | `0F C6` (PS), `66.0F C6` (PD); WIG; L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; imm8 controls lane selection. | `VexLogicPermute`; selected shuffle tests only. |
 | `VBLENDVPS xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, xmm/ymm` | `66.0F3A.W0 4A /r /is4`; L=0/1 | ModRM.reg=dst, vvvv=src1, r/m=src2, immediate[7:4]=mask register; immediate[3:0] ignored. Each dword's mask sign bit chooses src2 when set. | `VexCross`; all 16 mask registers × 16 ignored low-nibble values, widths, aliases, unaligned memory/#PF and XCR0/invalid-encoding tests cover both forms. |
 | `VBLENDVPD xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, xmm/ymm` | `66.0F3A.W0 4B /r /is4`; L=0/1 | Same four-operand form; each qword's mask sign bit chooses src2 when set. | `VexCross`; direct selector, lane-sign, width, alias, memory/fault and gate tests. |
-| `VPTEST xmm/ymm, xmm/ymm/m128/m256` | `66.0F38 17 /r`; WIG; L=0/1 | ModRM.reg is first vector source, r/m is second; VEX.vvvv reserved; writes CF/ZF and clears OF/SF/AF/PF. | No VEX route confirmed; flags contract unimplemented/unverified. |
+| `VPTEST xmm/ymm, xmm/ymm/m128/m256` | `66.0F38.WIG 17 /r`; L=0/1 | ModRM.reg=src1, r/m=src2; VEX.vvvv reserved as 1111b. `ZF=(src1 & src2)==0`; `CF=(src2 & ~src1)==0`; OF/SF/AF/PF clear; other flags preserved. | `VexCross`; all CF/ZF combinations, W/L, ModRM.r/m alias, memory widths/#PF, invalid-vvvv and OSXSAVE/XCR0 gate cases tested. |
 | `VANDPS/PD`, `VANDNPS/PD`, `VORPS/PD`, `VXORPS/PD` (xmm/ymm) | `0F 54/55/56/57`; NP for PS, `66` for PD; WIG; L=0/1; F2/F3 pp invalid | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; ANDN computes `~src1 & src2`. | `VexLogicPermute`; all PS/PD × opcode × W/L register forms, aliasing, exact unaligned m128/m256 reads, both-width #PF no-commit, upper-zero, unchanged MXCSR/RFLAGS and invalid-pp #UD before memory access tested. |
 
 ### Exact-form worksheet: Table 14-4/14-6 new AVX forms
@@ -459,7 +459,7 @@ listed edge tests are required before that form can count toward a CPUID bit.
 | Table 14-1 move/unpack (`VexMove128` / `step_vex_move`; `VUNPCK*` maps to `VexLogicPermute`) | `vex256_moves_and_logic`, `vex_movdqu_unaligned_load_store`, `vex_movntdq_stores_aligned_128_and_256_bit_operands`, `vex_partial_moves_preserve_lanes_use_exact_width_and_zero_ymm_upper`, `vex_partial_move_fault_gate_and_invalid_forms_are_side_effect_free`, `vex_scalar_memory_moves_use_scalar_width_and_clear_upper_xmm_on_load`; direct FP unpack cases in `vex_fp_unpacks_decode_and_interleave_each_128_bit_lane` and `vex_fp_unpacks_read_unaligned_memory_exactly_and_fault_atomically` | Remaining move gaps: alignment/misalignment #GP for aligned forms; complete R/B memory addressing matrix; all VEX move families outside this slice. Partial/scalar forms now cover exact narrow widths, merge/load/store direction, upper-zero, aliases, L=1 #UD for LPS/LPD/HPS/HPD, reserved-vvvv #UD and page-crossing load no-commit. VUNPCK coverage remains exact; integer PUNPCK coverage is separate evidence. |
 | Table 14-2 packed/scalar FP (`VexFpArith` / `VexFpMisc`; `step_vex_fp`) | `vex128_addps_decodes_and_zeroes_upper`, `vex256_addps_writes_both_lanes`; test names for selected conversions and rounds below | Missing direct VEX coverage for most listed opcodes and PD forms; prove exact reserved vvvv and W/L policy, immediate constraints, MXCSR rounding/flags/masks, NaN and signed-zero rules, scalar lane merge, and source-width fault atomicity. `VHADD/VHSUB/VADDSUB/VDPPS/VRCP/VRSQRT` must not be considered covered from ADDPS. |
 | Table 14-2 comparisons/conversions/rounding (`VexFpMisc`; `step_vex_fp`) | `vex256_cvtpd2ps_narrows_into_low`, `vex128_cvttpd2dq_truncates_and_zeroes_upper`, `vex128_cvtpd2dq_rounds_and_cvtdq2pd_widens`, `vex256_e6_conversions_match_the_legacy_kernels`, `vex_roundsd_uses_src1_for_merge_and_src2_for_rounding`, `vex_roundsd_memory_reads_unaligned_m64_and_merges_src1`, `vex_e6_conversions_memory_sources_read_the_exact_operand` | Add direct VCMP predicate/immediate cases (including ignored upper imm bits); all conversion directions, packed widths, signed boundaries, indefinite/exception results, MXCSR modes, NaN/EFLAGS for COMI/UCOMI; exact GPR width and reserved vvvv for scalar/GPR forms; memory source exact-width/page-fault cases. Current tests cover selected forms only. |
-| Table 14-3 logical/move, `VBLEND*`, `VSHUF*` and `VPTEST` (`step_vex_sse2_int`, `step_vex_cross`, selected move route) | `vex256_moves_and_logic`, `vex_bitwise_logic_forms_decode_and_execute_ps_pd_wig_and_lane_widths`, `vex_logic_memory_is_unaligned_exact_and_fault_atomic_before_commit`, immediate and variable blend test families, and `vex_permute_oracle_cases` | Immediate VBLENDPS/PD cover all imm8 values and lane selectors; variable VBLENDVPS/PD cover all mask register selectors and ignored low-nibble values, mask sign-bit semantics, aliases, both widths, memory and no-commit faults. VPTEST flags and remaining `/is4` or memory admissibility outside these blends remain open. Bitwise AND/ANDN/OR/XOR PS/PD retain exact WIG/pp/L, result, alias, width, fault and state-preservation evidence. |
+| Table 14-3 logical/move, `VBLEND*`, `VSHUF*` and `VPTEST` (`step_vex_sse2_int`, `step_vex_cross`, selected move route) | `vex256_moves_and_logic`, bitwise logic tests, immediate/variable blend test families, `vex_vptest_sets_only_cf_zf_for_all_results_and_widths`, `vex_vptest_memory_fault_gate_and_reserved_vvvv_preserve_state`, and `vex_permute_oracle_cases` | Immediate VBLENDPS/PD cover all imm8 values and selectors; VBLENDVPS/PD cover all mask registers and ignored low nibbles, sign-bit selection, aliases, widths and faults. VPTEST now has exact ZF/CF results, required flag clearing, unrelated-flag preservation, no vector/MXCSR writes, memory fault atomicity and #UD/gate evidence. Remaining `/is4` or memory admissibility outside these blend forms and other Table14-3 rows stay open. Bitwise AND/ANDN/OR/XOR PS/PD retain exact WIG/pp/L, result, alias, width, fault and state-preservation evidence. |
 | Table 14-4/14-6 broadcasts/permutations/inserts/extracts, `VTEST*`, masked moves (`step_vex_cross`, `step_vex_avx2`) | `vex_cross_lane_forms`, `vex_permute_oracle_cases`, `vextractf128_store_needs_no_read`, `vex_broadcastss_unaligned_memory_executes`; `vex_pbroadcastq_register_and_memory_forms` is AVX2-specific evidence | Reconcile each AVX-owned memory broadcast against AVX2 register-source ownership; validate W/L/vvvv and immediate bit behavior, memory-only/register-only ModRM forms, inserted/extracted lane and upper state, VTEST flags. VMASKMOV byte/dword/qword families and their per-element fault suppression/restart are unimplemented or unverified; do not infer them from ordinary vector loads. |
 | Table 14-5 integer promotions (`Sse2IntKind`, `VexShiftImmKind`, `VexCrossKind`, `VexAvx2Kind`; `step_vex_sse2_int` / `step_vex_shift_imm` / `step_vex_cross` / `step_vex_avx2`) | `vex256_paddq_and_pshufd`, `vex_shift_imm_forms`, `vex_shift_imm_saturation_and_invalid_digit`, `vex_pabs_lane_wise`, `vex_pabsd_memory_alignment`, `avx2_integer_widen_multiply_and_variable_shift_execute`, `avx2_memory_widen_reads_exact_source_before_commit_and_rejects_reserved_encodings` | Audit each promoted mnemonic independently for L ownership, WIG/W0, reserved or source vvvv, extension fields and ModRM.reg opcode digits; fill missing SSSE3/SSE4.1/SSE4.2 routes. For memory forms verify exact narrow/wide read size, alignment, page-crossing fault and no destination commit. Add lane-order and all immediate-selector tests; current shared-kind tests cover subsets, not the full Table 14-18 surface. |
 | Table 14-5 insertion/extraction and scalar-to-GPR (`VPINSR*`, `VPEXTR*`, `VMOVD/Q`) | `vpinsrd_register_extends_registers_merges_vvvv_and_zeroes_upper`, `vpinsrd_memory_uses_r13_and_commits_only_after_read`, `vpinsrd_rejects_reserved_w_and_l_encodings`, `vpinsrd_checks_xcr0_before_memory_access_or_state_commit` | VPINSRD's existing slice is specific to its VEX.128 form. Enumerate other element widths and extraction forms separately; validate GPR 32/64-bit width, lane selector imm bits, reserved vvvv, no L=1 where absent, memory source exact-width faults and unchanged destination on fault. |
@@ -859,8 +859,9 @@ operations.
 Sources: Intel SDM rev. 090 Vol. 2 entries `ANDPS`, `ANDNPS`, `ORPS`, `XORPS`
 and their `66`-prefixed PD forms in the [official combined
 SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
-This slice is interpreter correctness evidence; blends and VPTEST remain
-separate, and CPUID/profile/performance claims are unchanged.
+This slice is interpreter correctness evidence; immediate and variable blends
+and VPTEST have their own direct slices, and CPUID/profile/performance claims
+are unchanged.
 
 ## A7.2c immediate VBLENDPS/PD slice (2026-12-20)
 
@@ -879,13 +880,40 @@ m256 operands, verify exact per-lane reads, and inject #PF while preserving
 destination and RIP. Invalid pp encodings produce #UD without memory access;
 an invalid XCR0 state also faults before the source is read. The existing wide
 memory reader reads a 256-bit source as two 16-byte operations, both asserted
-by the test. Variable `VBLENDVPS/PD` and VPTEST remain open; this does not
-complete Table 14-3 or certify AVX CPUID.
+by the test. Variable `VBLENDVPS/PD` and VPTEST have dedicated adjacent slices;
+this does not complete Table 14-3 or certify AVX CPUID.
 
 Source: Intel SDM rev. 090 Vol. 2, entries `VBLENDPS` and `VBLENDPD` in the
 [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
 This is interpreter correctness evidence only; profile and performance claims
 are unchanged.
+
+## A7.2c VPTEST slice (2026-12-20)
+
+VPTEST is decoded as `VEX.128/256.66.0F38.WIG 17 /r`. ModRM.reg is src1,
+ModRM.r/m is src2, and VEX.vvvv must be 1111b. It computes
+`ZF = (src1 & src2) == 0` and `CF = (src2 & !src1) == 0`; OF, SF, AF and PF
+are cleared, while all unrelated RFLAGS bits are preserved. It changes neither
+the vector registers nor MXCSR.
+
+Tests cover all four CF/ZF combinations at VEX.128 and VEX.256 with W=0/1,
+ModRM.r/m aliasing ModRM.reg, and exact WIG flag behavior. Unaligned m128/m256
+tests verify reads and flags; page faults preserve the whole prior CPU state.
+Wrong VEX.vvvv produces #UD before operand access, and public-runner checks
+verify both OSXSAVE and XCR0 faults before memory access. This is interpreter
+correctness evidence; CPUID and performance claims remain unchanged.
+
+The `Instruction::flag_effects` metadata marks arithmetic flags defined for
+VPTEST, and the tracked dispatcher applies it only after a successful retire.
+There is no supported tracked AVX execution profile to exercise that propagation
+with an initially undefined RFLAGS mask: the tracked CPUID runner rejects this
+VEX operation as `Unsupported`. Therefore current direct-step tests verify
+architectural RFLAGS values and fault/#UD preservation, but tracked
+`rflags_defined` propagation remains untested until an AVX tracked profile is
+admitted. No handler-only test is used as a substitute.
+
+Source: Intel SDM rev. 090 Vol. 2, `VPTEST` entry in the [official combined
+SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
 
 ## A7.2c variable VBLENDVPS/PD slice (2026-12-20)
 
@@ -904,8 +932,10 @@ distinct lane values. Unaligned m128/m256 memory tests verify staged exact
 16-byte reads, selected lanes, and #PF without destination or RIP commit.
 Invalid pp and W forms are rejected, and an invalid XCR0 state faults before
 memory access. The earlier documentation audit found no stale 0F38 opcode
-claim: the A7 row already had the correct 0F3A 4A/4B mapping. VPTEST and AVX
-masked moves remain open; CPUID and performance claims are unchanged.
+claim: the A7 row already had the correct 0F3A 4A/4B mapping. VPTEST has the
+adjacent correctness slice; tracked `rflags_defined` propagation remains
+untested because no tracked AVX admission profile accepts it. AVX masked moves
+remain open; CPUID and performance claims are unchanged.
 
 Source: Intel SDM rev. 090 Vol. 2, entries `VBLENDVPS` and `VBLENDVPD` in the
 [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).

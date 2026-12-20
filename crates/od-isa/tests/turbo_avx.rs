@@ -3661,6 +3661,278 @@ fn vex_variable_blends_reject_bad_w_pp_and_gate_xcr0_before_memory() {
 }
 
 #[test]
+fn vex_vptest_sets_only_cf_zf_for_all_results_and_widths() {
+    const STATUS_FLAGS: u64 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
+    for wide in [false, true] {
+        for w in [false, true] {
+            for (want_cf, want_zf, src1_byte, src2_byte) in [
+                (true, true, 0x00, 0x00),
+                (true, false, 0xff, 0xff),
+                (false, true, 0x00, 0xff),
+                (false, false, 0x55, 0xff),
+            ] {
+                let p1 = 0x79 | (u8::from(wide) << 2) | (u8::from(w) << 7);
+                let code = [0xc4, 0xe2, p1, 0x17, 0xc2]; // vptest xmm/ymm0, xmm/ymm2
+                let mut state = state_with(CR4_OSXSAVE);
+                state.rflags = 0x8d7;
+                state.sse.as_mut().unwrap().xmm[0] = [src1_byte; 16];
+                state.sse.as_mut().unwrap().ymm_hi[0] = [src1_byte; 16];
+                state.sse.as_mut().unwrap().xmm[2] = [src2_byte; 16];
+                state.sse.as_mut().unwrap().ymm_hi[2] = [src2_byte; 16];
+                let before_sse = state.sse.clone();
+                let unrelated_before = state.rflags & !STATUS_FLAGS;
+                let mut memory = Ram::new(CODE, &code);
+                assert!(matches!(
+                    execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                    StepOutcome::Advanced
+                ));
+                let expected_status =
+                    (if want_cf { 1 } else { 0 }) | (if want_zf { 1 << 6 } else { 0 });
+                assert_eq!(state.rflags & STATUS_FLAGS, expected_status);
+                assert_eq!(state.rflags & !STATUS_FLAGS, unrelated_before);
+                assert_eq!(state.sse, before_sse);
+                assert_eq!(state.rip, CODE + code.len() as u64);
+                let decoded =
+                    long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                        .unwrap();
+                assert!(matches!(
+                    decoded.operation,
+                    Operation::VexCross {
+                        kind: long_decode::VexCrossKind::Vptest,
+                        bits,
+                        src1: 0,
+                        destination: 0,
+                        source: Sse3Source::Register(2),
+                        ..
+                    } if bits == if wide { 256 } else { 128 }
+                ));
+            }
+        }
+
+        // r/m may alias ModRM.reg, so both logical inputs are the same vector.
+        let p1 = 0x79 | (u8::from(wide) << 2);
+        let code = [0xc4, 0xe2, p1, 0x17, 0xc0];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.rflags = 0x8d7;
+        state.sse.as_mut().unwrap().xmm[0] = [0x55; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0xaa; 16];
+        let before_sse = state.sse.clone();
+        let mut memory = Ram::new(CODE, &code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(state.rflags & STATUS_FLAGS, 1);
+        assert_eq!(state.sse, before_sse);
+    }
+
+    for (src1_high, src2_high, expected_status) in [(0xff, 0xff, 1), (0x00, 0xff, 1 << 6)] {
+        let code = [0xc4, 0xe2, 0x7d, 0x17, 0xc2]; // YMM0,YMM2; low half contributes nothing
+        let mut state = state_with(CR4_OSXSAVE);
+        state.rflags = 0x8d7;
+        state.sse.as_mut().unwrap().xmm[0] = [0; 16];
+        state.sse.as_mut().unwrap().xmm[2] = [0; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [src1_high; 16];
+        state.sse.as_mut().unwrap().ymm_hi[2] = [src2_high; 16];
+        let mut memory = Ram::new(CODE, &code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(state.rflags & STATUS_FLAGS, expected_status);
+    }
+}
+
+#[test]
+fn vex_vptest_memory_fault_gate_and_reserved_vvvv_preserve_state() {
+    const CR4_BASE: u64 = 1 << 5;
+    const STATUS_FLAGS: u64 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
+    for wide in [false, true] {
+        let vector_bytes = if wide { 32 } else { 16 };
+        let address = DATA + 1;
+        let p1 = 0x79 | (u8::from(wide) << 2);
+        let code = [0xc4, 0xe2, p1, 0x17, 0x00]; // vptest xmm/ymm0, [rax]
+        let data = vec![0xff; vector_bytes];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = address;
+        state.rflags = 0x8d7;
+        state.sse.as_mut().unwrap().xmm[0] = [0; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0; 16];
+        let unrelated_before = state.rflags & !STATUS_FLAGS;
+        let mxcsr_before = state.sse.as_ref().unwrap().mxcsr;
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: address,
+            data: data.clone(),
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(
+            memory.reads,
+            if wide {
+                vec![(address, 16), (address + 16, 16)]
+            } else {
+                vec![(address, 16)]
+            }
+        );
+        assert_eq!(state.rflags & STATUS_FLAGS, 1 << 6); // A=0, C=1
+        assert_eq!(state.rflags & !STATUS_FLAGS, unrelated_before);
+        assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr_before);
+
+        let mut fault_state = state_with(CR4_OSXSAVE);
+        fault_state.gpr[Register::Rax as usize] = address;
+        fault_state.rflags = 0x8d7;
+        fault_state.sse.as_mut().unwrap().xmm[0] = [0x55; 16];
+        fault_state.sse.as_mut().unwrap().ymm_hi[0] = [0xaa; 16];
+        let before = fault_state.clone();
+        let fault_address = address + vector_bytes as u64 - 1;
+        let mut fault_memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: address,
+            data,
+            reads: Vec::new(),
+            fail_at: Some(fault_address),
+        };
+        let outcome = execute::step(
+            &mut fault_state,
+            &mut fault_memory,
+            AccessContext::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14 && fault.linear_address == Some(fault_address))
+        );
+        assert_eq!(
+            fault_memory.reads,
+            if wide {
+                vec![(address, 16), (address + 16, 16)]
+            } else {
+                vec![(address, 16)]
+            }
+        );
+        assert_eq!(fault_state, before);
+
+        let bad_vvvv = [0xc4, 0xe2, 0x69 | (u8::from(wide) << 2), 0x17, 0x00];
+        assert!(matches!(
+            long_decode::decode(
+                &mut Ram::new(CODE, &bad_vvvv),
+                CODE,
+                AccessContext::default()
+            ),
+            Err(long_decode::DecodeError::Invalid { .. })
+        ));
+        let mut bad_vvvv_state = state_with(CR4_OSXSAVE);
+        bad_vvvv_state.rip = CODE;
+        bad_vvvv_state.activity = Some(od_isa::CpuActivity::Running);
+        bad_vvvv_state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        bad_vvvv_state.gpr[Register::Rax as usize] = address;
+        let before = bad_vvvv_state.clone();
+        let mut bad_vvvv_memory = VexAdmissionMemory::new(&bad_vvvv);
+        let result = execute::run_with_cpuid_profile(
+            &mut bad_vvvv_state,
+            &mut bad_vvvv_memory,
+            execute::RunConfig {
+                instruction_budget: 1,
+                stop_rip: None,
+                context: AccessContext::default(),
+            },
+            &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+            || false,
+        );
+        assert!(matches!(result.exit, execute::RunExit::Fault(ref fault) if fault.vector == 6));
+        assert_eq!(result.instructions_executed, 0);
+        assert_eq!(bad_vvvv_state, before);
+        assert!(bad_vvvv_memory.reads.is_empty());
+
+        let mut gated = state_with(CR4_OSXSAVE);
+        gated.gpr[Register::Rax as usize] = address;
+        gated.xcr0 = Some(0b011);
+        let before = gated.clone();
+        let mut gated_memory = VexAdmissionMemory::new(&code);
+        let outcome =
+            execute::step(&mut gated, &mut gated_memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert_eq!(gated, before);
+        assert!(gated_memory.reads.is_empty());
+
+        let mut osxsave_off = LongModeState::default();
+        osxsave_off.rip = CODE;
+        osxsave_off.activity = Some(od_isa::CpuActivity::Running);
+        osxsave_off.sti_shadow = Some(od_isa::StiShadow::Clear);
+        osxsave_off.cr4 = Some(CR4_BASE | CR4_OSFXSR);
+        osxsave_off.xcr0 = Some(0b111);
+        osxsave_off.sse = Some(SseState {
+            xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0xa5; 16]; 16],
+            mxcsr: 0x1f80,
+        });
+        osxsave_off.gpr[Register::Rax as usize] = address;
+        let osxsave_before = osxsave_off.clone();
+        let mut osxsave_memory = VexAdmissionMemory::new(&code);
+        let osxsave_result = execute::run_with_cpuid_profile(
+            &mut osxsave_off,
+            &mut osxsave_memory,
+            execute::RunConfig {
+                instruction_budget: 1,
+                stop_rip: None,
+                context: AccessContext::default(),
+            },
+            &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+            || false,
+        );
+        assert!(
+            matches!(osxsave_result.exit, execute::RunExit::Fault(ref fault) if fault.vector == 6)
+        );
+        assert_eq!(osxsave_result.instructions_executed, 0);
+        assert_eq!(osxsave_off, osxsave_before);
+        assert!(osxsave_memory.reads.is_empty());
+        assert!(osxsave_memory.writes.is_empty());
+    }
+
+    for pp in [0u8, 2, 3] {
+        let code = [0xc4, 0xe2, 0x78 | pp, 0x17, 0x00];
+        assert!(matches!(
+            long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default()),
+            Err(long_decode::DecodeError::Invalid { .. })
+        ));
+        let mut state = LongModeState::default();
+        state.rip = CODE;
+        state.activity = Some(od_isa::CpuActivity::Running);
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        state.cr4 = Some(CR4_BASE | CR4_OSFXSR | CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.sse = Some(SseState {
+            xmm: [[0x5a; 16]; 16],
+            ymm_hi: [[0xa5; 16]; 16],
+            mxcsr: 0x1f80,
+        });
+        state.gpr[Register::Rax as usize] = DATA;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&code);
+        let result = execute::run_with_cpuid_profile(
+            &mut state,
+            &mut memory,
+            execute::RunConfig {
+                instruction_budget: 1,
+                stop_rip: None,
+                context: AccessContext::default(),
+            },
+            &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+            || false,
+        );
+        assert!(matches!(result.exit, execute::RunExit::Fault(ref fault) if fault.vector == 6));
+        assert_eq!(result.instructions_executed, 0);
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+        assert!(memory.writes.is_empty());
+    }
+}
+
+#[test]
 fn vex_logic_memory_is_unaligned_exact_and_fault_atomic_before_commit() {
     let narrow_code = [0xc4, 0xe1, 0x71, 0x54, 0x00]; // vandpd xmm0,xmm1,[rax]
     let address = DATA + 1;
