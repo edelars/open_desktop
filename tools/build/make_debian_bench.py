@@ -5,7 +5,7 @@ The base system comes from the Debian netinst ISO in the project tree (`iso/`), 
 kernel, fio and initramfs-tools from the Debian mirror. A Docker builder (Debian 13,
 linux/amd64) makes the ext4 disk, the kernel and an initramfs that mounts the disk and
 runs `bench/run.sh`; the mode comes from the kernel command line (`od.nonce=bench-...`),
-so one image serves every test. The payload and versions are recorded in
+so one image serves every test mode, including the short mapping diagnostic. The payload and versions are recorded in
 `work/debian-bench/out/manifest.json`; the procedure and the run commands are in
 `docs/testing/DEBIAN_BENCH.md`.
 
@@ -111,6 +111,54 @@ case "$MODE" in
         cd /opt/geekbench
         ./geekbench6 --cpu || STATUS=$?
         ;;
+    geekbench-map)
+        cd /opt/geekbench
+        ./geekbench6 --cpu &
+        launcher=$!
+        target=
+        attempt=0
+        while [ "$attempt" -lt 100 ]; do
+            for proc in /proc/[0-9]*; do
+                [ -r "$proc/exe" ] || continue
+                executable=$(readlink "$proc/exe" 2>/dev/null) || continue
+                if [ "$executable" = "/opt/geekbench/geekbench_x86_64" ]; then
+                    target=${proc#/proc/}
+                    break
+                fi
+            done
+            [ -n "$target" ] && break
+            attempt=$((attempt + 1))
+            sleep 0.1
+        done
+        if [ -z "$target" ]; then
+            echo "ELF_MAP status=not-found path=/opt/geekbench/geekbench_x86_64"
+            STATUS=2
+        else
+            mapping=$(awk -v pid="$target" '$2 ~ /x/ && $3 == "00000000" && $6 == "/opt/geekbench/geekbench_x86_64" { \
+                split($1, range, "-"); \
+                printf "ELF_MAP status=captured pid=%s start=%s end=%s perms=%s offset=%s path=%s\n", pid, range[1], range[2], $2, $3, $6; exit \
+            }' \
+                "/proc/$target/maps")
+            if [ -n "$mapping" ]; then
+                echo "$mapping"
+            else
+                echo "ELF_MAP status=offset-zero-map-not-found pid=$target path=/opt/geekbench/geekbench_x86_64"
+                STATUS=2
+            fi
+            kill -TERM "$target" 2>/dev/null || true
+        fi
+        kill -TERM "$launcher" 2>/dev/null || true
+        attempt=0
+        while kill -0 "$launcher" 2>/dev/null && [ "$attempt" -lt 5 ]; do
+            attempt=$((attempt + 1))
+            sleep 0.1
+        done
+        kill -KILL "$launcher" 2>/dev/null || true
+        if [ -n "$target" ]; then
+            kill -KILL "$target" 2>/dev/null || true
+        fi
+        wait "$launcher" 2>/dev/null || true
+        ;;
     disk)
         cd /var/bench
         for spec in \
@@ -129,7 +177,7 @@ case "$MODE" in
         done
         ;;
     *)
-        echo "no mode: boot with od.nonce=bench-geekbench or od.nonce=bench-disk"
+        echo "no mode: boot with od.nonce=bench-geekbench, bench-disk, or bench-geekbench-map"
         ;;
 esac
 echo "ODBENCH-END mode=$MODE seconds=$(( $(date +%s) - START )) status=$STATUS"

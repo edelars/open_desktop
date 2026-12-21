@@ -1435,8 +1435,10 @@ retirement or performance.
 The unified firmware runner accepts `--rip-hit-spec <json>` with its parallel
 Turbo loop. The spec identifies an ELF64 x86-64 image by SHA-256, records an
 explicit guest load bias and sidecar path, and carries at most 16 exact
-instruction candidates (`rva`, bytes, form tag, optional symbol). Input
-validation checks ET_EXEC/ET_DYN bias rules, executable file-backed segment
+instruction candidates (`elf_vaddr`, bytes, form tag, optional symbol). Here
+`elf_vaddr` is the address in the ELF virtual-address coordinate described by
+the executable `PT_LOAD.p_vaddr`; runtime guest RIP is `load_bias + elf_vaddr`.
+Input validation checks ET_EXEC/ET_DYN bias rules, executable file-backed segment
 membership, file bytes, canonical guest RIPs and output-path aliasing. Candidate
 byte spans that cross a 4 KiB page are rejected because crossing blocks do not
 retain this exact per-instruction metadata. Reset/reboot modes are also refused
@@ -1469,3 +1471,24 @@ CR4.OSXSAVE and XCR0=0x6, and observes one general-step retirement. No firmware
 benchmark was launched; the diagnostic supplies no Geekbench execution or
 performance claim. AVX-VNNI remains outside this evidence until its separate
 feature gate and handler are proven.
+
+The build/runner diagnostic mode `geekbench-map` has also been added. It uses
+the same firmware route, starts `/opt/geekbench/geekbench6 --cpu`, emits the
+offset-zero executable `/proc/<pid>/maps` line for
+`/opt/geekbench/geekbench_x86_64`, and terminates the process after a bounded
+lookup. Build it into `work/debian-bench/out-geekbench-map` and pass that path
+with `--artifacts-dir`; the regular `out/` image is not overwritten. For the
+current payload, the offset-zero executable `PT_LOAD` has `p_vaddr=0`, so the
+mapping start is the process load bias. ASLR remains active and this observed
+bias is not reusable for a later run without checking that run's mapping. This
+mode captures mapping data only; no VM or Geekbench process was launched for
+this implementation, and it produces no score or performance evidence.
+The safe build uses this separate output directory:
+
+```sh
+python3 tools/build/make_debian_bench.py --out work/debian-bench/out-geekbench-map
+python3 tools/bench/debian_bench.py --artifacts-dir work/debian-bench/out-geekbench-map \
+  --vcpus 4 --mode geekbench-map
+```
+
+This never rebuilds over the existing default artifact directory.

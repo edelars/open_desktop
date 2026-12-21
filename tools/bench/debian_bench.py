@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run the Debian bench image on the Open Desktop machine and record one speed sample.
+"""Run Debian CPU/disk benchmarks or capture a short Geekbench ELF mapping diagnostic.
 
 The image is built by `tools/build/make_debian_bench.py` (see docs/testing/DEBIAN_BENCH.md):
 one ext4 disk with a Debian userland, Geekbench 6 and fio. The image is the same for every
-run; the mode is a key on the kernel command line (`od.nonce=bench-geekbench` or
-`od.nonce=bench-disk`).
+run; the mode is a key on the kernel command line (`od.nonce=bench-geekbench`,
+`od.nonce=bench-geekbench-map`, or `od.nonce=bench-disk`).
 
     python3 tools/bench/debian_bench.py --vcpus 1 --mode disk
     python3 tools/bench/debian_bench.py --vcpus 4 --mode geekbench
@@ -51,18 +51,23 @@ ACPI = ROOT / "tests" / "fixtures" / "guest" / "stage6" / "smp-init"
 # The board's ACPI manifest hash of the linux-direct path: the same for the 1/2/4-vCPU
 # NVMe blobs (docs/testing/SMP.md, S6-21).
 ACPI_MANIFEST_HASH = "94ddada367e48ff19c2b79879797829214b533fa97e4ba20a8128c222e6c615a"
-MODES = ("geekbench", "disk")
+MODES = ("geekbench", "geekbench-map", "disk")
 # A boot to the bench script is ~2.4e9 instructions; the tests below add their own work.
-DEFAULT_BUDGET = {"disk": 20_000_000_000, "geekbench": 150_000_000_000}
+DEFAULT_BUDGET = {"disk": 20_000_000_000, "geekbench": 150_000_000_000,
+                  "geekbench-map": 20_000_000_000}
 # The timeout is the safety net above the budget at the measured rate (~2M guest instructions
 # per host second): 20e9 -> 4 h, 150e9 -> 48 h. The budget is the intended limit.
-DEFAULT_TIMEOUT_S = {"disk": 14_400, "geekbench": 172_800}
+DEFAULT_TIMEOUT_S = {"disk": 14_400, "geekbench": 172_800, "geekbench-map": 600}
 # A separate wall-clock cap for firmware runs. Unlike the instruction budget, it starts only
 # after image preparation, immediately before the native runner is spawned.
 HOST_TIMEOUT_GRACE_S = 30
 # The stop kinds that mean the guest ended by itself (poweroff) rather than on a refusal.
 COMPLETED_STOPS = ("shutdown", "halted")
 END_LINE = re.compile(r"ODBENCH-END mode=(\S+) seconds=(\d+) status=(\d+)")
+ELF_MAP_LINE = re.compile(
+    r"ELF_MAP status=captured pid=\d+ start=([0-9a-fA-F]+) end=([0-9a-fA-F]+) "
+    r"perms=r-xp offset=00000000 path=/opt/geekbench/geekbench_x86_64"
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -152,6 +157,16 @@ def terminate_and_reap(process: subprocess.Popen, grace_s: int) -> bool:
         return True
 
 
+def elf_map_capture_status(mode: str, lines: list[str]) -> str | None:
+    if mode != "geekbench-map":
+        return None
+    for line in lines:
+        match = ELF_MAP_LINE.fullmatch(line)
+        if match and int(match.group(2), 16) > int(match.group(1), 16):
+            return "captured"
+    return "not-captured"
+
+
 def run_native(command: list[str], out_dir: Path, host_timeout_s: int | None) -> tuple[int, bool, bool]:
     """Run one native child, TERM at the optional cap, then KILL after a finite grace period."""
     timed_out = False
@@ -175,12 +190,13 @@ def run_native(command: list[str], out_dir: Path, host_timeout_s: int | None) ->
 def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget: int, timeout_s: int,
                  host_timeout_s: int | None) -> tuple[int, str, str | None, str | None, dict, bool, bool]:
     """Boot through the UEFI firmware (unified loop, Turbo). Returns exit, console, stop kind, detail, report."""
-    uuid = (ARTIFACTS / "rootfs.uuid").read_text().strip()
+    artifacts = args.artifacts_dir
+    uuid = (artifacts / "rootfs.uuid").read_text().strip()
     esp = out_dir / "esp.raw"
     subprocess.run(
         [sys.executable, str(MAKE_TEST_DISK), "--esp-fat32",
-         "--bootx64", str(ARTIFACTS / "vmlinuz"),
-         "--boot-file", f"INITRD.IMG={ARTIFACTS / 'initrd.img'}",
+         "--bootx64", str(artifacts / "vmlinuz"),
+         "--boot-file", f"INITRD.IMG={artifacts / 'initrd.img'}",
          "--out", str(esp)],
         check=True,
     )
@@ -256,10 +272,11 @@ def run_linux_direct(args: argparse.Namespace, out_dir: Path, working: Path, bud
     report_path = out_dir / "boot.json"
     command = [
         str(args.runner), "linux-direct",
-        "--vmlinuz", str(ARTIFACTS / "vmlinuz"), "--initramfs", str(ARTIFACTS / "initrd.img"),
+        "--vmlinuz", str(args.artifacts_dir / "vmlinuz"),
+        "--initramfs", str(args.artifacts_dir / "initrd.img"),
         "--acpi-blob", str(acpi_blob(args.vcpus)),
-        "--expected-vmlinuz-sha256", sha256_file(ARTIFACTS / "vmlinuz"),
-        "--expected-initramfs-sha256", sha256_file(ARTIFACTS / "initrd.img"),
+        "--expected-vmlinuz-sha256", sha256_file(args.artifacts_dir / "vmlinuz"),
+        "--expected-initramfs-sha256", sha256_file(args.artifacts_dir / "initrd.img"),
         "--expected-acpi-manifest-hash", ACPI_MANIFEST_HASH,
         "--ram-mib", str(args.ram_mib), "--nonce", f"bench-{args.mode}",
         "--out", str(report_path),
@@ -298,6 +315,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=MODES, default="disk")
     parser.add_argument("--path", choices=("firmware", "linux-direct"), default="firmware")
     parser.add_argument("--runner", type=Path, default=ROOT / "target" / "release" / "od-runner")
+    parser.add_argument(
+        "--artifacts-dir",
+        type=Path,
+        default=ARTIFACTS,
+        help="Debian image artifacts directory (use a separate build directory for diagnostic modes)",
+    )
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--ram-mib", type=int, default=4096)
     parser.add_argument("--budget", type=int, default=None, help=f"default: {DEFAULT_BUDGET}")
@@ -355,6 +378,12 @@ def main(argv: list[str] | None = None) -> int:
         help="linux-direct only: run the general interpreter step only (the reference, much slower)",
     )
     args = parser.parse_args(argv)
+    if args.mode == "geekbench-map" and args.path != "firmware":
+        parser.error("--mode geekbench-map requires --path firmware")
+    if args.mode == "geekbench-map" and args.vcpus != 4:
+        parser.error("--mode geekbench-map requires --vcpus 4")
+    if args.mode == "geekbench-map" and args.host_timeout_s is None:
+        args.host_timeout_s = 300
     if args.page_fault_signature is not None:
         signature = args.page_fault_signature
         if args.path != "firmware":
@@ -380,10 +409,11 @@ def main(argv: list[str] | None = None) -> int:
     budget = args.budget if args.budget is not None else DEFAULT_BUDGET[args.mode]
     timeout_s = args.timeout_s if args.timeout_s is not None else DEFAULT_TIMEOUT_S[args.mode]
 
-    kernel, initrd, disk = ARTIFACTS / "vmlinuz", ARTIFACTS / "initrd.img", ARTIFACTS / "rootfs.raw"
+    artifacts = args.artifacts_dir
+    kernel, initrd, disk = artifacts / "vmlinuz", artifacts / "initrd.img", artifacts / "rootfs.raw"
     required = [kernel, initrd, disk, args.runner]
     if args.path == "firmware":
-        required += [FIRMWARE, ARTIFACTS / "rootfs.uuid"]
+        required += [FIRMWARE, artifacts / "rootfs.uuid"]
     for path in required:
         if not path.is_file():
             print(f"missing {path}: build the image and the runner first", file=sys.stderr)
@@ -420,10 +450,15 @@ def main(argv: list[str] | None = None) -> int:
     completion = run_completion_fields(exit_code, exit_kind, console, args.mode, host_timed_out)
     completed = completion["completed"]
     geekbench = [line for line in console.splitlines() if "Geekbench" in line or "score" in line.lower()]
+    elf_map_lines = [line for line in console.splitlines() if line.startswith("ELF_MAP ")]
     fio = [line for line in console.splitlines() if "ODBENCH-FIO" in line or line.count(";") >= 10]
     summary = {
         "path": args.path,
         "mode": args.mode,
+        "artifacts_dir": str(artifacts),
+        "diagnostic_only": args.mode == "geekbench-map",
+        "elf_map_capture_status": elf_map_capture_status(args.mode, elf_map_lines),
+        "elf_map_lines": elf_map_lines,
         "vcpus": args.vcpus,
         "runner": {
             "path": str(args.runner),

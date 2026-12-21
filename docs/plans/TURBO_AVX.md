@@ -901,8 +901,10 @@ CPUID and Turbo templates remain unchanged.
 
 The unified firmware runner now accepts `--rip-hit-spec <json>` only with the
 parallel Turbo loop. The JSON names a hashed ELF, an explicit guest load bias,
-an output sidecar, and at most 16 exact candidates (`rva`, expected instruction
-bytes, form tag, optional symbol). The runner checks ELF64/x86-64 identity,
+an output sidecar, and at most 16 exact candidates (`elf_vaddr`, expected instruction
+bytes, form tag, optional symbol). `elf_vaddr` is the instruction's ELF virtual
+address in the executable `PT_LOAD.p_vaddr` coordinate; runtime guest RIP is
+`load_bias + elf_vaddr`. The runner checks ELF64/x86-64 identity,
 SHA-256, executable file-backed segment membership, candidate bytes, ET_EXEC
 zero bias or ET_DYN explicit bias, canonical resulting RIPs, and output-path
 aliasing before starting the guest. Candidate byte spans must stay within one
@@ -927,6 +929,22 @@ diagnostic-only: do not use its timings
 as benchmark data and do not infer AVX-VNNI dispatch/reachability from an AVX
 candidate. With the option absent, the engine keeps no diagnostic runtime or
 candidate metadata and runs its normal path.
+
+The build and runner also provide a no-score `geekbench-map` mode for one
+actual process mapping: build a separate image with
+`make_debian_bench.py --out work/debian-bench/out-geekbench-map`, then run:
+
+```sh
+python3 tools/bench/debian_bench.py \
+  --artifacts-dir work/debian-bench/out-geekbench-map --vcpus 4 --mode geekbench-map
+```
+
+The guest starts the normal Geekbench CPU command,
+prints its offset-zero `/proc/<pid>/maps` entry, then terminates the process.
+The current PIE payload has an offset-zero executable `PT_LOAD` with
+`p_vaddr=0`, so that mapping's start is its bias. User ASLR remains active;
+the probe's bias must not be reused for a later process/run without verifying
+that later mapping. This mode is not benchmark evidence.
 
 Directed coverage includes bounded/spec/ELF validation, native prefix exits,
 no-link diagnostic dispatch and truncated-byte rejection, and VMOVDDUP through

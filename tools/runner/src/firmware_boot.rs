@@ -272,7 +272,7 @@ struct GuestRipHitSpecFile {
 
 #[derive(serde::Deserialize)]
 struct GuestRipHitCandidateFile {
-    rva: u64,
+    elf_vaddr: u64,
     expected_bytes: String,
     form_tag: String,
     symbol: Option<String>,
@@ -311,7 +311,7 @@ fn parse_hex_bytes(value: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-fn elf_executable_file_offset(elf: &[u8], rva: u64, length: usize) -> Result<usize, String> {
+fn elf_executable_file_offset(elf: &[u8], elf_vaddr: u64, length: usize) -> Result<usize, String> {
     if elf.len() < 64
         || &elf[..4] != b"\x7fELF"
         || elf[4] != 2
@@ -349,14 +349,14 @@ fn elf_executable_file_offset(elf: &[u8], rva: u64, length: usize) -> Result<usi
         let Some(segment_end) = virtual_address.checked_add(file_size) else {
             return Err("ELF executable segment range overflows".to_owned());
         };
-        let candidate_end = rva
+        let candidate_end = elf_vaddr
             .checked_add(length as u64)
-            .ok_or("candidate RVA range overflows")?;
-        if rva < virtual_address || candidate_end > segment_end {
+            .ok_or("candidate ELF virtual-address range overflows")?;
+        if elf_vaddr < virtual_address || candidate_end > segment_end {
             continue;
         }
         let offset = file_offset
-            .checked_add(rva - virtual_address)
+            .checked_add(elf_vaddr - virtual_address)
             .ok_or("ELF candidate file offset overflows")?;
         let offset = usize::try_from(offset)
             .map_err(|_| "ELF candidate file offset does not fit the host".to_owned())?;
@@ -368,7 +368,7 @@ fn elf_executable_file_offset(elf: &[u8], rva: u64, length: usize) -> Result<usi
         }
     }
     Err(format!(
-        "candidate RVA 0x{rva:x} is outside executable file-backed ELF segments"
+        "candidate ELF virtual address 0x{elf_vaddr:x} is outside executable file-backed ELF segments"
     ))
 }
 
@@ -413,15 +413,16 @@ fn load_guest_rip_hit_spec(path: &str) -> Result<LoadedGuestRipHitSpec, String> 
         .into_iter()
         .map(|candidate| {
             let expected_bytes = parse_hex_bytes(&candidate.expected_bytes)?;
-            let offset = elf_executable_file_offset(&elf, candidate.rva, expected_bytes.len())?;
+            let offset =
+                elf_executable_file_offset(&elf, candidate.elf_vaddr, expected_bytes.len())?;
             if elf[offset..offset + expected_bytes.len()] != expected_bytes {
                 return Err(format!(
                     "candidate 0x{:x} bytes do not match the hashed ELF",
-                    candidate.rva
+                    candidate.elf_vaddr
                 ));
             }
             Ok(od_machine::GuestRipHitCandidate {
-                rva: candidate.rva,
+                elf_vaddr: candidate.elf_vaddr,
                 expected_bytes,
                 form_tag: candidate.form_tag,
                 symbol: candidate.symbol,
@@ -435,7 +436,7 @@ fn load_guest_rip_hit_spec(path: &str) -> Result<LoadedGuestRipHitSpec, String> 
     };
     spec.validate().map_err(str::to_owned)?;
     for candidate in &spec.candidates {
-        let guest_rip = spec.load_bias + candidate.rva;
+        let guest_rip = spec.load_bias + candidate.elf_vaddr;
         let sign = (guest_rip >> 47) & 1;
         if (sign == 0 && guest_rip >> 48 != 0) || (sign == 1 && guest_rip >> 48 != 0xffff) {
             return Err(format!(
@@ -5921,7 +5922,7 @@ fn write_guest_rip_hits(
         "vcpus": counts.iter().map(|entry| entry.vcpu).collect::<std::collections::BTreeSet<_>>(),
         "candidates": counts.iter().map(|entry| json!({
             "vcpu": entry.vcpu,
-            "rva": format!("0x{:x}", entry.rva),
+            "elf_vaddr": format!("0x{:x}", entry.elf_vaddr),
             "guest_rip": format!("0x{:x}", entry.guest_rip),
             "expected_bytes": entry.expected_bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
             "form_tag": entry.form_tag,
@@ -6090,7 +6091,7 @@ mod tests {
         };
         let candidate = || {
             json!([{
-                "rva": 0x1000,
+                "elf_vaddr": 0x1000,
                 "expected_bytes": "c5f8c6c11b",
                 "form_tag": "VSHUFPS.128",
                 "symbol": "shuffle_kernel",
@@ -6264,14 +6265,14 @@ mod tests {
         assert!(
             load_guest_rip_hit_spec(spec_path.to_str().unwrap())
                 .unwrap_err()
-                .contains("load-bias plus RVA overflows")
+                .contains("load-bias plus ELF virtual address overflows")
         );
 
         write_spec(
             hash.clone(),
             0,
             json!([{
-                "rva": 0x1000,
+                "elf_vaddr": 0x1000,
                 "expected_bytes": "c5f8c6c100",
                 "form_tag": "VSHUFPS.128",
             }]),
@@ -6288,7 +6289,7 @@ mod tests {
             json!(
                 (0..17)
                     .map(|_| json!({
-                        "rva": 0x1000,
+                        "elf_vaddr": 0x1000,
                         "expected_bytes": "c5f8c6c11b",
                         "form_tag": "VSHUFPS.128",
                     }))

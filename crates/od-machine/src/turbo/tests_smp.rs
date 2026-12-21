@@ -427,19 +427,19 @@ mod turbo_litmus {
             load_bias: CODE_BASE,
             candidates: vec![
                 crate::GuestRipHitCandidate {
-                    rva: 0,
+                    elf_vaddr: 0,
                     expected_bytes: vec![0x48, 0xff, 0xc3],
                     form_tag: "INC.RBX".to_owned(),
                     symbol: None,
                 },
                 crate::GuestRipHitCandidate {
-                    rva: 3,
+                    elf_vaddr: 3,
                     expected_bytes: vec![0x48, 0xff, 0xc3],
                     form_tag: "INC.RBX".to_owned(),
                     symbol: Some("second_inc".to_owned()),
                 },
                 crate::GuestRipHitCandidate {
-                    rva: 6,
+                    elf_vaddr: 6,
                     expected_bytes: vec![0x0f, 0x31],
                     form_tag: "RDTSC".to_owned(),
                     symbol: None,

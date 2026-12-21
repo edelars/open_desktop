@@ -10,7 +10,18 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from debian_bench import main, run_completion_fields, run_native, sample_completed, stop_kind
+from debian_bench import (
+    elf_map_capture_status,
+    main,
+    run_completion_fields,
+    run_native,
+    sample_completed,
+    stop_kind,
+)
+
+BUILD_TOOLS = Path(__file__).resolve().parents[1] / "build"
+sys.path.insert(0, str(BUILD_TOOLS))
+import make_debian_bench
 
 END = "ODBENCH-BEGIN mode=disk\nODBENCH-END mode=disk seconds=42 status=0\n"
 
@@ -47,6 +58,20 @@ class SampleCompletedTests(unittest.TestCase):
 
 
 class HostTimeoutTests(unittest.TestCase):
+    def test_geekbench_map_is_firmware_only(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+            main(["--path", "linux-direct", "--mode", "geekbench-map"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("requires --path firmware", stderr.getvalue())
+
+    def test_geekbench_map_requires_four_vcpus(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+            main(["--mode", "geekbench-map", "--vcpus", "2"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("requires --vcpus 4", stderr.getvalue())
+
     def test_natural_child_completion_keeps_outputs_and_is_not_a_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)
@@ -122,6 +147,38 @@ class HostTimeoutTests(unittest.TestCase):
         process.terminate.assert_called_once_with()
         self.assertEqual(process.wait.call_count, 2)
         self.assertFalse(run_completion_fields(0, "shutdown", END, "disk", False)["host_timeout"])
+
+
+class GeekbenchMapRecipeTests(unittest.TestCase):
+    def test_capture_status_requires_a_real_offset_zero_mapping_line(self) -> None:
+        self.assertEqual(
+            elf_map_capture_status("geekbench-map", ["ELF_MAP status=not-found"]),
+            "not-captured",
+        )
+        self.assertEqual(
+            elf_map_capture_status(
+                "geekbench-map",
+                ["ELF_MAP status=captured pid=19 start=7f00 end=7f10 perms=r-xp offset=00000000 path=/opt/geekbench/geekbench_x86_64"],
+            ),
+            "captured",
+        )
+        for invalid in (
+            "ELF_MAP status=captured pid=19",
+            "ELF_MAP status=captured pid=19 start=7f00 end=7f10 perms=r-xp offset=00001000 path=/opt/geekbench/geekbench_x86_64",
+            "ELF_MAP status=captured pid=19 start=7f00 end=7f10 perms=r-xp offset=00000000 path=/tmp/other",
+            "ELF_MAP status=captured pid=19 start=7f10 end=7f00 perms=r-xp offset=00000000 path=/opt/geekbench/geekbench_x86_64",
+        ):
+            self.assertEqual(elf_map_capture_status("geekbench-map", [invalid]), "not-captured")
+        self.assertIsNone(elf_map_capture_status("geekbench", ["ELF_MAP pid=19 ..."]))
+
+    def test_guest_recipe_emits_offset_zero_map_and_stops_target(self) -> None:
+        recipe = make_debian_bench.CONTAINER_BUILD
+        self.assertIn("geekbench-map)", recipe)
+        self.assertIn("./geekbench6 --cpu &", recipe)
+        self.assertIn('/opt/geekbench/geekbench_x86_64', recipe)
+        self.assertIn('ELF_MAP status=captured pid=%s', recipe)
+        self.assertIn('kill -TERM "$target"', recipe)
+        self.assertIn('kill -TERM "$launcher"', recipe)
 
     def test_linux_direct_rejects_firmware_host_timeout_without_using_timeout_s(self) -> None:
         stderr = io.StringIO()

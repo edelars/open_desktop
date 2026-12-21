@@ -1209,7 +1209,7 @@ struct BlockInfo {
 /// A bounded guest instruction address to count in an opt-in retired-RIP diagnostic.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestRipHitCandidate {
-    pub rva: u64,
+    pub elf_vaddr: u64,
     pub expected_bytes: Vec<u8>,
     pub form_tag: String,
     pub symbol: Option<String>,
@@ -1242,16 +1242,16 @@ impl GuestRipHitSpec {
             }
             let guest_rip = self
                 .load_bias
-                .checked_add(candidate.rva)
-                .ok_or("candidate load-bias plus RVA overflows")?;
+                .checked_add(candidate.elf_vaddr)
+                .ok_or("candidate load-bias plus ELF virtual address overflows")?;
             if (guest_rip & 0xfff) as usize + candidate.expected_bytes.len() > 0x1000 {
                 return Err("candidate instruction bytes must not cross a 4 KiB page");
             }
             if self.candidates[..index]
                 .iter()
-                .any(|earlier| earlier.rva == candidate.rva)
+                .any(|earlier| earlier.elf_vaddr == candidate.elf_vaddr)
             {
-                return Err("candidate RVAs must be unique");
+                return Err("candidate ELF virtual addresses must be unique");
             }
         }
         Ok(())
@@ -1262,7 +1262,7 @@ impl GuestRipHitSpec {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GuestRipHitCount {
     pub vcpu: usize,
-    pub rva: u64,
+    pub elf_vaddr: u64,
     pub guest_rip: u64,
     pub expected_bytes: Vec<u8>,
     pub form_tag: String,
@@ -1303,8 +1303,8 @@ impl GuestRipHitRuntime {
             .enumerate()
             .map(|(index, candidate)| GuestRipHitCount {
                 vcpu,
-                rva: candidate.rva,
-                guest_rip: self.spec.load_bias + candidate.rva,
+                elf_vaddr: candidate.elf_vaddr,
+                guest_rip: self.spec.load_bias + candidate.elf_vaddr,
                 expected_bytes: candidate.expected_bytes.clone(),
                 form_tag: candidate.form_tag.clone(),
                 symbol: candidate.symbol.clone(),
@@ -1444,7 +1444,7 @@ mod guest_rip_prefix_tests {
     #[test]
     fn rip_hit_spec_is_bounded_and_reports_per_vcpu_modes() {
         let candidate = GuestRipHitCandidate {
-            rva: 0x1234,
+            elf_vaddr: 0x1234,
             expected_bytes: vec![0xc5, 0xf8, 0xc6, 0xc1, 0x1b],
             form_tag: "VSHUFPS.128".to_owned(),
             symbol: Some("shuffle_kernel".to_owned()),
@@ -1469,7 +1469,7 @@ mod guest_rip_prefix_tests {
         assert_eq!(report[0].expected_bytes, candidate.expected_bytes);
 
         let mut crossing_page = runtime.spec.clone();
-        crossing_page.candidates[0].rva = 0x1fff;
+        crossing_page.candidates[0].elf_vaddr = 0x1fff;
         crossing_page.candidates[0].expected_bytes = vec![0x90, 0x90];
         assert_eq!(
             crossing_page.validate(),
@@ -1478,7 +1478,7 @@ mod guest_rip_prefix_tests {
 
         let mut non_aligned_bias_crossing = runtime.spec.clone();
         non_aligned_bias_crossing.load_bias = 0xffe;
-        non_aligned_bias_crossing.candidates[0].rva = 0x1000;
+        non_aligned_bias_crossing.candidates[0].elf_vaddr = 0x1000;
         non_aligned_bias_crossing.candidates[0].expected_bytes = vec![0x90; 4];
         assert_eq!(
             non_aligned_bias_crossing.validate(),
@@ -1495,7 +1495,7 @@ mod guest_rip_prefix_tests {
         overflow.load_bias = u64::MAX;
         assert_eq!(
             overflow.validate(),
-            Err("candidate load-bias plus RVA overflows")
+            Err("candidate load-bias plus ELF virtual address overflows")
         );
     }
 }
@@ -1993,7 +1993,7 @@ impl TurboEngine {
             self.pending_decodes.iter().take(block_len).enumerate()
         {
             let Some(candidate_index) = runtime.spec.candidates.iter().position(|candidate| {
-                runtime.spec.load_bias.checked_add(candidate.rva) == Some(*rip)
+                runtime.spec.load_bias.checked_add(candidate.elf_vaddr) == Some(*rip)
             }) else {
                 continue;
             };
@@ -2054,7 +2054,7 @@ impl TurboEngine {
                 .iter()
                 .enumerate()
                 .find(|(_, candidate)| {
-                    runtime.spec.load_bias.checked_add(candidate.rva) == Some(rip)
+                    runtime.spec.load_bias.checked_add(candidate.elf_vaddr) == Some(rip)
                 })?;
         let mut expected = [0; 15];
         expected[..candidate.expected_bytes.len()].copy_from_slice(&candidate.expected_bytes);

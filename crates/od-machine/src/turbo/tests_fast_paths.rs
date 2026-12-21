@@ -168,13 +168,13 @@ fn rip_hit_diagnostic_disables_direct_and_inline_block_links() {
         load_bias: CODE,
         candidates: vec![
             crate::GuestRipHitCandidate {
-                rva: 0,
+                elf_vaddr: 0,
                 expected_bytes: vec![0xb9, 6, 0, 0, 0],
                 form_tag: "MOV.ECX.imm32".to_owned(),
                 symbol: None,
             },
             crate::GuestRipHitCandidate {
-                rva: 0x100,
+                elf_vaddr: 0x100,
                 expected_bytes: vec![0x48, 0x01, 0xd0],
                 form_tag: "ADD.RAX.RDX".to_owned(),
                 symbol: Some("loop_body".to_owned()),
@@ -1253,7 +1253,7 @@ fn opt_in_rip_hit_counts_vmovddup_general_step_retirement() {
         elf_sha256: "b6".repeat(32),
         load_bias: CODE,
         candidates: vec![crate::GuestRipHitCandidate {
-            rva: 0,
+            elf_vaddr: 0,
             expected_bytes: vec![0xc5, 0xfb, 0x12, 0xc0],
             form_tag: "VMOVDDUP_XMM".to_owned(),
             symbol: Some("test_general_step".to_owned()),
@@ -1297,7 +1297,7 @@ fn rip_hit_slow_step_rejects_a_truncated_candidate_prefix() {
         elf_sha256: "d8".repeat(32),
         load_bias: CODE,
         candidates: vec![crate::GuestRipHitCandidate {
-            rva: 0,
+            elf_vaddr: 0,
             // A matching first byte is not enough to prove a complete retired instruction.
             expected_bytes: vec![0xc5],
             form_tag: "VMOVDDUP_XMM_truncated".to_owned(),

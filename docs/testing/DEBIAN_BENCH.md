@@ -67,6 +67,38 @@ python3 tools/build/make_debian_bench.py
 
 `--manifest-only` пересобирает `manifest.json` из уже готовых артефактов, не запуская контейнер.
 
+Режим `geekbench-map` — короткая диагностика загрузки ELF, не замер. Чтобы
+сохранить обычный образ, собирайте его в отдельный каталог и указывайте тот же
+каталог раннеру:
+
+```sh
+python3 tools/build/make_debian_bench.py --out work/debian-bench/out-geekbench-map
+python3 tools/bench/debian_bench.py --artifacts-dir work/debian-bench/out-geekbench-map \
+  --vcpus 4 --mode geekbench-map
+```
+
+Он использует тот же firmware/unified запуск с четырьмя vCPU и запускает
+`/opt/geekbench/geekbench6 --cpu`. Гостевой скрипт до 10 секунд ищет точный
+процесс `/opt/geekbench/geekbench_x86_64`, печатает в COM1 строку `ELF_MAP` с
+PID, диапазоном `start`–`end`, правами, offset `00000000` и точным путём из
+`/proc/<pid>/maps`, затем
+посылает Geekbench `TERM` и завершает оболочку. Если процесс или такое
+отображение не найдены, строка содержит причину и статус диагностики ненулевой.
+Это не ждёт секции Geekbench, не отправляет результат на сайт и не создаёт
+оценку производительности. Режим требует ровно четыре vCPU и по умолчанию имеет
+host timeout 300 секунд; после него runner получает SIGTERM и ограниченное окно
+для остановки.
+
+`geekbench_x86_64` в текущем payload — PIE (`ET_DYN`); его первый исполняемый
+`PT_LOAD` имеет `p_offset=0`, `p_vaddr=0`. Поэтому для строки с offset `00000000`
+текущий load bias равен адресу начала отображения. Это значение относится
+только к пойманному процессу: пользовательский ASLR остаётся включённым, и
+следующий запуск может получить другой адрес. Не переносите bias из
+`geekbench-map` в другой запуск без подтверждения отображения именно этого
+процесса. В `--rip-hit-spec` поле `elf_vaddr` — виртуальный адрес инструкции
+в ELF (координата `PT_LOAD.p_vaddr`), а runtime guest RIP вычисляется как
+`load_bias + elf_vaddr`.
+
 Что делает скрипт:
 
 1. Один раз распаковывает ISO в `work/debian-bench/iso-tree/` (`bsdtar`).
@@ -77,7 +109,7 @@ python3 tools/build/make_debian_bench.py
 5. Собирает initramfs только с модулями `nvme` и `ext4` и нашим init.
 6. Создаёт 8 ГиБ ext4 `rootfs.raw` (`mkfs.ext4 -d`, без монтирования) и выгружает
    `vmlinuz`, `initrd.img`, `packages.txt`, `builder.txt`, `sha256.txt` и
-   `manifest.json` в `work/debian-bench/out/`.
+   `manifest.json` в каталоге `--out` (по умолчанию `work/debian-bench/out/`).
 
 Нужны: Docker (OrbStack), `bsdtar`, ISO по пути `iso/debian-13.7.0-amd64-netinst.iso`
 и payload Geekbench из раздела выше.
