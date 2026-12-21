@@ -927,3 +927,20 @@ test. Encoding follows Intel SDM rev. 090 Vol. 2B `MOVMSKPS`/`MOVMSKPD` in
 the [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
 CPUID and Turbo templates remain unchanged; this is interpreter evidence, not
 guest-retirement or performance evidence.
+
+The next A7.2c slice adds direct AVX VEX.128/256 coverage for `VHADDPS/PD` and
+`VHSUBPS/PD`. The exact forms are `VEX.NDS.128/256.F2.0F.WIG 7C/7D` for PS
+and `VEX.NDS.128/256.66.0F.WIG 7C/7D` for PD; `ModRM.reg` is the destination,
+`VEX.vvvv` is source 1, and `ModRM.r/m` is source 2 (`m128` or `m256`). Both
+lengths are AVX-owned, and W is ignored. The existing deterministic
+`sse_fp::arith` kernel implements the pair mapping: each 128-bit lane places
+the adjacent-pair results from source 1 first and those from source 2 second
+(two pairs per source for PS, one for PD). Directed tests cover all four mnemonics at both lengths and both W
+values, source aliases and extended registers, exact unaligned memory widths,
+second-half m256 #PF atomicity, invalid pp and XCR0-before-read gates, VEX.128
+upper-zeroing, EFLAGS preservation, and masked/unmasked MXCSR exception
+priority across YMM halves. The encoding and operation are pinned to the Intel
+SDM rev. 090 Vol. 2A `HADDPS/HADDPD/HSUBPS/HSUBPD` entries, pp. 3-433–3-447, in
+the [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+CPUID and Turbo templates remain unchanged; this closes only direct
+interpreter coverage for these four promoted forms.

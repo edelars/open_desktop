@@ -1215,6 +1215,336 @@ fn a7_2b_vex_fp_memory_width_and_wide_fault_are_transactional() {
 }
 
 #[test]
+fn a7_2c_vex_horizontal_fp_forms_decode_and_execute_all_widths() {
+    use od_isa::long_decode::{SseFpArithKind as Kind, SseFpShape as Shape};
+
+    let cases = [
+        (0x03, 0x7c, Kind::HAdd, Shape::Packed32),
+        (0x01, 0x7c, Kind::HAdd, Shape::Packed64),
+        (0x03, 0x7d, Kind::HSub, Shape::Packed32),
+        (0x01, 0x7d, Kind::HSub, Shape::Packed64),
+    ];
+    for (pp, opcode, kind, shape) in cases {
+        for wide in [false, true] {
+            for w in [false, true] {
+                let vex2 = 0x70 | pp | if wide { 0x04 } else { 0 } | if w { 0x80 } else { 0 };
+                let code = [0xc4, 0xe1, vex2, opcode, 0xc2];
+                let decoded =
+                    long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                        .unwrap_or_else(|error| panic!("{code:02x?}: {error:?}"));
+                assert!(
+                    matches!(
+                        decoded.operation,
+                        Operation::VexFpArith {
+                            kind: actual_kind,
+                            shape: actual_shape,
+                            bits,
+                            destination: 0,
+                            src1: 1,
+                            source: Sse3Source::Register(2),
+                        } if actual_kind == kind && actual_shape == shape
+                            && bits == if wide { 256 } else { 128 }
+                    ),
+                    "{code:02x?}: {:?}",
+                    decoded.operation
+                );
+
+                let mut state = state_with(CR4_OSXSAVE);
+                state.rflags = 0x8d5;
+                if shape == Shape::Packed32 {
+                    state.sse.as_mut().unwrap().xmm[1] = f32x4(1.0, 2.0, 4.0, 8.0);
+                    state.sse.as_mut().unwrap().xmm[2] = f32x4(10.0, 20.0, 40.0, 80.0);
+                    state.sse.as_mut().unwrap().ymm_hi[1] = f32x4(16.0, 32.0, 64.0, 128.0);
+                    state.sse.as_mut().unwrap().ymm_hi[2] = f32x4(160.0, 320.0, 640.0, 1280.0);
+                } else {
+                    state.sse.as_mut().unwrap().xmm[1] = f64x2(1.0, 2.0);
+                    state.sse.as_mut().unwrap().xmm[2] = f64x2(10.0, 20.0);
+                    state.sse.as_mut().unwrap().ymm_hi[1] = f64x2(4.0, 8.0);
+                    state.sse.as_mut().unwrap().ymm_hi[2] = f64x2(40.0, 80.0);
+                }
+                let mut memory = Ram::new(CODE, &code);
+                let outcome =
+                    execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Advanced),
+                    "{code:02x?}: {outcome:?}"
+                );
+                let sse = state.sse.as_ref().unwrap();
+                if shape == Shape::Packed32 {
+                    let (lo, hi) = if kind == Kind::HAdd {
+                        ([3.0, 12.0, 30.0, 120.0], [48.0, 192.0, 480.0, 1920.0])
+                    } else {
+                        ([-1.0, -4.0, -10.0, -40.0], [-16.0, -64.0, -160.0, -640.0])
+                    };
+                    let actual_lo = std::array::from_fn::<_, 4, _>(|i| get_f32(&sse.xmm[0], i));
+                    assert_eq!(actual_lo, lo, "{code:02x?}");
+                    if wide {
+                        let actual_hi =
+                            std::array::from_fn::<_, 4, _>(|i| get_f32(&sse.ymm_hi[0], i));
+                        assert_eq!(actual_hi, hi, "{code:02x?}");
+                    } else {
+                        assert_eq!(sse.ymm_hi[0], [0; 16], "VEX.128 upper YMM must be zero");
+                    }
+                } else {
+                    let actual_lo = std::array::from_fn::<_, 2, _>(|i| get_f64(&sse.xmm[0], i));
+                    let lo = if kind == Kind::HAdd {
+                        [3.0, 30.0]
+                    } else {
+                        [-1.0, -10.0]
+                    };
+                    assert_eq!(actual_lo, lo, "{code:02x?}");
+                    if wide {
+                        let actual_hi =
+                            std::array::from_fn::<_, 2, _>(|i| get_f64(&sse.ymm_hi[0], i));
+                        let hi = if kind == Kind::HAdd {
+                            [12.0, 120.0]
+                        } else {
+                            [-4.0, -40.0]
+                        };
+                        assert_eq!(actual_hi, hi, "{code:02x?}");
+                    } else {
+                        assert_eq!(sse.ymm_hi[0], [0; 16], "VEX.128 upper YMM must be zero");
+                    }
+                }
+                assert_eq!(state.rflags, 0x8d5, "packed FP arithmetic preserves EFLAGS");
+                assert_eq!(
+                    sse.mxcsr, 0x1f80,
+                    "exact finite arithmetic must not raise flags"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a7_2c_vex_horizontal_fp_memory_width_fault_and_invalid_prefixes() {
+    const PAGE_BOUNDARY: u64 = 0x30000;
+    let cases = [
+        (0x03, 0x7c, 16usize),
+        (0x01, 0x7c, 16),
+        (0x03, 0x7d, 16),
+        (0x01, 0x7d, 16),
+    ];
+    for (pp, opcode, width) in cases {
+        for wide in [false, true] {
+            let vex2 = 0x70 | pp | if wide { 0x04 } else { 0 };
+            let code = [0xc4, 0xe1, vex2, opcode, 0x00]; // [rax]
+            let expected_reads = if wide {
+                vec![(DATA + 1, 16), (DATA + 17, 16)]
+            } else {
+                vec![(DATA + 1, width)]
+            };
+            let mut state = state_with(CR4_OSXSAVE);
+            state.gpr[Register::Rax as usize] = DATA + 1;
+            let mut memory = FpReadTraceMemory::new(&code, None);
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Advanced),
+                "{code:02x?}: {outcome:?}"
+            );
+            assert_eq!(memory.reads, expected_reads, "{code:02x?}");
+
+            if wide {
+                let start = PAGE_BOUNDARY - 16;
+                let mut state = state_with(CR4_OSXSAVE);
+                state.gpr[Register::Rax as usize] = start;
+                state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+                state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+                let before = state.clone();
+                let mut memory = FpReadTraceMemory::new(&code, Some(PAGE_BOUNDARY));
+                let outcome =
+                    execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14 && fault.linear_address == Some(PAGE_BOUNDARY)),
+                    "{outcome:?}"
+                );
+                assert_eq!(memory.reads, vec![(start, 16), (PAGE_BOUNDARY, 16)]);
+                assert_eq!(state, before, "second-half #PF must not commit FP state");
+            }
+        }
+    }
+
+    for (pp, opcode) in [(0x00, 0x7c), (0x02, 0x7c), (0x00, 0x7d), (0x02, 0x7d)] {
+        let code = [0xc4, 0xe1, 0x70 | pp, opcode, 0x00];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = DATA;
+        let before = state.clone();
+        let mut memory = FpReadTraceMemory::new(&code, None);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert!(
+            memory.reads.is_empty(),
+            "invalid pp must precede data access"
+        );
+        assert_eq!(state, before, "invalid pp must not mutate guest state");
+    }
+
+    let code = [0xc4, 0xe1, 0x77, 0x7c, 0x00]; // valid VHADDPS YMM, XMM1, [rax]
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA;
+    state.xcr0 = Some(0b011); // SSE enabled, YMM state disabled
+    let before = state.clone();
+    let mut memory = FpReadTraceMemory::new(&code, None);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(
+        matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+        "{outcome:?}"
+    );
+    assert!(
+        memory.reads.is_empty(),
+        "XCR0 gate must precede data access"
+    );
+    assert_eq!(state, before);
+}
+
+#[test]
+fn a7_2c_vex_horizontal_fp_aliases_extended_registers_and_exception_priority() {
+    const CR4_BASE: u64 = 1 << 5;
+    const CR4_OSXMMEXCPT: u64 = 1 << 10;
+    const CR4_OSXSAVE: u64 = 1 << 18;
+    const MXCSR_IE: u32 = 1;
+    const MXCSR_OE: u32 = 1 << 3;
+    const MXCSR_PE: u32 = 1 << 5;
+
+    // destination aliases src1, then aliases src2. Inputs are sampled before commit.
+    for code in [
+        [0xc5, 0xfb, 0x7c, 0xc2], // VHADDPS xmm0,xmm0,xmm2
+        [0xc5, 0xf3, 0x7c, 0xd2], // VHADDPS xmm2,xmm1,xmm2
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[0] = f32x4(1.0, 2.0, 4.0, 8.0);
+        state.sse.as_mut().unwrap().xmm[1] = f32x4(1.0, 2.0, 4.0, 8.0);
+        state.sse.as_mut().unwrap().xmm[2] = f32x4(10.0, 20.0, 40.0, 80.0);
+        let mut memory = Ram::new(CODE, &code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{code:02x?}: {outcome:?}"
+        );
+        let dest = if code[3] >> 3 & 7 == 0 { 0 } else { 2 };
+        let actual =
+            std::array::from_fn::<_, 4, _>(|i| get_f32(&state.sse.as_ref().unwrap().xmm[dest], i));
+        assert_eq!(actual, [3.0, 12.0, 30.0, 120.0], "{code:02x?}");
+    }
+
+    // C4 R/V/B extensions address YMM8, YMM9, and YMM10 in the high-register form.
+    let high_code = [0xc4, 0x01, 0x37, 0x7d, 0xc2]; // VHSUBPS ymm8,ymm9,ymm10
+    let mut state = state_with(CR4_OSXSAVE);
+    state.sse.as_mut().unwrap().xmm[9] = f32x4(1.0, 3.0, 10.0, 30.0);
+    state.sse.as_mut().unwrap().xmm[10] = f32x4(5.0, 9.0, 50.0, 90.0);
+    state.sse.as_mut().unwrap().ymm_hi[9] = f32x4(100.0, 300.0, 1000.0, 3000.0);
+    state.sse.as_mut().unwrap().ymm_hi[10] = f32x4(500.0, 900.0, 5000.0, 9000.0);
+    let mut memory = Ram::new(CODE, &high_code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    let low = std::array::from_fn::<_, 4, _>(|i| get_f32(&state.sse.as_ref().unwrap().xmm[8], i));
+    let high =
+        std::array::from_fn::<_, 4, _>(|i| get_f32(&state.sse.as_ref().unwrap().ymm_hi[8], i));
+    assert_eq!(low, [-2.0, -20.0, -4.0, -40.0]);
+    assert_eq!(high, [-200.0, -2000.0, -400.0, -4000.0]);
+
+    // A low-half overflow produces masked OE|PE. A signaling NaN in the high
+    // half produces unmasked IE, which has higher priority and suppresses the
+    // post-computation flags from the other lane.
+    let code = [0xc5, 0xf7, 0x7c, 0xc2]; // VHADDPS ymm0,ymm1,ymm2
+    let signaling_nan = f32::from_bits(0x7f80_0001);
+    let mut state = state_with(CR4_OSXSAVE);
+    state.activity = Some(od_isa::CpuActivity::Running);
+    state.sti_shadow = Some(od_isa::StiShadow::Clear);
+    state.cr4 = Some(CR4_BASE | CR4_OSFXSR | CR4_OSXSAVE | CR4_OSXMMEXCPT);
+    state.xcr0 = Some(0b111);
+    state.rflags = 0x8d5;
+    state.sse.as_mut().unwrap().xmm[1] = f32x4(3.0e38, 3.0e38, 1.0, 2.0);
+    state.sse.as_mut().unwrap().xmm[2] = f32x4(0.0, 0.0, 0.0, 0.0);
+    state.sse.as_mut().unwrap().ymm_hi[1] = f32x4(1.0, 2.0, 3.0, 4.0);
+    state.sse.as_mut().unwrap().ymm_hi[2] = f32x4(signaling_nan, 1.0, 1.0, 2f32.powi(-24));
+    state.sse.as_mut().unwrap().mxcsr = 0x1f80 & !(1 << 7); // unmask IE only
+    let before = state.clone();
+    let mut memory = Ram::new(CODE, &code);
+    let result = execute::run_with_cpuid_profile(
+        &mut state,
+        &mut memory,
+        execute::RunConfig {
+            instruction_budget: 1,
+            stop_rip: None,
+            context: AccessContext::default(),
+        },
+        &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+        || false,
+    );
+    assert!(
+        matches!(result.exit, execute::RunExit::Fault(ref fault) if fault.vector == 19),
+        "{result:?}"
+    );
+    assert_eq!(result.instructions_executed, 0);
+    assert_eq!(state.rip, before.rip);
+    assert_eq!(state.rflags, before.rflags, "FP exceptions preserve EFLAGS");
+    assert_eq!(
+        state.sse.as_ref().unwrap().xmm[0],
+        before.sse.as_ref().unwrap().xmm[0]
+    );
+    assert_eq!(
+        state.sse.as_ref().unwrap().ymm_hi[0],
+        before.sse.as_ref().unwrap().ymm_hi[0]
+    );
+    assert_eq!(state.sse.as_ref().unwrap().mxcsr & 0x3f, MXCSR_IE);
+
+    // With all exceptions masked, all three sticky classes from the same
+    // mixed-half operation are retained.
+    let mut masked = before.clone();
+    masked.sse.as_mut().unwrap().mxcsr = 0x1f80;
+    let mut memory = Ram::new(CODE, &code);
+    let result = execute::run_with_cpuid_profile(
+        &mut masked,
+        &mut memory,
+        execute::RunConfig {
+            instruction_budget: 1,
+            stop_rip: None,
+            context: AccessContext::default(),
+        },
+        &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+        || false,
+    );
+    assert!(
+        matches!(result.exit, execute::RunExit::InstructionBudgetExhausted),
+        "{result:?}"
+    );
+    let sticky = masked.sse.as_ref().unwrap().mxcsr & 0x3f;
+    assert_eq!(
+        sticky & (MXCSR_IE | MXCSR_OE | MXCSR_PE),
+        MXCSR_IE | MXCSR_OE | MXCSR_PE
+    );
+
+    // When only PE is unmasked, the low-half overflow still records OE|PE and
+    // the high-half signaling NaN records IE; the post exception faults.
+    let mut unmasked_pe = before;
+    unmasked_pe.sse.as_mut().unwrap().mxcsr = 0x1f80 & !(1 << 12); // IE masked, PE unmasked
+    let mut memory = Ram::new(CODE, &code);
+    let result = execute::run_with_cpuid_profile(
+        &mut unmasked_pe,
+        &mut memory,
+        execute::RunConfig {
+            instruction_budget: 1,
+            stop_rip: None,
+            context: AccessContext::default(),
+        },
+        &od_isa::cpuid::CpuidProfile::OdX8664V2Windows,
+        || false,
+    );
+    assert!(
+        matches!(result.exit, execute::RunExit::Fault(ref fault) if fault.vector == 19),
+        "{result:?}"
+    );
+    assert_eq!(
+        unmasked_pe.sse.as_ref().unwrap().mxcsr & 0x3f,
+        MXCSR_IE | MXCSR_OE | MXCSR_PE
+    );
+}
+
+#[test]
 fn a7_2b_public_cpuid_cr4_contract_enables_vex_fault_priority() {
     const CR4_BASE: u64 = 1 << 5;
     const CR4_OSXMMEXCPT: u64 = 1 << 10;

@@ -15607,11 +15607,28 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 0x51 => Some(SseFpArithKind::Sqrt),
                 0x5d => Some(SseFpArithKind::Min),
                 0x5f => Some(SseFpArithKind::Max),
+                0x7c => Some(SseFpArithKind::HAdd),
+                0x7d => Some(SseFpArithKind::HSub),
                 _ => None,
             }
         } else {
             None
         };
+        // The AVX horizontal FP forms are packed-only: PS requires F2 and PD
+        // requires 66. Reject their other pp encodings as architectural #UD
+        // before decoding a possible memory operand.
+        if vex.map == 1
+            && matches!(opcode_byte, 0x7c | 0x7d)
+            && !matches!(
+                (prefixes.group1, prefixes.operand_override),
+                (Some(0xf2), false) | (None, true)
+            )
+        {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         let misc = if vex_round {
             Some(match opcode_byte {
                 0x08 => SseFpMiscKind::Roundps,
@@ -16066,12 +16083,20 @@ impl<M: GuestMemory> Fetch<'_, M> {
             });
         }
         let shape = if let Some(kind) = arith {
-            let shape = match (prefixes.group1, prefixes.operand_override) {
-                (None, false) => SseFpShape::Packed32,
-                (None, true) => SseFpShape::Packed64,
-                (Some(0xf3), false) => SseFpShape::Scalar32,
-                (Some(0xf2), false) => SseFpShape::Scalar64,
-                _ => return Err(unsupported(self.length)),
+            let shape = if matches!(kind, SseFpArithKind::HAdd | SseFpArithKind::HSub) {
+                match (prefixes.group1, prefixes.operand_override) {
+                    (Some(0xf2), false) => SseFpShape::Packed32,
+                    (None, true) => SseFpShape::Packed64,
+                    _ => unreachable!("VEX horizontal pp was checked above"),
+                }
+            } else {
+                match (prefixes.group1, prefixes.operand_override) {
+                    (None, false) => SseFpShape::Packed32,
+                    (None, true) => SseFpShape::Packed64,
+                    (Some(0xf3), false) => SseFpShape::Scalar32,
+                    (Some(0xf2), false) => SseFpShape::Scalar64,
+                    _ => return Err(unsupported(self.length)),
+                }
             };
             if shape.is_packed() == false && bits == 256 {
                 return Err(unsupported(self.length));
