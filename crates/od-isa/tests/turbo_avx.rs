@@ -17530,7 +17530,276 @@ fn a7_2e_vphadd_vex256_is_lane_local_with_memory_and_gates() {
 }
 
 #[test]
-fn a7_2d_vphadd_vphsub_bad_pp_and_unimplemented_wide_siblings_fail_closed() {
+fn a7_2e_vphsub_vex256_is_lane_local_with_memory_and_gates() {
+    use long_decode::Ssse3IntKind as Kind;
+
+    fn words(values: [i16; 16]) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        for (lane, value) in values.into_iter().enumerate() {
+            bytes[lane * 2..lane * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn dwords(values: [i32; 8]) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        for (lane, value) in values.into_iter().enumerate() {
+            bytes[lane * 4..lane * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn expected(kind: Kind, first: &[u8; 32], second: &[u8; 32]) -> [u8; 32] {
+        let mut out = [0; 32];
+        let saturating = kind == Kind::Phsubsw;
+        if kind == Kind::Phsubd {
+            for half in 0..2 {
+                for pair in 0..2 {
+                    for (source_index, source) in [first, second].into_iter().enumerate() {
+                        let index = half * 4 + pair * 2;
+                        let a = i32::from_le_bytes(
+                            source[index * 4..index * 4 + 4].try_into().unwrap(),
+                        );
+                        let b = i32::from_le_bytes(
+                            source[(index + 1) * 4..(index + 1) * 4 + 4]
+                                .try_into()
+                                .unwrap(),
+                        );
+                        let result = a.wrapping_sub(b);
+                        let output_lane = half * 4 + source_index * 2 + pair;
+                        out[output_lane * 4..output_lane * 4 + 4]
+                            .copy_from_slice(&result.to_le_bytes());
+                    }
+                }
+            }
+        } else {
+            for half in 0..2 {
+                for pair in 0..4 {
+                    for (source_index, source) in [first, second].into_iter().enumerate() {
+                        let index = half * 8 + pair * 2;
+                        let a = i16::from_le_bytes([source[index * 2], source[index * 2 + 1]]);
+                        let b = i16::from_le_bytes([
+                            source[(index + 1) * 2],
+                            source[(index + 1) * 2 + 1],
+                        ]);
+                        let difference = i32::from(a) - i32::from(b);
+                        let result = if saturating {
+                            difference.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+                        } else {
+                            difference as i16
+                        };
+                        let output_lane = half * 8 + source_index * 4 + pair;
+                        out[output_lane * 2..output_lane * 2 + 2]
+                            .copy_from_slice(&result.to_le_bytes());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    let word_first = words([
+        i16::MAX,
+        -1,
+        i16::MIN,
+        1,
+        100,
+        -200,
+        -300,
+        400,
+        1000,
+        -2000,
+        -3000,
+        4000,
+        i16::MAX,
+        -1,
+        i16::MIN,
+        1,
+    ]);
+    let word_second = words([
+        i16::MIN,
+        1,
+        i16::MAX,
+        -1,
+        300,
+        500,
+        -700,
+        -900,
+        -500,
+        700,
+        900,
+        -1100,
+        i16::MIN,
+        1,
+        i16::MAX,
+        -1,
+    ]);
+    let dword_first = dwords([i32::MAX, -1, i32::MIN, 1, 100, -200, -300, 400]);
+    let dword_second = dwords([i32::MIN, 1, i32::MAX, -1, -500, 600, 700, -800]);
+    let forms = [
+        (0x05, Kind::Phsubw, word_first, word_second),
+        (0x06, Kind::Phsubd, dword_first, dword_second),
+        (0x07, Kind::Phsubsw, word_first, word_second),
+    ];
+
+    for (opcode, kind, source1, source2) in forms {
+        let wanted = expected(kind, &source1, &source2);
+        for (w, p1) in [(false, 0x75), (true, 0xf5)] {
+            let code = [0xc4, 0xe2, p1, opcode, 0xc2]; // ymm0 = phsub(ymm1, ymm2)
+            let decoded =
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                    .expect("VEX.256 VPHSUB decodes");
+            assert_eq!(decoded.vex.unwrap().w, w);
+            assert!(matches!(decoded.operation, Operation::VexSsse3Int {
+                kind: decoded_kind, destination: 0, src1: 1,
+                source: Sse3Source::Register(2), immediate: 0
+            } if decoded_kind == kind));
+            let mut state = state_with(CR4_OSXSAVE);
+            state.xcr0 = Some(0b111);
+            state.rflags = 0x8d7;
+            state.sse.as_mut().unwrap().xmm[1].copy_from_slice(&source1[..16]);
+            state.sse.as_mut().unwrap().ymm_hi[1].copy_from_slice(&source1[16..]);
+            state.sse.as_mut().unwrap().xmm[2].copy_from_slice(&source2[..16]);
+            state.sse.as_mut().unwrap().ymm_hi[2].copy_from_slice(&source2[16..]);
+            let flags = state.rflags;
+            let mxcsr = state.sse.as_ref().unwrap().mxcsr;
+            let mut memory = Ram::new(CODE, &code);
+            assert!(matches!(
+                execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                StepOutcome::Advanced
+            ));
+            let mut actual = state.sse.as_ref().unwrap().xmm[0].to_vec();
+            actual.extend_from_slice(&state.sse.as_ref().unwrap().ymm_hi[0]);
+            assert_eq!(actual, wanted, "opcode={opcode:02x}, W={w}");
+            assert_eq!(state.rflags, flags);
+            assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr);
+        }
+
+        for (code, destination, first_reg, second_reg) in [
+            ([0xc4, 0xe2, 0x7d, opcode, 0xc2], 0usize, 0usize, 2usize),
+            ([0xc4, 0xe2, 0x75, opcode, 0xc0], 0usize, 1usize, 0usize),
+        ] {
+            let mut state = state_with(CR4_OSXSAVE);
+            state.xcr0 = Some(0b111);
+            state.sse.as_mut().unwrap().xmm[first_reg].copy_from_slice(&source1[..16]);
+            state.sse.as_mut().unwrap().ymm_hi[first_reg].copy_from_slice(&source1[16..]);
+            state.sse.as_mut().unwrap().xmm[second_reg].copy_from_slice(&source2[..16]);
+            state.sse.as_mut().unwrap().ymm_hi[second_reg].copy_from_slice(&source2[16..]);
+            let mut memory = Ram::new(CODE, &code);
+            assert!(matches!(
+                execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                StepOutcome::Advanced
+            ));
+            let mut actual = state.sse.as_ref().unwrap().xmm[destination].to_vec();
+            actual.extend_from_slice(&state.sse.as_ref().unwrap().ymm_hi[destination]);
+            assert_eq!(actual, wanted, "opcode={opcode:02x}, alias");
+        }
+
+        let code = [0xc4, 0x02, 0x2d, opcode, 0xc1]; // ymm8 = phsub(ymm10, ymm9)
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b111);
+        state.sse.as_mut().unwrap().xmm[10].copy_from_slice(&source1[..16]);
+        state.sse.as_mut().unwrap().ymm_hi[10].copy_from_slice(&source1[16..]);
+        state.sse.as_mut().unwrap().xmm[9].copy_from_slice(&source2[..16]);
+        state.sse.as_mut().unwrap().ymm_hi[9].copy_from_slice(&source2[16..]);
+        let mut memory = Ram::new(CODE, &code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        let mut actual = state.sse.as_ref().unwrap().xmm[8].to_vec();
+        actual.extend_from_slice(&state.sse.as_ref().unwrap().ymm_hi[8]);
+        assert_eq!(actual, wanted, "opcode={opcode:02x}, extended registers");
+
+        let code = [0xc4, 0x22, 0x2d, opcode, 0x04, 0x20];
+        let address = DATA + 3;
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b111);
+        state.gpr[Register::Rax as usize] = address - 0x100;
+        state.gpr[Register::R12 as usize] = 0x100;
+        state.sse.as_mut().unwrap().xmm[10].copy_from_slice(&source1[..16]);
+        state.sse.as_mut().unwrap().ymm_hi[10].copy_from_slice(&source1[16..]);
+        let mut data = vec![0; 0x1000];
+        data[3..35].copy_from_slice(&source2);
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data,
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        let flags = state.rflags;
+        let mxcsr = state.sse.as_ref().unwrap().mxcsr;
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(memory.reads, vec![(address, 16), (address + 16, 16)]);
+        let mut actual = state.sse.as_ref().unwrap().xmm[8].to_vec();
+        actual.extend_from_slice(&state.sse.as_ref().unwrap().ymm_hi[8]);
+        assert_eq!(actual, wanted, "opcode={opcode:02x}, m256");
+        assert_eq!(state.rflags, flags);
+        assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr);
+
+        let code = [0xc4, 0xe2, 0x75, opcode, 0x00];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b111);
+        state.gpr[Register::Rax as usize] = DATA + 3;
+        state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+        state.sse.as_mut().unwrap().xmm[1].copy_from_slice(&source1[..16]);
+        state.sse.as_mut().unwrap().ymm_hi[1].copy_from_slice(&source1[16..]);
+        let before = state.clone();
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data: vec![0; 0x100],
+            reads: Vec::new(),
+            fail_at: Some(DATA + 19),
+        };
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault)
+            if fault.vector == 14 && fault.error_code == Some(0) && fault.linear_address == Some(DATA + 19)));
+        assert_eq!(memory.reads, vec![(DATA + 3, 16), (DATA + 19, 16)]);
+        assert_eq!(state, before);
+    }
+
+    for opcode in [0x05, 0x06, 0x07] {
+        for p1 in [0x74, 0x76, 0x77] {
+            let code = [0xc4, 0xe2, p1, opcode, 0x00];
+            let mut state = state_with(CR4_OSXSAVE);
+            state.xcr0 = Some(0b111);
+            state.gpr[Register::Rax as usize] = DATA;
+            let before = state.clone();
+            let mut memory = VexAdmissionMemory::new(&code);
+            assert!(matches!(
+                execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                StepOutcome::Fault(ref fault) if fault.vector == 6
+            ));
+            assert_eq!(state, before);
+            assert!(memory.reads.is_empty());
+            assert!(memory.writes.is_empty());
+        }
+        for xcr0 in [0b101, 0b011] {
+            let code = [0xc4, 0xe2, 0x75, opcode, 0x00];
+            let mut state = state_with(CR4_OSXSAVE);
+            state.xcr0 = Some(xcr0);
+            state.gpr[Register::Rax as usize] = DATA;
+            let before = state.clone();
+            let mut memory = VexAdmissionMemory::new(&code);
+            assert!(matches!(
+                execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                StepOutcome::Fault(ref fault) if fault.vector == 6
+            ));
+            assert_eq!(state, before);
+            assert!(memory.reads.is_empty());
+            assert!(memory.writes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a7_2d_vphadd_vphsub_bad_pp_is_ud_before_memory_access() {
     for opcode in [0x01, 0x02, 0x03, 0x05, 0x06, 0x07] {
         for pp in [0x70, 0x72, 0x73] {
             let code = [0xc4, 0xe2, pp, opcode, 0x00];
@@ -17544,19 +17813,6 @@ fn a7_2d_vphadd_vphsub_bad_pp_and_unimplemented_wide_siblings_fail_closed() {
             assert!(memory.reads.is_empty());
             assert!(memory.writes.is_empty());
         }
-
-        if matches!(opcode, 0x01 | 0x02 | 0x03) {
-            continue; // PHADD L1 forms have direct AVX2 coverage in the paired test.
-        }
-        let code = [0xc4, 0xe2, 0x75, opcode, 0xc2]; // valid AVX2 VEX.256 sibling
-        let mut state = state_with(CR4_OSXSAVE);
-        let before = state.clone();
-        let mut memory = VexAdmissionMemory::new(&code);
-        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
-        assert!(matches!(outcome, StepOutcome::Unsupported { opcode: op } if op == opcode));
-        assert_eq!(state, before);
-        assert!(memory.reads.is_empty());
-        assert!(memory.writes.is_empty());
     }
 
     // The second half of the exact m128 operand faults before destination/RIP commit.

@@ -515,17 +515,17 @@ Proposed gates:
    AVX2 ownership and lane semantics follow Intel SDM rev. 090 Vol. 2B `PSHUFB`
    (VPSHUFB entry and operation, combined manual
    [pp. 1707–1708](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1707)).
-   The VPHADD slice covers AVX VEX.128 and AVX2 VEX.256 `VPHADDW`, `VPHADDD`,
-   and `VPHADDSW` (map 0F38, pp=66, WIG, opcodes 01/02/03). VEX.vvvv/SRC1
-   contributes adjacent-pair results to the first half of each 128-bit lane;
-   ModRM.r/m/SRC2 contributes results to the second half. PHADDSW uses signed
-   saturation, while PHADDW/D wrap at element width. VEX.128 and VEX.256 tests
-   cover register and unaligned exact-width memory sources, aliases, extended
-   R/X/B, W=0/1, lane/source-order-sensitive values, positive and negative
-   saturation/wrap boundaries, invalid pp and missing SSE/YMM state before
-   access, and second-chunk #PF with no destination/RIP commit. The related
-   VPHSUB forms remain a separate per-form slice; CPUID is unchanged and this makes no
-   Geekbench acceleration claim. These encodings and operation
+   The horizontal add/sub slice covers AVX VEX.128 and AVX2 VEX.256 `VPHADDW/D/SW`
+   and `VPHSUBW/D/SW` (map 0F38, pp=66, WIG, opcodes 01/02/03 and 05/06/07).
+   VEX.vvvv/SRC1 contributes adjacent-pair results to the first half of each
+   128-bit lane; ModRM.r/m/SRC2 contributes results to the second half. The
+   signed-word forms saturate, while word/dword add and subtract forms wrap at
+   element width. VEX.128 and VEX.256 tests cover register and unaligned
+   exact-width memory sources, aliases, extended R/X/B, W=0/1,
+   lane/source-order-sensitive values, both saturation endpoints and wrapping
+   boundaries, invalid pp and missing SSE/YMM state before access, and
+   second-chunk #PF with no destination/RIP commit. CPUID is unchanged and
+   these slices make no Geekbench acceleration claim. These encodings and operation
    order follow Intel SDM rev. 090 Vol. 2B entries `PHADDW/PHADDD`,
    `PHADDSW`, `PHSUBW/PHSUBD`, and `PHSUBSW` (combined manual
    [Vol. 2B entries, pp. 1577–1588](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1577); this range includes the separate PHADDSW entry before PHADDW/PHADDD and the PHSUB entries).
