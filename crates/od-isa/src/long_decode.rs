@@ -15105,9 +15105,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
-        // Packed VRCPPS/VRSQRTPS use pp=00. Their scalar F3 siblings are
-        // architecturally valid but are not part of this packed decoder slice;
-        // the other pp values have no VEX form and are #UD.
+        // Packed VRCPPS/VRSQRTPS use pp=00; scalar VRCPSS/VRSQRTSS use F3.
+        // The other pp values have no VEX form and are #UD.
         if vex.map == 1 && matches!(opcode_byte, 0x52 | 0x53) && matches!(vex.pp, 1 | 3) {
             return Err(DecodeError::Invalid {
                 opcode,
@@ -15402,7 +15401,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
             });
         }
         let vex_round_scalar = vex_round && opcode_byte >= 0x0a;
-        let bits = if vex_round_scalar { 128 } else { vex.bits() };
+        let scalar_rcp_rsqrt = vex.map == 1 && matches!(opcode_byte, 0x52 | 0x53) && vex.pp == 2;
+        let bits = if vex_round_scalar || scalar_rcp_rsqrt {
+            128
+        } else {
+            vex.bits()
+        };
         // VEX.128 VPCLMULQDQ requires PCLMULQDQ and AVX; VEX.256 requires
         // the separate VPCLMULQDQ feature. Both share the unmasked lane operation.
         if vex.map == 3 && vex.pp == 1 && opcode_byte == 0x44 {
@@ -15709,8 +15713,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
             Some(SseFpMiscKind::Dppd)
         } else if vex.map == 1 {
             match opcode_byte {
-                0x52 if vex.pp == 0 => Some(SseFpMiscKind::Rsqrt),
-                0x53 if vex.pp == 0 => Some(SseFpMiscKind::Rcp),
+                0x52 if matches!(vex.pp, 0 | 2) => Some(SseFpMiscKind::Rsqrt),
+                0x53 if matches!(vex.pp, 0 | 2) => Some(SseFpMiscKind::Rcp),
                 0xc2 => Some(SseFpMiscKind::Cmp),
                 0x5b => Some(match (prefixes.group1, prefixes.operand_override) {
                     (None, false) => SseFpMiscKind::Cvtdq2ps,
@@ -16199,7 +16203,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 SseFpMiscKind::Roundss => SseFpShape::Scalar32,
                 SseFpMiscKind::Roundsd => SseFpShape::Scalar64,
                 SseFpMiscKind::Dppd => SseFpShape::Packed64,
-                SseFpMiscKind::Rcp | SseFpMiscKind::Rsqrt => SseFpShape::Packed32,
+                SseFpMiscKind::Rcp | SseFpMiscKind::Rsqrt => {
+                    if prefixes.group1 == Some(0xf3) {
+                        SseFpShape::Scalar32
+                    } else {
+                        SseFpShape::Packed32
+                    }
+                }
                 SseFpMiscKind::Comi | SseFpMiscKind::Ucomi => {
                     if prefixes.operand_override {
                         SseFpShape::Scalar64
@@ -16980,13 +16990,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | SseFpMiscKind::Cvttpd2dq
                     | SseFpMiscKind::Comi
                     | SseFpMiscKind::Ucomi
-                    | SseFpMiscKind::Rcp
-                    | SseFpMiscKind::Rsqrt
             ) && src1 != 0
             {
                 return Err(if kind == SseFpMiscKind::Cvtdq2ps {
-                    invalid(self.length)
-                } else if matches!(kind, SseFpMiscKind::Rcp | SseFpMiscKind::Rsqrt) {
                     invalid(self.length)
                 } else if matches!(kind, SseFpMiscKind::Cvtps2pd | SseFpMiscKind::Cvtpd2ps)
                     || matches!(kind, SseFpMiscKind::Roundps | SseFpMiscKind::Roundpd)
@@ -17001,6 +17007,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 } else {
                     unsupported(self.length)
                 });
+            }
+            if matches!(kind, SseFpMiscKind::Rcp | SseFpMiscKind::Rsqrt)
+                && shape.is_packed()
+                && src1 != 0
+            {
+                return Err(invalid(self.length));
             }
             Operation::VexFpMisc {
                 kind,

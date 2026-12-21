@@ -1273,6 +1273,381 @@ fn a7_2b_vex_reciprocal_packed_special_values_are_flagless() {
 }
 
 #[test]
+fn a7_2b_vex_reciprocal_scalar_merge_lig_wig_and_special_values() {
+    use od_isa::long_decode::{SseFpMiscKind as Kind, SseFpShape as Shape};
+
+    for (opcode, kind, expected) in [(0x53u8, Kind::Rcp, 0.25f32), (0x52u8, Kind::Rsqrt, 0.5f32)] {
+        for l in [false, true] {
+            for w in [false, true] {
+                let p1 = 0x72 | (u8::from(l) << 2) | (u8::from(w) << 7);
+                let code = [0xc4, 0xe1, p1, opcode, 0xc2]; // dst=xmm0, merge=xmm1, src=xmm2
+                let decoded =
+                    long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                        .unwrap_or_else(|error| panic!("{code:02x?}: {error:?}"));
+                assert!(
+                    matches!(
+                        decoded.operation,
+                        Operation::VexFpMisc {
+                            kind: actual_kind,
+                            shape: Shape::Scalar32,
+                            bits: 128,
+                            destination: 0,
+                            src1: 1,
+                            source: Sse3Source::Register(2),
+                            immediate: 0,
+                        } if actual_kind == kind
+                    ),
+                    "{code:02x?}: {:?}",
+                    decoded.operation
+                );
+
+                for controls in [0x1f80, 0x3f80, 0x5f80, 0x7f80, 0x9fc0, 0xdfc0] {
+                    let mut state = state_with(CR4_OSXSAVE);
+                    let merge = [
+                        0x31, 0x32, 0x33, 0x34, 0x41, 0x42, 0x43, 0x44, 0x51, 0x52, 0x53, 0x54,
+                        0x61, 0x62, 0x63, 0x64,
+                    ];
+                    state.sse.as_mut().unwrap().xmm[1] = merge;
+                    state.sse.as_mut().unwrap().xmm[2] = 4.0f32
+                        .to_le_bytes()
+                        .into_iter()
+                        .chain([
+                            0xde, 0xad, 0xbe, 0xef, 0x70, 0x71, 0x72, 0x73, 0x80, 0x81, 0x82, 0x83,
+                        ])
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .unwrap();
+                    state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+                    state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+                    state.sse.as_mut().unwrap().mxcsr = controls;
+                    state.rflags = 0x8d7;
+                    let flags_before = state.rflags;
+                    let mxcsr_before = controls;
+                    assert!(
+                        matches!(
+                            execute::step(
+                                &mut state,
+                                &mut Ram::new(CODE, &code),
+                                AccessContext::default()
+                            )
+                            .unwrap(),
+                            StepOutcome::Advanced
+                        ),
+                        "{code:02x?} MXCSR={controls:#x}"
+                    );
+                    let result = state.sse.as_ref().unwrap().xmm[0];
+                    let actual = f32::from_le_bytes(result[..4].try_into().unwrap());
+                    assert!(
+                        (actual - expected).abs() <= expected.abs() * 1.5 * 2f32.powi(-12),
+                        "{code:02x?}: {actual} not within documented reciprocal bound of {expected}"
+                    );
+                    assert_eq!(&result[4..], &merge[4..]);
+                    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+                    assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr_before);
+                    assert_eq!(state.rflags, flags_before);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a7_2b_vex_reciprocal_scalar_memory_alias_gate_and_fault() {
+    for opcode in [0x53u8, 0x52] {
+        for l in [false, true] {
+            for w in [false, true] {
+                let p1 = 0x72 | (u8::from(l) << 2) | (u8::from(w) << 7);
+                let code = [0xc4, 0xe1, p1, opcode, 0x00]; // scalar xmm0,m32
+                let mut state = state_with(CR4_OSXSAVE);
+                state.gpr[Register::Rax as usize] = DATA + 3;
+                state.sse.as_mut().unwrap().xmm[1] = [0x17; 16];
+                state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+                state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+                let mut memory = FpReadTraceMemory::new(&code, None);
+                assert!(
+                    matches!(
+                        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                        StepOutcome::Advanced
+                    ),
+                    "{code:02x?}"
+                );
+                assert_eq!(memory.reads, vec![(DATA + 3, 4)], "exact m32 read");
+                let result = state.sse.as_ref().unwrap().xmm[0];
+                assert_eq!(
+                    u32::from_le_bytes(result[..4].try_into().unwrap()),
+                    if opcode == 0x53 {
+                        f32::INFINITY.to_bits()
+                    } else {
+                        f32::INFINITY.to_bits()
+                    }
+                );
+                assert_eq!(&result[4..], &[0x17; 12]);
+                assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+            }
+        }
+
+        // A memory fault is transactional for the destination and RIP.
+        let code = [0xc4, 0xe1, 0x72, opcode, 0x00];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = DATA + 3;
+        state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+        let before = state.clone();
+        let mut memory = FpReadTraceMemory::new(&code, Some(DATA + 3));
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Fault(ref fault) if fault.vector == 14
+        ));
+        assert_eq!(memory.reads, vec![(DATA + 3, 4)]);
+        assert_eq!(state, before);
+    }
+
+    // The SIB X extension selects R12 as an index; its nonzero value is
+    // compensated by RAX so the trace proves the decoded address calculation.
+    for opcode in [0x53u8, 0x52] {
+        let code = [0xc4, 0x21, 0xf2, opcode, 0x04, 0x20];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = DATA - 1;
+        state.gpr[Register::R12 as usize] = 4;
+        let mut memory = FpReadTraceMemory::new(&code, None);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(memory.reads, vec![(DATA + 3, 4)]);
+    }
+
+    // Aliases capture both source operands before committing the destination.
+    for (opcode, expected) in [(0x53u8, 0.25f32), (0x52, 0.5f32)] {
+        for (destination, modrm) in [(1usize, 0xcau8), (2, 0xd2)] {
+            let code = [0xc5, 0xf2, opcode, modrm];
+            let decoded =
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                    .unwrap();
+            assert!(
+                matches!(
+                    decoded.operation,
+                    Operation::VexFpMisc {
+                        destination: actual_dst,
+                        src1: 1,
+                        source: Sse3Source::Register(2),
+                        ..
+                    } if usize::from(actual_dst) == destination
+                ),
+                "{:?}",
+                decoded.operation
+            );
+            let mut state = state_with(CR4_OSXSAVE);
+            state.sse.as_mut().unwrap().xmm[1] = [0x37; 16];
+            state.sse.as_mut().unwrap().xmm[2] = 4.0f32
+                .to_le_bytes()
+                .into_iter()
+                .chain([0x91; 12])
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let merge = state.sse.as_ref().unwrap().xmm[1];
+            assert!(matches!(
+                execute::step(
+                    &mut state,
+                    &mut Ram::new(CODE, &code),
+                    AccessContext::default()
+                )
+                .unwrap(),
+                StepOutcome::Advanced
+            ));
+            let actual = state.sse.as_ref().unwrap().xmm[destination];
+            assert_eq!(&actual[4..], &merge[4..]);
+            let value = f32::from_le_bytes(actual[..4].try_into().unwrap());
+            assert!(
+                (value - expected).abs() < 0.001,
+                "{code:02x?}: {value} expected {expected}"
+            );
+        }
+    }
+
+    // A malformed pp and a missing YMM state both reject before the m32 read.
+    for code in [
+        &[0xc5, 0x79, 0x53, 0x00][..], // pp=66
+        &[0xc5, 0x7b, 0x52, 0x00],     // pp=F2
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = u64::MAX;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(code);
+        assert!(
+            matches!(execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(), StepOutcome::Fault(ref fault) if fault.vector == 6)
+        );
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+    }
+    let code = [0xc5, 0x76, 0x53, 0x00]; // VRCPSS ymm-shaped LIG bit, m32
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA + 3;
+    state.xcr0 = Some(0b110);
+    let mut memory = FpReadTraceMemory::new(&code, None);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(memory.reads, vec![(DATA + 3, 4)]);
+
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = DATA + 3;
+    state.xcr0 = Some(0b010); // Missing XCR0.YMM must precede the m32 read.
+    let before = state.clone();
+    let mut memory = VexAdmissionMemory::new(&code);
+    assert!(
+        matches!(execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(), StepOutcome::Fault(ref fault) if fault.vector == 6)
+    );
+    assert_eq!(state, before);
+    assert!(memory.reads.is_empty());
+}
+
+#[test]
+fn a7_2b_vex_reciprocal_scalar_high_register_and_vex_prefix_no_read() {
+    for opcode in [0x53u8, 0x52] {
+        let code = [0xc4, 0x41, 0x32, opcode, 0xc2]; // dst=xmm8, merge=xmm9, src=xmm10
+        let decoded =
+            long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                .unwrap();
+        assert!(
+            matches!(decoded.operation, Operation::VexFpMisc { kind, shape: od_isa::long_decode::SseFpShape::Scalar32, bits: 128, destination: 8, src1: 9, source: Sse3Source::Register(10), .. } if kind == if opcode == 0x53 { od_isa::long_decode::SseFpMiscKind::Rcp } else { od_isa::long_decode::SseFpMiscKind::Rsqrt })
+        );
+        let mut state = state_with(CR4_OSXSAVE);
+        state.sse.as_mut().unwrap().xmm[9] = [0x45; 16];
+        state.sse.as_mut().unwrap().xmm[10] = 4.0f32
+            .to_le_bytes()
+            .into_iter()
+            .chain([0; 12])
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        assert!(matches!(
+            execute::step(
+                &mut state,
+                &mut Ram::new(CODE, &code),
+                AccessContext::default()
+            )
+            .unwrap(),
+            StepOutcome::Advanced
+        ));
+        assert_eq!(&state.sse.as_ref().unwrap().xmm[8][4..], &[0x45; 12]);
+        assert_eq!(state.sse.as_ref().unwrap().ymm_hi[8], [0; 16]);
+    }
+
+    // Map 3 has no RCP/RSQRT sibling in this route; it is refused internally
+    // before ModRM's memory operand can be touched.
+    let code = [0xc4, 0xe3, 0x72, 0x53, 0x00];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = u64::MAX;
+    let mut memory = VexAdmissionMemory::new(&code);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Unsupported { .. }
+    ));
+    assert!(memory.reads.is_empty());
+}
+
+#[test]
+fn a7_2b_vex_reciprocal_scalar_special_values_are_flagless() {
+    for (opcode, reciprocal) in [(0x53u8, true), (0x52, false)] {
+        let code = [0xc4, 0xe1, 0xf2, opcode, 0xc2]; // scalar, merge xmm1, source xmm2
+        let cases = [
+            (
+                0x0000_0000u32,
+                if reciprocal { 0x7f80_0000 } else { 0x7f80_0000 },
+            ),
+            (0x8000_0000, 0xff80_0000),
+            (0x7f80_0000, 0x0000_0000),
+            (
+                0xff80_0000,
+                if reciprocal { 0x8000_0000 } else { 0xffc0_0000 },
+            ),
+            (0x0000_0001, 0x7f80_0000), // denormals are treated as signed zero
+            (0x8000_0001, 0xff80_0000),
+            (
+                0xbf80_0000,
+                if reciprocal { 0xbf80_0000 } else { 0xffc0_0000 },
+            ),
+        ];
+        for (input, expected) in cases {
+            let mut state = state_with(CR4_OSXSAVE);
+            let merge = [0x62; 16];
+            state.sse.as_mut().unwrap().xmm[1] = merge;
+            state.sse.as_mut().unwrap().xmm[2] = input
+                .to_le_bytes()
+                .into_iter()
+                .chain([0x00; 12])
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+            state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+            state.sse.as_mut().unwrap().mxcsr = 0x9fc0; // RC/DAZ/FTZ and masks must not affect these ops.
+            state.rflags = 0x8d7;
+            let before_flags = state.rflags;
+            let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+            assert!(
+                matches!(
+                    execute::step(
+                        &mut state,
+                        &mut Ram::new(CODE, &code),
+                        AccessContext::default()
+                    )
+                    .unwrap(),
+                    StepOutcome::Advanced
+                ),
+                "{code:02x?} input={input:#010x}"
+            );
+            let result = state.sse.as_ref().unwrap().xmm[0];
+            assert_eq!(
+                u32::from_le_bytes(result[..4].try_into().unwrap()),
+                expected
+            );
+            assert_eq!(&result[4..], &merge[4..]);
+            assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+            assert_eq!(state.sse.as_ref().unwrap().mxcsr, before_mxcsr);
+            assert_eq!(state.rflags, before_flags);
+        }
+
+        for input in [0x7fc1_2345u32, 0x7fa1_2345, 0xffa1_2345] {
+            let mut state = state_with(CR4_OSXSAVE);
+            state.sse.as_mut().unwrap().xmm[1] = [0x69; 16];
+            state.sse.as_mut().unwrap().xmm[2] = input
+                .to_le_bytes()
+                .into_iter()
+                .chain([0; 12])
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+            assert!(
+                matches!(
+                    execute::step(
+                        &mut state,
+                        &mut Ram::new(CODE, &code),
+                        AccessContext::default()
+                    )
+                    .unwrap(),
+                    StepOutcome::Advanced
+                ),
+                "{code:02x?} NaN={input:#010x}"
+            );
+            assert!(
+                f32::from_bits(u32::from_le_bytes(
+                    state.sse.as_ref().unwrap().xmm[0][..4].try_into().unwrap()
+                ))
+                .is_nan()
+            );
+            assert_eq!(&state.sse.as_ref().unwrap().xmm[0][4..], &[0x69; 12]);
+            assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+            assert_eq!(state.sse.as_ref().unwrap().mxcsr, before_mxcsr);
+        }
+    }
+}
+
+#[test]
 fn a7_2b_vex_packed_arithmetic_executes_each_kernel_kind() {
     let cases: [(&[u8], f32); 7] = [
         (&[0xc5, 0xf0, 0x58, 0xc2], 12.0),          // VADDPS
