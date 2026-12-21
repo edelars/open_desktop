@@ -935,9 +935,14 @@ CPUID and Turbo templates remain unchanged.
 The full VNNI-gated GEMM static path is unreachable while AVX2 and AVX-VNNI
 remain clear. A diagnostic-only Geekbench wrapper now forwards the runner's
 bounded `--rip-hit-spec`, uses the previously verified no-ASLR load bias, and
-stops at the first `Running Background Blur` marker after Object Detection.
-Its 1e12 retired-instruction budget is the outer fallback if the marker does
-not appear. This mode is not a score run; it makes no claim that any static
+launches `--multi-core` inside an isolated network namespace and stops only at the exact
+`Multi-Core` → `Running Object Detection` → `Running Background Blur` sequence;
+Single-Core section markers are ignored. Network isolation prevents upload even
+if the stop sequence is missed; namespace setup failure is fail-closed. The
+wrapper's default retired-instruction budget is 1e12; the documented probe
+command explicitly overrides it to 6e12 to allow the Multi-Core boundary more
+time. That larger budget may extend beyond the end of the suite, but network
+isolation still prevents upload. This mode is not a score run; it makes no claim that any static
 candidate retired until the sidecar reports a runtime hit. Exact target ELF,
 hash, 15 candidate RVAs/bytes, commands, and current no-run status are in the
 [A7 report](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md) and

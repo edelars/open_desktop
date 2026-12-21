@@ -20,6 +20,7 @@ from debian_bench import (
     rip_hit_diagnostic_complete,
     rip_hit_guest_bias_arg,
     rip_hit_load_bias,
+    rip_hit_multicore_marker_seen,
     rip_hit_sidecar,
     validate_rip_hit_output_path,
     result_completed,
@@ -296,6 +297,7 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
             result["capture_status"] = "captured"
             self.assertTrue(rip_hit_diagnostic_complete("geekbench-rip-hit", True, True, result, "verified"))
             self.assertFalse(rip_hit_diagnostic_complete("geekbench-rip-hit", False, True, result, "verified"))
+            self.assertFalse(rip_hit_diagnostic_complete("geekbench-rip-hit", True, False, result, "verified"))
             output_path.write_text("[]")
             self.assertEqual(
                 rip_hit_sidecar(args)["status"],
@@ -439,15 +441,20 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
         self.assertIn('kill -TERM "$target"', recipe)
         self.assertIn('kill -TERM "$launcher"', recipe)
 
-    def test_rip_hit_guest_recipe_uses_no_aslr_and_stops_at_background_blur(self) -> None:
+    def test_rip_hit_guest_recipe_targets_multicore_and_stops_after_detection(self) -> None:
         recipe = make_debian_bench.CONTAINER_BUILD
         self.assertIn("geekbench-rip-hit)", recipe)
-        self.assertIn("stdbuf -oL -eL setarch --addr-no-randomize ./geekbench6 --cpu >\"$log\" 2>&1 &", recipe)
+        self.assertIn("unshare --net -- stdbuf -oL -eL setarch --addr-no-randomize ./geekbench6 --multi-core >\"$log\" 2>&1 &", recipe)
         self.assertIn('if [ "$executable" = "/opt/geekbench/geekbench_x86_64" ]; then', recipe)
-        self.assertIn("grep -Fq 'Running Background Blur' \"$log\"", recipe)
-        self.assertIn("RIP_HIT_STOP mode=$MODE status=marker marker=Running Background Blur", recipe)
-        self.assertIn("RIP_HIT_STOP mode=$MODE status=marker-not-reached marker=Running Background Blur", recipe)
-        self.assertIn("RIP_HIT_STOP mode=$MODE status=load-bias-unverified marker=Running Background Blur", recipe)
+        self.assertIn('line == "Multi-Core" { multicore=1; object_detection=0; next }', recipe)
+        self.assertIn('sub(/\\r$/, "", line)', recipe)
+        self.assertIn('sub(/^[[:space:]]+/, "", line)', recipe)
+        self.assertIn('sub(/[[:space:]]+$/, "", line)', recipe)
+        self.assertIn('multicore && line == "Running Object Detection"', recipe)
+        self.assertIn('multicore && object_detection && line == "Running Background Blur"', recipe)
+        self.assertIn("RIP_HIT_STOP mode=$MODE status=marker section=Multi-Core sequence=Running Object Detection>Running Background Blur", recipe)
+        self.assertIn("RIP_HIT_STOP mode=$MODE status=marker-not-reached section=Multi-Core sequence=Running Object Detection>Running Background Blur", recipe)
+        self.assertIn("RIP_HIT_STOP mode=$MODE status=load-bias-unverified section=Multi-Core sequence=Running Object Detection>Running Background Blur", recipe)
         self.assertIn('[ "$attempt" -lt 36000 ]', recipe)
         self.assertIn("od.rip-hit-load-bias=*) RIP_HIT_EXPECTED_BIAS=", recipe)
         self.assertIn('start=$expected_bias ', recipe)
@@ -456,8 +463,26 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
         self.assertIn('kill -KILL "$pid" 2>/dev/null || true', recipe)
         self.assertIn("wait \"$launcher\"", recipe)
         self.assertIn("test -x /rootfs/usr/bin/stdbuf", recipe)
+        self.assertIn("test -x /rootfs/usr/bin/unshare", recipe)
         self.assertIn('start=$expected_bias ', recipe)
         self.assertIn("status=load-bias-unverified", recipe)
+        self.assertIn("status=launch-failed reason=target-not-found-or-network-isolation-unavailable", recipe)
+
+    def test_rip_hit_host_accepts_only_multicore_post_detection_stop(self) -> None:
+        single_core = "\n".join((
+            "Single-Core", "Running Object Detection", "Running Background Blur",
+            "RIP_HIT_STOP mode=geekbench-rip-hit status=marker section=Multi-Core "
+            "sequence=Running Object Detection>Running Background Blur",
+        ))
+        self.assertFalse(rip_hit_multicore_marker_seen(single_core))
+        multicore = "\r\n".join((
+            "Single-Core", "  Running Object Detection  ", "  Running Background Blur  ",
+            "Multi-Core", "  Running Object Detection\r", "  Running Background Blur\r",
+            "RIP_HIT_STOP mode=geekbench-rip-hit status=marker section=Multi-Core "
+            "sequence=Running Object Detection>Running Background Blur",
+        ))
+        self.assertTrue(rip_hit_multicore_marker_seen(multicore))
+        self.assertFalse(rip_hit_multicore_marker_seen(multicore.replace("Multi-Core", "Other")))
 
     def test_linux_direct_rejects_firmware_host_timeout_without_using_timeout_s(self) -> None:
         stderr = io.StringIO()

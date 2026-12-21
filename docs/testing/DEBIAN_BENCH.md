@@ -112,16 +112,25 @@ Geekbench той же `setarch` command. Если bias различается, �
 `load_bias + elf_vaddr`.
 
 Режим `geekbench-rip-hit` — отдельный диагностический запуск, не score run.
-Он требует свежий `--rip-hit-spec`, 4 vCPU и firmware route. В госте тот же
-Geekbench запускается через `setarch --addr-no-randomize`; режим находит точный
+Он требует свежий `--rip-hit-spec`, 4 vCPU и firmware route. В госте Geekbench
+запускается внутри `unshare --net` как
+`setarch --addr-no-randomize ./geekbench6 --multi-core`; режим находит точный
 процесс `/opt/geekbench/geekbench_x86_64`, проверяет personality и печатает
 `ELF_MAP`. Если start mapping не совпадает с load bias из spec, процесс
-останавливается до проверки целевых участков. Журнал проверяется по строкам с
-line-buffering, и при первом `Running Background Blur` процесс Geekbench
-останавливается до завершения всего набора и до экрана/upload оценки.
-Если маркер не появился, бюджет гостя в `1e12` retired instructions завершает
-runner раньше полного Geekbench; это аварийная верхняя граница, а не заявка,
-что секция Object Detection была достигнута. Обычная VM не отправляет host
+останавливается до проверки целевых участков. Line-buffered журнал принимается
+только при точной последовательности `Multi-Core` → `Running Object Detection`
+→ `Running Background Blur`; Single-Core граница игнорируется. Host проверяет
+эту последовательность вместе с section-qualified stop marker. Процесс
+останавливается до завершения Multi-Core набора. Сетевая namespace изоляция
+действует только на Geekbench и не даёт отправить оценку даже при пропуске
+маркера. Если `unshare --net` не сработает или целевой процесс не появится,
+режим завершается ошибкой без запуска Geekbench вне namespace.
+Если маркер не появился, отсутствие marker-qualified stop остаётся явным в
+summary и не доказывает достижение Object Detection. Default budget — `1e12`,
+но приведённая ниже команда явно задаёт `6e12`, чтобы дать Multi-Core Object
+Detection больше времени; этот budget не гарантирует остановку до конца
+Multi-Core suite. Сетевая изоляция не позволяет загрузить оценку, даже если
+маркер пропущен или suite завершилась до budget. Обычная VM не отправляет host
 SIGTERM: `--stop-on-sigterm` несовместим с используемым `--msr-unknown gp`.
 Бюджетный stop также сохраняет sidecar с теми попаданиями, которые успели
 retire; результат не объявляется benchmark completion. `rip-hits.json` с
@@ -186,10 +195,10 @@ cat > "$run/rip-hit-spec.json" <<EOF
   ]
 }
 EOF
-python3 tools/build/make_debian_bench.py --out work/debian-bench/out-geekbench-rip-hit
+python3 tools/build/make_debian_bench.py --out work/debian-bench/out-geekbench-rip-hit-multicore
 sudo -n nice -n -5 su senya -c "cd '$(pwd)' && python3 tools/bench/debian_bench.py \
-  --artifacts-dir work/debian-bench/out-geekbench-rip-hit --vcpus 4 \
-  --mode geekbench-rip-hit --budget 1000000000000 \
+  --artifacts-dir work/debian-bench/out-geekbench-rip-hit-multicore --vcpus 4 \
+  --mode geekbench-rip-hit --budget 6000000000000 \
   --rip-hit-spec '$run/rip-hit-spec.json' --out-dir '$run'"
 ```
 

@@ -62,6 +62,7 @@ chroot /rootfs apt-get install -y --no-install-recommends \
     linux-image-amd64 initramfs-tools fio libstdc++6 libgcc-s1
 test -x /rootfs/usr/bin/setarch
 test -x /rootfs/usr/bin/stdbuf
+test -x /rootfs/usr/bin/unshare
 
 # Geekbench 6 payload (provenance and hashes are in the documentation).
 mkdir -p /rootfs/opt/geekbench
@@ -173,12 +174,13 @@ case "$MODE" in
         cd /opt/geekbench
         log=/tmp/geekbench-rip-hit.log
         : > "$log"
-        stdbuf -oL -eL setarch --addr-no-randomize ./geekbench6 --cpu >"$log" 2>&1 &
+        unshare --net -- stdbuf -oL -eL setarch --addr-no-randomize ./geekbench6 --multi-core >"$log" 2>&1 &
         launcher=$!
         target=
         attempt=0
         marker_seen=0
         map_ok=0
+        launch_failed=0
         stop_process() {
             pid=$1
             [ -n "$pid" ] || return
@@ -207,6 +209,9 @@ case "$MODE" in
             attempt=$((attempt + 1))
             sleep 0.1
         done
+        if [ -z "$target" ]; then
+            launch_failed=1
+        fi
         attempt=0
         if [ -n "$target" ]; then
             while kill -0 "$target" 2>/dev/null && [ "$attempt" -lt 100 ]; do
@@ -232,24 +237,38 @@ case "$MODE" in
         fi
         attempt=0
         # The runner's finite retired-instruction budget is the outer bound. Stop at
-        # the first post-Object-Detection marker when the guest reports it.
+        # the Multi-Core Object Detection -> Background Blur boundary only.
         while [ "$map_ok" -eq 1 ] && [ -n "$target" ] && kill -0 "$target" 2>/dev/null && [ "$attempt" -lt 36000 ]; do
-            if grep -Fq 'Running Background Blur' "$log"; then
+            if awk '
+                {
+                    line=$0
+                    sub(/\r$/, "", line)
+                    sub(/^[[:space:]]+/, "", line)
+                    sub(/[[:space:]]+$/, "", line)
+                }
+                line == "Multi-Core" { multicore=1; object_detection=0; next }
+                multicore && line == "Running Object Detection" { object_detection=1; next }
+                multicore && object_detection && line == "Running Background Blur" { found=1; exit }
+                END { if (!found) exit 1 }
+            ' "$log"; then
                 marker_seen=1
                 break
             fi
             attempt=$((attempt + 1))
             sleep 0.1
         done
-        if [ "$map_ok" -eq 1 ] && [ "$marker_seen" -eq 1 ]; then
+        if [ "$launch_failed" -eq 1 ]; then
+            STATUS=2
+            echo "RIP_HIT_STOP mode=$MODE status=launch-failed reason=target-not-found-or-network-isolation-unavailable"
+        elif [ "$map_ok" -eq 1 ] && [ "$marker_seen" -eq 1 ]; then
             STATUS=0
-            echo "RIP_HIT_STOP mode=$MODE status=marker marker=Running Background Blur"
+            echo "RIP_HIT_STOP mode=$MODE status=marker section=Multi-Core sequence=Running Object Detection>Running Background Blur"
         else
             STATUS=2
             if [ "$map_ok" -ne 1 ]; then
-                echo "RIP_HIT_STOP mode=$MODE status=load-bias-unverified marker=Running Background Blur"
+                echo "RIP_HIT_STOP mode=$MODE status=load-bias-unverified section=Multi-Core sequence=Running Object Detection>Running Background Blur"
             else
-                echo "RIP_HIT_STOP mode=$MODE status=marker-not-reached marker=Running Background Blur"
+                echo "RIP_HIT_STOP mode=$MODE status=marker-not-reached section=Multi-Core sequence=Running Object Detection>Running Background Blur"
             fi
         fi
         stop_process "$target"

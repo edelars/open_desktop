@@ -1497,13 +1497,17 @@ An opt-in `geekbench-rip-hit` wrapper mode now passes an exact `--rip-hit-spec`
 through the same four-vCPU firmware/unified route. It uses the confirmed
 `setarch --addr-no-randomize` launch, finds the exact target ELF process, and
 checks its personality and `ELF_MAP` start address against the spec bias. It
-stops the guest-side Geekbench process at `Running Background Blur`, the first
-COM1 section marker after Object Detection. If that marker is absent, the 1e12
-retired-instruction budget is the outer stop; the report records whether the
-marker was reached and whether this run's mapping matched the spec. The runner's
-diagnostic sidecar remains separately validated even when budget exhaustion
-means `completed=false`, and an incomplete Geekbench suite cannot enter its
-score-upload phase. No host timeout or `--stop-on-sigterm` is used because the
+launches Geekbench `--multi-core` inside an isolated network namespace and
+stops only after the exact
+`Multi-Core` → `Running Object Detection` → `Running Background Blur` sequence;
+the earlier Single-Core marker is ignored. The namespace prevents upload even
+if the marker is absent; namespace setup failure is fail-closed. The wrapper
+default budget is `1e12`; the documented diagnostic command explicitly uses
+`6e12` to allow more time for the Multi-Core boundary. That larger budget is
+not guaranteed to stop before suite completion; network isolation prevents
+upload either way. The report records whether the marker was reached and
+whether this run's mapping matched the spec. No host timeout or
+`--stop-on-sigterm` is used because the
 latter conflicts with the Debian-required `--msr-unknown gp` runner mode.
 
 The candidate spec is bounded to 15 exact fallback GEMM PCs (runner limit 16),

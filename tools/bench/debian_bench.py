@@ -167,6 +167,26 @@ def rip_hit_diagnostic_complete(
     )
 
 
+def rip_hit_multicore_marker_seen(console: str) -> bool:
+    stop_line = (
+        "RIP_HIT_STOP mode=geekbench-rip-hit status=marker section=Multi-Core "
+        "sequence=Running Object Detection>Running Background Blur"
+    )
+    multicore = False
+    object_detection = False
+    sequence_seen = False
+    for raw_line in console.splitlines():
+        line = raw_line.strip()
+        if line == "Multi-Core":
+            multicore = True
+            object_detection = False
+        elif multicore and line == "Running Object Detection":
+            object_detection = True
+        elif multicore and object_detection and line == "Running Background Blur":
+            sequence_seen = True
+    return sequence_seen and stop_line in console.splitlines()
+
+
 def rip_hit_sidecar(args: argparse.Namespace) -> dict | None:
     """Summarize the runner-created RIP sidecar without treating it as a score run."""
     if args.mode != "geekbench-rip-hit" or args.rip_hit_spec is None:
@@ -739,10 +759,7 @@ def main(argv: list[str] | None = None) -> int:
     guest_completed = result_completed(completion["completed"], args.mode, elf_map_status)
     rip_hit = rip_hit_sidecar(args)
     rip_hit_bias = rip_hit_bias_status(args, elf_map_lines)
-    rip_hit_stop_marker = any(
-        line == "RIP_HIT_STOP mode=geekbench-rip-hit status=marker marker=Running Background Blur"
-        for line in console.splitlines()
-    )
+    rip_hit_stop_marker = rip_hit_multicore_marker_seen(console)
     diagnostic_run_valid = (
         args.mode == "geekbench-rip-hit"
         and guest_completed
