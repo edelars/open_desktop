@@ -560,14 +560,16 @@ Proposed gates:
    Unsupported; flags and CPUID are unchanged. Encoding and arithmetic follow
    Intel SDM rev. 090 Vol. 2B
    [VPMULHRSW, p. 1660](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1660).
-   The next VEX.128 SSSE3 slice adds `VPALIGNR` (map 0F3A, pp=66, WIG,
-   L=0) with an imm8. Its 32-byte temporary is `[SRC2, SRC1]`; each result
-   byte reads at `imm8 + lane`, with indices beyond 31 zero-filled. Tests
-   exhaust all 256 immediates under both W values and cover boundaries,
-   source order, aliases, extended registers, unaligned exact m128 reads,
-   VEX.128 upper-zeroing, wrong-pp #UD before memory access, L=1 Unsupported,
-   and second-page #PF without destination/RIP commit. No flags or CPUID bits
-   change. Encoding and operation follow Intel SDM rev. 090 Vol. 2B
+   VPALIGNR now covers VEX.128 AVX and VEX.256 AVX2 (map 0F3A, pp=66, WIG,
+   op 0F /r ib). Each 128-bit lane independently concatenates SRC2 as low and
+   SRC1 as high, then reads at `imm8 + lane`, zero-filling indices beyond 31.
+   L0 and L1 tests exhaust all 256 immediates under both W values; L1 uses
+   distinct bytes per source and half, and covers aliases, extended registers,
+   unaligned exact m256 reads, second-chunk #PF no-commit, wrong-pp #UD and
+   missing SSE/YMM XCR0 before read. Existing L0 tests retain upper-zeroing,
+   aliases, exact m128, #PF and wrong-pp coverage. Flags and MXCSR are unchanged;
+   CPUID is unchanged, and the target GEMM inventory has no VPALIGNR. Encoding
+   and operation follow Intel SDM rev. 090 Vol. 2B
    [PALIGNR/VPALIGNR, p. 1503](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1503).
    The following A7.2d slice implements VEX.128 `VPMINSB`, `VPMINSD`,
    `VPMINUW`, `VPMINUD`, `VPMAXSB`, `VPMAXSD`, `VPMAXUW`, and `VPMAXUD`
