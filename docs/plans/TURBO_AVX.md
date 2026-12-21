@@ -504,15 +504,17 @@ Proposed gates:
    follow Intel SDM rev. 090 [VPERM2F128](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2538),
    [VINSERTF128](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2450), and
    [VEXTRACTF128](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=2215).
-   A7.2d's first slice adds AVX.128 VPSHUFB with the ModRM.reg destination,
-   VEX.vvvv byte data and ModRM.r/m byte controls. Tests cover both WIG values,
-   bit-7 zeroing, ignored control bits 6:4, all low-nibble selectors, aliases,
-   VEX.R/B extensions, VEX.128 upper-zeroing, one unaligned 16-byte memory read,
-   page-fault no-commit and OSXSAVE/XCR0-before-access. Wrong pp encodings are
-   #UD. The valid VEX.256 sibling remains Unsupported because it is AVX2-owned;
-   no CPUID/profile bits change. Encoding, AVX versus AVX2 ownership and lane
-   semantics follow Intel SDM rev. 090 Vol. 2B `PSHUFB` (VPSHUFB entry and
-   operation, combined manual [pp. 1707–1708](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1707)).
+   The VPSHUFB slice now covers VEX.128 AVX and VEX.256 AVX2 (`66.0F38.WIG 00 /r`),
+   with ModRM.reg destination, VEX.vvvv byte data and ModRM.r/m byte controls.
+   Tests cover both widths and WIG values, all 16 selectors in both YMM lanes,
+   bit-7 zeroing, ignored control bits 6:4, asymmetric data/control roles,
+   destination aliases, extended R/B and SIB.X registers, unaligned exact m128/m256
+   reads, second-chunk page-fault no-commit, and invalid pp/XCR0 no-read. Flags
+   and MXCSR are unchanged. No CPUID/profile bits change. This is interpreter
+   contract coverage and does not claim a Geekbench speedup. Encoding, AVX versus
+   AVX2 ownership and lane semantics follow Intel SDM rev. 090 Vol. 2B `PSHUFB`
+   (VPSHUFB entry and operation, combined manual
+   [pp. 1707–1708](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1707)).
    The next A7.2d slice adds the VEX.128 `VPHADDW`, `VPHADDD`, `VPHADDSW`,
    `VPHSUBW`, `VPHSUBD` and `VPHSUBSW` forms (map 0F38, pp=66, WIG, L=0).
    VEX.vvvv/SRC1 contributes adjacent-pair results to the low half and
