@@ -75341,9 +75341,16 @@ fn step_vex_move(
     if let Some(outcome) = vex_osxsave_gate(state) {
         return Ok(outcome);
     }
-    // Every VEX move form runs the XCR0 gate, the scalar merge included: it
-    // writes XMM and zeroes the upper YMM half like the packed moves.
-    if let Some(outcome) = vex_xcr0_gate(state, 128) {
+    // Use the decoded width before any address calculation or operand access.
+    // Scalar and partial forms are always 128-bit; packed moves and register
+    // moves carry their VEX.L width. All VEX widths require XCR0.SSE|YMM.
+    let xcr0_bits = match &operation {
+        Op::VexMove128 { bits, .. }
+        | Op::VexMoveReg { bits, .. }
+        | Op::VexMoveScalar { bits, .. } => *bits,
+        _ => 128,
+    };
+    if let Some(outcome) = vex_xcr0_gate(state, xcr0_bits) {
         return Ok(outcome);
     }
     if let Some(outcome) = sse_fp_gate(state) {

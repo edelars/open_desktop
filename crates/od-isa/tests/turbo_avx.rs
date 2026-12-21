@@ -3285,7 +3285,7 @@ fn vex_movntdq_stores_aligned_128_and_256_bit_operands() {
         );
     }
 
-    // The 128-bit form requires only 16-byte alignment.
+    // The 128-bit form requires 16-byte alignment.
     let code = [0xc5, 0xf9, 0xe7, 0x0b];
     let mut state = state_with(0);
     state.gpr[Register::Rbx as usize] = DATA + 8;
@@ -3307,8 +3307,7 @@ fn vex_movntdq_stores_aligned_128_and_256_bit_operands() {
         &[0xcc; 32]
     );
 
-    // A 256-bit non-temporal store requires 32-byte alignment and faults before
-    // changing either memory or architectural state.
+    // The 256-bit form requires 32-byte alignment.
     let code = [0xc5, 0xfd, 0xe7, 0x0b];
     let mut state = state_with(0);
     state.gpr[Register::Rbx as usize] = DATA + 16;
@@ -3335,6 +3334,7 @@ fn vex_movntdq_stores_aligned_128_and_256_bit_operands() {
     state.xcr0 = Some(0b010);
     state.gpr[Register::Rbx as usize] = 0x8000_0000;
     let before = state.clone();
+    let code = [0xc5, 0xf9, 0xe7, 0x0b]; // valid VMOVNTDQ xmm1,[rbx]
     let mut memory = Ram::new(CODE, &code);
     let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
     assert!(matches!(
@@ -3342,6 +3342,193 @@ fn vex_movntdq_stores_aligned_128_and_256_bit_operands() {
         StepOutcome::Fault(ArchitecturalFault { vector: 6, .. })
     ));
     assert_eq!(state, before);
+}
+
+#[test]
+fn vex_movntps_pd_store_width_alignment_fault_and_admission_contract() {
+    // VMOVNTPS/PD: VEX.128/256, WIG, reserved vvvv, memory-only destination.
+    // Verify exact operand-width writes and that no data read is issued.
+    for &(pp, opcode) in &[(0u8, 0x2b), (1u8, 0x2b)] {
+        for bits in [128u32, 256] {
+            for w in [0u8, 0x80] {
+                let code = [
+                    0xc4,
+                    0xe1,
+                    0x78 | pp | if bits == 256 { 4 } else { 0 } | w,
+                    opcode,
+                    0x0b,
+                ];
+                let width = (bits / 8) as usize;
+                let mut state = state_with(0);
+                state.gpr[Register::Rbx as usize] = DATA;
+                {
+                    let sse = state.sse.as_mut().unwrap();
+                    sse.xmm[1] = [0xa5; 16];
+                    sse.ymm_hi[1] = [0x5a; 16];
+                }
+                let before = state.clone();
+                let mut memory = MaskMoveTraceMemory::new(&code, DATA, 64, None);
+                let outcome =
+                    execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Advanced),
+                    "{code:02x?}: {outcome:?}"
+                );
+                assert_eq!(memory.reads, [], "NT store must not read data");
+                assert_eq!(memory.writes, [(DATA, width)]);
+                assert_eq!(&memory.data[..16], &[0xa5; 16]);
+                if bits == 256 {
+                    assert_eq!(&memory.data[16..32], &[0x5a; 16]);
+                }
+                assert_eq!(state.rip, CODE + code.len() as u64);
+                assert_eq!(state.sse, before.sse);
+                assert_eq!(state.rflags, before.rflags);
+            }
+        }
+    }
+
+    // Misalignment raises #GP before an attempted write for both widths.
+    for (pp, bits, misalignment) in [(0u8, 128u32, 8u64), (1, 256, 16)] {
+        let code = [
+            0xc4,
+            0xe1,
+            0x78 | pp | if bits == 256 { 4 } else { 0 },
+            0x2b,
+            0x0b,
+        ];
+        let mut state = state_with(0);
+        state.gpr[Register::Rbx as usize] = DATA + misalignment;
+        let before = state.clone();
+        let mut memory = MaskMoveTraceMemory::new(&code, DATA, 64, None);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(
+            outcome,
+            StepOutcome::Fault(ArchitecturalFault {
+                vector: 13,
+                error_code: Some(0),
+                ..
+            })
+        ));
+        assert_eq!(state, before);
+        assert!(memory.writes.is_empty());
+    }
+
+    // A write-side page fault is reported with the operand address and does not
+    // retire the instruction. This models the adapter's fault-before-copy path.
+    let code = [0xc4, 0xe1, 0x7d, 0x2b, 0x0b]; // VMOVNTPD ymm1,[rbx]
+    let mut state = state_with(0);
+    state.gpr[Register::Rbx as usize] = DATA;
+    let before = state.clone();
+    let mut memory = MaskMoveTraceMemory::new(&code, DATA, 64, Some(DATA + 17));
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(
+        matches!(outcome, StepOutcome::Fault(ArchitecturalFault { vector: 14, linear_address: Some(a), .. }) if a == DATA + 17)
+    );
+    assert_eq!(state, before);
+    assert_eq!(memory.reads, []);
+    assert_eq!(memory.writes, [(DATA, 32)]);
+    assert_eq!(memory.data, [0; 64]);
+
+    // VEX.R extends the ModRM.reg source to YMM9; W remains ignored.
+    let code = [0xc4, 0x61, 0x7c, 0x2b, 0x0b]; // VMOVNTPS [rbx],ymm9
+    let mut state = state_with(0);
+    state.gpr[Register::Rbx as usize] = DATA;
+    {
+        let sse = state.sse.as_mut().unwrap();
+        sse.xmm[9] = [0x39; 16];
+        sse.ymm_hi[9] = [0x93; 16];
+    }
+    let mut memory = MaskMoveTraceMemory::new(&code, DATA, 64, None);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(memory.reads, []);
+    assert_eq!(memory.writes, [(DATA, 32)]);
+    assert_eq!(&memory.data[..16], &[0x39; 16]);
+    assert_eq!(&memory.data[16..32], &[0x93; 16]);
+
+    // VMOVNTDQ is WIG for both defined widths.
+    let code = [0xc4, 0xe1, 0xf9, 0xe7, 0x0b]; // W=1, L=0
+    let mut state = state_with(0);
+    state.gpr[Register::Rbx as usize] = DATA;
+    state.sse.as_mut().unwrap().xmm[1] = [0x6c; 16];
+    let mut memory = MaskMoveTraceMemory::new(&code, DATA, 64, None);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(memory.reads, []);
+    assert_eq!(memory.writes, [(DATA, 16)]);
+    assert_eq!(&memory.data[..16], &[0x6c; 16]);
+
+    for code in [
+        [0xc4, 0xe1, 0x78, 0xe7, 0x0b], // missing 66 pp
+        [0xc4, 0xe1, 0x71, 0xe7, 0x0b], // non-reserved vvvv
+        [0xc4, 0xe1, 0x79, 0xe7, 0xcb], // register r/m
+    ] {
+        let mut state = state_with(0);
+        let before = state.clone();
+        let mut memory = MaskMoveTraceMemory::new(&code, DATA, 64, None);
+        assert!(
+            matches!(
+                long_decode::decode(&mut memory, CODE, AccessContext::default()),
+                Err(long_decode::DecodeError::Invalid { .. })
+            ),
+            "{code:02x?}"
+        );
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(
+            outcome,
+            StepOutcome::Fault(ArchitecturalFault { vector: 6, .. })
+        ));
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+        assert!(memory.writes.is_empty());
+    }
+
+    // Invalid mandatory prefix, reserved vvvv, and register destination forms
+    // are #UD before the guest store can be attempted.
+    for code in [
+        [0xc4, 0xe1, 0x7a, 0x2b, 0x0b], // F3 pp
+        [0xc4, 0xe1, 0x7b, 0x2b, 0x0b], // F2 pp
+        [0xc4, 0xe1, 0x70, 0x2b, 0x0b], // non-reserved vvvv
+        [0xc4, 0xe1, 0x78, 0x2b, 0xcb], // ModRM.mod=3
+    ] {
+        let mut state = state_with(0);
+        let before = state.clone();
+        let mut memory = MaskMoveTraceMemory::new(&code, DATA, 64, None);
+        assert!(
+            matches!(
+                long_decode::decode(&mut memory, CODE, AccessContext::default()),
+                Err(long_decode::DecodeError::Invalid { .. })
+            ),
+            "{code:02x?}"
+        );
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                StepOutcome::Fault(ArchitecturalFault { vector: 6, .. })
+            ),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+        assert!(memory.writes.is_empty());
+    }
+
+    // A legal YMM store with XCR0.YMM clear must fault before the write.
+    let code = [0xc4, 0xe1, 0x7c, 0x2b, 0x0b];
+    let mut state = state_with(0);
+    state.xcr0 = Some(0b010); // SSE state present, YMM state absent
+    state.gpr[Register::Rbx as usize] = DATA;
+    let before = state.clone();
+    let mut memory = MaskMoveTraceMemory::new(&code, DATA, 64, None);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(
+        outcome,
+        StepOutcome::Fault(ArchitecturalFault { vector: 6, .. })
+    ));
+    assert_eq!(state, before);
+    assert!(memory.reads.is_empty());
+    assert!(memory.writes.is_empty());
 }
 
 /// VPADDQ ymm0, ymm1, ymm2 (C4 E1 FD D4 C2-ish, 3-byte VEX with W0) and

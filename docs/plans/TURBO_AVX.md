@@ -94,6 +94,20 @@ Turbo differential test проверяет VEX.128/256 template в Relaxed и TS
 прослежено и завершение установки не подтверждено. Это наблюдение не доказывает
 зависание или остановку VM.
 
+Коррекция non-temporal VEX stores (2026-12-20): `VMOVNTPS`/`VMOVNTPD`
+`0F/66 0F.WIG 2B /r` принимают L=0/1, пишут только в память и требуют
+выравнивание 16/32 байта. `VMOVNTDQ` `66 0F.WIG E7 /r` принимает L=0/1 и
+также требует выравнивание 16/32 байта. У entry rev.090 есть противоречивая
+фраза L=0-only; разрешение L=1 подтверждают таблица кодировок и явная VEX.256
+форма. Все три формы требуют reserved `vvvv=1111b`; неверный pp,
+register-r/m и reserved-field encodings отклоняются до доступа к операнду.
+`step_vex_move` получает XCR0 width из декодированной операции до вычисления
+адреса; тесты проверяют отсутствие записи при недостающем XCR0.YMM. Directed
+`turbo_avx` tests также проверяют размеры GuestMemory writes, отсутствие read,
+alignment #GP и fault-before-copy модель adapter. Cache/WC ordering не
+моделируется, аппаратная атомарность записи не заявляется. См. подробную
+матрицу и ограничения в [A7 report, Table 14-3](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#b14-3-movntdq).
+
 ## Что есть сейчас
 
 - `SseState` хранит XMM и верхние 128 бит YMM (`ymm_hi`), а также MXCSR.

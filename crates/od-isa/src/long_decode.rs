@@ -15105,6 +15105,26 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // VMOVNTPS/PD (0F 2B) accept only pp=00/66. VMOVNTDQ (66 0F E7)
+        // accepts L=0/1 despite a conflicting L=0-only sentence in the SDM.
+        // These stores have no register-r/m form
+        // and reserve VEX.vvvv; reject malformed candidates before operand
+        // decoding or any possible memory access.
+        if vex.map == 1 && opcode_byte == 0x2b && prefixes.group1.is_some() {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
+        if vex.map == 1
+            && opcode_byte == 0xe7
+            && (!prefixes.operand_override || prefixes.group1.is_some())
+        {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // VPTEST is only the 66-prefixed form in map 0F38; other pp values
         // are illegal encodings and must reach the guest as #UD.
         if vex.map == 2 && opcode_byte == 0x17 && vex.pp != 1 {
@@ -15712,6 +15732,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     };
                     Some((opcode_byte == 0x7f, aligned))
                 }
+                // VMOVNTPS/PD are memory-only aligned stores; pp=00 selects
+                // PS and pp=66 selects PD. VEX.vvvv is reserved.
+                0x2b if prefixes.group1.is_none() => Some((true, true)),
                 // VMOVNTDQ is a memory-only aligned store; VEX.vvvv is reserved
                 // (checked below), L selects 128/256 bits, and W is ignored.
                 0xe7 if prefixes.operand_override && prefixes.group1.is_none() => {
@@ -16547,7 +16570,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
         } else if let Some((store, aligned)) = move128 {
             if src1 != 0 {
-                return if opcode_byte == 0xf0 {
+                return if matches!(opcode_byte, 0xf0 | 0x2b | 0xe7) {
                     Err(invalid(self.length))
                 } else {
                     Err(unsupported(self.length))
@@ -16566,8 +16589,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 Sse3Source::Register(_) if opcode_byte == 0xf0 => {
                     return Err(invalid(self.length));
                 }
-                Sse3Source::Register(_) if opcode_byte == 0xe7 => {
-                    return Err(unsupported(self.length));
+                Sse3Source::Register(_) if matches!(opcode_byte, 0x2b | 0xe7) => {
+                    return Err(invalid(self.length));
                 }
                 Sse3Source::Register(rm) => Operation::VexMoveReg {
                     bits,
