@@ -6953,6 +6953,16 @@ impl<'e> Ctx<'e> {
                 && super::LOOKUP_SIZE <= 1 << 16
         );
         let stub = self.engine.lookup_stub;
+        if self.engine.guest_rip_hit_diagnostic_enabled() {
+            // RIP-hit accounting observes one generated block per trampoline entry. Returning
+            // here prevents the lookup stub from chaining into a second translated block before
+            // the host records the retired prefix for this entry.
+            self.asm.emit(a64::mov_reg(true, EXIT_RIP, 0));
+            self.asm
+                .emit(a64::movz(true, 0, super::EXIT_LOOKUP as u32, 0));
+            self.asm.b_abs(self.engine.exit_common);
+            return;
+        }
         if self.memory_order == super::MemoryOrder::Tso {
             self.asm.b_abs(stub);
             return;
@@ -19016,7 +19026,7 @@ pub(crate) fn compile_limited(
             &insns[..prefix_len],
             capture_detail,
             fetch.detail_fetches.as_deref(),
-            next_host.is_none(),
+            next_host.is_none() && !engine.guest_rip_hit_diagnostic_enabled(),
         ) {
             Ok(result) => return result,
             Err(()) if prefix_len > 1 => prefix_len /= 2,

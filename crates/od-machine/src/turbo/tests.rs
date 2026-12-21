@@ -1167,7 +1167,10 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Some(engine) = self.engine.take() {
+        if let Some(mut engine) = self.engine.take() {
+            // RIP-hit diagnostics are opt-in per test/run; never return that runtime state to the
+            // shared test-engine pool where an unrelated case could inherit it.
+            engine.clear_guest_rip_hits_for_test();
             if self.reusable {
                 if let Ok(mut pool) = POOL.lock() {
                     pool.push(engine);
