@@ -1317,7 +1317,7 @@ so both forms require the modeled XCR0 SSE+YMM state before a memory read.
 
 The new `a7_2b_vex_reciprocal_scalar_*` tests cover L=0/1 and W=0/1, merge
 lanes, destination/source aliasing, extended XMM registers, exact unaligned m32
-reads and #PF no-commit, malformed pp and XCR0 no-read, signed zero/infinity,
+reads and #PF no-commit, malformed pp/map and XCR0 no-read, signed zero/infinity,
 denormal, negative rsqrt indefinite, NaN, and unchanged EFLAGS/MXCSR. Normal
 values use the same documented `1.5 * 2^-12` relative-error bound as the packed
 forms. The shared helper remains a deterministic reference rather than a claim

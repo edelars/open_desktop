@@ -1536,17 +1536,22 @@ fn a7_2b_vex_reciprocal_scalar_high_register_and_vex_prefix_no_read() {
         assert_eq!(state.sse.as_ref().unwrap().ymm_hi[8], [0; 16]);
     }
 
-    // Map 3 has no RCP/RSQRT sibling in this route; it is refused internally
+    // Map 3 has no VEX opcode 52/53 form, so the known illegal map is #UD
     // before ModRM's memory operand can be touched.
-    let code = [0xc4, 0xe3, 0x72, 0x53, 0x00];
-    let mut state = state_with(CR4_OSXSAVE);
-    state.gpr[Register::Rax as usize] = u64::MAX;
-    let mut memory = VexAdmissionMemory::new(&code);
-    assert!(matches!(
-        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
-        StepOutcome::Unsupported { .. }
-    ));
-    assert!(memory.reads.is_empty());
+    for opcode in [0x52u8, 0x53] {
+        let code = [0xc4, 0xe3, 0x72, opcode, 0x00];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = u64::MAX;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Fault(ref fault) if fault.vector == 6
+        ));
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+        assert!(memory.writes.is_empty());
+    }
 }
 
 #[test]

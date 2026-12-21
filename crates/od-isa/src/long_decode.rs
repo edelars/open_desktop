@@ -15113,6 +15113,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // Map 0F3A has no VEX opcode 52/53 form in rev. 090. Keep this guard
+        // map-specific: map 0F38 opcode 52/53 are valid VNNI instructions.
+        if vex.map == 3 && matches!(opcode_byte, 0x52 | 0x53) {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // VMOVNTPS/PD (0F 2B) accept only pp=00/66. VMOVNTDQ (66 0F E7)
         // accepts L=0/1 despite a conflicting L=0-only sentence in the SDM.
         // These stores have no register-r/m form

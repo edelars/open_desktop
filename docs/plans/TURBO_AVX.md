@@ -979,8 +979,10 @@ tiny reciprocal flush, unchanged MXCSR/RFLAGS, unaligned exact-width reads,
 second-lane m256 #PF without commit, malformed pp/vvvv before reads, and
 XCR0-before-read. The scalar slice covers L=0/1 LIG, WIG, live vvvv merge,
 exact unaligned m32/fault behavior, aliases/high XMM registers, special-value
-policy, and unchanged MXCSR/RFLAGS. Both reuse the deterministic helper; it is
-not a promise of bit equality with Intel's approximation table. Source: Intel
-SDM rev. 090 Vol. 2B `VRCPPS`, `RCPSS`, `RSQRTPS`, and `RSQRTSS` entries in the
+policy, and unchanged MXCSR/RFLAGS. It also rejects map=0F3A opcode 52/53 as
+#UD before operand access; map=0F38 opcode 52/53 remains VNNI-owned. Both packed
+and scalar forms reuse the deterministic helper; it is not a promise of bit
+equality with Intel's approximation table. Source: Intel SDM rev. 090 Vol. 2B
+`VRCPPS`, `RCPSS`, `RSQRTPS`, and `RSQRTSS` entries in the
 [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
 CPUID and Turbo templates remain unchanged.
