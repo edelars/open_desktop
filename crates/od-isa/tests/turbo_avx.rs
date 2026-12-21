@@ -5072,6 +5072,389 @@ fn a7_2c_vmov_sldup_shdup_duplicate_dwords_by_128_bit_lane() {
 }
 
 #[test]
+fn a7_2c_vshufps_vshufpd_exhaust_immediates_and_memory_contract() {
+    let lane = |seed: u32| {
+        i32x4(
+            seed as i32,
+            seed.wrapping_add(0x1111_1111) as i32,
+            seed.wrapping_add(0x2222_2222) as i32,
+            seed.wrapping_add(0x3333_3333) as i32,
+        )
+    };
+    let shuffle_lane = |is_pd: bool, first: [u8; 16], second: [u8; 16], imm: u8| {
+        let mut result = [0u8; 16];
+        if is_pd {
+            let first_index = usize::from(imm & 1);
+            let second_index = usize::from((imm >> 1) & 1);
+            result[..8].copy_from_slice(&first[first_index * 8..first_index * 8 + 8]);
+            result[8..].copy_from_slice(&second[second_index * 8..second_index * 8 + 8]);
+        } else {
+            for output in 0..4 {
+                let index = usize::from((imm >> (output * 2)) & 3);
+                let input = if output < 2 { &first } else { &second };
+                result[output * 4..output * 4 + 4]
+                    .copy_from_slice(&input[index * 4..index * 4 + 4]);
+            }
+        }
+        result
+    };
+    let expected = |is_pd: bool,
+                    bits: u32,
+                    first_low: [u8; 16],
+                    first_high: [u8; 16],
+                    second_low: [u8; 16],
+                    second_high: [u8; 16],
+                    imm: u8| {
+        let low = shuffle_lane(is_pd, first_low, second_low, imm);
+        let high = if bits == 256 {
+            // VSHUFPD uses imm[3:2] for the high 128-bit lane; VSHUFPS
+            // repeats the same four selectors independently in each lane.
+            let lane_imm = if is_pd { imm >> 2 } else { imm };
+            shuffle_lane(is_pd, first_high, second_high, lane_imm)
+        } else {
+            [0; 16]
+        };
+        (low, high)
+    };
+
+    let first_low = lane(0x1020_3040);
+    let first_high = lane(0x5060_7080);
+    let second_low = lane(0x90a0_b0c0);
+    let second_high = lane(0xd0e0_f001);
+
+    // Exhaust every immediate for both mnemonics, both AVX widths, and both
+    // WIG values using live nonzero VEX.vvvv=SRC1.
+    for (is_pd, pp, kind) in [
+        (false, 0u8, long_decode::SseLogicPermuteKind::Shufps),
+        (true, 1u8, long_decode::SseLogicPermuteKind::Shufpd),
+    ] {
+        for wide in [false, true] {
+            let bits = if wide { 256 } else { 128 };
+            for w in [false, true] {
+                for imm in 0u16..=255 {
+                    // dst=XMM/YMM0, SRC1=XMM/YMM1, SRC2=XMM/YMM2.
+                    let p1 = (0x0e << 3) | (u8::from(wide) << 2) | (u8::from(w) << 7) | pp;
+                    let code = [0xc4, 0xe1, p1, 0xc6, 0xc2, imm as u8];
+                    let decoded = long_decode::decode(
+                        &mut Ram::new(CODE, &code),
+                        CODE,
+                        AccessContext::default(),
+                    )
+                    .unwrap_or_else(|error| panic!("{code:02x?}: {error:?}"));
+                    assert_eq!(decoded.length, 6, "{code:02x?}");
+                    assert!(
+                        matches!(
+                            decoded.operation,
+                            Operation::VexLogicPermute {
+                                kind: actual,
+                                bits: actual_bits,
+                                destination: 0,
+                                src1: 1,
+                                source: Sse3Source::Register(2),
+                                immediate,
+                            } if actual == kind && actual_bits == bits && immediate == imm as u8
+                        ),
+                        "{code:02x?}: {:?}",
+                        decoded.operation
+                    );
+
+                    let (want_low, want_high) = expected(
+                        is_pd,
+                        bits,
+                        first_low,
+                        first_high,
+                        second_low,
+                        second_high,
+                        imm as u8,
+                    );
+                    let mut state = state_with(0);
+                    state.rflags = 0x8d7;
+                    {
+                        let sse = state.sse.as_mut().unwrap();
+                        sse.xmm[0] = [0xa5; 16];
+                        sse.ymm_hi[0] = [0x5a; 16];
+                        sse.xmm[1] = first_low;
+                        sse.ymm_hi[1] = first_high;
+                        sse.xmm[2] = second_low;
+                        sse.ymm_hi[2] = second_high;
+                    }
+                    let before_flags = state.rflags;
+                    let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+                    let mut memory = Ram::new(CODE, &code);
+                    assert!(
+                        matches!(
+                            execute::step(&mut state, &mut memory, AccessContext::default())
+                                .unwrap(),
+                            StepOutcome::Advanced
+                        ),
+                        "{code:02x?}"
+                    );
+                    let sse = state.sse.as_ref().unwrap();
+                    assert_eq!(sse.xmm[0], want_low, "{code:02x?}: low lane");
+                    assert_eq!(sse.ymm_hi[0], want_high, "{code:02x?}: high lane/zero");
+                    assert_eq!(state.rflags, before_flags, "{code:02x?}");
+                    assert_eq!(sse.mxcsr, before_mxcsr, "{code:02x?}");
+                }
+            }
+        }
+    }
+
+    // Distinct aliases pin read-before-write for dst=SRC1, dst=SRC2, and
+    // SRC1=SRC2 for each mnemonic and width.
+    for (is_pd, pp) in [(false, 0u8), (true, 1u8)] {
+        for wide in [false, true] {
+            let bits = if wide { 256 } else { 128 };
+            for (destination, src1, src2, imm) in [
+                (1u8, 1u8, 2u8, 0x9d), // dst=src1
+                (2, 1, 2, 0x69),       // dst=src2
+                (0, 1, 1, 0x5a),       // src1=src2, distinct destination
+                (1, 1, 1, 0xe4),       // all three alias
+            ] {
+                let p1 = (u8::from(!src1) & 0x0f) << 3 | (u8::from(wide) << 2) | pp;
+                let code = [0xc4, 0xe1, p1, 0xc6, 0xc0 | (destination << 3) | src2, imm];
+                let src1_low = if src1 == 1 { first_low } else { second_low };
+                let src1_high = if src1 == 1 { first_high } else { second_high };
+                let src2_low = if src2 == 1 { first_low } else { second_low };
+                let src2_high = if src2 == 1 { first_high } else { second_high };
+                let (want_low, want_high) =
+                    expected(is_pd, bits, src1_low, src1_high, src2_low, src2_high, imm);
+                let mut state = state_with(0);
+                {
+                    let sse = state.sse.as_mut().unwrap();
+                    sse.xmm[1] = first_low;
+                    sse.ymm_hi[1] = first_high;
+                    sse.xmm[2] = second_low;
+                    sse.ymm_hi[2] = second_high;
+                }
+                let mut memory = Ram::new(CODE, &code);
+                execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+                let sse = state.sse.as_ref().unwrap();
+                assert_eq!(sse.xmm[usize::from(destination)], want_low, "{code:02x?}");
+                assert_eq!(
+                    sse.ymm_hi[usize::from(destination)],
+                    want_high,
+                    "{code:02x?}"
+                );
+            }
+        }
+    }
+
+    // VEX.R/B extend destination and r/m; vvvv carries SRC1.
+    for (pp, kind) in [
+        (0u8, long_decode::SseLogicPermuteKind::Shufps),
+        (1u8, long_decode::SseLogicPermuteKind::Shufpd),
+    ] {
+        let code = [0xc4, 0x01, 0x24 | pp, 0xc6, 0xca, 0xe1]; // ymm9, ymm11, ymm10
+        let decoded =
+            long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                .unwrap();
+        assert!(
+            matches!(decoded.operation, Operation::VexLogicPermute { kind: actual, bits: 256, destination: 9, src1: 11, source: Sse3Source::Register(10), immediate: 0xe1 } if actual == kind),
+            "{code:02x?}: {:?}",
+            decoded.operation
+        );
+        let first_low = lane(0x1010_2020);
+        let first_high = lane(0x3030_4040);
+        let second_low = lane(0x5050_6060);
+        let second_high = lane(0x7070_8080);
+        let (want_low, want_high) = expected(
+            pp == 1,
+            256,
+            first_low,
+            first_high,
+            second_low,
+            second_high,
+            0xe1,
+        );
+        let mut state = state_with(0);
+        {
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[11] = first_low;
+            sse.ymm_hi[11] = first_high;
+            sse.xmm[10] = second_low;
+            sse.ymm_hi[10] = second_high;
+        }
+        let mut memory = Ram::new(CODE, &code);
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        let sse = state.sse.as_ref().unwrap();
+        assert_eq!(sse.xmm[9], want_low, "{code:02x?}");
+        assert_eq!(sse.ymm_hi[9], want_high, "{code:02x?}");
+    }
+
+    // The encoded XMM/YMM memory source is unaligned and reads exactly one or
+    // two chunks. Different high-lane selectors detect cross-lane mistakes.
+    for (is_pd, pp) in [(false, 0u8), (true, 1u8)] {
+        for wide in [false, true] {
+            let bits = if wide { 256 } else { 128 };
+            for w in [false, true] {
+                let imm = 0xe1;
+                let p1 = 0x70 | (u8::from(wide) << 2) | (u8::from(w) << 7) | pp;
+                let code = [0xc4, 0xe1, p1, 0xc6, 0x00, imm]; // XMM/YMM0, XMM/YMM1, [RAX]
+                let address = DATA + 5;
+                let mem_low = lane(0x0123_4567);
+                let mem_high = lane(0x89ab_cdef);
+                let mut data = vec![0xcc; 64];
+                data[..16].copy_from_slice(&mem_low);
+                data[16..32].copy_from_slice(&mem_high);
+                let mut memory = LogicTraceMemory {
+                    code: code.to_vec(),
+                    data_base: address,
+                    data,
+                    reads: Vec::new(),
+                    fail_at: None,
+                };
+                let mut state = state_with(0);
+                state.gpr[Register::Rax as usize] = address;
+                {
+                    let sse = state.sse.as_mut().unwrap();
+                    sse.xmm[1] = first_low;
+                    sse.ymm_hi[1] = first_high;
+                }
+                let (want_low, want_high) =
+                    expected(is_pd, bits, first_low, first_high, mem_low, mem_high, imm);
+                execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+                assert_eq!(
+                    memory.reads,
+                    if wide {
+                        vec![(address, 16), (address + 16, 16)]
+                    } else {
+                        vec![(address, 16)]
+                    },
+                    "{code:02x?}: exact unaligned memory width"
+                );
+                let sse = state.sse.as_ref().unwrap();
+                assert_eq!(sse.xmm[0], want_low, "{code:02x?}");
+                assert_eq!(sse.ymm_hi[0], want_high, "{code:02x?}");
+            }
+        }
+    }
+
+    // Page-crossing source faults leave destination/RIP and all other state
+    // unchanged; L=1 is allowed to complete its low chunk before high faults.
+    for pp in [0u8, 1u8] {
+        for wide in [false, true] {
+            let p1 = 0x70 | (u8::from(wide) << 2) | pp;
+            let code = [0xc4, 0xe1, p1, 0xc6, 0x00, 0xe1];
+            let address = DATA + if wide { 0xff0 } else { 0xff1 };
+            let mut memory = LogicTraceMemory {
+                code: code.to_vec(),
+                data_base: DATA,
+                data: vec![0x5a; 0x2000],
+                reads: Vec::new(),
+                fail_at: Some(DATA + 0x1000),
+            };
+            let mut state = state_with(0);
+            state.rip = CODE;
+            state.gpr[Register::Rax as usize] = address;
+            state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+            state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+            let before = state.clone();
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14),
+                "{code:02x?}: {outcome:?}"
+            );
+            assert_eq!(state, before, "{code:02x?}");
+            assert_eq!(
+                memory.reads,
+                if wide {
+                    vec![(address, 16), (address + 16, 16)]
+                } else {
+                    vec![(address, 16)]
+                },
+                "{code:02x?}: page-fault read sequence"
+            );
+        }
+    }
+
+    // The complete m256 range is checked before its low lane is read. A
+    // canonical-hole end is guest #GP; a range past u64 stays the established
+    // diagnostic AddressOverflow rather than wrapping to address zero.
+    for (pp, address, overflow) in [
+        (0u8, 0x0000_7fff_ffff_fff0, false),
+        (1u8, 0x0000_7fff_ffff_fff0, false),
+        (0u8, 0xffff_ffff_ffff_fff0, true),
+        (1u8, 0xffff_ffff_ffff_fff0, true),
+    ] {
+        let code = [0xc4, 0xe1, 0x74 | pp, 0xc6, 0x00, 0xe1];
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data: vec![0x5a; 64],
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        let mut state = state_with(0);
+        state.rip = CODE;
+        state.gpr[Register::Rax as usize] = address;
+        state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+        let before = state.clone();
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default());
+        if overflow {
+            assert!(
+                matches!(outcome, Err(MemoryError::AddressOverflow { address: actual, length: 32 }) if actual == address),
+                "{code:02x?} RAX={address:#018x}: {outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, Ok(StepOutcome::Fault(ref fault)) if fault.vector == 13),
+                "{code:02x?} RAX={address:#018x}: {outcome:?}"
+            );
+        }
+        assert_eq!(state, before, "{code:02x?} RAX={address:#018x}");
+        assert!(
+            memory.reads.is_empty(),
+            "{code:02x?} RAX={address:#018x}: full-span rejection before read"
+        );
+    }
+
+    // Unsupported map/mandatory-prefix combinations fault before operand reads.
+    for code in [
+        [0xc4, 0xe1, 0x72, 0xc6, 0x00, 0x5a], // F3 map1 C6: no VSHUF form
+        [0xc4, 0xe1, 0x73, 0xc6, 0x00, 0x5a], // F2 map1 C6: no VSHUF form
+        [0xc4, 0xe0, 0x70, 0xc6, 0x00, 0x5a], // reserved VEX map 0
+    ] {
+        assert!(
+            matches!(
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default()),
+                Err(long_decode::DecodeError::Invalid { .. })
+            ),
+            "{code:02x?}"
+        );
+        let mut state = state_with(0);
+        state.gpr[Register::Rax as usize] = u64::MAX;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(state, before, "{code:02x?}");
+        assert!(memory.reads.is_empty(), "{code:02x?}: no operand read");
+        assert!(memory.writes.is_empty(), "{code:02x?}: no operand write");
+    }
+
+    // A valid L=1 memory encoding is rejected by XCR0 before [RAX] is read.
+    for (opcode, pp) in [(0xc6, 0u8), (0xc6, 1u8)] {
+        let code = [0xc4, 0xe1, 0x74 | pp, opcode, 0x00, 0xff];
+        let mut state = state_with(0);
+        state.xcr0 = Some(0b011); // SSE enabled, YMM state disabled.
+        state.gpr[Register::Rax as usize] = u64::MAX;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(state, before, "{code:02x?}");
+        assert!(memory.reads.is_empty(), "{code:02x?}: XCR0 no-read gate");
+    }
+}
+
+#[test]
 fn vex_bitwise_logic_forms_decode_and_execute_ps_pd_wig_and_lane_widths() {
     for (opcode, pp, kind) in [
         (0x54, 0, long_decode::SseLogicPermuteKind::And),

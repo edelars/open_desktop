@@ -309,7 +309,7 @@ correctness coverage, not a performance claim or AVX-base certification.
 | <a id="b14-3-movdqa"></a>`VMOVDQA xmm/ymm, xmm/ymm/m128/m256`; `VMOVDQA m128/m256, xmm/ymm` | `66.0F 6F` load, `66.0F 7F` store; WIG; L=0/1 | VEX.vvvv reserved; aligned register/memory move. | `VexMove128/Reg`; all lengths/alignment-fault forms not fully tested. |
 | <a id="b14-3-movdqu"></a>`VMOVDQU xmm/ymm, xmm/ymm/m128/m256`; `VMOVDQU m128/m256, xmm/ymm` | `F3.0F 6F` load, `F3.0F 7F` store; WIG; L=0/1 | VEX.vvvv reserved; unaligned register/memory move. | `VexMove128/Reg`; representative unaligned move tests, not all widths/fault forms. |
 | `VBLENDPS xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8`; `VBLENDPD` | `66.0F3A 0C` (PS), `0D` (PD); WIG; L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; imm8 bit 0 selects lane 0 and set bits choose src2; only the vector's lane bits matter. | `VexCross`; all 256 immediates, L/W values, aliases, unaligned m128/m256, page-fault atomicity and XCR0/invalid-pp no-touch tests now cover both forms. |
-| `VSHUFPS xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8`; `VSHUFPD` | `0F C6` (PS), `66.0F C6` (PD); WIG; L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; imm8 controls lane selection. | `VexLogicPermute`; selected shuffle tests only. |
+| `VSHUFPS xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, imm8`; `VSHUFPD` | `0F C6` (PS), `66.0F C6` (PD); WIG; L=0/1 | NDS: ModRM.reg=dst, vvvv=src1 (live), r/m=src2; imm8 controls lane selection. Register and memory r/m forms are both legal. | `VexLogicPermute`; `a7_2c_vshufps_vshufpd_exhaust_immediates_and_memory_contract` covers all 256 immediates × PS/PD × L0/L1 × W0/1, aliases, high registers, exact unaligned m128/m256 reads, page-fault no-commit, invalid pp/map0 no-read, and XCR0-before-read. |
 | `VBLENDVPS xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, xmm/ymm` | `66.0F3A.W0 4A /r /is4`; L=0/1 | ModRM.reg=dst, vvvv=src1, r/m=src2, immediate[7:4]=mask register; immediate[3:0] ignored. Each dword's mask sign bit chooses src2 when set. | `VexCross`; all 16 mask registers × 16 ignored low-nibble values, widths, aliases, unaligned memory/#PF and XCR0/invalid-encoding tests cover both forms. |
 | `VBLENDVPD xmm/ymm, xmm/ymm, xmm/ymm/m128/m256, xmm/ymm` | `66.0F3A.W0 4B /r /is4`; L=0/1 | Same four-operand form; each qword's mask sign bit chooses src2 when set. | `VexCross`; direct selector, lane-sign, width, alias, memory/fault and gate tests. |
 | <a id="b14-3-test-move"></a>`VPTEST xmm/ymm, xmm/ymm/m128/m256` | `66.0F38.WIG 17 /r`; L=0/1 | ModRM.reg=src1, r/m=src2; VEX.vvvv reserved as 1111b. `ZF=(src1 & src2)==0`; `CF=(src2 & ~src1)==0`; OF/SF/AF/PF clear; other flags preserved. | `VexCross`; all CF/ZF combinations, W/L, ModRM.r/m alias, memory widths/#PF, invalid-vvvv and OSXSAVE/XCR0 gate cases tested. |
@@ -1148,7 +1148,7 @@ counter proved the instruction retired on the completed guest path.
 | Mnemonic | VEX form / opcode | Owner | Static operand facts | Existing directed evidence / gap |
 | --- | --- | --- | --- | --- |
 | `VMOVDQU` | VEX.256.F3.0F.WIG `6F/7F /r` | AVX | YMM load/store, memory width 32B | AVX move tests exist; this target's dynamic retirement is not isolated. |
-| `VSHUFPS` | VEX.256.0F.WIG `C6 /r ib` | AVX | two YMM sources, 32B r/m | General VEX shuffle coverage exists; no target retirement evidence. |
+| `VSHUFPS` | VEX.256.0F.WIG `C6 /r ib` | AVX | two YMM sources, 32B r/m | The named `a7_2c_vshufps_vshufpd_exhaust_immediates_and_memory_contract` directly tests all immediates at both widths and exact memory/fault behavior; target retirement remains unobserved. |
 | `VEXTRACTI128` | VEX.256.66.0F3A.W0 `39 /r ib` | AVX2 | ModRM.reg is YMM source; ModRM.r/m is XMM or m128 destination; imm[0] selects half and high bits are ignored | `a7_2e_vextracti128_decodes_selects_and_stores_exactly` covers all 256 immediates, extended R/B registers, aliasing, upper-zero, exact unaligned write-only m128, store fault, and invalid pp/L/W/vvvv. Static target presence still lacks per-opcode retirement proof. |
 | `VINSERTI128` | VEX.256.66.0F3A.W0 `38 /r ib` | AVX2 | L=1 only; ModRM.reg=YMM destination, vvvv=YMM merge source, ModRM.r/m=XMM or exact m128; imm[0] selects replaced half and imm[7:1] are ignored | `a7_2e_vinserti128_memory_selector_and_fault_contract` sweeps all 256 immediates, checks source/destination aliases and extended R/B registers, exact unaligned m128 read/no guest write, second-half #PF no-commit, and L/W/pp/XCR0 no-read gates. Target retirement remains unobserved. |
 | `VPADDD` | VEX.256.66.0F.WIG `FE /r` | AVX2 | YMM/YMM-or-m256, wrapping dword add | New directed wrapping table covers L=1 for all widths. |
@@ -1252,7 +1252,7 @@ real-byte decode/step tests, not legacy SSE tests or randomized Turbo parity.
 | --- | --- | --- | --- |
 | 14-1 / 21 groups (L83) | `decode_vex_after_first`; `VexMove128/Reg`, `VexMoveScalar`, `VexMovePartial/Store`, `VexSse3Duplicate`, `VexLogicPermute` | `turbo_avx.rs`: `vex_partial_moves_preserve_lanes_use_exact_width_and_zero_ymm_upper`, `vex_partial_move_fault_gate_and_invalid_forms_are_side_effect_free`, `vex_scalar_memory_moves_use_scalar_width_and_clear_upper_xmm_on_load`, `vex_fp_unpacks_decode_and_interleave_each_128_bit_lane`, `a7_2c_vmov_sldup_shdup_duplicate_dwords_by_128_bit_lane` | Direct tests cover the staged scalar/partial/unpack and SLDUP/SHDUP slices. VMOVDDUP remains without a VEX route; ordinary/aligned moves still lack complete per-form alignment and fault matrices. |
 | 14-2 / 21 groups (L125, L152) | `VexFpArith`, `VexFpMisc`; `step_vex_fp` | Named conversion, ROUND, VCMP, COMI, packed/scalar reciprocal and arithmetic tests in `turbo_avx.rs` (worksheet rows cite each); `execute.rs` contains configured exception tests | Packed and scalar VRCP/Rsqrt now have direct coverage. VADDSUB and VDPPS routes remain open. VHADD/VHSUB now have direct VEX tests. Existing ADD/SUB/MUL/DIV/MIN/MAX coverage is selective; complete pp/width/MXCSR/NaN/memory contracts remain open. |
-| 14-3 / 13 groups (L300) | `VexMove128/Reg`, `VexCross`, `VexLogicPermute`, `step_vex_cross` | `vex256_moves_and_logic`, immediate/variable VBLEND tests, `vex_vptest_*`, `vex_vtest*`, `vex_permute_oracle_cases`, `a7_2c_vmovmskps_pd_extract_lane_signs_for_both_widths_and_wig_values`, `vex_movntps_pd_store_width_alignment_fault_and_admission_contract` | VMOVMSKPS/PD have direct PS/PD × L0/L1 × WIG register evidence; VMOVNTPS/PD now route through `VexMove128` and have direct exact-width/fault/admission tests. VMOVDQA/DQU and VSHUFPS/PD have representative rather than complete alignment/fault/field proof. VMOVNTDQ has direct L0/L1 and alignment tests in its named test row above. |
+| 14-3 / 13 groups (L300) | `VexMove128/Reg`, `VexCross`, `VexLogicPermute`, `step_vex_cross` | `vex256_moves_and_logic`, immediate/variable VBLEND tests, `vex_vptest_*`, `vex_vtest*`, `vex_permute_oracle_cases`, `a7_2c_vmovmskps_pd_extract_lane_signs_for_both_widths_and_wig_values`, `vex_movntps_pd_store_width_alignment_fault_and_admission_contract`, `a7_2c_vshufps_vshufpd_exhaust_immediates_and_memory_contract` | VMOVMSKPS/PD have direct PS/PD × L0/L1 × WIG register evidence; VMOVNTPS/PD now route through `VexMove128` and have direct exact-width/fault/admission tests. VSHUFPS/PD now have exhaustive immediate and width tests plus memory/fault/field checks. VMOVDQA/DQU remain without complete per-form alignment/fault proof. VMOVNTDQ has direct L0/L1 and alignment tests in its named test row above. |
 | 14-4/14-6 / 9 groups (L318) | `VexCross`, `step_vex_cross`; VMASKMOVPS/PD now have the VEX cross route | `vex_broadcastss_unaligned_memory_executes`, `vex_permute_oracle_cases`, `vex_cross_lane_forms`; `a7_2c_vmaskmov_ps_pd_load_store_matrix_is_sparse_and_lane_exact`, `a7_2c_vmaskmov_zero_and_inactive_page_lanes_do_not_access_memory`, `a7_2c_vmaskmov_active_faults_preserve_load_destination_and_store_offlanes`; `vex_pbroadcastq_register_and_memory_forms` is AVX2 evidence only | Masked PS/PD forms now have direct interpreter coverage for sparse accesses and faults. AVX memory broadcasts and permutation/cross-lane forms retain partial per-form gaps. |
 | 14-5 / 17 groups (L343) | `Sse2IntKind`, `VexShiftImmKind`, `VexCrossKind`, `VexAvx2Kind`; `step_vex_sse2_int/shift_imm/cross/avx2` | Direct A7 tests cover PUNPCK/PACK, compares, wrapping and saturating add/sub, averages, qword compare, selected widening/multiply and shift forms | Other SSE2 multiply/SAD/min-max/shift rows are partial; several SSSE3/SSE4.1 routes are VEX.128-only or lack direct proof. Every legal VEX.256 sibling must be checked separately as AVX2, not inferred from the VEX.128 test. |
 | 14-7 / 19 groups (L383) | `Sse2IntKind`, `VexCrossKind`, `VexSse42String`; decoder `decode_vex_after_first` | `a7_2d_vex_sse2_pack_unpack_forms_decode_execute_and_fault_atomically`, string compare tests, `vpinsrd_*`, `a7_2c_vmaskmovdqu_*`, `a7_2d_vpblendvb_exhausts_mask_selector_and_ignored_nibble`, and `a7_2d_vpblendw_exhausts_imm8_and_uses_src1_src2_word_order` | Missing/unverified: VPINSRW, VPEXTRW/PS and VINSERTPS; VMOVD/Q direction/prefix coverage and MXCSR transfers need closure. VMASKMOVDQU and VBLENDVB/W now have named direct VEX tests. PACK/PUNPCK and string slices also have named direct evidence. |
@@ -1378,3 +1378,29 @@ CPUID-profile runner is not a tracked AVX instruction-admission profile, so
 this slice does not establish CPUID-runner admission or target retirement.
 There is no broad wrong-map guard: map2/op16 and map3/op16 have distinct valid
 VEX instructions, while these duplicate forms are specifically map1/F3.
+
+## A7.2c VSHUFPS/VSHUFPD contract-closure tests (2026-12-21)
+
+No new decoder or executor route was needed. `VSHUFPS` uses
+`VEX.NDS.128/256.0F.WIG C6 /r ib`; `VSHUFPD` uses
+`VEX.NDS.128/256.66.0F.WIG C6 /r ib`. ModRM.reg is destination, VEX.vvvv is
+the live SRC1, and ModRM.r/m is SRC2 as XMM/YMM or exact m128/m256. Register
+and memory r/m forms are both legal; vvvv is not reserved. PS immediate fields
+select dwords independently per 128-bit lane; PD uses imm[1:0] for the low lane
+and imm[3:2] for the high lane. Both widths and W0/W1 are accepted, L=0 clears
+YMM-high, and the operations leave MXCSR/RFLAGS unchanged.
+
+`a7_2c_vshufps_vshufpd_exhaust_immediates_and_memory_contract` exercises every
+imm8 for both mnemonics, L0/L1 and W0/W1 with distinct inputs in each lane. It
+also executes destination/source aliases and high VEX register indices, checks
+unaligned exact m128/m256 read chunks and page-fault no-commit, and verifies
+wrong F2/F3 pp, reserved map 0, and missing XCR0.YMM fail before source reads.
+The shared logic-permute reader validates the full m256 range before either
+chunk; low-canonical-hole #GP and upper-u64 `AddressOverflow` are both tested
+without reads or state commit.
+The relevant fault field is live `vvvv=SRC1`; there is no reserved-vvvv case
+for these instructions. All ModRM register and memory modes are valid. The
+contract follows the `VSHUFPS`/`VSHUFPD` entries in Intel SDM rev. 090 Vol. 2B
+([official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf)).
+CPUID and Turbo templates are unchanged; this test does not establish target
+retirement or performance.

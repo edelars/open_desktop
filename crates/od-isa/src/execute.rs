@@ -75297,15 +75297,22 @@ fn step_vex_logic_perm(
             }
         }
         Sse3Source::Memory(operand) => {
-            for lane in 0..lane_count {
-                let mut op = operand;
-                if lane == 1 {
-                    op.displacement = op.displacement.wrapping_add(16);
+            match read_sse_fp_memory_wide(
+                state,
+                memory,
+                context,
+                operand,
+                ((lane_count * 16) as u64, false),
+                next_rip,
+            ) {
+                Ok(raw) => {
+                    for lane in 0..lane_count {
+                        let mut raw_lane = [0u8; 16];
+                        raw_lane.copy_from_slice(&raw[lane * 16..lane * 16 + 16]);
+                        raw_lanes.push(raw_lane);
+                    }
                 }
-                match read_sse_fp_memory(state, memory, context, op, (16, false), next_rip) {
-                    Ok(raw) => raw_lanes.push(raw),
-                    Err(done) => return done,
-                }
+                Err(done) => return done,
             }
         }
     }

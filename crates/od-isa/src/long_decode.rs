@@ -15122,6 +15122,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // VSHUFPS/VSHUFPD share opcode C6 in map 0F, but only pp=00 and
+        // pp=66 are defined. F2/F3 have no VEX form and are #UD.
+        if vex.map == 1 && opcode_byte == 0xc6 && matches!(vex.pp, 2 | 3) {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // Packed VRCPPS/VRSQRTPS use pp=00; scalar VRCPSS/VRSQRTSS use F3.
         // The other pp values have no VEX form and are #UD.
         if vex.map == 1 && matches!(opcode_byte, 0x52 | 0x53) && matches!(vex.pp, 1 | 3) {

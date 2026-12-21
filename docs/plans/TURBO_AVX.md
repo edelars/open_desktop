@@ -915,6 +915,21 @@ range is checked before either lane read; a low canonical-hole #GP has no data
 read. A range crossing the upper u64 boundary remains `MemoryOperand`'s
 diagnostic `AddressOverflow` (no wrap or access), not a guest-fault claim.
 
+The following A7.2c contract test batch closes the direct shuffle coverage for
+`VSHUFPS` (`VEX.NDS.128/256.0F.WIG C6 /r ib`) and `VSHUFPD`
+(`VEX.NDS.128/256.66.0F.WIG C6 /r ib`). `vvvv` is live SRC1, ModRM.r/m is
+SRC2 (XMM/YMM or exact m128/m256), and both register and memory forms are
+legal. PS shuffles dwords within each 128-bit lane; PD uses imm[1:0] in the
+low lane and imm[3:2] in the high lane. The directed test exhausts imm8 for
+both instructions, widths, and WIG values, then checks aliases, high register
+indices, exact unaligned memory reads, page-fault no-commit, malformed pp/map0
+no-read, XCR0-before-read, and full m256 range validation before either chunk.
+The boundary cases cover low-canonical-hole #GP and the upper-u64 diagnostic
+`AddressOverflow`, both before data access. `vvvv` is not reserved for this family. The
+executor route was already present; the only decoder change is a narrow
+Invalid guard for F2/F3 on map1/opC6, with no broad wrong-map guard. CPUID and
+Turbo templates remain unchanged, and this is not a target-retirement claim.
+
 The next kernel-specific A7.2e slice adds direct memory coverage for
 `VPMOVSXDQ ymm, m128` (`VEX.256.66.0F38.WIG 25 /r`). Both W values are accepted;
 the decoder requires reserved `vvvv=1111b`, and L=1 selects the YMM result.
