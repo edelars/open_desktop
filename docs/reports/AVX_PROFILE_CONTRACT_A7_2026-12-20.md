@@ -1492,3 +1492,28 @@ python3 tools/bench/debian_bench.py --artifacts-dir work/debian-bench/out-geekbe
 ```
 
 This never rebuilds over the existing default artifact directory.
+
+An opt-in `geekbench-rip-hit` wrapper mode now passes an exact `--rip-hit-spec`
+through the same four-vCPU firmware/unified route. It uses the confirmed
+`setarch --addr-no-randomize` launch, finds the exact target ELF process, and
+checks its personality and `ELF_MAP` start address against the spec bias. It
+stops the guest-side Geekbench process at `Running Background Blur`, the first
+COM1 section marker after Object Detection. If that marker is absent, the 1e12
+retired-instruction budget is the outer stop; the report records whether the
+marker was reached and whether this run's mapping matched the spec. The runner's
+diagnostic sidecar remains separately validated even when budget exhaustion
+means `completed=false`, and an incomplete Geekbench suite cannot enter its
+score-upload phase. No host timeout or `--stop-on-sigterm` is used because the
+latter conflicts with the Debian-required `--msr-unknown gp` runner mode.
+
+The candidate spec is bounded to 15 exact fallback GEMM PCs (runner limit 16),
+covering AVXVNNI/AVX2 predicate branches, row-major handler dispatch, virtual
+handler and GEMM wrapper calls, and the six `gemmNT_lowp_naive` loop sites.
+It excludes the two static Asset Compression DIVPS candidates, which are a
+different call path and have no dynamic reachability evidence. The selected
+ELF hash, no-ASLR load bias `0x555555400000`, exact bytes, spec construction
+command, and one-run command are recorded in
+[DEBIAN_BENCH.md](../testing/DEBIAN_BENCH.md). The wrapper and guest recipe have
+unit coverage for exact spec forwarding, no host signal hook, bounded marker
+stop, no-ASLR launch, and fresh sidecar output. No VM run has yet been made for
+this reachability probe; no hit count or performance claim is established.

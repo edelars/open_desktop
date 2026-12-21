@@ -4,7 +4,8 @@
 The image is built by `tools/build/make_debian_bench.py` (see docs/testing/DEBIAN_BENCH.md):
 one ext4 disk with a Debian userland, Geekbench 6 and fio. The image is the same for every
 run; the mode is a key on the kernel command line (`od.nonce=bench-geekbench`,
-`od.nonce=bench-geekbench-map`, or `od.nonce=bench-disk`).
+`od.nonce=bench-geekbench-map`, `od.nonce=bench-geekbench-rip-hit`, or
+`od.nonce=bench-disk`).
 
     python3 tools/bench/debian_bench.py --vcpus 1 --mode disk
     python3 tools/bench/debian_bench.py --vcpus 4 --mode geekbench
@@ -34,6 +35,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import platform
 import re
 import shutil
@@ -51,13 +53,17 @@ ACPI = ROOT / "tests" / "fixtures" / "guest" / "stage6" / "smp-init"
 # The board's ACPI manifest hash of the linux-direct path: the same for the 1/2/4-vCPU
 # NVMe blobs (docs/testing/SMP.md, S6-21).
 ACPI_MANIFEST_HASH = "94ddada367e48ff19c2b79879797829214b533fa97e4ba20a8128c222e6c615a"
-MODES = ("geekbench", "geekbench-map", "disk")
+MODES = ("geekbench", "geekbench-map", "geekbench-rip-hit", "disk")
 # A boot to the bench script is ~2.4e9 instructions; the tests below add their own work.
 DEFAULT_BUDGET = {"disk": 20_000_000_000, "geekbench": 150_000_000_000,
-                  "geekbench-map": 20_000_000_000}
+                  "geekbench-map": 20_000_000_000,
+                  # Stop at the in-guest marker; this is a safety bound well below the
+                  # previous full-suite retirement count, not a benchmark budget.
+                  "geekbench-rip-hit": 1_000_000_000_000}
 # The timeout is the safety net above the budget at the measured rate (~2M guest instructions
 # per host second): 20e9 -> 4 h, 150e9 -> 48 h. The budget is the intended limit.
-DEFAULT_TIMEOUT_S = {"disk": 14_400, "geekbench": 172_800, "geekbench-map": 600}
+DEFAULT_TIMEOUT_S = {"disk": 14_400, "geekbench": 172_800, "geekbench-map": 600,
+                     "geekbench-rip-hit": 3_600}
 # A separate wall-clock cap for firmware runs. Unlike the instruction budget, it starts only
 # after image preparation, immediately before the native runner is spawned.
 HOST_TIMEOUT_GRACE_S = 30
@@ -143,6 +149,209 @@ def result_completed(completed: bool, mode: str, elf_map_status: str | None) -> 
     return completed and (mode != "geekbench-map" or elf_map_status == "captured")
 
 
+def rip_hit_diagnostic_complete(
+    mode: str,
+    guest_completed: bool,
+    marker_reached: bool,
+    sidecar: dict | None,
+    bias_status: str | None,
+) -> bool:
+    return (
+        mode == "geekbench-rip-hit"
+        and guest_completed
+        and marker_reached
+        and sidecar is not None
+        and sidecar.get("status") == "written"
+        and sidecar.get("capture_status") == "captured"
+        and bias_status == "verified"
+    )
+
+
+def rip_hit_sidecar(args: argparse.Namespace) -> dict | None:
+    """Summarize the runner-created RIP sidecar without treating it as a score run."""
+    if args.mode != "geekbench-rip-hit" or args.rip_hit_spec is None:
+        return None
+    spec_path = args.rip_hit_spec
+    try:
+        spec = json.loads(spec_path.read_text())
+        if not isinstance(spec, dict):
+            return {"status": "invalid-spec", "detail": "spec root is not an object"}
+        output = Path(spec["output_path"])
+        if not output.is_absolute():
+            output = spec_path.parent / output
+        data = json.loads(output.read_text())
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return {"status": "missing-or-invalid", "detail": str(error)}
+    if not isinstance(data, dict):
+        return {"status": "invalid-sidecar", "path": str(output), "detail": "root is not an object"}
+    candidate_count = data.get("candidate_count")
+    spec_candidates = spec.get("candidates")
+    vcpus = data.get("vcpus")
+    entries = data.get("candidates")
+    try:
+        spec_bias = rip_hit_load_bias(spec_path)
+        sidecar_bias = int(data.get("load_bias", ""), 16)
+    except (OSError, ValueError, TypeError):
+        return {"status": "invalid-sidecar", "path": str(output), "detail": "load bias is invalid"}
+    if (
+        data.get("schema_version") != 1
+        or data.get("diagnostic_only") is not True
+        or str(data.get("elf_sha256", "")).lower() != str(spec.get("elf_sha256", "")).lower()
+        or sidecar_bias != spec_bias
+        or data.get("load_bias_status") not in ("runtime_bytes_verified", "explicit_bias_no_candidate_match")
+        or data.get("capture_status") not in ("captured", "not_observed", "byte_mismatch")
+        or type(candidate_count) is not int
+        or not 1 <= candidate_count <= 16
+        or not isinstance(spec_candidates, list)
+        or candidate_count != len(spec_candidates)
+        or not isinstance(vcpus, list)
+        or not 2 <= len(vcpus) <= 4
+        or not hasattr(args, "vcpus")
+        or vcpus != list(range(args.vcpus))
+        or len(set(vcpus)) != len(vcpus)
+        or not isinstance(entries, list)
+        or len(entries) != candidate_count * len(vcpus)
+    ):
+        return {"status": "invalid-sidecar", "path": str(output)}
+    expected = {
+        (
+            int(candidate["elf_vaddr"]),
+            str(candidate["expected_bytes"]).lower(),
+            candidate["form_tag"],
+            candidate.get("symbol"),
+        )
+        for candidate in spec_candidates
+        if isinstance(candidate, dict)
+        and isinstance(candidate.get("elf_vaddr"), int)
+        and isinstance(candidate.get("expected_bytes"), str)
+        and re.fullmatch(r"(?:[0-9a-fA-F]{2})+", candidate.get("expected_bytes", ""))
+        and isinstance(candidate.get("form_tag"), str)
+        and bool(candidate.get("form_tag"))
+        and (candidate.get("symbol") is None or isinstance(candidate.get("symbol"), str))
+    }
+    if len(expected) != candidate_count:
+        return {"status": "invalid-spec", "path": str(spec_path), "detail": "invalid candidate list"}
+    observed_by_vcpu: dict[int, set[tuple]] = {vcpu: set() for vcpu in vcpus}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return {"status": "invalid-sidecar", "path": str(output), "detail": "candidate entry is not an object"}
+        try:
+            if (
+                not isinstance(entry.get("guest_rip"), str)
+                or not isinstance(entry.get("elf_vaddr"), str)
+                or not isinstance(entry.get("expected_bytes"), str)
+                or not isinstance(entry.get("form_tag"), str)
+                or (entry.get("symbol") is not None and not isinstance(entry.get("symbol"), str))
+                or type(entry.get("native_retired")) is not int
+                or entry["native_retired"] < 0
+                or type(entry.get("slow_step_retired")) is not int
+                or entry["slow_step_retired"] < 0
+                or type(entry.get("overflowed")) is not bool
+                or entry.get("capture_status") not in (
+                    "captured", "not_observed", "validated_not_retired", "byte_mismatch"
+                )
+            ):
+                raise ValueError("candidate fields have invalid types")
+            candidate_key = (
+                int(entry["elf_vaddr"], 16),
+                str(entry["expected_bytes"]).lower(),
+                entry["form_tag"],
+                entry.get("symbol"),
+            )
+            vcpu = entry["vcpu"]
+            guest_rip = int(entry["guest_rip"], 16)
+        except (KeyError, TypeError, ValueError):
+            return {"status": "invalid-sidecar", "path": str(output), "detail": "candidate entry fields are invalid"}
+        retired = entry["native_retired"] + entry["slow_step_retired"]
+        status = entry["capture_status"]
+        if (
+            type(vcpu) is not int
+            or vcpu not in observed_by_vcpu
+            or candidate_key not in expected
+            or guest_rip != sidecar_bias + candidate_key[0]
+            or (status == "captured" and retired == 0)
+            or (status in ("not_observed", "validated_not_retired") and retired != 0)
+        ):
+            return {"status": "invalid-sidecar", "path": str(output), "detail": "candidate entry does not match the spec"}
+        observed_by_vcpu[vcpu].add(candidate_key)
+    if any(observed != expected for observed in observed_by_vcpu.values()):
+        return {"status": "invalid-sidecar", "path": str(output), "detail": "candidate entries are incomplete or duplicated"}
+    entry_statuses = {entry["capture_status"] for entry in entries}
+    if "byte_mismatch" in entry_statuses:
+        expected_capture_status = "byte_mismatch"
+    elif "captured" in entry_statuses:
+        expected_capture_status = "captured"
+    else:
+        expected_capture_status = "not_observed"
+    if data.get("capture_status") != expected_capture_status:
+        return {"status": "invalid-sidecar", "path": str(output), "detail": "aggregate capture status is inconsistent"}
+    return {
+        "status": "written",
+        "path": str(output),
+        "capture_status": data.get("capture_status"),
+        "candidate_count": data.get("candidate_count"),
+        "counts": len(data["candidates"]),
+    }
+
+
+def rip_hit_output_path(spec_path: Path) -> Path:
+    spec = json.loads(spec_path.read_text())
+    output = Path(spec["output_path"])
+    return output if output.is_absolute() else spec_path.parent / output
+
+
+def rip_hit_load_bias(spec_path: Path) -> int:
+    spec = json.loads(spec_path.read_text())
+    if not isinstance(spec, dict) or type(spec.get("load_bias")) is not int:
+        raise ValueError("load_bias must be a JSON unsigned integer")
+    bias = spec["load_bias"]
+    if bias < 0 or bias > 0xFFFF_FFFF_FFFF_FFFF:
+        raise ValueError("load_bias is outside u64")
+    return bias
+
+
+def rip_hit_guest_bias_arg(mode: str, bias: int | None = None) -> str:
+    if mode != "geekbench-rip-hit":
+        return ""
+    if bias is None:
+        raise ValueError("geekbench-rip-hit requires a validated load_bias")
+    return f"od.rip-hit-load-bias=0x{bias:x}"
+
+
+def validate_rip_hit_output_path(spec_path: Path, out_dir: Path) -> str | None:
+    """Keep the create-new sidecar away from wrapper artifacts and stale prior runs."""
+    try:
+        output = rip_hit_output_path(spec_path).resolve()
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return f"invalid RIP hit spec output_path: {error}"
+    if output.exists():
+        return f"RIP hit sidecar already exists (runner uses create-new): {output}"
+    if not output.parent.is_dir():
+        return f"RIP hit sidecar parent directory does not exist: {output.parent}"
+    reserved = {
+        (out_dir / name).resolve()
+        for name in (
+            "summary.json", "console.txt", "stdout.txt", "stderr.txt", "working.raw",
+            "esp.raw", "seed.nv", "nvram.out", "com1.bin", "com1-live.txt", "boot.json",
+        )
+    }
+    spec_resolved = spec_path.resolve()
+    if spec_resolved in reserved:
+        return "RIP hit spec must not alias a wrapper run artifact"
+    for artifact in reserved:
+        try:
+            if artifact.exists() and (
+                (spec_path.exists() and os.path.samefile(spec_path, artifact))
+                or (output.exists() and os.path.samefile(output, artifact))
+            ):
+                return "RIP hit spec or sidecar must not hardlink to a wrapper run artifact"
+        except OSError:
+            return "cannot verify RIP hit spec filesystem identity"
+    if output in reserved:
+        return f"RIP hit sidecar must not overwrite a wrapper run artifact: {output}"
+    return None
+
+
 def terminate_and_reap(process: subprocess.Popen, grace_s: int) -> bool:
     """Stop and reap a live child; return whether a KILL was required."""
     if process.poll() is not None:
@@ -165,7 +374,7 @@ def terminate_and_reap(process: subprocess.Popen, grace_s: int) -> bool:
 
 
 def elf_map_capture_status(mode: str, lines: list[str]) -> str | None:
-    if mode != "geekbench-map":
+    if mode not in ("geekbench-map", "geekbench-rip-hit"):
         return None
     for line in lines:
         match = ELF_MAP_LINE.fullmatch(line)
@@ -173,6 +382,22 @@ def elf_map_capture_status(mode: str, lines: list[str]) -> str | None:
             if int(match.group(3), 16) & ADDR_NO_RANDOMIZE:
                 return "captured"
             return "addr-no-randomize-not-set"
+    return "not-captured"
+
+
+def rip_hit_bias_status(args: argparse.Namespace, lines: list[str]) -> str | None:
+    if args.mode != "geekbench-rip-hit":
+        return None
+    try:
+        expected_bias = int(json.loads(args.rip_hit_spec.read_text())["load_bias"])
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return f"invalid-spec:{error}"
+    for line in lines:
+        match = ELF_MAP_LINE.fullmatch(line)
+        if match and int(match.group(2), 16) > int(match.group(1), 16):
+            if not int(match.group(3), 16) & ADDR_NO_RANDOMIZE:
+                return "addr-no-randomize-not-set"
+            return "verified" if int(match.group(1), 16) == expected_bias else "bias-mismatch"
     return "not-captured"
 
 
@@ -217,6 +442,11 @@ def firmware_runner_command(
         *(["--com1-live", str(out_dir / "com1-live.txt")] if args.com1_live else []),
         "--budget", str(budget), "--ram-mib", str(args.ram_mib),
         "--cpu-loop", "unified", "--guest", "windows", "--msr-unknown", "gp",
+        *(
+            ["--rip-hit-spec", str(args.rip_hit_spec)]
+            if args.mode == "geekbench-rip-hit" and getattr(args, "rip_hit_spec", None) is not None
+            else []
+        ),
         *(["--page-fault-signature", args.page_fault_signature]
           if args.page_fault_signature is not None else []),
         *(["--turbo-stats"] if args.turbo_stats else []),
@@ -242,10 +472,15 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
          "--out", str(esp)],
         check=True,
     )
+    rip_bias_arg = rip_hit_guest_bias_arg(
+        args.mode, getattr(args, "rip_hit_load_bias", None)
+    )
+    if rip_bias_arg:
+        rip_bias_arg += " "
     cmdline = (
         "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 8250.nr_uarts=1 "
         f"initrd=\\EFI\\BOOT\\INITRD.IMG root=UUID={uuid} rw rootwait init=/bench/run.sh "
-        f"od.nonce=bench-{args.mode} nokaslr"
+        f"od.nonce=bench-{args.mode} {rip_bias_arg}nokaslr"
     )
     sys.path.insert(0, str(ROOT / "tests" / "system"))
     import firmware_linux_uefi_efivars_acpi as efi
@@ -340,6 +575,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Debian image artifacts directory (use a separate build directory for diagnostic modes)",
     )
     parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument(
+        "--rip-hit-spec",
+        type=Path,
+        default=None,
+        help="geekbench-rip-hit only: exact ELF/RIP candidate JSON passed to the firmware runner",
+    )
     parser.add_argument("--ram-mib", type=int, default=4096)
     parser.add_argument("--budget", type=int, default=None, help=f"default: {DEFAULT_BUDGET}")
     # Measured on the Debian image: 65536 is 1.4-1.7x faster than 1024 (1/2/4 vCPU).
@@ -405,6 +646,24 @@ def main(argv: list[str] | None = None) -> int:
             "--mode geekbench-map is bounded by its guest instruction budget "
             "and does not support --host-timeout-s"
         )
+    if args.mode == "geekbench-rip-hit":
+        if args.path != "firmware":
+            parser.error("--mode geekbench-rip-hit requires --path firmware")
+        if args.vcpus != 4:
+            parser.error("--mode geekbench-rip-hit requires --vcpus 4")
+        if args.rip_hit_spec is None or not args.rip_hit_spec.is_file():
+            parser.error("--mode geekbench-rip-hit requires an existing --rip-hit-spec JSON")
+        try:
+            args.rip_hit_load_bias = rip_hit_load_bias(args.rip_hit_spec)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(f"--rip-hit-spec has an invalid load_bias: {error}")
+        if args.host_timeout_s is not None:
+            parser.error(
+                "--mode geekbench-rip-hit is bounded by its guest budget and marker; "
+                "it does not support --host-timeout-s"
+            )
+    elif args.rip_hit_spec is not None:
+        parser.error("--rip-hit-spec is only valid with --mode geekbench-rip-hit")
     if args.page_fault_signature is not None:
         signature = args.page_fault_signature
         if args.path != "firmware":
@@ -443,6 +702,11 @@ def main(argv: list[str] | None = None) -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     out_dir = args.out_dir or ROOT / "work" / "debian-bench" / "runs" / f"{stamp}-{args.path}-{args.mode}-{args.vcpus}vcpu"
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.mode == "geekbench-rip-hit":
+        error = validate_rip_hit_output_path(args.rip_hit_spec, out_dir)
+        if error is not None:
+            print(error, file=sys.stderr)
+            return 2
     working = out_dir / "working.raw"
     working_copy(disk, working)
     report_path = out_dir / "boot.json"
@@ -472,15 +736,44 @@ def main(argv: list[str] | None = None) -> int:
     geekbench = [line for line in console.splitlines() if "Geekbench" in line or "score" in line.lower()]
     elf_map_lines = [line for line in console.splitlines() if line.startswith("ELF_MAP ")]
     elf_map_status = elf_map_capture_status(args.mode, elf_map_lines)
-    completed = result_completed(completion["completed"], args.mode, elf_map_status)
+    guest_completed = result_completed(completion["completed"], args.mode, elf_map_status)
+    rip_hit = rip_hit_sidecar(args)
+    rip_hit_bias = rip_hit_bias_status(args, elf_map_lines)
+    rip_hit_stop_marker = any(
+        line == "RIP_HIT_STOP mode=geekbench-rip-hit status=marker marker=Running Background Blur"
+        for line in console.splitlines()
+    )
+    diagnostic_run_valid = (
+        args.mode == "geekbench-rip-hit"
+        and guest_completed
+        and rip_hit_stop_marker
+        and rip_hit is not None
+        and rip_hit.get("status") == "written"
+        and rip_hit_bias == "verified"
+    )
+    diagnostic_complete = rip_hit_diagnostic_complete(
+        args.mode, guest_completed, rip_hit_stop_marker, rip_hit, rip_hit_bias
+    )
+    completed = guest_completed
     fio = [line for line in console.splitlines() if "ODBENCH-FIO" in line or line.count(";") >= 10]
     summary = {
         "path": args.path,
         "mode": args.mode,
         "artifacts_dir": str(artifacts),
-        "diagnostic_only": args.mode == "geekbench-map",
+        "diagnostic_only": args.mode in ("geekbench-map", "geekbench-rip-hit"),
         "elf_map_capture_status": elf_map_status,
         "elf_map_lines": elf_map_lines,
+        "rip_hit_spec": str(args.rip_hit_spec) if args.rip_hit_spec is not None else None,
+        "rip_hit_sidecar": rip_hit,
+        "rip_hit_load_bias_status": rip_hit_bias,
+        "rip_hit_stop_marker_reached": rip_hit_stop_marker,
+        "diagnostic_complete": diagnostic_complete,
+        "diagnostic_capture_conclusion": (
+            "hits-captured" if rip_hit is not None and rip_hit.get("capture_status") == "captured"
+            else "candidate-byte-mismatch" if rip_hit is not None and rip_hit.get("capture_status") == "byte_mismatch"
+            else "inconclusive-no-candidate-match" if diagnostic_run_valid
+            else "incomplete"
+        ),
         "vcpus": args.vcpus,
         "runner": {
             "path": str(args.runner),
@@ -500,6 +793,7 @@ def main(argv: list[str] | None = None) -> int:
         "rootfs_write_cache": not args.no_write_cache,
         "exit": exit_code,
         "completed": completed,
+        "benchmark_completed": args.mode == "geekbench" and completed,
         "stop_exit_kind": completion["stop_exit_kind"],
         "stop_exit_detail": exit_detail,
         "host_wall_seconds": round(wall, 3),
@@ -515,7 +809,7 @@ def main(argv: list[str] | None = None) -> int:
         summary["cpuid_profile"] = args.cpuid_profile
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
-    return 0 if completed else 1
+    return 0 if (diagnostic_complete if args.mode == "geekbench-rip-hit" else completed) else 1
 
 
 if __name__ == "__main__":

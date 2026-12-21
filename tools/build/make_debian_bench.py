@@ -61,6 +61,7 @@ chroot /rootfs apt-get update
 chroot /rootfs apt-get install -y --no-install-recommends \
     linux-image-amd64 initramfs-tools fio libstdc++6 libgcc-s1
 test -x /rootfs/usr/bin/setarch
+test -x /rootfs/usr/bin/stdbuf
 
 # Geekbench 6 payload (provenance and hashes are in the documentation).
 mkdir -p /rootfs/opt/geekbench
@@ -99,9 +100,11 @@ cat > /rootfs/bench/run.sh <<'RUN'
 exec >/dev/console 2>&1 </dev/console
 mkdir -p /var/bench
 MODE=none
+RIP_HIT_EXPECTED_BIAS=
 for word in $(cat /proc/cmdline); do
     case "$word" in
         od.nonce=bench-*) MODE=${word#od.nonce=bench-} ;;
+        od.rip-hit-load-bias=*) RIP_HIT_EXPECTED_BIAS=${word#od.rip-hit-load-bias=} ;;
     esac
 done
 echo "ODBENCH-BEGIN mode=$MODE cpus=$(nproc) kernel=$(uname -r) date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -166,6 +169,94 @@ case "$MODE" in
         fi
         wait "$launcher" 2>/dev/null || true
         ;;
+    geekbench-rip-hit)
+        cd /opt/geekbench
+        log=/tmp/geekbench-rip-hit.log
+        : > "$log"
+        stdbuf -oL -eL setarch --addr-no-randomize ./geekbench6 --cpu >"$log" 2>&1 &
+        launcher=$!
+        target=
+        attempt=0
+        marker_seen=0
+        map_ok=0
+        stop_process() {
+            pid=$1
+            [ -n "$pid" ] || return
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -TERM "$pid" 2>/dev/null || true
+                wait_attempt=0
+                while kill -0 "$pid" 2>/dev/null && [ "$wait_attempt" -lt 50 ]; do
+                    wait_attempt=$((wait_attempt + 1))
+                    sleep 0.1
+                done
+                if kill -0 "$pid" 2>/dev/null; then
+                    kill -KILL "$pid" 2>/dev/null || true
+                fi
+            fi
+        }
+        while kill -0 "$launcher" 2>/dev/null && [ "$attempt" -lt 100 ]; do
+            for proc in /proc/[0-9]*; do
+                [ -r "$proc/exe" ] || continue
+                executable=$(readlink "$proc/exe" 2>/dev/null) || continue
+                if [ "$executable" = "/opt/geekbench/geekbench_x86_64" ]; then
+                    target=${proc#/proc/}
+                    break
+                fi
+            done
+            [ -n "$target" ] && break
+            attempt=$((attempt + 1))
+            sleep 0.1
+        done
+        attempt=0
+        if [ -n "$target" ]; then
+            while kill -0 "$target" 2>/dev/null && [ "$attempt" -lt 100 ]; do
+                personality=$(cat "/proc/$target/personality" 2>/dev/null || true)
+                if [ -n "$personality" ] && [ $((0x$personality & 262144)) -ne 0 ]; then
+                    mapping=$(awk -v pid="$target" -v personality="$personality" '$2 ~ /x/ && $3 == "00000000" && $6 == "/opt/geekbench/geekbench_x86_64" { \
+                        split($1, range, "-"); \
+                        printf "ELF_MAP status=captured pid=%s start=%s end=%s perms=%s offset=%s personality=%s launch=setarch-addr-no-randomize path=%s\n", pid, range[1], range[2], $2, $3, personality, $6; exit \
+                    }' \
+                        "/proc/$target/maps")
+                    if [ -n "$mapping" ]; then
+                        echo "$mapping"
+                        expected_bias=${RIP_HIT_EXPECTED_BIAS#0x}
+                        case "$mapping" in
+                            *"start=$expected_bias "*) map_ok=1 ;;
+                        esac
+                        break
+                    fi
+                fi
+                attempt=$((attempt + 1))
+                sleep 0.1
+            done
+        fi
+        attempt=0
+        # The runner's finite retired-instruction budget is the outer bound. Stop at
+        # the first post-Object-Detection marker when the guest reports it.
+        while [ "$map_ok" -eq 1 ] && [ -n "$target" ] && kill -0 "$target" 2>/dev/null && [ "$attempt" -lt 36000 ]; do
+            if grep -Fq 'Running Background Blur' "$log"; then
+                marker_seen=1
+                break
+            fi
+            attempt=$((attempt + 1))
+            sleep 0.1
+        done
+        if [ "$map_ok" -eq 1 ] && [ "$marker_seen" -eq 1 ]; then
+            STATUS=0
+            echo "RIP_HIT_STOP mode=$MODE status=marker marker=Running Background Blur"
+        else
+            STATUS=2
+            if [ "$map_ok" -ne 1 ]; then
+                echo "RIP_HIT_STOP mode=$MODE status=load-bias-unverified marker=Running Background Blur"
+            else
+                echo "RIP_HIT_STOP mode=$MODE status=marker-not-reached marker=Running Background Blur"
+            fi
+        fi
+        stop_process "$target"
+        stop_process "$launcher"
+        wait "$launcher" 2>/dev/null || true
+        cat "$log"
+        ;;
     disk)
         cd /var/bench
         for spec in \
@@ -184,7 +275,7 @@ case "$MODE" in
         done
         ;;
     *)
-        echo "no mode: boot with od.nonce=bench-geekbench, bench-disk, or bench-geekbench-map"
+        echo "no mode: boot with od.nonce=bench-geekbench, bench-disk, bench-geekbench-map, or bench-geekbench-rip-hit"
         ;;
 esac
 echo "ODBENCH-END mode=$MODE seconds=$(( $(date +%s) - START )) status=$STATUS"

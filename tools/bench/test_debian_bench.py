@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -15,6 +16,12 @@ from debian_bench import (
     elf_map_capture_status,
     firmware_runner_command,
     main,
+    rip_hit_bias_status,
+    rip_hit_diagnostic_complete,
+    rip_hit_guest_bias_arg,
+    rip_hit_load_bias,
+    rip_hit_sidecar,
+    validate_rip_hit_output_path,
     result_completed,
     run_completion_fields,
     run_native,
@@ -195,6 +202,7 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
         msr = benchmark_command.index("--msr-unknown")
         self.assertEqual(benchmark_command[msr : msr + 2], ["--msr-unknown", "gp"])
         self.assertIn("--stop-on-sigterm", benchmark_command)
+        self.assertNotIn("--rip-hit-spec", benchmark_command)
 
     def test_map_rejects_host_timeout_signal_hook(self) -> None:
         stderr = io.StringIO()
@@ -202,6 +210,185 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
             main(["--mode", "geekbench-map", "--vcpus", "4", "--host-timeout-s", "300"])
         self.assertEqual(caught.exception.code, 2)
         self.assertIn("does not support --host-timeout-s", stderr.getvalue())
+
+    def test_rip_hit_requires_firmware_four_vcpus_spec_and_no_host_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            spec = Path(temp) / "spec.json"
+            spec.write_text(json.dumps({"load_bias": 0x555555400000}))
+            for argv, expected in (
+                (["--path", "linux-direct", "--mode", "geekbench-rip-hit", "--vcpus", "4", "--rip-hit-spec", str(spec)], "requires --path firmware"),
+                (["--mode", "geekbench-rip-hit", "--vcpus", "2", "--rip-hit-spec", str(spec)], "requires --vcpus 4"),
+                (["--mode", "geekbench-rip-hit", "--vcpus", "4"], "requires an existing --rip-hit-spec"),
+                (["--mode", "geekbench-rip-hit", "--vcpus", "4", "--rip-hit-spec", str(spec), "--host-timeout-s", "300"], "does not support --host-timeout-s"),
+                (["--mode", "geekbench", "--rip-hit-spec", str(spec)], "only valid with --mode geekbench-rip-hit"),
+            ):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                    main(argv)
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn(expected, stderr.getvalue())
+
+    def test_rip_hit_runner_command_forwards_spec_without_signal_hook(self) -> None:
+        spec = Path("run/rip-hit-spec.json")
+        args = SimpleNamespace(
+            runner=Path("target/release/od-runner"),
+            mode="geekbench-rip-hit",
+            no_write_cache=False,
+            com1_live=True,
+            ram_mib=4096,
+            page_fault_signature=None,
+            turbo_stats=False,
+            turbo_profile=False,
+            stop_snapshot=False,
+            vcpus=4,
+            rip_hit_spec=spec,
+        )
+        command = firmware_runner_command(
+            args,
+            Path("run"),
+            Path("esp.raw"),
+            Path("working.raw"),
+            Path("seed.nv"),
+            Path("com1.bin"),
+            1_000_000_000_000,
+            None,
+        )
+        self.assertEqual(command[command.index("--rip-hit-spec") + 1], str(spec))
+        self.assertIn("--msr-unknown", command)
+        self.assertNotIn("--stop-on-sigterm", command)
+        self.assertEqual(command[command.index("--budget") + 1], "1000000000000")
+
+    def test_rip_hit_sidecar_is_reported_even_when_guest_budget_did_not_finish_benchmark(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            spec_path = root / "spec.json"
+            output_path = root / "hits.json"
+            candidate = {"elf_vaddr": 4096, "expected_bytes": "90", "form_tag": "nop", "symbol": None}
+            spec_path.write_text(json.dumps({
+                "elf_sha256": "a" * 64,
+                "load_bias": 0x555555400000,
+                "output_path": "hits.json",
+                "candidates": [candidate],
+            }))
+            output_path.write_text(json.dumps({
+                "schema_version": 1,
+                "diagnostic_only": True,
+                "elf_sha256": "a" * 64,
+                "load_bias": "0x555555400000",
+                "load_bias_status": "runtime_bytes_verified",
+                "capture_status": "not_observed",
+                "candidate_count": 1,
+                "vcpus": [0, 1],
+                "candidates": [
+                    {"vcpu": vcpu, "elf_vaddr": "0x1000", "guest_rip": "0x555555401000",
+                     "expected_bytes": "90", "form_tag": "nop", "symbol": None,
+                     "native_retired": 0, "slow_step_retired": 0, "overflowed": False,
+                     "capture_status": "not_observed"}
+                    for vcpu in (0, 1)
+                ],
+            }))
+            args = SimpleNamespace(mode="geekbench-rip-hit", rip_hit_spec=spec_path, vcpus=2)
+            result = rip_hit_sidecar(args)
+            self.assertEqual(result["status"], "written")
+            self.assertEqual(result["capture_status"], "not_observed")
+            self.assertTrue(result["path"].endswith("hits.json"))
+            self.assertFalse(rip_hit_diagnostic_complete("geekbench-rip-hit", True, True, result, "verified"))
+            result["capture_status"] = "captured"
+            self.assertTrue(rip_hit_diagnostic_complete("geekbench-rip-hit", True, True, result, "verified"))
+            self.assertFalse(rip_hit_diagnostic_complete("geekbench-rip-hit", False, True, result, "verified"))
+            output_path.write_text("[]")
+            self.assertEqual(
+                rip_hit_sidecar(args)["status"],
+                "invalid-sidecar",
+            )
+            output_path.write_text(json.dumps({
+                "schema_version": 1, "diagnostic_only": True, "elf_sha256": "a" * 64,
+                "load_bias": "0x555555400000", "load_bias_status": "explicit_bias_no_candidate_match",
+                "capture_status": "captured",
+                "candidate_count": 1, "vcpus": [0, 1], "candidates": [],
+            }))
+            self.assertEqual(
+                rip_hit_sidecar(args)["status"],
+                "invalid-sidecar",
+            )
+            output_path.write_text(json.dumps({
+                "schema_version": 1, "diagnostic_only": True, "elf_sha256": "a" * 64,
+                "load_bias": "0x555555400000", "load_bias_status": "runtime_bytes_verified",
+                "capture_status": "captured", "candidate_count": 1, "vcpus": [9, 10],
+                "candidates": [],
+            }))
+            self.assertEqual(rip_hit_sidecar(args)["status"], "invalid-sidecar")
+            output_path.write_text(json.dumps({
+                "schema_version": 1, "diagnostic_only": True, "elf_sha256": "a" * 64,
+                "load_bias": "0x555555400000", "load_bias_status": "runtime_bytes_verified",
+                "capture_status": "byte_mismatch", "candidate_count": 1, "vcpus": [0, 1],
+                "candidates": [
+                    {"vcpu": 0, "elf_vaddr": "0x1000", "guest_rip": "0x555555401000",
+                     "expected_bytes": "90", "form_tag": "nop", "symbol": None,
+                     "native_retired": 1, "slow_step_retired": 0, "overflowed": False,
+                     "capture_status": "byte_mismatch"},
+                    {"vcpu": 1, "elf_vaddr": "0x1000", "guest_rip": "0x555555401000",
+                     "expected_bytes": "90", "form_tag": "nop", "symbol": None,
+                     "native_retired": 0, "slow_step_retired": 0, "overflowed": False,
+                     "capture_status": "not_observed"},
+                ],
+            }))
+            mismatch = rip_hit_sidecar(args)
+            self.assertEqual(mismatch["status"], "written")
+            self.assertEqual(mismatch["capture_status"], "byte_mismatch")
+            self.assertFalse(rip_hit_diagnostic_complete(
+                "geekbench-rip-hit", True, True, mismatch, "verified"
+            ))
+
+    def test_rip_hit_sidecar_rejects_stale_and_wrapper_owned_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "run"
+            out.mkdir()
+            spec = root / "spec.json"
+            spec.write_text(json.dumps({"output_path": "hits.json"}))
+            self.assertIsNone(validate_rip_hit_output_path(spec, out))
+            (root / "hits.json").write_text("old sidecar")
+            self.assertIn("already exists", validate_rip_hit_output_path(spec, out))
+            spec.write_text(json.dumps({"output_path": str(out / "summary.json")}))
+            self.assertIn("wrapper run artifact", validate_rip_hit_output_path(spec, out))
+            spec = out / "stdout.txt"
+            spec.write_text(json.dumps({"output_path": "hits.json"}))
+            self.assertIn("spec must not alias", validate_rip_hit_output_path(spec, out))
+            external = root / "external-spec.json"
+            external.write_text(json.dumps({"output_path": str(root / "hits-2.json")}))
+            out_stdout = out / "stdout.txt"
+            out_stdout.unlink()
+            os.link(external, out_stdout)
+            self.assertIn("hardlink", validate_rip_hit_output_path(external, out))
+
+    def test_rip_hit_requires_this_run_mapping_to_match_explicit_bias(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            spec = Path(temp) / "spec.json"
+            spec.write_text(json.dumps({"load_bias": 0x555555400000}))
+            args = SimpleNamespace(mode="geekbench-rip-hit", rip_hit_spec=spec)
+            line = "ELF_MAP status=captured pid=19 start=555555400000 end=555555500000 perms=r-xp offset=00000000 personality=00040000 launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64"
+            self.assertEqual(rip_hit_bias_status(args, [line]), "verified")
+            self.assertEqual(rip_hit_bias_status(args, [line.replace("555555400000", "555555300000", 1)]), "bias-mismatch")
+            self.assertEqual(
+                rip_hit_bias_status(args, [line.replace("personality=00040000", "personality=00000000")]),
+                "addr-no-randomize-not-set",
+            )
+            self.assertEqual(rip_hit_bias_status(args, []), "not-captured")
+
+    def test_rip_hit_bias_must_be_a_json_u64(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            spec = Path(temp) / "spec.json"
+            spec.write_text(json.dumps({"load_bias": 0x555555400000}))
+            self.assertEqual(rip_hit_load_bias(spec), 0x555555400000)
+            spec.write_text(json.dumps({"load_bias": "0x555555400000"}))
+            with self.assertRaises(ValueError):
+                rip_hit_load_bias(spec)
+            self.assertEqual(
+                rip_hit_guest_bias_arg("geekbench-rip-hit", 0x555555400000),
+                "od.rip-hit-load-bias=0x555555400000",
+            )
+            self.assertEqual(rip_hit_guest_bias_arg("geekbench"), "")
 
     def test_capture_status_requires_a_real_offset_zero_mapping_line(self) -> None:
         self.assertEqual(
@@ -251,6 +438,26 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
         self.assertIn('ELF_MAP status=captured pid=%s', recipe)
         self.assertIn('kill -TERM "$target"', recipe)
         self.assertIn('kill -TERM "$launcher"', recipe)
+
+    def test_rip_hit_guest_recipe_uses_no_aslr_and_stops_at_background_blur(self) -> None:
+        recipe = make_debian_bench.CONTAINER_BUILD
+        self.assertIn("geekbench-rip-hit)", recipe)
+        self.assertIn("stdbuf -oL -eL setarch --addr-no-randomize ./geekbench6 --cpu >\"$log\" 2>&1 &", recipe)
+        self.assertIn('if [ "$executable" = "/opt/geekbench/geekbench_x86_64" ]; then', recipe)
+        self.assertIn("grep -Fq 'Running Background Blur' \"$log\"", recipe)
+        self.assertIn("RIP_HIT_STOP mode=$MODE status=marker marker=Running Background Blur", recipe)
+        self.assertIn("RIP_HIT_STOP mode=$MODE status=marker-not-reached marker=Running Background Blur", recipe)
+        self.assertIn("RIP_HIT_STOP mode=$MODE status=load-bias-unverified marker=Running Background Blur", recipe)
+        self.assertIn('[ "$attempt" -lt 36000 ]', recipe)
+        self.assertIn("od.rip-hit-load-bias=*) RIP_HIT_EXPECTED_BIAS=", recipe)
+        self.assertIn('start=$expected_bias ', recipe)
+        self.assertIn('stop_process() {', recipe)
+        self.assertIn('kill -TERM "$pid" 2>/dev/null || true', recipe)
+        self.assertIn('kill -KILL "$pid" 2>/dev/null || true', recipe)
+        self.assertIn("wait \"$launcher\"", recipe)
+        self.assertIn("test -x /rootfs/usr/bin/stdbuf", recipe)
+        self.assertIn('start=$expected_bias ', recipe)
+        self.assertIn("status=load-bias-unverified", recipe)
 
     def test_linux_direct_rejects_firmware_host_timeout_without_using_timeout_s(self) -> None:
         stderr = io.StringIO()

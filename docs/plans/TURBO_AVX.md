@@ -930,6 +930,20 @@ SDM rev. 090 Vol. 2B `PSRLD` and `PSRAD` entries in the
 [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
 CPUID and Turbo templates remain unchanged.
 
+### A7.2e fallback reachability diagnostic
+
+The full VNNI-gated GEMM static path is unreachable while AVX2 and AVX-VNNI
+remain clear. A diagnostic-only Geekbench wrapper now forwards the runner's
+bounded `--rip-hit-spec`, uses the previously verified no-ASLR load bias, and
+stops at the first `Running Background Blur` marker after Object Detection.
+Its 1e12 retired-instruction budget is the outer fallback if the marker does
+not appear. This mode is not a score run; it makes no claim that any static
+candidate retired until the sidecar reports a runtime hit. Exact target ELF,
+hash, 15 candidate RVAs/bytes, commands, and current no-run status are in the
+[A7 report](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md) and
+[Debian bench instructions](../testing/DEBIAN_BENCH.md). No CPUID or AVX-VNNI
+feature bits were changed.
+
 ## Opt-in guest RIP hit diagnostic (2026-12-21)
 
 The unified firmware runner now accepts `--rip-hit-spec <json>` only with the

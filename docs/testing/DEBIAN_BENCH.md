@@ -111,6 +111,95 @@ Geekbench той же `setarch` command. Если bias различается, �
 в ELF (координата `PT_LOAD.p_vaddr`), а runtime guest RIP вычисляется как
 `load_bias + elf_vaddr`.
 
+Режим `geekbench-rip-hit` — отдельный диагностический запуск, не score run.
+Он требует свежий `--rip-hit-spec`, 4 vCPU и firmware route. В госте тот же
+Geekbench запускается через `setarch --addr-no-randomize`; режим находит точный
+процесс `/opt/geekbench/geekbench_x86_64`, проверяет personality и печатает
+`ELF_MAP`. Если start mapping не совпадает с load bias из spec, процесс
+останавливается до проверки целевых участков. Журнал проверяется по строкам с
+line-buffering, и при первом `Running Background Blur` процесс Geekbench
+останавливается до завершения всего набора и до экрана/upload оценки.
+Если маркер не появился, бюджет гостя в `1e12` retired instructions завершает
+runner раньше полного Geekbench; это аварийная верхняя граница, а не заявка,
+что секция Object Detection была достигнута. Обычная VM не отправляет host
+SIGTERM: `--stop-on-sigterm` несовместим с используемым `--msr-unknown gp`.
+Бюджетный stop также сохраняет sidecar с теми попаданиями, которые успели
+retire; результат не объявляется benchmark completion. `rip-hits.json` с
+`capture_status=not_observed` означает, что static candidate не был динамически
+доказан.
+
+Текущий ELF `work/debian-bench/geekbench/geekbench_x86_64` имеет SHA-256
+`b5e4ca20ed954cd8fc88a9225c74e3fc30ff5fca16aba2447d73af406123e6fa`.
+Два map probes подтвердили no-ASLR bias `0x555555400000` для этого payload;
+для другого ELF или изменившегося payload сначала повторить mapping probe.
+Fallback candidate list ограничен 15 точными PCs (лимит runner — 16):
+
+| ELF VMA | Bytes | Form / symbol |
+| --- | --- | --- |
+| `0x4f6f1c` | `e83f1e0f00` | call AVXVNNI predicate / `convolution_2d_prepare` |
+| `0x4f6f23` | `7444` | AVXVNNI false branch / `convolution_2d_prepare` |
+| `0x4f6f69` | `e8721d0f00` | call AVX2 predicate / `convolution_2d_prepare` |
+| `0x4f6f70` | `0f8438020000` | AVX2 false branch / `convolution_2d_prepare` |
+| `0x4f71ae` | `bf40000000` | row-major handler selection / `convolution_2d_prepare` |
+| `0x4f71e4` | `e85797f7ff` | handler constructor call / `convolution_2d_prepare` |
+| `0x4f9ec3` | `ffd0` | virtual handler call / `execute_i8` lambda |
+| `0x470fec` | `e8af6a0000` | `gemmNT_lowp` wrapper call / row-major handler |
+| `0x4780b1` | `e8faeeffff` | naive fallback call / `gemmNT_lowp` |
+| `0x4777d0` | `66420f6e543efc` | `movd` / `gemmNT_lowp_naive` loop |
+| `0x477804` | `660fd5e2` | `pmullw` / `gemmNT_lowp_naive` loop |
+| `0x477811` | `660ffeca` | `paddd` / `gemmNT_lowp_naive` loop |
+| `0x47781f` | `660fd5eb` | `pmullw` / `gemmNT_lowp_naive` loop |
+| `0x47782c` | `660ffec2` | `paddd` / `gemmNT_lowp_naive` loop |
+| `0x477837` | `7597` | loop branch / `gemmNT_lowp_naive` |
+
+Create a unique run directory, then create its exact spec. `elf_vaddr` values in
+the JSON are decimal because the runner's JSON field is an unsigned integer;
+`load_bias` is decimal for the same reason. The sidecar path is relative to the
+spec and uses create-new semantics.
+
+```sh
+run="work/debian-bench/runs/geekbench-rip-hit-$(date -u +%Y%m%d-%H%M%S)"
+mkdir -p "$run"
+elf="$(pwd)/work/debian-bench/geekbench/geekbench_x86_64"
+cat > "$run/rip-hit-spec.json" <<EOF
+{
+  "elf_path": "$elf",
+  "elf_sha256": "b5e4ca20ed954cd8fc88a9225c74e3fc30ff5fca16aba2447d73af406123e6fa",
+  "load_bias": 93824990838784,
+  "output_path": "rip-hits.json",
+  "candidates": [
+    {"elf_vaddr":5205788,"expected_bytes":"e83f1e0f00","form_tag":"call-avxvnni-predicate","symbol":"convolution_2d_prepare"},
+    {"elf_vaddr":5205795,"expected_bytes":"7444","form_tag":"branch-avxvnni-false","symbol":"convolution_2d_prepare"},
+    {"elf_vaddr":5205865,"expected_bytes":"e8721d0f00","form_tag":"call-avx2-predicate","symbol":"convolution_2d_prepare"},
+    {"elf_vaddr":5205872,"expected_bytes":"0f8438020000","form_tag":"branch-avx2-false","symbol":"convolution_2d_prepare"},
+    {"elf_vaddr":5206446,"expected_bytes":"bf40000000","form_tag":"row-major-handler-selection","symbol":"convolution_2d_prepare"},
+    {"elf_vaddr":5206500,"expected_bytes":"e85797f7ff","form_tag":"call-row-major-handler-constructor","symbol":"convolution_2d_prepare"},
+    {"elf_vaddr":5217987,"expected_bytes":"ffd0","form_tag":"virtual-handler-call","symbol":"execute_i8"},
+    {"elf_vaddr":4657132,"expected_bytes":"e8af6a0000","form_tag":"call-gemmNT-lowp","symbol":"WeightsRowMajorHandler_I8::execute_gemmlp_on_weights"},
+    {"elf_vaddr":4686001,"expected_bytes":"e8faeeffff","form_tag":"call-gemmNT-lowp-naive","symbol":"gemmNT_lowp"},
+    {"elf_vaddr":4683728,"expected_bytes":"66420f6e543efc","form_tag":"movd","symbol":"gemmNT_lowp_naive"},
+    {"elf_vaddr":4683780,"expected_bytes":"660fd5e2","form_tag":"pmullw","symbol":"gemmNT_lowp_naive"},
+    {"elf_vaddr":4683793,"expected_bytes":"660ffeca","form_tag":"paddd","symbol":"gemmNT_lowp_naive"},
+    {"elf_vaddr":4683807,"expected_bytes":"660fd5eb","form_tag":"pmullw","symbol":"gemmNT_lowp_naive"},
+    {"elf_vaddr":4683820,"expected_bytes":"660ffec2","form_tag":"paddd","symbol":"gemmNT_lowp_naive"},
+    {"elf_vaddr":4683831,"expected_bytes":"7597","form_tag":"jne-loop","symbol":"gemmNT_lowp_naive"}
+  ]
+}
+EOF
+python3 tools/build/make_debian_bench.py --out work/debian-bench/out-geekbench-rip-hit
+sudo -n nice -n -5 su senya -c "cd '$(pwd)' && python3 tools/bench/debian_bench.py \
+  --artifacts-dir work/debian-bench/out-geekbench-rip-hit --vcpus 4 \
+  --mode geekbench-rip-hit --budget 1000000000000 \
+  --rip-hit-spec '$run/rip-hit-spec.json' --out-dir '$run'"
+```
+
+Путь spec и output должен быть новым. Скрипт сохраняет `rip-hits.json`,
+`console.txt`, stdout/stderr и summary; `rip_hit_stop_marker_reached` отделяет
+завершение по маркеру от остановки по бюджету, а
+`rip_hit_load_bias_status=verified` подтверждает start mapping в этом запуске.
+Итоговый nice процесса после запуска надо подтвердить отдельно. Не трактовать
+количество hits как время или ускорение.
+
 Что делает скрипт:
 
 1. Один раз распаковывает ISO в `work/debian-bench/iso-tree/` (`bsdtar`).
