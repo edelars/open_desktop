@@ -10318,6 +10318,236 @@ fn a7_2e_vinserti128_memory_selector_and_fault_contract() {
 }
 
 #[test]
+fn a7_2e_vperm2i128_exhausts_selectors_memory_width_and_faults_atomically() {
+    use long_decode::VexCrossKind;
+
+    let src1_low: [u8; 16] = std::array::from_fn(|i| (0x10 + i) as u8);
+    let src1_high: [u8; 16] = std::array::from_fn(|i| (0x30 + i) as u8);
+    let src2_low: [u8; 16] = std::array::from_fn(|i| (0x50 + i) as u8);
+    let src2_high: [u8; 16] = std::array::from_fn(|i| (0x70 + i) as u8);
+
+    // dst=src1=YMM1, src2=YMM2. Exercise every selector, both independent zero
+    // overrides, and all ignored immediate bits with real decoded bytes.
+    for immediate in 0u8..=u8::MAX {
+        let code = [0xc4, 0xe3, 0x75, 0x46, 0xca, immediate];
+        let decoded =
+            long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                .expect("VPERM2I128 register form decodes");
+        assert!(matches!(
+            decoded.operation,
+            Operation::VexCross {
+                kind: VexCrossKind::Perm2i128,
+                bits: 256,
+                destination: 1,
+                src1: 1,
+                source: Sse3Source::Register(2),
+                immediate: decoded_immediate,
+            } if decoded_immediate == immediate
+        ));
+
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.rflags = 0x8d5;
+        {
+            let sse = state.sse.as_mut().unwrap();
+            sse.xmm[1] = src1_low;
+            sse.ymm_hi[1] = src1_high;
+            sse.xmm[2] = src2_low;
+            sse.ymm_hi[2] = src2_high;
+        }
+        let before_flags = state.rflags;
+        let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+        let outcome = execute::step(
+            &mut state,
+            &mut Ram::new(CODE, &code),
+            AccessContext::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "imm={immediate:#04x}: {outcome:?}"
+        );
+        let selected = |selector: u8| match selector {
+            0 => src1_low,
+            1 => src1_high,
+            2 => src2_low,
+            _ => src2_high,
+        };
+        let expected_low = if immediate & 0x08 != 0 {
+            [0; 16]
+        } else {
+            selected(immediate & 3)
+        };
+        let expected_high = if immediate & 0x80 != 0 {
+            [0; 16]
+        } else {
+            selected((immediate >> 4) & 3)
+        };
+        assert_eq!(
+            state.sse.as_ref().unwrap().xmm[1],
+            expected_low,
+            "imm={immediate:#04x} low"
+        );
+        assert_eq!(
+            state.sse.as_ref().unwrap().ymm_hi[1],
+            expected_high,
+            "imm={immediate:#04x} high"
+        );
+        assert_eq!(state.rflags, before_flags);
+        assert_eq!(state.sse.as_ref().unwrap().mxcsr, before_mxcsr);
+    }
+
+    // Independent R/B extensions prove the vvvv and ModRM.r/m inputs remain live.
+    let extended = [0xc4, 0x43, 0x1d, 0x46, 0xca, 0x31];
+    let decoded = long_decode::decode(
+        &mut Ram::new(CODE, &extended),
+        CODE,
+        AccessContext::default(),
+    )
+    .expect("extended VPERM2I128 register form decodes");
+    assert!(matches!(
+        decoded.operation,
+        Operation::VexCross {
+            kind: VexCrossKind::Perm2i128,
+            destination: 9,
+            src1: 12,
+            source: Sse3Source::Register(10),
+            immediate: 0x31,
+            ..
+        }
+    ));
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.sse.as_mut().unwrap().xmm[12] = src1_low;
+    state.sse.as_mut().unwrap().ymm_hi[12] = src1_high;
+    state.sse.as_mut().unwrap().xmm[10] = src2_low;
+    state.sse.as_mut().unwrap().ymm_hi[10] = src2_high;
+    let outcome = execute::step(
+        &mut state,
+        &mut Ram::new(CODE, &extended),
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    assert_eq!(state.sse.as_ref().unwrap().xmm[9], src1_high);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[9], src2_high);
+
+    // Destination aliases the ModRM.r/m source; both source vectors are captured first.
+    let alias_rm = [0xc4, 0xe3, 0x75, 0x46, 0xd2, 0x20]; // dst=rm=2, src1=1
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.sse.as_mut().unwrap().xmm[1] = src1_low;
+    state.sse.as_mut().unwrap().ymm_hi[1] = src1_high;
+    state.sse.as_mut().unwrap().xmm[2] = src2_low;
+    state.sse.as_mut().unwrap().ymm_hi[2] = src2_high;
+    let outcome = execute::step(
+        &mut state,
+        &mut Ram::new(CODE, &alias_rm),
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    assert_eq!(state.sse.as_ref().unwrap().xmm[2], src1_low);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[2], src2_low);
+
+    // m256 is read as two unaligned 16-byte chunks; both halves are observable.
+    let address = DATA + 3;
+    let memory_code = [0xc4, 0xe3, 0x5d, 0x46, 0x18, 0x31]; // dst=3, src1=4, m256=[rax]
+    let mut source = Vec::new();
+    source.extend_from_slice(&src2_low);
+    source.extend_from_slice(&src2_high);
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.rflags = 0x8d5;
+    state.gpr[Register::Rax as usize] = address;
+    state.sse.as_mut().unwrap().xmm[4] = src1_low;
+    state.sse.as_mut().unwrap().ymm_hi[4] = src1_high;
+    let flags_before = state.rflags;
+    let mxcsr_before = state.sse.as_ref().unwrap().mxcsr;
+    let mut memory = LogicTraceMemory {
+        code: memory_code.to_vec(),
+        data_base: address,
+        data: source.clone(),
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced), "{outcome:?}");
+    assert_eq!(memory.reads, vec![(address, 16), (address + 16, 16)]);
+    assert_eq!(state.sse.as_ref().unwrap().xmm[3], src1_high);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[3], src2_high);
+    assert_eq!(state.rflags, flags_before);
+    assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr_before);
+
+    // A fault in the second m256 chunk must not commit any destination bytes or RIP.
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.rflags = 0x8d5;
+    state.gpr[Register::Rax as usize] = address;
+    state.sse.as_mut().unwrap().xmm[4] = src1_low;
+    state.sse.as_mut().unwrap().ymm_hi[4] = src1_high;
+    state.sse.as_mut().unwrap().xmm[3] = [0xa5; 16];
+    state.sse.as_mut().unwrap().ymm_hi[3] = [0x5a; 16];
+    let before = state.clone();
+    let mut memory = LogicTraceMemory {
+        code: memory_code.to_vec(),
+        data_base: address,
+        data: source,
+        reads: Vec::new(),
+        fail_at: Some(address + 20),
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(
+        outcome,
+        StepOutcome::Fault(ref fault)
+            if fault.vector == 14 && fault.linear_address == Some(address + 20)
+    ));
+    assert_eq!(memory.reads, vec![(address, 16), (address + 16, 16)]);
+    assert_eq!(state, before);
+
+    // VPERM2I128 has only pp=66/W=0/L=1. Malformed prefixes and missing XCR0
+    // are #UD before either m256 chunk is read; vvvv itself is not reserved.
+    for bad in [
+        [0xc4, 0xe3, 0x59, 0x46, 0x18, 0x00], // L=0
+        [0xc4, 0xe3, 0xdd, 0x46, 0x18, 0x00], // W=1
+        [0xc4, 0xe3, 0x5c, 0x46, 0x18, 0x00], // pp=00
+        [0xc4, 0xe3, 0x5e, 0x46, 0x18, 0x00], // pp=F3
+        [0xc4, 0xe3, 0x5f, 0x46, 0x18, 0x00], // pp=F2
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.gpr[Register::Rax as usize] = address;
+        let before = state.clone();
+        let mut memory = LogicTraceMemory {
+            code: bad.to_vec(),
+            data_base: address,
+            data: vec![0x44; 32],
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert!(memory.reads.is_empty());
+        assert_eq!(state, before);
+    }
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b011); // no YMM state
+    state.gpr[Register::Rax as usize] = address;
+    let before = state.clone();
+    let mut memory = LogicTraceMemory {
+        code: memory_code.to_vec(),
+        data_base: address,
+        data: vec![0x44; 32],
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+    assert!(memory.reads.is_empty());
+    assert_eq!(state, before);
+}
+
+#[test]
 fn a7_2e_vpbroadcastd_m32_reads_exactly_and_rejects_bad_forms() {
     let scalar = 0x89ab_cdefu32;
     let bytes = scalar.to_le_bytes();

@@ -788,6 +788,19 @@ entry in the
 CPUID and Turbo templates remain unchanged, and direct interpreter coverage
 does not show kernel retirement or performance.
 
+`VPERM2I128` (`VEX.256.66.0F3A.W0 46 /r ib`) now has direct full-control and
+memory evidence in `a7_2e_vperm2i128_exhausts_selectors_memory_width_and_faults_atomically`.
+All 256 immediates cover low/high selectors, independent zero overrides, and
+ignored bits; register cases cover live `vvvv`, destination aliases, and
+extended R/B. An unaligned m256 source is read as two exact 16-byte chunks;
+a fault in chunk two leaves the YMM destination and RIP unchanged. Wrong
+pp/W/L and missing XCR0 fault before either chunk is read. The narrow decoder
+guard also returns architectural #UD for wrong-pp map3/op46 encodings. The
+form follows the Intel SDM rev. 090 Vol. 2C `VPERM2I128` entry in the
+[official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+CPUID and Turbo templates remain unchanged; this does not establish target
+retirement or a performance result.
+
 The following A7.2e sub-slice closes the `VPBROADCASTD` scalar m32 source
 form, using the existing `Broadcastd` decoder/executor route. The accepted
 `VEX.128/256.66.0F38.W0 58 /r` forms keep VEX.vvvv reserved and read exactly
