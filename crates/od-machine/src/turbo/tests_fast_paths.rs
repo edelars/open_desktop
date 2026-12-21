@@ -155,6 +155,45 @@ fn linked_blocks_of_one_page_match_the_general_step_with_every_budget() {
     }
 }
 
+#[test]
+fn rip_hit_diagnostic_disables_direct_and_inline_block_links() {
+    let blocks = linked_loop(6);
+    let mut machine = Machine::new(1);
+    for (address, bytes) in &blocks {
+        machine.code(*address, bytes);
+    }
+    let mut engine = Engine::take(&machine);
+    assert!(engine.get().enable_guest_rip_hits(crate::GuestRipHitSpec {
+        elf_sha256: "c7".repeat(32),
+        load_bias: CODE,
+        candidates: vec![
+            crate::GuestRipHitCandidate {
+                rva: 0,
+                expected_bytes: vec![0xb9, 6, 0, 0, 0],
+                form_tag: "MOV.ECX.imm32".to_owned(),
+                symbol: None,
+            },
+            crate::GuestRipHitCandidate {
+                rva: 0x100,
+                expected_bytes: vec![0x48, 0x01, 0xd0],
+                form_tag: "ADD.RAX.RDX".to_owned(),
+                symbol: Some("loop_body".to_owned()),
+            },
+        ],
+    }));
+
+    let report = run_turbo(&mut machine, engine.get(), 10_000);
+    assert_eq!(format!("{:?}", report.exit), "Run(Halted)");
+    assert_eq!(linked_branches(engine.get()), 0);
+    assert!(!has_inline_probe(engine.get()));
+    let counts = engine
+        .get()
+        .guest_rip_hit_counts()
+        .expect("capture enabled");
+    assert_eq!(counts[0].native_retired, 1);
+    assert_eq!(counts[1].native_retired, 6);
+}
+
 /// A store into a device register raises an interrupt (IF = 1) in the middle of a linked loop:
 /// it is delivered at the boundary after the store, with every budget, as by the general step.
 #[test]
@@ -1117,6 +1156,7 @@ fn run_runner_loop(
         stop_after_mmio,
         None,
         0,
+        None,
     )
 }
 
@@ -1129,61 +1169,156 @@ fn run_runner_loop_with_signature(
     stop_after_mmio: bool,
     page_fault_signature: Option<&[u8]>,
     vcpu: usize,
+    fp_state: Option<&std::cell::RefCell<od_isa::execute::GuestFpState>>,
 ) -> PagedCpl0SetReport {
     let mut counters = crate::irq_source::IrqCounters::default();
     let mut tsc = machine.rdtsc;
     let device_accesses = Arc::clone(&machine.device_accesses);
-    let report = with_set(None, false, machine.user, None, None, machine.pio, |set| {
-        let mut rdtsc = || {
-            tsc += 1000;
-            tsc
-        };
-        let irq = source.map(|source| crate::irq_source::IrqBoundaryHook {
-            source,
-            counters: &mut counters,
-            delivered_mirror: None,
-            boundary_flags: 0,
-            device_accesses: Some(&device_accesses),
-            polled: None,
-            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
-            cr8: None,
-        });
-        crate::paged_memory_adapter::run_cpl0_set_loop_turbo(
-            &mut machine.state,
-            crate::paged_memory_adapter::LoopBus::Exclusive(&mut machine.bus),
-            None,
-            vcpu,
-            machine.cr3,
-            machine.efer,
-            context(),
-            budget,
-            machine.defined,
-            set,
-            Some(&mut rdtsc),
-            || false,
-            |_| {},
-            false,
-            None,
-            irq,
-            crate::turbo::TurboHook {
-                engine,
-                exact_irq_poll: exact,
-                short_quantum: false,
-                native_stop: None,
-                kick_peer: None,
-                tick: None,
-                fast_quantum: None,
-            },
-            crate::paged_memory_adapter::ExceptionDeliveryMode::Quantum,
-            stop_after_mmio,
-            None,
-            None,
-            None,
-            page_fault_signature,
-        )
-    });
+    let report = with_set(
+        fp_state.map(|fp| (fp, true)),
+        true,
+        machine.user,
+        None,
+        None,
+        machine.pio,
+        |set| {
+            let mut rdtsc = || {
+                tsc += 1000;
+                tsc
+            };
+            let irq = source.map(|source| crate::irq_source::IrqBoundaryHook {
+                source,
+                counters: &mut counters,
+                delivered_mirror: None,
+                boundary_flags: 0,
+                device_accesses: Some(&device_accesses),
+                polled: None,
+                observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
+                cr8: None,
+            });
+            crate::paged_memory_adapter::run_cpl0_set_loop_turbo(
+                &mut machine.state,
+                crate::paged_memory_adapter::LoopBus::Exclusive(&mut machine.bus),
+                None,
+                vcpu,
+                machine.cr3,
+                machine.efer,
+                context(),
+                budget,
+                machine.defined,
+                set,
+                Some(&mut rdtsc),
+                || false,
+                |_| {},
+                false,
+                None,
+                irq,
+                crate::turbo::TurboHook {
+                    engine,
+                    exact_irq_poll: exact,
+                    short_quantum: false,
+                    native_stop: None,
+                    kick_peer: None,
+                    tick: None,
+                    fast_quantum: None,
+                },
+                crate::paged_memory_adapter::ExceptionDeliveryMode::Quantum,
+                stop_after_mmio,
+                None,
+                None,
+                None,
+                page_fault_signature,
+            )
+        },
+    );
     machine.rdtsc = tsc;
     report
+}
+
+#[test]
+fn opt_in_rip_hit_counts_vmovddup_general_step_retirement() {
+    let mut machine = Machine::new(7);
+    machine
+        .bus
+        .set_execution_mode(crate::ExecutionMode::Parallel);
+    machine.sse(0x887);
+    machine.state.xcr0 = Some(0b110);
+    // VMOVDDUP XMM0,XMM0; HLT. The configured set owns the existing v2 CPUID profile and FP
+    // state, while CR4.OSXSAVE and XCR0.SSE|YMM make the architectural AVX gate true.
+    machine.code(CODE, &[0xc5, 0xfb, 0x12, 0xc0, 0xf4]);
+    let fp = std::cell::RefCell::new(machine.fp.clone().expect("SSE state"));
+    let mut engine = Engine::take_order(&machine, crate::turbo::MemoryOrder::Tso);
+    assert!(engine.get().guest_rip_hit_counts().is_none());
+    assert!(engine.get().enable_guest_rip_hits(crate::GuestRipHitSpec {
+        elf_sha256: "b6".repeat(32),
+        load_bias: CODE,
+        candidates: vec![crate::GuestRipHitCandidate {
+            rva: 0,
+            expected_bytes: vec![0xc5, 0xfb, 0x12, 0xc0],
+            form_tag: "VMOVDDUP_XMM".to_owned(),
+            symbol: Some("test_general_step".to_owned()),
+        }],
+    }));
+
+    let report = run_runner_loop_with_signature(
+        &mut machine,
+        engine.get(),
+        8,
+        None,
+        false,
+        false,
+        None,
+        0,
+        Some(&fp),
+    );
+    assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+    let counts = engine
+        .get()
+        .guest_rip_hit_counts()
+        .expect("capture enabled");
+    assert_eq!(counts.len(), 1);
+    assert_eq!(counts[0].native_retired, 0);
+    assert_eq!(counts[0].slow_step_retired, 1);
+    assert_eq!(counts[0].capture_status, "captured");
+}
+
+#[test]
+fn rip_hit_slow_step_rejects_a_truncated_candidate_prefix() {
+    let mut machine = Machine::new(7);
+    machine
+        .bus
+        .set_execution_mode(crate::ExecutionMode::Parallel);
+    machine.sse(0x887);
+    machine.state.xcr0 = Some(0b110);
+    machine.code(CODE, &[0xc5, 0xfb, 0x12, 0xc0, 0xf4]);
+    let fp = std::cell::RefCell::new(machine.fp.clone().expect("SSE state"));
+    let mut engine = Engine::take_order(&machine, crate::turbo::MemoryOrder::Tso);
+    assert!(engine.get().enable_guest_rip_hits(crate::GuestRipHitSpec {
+        elf_sha256: "d8".repeat(32),
+        load_bias: CODE,
+        candidates: vec![crate::GuestRipHitCandidate {
+            rva: 0,
+            // A matching first byte is not enough to prove a complete retired instruction.
+            expected_bytes: vec![0xc5],
+            form_tag: "VMOVDDUP_XMM_truncated".to_owned(),
+            symbol: None,
+        }],
+    }));
+    let report = run_runner_loop_with_signature(
+        &mut machine,
+        engine.get(),
+        8,
+        None,
+        false,
+        false,
+        None,
+        0,
+        Some(&fp),
+    );
+    assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+    let count = &engine.get().guest_rip_hit_counts().unwrap()[0];
+    assert_eq!(count.slow_step_retired, 0);
+    assert_eq!(count.capture_status, "byte_mismatch");
 }
 
 /// `loop: inc rbx (six times); dec ecx; jnz loop; hlt`: one block of eight instructions that
@@ -1279,6 +1414,7 @@ fn signature_filtered_user_page_fault_is_captured_before_delivery_without_side_e
             false,
             signature,
             1,
+            None,
         );
         (machine, report, engine)
     };

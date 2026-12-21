@@ -1199,10 +1199,305 @@ pub(crate) struct StateOffsets {
     pub gs_base: u32,
 }
 
-#[derive(Clone, Copy)]
 struct BlockInfo {
     code: usize,
     page: u64,
+    block_len: u8,
+    rip_candidates: Option<Box<[BlockRipCandidate]>>,
+}
+
+/// A bounded guest instruction address to count in an opt-in retired-RIP diagnostic.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestRipHitCandidate {
+    pub rva: u64,
+    pub expected_bytes: Vec<u8>,
+    pub form_tag: String,
+    pub symbol: Option<String>,
+}
+
+/// Immutable, validated input for the diagnostic-only exact guest-RIP counter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestRipHitSpec {
+    pub elf_sha256: String,
+    pub load_bias: u64,
+    pub candidates: Vec<GuestRipHitCandidate>,
+}
+
+impl GuestRipHitSpec {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.elf_sha256.len() != 64
+            || !self.elf_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("ELF SHA-256 must contain 64 hexadecimal digits");
+        }
+        if self.candidates.is_empty() || self.candidates.len() > 16 {
+            return Err("RIP hit spec must contain 1 to 16 candidates");
+        }
+        for (index, candidate) in self.candidates.iter().enumerate() {
+            if candidate.expected_bytes.is_empty() || candidate.expected_bytes.len() > 15 {
+                return Err("candidate bytes must contain 1 to 15 bytes");
+            }
+            if candidate.form_tag.is_empty() {
+                return Err("candidate form_tag must not be empty");
+            }
+            let guest_rip = self
+                .load_bias
+                .checked_add(candidate.rva)
+                .ok_or("candidate load-bias plus RVA overflows")?;
+            if (guest_rip & 0xfff) as usize + candidate.expected_bytes.len() > 0x1000 {
+                return Err("candidate instruction bytes must not cross a 4 KiB page");
+            }
+            if self.candidates[..index]
+                .iter()
+                .any(|earlier| earlier.rva == candidate.rva)
+            {
+                return Err("candidate RVAs must be unique");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One candidate's per-vCPU retired hit counts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuestRipHitCount {
+    pub vcpu: usize,
+    pub rva: u64,
+    pub guest_rip: u64,
+    pub expected_bytes: Vec<u8>,
+    pub form_tag: String,
+    pub symbol: Option<String>,
+    pub native_retired: u64,
+    pub slow_step_retired: u64,
+    pub overflowed: bool,
+    pub capture_status: &'static str,
+}
+
+#[derive(Debug)]
+struct GuestRipHitRuntime {
+    spec: GuestRipHitSpec,
+    native_retired: Vec<u64>,
+    slow_step_retired: Vec<u64>,
+    runtime_bytes_matched: Vec<bool>,
+    runtime_bytes_mismatch: Vec<bool>,
+    overflowed: bool,
+}
+
+impl GuestRipHitRuntime {
+    fn new(spec: GuestRipHitSpec) -> Self {
+        let len = spec.candidates.len();
+        Self {
+            spec,
+            native_retired: vec![0; len],
+            slow_step_retired: vec![0; len],
+            runtime_bytes_matched: vec![false; len],
+            runtime_bytes_mismatch: vec![false; len],
+            overflowed: false,
+        }
+    }
+
+    fn report(&self, vcpu: usize) -> Vec<GuestRipHitCount> {
+        self.spec
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| GuestRipHitCount {
+                vcpu,
+                rva: candidate.rva,
+                guest_rip: self.spec.load_bias + candidate.rva,
+                expected_bytes: candidate.expected_bytes.clone(),
+                form_tag: candidate.form_tag.clone(),
+                symbol: candidate.symbol.clone(),
+                native_retired: self.native_retired[index],
+                slow_step_retired: self.slow_step_retired[index],
+                overflowed: self.overflowed,
+                capture_status: if self.runtime_bytes_mismatch[index] {
+                    "byte_mismatch"
+                } else if self.native_retired[index] > 0 || self.slow_step_retired[index] > 0 {
+                    "captured"
+                } else if self.runtime_bytes_matched[index] {
+                    "validated_not_retired"
+                } else {
+                    "not_observed"
+                },
+            })
+            .collect()
+    }
+}
+
+/// One opted-in diagnostic candidate within a compiled block. `instruction_index` is the
+/// zero-based guest-instruction position in the emitted block; `candidate_index` addresses the
+/// bounded per-run candidate table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BlockRipCandidate {
+    instruction_index: u8,
+    candidate_index: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GuestRipHitProbe {
+    pub(crate) candidate_index: usize,
+    pub(crate) length: u8,
+    pub(crate) expected: [u8; 15],
+}
+
+/// Number of times one instruction position occurs in a contiguous retired prefix. Resident
+/// native loops may retire several complete copies of their block before returning.
+#[inline]
+fn retired_prefix_occurrences(instruction_index: u8, block_len: u8, retired: u64) -> u64 {
+    if block_len == 0 || instruction_index >= block_len {
+        return 0;
+    }
+    retired / u64::from(block_len)
+        + u64::from(u64::from(instruction_index) < retired % u64::from(block_len))
+}
+
+/// Add a block's candidate hits after native execution. This is called only after the block
+/// returns; no generated code or per-instruction logging is involved. Overflow saturates and is
+/// reported to the sidecar by the caller.
+fn record_retired_prefix_candidates(
+    candidates: &[BlockRipCandidate],
+    block_len: u8,
+    retired: u64,
+    counters: &mut [u64],
+) -> bool {
+    let mut overflowed = false;
+    for candidate in candidates {
+        let Some(counter) = counters.get_mut(usize::from(candidate.candidate_index)) else {
+            continue;
+        };
+        let occurrences =
+            retired_prefix_occurrences(candidate.instruction_index, block_len, retired);
+        let (next, overflow) = counter.overflowing_add(occurrences);
+        *counter = if overflow { u64::MAX } else { next };
+        overflowed |= overflow;
+    }
+    overflowed
+}
+
+#[cfg(test)]
+mod guest_rip_prefix_tests {
+    use super::{
+        BlockRipCandidate, GuestRipHitCandidate, GuestRipHitRuntime, GuestRipHitSpec,
+        record_retired_prefix_candidates,
+    };
+
+    #[test]
+    fn counts_only_candidates_in_the_retired_prefix_and_saturates() {
+        let candidates = [
+            BlockRipCandidate {
+                instruction_index: 0,
+                candidate_index: 0,
+            },
+            BlockRipCandidate {
+                instruction_index: 2,
+                candidate_index: 1,
+            },
+        ];
+        let mut counters = [0; 2];
+
+        assert!(!record_retired_prefix_candidates(
+            &candidates,
+            3,
+            0,
+            &mut counters
+        ));
+        assert_eq!(counters, [0, 0]);
+
+        // An exit before instruction 1 retired only candidate 0.
+        assert!(!record_retired_prefix_candidates(
+            &candidates,
+            3,
+            1,
+            &mut counters
+        ));
+        assert_eq!(counters, [1, 0]);
+
+        // A normal three-instruction completion adds both candidates once.
+        assert!(!record_retired_prefix_candidates(
+            &candidates,
+            3,
+            3,
+            &mut counters
+        ));
+        assert_eq!(counters, [2, 1]);
+
+        // A resident loop can retire one complete block and a two-instruction prefix.
+        assert!(!record_retired_prefix_candidates(
+            &candidates,
+            3,
+            5,
+            &mut counters
+        ));
+        assert_eq!(counters, [4, 2]);
+
+        counters[0] = u64::MAX - 1;
+        assert!(record_retired_prefix_candidates(
+            &candidates,
+            3,
+            6,
+            &mut counters
+        ));
+        assert_eq!(counters, [u64::MAX, 4]);
+    }
+
+    #[test]
+    fn rip_hit_spec_is_bounded_and_reports_per_vcpu_modes() {
+        let candidate = GuestRipHitCandidate {
+            rva: 0x1234,
+            expected_bytes: vec![0xc5, 0xf8, 0xc6, 0xc1, 0x1b],
+            form_tag: "VSHUFPS.128".to_owned(),
+            symbol: Some("shuffle_kernel".to_owned()),
+        };
+        let spec = GuestRipHitSpec {
+            elf_sha256: "ab".repeat(32),
+            load_bias: 0x7f00_0000_0000,
+            candidates: vec![candidate.clone()],
+        };
+        assert_eq!(spec.validate(), Ok(()));
+        let mut runtime = GuestRipHitRuntime::new(spec);
+        runtime.runtime_bytes_matched[0] = true;
+        runtime.native_retired[0] = 17;
+        runtime.slow_step_retired[0] = 2;
+        let report = runtime.report(3);
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].vcpu, 3);
+        assert_eq!(report[0].guest_rip, 0x7f00_0000_1234);
+        assert_eq!(report[0].native_retired, 17);
+        assert_eq!(report[0].slow_step_retired, 2);
+        assert_eq!(report[0].capture_status, "captured");
+        assert_eq!(report[0].expected_bytes, candidate.expected_bytes);
+
+        let mut crossing_page = runtime.spec.clone();
+        crossing_page.candidates[0].rva = 0x1fff;
+        crossing_page.candidates[0].expected_bytes = vec![0x90, 0x90];
+        assert_eq!(
+            crossing_page.validate(),
+            Err("candidate instruction bytes must not cross a 4 KiB page")
+        );
+
+        let mut non_aligned_bias_crossing = runtime.spec.clone();
+        non_aligned_bias_crossing.load_bias = 0xffe;
+        non_aligned_bias_crossing.candidates[0].rva = 0x1000;
+        non_aligned_bias_crossing.candidates[0].expected_bytes = vec![0x90; 4];
+        assert_eq!(
+            non_aligned_bias_crossing.validate(),
+            Err("candidate instruction bytes must not cross a 4 KiB page")
+        );
+
+        let mut too_many = runtime.spec.clone();
+        too_many.candidates = vec![candidate; 17];
+        assert_eq!(
+            too_many.validate(),
+            Err("RIP hit spec must contain 1 to 16 candidates")
+        );
+        let mut overflow = runtime.spec.clone();
+        overflow.load_bias = u64::MAX;
+        assert_eq!(
+            overflow.validate(),
+            Err("candidate load-bias plus RVA overflows")
+        );
+    }
 }
 
 /// Outcome of one run of generated code.
@@ -1338,6 +1633,8 @@ pub(crate) struct TurboEngine {
     /// Experimental all-hit `watch_tables` path; the memo remains authoritative for roles.
     watch_tables_all_hit: bool,
     pub(crate) compatibility32_enabled: bool,
+    /// Opt-in retired guest-RIP diagnostic. `None` keeps candidate allocation and comparisons off.
+    rip_hits: Option<GuestRipHitRuntime>,
     /// Benchmark-only switch that preserves the pre-candidate revalidation path while keeping
     /// `ExecutionMode::Interleaved` and its host memory ordering identical to the candidate.
     #[cfg(test)]
@@ -1660,6 +1957,135 @@ impl TurboEngine {
         code_key(rip, page, mode, self.memory_order)
     }
 
+    /// Install one immutable diagnostic spec before the engine starts running.
+    pub(crate) fn enable_guest_rip_hits(&mut self, spec: GuestRipHitSpec) -> bool {
+        if spec.validate().is_err()
+            || self.rip_hits.is_some()
+            || !self.blocks.is_empty()
+            || !self.singles.is_empty()
+            || !self.chain_pending.is_empty()
+        {
+            return false;
+        }
+        self.rip_hits = Some(GuestRipHitRuntime::new(spec));
+        true
+    }
+
+    pub(crate) fn guest_rip_hit_diagnostic_enabled(&self) -> bool {
+        self.rip_hits.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_guest_rip_hits_for_test(&mut self) {
+        self.rip_hits = None;
+    }
+
+    /// Candidate metadata for the decoded prefix just compiled at `rip`. This is called only
+    /// when the diagnostic is enabled; the common path performs no candidate comparisons.
+    fn compiled_rip_candidates(
+        &mut self,
+        host_page: *const u8,
+        block_len: usize,
+    ) -> Option<Box<[BlockRipCandidate]>> {
+        let runtime = self.rip_hits.as_mut()?;
+        let mut matches = Vec::new();
+        for (instruction_index, (rip, instruction)) in
+            self.pending_decodes.iter().take(block_len).enumerate()
+        {
+            let Some(candidate_index) = runtime.spec.candidates.iter().position(|candidate| {
+                runtime.spec.load_bias.checked_add(candidate.rva) == Some(*rip)
+            }) else {
+                continue;
+            };
+            let candidate = &runtime.spec.candidates[candidate_index];
+            let offset = (*rip & 0xfff) as usize;
+            let matches_bytes = candidate.expected_bytes.len() == usize::from(instruction.length)
+                && offset + candidate.expected_bytes.len() <= 4096
+                // SAFETY: `host_page` points to the readable guest code page validated by the
+                // fetch walk; the bounds check above keeps this exact instruction in that page.
+                && unsafe {
+                    std::slice::from_raw_parts(
+                        host_page.add(offset),
+                        candidate.expected_bytes.len(),
+                    ) == candidate.expected_bytes
+                };
+            if matches_bytes {
+                runtime.runtime_bytes_matched[candidate_index] = true;
+                matches.push(BlockRipCandidate {
+                    instruction_index: instruction_index as u8,
+                    candidate_index: candidate_index as u8,
+                });
+            } else {
+                runtime.runtime_bytes_mismatch[candidate_index] = true;
+            }
+        }
+        (!matches.is_empty()).then(|| matches.into_boxed_slice())
+    }
+
+    /// Count candidates after one generated entry has returned. `retired` is a contiguous prefix
+    /// of the block, including repeated resident-loop copies.
+    fn record_native_rip_hits(&mut self, rip: u64, page: u64, mode: CodeMode, retired: u64) {
+        if self.rip_hits.is_none() {
+            return;
+        }
+        let key = self.code_key(rip, page, mode);
+        let Some(info) = self.blocks.get(&key).or_else(|| self.singles.get(&key)) else {
+            return;
+        };
+        let Some(candidates) = info.rip_candidates.as_deref() else {
+            return;
+        };
+        let runtime = self.rip_hits.as_mut().expect("diagnostic checked above");
+        runtime.overflowed |= record_retired_prefix_candidates(
+            candidates,
+            info.block_len,
+            retired,
+            &mut runtime.native_retired,
+        );
+    }
+
+    /// Prepare a no-allocation byte check when the general step is about to run one candidate.
+    pub(crate) fn guest_rip_hit_probe(&self, rip: u64) -> Option<GuestRipHitProbe> {
+        let runtime = self.rip_hits.as_ref()?;
+        let (candidate_index, candidate) =
+            runtime
+                .spec
+                .candidates
+                .iter()
+                .enumerate()
+                .find(|(_, candidate)| {
+                    runtime.spec.load_bias.checked_add(candidate.rva) == Some(rip)
+                })?;
+        let mut expected = [0; 15];
+        expected[..candidate.expected_bytes.len()].copy_from_slice(&candidate.expected_bytes);
+        Some(GuestRipHitProbe {
+            candidate_index,
+            length: candidate.expected_bytes.len() as u8,
+            expected,
+        })
+    }
+
+    pub(crate) fn record_slow_rip_hit(&mut self, probe: GuestRipHitProbe, bytes_match: bool) {
+        let Some(runtime) = self.rip_hits.as_mut() else {
+            return;
+        };
+        if bytes_match {
+            runtime.runtime_bytes_matched[probe.candidate_index] = true;
+            let counter = &mut runtime.slow_step_retired[probe.candidate_index];
+            let (next, overflow) = counter.overflowing_add(1);
+            *counter = if overflow { u64::MAX } else { next };
+            runtime.overflowed |= overflow;
+        } else {
+            runtime.runtime_bytes_mismatch[probe.candidate_index] = true;
+        }
+    }
+
+    pub(crate) fn guest_rip_hit_counts(&self) -> Option<Vec<GuestRipHitCount>> {
+        self.rip_hits
+            .as_ref()
+            .map(|runtime| runtime.report(self.engine_index))
+    }
+
     /// The code modes of the translated code (blocks, singles, crossings) that starts at `rip`.
     #[cfg(test)]
     pub(crate) fn code_modes_at_for_test(&self, rip: u64) -> Vec<CodeMode> {
@@ -1819,6 +2245,7 @@ impl TurboEngine {
             watch_tables_all_hit: std::env::var_os("OD_TURBO_WATCH_TABLES_ALL_HIT")
                 .is_some_and(|value| value == "1"),
             compatibility32_enabled: false,
+            rip_hits: None,
             #[cfg(test)]
             test_force_full_revalidation: false,
             #[cfg(test)]
@@ -3074,13 +3501,27 @@ impl TurboEngine {
         }
         self.pending_decodes.clear();
         let compiled = jit::compile(self, rip, page, host_page as *const u8, env.context, mode);
+        let rip_candidates = match &compiled {
+            jit::Compiled::Block(_, instructions, _) => {
+                self.compiled_rip_candidates(host_page, *instructions)
+            }
+            _ => None,
+        };
         self.keep_decodes(page);
         let code = match compiled {
             jit::Compiled::Block(code, instructions, ranges) => {
                 self.mark_code(page, &ranges);
                 self.stats.compiled_blocks += 1;
                 self.stats.compiled_instructions += instructions as u64;
-                self.blocks.insert(key, BlockInfo { code, page });
+                self.blocks.insert(
+                    key,
+                    BlockInfo {
+                        code,
+                        page,
+                        block_len: instructions as u8,
+                        rip_candidates,
+                    },
+                );
                 self.code_pages.entry(page).or_default().push(key);
                 self.link_sites(page, mode);
                 self.resolve_links(rip, page, mode, code);
@@ -3097,6 +3538,8 @@ impl TurboEngine {
                     BlockInfo {
                         code: self.slow_stub,
                         page,
+                        block_len: 0,
+                        rip_candidates: None,
                     },
                 );
                 self.code_pages.entry(page).or_default().push(key);
@@ -3183,11 +3626,23 @@ impl TurboEngine {
             1,
             None,
         );
+        let rip_candidates = match &compiled {
+            jit::Compiled::Block(_, _, _) => self.compiled_rip_candidates(host_page, 1),
+            _ => None,
+        };
         self.keep_decodes(page);
         match compiled {
             jit::Compiled::Block(code, _, ranges) => {
                 self.mark_code(page, &ranges);
-                self.singles.insert(key, BlockInfo { code, page });
+                self.singles.insert(
+                    key,
+                    BlockInfo {
+                        code,
+                        page,
+                        block_len: 1,
+                        rip_candidates,
+                    },
+                );
                 self.page_extras.entry(page).or_default().push(rip);
                 self.code_pages.entry(page).or_default();
                 self.link_sites(page, mode);
@@ -3879,6 +4334,17 @@ impl TurboEngine {
             };
             let retired_after_entry =
                 self.ctx.run_retired + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
+            if self.rip_hits.is_some() {
+                let entry_page = self
+                    .lookup_index(rip)
+                    .map_or(rip >> 12, |index| self.lookup_page[index]);
+                self.record_native_rip_hits(
+                    rip,
+                    entry_page,
+                    env.mode,
+                    retired_after_entry.saturating_sub(retired_before_entry),
+                );
+            }
             if exact_segmenting && retired_after_entry > retired_before_entry {
                 boundary_result = None;
             }
@@ -3979,6 +4445,17 @@ impl TurboEngine {
                             };
                             let retired_after_entry = self.ctx.run_retired
                                 + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
+                            if self.rip_hits.is_some() {
+                                let entry_page = self
+                                    .lookup_index(refused_rip)
+                                    .map_or(refused_rip >> 12, |index| self.lookup_page[index]);
+                                self.record_native_rip_hits(
+                                    refused_rip,
+                                    entry_page,
+                                    env.mode,
+                                    retired_after_entry.saturating_sub(retired_before_entry),
+                                );
+                            }
                             if exact_segmenting && retired_after_entry > retired_before_entry {
                                 boundary_result = None;
                             }

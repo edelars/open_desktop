@@ -897,6 +897,44 @@ SDM rev. 090 Vol. 2B `PSRLD` and `PSRAD` entries in the
 [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
 CPUID and Turbo templates remain unchanged.
 
+## Opt-in guest RIP hit diagnostic (2026-12-21)
+
+The unified firmware runner now accepts `--rip-hit-spec <json>` only with the
+parallel Turbo loop. The JSON names a hashed ELF, an explicit guest load bias,
+an output sidecar, and at most 16 exact candidates (`rva`, expected instruction
+bytes, form tag, optional symbol). The runner checks ELF64/x86-64 identity,
+SHA-256, executable file-backed segment membership, candidate bytes, ET_EXEC
+zero bias or ET_DYN explicit bias, canonical resulting RIPs, and output-path
+aliasing before starting the guest. Candidate byte spans must stay within one
+4 KiB page; crossing-page candidates are refused because translated crossing
+blocks do not yet retain per-instruction hit metadata. The sidecar is
+create-new and reset/reboot modes are refused until a per-boot sidecar contract
+exists. A candidate hit also validates runtime bytes at the guest RIP before
+reporting a count.
+
+Per-vCPU reports separate native-retired occurrences from exact one-instruction
+general-step retirements. Diagnostic mode ends each native generated-block
+entry at a host boundary: both direct block links and the inline lookup probe
+are disabled, and lookup dispatch returns to the host before another block is
+entered. Native occurrences are counted from the contiguous retired prefix
+returned by that block; the slow-step adapter records only when the interpreter
+reports exactly one retired instruction with the exact decoded instruction
+length and bytes. Reports
+distinguish captured bytes, validated-but-not-retired, byte mismatch, and no
+runtime candidate match. The sidecar uses an atomic create-new open and refuses
+aliases with run inputs, outputs, or the framebuffer directory. This mode is
+diagnostic-only: do not use its timings
+as benchmark data and do not infer AVX-VNNI dispatch/reachability from an AVX
+candidate. With the option absent, the engine keeps no diagnostic runtime or
+candidate metadata and runs its normal path.
+
+Directed coverage includes bounded/spec/ELF validation, native prefix exits,
+no-link diagnostic dispatch and truncated-byte rejection, and VMOVDDUP through
+the existing `OdX8664V2Windows` CPUID member with
+CR4.OSXSAVE and XCR0.SSE|YMM enabled. The configured interpreter retires that
+candidate through the general-step adapter and reports one slow hit. No
+benchmark or firmware workload was launched for this diagnostic slice.
+
 The bounded A7.2c move slice adds AVX `VMOVSLDUP` and `VMOVSHDUP` using
 `VEX.128/256.F3.0F.WIG 12/16 /r`. VEX.vvvv is reserved, the source is the
 ModRM.r/m XMM/YMM or exact m128/m256, and dword duplication repeats

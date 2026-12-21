@@ -4230,6 +4230,39 @@ impl LoadedFirmwareBoard {
         true
     }
 
+    /// Install the opt-in exact guest-RIP diagnostic in each vCPU engine before execution.
+    pub fn enable_turbo_parts_with_rip_hits(
+        &mut self,
+        arenas: Vec<Box<dyn od_jit::exec_arena::ExecutableArena>>,
+        memory_order: crate::turbo::MemoryOrder,
+        spec: crate::turbo::GuestRipHitSpec,
+    ) -> bool {
+        if spec.validate().is_err()
+            || !self.enable_turbo_parts_with_order(arenas, memory_order)
+            || self.turbo.iter().any(Option::is_none)
+        {
+            return false;
+        }
+        for engine in self.turbo.iter_mut().flatten() {
+            if !engine.enable_guest_rip_hits(spec.clone()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Per-vCPU retired candidate counts, available after the unified run joins its workers.
+    pub fn guest_rip_hit_counts(&self) -> Option<Vec<crate::turbo::GuestRipHitCount>> {
+        if self.turbo.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut counts = Vec::new();
+        for engine in self.turbo.iter().flatten() {
+            counts.extend(engine.guest_rip_hit_counts()?);
+        }
+        Some(counts)
+    }
+
     /// Opt every installed vCPU engine into the bounded experimental Compat32 native path.
     /// Call only for the explicit unified Windows diagnostic profile, before execution.
     pub fn enable_turbo_compatibility32(&mut self) -> bool {

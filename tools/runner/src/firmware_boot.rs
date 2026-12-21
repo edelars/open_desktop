@@ -261,6 +261,205 @@ use std::time::Instant;
 /// of host time); the report says `"budget": "unlimited"`.
 const UNLIMITED_BUDGET: u64 = 1 << 62;
 
+#[derive(serde::Deserialize)]
+struct GuestRipHitSpecFile {
+    elf_path: String,
+    elf_sha256: String,
+    load_bias: u64,
+    output_path: String,
+    candidates: Vec<GuestRipHitCandidateFile>,
+}
+
+#[derive(serde::Deserialize)]
+struct GuestRipHitCandidateFile {
+    rva: u64,
+    expected_bytes: String,
+    form_tag: String,
+    symbol: Option<String>,
+}
+
+#[derive(Debug)]
+struct LoadedGuestRipHitSpec {
+    spec: od_machine::GuestRipHitSpec,
+    spec_path: PathBuf,
+    elf_path: PathBuf,
+    output_path: String,
+}
+
+fn parse_hex_bytes(value: &str) -> Result<Vec<u8>, String> {
+    let value = value.strip_prefix("0x").unwrap_or(value);
+    if value.is_empty() || value.len() % 2 != 0 {
+        return Err("expected_bytes must be a nonempty even-length hex string".to_owned());
+    }
+    let nibble = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let high = nibble(pair[0]);
+            let low = nibble(pair[1]);
+            match (high, low) {
+                (Some(high), Some(low)) => Ok((high << 4) | low),
+                _ => Err("expected_bytes contains a non-hex digit".to_owned()),
+            }
+        })
+        .collect()
+}
+
+fn elf_executable_file_offset(elf: &[u8], rva: u64, length: usize) -> Result<usize, String> {
+    if elf.len() < 64
+        || &elf[..4] != b"\x7fELF"
+        || elf[4] != 2
+        || elf[5] != 1
+        || u16::from_le_bytes([elf[18], elf[19]]) != 62
+    {
+        return Err("rip-hit ELF must be a little-endian ELF64 x86-64 image".to_owned());
+    }
+    let phoff = usize::try_from(u64::from_le_bytes(elf[32..40].try_into().unwrap()))
+        .map_err(|_| "ELF program-header offset does not fit the host".to_owned())?;
+    let phentsize = usize::from(u16::from_le_bytes([elf[54], elf[55]]));
+    let phnum = usize::from(u16::from_le_bytes([elf[56], elf[57]]));
+    if phentsize < 56 || phnum == 0 || phnum > 1024 {
+        return Err("ELF program-header table is invalid or unbounded".to_owned());
+    }
+    for index in 0..phnum {
+        let at = phoff
+            .checked_add(
+                index
+                    .checked_mul(phentsize)
+                    .ok_or("ELF header range overflow")?,
+            )
+            .ok_or("ELF header range overflow")?;
+        let header = elf
+            .get(at..at.checked_add(56).ok_or("ELF header range overflow")?)
+            .ok_or("ELF program-header table is truncated")?;
+        let kind = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let flags = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        if kind != 1 || flags & 1 == 0 {
+            continue;
+        }
+        let file_offset = u64::from_le_bytes(header[8..16].try_into().unwrap());
+        let virtual_address = u64::from_le_bytes(header[16..24].try_into().unwrap());
+        let file_size = u64::from_le_bytes(header[32..40].try_into().unwrap());
+        let Some(segment_end) = virtual_address.checked_add(file_size) else {
+            return Err("ELF executable segment range overflows".to_owned());
+        };
+        let candidate_end = rva
+            .checked_add(length as u64)
+            .ok_or("candidate RVA range overflows")?;
+        if rva < virtual_address || candidate_end > segment_end {
+            continue;
+        }
+        let offset = file_offset
+            .checked_add(rva - virtual_address)
+            .ok_or("ELF candidate file offset overflows")?;
+        let offset = usize::try_from(offset)
+            .map_err(|_| "ELF candidate file offset does not fit the host".to_owned())?;
+        if offset
+            .checked_add(length)
+            .is_some_and(|end| end <= elf.len())
+        {
+            return Ok(offset);
+        }
+    }
+    Err(format!(
+        "candidate RVA 0x{rva:x} is outside executable file-backed ELF segments"
+    ))
+}
+
+fn elf_type(elf: &[u8]) -> Result<u16, String> {
+    if elf.len() < 64 || &elf[..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
+        return Err("rip-hit ELF must be a little-endian ELF64 image".to_owned());
+    }
+    Ok(u16::from_le_bytes([elf[16], elf[17]]))
+}
+
+fn load_guest_rip_hit_spec(path: &str) -> Result<LoadedGuestRipHitSpec, String> {
+    let spec_path = Path::new(path);
+    let raw = fs::read(spec_path).map_err(|error| format!("{path}: {error}"))?;
+    let parsed: GuestRipHitSpecFile = serde_json::from_slice(&raw)
+        .map_err(|error| format!("{path}: invalid RIP hit JSON: {error}"))?;
+    let parent = spec_path.parent().unwrap_or_else(|| Path::new("."));
+    let elf_path = {
+        let input = Path::new(&parsed.elf_path);
+        if input.is_absolute() {
+            input.to_owned()
+        } else {
+            parent.join(input)
+        }
+    };
+    let elf = fs::read(&elf_path).map_err(|error| format!("{}: {error}", elf_path.display()))?;
+    let actual_sha256 = sha256_hex(&elf);
+    if !actual_sha256.eq_ignore_ascii_case(&parsed.elf_sha256) {
+        return Err(format!(
+            "RIP hit ELF SHA-256 mismatch: expected {}, got {actual_sha256}",
+            parsed.elf_sha256
+        ));
+    }
+    match elf_type(&elf)? {
+        2 if parsed.load_bias != 0 => {
+            return Err("ET_EXEC RIP hit ELF requires load_bias 0".to_owned());
+        }
+        2 | 3 => {}
+        _ => return Err("RIP hit ELF must be ET_EXEC or ET_DYN".to_owned()),
+    }
+    let candidates = parsed
+        .candidates
+        .into_iter()
+        .map(|candidate| {
+            let expected_bytes = parse_hex_bytes(&candidate.expected_bytes)?;
+            let offset = elf_executable_file_offset(&elf, candidate.rva, expected_bytes.len())?;
+            if elf[offset..offset + expected_bytes.len()] != expected_bytes {
+                return Err(format!(
+                    "candidate 0x{:x} bytes do not match the hashed ELF",
+                    candidate.rva
+                ));
+            }
+            Ok(od_machine::GuestRipHitCandidate {
+                rva: candidate.rva,
+                expected_bytes,
+                form_tag: candidate.form_tag,
+                symbol: candidate.symbol,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let spec = od_machine::GuestRipHitSpec {
+        elf_sha256: actual_sha256,
+        load_bias: parsed.load_bias,
+        candidates,
+    };
+    spec.validate().map_err(str::to_owned)?;
+    for candidate in &spec.candidates {
+        let guest_rip = spec.load_bias + candidate.rva;
+        let sign = (guest_rip >> 47) & 1;
+        if (sign == 0 && guest_rip >> 48 != 0) || (sign == 1 && guest_rip >> 48 != 0xffff) {
+            return Err(format!(
+                "candidate guest RIP 0x{guest_rip:x} is non-canonical"
+            ));
+        }
+    }
+    let output = Path::new(&parsed.output_path);
+    let output_path = if output.is_absolute() {
+        output.to_owned()
+    } else {
+        parent.join(output)
+    };
+    if output_path == spec_path || output_path == elf_path {
+        return Err("RIP hit output must not alias the spec or ELF".to_owned());
+    }
+    Ok(LoadedGuestRipHitSpec {
+        spec,
+        spec_path: spec_path.to_owned(),
+        elf_path,
+        output_path: output_path.to_string_lossy().into_owned(),
+    })
+}
+
 /// The reports' `budget` field: the number, or `"unlimited"`.
 fn budget_json(budget: u64) -> Value {
     if budget == UNLIMITED_BUDGET {
@@ -275,7 +474,7 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
                     [--reboot-cycles <n> [--reboot-kind cold|warm]] [--reset-restarts <n>|unlimited] \
                     [--nvram-in <file>] [--nvram-out <file>] \
                     [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci] [--disk-write-cache <path> ...] [--nvme-mdts <1..8>]] \
-                    [--cpu-loop firmware|unified [--guest linux|windows] [--msr-unknown gp|stop]] [--vcpus <1..4>] [--parallel] [--lock-memory] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] [--turbo-compat32] \
+                    [--cpu-loop firmware|unified [--guest linux|windows] [--msr-unknown gp|stop]] [--vcpus <1..4>] [--parallel] [--lock-memory] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--rip-hit-spec <json>] [--no-turbo] [--turbo-stats] [--turbo-profile] [--turbo-compat32] \
                     [--page-fault-signature <hex-bytes>] \
                     [--device-errors stop|log[:<n>]] [--cr0-log <n>] \
                     [--stop-snapshot <file> [--peek (<hex>|rip_module+<hex>)[:<bytes>] ...]] [--phase-log <file>] \
@@ -510,6 +709,8 @@ struct Options {
     /// PERF-20: `--op-histogram-out <file>` (unified loop only): the histogram of the retired
     /// operations (operation, operand kind, operand size, CPL) as JSON.
     op_histogram_out: Option<String>,
+    /// Opt-in exact guest-RIP hit spec for unified Windows SMP diagnostics.
+    rip_hit_spec: Option<String>,
     /// `--no-turbo` (unified loop only): the loop runs the general interpreter step only (the
     /// reference mode); by default it runs through the turbo engine where the host has one.
     no_turbo: bool,
@@ -868,6 +1069,20 @@ pub fn run(args: &[String]) -> ExitCode {
     if let Err(error) = validate_diagnostic_paths(&options) {
         return emit(failure("invalid_input", "paths", error), 3);
     }
+    let rip_hit_capture = match options
+        .rip_hit_spec
+        .as_deref()
+        .map(load_guest_rip_hit_spec)
+        .transpose()
+    {
+        Ok(capture) => capture,
+        Err(error) => return emit(failure("invalid_input", "rip_hit_spec", error), 3),
+    };
+    if let Some(capture) = &rip_hit_capture {
+        if let Err(error) = validate_guest_rip_hit_output_path(&options, capture) {
+            return emit(failure("invalid_input", "rip_hit_spec", error), 3);
+        }
+    }
     if let Err(error) = validate_tpm_paths(&options) {
         return emit(failure("invalid_input", "tpm_state", error), 3);
     }
@@ -994,6 +1209,10 @@ pub fn run(args: &[String]) -> ExitCode {
         stop_snapshot: options.stop_snapshot.clone(),
         peeks: options.peeks.clone(),
         op_histogram_out: options.op_histogram_out.clone(),
+        rip_hit_spec: rip_hit_capture.as_ref().map(|capture| capture.spec.clone()),
+        rip_hit_out: rip_hit_capture
+            .as_ref()
+            .map(|capture| capture.output_path.clone()),
         no_turbo: options.no_turbo,
         turbo_compat32: options.turbo_compat32,
         parallel: options.parallel,
@@ -2217,6 +2436,100 @@ fn validate_diagnostic_paths(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// The RIP-hit sidecar is never allowed to replace any file or directory used by this run.
+/// The final writer also uses `create_new`, so this validation is backed by an atomic
+/// no-overwrite open rather than a check-then-truncate sequence.
+fn validate_guest_rip_hit_output_path(
+    options: &Options,
+    capture: &LoadedGuestRipHitSpec,
+) -> Result<(), String> {
+    let output = RebootPath::resolve(Path::new(&capture.output_path))
+        .map_err(|error| format!("{}: {error}", capture.output_path))?;
+    let mut paths = [
+        Some(options.image.as_str()),
+        Some(options.com1_out.as_str()),
+        options.com1_live.as_deref(),
+        options.nvram_reboot_out.as_deref(),
+        options.nvram_in.as_deref(),
+        options.nvram_out.as_deref(),
+        options.tpm_state_in.as_deref(),
+        options.tpm_state_out.as_deref(),
+        options.acpi_out.as_deref(),
+        options.framebuffer_out.as_deref(),
+        options.nvme_image.as_deref(),
+        options.disk.as_deref(),
+        options.stop_snapshot.as_deref(),
+        options.phase_log.as_deref(),
+        options.op_histogram_out.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    paths.extend(options.extra_disks.iter().map(|(path, _)| path.clone()));
+    paths.extend(options.data_disks.iter().cloned());
+    paths.push(capture.spec_path.to_string_lossy().into_owned());
+    paths.push(capture.elf_path.to_string_lossy().into_owned());
+    for path in paths {
+        let other =
+            RebootPath::resolve(Path::new(&path)).map_err(|error| format!("{path}: {error}"))?;
+        if output.aliases(&other) {
+            return Err(format!(
+                "RIP hit output must not alias any run input or output ({path})"
+            ));
+        }
+    }
+    for (label, path) in [(
+        "--framebuffer-dir",
+        options.framebuffer.as_ref().map(|d| d.dir.as_str()),
+    )] {
+        if let Some(path) = path {
+            let directory = RebootPath::resolve_creatable_dir(Path::new(path))
+                .map_err(|error| format!("{path}: {error}"))?;
+            if output.absolute.starts_with(&directory.absolute) {
+                return Err(format!("RIP hit output must be outside {label}"));
+            }
+        }
+    }
+    if let Some(limit) = options.reset_restarts {
+        for base in [
+            Some(options.com1_out.as_str()),
+            options.stop_snapshot.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let base = Path::new(base);
+            let Some(name) = base.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let raw_parent = base
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let parent = RebootPath::resolve(raw_parent).map_err(|error| error.to_string())?;
+            let prefix = format!("{name}.boot.");
+            let boot_index = output
+                .absolute
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix(&prefix))
+                .and_then(|suffix| {
+                    suffix
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|index| index.to_string() == suffix)
+                });
+            if output.absolute.parent() == Some(parent.absolute.as_path())
+                && boot_index.is_some_and(|index| index <= limit)
+            {
+                return Err("RIP hit output aliases a planned per-boot artifact".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn journal_config(options: &Options) -> Option<JournalConfig> {
     if options.phase_log.is_none() && options.framebuffer.is_none() {
         return None;
@@ -2240,6 +2553,8 @@ struct Diagnostics {
     peeks: Vec<stop_snapshot::Peek>,
     /// PERF-20: where the unified loop writes the histogram of retired operations.
     op_histogram_out: Option<String>,
+    rip_hit_spec: Option<od_machine::GuestRipHitSpec>,
+    rip_hit_out: Option<String>,
     /// The unified loop runs the general interpreter step only (`--no-turbo`).
     no_turbo: bool,
     turbo_compat32: bool,
@@ -3168,7 +3483,9 @@ fn boot(
     let frame = diagnostics.frame.clone();
     let mut parallel_quantum = None;
     let mut op_histogram_result: Option<Result<Value, String>> = None;
+    let mut rip_hit_result: Option<Result<Value, String>> = None;
     let op_histogram_path = diagnostics.op_histogram_out.clone();
+    let rip_hit_path = diagnostics.rip_hit_out.clone();
     if diagnostics.lock_memory {
         // SAFETY: the ranges are the live RAM backing of this board, which outlives the run.
         unsafe {
@@ -3321,7 +3638,27 @@ fn boot(
                         .into_iter()
                         .map(|part| Box::new(part) as Box<dyn od_jit::exec_arena::ExecutableArena>)
                         .collect();
-                    if !board.enable_turbo_parts_with_order(arenas, diagnostics.turbo_order) {
+                    let turbo_enabled = if let Some(spec) = &diagnostics.rip_hit_spec {
+                        board.enable_turbo_parts_with_rip_hits(
+                            arenas,
+                            diagnostics.turbo_order,
+                            spec.clone(),
+                        )
+                    } else {
+                        board.enable_turbo_parts_with_order(arenas, diagnostics.turbo_order)
+                    };
+                    if !turbo_enabled {
+                        if diagnostics.rip_hit_spec.is_some() {
+                            return Err((
+                                failure(
+                                    "invalid_input",
+                                    "rip_hit_spec",
+                                    "RIP hit diagnostic requires available Turbo engines"
+                                        .to_owned(),
+                                ),
+                                3,
+                            ));
+                        }
                         if diagnostics.turbo_compat32 {
                             return Err((
                                 failure(
@@ -3350,6 +3687,18 @@ fn boot(
                     }
                 }
                 Err(error) => {
+                    if diagnostics.rip_hit_spec.is_some() {
+                        return Err((
+                            failure(
+                                "invalid_input",
+                                "rip_hit_spec",
+                                format!(
+                                    "RIP hit diagnostic requires executable Turbo arenas: {error:?}"
+                                ),
+                            ),
+                            3,
+                        ));
+                    }
                     if diagnostics.turbo_compat32 {
                         return Err((
                             failure(
@@ -3659,6 +4008,12 @@ fn boot(
             let report = run.run;
             if let (Some(histogram), Some(path)) = (&run.op_histogram, &op_histogram_path) {
                 op_histogram_result = Some(write_op_histogram(path, histogram, report.retired));
+            }
+            if let (Some(path), Some(spec)) = (&rip_hit_path, &diagnostics.rip_hit_spec) {
+                rip_hit_result = Some(match run.guest_rip_hits.as_deref() {
+                    Some(counts) => write_guest_rip_hits(path, spec, counts),
+                    None => Err("board returned no RIP hit observation".to_owned()),
+                });
             }
             unified_run = Some(json!({
                 "set_exit_detail": run.set_exit_detail,
@@ -4181,6 +4536,11 @@ fn boot(
         }
         None => {}
     }
+    match rip_hit_result {
+        Some(Ok(summary)) => result["guest_rip_hits"] = summary,
+        Some(Err(error)) => result["guest_rip_hits_error"] = json!(error),
+        None => {}
+    }
     if !sample_rips.is_empty() {
         result["rip_samples"] = json!(
             samples
@@ -4316,6 +4676,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut trace_calls: Vec<od_machine::CallTraceTarget> = Vec::new();
     let mut trace_system_table: Option<u64> = None;
     let mut op_histogram_out = None;
+    let mut rip_hit_spec = None;
     let mut no_turbo = false;
     let mut lock_memory = false;
     let mut turbo_compat32 = false;
@@ -4633,6 +4994,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--op-histogram-out" if op_histogram_out.is_none() => {
                 op_histogram_out = Some(value.clone())
             }
+            "--rip-hit-spec" if rip_hit_spec.is_none() => rip_hit_spec = Some(value.clone()),
             "--trace-call" if trace_calls.len() < MAX_TRACE_CALLS => {
                 trace_calls.push(parse_trace_call(value)?)
             }
@@ -4722,6 +5084,26 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     if op_histogram_out.is_some() && !unified {
         return Err("--op-histogram-out requires --cpu-loop unified".to_owned());
+    }
+    if rip_hit_spec.is_some()
+        && (reset_restarts.is_some() || reboot_cycles.is_some() || nvram_reboot_out.is_some())
+    {
+        return Err(
+            "--rip-hit-spec does not combine with reset/reboot modes (one sidecar is written once)"
+                .to_owned(),
+        );
+    }
+    if rip_hit_spec.is_some()
+        && (!unified
+            || guest != Some(od_machine::UnifiedGuest::Windows)
+            || !parallel
+            || !(2..=4).contains(&vcpus.unwrap_or(1))
+            || no_turbo)
+    {
+        return Err(
+            "--rip-hit-spec requires unified parallel Windows with 2..=4 vCPUs and Turbo enabled"
+                .to_owned(),
+        );
     }
     if no_turbo && !unified {
         return Err("--no-turbo requires --cpu-loop unified".to_owned());
@@ -5184,6 +5566,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         trace_calls,
         trace_system_table,
         op_histogram_out,
+        rip_hit_spec,
         no_turbo,
         turbo_compat32,
         turbo_stats,
@@ -5488,7 +5871,13 @@ fn write_op_histogram(
         "entries": entries,
     });
     let bytes = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
-    fs::write(path, bytes).map_err(|error| format!("{path}: {error}"))?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| format!("{path}: {error}"))?;
+    file.write_all(&bytes)
+        .map_err(|error| format!("{path}: {error}"))?;
     Ok(json!({
         "path": path,
         "total": histogram.total,
@@ -5497,6 +5886,65 @@ fn write_op_histogram(
         "keys": histogram.entries.len(),
         "cpl0": histogram.by_cpl[0],
         "cpl3": histogram.by_cpl[3],
+    }))
+}
+
+fn write_guest_rip_hits(
+    path: &str,
+    spec: &od_machine::GuestRipHitSpec,
+    counts: &[od_machine::GuestRipHitCount],
+) -> Result<Value, String> {
+    let capture_status = if counts
+        .iter()
+        .any(|entry| entry.capture_status == "byte_mismatch")
+    {
+        "byte_mismatch"
+    } else if counts
+        .iter()
+        .any(|entry| entry.capture_status == "captured")
+    {
+        "captured"
+    } else {
+        "not_observed"
+    };
+    let runtime_verified = counts.iter().any(|entry| {
+        entry.capture_status == "captured" || entry.capture_status == "validated_not_retired"
+    });
+    let document = json!({
+        "schema_version": 1,
+        "diagnostic_only": true,
+        "elf_sha256": spec.elf_sha256,
+        "load_bias": format!("0x{:x}", spec.load_bias),
+        "load_bias_status": if runtime_verified { "runtime_bytes_verified" } else { "explicit_bias_no_candidate_match" },
+        "capture_status": capture_status,
+        "candidate_count": spec.candidates.len(),
+        "vcpus": counts.iter().map(|entry| entry.vcpu).collect::<std::collections::BTreeSet<_>>(),
+        "candidates": counts.iter().map(|entry| json!({
+            "vcpu": entry.vcpu,
+            "rva": format!("0x{:x}", entry.rva),
+            "guest_rip": format!("0x{:x}", entry.guest_rip),
+            "expected_bytes": entry.expected_bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "form_tag": entry.form_tag,
+            "symbol": entry.symbol,
+            "native_retired": entry.native_retired,
+            "slow_step_retired": entry.slow_step_retired,
+            "overflowed": entry.overflowed,
+            "capture_status": entry.capture_status,
+        })).collect::<Vec<_>>(),
+    });
+    let bytes = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|error| format!("{path}: {error}"))?;
+    file.write_all(&bytes)
+        .map_err(|error| format!("{path}: {error}"))?;
+    Ok(json!({
+        "path": path,
+        "capture_status": capture_status,
+        "candidate_count": spec.candidates.len(),
+        "counts": counts.len(),
     }))
 }
 
@@ -5602,6 +6050,264 @@ fn parse_hdr_slow_section(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rip_hit_spec_checks_hash_bias_elf_bytes_and_candidate_bound() {
+        let dir = TempDir::new("od-runner-rip-hit-spec");
+        let elf_path = dir.join("target.elf");
+        let spec_path = dir.join("spec.json");
+        let output_path = dir.join("hits.json");
+        let mut elf = vec![0u8; 128];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+        elf[72..80].copy_from_slice(&120u64.to_le_bytes());
+        elf[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[96..104].copy_from_slice(&8u64.to_le_bytes());
+        elf[104..112].copy_from_slice(&8u64.to_le_bytes());
+        elf[120..128].copy_from_slice(&[0xc5, 0xf8, 0xc6, 0xc1, 0x1b, 0x90, 0x90, 0x90]);
+        fs::write(&elf_path, &elf).unwrap();
+
+        let write_spec = |elf_sha256: String, load_bias: u64, candidates: Value| {
+            fs::write(
+                &spec_path,
+                serde_json::to_vec(&json!({
+                    "elf_path": "target.elf",
+                    "elf_sha256": elf_sha256,
+                    "load_bias": load_bias,
+                    "output_path": "hits.json",
+                    "candidates": candidates,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        let candidate = || {
+            json!([{
+                "rva": 0x1000,
+                "expected_bytes": "c5f8c6c11b",
+                "form_tag": "VSHUFPS.128",
+                "symbol": "shuffle_kernel",
+            }])
+        };
+        let hash = sha256_hex(&elf);
+        write_spec(hash.clone(), 0x7f00_0000_0000, candidate());
+        let loaded = load_guest_rip_hit_spec(spec_path.to_str().unwrap()).unwrap();
+        assert_eq!(loaded.spec.elf_sha256, hash);
+        assert_eq!(loaded.spec.load_bias, 0x7f00_0000_0000);
+        assert_eq!(loaded.spec.candidates.len(), 1);
+        assert_eq!(loaded.output_path, output_path.to_string_lossy());
+
+        for mode in [
+            vec!["--reset-restarts", "1"],
+            vec!["--reboot-cycles", "1", "--fv-app", "reboot"],
+        ] {
+            let com1_path = dir.join("com1.log");
+            let mut arguments = vec![
+                "--image",
+                elf_path.to_str().unwrap(),
+                "--com1-out",
+                com1_path.to_str().unwrap(),
+                "--budget",
+                "1",
+                "--rip-hit-spec",
+                spec_path.to_str().unwrap(),
+            ];
+            arguments.extend(mode);
+            assert!(
+                parse(&args(&arguments))
+                    .err()
+                    .expect("reset/reboot combo is rejected")
+                    .contains("does not combine with reset/reboot modes")
+            );
+        }
+
+        let disk_path = dir.join("guest-disk.raw");
+        fs::write(&disk_path, b"disk input").unwrap();
+        let options = parse(&args(&[
+            "--image",
+            elf_path.to_str().unwrap(),
+            "--com1-out",
+            dir.join("com1.log").to_str().unwrap(),
+            "--budget",
+            "1",
+            "--disk",
+            disk_path.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let colliding_output = LoadedGuestRipHitSpec {
+            spec: loaded.spec.clone(),
+            spec_path: loaded.spec_path.clone(),
+            elf_path: loaded.elf_path.clone(),
+            output_path: disk_path.to_string_lossy().into_owned(),
+        };
+        assert!(
+            validate_guest_rip_hit_output_path(&options, &colliding_output)
+                .unwrap_err()
+                .contains("must not alias")
+        );
+
+        let option_with = || {
+            parse(&args(&[
+                "--image",
+                elf_path.to_str().unwrap(),
+                "--com1-out",
+                dir.join("com1.log").to_str().unwrap(),
+                "--budget",
+                "1",
+            ]))
+            .unwrap()
+        };
+        let check_collision = |options: Options, path: &Path| {
+            let capture = LoadedGuestRipHitSpec {
+                spec: loaded.spec.clone(),
+                spec_path: loaded.spec_path.clone(),
+                elf_path: loaded.elf_path.clone(),
+                output_path: path.to_string_lossy().into_owned(),
+            };
+            assert!(
+                validate_guest_rip_hit_output_path(&options, &capture)
+                    .unwrap_err()
+                    .contains("must not alias")
+            );
+        };
+        let mut options = option_with();
+        options.com1_live = Some(dir.join("com1-live").to_string_lossy().into_owned());
+        check_collision(options, &dir.join("com1-live"));
+        let mut options = option_with();
+        options.nvram_in = Some(dir.join("nvram-in").to_string_lossy().into_owned());
+        check_collision(options, &dir.join("nvram-in"));
+        let mut options = option_with();
+        options.nvram_out = Some(dir.join("nvram-out").to_string_lossy().into_owned());
+        check_collision(options, &dir.join("nvram-out"));
+        let mut options = option_with();
+        options.nvram_reboot_out = Some(dir.join("nvram-reboot").to_string_lossy().into_owned());
+        check_collision(options, &dir.join("nvram-reboot"));
+        let mut options = option_with();
+        options.tpm_state_in = Some(dir.join("tpm-in").to_string_lossy().into_owned());
+        check_collision(options, &dir.join("tpm-in"));
+        let mut options = option_with();
+        options.tpm_state_out = Some(dir.join("tpm-out").to_string_lossy().into_owned());
+        check_collision(options, &dir.join("tpm-out"));
+        let mut options = option_with();
+        options.acpi_out = Some(dir.join("acpi-out").to_string_lossy().into_owned());
+        check_collision(options, &dir.join("acpi-out"));
+        let mut options = option_with();
+        options.framebuffer_out = Some(dir.join("framebuffer-out").to_string_lossy().into_owned());
+        check_collision(options, &dir.join("framebuffer-out"));
+        let mut options = option_with();
+        options.nvme_image = Some(dir.join("nvme-image").to_string_lossy().into_owned());
+        check_collision(options, &dir.join("nvme-image"));
+        let mut options = option_with();
+        options.stop_snapshot = Some(dir.join("stop-snapshot").to_string_lossy().into_owned());
+        check_collision(options, &dir.join("stop-snapshot"));
+        let mut options = option_with();
+        options.phase_log = Some(dir.join("phase-log").to_string_lossy().into_owned());
+        check_collision(options, &dir.join("phase-log"));
+        let mut options = option_with();
+        options.op_histogram_out = Some(dir.join("op-histogram").to_string_lossy().into_owned());
+        check_collision(options, &dir.join("op-histogram"));
+        let mut options = option_with();
+        options
+            .extra_disks
+            .push((dir.join("extra-disk").to_string_lossy().into_owned(), false));
+        check_collision(options, &dir.join("extra-disk"));
+        let mut options = option_with();
+        options
+            .data_disks
+            .push(dir.join("data-disk").to_string_lossy().into_owned());
+        check_collision(options, &dir.join("data-disk"));
+        let framebuffer_dir = dir.join("framebuffer-dir");
+        fs::create_dir(&framebuffer_dir).unwrap();
+        let mut options = option_with();
+        options.framebuffer = Some(FramebufferDumps {
+            dir: framebuffer_dir.to_string_lossy().into_owned(),
+            every_ns: 1,
+            max_files: 1,
+            max_bytes: 1,
+        });
+        let capture = LoadedGuestRipHitSpec {
+            spec: loaded.spec.clone(),
+            spec_path: loaded.spec_path.clone(),
+            elf_path: loaded.elf_path.clone(),
+            output_path: framebuffer_dir
+                .join("hits.json")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        assert!(
+            validate_guest_rip_hit_output_path(&options, &capture)
+                .unwrap_err()
+                .contains("outside --framebuffer-dir")
+        );
+
+        fs::write(&output_path, b"keep existing sidecar").unwrap();
+        let write_error = write_guest_rip_hits(&loaded.output_path, &loaded.spec, &[])
+            .expect_err("sidecar writer must not replace an existing file");
+        assert!(write_error.contains("exists"));
+        assert_eq!(fs::read(&output_path).unwrap(), b"keep existing sidecar");
+
+        write_spec("00".repeat(32), 0, candidate());
+        assert!(
+            load_guest_rip_hit_spec(spec_path.to_str().unwrap())
+                .unwrap_err()
+                .contains("SHA-256 mismatch")
+        );
+
+        write_spec(hash.clone(), u64::MAX, candidate());
+        assert!(
+            load_guest_rip_hit_spec(spec_path.to_str().unwrap())
+                .unwrap_err()
+                .contains("load-bias plus RVA overflows")
+        );
+
+        write_spec(
+            hash.clone(),
+            0,
+            json!([{
+                "rva": 0x1000,
+                "expected_bytes": "c5f8c6c100",
+                "form_tag": "VSHUFPS.128",
+            }]),
+        );
+        assert!(
+            load_guest_rip_hit_spec(spec_path.to_str().unwrap())
+                .unwrap_err()
+                .contains("do not match the hashed ELF")
+        );
+
+        write_spec(
+            hash,
+            0,
+            json!(
+                (0..17)
+                    .map(|_| json!({
+                        "rva": 0x1000,
+                        "expected_bytes": "c5f8c6c11b",
+                        "form_tag": "VSHUFPS.128",
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        assert!(
+            load_guest_rip_hit_spec(spec_path.to_str().unwrap())
+                .unwrap_err()
+                .contains("1 to 16 candidates")
+        );
+    }
+
+    #[test]
+    fn rip_hit_hex_parser_rejects_unicode_without_panicking() {
+        assert!(parse_hex_bytes("aéa").is_err());
+        assert_eq!(parse_hex_bytes("c5F8").unwrap(), [0xc5, 0xf8]);
+    }
+
     #[test]
     fn hdr_slow_section_requires_output_and_excludes_lf_trace() {
         use std::ffi::OsStr;

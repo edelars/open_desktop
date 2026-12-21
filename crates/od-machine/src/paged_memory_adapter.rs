@@ -4128,6 +4128,25 @@ fn run_cpl0_set_loop_impl<
             hook.engine.drain_code_watch(bus.ram());
         }
         let instruction_rip = state.rip;
+        let rip_hit_probe = turbo
+            .as_ref()
+            .and_then(|hook| hook.engine.guest_rip_hit_probe(instruction_rip));
+        let rip_hit_runtime_bytes_match = rip_hit_probe.map(|probe| {
+            let length = usize::from(probe.length);
+            let mut bytes = [0; 15];
+            length <= bytes.len()
+                && bus
+                    .machine()
+                    .read_virtual_ram_diagnostic(
+                        &paging,
+                        instruction_rip,
+                        GuestLinearAddress::new(instruction_rip),
+                        context,
+                        &mut bytes[..length],
+                    )
+                    .is_ok()
+                && bytes[..length] == probe.expected[..length]
+        });
         // PERF-20: the instruction about to run, decoded read-only (no accessed/dirty bit, no cache
         // or counter moves), and the CPL it runs at; counted below once it retired.
         let (histogram_instruction, histogram_cpl) = if HISTOGRAM_ENABLED && !compatibility32 {
@@ -4269,6 +4288,14 @@ fn run_cpl0_set_loop_impl<
             memory.turbo_insn = hook.engine.take_slow_decode(instruction_rip);
             memory.turbo_tlb = Some(hook.engine.tlbs());
         }
+        let rip_hit_bytes_match = rip_hit_probe.map(|probe| {
+            let Some((decoded_rip, decoded)) = memory.turbo_insn.as_ref() else {
+                return false;
+            };
+            *decoded_rip == instruction_rip
+                && usize::from(decoded.length) == usize::from(probe.length)
+                && rip_hit_runtime_bytes_match.unwrap_or(false)
+        });
         let run_config = RunConfig {
             instruction_budget: 1,
             stop_rip: None,
@@ -4800,6 +4827,13 @@ fn run_cpl0_set_loop_impl<
             }
         }
         instructions_executed += result.instructions_executed;
+        if result.instructions_executed == 1
+            && let Some(probe) = rip_hit_probe
+            && let Some(bytes_match) = rip_hit_bytes_match
+            && let Some(hook) = turbo.as_mut()
+        {
+            hook.engine.record_slow_rip_hit(probe, bytes_match);
+        }
         if compatibility32
             && result.instructions_executed > 0
             && let Some(hook) = turbo.as_mut()

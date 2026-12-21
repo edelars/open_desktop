@@ -1429,3 +1429,43 @@ contract follows the `VSHUFPS`/`VSHUFPD` entries in Intel SDM rev. 090 Vol. 2B
 ([official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf)).
 CPUID and Turbo templates are unchanged; this test does not establish target
 retirement or performance.
+
+## Opt-in guest RIP hit diagnostic (2026-12-21)
+
+The unified firmware runner accepts `--rip-hit-spec <json>` with its parallel
+Turbo loop. The spec identifies an ELF64 x86-64 image by SHA-256, records an
+explicit guest load bias and sidecar path, and carries at most 16 exact
+instruction candidates (`rva`, bytes, form tag, optional symbol). Input
+validation checks ET_EXEC/ET_DYN bias rules, executable file-backed segment
+membership, file bytes, canonical guest RIPs and output-path aliasing. Candidate
+byte spans that cross a 4 KiB page are rejected because crossing blocks do not
+retain this exact per-instruction metadata. Reset/reboot modes are also refused
+because the sidecar currently has one create-new output path. At a runtime
+candidate, the slow path checks the guest bytes and decoded length before
+counting; a mismatch is reported instead of attributed to the requested form.
+
+The sidecar records per-vCPU native-retired-prefix and one-instruction
+general-step counts, candidate metadata, overflow and capture status. While
+enabled, both direct block links and the inline lookup probe return control to
+the host at each generated-block boundary, so one entry cannot span several
+blocks before accounting. The native path increments only after a block
+returns, from that block's contiguous retired prefix. The general-step path
+counts only a result with exactly one retired instruction whose decoded length
+and runtime bytes both match the candidate. The sidecar uses create-new and
+rejects aliases with run inputs/outputs or the framebuffer directory. No-spec
+execution creates no diagnostic runtime or candidate metadata. The mode is
+diagnostic-only and its timings are not score data.
+
+Tests: `rip_hit_spec_is_bounded_and_reports_per_vcpu_modes`,
+`counts_only_candidates_in_the_retired_prefix_and_saturates`,
+`opt_in_rip_hit_counts_only_retired_native_prefix_candidates`,
+`rip_hit_diagnostic_disables_direct_and_inline_block_links`,
+`opt_in_rip_hit_counts_vmovddup_general_step_retirement`,
+`rip_hit_slow_step_rejects_a_truncated_candidate_prefix`, and runner tests
+`rip_hit_spec_checks_hash_bias_elf_bytes_and_candidate_bound` and
+`rip_hit_hex_parser_rejects_unicode_without_panicking`. The VMOVDDUP
+case executes through the existing `OdX8664V2Windows` CPUID member, with
+CR4.OSXSAVE and XCR0=0x6, and observes one general-step retirement. No firmware
+benchmark was launched; the diagnostic supplies no Geekbench execution or
+performance claim. AVX-VNNI remains outside this evidence until its separate
+feature gate and handler are proven.

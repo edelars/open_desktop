@@ -380,6 +380,96 @@ mod turbo_litmus {
     }
 
     #[test]
+    fn native_retired_count_is_a_guest_instruction_prefix_at_exits() {
+        // Two native instructions followed by RDTSC: the translated block returns at the
+        // RDTSC boundary, so exactly the two-instruction prefix has retired.
+        let mut memory = memory();
+        store_program(
+            &memory,
+            CODE_BASE,
+            &[0x48, 0xff, 0xc3, 0x48, 0xff, 0xc3, 0x0f, 0x31],
+        );
+        let Some(mut engine) = tso_engine(&memory) else {
+            return;
+        };
+        let mut state = long_state(CODE_BASE);
+        let outcome = run_generated(&mut engine, &memory, &mut state, 20, None);
+        assert_eq!(outcome.exit, crate::turbo::TurboExit::Slow, "{outcome:?}");
+        assert_eq!(outcome.retired, 2, "{outcome:?}");
+        assert_eq!(state.rip, CODE_BASE + 6);
+
+        // A translated instruction prefix followed by a load from an unmapped page exits before
+        // the load. The general path owns the #PF; Turbo reports only the earlier retired prefix.
+        store_program(&memory, CODE_BASE, &[0x48, 0xff, 0xc3, 0x48, 0x8b, 0x03]);
+        engine.reset(&memory);
+        let mut state = long_state(CODE_BASE);
+        state.gpr[Register::Rbx as usize] = RAM_BYTES + 0x1000;
+        let outcome = run_generated(&mut engine, &memory, &mut state, 20, None);
+        assert_eq!(outcome.exit, crate::turbo::TurboExit::Slow, "{outcome:?}");
+        assert_eq!(outcome.retired, 1, "{outcome:?}");
+        assert_eq!(state.rip, CODE_BASE + 3);
+        assert_eq!(state.gpr[Register::Rbx as usize], RAM_BYTES + 0x1001);
+    }
+
+    #[test]
+    fn opt_in_rip_hit_counts_only_retired_native_prefix_candidates() {
+        let mut memory = memory();
+        store_program(
+            &memory,
+            CODE_BASE,
+            &[0x48, 0xff, 0xc3, 0x48, 0xff, 0xc3, 0x0f, 0x31],
+        );
+        let Some(mut engine) = tso_engine(&memory) else {
+            return;
+        };
+        let spec = crate::GuestRipHitSpec {
+            elf_sha256: "a5".repeat(32),
+            load_bias: CODE_BASE,
+            candidates: vec![
+                crate::GuestRipHitCandidate {
+                    rva: 0,
+                    expected_bytes: vec![0x48, 0xff, 0xc3],
+                    form_tag: "INC.RBX".to_owned(),
+                    symbol: None,
+                },
+                crate::GuestRipHitCandidate {
+                    rva: 3,
+                    expected_bytes: vec![0x48, 0xff, 0xc3],
+                    form_tag: "INC.RBX".to_owned(),
+                    symbol: Some("second_inc".to_owned()),
+                },
+                crate::GuestRipHitCandidate {
+                    rva: 6,
+                    expected_bytes: vec![0x0f, 0x31],
+                    form_tag: "RDTSC".to_owned(),
+                    symbol: None,
+                },
+            ],
+        };
+        assert!(engine.enable_guest_rip_hits(spec));
+        let mut state = long_state(CODE_BASE);
+        let outcome = run_generated(&mut engine, &memory, &mut state, 20, None);
+        assert_eq!(outcome.exit, crate::turbo::TurboExit::Slow, "{outcome:?}");
+        assert_eq!(outcome.retired, 2, "{outcome:?}");
+        let counts = engine.guest_rip_hit_counts().expect("diagnostic enabled");
+        assert_eq!(counts.len(), 3);
+        assert_eq!(
+            (counts[0].native_retired, counts[0].slow_step_retired),
+            (1, 0)
+        );
+        assert_eq!(
+            (counts[1].native_retired, counts[1].slow_step_retired),
+            (1, 0)
+        );
+        assert_eq!(
+            (counts[2].native_retired, counts[2].slow_step_retired),
+            (0, 0)
+        );
+        assert_eq!(counts[0].capture_status, "captured");
+        assert_eq!(counts[2].capture_status, "validated_not_retired");
+    }
+
+    #[test]
     fn tso_movups_zero_then_pointer_handoff_is_visible_before_reuse() {
         use od_isa::execute::GuestFpState;
         use std::sync::atomic::{AtomicU64, Ordering};

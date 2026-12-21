@@ -1827,6 +1827,8 @@ pub struct FirmwareUnifiedRun {
     /// The histogram of retired operations (PERF-20): `None` when none was asked for. Its total is
     /// the number of instructions the loop retired.
     pub op_histogram: Option<crate::op_histogram::OpHistogramReport>,
+    /// Opt-in per-vCPU exact guest-RIP retired hit counts; absent when no spec was installed.
+    pub guest_rip_hits: Option<Vec<crate::turbo::GuestRipHitCount>>,
     /// S7-32 slice F: the MSR access the run stopped on (an unmodelled index under decision M1,
     /// or a modelled one whose access the set refuses, e.g. `WRMSR` IA32_TSC): the index from ECX
     /// and whether it was a write, read from the unprefixed `0F 30`/`0F 32` at RIP. `None` for
@@ -2851,6 +2853,7 @@ fn run_firmware_unified_guest_inner(
     };
     let call_trace = board.take_call_trace();
     let op_histogram = board.take_op_histogram();
+    let guest_rip_hits = board.guest_rip_hit_counts();
     if board.vcpu_count() == 1 {
         cpu_cells.commit(
             board
@@ -3006,6 +3009,7 @@ fn run_firmware_unified_guest_inner(
         checkpoints,
         call_trace,
         op_histogram,
+        guest_rip_hits,
         unsupported_msr,
     })
 }
