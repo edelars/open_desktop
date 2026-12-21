@@ -661,12 +661,14 @@ Proposed gates:
    L=0 is AVX; L=1 is AVX2. No CPUID change. See Intel SDM rev. 090, Vol. 2B,
    VPACKUSDW entry
    (https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
-   VPBLENDW is added as the separate immediate-control form `VEX.128.66.0F3A.WIG
-   0E /r ib`: each immediate bit selects the corresponding word from SRC2,
-   otherwise SRC1. All 256 imm8 values are tested against distinct words in
-   all eight lanes, with WIG, aliases, high registers, upper-zeroing, unaligned
-   exact m128 reads, and crossing-page #PF no-commit coverage. Wrong pp faults
-   before access and L=1 stays Unsupported. No CPUID change. See Intel SDM
+   `VPBLENDW` uses the immediate-control form `VEX.128/256.66.0F3A.WIG 0E /r ib`:
+   each immediate bit selects the corresponding word from SRC2, otherwise
+   SRC1. All 256 imm8 values are tested at both widths against distinct words
+   in both 128-bit lanes, with WIG, aliases, high registers, upper-zeroing at
+   L=0, unaligned exact m128/m256 reads, and second-chunk #PF no-commit
+   coverage. Wrong pp and missing XCR0 state fault before memory access. L=0
+   is AVX and L=1 is AVX2; CPUID is unchanged. No Geekbench acceleration claim
+   follows. See Intel SDM
    rev. 090, Vol. 2B, [PBLENDW/VPBLENDW, pp. 4-235–4-237](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
    The following unary reduction `VPHMINPOSUW` uses VEX.128.66.0F38.WIG 41
    `/r`, with reserved `vvvv=1111` and L=0 only. It returns the unsigned word
