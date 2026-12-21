@@ -15190,6 +15190,46 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // VMOVNTDQA is the aligned non-temporal load. L=0 is AVX and L=1 is
+        // AVX2; both widths use memory-only r/m and reserved VEX.vvvv.
+        if vex.map == 2 && opcode_byte == 0x2a {
+            if vex.pp != 1 || vex.src1 != 0 {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            let modrm = self.byte()?;
+            if modrm >> 6 == 3 {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            let destination = ((modrm >> 3) & 7) | (u8::from(!vex.re) << 3);
+            let Operand::Memory(mem) = self.rm_operand(modrm, prefixes, OperandSize::Qword)? else {
+                unreachable!("memory ModRM decodes a memory operand")
+            };
+            return Ok(Instruction {
+                vex: Some(vex),
+                length: self.length,
+                opcode,
+                prefixes,
+                operand_size: OperandSize::Qword,
+                address_size: if prefixes.address_override {
+                    OperandSize::Dword
+                } else {
+                    OperandSize::Qword
+                },
+                operation: Operation::VexMove128 {
+                    bits: vex.bits(),
+                    store: false,
+                    aligned: true,
+                    xmm: destination,
+                    mem,
+                },
+            });
+        }
         // These SSSE3 forms have only the mandatory-66 map-0F38 encodings;
         // other pp combinations are #UD before decoding/accessing r/m.
         if vex.map == 2

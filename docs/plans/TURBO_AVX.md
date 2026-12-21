@@ -108,6 +108,15 @@ alignment #GP и fault-before-copy модель adapter. Cache/WC ordering не
 моделируется, аппаратная атомарность записи не заявляется. См. подробную
 матрицу и ограничения в [A7 report, Table 14-3](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#b14-3-movntdq).
 
+Коррекция VMOVNTDQA load (2026-12-20): VEX.128/256 `66 0F38.WIG 2A /r`
+загружает из memory-only источника при reserved `vvvv=1111b`; L=0 принадлежит
+AVX, L=1 — AVX2. Выровненный m128/m256 выполняет чтения 16/32 байта, причём
+интерпретатор фиксирует обе 128-битные лейны только после успешного чтения
+обоих чанков. Направленный тест проверяет exact GuestMemory read spans,
+невыравненный #GP без чтения, второй-лейнный #PF без записи назначения/RIP,
+высокий YMM destination и XCR0 gate перед чтением. VMOVNTDQA — отдельная
+загрузочная форма; non-temporal/WC ordering не моделируется.
+
 ## Что есть сейчас
 
 - `SseState` хранит XMM и верхние 128 бит YMM (`ymm_hi`), а также MXCSR.
