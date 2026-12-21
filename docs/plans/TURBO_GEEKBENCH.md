@@ -15,6 +15,17 @@
 
 ## Как измерялось
 
+### Firmware disk layout (wrapper prerequisite)
+
+Firmware runs use one GPT/NVMe image because the current firmware runner accepts a
+single disk controller path. The build preserves `rootfs.raw` for `linux-direct` and
+also emits `firmware-disk.raw` with a FAT32 ESP (partition 1) and a byte-preserved
+ext4 rootfs (partition 2). Each firmware run APFS-clones the composite image and
+uses that clone for both the UEFI hard-drive node and the single runner `--disk`
+argument. Partition LBAs are recorded in the build manifest; this changes fixture
+layout only and is not a CPU or performance result. See
+[DEBIAN_BENCH](../testing/DEBIAN_BENCH.md#сборка-образа).
+
 ```sh
 cargo build --release -p od-runner --features s8-20-nvme-fixture --offline
 python3 tools/bench/debian_bench.py --vcpus 1 --mode geekbench \

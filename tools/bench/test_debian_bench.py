@@ -177,7 +177,6 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
         command = firmware_runner_command(
             args,
             Path("run"),
-            Path("esp.raw"),
             Path("working.raw"),
             Path("seed.nv"),
             Path("com1.bin"),
@@ -188,12 +187,16 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
         self.assertEqual(command[msr : msr + 2], ["--msr-unknown", "gp"])
         self.assertNotIn("--stop-on-sigterm", command)
         self.assertEqual(command[command.index("--vcpus") + 1], "4")
+        self.assertEqual(command.count("--disk"), 1)
+        disk_index = command.index("--disk")
+        self.assertEqual(command[disk_index + 1], "working.raw")
+        cache_index = command.index("--disk-write-cache")
+        self.assertEqual(command[cache_index + 1], "working.raw")
 
         args.mode = "geekbench"
         benchmark_command = firmware_runner_command(
             args,
             Path("run"),
-            Path("esp.raw"),
             Path("working.raw"),
             Path("seed.nv"),
             Path("com1.bin"),
@@ -247,7 +250,6 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
         command = firmware_runner_command(
             args,
             Path("run"),
-            Path("esp.raw"),
             Path("working.raw"),
             Path("seed.nv"),
             Path("com1.bin"),
@@ -260,6 +262,46 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
         self.assertIn("--msr-unknown", command)
         self.assertNotIn("--stop-on-sigterm", command)
         self.assertEqual(command[command.index("--budget") + 1], "1000000000000")
+
+
+class FirmwareDiskBuilderTests(unittest.TestCase):
+    def test_builder_invokes_combined_disk_generator_with_layout_manifest(self) -> None:
+        with mock.patch.object(make_debian_bench, "run") as run:
+            make_debian_bench.build_firmware_disk(Path("out"))
+        command = run.call_args.args[0]
+        self.assertIn("--combined-fat32-rootfs", command)
+        self.assertEqual(command[command.index("--rootfs") + 1], "out/rootfs.raw")
+        self.assertEqual(command[command.index("--out") + 1], "out/firmware-disk.raw")
+        self.assertEqual(command[command.index("--layout-out") + 1], "out/firmware-disk-layout.json")
+
+    def test_manifest_records_composite_disk_hash_and_partition_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out = root / "out"
+            geekbench = root / "geekbench"
+            out.mkdir()
+            geekbench.mkdir()
+            iso = root / "debian.iso"
+            iso.write_bytes(b"iso fixture")
+            for name in (
+                "geekbench6", "geekbench_x86_64", "geekbench_avx2", "geekbench.plar",
+                "geekbench-workload.plar",
+            ):
+                (geekbench / name).write_bytes(name.encode())
+            for name in ("vmlinuz", "initrd.img", "rootfs.raw", "firmware-disk.raw"):
+                (out / name).write_bytes(name.encode())
+            layout = {"esp_start_lba": 2048, "rootfs_start_lba": 81920}
+            (out / "firmware-disk-layout.json").write_text(json.dumps(layout))
+            (out / "packages.txt").write_text("linux-image-amd64 1\nfio 2\ninitramfs-tools 3\nlibc6 4\n")
+            (out / "builder.txt").write_text("mke2fs fixture\n")
+
+            manifest = make_debian_bench.write_manifest(out, iso, geekbench, "debian:13")
+
+            self.assertEqual(manifest["firmware_disk_layout"], layout)
+            self.assertEqual(
+                manifest["artifacts"]["firmware-disk.raw"],
+                make_debian_bench.sha256_file(out / "firmware-disk.raw"),
+            )
 
     def test_rip_hit_sidecar_is_reported_even_when_guest_budget_did_not_finish_benchmark(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

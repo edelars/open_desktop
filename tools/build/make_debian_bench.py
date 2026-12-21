@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Build the Debian bench disk: a Debian userland with Geekbench 6 and fio.
+"""Build Debian userland artifacts and one GPT ESP+ext4 firmware disk.
 
 The base system comes from the Debian netinst ISO in the project tree (`iso/`), the
 kernel, fio and initramfs-tools from the Debian mirror. A Docker builder (Debian 13,
-linux/amd64) makes the ext4 disk, the kernel and an initramfs that mounts the disk and
-runs `bench/run.sh`; the mode comes from the kernel command line (`od.nonce=bench-...`),
+linux/amd64) makes the ext4 rootfs, kernel and initramfs; the host-side image tool then
+combines the FAT32 ESP and ext4 rootfs into one GPT firmware disk. The initramfs mounts
+that rootfs and runs `bench/run.sh`; the mode comes from the kernel command line (`od.nonce=bench-...`),
 so one image serves every test mode, including the short mapping diagnostic. The payload and versions are recorded in
 `work/debian-bench/out/manifest.json`; the procedure and the run commands are in
 `docs/testing/DEBIAN_BENCH.md`.
@@ -30,6 +31,7 @@ ISO_TREE = WORK / "iso-tree"
 GEEKBENCH = WORK / "geekbench"
 BUILD = WORK / "build"
 OUT = WORK / "out"
+MAKE_TEST_DISK = ROOT / "tools" / "build" / "make_test_disk.py"
 # debian:13; docker selects the linux/amd64 variant for the build. The multi-arch manifest
 # observed on 2026-12-07 was sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2.
 BUILDER_IMAGE = "debian:13"
@@ -355,6 +357,18 @@ def run(command: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(command, check=True, **kwargs)
 
 
+def build_firmware_disk(out: Path) -> None:
+    """Create the pristine one-disk firmware base after the container build."""
+    run([
+        sys.executable, str(MAKE_TEST_DISK),
+        "--combined-fat32-rootfs", "--rootfs", str(out / "rootfs.raw"),
+        "--bootx64", str(out / "vmlinuz"),
+        "--boot-file", f"INITRD.IMG={out / 'initrd.img'}",
+        "--out", str(out / "firmware-disk.raw"),
+        "--layout-out", str(out / "firmware-disk-layout.json"),
+    ])
+
+
 def remove_tree(path: Path) -> None:
     """Remove a tree extracted from the ISO: its directories are read-only (0555)."""
     for root, directories, _ in os.walk(path):
@@ -383,7 +397,8 @@ def write_manifest(out: Path, iso: Path, geekbench_dir: Path, builder: str) -> d
         if " " in line
     )
     artifacts = {
-        name: sha256_file(out / name) for name in ("vmlinuz", "initrd.img", "rootfs.raw")
+        name: sha256_file(out / name)
+        for name in ("vmlinuz", "initrd.img", "rootfs.raw", "firmware-disk.raw")
     }
     manifest = {
         "source_iso": {"path": str(iso), "sha256": sha256_file(iso)},
@@ -405,6 +420,7 @@ def write_manifest(out: Path, iso: Path, geekbench_dir: Path, builder: str) -> d
             for name in ("linux-image-amd64", "fio", "initramfs-tools", "libc6")
         },
         "artifacts": artifacts,
+        "firmware_disk_layout": json.loads((out / "firmware-disk-layout.json").read_text()),
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
@@ -466,6 +482,8 @@ def main(argv: list[str] | None = None) -> int:
             args.builder, "bash", "/build.sh",
         ]
     )
+
+    build_firmware_disk(args.out)
 
     manifest = write_manifest(args.out, args.iso, args.geekbench_dir, args.builder)
     print(json.dumps(manifest, indent=2))

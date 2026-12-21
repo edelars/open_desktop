@@ -2,7 +2,7 @@
 """Run Debian CPU/disk benchmarks or capture a short Geekbench ELF mapping diagnostic.
 
 The image is built by `tools/build/make_debian_bench.py` (see docs/testing/DEBIAN_BENCH.md):
-one ext4 disk with a Debian userland, Geekbench 6 and fio. The image is the same for every
+one GPT disk with a FAT32 ESP and an ext4 Debian partition containing Geekbench 6 and fio. The image is the same for every
 run; the mode is a key on the kernel command line (`od.nonce=bench-geekbench`,
 `od.nonce=bench-geekbench-map`, `od.nonce=bench-geekbench-rip-hit`, or
 `od.nonce=bench-disk`).
@@ -12,12 +12,12 @@ run; the mode is a key on the kernel command line (`od.nonce=bench-geekbench`,
 
 Two boot paths:
 
-* `firmware` (default): the Debian kernel and initrd on an ESP, the image as a second NVMe
-  disk, booted by the UEFI firmware in the unified loop with Turbo. This is the accelerated
+* `firmware` (default): the Debian kernel and initrd on the ESP and Debian rootfs partition
+  on the same NVMe disk, booted by the UEFI firmware in the unified loop with Turbo. This is the accelerated
   path and the one that runs the full machine CPU profile. It is the proxy for Windows
   performance (faster than booting Windows, machine-readable result), so it must run in the
   same conditions as the Windows guest: `--guest windows` (same CPUID profile, CPL0 set and
-  MSR policy), the same multi-NVMe board, the NVMe write cache enabled (the Windows
+  MSR policy), one NVMe device, the NVMe write cache enabled (the Windows
   canonical run passes `--disk-write-cache` too) and no Turbo statistics overhead by
   default. The one necessary difference is `--msr-unknown gp`:
   the Debian kernel probes MSRs the virtual CPU does not model and handles the architectural
@@ -48,7 +48,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 ARTIFACTS = ROOT / "work" / "debian-bench" / "out"
 FIRMWARE = ROOT / "work" / "debian-bench" / "firmware.bin"
-MAKE_TEST_DISK = ROOT / "tools" / "build" / "make_test_disk.py"
 ACPI = ROOT / "tests" / "fixtures" / "guest" / "stage6" / "smp-init"
 # The board's ACPI manifest hash of the linux-direct path: the same for the 1/2/4-vCPU
 # NVMe blobs (docs/testing/SMP.md, S6-21).
@@ -445,8 +444,7 @@ def run_native(command: list[str], out_dir: Path, host_timeout_s: int | None) ->
 def firmware_runner_command(
     args: argparse.Namespace,
     out_dir: Path,
-    esp: Path,
-    working: Path,
+    disk: Path,
     seed: Path,
     com1: Path,
     budget: int,
@@ -455,8 +453,8 @@ def firmware_runner_command(
     command = [
         str(args.runner), "boot-firmware",
         "--image", str(FIRMWARE),
-        "--disk", str(esp), "--disk", str(working),
-        *(["--disk-write-cache", str(working)] if not args.no_write_cache else []),
+        "--disk", str(disk),
+        *(["--disk-write-cache", str(disk)] if not args.no_write_cache else []),
         "--nvme-pci",
         "--nvram-in", str(seed), "--nvram-out", str(out_dir / "nvram.out"),
         "--com1-out", str(com1),
@@ -485,14 +483,6 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
     """Boot through the UEFI firmware (unified loop, Turbo). Returns exit, console, stop kind, detail, report."""
     artifacts = args.artifacts_dir
     uuid = (artifacts / "rootfs.uuid").read_text().strip()
-    esp = out_dir / "esp.raw"
-    subprocess.run(
-        [sys.executable, str(MAKE_TEST_DISK), "--esp-fat32",
-         "--bootx64", str(artifacts / "vmlinuz"),
-         "--boot-file", f"INITRD.IMG={artifacts / 'initrd.img'}",
-         "--out", str(esp)],
-        check=True,
-    )
     rip_bias_arg = rip_hit_guest_bias_arg(
         args.mode, getattr(args, "rip_hit_load_bias", None)
     )
@@ -507,7 +497,7 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
     import firmware_linux_uefi_efivars_acpi as efi
 
     option = efi.esp_smoke.load_option(
-        efi.esp_smoke.hard_drive_node(esp) + efi.esp_smoke.file_node("BOOTX64.EFI"),
+        efi.esp_smoke.hard_drive_node(working) + efi.esp_smoke.file_node("BOOTX64.EFI"),
         (cmdline + "\0").encode("utf-16le"),
     )
     seed = out_dir / "seed.nv"
@@ -518,7 +508,7 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
     ]))
     com1 = out_dir / "com1.bin"
     # Debian's kernel probes MSRs the virtual CPU does not model; handle those with #GP.
-    command = firmware_runner_command(args, out_dir, esp, working, seed, com1, budget, host_timeout_s)
+    command = firmware_runner_command(args, out_dir, working, seed, com1, budget, host_timeout_s)
     print(" ".join(command), flush=True)
     exit_code, host_timed_out, forced_kill = run_native(command, out_dir, host_timeout_s)
     report = {}
@@ -711,10 +701,11 @@ def main(argv: list[str] | None = None) -> int:
     timeout_s = args.timeout_s if args.timeout_s is not None else DEFAULT_TIMEOUT_S[args.mode]
 
     artifacts = args.artifacts_dir
-    kernel, initrd, disk = artifacts / "vmlinuz", artifacts / "initrd.img", artifacts / "rootfs.raw"
+    kernel, initrd = artifacts / "vmlinuz", artifacts / "initrd.img"
+    disk = artifacts / ("firmware-disk.raw" if args.path == "firmware" else "rootfs.raw")
     required = [kernel, initrd, disk, args.runner]
     if args.path == "firmware":
-        required += [FIRMWARE, artifacts / "rootfs.uuid"]
+        required += [FIRMWARE, artifacts / "rootfs.uuid", artifacts / "firmware-disk-layout.json"]
     for path in required:
         if not path.is_file():
             print(f"missing {path}: build the image and the runner first", file=sys.stderr)

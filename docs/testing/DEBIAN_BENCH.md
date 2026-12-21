@@ -1,6 +1,8 @@
 # Замер скорости на образе Debian с Geekbench и fio
 
-Образ — один ext4-диск с минимальным Debian, Geekbench 6 и fio. Режим выбирается
+Образ firmware — один GPT-диск с FAT32 ESP и ext4-разделом минимального Debian,
+Geekbench 6 и fio. Для `linux-direct` отдельно сохраняется исходный ext4 `rootfs.raw`.
+Режим выбирается
 ключом командной строки ядра (`od.nonce=bench-geekbench` или `od.nonce=bench-disk`),
 поэтому один и тот же образ служит и для CPU-теста, и для теста диска. Результаты
 печатаются в COM1 гостя и сохраняются раннером в `stop.com1_text` отчёта JSON.
@@ -65,7 +67,9 @@ docker rm "$id"
 python3 tools/build/make_debian_bench.py
 ```
 
-`--manifest-only` пересобирает `manifest.json` из уже готовых артефактов, не запуская контейнер.
+`--manifest-only` пересобирает `manifest.json` из уже готовых артефактов, не запуская контейнер;
+после смены схемы образа сначала выполните обычную сборку, чтобы получить
+`firmware-disk.raw` и `firmware-disk-layout.json`.
 
 Режим `geekbench-map` — короткая диагностика загрузки ELF, не замер. Чтобы
 сохранить обычный образ, собирайте его в отдельный каталог и указывайте тот же
@@ -217,8 +221,12 @@ sudo -n nice -n -5 su senya -c "cd '$(pwd)' && python3 tools/bench/debian_bench.
 4. Кладёт `/bench/s6-smp-init` (initramfs-init, монтирует диск и делает `chroot`) и
    `/bench/run.sh` (выбирает режим по `/proc/cmdline`).
 5. Собирает initramfs только с модулями `nvme` и `ext4` и нашим init.
-6. Создаёт 8 ГиБ ext4 `rootfs.raw` (`mkfs.ext4 -d`, без монтирования) и выгружает
-   `vmlinuz`, `initrd.img`, `packages.txt`, `builder.txt`, `sha256.txt` и
+6. Создаёт 8 ГиБ ext4 `rootfs.raw` (`mkfs.ext4 -d`, без монтирования).
+7. В отдельном GPT-образе `firmware-disk.raw` размещает FAT32 ESP и побайтную
+   копию `rootfs.raw` в ext4-разделе. Оба раздела выровнены по 1 МиБ; sparse-ноли
+   rootfs пропускаются при копировании. `firmware-disk-layout.json` фиксирует LBA.
+8. Выгружает `vmlinuz`, `initrd.img`, `rootfs.raw`, `firmware-disk.raw`,
+   `firmware-disk-layout.json`, `packages.txt`, `builder.txt`, `sha256.txt` и
    `manifest.json` в каталоге `--out` (по умолчанию `work/debian-bench/out/`).
 
 Нужны: Docker (OrbStack), `bsdtar`, ISO по пути `iso/debian-13.7.0-amd64-netinst.iso`
@@ -234,15 +242,16 @@ python3 tools/bench/debian_bench.py --vcpus 4 --mode geekbench
 ```
 
 По умолчанию (`--path firmware`) образ грузится через UEFI-прошивку в unified-цикле с
-Turbo: Debian-ядро и initrd лежат на ESP, диск подключён вторым NVMe, CPUID-профиль —
+Turbo: Debian-ядро и initrd лежат на ESP раздела 1, rootfs находится в ext4-разделе 2
+того же GPT-диска, CPUID-профиль —
 полный профиль машины (как у Windows-гостя). Этот путь — прокси-замер производительности
 Windows (быстрее загрузки Windows, результат машиночитаем), поэтому условия те же, что у
 Windows-примера из `STAGE_7_REPORT.md`: `--guest windows` (тот же CPUID-профиль, CPL0-set
-и MSR-политика), плата multi-NVMe, RAM 4096, кеш записи NVMe включён (Windows-запуск
+и MSR-политика), один NVMe-диск, RAM 4096, кеш записи NVMe включён (Windows-запуск
 передаёт `--disk-write-cache` туда же), без `--turbo-stats`/`--turbo-profile` по умолчанию. Единственное необходимое
 различие — `--msr-unknown gp`: ядро Debian зондирует немоделируемые MSR и обрабатывает
 архитектурный `#GP(0)` через `rdmsr_safe`, где дефолтный стоп Windows-пути остановил бы
-прогон; Windows-бенч с неизвестными MSR не встречается, поэтому флаг его путь не меняет. Нужны multi-NVMe прошивка и раннер с тем
+прогон; Windows-бенч с неизвестными MSR не встречается, поэтому флаг его путь не меняет. Нужны прошивка и раннер с тем
 же feature:
 
 ```sh
@@ -259,8 +268,8 @@ cargo build --release -p od-runner --features s8-20-nvme-fixture --offline
 `stage4a-apic-sse2`) — подмножество полного. `--no-turbo` отключает шаблонный JIT,
 `--no-write-cache` подключает диск без кеша записи.
 
-Скрипт клонирует образ (APFS clone) в каталог прогона, поэтому исходный
-`rootfs.raw` не меняется, и запускает:
+Скрипт клонирует `rootfs.raw` (APFS clone) в каталог прогона, поэтому исходный
+ext4-образ не меняется. Он передаёт рабочую копию через `--rootfs-raw`:
 
 ```sh
 od-runner linux-direct --vmlinuz vmlinuz --initramfs initrd.img \
@@ -290,7 +299,7 @@ Geekbench исполняется), не дожидаясь его конца.
 
 `--host-timeout-s <секунды>` задаёт отдельный необязательный wall-clock cap только
 для firmware/unified запуска с 2 или 4 vCPU. Отсчёт начинается непосредственно
-перед запуском native `od-runner`, после подготовки ESP и копии диска; существующий
+перед запуском native `od-runner`, после подготовки UEFI variables и копии диска; существующий
 `--timeout-s` не переиспользуется и остаётся настройкой `linux-direct`. При
 истечении cap обёртка посылает только дочернему runner SIGTERM с native
 `--stop-on-sigterm`, ждёт до 30 секунд и затем посылает SIGKILL, если процесс

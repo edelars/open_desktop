@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import argparse
 from binascii import crc_hqx
+import errno
+import json
+import os
 import re
 import struct
 import uuid
@@ -19,6 +22,9 @@ ARRAY_BLOCKS = ENTRY_COUNT * ENTRY_SIZE // BLOCK
 DISK_ID = uuid.UUID("32345678-d0a7-4ee2-a14b-0277282a1f51")
 ESP = uuid.UUID("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
 BASIC_DATA = uuid.UUID("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")
+LINUX_FILESYSTEM = uuid.UUID("0fc63daf-8483-4772-8e79-3d69d8477de4")
+COMBINED_ESP_ID = uuid.UUID("d18b4a23-f6cb-42e4-a391-1b0320210001")
+COMBINED_ROOT_ID = uuid.UUID("d18b4a23-f6cb-42e4-a391-1b0320210002")
 PARTITIONS = (
     (1, ESP, uuid.UUID("ffff0001-a120-4280-b011-160000000001"), 64, 95, 0, "OD ESP"),
     (2, BASIC_DATA, uuid.UUID("ffff0002-a120-4280-b011-160000000002"), 96, 111, 2, "OD Hidden"),
@@ -182,6 +188,120 @@ def write_fat32(out: Path, damage: str, boot_files: tuple[tuple[bytes, bytes], .
         for lba, data in fat32_blocks(FAT32_START, FAT32_END - FAT32_START + 1, boot_files):
             disk.seek(lba * BLOCK)
             disk.write(data)
+
+
+def paths_alias(left: Path, right: Path) -> bool:
+    """Compare normalized paths and existing filesystem identities (including hardlinks)."""
+    if left.resolve() == right.resolve():
+        return True
+    try:
+        return left.exists() and right.exists() and os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
+def validate_combined_paths(out: Path, layout_out: Path | None, inputs: tuple[Path, ...]) -> str | None:
+    for source in inputs:
+        if paths_alias(out, source):
+            return f"combined disk output aliases an input: {source}"
+        if layout_out is not None and paths_alias(layout_out, source):
+            return f"layout output aliases an input: {source}"
+    if layout_out is not None and paths_alias(layout_out, out):
+        return "layout output aliases combined disk output"
+    return None
+
+
+def copy_file_preserving_holes(source: Path, target, target_offset: int) -> None:
+    """Copy sparse extents when SEEK_DATA/SEEK_HOLE are supported by the filesystem."""
+    unsupported = {errno.EINVAL, errno.ENOSYS, getattr(errno, "ENOTSUP", errno.EINVAL)}
+
+    def copy_range(input_file, start: int, end: int) -> None:
+        input_file.seek(start)
+        position = start
+        while position < end:
+            chunk = input_file.read(min(1 << 20, end - position))
+            if not chunk:
+                raise OSError("source ended inside a reported sparse data extent")
+            if any(chunk):
+                target.seek(target_offset + position)
+                target.write(chunk)
+            position += len(chunk)
+
+    with source.open("rb") as input_file:
+        source_fd = input_file.fileno()
+        try:
+            data = os.lseek(source_fd, 0, os.SEEK_DATA)
+        except (AttributeError, OSError) as error:
+            if isinstance(error, OSError) and error.errno == errno.ENXIO:
+                return
+            if not isinstance(error, AttributeError) and error.errno not in unsupported:
+                raise
+            copy_range(input_file, 0, source.stat().st_size)
+            return
+
+        size = source.stat().st_size
+        while data < size:
+            try:
+                hole = min(size, os.lseek(source_fd, data, os.SEEK_HOLE))
+            except OSError as error:
+                if error.errno not in unsupported:
+                    raise
+                copy_range(input_file, 0, size)
+                return
+            if hole <= data:
+                copy_range(input_file, 0, size)
+                return
+            copy_range(input_file, data, hole)
+            try:
+                data = os.lseek(source_fd, hole, os.SEEK_DATA)
+            except OSError as error:
+                if error.errno == errno.ENXIO:
+                    break
+                if error.errno not in unsupported:
+                    raise
+                copy_range(input_file, 0, size)
+                return
+def write_combined_fat32_rootfs(
+    out: Path,
+    rootfs: Path,
+    boot_files: tuple[tuple[bytes, bytes], ...] = (),
+) -> dict[str, int]:
+    """Write one GPT disk containing an ESP and a byte-preserved ext4 image."""
+    if paths_alias(out, rootfs):
+        raise ValueError("combined disk output must differ from the rootfs source")
+    rootfs_bytes = rootfs.stat().st_size
+    if rootfs_bytes == 0 or rootfs_bytes % BLOCK:
+        raise ValueError("rootfs image must be non-empty and sector aligned")
+
+    esp_start = FAT32_START
+    esp_blocks = FAT32_END - FAT32_START + 1
+    root_start = ((esp_start + esp_blocks + 2047) // 2048) * 2048
+    root_blocks = rootfs_bytes // BLOCK
+    root_end = root_start + root_blocks - 1
+    total_blocks = ((root_end + ARRAY_BLOCKS + 2 + 2047) // 2048) * 2048
+    if total_blocks <= root_end + ARRAY_BLOCKS + 1:
+        total_blocks = root_end + ARRAY_BLOCKS + 2
+    partitions = (
+        (1, ESP, COMBINED_ESP_ID, esp_start, esp_start + esp_blocks - 1, 0, "OD ESP"),
+        (2, LINUX_FILESYSTEM, COMBINED_ROOT_ID, root_start, root_end, 0, "OD Rootfs"),
+    )
+
+    with out.open("wb") as disk:
+        disk.truncate(total_blocks * BLOCK)
+        for lba, data in gpt_regions(total_blocks, partitions, "none"):
+            disk.seek(lba * BLOCK)
+            disk.write(data)
+        for lba, data in fat32_blocks(esp_start, esp_blocks, boot_files):
+            disk.seek(lba * BLOCK)
+            disk.write(data)
+        copy_file_preserving_holes(rootfs, disk, root_start * BLOCK)
+    return {
+        "esp_start_lba": esp_start,
+        "esp_end_lba": esp_start + esp_blocks - 1,
+        "rootfs_start_lba": root_start,
+        "rootfs_end_lba": root_end,
+        "disk_blocks": total_blocks,
+    }
 
 
 def write_iso9660(out: Path, app: bytes) -> None:
@@ -442,14 +562,20 @@ def main() -> None:
                         help="sectors of the GPT image (512 leaves room for a 257-sector transfer)")
     form = parser.add_mutually_exclusive_group()
     form.add_argument("--esp-fat32", action="store_true")
+    form.add_argument("--combined-fat32-rootfs", action="store_true",
+                      help="write one GPT disk with a FAT32 ESP and copied ext4 rootfs")
     form.add_argument("--iso9660", action="store_true")
     form.add_argument("--udf102", action="store_true")
+    parser.add_argument("--rootfs", type=Path, help="ext4 image for --combined-fat32-rootfs")
+    parser.add_argument("--layout-out", type=Path, help="write combined partition LBAs as JSON")
     parser.add_argument("--bootx64", type=Path, help="place this EFI image at \\EFI\\BOOT\\BOOTX64.EFI")
     parser.add_argument("--boot-probe", type=Path, help="place this EFI image at \\EFI\\BOOT\\CHECK.EFI")
     parser.add_argument("--boot-file", action="append", default=[], metavar="NAME.EXT=PATH",
                         help="place PATH at \\EFI\\BOOT\\NAME.EXT (8.3 name, upper case, repeatable)")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.layout_out is not None and not args.combined_fat32_rootfs:
+        parser.error("--layout-out requires --combined-fat32-rootfs")
     if args.iso9660 or args.udf102:
         if args.bootx64 is None or args.boot_probe or args.damage != "none":
             parser.error("optical media require --bootx64 and a clean single application")
@@ -462,8 +588,32 @@ def main() -> None:
             if path is not None
         ) + tuple(extra_boot_file(spec, parser) for spec in args.boot_file)
         write_fat32(args.out, args.damage, boot_files)
+    elif args.combined_fat32_rootfs:
+        if (args.damage != "none" or args.boot_probe is not None or args.rootfs is None
+                or args.bootx64 is None):
+            parser.error("--combined-fat32-rootfs needs --rootfs, --bootx64 and a clean GPT")
+        if not args.rootfs.is_file():
+            parser.error(f"rootfs image does not exist: {args.rootfs}")
+        inputs = [args.rootfs, args.bootx64]
+        for spec in args.boot_file:
+            _, separator, source = spec.partition("=")
+            if separator and source:
+                inputs.append(Path(source))
+        collision = validate_combined_paths(args.out, args.layout_out, tuple(inputs))
+        if collision is not None:
+            parser.error(collision)
+        boot_files = tuple(
+            (name, path.read_bytes())
+            for name, path in ((b"BOOTX64 EFI", args.bootx64), (b"CHECK   EFI", args.boot_probe))
+            if path is not None
+        ) + tuple(extra_boot_file(spec, parser) for spec in args.boot_file)
+        layout = write_combined_fat32_rootfs(args.out, args.rootfs, boot_files)
+        if args.layout_out:
+            args.layout_out.write_text(json.dumps(layout, indent=2) + "\n")
     elif args.bootx64 or args.boot_probe or args.boot_file:
-        parser.error("EFI files require --esp-fat32, --iso9660 or --udf102")
+        parser.error("EFI files require an ESP or optical image form")
+    elif args.rootfs is not None:
+        parser.error("--rootfs requires --combined-fat32-rootfs")
     else:
         args.out.write_bytes(image(args.damage, args.blocks))
 
