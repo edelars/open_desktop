@@ -536,14 +536,17 @@ Proposed gates:
    before access and #PF no-commit. L=1 AVX2 siblings remain Unsupported;
    CPUID is unchanged. Encoding and operation roles follow Intel SDM rev. 090
    Vol. 2B [PSIGNB/PSIGNW/PSIGND, p. 1724](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1724).
-   The next VEX.128 SSSE3 slice adds `VPMADDUBSW` (map 0F38, pp=66, WIG,
-   L=0): VEX.vvvv/SRC1 provides unsigned bytes and ModRM.r/m/SRC2 provides
-   signed bytes. Adjacent products are summed and saturated to signed words.
-   Tests include both saturation endpoints, mixed/non-saturating products,
-   operand-order discriminators, W=0/1, aliases, extended registers, upper
-   zeroing, unaligned exact m128 reads, pp #UD before access, L=1 Unsupported,
-   and second-page #PF without destination/RIP commit. CPUID remains unchanged.
-   Encoding and arithmetic follow Intel SDM rev. 090 Vol. 2B
+   `VPMADDUBSW` now supports AVX.128 and AVX2 VEX.256 (map 0F38, pp=66,
+   WIG, opcode 04): VEX.vvvv/SRC1 provides unsigned bytes and ModRM.r/m/SRC2
+   provides signed bytes. Adjacent products are summed and saturated to signed
+   words, with pairs lane-local at 256-bit width. Tests include both saturation
+   endpoints, mixed/non-saturating products, operand-role discriminators,
+   W=0/1, aliases, extended R/B and SIB.X, unaligned exact m128/m256 reads,
+   second-chunk #PF without destination/RIP commit, wrong pp/map and missing
+   XCR0 no-read, and unchanged flags/MXCSR. L=0 is AVX and L=1 is AVX2;
+   CPUID remains unchanged. This opcode is not present in the static Geekbench
+   GEMM inventory and no workload/performance claim follows. Encoding and
+   arithmetic follow Intel SDM rev. 090 Vol. 2B
    [VPMADDUBSW, p. 1596](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1596).
    The next VEX.128 SSSE3 slice adds `VPMULHRSW` (map 0F38, pp=66, WIG,
    L=0), with signed-word SRC1/SRC2 and modulo-i16 rounded-high products.

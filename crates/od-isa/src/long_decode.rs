@@ -3861,7 +3861,8 @@ pub enum Operation {
     },
     /// A7.2d: selected AVX.128 SSSE3 forms. `src1` is VEX.vvvv/SRC1 and
     /// `source` is ModRM.r/m/SRC2; VPSHUFB uses SRC2 as its control vector.
-    /// Their 256-bit AVX2 siblings stay unsupported.
+    /// Their 256-bit AVX2 siblings stay unsupported except VPMADDUBSW, whose
+    /// AVX2 form is admitted and executed lane-locally.
     VexSsse3Int {
         kind: Ssse3IntKind,
         destination: u8,
@@ -15600,8 +15601,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else {
             None
         };
-        // These VEX.128 SSSE3 forms are AVX-owned; their valid VEX.256 siblings
-        // require AVX2 and remain explicitly Unsupported in this slice.
+        // These VEX.128 SSSE3 forms are AVX-owned. Their valid VEX.256
+        // siblings require AVX2; only the separately covered PMADDUBSW sibling
+        // is admitted here, while the remaining wide forms stay Unsupported.
         let vex_ssse3 = match (vex.map, vex.pp, opcode_byte) {
             (2, 1, 0x00) => Some(Ssse3IntKind::Pshufb),
             (2, 1, 0x01) => Some(Ssse3IntKind::Phaddw),
@@ -16394,7 +16396,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 immediate,
             }
         } else if let Some(kind) = vex_ssse3 {
-            if vex.l {
+            if vex.l && kind != Ssse3IntKind::Pmaddubsw {
                 return Err(unsupported(self.length));
             }
             let immediate = if kind == Ssse3IntKind::Palignr {
