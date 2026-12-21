@@ -5254,3 +5254,14 @@ Single-Core File Compression в Debian с четырьмя vCPU.
 в рабочей 550. Все десять новых тестов прошли в обеих версиях.
 Замеры BG155–158 относятся к рабочей версии. Снижение S/P
 и риск замедления File Compression остаются открытыми.
+
+### Diagnostic-only Multi-Core section receipt window
+
+Подготовлен bounded режим `geekbench-section-window` для host receipt-time
+интервала Multi-Core Object Detection → Background Blur. Он повторно
+использует гостевой no-ASLR/network-isolated marker supervisor и его bounded
+clean shutdown, но не включает RIP-hit spec или counters и не считается score
+run. Host reader timestamps complete LF/CRLF COM1 lines as they arrive; artifact
+records offsets, monotonic receipt times, polling interval and raw COM1 hash.
+Точные guest emission times не известны, поэтому следующая проверка требует
+повторных A/A/A captures и оценки разброса; VM run не запускался в этой задаче.

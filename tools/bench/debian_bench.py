@@ -42,6 +42,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -52,17 +53,22 @@ ACPI = ROOT / "tests" / "fixtures" / "guest" / "stage6" / "smp-init"
 # The board's ACPI manifest hash of the linux-direct path: the same for the 1/2/4-vCPU
 # NVMe blobs (docs/testing/SMP.md, S6-21).
 ACPI_MANIFEST_HASH = "94ddada367e48ff19c2b79879797829214b533fa97e4ba20a8128c222e6c615a"
-MODES = ("geekbench", "geekbench-map", "geekbench-rip-hit", "disk")
+SECTION_WINDOW_MODE = "geekbench-section-window"
+SECTION_WINDOW_GUEST_MODE = "geekbench-rip-hit"
+SECTION_WINDOW_LOAD_BIAS = 0x555555400000
+SECTION_WINDOW_READER_POLL_NS = 5_000_000
+MODES = ("geekbench", "geekbench-map", "geekbench-rip-hit", SECTION_WINDOW_MODE, "disk")
 # A boot to the bench script is ~2.4e9 instructions; the tests below add their own work.
 DEFAULT_BUDGET = {"disk": 20_000_000_000, "geekbench": 150_000_000_000,
                   "geekbench-map": 20_000_000_000,
                   # Stop at the in-guest marker; this is a safety bound well below the
                   # previous full-suite retirement count, not a benchmark budget.
-                  "geekbench-rip-hit": 1_000_000_000_000}
+                  "geekbench-rip-hit": 1_000_000_000_000,
+                  SECTION_WINDOW_MODE: 6_000_000_000_000}
 # The timeout is the safety net above the budget at the measured rate (~2M guest instructions
 # per host second): 20e9 -> 4 h, 150e9 -> 48 h. The budget is the intended limit.
 DEFAULT_TIMEOUT_S = {"disk": 14_400, "geekbench": 172_800, "geekbench-map": 600,
-                     "geekbench-rip-hit": 3_600}
+                     "geekbench-rip-hit": 3_600, SECTION_WINDOW_MODE: 3_600}
 # A separate wall-clock cap for firmware runs. Unlike the instruction budget, it starts only
 # after image preparation, immediately before the native runner is spawned.
 HOST_TIMEOUT_GRACE_S = 30
@@ -174,6 +180,7 @@ def rip_hit_multicore_marker_seen(console: str) -> bool:
     multicore = False
     object_detection = False
     sequence_seen = False
+    stop_seen = False
     for raw_line in console.splitlines():
         line = raw_line.strip()
         if line == "Multi-Core":
@@ -183,7 +190,9 @@ def rip_hit_multicore_marker_seen(console: str) -> bool:
             object_detection = True
         elif multicore and object_detection and line == "Running Background Blur":
             sequence_seen = True
-    return sequence_seen and stop_line in console.splitlines()
+        elif sequence_seen and line == stop_line:
+            stop_seen = True
+    return sequence_seen and stop_seen
 
 
 def rip_hit_sidecar(args: argparse.Namespace) -> dict | None:
@@ -330,11 +339,82 @@ def rip_hit_load_bias(spec_path: Path) -> int:
 
 
 def rip_hit_guest_bias_arg(mode: str, bias: int | None = None) -> str:
-    if mode != "geekbench-rip-hit":
+    if mode not in ("geekbench-rip-hit", SECTION_WINDOW_MODE):
         return ""
     if bias is None:
-        raise ValueError("geekbench-rip-hit requires a validated load_bias")
+        raise ValueError(f"{mode} requires a validated load_bias")
     return f"od.rip-hit-load-bias=0x{bias:x}"
+
+
+class SectionWindowObserver:
+    """Timestamp complete COM1 lines when the continuous host reader receives them."""
+
+    def __init__(self) -> None:
+        self.pending = bytearray()
+        self.offset = 0
+        self.state = 0
+        self.invalid_order = False
+        self.object_detection: dict | None = None
+        self.background_blur: dict | None = None
+
+    def feed(self, chunk: bytes, receipt_monotonic_ns: int) -> None:
+        self.pending.extend(chunk)
+        while True:
+            newline = self.pending.find(b"\n")
+            if newline < 0:
+                return
+            raw = bytes(self.pending[: newline + 1])
+            del self.pending[: newline + 1]
+            start = self.offset
+            self.offset += len(raw)
+            line = raw[:-1]
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            text = line.decode("utf-8", "replace").strip()
+            event = {
+                "line": text,
+                "offset_start": start,
+                "offset_end": self.offset,
+                "receipt_monotonic_ns": receipt_monotonic_ns,
+            }
+            if text == "Multi-Core":
+                self.state = 1
+                continue
+            if self.state == 1 and text == "Running Object Detection":
+                self.object_detection = event
+                self.state = 2
+                continue
+            if self.state == 2:
+                if text == "Running Background Blur":
+                    self.background_blur = event
+                    self.state = 3
+                    continue
+                if text.startswith("Running ") or text in ("Single-Core", "Multi-Core"):
+                    self.invalid_order = True
+
+    def result(self) -> dict:
+        captured = (
+            self.state == 3
+            and not self.invalid_order
+            and self.object_detection is not None
+            and self.background_blur is not None
+            and self.background_blur["receipt_monotonic_ns"]
+            > self.object_detection["receipt_monotonic_ns"]
+        )
+        elapsed = None
+        if captured:
+            elapsed = (
+                self.background_blur["receipt_monotonic_ns"]
+                - self.object_detection["receipt_monotonic_ns"]
+            )
+        return {
+            "capture_status": "captured" if captured else "incomplete",
+            "invalid_order": self.invalid_order,
+            "object_detection": self.object_detection,
+            "background_blur": self.background_blur,
+            "elapsed_ns": elapsed,
+            "line_byte_offset": self.offset,
+        }
 
 
 def validate_rip_hit_output_path(spec_path: Path, out_dir: Path) -> str | None:
@@ -394,7 +474,7 @@ def terminate_and_reap(process: subprocess.Popen, grace_s: int) -> bool:
 
 
 def elf_map_capture_status(mode: str, lines: list[str]) -> str | None:
-    if mode not in ("geekbench-map", "geekbench-rip-hit"):
+    if mode not in ("geekbench-map", "geekbench-rip-hit", SECTION_WINDOW_MODE):
         return None
     for line in lines:
         match = ELF_MAP_LINE.fullmatch(line)
@@ -403,6 +483,40 @@ def elf_map_capture_status(mode: str, lines: list[str]) -> str | None:
                 return "captured"
             return "addr-no-randomize-not-set"
     return "not-captured"
+
+
+def section_window_bias_status(lines: list[str]) -> str:
+    for line in lines:
+        match = ELF_MAP_LINE.fullmatch(line)
+        if not match:
+            continue
+        if int(match.group(2), 16) <= int(match.group(1), 16):
+            return "invalid-map-range"
+        if not (int(match.group(3), 16) & ADDR_NO_RANDOMIZE):
+            return "addr-no-randomize-not-set"
+        return "verified" if int(match.group(1), 16) == SECTION_WINDOW_LOAD_BIAS else "bias-mismatch"
+    return "not-captured"
+
+
+def section_window_diagnostic_complete(
+    exit_code: int,
+    exit_kind: str | None,
+    console: str,
+    observer_result: dict,
+    reader_error: str | None,
+    bias_status: str,
+    elf_map_status: str,
+) -> bool:
+    return (
+        exit_code == 0
+        and exit_kind == "shutdown"
+        and sample_completed(exit_code, exit_kind, console, SECTION_WINDOW_GUEST_MODE)
+        and rip_hit_multicore_marker_seen(console)
+        and observer_result.get("capture_status") == "captured"
+        and reader_error is None
+        and bias_status == "verified"
+        and elf_map_status == "captured"
+    )
 
 
 def rip_hit_bias_status(args: argparse.Namespace, lines: list[str]) -> str | None:
@@ -441,6 +555,53 @@ def run_native(command: list[str], out_dir: Path, host_timeout_s: int | None) ->
     return exit_code, timed_out, forced_kill
 
 
+def run_native_section_window(
+    command: list[str], out_dir: Path, live_com1: Path, env: dict[str, str] | None = None
+) -> tuple[int, SectionWindowObserver, str | None]:
+    """Run until the guest's bounded stop while continuously tailing complete COM1 lines."""
+    observer = SectionWindowObserver()
+    reader_error: list[str] = []
+    stop_reader = threading.Event()
+
+    def read_com1() -> None:
+        while True:
+            try:
+                source = live_com1.open("rb")
+                break
+            except FileNotFoundError:
+                if stop_reader.wait(SECTION_WINDOW_READER_POLL_NS / 1_000_000_000):
+                    return
+            except OSError as error:
+                reader_error.append(str(error))
+                return
+        with source:
+            while True:
+                try:
+                    chunk = source.read()
+                except OSError as error:
+                    reader_error.append(str(error))
+                    return
+                if chunk:
+                    observer.feed(chunk, time.monotonic_ns())
+                elif stop_reader.is_set():
+                    return
+                else:
+                    stop_reader.wait(SECTION_WINDOW_READER_POLL_NS / 1_000_000_000)
+
+    with (out_dir / "stdout.txt").open("wb") as stdout, (out_dir / "stderr.txt").open("wb") as stderr:
+        process = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env)
+        reader = threading.Thread(target=read_com1, name="com1-section-window", daemon=True)
+        reader.start()
+        try:
+            exit_code = process.wait()
+        finally:
+            stop_reader.set()
+            reader.join(timeout=1.0)
+            if reader.is_alive():
+                reader_error.append("COM1 reader did not stop after runner exit")
+    return exit_code, observer, reader_error[0] if reader_error else None
+
+
 def firmware_runner_command(
     args: argparse.Namespace,
     out_dir: Path,
@@ -458,7 +619,7 @@ def firmware_runner_command(
         "--nvme-pci",
         "--nvram-in", str(seed), "--nvram-out", str(out_dir / "nvram.out"),
         "--com1-out", str(com1),
-        *(["--com1-live", str(out_dir / "com1-live.txt")] if args.com1_live else []),
+        *(["--com1-live", str(out_dir / "com1-live.txt")] if args.com1_live or args.mode == SECTION_WINDOW_MODE else []),
         "--budget", str(budget), "--ram-mib", str(args.ram_mib),
         "--cpu-loop", "unified", "--guest", "windows", "--msr-unknown", "gp",
         *(
@@ -483,15 +644,19 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
     """Boot through the UEFI firmware (unified loop, Turbo). Returns exit, console, stop kind, detail, report."""
     artifacts = args.artifacts_dir
     uuid = (artifacts / "rootfs.uuid").read_text().strip()
-    rip_bias_arg = rip_hit_guest_bias_arg(
-        args.mode, getattr(args, "rip_hit_load_bias", None)
+    guest_mode = SECTION_WINDOW_GUEST_MODE if args.mode == SECTION_WINDOW_MODE else args.mode
+    guest_bias = (
+        SECTION_WINDOW_LOAD_BIAS
+        if args.mode == SECTION_WINDOW_MODE
+        else getattr(args, "rip_hit_load_bias", None)
     )
+    rip_bias_arg = rip_hit_guest_bias_arg(guest_mode, guest_bias)
     if rip_bias_arg:
         rip_bias_arg += " "
     cmdline = (
         "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 8250.nr_uarts=1 "
         f"initrd=\\EFI\\BOOT\\INITRD.IMG root=UUID={uuid} rw rootwait init=/bench/run.sh "
-        f"od.nonce=bench-{args.mode} {rip_bias_arg}nokaslr"
+        f"od.nonce=bench-{guest_mode} {rip_bias_arg}nokaslr"
     )
     sys.path.insert(0, str(ROOT / "tests" / "system"))
     import firmware_linux_uefi_efivars_acpi as efi
@@ -510,7 +675,17 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
     # Debian's kernel probes MSRs the virtual CPU does not model; handle those with #GP.
     command = firmware_runner_command(args, out_dir, working, seed, com1, budget, host_timeout_s)
     print(" ".join(command), flush=True)
-    exit_code, host_timed_out, forced_kill = run_native(command, out_dir, host_timeout_s)
+    if args.mode == SECTION_WINDOW_MODE:
+        exit_code, observer, reader_error = run_native_section_window(
+            command, out_dir, out_dir / "com1-live.txt",
+            {**os.environ, "OD_WINDOWS_2P_QUANTUM": "65536"},
+        )
+        args.section_window_observer = observer
+        args.section_window_reader_error = reader_error
+        host_timed_out = False
+        forced_kill = False
+    else:
+        exit_code, host_timed_out, forced_kill = run_native(command, out_dir, host_timeout_s)
     report = {}
     stdout_text = (out_dir / "stdout.txt").read_text(errors="replace")
     for line in reversed(stdout_text.splitlines()):
@@ -648,6 +823,21 @@ def main(argv: list[str] | None = None) -> int:
         help="linux-direct only: run the general interpreter step only (the reference, much slower)",
     )
     args = parser.parse_args(argv)
+    if args.mode == SECTION_WINDOW_MODE:
+        if args.path != "firmware":
+            parser.error(f"--mode {SECTION_WINDOW_MODE} requires --path firmware")
+        if args.vcpus != 4:
+            parser.error(f"--mode {SECTION_WINDOW_MODE} requires --vcpus 4")
+        if args.quantum != 65_536:
+            parser.error(f"--mode {SECTION_WINDOW_MODE} requires --quantum 65536")
+        if args.budget is not None and args.budget != DEFAULT_BUDGET[SECTION_WINDOW_MODE]:
+            parser.error(f"--mode {SECTION_WINDOW_MODE} requires --budget {DEFAULT_BUDGET[SECTION_WINDOW_MODE]}")
+        if args.host_timeout_s is not None:
+            parser.error(f"--mode {SECTION_WINDOW_MODE} is guest-marker bounded and does not support --host-timeout-s")
+        if args.rip_hit_spec is not None:
+            parser.error(f"--rip-hit-spec is not used by --mode {SECTION_WINDOW_MODE}")
+        if args.turbo_stats or args.turbo_profile or args.page_fault_signature or args.stop_snapshot or args.no_write_cache:
+            parser.error(f"--mode {SECTION_WINDOW_MODE} does not allow extra diagnostics or --no-write-cache")
     if args.mode == "geekbench-map" and args.path != "firmware":
         parser.error("--mode geekbench-map requires --path firmware")
     if args.mode == "geekbench-map" and args.vcpus != 4:
@@ -714,6 +904,13 @@ def main(argv: list[str] | None = None) -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     out_dir = args.out_dir or ROOT / "work" / "debian-bench" / "runs" / f"{stamp}-{args.path}-{args.mode}-{args.vcpus}vcpu"
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.mode == SECTION_WINDOW_MODE:
+        stale = [out_dir / name for name in (
+            "com1-live.txt", "section-window.json", "stdout.txt", "stderr.txt", "console.txt", "summary.json",
+        ) if (out_dir / name).exists()]
+        if stale:
+            print(f"section-window output directory contains stale artifacts: {stale[0]}", file=sys.stderr)
+            return 2
     if args.mode == "geekbench-rip-hit":
         error = validate_rip_hit_output_path(args.rip_hit_spec, out_dir)
         if error is not None:
@@ -764,12 +961,53 @@ def main(argv: list[str] | None = None) -> int:
         args.mode, guest_completed, rip_hit_stop_marker, rip_hit, rip_hit_bias
     )
     completed = guest_completed
+    section_window = None
+    if args.mode == SECTION_WINDOW_MODE:
+        live_path = out_dir / "com1-live.txt"
+        live_bytes = live_path.read_bytes() if live_path.exists() else b""
+        observer_result = args.section_window_observer.result()
+        elf_map_status = elf_map_capture_status(SECTION_WINDOW_MODE, elf_map_lines)
+        section_bias_status = section_window_bias_status(elf_map_lines)
+        section_complete = section_window_diagnostic_complete(
+            exit_code,
+            exit_kind,
+            console,
+            observer_result,
+            args.section_window_reader_error,
+            section_bias_status,
+            elf_map_status,
+        )
+        section_window = {
+            "mode": SECTION_WINDOW_MODE,
+            "capture_status": "captured" if section_complete else "incomplete",
+            "diagnostic_only": True,
+            "benchmark_completed": False,
+            "markers": observer_result,
+            "reader": {
+                "clock": "host time.monotonic_ns receipt time",
+                "poll_interval_ns": SECTION_WINDOW_READER_POLL_NS,
+                "error": args.section_window_reader_error,
+            },
+            "guest": {
+                "rip_hit_stop_marker_reached": rip_hit_stop_marker,
+                "elf_map_capture_status": elf_map_status,
+                "elf_map_load_bias_status": section_bias_status,
+                "runner_stop_exit_kind": exit_kind,
+                "runner_exit_code": exit_code,
+            },
+            "com1_live_path": str(live_path),
+            "com1_live_sha256": hashlib.sha256(live_bytes).hexdigest(),
+            "budget": budget,
+            "vcpus": args.vcpus,
+            "quantum": args.quantum,
+        }
+        (out_dir / "section-window.json").write_text(json.dumps(section_window, indent=2) + "\n")
     fio = [line for line in console.splitlines() if "ODBENCH-FIO" in line or line.count(";") >= 10]
     summary = {
         "path": args.path,
         "mode": args.mode,
         "artifacts_dir": str(artifacts),
-        "diagnostic_only": args.mode in ("geekbench-map", "geekbench-rip-hit"),
+        "diagnostic_only": args.mode in ("geekbench-map", "geekbench-rip-hit", SECTION_WINDOW_MODE),
         "elf_map_capture_status": elf_map_status,
         "elf_map_lines": elf_map_lines,
         "rip_hit_spec": str(args.rip_hit_spec) if args.rip_hit_spec is not None else None,
@@ -801,16 +1039,18 @@ def main(argv: list[str] | None = None) -> int:
         "host_timeout_forced_kill": forced_kill,
         "rootfs_write_cache": not args.no_write_cache,
         "exit": exit_code,
-        "completed": completed,
+        "completed": completed if args.mode != SECTION_WINDOW_MODE else False,
         "benchmark_completed": args.mode == "geekbench" and completed,
         "stop_exit_kind": completion["stop_exit_kind"],
         "stop_exit_detail": exit_detail,
-        "host_wall_seconds": round(wall, 3),
-        "retired": report.get("retired"),
+        "host_wall_seconds": None if args.mode == SECTION_WINDOW_MODE else round(wall, 3),
+        "retired": None if args.mode == SECTION_WINDOW_MODE else report.get("retired"),
         "console_sha256": hashlib.sha256(console.encode()).hexdigest(),
-        "geekbench_lines": geekbench,
+        "geekbench_lines": [] if args.mode == SECTION_WINDOW_MODE else geekbench,
         "fio_lines": fio,
     }
+    if section_window is not None:
+        summary["section_window"] = section_window
     if args.page_fault_signature is not None:
         summary["page_fault_signature"] = args.page_fault_signature.lower()
     if args.path == "linux-direct":
@@ -818,6 +1058,8 @@ def main(argv: list[str] | None = None) -> int:
         summary["cpuid_profile"] = args.cpuid_profile
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
+    if args.mode == SECTION_WINDOW_MODE:
+        return 0 if section_window and section_window["capture_status"] == "captured" else 1
     return 0 if (diagnostic_complete if args.mode == "geekbench-rip-hit" else completed) else 1
 
 

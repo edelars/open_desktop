@@ -213,6 +213,50 @@ sudo -n nice -n -5 su senya -c "cd '$(pwd)' && python3 tools/bench/debian_bench.
 Итоговый nice процесса после запуска надо подтвердить отдельно. Не трактовать
 количество hits как время или ускорение.
 
+### Чистое окно Object Detection → Background Blur
+
+`geekbench-section-window` измеряет только интервал между первыми полученными
+host reader полными COM1-строками `Running Object Detection` и
+`Running Background Blur` после заголовка `Multi-Core`. Reader читает только
+новые байты `com1-live.txt` непрерывным tail-loop; каждая полная LF/CRLF-строка
+получает `time.monotonic_ns()` при первом чтении содержащего её чанка. JSON
+сохраняет границы byte offsets, receipt timestamps и период polling 5 ms вместе
+с сырым `com1-live.txt` и его SHA-256. Это время доставки COM1 на host, а не
+точное время генерации гостем; сравнивать только одинаковые A/A/A прогоны и
+проверять разброс до выводов о нагрузке.
+
+Режим повторно использует guest-side bounded marker stop из
+`geekbench-rip-hit`, но не передаёт `--rip-hit-spec` и не собирает RIP counters,
+Turbo stats/profile, #PF signatures или stop snapshot. Он сохраняет 4 vCPU,
+quantum 65536, budget `6e12`, no-ASLR проверку с bias `0x555555400000` и
+`unshare --net` вокруг Geekbench. Guest network namespace запрещает upload;
+после Multi-Core marker guest сам завершает процесс и делает clean Shutdown.
+Host не отправляет SIGTERM. Capture успешен только при точной последовательности
+Multi-Core → Object Detection → Background Blur в live reader и COM1 console,
+verified load bias, `RIP_HIT_STOP ... status=marker`, успешном
+`ODBENCH-END mode=geekbench-rip-hit`, и runner `Shutdown`. Иначе
+`section-window.json` остаётся `capture_status=incomplete`; budget stop не
+считается измеренным окном.
+
+Пример команды (требует отдельного артефактного каталога с текущим firmware
+образом и собранного release runner):
+
+```sh
+run="work/debian-bench/runs/geekbench-section-window-$(date -u +%Y%m%d-%H%M%S)"
+sudo -n nice -n -5 su "$USER" -c "cd '$(pwd)' && python3 tools/bench/debian_bench.py \
+  --artifacts-dir work/debian-bench/out-geekbench-rip-hit-multicore \
+  --vcpus 4 --mode geekbench-section-window --budget 6000000000000 --out-dir '$run'"
+```
+
+Это диагностическое timing capture, не Geekbench score run. Не запускать с
+`--host-timeout-s`, `--rip-hit-spec`, `--turbo-stats`, `--turbo-profile`,
+`--page-fault-signature`, `--stop-snapshot` или `--no-write-cache`.
+Успешный результат лежит в `$run/section-window.json`; `summary.json` оставляет
+`benchmark_completed=false` и `completed=false`.
+После старта отдельно подтвердить `nice=-5` для процесса runner. Не сравнивать
+одиночные интервалы как ускорение: сначала получить одинаковые A/A/A capture и
+проверить разброс host-receipt длительности.
+
 Что делает скрипт:
 
 1. Один раз распаковывает ISO в `work/debian-bench/iso-tree/` (`bsdtar`).

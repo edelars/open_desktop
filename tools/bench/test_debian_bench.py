@@ -13,6 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 from debian_bench import (
+    SECTION_WINDOW_MODE,
+    SectionWindowObserver,
     elf_map_capture_status,
     firmware_runner_command,
     main,
@@ -21,7 +23,10 @@ from debian_bench import (
     rip_hit_guest_bias_arg,
     rip_hit_load_bias,
     rip_hit_multicore_marker_seen,
+    section_window_bias_status,
+    section_window_diagnostic_complete,
     rip_hit_sidecar,
+    run_native_section_window,
     validate_rip_hit_output_path,
     result_completed,
     run_completion_fields,
@@ -262,6 +267,118 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
         self.assertIn("--msr-unknown", command)
         self.assertNotIn("--stop-on-sigterm", command)
         self.assertEqual(command[command.index("--budget") + 1], "1000000000000")
+
+
+class GeekbenchSectionWindowTests(unittest.TestCase):
+    def test_section_window_requires_clean_firmware_configuration(self) -> None:
+        for argv, expected in (
+            (["--path", "linux-direct", "--mode", SECTION_WINDOW_MODE, "--vcpus", "4"], "requires --path firmware"),
+            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "2"], "requires --vcpus 4"),
+            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--quantum", "4096"], "requires --quantum 65536"),
+            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--budget", "1000"], "requires --budget"),
+            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--host-timeout-s", "60"], "does not support --host-timeout-s"),
+            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--turbo-stats"], "does not allow extra diagnostics"),
+            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--stop-snapshot"], "does not allow extra diagnostics"),
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                main(argv)
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn(expected, stderr.getvalue())
+
+    def test_section_window_runner_forces_live_com1_without_rip_or_turbo_instrumentation(self) -> None:
+        args = SimpleNamespace(
+            runner=Path("target/release/od-runner"), mode=SECTION_WINDOW_MODE,
+            no_write_cache=False, com1_live=False, ram_mib=4096,
+            page_fault_signature=None, turbo_stats=False, turbo_profile=False,
+            stop_snapshot=False, vcpus=4, rip_hit_spec=None,
+        )
+        command = firmware_runner_command(
+            args, Path("run"), Path("working.raw"), Path("seed.nv"),
+            Path("com1.bin"), 6_000_000_000_000, None,
+        )
+        self.assertEqual(command[command.index("--com1-live") + 1], str(Path("run") / "com1-live.txt"))
+        self.assertNotIn("--rip-hit-spec", command)
+        self.assertNotIn("--turbo-stats", command)
+        self.assertNotIn("--turbo-profile", command)
+        self.assertNotIn("--page-fault-signature", command)
+        self.assertNotIn("--stop-snapshot", command)
+        self.assertNotIn("--stop-on-sigterm", command)
+        self.assertEqual(command[command.index("--budget") + 1], "6000000000000")
+
+    def test_section_window_observer_times_complete_ordered_multicore_lines(self) -> None:
+        observer = SectionWindowObserver()
+        observer.feed(b"Single-Core\r\nRunning Object Detection\n", 10)
+        observer.feed(b"Multi-Core\r\n  Running Object Detection\r", 20)
+        observer.feed(b"\nprogress\n", 30)
+        observer.feed(b"  Running Background Blur\r\n", 40)
+        result = observer.result()
+        self.assertEqual(result["capture_status"], "captured")
+        self.assertEqual(result["object_detection"]["receipt_monotonic_ns"], 30)
+        self.assertEqual(result["background_blur"]["receipt_monotonic_ns"], 40)
+        self.assertEqual(result["elapsed_ns"], 10)
+        self.assertEqual(result["object_detection"]["offset_start"], len(b"Single-Core\r\nRunning Object Detection\nMulti-Core\r\n"))
+        self.assertEqual(result["background_blur"]["line"], "Running Background Blur")
+
+    def test_section_window_rejects_out_of_order_or_coalesced_receipts(self) -> None:
+        out_of_order = SectionWindowObserver()
+        out_of_order.feed(b"Multi-Core\nRunning Background Blur\nRunning Object Detection\n", 1)
+        self.assertEqual(out_of_order.result()["capture_status"], "incomplete")
+        coalesced = SectionWindowObserver()
+        coalesced.feed(b"Multi-Core\nRunning Object Detection\n", 10)
+        coalesced.feed(b"Running Background Blur\n", 10)
+        self.assertEqual(coalesced.result()["capture_status"], "incomplete")
+
+    def test_section_window_reader_tails_incremental_file_without_read_text(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            live = out / "com1-live.txt"
+            script = (
+                "import os,pathlib,sys,time; print(os.environ['OD_WINDOWS_2P_QUANTUM'], flush=True); "
+                "p=pathlib.Path(sys.argv[1]); "
+                "f=p.open('wb'); f.write(b'Multi-Core\\nRunning Object Detection\\n'); f.flush(); "
+                "time.sleep(0.05); f.write(b'Running Background Blur\\r\\n'); f.flush(); "
+                "time.sleep(0.05); f.close()"
+            )
+            exit_code, observer, reader_error = run_native_section_window(
+                [sys.executable, "-c", script, str(live)], out, live,
+                {**os.environ, "OD_WINDOWS_2P_QUANTUM": "65536"},
+            )
+            self.assertEqual(exit_code, 0)
+            self.assertIsNone(reader_error)
+            result = observer.result()
+            self.assertEqual(result["capture_status"], "captured")
+            self.assertGreater(result["background_blur"]["receipt_monotonic_ns"], result["object_detection"]["receipt_monotonic_ns"])
+            self.assertIn("65536", (out / "stdout.txt").read_text())
+
+    def test_section_window_requires_guest_marker_bias_and_clean_shutdown(self) -> None:
+        map_line = (
+            "ELF_MAP status=captured pid=19 start=555555400000 end=555555500000 perms=r-xp "
+            "offset=00000000 personality=00040000 launch=setarch-addr-no-randomize "
+            "path=/opt/geekbench/geekbench_x86_64"
+        )
+        self.assertEqual(section_window_bias_status([map_line]), "verified")
+        self.assertEqual(section_window_bias_status([map_line.replace("555555400000", "555555300000", 1)]), "bias-mismatch")
+        self.assertEqual(section_window_bias_status([]), "not-captured")
+        console = "\n".join((
+            map_line,
+            "Multi-Core", "Running Object Detection", "Running Background Blur",
+            "RIP_HIT_STOP mode=geekbench-rip-hit status=marker section=Multi-Core "
+            "sequence=Running Object Detection>Running Background Blur",
+            "ODBENCH-END mode=geekbench-rip-hit seconds=42 status=0",
+        ))
+        observer = SectionWindowObserver()
+        observer.feed(b"Multi-Core\nRunning Object Detection\n", 10)
+        observer.feed(b"Running Background Blur\n", 20)
+        self.assertTrue(section_window_diagnostic_complete(
+            0, "shutdown", console, observer.result(), None, "verified", "captured"
+        ))
+        self.assertFalse(section_window_diagnostic_complete(
+            0, "budget_exhausted", console, observer.result(), None, "verified", "captured"
+        ))
+        self.assertFalse(section_window_diagnostic_complete(
+            0, "shutdown", console, observer.result(), "reader failed", "verified", "captured"
+        ))
 
 
 class FirmwareDiskBuilderTests(unittest.TestCase):
@@ -534,6 +651,12 @@ class FirmwareDiskBuilderTests(unittest.TestCase):
         ))
         self.assertTrue(rip_hit_multicore_marker_seen(multicore))
         self.assertFalse(rip_hit_multicore_marker_seen(multicore.replace("Multi-Core", "Other")))
+        stop_before_sequence = "\n".join((
+            "RIP_HIT_STOP mode=geekbench-rip-hit status=marker section=Multi-Core "
+            "sequence=Running Object Detection>Running Background Blur",
+            "Multi-Core", "Running Object Detection", "Running Background Blur",
+        ))
+        self.assertFalse(rip_hit_multicore_marker_seen(stop_before_sequence))
 
     def test_linux_direct_rejects_firmware_host_timeout_without_using_timeout_s(self) -> None:
         stderr = io.StringIO()
