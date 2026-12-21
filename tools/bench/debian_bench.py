@@ -353,6 +353,7 @@ def validate_rip_hit_output_path(spec_path: Path, out_dir: Path) -> str | None:
         for name in (
             "summary.json", "console.txt", "stdout.txt", "stderr.txt", "working.raw",
             "esp.raw", "seed.nv", "nvram.out", "com1.bin", "com1-live.txt", "boot.json",
+            "stop-snapshot.json",
         )
     }
     spec_resolved = spec_path.resolve()
@@ -471,7 +472,7 @@ def firmware_runner_command(
           if args.page_fault_signature is not None else []),
         *(["--turbo-stats"] if args.turbo_stats else []),
         *(["--turbo-profile"] if args.turbo_profile else []),
-        *(["--stop-snapshot"] if args.stop_snapshot else []),
+        *(["--stop-snapshot", str(out_dir / "stop-snapshot.json")] if args.stop_snapshot else []),
         *(["--stop-on-sigterm"] if host_timeout_s is not None else []),
     ]
     if args.vcpus > 1:

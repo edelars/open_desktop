@@ -240,7 +240,7 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
             page_fault_signature=None,
             turbo_stats=False,
             turbo_profile=False,
-            stop_snapshot=False,
+            stop_snapshot=True,
             vcpus=4,
             rip_hit_spec=spec,
         )
@@ -255,6 +255,8 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
             None,
         )
         self.assertEqual(command[command.index("--rip-hit-spec") + 1], str(spec))
+        snapshot_index = command.index("--stop-snapshot")
+        self.assertEqual(command[snapshot_index + 1], str(Path("run") / "stop-snapshot.json"))
         self.assertIn("--msr-unknown", command)
         self.assertNotIn("--stop-on-sigterm", command)
         self.assertEqual(command[command.index("--budget") + 1], "1000000000000")
@@ -357,11 +359,18 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
             spec = out / "stdout.txt"
             spec.write_text(json.dumps({"output_path": "hits.json"}))
             self.assertIn("spec must not alias", validate_rip_hit_output_path(spec, out))
+            snapshot = out / "stop-snapshot.json"
+            snapshot.write_text(json.dumps({"output_path": str(root / "hits-snapshot.json")}))
+            self.assertIn("spec must not alias", validate_rip_hit_output_path(snapshot, out))
             external = root / "external-spec.json"
             external.write_text(json.dumps({"output_path": str(root / "hits-2.json")}))
             out_stdout = out / "stdout.txt"
             out_stdout.unlink()
             os.link(external, out_stdout)
+            self.assertIn("hardlink", validate_rip_hit_output_path(external, out))
+            out_stdout.unlink()
+            snapshot.unlink()
+            os.link(external, snapshot)
             self.assertIn("hardlink", validate_rip_hit_output_path(external, out))
 
     def test_rip_hit_requires_this_run_mapping_to_match_explicit_bias(self) -> None:
