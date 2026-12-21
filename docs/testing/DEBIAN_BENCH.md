@@ -78,10 +78,18 @@ python3 tools/bench/debian_bench.py --artifacts-dir work/debian-bench/out-geekbe
 ```
 
 Он использует тот же firmware/unified запуск с четырьмя vCPU и запускает
-`/opt/geekbench/geekbench6 --cpu`. Гостевой скрипт до 10 секунд ищет точный
+`setarch --addr-no-randomize ./geekbench6 --cpu`. Пакет `util-linux` с
+[`/usr/bin/setarch`](https://packages.debian.org/trixie/amd64/util-linux/filelist)
+входит в текущий диагностический образ, а сборка проверяет наличие этого файла.
+Гостевой скрипт до 10 секунд ищет точный
 процесс `/opt/geekbench/geekbench_x86_64`, печатает в COM1 строку `ELF_MAP` с
 PID, диапазоном `start`–`end`, правами, offset `00000000` и точным путём из
-`/proc/<pid>/maps`, затем
+`/proc/<pid>/maps`; строка также содержит `/proc/<pid>/personality` и метку
+`launch=setarch-addr-no-randomize`. Host parser принимает запись только когда
+в personality установлен `ADDR_NO_RANDOMIZE`; map run считается успешным только
+при прошедшей проверку записи. Из-за принудительно отключённого
+ASLR этот режим только диагностический: его запуск и команда не являются
+валидным score run. Затем скрипт
 посылает Geekbench `TERM` и завершает оболочку. Если процесс или такое
 отображение не найдены, строка содержит причину и статус диагностики ненулевой.
 Это не ждёт секции Geekbench, не отправляет результат на сайт и не создаёт
@@ -92,11 +100,14 @@ PID, диапазоном `start`–`end`, правами, offset `00000000` и 
 
 `geekbench_x86_64` в текущем payload — PIE (`ET_DYN`); его первый исполняемый
 `PT_LOAD` имеет `p_offset=0`, `p_vaddr=0`. Поэтому для строки с offset `00000000`
-текущий load bias равен адресу начала отображения. Это значение относится
-только к пойманному процессу: пользовательский ASLR остаётся включённым, и
-следующий запуск может получить другой адрес. Не переносите bias из
-`geekbench-map` в другой запуск без подтверждения отображения именно этого
-процесса. В `--rip-hit-spec` поле `elf_vaddr` — виртуальный адрес инструкции
+текущий load bias равен адресу начала отображения. Probe ставит
+`ADDR_NO_RANDOMIZE` только для запущенного процесса и его потомков; один захват
+ещё не доказывает стабильность адреса между загрузками. Перед применением
+`load_bias` из `geekbench-map` в отдельном `--rip-hit-spec` запуске требуется
+повторить map probe и подтвердить тот же bias, а hit run должен запускать
+Geekbench той же `setarch` command. Если bias различается, для второго запуска
+нужен новый spec из его собственного mapping. В `--rip-hit-spec` поле
+`elf_vaddr` — виртуальный адрес инструкции
 в ELF (координата `PT_LOAD.p_vaddr`), а runtime guest RIP вычисляется как
 `load_bias + elf_vaddr`.
 

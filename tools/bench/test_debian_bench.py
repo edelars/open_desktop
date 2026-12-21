@@ -15,6 +15,7 @@ from debian_bench import (
     elf_map_capture_status,
     firmware_runner_command,
     main,
+    result_completed,
     run_completion_fields,
     run_native,
     sample_completed,
@@ -210,23 +211,42 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
         self.assertEqual(
             elf_map_capture_status(
                 "geekbench-map",
-                ["ELF_MAP status=captured pid=19 start=7f00 end=7f10 perms=r-xp offset=00000000 path=/opt/geekbench/geekbench_x86_64"],
+                ["ELF_MAP status=captured pid=19 start=7f00 end=7f10 perms=r-xp offset=00000000 personality=00040000 launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64"],
             ),
             "captured",
         )
+        self.assertEqual(
+            elf_map_capture_status(
+                "geekbench-map",
+                ["ELF_MAP status=captured pid=19 start=7f00 end=7f10 perms=r-xp offset=00000000 personality=00000000 launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64"],
+            ),
+            "addr-no-randomize-not-set",
+        )
         for invalid in (
             "ELF_MAP status=captured pid=19",
-            "ELF_MAP status=captured pid=19 start=7f00 end=7f10 perms=r-xp offset=00001000 path=/opt/geekbench/geekbench_x86_64",
-            "ELF_MAP status=captured pid=19 start=7f00 end=7f10 perms=r-xp offset=00000000 path=/tmp/other",
-            "ELF_MAP status=captured pid=19 start=7f10 end=7f00 perms=r-xp offset=00000000 path=/opt/geekbench/geekbench_x86_64",
+            "ELF_MAP status=captured pid=19 start=7f00 end=7f10 perms=r-xp offset=00001000 personality=00040000 launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64",
+            "ELF_MAP status=captured pid=19 start=7f00 end=7f10 perms=r-xp offset=00000000 personality=00040000 launch=setarch-addr-no-randomize path=/tmp/other",
+            "ELF_MAP status=captured pid=19 start=7f10 end=7f00 perms=r-xp offset=00000000 personality=00040000 launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64",
+            "ELF_MAP status=captured pid=19 start=7f00 end=7f10 perms=r-xp offset=00000000 personality=00040000 launch=setarch-other path=/opt/geekbench/geekbench_x86_64",
         ):
             self.assertEqual(elf_map_capture_status("geekbench-map", [invalid]), "not-captured")
         self.assertIsNone(elf_map_capture_status("geekbench", ["ELF_MAP pid=19 ..."]))
 
+    def test_map_result_requires_validated_personality_mapping(self) -> None:
+        self.assertTrue(result_completed(True, "geekbench", None))
+        self.assertTrue(result_completed(True, "geekbench-map", "captured"))
+        self.assertFalse(result_completed(True, "geekbench-map", "not-captured"))
+        self.assertFalse(result_completed(True, "geekbench-map", "addr-no-randomize-not-set"))
+        self.assertFalse(result_completed(False, "geekbench-map", "captured"))
+
     def test_guest_recipe_emits_offset_zero_map_and_stops_target(self) -> None:
         recipe = make_debian_bench.CONTAINER_BUILD
         self.assertIn("geekbench-map)", recipe)
-        self.assertIn("./geekbench6 --cpu &", recipe)
+        self.assertIn("setarch --addr-no-randomize ./geekbench6 --cpu &", recipe)
+        self.assertIn('personality=$(cat "/proc/$target/personality"', recipe)
+        self.assertIn('ELF_MAP status=addr-no-randomize-not-set', recipe)
+        self.assertIn("launch=setarch-addr-no-randomize", recipe)
+        self.assertIn("test -x /rootfs/usr/bin/setarch", recipe)
         self.assertIn('/opt/geekbench/geekbench_x86_64', recipe)
         self.assertIn('ELF_MAP status=captured pid=%s', recipe)
         self.assertIn('kill -TERM "$target"', recipe)

@@ -66,8 +66,10 @@ COMPLETED_STOPS = ("shutdown", "halted")
 END_LINE = re.compile(r"ODBENCH-END mode=(\S+) seconds=(\d+) status=(\d+)")
 ELF_MAP_LINE = re.compile(
     r"ELF_MAP status=captured pid=\d+ start=([0-9a-fA-F]+) end=([0-9a-fA-F]+) "
-    r"perms=r-xp offset=00000000 path=/opt/geekbench/geekbench_x86_64"
+    r"perms=r-xp offset=00000000 personality=([0-9a-fA-F]{8}) "
+    r"launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64"
 )
+ADDR_NO_RANDOMIZE = 0x00040000
 
 
 def sha256_file(path: Path) -> str:
@@ -136,6 +138,11 @@ def run_completion_fields(exit_code: int, exit_kind: str | None, console: str, m
     }
 
 
+def result_completed(completed: bool, mode: str, elf_map_status: str | None) -> bool:
+    """Require a validated mapping for the diagnostic mode to count as successful."""
+    return completed and (mode != "geekbench-map" or elf_map_status == "captured")
+
+
 def terminate_and_reap(process: subprocess.Popen, grace_s: int) -> bool:
     """Stop and reap a live child; return whether a KILL was required."""
     if process.poll() is not None:
@@ -163,7 +170,9 @@ def elf_map_capture_status(mode: str, lines: list[str]) -> str | None:
     for line in lines:
         match = ELF_MAP_LINE.fullmatch(line)
         if match and int(match.group(2), 16) > int(match.group(1), 16):
-            return "captured"
+            if int(match.group(3), 16) & ADDR_NO_RANDOMIZE:
+                return "captured"
+            return "addr-no-randomize-not-set"
     return "not-captured"
 
 
@@ -460,16 +469,17 @@ def main(argv: list[str] | None = None) -> int:
     wall = time.monotonic() - began
     (out_dir / "console.txt").write_text(console)
     completion = run_completion_fields(exit_code, exit_kind, console, args.mode, host_timed_out)
-    completed = completion["completed"]
     geekbench = [line for line in console.splitlines() if "Geekbench" in line or "score" in line.lower()]
     elf_map_lines = [line for line in console.splitlines() if line.startswith("ELF_MAP ")]
+    elf_map_status = elf_map_capture_status(args.mode, elf_map_lines)
+    completed = result_completed(completion["completed"], args.mode, elf_map_status)
     fio = [line for line in console.splitlines() if "ODBENCH-FIO" in line or line.count(";") >= 10]
     summary = {
         "path": args.path,
         "mode": args.mode,
         "artifacts_dir": str(artifacts),
         "diagnostic_only": args.mode == "geekbench-map",
-        "elf_map_capture_status": elf_map_capture_status(args.mode, elf_map_lines),
+        "elf_map_capture_status": elf_map_status,
         "elf_map_lines": elf_map_lines,
         "vcpus": args.vcpus,
         "runner": {

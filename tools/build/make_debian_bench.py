@@ -60,6 +60,7 @@ cp /usr/share/keyrings/debian-archive-keyring.gpg /rootfs/usr/share/keyrings/
 chroot /rootfs apt-get update
 chroot /rootfs apt-get install -y --no-install-recommends \
     linux-image-amd64 initramfs-tools fio libstdc++6 libgcc-s1
+test -x /rootfs/usr/bin/setarch
 
 # Geekbench 6 payload (provenance and hashes are in the documentation).
 mkdir -p /rootfs/opt/geekbench
@@ -113,7 +114,7 @@ case "$MODE" in
         ;;
     geekbench-map)
         cd /opt/geekbench
-        ./geekbench6 --cpu &
+        setarch --addr-no-randomize ./geekbench6 --cpu &
         launcher=$!
         target=
         attempt=0
@@ -134,16 +135,22 @@ case "$MODE" in
             echo "ELF_MAP status=not-found path=/opt/geekbench/geekbench_x86_64"
             STATUS=2
         else
-            mapping=$(awk -v pid="$target" '$2 ~ /x/ && $3 == "00000000" && $6 == "/opt/geekbench/geekbench_x86_64" { \
-                split($1, range, "-"); \
-                printf "ELF_MAP status=captured pid=%s start=%s end=%s perms=%s offset=%s path=%s\n", pid, range[1], range[2], $2, $3, $6; exit \
-            }' \
-                "/proc/$target/maps")
-            if [ -n "$mapping" ]; then
-                echo "$mapping"
-            else
-                echo "ELF_MAP status=offset-zero-map-not-found pid=$target path=/opt/geekbench/geekbench_x86_64"
+            personality=$(cat "/proc/$target/personality" 2>/dev/null || true)
+            if [ -z "$personality" ] || [ $((0x$personality & 262144)) -eq 0 ]; then
+                echo "ELF_MAP status=addr-no-randomize-not-set pid=$target personality=${personality:-unavailable} launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64"
                 STATUS=2
+            else
+                mapping=$(awk -v pid="$target" -v personality="$personality" '$2 ~ /x/ && $3 == "00000000" && $6 == "/opt/geekbench/geekbench_x86_64" { \
+                    split($1, range, "-"); \
+                    printf "ELF_MAP status=captured pid=%s start=%s end=%s perms=%s offset=%s personality=%s launch=setarch-addr-no-randomize path=%s\n", pid, range[1], range[2], $2, $3, personality, $6; exit \
+                }' \
+                    "/proc/$target/maps")
+                if [ -n "$mapping" ]; then
+                    echo "$mapping"
+                else
+                    echo "ELF_MAP status=offset-zero-map-not-found pid=$target path=/opt/geekbench/geekbench_x86_64"
+                    STATUS=2
+                fi
             fi
             kill -TERM "$target" 2>/dev/null || true
         fi
