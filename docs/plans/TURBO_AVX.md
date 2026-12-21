@@ -526,15 +526,16 @@ Proposed gates:
    order follow Intel SDM rev. 090 Vol. 2B entries `PHADDW/PHADDD`,
    `PHADDSW`, `PHSUBW/PHSUBD`, and `PHSUBSW` (combined manual
    [Vol. 2B entries, pp. 1577–1588](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1577); this range includes the separate PHADDSW entry before PHADDW/PHADDD and the PHSUB entries).
-   The next VEX.128 SSSE3 slice adds `VPSIGNB/W/D` (map 0F38, pp=66,
-   WIG, L=0): VEX.vvvv/SRC1 supplies values, ModRM.r/m/SRC2 supplies
+   `VPSIGNB/W/D` now supports VEX.128 and VEX.256 (map 0F38, pp=66, WIG,
+   opcodes 08/09/0A): VEX.vvvv/SRC1 supplies values, ModRM.r/m/SRC2 supplies
    same-width signed controls, and ModRM.reg is the destination. A zero
    control clears the element, a positive control preserves it, and a negative
    control wraps its two's-complement negation (including INT_MIN). Tests
    cover each width and opcode, control sign classes, both aliases, extended
-   registers, W=0/1, unaligned exact m128 reads, upper-zeroing, invalid pp
-   before access and #PF no-commit. L=1 AVX2 siblings remain Unsupported;
-   CPUID is unchanged. Encoding and operation roles follow Intel SDM rev. 090
+   registers, W=0/1, unaligned exact m128/m256 reads, second-half #PF without
+   commit, invalid pp/map before access, XCR0 gating, and unchanged flags/MXCSR.
+   L=0 is AVX and L=1 is AVX2; CPUID is unchanged. Encoding and operation
+   roles follow Intel SDM rev. 090
    Vol. 2B [PSIGNB/PSIGNW/PSIGND, p. 1724](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1724).
    `VPMADDUBSW` now supports AVX.128 and AVX2 VEX.256 (map 0F38, pp=66,
    WIG, opcode 04): VEX.vvvv/SRC1 provides unsigned bytes and ModRM.r/m/SRC2
