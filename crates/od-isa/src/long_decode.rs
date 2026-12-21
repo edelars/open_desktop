@@ -16007,6 +16007,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
         if vex.map == 2 && opcode_byte == 0x58 && (!prefixes.operand_override || vex.w) {
             return Err(invalid(self.length));
         }
+        // VPABSB/W/D have only mandatory pp=66 forms. Reject another pp before
+        // decoding a possible memory source, while preserving the WIG and L bits.
+        if vex.map == 2 && matches!(opcode_byte, 0x1c..=0x1e) && !prefixes.operand_override {
+            return Err(invalid(self.length));
+        }
         // VPSRAVD is only 66.0F38.W0; reject malformed prefix fields before
         // decoding a memory operand so they cannot be reported as unsupported.
         if vex.map == 2 && opcode_byte == 0x46 && (!prefixes.operand_override || vex.w) {

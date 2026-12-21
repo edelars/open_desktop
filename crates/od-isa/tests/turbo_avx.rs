@@ -1544,10 +1544,8 @@ fn a7_2b_vex_reciprocal_scalar_high_register_and_vex_prefix_no_read() {
         state.gpr[Register::Rax as usize] = u64::MAX;
         let before = state.clone();
         let mut memory = VexAdmissionMemory::new(&code);
-        assert!(matches!(
-            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
-            StepOutcome::Fault(ref fault) if fault.vector == 6
-        ));
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
         assert_eq!(state, before);
         assert!(memory.reads.is_empty());
         assert!(memory.writes.is_empty());
@@ -11837,6 +11835,274 @@ fn vex_pabsd_memory_alignment() {
     let got = state.sse.as_ref().unwrap().xmm[0];
     let getu = |lane: usize| u32::from_le_bytes(got[lane * 4..lane * 4 + 4].try_into().unwrap());
     assert_eq!([getu(0), getu(1), getu(2), getu(3)], [0x8000_0000, 3, 9, 0]);
+}
+
+#[test]
+fn a7_2e_vpabs_byte_word_dword_widths_memory_and_gates() {
+    let forms = [
+        (0x1c, 1usize, i8::MIN as i64, i8::MAX as i64),
+        (0x1d, 2usize, i16::MIN as i64, i16::MAX as i64),
+        (0x1e, 4usize, i32::MIN as i64, i32::MAX as i64),
+    ];
+    let values = |width: usize, min: i64, max: i64, count: usize| {
+        let cases = [min, min + 1, -1, 0, 1, max];
+        let mut bytes = Vec::with_capacity(count * width);
+        for lane in 0..count {
+            let value = cases[lane % cases.len()];
+            let raw = value.to_le_bytes();
+            bytes.extend_from_slice(&raw[..width]);
+        }
+        bytes
+    };
+    let absolute = |source: &[u8], width: usize, min: i64| {
+        let mut bytes = Vec::with_capacity(source.len());
+        for element in source.chunks_exact(width) {
+            let value = match width {
+                1 => i8::from_le_bytes([element[0]]) as i64,
+                2 => i16::from_le_bytes(element.try_into().unwrap()) as i64,
+                4 => i32::from_le_bytes(element.try_into().unwrap()) as i64,
+                _ => unreachable!(),
+            };
+            let result = if value == min { min } else { value.abs() };
+            bytes.extend_from_slice(&result.to_le_bytes()[..width]);
+        }
+        bytes
+    };
+    let prefix = |wide: bool, w: bool, destination: u8, source: u8, memory: bool| {
+        let r_prime = destination < 8;
+        let b_prime = memory || source < 8;
+        let p0 = 0x02 | if r_prime { 0x80 } else { 0 } | if b_prime { 0x20 } else { 0 };
+        let p1 = 0x79 | if wide { 0x04 } else { 0 } | if w { 0x80 } else { 0 };
+        (p0, p1)
+    };
+
+    // Every form and width exercises signed endpoints and the INT_MIN wrap.
+    // W is ignored; destination/source use R/B-extended YMM/XMM registers.
+    for (opcode, width, min, max) in forms {
+        let expected_kind = match opcode {
+            0x1c => long_decode::VexCrossKind::Pabsb,
+            0x1d => long_decode::VexCrossKind::Pabsw,
+            0x1e => long_decode::VexCrossKind::Pabsd,
+            _ => unreachable!(),
+        };
+        for wide in [false, true] {
+            let count = (if wide { 32 } else { 16 }) / width;
+            let src = values(width, min, max, count);
+            let expected = absolute(&src, width, min);
+            for w in [false, true] {
+                let (p0, p1) = prefix(wide, w, 9, 10, false);
+                let code = [0xc4, p0, p1, opcode, 0xca]; // dst=YMM/XMM9, src=10
+                let decoded =
+                    long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                        .expect("VEX PABS form decodes");
+                assert!(matches!(decoded.operation, Operation::VexCross {
+                    kind,
+                    bits,
+                    destination: 9,
+                    source: Sse3Source::Register(10),
+                    ..
+                } if kind == expected_kind && bits == if wide { 256 } else { 128 }));
+                let mut state = state_with(CR4_OSXSAVE);
+                state.xcr0 = Some(0b111);
+                state.rflags = 0x8d7;
+                state.sse.as_mut().unwrap().xmm[10].copy_from_slice(&src[..16]);
+                if wide {
+                    state.sse.as_mut().unwrap().ymm_hi[10].copy_from_slice(&src[16..]);
+                }
+                state.sse.as_mut().unwrap().xmm[9] = [0xa5; 16];
+                state.sse.as_mut().unwrap().ymm_hi[9] = [0x5a; 16];
+                let flags = state.rflags;
+                let mxcsr = state.sse.as_ref().unwrap().mxcsr;
+                let mut memory = Ram::new(CODE, &code);
+                assert!(matches!(
+                    execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                    StepOutcome::Advanced
+                ));
+                assert_eq!(
+                    state.sse.as_ref().unwrap().xmm[9].as_slice(),
+                    &expected[..16]
+                );
+                if wide {
+                    assert_eq!(
+                        state.sse.as_ref().unwrap().ymm_hi[9].as_slice(),
+                        &expected[16..]
+                    );
+                } else {
+                    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[9], [0; 16]);
+                }
+                assert_eq!(state.rflags, flags);
+                assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr);
+
+                // Destination/source alias: source bytes are read before commit.
+                let (p0, p1) = prefix(wide, w, 9, 9, false);
+                let alias = [0xc4, p0, p1, opcode, 0xc9];
+                let mut state = state_with(CR4_OSXSAVE);
+                state.xcr0 = Some(0b111);
+                state.sse.as_mut().unwrap().xmm[9].copy_from_slice(&src[..16]);
+                if wide {
+                    state.sse.as_mut().unwrap().ymm_hi[9].copy_from_slice(&src[16..]);
+                }
+                let mut memory = Ram::new(CODE, &alias);
+                assert!(matches!(
+                    execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                    StepOutcome::Advanced
+                ));
+                assert_eq!(
+                    state.sse.as_ref().unwrap().xmm[9].as_slice(),
+                    &expected[..16]
+                );
+                assert_eq!(
+                    state.sse.as_ref().unwrap().ymm_hi[9].as_slice(),
+                    if wide { &expected[16..] } else { &[0; 16] }
+                );
+            }
+        }
+    }
+
+    // Unaligned exact m128/m256 memory operands for all mnemonics. The L1
+    // address uses R13 + R12, making both SIB extensions observable.
+    for (opcode, width, min, max) in forms {
+        for wide in [false, true] {
+            let count = (if wide { 32 } else { 16 }) / width;
+            let source = values(width, min, max, count);
+            let expected = absolute(&source, width, min);
+            let (p0, p1) = prefix(wide, true, 9, 0, true);
+            let code = if wide {
+                [0xc4, p0 & !0x60, p1, opcode, 0x4c, 0x25, 0x00] // [r13+r12]
+            } else {
+                [0xc4, p0, p1, opcode, 0x08, 0, 0] // [rax], trailing bytes unused
+            };
+            let code_slice = if wide { &code[..7] } else { &code[..5] };
+            let address = DATA + 3;
+            let mut state = state_with(CR4_OSXSAVE);
+            state.xcr0 = Some(0b111);
+            state.gpr[Register::Rax as usize] = address;
+            if wide {
+                state.gpr[Register::R13 as usize] = DATA - 5;
+                state.gpr[Register::R12 as usize] = 8;
+            }
+            let mut data = vec![0; 0x1000];
+            data[3..3 + source.len()].copy_from_slice(&source);
+            let mut memory = LogicTraceMemory {
+                code: code_slice.to_vec(),
+                data_base: DATA,
+                data,
+                reads: Vec::new(),
+                fail_at: None,
+            };
+            assert!(matches!(
+                execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                StepOutcome::Advanced
+            ));
+            let expected_reads = if wide {
+                vec![(address, 16), (address + 16, 16)]
+            } else {
+                vec![(address, 16)]
+            };
+            assert_eq!(
+                memory.reads, expected_reads,
+                "opcode={opcode:02x} wide={wide}"
+            );
+            assert_eq!(
+                state.sse.as_ref().unwrap().xmm[9].as_slice(),
+                &expected[..16]
+            );
+            if wide {
+                assert_eq!(
+                    state.sse.as_ref().unwrap().ymm_hi[9].as_slice(),
+                    &expected[16..]
+                );
+            } else {
+                assert_eq!(state.sse.as_ref().unwrap().ymm_hi[9], [0; 16]);
+            }
+        }
+    }
+
+    // XMM has only four dword lanes, so run a second PABSD vector to cover
+    // +1 and INT32_MAX in addition to the first vector's MIN/MIN+1/-1/0.
+    let code = [0xc4, 0xe2, 0x79, 0x1e, 0xc1]; // vpabsd xmm0,xmm1
+    let endpoint_words = [1i32, i32::MAX, i32::MIN, i32::MIN + 1];
+    let endpoint_bytes: [u8; 16] = endpoint_words
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("four dwords");
+    let endpoint_abs: [u8; 16] = [1i32, i32::MAX, i32::MIN, i32::MAX]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("four result dwords");
+    let mut state = state_with(0);
+    state.rflags = 0x8d7;
+    state.sse.as_mut().unwrap().xmm[1] = endpoint_bytes;
+    state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+    let flags = state.rflags;
+    let mxcsr = state.sse.as_ref().unwrap().mxcsr;
+    let mut memory = Ram::new(CODE, &code);
+    assert!(matches!(
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+        StepOutcome::Advanced
+    ));
+    assert_eq!(state.sse.as_ref().unwrap().xmm[0], endpoint_abs);
+    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+    assert_eq!(state.rflags, flags);
+    assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr);
+
+    // A fault in the second YMM chunk leaves the entire destination and RIP.
+    for opcode in [0x1c, 0x1d, 0x1e] {
+        let code = [0xc4, 0x62, 0x7d, opcode, 0x08]; // vpabs* ymm9,[rax]
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b111);
+        state.gpr[Register::Rax as usize] = DATA + 0xff0;
+        state.sse.as_mut().unwrap().xmm[9] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[9] = [0x5a; 16];
+        let before = state.clone();
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data: vec![0; 0x1000],
+            reads: Vec::new(),
+            fail_at: Some(DATA + 0x1000),
+        };
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Fault(ref fault) if fault.vector == 14 && fault.linear_address == Some(DATA + 0x1000)
+        ));
+        assert_eq!(memory.reads, vec![(DATA + 0xff0, 16), (DATA + 0x1000, 16)]);
+        assert_eq!(state, before);
+    }
+
+    // Reserved vvvv, wrong pp and missing XCR0 must reject before the data read.
+    for p1 in [0x71, 0x78, 0x7a, 0x7b] {
+        let code = [0xc4, 0xe2, p1, 0x1d, 0x00]; // vpabsw xmm0,[rax]
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = DATA;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "p1={p1:02x} outcome={outcome:?}"
+        );
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+    }
+    for xcr0 in [0b101, 0b011] {
+        let code = [0xc4, 0x62, 0x7d, 0x1e, 0x00]; // vpabsd ymm9,[rax]
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(xcr0);
+        state.gpr[Register::Rax as usize] = DATA;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(&code);
+        assert!(matches!(
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+            StepOutcome::Fault(ref fault) if fault.vector == 6
+        ));
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+    }
 }
 
 /// VMOVDQU at 128 bits (C5 FA 6F 18 = `vmovdqu xmm3, [rax]`): unaligned load,

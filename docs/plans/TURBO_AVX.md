@@ -540,6 +540,18 @@ Proposed gates:
    L=0 is AVX and L=1 is AVX2; CPUID is unchanged. Encoding and operation
    roles follow Intel SDM rev. 090
    Vol. 2B [PSIGNB/PSIGNW/PSIGND, p. 1724](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1724).
+   `VPABSB/W/D` now has directed VEX.128 AVX and VEX.256 AVX2 coverage for
+   `66.0F38.WIG 1C/1D/1E /r`, with reserved vvvv, ModRM.reg destination and
+   XMM/YMM or exact m128/m256 source. Each lane takes its signed absolute
+   value; the minimum signed value keeps its bit pattern (no saturation).
+   Tests cover every byte/word/dword lane at both widths with MIN, MIN+1, -1,
+   0, +1 and MAX, both WIG values, source/destination aliases, extended
+   registers, unaligned exact reads and second-chunk #PF no-commit. Wrong pp
+   and non-reserved vvvv reject before a data read; missing SSE/YMM XCR0 state
+   rejects before m256 access. Flags and MXCSR remain unchanged. CPUID is
+   unchanged, and the target GEMM inventory contains no PABS claim. See Intel
+   SDM rev. 090 Vol. 2B, PABSB/PABSW/PABSD entries in the SSSE3 chapter
+   ([combined manual](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf)).
    `VPMADDUBSW` now supports AVX.128 and AVX2 VEX.256 (map 0F38, pp=66,
    WIG, opcode 04): VEX.vvvv/SRC1 provides unsigned bytes and ModRM.r/m/SRC2
    provides signed bytes. Adjacent products are summed and saturated to signed
