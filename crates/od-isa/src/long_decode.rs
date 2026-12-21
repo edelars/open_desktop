@@ -15463,6 +15463,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
             return Err(invalid(self.length));
         }
         let vnni = vex.map == 2 && vex.pp == 1 && !vex.w && (0x50..=0x53).contains(&opcode_byte);
+        // VPMULDQ (28) and VPMULLD (40) are VEX.66.0F38 forms. A different
+        // mandatory prefix in this map is an illegal encoding; reject before
+        // reading ModRM operands. The same opcode numbers in 0F3A are distinct.
+        if vex.map == 2 && matches!(opcode_byte, 0x28 | 0x40) && vex.pp != 1 {
+            return Err(invalid(self.length));
+        }
         // Opcode 47 has only the 66-prefixed VEX variable-left-shift forms;
         // other pp values are reserved encodings, not a generic unsupported op.
         if vex.map == 2 && opcode_byte == 0x47 && vex.pp != 1 {

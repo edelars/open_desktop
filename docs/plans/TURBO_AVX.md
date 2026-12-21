@@ -330,9 +330,11 @@ The focused PACKSSWB and PUNPCKLBW probes accepted VEX.256 and matched the expec
 comments that called PACK/UNPCK cross-lane and unsupported were stale and are
 corrected. No instruction semantics or profile bits changed in this audit.
 
-Current A7.2e closure status: the target `VPMULLD` and `VPMULDQ` have direct
-register-form tests, but their YMM/m256 read, fault, and malformed-field evidence
-is still open. `VPDPBUSDS` opcode 51 now has direct XMM/YMM register and
+Current A7.2e closure status: target `VPMULLD` and `VPMULDQ` now have direct
+L0/L1 register and m128/m256 tests, including exact source reads, second-chunk
+fault no-commit, WIG, aliases, extended R/X/B addressing, malformed pp and
+XCR0 no-read coverage. Their L=0 forms are AVX-owned and L=1 forms AVX2-owned
+per the Intel instruction tables. `VPDPBUSDS` opcode 51 now has direct XMM/YMM register and
 m128/m256 memory coverage, including exact reads, signed saturation, source
 roles, aliasing, extended registers, malformed map/pp/W no-read and second-chunk
 fault atomicity. Runtime handler selection/retirement remains unobserved. VEX

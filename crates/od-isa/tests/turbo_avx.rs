@@ -11939,6 +11939,321 @@ fn vex_vpdpbusds_128_256_memory_forms_saturate_atomically() {
     assert_eq!(state, before);
 }
 
+#[test]
+fn a7_2e_vpmulld_pmuldq_cover_l1_memory_faults_aliases_and_fields() {
+    const DATA: u64 = 0x5a03;
+
+    fn vector_bytes(values: &[u32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+    fn set_vector(s: &mut LongModeState, reg: usize, bytes: &[u8]) {
+        let sse = s.sse.as_mut().unwrap();
+        sse.xmm[reg].copy_from_slice(&bytes[..16]);
+        if bytes.len() == 32 {
+            sse.ymm_hi[reg].copy_from_slice(&bytes[16..]);
+        }
+    }
+    fn dwords(s: &LongModeState, reg: usize, bits: usize) -> Vec<u32> {
+        (0..bits / 32)
+            .map(|i| {
+                let sse = s.sse.as_ref().unwrap();
+                let lane = if i < 4 {
+                    &sse.xmm[reg]
+                } else {
+                    &sse.ymm_hi[reg]
+                };
+                u32::from_le_bytes(lane[(i % 4) * 4..(i % 4) * 4 + 4].try_into().unwrap())
+            })
+            .collect()
+    }
+    fn qwords(s: &LongModeState, reg: usize, bits: usize) -> Vec<u64> {
+        (0..bits / 64)
+            .map(|i| {
+                let sse = s.sse.as_ref().unwrap();
+                let lane = if i < 2 {
+                    &sse.xmm[reg]
+                } else {
+                    &sse.ymm_hi[reg]
+                };
+                u64::from_le_bytes(lane[(i % 2) * 8..(i % 2) * 8 + 8].try_into().unwrap())
+            })
+            .collect()
+    }
+    fn mulld_result(a: &[u32], b: &[u32]) -> Vec<u32> {
+        a.iter().zip(b).map(|(a, b)| a.wrapping_mul(*b)).collect()
+    }
+    fn muldq_result(a: &[u32], b: &[u32]) -> Vec<u64> {
+        (0..a.len() / 2)
+            .map(|lane| {
+                i64::from(a[lane * 2] as i32).wrapping_mul(i64::from(b[lane * 2] as i32)) as u64
+            })
+            .collect()
+    }
+
+    let src1 = [
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        0x1234_5678,
+        0x8000_0001,
+        0x7fff_fffe,
+        0x4000_0001,
+        0xc000_0003,
+    ];
+    let src2 = [
+        0x7fff_fffe,
+        0x0000_0003,
+        0x8000_0000,
+        0xffff_fffe,
+        0xffff_ffff,
+        0x7fff_ffff,
+        0x8000_0001,
+        0x0000_0005,
+    ];
+    let src1_bytes = vector_bytes(&src1);
+    let src2_bytes = vector_bytes(&src2);
+
+    for (kind, opcode) in [
+        (long_decode::VexAvx2Kind::Pmulld, 0x40),
+        (long_decode::VexAvx2Kind::Pmuldq, 0x28),
+    ] {
+        for (bits, l_bit, bytes) in [(128, 0x00, 16), (256, 0x04, 32)] {
+            let expected_low = if kind == long_decode::VexAvx2Kind::Pmulld {
+                mulld_result(&src1[..bytes / 4], &src2[..bytes / 4])
+                    .into_iter()
+                    .map(u64::from)
+                    .collect::<Vec<_>>()
+            } else {
+                muldq_result(&src1[..bytes / 4], &src2[..bytes / 4])
+            };
+            for w_bit in [0x00, 0x80] {
+                let code = [0xc4, 0xe2, 0x71 | l_bit | w_bit, opcode, 0x00];
+                let decoded =
+                    long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                        .expect("VEX AVX2 multiply form decodes");
+                assert!(matches!(decoded.operation, Operation::VexAvx2 {
+                    kind: decoded_kind, bits: decoded_bits, destination: 0, src1: 1,
+                    source: Sse3Source::Memory(_),
+                } if decoded_kind == kind && decoded_bits as usize == bits));
+                let mut state = state_with(CR4_OSXSAVE);
+                state.xcr0 = Some(0b110);
+                state.rip = CODE;
+                state.gpr[Register::Rax as usize] = DATA;
+                set_vector(&mut state, 1, &src1_bytes);
+                // Seed the complete destination, including YMM-high for L=0.
+                set_vector(&mut state, 0, &[0xa5; 32]);
+                let flags = state.rflags;
+                let mxcsr = state.sse.as_ref().unwrap().mxcsr;
+                let mut memory = LogicTraceMemory {
+                    code: code.to_vec(),
+                    data_base: DATA,
+                    data: src2_bytes.clone(),
+                    reads: Vec::new(),
+                    fail_at: None,
+                };
+                let outcome =
+                    execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Advanced),
+                    "{kind:?} {bits} {w_bit:x}"
+                );
+                let expected_reads = if bits == 128 {
+                    vec![(DATA, 16)]
+                } else {
+                    vec![(DATA, 16), (DATA + 16, 16)]
+                };
+                assert_eq!(memory.reads, expected_reads, "{kind:?} exact m{bytes}");
+                if kind == long_decode::VexAvx2Kind::Pmulld {
+                    assert_eq!(
+                        dwords(&state, 0, bits),
+                        mulld_result(&src1[..bytes / 4], &src2[..bytes / 4])
+                    );
+                } else {
+                    assert_eq!(
+                        qwords(&state, 0, bits),
+                        muldq_result(&src1[..bytes / 4], &src2[..bytes / 4])
+                    );
+                    // Odd dword lanes are ignored by VPMULDQ; the independent qword
+                    // oracle is based only on even lanes, including signed extrema.
+                    assert_eq!(qwords(&state, 0, bits), expected_low);
+                }
+                if bits == 128 {
+                    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+                }
+                assert_eq!(state.rflags, flags);
+                assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr);
+            }
+        }
+
+        // L=1 source fault in its second chunk cannot commit the destination.
+        let code = [0xc4, 0xe2, 0x75, opcode, 0x00];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.rip = CODE;
+        state.gpr[Register::Rax as usize] = DATA;
+        set_vector(&mut state, 1, &src1_bytes);
+        set_vector(&mut state, 0, &[0x5a; 32]);
+        let before = state.clone();
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data: src2_bytes.clone(),
+            reads: Vec::new(),
+            fail_at: Some(DATA + 20),
+        };
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14));
+        assert_eq!(memory.reads, [(DATA, 16), (DATA + 16, 16)]);
+        assert_eq!(state, before);
+
+        // Destination aliases src1. Distinct register values prove both operands
+        // are captured before the destination is overwritten.
+        let alias_code = [0xc4, 0xe2, 0x79, opcode, 0xc2]; // dst=src1=XMM0, src2=XMM2
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        set_vector(&mut state, 0, &src1_bytes);
+        set_vector(&mut state, 2, &src2_bytes);
+        let outcome = execute::step(
+            &mut state,
+            &mut Ram::new(CODE, &alias_code),
+            AccessContext::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced));
+        if kind == long_decode::VexAvx2Kind::Pmulld {
+            assert_eq!(dwords(&state, 0, 128), mulld_result(&src1[..4], &src2[..4]));
+        } else {
+            assert_eq!(qwords(&state, 0, 128), muldq_result(&src1[..4], &src2[..4]));
+        }
+
+        // Destination aliases ModRM.r/m (SRC2) in a separate case.
+        let alias_rm_code = [0xc4, 0xe2, 0x71, opcode, 0xc0]; // dst=SRC2=XMM0, src1=XMM1
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        set_vector(&mut state, 0, &src2_bytes);
+        set_vector(&mut state, 1, &src1_bytes);
+        let outcome = execute::step(
+            &mut state,
+            &mut Ram::new(CODE, &alias_rm_code),
+            AccessContext::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced));
+        if kind == long_decode::VexAvx2Kind::Pmulld {
+            assert_eq!(dwords(&state, 0, 128), mulld_result(&src1[..4], &src2[..4]));
+        } else {
+            assert_eq!(qwords(&state, 0, 128), muldq_result(&src1[..4], &src2[..4]));
+        }
+
+        // Extended R/B register numbers and X-extended SIB index are live.
+        let high_code = [0xc4, 0x02, 0x31, opcode, 0xc2];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        set_vector(&mut state, 9, &src1_bytes);
+        set_vector(&mut state, 10, &src2_bytes);
+        set_vector(&mut state, 8, &[0x96; 32]);
+        let outcome = execute::step(
+            &mut state,
+            &mut Ram::new(CODE, &high_code),
+            AccessContext::default(),
+        )
+        .unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced));
+        if kind == long_decode::VexAvx2Kind::Pmulld {
+            assert_eq!(dwords(&state, 8, 128), mulld_result(&src1[..4], &src2[..4]));
+        } else {
+            assert_eq!(qwords(&state, 8, 128), muldq_result(&src1[..4], &src2[..4]));
+        }
+
+        let sib_code = [0xc4, 0xa2, 0x71, opcode, 0x04, 0x20];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.gpr[Register::Rax as usize] = DATA - 0x100;
+        state.gpr[Register::R12 as usize] = 0x100;
+        set_vector(&mut state, 1, &src1_bytes);
+        let mut memory = LogicTraceMemory {
+            code: sib_code.to_vec(),
+            data_base: DATA,
+            data: src2_bytes.clone(),
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Advanced));
+        assert_eq!(memory.reads, [(DATA, 16)], "VEX.X selects R12 index");
+        if kind == long_decode::VexAvx2Kind::Pmulld {
+            assert_eq!(dwords(&state, 0, 128), mulld_result(&src1[..4], &src2[..4]));
+        } else {
+            assert_eq!(qwords(&state, 0, 128), muldq_result(&src1[..4], &src2[..4]));
+        }
+
+        // XCR0 is checked before a memory source is accessed.
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b010);
+        state.rip = CODE;
+        state.gpr[Register::Rax as usize] = DATA;
+        let before = state.clone();
+        let mut memory = LogicTraceMemory {
+            code: [0xc4, 0xe2, 0x75, opcode, 0x00].to_vec(),
+            data_base: DATA,
+            data: src2_bytes.clone(),
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert!(memory.reads.is_empty());
+        assert_eq!(state, before);
+
+        for (map, prefix) in [(0xe2, 0x70), (0xe2, 0x72), (0xe2, 0x73)] {
+            let bad = [0xc4, map, prefix, opcode, 0x00];
+            let mut state = state_with(CR4_OSXSAVE);
+            state.xcr0 = Some(0b110);
+            state.rip = CODE;
+            state.gpr[Register::Rax as usize] = DATA;
+            let before = state.clone();
+            let mut memory = LogicTraceMemory {
+                code: bad.to_vec(),
+                data_base: DATA,
+                data: src2_bytes.clone(),
+                reads: Vec::new(),
+                fail_at: None,
+            };
+            assert!(
+                matches!(
+                    long_decode::decode(&mut memory, CODE, AccessContext::default()),
+                    Err(long_decode::DecodeError::Invalid { .. })
+                ),
+                "{kind:?} map/prefix {map:02x}/{prefix:02x}"
+            );
+            assert!(memory.reads.is_empty());
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+            assert!(memory.reads.is_empty());
+            assert_eq!(state, before);
+        }
+    }
+}
+
+#[test]
+fn vex_dpps_map3_opcode40_keeps_its_own_decode_classification() {
+    // These are complete VDPPS encodings (0F3A 40 /r ib), not VPMULLD
+    // (0F38 40 /r). Both widths remain unsupported here, never invalid/#UD.
+    for prefix in [0x71, 0x75] {
+        let code = [0xc4, 0xe3, prefix, 0x40, 0xc2, 0xff];
+        assert!(
+            matches!(
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default()),
+                Err(long_decode::DecodeError::Unsupported { .. })
+            ),
+            "{code:02x?}"
+        );
+    }
+}
+
 /// Oracle cases for the VEX permute-index forms (Intel SDM Vol. 2B): expected vectors are
 /// hand-computed from the lane/element rules, including the VEX.128 register forms that
 /// used to panic on out-of-range lane iteration.
