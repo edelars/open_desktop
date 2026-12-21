@@ -1026,6 +1026,253 @@ fn a7_2b_vex_fp_arithmetic_forms_decode_with_exact_shapes() {
 }
 
 #[test]
+fn a7_2b_vex_reciprocal_packed_forms_decode_and_match_documented_bound() {
+    use od_isa::long_decode::{SseFpMiscKind as Kind, SseFpShape as Shape};
+
+    for (opcode, kind, reciprocal) in [(0x53, Kind::Rcp, true), (0x52, Kind::Rsqrt, false)] {
+        for bits in [128u32, 256] {
+            for w in [false, true] {
+                let l = bits == 256;
+                let code = if w {
+                    vec![0xc4, 0xe1, if l { 0xfc } else { 0xf8 }, opcode, 0xc1]
+                } else {
+                    vec![0xc5, if l { 0xfc } else { 0xf8 }, opcode, 0xc1]
+                };
+                let decoded =
+                    long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                        .unwrap_or_else(|error| panic!("{code:02x?}: {error:?}"));
+                assert_eq!(decoded.length, code.len() as u8);
+                assert!(
+                    matches!(decoded.operation,
+                    Operation::VexFpMisc {
+                        kind: actual_kind,
+                        shape: Shape::Packed32,
+                        bits: actual_bits,
+                        destination: 0,
+                        src1: 0,
+                        source: Sse3Source::Register(1),
+                        immediate: 0,
+                    } if actual_kind == kind && actual_bits == bits),
+                    "{code:02x?}: {:?}",
+                    decoded.operation
+                );
+
+                let low = [1.0f32, 4.0, 0.25, 9.0];
+                let high = [2.0f32, 16.0, 0.125, 25.0];
+                let mut state = state_with(CR4_OSXSAVE);
+                state.sse.as_mut().unwrap().xmm[1] = f32x4(low[0], low[1], low[2], low[3]);
+                state.sse.as_mut().unwrap().ymm_hi[1] = f32x4(high[0], high[1], high[2], high[3]);
+                state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+                state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+                state.sse.as_mut().unwrap().mxcsr = 0x8040; // RC, DAZ and FTZ do not affect these forms.
+                state.rflags = 0x202 | (1 << 0) | (1 << 6) | (1 << 11);
+                let before_flags = state.rflags;
+                let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+                let outcome = execute::step(
+                    &mut state,
+                    &mut Ram::new(CODE, &code),
+                    AccessContext::default(),
+                )
+                .unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Advanced),
+                    "{code:02x?}: {outcome:?}"
+                );
+                for (actual, input) in [
+                    (state.sse.as_ref().unwrap().xmm[0], low),
+                    (state.sse.as_ref().unwrap().ymm_hi[0], high),
+                ]
+                .into_iter()
+                .take(if bits == 256 { 2 } else { 1 })
+                {
+                    for lane in 0..4 {
+                        let x = f64::from(input[lane]);
+                        let expected = if reciprocal { 1.0 / x } else { 1.0 / x.sqrt() };
+                        let result = f64::from(f32::from_bits(u32::from_le_bytes(
+                            actual[lane * 4..lane * 4 + 4].try_into().unwrap(),
+                        )));
+                        let relative_error = ((result - expected) / expected).abs();
+                        assert!(
+                            relative_error <= 1.5 / 4096.0 + 1e-9,
+                            "{code:02x?} lane {lane}: got {result}, expected {expected}, relerr {relative_error}"
+                        );
+                    }
+                }
+                if bits == 128 {
+                    assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+                }
+                assert_eq!(state.rflags, before_flags, "{code:02x?}: RFLAGS unchanged");
+                assert_eq!(
+                    state.sse.as_ref().unwrap().mxcsr,
+                    before_mxcsr,
+                    "{code:02x?}: MXCSR unchanged"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a7_2b_vex_reciprocal_packed_memory_width_fault_and_admission() {
+    for opcode in [0x53u8, 0x52] {
+        for l in [false, true] {
+            let code = [0xc5, if l { 0xfc } else { 0xf8 }, opcode, 0x00];
+            let mut state = state_with(CR4_OSXSAVE);
+            state.gpr[Register::Rax as usize] = DATA + 3; // VEX memory source is unaligned-tolerant.
+            state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+            state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+            let mut memory = FpReadTraceMemory::new(&code, None);
+            let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            assert!(
+                matches!(outcome, StepOutcome::Advanced),
+                "{code:02x?}: {outcome:?}"
+            );
+            assert_eq!(
+                memory.reads,
+                if l {
+                    vec![(DATA + 3, 16), (DATA + 19, 16)]
+                } else {
+                    vec![(DATA + 3, 16)]
+                },
+                "{code:02x?}: exact source width"
+            );
+            assert_eq!(
+                state.sse.as_ref().unwrap().xmm[0],
+                [
+                    0x00, 0x00, 0x80, 0x7f, 0x00, 0x00, 0x80, 0x7f, 0x00, 0x00, 0x80, 0x7f, 0x00,
+                    0x00, 0x80, 0x7f
+                ]
+            );
+            assert_eq!(
+                state.sse.as_ref().unwrap().ymm_hi[0],
+                if l {
+                    [
+                        0x00, 0x00, 0x80, 0x7f, 0x00, 0x00, 0x80, 0x7f, 0x00, 0x00, 0x80, 0x7f,
+                        0x00, 0x00, 0x80, 0x7f,
+                    ]
+                } else {
+                    [0; 16]
+                }
+            );
+
+            if l {
+                let mut state = state_with(CR4_OSXSAVE);
+                state.gpr[Register::Rax as usize] = DATA + 3;
+                state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+                state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+                let before = state.clone();
+                let mut memory = FpReadTraceMemory::new(&code, Some(DATA + 19));
+                let outcome =
+                    execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+                assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14));
+                assert_eq!(memory.reads, vec![(DATA + 3, 16), (DATA + 19, 16)]);
+                assert_eq!(state, before, "second-half #PF is transactional");
+            }
+        }
+    }
+
+    // Wrong 66/F2 pp and non-reserved vvvv are #UD before the source can be read.
+    for code in [
+        &[0xc5, 0xf9, 0x53, 0x00][..],
+        &[0xc5, 0xfb, 0x52, 0x00],
+        &[0xc5, 0xf0, 0x53, 0x00],
+    ] {
+        let mut state = state_with(CR4_OSXSAVE);
+        state.gpr[Register::Rax as usize] = u64::MAX;
+        let before = state.clone();
+        let mut memory = VexAdmissionMemory::new(code);
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(state, before);
+        assert!(memory.reads.is_empty());
+    }
+
+    // With XCR0 modelled, the VEX state gate must also precede memory reads.
+    let code = [0xc5, 0xfc, 0x53, 0x00]; // VRCPPS ymm0,[rax]
+    let mut state = state_with(CR4_OSXSAVE);
+    state.gpr[Register::Rax as usize] = u64::MAX;
+    state.xcr0 = Some(0b010); // XCR0.YMM missing.
+    let before = state.clone();
+    let mut memory = VexAdmissionMemory::new(&code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+    assert_eq!(state, before);
+    assert!(memory.reads.is_empty());
+}
+
+#[test]
+fn a7_2b_vex_reciprocal_packed_special_values_are_flagless() {
+    fn packed(values: [u32; 4]) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        for (index, value) in values.into_iter().enumerate() {
+            bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    for (opcode, reciprocal) in [(0x53u8, true), (0x52, false)] {
+        let code = [0xc5, 0xf8, opcode, 0xc1];
+        let cases = [
+            (
+                [0x0000_0000, 0x8000_0000, 0x7f80_0000, 0xff80_0000],
+                if reciprocal {
+                    [0x7f80_0000, 0xff80_0000, 0x0000_0000, 0x8000_0000]
+                } else {
+                    [0x7f80_0000, 0xff80_0000, 0x0000_0000, 0xffc0_0000]
+                },
+            ),
+            (
+                [0x0000_0001, 0x807f_ffff, 0x7fc1_2345, 0x7fa1_2345],
+                [0x7f80_0000, 0xff80_0000, 0x7fc1_2345, 0x7fe1_2345],
+            ),
+        ];
+        for (inputs, expected) in cases {
+            let mut state = state_with(CR4_OSXSAVE);
+            state.sse.as_mut().unwrap().xmm[1] = packed(inputs);
+            state.sse.as_mut().unwrap().xmm[0] = [0x5a; 16];
+            state.sse.as_mut().unwrap().ymm_hi[0] = [0xa5; 16];
+            state.sse.as_mut().unwrap().mxcsr = 0x8040;
+            state.rflags = 0x8d7;
+            let before_flags = state.rflags;
+            let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+            let outcome = execute::step(
+                &mut state,
+                &mut Ram::new(CODE, &code),
+                AccessContext::default(),
+            )
+            .unwrap();
+            assert!(matches!(outcome, StepOutcome::Advanced));
+            assert_eq!(state.sse.as_ref().unwrap().xmm[0], packed(expected));
+            assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+            assert_eq!(state.sse.as_ref().unwrap().mxcsr, before_mxcsr);
+            assert_eq!(state.rflags, before_flags);
+        }
+
+        if reciprocal {
+            // The repository's explicitly documented deterministic reference
+            // policy flushes these tiny reciprocal results to signed zero.
+            let mut state = state_with(CR4_OSXSAVE);
+            state.sse.as_mut().unwrap().xmm[1] =
+                packed([0x7e80_0000, 0xfe80_0000, 0x3f80_0000, 0xbf80_0000]);
+            let outcome = execute::step(
+                &mut state,
+                &mut Ram::new(CODE, &code),
+                AccessContext::default(),
+            )
+            .unwrap();
+            assert!(matches!(outcome, StepOutcome::Advanced));
+            assert_eq!(
+                state.sse.as_ref().unwrap().xmm[0],
+                packed([0, 0x8000_0000, 0x3f80_0000, 0xbf80_0000])
+            );
+        }
+    }
+}
+
+#[test]
 fn a7_2b_vex_packed_arithmetic_executes_each_kernel_kind() {
     let cases: [(&[u8], f32); 7] = [
         (&[0xc5, 0xf0, 0x58, 0xc2], 12.0),          // VADDPS

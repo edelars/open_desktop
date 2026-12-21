@@ -967,3 +967,19 @@ SDM rev. 090 Vol. 2A `HADDPS/HADDPD/HSUBPS/HSUBPD` entries, pp. 3-433–3-447, i
 the [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
 CPUID and Turbo templates remain unchanged; this closes only direct
 interpreter coverage for these four promoted forms.
+
+The A7.2b reciprocal slice now adds packed AVX `VRCPPS` and `VRSQRTPS`:
+`VEX.128/256.0F.WIG 53 /r` and `52 /r`. ModRM.reg is the destination,
+ModRM.r/m is a register or exact m128/m256 source, and VEX.vvvv is reserved.
+Both widths are AVX-owned; the VEX.128 result clears the upper YMM half. The
+decoder routes these forms through `VexFpMisc` to the existing
+`sse_fp::reciprocal` kernel. Directed tests cover W=0/1, L=0/1, normal-value
+error bound `1.5 * 2^-12`, signed zero/infinity, denormal and NaN behavior,
+tiny reciprocal flush, unchanged MXCSR/RFLAGS, unaligned exact-width reads,
+second-lane m256 #PF without commit, malformed pp/vvvv before reads, and
+XCR0-before-read. The helper is a deterministic reference, not a promise of
+bit equality with Intel's approximation table. VEX scalar `VRCPSS` and
+`VRSQRTSS` remain open for a separate slice. Source: Intel SDM rev. 090 Vol. 2B
+`RCPPS` and `RSQRTPS` entries in the
+[official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+CPUID and Turbo templates remain unchanged.

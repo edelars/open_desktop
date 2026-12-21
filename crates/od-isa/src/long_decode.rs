@@ -15105,6 +15105,15 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // Packed VRCPPS/VRSQRTPS use pp=00. Their scalar F3 siblings are
+        // architecturally valid but are not part of this packed decoder slice;
+        // the other pp values have no VEX form and are #UD.
+        if vex.map == 1 && matches!(opcode_byte, 0x52 | 0x53) && matches!(vex.pp, 1 | 3) {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // VMOVNTPS/PD (0F 2B) accept only pp=00/66. VMOVNTDQ (66 0F E7)
         // accepts L=0/1 despite a conflicting L=0-only sentence in the SDM.
         // These stores have no register-r/m form
@@ -15700,6 +15709,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
             Some(SseFpMiscKind::Dppd)
         } else if vex.map == 1 {
             match opcode_byte {
+                0x52 if vex.pp == 0 => Some(SseFpMiscKind::Rsqrt),
+                0x53 if vex.pp == 0 => Some(SseFpMiscKind::Rcp),
                 0xc2 => Some(SseFpMiscKind::Cmp),
                 0x5b => Some(match (prefixes.group1, prefixes.operand_override) {
                     (None, false) => SseFpMiscKind::Cvtdq2ps,
@@ -16188,6 +16199,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 SseFpMiscKind::Roundss => SseFpShape::Scalar32,
                 SseFpMiscKind::Roundsd => SseFpShape::Scalar64,
                 SseFpMiscKind::Dppd => SseFpShape::Packed64,
+                SseFpMiscKind::Rcp | SseFpMiscKind::Rsqrt => SseFpShape::Packed32,
                 SseFpMiscKind::Comi | SseFpMiscKind::Ucomi => {
                     if prefixes.operand_override {
                         SseFpShape::Scalar64
@@ -16968,9 +16980,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | SseFpMiscKind::Cvttpd2dq
                     | SseFpMiscKind::Comi
                     | SseFpMiscKind::Ucomi
+                    | SseFpMiscKind::Rcp
+                    | SseFpMiscKind::Rsqrt
             ) && src1 != 0
             {
                 return Err(if kind == SseFpMiscKind::Cvtdq2ps {
+                    invalid(self.length)
+                } else if matches!(kind, SseFpMiscKind::Rcp | SseFpMiscKind::Rsqrt) {
                     invalid(self.length)
                 } else if matches!(kind, SseFpMiscKind::Cvtps2pd | SseFpMiscKind::Cvtpd2ps)
                     || matches!(kind, SseFpMiscKind::Roundps | SseFpMiscKind::Roundpd)
