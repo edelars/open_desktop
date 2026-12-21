@@ -96560,6 +96560,80 @@ mod tests {
     }
 
     #[test]
+    fn repeated_66_fs_qword_load_retires_and_faults_without_commit_in_cpl0_set() {
+        let code = [0x66, 0x66, 0x66, 0x64, 0x48, 0x8b, 0x00];
+        let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1);
+        let config = RunConfig {
+            instruction_budget: 1,
+            stop_rip: None,
+            context: AccessContext {
+                privilege: PrivilegeLevel::Ring0,
+                ..AccessContext::default()
+            },
+        };
+        let mut state = LongModeState {
+            cr0: Some(Cr0Profile::BASE),
+            xcr0: Some(0),
+            cr4: Some(Cr4Profile::BASE),
+            sti_shadow: Some(crate::StiShadow::Clear),
+            activity: Some(crate::CpuActivity::Running),
+            rflags: 0x0cd7,
+            fs_base: 0x1000,
+            ..LongModeState::default()
+        };
+        let mut memory = Memory::new(&code);
+        let run = run_with_cpl0_profile_set(
+            &mut state,
+            &mut memory,
+            config,
+            crate::INTEGER_FLAGS,
+            &set,
+            None,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(run.instructions_executed, 1);
+        assert_eq!(state.gpr[Register::Rax as usize], 0x0706_0504_0302_0100);
+        assert_eq!(state.rip, code.len() as u64);
+        assert_eq!(state.rflags, 0x0cd7);
+        assert_eq!(memory.accesses, [(AccessKind::Read, 0x1000, 8)]);
+
+        let mut fault_state = LongModeState {
+            cr0: Some(Cr0Profile::BASE),
+            xcr0: Some(0),
+            cr4: Some(Cr4Profile::BASE),
+            sti_shadow: Some(crate::StiShadow::Clear),
+            activity: Some(crate::CpuActivity::Running),
+            fs_base: 0x1000,
+            ..LongModeState::default()
+        };
+        fault_state.gpr[Register::Rax as usize] = 0x0000_7fff_ffff_fff0;
+        let before = fault_state.clone();
+        let mut fault_memory = Memory::new(&code);
+        let run = run_with_cpl0_profile_set(
+            &mut fault_state,
+            &mut fault_memory,
+            config,
+            crate::INTEGER_FLAGS,
+            &set,
+            None,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            run.exit,
+            Cpl0ProfileSetExit::Run(RunExit::Fault(crate::memory::ArchitecturalFault {
+                vector: 13,
+                error_code: Some(0),
+                linear_address: None,
+            }))
+        );
+        assert_eq!(run.instructions_executed, 0);
+        assert_eq!(fault_state, before);
+        assert!(fault_memory.accesses.is_empty());
+    }
+
+    #[test]
     fn segment_qword_load_forms_stay_unsupported_in_bare_run_and_step() {
         // S4-38L7i widened the CPL0-set decoder path only: without the set (no control policy)
         // bare `run` and `step` refuse the wider FS/GS load forms without mutation. These are the

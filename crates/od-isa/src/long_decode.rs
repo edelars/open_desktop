@@ -5881,7 +5881,55 @@ impl<M: GuestMemory> Fetch<'_, M> {
         // with no architectural effect; it reuses the NopModrm decode and execution.
         let prefetch_0f18 = opcode.map == OpcodeMap::Escape0f && opcode.byte == 0x18;
         let nop_modrm_opcode = nop_0f1f || prefetch_0f18;
-        if duplicate && !(nop_modrm_opcode && !duplicate_other_than_66) {
+        // The observed guest uses repeated 66 prefixes on an FS/GS qword MOV load. AMD's
+        // prefix guidance leaves repeated same-group prefixes undefined, so keep this narrow
+        // compatibility spelling separate from the generally defined single-66 + REX.W case.
+        // The MOV branch below still requires a memory source and rejects every other prefix
+        // combination before constructing an operation.
+        let fs_gs_qword_load_66_prefix_shape = opcode.map == OpcodeMap::Primary
+            && opcode.byte == 0x8b
+            && prefixes.rex.is_some_and(|rex| rex & 8 != 0)
+            && matches!(prefixes.segment, Some(0x64 | 0x65))
+            && prefixes.operand_override
+            && prefixes.group1.is_none()
+            && !prefixes.address_override
+            && prefix_bytes[..prefix_count]
+                .last()
+                .is_some_and(|byte| (0x40..=0x4f).contains(byte))
+            && prefix_bytes[..prefix_count]
+                .iter()
+                .filter(|byte| (0x40..=0x4f).contains(*byte))
+                .count()
+                == 1
+            && prefix_bytes[..prefix_count]
+                .iter()
+                .filter(|byte| **byte == 0x64 || **byte == 0x65)
+                .count()
+                == 1
+            && prefix_bytes[..prefix_count]
+                .iter()
+                .filter(|byte| **byte == 0x66)
+                .count()
+                >= 1
+            && prefix_bytes[..prefix_count]
+                .iter()
+                .enumerate()
+                .all(|(index, byte)| {
+                    (0x40..=0x4f).contains(byte) && index + 1 == prefix_count
+                        || *byte == 0x66
+                        || matches!(*byte, 0x64 | 0x65)
+                });
+        let repeated_66_fs_gs_qword_load_compat = fs_gs_qword_load_66_prefix_shape
+            && prefix_bytes[..prefix_count]
+                .iter()
+                .filter(|byte| **byte == 0x66)
+                .count()
+                >= 2
+            && !duplicate_other_than_66;
+        if duplicate
+            && !(nop_modrm_opcode && !duplicate_other_than_66)
+            && !repeated_66_fs_gs_qword_load_compat
+        {
             return Err(self.unsupported(opcode));
         }
         let modeled_system_operation = match (opcode.map, opcode.byte) {
@@ -14127,7 +14175,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 {
                     // S4-38L7i: `[64|65] REX.W 8B /r` (MOV r64, m64) with any memory source.
                     // S4-38L7m: `[64|65] [REX] 8B /r` without REX.W (MOV r32, m32) with a memory
-                    // source. Qword/Dword only; LOCK/REP, 0x66 and 0x67 stay refused.
+                    // source. Qword/Dword only; LOCK/REP and 0x67 stay refused. A single 0x66
+                    // with REX.W is ignored by the architectural operand-size rule; the
+                    // repeated-0x66 compatibility spelling is restricted to this FS/GS memory
+                    // load and documented separately at the duplicate-prefix admission above.
                     // Per SDM Vol.2 2.2.1 a REX byte that is not immediately before the opcode
                     // is ignored. For the dword form such a stale REX is refused conservatively
                     // (Unsupported) so an ambiguous spelling is not executed; qword forms with
@@ -14141,7 +14192,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                         || (size == OperandSize::Qword)
                             != prefixes.rex.is_some_and(|rex| rex & 8 != 0)
                         || prefixes.group1.is_some()
-                        || prefixes.operand_override
+                        || (prefixes.operand_override && !fs_gs_qword_load_66_prefix_shape)
                         || prefixes.address_override
                     {
                         return Err(self.unsupported(opcode));
@@ -19591,10 +19642,8 @@ fn segment_override_candidate(opcode: Opcode) -> bool {
     }
 }
 
-/// S7-32 W3: a view of guest code with one prefix byte removed: a fetch at or past `at` reads the
-/// byte after it, so the decoder sees the instruction without that prefix. One type over
-/// `dyn GuestMemory`, so the cold fallback adds one instance of the form decoders, not one per
-/// memory type.
+/// S7-32 W3: a view of guest code with one prefix byte removed. A fetch at or past `at` reads the
+/// byte after it, so the decoder sees the instruction without that prefix.
 struct WithoutPrefixByte<'m> {
     memory: &'m mut dyn GuestMemory,
     at: u64,
@@ -37242,12 +37291,148 @@ mod tests {
             &[0x65, 0x4c, 0x8b, 0xe0][..],
             &[0xf0, 0x65, 0x48, 0x8b, 0x05, 1, 0, 0, 0][..],
             &[0xf3, 0x65, 0x48, 0x8b, 0x05, 1, 0, 0, 0][..],
-            &[0x66, 0x65, 0x48, 0x8b, 0x05, 1, 0, 0, 0][..],
             &[0x65, 0x67, 0x48, 0x8b, 0x05, 1, 0, 0, 0][..],
         ] {
             let mut memory = Memory::new(bytes);
             assert!(
                 matches!(memory.decode(), Err(DecodeError::Unsupported { .. })),
+                "{bytes:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fs_gs_qword_mov_accepts_66_and_narrow_repeated_66_compatibility() {
+        let observed = [
+            0x66, 0x66, 0x66, 0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut public_decode_memory = Memory::new(&[0x66, 0x66, 0x66, 0x64, 0x48, 0x8b, 0x00]);
+        let public_decode_rip = public_decode_memory.base;
+        let public_decoded = decode(
+            &mut public_decode_memory,
+            public_decode_rip,
+            AccessContext::default(),
+        );
+        assert!(
+            matches!(
+                public_decoded,
+                Ok(Instruction {
+                    operation: Operation::MovFsLoadQ { .. },
+                    length: 7,
+                    ..
+                })
+            ),
+            "{public_decoded:?}"
+        );
+        let mut fifteen_byte_form = vec![0x66; 6];
+        fifteen_byte_form.extend([0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]);
+        assert_eq!(fifteen_byte_form.len(), 15);
+        let mut fifteen = Memory::new(&fifteen_byte_form);
+        assert_eq!(fifteen.decode().unwrap().length, 15);
+        let mut truncated = Memory::new(&fifteen_byte_form);
+        truncated.fault_at = Some(14);
+        assert!(matches!(
+            truncated.decode(),
+            Err(DecodeError::Memory(MemoryError::Architectural(ArchitecturalFault {
+                vector: 14,
+                linear_address: Some(address),
+                ..
+            }))) if address == truncated.base + 14
+        ));
+        let mut overlong_form = vec![0x66; 7];
+        overlong_form.extend([0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]);
+        assert!(matches!(
+            Memory::new(&overlong_form).decode(),
+            Err(DecodeError::Memory(MemoryError::Architectural(fault))) if fault.vector == 13
+        ));
+        let decoded = Memory::new(&observed).decode().expect("observed MOV loads");
+        assert_eq!(decoded.length, observed.len() as u8);
+        assert_eq!(decoded.prefixes.segment, Some(0x64));
+        assert!(decoded.prefixes.operand_override);
+        assert_eq!(decoded.prefixes.rex, Some(0x48));
+        assert!(matches!(
+            decoded.operation,
+            Operation::MovFsLoadQ { dst, src }
+                if dst == RegisterView::low(Register::Rax, OperandSize::Qword)
+                    && src.size == OperandSize::Qword
+                    && src.address_size == OperandSize::Qword
+                    && src.index.is_none()
+                    && src.displacement == 0
+        ));
+
+        // A single 66 is defined with REX.W: the qword width wins. Adding the narrow repeated-66
+        // compatibility spelling keeps the same memory addressing and destination semantics.
+        let no_66 = Memory::new(&[0x64, 0x48, 0x8b, 0x05, 0x10, 0, 0, 0])
+            .decode()
+            .unwrap();
+        let one_66 = Memory::new(&[0x66, 0x64, 0x48, 0x8b, 0x05, 0x10, 0, 0, 0])
+            .decode()
+            .unwrap();
+        let repeated_66 = Memory::new(&[0x66, 0x66, 0x64, 0x48, 0x8b, 0x05, 0x10, 0, 0, 0])
+            .decode()
+            .unwrap();
+        assert_eq!(no_66.length, 8);
+        assert_eq!(one_66.length, 9);
+        assert_eq!(repeated_66.length, 10);
+        assert!(matches!(no_66.operation, Operation::MovFsLoadQ { .. }));
+        assert!(matches!(one_66.operation, Operation::MovFsLoadQ { .. }));
+        assert!(matches!(
+            repeated_66.operation,
+            Operation::MovFsLoadQ { .. }
+        ));
+        let Operation::MovFsLoadQ {
+            dst: no_66_dst,
+            src: no_66_src,
+        } = no_66.operation
+        else {
+            unreachable!()
+        };
+        let Operation::MovFsLoadQ {
+            dst: one_66_dst,
+            src: one_66_src,
+        } = one_66.operation
+        else {
+            unreachable!()
+        };
+        let Operation::MovFsLoadQ {
+            dst: repeated_dst,
+            src: repeated_src,
+        } = repeated_66.operation
+        else {
+            unreachable!()
+        };
+        assert_eq!((one_66_dst, one_66_src), (no_66_dst, no_66_src));
+        assert_eq!((repeated_dst, repeated_src), (no_66_dst, no_66_src));
+
+        // REX.R/B and SIB addressing survive the extra operand-size prefixes; GS is independent.
+        let extended = Memory::new(&[0x65, 0x66, 0x66, 0x4d, 0x8b, 0x44, 0x0b, 0x10])
+            .decode()
+            .unwrap();
+        assert_eq!(extended.length, 8);
+        assert!(matches!(
+            extended.operation,
+            Operation::MovGsLoadQ { dst, src }
+                if dst == RegisterView::low(Register::R8, OperandSize::Qword)
+                    && src.base == AddressBase::Register(Register::R11)
+                    && src.index == Some(Register::Rcx)
+                    && src.scale == 1
+                    && src.displacement == 0x10
+        ));
+
+        // The compatibility case does not broaden duplicate-prefix acceptance.
+        for bytes in [
+            &[0x66, 0x66, 0x48, 0x8b, 0x00][..],             // no FS/GS
+            &[0x66, 0x66, 0xf3, 0x64, 0x48, 0x8b, 0x00][..], // group 1
+            &[0x66, 0x66, 0x67, 0x64, 0x48, 0x8b, 0x00][..], // address-size override
+            &[0x66, 0x66, 0x64, 0x65, 0x48, 0x8b, 0x00][..], // duplicate segment group
+            &[0x66, 0x66, 0x64, 0x48, 0x8b, 0xc0][..],       // register source
+            &[0x66, 0x66, 0x64, 0x48, 0x66, 0x8b, 0x00][..], // stale REX
+        ] {
+            assert!(
+                matches!(
+                    Memory::new(bytes).decode(),
+                    Err(DecodeError::Unsupported { .. })
+                ),
                 "{bytes:02x?}"
             );
         }

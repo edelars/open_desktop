@@ -12,6 +12,25 @@
 
 ## Записи
 
+<a id="issue-896"></a>
+### ISSUE-896 — Открыта: семь legacy RCP/RSQRT тестов отвергают поддержанные VEX-формы
+
+- **Дата и компонент.** 2026-12-21, тесты декодера в `crates/od-isa/src/long_decode.rs`.
+- **Наблюдение.** Полный `cargo test --offline -p od-isa --lib` завершается семью падениями: `rcpps_memory_rax_accepts_only_exact_legacy_0f5300`, `rcpps_register_decodes_all_xmm_pairs_and_rejects_other_encodings`, `rcpss_memory_rax_accepts_only_exact_legacy_f30f5300`, `rcpss_register_decodes_all_xmm_pairs_and_rejects_other_encodings`, `rsqrtps_memory_rax_accepts_only_exact_legacy_0f5200`, `rsqrtps_register_decodes_all_xmm_pairs_and_rejects_other_encodings` и `rsqrtss_register_decodes_all_xmm_pairs_and_rejects_other_encodings`. В каждом падает старое ожидание ошибки на VEX bytes `c5 f8 52/53 ...`; текущий VEX decoder принимает соответствующие packed/scalar RCP/RSQRT формы.
+- **Подтверждение базового состояния.** Изолированный `git archive HEAD` в `/private/tmp/open-desktop-head-895` без незакоммиченного diff воспроизводит те же семь имен и те же VEX fixtures: 2841 passed, 7 failed, 1 ignored. Текущее рабочее дерево даёт 2843 passed, 7 failed, 1 ignored, то есть два новых теста этого slice проходят. VEX C4/C5 dispatch происходит до изменённого primary MOV prefix path; связь падений с ISSUE-895 не обнаружена.
+- **Следующий шаг.** Сверить эти семь legacy-only negative fixture arrays с принятой VEX RCP/RSQRT поддержкой и заменить только устаревшие ожидания отрицательных форм, сохранив проверки действительно неверных prefix/shape encodings. До отдельного исправления считать полный `od-isa --lib` красным на чистом HEAD.
+- **Статус.** Открыта; подтверждена на committed HEAD и в текущем дереве.
+
+<a id="issue-895"></a>
+### ISSUE-895 — Решена: повторные `66` перед FS `MOV r64,m64` останавливали Geekbench
+
+- **Дата и компонент.** 2026-12-21, декодер long mode в `crates/od-isa/src/long_decode.rs`.
+- **Наблюдение.** RIP-snapshot запуска `work/debian-bench/runs/geekbench-rip-hit-error-snapshot-20261221-125953` зафиксировал vCPU 2, CPL3, гостевой RIP `0x55555855e204`. При проверенном load bias `0x555555400000` это ELF VMA `0x315e204` (`guest RIP − load bias`). Байты `66 66 66 64 48 8b 04 25 00 00 00 00` — повторные `66`, FS override, REX.W и `MOV rax, qword ptr fs:[0]`; декодер завершал шаг с `Unsupported { opcode: 139 }`. Следующая инструкция начинается с `48 83 c4 08`.
+- **Контракт и область исправления.** Один `66` с REX.W не меняет qword-размер и принимается для memory-source `MOV 8B` под FS/GS; Intel SDM Rev. 090, Vol. 2A §2.2.1 описывает приоритет REX.W над `66` для non-byte операций. Повторные `66` принимаются только для этого узкого FS/GS + REX.W + memory-source случая и только если других префиксов, кроме одного сегментного override, нет. Это совместимость для наблюдённой ELF-инструкции, а не общее правило ISA: одинаковые префиксы одной группы имеют неопределённую семантику в AMD64 APM Vol. 1, Publication 24592, Rev. 3.10 (March 2005), §3.5.1. Поэтому правило не распространяется на прочие инструкции или сочетания префиксов. ModRM/SIB, сегментная база, адресная ширина, смещения и обычный memory-fault путь остаются у существующего `MOV` маршрута. Источники: [Intel SDM Rev. 090, Vol. 2A](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf), [AMD64 APM Vol. 1, Rev. 3.10](https://www.scs.stanford.edu/05au-cs240c/lab/amd64/AMD64-1.pdf).
+- **Исправление.** Декодер в [`long_decode.rs`](../crates/od-isa/src/long_decode.rs) принимает одиночный `66` по определённому правилу и имеет отдельную narrow compatibility carve-out для повторных `66`; все другие повторные/конфликтующие префиксы остаются fail-closed.
+- **Проверка.** `long_decode::tests::fs_gs_qword_mov_accepts_66_and_narrow_repeated_66_compatibility` проверяет точные наблюдённые байты, длину 12, одиночный и повторный `66`, FS/GS, REX.R/B и SIB-адресацию, отказ для отсутствующего FS/GS, группового/адресного/сегментного дубликата, register ModRM и stale REX, 15-байтовую границу и fetch fault. `execute::tests::repeated_66_fs_qword_load_retires_and_faults_without_commit_in_cpl0_set` проверяет retirement, ровно одно 8-байтное чтение и отсутствие изменения состояния при noncanonical address fault. `cargo test --offline -p od-isa --test turbo_avx` прошёл (226 passed), `cargo check --workspace --all-targets --offline`, `cargo fmt --all -- --check` и `git diff --check` прошли. Полный `cargo test --offline -p od-isa --lib` имеет те же семь VEX RCP/RSQRT fixture failures, которые воспроизведены на committed HEAD; см. [ISSUE-896](#issue-896).
+- **Статус.** Решена 2026-12-21 после независимого Sol review. Остальные семь падений `od-isa --lib` подтверждены на committed HEAD и отдельно зарегистрированы в [ISSUE-896](#issue-896).
+
 <a id="issue-894"></a>
 ### ISSUE-894 — Открыта: Windows 11 длительно показывает `Please wait`; гостевой прогресс не установлен
 
