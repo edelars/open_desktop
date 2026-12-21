@@ -639,13 +639,15 @@ Proposed gates:
    changes. Wrong pp/map faults before access. L=0 is AVX; L=1 is AVX2. No
    CPUID change. See Intel SDM rev. 090, Vol. 2B,
    [PCMPEQQ and PCMPGTQ entries](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
-   The next isolated binary slice adds AVX.128 `VPACKUSDW`, opcode 2B:
+   `VPACKUSDW` now supports both AVX.128 and AVX2 VEX.256, opcode 2B:
    `vvvv` supplies SRC1, ModRM.r/m supplies SRC2, and signed dword lanes clamp
-   to unsigned words with four SRC1 results in the low half and four SRC2
-   results in the high half. Tests cover saturation boundaries, operand order,
-   aliases, high registers, WIG, exact unaligned m128 and crossing-page #PF
-   atomicity; wrong pp faults before access and L=1 remains Unsupported. No
-   CPUID change. See Intel SDM rev. 090, Vol. 2B, VPACKUSDW entry
+   to unsigned words. In each 128-bit lane, four SRC1 results occupy the low
+   half and four SRC2 results the high half. Tests cover both widths, both
+   saturation bounds and in-range values, ordering, aliases, WIG, high R/X/B
+   with SIB addressing, upper-zeroing, unaligned exact m128/m256 reads,
+   second-chunk #PF atomicity, XCR0-before-read, and unchanged flags/MXCSR.
+   L=0 is AVX; L=1 is AVX2. No CPUID change. See Intel SDM rev. 090, Vol. 2B,
+   VPACKUSDW entry
    (https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
    VPBLENDW is added as the separate immediate-control form `VEX.128.66.0F3A.WIG
    0E /r ib`: each immediate bit selects the corresponding word from SRC2,
