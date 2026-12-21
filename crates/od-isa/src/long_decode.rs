@@ -3897,7 +3897,7 @@ pub enum Operation {
         destination: u8,
         source: Sse3Source,
     },
-    /// AVX.128 packed byte/word-to-wider-element conversion with reserved vvvv.
+    /// Packed byte/word-to-wider-element conversion with reserved vvvv; BW also admits VEX.256.
     VexSse41Widen {
         sign_extend: bool,
         source_element_bytes: u8,
@@ -16512,8 +16512,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     length: self.length,
                 });
             }
-            if vex.l {
-                // The valid 256-bit AVX2 variants are outside this implementation slice.
+            if vex.l && !matches!(opcode_byte, 0x20 | 0x30) {
+                // The byte-to-word pair is admitted at AVX2 width; other
+                // widening siblings stay fail-closed until their own slices.
                 return Err(unsupported(self.length));
             }
             Operation::VexSse41Widen {

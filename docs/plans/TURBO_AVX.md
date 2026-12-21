@@ -580,16 +580,19 @@ Proposed gates:
    no-commit, wrong-pp no-read, and missing-XCR0 no-read. CPUID is unchanged. Encoding
    and operation semantics follow Intel SDM rev. 090 Vol. 2B entries for
    [VPMAXSB/SD/UW/UD and VPMINSB/SD/UW/UD, Vol. 2B pp. 4-316–4-349](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1601).
-   The next widening sub-slice implements VEX.128 `VPMOVSXBW` and `VPMOVZXBW`
-   (map 0F38, pp=66, WIG, opcode 20/30, L=0). Both are unary: VEX.vvvv is
-   reserved, ModRM.reg is the XMM destination, and ModRM.r/m supplies an XMM
-   register or exactly m64. Only the low eight bytes are sign-extended or
-   zero-extended to eight words; the upper YMM half is zeroed. Tests include
-   00/7f/80/ff boundaries, poisoned unused XMM bytes, aliases, high R/B
-   registers, unaligned exact m64 reads at a page edge, and #PF without
-   destination/RIP commit. W=0/1 is accepted, bad pp/vvvv faults before data
-   access, and valid L=1 AVX2 forms remain Unsupported. Flags and CPUID are
-   unchanged. Encoding and semantics follow Intel SDM rev. 090 Vol. 2B
+   `VPMOVSXBW` and `VPMOVZXBW` now support VEX.128 AVX and VEX.256 AVX2
+   (map 0F38, pp=66, WIG, opcodes 20/30). Both are unary: VEX.vvvv is reserved,
+   ModRM.reg is the destination, and ModRM.r/m supplies an XMM register at
+   either width, m64 for L=0 or m128 for L=1. L=0 consumes eight bytes and
+   writes eight words, zeroing upper YMM; L=1 consumes 16 bytes and writes 16
+   words across both YMM halves. Tests cover 00/7f/80/ff boundaries across
+   both halves, poisoned unused L0 source bytes, aliases, extended R/B and
+   SIB.X registers, W=0/1, unaligned exact m64/m128 reads, crossing-page #PF
+   without destination/RIP commit, bad pp/vvvv and missing SSE/YMM XCR0 before
+   data access, plus unchanged flags/MXCSR. A CPL3 L0 m64 test also verifies
+   #AC before any data read when AC/AM are enabled, and successful exact m64
+   access when AC is clear. CPUID is unchanged. Encoding and
+   semantics follow Intel SDM rev. 090 Vol. 2B
    [PMOVSXBW/PMOVZXBW, pp. 4-352–4-371](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1637).
    The paired `VPMOVSXWD`/`VPMOVZXWD` slice uses opcodes 23/33 with the same
    VEX.128 unary contract and exact m64 source, widening four low words to

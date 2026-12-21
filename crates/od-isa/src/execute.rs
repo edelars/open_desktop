@@ -51976,6 +51976,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         source,
     } = instruction.operation
     {
+        let wide = instruction.vex.is_some_and(|vex| vex.l);
         return step_vex_sse41_widen(
             state,
             memory,
@@ -51987,6 +51988,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 destination,
                 source,
             ),
+            wide,
             next_rip,
         );
     }
@@ -76407,7 +76409,8 @@ fn step_vex_sse41_reduce(
     Ok(StepOutcome::Advanced)
 }
 
-/// A7.2d: AVX.128 byte/word widening; BW/WD read eight source bytes, WQ reads four.
+/// A7.2d: VEX byte/word widening. Source span scales with vector width; the
+/// AVX2 BW forms read 16 bytes and produce 16 words, while L0 BW reads eight.
 fn step_vex_sse41_widen(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
@@ -76419,21 +76422,23 @@ fn step_vex_sse41_widen(
         u8,
         Sse3Source,
     ),
+    wide: bool,
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     if let Some(outcome) = vex_osxsave_gate(state) {
         return Ok(outcome);
     }
-    if let Some(outcome) = vex_xcr0_gate(state, 128) {
+    if let Some(outcome) = vex_xcr0_gate(state, if wide { 256 } else { 128 }) {
         return Ok(outcome);
     }
     if let Some(outcome) = sse2_gate_fault(state) {
         return Ok(outcome);
     }
 
-    let mut bytes = [0u8; 8];
+    let vector_bytes = if wide { 32 } else { 16 };
+    let mut bytes = [0u8; 16];
     let source_bytes =
-        16 / usize::from(destination_element_bytes) * usize::from(source_element_bytes);
+        vector_bytes / usize::from(destination_element_bytes) * usize::from(source_element_bytes);
     match source {
         Sse3Source::Register(index) => {
             let xmm = &state
@@ -76444,21 +76449,23 @@ fn step_vex_sse41_widen(
             bytes[..source_bytes].copy_from_slice(&xmm[..source_bytes]);
         }
         Sse3Source::Memory(operand) => {
-            let address = match operand.linear_address_48(state, next_rip) {
-                Ok(address) => address,
-                Err(fault) => return Ok(StepOutcome::Fault(fault)),
+            let raw = match read_sse_fp_memory(
+                state,
+                memory,
+                context,
+                operand,
+                (source_bytes as u64, false),
+                next_rip,
+            ) {
+                Ok(raw) => raw,
+                Err(done) => return done,
             };
-            if let Err(error) = operand.access_range_address_48(state, next_rip, source_bytes) {
-                return report_memory_error(error);
-            }
-            if let Err(error) = memory.read(address, context, &mut bytes[..source_bytes]) {
-                return report_memory_error(error);
-            }
+            bytes[..source_bytes].copy_from_slice(&raw[..source_bytes]);
         }
     }
-    let mut result = [0u8; 16];
+    let mut result = [0u8; 32];
     let destination_element_bytes = usize::from(destination_element_bytes);
-    for lane in 0..16 / destination_element_bytes {
+    for lane in 0..vector_bytes / destination_element_bytes {
         let start = lane * usize::from(source_element_bytes);
         let source_value = match source_element_bytes {
             1 => i64::from(bytes[start]),
@@ -76497,8 +76504,12 @@ fn step_vex_sse41_widen(
         .sse
         .as_mut()
         .expect("VEX SSE4.1 state was prevalidated");
-    sse.xmm[usize::from(destination)] = result;
-    sse.ymm_hi[usize::from(destination)] = [0; 16];
+    sse.xmm[usize::from(destination)].copy_from_slice(&result[..16]);
+    sse.ymm_hi[usize::from(destination)].copy_from_slice(if wide {
+        &result[16..]
+    } else {
+        &[0; 16]
+    });
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
 }
