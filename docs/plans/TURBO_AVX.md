@@ -570,8 +570,10 @@ Proposed gates:
    or unsigned minimum/maximum without saturation or flag effects. Tests cover
    all eight opcode mappings, signed/unsigned sign-bit contrasts, both W
    values, high R/B and vvvv extensions, upper-zeroing, unaligned exact m128
-   reads and second-page #PF atomicity. Wrong pp encodings #UD before access;
-   valid L=1 AVX2 siblings remain Unsupported. CPUID is unchanged. Encoding
+   reads and second-page #PF atomicity. `a7_2e_vex256_sse41_minmax_covers_l1_forms_memory_aliases_and_gates`
+   adds all eight VEX.256 AVX2 forms, both W values, lane-distinct register and
+   alias results, high registers, exact two-chunk m256 reads, second-chunk #PF
+   no-commit, wrong-pp no-read, and missing-XCR0 no-read. CPUID is unchanged. Encoding
    and operation semantics follow Intel SDM rev. 090 Vol. 2B entries for
    [VPMAXSB/SD/UW/UD and VPMINSB/SD/UW/UD, Vol. 2B pp. 4-316–4-349](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1601).
    The next widening sub-slice implements VEX.128 `VPMOVSXBW` and `VPMOVZXBW`

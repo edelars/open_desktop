@@ -51926,11 +51926,13 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         immediate,
     } = instruction.operation
     {
+        let wide = instruction.vex.is_some_and(|vex| vex.l);
         return step_vex_sse41_binary(
             state,
             memory,
             context,
             (kind, destination, src1, source, immediate),
+            wide,
             next_rip,
         );
     }
@@ -76231,44 +76233,63 @@ fn step_vex_sse41_binary(
     memory: &mut impl GuestMemory,
     context: AccessContext,
     (kind, destination, src1, source, immediate): (Sse41Kind, u8, u8, Sse3Source, u8),
+    wide: bool,
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     if let Some(outcome) = vex_osxsave_gate(state) {
         return Ok(outcome);
     }
-    if let Some(outcome) = vex_xcr0_gate(state, 128) {
+    if let Some(outcome) = vex_xcr0_gate(state, if wide { 256 } else { 128 }) {
         return Ok(outcome);
     }
     if let Some(outcome) = sse2_gate_fault(state) {
         return Ok(outcome);
     }
 
-    let first = state
+    let sse = state
         .sse
         .as_ref()
-        .expect("VEX SSE4.1 state was prevalidated")
-        .xmm[usize::from(src1)];
-    let second = match source {
-        Sse3Source::Register(index) => {
-            state
-                .sse
-                .as_ref()
-                .expect("VEX SSE4.1 state was prevalidated")
-                .xmm[usize::from(index)]
+        .expect("VEX SSE4.1 state was prevalidated");
+    let first_low = sse.xmm[usize::from(src1)];
+    let first_high = if wide {
+        sse.ymm_hi[usize::from(src1)]
+    } else {
+        [0; 16]
+    };
+    let (second_low, second_high) = match source {
+        Sse3Source::Register(index) => (
+            sse.xmm[usize::from(index)],
+            if wide {
+                sse.ymm_hi[usize::from(index)]
+            } else {
+                [0; 16]
+            },
+        ),
+        Sse3Source::Memory(operand) if wide => {
+            let raw = match read_sse_fp_memory_wide(
+                state,
+                memory,
+                context,
+                operand,
+                (32, false),
+                next_rip,
+            ) {
+                Ok(raw) => raw,
+                Err(result) => return result,
+            };
+            let mut low = [0; 16];
+            let mut high = [0; 16];
+            low.copy_from_slice(&raw[..16]);
+            high.copy_from_slice(&raw[16..]);
+            (low, high)
         }
         Sse3Source::Memory(operand) => {
-            let address = match operand.linear_address_48(state, next_rip) {
-                Ok(address) => address,
-                Err(fault) => return Ok(StepOutcome::Fault(fault)),
-            };
-            let mut bytes = [0; 16];
-            if let Err(error) = operand.access_range_address_48(state, next_rip, bytes.len()) {
-                return report_memory_error(error);
-            }
-            if let Err(error) = memory.read(address, context, &mut bytes) {
-                return report_memory_error(error);
-            }
-            bytes
+            let low =
+                match read_sse_fp_memory(state, memory, context, operand, (16, false), next_rip) {
+                    Ok(bytes) => bytes,
+                    Err(result) => return result,
+                };
+            (low, [0; 16])
         }
     };
     let mask = if kind == Sse41Kind::Pblendvb {
@@ -76280,13 +76301,18 @@ fn step_vex_sse41_binary(
     } else {
         [0; 16]
     };
-    let result = sse41_vector_result(kind, first, second, mask, immediate);
+    let result_low = sse41_vector_result(kind, first_low, second_low, mask, immediate);
+    let result_high = if wide {
+        sse41_vector_result(kind, first_high, second_high, mask, immediate)
+    } else {
+        [0; 16]
+    };
     let sse = state
         .sse
         .as_mut()
         .expect("VEX SSE4.1 state was prevalidated");
-    sse.xmm[usize::from(destination)] = result;
-    sse.ymm_hi[usize::from(destination)] = [0; 16];
+    sse.xmm[usize::from(destination)] = result_low;
+    sse.ymm_hi[usize::from(destination)] = result_high;
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
 }

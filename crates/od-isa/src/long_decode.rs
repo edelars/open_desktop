@@ -3869,9 +3869,10 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
-    /// A7.2d: VEX.128 SSE4.1 binary forms. `src1` is VEX.vvvv and `source` is
-    /// ModRM.r/m; blend forms additionally use `immediate`. Valid 256-bit
-    /// AVX2 siblings stay unsupported.
+    /// A7.2d: VEX SSE4.1 binary forms. `src1` is VEX.vvvv and `source` is
+    /// ModRM.r/m; blend forms additionally use `immediate`. The packed min/max
+    /// forms support VEX.128 (AVX) and VEX.256 (AVX2); other AVX2 siblings in
+    /// this operation family remain fail-closed until their own slices.
     VexSse41Binary {
         kind: Sse41Kind,
         destination: u8,
@@ -16408,11 +16409,6 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 immediate,
             }
         } else if let Some(kind) = vex_sse41_minmax {
-            if vex.l {
-                // The corresponding 256-bit forms are valid AVX2 encodings,
-                // but are outside the AVX.128 implementation contract.
-                return Err(unsupported(self.length));
-            }
             Operation::VexSse41Binary {
                 kind,
                 destination,
