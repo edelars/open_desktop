@@ -4779,6 +4779,7 @@ fn a7_2c_vmov_sldup_shdup_duplicate_dwords_by_128_bit_lane() {
                         decoded.operation,
                         Operation::VexSse3Duplicate {
                             high: actual,
+                            double: false,
                             bits,
                             destination: 0,
                             source: Sse3Source::Register(2),
@@ -4863,6 +4864,7 @@ fn a7_2c_vmov_sldup_shdup_duplicate_dwords_by_128_bit_lane() {
                 decoded.operation,
                 Operation::VexSse3Duplicate {
                     high: actual,
+                    double: false,
                     bits: 256,
                     destination: 9,
                     source: Sse3Source::Register(10),
@@ -5069,6 +5071,294 @@ fn a7_2c_vmov_sldup_shdup_duplicate_dwords_by_128_bit_lane() {
             "{code:02x?}: XCR0 must gate before memory"
         );
     }
+}
+
+#[test]
+fn a7_2c_vmovddup_uses_m64_for_l0_and_m256_for_l1() {
+    let qwords = |low: u64, high: u64| {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&low.to_le_bytes());
+        bytes[8..].copy_from_slice(&high.to_le_bytes());
+        bytes
+    };
+    let duplicate_low_qword = |input: [u8; 16]| {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&input[..8]);
+        bytes[8..].copy_from_slice(&input[..8]);
+        bytes
+    };
+
+    let source_low = qwords(0x1020_3040_5060_7080, 0x91a2_b3c4_d5e6_f708);
+    let source_high = qwords(0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00);
+    for wide in [false, true] {
+        let bits = if wide { 256 } else { 128 };
+        for w in [false, true] {
+            // VEX.128/256.F2.0F.WIG 12 /r, destination XMM/YMM0, source XMM/YMM2.
+            let p1 = 0x78 | (u8::from(wide) << 2) | (u8::from(w) << 7) | 3;
+            let code = [0xc4, 0xe1, p1, 0x12, 0xc2];
+            let decoded =
+                long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                    .unwrap_or_else(|error| panic!("{code:02x?}: {error:?}"));
+            assert_eq!(decoded.length, 5);
+            assert!(
+                matches!(
+                    decoded.operation,
+                    Operation::VexSse3Duplicate {
+                        high: false,
+                        double: true,
+                        bits: actual_bits,
+                        destination: 0,
+                        source: Sse3Source::Register(2),
+                    } if actual_bits == bits
+                ),
+                "{code:02x?}: {:?}",
+                decoded.operation
+            );
+
+            let mut state = state_with(0);
+            state.rflags = 0x8d7;
+            {
+                let sse = state.sse.as_mut().unwrap();
+                sse.xmm[0] = [0xa5; 16];
+                sse.ymm_hi[0] = [0x5a; 16];
+                sse.xmm[2] = source_low;
+                sse.ymm_hi[2] = source_high;
+            }
+            let before_flags = state.rflags;
+            let before_mxcsr = state.sse.as_ref().unwrap().mxcsr;
+            let mut memory = Ram::new(CODE, &code);
+            execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+            let sse = state.sse.as_ref().unwrap();
+            assert_eq!(sse.xmm[0], duplicate_low_qword(source_low), "{code:02x?}");
+            assert_eq!(
+                sse.ymm_hi[0],
+                if wide {
+                    duplicate_low_qword(source_high)
+                } else {
+                    [0; 16]
+                },
+                "{code:02x?}: L0 upper-zero/L1 lane-local"
+            );
+            assert_eq!(state.rflags, before_flags);
+            assert_eq!(sse.mxcsr, before_mxcsr);
+
+            // Destination/source aliasing reads the original low qword first.
+            let alias_code = [0xc4, 0xe1, p1, 0x12, 0xc0];
+            let mut alias_state = state_with(0);
+            alias_state.sse.as_mut().unwrap().xmm[0] = source_low;
+            alias_state.sse.as_mut().unwrap().ymm_hi[0] = source_high;
+            let mut alias_memory = Ram::new(CODE, &alias_code);
+            execute::step(
+                &mut alias_state,
+                &mut alias_memory,
+                AccessContext::default(),
+            )
+            .unwrap();
+            let sse = alias_state.sse.as_ref().unwrap();
+            assert_eq!(sse.xmm[0], duplicate_low_qword(source_low));
+            assert_eq!(
+                sse.ymm_hi[0],
+                if wide {
+                    duplicate_low_qword(source_high)
+                } else {
+                    [0; 16]
+                }
+            );
+        }
+    }
+
+    // Extended YMM destination and r/m source indices are independently decoded
+    // and executed; VEX.vvvv stays reserved for VMOVDDUP.
+    let high_code = [0xc4, 0x01, 0x7f, 0x12, 0xca]; // YMM9, YMM10
+    let decoded = long_decode::decode(
+        &mut Ram::new(CODE, &high_code),
+        CODE,
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        decoded.operation,
+        Operation::VexSse3Duplicate {
+            high: false,
+            double: true,
+            bits: 256,
+            destination: 9,
+            source: Sse3Source::Register(10),
+        }
+    ));
+    let mut state = state_with(0);
+    state.sse.as_mut().unwrap().xmm[10] = source_low;
+    state.sse.as_mut().unwrap().ymm_hi[10] = source_high;
+    let mut memory = Ram::new(CODE, &high_code);
+    execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert_eq!(
+        state.sse.as_ref().unwrap().xmm[9],
+        duplicate_low_qword(source_low)
+    );
+    assert_eq!(
+        state.sse.as_ref().unwrap().ymm_hi[9],
+        duplicate_low_qword(source_high)
+    );
+
+    // L=0 reads exactly m64, including at the last eight bytes of a page;
+    // bytes beyond that operand are neither fetched nor needed.
+    for (address, wide) in [(DATA + 3, false), (DATA + 0xff8, false), (DATA + 5, true)] {
+        let code = [0xc4, 0xe1, 0x7b | (u8::from(wide) << 2), 0x12, 0x00];
+        let memory_low = qwords(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210);
+        let memory_high = qwords(0x1111_2222_3333_4444, 0xaaaa_bbbb_cccc_dddd);
+        let mut data = vec![0xcc; 0x2000];
+        let data_offset = (address - DATA) as usize;
+        data[data_offset..data_offset + 16].copy_from_slice(&memory_low);
+        data[data_offset + 16..data_offset + 32].copy_from_slice(&memory_high);
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data,
+            reads: Vec::new(),
+            fail_at: if address == DATA + 0xff8 {
+                Some(DATA + 0x1000)
+            } else {
+                None
+            },
+        };
+        let mut state = state_with(0);
+        state.gpr[Register::Rax as usize] = address;
+        execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert_eq!(
+            memory.reads,
+            if wide {
+                vec![(address, 16), (address + 16, 16)]
+            } else {
+                vec![(address, 8)]
+            },
+            "{code:02x?}: exact memory width"
+        );
+        assert_eq!(
+            state.sse.as_ref().unwrap().xmm[0],
+            duplicate_low_qword(memory_low),
+            "{code:02x?}"
+        );
+        assert_eq!(
+            state.sse.as_ref().unwrap().ymm_hi[0],
+            if wide {
+                duplicate_low_qword(memory_high)
+            } else {
+                [0; 16]
+            },
+            "{code:02x?}"
+        );
+    }
+
+    // Source faults are transactional for the register destination and RIP.
+    for (wide, address, fault) in [
+        (false, DATA + 0xffc, DATA + 0x1000),
+        (true, DATA + 0xff0, DATA + 0x1000),
+    ] {
+        let code = [0xc4, 0xe1, 0x7b | (u8::from(wide) << 2), 0x12, 0x00];
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data: vec![0x5a; 0x2000],
+            reads: Vec::new(),
+            fail_at: Some(fault),
+        };
+        let mut state = state_with(0);
+        state.rip = CODE;
+        state.gpr[Register::Rax as usize] = address;
+        state.sse.as_mut().unwrap().xmm[0] = [0xa5; 16];
+        state.sse.as_mut().unwrap().ymm_hi[0] = [0x5a; 16];
+        let before = state.clone();
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Fault(ref f) if f.vector == 14),
+            "{code:02x?}: {outcome:?}"
+        );
+        assert_eq!(state, before, "{code:02x?}");
+        assert_eq!(
+            memory.reads,
+            if wide {
+                vec![(address, 16), (address + 16, 16)]
+            } else {
+                vec![(address, 8)]
+            },
+            "{code:02x?}: fault read sequence"
+        );
+    }
+
+    // VEX.vvvv is reserved and the YMM XCR0 state gate precedes any memory read.
+    let bad_vvvv = [0xc4, 0xe1, 0x73, 0x12, 0x00];
+    let mut bad_state = state_with(0);
+    bad_state.gpr[Register::Rax as usize] = u64::MAX;
+    let before = bad_state.clone();
+    let mut bad_memory = VexAdmissionMemory::new(&bad_vvvv);
+    let outcome = execute::step(&mut bad_state, &mut bad_memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref f) if f.vector == 6));
+    assert_eq!(bad_state, before);
+    assert!(bad_memory.reads.is_empty());
+
+    let gated = [0xc4, 0xe1, 0x7f, 0x12, 0x00];
+    let mut gated_state = state_with(0);
+    gated_state.xcr0 = Some(0b011);
+    gated_state.gpr[Register::Rax as usize] = u64::MAX;
+    let before = gated_state.clone();
+    let mut gated_memory = VexAdmissionMemory::new(&gated);
+    let outcome = execute::step(
+        &mut gated_state,
+        &mut gated_memory,
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref f) if f.vector == 6));
+    assert_eq!(gated_state, before);
+    assert!(gated_memory.reads.is_empty());
+
+    // L0's 8-byte memory source is an SSE Type 5 access and retains #AC(0)
+    // behavior at CPL3 when CR0.AM and RFLAGS.AC are both set.
+    let code = [0xc4, 0xe1, 0x7b, 0x12, 0x00];
+    let address = DATA + 1;
+    let mut ac_state = state_with(0);
+    ac_state.xcr0 = Some(0b111);
+    ac_state.rflags |= 1 << 18; // RFLAGS.AC; absent CR0 models AM enabled here.
+    ac_state.gpr[Register::Rax as usize] = address;
+    let before = ac_state.clone();
+    let mut ac_memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: vec![0x37; 0x100],
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    let ring3 = AccessContext {
+        privilege: od_isa::PrivilegeLevel::Ring3,
+        ..AccessContext::default()
+    };
+    let outcome = execute::step(&mut ac_state, &mut ac_memory, ring3).unwrap();
+    assert_eq!(
+        outcome,
+        StepOutcome::Fault(ArchitecturalFault {
+            vector: 17,
+            error_code: Some(0),
+            linear_address: None,
+        })
+    );
+    assert_eq!(ac_state, before);
+    assert!(ac_memory.reads.is_empty(), "#AC precedes the m64 data read");
+
+    let mut ac_disabled_state = state_with(0);
+    ac_disabled_state.xcr0 = Some(0b111);
+    ac_disabled_state.gpr[Register::Rax as usize] = address;
+    let mut ac_disabled_memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: vec![0x37; 0x100],
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    assert_eq!(
+        execute::step(&mut ac_disabled_state, &mut ac_disabled_memory, ring3,).unwrap(),
+        StepOutcome::Advanced
+    );
+    assert_eq!(ac_disabled_memory.reads, vec![(address, 8)]);
 }
 
 #[test]

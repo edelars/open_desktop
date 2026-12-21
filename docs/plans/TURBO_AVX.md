@@ -905,15 +905,29 @@ ModRM.r/m XMM/YMM or exact m128/m256, and dword duplication repeats
 and W values, register and unaligned memory forms, exact chunk reads, aliases,
 extended registers, upper-zero, invalid pp/vvvv no-read and XCR0-before-read.
 Page-crossing faults, including a failure on L=1's second chunk, preserve the
-destination and RIP. VMOVDDUP remains a separate uncovered form because its
+destination and RIP. VMOVDDUP was deferred to a separate slice because its
 L=0 memory source is m64. CPUID and Turbo templates are unchanged; the slice
 does not establish target retirement or performance. Its XCR0 test uses the
 bare `execute::step` path; the CPUID-profile runner is not a tracked AVX
-instruction-admission profile. No broad wrong-map guard is added because map2
-and map3 opcode 16 have distinct valid VEX instructions. The complete 32-byte
+instruction-admission profile. No broad pp guard is added for map1 opcode 12:
+NP, 66, F3 and F2 select valid VMOVLPS, VMOVLPD, VMOVHLPS and VMOVSLDUP/
+VMOVDDUP neighbors. No broad wrong-map guard is added because map2 and map3
+opcode 16 have distinct valid VEX instructions. The complete 32-byte
 range is checked before either lane read; a low canonical-hole #GP has no data
 read. A range crossing the upper u64 boundary remains `MemoryOperand`'s
 diagnostic `AddressOverflow` (no wrap or access), not a guest-fault claim.
+
+The separate VMOVDDUP slice added `VEX.128/256.F2.0F.WIG 12 /r`. It duplicates
+the low qword of each 128-bit lane; VEX.vvvv is reserved. L=0 memory reads
+exactly m64, while L=1 reads m256; register sources are XMM/YMM by L. The
+directed `a7_2c_vmovddup_uses_m64_for_l0_and_m256_for_l1` test covers WIG, both
+lengths, extended registers, destination/source aliasing, exact unaligned
+reads, L=0 m64 page-end no-overread, page-fault no-commit, reserved-vvvv and
+XCR0-before-read, and unchanged MXCSR/RFLAGS. The L=0 Type 5 m64 path also
+checks #AC(0) before reading or committing state at CPL3 with RFLAGS.AC set
+and CR0.AM modeled enabled (CR0 is absent in this bare-step test); an AC-clear
+control performs the exact 8-byte read. It makes no target-retirement or
+performance claim; CPUID and Turbo templates are unchanged.
 
 The following A7.2c contract test batch closes the direct shuffle coverage for
 `VSHUFPS` (`VEX.NDS.128/256.0F.WIG C6 /r ib`) and `VSHUFPD`

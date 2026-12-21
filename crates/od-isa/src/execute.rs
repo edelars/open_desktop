@@ -51856,6 +51856,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
     }
     if let Operation::VexSse3Duplicate {
         high,
+        double,
         bits,
         destination,
         source,
@@ -51865,7 +51866,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             state,
             memory,
             context,
-            (high, bits, destination, source),
+            (high, double, bits, destination, source),
             next_rip,
         );
     }
@@ -75357,7 +75358,7 @@ fn step_vex_sse3_duplicate(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
     context: AccessContext,
-    (high, bits, destination, source): (bool, u32, u8, Sse3Source),
+    (high, double, bits, destination, source): (bool, bool, u32, u8, Sse3Source),
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     if let Some(outcome) = vex_osxsave_gate(state) {
@@ -75384,21 +75385,29 @@ fn step_vex_sse3_duplicate(
             }
         }
         Sse3Source::Memory(operand) => {
-            let bytes = lane_count * 16;
-            match read_sse_fp_memory_wide(
-                state,
-                memory,
-                context,
-                operand,
-                (bytes as u64, false),
-                next_rip,
-            ) {
-                Ok(raw) => {
-                    for lane in 0..lane_count {
-                        input[lane].copy_from_slice(&raw[lane * 16..lane * 16 + 16]);
-                    }
+            if double && bits == 128 {
+                match read_sse_fp_memory(state, memory, context, operand, (8, false), next_rip) {
+                    Ok(raw) => input[0][..8].copy_from_slice(&raw[..8]),
+                    Err(done) => return done,
                 }
-                Err(done) => return done,
+            } else {
+                let bytes = lane_count * 16;
+                match read_sse_fp_memory_wide(
+                    state,
+                    memory,
+                    context,
+                    operand,
+                    (bytes as u64, false),
+                    next_rip,
+                ) {
+                    Ok(raw) => {
+                        for lane in 0..lane_count {
+                            let offset = lane * 16;
+                            input[lane].copy_from_slice(&raw[offset..offset + 16]);
+                        }
+                    }
+                    Err(done) => return done,
+                }
             }
         }
     }
@@ -75406,6 +75415,11 @@ fn step_vex_sse3_duplicate(
     let mut result = [[0u8; 16]; 2];
     for lane in 0..lane_count {
         let raw = input[lane];
+        if double {
+            result[lane][..8].copy_from_slice(&raw[..8]);
+            result[lane][8..].copy_from_slice(&raw[..8]);
+            continue;
+        }
         let selected = if high {
             [1usize, 1, 3, 3]
         } else {

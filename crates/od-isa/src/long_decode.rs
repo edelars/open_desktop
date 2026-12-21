@@ -3836,11 +3836,12 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
-    /// AVX VMOVSLDUP/VMOVSHDUP: duplicate the low or high dword of each
-    /// adjacent pair in every 128-bit lane. VEX.vvvv is reserved; `source`
-    /// is the ModRM.r/m XMM/YMM or exact-width memory operand.
+    /// AVX VMOVDDUP/VMOVSLDUP/VMOVSHDUP: duplicate qwords or the low/high
+    /// dword of each adjacent pair in every 128-bit lane. VEX.vvvv is
+    /// reserved; `source` is the ModRM.r/m XMM/YMM or exact-width memory operand.
     VexSse3Duplicate {
         high: bool,
+        double: bool,
         bits: u32,
         destination: u8,
         source: Sse3Source,
@@ -15940,10 +15941,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else {
             None
         };
-        let vex_sse3_duplicate_high = if vex.map == 1 && !prefixes.operand_override {
+        let vex_sse3_duplicate = if vex.map == 1 && !prefixes.operand_override {
             match (opcode_byte, prefixes.group1) {
-                (0x12, Some(0xf3)) => Some(false),
-                (0x16, Some(0xf3)) => Some(true),
+                (0x12, Some(0xf3)) => Some((false, false)),
+                (0x16, Some(0xf3)) => Some((true, false)),
+                (0x12, Some(0xf2)) => Some((false, true)),
                 _ => None,
             }
         } else {
@@ -16168,7 +16170,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         if prefixes.group1.is_some()
             && move128.is_none()
             && logic.is_none()
-            && vex_sse3_duplicate_high.is_none()
+            && vex_sse3_duplicate.is_none()
             && move_partial.is_none()
             && move_partial_store.is_none()
             && sse2_kind.is_none()
@@ -16266,7 +16268,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 return Err(unsupported(self.length));
             }
             shape
-        } else if vex_sse3_duplicate_high.is_some() {
+        } else if vex_sse3_duplicate.is_some() {
             SseFpShape::Packed32
         } else if move128.is_some()
             || move_partial.is_some()
@@ -16323,7 +16325,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         let rex = prefixes.rex.unwrap_or(0);
         let src1 = vex.src1;
-        if vex_sse3_duplicate_high.is_some() && src1 != 0 {
+        if vex_sse3_duplicate.is_some() && src1 != 0 {
             return Err(DecodeError::Invalid {
                 opcode,
                 length: self.length,
@@ -16995,9 +16997,10 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 source,
                 immediate,
             }
-        } else if let Some(high) = vex_sse3_duplicate_high {
+        } else if let Some((high, double)) = vex_sse3_duplicate {
             Operation::VexSse3Duplicate {
                 high,
+                double,
                 bits,
                 destination,
                 source,

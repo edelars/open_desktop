@@ -108,8 +108,8 @@ not claims that local execution covers all edge cases.
 | `VMOVLPD xmm1, xmm2, m64`; `VMOVLPD m64, xmm` | `66.0F 12` load, `66.0F 13` store; WIG; L=0 (L=1 #UD); load ModRM.r/m memory-only | Load merges low 64 bits from memory and retains high half from vvvv; store uses reserved vvvv and ModRM.reg source. Register ModRM form is invalid. | `VexMovePartial/Store`; exact m64 load/store and register-form #UD tested. |
 | `VMOVHPD xmm1, xmm2, m64`; `VMOVHPD m64, xmm` | `66.0F 16` load, `66.0F 17` store; WIG; L=0 (L=1 #UD); load ModRM.r/m memory-only | Load merges high 64 bits from memory and retains low half from vvvv; store uses reserved vvvv and ModRM.reg source. Register ModRM form is invalid. | `VexMovePartial/Store`; exact m64 load/store and register-form #UD tested. |
 | `VMOVLHPS xmm1, xmm2, xmm3`; `VMOVHLPS xmm1, xmm2, xmm3` | `0F 16` and `0F 12` respectively; NP; WIG; L=0 (L=1 #UD); ModRM.r/m must be register | Register-only forms use vvvv and r/m as distinct sources; LHPS places r/m.low into dest.high and src1.low into dest.low; HLPS places r/m.high into dest.low and src1.high into dest.high. | `VexMovePartial`; directed distinct-source and alias cases, upper-YMM zeroing, VEX.R/B extension decode and invalid L/form checks pass. |
-| `VMOVDDUP xmm, xmm/m64`; `VMOVDDUP ymm, ymm/m256` | `F2.0F 12 /r`; WIG; L=0/1 | VEX.vvvv reserved; duplicate each selected 64-bit value within its 128-bit lane. | No VEX decoder route in current map-1 move table. |
-| `VMOVSLDUP xmm/ymm, xmm/ymm/m128/m256`; `VMOVSHDUP xmm/ymm, xmm/ymm/m128/m256` | `F3.0F 12` (`SLDUP`), `F3.0F 16` (`SHDUP`); WIG; L=0/1 | VEX.vvvv reserved; dword duplication is lane-local; each 128-bit lane selects dwords 0,0,2,2 or 1,1,3,3. | `VexSse3Duplicate` / `step_vex_sse3_duplicate`; `a7_2c_vmov_sldup_shdup_duplicate_dwords_by_128_bit_lane` covers both opcodes, L/W matrix, unaligned exact-width m128/m256 reads, transactional page faults, aliases/high registers, reserved-vvvv/pp and XCR0-before-read. VMOVDDUP remains a separate uncovered form because its L=0 memory source is m64. |
+| `VMOVDDUP xmm, xmm/m64`; `VMOVDDUP ymm, ymm/m256` | `F2.0F.WIG 12 /r`; L=0/1, AVX | VEX.vvvv reserved=1111b; ModRM.reg=dst, r/m=XMM/YMM or memory. L0 memory is exactly m64; L1 memory is m256. Duplicate the first qword of each 128-bit lane into both qword positions. | `VexSse3Duplicate` / `step_vex_sse3_duplicate`; `a7_2c_vmovddup_uses_m64_for_l0_and_m256_for_l1` covers L/W, register/memory, exact m64/m256 reads, page-boundary m64 no-overread, faults, aliases/high regs, reserved-vvvv/XCR0-before-read and unchanged MXCSR/RFLAGS. Opcode 12 pp=00/66/F3 remain separate valid VMOVLPS/VMOVLPD/VMOVHLPS/VMOVSLDUP neighbors; there is no wrong-pp encoding to reject for this opcode. |
+| `VMOVSLDUP xmm/ymm, xmm/ymm/m128/m256`; `VMOVSHDUP xmm/ymm, xmm/ymm/m128/m256` | `F3.0F 12` (`SLDUP`), `F3.0F 16` (`SHDUP`); WIG; L=0/1 | VEX.vvvv reserved; dword duplication is lane-local; each 128-bit lane selects dwords 0,0,2,2 or 1,1,3,3. | `VexSse3Duplicate` / `step_vex_sse3_duplicate`; `a7_2c_vmov_sldup_shdup_duplicate_dwords_by_128_bit_lane` covers both opcodes, L/W matrix, unaligned exact-width m128/m256 reads, transactional page faults, aliases/high registers, reserved-vvvv/pp and XCR0-before-read. |
 | `VUNPCKLPS xmm, xmm, xmm/m128`; `ymm, ymm, ymm/m256`; same for `VUNPCKHPS` | `VEX.128/256.NP.0F.WIG 14` (low), `15` (high); L=0/1 | NDS: ModRM.reg=dst, vvvv=src1, r/m=src2; both register sources use XMM/YMM by L. VEX.128 zeroes upper YMM; VEX.256 unpacks independently within each 128-bit lane. | `VexLogicPermute` / `step_vex_logic_perm`; exact register cases for both forms and widths, WIG values, destination alias, unaligned m128/m256, second-half #PF atomicity, OSXSAVE/XCR0-before-read and no MXCSR/RFLAGS changes pass. F2/F3 pp combinations decode Invalid/#UD before operand access under the SDM illegal-opcode rule. |
 | `VUNPCKLPD xmm, xmm, xmm/m128`; `ymm, ymm, ymm/m256`; same for `VUNPCKHPD` | `VEX.128/256.66.0F.WIG 14` (low), `15` (high); L=0/1 | Same NDS roles as PS, with qword elements; each YMM 128-bit lane unpacks its own low/high qwords. | Same route and directed coverage, including distinct lane values and exact unaligned m128/m256 source reads. |
 
@@ -1250,7 +1250,7 @@ real-byte decode/step tests, not legacy SSE tests or randomized Turbo parity.
 
 | SDM table / worksheet row groups | Current decoder and step owners | Direct evidence anchors | Remaining closure category |
 | --- | --- | --- | --- |
-| 14-1 / 21 groups (L83) | `decode_vex_after_first`; `VexMove128/Reg`, `VexMoveScalar`, `VexMovePartial/Store`, `VexSse3Duplicate`, `VexLogicPermute` | `turbo_avx.rs`: `vex_partial_moves_preserve_lanes_use_exact_width_and_zero_ymm_upper`, `vex_partial_move_fault_gate_and_invalid_forms_are_side_effect_free`, `vex_scalar_memory_moves_use_scalar_width_and_clear_upper_xmm_on_load`, `vex_fp_unpacks_decode_and_interleave_each_128_bit_lane`, `a7_2c_vmov_sldup_shdup_duplicate_dwords_by_128_bit_lane` | Direct tests cover the staged scalar/partial/unpack and SLDUP/SHDUP slices. VMOVDDUP remains without a VEX route; ordinary/aligned moves still lack complete per-form alignment and fault matrices. |
+| 14-1 / 21 groups (L83) | `decode_vex_after_first`; `VexMove128/Reg`, `VexMoveScalar`, `VexMovePartial/Store`, `VexSse3Duplicate`, `VexLogicPermute` | `turbo_avx.rs`: `vex_partial_moves_preserve_lanes_use_exact_width_and_zero_ymm_upper`, `vex_partial_move_fault_gate_and_invalid_forms_are_side_effect_free`, `vex_scalar_memory_moves_use_scalar_width_and_clear_upper_xmm_on_load`, `vex_fp_unpacks_decode_and_interleave_each_128_bit_lane`, `a7_2c_vmov_sldup_shdup_duplicate_dwords_by_128_bit_lane`, `a7_2c_vmovddup_uses_m64_for_l0_and_m256_for_l1` | Direct tests cover the staged scalar/partial/unpack, SLDUP/SHDUP and VMOVDDUP slices. Ordinary/aligned moves still lack complete per-form alignment and fault matrices. |
 | 14-2 / 21 groups (L125, L152) | `VexFpArith`, `VexFpMisc`; `step_vex_fp` | Named conversion, ROUND, VCMP, COMI, packed/scalar reciprocal and arithmetic tests in `turbo_avx.rs` (worksheet rows cite each); `execute.rs` contains configured exception tests | Packed and scalar VRCP/Rsqrt now have direct coverage. VADDSUB and VDPPS routes remain open. VHADD/VHSUB now have direct VEX tests. Existing ADD/SUB/MUL/DIV/MIN/MAX coverage is selective; complete pp/width/MXCSR/NaN/memory contracts remain open. |
 | 14-3 / 13 groups (L300) | `VexMove128/Reg`, `VexCross`, `VexLogicPermute`, `step_vex_cross` | `vex256_moves_and_logic`, immediate/variable VBLEND tests, `vex_vptest_*`, `vex_vtest*`, `vex_permute_oracle_cases`, `a7_2c_vmovmskps_pd_extract_lane_signs_for_both_widths_and_wig_values`, `vex_movntps_pd_store_width_alignment_fault_and_admission_contract`, `a7_2c_vshufps_vshufpd_exhaust_immediates_and_memory_contract` | VMOVMSKPS/PD have direct PS/PD × L0/L1 × WIG register evidence; VMOVNTPS/PD now route through `VexMove128` and have direct exact-width/fault/admission tests. VSHUFPS/PD now have exhaustive immediate and width tests plus memory/fault/field checks. VMOVDQA/DQU remain without complete per-form alignment/fault proof. VMOVNTDQ has direct L0/L1 and alignment tests in its named test row above. |
 | 14-4/14-6 / 9 groups (L318) | `VexCross`, `step_vex_cross`; VMASKMOVPS/PD now have the VEX cross route | `vex_broadcastss_unaligned_memory_executes`, `vex_permute_oracle_cases`, `vex_cross_lane_forms`; `a7_2c_vmaskmov_ps_pd_load_store_matrix_is_sparse_and_lane_exact`, `a7_2c_vmaskmov_zero_and_inactive_page_lanes_do_not_access_memory`, `a7_2c_vmaskmov_active_faults_preserve_load_destination_and_store_offlanes`; `vex_pbroadcastq_register_and_memory_forms` is AVX2 evidence only | Masked PS/PD forms now have direct interpreter coverage for sparse accesses and faults. AVX memory broadcasts and permutation/cross-lane forms retain partial per-form gaps. |
@@ -1355,8 +1355,8 @@ This slice adds `VMOVSLDUP` (`VEX.128/256.F3.0F.WIG 12 /r`) and `VMOVSHDUP`
 an XMM/YMM register or an exact m128/m256 source. VEX.vvvv is reserved=1111b.
 Each 128-bit lane is processed independently: SLDUP selects dwords
 `[0,0,2,2]`, while SHDUP selects `[1,1,3,3]`. L=0 clears destination YMM-high;
-the operations do not change MXCSR or RFLAGS. VMOVDDUP remains separate because
-its L=0 memory operand is m64 rather than m128.
+the operations do not change MXCSR or RFLAGS. VMOVDDUP is covered in the
+separate m64/m256 memory-width slice below.
 
 `a7_2c_vmov_sldup_shdup_duplicate_dwords_by_128_bit_lane` checks both opcodes
 at L=0/1 and W=0/1 with distinct values in each lane, source/destination
@@ -1378,6 +1378,31 @@ CPUID-profile runner is not a tracked AVX instruction-admission profile, so
 this slice does not establish CPUID-runner admission or target retirement.
 There is no broad wrong-map guard: map2/op16 and map3/op16 have distinct valid
 VEX instructions, while these duplicate forms are specifically map1/F3.
+
+## A7.2c VMOVDDUP (2026-12-21)
+
+`VMOVDDUP` is `VEX.128/256.F2.0F.WIG 12 /r`. ModRM.reg is the XMM/YMM
+destination and ModRM.r/m is an XMM/YMM register or memory source. VEX.vvvv is
+reserved=1111b. For L=0 the memory operand is exactly m64; for L=1 it is
+exactly m256. The low qword of each 128-bit lane is copied to both qword
+positions. L=0 clears YMM-high. MXCSR and RFLAGS are unchanged.
+
+`a7_2c_vmovddup_uses_m64_for_l0_and_m256_for_l1` checks both L values and WIG
+values, register and unaligned memory sources, distinct lane data, aliases and
+extended registers. Trace assertions prove the L=0 read is 8 bytes (including
+an m64 ending at a page boundary) and L=1 reads 32 bytes in two chunks. Faults
+in m64 or the second m256 chunk preserve destination and RIP. The L=0/m64 path
+also raises #AC(0) without reading or committing state for an unaligned
+operand at CPL3 with RFLAGS.AC set and CR0.AM modeled enabled (CR0 is absent
+in this bare-step test); the AC-clear control performs its exact 8-byte read.
+A reserved-vvvv encoding and a valid L=1 encoding without XCR0.YMM both fault
+before a guest data read. Opcode 12 also has valid
+NP/66/F3 neighbors for VMOVLPS, VMOVLPD, VMOVHLPS and VMOVSLDUP; this route
+therefore does not add a wrong-pp guard.
+The encoding follows the Intel SDM rev. 090 Vol. 2B `MOVDDUP` entry in the
+[official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+CPUID and Turbo templates are unchanged. This slice does not establish tracked
+CPUID-runner admission, target retirement or performance.
 
 ## A7.2c VSHUFPS/VSHUFPD contract-closure tests (2026-12-21)
 
