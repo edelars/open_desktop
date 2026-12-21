@@ -678,14 +678,16 @@ Proposed gates:
    unaligned m128 reads and #PF atomicity; invalid pp/vvvv/L #UD before access.
    No flags or CPUID change. See Intel SDM rev. 090, Vol. 2B VPHMINPOSUW entry
    (https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
-   The separate AVX.128 `VPBLENDVB` form is `VEX.NDS.128.66.0F3A.W0 4C
+   `VPBLENDVB` is `VEX.NDS.128/256.66.0F3A.W0 4C
    /r /is4`: ModRM.reg is the destination, VEX.vvvv is SRC1, ModRM.r/m is
-   SRC2, and imm8[7:4] selects the mask XMM register while imm8[3:0] is
+   SRC2, and imm8[7:4] selects the mask XMM/YMM register while imm8[3:0] is
    ignored. Each mask byte's high bit selects SRC2; otherwise the result byte
-   comes from SRC1. Tests cover all 16 mask selectors and ignored nibbles,
-   data/mask aliases, extended registers, exact unaligned m128 and #PF
-   no-commit. W=1 faults #UD, L=1 remains Unsupported as the valid AVX2
-   sibling, and flags/CPUID are unchanged. See Intel SDM rev. 090 Vol. 2B,
+   comes from SRC1. Both 128-bit lanes use their corresponding half of the
+   selected mask YMM register. Tests cover all 16 selectors and ignored
+   nibbles, distinct low/high masks, data/mask aliases, extended registers,
+   exact unaligned m128/m256 and second-chunk #PF no-commit. W=1 faults #UD;
+   L=0 is AVX and L=1 is AVX2. Flags/CPUID are unchanged. See Intel SDM
+   rev. 090 Vol. 2B,
    [VPBLENDVB, pp. 4-233–4-234](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1518).
    The next immediate-control form adds VEX.128 `VMPSADBW` (`VEX.NDS.128.66.0F3A.WIG
    42 /r ib`): VEX.vvvv supplies SRC1/block1, ModRM.r/m supplies SRC2/block2,

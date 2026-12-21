@@ -76331,18 +76331,22 @@ fn step_vex_sse41_binary(
             (low, [0; 16])
         }
     };
-    let mask = if kind == Sse41Kind::Pblendvb {
-        state
+    let (mask_low, mask_high) = if kind == Sse41Kind::Pblendvb {
+        let mask = state
             .sse
             .as_ref()
-            .expect("VEX SSE4.1 state was prevalidated")
-            .xmm[usize::from(immediate >> 4)]
+            .expect("VEX SSE4.1 state was prevalidated");
+        let index = usize::from(immediate >> 4);
+        (
+            mask.xmm[index],
+            if wide { mask.ymm_hi[index] } else { [0; 16] },
+        )
     } else {
-        [0; 16]
+        ([0; 16], [0; 16])
     };
-    let result_low = sse41_vector_result(kind, first_low, second_low, mask, immediate);
+    let result_low = sse41_vector_result(kind, first_low, second_low, mask_low, immediate);
     let result_high = if wide {
-        sse41_vector_result(kind, first_high, second_high, mask, immediate)
+        sse41_vector_result(kind, first_high, second_high, mask_high, immediate)
     } else {
         [0; 16]
     };

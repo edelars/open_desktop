@@ -3873,9 +3873,9 @@ pub enum Operation {
     },
     /// A7.2d: VEX SSE4.1 binary forms. `src1` is VEX.vvvv and `source` is
     /// ModRM.r/m; blend forms additionally use `immediate`. Packed min/max,
-    /// qword-compare, VPACKUSDW and VPBLENDW forms support VEX.128 (AVX) and
-    /// VEX.256 (AVX2); other AVX2 siblings in this operation family remain
-    /// fail-closed until their own slices.
+    /// qword-compare, VPACKUSDW, VPBLENDW and VPBLENDVB forms support VEX.128
+    /// (AVX) and VEX.256 (AVX2); other AVX2 siblings in this operation family
+    /// remain fail-closed until their own slices.
     VexSse41Binary {
         kind: Sse41Kind,
         destination: u8,
@@ -16463,9 +16463,6 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 immediate,
             }
         } else if let Some(kind) = vex_sse41_blendvb {
-            if vex.l {
-                return Err(unsupported(self.length));
-            }
             let immediate = self.byte()?;
             Operation::VexSse41Binary {
                 kind,
