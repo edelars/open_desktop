@@ -40394,6 +40394,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexCvtToInt { .. }
                                 | Operation::VexZeroUpper { .. }
                                 | Operation::VexLogicPermute { .. }
+                                | Operation::VexSse3Duplicate { .. }
                                 | Operation::VexSse2Int { .. }
                                 | Operation::VexSsse3Int { .. }
                                 | Operation::VexSse41Binary { .. }
@@ -51295,6 +51296,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexCvtToInt { .. }
         | Operation::VexZeroUpper { .. }
         | Operation::VexLogicPermute { .. }
+        | Operation::VexSse3Duplicate { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
         | Operation::VexSse41Binary { .. }
@@ -51849,6 +51851,21 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             memory,
             context,
             (kind, bits, destination, src1, source, immediate),
+            next_rip,
+        );
+    }
+    if let Operation::VexSse3Duplicate {
+        high,
+        bits,
+        destination,
+        source,
+    } = instruction.operation
+    {
+        return step_vex_sse3_duplicate(
+            state,
+            memory,
+            context,
+            (high, bits, destination, source),
             next_rip,
         );
     }
@@ -66454,6 +66471,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexCvtToInt { .. }
         | Operation::VexZeroUpper { .. }
         | Operation::VexLogicPermute { .. }
+        | Operation::VexSse3Duplicate { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
         | Operation::VexSse41Binary { .. }
@@ -75321,6 +75339,83 @@ fn step_vex_logic_perm(
     } else {
         sse.ymm_hi[d] = [0; 16];
     }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// Execute AVX VMOVSLDUP/VMOVSHDUP, duplicating dwords independently in each
+/// 128-bit lane. Memory is read into temporary lanes before the destination is
+/// committed, so a fault in either half leaves XMM/YMM and RIP unchanged.
+fn step_vex_sse3_duplicate(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (high, bits, destination, source): (bool, u32, u8, Sse3Source),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_gate(state, bits) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+
+    let lane_count = if bits == 256 { 2 } else { 1 };
+    let mut input = [[0u8; 16]; 2];
+    match source {
+        Sse3Source::Register(index) => {
+            let sse = state
+                .sse
+                .as_ref()
+                .expect("VEX duplicate state was prevalidated");
+            input[0] = sse.xmm[usize::from(index)];
+            if lane_count == 2 {
+                input[1] = sse.ymm_hi[usize::from(index)];
+            }
+        }
+        Sse3Source::Memory(operand) => {
+            let bytes = lane_count * 16;
+            match read_sse_fp_memory_wide(
+                state,
+                memory,
+                context,
+                operand,
+                (bytes as u64, false),
+                next_rip,
+            ) {
+                Ok(raw) => {
+                    for lane in 0..lane_count {
+                        input[lane].copy_from_slice(&raw[lane * 16..lane * 16 + 16]);
+                    }
+                }
+                Err(done) => return done,
+            }
+        }
+    }
+
+    let mut result = [[0u8; 16]; 2];
+    for lane in 0..lane_count {
+        let raw = input[lane];
+        let selected = if high {
+            [1usize, 1, 3, 3]
+        } else {
+            [0usize, 0, 2, 2]
+        };
+        for (out, source_dword) in selected.into_iter().enumerate() {
+            result[lane][out * 4..out * 4 + 4]
+                .copy_from_slice(&raw[source_dword * 4..source_dword * 4 + 4]);
+        }
+    }
+    let sse = state
+        .sse
+        .as_mut()
+        .expect("VEX duplicate state was prevalidated");
+    let destination = usize::from(destination);
+    sse.xmm[destination] = result[0];
+    sse.ymm_hi[destination] = if lane_count == 2 { result[1] } else { [0; 16] };
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
 }

@@ -3836,6 +3836,15 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
+    /// AVX VMOVSLDUP/VMOVSHDUP: duplicate the low or high dword of each
+    /// adjacent pair in every 128-bit lane. VEX.vvvv is reserved; `source`
+    /// is the ModRM.r/m XMM/YMM or exact-width memory operand.
+    VexSse3Duplicate {
+        high: bool,
+        bits: u32,
+        destination: u8,
+        source: Sse3Source,
+    },
     /// TURBO_AVX A4: a VEX-encoded SSE2 integer form (VPADDQ and the like; the P66
     /// table of `Sse2IntKind` plus PSHUF*): per-lane through `sse2_int::apply` (256-bit
     /// forms run both lanes; lane-local kinds only — PACK*/UNPCK* have their own
@@ -15105,6 +15114,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 length: self.length,
             });
         }
+        // Opcode 16 has no F2-prefixed VEX form. Its NP/66 forms are the
+        // distinct VMOVHPS/VMOVHPD family, and F3 is VMOVSHDUP.
+        if vex.map == 1 && opcode_byte == 0x16 && vex.pp == 3 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // Packed VRCPPS/VRSQRTPS use pp=00; scalar VRCPSS/VRSQRTSS use F3.
         // The other pp values have no VEX form and are #UD.
         if vex.map == 1 && matches!(opcode_byte, 0x52 | 0x53) && matches!(vex.pp, 1 | 3) {
@@ -15915,6 +15932,15 @@ impl<M: GuestMemory> Fetch<'_, M> {
         } else {
             None
         };
+        let vex_sse3_duplicate_high = if vex.map == 1 && !prefixes.operand_override {
+            match (opcode_byte, prefixes.group1) {
+                (0x12, Some(0xf3)) => Some(false),
+                (0x16, Some(0xf3)) => Some(true),
+                _ => None,
+            }
+        } else {
+            None
+        };
         // TURBO_AVX A4: the SSE2 integer table (66 0F ..). Lane-local forms execute
         // through `sse2_int::apply`; PACK forms use the explicit 256-bit source order
         // in `step_vex_sse2_int`. UNPCK and PSHUFD remain lane-local.
@@ -16134,6 +16160,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         if prefixes.group1.is_some()
             && move128.is_none()
             && logic.is_none()
+            && vex_sse3_duplicate_high.is_none()
             && move_partial.is_none()
             && move_partial_store.is_none()
             && sse2_kind.is_none()
@@ -16231,6 +16258,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 return Err(unsupported(self.length));
             }
             shape
+        } else if vex_sse3_duplicate_high.is_some() {
+            SseFpShape::Packed32
         } else if move128.is_some()
             || move_partial.is_some()
             || move_partial_store.is_some()
@@ -16286,6 +16315,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         let rex = prefixes.rex.unwrap_or(0);
         let src1 = vex.src1;
+        if vex_sse3_duplicate_high.is_some() && src1 != 0 {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
         // VZEROUPPER/VZEROALL have no ModRM byte.
         let (modrm, source, destination) = if zero_upper.is_some() {
             (0, Sse3Source::Register(0), 0)
@@ -16951,6 +16986,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 src1,
                 source,
                 immediate,
+            }
+        } else if let Some(high) = vex_sse3_duplicate_high {
+            Operation::VexSse3Duplicate {
+                high,
+                bits,
+                destination,
+                source,
             }
         } else if let Some(kind) = logic {
             let immediate = if kind.has_immediate() {
@@ -20104,6 +20146,11 @@ impl Operation {
                 visit(memory);
             }
             Self::Sse3Permute { source, .. } => {
+                if let Sse3Source::Memory(memory) = source {
+                    visit(memory);
+                }
+            }
+            Self::VexSse3Duplicate { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
                     visit(memory);
                 }

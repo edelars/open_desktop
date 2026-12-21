@@ -897,6 +897,24 @@ SDM rev. 090 Vol. 2B `PSRLD` and `PSRAD` entries in the
 [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
 CPUID and Turbo templates remain unchanged.
 
+The bounded A7.2c move slice adds AVX `VMOVSLDUP` and `VMOVSHDUP` using
+`VEX.128/256.F3.0F.WIG 12/16 /r`. VEX.vvvv is reserved, the source is the
+ModRM.r/m XMM/YMM or exact m128/m256, and dword duplication repeats
+`[0,0,2,2]` or `[1,1,3,3]` independently in each 128-bit lane. Directed
+`a7_2c_vmov_sldup_shdup_duplicate_dwords_by_128_bit_lane` tests both lengths
+and W values, register and unaligned memory forms, exact chunk reads, aliases,
+extended registers, upper-zero, invalid pp/vvvv no-read and XCR0-before-read.
+Page-crossing faults, including a failure on L=1's second chunk, preserve the
+destination and RIP. VMOVDDUP remains a separate uncovered form because its
+L=0 memory source is m64. CPUID and Turbo templates are unchanged; the slice
+does not establish target retirement or performance. Its XCR0 test uses the
+bare `execute::step` path; the CPUID-profile runner is not a tracked AVX
+instruction-admission profile. No broad wrong-map guard is added because map2
+and map3 opcode 16 have distinct valid VEX instructions. The complete 32-byte
+range is checked before either lane read; a low canonical-hole #GP has no data
+read. A range crossing the upper u64 boundary remains `MemoryOperand`'s
+diagnostic `AddressOverflow` (no wrap or access), not a guest-fault claim.
+
 The next kernel-specific A7.2e slice adds direct memory coverage for
 `VPMOVSXDQ ymm, m128` (`VEX.256.66.0F38.WIG 25 /r`). Both W values are accepted;
 the decoder requires reserved `vvvv=1111b`, and L=1 selects the YMM result.

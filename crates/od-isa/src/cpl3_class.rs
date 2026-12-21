@@ -599,6 +599,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::VexCvtToInt { .. }
         | Operation::VexZeroUpper { .. }
         | Operation::VexLogicPermute { .. }
+        | Operation::VexSse3Duplicate { .. }
         | Operation::VexSse2Int { .. }
         | Operation::VexSsse3Int { .. }
         | Operation::VexSse41Binary { .. }
