@@ -152,7 +152,7 @@ class HostTimeoutTests(unittest.TestCase):
 
 
 class GeekbenchMapRecipeTests(unittest.TestCase):
-    def test_map_runner_command_omits_only_the_incompatible_msr_hook_option(self) -> None:
+    def test_map_runner_uses_msr_gp_without_host_signal_hook(self) -> None:
         args = SimpleNamespace(
             runner=Path("target/release/od-runner"),
             mode="geekbench-map",
@@ -173,11 +173,12 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
             Path("seed.nv"),
             Path("com1.bin"),
             20_000_000_000,
-            300,
+            None,
         )
-        self.assertIn("--stop-on-sigterm", command)
+        msr = command.index("--msr-unknown")
+        self.assertEqual(command[msr : msr + 2], ["--msr-unknown", "gp"])
+        self.assertNotIn("--stop-on-sigterm", command)
         self.assertEqual(command[command.index("--vcpus") + 1], "4")
-        self.assertNotIn("--msr-unknown", command)
 
         args.mode = "geekbench"
         benchmark_command = firmware_runner_command(
@@ -188,10 +189,18 @@ class GeekbenchMapRecipeTests(unittest.TestCase):
             Path("seed.nv"),
             Path("com1.bin"),
             150_000_000_000,
-            None,
+            300,
         )
         msr = benchmark_command.index("--msr-unknown")
         self.assertEqual(benchmark_command[msr : msr + 2], ["--msr-unknown", "gp"])
+        self.assertIn("--stop-on-sigterm", benchmark_command)
+
+    def test_map_rejects_host_timeout_signal_hook(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+            main(["--mode", "geekbench-map", "--vcpus", "4", "--host-timeout-s", "300"])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertIn("does not support --host-timeout-s", stderr.getvalue())
 
     def test_capture_status_requires_a_real_offset_zero_mapping_line(self) -> None:
         self.assertEqual(

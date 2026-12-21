@@ -207,8 +207,7 @@ def firmware_runner_command(
         "--com1-out", str(com1),
         *(["--com1-live", str(out_dir / "com1-live.txt")] if args.com1_live else []),
         "--budget", str(budget), "--ram-mib", str(args.ram_mib),
-        "--cpu-loop", "unified", "--guest", "windows",
-        *(["--msr-unknown", "gp"] if args.mode != "geekbench-map" else []),
+        "--cpu-loop", "unified", "--guest", "windows", "--msr-unknown", "gp",
         *(["--page-fault-signature", args.page_fault_signature]
           if args.page_fault_signature is not None else []),
         *(["--turbo-stats"] if args.turbo_stats else []),
@@ -253,8 +252,7 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
         ("ODBootCount", efi.OD_VENDOR, struct.pack("<I", efi.ODBOOTCOUNT)),
     ]))
     com1 = out_dir / "com1.bin"
-    # `--msr-unknown gp` is needed for Debian's workload but conflicts with the runner's
-    # diagnostic hook. The map probe stops before those MSR reads.
+    # Debian's kernel probes MSRs the virtual CPU does not model; handle those with #GP.
     command = firmware_runner_command(args, out_dir, esp, working, seed, com1, budget, host_timeout_s)
     print(" ".join(command), flush=True)
     exit_code, host_timed_out, forced_kill = run_native(command, out_dir, host_timeout_s)
@@ -393,8 +391,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--mode geekbench-map requires --path firmware")
     if args.mode == "geekbench-map" and args.vcpus != 4:
         parser.error("--mode geekbench-map requires --vcpus 4")
-    if args.mode == "geekbench-map" and args.host_timeout_s is None:
-        args.host_timeout_s = 300
+    if args.mode == "geekbench-map" and args.host_timeout_s is not None:
+        parser.error(
+            "--mode geekbench-map is bounded by its guest instruction budget "
+            "and does not support --host-timeout-s"
+        )
     if args.page_fault_signature is not None:
         signature = args.page_fault_signature
         if args.path != "firmware":
