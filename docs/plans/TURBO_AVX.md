@@ -312,11 +312,12 @@ contract:
   family coverage.
 - The Geekbench kernel subset adds VPMOVSXBD, VPMOVSXDQ, VPMULLD, VPMULDQ and
   VPSLLVD; the cross table also contains VPBROADCASTD, VPERM2I128 and VINSERTI128.
-- VEX AVX-VNNI opcodes 50/51 have distinct wrapping/saturating byte-dword general
-  semantics. Opcodes 52/53 route to the existing `EvexKind` executor path; validate
-  their VEX form, semantics and feature ownership against the pinned SDM before
-  treating that path as coverage. Newer AVX-VNNI-INT8 byte-dot-product forms are a
-  separate feature family and must not be folded into this bit's contract.
+- VEX AVX-VNNI opcodes 50–53 share the AVX-VNNI feature owner but have separate
+  byte/dword versus word/dword operation contracts. Opcodes 52/53 currently route
+  to the existing `EvexKind` executor path; validate their VEX form and semantics
+  against the pinned SDM before treating that path as coverage. Newer
+  AVX-VNNI-INT8 and AVX-VNNI-INT16 forms have separate feature owners and must not
+  be folded into the AVX-VNNI bit's contract.
 - Not yet certified are the rest of AVX2's extended integer surface: all widening
   and narrowing sign/zero-extension forms, the remaining variable shifts and
   compares/min/max/blends, horizontal/byte-shuffle and cross-lane families,
@@ -328,6 +329,19 @@ The focused PACKSSWB and PUNPCKLBW probes accepted VEX.256 and matched the expec
 128-bit lane behavior; PACK is explicitly assembled in full source order. Earlier
 comments that called PACK/UNPCK cross-lane and unsupported were stale and are
 corrected. No instruction semantics or profile bits changed in this audit.
+
+Current A7.2e closure status: the target `VPMULLD` and `VPMULDQ` have direct
+register-form tests, but their YMM/m256 read, fault, and malformed-field evidence
+is still open. `VPDPBUSDS` opcode 51 has direct arithmetic/XCR0 coverage; full
+VEX width/encoding and memory-fault coverage remains open. VEX opcodes 50–53
+share the AVX-VNNI owner and need independent contracts; newer AVX-VNNI-INT8/
+INT16 forms have distinct owners. Other static target
+rows have direct evidence recorded in the report, but no target-specific
+retirement or handler-selection trace. The full Table 14-18 AVX2-promoted and
+Tables 14-19/14-20 AVX2-only surfaces remain incomplete, as does the existing
+AVX-base CPUID.1 contract. The [remaining evidence triage](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#remaining-evidence-and-contract-closure-triage)
+separates these implementation gaps from runtime proof. AVX2 and AVX-VNNI
+feature bits remain clear.
 
 Proposed gates:
 

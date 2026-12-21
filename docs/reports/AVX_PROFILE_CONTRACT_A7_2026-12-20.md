@@ -1190,19 +1190,32 @@ For A7.3 the advertised AVX2 bit must cover the full AVX2-owned surface, not
 just the rows above, and AVX-VNNI must cover its complete feature-owned opcode
 surface. The handler's missing AVX2 predicate makes this especially important.
 
-`VEXTRACTI128` now has a distinct AVX2 decode kind and directed interpreter
-coverage. The VPSRAVD semantic slice now has direct L=0 and L=1 tests; the
-target ELF itself contains only the YMM form. First remaining closure
-candidates, ordered by kernel dependency and missing direct evidence, are YMM
-integer `VPAND/VPANDN/VPXOR` and qword shift rows. `VPBROADCASTD` has direct
-register-source coverage at L=1 and m32 source coverage at L=0/1; target
-retirement remains unobserved. `VPBROADCASTQ` already has
-direct register and m64 evidence, but still needs correlation to this kernel's
-runtime path if retirement-level proof is required.
-For all static rows, instruction presence is not retirement evidence. The
-current full guest run reached workload markers but supplied no per-opcode
-retirement or handler-selection trace, so it cannot establish which branch
-forms execute. No profile bit or performance claim changes in this inventory.
+### Remaining evidence and contract closure triage
+
+The kernel table above separates direct instruction semantics from static ELF
+presence. This table records the remaining gaps without treating missing
+retirement data as a semantic defect.
+
+| Scope / forms | Owner and current local evidence | Remaining gap | Next closure action |
+| --- | --- | --- | --- |
+| Kernel `VPMULDQ` (`VEX.256.66.0F38.WIG 28 /r`) | AVX2; route and named register-form directed test exist; W=1 decode accepted | Direct YMM/m256 source read, fault-before-commit and malformed-field/no-read evidence are not recorded | Add real-byte m256/fault and encoding-gate cases, or locate existing tests that prove those exact paths. |
+| Kernel `VPMULLD` (`VEX.256.66.0F38.WIG 40 /r`) | AVX2; route and named register-form directed test exist; W=1 decode accepted | Same direct m256/fault and malformed-field evidence gap as VPMULDQ | Add or locate exact memory/fault/gate evidence per form. |
+| Kernel `VPDPBUSDS` (`VEX.256.66.0F38.W0 51 /r`) | AVX-VNNI; saturating arithmetic and XCR0 tests exist | Full VEX.128/256 encoding validation and memory/fault parity are still open | Add or locate the per-width register/memory, malformed-field and atomic fault cases; audit opcodes 50 and 52/53 independently under the same AVX-VNNI owner. |
+| Other static target forms | AVX base or AVX2 according to the kernel table; the remaining rows have direct evidence recorded there, including cross-lane and shift slices | No row has target-specific opcode retirement or handler-selection evidence | After truthful feature contracts are complete, collect controlled guest branch/retirement evidence for the selected handler and exact workload. |
+| AVX-base static dependencies `VMOVDQU` and `VSHUFPS` | AVX; general interpreter tests exist | Target-specific retirement is unobserved; the wider advertised AVX-base contract is not yet certified | Finish Tables 14-1–14-7 and CPUID.1 AVX/XSAVE/OSXSAVE/XCR0 closure before any extension-bit proposal. |
+| Table 14-18 SSE2 promotions: `PMINUB`, `PMAXUB`, `PMINSW`, `PMAXSW`, `PAND`, `PANDN`, `POR`, `PXOR`, `PSRAW/D`, `PSLLW/D/Q`, `PSRLW/D/Q`, `PMULHUW`, `PMULHW`, `PMULLW`, `PMULUDQ`, `PMADDWD`, `PSADBW`, `PSHUFD`, `PSHUFHW`, `PSHUFLW` | AVX for L=0; AVX2 for L=1; shared `Sse2IntKind`/VEX step route for a subset | Several related forms have direct slices, but the family row remains partial and the shared route/randomized differential corpus is not per-form proof of each L=1 memory/edge contract | Reconcile each listed mnemonic's opcode/prefix/W/L/vvvv, source and memory widths, faults, and directed AVX2 evidence; classify unsupported legal siblings explicitly. |
+| Table 14-18 SSSE3/SSE4.1 promotions: `PHADDW/SW/D`, `PHSUBW/SW/D`, `PMADDUBSW`, `PALIGNR`, `PSHUFB`, `PMULHRSW`, `PSIGNB/W/D`, `PABSB/W/D`, `MPSADBW`, `PBLENDVB/W` | AVX for L=0; AVX2 for valid L=1 siblings, per exact row | VEX.128 slices exist for these forms; full VEX.256 contract and every row's memory/invalid-field evidence remain partial | Enumerate valid L=1 siblings and close their independent field, lane, memory/fault evidence before AVX2 certification. |
+| Table 14-18 SSE4.1 pack: `PACKUSDW` | AVX for L=0; valid AVX2 promotion for L=1 | VEX.128 direct semantics are covered; L=1 remains fail-closed/untested despite being a valid AVX2 sibling | Add or locate the exact VEX.256 route and tests; do not label L=1 as architectural #UD. |
+| Table 14-18 SSE4.1 compare/min-max: `PMINSB/SD/UW/UD`, `PMAXSB/SD/UW/UD`, `PCMPGTQ`, plus `PCMPEQQ` | AVX for L=0; AVX2 for valid L=1 siblings | VEX min/max routes are missing; `PCMPGTQ` and `PCMPEQQ` have L=0 direct evidence but valid L=1 siblings remain fail-closed | Add the exact VEX.256 routes/tests for missing forms; test existing valid L=1 siblings rather than treating Unsupported as ISA #UD. |
+| Table 14-18 widening: `PMOVSXBW/BD/BQ/WD/WQ/DQ` and `PMOVZXBW/BD/BQ/WD/WQ/DQ` | AVX for L=0; AVX2 for each legal L=1 promotion | Generalized widening route and bounded L=0 evidence cover many forms; per-form L=1 source widths, W/vvvv, exact-read and fault coverage still need a complete cross-check | Reconcile every source/destination element-width pair, including the AVX2 L=1 sibling's narrower source width, against direct register/memory tests. |
+| Table 14-18 non-temporal move promotion: VEX.256 `VMOVNTDQA ymm,m256` | AVX2; VEX.128 sibling is AVX-owned | No complete VEX.256 route/test evidence confirmed in the inventory | Add or locate exact aligned m256 load, reserved-vvvv, and fault/gate coverage under the Table 14-18 promotion. |
+| Tables 14-19/14-20 AVX2-only: `VPMASKMOVD/Q`, `VGATHER*`/`VPGATHER*`, `VPERMQ`, `VPBLENDD`, `VPSLLVQ`, `VPSRLVD/Q`; partial broadcast/permute groups | AVX2 plus AVX/XCR0 prerequisites | Reported missing routes include VPMASKMOVD/Q, gathers, VPERMQ and VPBLENDD; remaining qword/variable shifts and B/W broadcasts or permutation variants are partial or absent. Masked moves suppress inactive-element accesses under their own contract; gathers have a separate restart contract with destination/mask partial-state updates | Enumerate exact forms; add masked-move element-suppression tests separately from gather restart/partial destination+mask tests. |
+| AVX-VNNI dot-product forms | Kernel uses opcode 51; VEX opcodes 50–53 all belong to AVX-VNNI `CPUID.07H:1:EAX[4]`, plus AVX/XCR0 prerequisites | Four VEX opcode contracts/routes are audited independently; VEX-to-EVEX route concerns remain for 52/53. AVX-VNNI-INT8/INT16 forms have distinct feature owners | Close VEX opcodes 50–53 under the shared AVX-VNNI owner; keep newer INT8/INT16 forms separate and do not infer ownership from mnemonic similarity. |
+| Runtime retirement / dispatch | Static ELF and interpreter tests document available forms, not execution on the guest path | The bounded Geekbench guest run has no per-opcode retirement or handler-selection trace; it cannot establish which handler branch or static forms executed | Keep runtime proof pending a controlled run with a truthful candidate profile and explicit branch/retirement evidence. |
+
+The AVX2 and AVX-VNNI guest feature bits remain clear. This is a
+coverage/status record only: it changes no profile bits, makes no performance
+claim, and does not convert static instruction presence into runtime evidence.
 
 Evidence commands: `shasum -a 256 work/debian-bench/geekbench/geekbench_x86_64`,
 `nm -S -C work/debian-bench/geekbench/geekbench_x86_64`, and
