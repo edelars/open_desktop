@@ -1255,6 +1255,8 @@ fn a7_2b_public_cpuid_cr4_contract_enables_vex_fault_priority() {
         &[0xc4, 0xe3, 0xf9, 0x08, 0x00, 0x03][..], // VROUNDPS xmm0,[rax],3; W=1
         &[0xc4, 0xe3, 0xf1, 0x0a, 0x00, 0x03][..], // VROUNDSS xmm0,xmm1,[rax],3; W=1
         &[0xc4, 0xe1, 0x70, 0xc2, 0x18, 0x00][..], // VCMPPS xmm3,xmm1,[rax],EQ
+        &[0xc4, 0xe1, 0x78, 0x50, 0xc1][..],       // VMOVMSKPS eax,xmm1
+        &[0xc4, 0xe1, 0x79, 0x50, 0xc1][..],       // VMOVMSKPD eax,xmm1
     ] {
         let mut state = state_with(CR4_OSXSAVE);
         state.activity = Some(od_isa::CpuActivity::Running);
@@ -13444,6 +13446,143 @@ fn vex_cross_invalid_encodings_refused() {
     assert!(
         long_decode::decode(&mut Ram::new(CODE, &valid), CODE, AccessContext::default()).is_ok()
     );
+}
+
+#[test]
+fn a7_2c_vmovmskps_pd_extract_lane_signs_for_both_widths_and_wig_values() {
+    use od_isa::long_decode::VexCrossKind as Kind;
+
+    // C4 extends ModRM.reg to R9D and ModRM.r/m to YMM10/XMM10. VEX.vvvv is
+    // reserved=1111b. WIG, L selects the number of sign bits, and pp selects PS/PD.
+    for (kind, pp, element_bytes) in [(Kind::Movmskps, 0u8, 4usize), (Kind::Movmskpd, 1u8, 8usize)]
+    {
+        for wide in [false, true] {
+            for w in [false, true] {
+                let p1 = (u8::from(w) << 7) | 0x78 | (u8::from(wide) << 2) | pp;
+                let code = [0xc4, 0x41, p1, 0x50, 0xca];
+                let decoded =
+                    long_decode::decode(&mut Ram::new(CODE, &code), CODE, AccessContext::default())
+                        .unwrap_or_else(|error| panic!("{code:02x?}: {error:?}"));
+                assert!(matches!(
+                    decoded.operation,
+                    Operation::VexCross {
+                        kind: actual,
+                        bits,
+                        destination: 9,
+                        source: Sse3Source::Register(10),
+                        src1: 0,
+                        ..
+                    } if actual == kind && bits == if wide { 256 } else { 128 }
+                ));
+
+                let lanes = if wide {
+                    32 / element_bytes
+                } else {
+                    16 / element_bytes
+                };
+                // Distinct sign patterns in the low and high 128-bit lanes catch
+                // byte-wise extraction, wrong element width and lost YMM-high data.
+                let expected = if element_bytes == 4 {
+                    if wide { 0b1010_0101u64 } else { 0b1001u64 }
+                } else if wide {
+                    0b1010u64
+                } else {
+                    0b10u64
+                };
+                let mut state = state_with(0);
+                state.xcr0 = Some(0b110);
+                state.gpr[Register::R9 as usize] = u64::MAX;
+                state.rflags = 0x8d5 | (1 << 21);
+                let original_flags = state.rflags;
+                let mut source = [0u8; 32];
+                for lane in 0..lanes {
+                    let sign = ((expected >> lane) & 1) as u8;
+                    let element = &mut source[lane * element_bytes..(lane + 1) * element_bytes];
+                    // Only the architectural top byte carries the chosen sign;
+                    // all earlier bytes deliberately have the opposite MSB.
+                    element.fill(if sign == 1 { 0x7f } else { 0x80 });
+                    element[element_bytes - 1] = if sign == 1 { 0x80 } else { 0x7f };
+                }
+                {
+                    let sse = state.sse.as_mut().unwrap();
+                    sse.xmm[10].copy_from_slice(&source[..16]);
+                    sse.ymm_hi[10].copy_from_slice(&source[16..]);
+                    sse.mxcsr = 0x1f35;
+                }
+                let before_sse = state.sse.clone();
+                let mut memory = Ram::new(CODE, &code);
+                let outcome =
+                    execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+                assert!(
+                    matches!(outcome, StepOutcome::Advanced),
+                    "{code:02x?}: {outcome:?}"
+                );
+                assert_eq!(state.gpr[Register::R9 as usize], expected, "{code:02x?}");
+                assert_eq!(state.rflags, original_flags);
+                assert_eq!(
+                    state.sse, before_sse,
+                    "VMOVMSK must not alter vector/MXCSR state"
+                );
+                assert_eq!(state.rip, CODE + code.len() as u64);
+            }
+        }
+    }
+}
+
+#[test]
+fn a7_2c_vmovmsk_invalid_fields_and_missing_xcr0_fault_before_commit() {
+    let invalid = [
+        &[0xc4, 0xe1, 0x78, 0x50, 0xc1][..], // valid PS encoding; baseline below
+        &[0xc4, 0xe1, 0x79, 0x50, 0xc1][..], // valid PD encoding; baseline below
+        &[0xc4, 0xe1, 0x70, 0x50, 0xc1][..], // reserved vvvv is not 1111b
+        &[0xc4, 0xe1, 0x7a, 0x50, 0xc1][..], // pp=F3 has no VMOVMSK form
+        &[0xc4, 0xe1, 0x7b, 0x50, 0xc1][..], // pp=F2 has no VMOVMSK form
+        &[0xc4, 0xe1, 0x78, 0x50, 0x01][..], // ModRM.mod!=3 is invalid/no memory form
+    ];
+    for code in invalid.iter().skip(2) {
+        assert!(
+            matches!(
+                long_decode::decode(&mut Ram::new(CODE, code), CODE, AccessContext::default()),
+                Err(long_decode::DecodeError::Invalid { .. })
+            ),
+            "{code:02x?} must decode as #UD"
+        );
+    }
+    for code in [invalid[0], invalid[1]] {
+        assert!(
+            long_decode::decode(&mut Ram::new(CODE, code), CODE, AccessContext::default()).is_ok()
+        );
+    }
+
+    let code = invalid[5];
+    let mut state = state_with(0);
+    state.xcr0 = Some(0b110);
+    state.rip = CODE;
+    state.gpr[Register::Rax as usize] = 0xdead_beef_dead_beef;
+    let before = state.clone();
+    let mut memory = VexAdmissionMemory::new(code);
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+    assert!(memory.reads.is_empty());
+    assert!(memory.writes.is_empty());
+    assert_eq!(state, before);
+
+    // VEX.256 requires both XCR0.SSE and XCR0.YMM. The gate runs before any
+    // source access or GPR/RIP commit.
+    let gate_code = [0xc4, 0xe1, 0x7c, 0x50, 0xc1]; // VMOVMSKPS rax, ymm1
+    for xcr0 in [Some(0b001), Some(0b011)] {
+        let mut gated = state_with(0);
+        gated.xcr0 = xcr0;
+        gated.rip = CODE;
+        gated.gpr[Register::Rax as usize] = u64::MAX;
+        let before = gated.clone();
+        let mut trace = VexAdmissionMemory::new(&gate_code);
+        let outcome = execute::step(&mut gated, &mut trace, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert!(trace.reads.is_empty());
+        assert!(trace.writes.is_empty());
+        assert_eq!(gated, before);
+    }
 }
 
 #[test]

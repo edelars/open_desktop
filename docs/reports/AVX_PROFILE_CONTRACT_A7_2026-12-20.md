@@ -301,7 +301,7 @@ correctness coverage, not a performance claim or AVX-base certification.
 
 | Exact VEX forms | Map/opcode/pp/W/L | ModRM and vvvv contract | Local route / validation |
 | --- | --- | --- | --- |
-| `VMOVMSKPS r32, xmm/ymm`; `VMOVMSKPD r32, xmm/ymm` | `0F 50` (PS), `66.0F 50` (PD); WIG; L=0/1 | ModRM.reg is GPR destination; r/m is vector source and must be register; vvvv reserved. | No VEX decoder route in the current move/cross tables. |
+| `VMOVMSKPS r32, xmm/ymm`; `VMOVMSKPD r32, xmm/ymm` | `0F.WIG 50` (PS), `66.0F.WIG 50` (PD); L=0/1; AVX owns both widths | ModRM.reg is the 32-bit GPR destination; r/m is a vector register only; VEX.vvvv reserved=1111b. Each element sign bit becomes the corresponding low mask bit; upper GPR bits are zeroed. | `VexCrossKind::Movmskps/Movmskpd`, `step_vex_cross`; `a7_2c_vmovmskps_pd_extract_lane_signs_for_both_widths_and_wig_values` covers PS/PD × L0/L1 × W0/1, all lane signs, extended GPR/vector registers, GPR zero-extension, and unchanged flags/MXCSR/vector state. `a7_2c_vmovmsk_invalid_fields_and_missing_xcr0_fault_before_commit` covers bad vvvv/pp, memory ModRM #UD before data access, and missing XCR0. Shared public OSXSAVE/CR4 precedence is covered by `a7_2b_public_cpuid_cr4_contract_enables_vex_fault_priority`. |
 | <a id="b14-3-llddqu"></a>`VLDDQU xmm, m128`; `VLDDQU ymm, m256` | `F2.0F.WIG F0 /r`; L=0/1 | Memory source only; ModRM.mod=3 invalid; VEX.vvvv reserved; unaligned load. VEX.128 zeroes upper YMM. | `VexMove128` unaligned load route; exact architectural data width/result, aligned and unaligned CPL0, WIG, register/bad-vvvv/pp #UD, page fault atomicity, OSXSAVE/XCR0 tests. Does not claim physical bus accesses are limited to operand width. |
 | `VMOVNTPS m128/m256, xmm/ymm`; `VMOVNTPD` | `0F 2B` (PS), `66.0F 2B` (PD); WIG; L=0/1 | Memory destination only; vvvv reserved; non-temporal aligned store constraints. | No VEX decoder route for opcode 2B in the current map-1 move table. |
 | <a id="b14-3-vmovntdqa"></a>`VMOVNTDQA xmm, m128`; `VMOVNTDQA ymm, m256` | `66.0F38.WIG 2A /r`; L=0 AVX, L=1 AVX2 | Memory-only aligned non-temporal load; vvvv reserved; 16/32-byte alignment by width. | No complete VEX decode/step/test evidence in this inventory. |
@@ -1252,7 +1252,7 @@ real-byte decode/step tests, not legacy SSE tests or randomized Turbo parity.
 | --- | --- | --- | --- |
 | 14-1 / 21 groups (L83) | `decode_vex_after_first`; `VexMove128/Reg`, `VexMoveScalar`, `VexMovePartial/Store`, `VexLogicPermute` | `turbo_avx.rs`: `vex_partial_moves_preserve_lanes_use_exact_width_and_zero_ymm_upper`, `vex_partial_move_fault_gate_and_invalid_forms_are_side_effect_free`, `vex_scalar_memory_moves_use_scalar_width_and_clear_upper_xmm_on_load`, `vex_fp_unpacks_decode_and_interleave_each_128_bit_lane` | Direct tests cover the staged scalar/partial/unpack slice. VMOVDDUP/SLDUP/SHDUP have no VEX route; ordinary/aligned moves still lack complete per-form alignment and fault matrices. |
 | 14-2 / 21 groups (L125, L152) | `VexFpArith`, `VexFpMisc`; `step_vex_fp` | Named conversion, ROUND, VCMP, COMI and arithmetic tests in `turbo_avx.rs` (worksheet rows cite each); `execute.rs` contains configured exception tests | Missing routes: VRCP/VRSQRT, VHADD/VHSUB/VADDSUB and VDPPS. Existing ADD/SUB/MUL/DIV/MIN/MAX coverage is selective; complete pp/width/MXCSR/NaN/memory contracts remain open. |
-| 14-3 / 13 groups (L300) | `VexMove128/Reg`, `VexCross`, `VexLogicPermute`, `step_vex_cross` | `vex256_moves_and_logic`, immediate/variable VBLEND tests, `vex_vptest_*`, `vex_vtest*`, `vex_permute_oracle_cases` | Missing routes: VMOVMSKPS/PD and VMOVNTPS/PD. VMOVDQA/DQU/NTDQ and VSHUFPS/PD have representative rather than complete alignment/fault/field proof. |
+| 14-3 / 13 groups (L300) | `VexMove128/Reg`, `VexCross`, `VexLogicPermute`, `step_vex_cross` | `vex256_moves_and_logic`, immediate/variable VBLEND tests, `vex_vptest_*`, `vex_vtest*`, `vex_permute_oracle_cases`, `a7_2c_vmovmskps_pd_extract_lane_signs_for_both_widths_and_wig_values` | VMOVMSKPS/PD now have direct PS/PD × L0/L1 × WIG register evidence; VMOVNTPS/PD remain missing routes. VMOVDQA/DQU/NTDQ and VSHUFPS/PD have representative rather than complete alignment/fault/field proof. |
 | 14-4/14-6 / 9 groups (L318) | `VexCross`, `step_vex_cross`; VMASKMOVPS/PD now have the VEX cross route | `vex_broadcastss_unaligned_memory_executes`, `vex_permute_oracle_cases`, `vex_cross_lane_forms`; `a7_2c_vmaskmov_ps_pd_load_store_matrix_is_sparse_and_lane_exact`, `a7_2c_vmaskmov_zero_and_inactive_page_lanes_do_not_access_memory`, `a7_2c_vmaskmov_active_faults_preserve_load_destination_and_store_offlanes`; `vex_pbroadcastq_register_and_memory_forms` is AVX2 evidence only | Masked PS/PD forms now have direct interpreter coverage for sparse accesses and faults. AVX memory broadcasts and permutation/cross-lane forms retain partial per-form gaps. |
 | 14-5 / 17 groups (L343) | `Sse2IntKind`, `VexShiftImmKind`, `VexCrossKind`, `VexAvx2Kind`; `step_vex_sse2_int/shift_imm/cross/avx2` | Direct A7 tests cover PUNPCK/PACK, compares, wrapping and saturating add/sub, averages, qword compare, selected widening/multiply and shift forms | Other SSE2 multiply/SAD/min-max/shift rows are partial; several SSSE3/SSE4.1 routes are VEX.128-only or lack direct proof. Every legal VEX.256 sibling must be checked separately as AVX2, not inferred from the VEX.128 test. |
 | 14-7 / 19 groups (L383) | `Sse2IntKind`, `VexCrossKind`, `VexSse42String`; decoder `decode_vex_after_first` | `a7_2d_vex_sse2_pack_unpack_forms_decode_execute_and_fault_atomically`, string compare tests, `vpinsrd_*`, `a7_2c_vmaskmovdqu_*`, `a7_2d_vpblendvb_exhausts_mask_selector_and_ignored_nibble`, and `a7_2d_vpblendw_exhausts_imm8_and_uses_src1_src2_word_order` | Missing/unverified: VPINSRW, VPEXTRW/PS and VINSERTPS; VMOVD/Q direction/prefix coverage and MXCSR transfers need closure. VMASKMOVDQU and VBLENDVB/W now have named direct VEX tests. PACK/PUNPCK and string slices also have named direct evidence. |
@@ -1281,3 +1281,26 @@ OSXSAVE and AVX, dynamic OSXSAVE reporting from CR4, and XCR0 SSE/YMM state
 must be truthful before any extension bit is exposed. Static ELF presence and
 interpreter tests provide no guest retirement or handler-selection evidence;
 the runtime gap remains explicit in the triage table above.
+
+## A7.2c VMOVMSKPS/PD slice (2026-12-20)
+
+This slice adds the Table 14-3 `VMOVMSKPS` and `VMOVMSKPD` VEX forms. Both
+use opcode `0F 50 /r`, are WIG, and accept L=0/1 under AVX. `VMOVMSKPS` uses
+pp=00 and extracts four/eight dword sign bits; `VMOVMSKPD` uses pp=66 and
+extracts two/four qword sign bits. ModRM.reg names the 32-bit GPR destination,
+ModRM.r/m names an XMM/YMM register, and VEX.vvvv is reserved=1111b. The
+executor zero-extends the mask into the GPR and leaves vector state, MXCSR and
+RFLAGS unchanged.
+
+The directed test covers PS/PD at both widths and both W values with different
+sign patterns in the low and high 128-bit halves, REX-extended GPR and vector
+registers, and state preservation. Invalid vvvv, F2/F3 pp and ModRM memory
+forms decode as #UD; the memory-form step test confirms no guest data read or
+state commit. Missing XCR0 is rejected before execution. The common public
+OSXSAVE/CR4 gate remains covered by the A7.2b VEX gate test. Intel SDM rev. 090
+lists these as `VEX.128/256.0F.WIG 50 /r` and
+`VEX.128/256.66.0F.WIG 50 /r` (official
+[combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf),
+Vol. 2B, `MOVMSKPS`/`MOVMSKPD` entries). CPUID is unchanged; this is
+interpreter correctness coverage, not AVX-profile certification or a
+performance/retirement claim.

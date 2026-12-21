@@ -1588,6 +1588,10 @@ pub enum VexCrossKind {
     Broadcasti128,
     /// `66 0F D7` VPMOVMSKB r32/r64, ymm (mask over the full width).
     Pmovmskb,
+    /// `0F.WIG 50 /r` VMOVMSKPS: extract each packed single sign bit to a GPR mask.
+    Movmskps,
+    /// `66.0F.WIG 50 /r` VMOVMSKPD: extract each packed double sign bit to a GPR mask.
+    Movmskpd,
     /// `66 0F38 1C` VPABSB (unary, lane-wise): unsigned magnitude of source bytes.
     Pabsb,
     /// `66 0F38 1D` VPABSW: unsigned magnitude of signed source words.
@@ -15846,6 +15850,12 @@ impl<M: GuestMemory> Fetch<'_, M> {
         if vex.map == 2 && matches!(opcode_byte, 0x18..=0x1a) && !prefixes.operand_override {
             return Err(invalid(self.length));
         }
+        // VMOVMSKPS/PD are the two legal pp forms of opcode 50 and both are WIG.
+        // Other pp values have no VEX form; reject them as #UD before constructing
+        // an operation from the register-only ModRM source.
+        if vex.map == 1 && opcode_byte == 0x50 && prefixes.group1.is_some() {
+            return Err(invalid(self.length));
+        }
         // VPBROADCASTD is only `66.0F38.W0 58 /r`; reject other pp/W forms
         // before decoding the source operand so malformed m32 forms cannot
         // fall through to an internal Unsupported result.
@@ -15931,6 +15941,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
             }
         } else if vex.map == 1 {
             match (opcode_byte, prefixes.operand_override) {
+                (0x50, false) => Some(VexCrossKind::Movmskps),
+                (0x50, true) => Some(VexCrossKind::Movmskpd),
                 (0xd7, true) => Some(VexCrossKind::Pmovmskb),
                 _ => None,
             }
@@ -16731,6 +16743,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     | VexCrossKind::Pabsw
                     | VexCrossKind::Pabsd
                     | VexCrossKind::Pmovmskb
+                    | VexCrossKind::Movmskps
+                    | VexCrossKind::Movmskpd
                     | VexCrossKind::Vptest
                     | VexCrossKind::Vtestps
                     | VexCrossKind::Vtestpd
@@ -16768,7 +16782,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 return Err(invalid(self.length));
             }
             // VPMOVMSKB takes a register source only.
-            if kind == VexCrossKind::Pmovmskb && matches!(source, Sse3Source::Memory(_)) {
+            if matches!(
+                kind,
+                VexCrossKind::Pmovmskb | VexCrossKind::Movmskps | VexCrossKind::Movmskpd
+            ) && matches!(source, Sse3Source::Memory(_))
+            {
                 return Err(invalid(self.length));
             }
             // VMASKMOVPS/PD only encode memory in ModRM.r/m. The register

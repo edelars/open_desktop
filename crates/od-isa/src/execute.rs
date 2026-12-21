@@ -76869,6 +76869,17 @@ fn step_vex_cross(
             state.rip = next_rip;
             return Ok(StepOutcome::Advanced);
         }
+        K::Movmskps | K::Movmskpd => {
+            let element_bytes = if kind == K::Movmskps { 4 } else { 8 };
+            let mask = (0..(raw.len() / element_bytes)).fold(0u64, |mask, lane| {
+                let sign_byte = raw[lane * element_bytes + element_bytes - 1];
+                mask | (u64::from(sign_byte >> 7) << lane)
+            });
+            state.gpr[Register::from_encoding(destination).expect("a REX-extended register number")
+                as usize] = mask;
+            state.rip = next_rip;
+            return Ok(StepOutcome::Advanced);
+        }
         K::Vptest => unreachable!("VPTEST returned after updating RFLAGS above"),
         K::Vtestps | K::Vtestpd => unreachable!("VTEST returned after updating RFLAGS above"),
         K::MaskmovpsLoad | K::MaskmovpdLoad | K::MaskmovpsStore | K::MaskmovpdStore => {

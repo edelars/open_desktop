@@ -913,3 +913,17 @@ the count read. Encoding and semantics follow the Intel SDM rev. 090 Vol. 2C
 [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
 CPUID remains unchanged; direct interpreter coverage is not Geekbench dispatch
 or performance evidence.
+
+The bounded A7.2c slice adds direct `VMOVMSKPS`/`VMOVMSKPD` VEX coverage
+for the Table 14-3 move-mask rows: opcode `0F 50 /r`, pp=00 for PS and pp=66
+for PD, both WIG and valid at L=0/1 under AVX. The vector source is
+ModRM.r/m (register-only), ModRM.reg selects the 32-bit GPR destination, and
+VEX.vvvv is reserved=1111b. Sign bits from four/eight dwords or two/four
+qwords form the mask; the GPR result is zero-extended. Directed tests cover
+both widths, both W values, lane signs in each 128-bit half, extended GPR and
+vector registers, state preservation, invalid fields, and XCR0-before-commit.
+The shared public OSXSAVE gate is covered by the existing A7.2b CPUID/CR4 VEX
+test. Encoding follows Intel SDM rev. 090 Vol. 2B `MOVMSKPS`/`MOVMSKPD` in
+the [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
+CPUID and Turbo templates remain unchanged; this is interpreter evidence, not
+guest-retirement or performance evidence.
