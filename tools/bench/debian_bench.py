@@ -187,6 +187,40 @@ def run_native(command: list[str], out_dir: Path, host_timeout_s: int | None) ->
     return exit_code, timed_out, forced_kill
 
 
+def firmware_runner_command(
+    args: argparse.Namespace,
+    out_dir: Path,
+    esp: Path,
+    working: Path,
+    seed: Path,
+    com1: Path,
+    budget: int,
+    host_timeout_s: int | None,
+) -> list[str]:
+    command = [
+        str(args.runner), "boot-firmware",
+        "--image", str(FIRMWARE),
+        "--disk", str(esp), "--disk", str(working),
+        *(["--disk-write-cache", str(working)] if not args.no_write_cache else []),
+        "--nvme-pci",
+        "--nvram-in", str(seed), "--nvram-out", str(out_dir / "nvram.out"),
+        "--com1-out", str(com1),
+        *(["--com1-live", str(out_dir / "com1-live.txt")] if args.com1_live else []),
+        "--budget", str(budget), "--ram-mib", str(args.ram_mib),
+        "--cpu-loop", "unified", "--guest", "windows",
+        *(["--msr-unknown", "gp"] if args.mode != "geekbench-map" else []),
+        *(["--page-fault-signature", args.page_fault_signature]
+          if args.page_fault_signature is not None else []),
+        *(["--turbo-stats"] if args.turbo_stats else []),
+        *(["--turbo-profile"] if args.turbo_profile else []),
+        *(["--stop-snapshot"] if args.stop_snapshot else []),
+        *(["--stop-on-sigterm"] if host_timeout_s is not None else []),
+    ]
+    if args.vcpus > 1:
+        command += ["--parallel", "--vcpus", str(args.vcpus)]
+    return command
+
+
 def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget: int, timeout_s: int,
                  host_timeout_s: int | None) -> tuple[int, str, str | None, str | None, dict, bool, bool]:
     """Boot through the UEFI firmware (unified loop, Turbo). Returns exit, console, stop kind, detail, report."""
@@ -219,32 +253,9 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
         ("ODBootCount", efi.OD_VENDOR, struct.pack("<I", efi.ODBOOTCOUNT)),
     ]))
     com1 = out_dir / "com1.bin"
-    command = [
-        str(args.runner), "boot-firmware",
-        "--image", str(FIRMWARE),
-        "--disk", str(esp), "--disk", str(working),
-        *(["--disk-write-cache", str(working)] if not args.no_write_cache else []),
-        "--nvme-pci",
-        "--nvram-in", str(seed), "--nvram-out", str(out_dir / "nvram.out"),
-        "--com1-out", str(com1),
-        *(["--com1-live", str(out_dir / "com1-live.txt")] if args.com1_live else []),
-        "--budget", str(budget), "--ram-mib", str(args.ram_mib),
-        "--cpu-loop", "unified", "--guest", "windows",
-        # The Debian kernel reads MSRs the virtual CPU does not model and handles the
-        # architectural #GP(0) with rdmsr_safe; the ADR-0013 stop stays the Windows default
-        # (ISSUE-836).
-        "--msr-unknown", "gp",
-        *(["--page-fault-signature", args.page_fault_signature]
-          if args.page_fault_signature is not None else []),
-        *(["--turbo-stats"] if args.turbo_stats else []),
-        *(["--turbo-profile"] if args.turbo_profile else []),
-        *(["--stop-snapshot"] if args.stop_snapshot else []),
-        *(["--stop-on-sigterm"] if host_timeout_s is not None else []),
-    ]
-    # Several disks with the parallel loop need the multi-NVMe board (the runner and the
-    # firmware built with the s8-20-nvme-fixture feature); one vCPU runs interleaved.
-    if args.vcpus > 1:
-        command += ["--parallel", "--vcpus", str(args.vcpus)]
+    # `--msr-unknown gp` is needed for Debian's workload but conflicts with the runner's
+    # diagnostic hook. The map probe stops before those MSR reads.
+    command = firmware_runner_command(args, out_dir, esp, working, seed, com1, budget, host_timeout_s)
     print(" ".join(command), flush=True)
     exit_code, host_timed_out, forced_kill = run_native(command, out_dir, host_timeout_s)
     report = {}

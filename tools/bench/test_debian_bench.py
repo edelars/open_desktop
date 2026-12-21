@@ -6,12 +6,14 @@ import io
 import os
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from debian_bench import (
     elf_map_capture_status,
+    firmware_runner_command,
     main,
     run_completion_fields,
     run_native,
@@ -150,6 +152,47 @@ class HostTimeoutTests(unittest.TestCase):
 
 
 class GeekbenchMapRecipeTests(unittest.TestCase):
+    def test_map_runner_command_omits_only_the_incompatible_msr_hook_option(self) -> None:
+        args = SimpleNamespace(
+            runner=Path("target/release/od-runner"),
+            mode="geekbench-map",
+            no_write_cache=False,
+            com1_live=False,
+            ram_mib=4096,
+            page_fault_signature=None,
+            turbo_stats=False,
+            turbo_profile=False,
+            stop_snapshot=False,
+            vcpus=4,
+        )
+        command = firmware_runner_command(
+            args,
+            Path("run"),
+            Path("esp.raw"),
+            Path("working.raw"),
+            Path("seed.nv"),
+            Path("com1.bin"),
+            20_000_000_000,
+            300,
+        )
+        self.assertIn("--stop-on-sigterm", command)
+        self.assertEqual(command[command.index("--vcpus") + 1], "4")
+        self.assertNotIn("--msr-unknown", command)
+
+        args.mode = "geekbench"
+        benchmark_command = firmware_runner_command(
+            args,
+            Path("run"),
+            Path("esp.raw"),
+            Path("working.raw"),
+            Path("seed.nv"),
+            Path("com1.bin"),
+            150_000_000_000,
+            None,
+        )
+        msr = benchmark_command.index("--msr-unknown")
+        self.assertEqual(benchmark_command[msr : msr + 2], ["--msr-unknown", "gp"])
+
     def test_capture_status_requires_a_real_offset_zero_mapping_line(self) -> None:
         self.assertEqual(
             elf_map_capture_status("geekbench-map", ["ELF_MAP status=not-found"]),
