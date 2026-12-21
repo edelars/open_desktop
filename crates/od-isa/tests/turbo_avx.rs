@@ -11559,7 +11559,7 @@ fn vex256_vpdpbusds_saturates_dword_accumulators_and_obeys_xcr0() {
     assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
     assert_eq!(state, before);
 
-    // AVX-VNNI's VEX form is W=0. W=1 must not silently route through EVEX semantics.
+    // AVX-VNNI's VEX form is W=0. W=1 is an invalid encoding.
     let invalid = [0xc4, 0xe2, 0xf5, 0x51, 0xc2];
     assert!(matches!(
         long_decode::decode(
@@ -11567,7 +11567,7 @@ fn vex256_vpdpbusds_saturates_dword_accumulators_and_obeys_xcr0() {
             CODE,
             AccessContext::default()
         ),
-        Err(long_decode::DecodeError::Unsupported { .. })
+        Err(long_decode::DecodeError::Invalid { .. })
     ));
 }
 
@@ -11669,6 +11669,274 @@ fn vex256_vnni_addr32_sib_boundary_reads_full_width_before_commit() {
         ),
         Err(long_decode::DecodeError::Unsupported { .. })
     ));
+}
+
+#[test]
+fn vex_vpdpbusds_128_256_memory_forms_saturate_atomically() {
+    const DATA: u64 = 0x4803; // deliberately unaligned m128/m256 source
+
+    fn put_dwords(s: &mut LongModeState, reg: usize, values: &[i32]) {
+        let sse = s.sse.as_mut().unwrap();
+        for (i, value) in values.iter().enumerate() {
+            let lane = if i < 4 {
+                &mut sse.xmm[reg]
+            } else {
+                &mut sse.ymm_hi[reg]
+            };
+            let i = i % 4;
+            lane[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    fn get_dwords(s: &LongModeState, reg: usize, bits: usize) -> Vec<i32> {
+        (0..bits / 32)
+            .map(|i| {
+                let sse = s.sse.as_ref().unwrap();
+                let lane = if i < 4 {
+                    &sse.xmm[reg]
+                } else {
+                    &sse.ymm_hi[reg]
+                };
+                i32::from_le_bytes(lane[(i % 4) * 4..(i % 4) * 4 + 4].try_into().unwrap())
+            })
+            .collect()
+    }
+    fn expected(acc: &[i32], unsigned: &[u8], signed: &[u8]) -> Vec<i32> {
+        acc.iter()
+            .enumerate()
+            .map(|(lane, acc)| {
+                let start = lane * 4;
+                let dot: i64 = (0..4)
+                    .map(|i| i64::from(unsigned[start + i]) * i64::from(signed[start + i] as i8))
+                    .sum();
+                (i64::from(*acc) + dot).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+            })
+            .collect()
+    }
+
+    let unsigned = [
+        0xff, 0xff, 0xff, 0xff, // positive dot: saturates MAX - 20 upward
+        0xff, 0xff, 0xff, 0xff, // negative dot: saturates MIN + 20 downward
+        2, 3, 4, 5, 6, 7, 8, 9, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 10, 20, 30, 40, 20,
+        30, 40, 50,
+    ];
+    let signed = [
+        0x7f, 0x7f, 0x7f, 0x7f, 0x80, 0x80, 0x80, 0x80, 0xff, 1, 0xfe, 2, 0x7f, 0x7f, 0x7f, 0x7f,
+        0x80, 0x80, 0x80, 0x80, 0x7f, 0x7f, 0x7f, 0x7f, 1, 2, 3, 4, 0xff, 0xff, 0xff, 0xff,
+    ];
+    let accumulators = [
+        i32::MAX - 20,
+        i32::MIN + 20,
+        13,
+        -29,
+        i32::MAX,
+        i32::MIN,
+        4,
+        -5,
+    ];
+    let data = signed.to_vec();
+    let expected128 = expected(&accumulators[..4], &unsigned[..16], &data[..16]);
+    let expected256 = expected(&accumulators, &unsigned, &data);
+
+    for (bits, prefix, expected_result, expected_reads) in [
+        (128, 0x71, expected128.clone(), vec![(DATA, 16)]),
+        (
+            256,
+            0x75,
+            expected256.clone(),
+            vec![(DATA, 16), (DATA + 16, 16)],
+        ),
+    ] {
+        // VPDPBUSDS xmm0/ymm0, xmm1/ymm1, [rax]. SRC1 is unsigned bytes;
+        // the memory operand is signed bytes and is consumed at full vector width.
+        let code = [0xc4, 0xe2, prefix, 0x51, 0x00];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.rip = CODE;
+        state.gpr[Register::Rax as usize] = DATA;
+        state.sse.as_mut().unwrap().xmm[1].copy_from_slice(&unsigned[..16]);
+        state.sse.as_mut().unwrap().ymm_hi[1].copy_from_slice(&unsigned[16..]);
+        put_dwords(&mut state, 0, &accumulators);
+        let flags_before = state.rflags;
+        let mxcsr_before = state.sse.as_ref().unwrap().mxcsr;
+        let mut memory = LogicTraceMemory {
+            code: code.to_vec(),
+            data_base: DATA,
+            data: data.clone(),
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(
+            matches!(outcome, StepOutcome::Advanced),
+            "{bits}: {outcome:?}"
+        );
+        assert_eq!(memory.reads, expected_reads, "{bits}-bit exact source read");
+        assert_eq!(
+            get_dwords(&state, 0, bits),
+            expected_result,
+            "{bits}-bit result"
+        );
+        if bits == 128 {
+            assert_eq!(state.sse.as_ref().unwrap().ymm_hi[0], [0; 16]);
+        }
+        assert_eq!(state.rflags, flags_before);
+        assert_eq!(state.sse.as_ref().unwrap().mxcsr, mxcsr_before);
+        assert_eq!(state.rip, CODE + code.len() as u64);
+    }
+
+    // Extended R/B fields select YMM8 as the accumulator, YMM9 as unsigned
+    // SRC1, and YMM10 as signed register SRC2.
+    let high_code = [0xc4, 0x02, 0x31, 0x51, 0xc2];
+    let decoded = long_decode::decode(
+        &mut Ram::new(CODE, &high_code),
+        CODE,
+        AccessContext::default(),
+    )
+    .expect("extended VPDPBUSDS registers decode");
+    assert!(matches!(
+        decoded.operation,
+        Operation::Vpdpbusds {
+            bits: 128,
+            destination: 8,
+            src1: 9,
+            source: Sse3Source::Register(10),
+        }
+    ));
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.sse.as_mut().unwrap().xmm[9].copy_from_slice(&unsigned[..16]);
+    state.sse.as_mut().unwrap().xmm[10].copy_from_slice(&data[..16]);
+    put_dwords(&mut state, 8, &accumulators[..4]);
+    let outcome = execute::step(
+        &mut state,
+        &mut Ram::new(CODE, &high_code),
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    assert_eq!(get_dwords(&state, 8, 128), expected128);
+
+    // Destination aliases SRC1: source bytes and accumulator are sampled before
+    // the result replaces XMM0.
+    let alias_code = [0xc4, 0xe2, 0x79, 0x51, 0xc2];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    let src1 = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3];
+    let src2 = [
+        0xff, 0x80, 0x7f, 0x01, 0x80, 0xff, 0x01, 0x7f, 2, 3, 4, 5, 6, 7, 8, 9,
+    ];
+    state.sse.as_mut().unwrap().xmm[0] = src1;
+    state.sse.as_mut().unwrap().xmm[2] = src2;
+    let alias_acc: Vec<i32> = (0..4)
+        .map(|i| i32::from_le_bytes(src1[i * 4..i * 4 + 4].try_into().unwrap()))
+        .collect();
+    let alias_expected = expected(&alias_acc, &src1, &src2);
+    let outcome = execute::step(
+        &mut state,
+        &mut Ram::new(CODE, &alias_code),
+        AccessContext::default(),
+    )
+    .unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    assert_eq!(get_dwords(&state, 0, 128), alias_expected);
+
+    // VEX.X extends a SIB index to R12 on the memory form.
+    let sib_code = [0xc4, 0xa2, 0x71, 0x51, 0x04, 0x20];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.gpr[Register::Rax as usize] = DATA - 0x100;
+    state.gpr[Register::R12 as usize] = 0x100;
+    state.sse.as_mut().unwrap().xmm[1].copy_from_slice(&unsigned[..16]);
+    put_dwords(&mut state, 0, &accumulators[..4]);
+    let mut memory = LogicTraceMemory {
+        code: sib_code.to_vec(),
+        data_base: DATA,
+        data: data.clone(),
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Advanced));
+    assert_eq!(memory.reads, [(DATA, 16)]);
+    assert_eq!(get_dwords(&state, 0, 128), expected128);
+
+    // The second 16-byte read of the YMM source faults. Neither destination half
+    // nor RIP may be committed after the first chunk was read successfully.
+    let code = [0xc4, 0xe2, 0x75, 0x51, 0x00];
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b110);
+    state.rip = CODE;
+    state.gpr[Register::Rax as usize] = DATA;
+    state.sse.as_mut().unwrap().xmm[1].copy_from_slice(&unsigned[..16]);
+    state.sse.as_mut().unwrap().ymm_hi[1].copy_from_slice(&unsigned[16..]);
+    put_dwords(&mut state, 0, &accumulators);
+    let before = state.clone();
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data: data.clone(),
+        reads: Vec::new(),
+        fail_at: Some(DATA + 20),
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 14));
+    assert_eq!(memory.reads, [(DATA, 16), (DATA + 16, 16)]);
+    assert_eq!(state, before);
+
+    // Invalid mandatory-prefix and W encodings are classified #UD before the
+    // memory source is touched.
+    for (map, prefix) in [
+        (0xe2, 0x70),
+        (0xe2, 0x72),
+        (0xe2, 0x73),
+        (0xe2, 0xf1),
+        (0xe2, 0xf5),
+        (0xe3, 0x71),
+    ] {
+        let bad = [0xc4, map, prefix, 0x51, 0x00];
+        let mut state = state_with(CR4_OSXSAVE);
+        state.xcr0 = Some(0b110);
+        state.rip = CODE;
+        state.gpr[Register::Rax as usize] = DATA;
+        let before = state.clone();
+        let mut memory = LogicTraceMemory {
+            code: bad.to_vec(),
+            data_base: DATA,
+            data: data.clone(),
+            reads: Vec::new(),
+            fail_at: None,
+        };
+        assert!(
+            matches!(
+                long_decode::decode(&mut memory, CODE, AccessContext::default()),
+                Err(long_decode::DecodeError::Invalid { .. })
+            ),
+            "map/prefix {map:02x}/{prefix:02x}"
+        );
+        assert!(memory.reads.is_empty());
+        let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+        assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+        assert_eq!(memory.reads, []);
+        assert_eq!(state, before);
+    }
+
+    // XCR0 rejection precedes the source read as well.
+    let mut state = state_with(CR4_OSXSAVE);
+    state.xcr0 = Some(0b010);
+    state.rip = CODE;
+    state.gpr[Register::Rax as usize] = DATA;
+    let before = state.clone();
+    let mut memory = LogicTraceMemory {
+        code: code.to_vec(),
+        data_base: DATA,
+        data,
+        reads: Vec::new(),
+        fail_at: None,
+    };
+    let outcome = execute::step(&mut state, &mut memory, AccessContext::default()).unwrap();
+    assert!(matches!(outcome, StepOutcome::Fault(ref fault) if fault.vector == 6));
+    assert_eq!(memory.reads, []);
+    assert_eq!(state, before);
 }
 
 /// Oracle cases for the VEX permute-index forms (Intel SDM Vol. 2B): expected vectors are

@@ -332,8 +332,11 @@ corrected. No instruction semantics or profile bits changed in this audit.
 
 Current A7.2e closure status: the target `VPMULLD` and `VPMULDQ` have direct
 register-form tests, but their YMM/m256 read, fault, and malformed-field evidence
-is still open. `VPDPBUSDS` opcode 51 has direct arithmetic/XCR0 coverage; full
-VEX width/encoding and memory-fault coverage remains open. VEX opcodes 50–53
+is still open. `VPDPBUSDS` opcode 51 now has direct XMM/YMM register and
+m128/m256 memory coverage, including exact reads, signed saturation, source
+roles, aliasing, extended registers, malformed map/pp/W no-read and second-chunk
+fault atomicity. Runtime handler selection/retirement remains unobserved. VEX
+opcodes 50–53
 share the AVX-VNNI owner and need independent contracts; newer AVX-VNNI-INT8/
 INT16 forms have distinct owners. Other static target
 rows have direct evidence recorded in the report, but no target-specific

@@ -15454,6 +15454,14 @@ impl<M: GuestMemory> Fetch<'_, M> {
         };
         // AVX-VNNI byte dot products (map 2, pp=66, W=0). VEX opcode 50 wraps;
         // opcode 51 saturates. The word-dword forms remain separate EVEX operations.
+        // Opcode 51 is a defined VEX VPDPBUSDS form only with pp=66 and W=0;
+        // reject the recognized opcode's other prefix encodings as #UD before
+        // ModRM operands can trigger guest-memory access.
+        if (vex.map == 2 && opcode_byte == 0x51 && (vex.pp != 1 || vex.w))
+            || (vex.map == 3 && opcode_byte == 0x51)
+        {
+            return Err(invalid(self.length));
+        }
         let vnni = vex.map == 2 && vex.pp == 1 && !vex.w && (0x50..=0x53).contains(&opcode_byte);
         // Opcode 47 has only the 66-prefixed VEX variable-left-shift forms;
         // other pp values are reserved encodings, not a generic unsupported op.
