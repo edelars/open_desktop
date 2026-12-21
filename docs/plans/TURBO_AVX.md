@@ -630,13 +630,14 @@ Proposed gates:
    Invalid pp/vvvv faults before memory; the valid VEX.256 AVX2 sibling stays
    Unsupported. No CPUID change. See Intel SDM rev. 090 Vol. 2B
    [PMOVZXDQ, pp. 4-362–4-371](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf#page=1647).
-   A7.2d also adds AVX.128 `VPCMPEQQ` and `VPCMPGTQ` (opcodes 29 and 37).
-   Both use `vvvv` as SRC1 and r/m as SRC2; equality produces an all-ones
-   qword or zero, while signed greater-than uses signed qword comparison.
-   Tests cover equality/inequality, signed boundary ordering, aliases, high
-   registers, WIG, exact unaligned m128 reads, #PF atomicity, and no flag or
-   MXCSR changes. Wrong pp faults before access; L=1 stays Unsupported as the
-   valid AVX2 sibling. No CPUID change. See Intel SDM rev. 090, Vol. 2B,
+   A7.2d adds AVX.128 and AVX2 VEX.256 `VPCMPEQQ` and `VPCMPGTQ` (opcodes
+   29 and 37). Both use `vvvv` as SRC1 and r/m as SRC2; equality produces an
+   all-ones qword or zero, while signed greater-than uses signed qword
+   comparison. Tests cover both widths, equality/inequality, signed boundary
+   ordering, aliases, high R/X/B registers, WIG, exact unaligned m128/m256
+   reads, second-chunk #PF atomicity, XCR0-before-read, and no flag or MXCSR
+   changes. Wrong pp/map faults before access. L=0 is AVX; L=1 is AVX2. No
+   CPUID change. See Intel SDM rev. 090, Vol. 2B,
    [PCMPEQQ and PCMPGTQ entries](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
    The next isolated binary slice adds AVX.128 `VPACKUSDW`, opcode 2B:
    `vvvv` supplies SRC1, ModRM.r/m supplies SRC2, and signed dword lanes clamp
