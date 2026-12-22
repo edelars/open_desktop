@@ -1,0 +1,86 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -12582,42 +12582,53 @@
+         let sign = if wide { 63 } else { 31 };
+         let full = asm.label();
+         let hot = asm.label();
+-        // Once DE is sticky and DAZ/FTZ are off, ADD/SUB of two
+-        // magnitudes below 2 cannot add an exception except IXC.
+-        // Tiny sums are exact multiples of the minimum subnormal.
+-        if kind != SseFpArithKind::Mul {
++        if kind == SseFpArithKind::Mul {
++            // Ignore the sign. Subtracting 0x3000... and checking the
++            // next two bits admits biased exponents 96..159 or 768..1279.
++            // Even the smallest product stays normal with FTZ enabled.
++            let high = if wide { 3 } else { 1 };
++            let mask = if wide {
++                0x6000_0000_0000_0000
++            } else {
++                0x6000_0000
++            };
++            asm.emit(a64::movz(wide, 11, 0x3000, high));
++            asm.emit(a64::sub_reg(wide, 13, 9, 11, LSL, 0));
++            asm.emit(a64::sub_reg(wide, 16, 10, 11, LSL, 0));
++            asm.emit(a64::and_imm(wide, 13, 13, mask).unwrap());
++            asm.cbnz_to(wide, 13, full);
++            asm.emit(a64::and_imm(wide, 16, 16, mask).unwrap());
++            asm.cbnz_to(wide, 16, full);
++        } else {
++            // Once DE is sticky and DAZ/FTZ are off, ADD/SUB of two
++            // magnitudes below 2 cannot add an exception except IXC.
++            // Tiny sums are exact multiples of the minimum subnormal.
+             let regular = asm.label();
+             asm.tbz_to(0, 1, regular);
+             asm.tbnz_to(0, 6, regular);
+             asm.emit(a64::orr_reg(wide, 11, 9, 10));
+             asm.tbz_to(11, sign - 1, hot);
+             asm.bind(regular);
+-        }
+-        // Ignore the sign. Subtracting 0x3000... and checking the
+-        // next two bits admits biased exponents 96..159 or 768..1279.
+-        // Even the product stays normal. Nonzero differences are
+-        // multiples of 2^-54 (SS) or 2^-307 (SD), safely above FTZ.
+-        let high = if wide { 3 } else { 1 };
+-        let mask = if wide {
+-            0x6000_0000_0000_0000
+-        } else {
+-            0x6000_0000
+-        };
+-        asm.emit(a64::movz(wide, 11, 0x3000, high));
+-        asm.emit(a64::sub_reg(wide, 13, 9, 11, LSL, 0));
+-        asm.emit(a64::sub_reg(wide, 16, 10, 11, LSL, 0));
+-        let regular = asm.label();
+-        asm.emit(a64::and_imm(wide, 13, 13, mask).unwrap());
+-        asm.cbnz_to(wide, 13, full);
+-        if kind != SseFpArithKind::Mul {
+-            asm.cbz_to(wide, 10, regular);
+-        }
+-        asm.emit(a64::and_imm(wide, 16, 16, mask).unwrap());
+-        asm.cbnz_to(wide, 16, full);
+-        asm.bind(regular);
+-        // Preserve the FTZ replay for exact cancellation. A +0 right
+-        // operand is safe with a left operand in the normal interval.
+-        if kind != SseFpArithKind::Mul {
++            // Add two to the biased exponent, ignoring the sign and
++            // wrapping at the exponent width. The masked bits are nonzero
++            // for 30..=253 (SS) or 62..=2045 (SD). The sum cannot overflow
++            // and any nonzero difference is a multiple of 2^-120 or 2^-1013,
++            // above the FTZ replay boundary even after cancellation.
++            let (bias, mask) = if wide {
++                (0x0020, 0x7c00_0000_0000_0000)
++            } else {
++                (0x0100, 0x7000_0000)
++            };
++            asm.emit(a64::movz(wide, 11, bias, if wide { 3 } else { 1 }));
++            asm.emit(a64::add_reg(wide, 13, 9, 11, LSL, 0));
++            asm.emit(a64::add_reg(wide, 16, 10, 11, LSL, 0));
++            asm.emit(a64::and_imm(wide, 13, 13, mask).unwrap());
++            asm.cbz_to(wide, 13, full);
++            // The left operand is normal, so a +0 right operand is safe.
++            asm.cbz_to(wide, 10, hot);
++            asm.emit(a64::and_imm(wide, 16, 16, mask).unwrap());
++            asm.cbz_to(wide, 16, full);
++            // Exact cancellation still needs the full FTZ check.
+             asm.emit(a64::eor_reg(wide, 11, 9, 10));
+             if kind == SseFpArithKind::Add {
+                 asm.emit(a64::eor_imm(wide, 11, 11, 1u64 << sign).unwrap());

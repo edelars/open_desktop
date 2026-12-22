@@ -1,0 +1,32 @@
+--- a/control.py
++++ b/control.py
+@@ -11,6 +11,12 @@
+ ENV = dict(os.environ, OD_HDR_SCALAR_MODE="dual", OD_HDR_EXPECT_NATIVE="1",
+            OD_FPSR_MICRO_ITERS="100000", OD_CVTSI_MICRO_ITERS="100000")
+ tests = {
++    "range": ["bg176_range"],
++    "scalar": ["bg174_time"],
++    "short": ["bg174_bursts"],
++    "normal": ["hdr_scalar_daz_ftz_microbench"],
++    "burst": ["bg172_burst"],
++    "address": ["bg170_address", "bg172_address"],
+     "quick": ["object_remover_sse_fpsr_microbench"],
+     "size": ["bg166_size"],
+     "chains": ["bg166_time", "fma256_turbo_screening_microbench"],
+@@ -50,6 +56,7 @@
+ 
+ if __name__ == "__main__":
+     scenario, order, prefix = sys.argv[1:]
++    if scenario=="normal": ENV["OD_HDR_SCALAR_MODE"]="normal"
+     assert os.getuid() == os.geteuid() != 0 and os.getpriority(os.PRIO_PROCESS,0) == -5
+     assert set(order) <= set("ABCDEFGHIJKLMN") and order
+     digests = {}
+@@ -59,7 +66,7 @@
+         base = LAB / f"{prefix}-{i}{arm}"
+         meta, raw = launch(LAB / f"test-{arm}",tests[scenario],base.with_suffix(".log"))
+         samples = list(rows(raw))
+-        assert len(samples) == {"quick":1,"size":228,"chains":26,"controls":7}[scenario], samples[:2]
++        assert len(samples) == {"range":24,"scalar":32,"short":15,"normal":1,"burst":14,"address":16,"quick":1,"size":228,"chains":26,"controls":7}[scenario], samples[:2]
+         base.with_suffix(".json").write_text(json.dumps(dict(variant=arm,sha256=digests[arm],
+             pid_uid_nice=meta,samples=samples),ensure_ascii=False,indent=2))
+         print(base.name, len(samples), meta, flush=True)

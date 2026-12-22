@@ -10309,9 +10309,13 @@ fn legacy_scalar_pending_precision_at_helper_and_replay() {
             0x7ff0_0000_0000_0000,
         ),
     ] {
+        // The lowest exponent in the extended ADD range, well below half an ULP.
+        let tiny = if bytes == 4 { 30u64 << 23 } else { 62u64 << 52 };
         for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
             for (addend, address, invalid, expected) in [
                 (half_ulp, UNMAPPED, false, 0x1fa0),
+                (tiny, UNMAPPED, false, 0x1fa0),
+                (tiny, DATA_PTR, true, 0x1fa1),
                 (one, UNMAPPED, false, 0x1f80),
                 (half_ulp, DATA_PTR, false, 0x1fa0),
                 (half_ulp, DATA_PTR, true, 0x1fa1),
@@ -10375,6 +10379,82 @@ fn legacy_scalar_pending_precision_at_helper_and_replay() {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn legacy_scalar_mixed_memory_preserves_homes_across_fills_and_exits() {
+    let _restore = PackedHostFpRestore::capture();
+    let code = [
+        0xf3, 0x0f, 0x58, 0xc3, // addss xmm0,xmm3
+        0xf2, 0x0f, 0x58, 0xcc, // addsd xmm1,xmm4
+        0xf3, 0x0f, 0x58, 0xd5, // addss xmm2,xmm5 (pending IXC)
+        0xf3, 0x0f, 0x5c, 0x03, // subss xmm0,[rbx] (fill)
+        0xf3, 0x0f, 0x59, 0x53, 8, // mulss xmm2,[rbx+8] (hit)
+        0xf2, 0x0f, 0x58, 0x0e, // addsd xmm1,[rsi] (different width and page)
+        0xf2, 0x0f, 0x58, 0xcc, // addsd xmm1,xmm4 (clean home)
+        0xf3, 0x0f, 0x58, 0x07, // addss xmm0,[rdi] (hit, replay or fault)
+        0xf3, 0x0f, 0x58, 0xd0, // addss xmm2,xmm0
+        0xf4,
+    ];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for skew in [0, 1] {
+            let first = DATA_PTR + skew;
+            let second = DATA_PTR + 0x1000 + skew;
+            for (last, budget, native, mxcsr) in [
+                (first + 8, 9, 9, 0x1fa0),
+                (first + 16, 9, 8, 0x1fa1),
+                (UNMAPPED, 8, 7, 0x1fa0),
+            ] {
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(29);
+                    m.fp_sse_declared = true;
+                    m.idt();
+                    m.state.gpr[RBX as usize] = first;
+                    m.state.gpr[RSI as usize] = second;
+                    m.state.gpr[RDI as usize] = last;
+                    m.state.gpr[8] = 0xfeed_dcba_8765_4321;
+                    m.state.rflags |= CF | ZF;
+                    let sse = &mut m.fp.as_mut().unwrap().sse;
+                    sse.mxcsr = 0x1f80;
+                    for i in [0, 2, 3] {
+                        sse.xmm[i][..4].copy_from_slice(&1f32.to_le_bytes());
+                    }
+                    for i in [1, 4] {
+                        sse.xmm[i][..8].copy_from_slice(&1f64.to_le_bytes());
+                    }
+                    sse.xmm[5][..4].copy_from_slice(&0x3380_0000u32.to_le_bytes());
+                    put(&m.bus, first, &1f32.to_le_bytes());
+                    put(&m.bus, first + 8, &3f32.to_le_bytes());
+                    put(&m.bus, first + 16, &0x7f80_0001u32.to_le_bytes());
+                    put(&m.bus, second, &5f64.to_le_bytes());
+                };
+                let mut reference = Machine::new(0xb177);
+                let mut turbo = Machine::new(0xb177);
+                prepare(&mut reference);
+                prepare(&mut turbo);
+                let mut engine = Engine::fresh(&turbo, order);
+                engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+                let left = run_reference(&mut reference, budget);
+                check_host_fp_state(1 << 22, 0x9f, true);
+                let right = run_turbo(&mut turbo, engine.get(), budget);
+                check_host_fp_state(1 << 22, 0x9f, false);
+                assert_eq!(
+                    difference(&reference, &turbo, &view(&left), &view(&right)),
+                    None,
+                    "{order:?} {first:#x} {last:#x}"
+                );
+                assert_eq!(engine.get().stats.retired, native);
+                assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr, mxcsr);
+                if last == UNMAPPED {
+                    assert_eq!(right.delivered_page_faults, 1);
+                } else {
+                    assert_eq!(engine.get().stats.helper_reads, 2);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn legacy_scalar_interior_ranges_and_cancellation() {
     for (prefix, bytes, one) in [
@@ -10383,12 +10463,36 @@ fn legacy_scalar_interior_ranges_and_cancellation() {
     ] {
         let shift = bytes * 8 - 16;
         let (lo, hi, sign) = (0x3000u64 << shift, 0x5000u64 << shift, 0x8000u64 << shift);
+        // Inclusive ADD/SUB lower bound, exclusive upper bound. At
+        // exponent frac+1, adjacent inputs differ by one minimum normal.
+        let (frac, min_exp, limit) = if bytes == 4 {
+            (23, 30u64, 254u64)
+        } else {
+            (52, 62, 2046)
+        };
+        let min = min_exp << frac;
+        let max = (limit << frac) - 1;
+        let close = (frac as u64 + 1) << frac;
+        let inf = (limit + 1) << frac;
         for (opcode, a, b, mxcsr, native) in [
             (0x59, lo, lo, 0x9fc0, 3),
             (0x59, sign | lo, lo, 0x9fc0, 3),
             (0x59, hi - 1, sign | (hi - 1), 0x9fc0, 3),
             (0x59, lo - 1, hi, 0x1f80, 3),
             (0x5c, lo + 1, lo, 0x9fc0, 3),
+            (0x5c, min + 1, min, 0x9fc0, 3),
+            (0x58, min, sign | (min + 1), 0x9fc0, 3),
+            (0x5c, min, min - 1, 0x9fc0, 3),
+            (0x5c, close + 1, close, 0x9fc0, 2),
+            (0x58, sign | min, min, 0x9fc0, 2),
+            (0x58, max, max, 0x9fc0, 3),
+            (0x5c, sign | max, max, 0x9fc0, 3),
+            (0x58, max + 1, max + 1, 0x1f80, 2),
+            (0x58, max, max + 2, 0x9fc0, 2),
+            (0x5c, inf, inf, 0x1f80, 2),
+            (0x58, max, inf | 1, 0x9fc0, 2),
+            (0x58, min, 0, 0x9fc0, 3),
+            (0x5c, sign | max, sign, 0x9fc0, 3),
             (0x5c, lo, lo, 0x9fc0, 2),
             (0x58, one, sign | one, 0x9fc0, 2),
             (0x58, one, 0, 0x9fc0, 3),
@@ -10451,9 +10555,9 @@ fn legacy_scalar_reuses_full_checks_across_mixed_chains() {
         let sse = &mut m.fp.as_mut().unwrap().sse;
         sse.mxcsr = 0x5f80;
         sse.xmm[0][..4].copy_from_slice(&0x6000_0000u32.to_le_bytes());
-        sse.xmm[1][..4].copy_from_slice(&1f32.to_le_bytes());
+        sse.xmm[1][..4].copy_from_slice(&f32::MIN_POSITIVE.to_le_bytes());
         sse.xmm[2][..8].copy_from_slice(&0x6000_0000_0000_0000u64.to_le_bytes());
-        sse.xmm[3][..8].copy_from_slice(&1f64.to_le_bytes());
+        sse.xmm[3][..8].copy_from_slice(&f64::MIN_POSITIVE.to_le_bytes());
     };
     let out = Case::new("scalar mixed", 29, &prepare)
         .program(&code)

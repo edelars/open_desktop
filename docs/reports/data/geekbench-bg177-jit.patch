@@ -1,0 +1,292 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5929,6 +5929,7 @@
+ enum LoadPreserve {
+     None,
+     XmmHomes,
++    /// Also keep x14/x15 and w0 live. The raw scalar operand returns in T1.
+     ScalarFpChain,
+ }
+ 
+@@ -5971,11 +5972,105 @@
+ }
+ 
+ impl SlowStub {
++    /// Share the scalar read ABI across the block. The size (x11) and
++    /// guest RIP (x17) are dynamic. The home masks and continuations
++    /// belong to the individual instruction, outside the shared body.
++    fn scalar_load_miss(&self, ctx: &mut Ctx<'_>, slot: &mut Option<usize>) {
++        // The helper may fault or leave the block. Publish the earlier
++        // results before the call, keeping the guest address in x12.
++        debug_assert!(self.value.is_none() && self.mmio.is_none() && self.cross128.is_none());
++        debug_assert!(self.save.is_empty() && self.dst == Some(T1));
++        debug_assert!(matches!(self.op, 4 | 8));
++        ctx.xmm_flush_mask(self.home_dirty);
++        let asm = &mut ctx.asm;
++        asm.mov_imm64(11, self.op);
++        asm.mov_imm64(17, self.rip);
++        scalar_call(asm, slot, |asm| {
++            let clean = asm.label();
++            asm.tbz_to(0, 31, clean);
++            asm.tbnz_to(0, 5, clean);
++            asm.emit(a64::mrs_fpsr(13));
++            asm.tbz_to(13, 4, clean);
++            asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
++            asm.emit(a64::and_imm(false, 10, 0, 0xffff).unwrap());
++            asm.emit(a64::orr_imm(false, 10, 10, 0x20).unwrap());
++            asm.emit(a64::str_imm(4, 10, 9, 0));
++            asm.bind(clean);
++            emit_fp_restore(asm);
++            // Save the local return address, put guest R8 back into
++            // the pinned file and enter the same Rust ABI as other reads.
++            asm.emit(a64::stp_pre(30, ADDR, a64::SP, -16));
++            asm.emit(a64::mov_reg(true, 30, 16));
++            asm.emit(a64::mrs_nzcv(16));
++            asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
++            emit_pins(asm, ctx.gpr, false);
++            asm.emit(a64::movz(true, 3, 0, 0));
++            self.call_helper(asm, ctx.engine);
++            asm.emit(a64::mov_reg(true, T2, 1));
++            emit_pins(asm, ctx.gpr, true);
++            asm.emit(a64::ldr_imm(8, 17, 21, super::CTX_NZCV));
++            asm.emit(a64::msr_nzcv(17));
++            asm.emit(a64::mov_reg(true, 16, 30));
++            asm.emit(a64::ldp_post(30, ADDR, a64::SP, 16));
++            // On failure leave the host FP state intact. T2 carries
++            // status across the return and the site-specific reload.
++            let failed = asm.label();
++            asm.cbnz_to(true, T2, failed);
++            asm.emit(a64::mov_reg(true, T1, 0));
++            self.refresh_fp_after_helper(asm);
++            asm.bind(failed);
++        });
++        self.reload_homes(asm);
++        asm.cbnz_to(true, T2, self.exit);
++        asm.b_to(self.resume);
++    }
++
++    /// x3 already holds the store value (zero for reads). Only the shared
++    /// scalar stub receives the size and RIP from its caller.
++    fn call_helper(&self, asm: &mut Asm, _engine: &TurboEngine) {
++        asm.emit(a64::mov_reg(true, 0, 21));
++        asm.emit(a64::mov_reg(true, 1, ADDR));
++        if self.fp_on_miss == FpOnMiss::ScalarChain {
++            asm.emit(a64::mov_reg(true, 2, 11));
++            asm.emit(a64::mov_reg(true, 4, 17));
++        } else {
++            asm.mov_imm64(2, self.op);
++            asm.mov_imm64(4, self.rip);
++        }
++        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_MEM_HELPER));
++        if self.cross128.is_none() {
++            emit_restore_deferred_fpsr(asm);
++        }
++        asm.emit(a64::blr(16));
++        // The host ABI permits helpers to clobber v16; exercise that case in tests.
++        #[cfg(test)]
++        if _engine.test_atomic_helper_clobbers_v16 && self.op & super::OP_ATOMIC != 0 {
++            asm.emit(a64::veor(16, 16, 16));
++        }
++        #[cfg(test)]
++        if _engine.test_clobber_xmm_homes_on_mem_helper {
++            for reg in 16..32 {
++                asm.emit(a64::veor(reg, reg, reg));
++            }
++        }
++    }
++
++    fn reload_homes(&self, asm: &mut Asm) {
++        if self.home_valid != 0 {
++            asm.emit(a64::ldr_imm(8, 17, 21, super::CTX_XMM));
++            for i in 0..16u8 {
++                if self.home_valid & (1 << i) != 0 {
++                    asm.emit(a64::ldr_q(Ctx::xmm_home(i), 17, 16 * u32::from(i)));
++                }
++            }
++        }
++    }
++
+     fn refresh_fp_after_helper(&self, asm: &mut Asm) {
+         if self.fp_on_miss != FpOnMiss::None {
+             emit_fp_snapshot(asm);
+             if self.fp_on_miss == FpOnMiss::ScalarChain {
+-                // The load result is already in x9. Refresh w0 after
++                // The load result is already in x10. Refresh w0 after
+                 // the call, restore guest rounding and start with no IXC.
+                 asm.emit(a64::ldr_imm(8, 13, 21, super::CTX_MXCSR));
+                 asm.emit(a64::ldr_imm(4, 0, 13, 0));
+@@ -6148,10 +6243,11 @@
+     asm.emit(a64::msr_fpsr(15));
+ }
+ 
+-/// Share cold scalar code within this block. No host call or exit is
+-/// allowed inside the leaf. Preserve guest R8 (x30) in x16 across BL.
++/// Share scalar code within this block. Pass guest R8 (x30) in x16
++/// across BL. The body must return R8 in x16 and the link in x30.
++/// A nested call must save the link and restore the pinned registers.
+ /// Local fixups never insert words, so the backward displacement is final.
+-fn scalar_leaf(asm: &mut Asm, slot: &mut Option<usize>, body: impl FnOnce(&mut Asm)) {
++fn scalar_call(asm: &mut Asm, slot: &mut Option<usize>, body: impl FnOnce(&mut Asm)) {
+     let entry = *slot.get_or_insert_with(|| {
+         let skip = asm.label();
+         asm.b_to(skip);
+@@ -6880,17 +6976,22 @@
+         mmio: Option<MmioRest>,
+         preserve: LoadPreserve,
+     ) {
+-        let (home_valid, home_dirty) = if matches!(preserve, LoadPreserve::XmmHomes) {
+-            (xmm_home_mask(&self.home_valid), self.home_dirty_mask())
+-        } else {
+-            self.xmm_flush_invalidate();
+-            (0, 0)
++        // A hit cannot clobber the homes. On a miss, the stub flushes
++        // dirty homes and reloads all valid homes, even on the fault exit.
++        let (home_valid, home_dirty) = match preserve {
++            LoadPreserve::XmmHomes | LoadPreserve::ScalarFpChain => {
++                (xmm_home_mask(&self.home_valid), self.home_dirty_mask())
++            }
++            LoadPreserve::None => {
++                self.xmm_flush_invalidate();
++                (0, 0)
++            }
+         };
+         let slow = self.asm.label();
+         let resume = self.asm.label();
+         // Only scalar SSE loads have x10/x11 free instead of x14/x15.
+         let (addend, tag, fp_on_miss) = if matches!(preserve, LoadPreserve::ScalarFpChain) {
+-            debug_assert!(dst == T0 && save.is_empty() && mmio.is_none());
++            debug_assert!(dst == T1 && save.is_empty() && mmio.is_none());
+             (10, 11, FpOnMiss::ScalarChain)
+         } else {
+             (14, 15, FpOnMiss::None)
+@@ -11733,12 +11834,25 @@
+                     }
+                 } else {
+                     self.address(&mem, false);
+-                    self.load_mem_preserving(shape.memory_bytes() as u32, T0, &[], None, preserve);
++                    // T1 doubles as the TLB addend until the hit load.
++                    // Keep the raw bits for the next scalar range check.
++                    let operand = if matches!(preserve, LoadPreserve::ScalarFpChain) {
++                        T1
++                    } else {
++                        T0
++                    };
++                    self.load_mem_preserving(
++                        shape.memory_bytes() as u32,
++                        operand,
++                        &[],
++                        None,
++                        preserve,
++                    );
+                     let asm = &mut self.asm;
+                     if shape.is_double() {
+-                        asm.emit(a64::fmov_d_x(1, T0));
++                        asm.emit(a64::fmov_d_x(1, operand));
+                     } else {
+-                        asm.emit(a64::fmov_s_w(1, T0));
++                        asm.emit(a64::fmov_s_w(1, operand));
+                     }
+                 }
+                 // The memory access may have called a helper, which clobbers the SIMD
+@@ -12710,11 +12824,17 @@
+         let exit = self.exit_before();
+         let wide = shape.is_double();
+         let asm = &mut self.asm;
+-        for (rd, src) in [(9, dreg), (10, sreg)] {
++        asm.emit(if wide {
++            a64::fmov_x_d(9, dreg)
++        } else {
++            a64::fmov_w_s(9, dreg)
++        });
++        // A ScalarFpChain load already provided the raw operand in T1.
++        if !adjacent || !matches!(src, Sse3Source::Memory(_)) {
+             asm.emit(if wide {
+-                a64::fmov_x_d(rd, src)
++                a64::fmov_x_d(10, sreg)
+             } else {
+-                a64::fmov_w_s(rd, src)
++                a64::fmov_w_s(10, sreg)
+             });
+         }
+         let fast = (adjacent && forward).then(|| asm.label());
+@@ -12722,7 +12842,7 @@
+             Self::scalar_range_gate(asm, kind, shape, dreg, sreg, commit);
+         }
+         if adjacent {
+-            scalar_leaf(asm, &mut self.scalar_inputs[wide as usize], |asm| {
++            scalar_call(asm, &mut self.scalar_inputs[wide as usize], |asm| {
+                 Self::scalar_operand_flags(asm, wide);
+                 // Commit older IXC before this operation can raise its own
+                 // exceptions and force replay. PE is sticky until the chain ends.
+@@ -12780,7 +12900,7 @@
+             asm.b_to(exit);
+             asm.bind(checked);
+         } else {
+-            scalar_leaf(asm, &mut self.scalar_results[wide as usize], |asm| {
++            scalar_call(asm, &mut self.scalar_results[wide as usize], |asm| {
+                 let bad = asm.label();
+                 Self::scalar_result_flags(asm, wide, bad);
+                 // The gate requires nonzero exception masks. Return zero
+@@ -20039,21 +20159,8 @@
+     for stub in slow {
+         ctx.asm.bind(stub.entry);
+         if stub.fp_on_miss == FpOnMiss::ScalarChain {
+-            // The helper may fault or leave the block. Publish the earlier
+-            // results before the call, keeping the guest address in x12.
+-            scalar_leaf(&mut ctx.asm, &mut scalar_miss, |asm| {
+-                let clean = asm.label();
+-                asm.tbz_to(0, 31, clean);
+-                asm.tbnz_to(0, 5, clean);
+-                asm.emit(a64::mrs_fpsr(13));
+-                asm.tbz_to(13, 4, clean);
+-                asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
+-                asm.emit(a64::and_imm(false, 10, 0, 0xffff).unwrap());
+-                asm.emit(a64::orr_imm(false, 10, 10, 0x20).unwrap());
+-                asm.emit(a64::str_imm(4, 10, 9, 0));
+-                asm.bind(clean);
+-                emit_fp_restore(asm);
+-            });
++            stub.scalar_load_miss(&mut ctx, &mut scalar_miss);
++            continue;
+         }
+         let pending = stub.fp_on_miss == FpOnMiss::Commit;
+         if pending {
+@@ -20127,36 +20234,8 @@
+             }
+             None => asm.emit(a64::movz(true, 3, 0, 0)),
+         }
+-        asm.emit(a64::mov_reg(true, 0, 21));
+-        asm.emit(a64::mov_reg(true, 1, ADDR));
+-        asm.mov_imm64(2, stub.op);
+-        asm.mov_imm64(4, stub.rip);
+-        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_MEM_HELPER));
+-        if stub.cross128.is_none() {
+-            emit_restore_deferred_fpsr(asm);
+-        }
+-        asm.emit(a64::blr(16));
+-        // The host ABI permits helpers to clobber v16; exercise that case in tests.
+-        #[cfg(test)]
+-        if ctx.engine.test_atomic_helper_clobbers_v16 && stub.op & super::OP_ATOMIC != 0 {
+-            asm.emit(a64::veor(16, 16, 16));
+-        }
+-        #[cfg(test)]
+-        if ctx.engine.test_clobber_xmm_homes_on_mem_helper {
+-            for reg in 16..32 {
+-                asm.emit(a64::veor(reg, reg, reg));
+-            }
+-        }
+-        // Restore the block's resident homes before any continuation or exit. x17 is scratch;
+-        // x0:x1 still contain the helper result and status, and NZCV is restored below.
+-        if stub.home_valid != 0 {
+-            asm.emit(a64::ldr_imm(8, 17, 21, super::CTX_XMM));
+-            for i in 0..16u8 {
+-                if stub.home_valid & (1 << i) != 0 {
+-                    asm.emit(a64::ldr_q(Ctx::xmm_home(i), 17, 16 * u32::from(i)));
+-                }
+-            }
+-        }
++        stub.call_helper(asm, ctx.engine);
++        stub.reload_homes(asm);
+         // The status out of x1 (a pinned register) before the pinned registers come back; x16
+         // held the helper's address and is free.
+         asm.emit(a64::mov_reg(true, 16, 1));
