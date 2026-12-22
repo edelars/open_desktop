@@ -1079,8 +1079,6 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"--rip-hit-spec is not used by --mode {SECTION_WINDOW_MODE}")
         if len(set(args.sample_multicore_section)) != len(args.sample_multicore_section):
             parser.error("--sample-multicore-section values must be unique")
-        if args.sample_multicore_section and not 2 <= len(args.sample_multicore_section) <= 3:
-            parser.error("select two or three --sample-multicore-section values")
         if args.sample_multicore_section:
             if args.sample_seconds is None:
                 args.sample_seconds = SECTION_WINDOW_SAMPLE_DEFAULT_SECONDS

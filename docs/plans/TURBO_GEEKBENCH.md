@@ -5280,9 +5280,10 @@ from Motion. Нужны обе группы после `Single-Core` и `Multi-C
 редакции VM не запускалась.
 
 Optional host stack sampling for hypothesis ranking is separate from A/A/A timing:
-repeat `--sample-multicore-section <name>` for two or three Multi-Core markers and
-use `--sample-seconds` for a bounded 1–30 second `/usr/bin/sample` capture of the
-host runner PID at a 1 ms interval. The COM1 observer records marker offsets/times
+repeat `--sample-multicore-section <name>` for any non-empty subset of the 16
+Multi-Core markers; capture all 16 in one full diagnostic pass, then group 2–3
+selected sections for analysis. Use `--sample-seconds` for a bounded 1–30 second
+`/usr/bin/sample` capture of the host runner PID at a 1 ms interval. The COM1 observer records marker offsets/times
 and each sample's artifact metadata. Sampling does not change section-window completion, but its
 run must not be used as an A/A/A timing sample or a performance claim. Default is
 off; no VM was launched for this tooling change.

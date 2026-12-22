@@ -329,10 +329,19 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
                 mock.patch("debian_bench.sha256_file", return_value="test-hash"),
                 mock.patch("debian_bench.run_firmware", side_effect=fake_run_firmware),
             ):
+                sampling_args = [
+                    option
+                    for section in (
+                        "File Compression", "Navigation", "HTML5 Browser", "PDF Renderer",
+                        "Photo Library", "Clang", "Text Processing", "Asset Compression",
+                        "Object Detection", "Background Blur", "Horizon Detection", "Object Remover",
+                        "HDR", "Photo Filter", "Ray Tracer", "Structure from Motion",
+                    )
+                    for option in ("--sample-multicore-section", section)
+                ]
                 result = main([
                     "--mode", SECTION_WINDOW_MODE, "--path", "firmware", "--vcpus", "4",
-                    "--stop-snapshot", "--sample-multicore-section", "Clang",
-                    "--sample-multicore-section", "HDR", "--sample-seconds", "2",
+                    "--stop-snapshot", *sampling_args, "--sample-seconds", "2",
                     "--artifacts-dir", str(artifacts), "--out-dir", str(out_dir),
                 ])
             self.assertEqual(result, 1)
@@ -346,7 +355,15 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
             self.assertTrue(summary["section_window"]["stop_snapshot_requested"])
             self.assertEqual(summary["section_window"]["capture_status"], "incomplete")
             self.assertTrue(summary["host_sampling"]["requested"])
-            self.assertEqual(summary["host_sampling"]["selected_multicore_sections"], ["Clang", "HDR"])
+            self.assertEqual(
+                summary["host_sampling"]["selected_multicore_sections"],
+                [
+                    "File Compression", "Navigation", "HTML5 Browser", "PDF Renderer",
+                    "Photo Library", "Clang", "Text Processing", "Asset Compression",
+                    "Object Detection", "Background Blur", "Horizon Detection", "Object Remover",
+                    "HDR", "Photo Filter", "Ray Tracer", "Structure from Motion",
+                ],
+            )
             self.assertEqual(summary["host_sampling"]["sample_seconds"], 2)
             self.assertEqual(summary["host_sampling"]["sample_interval_ms"], 1)
             self.assertTrue((out_dir / "host-samples.json").is_file())
@@ -544,15 +561,10 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
             (["--mode", "disk", "--sample-multicore-section", "Clang"], "require --mode geekbench-section-window"),
             (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--sample-seconds", "2"],
              "requires at least one --sample-multicore-section"),
-            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--sample-multicore-section", "Clang"],
-             "select two or three"),
             (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--sample-multicore-section", "Clang",
               "--sample-multicore-section", "HDR", "--sample-seconds", "0"], "between 1 and 30"),
             (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--sample-multicore-section", "Clang",
               "--sample-multicore-section", "Clang"], "values must be unique"),
-            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--sample-multicore-section", "Clang",
-              "--sample-multicore-section", "Navigation", "--sample-multicore-section", "HDR",
-              "--sample-multicore-section", "Ray Tracer"], "two or three"),
         ):
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:

@@ -285,10 +285,25 @@ sudo -n nice -n -5 su "$USER" -c "cd '$(pwd)' && python3 tools/bench/debian_benc
 
 ### Host stack samples выбранных Multi-Core секций
 
-Для ранжирования гипотез о host-side затратах можно выбрать две или три секции,
-повторив опцию `--sample-multicore-section NAME` с точными именами, например
-`--sample-multicore-section Clang --sample-multicore-section HDR`, и задать
-`--sample-seconds` от 1 до 30 (по умолчанию 3). Sampling по умолчанию выключен.
+Для ранжирования гипотез о host-side затратах можно выбрать любое непустое
+подмножество из 16 Multi-Core секций, повторяя опцию
+`--sample-multicore-section NAME`, и задать `--sample-seconds` от 1 до 30
+(по умолчанию 3). Sampling по умолчанию выключен. Рекомендуется захватывать
+все 16 секций одним диагностическим запуском, а группировать выбранные 2–3
+секции уже при анализе профилей. Например, полный проход задаётся флагами:
+
+```text
+--sample-multicore-section "File Compression" --sample-multicore-section "Navigation"
+--sample-multicore-section "HTML5 Browser" --sample-multicore-section "PDF Renderer"
+--sample-multicore-section "Photo Library" --sample-multicore-section "Clang"
+--sample-multicore-section "Text Processing" --sample-multicore-section "Asset Compression"
+--sample-multicore-section "Object Detection" --sample-multicore-section "Background Blur"
+--sample-multicore-section "Horizon Detection" --sample-multicore-section "Object Remover"
+--sample-multicore-section "HDR" --sample-multicore-section "Photo Filter"
+--sample-multicore-section "Ray Tracer" --sample-multicore-section "Structure from Motion"
+--sample-seconds 3
+```
+
 При receipt полной COM1-строки выбранной секции запускается macOS
 `/usr/bin/sample` для PID host `od-runner`; в госте и runner не включаются
 Turbo counters, RIP hooks или иная instrumentation. Sample использует интервал
