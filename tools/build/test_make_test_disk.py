@@ -196,24 +196,47 @@ class CombinedDiskTests(unittest.TestCase):
             self.assertEqual(rootfs.read_bytes(), b"preserve me" * 100)
             self.assertFalse(output.exists())
 
-    def test_sparse_rootfs_holes_remain_sparse_in_combined_image(self) -> None:
+    def test_sparse_rootfs_scan_copies_data_in_misreported_extent_ranges(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             rootfs = root / "sparse.raw"
+            size = 16 * 1024 * 1024
             with rootfs.open("wb") as file:
-                file.truncate(16 * 1024 * 1024)
-                file.seek(0)
-                file.write(b"start")
-                file.seek(16 * 1024 * 1024 - 5)
-                file.write(b"final")
+                file.truncate(size)
+                for offset, data in (
+                    (0, b"start"),
+                    (0x421008, b"journal-extent-data"),
+                    (0x7abff0, b"cross-extent-marker"),
+                    (size - 5, b"final"),
+                ):
+                    file.seek(offset)
+                    file.write(data)
             disk_path = root / "combined.raw"
-            layout = make_test_disk.write_combined_fat32_rootfs(disk_path, rootfs)
+            # The old SEEK_DATA/SEEK_HOLE path could omit allocated data ranges on APFS.
+            # Prove the copier no longer depends on that host-reported extent map.
+            with mock.patch.object(make_test_disk.os, "lseek", side_effect=AssertionError("extent map used")):
+                layout = make_test_disk.write_combined_fat32_rootfs(disk_path, rootfs)
             with disk_path.open("rb") as disk:
                 disk.seek(layout["rootfs_start_lba"] * BLOCK)
                 copied = disk.read(rootfs.stat().st_size)
             self.assertEqual(copied, rootfs.read_bytes())
-            if getattr(disk_path.stat(), "st_blocks", 0):
-                self.assertLess(disk_path.stat().st_blocks * 512, disk_path.stat().st_size // 2)
+            copied_sparse = root / "copied-sparse.raw"
+            with copied_sparse.open("wb") as file:
+                file.truncate(size)
+                bytes_written = 0
+
+                class CountingWriter:
+                    def seek(self, offset: int) -> None:
+                        file.seek(offset)
+
+                    def write(self, data: bytes) -> int:
+                        nonlocal bytes_written
+                        bytes_written += len(data)
+                        return file.write(data)
+
+                make_test_disk.copy_file_preserving_holes(rootfs, CountingWriter(), 0)
+            self.assertLess(bytes_written, 1024 * 1024)
+            self.assertEqual(copied_sparse.read_bytes(), rootfs.read_bytes())
 
 
 if __name__ == "__main__":

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 from binascii import crc_hqx
-import errno
 import json
 import os
 import re
@@ -212,55 +211,36 @@ def validate_combined_paths(out: Path, layout_out: Path | None, inputs: tuple[Pa
 
 
 def copy_file_preserving_holes(source: Path, target, target_offset: int) -> None:
-    """Copy sparse extents when SEEK_DATA/SEEK_HOLE are supported by the filesystem."""
-    unsupported = {errno.EINVAL, errno.ENOSYS, getattr(errno, "ENOTSUP", errno.EINVAL)}
+    """Scan chunks instead of trusting host sparse extent reporting; leave zero chunks sparse."""
+    size = source.stat().st_size
+    scan_size = 1 << 20
+    write_block = 1 << 12
 
-    def copy_range(input_file, start: int, end: int) -> None:
-        input_file.seek(start)
-        position = start
-        while position < end:
-            chunk = input_file.read(min(1 << 20, end - position))
-            if not chunk:
-                raise OSError("source ended inside a reported sparse data extent")
-            if any(chunk):
-                target.seek(target_offset + position)
-                target.write(chunk)
-            position += len(chunk)
+    def flush_range(chunk: bytes, chunk_start: int, start: int | None, end: int) -> None:
+        if start is None:
+            return
+        target.seek(target_offset + chunk_start + start)
+        target.write(chunk[start:end])
 
     with source.open("rb") as input_file:
-        source_fd = input_file.fileno()
-        try:
-            data = os.lseek(source_fd, 0, os.SEEK_DATA)
-        except (AttributeError, OSError) as error:
-            if isinstance(error, OSError) and error.errno == errno.ENXIO:
-                return
-            if not isinstance(error, AttributeError) and error.errno not in unsupported:
-                raise
-            copy_range(input_file, 0, source.stat().st_size)
-            return
+        position = 0
+        while position < size:
+            chunk = input_file.read(min(scan_size, size - position))
+            if not chunk:
+                raise OSError("source ended before its recorded size")
+            if chunk.strip(b"\0"):
+                range_start: int | None = None
+                for block_start in range(0, len(chunk), write_block):
+                    block_end = min(len(chunk), block_start + write_block)
+                    if chunk[block_start:block_end].strip(b"\0"):
+                        if range_start is None:
+                            range_start = block_start
+                    else:
+                        flush_range(chunk, position, range_start, block_start)
+                        range_start = None
+                flush_range(chunk, position, range_start, len(chunk))
+            position += len(chunk)
 
-        size = source.stat().st_size
-        while data < size:
-            try:
-                hole = min(size, os.lseek(source_fd, data, os.SEEK_HOLE))
-            except OSError as error:
-                if error.errno not in unsupported:
-                    raise
-                copy_range(input_file, 0, size)
-                return
-            if hole <= data:
-                copy_range(input_file, 0, size)
-                return
-            copy_range(input_file, data, hole)
-            try:
-                data = os.lseek(source_fd, hole, os.SEEK_DATA)
-            except OSError as error:
-                if error.errno == errno.ENXIO:
-                    break
-                if error.errno not in unsupported:
-                    raise
-                copy_range(input_file, 0, size)
-                return
 def write_combined_fat32_rootfs(
     out: Path,
     rootfs: Path,
