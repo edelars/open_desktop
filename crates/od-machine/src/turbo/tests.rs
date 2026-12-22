@@ -26785,6 +26785,101 @@ fn packed_add_sub_extreme_lanes_preserve_de_pe_and_host_status() {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn packed_add_sub_runs_recheck_changed_pairs_and_extreme_results() {
+    let _restore = PackedHostFpRestore::capture();
+    let add = [0x0f, 0x58, 0xc1]; // addps xmm0,xmm1
+    let sub = [0x0f, 0x5c, 0xc1]; // subps xmm0,xmm1
+    let one = 0x3f80_0000u32;
+    // Both edges of max(y, -y) < 0xde400000, and the adjacent
+    // representable values. Accumulate monotonically for a full block.
+    let boundaries = [
+        ("below lower", 0x10df_ffff, 0x20),
+        ("lower tie", 0x10e0_0000, 0),
+        ("inside lower", 0x10e0_0001, 0x20),
+        ("inside upper", 0x6f1f_ffff, 0x20),
+        ("upper tie", 0x6f20_0000, 0),
+        ("above upper", 0x6f20_0001, 0x20),
+    ]
+    .map(|(name, input, flags)| (name, vec![add; 64], input, input, flags, 0));
+    for (name, code, lhs, rhs, flags, replays) in [
+        // Inexact from the first operation, including a change of opcode.
+        ("rounding", [add, sub].repeat(32), one, 0x3300_0000, 0x20, 0),
+        // An exact subnormal result becomes a denormal operand on the next step.
+        (
+            "cancellation",
+            vec![sub, add],
+            0x0080_0001,
+            0x0080_0000,
+            2,
+            0,
+        ),
+        // The first result is f32::MAX. The second addition must replay.
+        (
+            "overflow",
+            vec![add, add],
+            0x7eff_ffff,
+            0x7eff_ffff,
+            0x28,
+            1,
+        ),
+        // The first operation commits DE and PE on the full path. The next
+        // must restore directed rounding even when the same pair is used.
+        ("reentry", vec![add, add, sub], 1, one, 0x22, 0),
+        // xmm2 holds a subnormal. Neither change may reuse the original proof.
+        (
+            "new source",
+            vec![add, sub, [0x0f, 0x58, 0xc2]],
+            one,
+            one,
+            0x22,
+            0,
+        ),
+        (
+            "new destination",
+            vec![add, sub, [0x0f, 0x58, 0xd1]],
+            one,
+            one,
+            0x22,
+            0,
+        ),
+    ]
+    .into_iter()
+    .chain(boundaries)
+    {
+        let count = code.len() as u64;
+        let code = code.concat();
+        for rc in 0..4 {
+            let mxcsr = 0x1f80 | (rc << 13);
+            let mut reference = Machine::new(0xb181);
+            let mut turbo = Machine::new(0xb181);
+            for m in [&mut reference, &mut turbo] {
+                prepare_fma256(m, &code, mxcsr);
+                for (reg, value) in [(0, lhs), (1, rhs), (2, 1)] {
+                    set_fma256_operand(m, reg, value);
+                }
+            }
+            let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
+            let left = run_reference(&mut reference, count);
+            packed_pair_host_state(1 << 27, true);
+            let right = run_turbo(&mut turbo, engine.get(), count);
+            packed_pair_host_state(1 << 27, false);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None,
+                "{name} rc={rc}"
+            );
+            assert_eq!(engine.get().stats.general_steps, replays, "{name} rc={rc}");
+            assert_eq!(
+                turbo.fp.as_ref().unwrap().sse.mxcsr,
+                mxcsr | flags,
+                "{name} rc={rc}"
+            );
+        }
+    }
+}
+
 #[test]
 fn subps_cancellation_and_rounding_after_packed_arithmetic_match_reference() {
     let one = 1.0f32.to_bits();

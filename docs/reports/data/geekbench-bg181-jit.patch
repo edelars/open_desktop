@@ -1,0 +1,185 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -6134,6 +6134,10 @@
+     sse_source: Option<u32>,
+     /// x16 holds the exact RAM address for the next m128 load. Never the value.
+     reuse_m128: bool,
++    /// An adjacent ADD/SUB can reuse the range cutoff in w11 on a hit.
++    /// For a repeated register pair, x13 also carries the range check.
++    /// Memory operands always require fresh data and classification.
++    reuse_add_sub: bool,
+ }
+
+ struct Ctx<'e> {
+@@ -12351,6 +12355,10 @@
+         // Keep the MXCSR pointer and value in x9/w12 through defer_fp_inexact.
+         asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
+         asm.emit(a64::ldr_imm(4, 12, 9, 0));
++        if allow_sticky_de && carry {
++            // Re-entry must restore the cutoff even when PE skips the upper test.
++            asm.emit(a64::movz(false, 11, 0xfe00, 1));
++        }
+         let admitted = asm.label();
+         asm.tbnz_to(12, 5, admitted);
+         // With PE clear, skip speculation on likely denormal streams for
+@@ -12361,7 +12369,6 @@
+             // A fresh MXCSR read means there is no pending IXC. Reject
+             // large ADD/SUB operands here to avoid reading FPSR just to
+             // discover this on every consecutive range miss with PE clear.
+-            asm.emit(a64::movz(false, 11, 0xfe00, 1));
+             Self::packed_add_sub_upper_bound(asm);
+             asm.tbz_to(10, 63, slow);
+         }
+@@ -12382,6 +12389,7 @@
+             carry: false,
+             sse_source: None,
+             reuse_m128: false,
++            reuse_add_sub: false,
+         }
+     }
+
+@@ -12411,7 +12419,11 @@
+     // The budget covers the whole decoded prefix. Carry IXC through moves
+     // only if a bounded register operation will consume it. Aligned moves
+     // can exit on #GP without visiting the memory stub, so they end a chain.
+-    fn packed_fp_successor(&self, source: Option<Sse3Source>) -> PackedFpNext {
++    fn packed_fp_successor(
++        &self,
++        source: Option<Sse3Source>,
++        add_sub_dst: Option<u8>,
++    ) -> PackedFpNext {
+         let mut next = self.fp_snapshot_next();
+         let mut rip = next.rip;
+         for (distance, (ip, insn, plan)) in self.insns[next.index..].iter().enumerate() {
+@@ -12427,7 +12439,9 @@
+                     continue;
+                 }
+                 SseForm::FpArith {
+-                    src: Sse3Source::Register(_),
++                    dst,
++                    kind,
++                    src: Sse3Source::Register(src),
+                     ..
+                 } if Self::bounded_sse(form) => {
+                     next.carry = true;
+@@ -12435,9 +12449,12 @@
+                         && let Some(Sse3Source::Register(reg)) = source
+                     {
+                         next.sse_source = Some(Self::xmm_home(reg));
++                        next.reuse_add_sub =
++                            kind != SseFpArithKind::Mul && add_sub_dst == Some(dst) && src == reg;
+                     }
+                 }
+                 SseForm::FpArith {
++                    kind,
+                     src: Sse3Source::Memory(mem),
+                     ..
+                 } if distance == 0 && Self::bounded_sse(form) => {
+@@ -12454,6 +12471,9 @@
+                         };
+                         if same_offset == prev {
+                             next.reuse_m128 = mem.displacement == prev.displacement;
++                            next.reuse_add_sub = kind != SseFpArithKind::Mul
++                                && add_sub_dst.is_some()
++                                && next.reuse_m128;
+                             next.carry = true;
+                         }
+                     }
+@@ -12518,6 +12538,8 @@
+             asm.emit(a64::and_imm(false, 11, 13, 0xf).unwrap());
+             asm.cbnz_to(false, 11, bad);
+             asm.tbnz_to(13, 7, bad);
++            // commit_fp_sticky leaves a zero-extended MXCSR in x13, so
++            // this path cannot forward a successful register range check.
+             Self::commit_fp_sticky(asm);
+             asm.emit(a64::mov_reg(true, 9, 31));
+             asm.bind(bad);
+@@ -12633,6 +12655,7 @@
+         &mut self,
+         kind: SseFpArithKind,
+         outside: Label,
++        reuse_cutoff: bool,
+     ) -> Option<(Label, Label)> {
+         if kind == SseFpArithKind::Mul {
+             // For nonzero lanes, y < 0xbf000000 and -y <= 0xc0000000
+@@ -12660,7 +12683,9 @@
+             asm.emit(a64::vec3(a64::VecOp::Umax, 2, 2, 4, 5));
+             asm.emit(a64::umaxv4s(2, 2));
+             asm.emit(a64::fmov_w_s(13, 2));
+-            asm.emit(a64::movz(false, 11, 0xfe00, 1));
++            if !reuse_cutoff {
++                asm.emit(a64::movz(false, 11, 0xfe00, 1));
++            }
+             asm.emit(a64::sub_reg(true, 13, 13, 11, LSL, 0));
+             asm.tbz_to(13, 63, check);
+             asm.bind(ready);
+@@ -13047,7 +13072,10 @@
+         }
+         let next = bounded_packed.then(|| {
+             let preserved = !matches!(src, Sse3Source::Register(reg) if reg == dst);
+-            self.packed_fp_successor(preserved.then_some(src))
++            self.packed_fp_successor(
++                preserved.then_some(src),
++                (kind != SseFpArithKind::Mul).then_some(dst),
++            )
+         });
+         let (dreg, sreg) = match (src, next) {
+             (Sse3Source::Memory(mem), Some(next)) => {
+@@ -13070,6 +13098,13 @@
+             let slow = self.asm.label();
+             let done = self.asm.label();
+             let reuse = previous.is_some_and(|prior| prior.sse_source == Some(sreg));
++            let reuse_cutoff = previous.is_some_and(|prior| prior.reuse_add_sub);
++            // Only a strictly bounded register run may skip admission and
++            // classification. Its source, x9/w12 and v6/v0 are unchanged.
++            let hit = (reuse && reuse_cutoff).then(|| self.asm.label());
++            if let Some(hit) = hit {
++                self.asm.tbnz_to(13, 63, hit);
++            }
+             self.packed_fp_bounds(dreg, sreg, reuse);
+             let carry = previous.is_some_and(|prior| prior.carry);
+             let add_sub = kind != SseFpArithKind::Mul;
+@@ -13085,7 +13120,21 @@
+             } else {
+                 (self.bounded_fp_env(slow, carry, add_sub), None)
+             };
+-            let retry = self.packed_fp_range_gate(kind, outside);
++            let retry = self.packed_fp_range_gate(kind, outside, reuse_cutoff);
++            if next.reuse_add_sub && next.sse_source.is_some() {
++                // The common gate leaves x13 = max(y, -y) - 0xfe000000.
++                // Adding one eighth of the cutoff makes the sign bit test
++                // max(y, -y) < 0xde400000. Both inputs are then zero or
++                // have biased exponents 33..=222: multiples of 2^-117
++                // below 2^96 in magnitude. With an unchanged source, at
++                // most 64 rounded additions/subtractions stay below 2^104
++                // and on that grid, so only IXC can change. A successful
++                // retry leaves x13 nonnegative. A hit keeps the original proof.
++                self.asm.emit(a64::add_reg(true, 13, 13, 11, a64::LSR, 3));
++            }
++            if let Some(hit) = hit {
++                self.asm.bind(hit);
++            }
+             self.asm
+                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
+             self.finish_bounded_fp(done, next);
+@@ -13103,8 +13152,9 @@
+                 // max(y) is below the cutoff, so the excess came from -y.
+                 // Only a nonzero subnormal has -y > 0xff000000, i.e.
+                 // excess > 0x01000000. The minimum normal needs no DE.
+-                self.asm.emit(a64::movz(false, 11, 0x0100, 1));
+-                self.asm.emit(a64::sub_reg(true, 13, 11, 13, LSL, 0));
++                // Preserve the cutoff in w11 for the next operation.
++                self.asm.emit(a64::movz(false, 10, 0x0100, 1));
++                self.asm.emit(a64::sub_reg(true, 13, 10, 13, LSL, 0));
+                 self.asm.tbz_to(13, 63, ready);
+             }
+             self.enter_full_fp(outside, slow);
+@@ -13581,7 +13631,7 @@
+         // 2^65, so cancellation cannot underflow. Only inexact may be raised.
+         self.asm.emit(a64::fmla4s(0, 1, 6));
+         self.asm.emit(a64::fmla4s(dreg, freg, sreg));
+-        self.finish_bounded_fp(done, self.packed_fp_successor(None));
++        self.finish_bounded_fp(done, self.packed_fp_successor(None, None));
+         self.enter_full_fp(outside, slow);
+         // NaNs must exit before changing the destination or MXCSR. Infinity is exactly
+         // the threshold; any larger doubled magnitude has a nonzero NaN payload.
