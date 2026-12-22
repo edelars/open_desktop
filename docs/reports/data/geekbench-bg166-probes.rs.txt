@@ -1,0 +1,229 @@
+// BG166. Append to turbo/tests.rs of each comparison build.
+fn bg166_sequence(form: &str, length: usize, iters: Option<u64>) -> Vec<u8> {
+    let mut asm = Asm::new(CODE);
+    if let Some(count) = iters {
+        asm.mov_imm(RCX, count);
+    }
+    let start = asm.bytes.len();
+    for i in 0..length {
+        match (form, i % 4) {
+            ("sub", _) => asm.raw(&[0x0f, 0x5c, 0xc1]),
+            ("mem", _) => asm.raw(&[0x0f, 0x5c, 0x03]),
+            ("ssd", 0) => asm.raw(&[0x0f, 0x10, 0x03]),
+            ("ssd", 1) => asm.raw(&[0x0f, 0x5c, 0xc1]),
+            ("ssd", 2) => asm.raw(&[0x0f, 0x59, 0xc0]),
+            ("ssd", 3) => asm.raw(&[0x0f, 0x58, 0xd0]),
+            ("mixed" | "sse", 0) => asm.raw(&[0x0f, 0x10, 0x03]), // MOVUPS xmm0,[rbx]
+            ("mixed" | "sse", 1) => asm.raw(&[0x0f, 0x59, 0xc1]), // MULPS xmm0,xmm1
+            ("mixed" | "sse", 2) | ("sse", 3) => asm.raw(&[0x0f, 0x58, 0xc1]),
+            _ => {
+                let reg = if form == "mixed" { i / 4 } else { i };
+                asm.enc_vex3wl(
+                    2,
+                    1,
+                    false,
+                    true,
+                    0xb8,
+                    2 + (reg % 4) as u8,
+                    8,
+                    Rm::R(9),
+                    &[],
+                );
+            }
+        }
+    }
+    if iters.is_some() {
+        asm.raw(&[0x48, 0xff, 0xc9]);
+        let disp = start as i32 - (asm.bytes.len() as i32 + 6);
+        asm.raw(&[0x0f, 0x85]);
+        asm.raw(&disp.to_le_bytes());
+    }
+    asm.hlt();
+    assert!(asm.bytes.len() < CODE_PAGES as usize * 4096);
+    asm.bytes
+}
+
+fn bg166_machine(code: &[u8], mode: &str, form: &str) -> Machine {
+    let mut m = Machine::new(0xb161);
+    m.code(CODE, code);
+    m.sse(29);
+    m.state.xcr0 = Some(7);
+    m.fp_sse_declared = true;
+    m.state.gpr[RBX as usize] = DATA;
+    let value = if form == "ssd" { 2.0f32 } else { 1.0f32 };
+    put(&m.bus, DATA, &value.to_le_bytes().repeat(4));
+    let (a, b, csr) = match mode {
+        "exact" => (1f32.to_bits(), 1f32.to_bits(), 0x1f80),
+        "wide" => (95 << 23, 159 << 23, 0x1fa0),
+        "denorm" => (1 << 22, 253 << 23, 0x1fa0),
+        "bounded" => (1f32.to_bits(), 1f32.to_bits(), 0x1fa0),
+        _ => panic!("invalid mode"),
+    };
+    m.fp.as_mut().unwrap().sse.mxcsr = csr;
+    for (reg, bits) in [
+        (0, 0),
+        (1, if form == "sub" { a } else { 1f32.to_bits() }),
+        (2, 0),
+        (3, 0),
+        (4, 0),
+        (5, 0),
+        (8, a),
+        (9, b),
+    ] {
+        let fp = m.fp.as_mut().unwrap();
+        let data: [u8; 16] = bits.to_le_bytes().repeat(4).try_into().unwrap();
+        fp.sse.xmm[reg] = data;
+        fp.sse.ymm_hi[reg] = data;
+    }
+    m
+}
+
+#[test]
+#[ignore]
+fn bg166_size() {
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for form in ["fma", "mixed", "sse", "sub", "mem", "ssd"] {
+            for length in [
+                1, 8, 16, 24, 32, 36, 40, 44, 48, 52, 56, 60, 62, 63, 64, 128, 256,
+            ] {
+                let code = bg166_sequence(form, length, None);
+                let mut left = bg166_machine(&code, "bounded", form);
+                let mut right = bg166_machine(&code, "bounded", form);
+                let mut engine = Engine::fresh(&right, order);
+                let budget = length as u64 + 64;
+                let a = run_reference(&mut left, budget);
+                let b = run_turbo(&mut right, engine.get(), budget);
+                let diff = difference(&left, &right, &view(&a), &view(&b));
+                assert!(diff.is_none(), "{order:?} {form} {length} {diff:?}");
+                let s = engine.get().stats.clone();
+                assert_eq!(
+                    (s.retired, s.general_steps, s.code_drops_nospace),
+                    (length as u64, 1, 0)
+                );
+                assert_eq!(s.compiled_instructions, s.retired);
+                println!(
+                    "SIZE order={order:?} form={form} length={length} blocks={} words={}",
+                    s.compiled_blocks,
+                    engine.get().generated_words_for_test().len()
+                );
+            }
+            // Constrain just the test engine to a 1 MiB arena, then repeat with its normal size.
+            for size in [1 << 20, 16 << 20] {
+                let length = 4096;
+                let code = bg166_sequence(form, length, None);
+                let mut left = bg166_machine(&code, "bounded", form);
+                let mut right = bg166_machine(&code, "bounded", form);
+                let mut engine = Engine::fresh(&right, order);
+                assert!(engine.get().arena.size >= size);
+                engine.get().arena.size = size;
+                let a = run_reference(&mut left, 5000);
+                let b = run_turbo(&mut right, engine.get(), 5000);
+                let diff = difference(&left, &right, &view(&a), &view(&b));
+                assert!(diff.is_none(), "{order:?} {form} {size} {diff:?}");
+                let e = engine.get();
+                // Instructions crossing a 4 KiB boundary may use the general step.
+                assert_eq!(e.stats.retired + e.stats.general_steps, length as u64 + 1);
+                assert!(e.stats.general_steps <= 1 + code.len() as u64 / 4096);
+                println!(
+                    "ARENA order={order:?} form={form} bytes={size} blocks={} drops={} used={} stubs={} general={}",
+                    e.stats.compiled_blocks,
+                    e.stats.code_drops_nospace,
+                    e.arena.used,
+                    e.stubs_end,
+                    e.stats.general_steps
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bg166_time() {
+    use std::time::Instant;
+    const ITERS: u64 = 100_000;
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for (form, mode) in [
+            ("sub", "bounded"),
+            ("sub", "exact"),
+            ("sub", "denorm"),
+            ("mem", "bounded"),
+            ("ssd", "exact"),
+            ("ssd", "bounded"),
+            ("fma", "bounded"),
+            ("mixed", "bounded"),
+            ("fma", "exact"),
+            ("fma", "wide"),
+            ("fma", "denorm"),
+            ("sse", "bounded"),
+        ] {
+            let code = bg166_sequence(form, 64, Some(ITERS));
+            let mut m = bg166_machine(&code, mode, form);
+            let (state, fp, defined) = (m.state.clone(), m.fp.clone(), m.defined);
+            let mut engine = Engine::fresh(&m, order);
+            let mut ns = [0; 2];
+            let mut blocks = 0;
+            let mut words = 0;
+            for (i, t) in ns.iter_mut().enumerate() {
+                m.state = state.clone();
+                m.fp = fp.clone();
+                m.defined = defined;
+                engine.get().stats = super::TurboStats::default();
+                let start = Instant::now();
+                let out = run_turbo(&mut m, engine.get(), ITERS * 66 + 100);
+                *t = start.elapsed().as_nanos();
+                assert_eq!(out.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+                let e = engine.get();
+                assert_eq!(e.stats.retired, ITERS * 66 + 1);
+                assert_eq!((e.stats.general_steps, e.stats.code_drops_nospace), (1, 0));
+                if i == 0 {
+                    blocks = e.stats.compiled_blocks;
+                    words = e.generated_words_for_test().len();
+                } else {
+                    assert_eq!(e.stats.compiled_blocks, 0);
+                }
+                let result = &m.fp.as_ref().unwrap().sse;
+                assert_eq!(
+                    result.mxcsr,
+                    match mode {
+                        "exact" => 0x1f80,
+                        "denorm" => 0x1fa2,
+                        _ => 0x1fa0,
+                    }
+                );
+                if matches!(form, "sub" | "mem" | "ssd") {
+                    let value = if mode == "denorm" {
+                        f32::from_bits(1 << 22)
+                    } else {
+                        1.0
+                    };
+                    let (reg, expected) = if form == "ssd" {
+                        (2, (ITERS * 16) as f32)
+                    } else {
+                        (0, -((ITERS * 64) as f32) * value)
+                    };
+                    assert_eq!(result.xmm[reg].as_slice(), expected.to_le_bytes().repeat(4));
+                    continue;
+                }
+                let adds = match form {
+                    "mixed" => 4,
+                    "sse" => 0,
+                    _ => 16,
+                };
+                let expected = (ITERS * adds) as f32 * if mode == "denorm" { 0.5 } else { 1.0 };
+                for r in 2..6 {
+                    assert_eq!(result.xmm[r].as_slice(), expected.to_le_bytes().repeat(4));
+                    assert_eq!(result.ymm_hi[r], result.xmm[r]);
+                }
+                if form != "fma" {
+                    let expected = if form == "sse" { 3f32 } else { 2f32 };
+                    assert_eq!(result.xmm[0].as_slice(), expected.to_le_bytes().repeat(4));
+                }
+            }
+            println!(
+                "TIME order={order:?} form={form} mode={mode} blocks={blocks} words={words} cold_ns={} warm_ns={}",
+                ns[0], ns[1]
+            );
+        }
+    }
+}

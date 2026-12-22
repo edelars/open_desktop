@@ -1,0 +1,413 @@
+{
+  "baseline": "7e87c0ad5362c12b3f0c70b397dde8298a9b959b",
+  "runner_sha256": {
+    "A": "6d13b5e3839cb421e005f3644f93d8ce9cddab98d76c48b026daff93ade96d79",
+    "B": "7e4d05357656f0c02a9c715b6aab74dd82d047c5e5032559b1fd278f1df748ea"
+  },
+  "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+  "firmware_sha256": "3e5c0db8bd22ff41da28ee4cc5aa5b639da4e34f43c92431b520b7826c9e7887",
+  "measurements": {
+    "loop": [
+      {
+        "variant": "A",
+        "pid_uid_nice": [
+          31635,
+          501,
+          -5
+        ],
+        "start_s": 8.067458,
+        "pass_s": 10.194548,
+        "window_s": 2.12709,
+        "wall_s": 10.258875,
+        "cpl3_retired": [
+          124913381,
+          128090010,
+          128774748,
+          130223886
+        ]
+      },
+      {
+        "variant": "B",
+        "pid_uid_nice": [
+          31821,
+          501,
+          -5
+        ],
+        "start_s": 8.191614,
+        "pass_s": 8.787148,
+        "window_s": 0.595534,
+        "wall_s": 8.844902,
+        "cpl3_retired": [
+          128000599,
+          126434305,
+          128000474,
+          129566647
+        ]
+      },
+      {
+        "variant": "B",
+        "pid_uid_nice": [
+          31992,
+          501,
+          -5
+        ],
+        "start_s": 8.120687,
+        "pass_s": 8.740809,
+        "window_s": 0.620122,
+        "wall_s": 8.794013,
+        "cpl3_retired": [
+          131259101,
+          124741959,
+          131962612,
+          124038353
+        ]
+      },
+      {
+        "variant": "A",
+        "pid_uid_nice": [
+          32129,
+          501,
+          -5
+        ],
+        "start_s": 8.048095,
+        "pass_s": 10.265347,
+        "window_s": 2.217252,
+        "wall_s": 10.31871,
+        "cpl3_retired": [
+          122401663,
+          128140986,
+          132933164,
+          128526212
+        ]
+      },
+      {
+        "variant": "B",
+        "pid_uid_nice": [
+          32325,
+          501,
+          -5
+        ],
+        "start_s": 8.086232,
+        "pass_s": 8.709201,
+        "window_s": 0.622969,
+        "wall_s": 8.762894,
+        "cpl3_retired": [
+          117022081,
+          131745091,
+          128849519,
+          134385334
+        ]
+      },
+      {
+        "variant": "A",
+        "pid_uid_nice": [
+          32453,
+          501,
+          -5
+        ],
+        "start_s": 8.049103,
+        "pass_s": 10.175536,
+        "window_s": 2.126433,
+        "wall_s": 10.227704,
+        "cpl3_retired": [
+          127598067,
+          128824484,
+          127176481,
+          128402993
+        ]
+      },
+      {
+        "variant": "A",
+        "pid_uid_nice": [
+          32641,
+          501,
+          -5
+        ],
+        "start_s": 8.12678,
+        "pass_s": 10.260956,
+        "window_s": 2.134176,
+        "wall_s": 10.31233,
+        "cpl3_retired": [
+          123971633,
+          128086938,
+          130844599,
+          129098855
+        ]
+      },
+      {
+        "variant": "B",
+        "pid_uid_nice": [
+          32836,
+          501,
+          -5
+        ],
+        "start_s": 8.072041,
+        "pass_s": 8.690123,
+        "window_s": 0.618082,
+        "wall_s": 8.741983,
+        "cpl3_retired": [
+          132864538,
+          131733468,
+          131844530,
+          115559489
+        ]
+      }
+    ],
+    "blur": [
+      {
+        "variant": "A",
+        "pid_uid_nice": [
+          34014,
+          501,
+          -5
+        ],
+        "start_s": 9.487867,
+        "pass_s": 10.522155,
+        "window_s": 1.034288,
+        "wall_s": 10.574648,
+        "cpl3_retired": [
+          199382328,
+          177606309,
+          177606293,
+          177606309
+        ]
+      },
+      {
+        "variant": "B",
+        "pid_uid_nice": [
+          34200,
+          501,
+          -5
+        ],
+        "start_s": 9.157545,
+        "pass_s": 10.045194,
+        "window_s": 0.887649,
+        "wall_s": 10.104767,
+        "cpl3_retired": [
+          177606293,
+          177606354,
+          177606309,
+          199382283
+        ]
+      },
+      {
+        "variant": "B",
+        "pid_uid_nice": [
+          34366,
+          501,
+          -5
+        ],
+        "start_s": 9.175043,
+        "pass_s": 10.054033,
+        "window_s": 0.87899,
+        "wall_s": 10.108587,
+        "cpl3_retired": [
+          177606309,
+          199382328,
+          177606293,
+          177606309
+        ]
+      },
+      {
+        "variant": "A",
+        "pid_uid_nice": [
+          34511,
+          501,
+          -5
+        ],
+        "start_s": 9.275552,
+        "pass_s": 10.317161,
+        "window_s": 1.041609,
+        "wall_s": 10.3772,
+        "cpl3_retired": [
+          177606309,
+          199382283,
+          177606309,
+          177606338
+        ]
+      },
+      {
+        "variant": "B",
+        "pid_uid_nice": [
+          35074,
+          501,
+          -5
+        ],
+        "start_s": 9.272969,
+        "pass_s": 10.152198,
+        "window_s": 0.879229,
+        "wall_s": 10.20801,
+        "cpl3_retired": [
+          177606309,
+          177606345,
+          199382235,
+          177606350
+        ]
+      },
+      {
+        "variant": "A",
+        "pid_uid_nice": [
+          35147,
+          501,
+          -5
+        ],
+        "start_s": 9.209062,
+        "pass_s": 10.237735,
+        "window_s": 1.028673,
+        "wall_s": 10.292609,
+        "cpl3_retired": [
+          177606338,
+          177606309,
+          177606309,
+          199382283
+        ]
+      },
+      {
+        "variant": "A",
+        "pid_uid_nice": [
+          35275,
+          501,
+          -5
+        ],
+        "start_s": 9.251109,
+        "pass_s": 10.282759,
+        "window_s": 1.03165,
+        "wall_s": 10.343558,
+        "cpl3_retired": [
+          177606293,
+          177606309,
+          199382328,
+          177606309
+        ]
+      },
+      {
+        "variant": "B",
+        "pid_uid_nice": [
+          35461,
+          501,
+          -5
+        ],
+        "start_s": 9.44666,
+        "pass_s": 10.328371,
+        "window_s": 0.881711,
+        "wall_s": 10.386521,
+        "cpl3_retired": [
+          199382283,
+          177606309,
+          177606293,
+          177606354
+        ]
+      }
+    ],
+    "micro": [
+      {
+        "variant": "A",
+        "pid_uid_nice": [
+          26068,
+          501,
+          -5
+        ],
+        "Relaxed_cold_ns": 116054583,
+        "Relaxed_warm_ns": 114825417,
+        "Tso_cold_ns": 116214000,
+        "Tso_warm_ns": 116151000
+      },
+      {
+        "variant": "B",
+        "pid_uid_nice": [
+          26071,
+          501,
+          -5
+        ],
+        "Relaxed_cold_ns": 18166333,
+        "Relaxed_warm_ns": 15844541,
+        "Tso_cold_ns": 16176000,
+        "Tso_warm_ns": 15957250
+      },
+      {
+        "variant": "B",
+        "pid_uid_nice": [
+          26073,
+          501,
+          -5
+        ],
+        "Relaxed_cold_ns": 16076792,
+        "Relaxed_warm_ns": 15802917,
+        "Tso_cold_ns": 16324875,
+        "Tso_warm_ns": 16001875
+      },
+      {
+        "variant": "A",
+        "pid_uid_nice": [
+          26132,
+          501,
+          -5
+        ],
+        "Relaxed_cold_ns": 115703583,
+        "Relaxed_warm_ns": 114731000,
+        "Tso_cold_ns": 115524375,
+        "Tso_warm_ns": 113865500
+      },
+      {
+        "variant": "B",
+        "pid_uid_nice": [
+          26134,
+          501,
+          -5
+        ],
+        "Relaxed_cold_ns": 16063375,
+        "Relaxed_warm_ns": 15607875,
+        "Tso_cold_ns": 15948208,
+        "Tso_warm_ns": 15752333
+      },
+      {
+        "variant": "A",
+        "pid_uid_nice": [
+          26137,
+          501,
+          -5
+        ],
+        "Relaxed_cold_ns": 115493167,
+        "Relaxed_warm_ns": 114625750,
+        "Tso_cold_ns": 115624542,
+        "Tso_warm_ns": 114146417
+      },
+      {
+        "variant": "A",
+        "pid_uid_nice": [
+          26169,
+          501,
+          -5
+        ],
+        "Relaxed_cold_ns": 116083958,
+        "Relaxed_warm_ns": 116297000,
+        "Tso_cold_ns": 117569042,
+        "Tso_warm_ns": 116356916
+      },
+      {
+        "variant": "B",
+        "pid_uid_nice": [
+          26171,
+          501,
+          -5
+        ],
+        "Relaxed_cold_ns": 16327542,
+        "Relaxed_warm_ns": 15792417,
+        "Tso_cold_ns": 16065250,
+        "Tso_warm_ns": 15894000
+      }
+    ]
+  },
+  "loop_sha256": {
+    "init": "7ff99075d9d76b812fbdf8d0f63e3662e20d42f7a7974e177957e4f26d09328d",
+    "initrd.img": "e742c4fb91dec7bba58f1cc81768797e9c9970261800dc581cb50f3121d143c7",
+    "esp.raw": "aeda2eba08ea22c30fd51cae2e513ca0392457747d370c5708c7bcc66d8a401f",
+    "seed.nv": "472bf74c7bb3e6402d94e469127ce758e7cbaa55542a07f601b6d7dc7aefe8f3"
+  },
+  "blur_sha256": {
+    "init": "b109dcb0571b4a075f864e99639bd7a625bd1b0b1027880fc3b61f5d4ba8ae1d",
+    "initrd.img": "97fc3a011db921a5597b34e0c83e38d1f78784b1dacdda88aee99ed38b8fcfbd",
+    "esp.raw": "d45674d8e33f29a19233dc6b28275867c04241687ad7b5815d43264d6f154f23",
+    "seed.nv": "472bf74c7bb3e6402d94e469127ce758e7cbaa55542a07f601b6d7dc7aefe8f3"
+  }
+}

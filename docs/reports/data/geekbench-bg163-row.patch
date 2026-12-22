@@ -1,0 +1,26 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -13567,11 +13567,13 @@
+     let initial_state = machine.state.clone();
+     let initial_fp = machine.fp.clone();
+     let initial_defined = machine.defined;
+-    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
++    let order = if std::env::var_os("OD_BG163_TSO").is_some() {super::MemoryOrder::Tso} else {super::MemoryOrder::Relaxed};
++    let mut engine = Engine::fresh(&machine, order);
+     let t = Instant::now();
+     let cold = run_turbo(&mut machine, engine.get(), iters * 212 + 10);
+     let cold_elapsed = t.elapsed();
+     let cold_stats = engine.get().stats.clone();
++    let words = engine.get().generated_words_for_test().len();
+     let cold_state = machine.state.clone();
+     let cold_fp = machine.fp.clone();
+     let expected = if subnormal {
+@@ -13615,7 +13617,7 @@
+     assert_eq!(cold_stats.general_steps, 1, "cold={cold_stats:?}");
+     assert_eq!(warm_stats.general_steps, 1, "warm={warm_stats:?}");
+     println!(
+-        "cold_ns={} warm_ns={} turbo_retired={} instructions_executed={} iterations={} compiled_cold={} compiled_warm={} general_cold={} general_warm={} mxcsr={:#x}",
++        "words={words} order={order:?} cold_ns={} warm_ns={} turbo_retired={} instructions_executed={} iterations={} compiled_cold={} compiled_warm={} general_cold={} general_warm={} mxcsr={:#x}",
+         cold_elapsed.as_nanos(),
+         warm_elapsed.as_nanos(),
+         cold_stats.retired,

@@ -1719,8 +1719,8 @@ enum SseForm {
         src: Sse3Source,
     },
     /// TURBO_AVX (moves): a VEX packed move load/store (VMOVAPS/UPS/APD/UPD/DQA/DQU):
-    /// array-based like [`Self::Move128`] (the file is flushed before it by host128
-    ///slow paths) plus the `ctx.ymm_hi` half at 256 bits; 128-bit loads zero the top.
+    /// 256-bit loads keep the low half resident. The high half lives in
+    /// `ctx.ymm_hi`. A 128-bit load zeroes the high half.
     VexMove128 {
         bits: u32,
         store: bool,
@@ -2810,6 +2810,11 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::F16c { .. }
             | SseForm::VexFpArith128 { .. }
             | SseForm::VexFpCmp128 { .. }
+            | SseForm::VexMove128 {
+                bits: 256,
+                store: false,
+                ..
+            }
             | SseForm::VexMoveScalar { .. }
             | SseForm::VexMoveScalarStore { .. }
             | SseForm::VexMoveReg { .. }
@@ -5968,9 +5973,21 @@ fn xmm_home_mask(dirty: &[bool; 16]) -> u16 {
         .fold(0u16, |mask, (i, d)| if *d { mask | (1 << i) } else { mask })
 }
 
+/// Only the immediately following packed instruction can reuse this state.
+#[derive(Clone, Copy)]
+struct PackedFpNext {
+    index: usize,
+    rip: u64,
+    /// The successor has no intervening exit or helper. Its fast entry can
+    /// inherit x9/w12 and an IXC that has not yet been reflected in guest PE.
+    carry: bool,
+}
+
 struct Ctx<'e> {
     asm: Asm,
     engine: &'e TurboEngine,
+    /// Final decoded prefix for packed FP chains and shared FMA factors.
+    insns: &'e [(u64, Instruction, Plan)],
     memory_order: super::MemoryOrder,
     mode: CodeMode,
     gpr: u32,
@@ -6003,8 +6020,13 @@ struct Ctx<'e> {
     next_rip: u64,
     k: usize,
     len: usize,
-    /// Only the immediately following instruction at this RIP may reuse x14/x15.
-    fp_env_next: Option<(usize, u64)>,
+    /// Adjacent ADDPS, SUBPS, MULPS and register VFMADD231PS YMM reuse
+    /// MXCSR admission and, without a memory helper, x14/x15 (FPCR/FPSR).
+    fp_env_next: Option<PackedFpNext>,
+    /// Next instruction index and the YMM multiplicands summarized in v4/v5.
+    fma_range_next: Option<(usize, u16)>,
+    /// The first VEX gate dominates subsequent VEX instructions in this block.
+    vex_checked: bool,
     /// Conservative per-block state: a predecessor may have left a deferred FPSR.
     /// Conditional helper calls cannot clear this compile-time flag; exits do not rejoin.
     deferred_fpsr_may_be_live: bool,
@@ -6042,7 +6064,7 @@ const ADDR: u32 = 12;
 /// an argument across an exit.
 #[cfg(not(feature = "turbo-frame-pointer"))]
 pub(crate) const PIN: [u32; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 30, 29, 28, 25, 0, 0, 0, 0];
-/// The diagnostic build of feature `turbo-frame-pointer`: R9 stays in the state, x29 keeps the
+/// With `turbo-frame-pointer` (runner and VMHost default), R9 stays in the state and x29 keeps the
 /// frame pointer of the entry trampoline (frame-pointer profilers unwind through generated code).
 #[cfg(feature = "turbo-frame-pointer")]
 pub(crate) const PIN: [u32; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 30, 0, 28, 25, 0, 0, 0, 0];
@@ -7984,10 +8006,15 @@ impl<'e> Ctx<'e> {
         self.asm.cbz_to(true, 16, exit);
     }
 
-    /// TURBO_AVX A6: the VEX gate on top of `xmm_gate`: exit before the instruction
-    /// unless CR4.OSXSAVE is set for this run (the interpreter raising #UD there is
-    /// the reference; the template must not execute).
+    /// OSXSAVE and XCR0 are fixed for a Turbo run. Check them at the first VEX
+    /// instruction, after any preceding effects, even on a warm block entry.
+    /// Later instructions can only be reached through that check. EVEX and
+    /// mutable MXCSR controls have their own gates.
     fn vex_gate(&mut self) {
+        if self.vex_checked {
+            return;
+        }
+        self.vex_checked = true;
         let exit = self.exit_before();
         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_OSXSAVE));
         self.asm.cbz_to(true, 16, exit);
@@ -7996,15 +8023,6 @@ impl<'e> Ctx<'e> {
         // 255:128, so they state-access YMM like the 256-bit forms).
         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XCR0_SSE));
         self.asm.cbz_to(true, 16, exit);
-        self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XCR0_YUMM));
-        self.asm.cbz_to(true, 16, exit);
-    }
-
-    /// TURBO_AVX A5 completion: a 256-bit VEX form also needs XCR0.YMM when
-    /// modelled (the general step raises #UD otherwise; permissive when the
-    /// guest state does not model XCR0, mirroring the interpreter gate).
-    fn vex256_gate(&mut self) {
-        let exit = self.exit_before();
         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XCR0_YUMM));
         self.asm.cbz_to(true, 16, exit);
     }
@@ -8344,10 +8362,25 @@ impl<'e> Ctx<'e> {
         }
     }
 
-    /// TURBO_AVX (moves): the high 16 bytes of a 256-bit move against `ctx.ymm_hi`
-    /// at the same array offset, the host pointer already in x13 at the low half
-    /// (the access stays one page: the emit arms gate alignment/crossing first).
-    fn move128_hi(&mut self, store: bool, xmm: u8) {
+    /// Both halves use one translation after the alignment or crossing check.
+    fn move256(&mut self, store: bool, xmm: u8) {
+        if store {
+            self.host128(true);
+            self.move128(true, xmm);
+        } else {
+            // A miss must see the old destination and all other dirty homes.
+            // Only commit after translation succeeds.
+            // Each live home adds a reload on a miss and each dirty one adds
+            // two stores (miss and exit). Limit this cost in wide load sequences.
+            let preserve = xmm_home_mask(&self.home_valid).count_ones() <= 3;
+            self.host128_with_homes(false, preserve);
+            self.asm.emit(a64::ldr_q(Self::xmm_home(xmm), 13, 0));
+            if self.memory_order == super::MemoryOrder::Tso {
+                self.asm.emit(0xD503_39BF); // DMB ISHLD
+            }
+            self.xmm_mark_dirty(xmm);
+        }
+        // The upper half remains memory-backed.
         let at = 16 * i32::from(xmm);
         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
         if store {
@@ -8391,15 +8424,35 @@ impl<'e> Ctx<'e> {
         self.asm.cbnz_to(true, 0, exit);
     }
 
-    fn emit_sse(&mut self, form: SseForm) -> bool {
-        let bounded_packed = matches!(
+    fn bounded_fma(form: SseForm) -> Option<(u8, u8, u8)> {
+        match form {
+            SseForm::Fma {
+                kind: od_isa::long_decode::FmaKind::Fmadd,
+                form: od_isa::long_decode::FmaForm::Form231,
+                shape: SseFpShape::Packed32,
+                bits: 256,
+                dst,
+                src1,
+                src: Sse3Source::Register(r),
+            } => Some((dst, src1, r)),
+            _ => None,
+        }
+    }
+
+    fn bounded_sse(form: SseForm) -> bool {
+        matches!(
             form,
             SseForm::FpArith {
-                kind: SseFpArithKind::Add | SseFpArithKind::Mul,
+                kind: SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub,
                 shape: SseFpShape::Packed32,
                 ..
             }
-        );
+        )
+    }
+
+    fn emit_sse(&mut self, form: SseForm) -> bool {
+        let bounded_fma = Self::bounded_fma(form);
+        let bounded_packed = Self::bounded_sse(form) || bounded_fma.is_some();
         if bounded_packed {
             // The fast path may open the slot; all other paths are conservatively covered.
             self.deferred_fpsr_may_be_live = true;
@@ -8425,6 +8478,7 @@ impl<'e> Ctx<'e> {
                 | SseForm::Paddq { .. }
                 | SseForm::Punpckldq { .. }
                 | SseForm::Punpcklqdq { .. }
+                | SseForm::VexMove128 { bits: 256, .. }
         ) || bounded_packed
             || matches!(form, SseForm::FromInteger { src: Operand::Memory(mem), .. } if mem.size == OperandSize::Dword);
         let can_reuse_gate = can_reuse_gate && self.home_valid.iter().any(|&valid| valid);
@@ -8436,6 +8490,10 @@ impl<'e> Ctx<'e> {
         // directly, so the file is flushed and invalidated before it runs.
         if !sse_form_homed(&form) {
             self.xmm_flush_invalidate();
+        }
+        if let Some((dst, src1, r)) = bounded_fma {
+            self.vex_fmadd231ps256(dst, src1, r);
+            return true;
         }
         match form {
             SseForm::Pcmpistri {
@@ -8526,9 +8584,6 @@ impl<'e> Ctx<'e> {
                 count,
             } => {
                 self.vex_gate();
-                if bits == 256 {
-                    self.vex256_gate();
-                }
                 if matches!(kind, XmmShift::RightBytes | XmmShift::LeftBytes) {
                     // Byte shifts run on the GP pair (the legacy ShiftImm path):
                     // the lane comes in as two quadwords in x14:x15.
@@ -8648,9 +8703,6 @@ impl<'e> Ctx<'e> {
                 src,
             } => {
                 self.vex_gate();
-                if bits == 256 {
-                    self.vex256_gate();
-                }
                 let size = match kind {
                     Ssse3IntKind::Pabsb => 0,
                     Ssse3IntKind::Pabsw => 1,
@@ -8676,7 +8728,6 @@ impl<'e> Ctx<'e> {
             }
             SseForm::VexBroadcastss256 { dst, mem } => {
                 self.vex_gate();
-                self.vex256_gate();
                 self.address(&mem, false);
                 // The read and its faults precede both destination halves.
                 self.load_mem(4, T0, &[]);
@@ -8688,9 +8739,6 @@ impl<'e> Ctx<'e> {
             }
             SseForm::VexBroadcastq { bits, dst, src } => {
                 self.vex_gate();
-                if bits == 256 {
-                    self.vex256_gate();
-                }
                 // Capture the source qword first: the destination write below
                 // must not feed back into a register source aliasing `dst`,
                 // and a memory load's helper call flushes the home file.
@@ -8720,9 +8768,6 @@ impl<'e> Ctx<'e> {
                 src,
             } => {
                 self.vex_gate();
-                if bits == 256 {
-                    self.vex256_gate();
-                }
                 let ((flo, slo), (fhi, shi)) = self.vex_bin_lanes(bits, src1, src);
                 self.xmm_ensure(dst);
                 for (f, s, is_hi) in [(flo, slo, false), (fhi, shi, true)] {
@@ -8757,9 +8802,6 @@ impl<'e> Ctx<'e> {
                 src,
             } => {
                 self.vex_gate();
-                if bits == 256 {
-                    self.vex256_gate();
-                }
                 // The count is captured ONCE, before any lane store: the low qword of
                 // the count operand (its register home or the first m128 memory lane),
                 // clamped here. Both lanes shift by it (Intel VPSLLD and kin); capturing
@@ -8908,9 +8950,6 @@ impl<'e> Ctx<'e> {
                 bits,
             } => {
                 self.vex_gate();
-                if bits == 256 {
-                    self.vex256_gate();
-                }
                 let (lo, hi) = self.vex_unary_src(bits, src);
                 for (lane_reg, is_hi) in [(lo, false), (hi, true)] {
                     if bits == 128 && is_hi {
@@ -8948,9 +8987,6 @@ impl<'e> Ctx<'e> {
                 bits,
             } => {
                 self.vex_gate();
-                if bits == 256 {
-                    self.vex256_gate();
-                }
                 let (lo, hi) = self.vex_unary_src(bits, src);
                 for (lane_reg, is_hi) in [(lo, false), (hi, true)] {
                     if bits == 128 && is_hi {
@@ -8997,7 +9033,6 @@ impl<'e> Ctx<'e> {
                 // from the legacy arm with src1 as the first operand.
                 self.vex_gate();
                 if bits == 256 {
-                    self.vex256_gate();
                     if let Sse3Source::Memory(mem) = src {
                         self.address(&mem, false);
                         let exit = self.exit_before();
@@ -9110,18 +9145,13 @@ impl<'e> Ctx<'e> {
                 mem,
             } => {
                 self.vex_gate();
-                if bits == 256 {
-                    self.vex256_gate();
-                }
                 self.address(&mem, false);
                 if aligned && bits == 256 {
                     // 32-byte aligned: one page, one translation, both lanes.
                     let exit = self.exit_before();
                     self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
                     self.asm.cbnz_to(true, 15, exit);
-                    self.host128(store);
-                    self.move128(store, xmm);
-                    self.move128_hi(store, xmm);
+                    self.move256(store, xmm);
                 } else if aligned {
                     self.aligned128();
                     self.host128(store);
@@ -9160,9 +9190,7 @@ impl<'e> Ctx<'e> {
                         asm.emit(a64::add_imm(true, 15, 15, 31, false));
                         asm.tbnz_to(15, 12, exit);
                     }
-                    self.host128(store);
-                    self.move128(store, xmm);
-                    self.move128_hi(store, xmm);
+                    self.move256(store, xmm);
                 }
             }
             SseForm::VexMoveScalar {
@@ -9173,9 +9201,6 @@ impl<'e> Ctx<'e> {
                 src,
             } => {
                 self.vex_gate();
-                if bits == 256 {
-                    self.vex256_gate();
-                }
                 let bytes = if double { 8 } else { 4 };
                 match src {
                     Sse3Source::Register(src) => {
@@ -9229,9 +9254,6 @@ impl<'e> Ctx<'e> {
             }
             SseForm::VexMoveReg { bits, dst, src } => {
                 self.vex_gate();
-                if bits == 256 {
-                    self.vex256_gate();
-                }
                 self.xmm_ensure(src);
                 let home = Self::xmm_home(src);
                 self.asm.emit(a64::vorr(Self::xmm_home(dst), home, home));
@@ -9251,9 +9273,6 @@ impl<'e> Ctx<'e> {
                 src,
             } => {
                 self.vex_gate();
-                if bits == 256 {
-                    self.vex256_gate();
-                }
                 self.xmm_gate();
                 let exit = self.exit_before();
                 self.fp_mxcsr_gate(exit);
@@ -9774,9 +9793,6 @@ impl<'e> Ctx<'e> {
             } => {
                 if vex {
                     self.vex_gate();
-                    if bits == 256 {
-                        self.vex256_gate();
-                    }
                 }
                 // Per lane: src1's pair in x14/x15, src2's in T0/T1, the picks into
                 // (T2, ADDR) through x13, then the lane store (the 256-bit second lane
@@ -10067,7 +10083,7 @@ impl<'e> Ctx<'e> {
                 if kind == SseFpArithKind::Sqrt {
                     self.fp_sqrt(shape, dst, src);
                 } else {
-                    self.fp_arith(kind, shape, dst, src);
+                    self.fp_arith(kind, shape, dst, src, bounded_packed);
                 }
             }
             SseForm::FpCmp {
@@ -10096,9 +10112,6 @@ impl<'e> Ctx<'e> {
             } => {
                 if vex {
                     self.vex_gate();
-                    if bits == 256 {
-                        self.vex256_gate();
-                    }
                 }
                 self.aes(kind, bits, dst, src1, src, immediate);
                 if vex && bits == 128 {
@@ -10113,7 +10126,6 @@ impl<'e> Ctx<'e> {
             } => {
                 self.vex_gate();
                 if bits == 256 {
-                    self.vex256_gate();
                     self.vex_vnni256(dst, src1, src);
                 } else {
                     self.vnni128(dst, src1, src);
@@ -10144,7 +10156,6 @@ impl<'e> Ctx<'e> {
                     self.asm.cbz_to(true, 16, exit);
                 }
                 if bits == 256 {
-                    self.vex256_gate();
                     self.evex256(kind, dst, src1, src, immediate);
                 } else {
                     self.evex128(kind, dst, src1, src, immediate);
@@ -10161,9 +10172,6 @@ impl<'e> Ctx<'e> {
             } => {
                 if vex {
                     self.vex_gate();
-                    if wide {
-                        self.vex256_gate();
-                    }
                 }
                 self.f16c(to_half, wide, vex, dst, src, immediate);
             }
@@ -10177,7 +10185,6 @@ impl<'e> Ctx<'e> {
             } => {
                 self.vex_gate();
                 if bits == 256 {
-                    self.vex256_gate();
                     if kind == SseFpArithKind::Sqrt {
                         self.vex_sqrt256(shape, dst, src);
                     } else {
@@ -10203,7 +10210,6 @@ impl<'e> Ctx<'e> {
             } => {
                 self.vex_gate();
                 if bits == 256 {
-                    self.vex256_gate();
                     self.vex_fma256(kind, form, shape, dst, src1, src);
                 } else {
                     self.fp_fma(kind, form, shape, dst, src1, src);
@@ -10233,7 +10239,6 @@ impl<'e> Ctx<'e> {
             } => {
                 self.vex_gate();
                 if bits == 256 {
-                    self.vex256_gate();
                     self.vex_cmp256(shape, predicate, dst, src1, src);
                 } else {
                     self.fp_cmp_src1(shape, predicate, dst, src1, src);
@@ -11331,20 +11336,16 @@ impl<'e> Ctx<'e> {
         let asm = &mut self.asm;
         asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
         asm.emit(a64::ldr_imm(4, 14, 14, 0));
-        // Bits 31:16 are reserved (an architectural MXCSR has them clear).
-        asm.emit(a64::lsr_imm(false, 15, 14, 16));
-        asm.cbnz_to(false, 15, exit);
-        // The scalar Add/Mul/Sub prototype admits equal DAZ and FTZ bits only.
+        // Ignore sticky flags and rounding control. Require all six exception masks,
+        // zero reserved bits, and DAZ = FTZ = 0 (or matching DAZ/FTZ for scalar ops).
         if allow_both {
             asm.emit(a64::eor_reg_shift(false, 15, 14, 14, a64::LSR, 9));
             asm.tbnz_to(15, 6, exit);
-        } else {
-            asm.tbnz_to(14, 15, exit);
-            asm.tbnz_to(14, 6, exit);
         }
-        // The six exception masks all set.
-        asm.emit(a64::and_imm(false, 15, 14, 0x1f80).unwrap());
-        asm.emit(a64::eor_imm(false, 15, 15, 0x1f80).unwrap());
+        let mask = if allow_both { 0xffff_1fff } else { 0xffff_9fff };
+        asm.emit(a64::eor_imm(false, 15, 14, 0x1f80).unwrap());
+        asm.emit(a64::and_imm(false, 15, 15, mask).unwrap());
+        asm.emit(a64::lsr_imm(false, 15, 15, if allow_both { 7 } else { 6 }));
         asm.cbnz_to(false, 15, exit);
     }
 
@@ -11376,7 +11377,12 @@ impl<'e> Ctx<'e> {
         let asm = &mut self.asm;
         asm.emit(a64::ldr_imm(8, 13, 21, super::CTX_MXCSR));
         asm.emit(a64::ldr_imm(4, 13, 13, 0));
-        asm.emit(a64::ubfx(false, 13, 13, 13, 2));
+        self.fp_set_rounding_from(13);
+    }
+
+    fn fp_set_rounding_from(&mut self, mxcsr: u32) {
+        let asm = &mut self.asm;
+        asm.emit(a64::ubfx(false, 13, mxcsr, 13, 2));
         asm.emit(a64::rbit(false, 13, 13));
         asm.emit(a64::lsr_imm(false, 13, 13, 30));
         asm.emit(a64::lsl_imm(false, 13, 13, 22));
@@ -11651,7 +11657,7 @@ impl<'e> Ctx<'e> {
 
     /// The shared tail of the SSE FP templates (TURBO_SSE S3): the result is in v0
     /// (`in_place` false: it is moved into the home of `dst` on commit) or already in
-    /// the home of `dst` (`in_place` true, restored from the context array on a bail);
+    /// the home of `dst` (`in_place` true, restored from v7 on a bail);
     /// the saved FPCR/FPSR (x14, x15) go back first, then the host exceptions are
     /// judged. Only an inexact result commits (as MXCSR.PE, plus the DE of x17); any
     /// other host exception — or, with `nan_bail`, a NaN operand the host propagates
@@ -11676,15 +11682,6 @@ impl<'e> Ctx<'e> {
         let exit = self.exit_before();
         let home = Self::xmm_home(dst);
         let asm = &mut self.asm;
-        // A bail trampoline for an in-place result: the home still holds the computed
-        // value, so restore the pre-instruction snapshot taken in v7 by
-        // `fp_preserve_home`. (Reloading the context array would lose a still-dirty
-        // home from an earlier instruction of the block.)
-        macro_rules! bail_restore {
-            () => {{
-                asm.emit(a64::vorr(home, 7, 7));
-            }};
-        }
         asm.emit(a64::mrs_fpsr(13));
         asm.emit(a64::msr_fpcr(14));
         asm.emit(a64::msr_fpsr(15));
@@ -11692,9 +11689,10 @@ impl<'e> Ctx<'e> {
         // one has an x86 response the host does not reproduce (unmasked delivery, underflow
         // tininess, invalid): the general step decides it. IOC covers signaling NaNs; IDC
         // indicates an input denormal. Both are checked below.
+        let bad = if in_place { asm.label() } else { exit };
+        debug_assert!(scalar_ftz.is_none() || in_place);
         if let Some(shape) = scalar_ftz {
             let safe = asm.label();
-            let bad = asm.label();
             asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
             asm.emit(a64::ldr_imm(4, 14, 14, 0));
             asm.tbz_to(14, 15, safe);
@@ -11713,46 +11711,23 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::ubfx(false, 12, 12, 24, 7));
                 asm.cbz_to(false, 12, bad);
             }
-            asm.b_to(safe);
-            asm.bind(bad);
-            bail_restore!();
-            asm.b_to(exit);
             asm.bind(safe);
         }
         asm.emit(a64::and_imm(false, 12, 13, 0xf).unwrap());
+        asm.cbnz_to(false, 12, bad);
+        if nan_bail {
+            asm.cbnz_to(true, 10, bad);
+        }
         if in_place {
-            let bad = asm.label();
             let cont = asm.label();
-            asm.cbnz_to(false, 12, bad);
-            asm.b_to(cont);
+            asm.tbz_to(13, 7, cont); // IDC
             asm.bind(bad);
-            bail_restore!();
+            // Restore the pre-instruction snapshot. The context can be stale for a dirty home.
+            asm.emit(a64::vorr(home, 7, 7));
             asm.b_to(exit);
             asm.bind(cont);
-            let bad = asm.label();
-            let cont = asm.label();
-            asm.tbnz_to(13, 7, bad); // IDC
-            asm.b_to(cont);
-            asm.bind(bad);
-            bail_restore!();
-            asm.b_to(exit);
-            asm.bind(cont);
-            if nan_bail {
-                let bad = asm.label();
-                let cont = asm.label();
-                asm.cbnz_to(true, 10, bad);
-                asm.b_to(cont);
-                asm.bind(bad);
-                bail_restore!();
-                asm.b_to(exit);
-                asm.bind(cont);
-            }
         } else {
-            asm.cbnz_to(false, 12, exit);
-            asm.tbnz_to(13, 7, exit); // IDC
-            if nan_bail {
-                asm.cbnz_to(true, 10, exit);
-            }
+            asm.tbnz_to(13, 7, exit);
         }
         // MXCSR gets the flags the general step would set: PE for an inexact result and DE for a
         // denormal operand (x17; the host raised no exception for it).
@@ -11762,8 +11737,8 @@ impl<'e> Ctx<'e> {
         asm.emit(a64::orr_reg(false, 13, 13, 17));
         let no_pe = asm.label();
         asm.cbz_to(false, 13, no_pe);
-        // x12 is dead after the exception checks; keep saved FPCR in x14 for a
-        // consecutive packed operation when requested by fp_arith.
+        // x12 is dead after the exception checks. A bounded operation must keep
+        // x14 intact even when this slow path commits DE or PE to MXCSR.
         let mxcsr_ptr = if preserve_fpcr { 12 } else { 14 };
         asm.emit(a64::ldr_imm(8, mxcsr_ptr, 21, super::CTX_MXCSR));
         asm.emit(a64::ldr_imm(4, 17, mxcsr_ptr, 0));
@@ -12083,56 +12058,161 @@ impl<'e> Ctx<'e> {
     /// `fp_finish` in-place (the high half needs no restore: ctx.ymm_hi[dst]
     /// still holds the pre-instruction value until the commit store).
     fn fp_finish256(&mut self, dst: u8, nan_bail: bool) {
-        let exit = self.exit_before();
-        let home = Self::xmm_home(dst);
+        self.fp_finish(dst, nan_bail, false, true);
+    }
+
+    fn packed_fp_entry(&self) -> Option<PackedFpNext> {
+        self.fp_env_next
+            .filter(|next| next.index == self.k && next.rip == self.rip)
+    }
+
+    fn bounded_fp_env(&mut self, slow: Label, carry: bool) -> Label {
+        let ready = self.asm.label();
+        if carry {
+            // A nonzero x9 is the already checked MXCSR pointer. w12 still
+            // contains its value. The preceding full path invalidates x9.
+            self.asm.cbnz_to(true, 9, ready);
+        }
+        // Only IXC can change. If PE is clear, an existing host IXC would hide a
+        // new inexact result. Use the full save/clear/restore path in that case.
+        // Keep the MXCSR pointer and value in x9/w12 through defer_fp_inexact.
+        self.asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
+        self.asm.emit(a64::ldr_imm(4, 12, 9, 0));
+        let admitted = self.asm.label();
+        self.asm.tbnz_to(12, 5, admitted);
+        // Sticky DE is a hint to skip speculative range checks on denormal streams.
+        self.asm.tbnz_to(12, 1, slow);
+        self.asm.tbnz_to(15, 4, slow);
+        self.asm.bind(admitted);
+        self.asm.cbnz_to(true, 14, slow);
+        self.asm.tbnz_to(12, 13, slow);
+        self.asm.tbnz_to(12, 14, slow);
+        self.asm.bind(ready);
+        if carry { self.asm.label() } else { slow }
+    }
+
+    // The block budget covers the entire prefix. A resident XMM home proves
+    // XMM access, but a memory source or the first VEX gate can still exit.
+    // Register loads and integer range checks preserve x9/w12 and x14/x15.
+    fn fp_register_follows(&self) -> bool {
+        let Some((rip, insn, plan)) = self.insns.get(self.k + 1) else {
+            return false;
+        };
+        if *rip != self.next_rip || plan.role != Role::Straight {
+            return false;
+        }
+        let Some(form) = sse_form(insn) else {
+            return false;
+        };
+        if let SseForm::FpArith {
+            src: Sse3Source::Register(_),
+            ..
+        } = form
+        {
+            return Self::bounded_sse(form);
+        }
+        self.vex_checked && Self::bounded_fma(form).is_some()
+    }
+
+    fn finish_bounded_fp(&mut self, outside: Label, slow: Label, done: Label) {
+        let carry = self.fp_register_follows();
+        self.fp_env_next = Some(PackedFpNext {
+            index: self.k + 1,
+            rip: self.next_rip,
+            carry,
+        });
+        if carry {
+            // Bounded operations can only set IXC. Let it accumulate in FPSR.
+            self.asm.b_to(done);
+        } else {
+            self.defer_fp_inexact(done);
+        }
+        if outside != slow {
+            // A range miss must commit earlier results before replay or FPSR
+            // reset. An environment miss cannot have inherited a pending IXC.
+            self.asm.bind(outside);
+            self.asm.tbnz_to(12, 5, slow);
+            self.commit_fp_inexact(slow);
+        }
+        self.asm.bind(slow);
+    }
+
+    fn finish_packed_slow(&mut self, done: Label) {
+        if self.fp_env_next.is_some_and(|next| next.carry) {
+            // The full path restored FPSR and may have updated guest flags.
+            self.asm.emit(a64::mov_reg(true, 9, 31));
+        }
+        self.asm.bind(done);
+    }
+
+    fn commit_fp_inexact(&mut self, done: Label) {
+        self.asm.emit(a64::mrs_fpsr(13));
+        self.asm.tbz_to(13, 4, done);
+        self.asm.emit(a64::orr_imm(false, 12, 12, 0x20).unwrap());
+        self.asm.emit(a64::str_imm(4, 12, 9, 0));
+    }
+
+    fn defer_fp_inexact(&mut self, done: Label) {
+        self.asm.tbnz_to(15, 4, done);
+        // With PE clear, exact results leave both environments untouched.
+        let record = self.asm.label();
+        self.asm.tbnz_to(12, 5, record);
+        self.commit_fp_inexact(done);
+        self.asm.bind(record);
+        // Record the original status once; later bounded operations may retain IXC.
+        self.asm
+            .emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
+        self.asm.cbnz_to(true, 13, done);
+        self.asm
+            .emit(a64::orr_imm(true, 13, 15, 1u64 << 63).unwrap());
+        self.asm
+            .emit(a64::str_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
+        self.asm.b_to(done);
+    }
+
+    /// Full path for legacy ADDPS, SUBPS and MULPS. v0/v6 still hold the
+    /// signless inputs from the range check and w12 still holds MXCSR.
+    fn packed_fp_slow_env(&mut self) {
+        // For y = bits << 1, y > 0xff000000 means NaN and wrapping -y
+        // above that threshold means subnormal. Both signs of zero map
+        // to zero. A NaN suppresses DE only in its own lane.
         let asm = &mut self.asm;
-        macro_rules! bail_restore {
-            () => {{
-                asm.emit(a64::vorr(home, 7, 7));
-            }};
-        }
-        asm.emit(a64::mrs_fpsr(13));
-        asm.emit(a64::msr_fpcr(14));
-        asm.emit(a64::msr_fpsr(15));
-        asm.emit(a64::and_imm(false, 12, 13, 0xf).unwrap());
-        let bad = asm.label();
-        let cont = asm.label();
-        asm.cbnz_to(false, 12, bad);
-        asm.b_to(cont);
-        asm.bind(bad);
-        bail_restore!();
-        asm.b_to(exit);
-        asm.bind(cont);
-        let bad = asm.label();
-        let cont = asm.label();
-        asm.tbnz_to(13, 7, bad);
-        asm.b_to(cont);
-        asm.bind(bad);
-        bail_restore!();
-        asm.b_to(exit);
-        asm.bind(cont);
-        if nan_bail {
-            let bad = asm.label();
-            let cont = asm.label();
-            asm.cbnz_to(true, 10, bad);
-            asm.b_to(cont);
-            asm.bind(bad);
-            bail_restore!();
-            asm.b_to(exit);
-            asm.bind(cont);
-        }
-        asm.emit(a64::and_imm(false, 13, 13, 0x10).unwrap());
-        asm.emit(a64::lsl_imm(false, 13, 13, 1));
-        asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
-        asm.emit(a64::orr_reg(false, 13, 13, 17));
-        let no_pe = asm.label();
-        asm.cbz_to(false, 13, no_pe);
-        asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
-        asm.emit(a64::ldr_imm(4, 17, 14, 0));
-        asm.emit(a64::orr_reg(false, 17, 17, 13));
-        asm.emit(a64::str_imm(4, 17, 14, 0));
-        asm.bind(no_pe);
-        self.xmm_mark_dirty(dst);
+        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 4, 0, 6));
+        asm.emit(a64::veor(5, 5, 5));
+        asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, 5, 0));
+        asm.emit(a64::vec3(a64::VecOp::Sub, 2, 3, 5, 6));
+        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 2, 3));
+        // Keep max(-y) only where max(y) is at most infinity.
+        asm.emit(a64::movi16b(3, 0xff));
+        asm.emit(a64::shl4s(3, 3, 24));
+        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 2, 4, 3));
+        asm.emit(a64::vec3(a64::VecOp::Cmeq, 2, 2, 2, 3));
+        asm.emit(a64::vand(5, 5, 2));
+        asm.emit(a64::umaxv4s(5, 5));
+        asm.emit(a64::fmov_w_s(17, 5));
+        asm.emit(a64::movz(false, 11, 0xff00, 1));
+        asm.emit(a64::sub_reg(true, 17, 11, 17, LSL, 0));
+        asm.emit(a64::lsr_imm(true, 17, 17, 62));
+        // Bit 1 of the shifted borrow is DE. fp_finish_impl masks it.
+        // Integer classification leaves host FPSR untouched. Skip the
+        // reset with default rounding and no exceptions except a masked
+        // IXC when PE is already sticky. QC is independent of FP.
+        let slow = self.asm.label();
+        let ready = self.asm.label();
+        self.asm.cbnz_to(true, 14, slow);
+        self.asm.tbnz_to(12, 13, slow);
+        self.asm.tbnz_to(12, 14, slow);
+        self.asm
+            .emit(a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap());
+        self.asm.cbz_to(true, 13, ready);
+        self.asm.emit(a64::eor_imm(true, 13, 13, 0x10).unwrap());
+        self.asm.cbnz_to(true, 13, slow);
+        self.asm.tbz_to(12, 5, slow);
+        self.asm.b_to(ready);
+        self.asm.bind(slow);
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_set_rounding_from(12);
+        self.asm.bind(ready);
     }
 
     /// [`SseForm::FpArith`] of ADD/SUB/MUL/DIV/MIN/MAX (SQRT goes through [`Self::fp_sqrt`]): the
@@ -12147,19 +12227,23 @@ impl<'e> Ctx<'e> {
     /// keeps the sign of its own zero, x86 always the second source). Everything else leaves
     /// before the instruction with the XMM register and MXCSR untouched; the general step
     /// then runs it with its exact semantics.
-    fn fp_arith(&mut self, kind: SseFpArithKind, shape: SseFpShape, dst: u8, src: Sse3Source) {
-        let bounded_packed = matches!(shape, SseFpShape::Packed32)
-            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
-        if !bounded_packed {
-            self.xmm_gate();
-        }
+    fn fp_arith(
+        &mut self,
+        kind: SseFpArithKind,
+        shape: SseFpShape,
+        dst: u8,
+        src: Sse3Source,
+        bounded_packed: bool,
+    ) {
+        // emit_sse has already checked XMM access or proved it via a resident home.
         let exit = self.exit_before();
         let scalar_ftz = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64)
             && matches!(
                 kind,
                 SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
             );
-        let reuse_admission = bounded_packed && self.fp_env_next == Some((self.k, self.rip));
+        let previous = self.packed_fp_entry();
+        let reuse_admission = bounded_packed && previous.is_some();
         // A memory helper can change the host FP environment even after guest admission.
         let reuse_host = reuse_admission && matches!(src, Sse3Source::Register(_));
         self.fp_env_next = None;
@@ -12175,8 +12259,7 @@ impl<'e> Ctx<'e> {
         if !bounded_packed {
             self.fp_preserve_home(dst);
         }
-        // Save host FP state for restoration before any exit or commit. The operation normally
-        // starts with cleared FPSR; the packed fast path may reuse IXC if guest PE is already set.
+        // Adjacent register operations retain the pre-chain host snapshot.
         if !reuse_host {
             self.asm.emit(a64::mrs_fpcr(14));
             self.asm.emit(a64::mrs_fpsr(15));
@@ -12184,95 +12267,42 @@ impl<'e> Ctx<'e> {
         let bounded_done = if bounded_packed {
             let slow = self.asm.label();
             let done = self.asm.label();
-            // Bounded inputs cannot set DE, overflow, underflow, or invalid. With guest PE
-            // already set, restore the host FPSR only when its original IXC was clear.
-            self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
-            self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
-            self.asm.tbz_to(12, 5, slow);
-            self.asm.cbnz_to(true, 14, slow);
-            self.asm.tbnz_to(12, 13, slow);
-            self.asm.tbnz_to(12, 14, slow);
-            // Shift away signs; zero lanes are exempt. For other lanes, unsigned wrapping
+            // Range and slow-path DE checks share these shifted inputs.
+            self.asm.emit(a64::shl4s(0, dreg, 1));
+            self.asm.emit(a64::shl4s(6, sreg, 1));
+            let outside = self.bounded_fp_env(slow, previous.is_some_and(|next| next.carry));
+            // Both signs of zero are exempt. For other lanes, unsigned wrapping
             // subtraction accepts biased exponents 64..=190 exactly when the result is
             // less than 0x7f000000. Reduce across both operands without changing NZCV.
             self.asm.emit(a64::movz(false, 13, 0x4000, 1));
             self.asm.emit(a64::fmov_s_w(4, 13));
             self.asm.emit(a64::dup4s(4, 4));
-            for (index, vector) in [dreg, sreg].into_iter().enumerate() {
-                self.asm.emit(a64::shl4s(2, vector, 1));
-                self.asm.emit(a64::cmeq_zero4s(3, 2));
-                self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, 2, 4));
-                self.asm.emit(a64::vbic(2, 2, 3));
-                if index == 0 {
-                    self.asm.emit(a64::vorr(5, 2, 2));
-                } else {
-                    self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 5, 2));
-                }
+            for (vector, out) in [(0, 5), (6, 2)] {
+                self.asm.emit(a64::cmeq_zero4s(3, vector));
+                self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, vector, 4));
+                self.asm.emit(a64::vbic(out, 2, 3));
             }
+            self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 5, 2));
             self.asm.emit(a64::umaxv4s(5, 5));
             self.asm.emit(a64::fmov_w_s(13, 5));
-            self.asm.emit(a64::movz(false, 12, 0x7f00, 1));
-            self.asm.emit(a64::sub_reg(true, 13, 13, 12, LSL, 0));
-            self.asm.tbz_to(13, 63, slow);
+            self.asm.emit(a64::movz(false, 11, 0x7f00, 1));
+            self.asm.emit(a64::sub_reg(true, 13, 13, 11, LSL, 0));
+            self.asm.tbz_to(13, 63, outside);
             self.asm
                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
-            self.asm.tbnz_to(15, 4, done);
-            // Record the original status once; later bounded operations may retain IXC.
-            self.asm
-                .emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
-            self.asm.cbnz_to(true, 13, done);
-            self.asm
-                .emit(a64::orr_imm(true, 13, 15, 1u64 << 63).unwrap());
-            self.asm
-                .emit(a64::str_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
-            self.asm.b_to(done);
-            self.asm.bind(slow);
+            self.finish_bounded_fp(outside, slow, done);
             self.fp_preserve_home(dst);
+            self.packed_fp_slow_env();
             Some(done)
         } else {
+            self.asm.emit(a64::msr_fpsr(31));
+            self.fp_operand_flags(shape, dreg, true);
+            self.fp_operand_flags(shape, sreg, false);
+            self.fp_reduce_flags(shape);
+            self.asm.emit(a64::msr_fpsr(31));
+            self.fp_set_rounding();
             None
         };
-        let packed_fast_fp = matches!(shape, SseFpShape::Packed32)
-            && matches!(
-                kind,
-                SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
-            );
-        // Packed Add/Mul/Sub classification does not read FPSR, so its clear can be deferred.
-        if !packed_fast_fp {
-            self.asm.emit(a64::msr_fpsr(31));
-        }
-        // The pre-computation flags: v4 the denormal elements of the two operands, v5 the NaN
-        // ones (which suppress the denormal flag of their lane). FCMEQ may raise invalid on a
-        // signaling NaN; the slow path clears it before the operation detects it again.
-        self.fp_operand_flags(shape, dreg, true);
-        self.fp_operand_flags(shape, sreg, false);
-        self.fp_reduce_flags(shape);
-        if packed_fast_fp {
-            // With default host FPCR and no NaN, operand classification leaves FPSR alone.
-            // QC does not affect FP exceptions; existing IXC is harmless only with guest PE set.
-            let slow = self.asm.label();
-            let ready = self.asm.label();
-            self.asm.cbnz_to(true, 14, slow);
-            self.asm.cbnz_to(true, 10, slow);
-            self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
-            self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
-            self.asm.tbnz_to(12, 13, slow);
-            self.asm.tbnz_to(12, 14, slow);
-            self.asm
-                .emit(a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap());
-            self.asm.cbz_to(true, 13, ready);
-            self.asm.emit(a64::eor_imm(true, 13, 13, 0x10).unwrap());
-            self.asm.cbnz_to(true, 13, slow);
-            self.asm.tbz_to(12, 5, slow);
-            self.asm.b_to(ready);
-            self.asm.bind(slow);
-            self.asm.emit(a64::msr_fpsr(31));
-            self.fp_set_rounding();
-            self.asm.bind(ready);
-        } else {
-            self.asm.emit(a64::msr_fpsr(31));
-            self.fp_set_rounding();
-        }
         let scalar = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64);
         if matches!(kind, SseFpArithKind::Min | SseFpArithKind::Max) {
             // The equal-operand select (x86 MIN/MAX take the second source where the operands
@@ -12345,12 +12375,7 @@ impl<'e> Ctx<'e> {
             bounded_packed,
         );
         if let Some(done) = bounded_done {
-            self.asm.bind(done);
-        }
-        if bounded_packed {
-            // FPCR and guest control bits stay unchanged; FPSR may carry deferred IXC.
-            // Only the immediately following instruction may reuse x14/x15.
-            self.fp_env_next = Some((self.k + 1, self.next_rip));
+            self.finish_packed_slow(done);
         }
     }
 
@@ -12633,6 +12658,151 @@ impl<'e> Ctx<'e> {
             Self::fp_fma_word(&mut self.asm, kind, shape, dreg, freg, src2reg, src3reg);
         }
         self.fp_finish(dst, true, false, true);
+    }
+
+    /// For y = bits << 1, max(y) bounds the largest magnitude and max(-y)
+    /// bounds the smallest nonzero magnitude. Both signs of zero give zero.
+    /// Keep a partial reduction only for unchanged factors of the next FMA.
+    /// v4/v5 survive the fast and full paths, including an MXCSR update. An
+    /// exception leaves the block, and the accumulator is never cached.
+    fn fma_input_bounds(&mut self, dst: u8, src1: u8, src2: u8) {
+        let factors = (1u16 << src1) | (1u16 << src2);
+        let cached = self
+            .fma_range_next
+            .take()
+            .filter(|&(k, mask)| k == self.k && mask & factors == mask)
+            .map_or(0, |(_, mask)| mask);
+        let next = match self
+            .insns
+            .get(self.k + 1)
+            .map(|(_, insn, _)| &insn.operation)
+        {
+            Some(Operation::Fma {
+                src1: a,
+                source: Sse3Source::Register(b),
+                ..
+            }) => (1u16 << a) | (1u16 << b),
+            _ => 0,
+        };
+        // A cached pair cannot be split. Stop carrying it if either input changes.
+        let unchanged = factors & next & !(1 << dst);
+        let shared = if cached != 0 { cached } else { unchanged };
+        if shared != 0 && shared & unchanged == shared {
+            self.fma_range_next = Some((self.k + 1, shared));
+        }
+
+        let asm = &mut self.asm;
+        asm.emit(a64::veor(7, 7, 7));
+        // v4/v5 hold the shared reduction on both successful paths. Fold the
+        // remaining operands into v2/v3, using v0 until the last load.
+        let mut bounds = (cached != 0).then_some(4);
+        let mut fold = |input, out| {
+            if let Some(prev) = bounds {
+                asm.emit(a64::shl4s(0, input, 1));
+                asm.emit(a64::vec3(a64::VecOp::Umax, 2, out, prev, 0));
+                asm.emit(a64::vec3(a64::VecOp::Sub, 2, 0, 7, 0));
+                asm.emit(a64::vec3(a64::VecOp::Umax, 2, out + 1, prev + 1, 0));
+            } else {
+                asm.emit(a64::shl4s(out, input, 1));
+                asm.emit(a64::vec3(a64::VecOp::Sub, 2, out + 1, 7, out));
+            }
+            bounds = Some(out);
+        };
+        for (mask, out) in [(shared & !cached, 4), (factors & !shared, 2)] {
+            for (reg, hi) in [(src1, 1), (src2, 6)] {
+                if mask & (1 << reg) != 0 {
+                    fold(Self::xmm_home(reg), out);
+                    fold(hi, out);
+                }
+            }
+        }
+        fold(Self::xmm_home(dst), 2);
+        // Only v7 is free once v0 holds the upper accumulator. Negating before
+        // shifting gives the same wrapping -y and consumes the last use of zero.
+        asm.emit(a64::ldr_q(0, 16, 16 * u32::from(dst)));
+        asm.emit(a64::vec3(a64::VecOp::Sub, 2, 7, 7, 0));
+        asm.emit(a64::shl4s(7, 7, 1));
+        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 3, 3, 7));
+        asm.emit(a64::shl4s(7, 0, 1));
+        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 2, 2, 7));
+        asm.emit(a64::umaxv4s(2, 2));
+        asm.emit(a64::fmov_w_s(10, 2));
+        asm.emit(a64::umaxv4s(3, 3));
+        asm.emit(a64::fmov_w_s(17, 3));
+    }
+
+    /// Bounded VFMADD231PS register form with shared classification for fast and fallback paths.
+    fn vex_fmadd231ps256(&mut self, dst: u8, src1: u8, r: u8) {
+        let exit = self.exit_before();
+        self.vex_gate();
+        let previous = self.packed_fp_entry();
+        let reuse = previous.is_some();
+        let carry = previous.is_some_and(|next| next.carry);
+        if !reuse {
+            self.fp_mxcsr_gate(exit);
+        }
+        self.xmm_ensure(dst);
+        self.xmm_ensure(src1);
+        self.xmm_ensure(r);
+        let dreg = Self::xmm_home(dst);
+        let freg = Self::xmm_home(src1);
+        let sreg = Self::xmm_home(r);
+        self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+        self.asm.emit(a64::ldr_q(1, 16, 16 * u32::from(src1)));
+        self.asm.emit(a64::ldr_q(6, 16, 16 * u32::from(r)));
+        if !reuse {
+            self.asm.emit(a64::mrs_fpcr(14));
+            self.asm.emit(a64::mrs_fpsr(15));
+        }
+        self.fma_input_bounds(dst, src1, r);
+        let slow = self.asm.label();
+        let done = self.asm.label();
+        let outside = self.bounded_fp_env(slow, carry);
+        // This interval is exactly zero or biased exponent 96..=158 for every
+        // lane: max(y) < 159 << 24 and max(-y) <= (256 - 96) << 24.
+        self.asm.emit(a64::movz(false, 11, 159 << 8, 1));
+        self.asm.emit(a64::sub_reg(true, 13, 10, 11, LSL, 0));
+        self.asm.tbz_to(13, 63, outside);
+        self.asm.emit(a64::movz(false, 11, 160 << 8, 1));
+        self.asm.emit(a64::sub_reg(true, 13, 11, 17, LSL, 0));
+        self.asm.tbnz_to(13, 63, outside);
+        // Each nonzero input is a multiple of 2^-54 with magnitude below 2^32.
+        // Their exact fused result is a multiple of 2^-108 and has magnitude below
+        // 2^65, so cancellation cannot underflow. Only inexact may be raised.
+        self.asm.emit(a64::fmla4s(0, 1, 6));
+        self.asm.emit(a64::fmla4s(dreg, freg, sreg));
+        self.finish_bounded_fp(outside, slow, done);
+        // NaNs must exit before changing the destination or MXCSR. Infinity is exactly
+        // the threshold; any larger doubled magnitude has a nonzero NaN payload.
+        self.asm.emit(a64::movz(false, 12, 0xff00, 1));
+        self.asm.emit(a64::sub_reg(true, 13, 12, 10, LSL, 0));
+        if carry {
+            // NaN replay bypasses fp_finish_impl. Earlier bounded operations
+            // may have changed FPSR without opening the deferred restore slot.
+            let ok = self.asm.label();
+            self.asm.tbz_to(13, 63, ok);
+            self.asm.emit(a64::msr_fpsr(15));
+            self.asm.b_to(exit);
+            self.asm.bind(ok);
+        } else {
+            self.asm.tbnz_to(13, 63, exit);
+        }
+        // For non-NaNs, x17 above the same threshold means a subnormal operand.
+        // Shift the borrow into bit 1. fp_finish256 masks that bit for MXCSR.DE.
+        self.asm.emit(a64::sub_reg(true, 17, 12, 17, LSL, 0));
+        self.asm.emit(a64::lsr_imm(true, 17, 17, 62));
+        self.fp_preserve_home(dst);
+        self.asm.emit(a64::msr_fpsr(31));
+        self.fp_set_rounding();
+        self.asm.emit(a64::fmla4s(0, 1, 6));
+        self.asm.emit(a64::fmla4s(dreg, freg, sreg));
+        // As in fp_finish256 the high half is committed only on success.
+        // Preserve x14 as well as x15 for the next packed operation.
+        self.fp_finish_impl(dst, false, false, true, None, true);
+        self.finish_packed_slow(done);
+        // Neither successful path clobbers the YMM base in x16. All three
+        // XMM homes are already resident before fp_preserve_home runs.
+        self.asm.emit(a64::str_q(0, 16, 16 * u32::from(dst)));
     }
 
     /// TURBO_NEON_DIRECT N2: the 256-bit FMA3 template (packed only), mirroring
@@ -19160,6 +19330,7 @@ fn emit_decoded_prefix(
     let mut ctx = Ctx {
         asm: Asm::new(),
         engine: &*engine,
+        insns: &insns,
         memory_order: engine.memory_order,
         mode,
         gpr: offsets.gpr,
@@ -19180,6 +19351,8 @@ fn emit_decoded_prefix(
         k: 0,
         len,
         fp_env_next: None,
+        fma_range_next: None,
+        vex_checked: false,
         deferred_fpsr_may_be_live: true,
         defined: Defined::IDENTITY,
         block_page: rip >> 12,

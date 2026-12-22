@@ -1,0 +1,30 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -6006,6 +6006,4 @@
+     /// Only the immediately following instruction at this RIP may reuse x14/x15.
+     fp_env_next: Option<(usize, u64)>,
+-    /// An adjacent register VFMADD231PS can reuse guest VEX and MXCSR admission.
+-    fma_admitted_next: Option<(usize, u64)>,
+     /// Conservative per-block state: a predecessor may have left a deferred FPSR.
+     /// Conditional helper calls cannot clear this compile-time flag; exits do not rejoin.
+@@ -12664,12 +12662,7 @@
+     /// Bounded VFMADD231PS register form with shared classification for fast and fallback paths.
+     fn vex_fmadd231ps256(&mut self, dst: u8, src1: u8, r: u8) {
++        self.vex_gate();
+         let exit = self.exit_before();
+-        // A preceding register FMA either exited or changed only sticky status bits.
+-        // Re-read PE and host state for every instruction, including the slow path.
+-        if self.fma_admitted_next != Some((self.k, self.rip)) {
+-            self.vex_gate();
+-            self.fp_mxcsr_gate(exit);
+-        }
+-        self.fma_admitted_next = Some((self.k + 1, self.next_rip));
++        self.fp_mxcsr_gate(exit);
+         self.xmm_ensure(dst);
+         self.xmm_ensure(src1);
+@@ -19283,5 +19276,4 @@
+         len,
+         fp_env_next: None,
+-        fma_admitted_next: None,
+         deferred_fpsr_may_be_live: true,
+         defined: Defined::IDENTITY,

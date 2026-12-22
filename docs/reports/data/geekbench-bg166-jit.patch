@@ -1,0 +1,195 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -8431,7 +8431,7 @@
+         let bounded_packed = matches!(
+             form,
+             SseForm::FpArith {
+-                kind: SseFpArithKind::Add | SseFpArithKind::Mul,
++                kind: SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub,
+                 shape: SseFpShape::Packed32,
+                 ..
+             }
+@@ -10066,7 +10066,7 @@
+                 if kind == SseFpArithKind::Sqrt {
+                     self.fp_sqrt(shape, dst, src);
+                 } else {
+-                    self.fp_arith(kind, shape, dst, src);
++                    self.fp_arith(kind, shape, dst, src, bounded_packed);
+                 }
+             }
+             SseForm::FpCmp {
+@@ -11360,7 +11360,12 @@
+         let asm = &mut self.asm;
+         asm.emit(a64::ldr_imm(8, 13, 21, super::CTX_MXCSR));
+         asm.emit(a64::ldr_imm(4, 13, 13, 0));
+-        asm.emit(a64::ubfx(false, 13, 13, 13, 2));
++        self.fp_set_rounding_from(13);
++    }
++
++    fn fp_set_rounding_from(&mut self, mxcsr: u32) {
++        let asm = &mut self.asm;
++        asm.emit(a64::ubfx(false, 13, mxcsr, 13, 2));
+         asm.emit(a64::rbit(false, 13, 13));
+         asm.emit(a64::lsr_imm(false, 13, 13, 30));
+         asm.emit(a64::lsl_imm(false, 13, 13, 22));
+@@ -12077,6 +12082,51 @@
+         self.asm.b_to(done);
+     }
+
++    /// Full path for legacy ADDPS, SUBPS and MULPS. v0/v6 still hold the
++    /// signless inputs from the range check and w12 still holds MXCSR.
++    fn packed_fp_slow_env(&mut self) {
++        // For y = bits << 1, y > 0xff000000 means NaN and wrapping -y
++        // above that threshold means subnormal. Both signs of zero map
++        // to zero. A NaN suppresses DE only in its own lane.
++        let asm = &mut self.asm;
++        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 4, 0, 6));
++        asm.emit(a64::veor(5, 5, 5));
++        asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, 5, 0));
++        asm.emit(a64::vec3(a64::VecOp::Sub, 2, 3, 5, 6));
++        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 2, 3));
++        // Keep max(-y) only where max(y) is at most infinity.
++        asm.emit(a64::movi16b(3, 0xff));
++        asm.emit(a64::shl4s(3, 3, 24));
++        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 2, 4, 3));
++        asm.emit(a64::vec3(a64::VecOp::Cmeq, 2, 2, 2, 3));
++        asm.emit(a64::vand(5, 5, 2));
++        asm.emit(a64::umaxv4s(5, 5));
++        asm.emit(a64::fmov_w_s(17, 5));
++        asm.emit(a64::movz(false, 11, 0xff00, 1));
++        asm.emit(a64::sub_reg(true, 17, 11, 17, LSL, 0));
++        asm.emit(a64::lsr_imm(true, 17, 17, 62));
++        // Bit 1 of the shifted borrow is DE. fp_finish_impl masks it.
++        // Integer classification leaves host FPSR untouched. Skip the
++        // reset with default rounding and no exceptions except a masked
++        // IXC when PE is already sticky. QC is independent of FP.
++        let slow = self.asm.label();
++        let ready = self.asm.label();
++        self.asm.cbnz_to(true, 14, slow);
++        self.asm.tbnz_to(12, 13, slow);
++        self.asm.tbnz_to(12, 14, slow);
++        self.asm
++            .emit(a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap());
++        self.asm.cbz_to(true, 13, ready);
++        self.asm.emit(a64::eor_imm(true, 13, 13, 0x10).unwrap());
++        self.asm.cbnz_to(true, 13, slow);
++        self.asm.tbz_to(12, 5, slow);
++        self.asm.b_to(ready);
++        self.asm.bind(slow);
++        self.asm.emit(a64::msr_fpsr(31));
++        self.fp_set_rounding_from(12);
++        self.asm.bind(ready);
++    }
++
+     /// [`SseForm::FpArith`] of ADD/SUB/MUL/DIV/MIN/MAX (SQRT goes through [`Self::fp_sqrt`]): the
+     /// operands, the MXCSR gate and the exact host FP unit mirror of the general step.
+     ///
+@@ -12089,12 +12139,15 @@
+     /// keeps the sign of its own zero, x86 always the second source). Everything else leaves
+     /// before the instruction with the XMM register and MXCSR untouched; the general step
+     /// then runs it with its exact semantics.
+-    fn fp_arith(&mut self, kind: SseFpArithKind, shape: SseFpShape, dst: u8, src: Sse3Source) {
+-        let bounded_packed = matches!(shape, SseFpShape::Packed32)
+-            && matches!(kind, SseFpArithKind::Add | SseFpArithKind::Mul);
+-        if !bounded_packed {
+-            self.xmm_gate();
+-        }
++    fn fp_arith(
++        &mut self,
++        kind: SseFpArithKind,
++        shape: SseFpShape,
++        dst: u8,
++        src: Sse3Source,
++        bounded_packed: bool,
++    ) {
++        // emit_sse has already checked XMM access or proved it via a resident home.
+         let exit = self.exit_before();
+         let scalar_ftz = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64)
+             && matches!(
+@@ -12126,17 +12179,19 @@
+         let bounded_done = if bounded_packed {
+             let slow = self.asm.label();
+             let done = self.asm.label();
++            // Range and slow-path DE checks share these shifted inputs.
++            self.asm.emit(a64::shl4s(0, dreg, 1));
++            self.asm.emit(a64::shl4s(6, sreg, 1));
+             self.bounded_fp_env(slow);
+-            // Shift away signs; zero lanes are exempt. For other lanes, unsigned wrapping
++            // Both signs of zero are exempt. For other lanes, unsigned wrapping
+             // subtraction accepts biased exponents 64..=190 exactly when the result is
+             // less than 0x7f000000. Reduce across both operands without changing NZCV.
+             self.asm.emit(a64::movz(false, 13, 0x4000, 1));
+             self.asm.emit(a64::fmov_s_w(4, 13));
+             self.asm.emit(a64::dup4s(4, 4));
+-            for (vector, out) in [(dreg, 5), (sreg, 2)] {
+-                self.asm.emit(a64::shl4s(2, vector, 1));
+-                self.asm.emit(a64::cmeq_zero4s(3, 2));
+-                self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, 2, 4));
++            for (vector, out) in [(0, 5), (6, 2)] {
++                self.asm.emit(a64::cmeq_zero4s(3, vector));
++                self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, vector, 4));
+                 self.asm.emit(a64::vbic(out, 2, 3));
+             }
+             self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 5, 2));
+@@ -12150,55 +12205,17 @@
+             self.defer_fp_inexact(done);
+             self.asm.bind(slow);
+             self.fp_preserve_home(dst);
++            self.packed_fp_slow_env();
+             Some(done)
+         } else {
+-            None
+-        };
+-        let packed_fast_fp = matches!(shape, SseFpShape::Packed32)
+-            && matches!(
+-                kind,
+-                SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
+-            );
+-        // Packed Add/Mul/Sub classification does not read FPSR, so its clear can be deferred.
+-        if !packed_fast_fp {
+             self.asm.emit(a64::msr_fpsr(31));
+-        }
+-        // The pre-computation flags: v4 the denormal elements of the two operands, v5 the NaN
+-        // ones (which suppress the denormal flag of their lane). FCMEQ may raise invalid on a
+-        // signaling NaN; the slow path clears it before the operation detects it again.
+-        self.fp_operand_flags(shape, dreg, true);
+-        self.fp_operand_flags(shape, sreg, false);
+-        self.fp_reduce_flags(shape);
+-        if packed_fast_fp {
+-            // With default host FPCR and no NaN, operand classification leaves FPSR alone.
+-            // QC does not affect FP exceptions; existing IXC is harmless only with guest PE set.
+-            let slow = self.asm.label();
+-            let ready = self.asm.label();
+-            self.asm.cbnz_to(true, 14, slow);
+-            self.asm.cbnz_to(true, 10, slow);
+-            // All exits from bounded_fp_env and its range checks still have MXCSR
+-            // in w12. Packed operand classification only writes w10 and w17.
+-            if !bounded_packed {
+-                self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
+-                self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
+-            }
+-            self.asm.tbnz_to(12, 13, slow);
+-            self.asm.tbnz_to(12, 14, slow);
+-            self.asm
+-                .emit(a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap());
+-            self.asm.cbz_to(true, 13, ready);
+-            self.asm.emit(a64::eor_imm(true, 13, 13, 0x10).unwrap());
+-            self.asm.cbnz_to(true, 13, slow);
+-            self.asm.tbz_to(12, 5, slow);
+-            self.asm.b_to(ready);
+-            self.asm.bind(slow);
++            self.fp_operand_flags(shape, dreg, true);
++            self.fp_operand_flags(shape, sreg, false);
++            self.fp_reduce_flags(shape);
+             self.asm.emit(a64::msr_fpsr(31));
+             self.fp_set_rounding();
+-            self.asm.bind(ready);
+-        } else {
+-            self.asm.emit(a64::msr_fpsr(31));
+-            self.fp_set_rounding();
+-        }
++            None
++        };
+         let scalar = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64);
+         if matches!(kind, SseFpArithKind::Min | SseFpArithKind::Max) {
+             // The equal-operand select (x86 MIN/MAX take the second source where the operands

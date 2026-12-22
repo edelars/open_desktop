@@ -1,0 +1,276 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -11315,20 +11315,16 @@
+         let asm = &mut self.asm;
+         asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+         asm.emit(a64::ldr_imm(4, 14, 14, 0));
+-        // Bits 31:16 are reserved (an architectural MXCSR has them clear).
+-        asm.emit(a64::lsr_imm(false, 15, 14, 16));
+-        asm.cbnz_to(false, 15, exit);
+-        // The scalar Add/Mul/Sub prototype admits equal DAZ and FTZ bits only.
++        // Ignore sticky flags and rounding control. Require all six exception masks,
++        // zero reserved bits, and DAZ = FTZ = 0 (or matching DAZ/FTZ for scalar ops).
+         if allow_both {
+             asm.emit(a64::eor_reg_shift(false, 15, 14, 14, a64::LSR, 9));
+             asm.tbnz_to(15, 6, exit);
+-        } else {
+-            asm.tbnz_to(14, 15, exit);
+-            asm.tbnz_to(14, 6, exit);
+         }
+-        // The six exception masks all set.
+-        asm.emit(a64::and_imm(false, 15, 14, 0x1f80).unwrap());
+-        asm.emit(a64::eor_imm(false, 15, 15, 0x1f80).unwrap());
++        let mask = if allow_both { 0xffff_1fff } else { 0xffff_9fff };
++        asm.emit(a64::eor_imm(false, 15, 14, 0x1f80).unwrap());
++        asm.emit(a64::and_imm(false, 15, 15, mask).unwrap());
++        asm.emit(a64::lsr_imm(false, 15, 15, if allow_both { 7 } else { 6 }));
+         asm.cbnz_to(false, 15, exit);
+     }
+
+@@ -11635,7 +11631,7 @@
+
+     /// The shared tail of the SSE FP templates (TURBO_SSE S3): the result is in v0
+     /// (`in_place` false: it is moved into the home of `dst` on commit) or already in
+-    /// the home of `dst` (`in_place` true, restored from the context array on a bail);
++    /// the home of `dst` (`in_place` true, restored from v7 on a bail);
+     /// the saved FPCR/FPSR (x14, x15) go back first, then the host exceptions are
+     /// judged. Only an inexact result commits (as MXCSR.PE, plus the DE of x17); any
+     /// other host exception — or, with `nan_bail`, a NaN operand the host propagates
+@@ -11660,15 +11656,6 @@
+         let exit = self.exit_before();
+         let home = Self::xmm_home(dst);
+         let asm = &mut self.asm;
+-        // A bail trampoline for an in-place result: the home still holds the computed
+-        // value, so restore the pre-instruction snapshot taken in v7 by
+-        // `fp_preserve_home`. (Reloading the context array would lose a still-dirty
+-        // home from an earlier instruction of the block.)
+-        macro_rules! bail_restore {
+-            () => {{
+-                asm.emit(a64::vorr(home, 7, 7));
+-            }};
+-        }
+         asm.emit(a64::mrs_fpsr(13));
+         asm.emit(a64::msr_fpcr(14));
+         asm.emit(a64::msr_fpsr(15));
+@@ -11676,9 +11663,10 @@
+         // one has an x86 response the host does not reproduce (unmasked delivery, underflow
+         // tininess, invalid): the general step decides it. IOC covers signaling NaNs; IDC
+         // indicates an input denormal. Both are checked below.
++        let bad = if in_place { asm.label() } else { exit };
++        debug_assert!(scalar_ftz.is_none() || in_place);
+         if let Some(shape) = scalar_ftz {
+             let safe = asm.label();
+-            let bad = asm.label();
+             asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+             asm.emit(a64::ldr_imm(4, 14, 14, 0));
+             asm.tbz_to(14, 15, safe);
+@@ -11697,46 +11685,23 @@
+                 asm.emit(a64::ubfx(false, 12, 12, 24, 7));
+                 asm.cbz_to(false, 12, bad);
+             }
+-            asm.b_to(safe);
+-            asm.bind(bad);
+-            bail_restore!();
+-            asm.b_to(exit);
+             asm.bind(safe);
+         }
+         asm.emit(a64::and_imm(false, 12, 13, 0xf).unwrap());
++        asm.cbnz_to(false, 12, bad);
++        if nan_bail {
++            asm.cbnz_to(true, 10, bad);
++        }
+         if in_place {
+-            let bad = asm.label();
+             let cont = asm.label();
+-            asm.cbnz_to(false, 12, bad);
+-            asm.b_to(cont);
++            asm.tbz_to(13, 7, cont); // IDC
+             asm.bind(bad);
+-            bail_restore!();
++            // Restore the pre-instruction snapshot. The context can be stale for a dirty home.
++            asm.emit(a64::vorr(home, 7, 7));
+             asm.b_to(exit);
+             asm.bind(cont);
+-            let bad = asm.label();
+-            let cont = asm.label();
+-            asm.tbnz_to(13, 7, bad); // IDC
+-            asm.b_to(cont);
+-            asm.bind(bad);
+-            bail_restore!();
+-            asm.b_to(exit);
+-            asm.bind(cont);
+-            if nan_bail {
+-                let bad = asm.label();
+-                let cont = asm.label();
+-                asm.cbnz_to(true, 10, bad);
+-                asm.b_to(cont);
+-                asm.bind(bad);
+-                bail_restore!();
+-                asm.b_to(exit);
+-                asm.bind(cont);
+-            }
+         } else {
+-            asm.cbnz_to(false, 12, exit);
+-            asm.tbnz_to(13, 7, exit); // IDC
+-            if nan_bail {
+-                asm.cbnz_to(true, 10, exit);
+-            }
++            asm.tbnz_to(13, 7, exit);
+         }
+         // MXCSR gets the flags the general step would set: PE for an inexact result and DE for a
+         // denormal operand (x17; the host raised no exception for it).
+@@ -12067,64 +12032,21 @@
+     /// `fp_finish` in-place (the high half needs no restore: ctx.ymm_hi[dst]
+     /// still holds the pre-instruction value until the commit store).
+     fn fp_finish256(&mut self, dst: u8, nan_bail: bool) {
+-        let exit = self.exit_before();
+-        let home = Self::xmm_home(dst);
+-        let asm = &mut self.asm;
+-        macro_rules! bail_restore {
+-            () => {{
+-                asm.emit(a64::vorr(home, 7, 7));
+-            }};
+-        }
+-        asm.emit(a64::mrs_fpsr(13));
+-        asm.emit(a64::msr_fpcr(14));
+-        asm.emit(a64::msr_fpsr(15));
+-        asm.emit(a64::and_imm(false, 12, 13, 0xf).unwrap());
+-        let bad = asm.label();
+-        let cont = asm.label();
+-        asm.cbnz_to(false, 12, bad);
+-        asm.b_to(cont);
+-        asm.bind(bad);
+-        bail_restore!();
+-        asm.b_to(exit);
+-        asm.bind(cont);
+-        let bad = asm.label();
+-        let cont = asm.label();
+-        asm.tbnz_to(13, 7, bad);
+-        asm.b_to(cont);
+-        asm.bind(bad);
+-        bail_restore!();
+-        asm.b_to(exit);
+-        asm.bind(cont);
+-        if nan_bail {
+-            let bad = asm.label();
+-            let cont = asm.label();
+-            asm.cbnz_to(true, 10, bad);
+-            asm.b_to(cont);
+-            asm.bind(bad);
+-            bail_restore!();
+-            asm.b_to(exit);
+-            asm.bind(cont);
+-        }
+-        asm.emit(a64::and_imm(false, 13, 13, 0x10).unwrap());
+-        asm.emit(a64::lsl_imm(false, 13, 13, 1));
+-        asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
+-        asm.emit(a64::orr_reg(false, 13, 13, 17));
+-        let no_pe = asm.label();
+-        asm.cbz_to(false, 13, no_pe);
+-        asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+-        asm.emit(a64::ldr_imm(4, 17, 14, 0));
+-        asm.emit(a64::orr_reg(false, 17, 17, 13));
+-        asm.emit(a64::str_imm(4, 17, 14, 0));
+-        asm.bind(no_pe);
+-        self.xmm_mark_dirty(dst);
++        self.fp_finish(dst, nan_bail, false, true);
+     }
+
+     fn bounded_fp_env(&mut self, slow: Label) {
+-        // Bounded inputs cannot set DE, overflow, underflow, or invalid. With guest PE
+-        // already set, restore the host FPSR only when its original IXC was clear.
+-        self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
+-        self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
+-        self.asm.tbz_to(12, 5, slow);
++        // Only IXC can change. If PE is clear, an existing host IXC would hide a
++        // new inexact result. Use the full save/clear/restore path in that case.
++        // Keep the MXCSR pointer and value in x9/w12 through defer_fp_inexact.
++        self.asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
++        self.asm.emit(a64::ldr_imm(4, 12, 9, 0));
++        let admitted = self.asm.label();
++        self.asm.tbnz_to(12, 5, admitted);
++        // Sticky DE is a hint to skip speculative range checks on denormal streams.
++        self.asm.tbnz_to(12, 1, slow);
++        self.asm.tbnz_to(15, 4, slow);
++        self.asm.bind(admitted);
+         self.asm.cbnz_to(true, 14, slow);
+         self.asm.tbnz_to(12, 13, slow);
+         self.asm.tbnz_to(12, 14, slow);
+@@ -12132,6 +12054,14 @@
+
+     fn defer_fp_inexact(&mut self, done: Label) {
+         self.asm.tbnz_to(15, 4, done);
++        // With PE clear, exact results leave both environments untouched.
++        let record = self.asm.label();
++        self.asm.tbnz_to(12, 5, record);
++        self.asm.emit(a64::mrs_fpsr(13));
++        self.asm.tbz_to(13, 4, done);
++        self.asm.emit(a64::orr_imm(false, 12, 12, 0x20).unwrap());
++        self.asm.emit(a64::str_imm(4, 12, 9, 0));
++        self.asm.bind(record);
+         // Record the original status once; later bounded operations may retain IXC.
+         self.asm
+             .emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
+@@ -12199,21 +12129,17 @@
+             self.asm.emit(a64::movz(false, 13, 0x4000, 1));
+             self.asm.emit(a64::fmov_s_w(4, 13));
+             self.asm.emit(a64::dup4s(4, 4));
+-            for (index, vector) in [dreg, sreg].into_iter().enumerate() {
++            for (vector, out) in [(dreg, 5), (sreg, 2)] {
+                 self.asm.emit(a64::shl4s(2, vector, 1));
+                 self.asm.emit(a64::cmeq_zero4s(3, 2));
+                 self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, 2, 4));
+-                self.asm.emit(a64::vbic(2, 2, 3));
+-                if index == 0 {
+-                    self.asm.emit(a64::vorr(5, 2, 2));
+-                } else {
+-                    self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 5, 2));
+-                }
++                self.asm.emit(a64::vbic(out, 2, 3));
+             }
++            self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 5, 2));
+             self.asm.emit(a64::umaxv4s(5, 5));
+             self.asm.emit(a64::fmov_w_s(13, 5));
+-            self.asm.emit(a64::movz(false, 12, 0x7f00, 1));
+-            self.asm.emit(a64::sub_reg(true, 13, 13, 12, LSL, 0));
++            self.asm.emit(a64::movz(false, 11, 0x7f00, 1));
++            self.asm.emit(a64::sub_reg(true, 13, 13, 11, LSL, 0));
+             self.asm.tbz_to(13, 63, slow);
+             self.asm
+                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
+@@ -12246,8 +12172,12 @@
+             let ready = self.asm.label();
+             self.asm.cbnz_to(true, 14, slow);
+             self.asm.cbnz_to(true, 10, slow);
+-            self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
+-            self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
++            // All exits from bounded_fp_env and its range checks still have MXCSR
++            // in w12. Packed operand classification only writes w10 and w17.
++            if !bounded_packed {
++                self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
++                self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
++            }
+             self.asm.tbnz_to(12, 13, slow);
+             self.asm.tbnz_to(12, 14, slow);
+             self.asm
+@@ -12671,15 +12601,15 @@
+         self.bounded_fp_env(slow);
+         // This interval is exactly zero or biased exponent 96..=158 for every
+         // lane: max(y) < 159 << 24 and max(-y) <= (256 - 96) << 24.
+-        self.asm.emit(a64::movz(false, 12, 159 << 8, 1));
+-        self.asm.emit(a64::sub_reg(true, 13, 10, 12, LSL, 0));
++        self.asm.emit(a64::movz(false, 11, 159 << 8, 1));
++        self.asm.emit(a64::sub_reg(true, 13, 10, 11, LSL, 0));
+         self.asm.tbz_to(13, 63, slow);
+-        self.asm.emit(a64::movz(false, 12, 160 << 8, 1));
+-        self.asm.emit(a64::sub_reg(true, 13, 12, 17, LSL, 0));
++        self.asm.emit(a64::movz(false, 11, 160 << 8, 1));
++        self.asm.emit(a64::sub_reg(true, 13, 11, 17, LSL, 0));
+         self.asm.tbnz_to(13, 63, slow);
+         // Each nonzero input is a multiple of 2^-54 with magnitude below 2^32.
+         // Their exact fused result is a multiple of 2^-108 and has magnitude below
+-        // 2^65, so cancellation cannot underflow. Only inexact may be raised; PE is sticky.
++        // 2^65, so cancellation cannot underflow. Only inexact may be raised.
+         self.asm.emit(a64::fmla4s(0, 1, 6));
+         self.asm.emit(a64::fmla4s(dreg, freg, sreg));
+         self.defer_fp_inexact(done);

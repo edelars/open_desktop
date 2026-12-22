@@ -1,0 +1,2949 @@
+{
+  "baseline": "7e87c0ad5362c12b3f0c70b397dde8298a9b959b",
+  "jit_sha256": {
+    "A": "d514a6ae8787448ef0ca5eaddc195e78ed8d4141e3bf1e3c1e78b709025094df",
+    "B": "6d616556a47598e14ea36f99e31089c497e9f3cdb07477f6523ef547e709bfc5",
+    "C": "8b3cf55a01dff3f20126aa6187c41b0d39d2049cdc2d0510e5d7309511be81b5",
+    "D": "321f367dfb9cc22c09b90bad67bab08b6bfae7afb9ba17ee3257302f7870db38"
+  },
+  "test_sha256": {
+    "A": "fe8e18dff28c748fabe83b17f414e536047b6176623459580118794934f15ae7",
+    "B": "b0a7c54b04004c534ef724df7bd7ba07cf342cb10e617c4218ad12d1a674f80d",
+    "C": "ab9a4f49a47cfcc97f0f3fba2e01b9854d6843ab8162f5af2a6837f00fbeaa3d",
+    "D": "9ff9a017d41b505fc3a6bd39c3c9d7f97ea373cb4fe9c597025d3e7634281f2f"
+  },
+  "diag": {
+    "order": "ABCD",
+    "pid_uid_nice": [
+      [
+        52497,
+        501,
+        -5
+      ],
+      [
+        52501,
+        501,
+        -5
+      ],
+      [
+        52506,
+        501,
+        -5
+      ],
+      [
+        52589,
+        501,
+        -5
+      ]
+    ],
+    "rows": [
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 1,
+        "blocks": 1,
+        "words": [
+          160,
+          212,
+          132,
+          132
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 8,
+        "blocks": 1,
+        "words": [
+          1148,
+          1600,
+          952,
+          848
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 16,
+        "blocks": 1,
+        "words": [
+          2276,
+          3184,
+          1888,
+          1664
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 24,
+        "blocks": 1,
+        "words": [
+          3404,
+          4768,
+          2824,
+          2480
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 32,
+        "blocks": 1,
+        "words": [
+          4532,
+          6352,
+          3760,
+          3296
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 36,
+        "blocks": 1,
+        "words": [
+          5096,
+          7144,
+          4228,
+          3704
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 40,
+        "blocks": 1,
+        "words": [
+          5660,
+          7936,
+          4696,
+          4112
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 44,
+        "blocks": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          6224,
+          8748,
+          5164,
+          4520
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 48,
+        "blocks": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          6788,
+          9540,
+          5632,
+          4928
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 52,
+        "blocks": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          7352,
+          10332,
+          6100,
+          5336
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 56,
+        "blocks": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          7916,
+          11124,
+          6568,
+          5744
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 60,
+        "blocks": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          8480,
+          11916,
+          7036,
+          6152
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 62,
+        "blocks": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          8764,
+          12312,
+          7272,
+          6356
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 63,
+        "blocks": [
+          2,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          8928,
+          12512,
+          7388,
+          6460
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 64,
+        "blocks": [
+          2,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          9068,
+          12708,
+          7504,
+          6560
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 128,
+        "blocks": [
+          4,
+          4,
+          2,
+          2
+        ],
+        "words": [
+          18140,
+          25420,
+          15012,
+          13124
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "fma",
+        "length": 256,
+        "blocks": [
+          8,
+          8,
+          4,
+          4
+        ],
+        "words": [
+          36284,
+          50844,
+          30028,
+          26252
+        ]
+      },
+      {
+        "test": "ARENA",
+        "order": "Relaxed",
+        "form": "fma",
+        "bytes": 1048576,
+        "stubs": 336,
+        "blocks": [
+          129,
+          134,
+          69,
+          69
+        ],
+        "drops": [
+          2,
+          3,
+          1,
+          1
+        ],
+        "used": [
+          282672,
+          218080,
+          882768,
+          645888
+        ],
+        "general": [
+          3,
+          4,
+          2,
+          2
+        ]
+      },
+      {
+        "test": "ARENA",
+        "order": "Relaxed",
+        "form": "fma",
+        "bytes": 16777216,
+        "drops": 0,
+        "stubs": 336,
+        "general": 1,
+        "blocks": [
+          129,
+          134,
+          69,
+          69
+        ],
+        "used": [
+          2322880,
+          3255072,
+          1922816,
+          1681472
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 1,
+        "blocks": 1,
+        "words": 116
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 8,
+        "blocks": 1,
+        "words": [
+          988,
+          1092,
+          932,
+          932
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 16,
+        "blocks": 1,
+        "words": [
+          1976,
+          2184,
+          1860,
+          1860
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 24,
+        "blocks": 1,
+        "words": [
+          2964,
+          3276,
+          2792,
+          2792
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 32,
+        "blocks": 1,
+        "words": [
+          3952,
+          4368,
+          3720,
+          3720
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 36,
+        "blocks": 1,
+        "words": [
+          4448,
+          4916,
+          4184,
+          4184
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 40,
+        "blocks": 1,
+        "words": [
+          4940,
+          5460,
+          4652,
+          4652
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 44,
+        "blocks": 1,
+        "words": [
+          5436,
+          6008,
+          5116,
+          5116
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 48,
+        "blocks": 1,
+        "words": [
+          5928,
+          6552,
+          5580,
+          5580
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 52,
+        "blocks": 1,
+        "words": [
+          6424,
+          7100,
+          6044,
+          6044
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 56,
+        "blocks": 1,
+        "words": [
+          6916,
+          7644,
+          6512,
+          6512
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 60,
+        "blocks": 1,
+        "words": [
+          7412,
+          8192,
+          6976,
+          6976
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 62,
+        "blocks": 1,
+        "words": [
+          7648,
+          8428,
+          7216,
+          7216
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 63,
+        "blocks": 1,
+        "words": [
+          7756,
+          8536,
+          7320,
+          7320
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 64,
+        "blocks": 1,
+        "words": [
+          7904,
+          8736,
+          7440,
+          7440
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 128,
+        "blocks": 2,
+        "words": [
+          15812,
+          17476,
+          14884,
+          14884
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "mixed",
+        "length": 256,
+        "blocks": 4,
+        "words": [
+          31628,
+          34956,
+          29772,
+          29772
+        ]
+      },
+      {
+        "test": "ARENA",
+        "order": "Relaxed",
+        "form": "mixed",
+        "bytes": 1048576,
+        "stubs": 336,
+        "blocks": [
+          70,
+          102,
+          70,
+          70
+        ],
+        "drops": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "used": [
+          1003440,
+          179440,
+          885072,
+          885072
+        ],
+        "general": [
+          2,
+          3,
+          2,
+          2
+        ]
+      },
+      {
+        "test": "ARENA",
+        "order": "Relaxed",
+        "form": "mixed",
+        "bytes": 16777216,
+        "drops": 0,
+        "stubs": 336,
+        "general": 1,
+        "blocks": [
+          70,
+          104,
+          70,
+          70
+        ],
+        "used": [
+          2026000,
+          2240912,
+          1907504,
+          1907504
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 1,
+        "blocks": 1,
+        "words": 116
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 8,
+        "blocks": 1,
+        "words": 896
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 16,
+        "blocks": 1,
+        "words": 1792
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 24,
+        "blocks": 1,
+        "words": 2688
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 32,
+        "blocks": 1,
+        "words": 3584
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 36,
+        "blocks": 1,
+        "words": 4032
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 40,
+        "blocks": 1,
+        "words": 4480
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 44,
+        "blocks": 1,
+        "words": 4928
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 48,
+        "blocks": 1,
+        "words": 5376
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 52,
+        "blocks": 1,
+        "words": 5824
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 56,
+        "blocks": 1,
+        "words": 6272
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 60,
+        "blocks": 1,
+        "words": 6720
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 62,
+        "blocks": 1,
+        "words": 6960
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 63,
+        "blocks": 1,
+        "words": 7064
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 64,
+        "blocks": 1,
+        "words": 7168
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 128,
+        "blocks": 2,
+        "words": 14340
+      },
+      {
+        "test": "SIZE",
+        "order": "Relaxed",
+        "form": "sse",
+        "length": 256,
+        "blocks": 4,
+        "words": 28684
+      },
+      {
+        "test": "ARENA",
+        "order": "Relaxed",
+        "form": "sse",
+        "bytes": 1048576,
+        "blocks": 68,
+        "drops": 1,
+        "used": 796240,
+        "stubs": 336,
+        "general": 2
+      },
+      {
+        "test": "ARENA",
+        "order": "Relaxed",
+        "form": "sse",
+        "bytes": 16777216,
+        "blocks": 68,
+        "drops": 0,
+        "used": 1840848,
+        "stubs": 336,
+        "general": 1
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 1,
+        "blocks": 1,
+        "words": [
+          164,
+          220,
+          140,
+          140
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 8,
+        "blocks": 1,
+        "words": [
+          1156,
+          1608,
+          960,
+          856
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 16,
+        "blocks": 1,
+        "words": [
+          2284,
+          3192,
+          1896,
+          1672
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 24,
+        "blocks": 1,
+        "words": [
+          3412,
+          4776,
+          2832,
+          2488
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 32,
+        "blocks": 1,
+        "words": [
+          4540,
+          6360,
+          3768,
+          3304
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 36,
+        "blocks": 1,
+        "words": [
+          5104,
+          7152,
+          4236,
+          3712
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 40,
+        "blocks": 1,
+        "words": [
+          5668,
+          7944,
+          4704,
+          4120
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 44,
+        "blocks": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          6232,
+          8764,
+          5172,
+          4528
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 48,
+        "blocks": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          6796,
+          9556,
+          5640,
+          4936
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 52,
+        "blocks": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          7360,
+          10348,
+          6108,
+          5344
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 56,
+        "blocks": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          7924,
+          11140,
+          6576,
+          5752
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 60,
+        "blocks": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          8488,
+          11932,
+          7044,
+          6160
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 62,
+        "blocks": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          8768,
+          12328,
+          7280,
+          6364
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 63,
+        "blocks": [
+          2,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          8940,
+          12528,
+          7396,
+          6464
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 64,
+        "blocks": [
+          2,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          9080,
+          12724,
+          7512,
+          6568
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 128,
+        "blocks": [
+          4,
+          4,
+          2,
+          2
+        ],
+        "words": [
+          18160,
+          25452,
+          15028,
+          13136
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "fma",
+        "length": 256,
+        "blocks": [
+          8,
+          8,
+          4,
+          4
+        ],
+        "words": [
+          36320,
+          50908,
+          30060,
+          26272
+        ]
+      },
+      {
+        "test": "ARENA",
+        "order": "Tso",
+        "form": "fma",
+        "bytes": 1048576,
+        "stubs": 368,
+        "blocks": [
+          129,
+          134,
+          69,
+          69
+        ],
+        "drops": [
+          2,
+          3,
+          1,
+          1
+        ],
+        "used": [
+          282896,
+          218336,
+          883648,
+          646256
+        ],
+        "general": [
+          3,
+          4,
+          2,
+          2
+        ]
+      },
+      {
+        "test": "ARENA",
+        "order": "Tso",
+        "form": "fma",
+        "bytes": 16777216,
+        "drops": 0,
+        "stubs": 368,
+        "general": 1,
+        "blocks": [
+          129,
+          134,
+          69,
+          69
+        ],
+        "used": [
+          2324816,
+          3259136,
+          1924736,
+          1682400
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 1,
+        "blocks": 1,
+        "words": 124
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 8,
+        "blocks": 1,
+        "words": [
+          996,
+          1100,
+          940,
+          940
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 16,
+        "blocks": 1,
+        "words": [
+          1988,
+          2196,
+          1872,
+          1872
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 24,
+        "blocks": 1,
+        "words": [
+          2976,
+          3288,
+          2804,
+          2804
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 32,
+        "blocks": 1,
+        "words": [
+          3968,
+          4384,
+          3736,
+          3736
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 36,
+        "blocks": 1,
+        "words": [
+          4464,
+          4932,
+          4200,
+          4200
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 40,
+        "blocks": 1,
+        "words": [
+          4956,
+          5476,
+          4668,
+          4668
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 44,
+        "blocks": 1,
+        "words": [
+          5452,
+          6024,
+          5132,
+          5132
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 48,
+        "blocks": 1,
+        "words": [
+          5948,
+          6572,
+          5600,
+          5600
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 52,
+        "blocks": 1,
+        "words": [
+          6444,
+          7120,
+          6064,
+          6064
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 56,
+        "blocks": 1,
+        "words": [
+          6936,
+          7664,
+          6532,
+          6532
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 60,
+        "blocks": 1,
+        "words": [
+          7432,
+          8212,
+          6996,
+          6996
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 62,
+        "blocks": 1,
+        "words": [
+          7672,
+          8452,
+          7236,
+          7236
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 63,
+        "blocks": 1,
+        "words": [
+          7776,
+          8556,
+          7344,
+          7344
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 64,
+        "blocks": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "words": [
+          7928,
+          8772,
+          7464,
+          7464
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 128,
+        "blocks": [
+          2,
+          4,
+          2,
+          2
+        ],
+        "words": [
+          15860,
+          17548,
+          14932,
+          14932
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "mixed",
+        "length": 256,
+        "blocks": [
+          4,
+          8,
+          4,
+          4
+        ],
+        "words": [
+          31724,
+          35100,
+          29868,
+          29868
+        ]
+      },
+      {
+        "test": "ARENA",
+        "order": "Tso",
+        "form": "mixed",
+        "bytes": 1048576,
+        "stubs": 368,
+        "blocks": [
+          70,
+          129,
+          70,
+          70
+        ],
+        "drops": [
+          1,
+          2,
+          1,
+          1
+        ],
+        "used": [
+          1006496,
+          197696,
+          887952,
+          887952
+        ],
+        "general": [
+          2,
+          3,
+          2,
+          2
+        ]
+      },
+      {
+        "test": "ARENA",
+        "order": "Tso",
+        "form": "mixed",
+        "bytes": 16777216,
+        "drops": 0,
+        "stubs": 368,
+        "general": 1,
+        "blocks": [
+          70,
+          129,
+          70,
+          70
+        ],
+        "used": [
+          2032144,
+          2249360,
+          1913664,
+          1913664
+        ]
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 1,
+        "blocks": 1,
+        "words": 124
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 8,
+        "blocks": 1,
+        "words": 908
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 16,
+        "blocks": 1,
+        "words": 1804
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 24,
+        "blocks": 1,
+        "words": 2704
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 32,
+        "blocks": 1,
+        "words": 3600
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 36,
+        "blocks": 1,
+        "words": 4048
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 40,
+        "blocks": 1,
+        "words": 4500
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 44,
+        "blocks": 1,
+        "words": 4948
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 48,
+        "blocks": 1,
+        "words": 5396
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 52,
+        "blocks": 1,
+        "words": 5844
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 56,
+        "blocks": 1,
+        "words": 6296
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 60,
+        "blocks": 1,
+        "words": 6744
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 62,
+        "blocks": 1,
+        "words": 6984
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 63,
+        "blocks": 1,
+        "words": 7088
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 64,
+        "blocks": 1,
+        "words": 7192
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 128,
+        "blocks": 2,
+        "words": 14388
+      },
+      {
+        "test": "SIZE",
+        "order": "Tso",
+        "form": "sse",
+        "length": 256,
+        "blocks": 4,
+        "words": 28780
+      },
+      {
+        "test": "ARENA",
+        "order": "Tso",
+        "form": "sse",
+        "bytes": 1048576,
+        "blocks": 68,
+        "drops": 1,
+        "used": 798880,
+        "stubs": 368,
+        "general": 2
+      },
+      {
+        "test": "ARENA",
+        "order": "Tso",
+        "form": "sse",
+        "bytes": 16777216,
+        "blocks": 68,
+        "drops": 0,
+        "used": 1846960,
+        "stubs": 368,
+        "general": 1
+      }
+    ]
+  },
+  "perf": {
+    "order": "ACDDCADCAACD",
+    "pid_uid_nice": [
+      [
+        52686,
+        501,
+        -5
+      ],
+      [
+        52719,
+        501,
+        -5
+      ],
+      [
+        52724,
+        501,
+        -5
+      ],
+      [
+        52729,
+        501,
+        -5
+      ],
+      [
+        52811,
+        501,
+        -5
+      ],
+      [
+        52815,
+        501,
+        -5
+      ],
+      [
+        52822,
+        501,
+        -5
+      ],
+      [
+        52854,
+        501,
+        -5
+      ],
+      [
+        52858,
+        501,
+        -5
+      ],
+      [
+        52944,
+        501,
+        -5
+      ],
+      [
+        52949,
+        501,
+        -5
+      ],
+      [
+        52970,
+        501,
+        -5
+      ]
+    ],
+    "rows": [
+      {
+        "test": "TIME",
+        "order": "Relaxed",
+        "form": "fma",
+        "mode": "bounded",
+        "blocks": 4,
+        "words": [
+          18172,
+          15076,
+          13200,
+          13200,
+          15076,
+          18172,
+          13200,
+          15076,
+          18172,
+          18172,
+          15076,
+          13200
+        ],
+        "cold_ns": [
+          104301625,
+          32765333,
+          30629000,
+          30477125,
+          32135916,
+          104417625,
+          30274625,
+          32178459,
+          104664084,
+          103466291,
+          31672542,
+          30434542
+        ],
+        "warm_ns": [
+          102690125,
+          31198083,
+          29549375,
+          29635708,
+          30907916,
+          104780417,
+          29601916,
+          31159584,
+          102852875,
+          101671125,
+          30840500,
+          29197500
+        ]
+      },
+      {
+        "test": "TIME",
+        "order": "Relaxed",
+        "form": "mixed",
+        "mode": "bounded",
+        "blocks": 4,
+        "words": [
+          15872,
+          14944,
+          14944,
+          14944,
+          14944,
+          15872,
+          14944,
+          14944,
+          15872,
+          15872,
+          14944,
+          14944
+        ],
+        "cold_ns": [
+          44929375,
+          17367000,
+          17277917,
+          17258625,
+          17305083,
+          45220375,
+          17230417,
+          17224166,
+          45255208,
+          44659708,
+          17055375,
+          17083167
+        ],
+        "warm_ns": [
+          44935375,
+          16677500,
+          16709167,
+          16560291,
+          16590292,
+          44679750,
+          16467208,
+          16651500,
+          44478250,
+          44548417,
+          16439333,
+          16454166
+        ]
+      },
+      {
+        "test": "TIME",
+        "order": "Relaxed",
+        "form": "fma",
+        "mode": "exact",
+        "blocks": 4,
+        "words": [
+          18172,
+          15076,
+          13200,
+          13200,
+          15076,
+          18172,
+          13200,
+          15076,
+          18172,
+          18172,
+          15076,
+          13200
+        ],
+        "cold_ns": [
+          113316541,
+          83125292,
+          81940750,
+          82059292,
+          83054416,
+          104623916,
+          82024708,
+          83170084,
+          103898208,
+          102945834,
+          83233750,
+          80358417
+        ],
+        "warm_ns": [
+          110488792,
+          82280333,
+          80365042,
+          80100791,
+          81580333,
+          104355000,
+          80722708,
+          82016041,
+          102433375,
+          101749958,
+          81032666,
+          79459834
+        ]
+      },
+      {
+        "test": "TIME",
+        "order": "Relaxed",
+        "form": "fma",
+        "mode": "wide",
+        "blocks": 4,
+        "words": [
+          18172,
+          15076,
+          13200,
+          13200,
+          15076,
+          18172,
+          13200,
+          15076,
+          18172,
+          18172,
+          15076,
+          13200
+        ],
+        "cold_ns": [
+          106272584,
+          82979500,
+          81359792,
+          81289333,
+          83201083,
+          106181875,
+          85001125,
+          83111000,
+          104320292,
+          103109208,
+          82823459,
+          80221708
+        ],
+        "warm_ns": [
+          104534208,
+          81760041,
+          80501250,
+          80375458,
+          81894500,
+          104428500,
+          80343791,
+          82011667,
+          103129792,
+          101768375,
+          82212291,
+          79503416
+        ]
+      },
+      {
+        "test": "TIME",
+        "order": "Relaxed",
+        "form": "fma",
+        "mode": "denorm",
+        "blocks": 4,
+        "words": [
+          18172,
+          15076,
+          13200,
+          13200,
+          15076,
+          18172,
+          13200,
+          15076,
+          18172,
+          18172,
+          15076,
+          13200
+        ],
+        "cold_ns": [
+          117969708,
+          93029958,
+          92412208,
+          92696792,
+          93240958,
+          117010209,
+          92872292,
+          93024458,
+          115876541,
+          112683459,
+          94264834,
+          91112500
+        ],
+        "warm_ns": [
+          115241291,
+          91989708,
+          90961500,
+          90919917,
+          92143042,
+          117050333,
+          90870458,
+          91503166,
+          114478833,
+          111318000,
+          93270084,
+          90163584
+        ]
+      },
+      {
+        "test": "TIME",
+        "order": "Relaxed",
+        "form": "sse",
+        "mode": "bounded",
+        "blocks": 4,
+        "words": 14416,
+        "cold_ns": [
+          9622000,
+          9625542,
+          9698667,
+          9597750,
+          9695416,
+          9786208,
+          9560000,
+          9540375,
+          9646708,
+          9696959,
+          9565000,
+          9545875
+        ],
+        "warm_ns": [
+          9003833,
+          9064459,
+          9083041,
+          9034833,
+          9004625,
+          9184167,
+          9062542,
+          8995875,
+          9060750,
+          8997750,
+          8966583,
+          8969417
+        ]
+      },
+      {
+        "test": "TIME",
+        "order": "Tso",
+        "form": "fma",
+        "mode": "bounded",
+        "blocks": 4,
+        "words": [
+          18208,
+          15120,
+          13240,
+          13240,
+          15120,
+          18208,
+          13240,
+          15120,
+          18208,
+          18208,
+          15120,
+          13240
+        ],
+        "cold_ns": [
+          104929208,
+          31412042,
+          29844583,
+          29927834,
+          31190042,
+          105442625,
+          29279916,
+          31172583,
+          104736959,
+          103428208,
+          31197459,
+          29596042
+        ],
+        "warm_ns": [
+          103554083,
+          30960875,
+          29377125,
+          29371042,
+          30710209,
+          103314042,
+          29335750,
+          30676708,
+          102916375,
+          102077583,
+          30708583,
+          29220667
+        ]
+      },
+      {
+        "test": "TIME",
+        "order": "Tso",
+        "form": "mixed",
+        "mode": "bounded",
+        "blocks": 4,
+        "words": [
+          15940,
+          15020,
+          15020,
+          15020,
+          15020,
+          15940,
+          15020,
+          15020,
+          15940,
+          15940,
+          15020,
+          15020
+        ],
+        "cold_ns": [
+          51040625,
+          20695125,
+          20709875,
+          20718542,
+          20510084,
+          51294333,
+          20736250,
+          20506375,
+          50959000,
+          49484792,
+          20520875,
+          20522625
+        ],
+        "warm_ns": [
+          50297583,
+          20008125,
+          20062833,
+          20073000,
+          20083417,
+          50580792,
+          20064042,
+          19950250,
+          50409083,
+          48720500,
+          19966042,
+          19995167
+        ]
+      },
+      {
+        "test": "TIME",
+        "order": "Tso",
+        "form": "fma",
+        "mode": "exact",
+        "blocks": 4,
+        "words": [
+          18208,
+          15120,
+          13240,
+          13240,
+          15120,
+          18208,
+          13240,
+          15120,
+          18208,
+          18208,
+          15120,
+          13240
+        ],
+        "cold_ns": [
+          103946792,
+          82855167,
+          81184333,
+          81792875,
+          83342334,
+          104133333,
+          81472000,
+          82162167,
+          103958667,
+          103138791,
+          82948250,
+          80283917
+        ],
+        "warm_ns": [
+          103758250,
+          81809042,
+          80182250,
+          80374000,
+          81502625,
+          103067625,
+          80389333,
+          81403208,
+          102731750,
+          101828042,
+          81553500,
+          79793792
+        ]
+      },
+      {
+        "test": "TIME",
+        "order": "Tso",
+        "form": "fma",
+        "mode": "wide",
+        "blocks": 4,
+        "words": [
+          18208,
+          15120,
+          13240,
+          13240,
+          15120,
+          18208,
+          13240,
+          15120,
+          18208,
+          18208,
+          15120,
+          13240
+        ],
+        "cold_ns": [
+          104578375,
+          82877916,
+          81590500,
+          81865084,
+          83036709,
+          105985167,
+          81652875,
+          83074542,
+          104379750,
+          103075917,
+          83166500,
+          80234792
+        ],
+        "warm_ns": [
+          103900166,
+          81800667,
+          80356042,
+          82349833,
+          81709042,
+          104137625,
+          80187750,
+          82110834,
+          102923708,
+          102077125,
+          82004208,
+          79503000
+        ]
+      },
+      {
+        "test": "TIME",
+        "order": "Tso",
+        "form": "fma",
+        "mode": "denorm",
+        "blocks": 4,
+        "words": [
+          18208,
+          15120,
+          13240,
+          13240,
+          15120,
+          18208,
+          13240,
+          15120,
+          18208,
+          18208,
+          15120,
+          13240
+        ],
+        "cold_ns": [
+          117432291,
+          93394542,
+          92254708,
+          100882250,
+          93349667,
+          117339125,
+          92773958,
+          93245125,
+          116037292,
+          112658125,
+          94287500,
+          91152042
+        ],
+        "warm_ns": [
+          115119625,
+          91960917,
+          90916541,
+          100995250,
+          92032583,
+          115262708,
+          90925208,
+          91717291,
+          118212208,
+          111371375,
+          92212334,
+          90216084
+        ]
+      },
+      {
+        "test": "TIME",
+        "order": "Tso",
+        "form": "sse",
+        "mode": "bounded",
+        "blocks": 4,
+        "words": 14492,
+        "cold_ns": [
+          13089458,
+          13008084,
+          13052208,
+          13546208,
+          13108708,
+          13101208,
+          12976958,
+          13081167,
+          13669000,
+          12936875,
+          12942959,
+          12936083
+        ],
+        "warm_ns": [
+          12488041,
+          12468708,
+          12452292,
+          12909750,
+          12444667,
+          12540459,
+          12465375,
+          12495542,
+          13034709,
+          12379416,
+          12337625,
+          12351083
+        ]
+      },
+      {
+        "test": "fma256_turbo_screening_microbench",
+        "order": "Relaxed",
+        "instructions": 4000002,
+        "retired": 4000001,
+        "compiled": 2,
+        "cold_ns": [
+          113821000,
+          15868250,
+          15155583,
+          16025250,
+          15886042,
+          113143083,
+          14852250,
+          15791125,
+          116969959,
+          112273583,
+          15756666,
+          14991875
+        ],
+        "warm_ns": [
+          111406125,
+          15773750,
+          15038000,
+          15753542,
+          15913125,
+          113343750,
+          15096833,
+          15755000,
+          114873542,
+          112913750,
+          15543708,
+          15073125
+        ],
+        "generated_words": [
+          2368,
+          1976,
+          1768,
+          1768,
+          1976,
+          2368,
+          1768,
+          1976,
+          2368,
+          2368,
+          1976,
+          1768
+        ]
+      },
+      {
+        "test": "fma256_turbo_screening_microbench",
+        "order": "Tso",
+        "instructions": 4000002,
+        "retired": 4000001,
+        "compiled": 2,
+        "cold_ns": [
+          113710375,
+          15830250,
+          15291125,
+          15782042,
+          15763333,
+          114005458,
+          15322000,
+          15703667,
+          111003916,
+          112960791,
+          15777834,
+          15200208
+        ],
+        "warm_ns": [
+          111880833,
+          15716917,
+          15174250,
+          15127333,
+          15636875,
+          113625542,
+          15370333,
+          15633375,
+          111691250,
+          112461583,
+          15541000,
+          15002709
+        ],
+        "generated_words": [
+          2396,
+          2008,
+          1796,
+          1796,
+          2008,
+          2396,
+          1796,
+          2008,
+          2396,
+          2396,
+          2008,
+          1796
+        ]
+      }
+    ]
+  },
+  "ctl": {
+    "order": "ADDADAAD",
+    "pid_uid_nice": [
+      [
+        53075,
+        501,
+        -5
+      ],
+      [
+        53079,
+        501,
+        -5
+      ],
+      [
+        53082,
+        501,
+        -5
+      ],
+      [
+        53085,
+        501,
+        -5
+      ],
+      [
+        53091,
+        501,
+        -5
+      ],
+      [
+        53093,
+        501,
+        -5
+      ],
+      [
+        53117,
+        501,
+        -5
+      ],
+      [
+        53153,
+        501,
+        -5
+      ]
+    ],
+    "rows": [
+      {
+        "test": "cvtsi_lerp_fallback_range_microbench",
+        "fallback_range": "true",
+        "iterations": 100000,
+        "instructions": 1900007,
+        "retired": 1900006,
+        "compiled_cold": 2,
+        "compiled_warm": 0,
+        "general_cold": 1,
+        "general_warm": 1,
+        "cold_ns": [
+          20216458,
+          20213084,
+          20255625,
+          20289083,
+          20287417,
+          20071083,
+          22004917,
+          21358958
+        ],
+        "warm_ns": [
+          19773208,
+          19787458,
+          19800125,
+          19812375,
+          19842792,
+          19809500,
+          21755542,
+          19798417
+        ]
+      },
+      {
+        "test": "cvtsi_lerp_normal_microbench",
+        "fallback_range": "false",
+        "iterations": 100000,
+        "instructions": 1900007,
+        "retired": 1900006,
+        "compiled_cold": 2,
+        "compiled_warm": 0,
+        "general_cold": 1,
+        "general_warm": 1,
+        "cold_ns": [
+          15432542,
+          15595834,
+          15806667,
+          15385083,
+          15858042,
+          15466916,
+          16946042,
+          15785541
+        ],
+        "warm_ns": [
+          15173042,
+          15203250,
+          15156541,
+          15140666,
+          15146917,
+          15125000,
+          16839791,
+          15172792
+        ]
+      },
+      {
+        "test": "hdr_scalar_daz_ftz_microbench",
+        "mode": "dual",
+        "iterations": 50000,
+        "instructions": 2550003,
+        "turbo_retired": 2550002,
+        "general_steps": 1,
+        "cold_ns": [
+          37893584,
+          37877209,
+          37913666,
+          37866959,
+          38164542,
+          37873416,
+          42220333,
+          38181250
+        ],
+        "warm_ns": [
+          37318791,
+          37493084,
+          37403334,
+          37440000,
+          37407500,
+          37328000,
+          41608167,
+          37382250
+        ]
+      },
+      {
+        "test": "legacy_sse_background_row_microbench",
+        "turbo_retired": 21200003,
+        "instructions_executed": 21200004,
+        "iterations": 100000,
+        "compiled_cold": 8,
+        "compiled_warm": 0,
+        "general_cold": 1,
+        "general_warm": 1,
+        "mxcsr": "0x1f80",
+        "cold_ns": [
+          118708958,
+          119831000,
+          119086209,
+          113485542,
+          120591250,
+          115044958,
+          123057208,
+          119448916
+        ],
+        "warm_ns": [
+          118240583,
+          117167208,
+          118678250,
+          113430500,
+          117496625,
+          113244833,
+          119804833,
+          118754959
+        ]
+      },
+      {
+        "test": "legacy_sse_background_row_subnormal_microbench",
+        "turbo_retired": 6360003,
+        "instructions_executed": 6360004,
+        "iterations": 30000,
+        "compiled_cold": 8,
+        "compiled_warm": 0,
+        "general_cold": 1,
+        "general_warm": 1,
+        "mxcsr": "0x1f82",
+        "cold_ns": [
+          42543667,
+          41546291,
+          41886125,
+          40189250,
+          41580083,
+          41020458,
+          41905459,
+          40692042
+        ],
+        "warm_ns": [
+          40584917,
+          39885458,
+          39916125,
+          39956291,
+          39800375,
+          38909458,
+          39922958,
+          39872125
+        ]
+      },
+      {
+        "test": "object_remover_sse_fpsr_microbench",
+        "iterations": 100000,
+        "instructions": 9900003,
+        "retired": 9900002,
+        "general_cold": 1,
+        "general_warm": 1,
+        "cold_ns": [
+          67183000,
+          61569750,
+          61507167,
+          61613125,
+          61575084,
+          61544041,
+          62561042,
+          61570458
+        ],
+        "warm_ns": [
+          61815125,
+          60696125,
+          60764125,
+          65497792,
+          60705375,
+          64074083,
+          64084917,
+          60935500
+        ]
+      },
+      {
+        "test": "vex256_background_26_instruction_microbench",
+        "turbo_retired": 2600001,
+        "instructions_executed": 2600002,
+        "iterations": 100000,
+        "compiled_cold": 2,
+        "compiled_warm": 0,
+        "general_cold": 1,
+        "general_warm": 1,
+        "mxcsr": "0x1f80",
+        "cold_ns": [
+          25626083,
+          25842917,
+          25562667,
+          27662459,
+          25551084,
+          28822416,
+          28159458,
+          25610250
+        ],
+        "warm_ns": [
+          25638709,
+          25373584,
+          25354208,
+          27749666,
+          25340791,
+          28421042,
+          27354375,
+          25367916
+        ]
+      }
+    ]
+  },
+  "repeat": {
+    "order": "DAADADDA",
+    "pid_uid_nice": [
+      [
+        62621,
+        501,
+        -5
+      ],
+      [
+        62624,
+        501,
+        -5
+      ],
+      [
+        62627,
+        501,
+        -5
+      ],
+      [
+        62658,
+        501,
+        -5
+      ],
+      [
+        62661,
+        501,
+        -5
+      ],
+      [
+        62665,
+        501,
+        -5
+      ],
+      [
+        62668,
+        501,
+        -5
+      ],
+      [
+        62671,
+        501,
+        -5
+      ]
+    ],
+    "rows": [
+      {
+        "test": "cvtsi_lerp_fallback_range_microbench",
+        "fallback_range": "true",
+        "iterations": 100000,
+        "instructions": 1900007,
+        "retired": 1900006,
+        "compiled_cold": 2,
+        "compiled_warm": 0,
+        "general_cold": 1,
+        "general_warm": 1,
+        "cold_ns": [
+          21684959,
+          21114917,
+          20993500,
+          21003709,
+          20431167,
+          20709333,
+          21186125,
+          20971709
+        ],
+        "warm_ns": [
+          20113542,
+          20071542,
+          20354750,
+          20160500,
+          20090333,
+          20476917,
+          20229292,
+          20272916
+        ]
+      },
+      {
+        "test": "cvtsi_lerp_normal_microbench",
+        "fallback_range": "false",
+        "iterations": 100000,
+        "instructions": 1900007,
+        "retired": 1900006,
+        "compiled_cold": 2,
+        "compiled_warm": 0,
+        "general_cold": 1,
+        "general_warm": 1,
+        "cold_ns": [
+          16604833,
+          16588041,
+          15885708,
+          15984000,
+          15884916,
+          16146166,
+          15535875,
+          16486166
+        ],
+        "warm_ns": [
+          15325667,
+          15723709,
+          15368333,
+          15253875,
+          15281750,
+          15265584,
+          15322584,
+          15273833
+        ]
+      },
+      {
+        "test": "hdr_scalar_daz_ftz_microbench",
+        "mode": "dual",
+        "iterations": 50000,
+        "instructions": 2550003,
+        "turbo_retired": 2550002,
+        "general_steps": 1,
+        "cold_ns": [
+          41231333,
+          38794959,
+          41036333,
+          40334583,
+          38294791,
+          39156834,
+          38499708,
+          38798875
+        ],
+        "warm_ns": [
+          40524375,
+          37686458,
+          39166541,
+          37621500,
+          37879750,
+          37796667,
+          37654542,
+          38260292
+        ]
+      },
+      {
+        "test": "legacy_sse_background_row_microbench",
+        "turbo_retired": 21200003,
+        "instructions_executed": 21200004,
+        "iterations": 100000,
+        "compiled_cold": 8,
+        "compiled_warm": 0,
+        "general_cold": 1,
+        "general_warm": 1,
+        "mxcsr": "0x1f80",
+        "cold_ns": [
+          122367667,
+          121999750,
+          121689459,
+          121192000,
+          122125291,
+          122228042,
+          121930083,
+          121896500
+        ],
+        "warm_ns": [
+          121284125,
+          119833500,
+          119912833,
+          120063625,
+          119757542,
+          120325708,
+          119859209,
+          119841333
+        ]
+      },
+      {
+        "test": "legacy_sse_background_row_subnormal_microbench",
+        "turbo_retired": 6360003,
+        "instructions_executed": 6360004,
+        "iterations": 30000,
+        "compiled_cold": 8,
+        "compiled_warm": 0,
+        "general_cold": 1,
+        "general_warm": 1,
+        "mxcsr": "0x1f82",
+        "cold_ns": [
+          42894291,
+          42279333,
+          42298625,
+          42141333,
+          42385292,
+          42311958,
+          42106792,
+          42077250
+        ],
+        "warm_ns": [
+          40280750,
+          40435792,
+          40311625,
+          40268875,
+          40329541,
+          40367375,
+          40351458,
+          40384000
+        ]
+      },
+      {
+        "test": "object_remover_sse_fpsr_microbench",
+        "iterations": 100000,
+        "instructions": 9900003,
+        "retired": 9900002,
+        "general_cold": 1,
+        "general_warm": 1,
+        "cold_ns": [
+          66857709,
+          64399709,
+          66916833,
+          66681375,
+          63667958,
+          67012416,
+          62654791,
+          62294625
+        ],
+        "warm_ns": [
+          66020125,
+          65879000,
+          66308833,
+          65847709,
+          65252667,
+          66140208,
+          62754333,
+          63917458
+        ]
+      },
+      {
+        "test": "vex256_background_26_instruction_microbench",
+        "turbo_retired": 2600001,
+        "instructions_executed": 2600002,
+        "iterations": 100000,
+        "compiled_cold": 2,
+        "compiled_warm": 0,
+        "general_cold": 1,
+        "general_warm": 1,
+        "mxcsr": "0x1f80",
+        "cold_ns": [
+          27835250,
+          27335125,
+          26003417,
+          27618875,
+          26113792,
+          27354958,
+          25675833,
+          25828666
+        ],
+        "warm_ns": [
+          27569750,
+          25443833,
+          25642875,
+          26790250,
+          27462792,
+          26354416,
+          25983875,
+          26060833
+        ]
+      }
+    ]
+  },
+  "test_failures_before_fixes": [
+    "turbo::tests::a_new_engine_and_a_reset_one_run_alike",
+    "turbo::tests::cpl3::cpl3_template_exclusions_are_the_forms_with_cpl0_rules",
+    "turbo::tests::cpl3::random_sequences_with_strings_and_general_path_forms_match_the_general_step_at_cpl3",
+    "turbo::tests::cpl3::random_sequences_of_translated_templates_match_the_general_step_at_cpl3",
+    "turbo::tests::every_template_variant_is_admitted_as_declared",
+    "turbo::tests::random_sequences_with_strings_and_general_path_forms_match_the_general_step",
+    "turbo::tests::random_sequences_without_an_interrupt_hook_match_the_general_step",
+    "turbo::tests::relaxed_turbo_words_match_two_way_baselines",
+    "turbo::tests::random_sequences_of_translated_templates_match_the_general_step",
+    "turbo::tests::vex_movd_movq_transfers_match_the_general_step",
+    "turbo::tests::vex_shift_pabs_match_the_general_step"
+  ],
+  "blur": {
+    "runs": [
+      {
+        "arm": "A",
+        "pid_uid_nice": [
+          62675,
+          501,
+          -5
+        ],
+        "wall_s": 10.18638,
+        "window_s": 1.030394,
+        "cpl3_retired": [
+          177606293,
+          177606345,
+          177606309,
+          199382292
+        ]
+      },
+      {
+        "arm": "D",
+        "pid_uid_nice": [
+          62803,
+          501,
+          -5
+        ],
+        "wall_s": 9.990798,
+        "window_s": 0.873642,
+        "cpl3_retired": [
+          177606366,
+          177606309,
+          198891162,
+          178097402
+        ]
+      },
+      {
+        "arm": "D",
+        "pid_uid_nice": [
+          62876,
+          501,
+          -5
+        ],
+        "wall_s": 10.004615,
+        "window_s": 0.875205,
+        "cpl3_retired": [
+          177606309,
+          199382292,
+          177606293,
+          177606345
+        ]
+      },
+      {
+        "arm": "A",
+        "pid_uid_nice": [
+          63008,
+          501,
+          -5
+        ],
+        "wall_s": 10.159718,
+        "window_s": 1.026661,
+        "cpl3_retired": [
+          177606309,
+          177606309,
+          199382292,
+          177606329
+        ]
+      },
+      {
+        "arm": "D",
+        "pid_uid_nice": [
+          63083,
+          501,
+          -5
+        ],
+        "wall_s": 9.942558,
+        "window_s": 0.871615,
+        "cpl3_retired": [
+          177606293,
+          198401388,
+          178587244,
+          177606314
+        ]
+      },
+      {
+        "arm": "A",
+        "pid_uid_nice": [
+          63162,
+          501,
+          -5
+        ],
+        "wall_s": 10.487055,
+        "window_s": 1.03203,
+        "cpl3_retired": [
+          199382283,
+          177606338,
+          177606309,
+          177606309
+        ]
+      },
+      {
+        "arm": "A",
+        "pid_uid_nice": [
+          63377,
+          501,
+          -5
+        ],
+        "wall_s": 10.190505,
+        "window_s": 1.031813,
+        "cpl3_retired": [
+          177606309,
+          177606293,
+          177606354,
+          199382283
+        ]
+      },
+      {
+        "arm": "D",
+        "pid_uid_nice": [
+          63451,
+          501,
+          -5
+        ],
+        "wall_s": 10.224502,
+        "window_s": 0.887703,
+        "cpl3_retired": [
+          199382292,
+          177606329,
+          177606309,
+          177606309
+        ]
+      }
+    ],
+    "esp_sha256": "d45674d8e33f29a19233dc6b28275867c04241687ad7b5815d43264d6f154f23",
+    "seed_sha256": "472bf74c7bb3e6402d94e469127ce758e7cbaa55542a07f601b6d7dc7aefe8f3",
+    "runner_sha256": {
+      "A": "6d13b5e3839cb421e005f3644f93d8ce9cddab98d76c48b026daff93ade96d79",
+      "D": "96102edfe795c78db35ae349b399dedfd712f0e2a0d3432b3365b8212383ae8a"
+    }
+  }
+}

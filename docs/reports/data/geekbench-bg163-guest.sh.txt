@@ -1,0 +1,196 @@
+#!/bin/sh
+set -eu
+if [ "$#" -ne 1 ]; then echo "usage: sh geekbench-bg163-guest.sh.txt OUTPUT_DIR" >&2; exit 2; fi
+ROOT=$(git rev-parse --show-toplevel)
+OUT=$1
+case "$OUT" in /*) ;; *) OUT="$ROOT/$OUT" ;; esac
+if [ -e "$OUT" ]; then echo "output already exists: $OUT" >&2; exit 1; fi
+mkdir -p "$OUT"
+SYSROOT=$(rustc --print sysroot)
+LD="$SYSROOT/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
+KERNEL=${KERNEL:-$ROOT/work/debian-bench/out-geekbench-pc-snapshot/vmlinuz}
+[ -x "$LD" ] || { echo "missing rust-lld: $LD" >&2; exit 1; }
+cat > "$OUT/init.generated.c" <<'C_SOURCE'
+typedef unsigned long usize;
+#define H 512
+#define W 512
+#define S 528
+static long sc(long n, long a, long b, long c) {
+    register long r asm("rax") = n;
+    register long x asm("rdi") = a, y asm("rsi") = b, z asm("rdx") = c;
+    asm volatile ("syscall":"+a" (r):"r"(x), "r"(y), "r"(z):"rcx", "r11", "memory");
+    return r;
+}
+
+static usize slen(const char *s) {
+    usize n = 0;
+    while (s[n])
+        n++;
+    return n;
+}
+
+static void say(const char *s) {
+    sc(1, 1, (long)s, slen(s));
+}
+
+static void
+dec(char *b, unsigned long v)
+{
+    char t[24];
+    int n = 0;
+    if (!v)
+        t[n++] = '0';
+    while (v) {
+        t[n++] = '0' + v % 10;
+        v /= 10;
+    }
+    int i = 0;
+    while (n)
+        b[i++] = t[--n];
+    b[i] = 0;
+}
+
+static void die(void) {
+    register long r asm("rax") = 169;
+    register long a asm("rdi") = 0xfee1dead, b asm("rsi") = 672274793, c asm("rdx") = 0x4321fedc, d asm("r10") = 0x01234567;
+    asm volatile ("syscall":"+a" (r):"r"(a), "r"(b), "r"(c), "r"(d):"rcx", "r11", "memory");
+    for (;;)
+        sc(60, 0, 0, 0);
+}
+
+static float shifted[8][H][S] __attribute__((aligned(32)));
+static float coef[8][W] __attribute__((aligned(32)));
+static float out[H][W] __attribute__((aligned(32)));
+static const unsigned long expected[4] = {0x16ccd3fad156383UL, 0x4fbc4e184c498383UL, 0x16ccd3fad156383UL, 0x4fbc4e184c498383UL};
+static unsigned long
+hash_rows(int lo, int hi)
+{
+    unsigned long h = 1469598103934665603UL;
+    for (int y = lo; y < hi; y++)
+        for (int x = 0; x < W; x++) {
+            union {
+                float f;
+                unsigned u;
+            } v = {out[y][x]};
+            h = (h ^ v.u) * 1099511628211UL;
+        } return h;
+}
+
+static void worker(unsigned long passes, int id) {
+    int lo = id * 128, hi = lo + 128;
+    for (unsigned long p = 0; p < passes; p++)
+        for (int y = lo; y < hi; y++)
+            for (int x = 0; x < W; x += 4) {
+                // Each tap uses one source and one coefficient vector (plane strides in bytes).
+                asm volatile (
+                    "xorps %%xmm0,%%xmm0\n\t"
+#define TAP(K) "movups " #K "*1081344(%[a]),%%xmm1\n\t" \
+               "movaps " #K "*2048(%[c]),%%xmm2\n\t" \
+               "mulps %%xmm2,%%xmm1\n\taddps %%xmm1,%%xmm0\n\t"
+                    TAP(0) TAP(1) TAP(2) TAP(3) TAP(4) TAP(5) TAP(6) TAP(7)
+#undef TAP
+                    "movaps %%xmm0,(%[dst])"
+                    :: [a] "r" (&shifted[0][y][x]), [c] "r" (&coef[0][x]), [dst] "r" (&out[y][x])
+                    : "xmm0", "xmm1", "xmm2", "memory");
+            }
+    unsigned int mx;
+    asm volatile ("stmxcsr %0":"=m" (mx));
+    if (mx != 0x1f80 || hash_rows(lo, hi) != expected[id])
+        sc(60, 20, 0, 0);
+    char line[80], num[24];
+    const char *h = "OD-SSE WORKER ";
+    int n = 0;
+    while (*h)
+        line[n++] = *h++;
+    dec(num, id);
+    for (h = num; *h;)
+        line[n++] = *h++;
+    line[n++] = ' ';
+    dec(num, passes);
+    for (h = num; *h;)
+        line[n++] = *h++;
+    line[n++] = '\n';
+    line[n] = 0;
+    say(line);
+    sc(60, 0, 0, 0);
+}
+__attribute__((force_align_arg_pointer))
+void
+_start(void)
+{
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            for (int k = 0; k < 8; k++) {
+                int sx = x + k - 3;
+                if (sx < 0)
+                    sx = 0;
+                if (sx >= W)
+                    sx = W - 1;
+                int v = (sx * 13 + y * 7) % 256;
+                shifted[k][y][x] = (float)v / 256.0f;
+    }
+    for (int x = 0; x < W; x++)
+        for (int k = 0; k < 8; k++) {
+            static const int n[8] = {1, 2, 3, 2, 2, 3, 2, 1};
+            coef[k][x] = (float)n[k] / 16.0f;
+        }
+    unsigned int mx = 0x1f80;
+    asm volatile ("ldmxcsr %0"::"m" (mx));
+    say("OD-SSE START\n");
+    unsigned long passes = 256;
+    int made = 0;
+    for (int k = 0; k < 4; k++) {
+        long pid = sc(57, 0, 0, 0);
+        if (pid == 0)
+            worker(passes, k);
+        if (pid < 0)
+            die();
+        made++;
+    }
+    int status[2];
+    for (int k = 0; k < made; k++) {
+        register long r asm("rax") = 61, a asm("rdi") = -1, b asm("rsi") = (long)status, c asm("rdx") = 0,
+                        d asm("r10") = 0;
+        asm volatile ("syscall":"+a" (r):"r"(a), "r"(b), "r"(c), "r"(d):"rcx", "r11", "memory");
+        if (r < 0 || (status[0] & 0x7f) != 0 || (status[0] >> 8) != 0)
+            die();
+    }
+    if (made != 4)
+        die();
+    asm volatile ("stmxcsr %0":"=m" (mx));
+    if (mx != 0x1f80)
+        die();
+    say("OD-SSE PASS passes=256 workers=4 parent-mxcsr=1f80\n");
+    die();
+}
+C_SOURCE
+clang -target x86_64-linux-gnu -O2 -ffreestanding -fno-stack-protector -fno-pic -mno-avx -ffp-contract=off -fno-vectorize -fno-slp-vectorize -c "$OUT/init.generated.c" -o "$OUT/init.o"
+"$LD" -flavor gnu -static -nostdlib -e _start -o "$OUT/init" "$OUT/init.o"
+python3 - "$OUT/init" "$OUT/initrd.img" <<'PY_CPIO'
+import os, stat, sys
+name, path = "init", sys.argv[1]
+data = open(path, "rb").read()
+with open(sys.argv[2], "wb") as f:
+    fields = [1, stat.S_IFREG | 0o755, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name)+1, 0]
+    f.write(b"070701" + b"".join(b"%08X" % v for v in fields))
+    f.write(name.encode() + b"\0")
+    f.write(b"\0" * ((-(110 + len(name) + 1)) % 4))
+    f.write(data)
+    f.write(b"\0" * ((-len(data)) % 4))
+    trailer = b"TRAILER!!!"
+    fields = [2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, len(trailer)+1, 0]
+    f.write(b"070701" + b"".join(b"%08X" % v for v in fields))
+    f.write(trailer + b"\0")
+    f.write(b"\0" * ((-(110 + len(trailer) + 1)) % 4))
+PY_CPIO
+python3 "$ROOT/tools/build/make_test_disk.py" --esp-fat32 --bootx64 "$KERNEL" --boot-file "INITRD.IMG=$OUT/initrd.img" --out "$OUT/esp.raw"
+python3 - "$ROOT" "$OUT/seed.nv" <<'PY_SEED'
+import sys, struct
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/tests/system")
+import firmware_linux_uefi_efivars_acpi as e
+esp = Path(sys.argv[2]).with_name("esp.raw")
+option = e.esp_smoke.load_option(e.esp_smoke.hard_drive_node(esp) + e.esp_smoke.file_node("BOOTX64.EFI"), ("console=ttyS0,115200 earlycon=uart8250,io,0x3f8 8250.nr_uarts=1 initrd=\\EFI\\BOOT\\INITRD.IMG rw rootwait init=/init nokaslr\0").encode("utf-16le"))
+Path(sys.argv[2]).write_bytes(e.snapshot([("Boot0001", e.esp_smoke.GLOBAL, option), ("BootOrder", e.esp_smoke.GLOBAL, struct.pack("<H", 1)), ("ODBootCount", e.OD_VENDOR, struct.pack("<I", e.ODBOOTCOUNT))]))
+PY_SEED
+printf 'Built %s\n' "$OUT"

@@ -64,19 +64,24 @@ def git_state() -> dict:
     return {"commit": head, "source_diff_sha256": bench.sha256(diff)}
 
 
-def build_runner() -> None:
-    subprocess.run(["cargo", "build", "--release", "-p", "od-runner", "--offline"], check=True, cwd=ROOT)
+def build_runner(no_default_features: bool) -> str:
+    command = ["cargo", "build", "--release", "-p", "od-runner", "--offline"]
+    if no_default_features:
+        command.append("--no-default-features")
+    subprocess.run(command, check=True, cwd=ROOT)
+    return f"release ({' '.join(command)})"
 
 
 def cmd_build(args: argparse.Namespace) -> int:
     WORK.mkdir(parents=True, exist_ok=True)
-    build_runner()
+    build_profile = build_runner(args.no_default_features)
     if args.runner_only:
         if not INPUTS_JSON.exists():
             print("build --runner-only needs inputs.json from an earlier full build", file=sys.stderr)
             return 1
         data = json.loads(INPUTS_JSON.read_text())
         data["runner_sha256"] = sha256_file(runner_path())
+        data["build_profile"] = build_profile
         data.update(git_state())
         INPUTS_JSON.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
         print(f"runner rebuilt: {data['runner_sha256']}")
@@ -113,7 +118,7 @@ def cmd_build(args: argparse.Namespace) -> int:
         "paths": {"rom": str(rom), "esp": str(esp), "seed": str(seed), "kernel": str(kernel),
                   "initramfs": str(initramfs)},
         "runner_sha256": sha256_file(runner_path()),
-        "build_profile": "release (cargo build --release -p od-runner --offline)",
+        "build_profile": build_profile,
         **git_state(),
     }
     INPUTS_JSON.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
@@ -931,6 +936,8 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     build = sub.add_parser("build", help="build the runner and all inputs")
     build.add_argument("--runner-only", action="store_true", help="rebuild only the runner")
+    build.add_argument("--no-default-features", action="store_true",
+                       help="build od-runner with guest R9 pinned to x29 for comparison with earlier measurements")
     build.add_argument("--stage4-dir", type=Path, default=DEFAULT_STAGE4,
                        help="directory with linux-7.0.0-38.38/ (default: work/stage4 of this checkout)")
     build.set_defaults(func=cmd_build)

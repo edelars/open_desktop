@@ -2264,14 +2264,16 @@ python3 tools/bench/linux_boot_perf.py profile --budget 3200000000 --at <sec> --
 
 `--at SEC` (default 30) is the time from the start of the runner to the start of sampling; `--seconds SEC` (default 20) is the window length; the sampling step is 1 ms (`sample <pid> <seconds> 1 -file work/cpu-core-perf/<label>-profile.sample.txt`). The command then waits for the run to end. The sampling command is `sample <pid> <seconds> 1 -mayDie -file ...` (`-mayDie` keeps the symbols when the runner ends early); if `sample` exits with a non-zero code its stderr is printed, the command returns 1 and no JSON is written. A stale `<label>-profile.json` and sample file of the same label are deleted at the start. SIGTERM, Ctrl-C and any error kill the runner (it never outlives the command). For the kernel window choose `--at` from the measured speed so that the window starts after 2.4 billion instructions: `--at` ≈ 2.4e9 / (median K3200 speed of the current code), now about 920 s at 2.61 million instructions per second. The window must end before the run does: `--at` + `--seconds` has to be less than budget / speed (3.2e9 / 2.61e6 ≈ 1226 s for the budget 3 200 000 000). A run under `sample` is slower: never use it for speed (K4). `--from-sample FILE` analyses a saved sample file again (tables only: nothing is run, no lock, no JSON).
 
-**Turbo code and the frame pointer.** In the default build generated Turbo code keeps guest R9 in x29 (`jit::PIN`, [ISSUE-813](../KNOWN_ISSUES.md#issue-813)), so a frame-pointer stack walk such as `sample` stops or goes astray at the frame of generated code and helper time is not attributed to the loop that runs it. To profile through generated code, build the runner with the diagnostic feature first and then run `profile` (it profiles the runner already built and does not rebuild it):
+**Turbo code and the frame pointer.** By default `od-runner` and the `od-host` library linked into VMHost enable `turbo-frame-pointer`. The JIT keeps guest R9 in `LongModeState` so x29 retains the entry trampoline's frame pointer. This lets `sample` follow the frame chain through generated code ([ISSUE-813](../KNOWN_ISSUES.md#issue-813)). With existing PERF-01 inputs, rebuild the runner and refresh its recorded hash before sampling.
 
 ```sh
-cargo build --release -p od-runner --offline --features turbo-frame-pointer
+python3 tools/bench/linux_boot_perf.py build --runner-only
 python3 tools/bench/linux_boot_perf.py profile --budget 3200000000 --at 0.5 --seconds 1 --label kernel-fp
 ```
 
-The window must end before the run does (`--at` + `--seconds` below the run time; `--seconds` is a whole number of at least 1). The `--at` guidance above (about 920 s) was sized for the interpreter speed of PERF-02; with Turbo a release K3200 run takes about 2.4 s (median 2.416 s in the [S7-32 `reg-pin` section](#s7-32-reg-pin-закреплённые-гостевые-регистры-turbo-2026-12-04)), so a K3200 profile can sample at most about 1–2 s: `--at 0.5 --seconds 1` gives about 1000 samples at the 1 ms step (which phase of the boot the window covers depends on the speed of the build; the feature build is slower). A longer window needs a longer run (a Windows run of `boot-firmware`, sampled with `/usr/bin/sample` by hand; the script profiles only the Linux route). The feature leaves R9 in `LongModeState` and x29 the frame pointer of the entry trampoline. It is slower than the default build: never use it for speed (K4), and rebuild without it (`python3 tools/bench/linux_boot_perf.py build --runner-only`) before `record` or any measurement.
+Keep the sampling window within the run. The 920 s estimate above is for the interpreter. The [S7-32 Turbo measurement](#s7-32-reg-pin-закреплённые-гостевые-регистры-turbo-2026-12-04) took 2.416 s for K3200. At that speed the example captures about 1000 samples. Pick the start time for the current build.
+
+Keeping R9 in memory can affect speed. To reproduce older K4 measurements with R9 in x29, use `python3 tools/bench/linux_boot_perf.py build --runner-only --no-default-features`. Both build modes record the Cargo command and runner hash in `inputs.json`. Use the same register assignment on both sides of a comparison unless measuring the assignment itself.
 
 ### Analysis
 
@@ -2368,8 +2370,9 @@ Windows 2p — [WINDOWS.md](WINDOWS.md#perf-exp-windows-2p-в-параллель
 
 Числа 2p — по одному прогону, разброс не измерялся. Шаги этапа 1, профиль
 Windows и функциональные условия — в [отчёте](../reports/S7-32-REG-PIN.md#замеры).
-Для профиля через сгенерированный код нужна сборка `turbo-frame-pointer`
-(раздел [PERF-02](#perf-02-profile-by-method-k6-cpu-core-performance-line)); для замеров она не годится.
+В этих замерах R9 закреплён за x29. Для их повторения укажите
+`--no-default-features` при сборке раннера. Для профилирования сохраните
+[обычную сборку с указателем кадра](#perf-02-profile-by-method-k6-cpu-core-performance-line).
 
 **Этап 3 (2026-12-05): тихие обращения к NVRAM и STI без выхода.** База — коммит `a94df40`, те же сценарии, приоритет −5, стороны чередовались, медианы. Машина была под посторонней нагрузкой (load average от 4 до 10): числа сравнимы только между собой, не с таблицей выше. Строки W20 и K3200 сняты на итоговом коде этапа (W20 — по три прогона на сторону, K3200 — по семь); строки 2 vCPU — на коде пробы до правок ревью, по одному прогону.
 

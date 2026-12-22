@@ -14,7 +14,7 @@ name = "od-image-tool"
 path = "src/main.rs"
 
 [dependencies]
-od-host = { path = "../../crates/od-host" }
+od-host = { path = "../../crates/od-host", default-features = false }
 # The CoW image modules are a prototype exposed under this feature until a
 # format is accepted (S9-40); the tool is their first non-test user.
 od-storage = { path = "../../crates/od-storage", features = ["test-support"] }

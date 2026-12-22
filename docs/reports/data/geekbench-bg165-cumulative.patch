@@ -1,0 +1,85 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -6012,6 +6012,8 @@
+     /// MXCSR admission and, without a memory helper, the host FP snapshot in x14/x15.
+     /// A helper may clobber both registers. Sticky guest flags are always reloaded.
+     fp_env_next: Option<(usize, u64)>,
++    /// Only the next register FMA can reuse the two upper multiplicands in v1/v6.
++    fma_sources_next: Option<(usize, u64, u8, u8, u8)>,
+     /// The first VEX gate dominates subsequent VEX instructions in this block.
+     vex_checked: bool,
+     /// Conservative per-block state: a predecessor may have left a deferred FPSR.
+@@ -12573,11 +12575,18 @@
+         let dreg = Self::xmm_home(dst);
+         let freg = Self::xmm_home(src1);
+         let sreg = Self::xmm_home(r);
+-        // Load all three upper halves through one shared ctx pointer.
++        let previous = self.fma_sources_next.filter(|&(k, rip, ..)| (k, rip) == (self.k, self.rip));
++        let same_first = previous.is_some_and(|(_, _, d, a, _)| src1 == a && src1 != d);
++        let same_second = previous.is_some_and(|(_, _, d, _, b)| r == b && r != d);
++        self.fma_sources_next = Some((self.k + 1, self.next_rip, dst, src1, r));
+         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+         self.asm.emit(a64::ldr_q(0, 16, 16 * u32::from(dst)));
+-        self.asm.emit(a64::ldr_q(1, 16, 16 * u32::from(src1)));
+-        self.asm.emit(a64::ldr_q(6, 16, 16 * u32::from(r)));
++        if !same_first {
++            self.asm.emit(a64::ldr_q(1, 16, 16 * u32::from(src1)));
++        }
++        if !same_second {
++            self.asm.emit(a64::ldr_q(6, 16, 16 * u32::from(r)));
++        }
+         if !reuse {
+             self.asm.emit(a64::mrs_fpcr(14));
+             self.asm.emit(a64::mrs_fpsr(15));
+@@ -12586,18 +12595,27 @@
+         // max(-y mod 2^32) bounds the smallest nonzero one. Both signed zeros give
+         // zero in both reductions. Integer comparisons leave host FPSR and NZCV intact.
+         self.asm.emit(a64::veor(7, 7, 7));
+-        self.asm.emit(a64::shl4s(4, dreg, 1));
+-        self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 5, 7, 4));
+-        for operand in [freg, sreg, 0, 1, 6] {
++        if !same_first && !same_second {
++            self.asm.emit(a64::shl4s(4, dreg, 1));
++            self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 5, 7, 4));
++        }
++        for operand in [
++            (same_first || same_second).then_some(dreg),
++            (!same_first).then_some(freg),
++            (!same_second).then_some(sreg),
++            Some(0),
++            (!same_first).then_some(1),
++            (!same_second).then_some(6),
++        ].into_iter().flatten() {
+             self.asm.emit(a64::shl4s(2, operand, 1));
+             self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 3, 7, 2));
+             self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 4, 4, 2));
+             self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 5, 3));
+         }
+-        self.asm.emit(a64::umaxv4s(4, 4));
+-        self.asm.emit(a64::fmov_w_s(10, 4));
+-        self.asm.emit(a64::umaxv4s(5, 5));
+-        self.asm.emit(a64::fmov_w_s(17, 5));
++        self.asm.emit(a64::umaxv4s(2, 4));
++        self.asm.emit(a64::fmov_w_s(10, 2));
++        self.asm.emit(a64::umaxv4s(3, 5));
++        self.asm.emit(a64::fmov_w_s(17, 3));
+         let slow = self.asm.label();
+         let done = self.asm.label();
+         self.bounded_fp_env(slow);
+@@ -12634,7 +12652,7 @@
+         // Preserve x14 as well as x15 for the next packed operation.
+         self.fp_finish_impl(dst, false, false, true, None, true);
+         self.asm.bind(done);
+-        self.vex_store_hi(0, dst);
++        self.asm.emit(a64::str_q(0, 16, 16 * u32::from(dst)));
+         self.fp_env_next = Some((self.k + 1, self.next_rip));
+     }
+
+@@ -19183,6 +19201,7 @@
+         k: 0,
+         len,
+         fp_env_next: None,
++        fma_sources_next: None,
+         vex_checked: false,
+         deferred_fpsr_may_be_live: true,
+         defined: Defined::IDENTITY,

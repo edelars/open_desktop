@@ -1,0 +1,353 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -1719,8 +1719,8 @@
+         src: Sse3Source,
+     },
+     /// TURBO_AVX (moves): a VEX packed move load/store (VMOVAPS/UPS/APD/UPD/DQA/DQU):
+-    /// array-based like [`Self::Move128`] (the file is flushed before it by host128
+-    ///slow paths) plus the `ctx.ymm_hi` half at 256 bits; 128-bit loads zero the top.
++    /// 256-bit loads keep the low half resident. The high half lives in
++    /// `ctx.ymm_hi`. A 128-bit load zeroes the high half.
+     VexMove128 {
+         bits: u32,
+         store: bool,
+@@ -2810,6 +2810,11 @@
+             | SseForm::F16c { .. }
+             | SseForm::VexFpArith128 { .. }
+             | SseForm::VexFpCmp128 { .. }
++            | SseForm::VexMove128 {
++                bits: 256,
++                store: false,
++                ..
++            }
+             | SseForm::VexMoveScalar { .. }
+             | SseForm::VexMoveScalarStore { .. }
+             | SseForm::VexMoveReg { .. }
+@@ -6005,7 +6010,9 @@
+     len: usize,
+     /// Only the immediately following instruction at this RIP may reuse x14/x15.
+     fp_env_next: Option<(usize, u64)>,
+-    /// An adjacent register VFMADD231PS can reuse guest VEX and MXCSR admission.
++    /// The first VEX gate dominates subsequent VEX instructions in this block.
++    vex_checked: bool,
++    /// An adjacent register VFMADD231PS can reuse the MXCSR admission.
+     fma_admitted_next: Option<(usize, u64)>,
+     /// Conservative per-block state: a predecessor may have left a deferred FPSR.
+     /// Conditional helper calls cannot clear this compile-time flag; exits do not rejoin.
+@@ -6044,7 +6051,7 @@
+ /// an argument across an exit.
+ #[cfg(not(feature = "turbo-frame-pointer"))]
+ pub(crate) const PIN: [u32; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 30, 29, 28, 25, 0, 0, 0, 0];
+-/// The diagnostic build of feature `turbo-frame-pointer`: R9 stays in the state, x29 keeps the
++/// With `turbo-frame-pointer` (runner and VMHost default), R9 stays in the state and x29 keeps the
+ /// frame pointer of the entry trampoline (frame-pointer profilers unwind through generated code).
+ #[cfg(feature = "turbo-frame-pointer")]
+ pub(crate) const PIN: [u32; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 30, 0, 28, 25, 0, 0, 0, 0];
+@@ -7986,10 +7993,15 @@
+         self.asm.cbz_to(true, 16, exit);
+     }
+
+-    /// TURBO_AVX A6: the VEX gate on top of `xmm_gate`: exit before the instruction
+-    /// unless CR4.OSXSAVE is set for this run (the interpreter raising #UD there is
+-    /// the reference; the template must not execute).
++    /// OSXSAVE and XCR0 are fixed for a Turbo run. Check them at the first VEX
++    /// instruction, after any preceding effects, even on a warm block entry.
++    /// Later instructions can only be reached through that check. EVEX and
++    /// mutable MXCSR controls have their own gates.
+     fn vex_gate(&mut self) {
++        if self.vex_checked {
++            return;
++        }
++        self.vex_checked = true;
+         let exit = self.exit_before();
+         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_OSXSAVE));
+         self.asm.cbz_to(true, 16, exit);
+@@ -8002,15 +8014,6 @@
+         self.asm.cbz_to(true, 16, exit);
+     }
+
+-    /// TURBO_AVX A5 completion: a 256-bit VEX form also needs XCR0.YMM when
+-    /// modelled (the general step raises #UD otherwise; permissive when the
+-    /// guest state does not model XCR0, mirroring the interpreter gate).
+-    fn vex256_gate(&mut self) {
+-        let exit = self.exit_before();
+-        self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XCR0_YUMM));
+-        self.asm.cbz_to(true, 16, exit);
+-    }
+-
+     /// TURBO_AVX (unary forms): the source lanes of a VEX unary form (shift-imm,
+     /// VPABS) as host registers: low in its home (register) or v1 (memory), high
+     /// in v1 (register, from ctx.ymm_hi) or v6 (memory). Both memory halves load
+@@ -8346,10 +8349,25 @@
+         }
+     }
+
+-    /// TURBO_AVX (moves): the high 16 bytes of a 256-bit move against `ctx.ymm_hi`
+-    /// at the same array offset, the host pointer already in x13 at the low half
+-    /// (the access stays one page: the emit arms gate alignment/crossing first).
+-    fn move128_hi(&mut self, store: bool, xmm: u8) {
++    /// Both halves use one translation after the alignment or crossing check.
++    fn move256(&mut self, store: bool, xmm: u8) {
++        if store {
++            self.host128(true);
++            self.move128(true, xmm);
++        } else {
++            // A miss must see the old destination and all other dirty homes.
++            // Only commit after translation succeeds.
++            // Each live home adds a reload on a miss and each dirty one adds
++            // two stores (miss and exit). Limit this cost in wide load sequences.
++            let preserve = xmm_home_mask(&self.home_valid).count_ones() <= 3;
++            self.host128_with_homes(false, preserve);
++            self.asm.emit(a64::ldr_q(Self::xmm_home(xmm), 13, 0));
++            if self.memory_order == super::MemoryOrder::Tso {
++                self.asm.emit(0xD503_39BF); // DMB ISHLD
++            }
++            self.xmm_mark_dirty(xmm);
++        }
++        // The upper half remains memory-backed.
+         let at = 16 * i32::from(xmm);
+         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+         if store {
+@@ -8439,6 +8457,7 @@
+                 | SseForm::Paddq { .. }
+                 | SseForm::Punpckldq { .. }
+                 | SseForm::Punpcklqdq { .. }
++                | SseForm::VexMove128 { bits: 256, .. }
+         ) || bounded_packed
+             || matches!(form, SseForm::FromInteger { src: Operand::Memory(mem), .. } if mem.size == OperandSize::Dword);
+         let can_reuse_gate = can_reuse_gate && self.home_valid.iter().any(|&valid| valid);
+@@ -8544,9 +8563,6 @@
+                 count,
+             } => {
+                 self.vex_gate();
+-                if bits == 256 {
+-                    self.vex256_gate();
+-                }
+                 if matches!(kind, XmmShift::RightBytes | XmmShift::LeftBytes) {
+                     // Byte shifts run on the GP pair (the legacy ShiftImm path):
+                     // the lane comes in as two quadwords in x14:x15.
+@@ -8666,9 +8682,6 @@
+                 src,
+             } => {
+                 self.vex_gate();
+-                if bits == 256 {
+-                    self.vex256_gate();
+-                }
+                 let size = match kind {
+                     Ssse3IntKind::Pabsb => 0,
+                     Ssse3IntKind::Pabsw => 1,
+@@ -8694,7 +8707,6 @@
+             }
+             SseForm::VexBroadcastss256 { dst, mem } => {
+                 self.vex_gate();
+-                self.vex256_gate();
+                 self.address(&mem, false);
+                 // The read and its faults precede both destination halves.
+                 self.load_mem(4, T0, &[]);
+@@ -8706,9 +8718,6 @@
+             }
+             SseForm::VexBroadcastq { bits, dst, src } => {
+                 self.vex_gate();
+-                if bits == 256 {
+-                    self.vex256_gate();
+-                }
+                 // Capture the source qword first: the destination write below
+                 // must not feed back into a register source aliasing `dst`,
+                 // and a memory load's helper call flushes the home file.
+@@ -8738,9 +8747,6 @@
+                 src,
+             } => {
+                 self.vex_gate();
+-                if bits == 256 {
+-                    self.vex256_gate();
+-                }
+                 let ((flo, slo), (fhi, shi)) = self.vex_bin_lanes(bits, src1, src);
+                 self.xmm_ensure(dst);
+                 for (f, s, is_hi) in [(flo, slo, false), (fhi, shi, true)] {
+@@ -8775,9 +8781,6 @@
+                 src,
+             } => {
+                 self.vex_gate();
+-                if bits == 256 {
+-                    self.vex256_gate();
+-                }
+                 // The count is captured ONCE, before any lane store: the low qword of
+                 // the count operand (its register home or the first m128 memory lane),
+                 // clamped here. Both lanes shift by it (Intel VPSLLD and kin); capturing
+@@ -8926,9 +8929,6 @@
+                 bits,
+             } => {
+                 self.vex_gate();
+-                if bits == 256 {
+-                    self.vex256_gate();
+-                }
+                 let (lo, hi) = self.vex_unary_src(bits, src);
+                 for (lane_reg, is_hi) in [(lo, false), (hi, true)] {
+                     if bits == 128 && is_hi {
+@@ -8966,9 +8966,6 @@
+                 bits,
+             } => {
+                 self.vex_gate();
+-                if bits == 256 {
+-                    self.vex256_gate();
+-                }
+                 let (lo, hi) = self.vex_unary_src(bits, src);
+                 for (lane_reg, is_hi) in [(lo, false), (hi, true)] {
+                     if bits == 128 && is_hi {
+@@ -9015,7 +9012,6 @@
+                 // from the legacy arm with src1 as the first operand.
+                 self.vex_gate();
+                 if bits == 256 {
+-                    self.vex256_gate();
+                     if let Sse3Source::Memory(mem) = src {
+                         self.address(&mem, false);
+                         let exit = self.exit_before();
+@@ -9128,18 +9124,13 @@
+                 mem,
+             } => {
+                 self.vex_gate();
+-                if bits == 256 {
+-                    self.vex256_gate();
+-                }
+                 self.address(&mem, false);
+                 if aligned && bits == 256 {
+                     // 32-byte aligned: one page, one translation, both lanes.
+                     let exit = self.exit_before();
+                     self.asm.emit(a64::and_imm(true, 15, ADDR, 0x1f).unwrap());
+                     self.asm.cbnz_to(true, 15, exit);
+-                    self.host128(store);
+-                    self.move128(store, xmm);
+-                    self.move128_hi(store, xmm);
++                    self.move256(store, xmm);
+                 } else if aligned {
+                     self.aligned128();
+                     self.host128(store);
+@@ -9178,9 +9169,7 @@
+                         asm.emit(a64::add_imm(true, 15, 15, 31, false));
+                         asm.tbnz_to(15, 12, exit);
+                     }
+-                    self.host128(store);
+-                    self.move128(store, xmm);
+-                    self.move128_hi(store, xmm);
++                    self.move256(store, xmm);
+                 }
+             }
+             SseForm::VexMoveScalar {
+@@ -9191,9 +9180,6 @@
+                 src,
+             } => {
+                 self.vex_gate();
+-                if bits == 256 {
+-                    self.vex256_gate();
+-                }
+                 let bytes = if double { 8 } else { 4 };
+                 match src {
+                     Sse3Source::Register(src) => {
+@@ -9247,9 +9233,6 @@
+             }
+             SseForm::VexMoveReg { bits, dst, src } => {
+                 self.vex_gate();
+-                if bits == 256 {
+-                    self.vex256_gate();
+-                }
+                 self.xmm_ensure(src);
+                 let home = Self::xmm_home(src);
+                 self.asm.emit(a64::vorr(Self::xmm_home(dst), home, home));
+@@ -9269,9 +9252,6 @@
+                 src,
+             } => {
+                 self.vex_gate();
+-                if bits == 256 {
+-                    self.vex256_gate();
+-                }
+                 self.xmm_gate();
+                 let exit = self.exit_before();
+                 self.fp_mxcsr_gate(exit);
+@@ -9792,9 +9772,6 @@
+             } => {
+                 if vex {
+                     self.vex_gate();
+-                    if bits == 256 {
+-                        self.vex256_gate();
+-                    }
+                 }
+                 // Per lane: src1's pair in x14/x15, src2's in T0/T1, the picks into
+                 // (T2, ADDR) through x13, then the lane store (the 256-bit second lane
+@@ -10114,9 +10091,6 @@
+             } => {
+                 if vex {
+                     self.vex_gate();
+-                    if bits == 256 {
+-                        self.vex256_gate();
+-                    }
+                 }
+                 self.aes(kind, bits, dst, src1, src, immediate);
+                 if vex && bits == 128 {
+@@ -10131,7 +10105,6 @@
+             } => {
+                 self.vex_gate();
+                 if bits == 256 {
+-                    self.vex256_gate();
+                     self.vex_vnni256(dst, src1, src);
+                 } else {
+                     self.vnni128(dst, src1, src);
+@@ -10162,7 +10135,6 @@
+                     self.asm.cbz_to(true, 16, exit);
+                 }
+                 if bits == 256 {
+-                    self.vex256_gate();
+                     self.evex256(kind, dst, src1, src, immediate);
+                 } else {
+                     self.evex128(kind, dst, src1, src, immediate);
+@@ -10179,9 +10151,6 @@
+             } => {
+                 if vex {
+                     self.vex_gate();
+-                    if wide {
+-                        self.vex256_gate();
+-                    }
+                 }
+                 self.f16c(to_half, wide, vex, dst, src, immediate);
+             }
+@@ -10195,7 +10164,6 @@
+             } => {
+                 self.vex_gate();
+                 if bits == 256 {
+-                    self.vex256_gate();
+                     if kind == SseFpArithKind::Sqrt {
+                         self.vex_sqrt256(shape, dst, src);
+                     } else {
+@@ -10221,7 +10189,6 @@
+             } => {
+                 self.vex_gate();
+                 if bits == 256 {
+-                    self.vex256_gate();
+                     self.vex_fma256(kind, form, shape, dst, src1, src);
+                 } else {
+                     self.fp_fma(kind, form, shape, dst, src1, src);
+@@ -10251,7 +10218,6 @@
+             } => {
+                 self.vex_gate();
+                 if bits == 256 {
+-                    self.vex256_gate();
+                     self.vex_cmp256(shape, predicate, dst, src1, src);
+                 } else {
+                     self.fp_cmp_src1(shape, predicate, dst, src1, src);
+@@ -12666,8 +12632,8 @@
+         let exit = self.exit_before();
+         // A preceding register FMA either exited or changed only sticky status bits.
+         // Re-read PE and host state for every instruction, including the slow path.
++        self.vex_gate();
+         if self.fma_admitted_next != Some((self.k, self.rip)) {
+-            self.vex_gate();
+             self.fp_mxcsr_gate(exit);
+         }
+         self.fma_admitted_next = Some((self.k + 1, self.next_rip));
+@@ -19282,6 +19248,7 @@
+         k: 0,
+         len,
+         fp_env_next: None,
++        vex_checked: false,
+         fma_admitted_next: None,
+         deferred_fpsr_may_be_live: true,
+         defined: Defined::IDENTITY,

@@ -1,0 +1,159 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -8399,4 +8399,11 @@
+                 shape: SseFpShape::Packed32,
+                 ..
++            } | SseForm::Fma {
++                kind: od_isa::long_decode::FmaKind::Fmadd,
++                form: od_isa::long_decode::FmaForm::Form231,
++                shape: SseFpShape::Packed32,
++                bits: 256,
++                src: Sse3Source::Register(_),
++                ..
+             }
+         );
+@@ -12136,4 +12143,52 @@
+     }
+
++    fn bounded_fp_env(&mut self, slow: Label) {
++        // Bounded inputs cannot set DE, overflow, underflow, or invalid. With guest PE
++        // already set, restore the host FPSR only when its original IXC was clear.
++        self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
++        self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
++        self.asm.tbz_to(12, 5, slow);
++        self.asm.cbnz_to(true, 14, slow);
++        self.asm.tbnz_to(12, 13, slow);
++        self.asm.tbnz_to(12, 14, slow);
++    }
++
++    fn bounded_fp_operands(&mut self, operands: &[u32], low: u32, width: u32, slow: Label) {
++        // Shift away signs; zero lanes are exempt. For other lanes, unsigned wrapping
++        // subtraction gates the admitted exponent interval and reduction preserves NZCV.
++        self.asm.emit(a64::movz(false, 13, low << 8, 1));
++        self.asm.emit(a64::fmov_s_w(4, 13));
++        self.asm.emit(a64::dup4s(4, 4));
++        for (index, vector) in operands.iter().copied().enumerate() {
++            self.asm.emit(a64::shl4s(2, vector, 1));
++            self.asm.emit(a64::cmeq_zero4s(3, 2));
++            self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, 2, 4));
++            self.asm.emit(a64::vbic(2, 2, 3));
++            if index == 0 {
++                self.asm.emit(a64::vorr(5, 2, 2));
++            } else {
++                self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 5, 2));
++            }
++        }
++        self.asm.emit(a64::umaxv4s(5, 5));
++        self.asm.emit(a64::fmov_w_s(13, 5));
++        self.asm.emit(a64::movz(false, 12, width << 8, 1));
++        self.asm.emit(a64::sub_reg(true, 13, 13, 12, LSL, 0));
++        self.asm.tbz_to(13, 63, slow);
++    }
++
++    fn defer_fp_inexact(&mut self, done: Label) {
++        self.asm.tbnz_to(15, 4, done);
++        // Record the original status once; later bounded operations may retain IXC.
++        self.asm
++            .emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
++        self.asm.cbnz_to(true, 13, done);
++        self.asm
++            .emit(a64::orr_imm(true, 13, 15, 1u64 << 63).unwrap());
++        self.asm
++            .emit(a64::str_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
++        self.asm.b_to(done);
++    }
++
+     /// [`SseForm::FpArith`] of ADD/SUB/MUL/DIV/MIN/MAX (SQRT goes through [`Self::fp_sqrt`]): the
+     /// operands, the MXCSR gate and the exact host FP unit mirror of the general step.
+@@ -12185,46 +12240,9 @@
+             let slow = self.asm.label();
+             let done = self.asm.label();
+-            // Bounded inputs cannot set DE, overflow, underflow, or invalid. With guest PE
+-            // already set, restore the host FPSR only when its original IXC was clear.
+-            self.asm.emit(a64::ldr_imm(8, 12, 21, super::CTX_MXCSR));
+-            self.asm.emit(a64::ldr_imm(4, 12, 12, 0));
+-            self.asm.tbz_to(12, 5, slow);
+-            self.asm.cbnz_to(true, 14, slow);
+-            self.asm.tbnz_to(12, 13, slow);
+-            self.asm.tbnz_to(12, 14, slow);
+-            // Shift away signs; zero lanes are exempt. For other lanes, unsigned wrapping
+-            // subtraction accepts biased exponents 64..=190 exactly when the result is
+-            // less than 0x7f000000. Reduce across both operands without changing NZCV.
+-            self.asm.emit(a64::movz(false, 13, 0x4000, 1));
+-            self.asm.emit(a64::fmov_s_w(4, 13));
+-            self.asm.emit(a64::dup4s(4, 4));
+-            for (index, vector) in [dreg, sreg].into_iter().enumerate() {
+-                self.asm.emit(a64::shl4s(2, vector, 1));
+-                self.asm.emit(a64::cmeq_zero4s(3, 2));
+-                self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, 2, 4));
+-                self.asm.emit(a64::vbic(2, 2, 3));
+-                if index == 0 {
+-                    self.asm.emit(a64::vorr(5, 2, 2));
+-                } else {
+-                    self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 5, 2));
+-                }
+-            }
+-            self.asm.emit(a64::umaxv4s(5, 5));
+-            self.asm.emit(a64::fmov_w_s(13, 5));
+-            self.asm.emit(a64::movz(false, 12, 0x7f00, 1));
+-            self.asm.emit(a64::sub_reg(true, 13, 13, 12, LSL, 0));
+-            self.asm.tbz_to(13, 63, slow);
++            self.bounded_fp_env(slow);
++            self.bounded_fp_operands(&[dreg, sreg], 64, 127, slow);
+             self.asm
+                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
+-            self.asm.tbnz_to(15, 4, done);
+-            // Record the original status once; later bounded operations may retain IXC.
+-            self.asm
+-                .emit(a64::ldr_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
+-            self.asm.cbnz_to(true, 13, done);
+-            self.asm
+-                .emit(a64::orr_imm(true, 13, 15, 1u64 << 63).unwrap());
+-            self.asm
+-                .emit(a64::str_imm(8, 13, 21, super::CTX_DEFERRED_FPSR));
+-            self.asm.b_to(done);
++            self.defer_fp_inexact(done);
+             self.asm.bind(slow);
+             self.fp_preserve_home(dst);
+@@ -12686,4 +12704,33 @@
+         self.asm.emit(a64::mrs_fpcr(14));
+         self.asm.emit(a64::mrs_fpsr(15));
++        let bounded_done = if let (
++            od_isa::long_decode::FmaKind::Fmadd,
++            od_isa::long_decode::FmaForm::Form231,
++            SseFpShape::Packed32,
++            Sse3Source::Register(r),
++        ) = (kind, form, shape, src)
++        {
++            let slow = self.asm.label();
++            let done = self.asm.label();
++            self.bounded_fp_env(slow);
++            self.vex_load_hi(0, dst);
++            self.vex_load_hi(1, src1);
++            self.vex_load_hi(6, r);
++            // With biased exponents 96..=158, each nonzero operand is an exact multiple
++            // of 2^-54 and has magnitude below 2^32. Products and the exact fused sum are
++            // multiples of 2^-108 with magnitude below 2^65, so even cancellation cannot
++            // underflow; inexact is the only possible exception. Guest PE is already sticky.
++            self.bounded_fp_operands(&[dreg, freg, sreg, 0, 1, 6], 96, 63, slow);
++            self.asm.emit(a64::fmla4s(0, 1, 6));
++            self.asm.emit(a64::fmla4s(dreg, freg, sreg));
++            // v2-v5 are gate scratch; move the completed high half into v6 for the
++            // existing shared commit below.
++            self.asm.emit(a64::vorr(6, 0, 0));
++            self.defer_fp_inexact(done);
++            self.asm.bind(slow);
++            Some(done)
++        } else {
++            None
++        };
+         self.asm.emit(a64::msr_fpsr(31));
+         self.fp_operand_flags(shape, dreg, true);
+@@ -12716,4 +12763,7 @@
+         Self::fp_fma_word(&mut self.asm, kind, shape, dreg, a_lo, b_lo, c_lo);
+         self.fp_finish256(dst, true);
++        if let Some(done) = bounded_done {
++            self.asm.bind(done);
++        }
+         self.vex_store_hi(hi_rm, dst);
+     }

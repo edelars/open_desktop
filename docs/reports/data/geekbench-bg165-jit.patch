@@ -1,0 +1,158 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5976,6 +5976,8 @@
+ struct Ctx<'e> {
+     asm: Asm,
+     engine: &'e TurboEngine,
++    /// Decoded block, used for looking ahead at the next FMA factors.
++    insns: &'e [(u64, Instruction, Plan)],
+     memory_order: super::MemoryOrder,
+     mode: CodeMode,
+     gpr: u32,
+@@ -6012,6 +6014,8 @@
+     /// MXCSR admission and, without a memory helper, the host FP snapshot in x14/x15.
+     /// A helper may clobber both registers. Sticky guest flags are always reloaded.
+     fp_env_next: Option<(usize, u64)>,
++    /// Next instruction index and the YMM multiplicands summarized in v4/v5.
++    fma_range_next: Option<(usize, u16)>,
+     /// The first VEX gate dominates subsequent VEX instructions in this block.
+     vex_checked: bool,
+     /// Conservative per-block state: a predecessor may have left a deferred FPSR.
+@@ -12557,6 +12561,77 @@
+         self.fp_finish(dst, true, false, true);
+     }
+
++    /// For y = bits << 1, max(y) bounds the largest magnitude and max(-y)
++    /// bounds the smallest nonzero magnitude. Both signs of zero give zero.
++    /// Keep a partial reduction only for unchanged factors of the next FMA.
++    /// v4/v5 survive the fast and full paths, including an MXCSR update. An
++    /// exception leaves the block, and the accumulator is never cached.
++    fn fma_input_bounds(&mut self, dst: u8, src1: u8, src2: u8) {
++        let factors = (1u16 << src1) | (1u16 << src2);
++        let cached = self
++            .fma_range_next
++            .take()
++            .filter(|&(k, mask)| k == self.k && mask & factors == mask)
++            .map_or(0, |(_, mask)| mask);
++        let next = match self
++            .insns
++            .get(self.k + 1)
++            .map(|(_, insn, _)| &insn.operation)
++        {
++            Some(Operation::Fma {
++                src1: a,
++                source: Sse3Source::Register(b),
++                ..
++            }) => (1u16 << a) | (1u16 << b),
++            _ => 0,
++        };
++        // A cached pair cannot be split. Stop carrying it if either input changes.
++        let unchanged = factors & next & !(1 << dst);
++        let shared = if cached != 0 { cached } else { unchanged };
++        if shared != 0 && shared & unchanged == shared {
++            self.fma_range_next = Some((self.k + 1, shared));
++        }
++
++        let asm = &mut self.asm;
++        asm.emit(a64::veor(7, 7, 7));
++        // v4/v5 hold the shared reduction on both successful paths. Fold the
++        // remaining operands into v2/v3, using v0 until the last load.
++        let mut bounds = (cached != 0).then_some(4);
++        let mut fold = |input, out| {
++            if let Some(prev) = bounds {
++                asm.emit(a64::shl4s(0, input, 1));
++                asm.emit(a64::vec3(a64::VecOp::Umax, 2, out, prev, 0));
++                asm.emit(a64::vec3(a64::VecOp::Sub, 2, 0, 7, 0));
++                asm.emit(a64::vec3(a64::VecOp::Umax, 2, out + 1, prev + 1, 0));
++            } else {
++                asm.emit(a64::shl4s(out, input, 1));
++                asm.emit(a64::vec3(a64::VecOp::Sub, 2, out + 1, 7, out));
++            }
++            bounds = Some(out);
++        };
++        for (mask, out) in [(shared & !cached, 4), (factors & !shared, 2)] {
++            for (reg, hi) in [(src1, 1), (src2, 6)] {
++                if mask & (1 << reg) != 0 {
++                    fold(Self::xmm_home(reg), out);
++                    fold(hi, out);
++                }
++            }
++        }
++        fold(Self::xmm_home(dst), 2);
++        // Only v7 is free once v0 holds the upper accumulator. Negating before
++        // shifting gives the same wrapping -y and consumes the last use of zero.
++        asm.emit(a64::ldr_q(0, 16, 16 * u32::from(dst)));
++        asm.emit(a64::vec3(a64::VecOp::Sub, 2, 7, 7, 0));
++        asm.emit(a64::shl4s(7, 7, 1));
++        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 3, 3, 7));
++        asm.emit(a64::shl4s(7, 0, 1));
++        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 2, 2, 7));
++        asm.emit(a64::umaxv4s(2, 2));
++        asm.emit(a64::fmov_w_s(10, 2));
++        asm.emit(a64::umaxv4s(3, 3));
++        asm.emit(a64::fmov_w_s(17, 3));
++    }
++
+     /// Bounded VFMADD231PS register form with shared classification for fast and fallback paths.
+     fn vex_fmadd231ps256(&mut self, dst: u8, src1: u8, r: u8) {
+         let exit = self.exit_before();
+@@ -12573,31 +12648,14 @@
+         let dreg = Self::xmm_home(dst);
+         let freg = Self::xmm_home(src1);
+         let sreg = Self::xmm_home(r);
+-        // Load all three upper halves through one shared ctx pointer.
+         self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+-        self.asm.emit(a64::ldr_q(0, 16, 16 * u32::from(dst)));
+         self.asm.emit(a64::ldr_q(1, 16, 16 * u32::from(src1)));
+         self.asm.emit(a64::ldr_q(6, 16, 16 * u32::from(r)));
+         if !reuse {
+             self.asm.emit(a64::mrs_fpcr(14));
+             self.asm.emit(a64::mrs_fpsr(15));
+         }
+-        // For y = bits << 1 the sign is gone. max(y) bounds the largest magnitude,
+-        // max(-y mod 2^32) bounds the smallest nonzero one. Both signed zeros give
+-        // zero in both reductions. Integer comparisons leave host FPSR and NZCV intact.
+-        self.asm.emit(a64::veor(7, 7, 7));
+-        self.asm.emit(a64::shl4s(4, dreg, 1));
+-        self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 5, 7, 4));
+-        for operand in [freg, sreg, 0, 1, 6] {
+-            self.asm.emit(a64::shl4s(2, operand, 1));
+-            self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 3, 7, 2));
+-            self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 4, 4, 2));
+-            self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 5, 3));
+-        }
+-        self.asm.emit(a64::umaxv4s(4, 4));
+-        self.asm.emit(a64::fmov_w_s(10, 4));
+-        self.asm.emit(a64::umaxv4s(5, 5));
+-        self.asm.emit(a64::fmov_w_s(17, 5));
++        self.fma_input_bounds(dst, src1, r);
+         let slow = self.asm.label();
+         let done = self.asm.label();
+         self.bounded_fp_env(slow);
+@@ -12634,7 +12692,9 @@
+         // Preserve x14 as well as x15 for the next packed operation.
+         self.fp_finish_impl(dst, false, false, true, None, true);
+         self.asm.bind(done);
+-        self.vex_store_hi(0, dst);
++        // Neither successful path clobbers the YMM base in x16. All three
++        // XMM homes are already resident before fp_preserve_home runs.
++        self.asm.emit(a64::str_q(0, 16, 16 * u32::from(dst)));
+         self.fp_env_next = Some((self.k + 1, self.next_rip));
+     }
+
+@@ -19163,6 +19223,7 @@
+     let mut ctx = Ctx {
+         asm: Asm::new(),
+         engine: &*engine,
++        insns: &insns,
+         memory_order: engine.memory_order,
+         mode,
+         gpr: offsets.gpr,
+@@ -19183,6 +19244,7 @@
+         k: 0,
+         len,
+         fp_env_next: None,
++        fma_range_next: None,
+         vex_checked: false,
+         deferred_fpsr_may_be_live: true,
+         defined: Defined::IDENTITY,

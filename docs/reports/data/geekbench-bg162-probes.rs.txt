@@ -1,0 +1,159 @@
+#[test]
+#[ignore = "temporary BG162 move screening"]
+fn bg162_move_loop() {
+    use std::time::Instant;
+    const N: u64 = 200_000;
+    for mode in ["copy256", "blur", "copy128"] {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RCX, N);
+        let start = asm.bytes.len();
+        for i in 0..8 {
+            match mode {
+                "copy256" => {
+                    asm.enc_vex(&[], true, 0x28, i, 0, Rm::M(RBX, i32::from(i) * 32), &[]);
+                    asm.enc_vex(
+                        &[],
+                        true,
+                        0x29,
+                        i,
+                        0,
+                        Rm::M(RBX, 512 + i32::from(i) * 32),
+                        &[],
+                    );
+                }
+                "blur" => {
+                    asm.enc_vex(&[], true, 0x28, 1, 0, Rm::M(RBX, i32::from(i) * 32), &[]);
+                    asm.enc_vex(
+                        &[],
+                        true,
+                        0x28,
+                        2,
+                        0,
+                        Rm::M(RBX, 256 + i32::from(i) * 32),
+                        &[],
+                    );
+                    asm.enc_vex3wl(2, 1, false, true, 0xb8, 0, 1, Rm::R(2), &[]);
+                }
+                _ => {
+                    asm.raw(&[0x0f, 0x10, 0x83 | (i << 3)]);
+                    asm.raw(&(i32::from(i) * 16).to_le_bytes());
+                    asm.raw(&[0x0f, 0x29, 0x83 | (i << 3)]);
+                    asm.raw(&(512 + i32::from(i) * 16).to_le_bytes());
+                }
+            }
+        }
+        if mode == "blur" {
+            asm.enc_vex(&[], true, 0x29, 0, 0, Rm::M(RBX, 512), &[]);
+        }
+        asm.raw(&[0x48, 0xff, 0xc9]);
+        let disp = start as i32 - (asm.bytes.len() as i32 + 6);
+        asm.raw(&[0x0f, 0x85]);
+        asm.raw(&disp.to_le_bytes());
+        asm.hlt();
+        for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+            let mut m = Machine::new(0xa162);
+            prepare_fma256(&mut m, &asm.bytes, 0x1fa0);
+            m.state.gpr[RBX as usize] = DATA;
+            set_fma256_operand(&mut m, 0, 0);
+            put(&m.bus, DATA, &1f32.to_le_bytes().repeat(64));
+            put(&m.bus, DATA + 256, &0.25f32.to_le_bytes().repeat(64));
+            let initial = (m.state.clone(), m.defined, m.fp.clone());
+            let mut engine = Engine::fresh(&m, order);
+            let mut ns = [0; 2];
+            let mut blocks = 0;
+            let mut result = None;
+            let retired = N * if mode == "blur" { 27 } else { 18 } + 1;
+            for iter in 0..2 {
+                (m.state, m.defined, m.fp) = initial.clone();
+                put(&m.bus, DATA + 512, &[0; 256]);
+                engine.get().stats = super::TurboStats::default();
+                let timer = Instant::now();
+                let run = run_turbo(&mut m, engine.get(), retired + 8);
+                ns[iter] = timer.elapsed().as_nanos();
+                assert_eq!(run.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+                let stats = &engine.get().stats;
+                assert_eq!(stats.retired, retired);
+                assert_eq!(stats.general_steps, 1);
+                let state = (m.state.clone(), m.defined, m.fp.clone());
+                if iter == 0 {
+                    blocks = stats.compiled_blocks;
+                    assert!(blocks > 0);
+                    result = Some(state);
+                } else {
+                    assert_eq!(stats.compiled_blocks, 0);
+                    assert_eq!(Some(state), result);
+                }
+                let fp = m.fp.as_ref().unwrap();
+                assert_eq!(fp.sse.mxcsr, 0x1fa0);
+                let expected = if mode == "blur" { 2.0 * N as f32 } else { 1.0 };
+                let word = u64::from(expected.to_bits()) * 0x100000001;
+                for i in 0..match mode {
+                    "copy256" => 32,
+                    "blur" => 4,
+                    _ => 16,
+                } {
+                    assert_eq!(get_qword(&m.bus, DATA + 512 + i * 8), word);
+                }
+            }
+            println!(
+                "mode={mode} order={order:?} cold_ns={} warm_ns={} retired={retired} blocks={blocks} words={}",
+                ns[0],
+                ns[1],
+                engine.get().generated_words_for_test().len()
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "BG162 code size stress"]
+fn bg162_size() {
+    for form in ["loads", "pairs", "blur"] {
+        for distinct in [1, 4, 8, 16] {
+            let mut asm = Asm::new(CODE);
+            for i in 0..64 {
+                let reg = ((if form == "pairs" { i / 2 } else { i }) % distinct) as u8;
+                if form == "blur" && i % 3 == 2 {
+                    asm.enc_vex3wl(2, 1, false, true, 0xb8, 0, 1, Rm::R(2), &[]);
+                } else {
+                    let store = form == "pairs" && i % 2 == 1;
+                    asm.enc_vex(
+                        &[],
+                        true,
+                        if store { 0x29 } else { 0x28 },
+                        reg,
+                        0,
+                        Rm::M(RBX, if store { 1024 } else { 32 * i32::from(reg) }),
+                        &[],
+                    );
+                }
+            }
+            asm.hlt();
+            for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+                let prepare = |m: &mut Machine| {
+                    prepare_fma256(m, &asm.bytes, 0x1fa0);
+                    m.state.gpr[RBX as usize] = DATA;
+                    put(&m.bus, DATA, &1.0f32.to_le_bytes().repeat(128));
+                    for r in 0..16 {
+                        set_fma256_operand(m, r, 1.0f32.to_bits());
+                    }
+                };
+                let mut m = Machine::new(0x162);
+                let mut r = Machine::new(0x162);
+                prepare(&mut m);
+                prepare(&mut r);
+                let mut engine = Engine::fresh(&m, order);
+                let left = run_reference(&mut r, 100);
+                let right = run_turbo(&mut m, engine.get(), 100);
+                assert_eq!(difference(&r, &m, &view(&left), &view(&right)), None);
+                let stats = engine.get().stats.clone();
+                assert_eq!(stats.retired, 64);
+                println!(
+                    "SIZE mode={form} order={order:?} distinct={distinct} words={} blocks={}",
+                    engine.get().generated_words_for_test().len(),
+                    stats.compiled_blocks
+                );
+            }
+        }
+    }
+}

@@ -416,6 +416,12 @@ python3 tools/bench/debian_bench.py --vcpus 2 --mode geekbench
 python3 tools/bench/debian_bench.py --vcpus 4 --mode geekbench
 ```
 
+Как и при запуске из OpenDesktop, стандартная сборка раннера включает
+`turbo-frame-pointer`. Для сравнения с замерами BG160 и BG161, где гостевой
+R9 закреплён за x29, добавьте к команде Cargo `--no-default-features`,
+сохранив `--features s8-20-nvme-fixture`. В обеих версиях для сравнения
+используйте одно и то же распределение регистров.
+
 По умолчанию (`--path firmware`) образ грузится через UEFI-прошивку в unified-цикле с
 Turbo: Debian-ядро и initrd лежат на ESP раздела 1, rootfs находится в ext4-разделе 2
 того же GPT-диска, CPUID-профиль —

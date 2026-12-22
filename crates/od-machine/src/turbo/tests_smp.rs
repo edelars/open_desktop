@@ -534,6 +534,10 @@ mod turbo_litmus {
                         TurboEngine::new_for_vcpu_order(cpu, MemoryOrder::Tso, arena).unwrap();
                     engine.reset(memory);
                     let mut state = long_state(CODE_BASE + cpu as u64 * 0x1000);
+                    // Arm both code watches before the first start barrier, while
+                    // neither engine has run. A late consumer registration would
+                    // revoke the producer's warm write translation for OBJECT.
+                    memory.set_code_watch_for(cpu, address(state.rip), true);
                     state.cr4 = Some(CR4 | (1 << 9));
                     state.gpr[Register::Rdi as usize] = OBJECT;
                     state.gpr[Register::Rsi as usize] = POINTER;

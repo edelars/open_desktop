@@ -10,7 +10,7 @@ name = "od-power-loss"
 path = "src/main.rs"
 
 [dependencies]
-od-host = { path = "../../crates/od-host" }
+od-host = { path = "../../crates/od-host", default-features = false }
 # The CoW image modules are a prototype exposed under this feature until a
 # format is accepted (S9-40); this driver is one of its real-device users.
 od-storage = { path = "../../crates/od-storage", features = ["test-support"] }

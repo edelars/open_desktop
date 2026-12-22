@@ -1,0 +1,87 @@
+"""BG163 run capture. Copy beside runner-A/B, and the blur image directories.
+Run from the project root as a normal user under nice -5, with Python assertions enabled.
+Arguments are the scenario, A/B order and a fresh output prefix.
+"""
+import sys, os, time, hashlib, subprocess as sp, json, shutil
+from pathlib import Path
+lab = Path(__file__).resolve().parent
+
+def sha(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+def verify(p):
+    info = list(map(int, sp.check_output(['ps', '-p', str(p.pid), '-o', 'pid=,uid=,nice=']).split()))
+    if info != [p.pid, os.getuid(), -5]:
+        raise RuntimeError(info)
+    return info
+
+def run(arm, path):
+    path.mkdir()
+    binary = lab / ('runner-' + arm)
+    env = dict(os.environ, OD_WINDOWS_2P_QUANTUM='65536')
+    info = {'arm': arm, 'sha': sha(binary)}
+    esp = path / 'esp.raw'
+    shutil.copyfile(guest / 'esp.raw', esp)
+    info.update(esp_sha=sha(esp), seed_sha=sha(guest / 'seed.nv'))
+    log = path / 'console'
+    cmd = [binary, 'boot-firmware', '--image', 'work/debian-bench/firmware.bin',
+           '--disk', esp, '--disk-write-cache', esp, '--nvme-pci',
+           '--nvram-in', guest / 'seed.nv', '--nvram-out', path / 'out.nv',
+           '--com1-out', path / 'com1.bin', '--com1-live', log, '--budget', '15000000000',
+           '--ram-mib', '2048', '--cpu-loop', 'unified', '--guest', 'windows',
+           '--msr-unknown', 'gp', '--parallel', '--vcpus', '4']
+    started = time.monotonic()
+    events = []
+    pos = 0
+    pending = b''
+
+    def monitor():
+        nonlocal pos, pending
+        if not log.exists():
+            return
+        with log.open('rb') as f:
+            f.seek(pos)
+            pending += f.read()
+            pos = f.tell()
+        while b'\n' in pending:
+            line, pending = pending.split(b'\n', 1)
+            if b'OD-SSE ' in line:
+                events.append((round(time.monotonic() - started, 6), line.strip().decode()))
+    with open(path / 'out', 'wb') as out:
+        proc = sp.Popen(cmd, stdout=out, stderr=sp.STDOUT, env=env)
+        try:
+            info['pid_uid_nice'] = verify(proc)
+            while proc.poll() is None:
+                monitor()
+                if time.monotonic() - started > 40:
+                    raise TimeoutError
+                time.sleep(0.001)
+            monitor()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    info.update(wall=round(time.monotonic() - started, 6), code=proc.returncode, events=events)
+    (path / 'measurement.json').write_text(json.dumps(info, indent=2))
+    raw = (path / 'out').read_text(errors='replace')
+    print(path.name, info, flush=True)
+    print(log.read_text(errors='replace')[-470:] if log.exists() else raw[-500:], flush=True)
+    reports = [json.loads(x) for x in raw.splitlines() if x.startswith('{"') and '"status"' in x]
+    r = reports[-1]
+    print({k: r.get(k) for k in ['status', 'stop_reason', 'quantum_instructions']}, flush=True)
+    print([cpu['cpl3_retired'] for cpu in r['vcpus']], flush=True)
+    assert r['status'] == 'completed' and r['stop_reason'] == 'Shutdown' and (r['quantum_instructions'] == 65536)
+    assert log.read_bytes() == (path / 'com1.bin').read_bytes()
+    assert len(events) == 6 and events[0][1] == 'OD-SSE START' and events[-1][1].startswith('OD-SSE PASS')
+    assert sorted((x[1] for x in events[1:-1])) == [f'OD-SSE WORKER {i} {work}' for i in range(4)]
+    info['window'] = round(events[-1][0] - events[0][0], 6)
+    assert not proc.returncode
+    (path / 'measurement.json').write_text(json.dumps(info, indent=2))
+if __name__ == '__main__':
+    scenario, order, prefix = sys.argv[1:]
+    assert scenario == 'blur' and order and (set(order) <= set('AB'))
+    guest = lab / scenario
+    work = 256
+    assert os.getuid() == os.geteuid() != 0 and os.getpriority(os.PRIO_PROCESS, 0) == -5
+    for idx, arm in enumerate(order):
+        run(arm, lab / f'{prefix}-{idx}{arm}')

@@ -1,0 +1,304 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5973,10 +5973,20 @@
+         .fold(0u16, |mask, (i, d)| if *d { mask | (1 << i) } else { mask })
+ }
+
++/// Only the immediately following packed instruction can reuse this state.
++#[derive(Clone, Copy)]
++struct PackedFpNext {
++    index: usize,
++    rip: u64,
++    /// The successor has no intervening exit or helper. Its fast entry can
++    /// inherit x9/w12 and an IXC that has not yet been reflected in guest PE.
++    carry: bool,
++}
++
+ struct Ctx<'e> {
+     asm: Asm,
+     engine: &'e TurboEngine,
+-    /// Decoded block, used for looking ahead at the next FMA factors.
++    /// Final decoded prefix for packed FP chains and shared FMA factors.
+     insns: &'e [(u64, Instruction, Plan)],
+     memory_order: super::MemoryOrder,
+     mode: CodeMode,
+@@ -6010,10 +6020,9 @@
+     next_rip: u64,
+     k: usize,
+     len: usize,
+-    /// An adjacent packed ADDPS, MULPS or register VFMADD231PS YMM can reuse the
+-    /// MXCSR admission and, without a memory helper, the host FP snapshot in x14/x15.
+-    /// A helper may clobber both registers. Sticky guest flags are always reloaded.
+-    fp_env_next: Option<(usize, u64)>,
++    /// Adjacent ADDPS, SUBPS, MULPS and register VFMADD231PS YMM reuse
++    /// MXCSR admission and, without a memory helper, x14/x15 (FPCR/FPSR).
++    fp_env_next: Option<PackedFpNext>,
+     /// Next instruction index and the YMM multiplicands summarized in v4/v5.
+     fma_range_next: Option<(usize, u16)>,
+     /// The first VEX gate dominates subsequent VEX instructions in this block.
+@@ -8415,8 +8424,8 @@
+         self.asm.cbnz_to(true, 0, exit);
+     }
+
+-    fn emit_sse(&mut self, form: SseForm) -> bool {
+-        let bounded_fma = match form {
++    fn bounded_fma(form: SseForm) -> Option<(u8, u8, u8)> {
++        match form {
+             SseForm::Fma {
+                 kind: od_isa::long_decode::FmaKind::Fmadd,
+                 form: od_isa::long_decode::FmaForm::Form231,
+@@ -8427,15 +8436,23 @@
+                 src: Sse3Source::Register(r),
+             } => Some((dst, src1, r)),
+             _ => None,
+-        };
+-        let bounded_packed = matches!(
++        }
++    }
++
++    fn bounded_sse(form: SseForm) -> bool {
++        matches!(
+             form,
+             SseForm::FpArith {
+                 kind: SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub,
+                 shape: SseFpShape::Packed32,
+                 ..
+             }
+-        ) || bounded_fma.is_some();
++        )
++    }
++
++    fn emit_sse(&mut self, form: SseForm) -> bool {
++        let bounded_fma = Self::bounded_fma(form);
++        let bounded_packed = Self::bounded_sse(form) || bounded_fma.is_some();
+         if bounded_packed {
+             // The fast path may open the slot; all other paths are conservatively covered.
+             self.deferred_fpsr_may_be_live = true;
+@@ -12044,7 +12061,18 @@
+         self.fp_finish(dst, nan_bail, false, true);
+     }
+
+-    fn bounded_fp_env(&mut self, slow: Label) {
++    fn packed_fp_entry(&self) -> Option<PackedFpNext> {
++        self.fp_env_next
++            .filter(|next| next.index == self.k && next.rip == self.rip)
++    }
++
++    fn bounded_fp_env(&mut self, slow: Label, carry: bool) -> Label {
++        let ready = self.asm.label();
++        if carry {
++            // A nonzero x9 is the already checked MXCSR pointer. w12 still
++            // contains its value. The preceding full path invalidates x9.
++            self.asm.cbnz_to(true, 9, ready);
++        }
+         // Only IXC can change. If PE is clear, an existing host IXC would hide a
+         // new inexact result. Use the full save/clear/restore path in that case.
+         // Keep the MXCSR pointer and value in x9/w12 through defer_fp_inexact.
+@@ -12059,6 +12087,69 @@
+         self.asm.cbnz_to(true, 14, slow);
+         self.asm.tbnz_to(12, 13, slow);
+         self.asm.tbnz_to(12, 14, slow);
++        self.asm.bind(ready);
++        if carry { self.asm.label() } else { slow }
++    }
++
++    // The block budget covers the entire prefix. A resident XMM home proves
++    // XMM access, but a memory source or the first VEX gate can still exit.
++    // Register loads and integer range checks preserve x9/w12 and x14/x15.
++    fn fp_register_follows(&self) -> bool {
++        let Some((rip, insn, plan)) = self.insns.get(self.k + 1) else {
++            return false;
++        };
++        if *rip != self.next_rip || plan.role != Role::Straight {
++            return false;
++        }
++        let Some(form) = sse_form(insn) else {
++            return false;
++        };
++        if let SseForm::FpArith {
++            src: Sse3Source::Register(_),
++            ..
++        } = form
++        {
++            return Self::bounded_sse(form);
++        }
++        self.vex_checked && Self::bounded_fma(form).is_some()
++    }
++
++    fn finish_bounded_fp(&mut self, outside: Label, slow: Label, done: Label) {
++        let carry = self.fp_register_follows();
++        self.fp_env_next = Some(PackedFpNext {
++            index: self.k + 1,
++            rip: self.next_rip,
++            carry,
++        });
++        if carry {
++            // Bounded operations can only set IXC. Let it accumulate in FPSR.
++            self.asm.b_to(done);
++        } else {
++            self.defer_fp_inexact(done);
++        }
++        if outside != slow {
++            // A range miss must commit earlier results before replay or FPSR
++            // reset. An environment miss cannot have inherited a pending IXC.
++            self.asm.bind(outside);
++            self.asm.tbnz_to(12, 5, slow);
++            self.commit_fp_inexact(slow);
++        }
++        self.asm.bind(slow);
++    }
++
++    fn finish_packed_slow(&mut self, done: Label) {
++        if self.fp_env_next.is_some_and(|next| next.carry) {
++            // The full path restored FPSR and may have updated guest flags.
++            self.asm.emit(a64::mov_reg(true, 9, 31));
++        }
++        self.asm.bind(done);
++    }
++
++    fn commit_fp_inexact(&mut self, done: Label) {
++        self.asm.emit(a64::mrs_fpsr(13));
++        self.asm.tbz_to(13, 4, done);
++        self.asm.emit(a64::orr_imm(false, 12, 12, 0x20).unwrap());
++        self.asm.emit(a64::str_imm(4, 12, 9, 0));
+     }
+
+     fn defer_fp_inexact(&mut self, done: Label) {
+@@ -12066,10 +12157,7 @@
+         // With PE clear, exact results leave both environments untouched.
+         let record = self.asm.label();
+         self.asm.tbnz_to(12, 5, record);
+-        self.asm.emit(a64::mrs_fpsr(13));
+-        self.asm.tbz_to(13, 4, done);
+-        self.asm.emit(a64::orr_imm(false, 12, 12, 0x20).unwrap());
+-        self.asm.emit(a64::str_imm(4, 12, 9, 0));
++        self.commit_fp_inexact(done);
+         self.asm.bind(record);
+         // Record the original status once; later bounded operations may retain IXC.
+         self.asm
+@@ -12154,7 +12242,8 @@
+                 kind,
+                 SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
+             );
+-        let reuse_admission = bounded_packed && self.fp_env_next == Some((self.k, self.rip));
++        let previous = self.packed_fp_entry();
++        let reuse_admission = bounded_packed && previous.is_some();
+         // A memory helper can change the host FP environment even after guest admission.
+         let reuse_host = reuse_admission && matches!(src, Sse3Source::Register(_));
+         self.fp_env_next = None;
+@@ -12170,8 +12259,7 @@
+         if !bounded_packed {
+             self.fp_preserve_home(dst);
+         }
+-        // Save host FP state for restoration before any exit or commit. The operation normally
+-        // starts with cleared FPSR; the packed fast path may reuse IXC if guest PE is already set.
++        // Adjacent register operations retain the pre-chain host snapshot.
+         if !reuse_host {
+             self.asm.emit(a64::mrs_fpcr(14));
+             self.asm.emit(a64::mrs_fpsr(15));
+@@ -12182,7 +12270,7 @@
+             // Range and slow-path DE checks share these shifted inputs.
+             self.asm.emit(a64::shl4s(0, dreg, 1));
+             self.asm.emit(a64::shl4s(6, sreg, 1));
+-            self.bounded_fp_env(slow);
++            let outside = self.bounded_fp_env(slow, previous.is_some_and(|next| next.carry));
+             // Both signs of zero are exempt. For other lanes, unsigned wrapping
+             // subtraction accepts biased exponents 64..=190 exactly when the result is
+             // less than 0x7f000000. Reduce across both operands without changing NZCV.
+@@ -12199,11 +12287,10 @@
+             self.asm.emit(a64::fmov_w_s(13, 5));
+             self.asm.emit(a64::movz(false, 11, 0x7f00, 1));
+             self.asm.emit(a64::sub_reg(true, 13, 13, 11, LSL, 0));
+-            self.asm.tbz_to(13, 63, slow);
++            self.asm.tbz_to(13, 63, outside);
+             self.asm
+                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
+-            self.defer_fp_inexact(done);
+-            self.asm.bind(slow);
++            self.finish_bounded_fp(outside, slow, done);
+             self.fp_preserve_home(dst);
+             self.packed_fp_slow_env();
+             Some(done)
+@@ -12288,12 +12375,7 @@
+             bounded_packed,
+         );
+         if let Some(done) = bounded_done {
+-            self.asm.bind(done);
+-        }
+-        if bounded_packed {
+-            // FPCR and guest control bits stay unchanged; FPSR may carry deferred IXC.
+-            // Only the immediately following instruction may reuse x14/x15.
+-            self.fp_env_next = Some((self.k + 1, self.next_rip));
++            self.finish_packed_slow(done);
+         }
+     }
+
+@@ -12653,9 +12735,9 @@
+     fn vex_fmadd231ps256(&mut self, dst: u8, src1: u8, r: u8) {
+         let exit = self.exit_before();
+         self.vex_gate();
+-        // As in fp_arith, both paths keep the same host snapshot. A pending IXC
+-        // already implies sticky guest PE, so the saved x15 remains valid.
+-        let reuse = self.fp_env_next == Some((self.k, self.rip));
++        let previous = self.packed_fp_entry();
++        let reuse = previous.is_some();
++        let carry = previous.is_some_and(|next| next.carry);
+         if !reuse {
+             self.fp_mxcsr_gate(exit);
+         }
+@@ -12675,27 +12757,36 @@
+         self.fma_input_bounds(dst, src1, r);
+         let slow = self.asm.label();
+         let done = self.asm.label();
+-        self.bounded_fp_env(slow);
++        let outside = self.bounded_fp_env(slow, carry);
+         // This interval is exactly zero or biased exponent 96..=158 for every
+         // lane: max(y) < 159 << 24 and max(-y) <= (256 - 96) << 24.
+         self.asm.emit(a64::movz(false, 11, 159 << 8, 1));
+         self.asm.emit(a64::sub_reg(true, 13, 10, 11, LSL, 0));
+-        self.asm.tbz_to(13, 63, slow);
++        self.asm.tbz_to(13, 63, outside);
+         self.asm.emit(a64::movz(false, 11, 160 << 8, 1));
+         self.asm.emit(a64::sub_reg(true, 13, 11, 17, LSL, 0));
+-        self.asm.tbnz_to(13, 63, slow);
++        self.asm.tbnz_to(13, 63, outside);
+         // Each nonzero input is a multiple of 2^-54 with magnitude below 2^32.
+         // Their exact fused result is a multiple of 2^-108 and has magnitude below
+         // 2^65, so cancellation cannot underflow. Only inexact may be raised.
+         self.asm.emit(a64::fmla4s(0, 1, 6));
+         self.asm.emit(a64::fmla4s(dreg, freg, sreg));
+-        self.defer_fp_inexact(done);
+-        self.asm.bind(slow);
++        self.finish_bounded_fp(outside, slow, done);
+         // NaNs must exit before changing the destination or MXCSR. Infinity is exactly
+         // the threshold; any larger doubled magnitude has a nonzero NaN payload.
+         self.asm.emit(a64::movz(false, 12, 0xff00, 1));
+         self.asm.emit(a64::sub_reg(true, 13, 12, 10, LSL, 0));
+-        self.asm.tbnz_to(13, 63, exit);
++        if carry {
++            // NaN replay bypasses fp_finish_impl. Earlier bounded operations
++            // may have changed FPSR without opening the deferred restore slot.
++            let ok = self.asm.label();
++            self.asm.tbz_to(13, 63, ok);
++            self.asm.emit(a64::msr_fpsr(15));
++            self.asm.b_to(exit);
++            self.asm.bind(ok);
++        } else {
++            self.asm.tbnz_to(13, 63, exit);
++        }
+         // For non-NaNs, x17 above the same threshold means a subnormal operand.
+         // Shift the borrow into bit 1. fp_finish256 masks that bit for MXCSR.DE.
+         self.asm.emit(a64::sub_reg(true, 17, 12, 17, LSL, 0));
+@@ -12708,11 +12799,10 @@
+         // As in fp_finish256 the high half is committed only on success.
+         // Preserve x14 as well as x15 for the next packed operation.
+         self.fp_finish_impl(dst, false, false, true, None, true);
+-        self.asm.bind(done);
++        self.finish_packed_slow(done);
+         // Neither successful path clobbers the YMM base in x16. All three
+         // XMM homes are already resident before fp_preserve_home runs.
+         self.asm.emit(a64::str_q(0, 16, 16 * u32::from(dst)));
+-        self.fp_env_next = Some((self.k + 1, self.next_rip));
+     }
+
+     /// TURBO_NEON_DIRECT N2: the 256-bit FMA3 template (packed only), mirroring

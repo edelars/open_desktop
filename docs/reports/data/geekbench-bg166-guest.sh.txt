@@ -1,0 +1,179 @@
+#!/bin/sh
+set -eu
+if [ "$#" -ne 1 ]; then echo "usage: sh geekbench-bg166-guest.sh.txt OUTPUT_DIR" >&2; exit 2; fi
+ROOT=$(git rev-parse --show-toplevel)
+OUT=$1
+case "$OUT" in /*) ;; *) OUT="$ROOT/$OUT" ;; esac
+if [ -e "$OUT" ]; then echo "output already exists: $OUT" >&2; exit 1; fi
+mkdir -p "$OUT"
+SYSROOT=$(rustc --print sysroot)
+LD="$SYSROOT/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
+KERNEL=${KERNEL:-$ROOT/work/debian-bench/out-geekbench-pc-snapshot/vmlinuz}
+[ -x "$LD" ] || { echo "missing rust-lld: $LD" >&2; exit 1; }
+cat > "$OUT/init.generated.c" <<'C_SOURCE'
+typedef unsigned long usize;
+static long sc(long n, long a, long b, long c) {
+    register long r asm("rax") = n;
+    register long x asm("rdi") = a, y asm("rsi") = b, z asm("rdx") = c;
+    asm volatile ("syscall":"+a" (r):"r"(x), "r"(y), "r"(z):"rcx", "r11", "memory");
+    return r;
+}
+
+static usize slen(const char *s) {
+    usize n = 0;
+    while (s[n])
+        n++;
+    return n;
+}
+
+static void say(const char *s) {
+    sc(1, 1, (long)s, slen(s));
+}
+
+static void
+dec(char *b, unsigned long v)
+{
+    char t[24];
+    int n = 0;
+    if (!v)
+        t[n++] = '0';
+    while (v) {
+        t[n++] = '0' + v % 10;
+        v /= 10;
+    }
+    int i = 0;
+    while (n)
+        b[i++] = t[--n];
+    b[i] = 0;
+}
+
+static void die(void) {
+    register long r asm("rax") = 169;
+    register long a asm("rdi") = 0xfee1dead, b asm("rsi") = 672274793, c asm("rdx") = 0x4321fedc, d asm("r10") = 0x01234567;
+    asm volatile ("syscall":"+a" (r):"r"(a), "r"(b), "r"(c), "r"(d):"rcx", "r11", "memory");
+    for (;;)
+        sc(60, 0, 0, 0);
+}
+
+// Four independent processes, each with the same packed and scalar sums
+// of squared differences as the project's object_remover_sse_fpsr_fixture.
+static void worker(unsigned long passes, int id) {
+    static const float in[8] __attribute__((aligned(16))) = {2, -1, 4, 0, 1, 1, 1, 1};
+    static const float expected[4] = {1600000, 6400000, 14400000, 1600000};
+    for (unsigned long pass = 0; pass < passes; pass++) {
+        float out[8] __attribute__((aligned(16)));
+        unsigned int mx;
+        asm volatile (
+            "xorps %%xmm4,%%xmm4\n\t"
+            "xorps %%xmm5,%%xmm5\n\t"
+            "xor %%r9,%%r9\n\t"
+            "1:\n\t"
+            ".rept 16\n\t"
+            "movups (%[a]),%%xmm0\n\t"
+            "movups 16(%[a]),%%xmm1\n\t"
+            "subps %%xmm1,%%xmm0\n\t"
+            "mulps %%xmm0,%%xmm0\n\t"
+            "addps %%xmm0,%%xmm4\n\t"
+            ".endr\n\t"
+            ".rept 4\n\t"
+            "movss (%[a]),%%xmm0\n\t"
+            "subss 16(%[a]),%%xmm0\n\t"
+            "mulss %%xmm0,%%xmm0\n\t"
+            "addss %%xmm0,%%xmm5\n\t"
+            ".endr\n\t"
+            "inc %%r9\n\t"
+            "cmp %[iters],%%r9\n\t"
+            "jne 1b\n\t"
+            "movaps %%xmm4,(%[dst])\n\t"
+            "movaps %%xmm5,16(%[dst])\n\t"
+            "stmxcsr %[mx]"
+            : [mx] "=m"(mx)
+            : [a] "b"(in), [dst] "r"(out), [iters] "D"(100000UL)
+            : "xmm0", "xmm1", "xmm4", "xmm5", "r9", "memory", "cc");
+        if (mx != 0x1f80 || out[4] != 400000 || out[5] || out[6] || out[7])
+            sc(60, 20, 0, 0);
+        for (int i = 0; i < 4; i++)
+            if (out[i] != expected[i])
+                sc(60, 21, 0, 0);
+    }
+    char line[80], num[24];
+    const char *h = "OD-SSE WORKER ";
+    int n = 0;
+    while (*h)
+        line[n++] = *h++;
+    dec(num, id);
+    for (h = num; *h;)
+        line[n++] = *h++;
+    line[n++] = ' ';
+    dec(num, passes);
+    for (h = num; *h;)
+        line[n++] = *h++;
+    line[n++] = '\n';
+    line[n] = 0;
+    say(line);
+    sc(60, 0, 0, 0);
+}
+__attribute__((force_align_arg_pointer))
+void
+_start(void)
+{
+    unsigned int mx = 0x1f80;
+    asm volatile ("ldmxcsr %0"::"m" (mx));
+    say("OD-SSE START\n");
+    unsigned long passes = 8;
+    int made = 0;
+    for (int k = 0; k < 4; k++) {
+        long pid = sc(57, 0, 0, 0);
+        if (pid == 0)
+            worker(passes, k);
+        if (pid < 0)
+            die();
+        made++;
+    }
+    int status[2];
+    for (int k = 0; k < made; k++) {
+        register long r asm("rax") = 61, a asm("rdi") = -1, b asm("rsi") = (long)status, c asm("rdx") = 0,
+                        d asm("r10") = 0;
+        asm volatile ("syscall":"+a" (r):"r"(a), "r"(b), "r"(c), "r"(d):"rcx", "r11", "memory");
+        if (r < 0 || (status[0] & 0x7f) != 0 || (status[0] >> 8) != 0)
+            die();
+    }
+    if (made != 4)
+        die();
+    asm volatile ("stmxcsr %0":"=m" (mx));
+    if (mx != 0x1f80)
+        die();
+    say("OD-SSE PASS passes=8 workers=4 parent-mxcsr=1f80\n");
+    die();
+}
+C_SOURCE
+clang -target x86_64-linux-gnu -O2 -ffreestanding -fno-stack-protector -fno-pic -mno-avx -ffp-contract=off -fno-vectorize -fno-slp-vectorize -c "$OUT/init.generated.c" -o "$OUT/init.o"
+"$LD" -flavor gnu -static -nostdlib -e _start -o "$OUT/init" "$OUT/init.o"
+python3 - "$OUT/init" "$OUT/initrd.img" <<'PY_CPIO'
+import os, stat, sys
+name, path = "init", sys.argv[1]
+data = open(path, "rb").read()
+with open(sys.argv[2], "wb") as f:
+    fields = [1, stat.S_IFREG | 0o755, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name)+1, 0]
+    f.write(b"070701" + b"".join(b"%08X" % v for v in fields))
+    f.write(name.encode() + b"\0")
+    f.write(b"\0" * ((-(110 + len(name) + 1)) % 4))
+    f.write(data)
+    f.write(b"\0" * ((-len(data)) % 4))
+    trailer = b"TRAILER!!!"
+    fields = [2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, len(trailer)+1, 0]
+    f.write(b"070701" + b"".join(b"%08X" % v for v in fields))
+    f.write(trailer + b"\0")
+    f.write(b"\0" * ((-(110 + len(trailer) + 1)) % 4))
+PY_CPIO
+python3 "$ROOT/tools/build/make_test_disk.py" --esp-fat32 --bootx64 "$KERNEL" --boot-file "INITRD.IMG=$OUT/initrd.img" --out "$OUT/esp.raw"
+python3 - "$ROOT" "$OUT/seed.nv" <<'PY_SEED'
+import sys, struct
+from pathlib import Path
+sys.path.insert(0, sys.argv[1] + "/tests/system")
+import firmware_linux_uefi_efivars_acpi as e
+esp = Path(sys.argv[2]).with_name("esp.raw")
+option = e.esp_smoke.load_option(e.esp_smoke.hard_drive_node(esp) + e.esp_smoke.file_node("BOOTX64.EFI"), ("console=ttyS0,115200 earlycon=uart8250,io,0x3f8 8250.nr_uarts=1 initrd=\\EFI\\BOOT\\INITRD.IMG rw rootwait init=/init nokaslr\0").encode("utf-16le"))
+Path(sys.argv[2]).write_bytes(e.snapshot([("Boot0001", e.esp_smoke.GLOBAL, option), ("BootOrder", e.esp_smoke.GLOBAL, struct.pack("<H", 1)), ("ODBootCount", e.OD_VENDOR, struct.pack("<I", e.ODBOOTCOUNT))]))
+PY_SEED
+printf 'Built %s\n' "$OUT"

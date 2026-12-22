@@ -1,0 +1,41 @@
+"""BG163. Launch matching test binaries from a normal account with nice -5."""
+import hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+lab = Path(__file__).resolve().parent
+suite, order, prefix = sys.argv[1:]
+assert os.getuid() == os.geteuid() != 0 and os.getpriority(os.PRIO_PROCESS,0) == -5
+tests = {
+    'row': ['legacy_sse_background_row_microbench'],
+    'other': ['legacy_sse_background_row_subnormal_microbench', 'object_remover_sse_fpsr_microbench',
+              'hdr_scalar_daz_ftz_microbench', 'vex256_background_26_instruction_microbench',
+              'cvtsi_lerp_normal_microbench', 'cvtsi_lerp_fallback_range_microbench'],
+    'copies': ['bg162_move_loop'],
+}
+digests = {v: hashlib.sha256((lab / f'test-{v}').read_bytes()).hexdigest() for v in set(order)}
+for i, v in enumerate(order):
+    for mode in (['r','t'] if suite=='row' else ['r']):
+        name = lab / f'{prefix}-{i:02}{v}{mode}'
+        env=dict(os.environ, OD_HDR_SCALAR_MODE='dual', OD_HDR_EXPECT_NATIVE='1',
+                 OD_FPSR_MICRO_ITERS='100000', OD_CVTSI_MICRO_ITERS='100000')
+        env.pop('OD_BG163_TSO',None)
+        if mode=='t':
+            env['OD_BG163_TSO']='1'
+        cmd=[lab/f'test-{v}', '--ignored','--nocapture','--test-threads=1','--exact']
+        with name.with_suffix('.log').open('xb') as f:
+            p=subprocess.Popen(cmd+['turbo::tests::'+t for t in tests[suite]], stdout=f, stderr=subprocess.STDOUT, env=env)
+            meta=list(map(int,subprocess.check_output(['ps','-p',str(p.pid),'-o','pid=,uid=,nice=']).split()))
+            assert meta==[p.pid,os.getuid(),-5],meta
+            status=p.wait()
+        text=name.with_suffix('.log').read_text()
+        assert status==0 and f'test result: ok. {len(tests[suite])} passed' in text, text[-1200:]
+        rows=[]
+        for line in text.splitlines():
+            if 'cold_ns=' not in line:
+                continue
+            fields={k:int(n) if n.isdigit() else n for k,n in re.findall(r'(\w+)=([\w.]+)',line)}
+            if line.startswith('test '):
+                test=line.split('::')[-1].split()[0]
+            rows.append(dict(test=test,**fields))
+        assert len(rows)==(6 if suite=='copies' else len(tests[suite]))
+        name.with_suffix('.json').write_text(json.dumps(dict(variant=v,sha256=digests[v],pid_uid_nice=meta,samples=rows),indent=2))
+        print(name.name, [r['warm_ns'] for r in rows],flush=True)

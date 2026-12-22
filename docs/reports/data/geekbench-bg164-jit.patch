@@ -1,0 +1,82 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -6008,12 +6008,12 @@
+     next_rip: u64,
+     k: usize,
+     len: usize,
+-    /// Only the immediately following instruction at this RIP may reuse x14/x15.
++    /// An adjacent packed ADDPS, MULPS or register VFMADD231PS YMM can reuse the
++    /// MXCSR admission and, without a memory helper, the host FP snapshot in x14/x15.
++    /// A helper may clobber both registers. Sticky guest flags are always reloaded.
+     fp_env_next: Option<(usize, u64)>,
+     /// The first VEX gate dominates subsequent VEX instructions in this block.
+     vex_checked: bool,
+-    /// An adjacent register VFMADD231PS can reuse the MXCSR admission.
+-    fma_admitted_next: Option<(usize, u64)>,
+     /// Conservative per-block state: a predecessor may have left a deferred FPSR.
+     /// Conditional helper calls cannot clear this compile-time flag; exits do not rejoin.
+     deferred_fpsr_may_be_live: bool,
+@@ -11711,8 +11711,8 @@
+         asm.emit(a64::orr_reg(false, 13, 13, 17));
+         let no_pe = asm.label();
+         asm.cbz_to(false, 13, no_pe);
+-        // x12 is dead after the exception checks; keep saved FPCR in x14 for a
+-        // consecutive packed operation when requested by fp_arith.
++        // x12 is dead after the exception checks. A bounded operation must keep
++        // x14 intact even when this slow path commits DE or PE to MXCSR.
+         let mxcsr_ptr = if preserve_fpcr { 12 } else { 14 };
+         asm.emit(a64::ldr_imm(8, mxcsr_ptr, 21, super::CTX_MXCSR));
+         asm.emit(a64::ldr_imm(4, 17, mxcsr_ptr, 0));
+@@ -12560,13 +12560,13 @@
+     /// Bounded VFMADD231PS register form with shared classification for fast and fallback paths.
+     fn vex_fmadd231ps256(&mut self, dst: u8, src1: u8, r: u8) {
+         let exit = self.exit_before();
+-        // A preceding register FMA either exited or changed only sticky status bits.
+-        // Re-read PE and host state for every instruction, including the slow path.
+         self.vex_gate();
+-        if self.fma_admitted_next != Some((self.k, self.rip)) {
++        // As in fp_arith, both paths keep the same host snapshot. A pending IXC
++        // already implies sticky guest PE, so the saved x15 remains valid.
++        let reuse = self.fp_env_next == Some((self.k, self.rip));
++        if !reuse {
+             self.fp_mxcsr_gate(exit);
+         }
+-        self.fma_admitted_next = Some((self.k + 1, self.next_rip));
+         self.xmm_ensure(dst);
+         self.xmm_ensure(src1);
+         self.xmm_ensure(r);
+@@ -12578,8 +12578,10 @@
+         self.asm.emit(a64::ldr_q(0, 16, 16 * u32::from(dst)));
+         self.asm.emit(a64::ldr_q(1, 16, 16 * u32::from(src1)));
+         self.asm.emit(a64::ldr_q(6, 16, 16 * u32::from(r)));
+-        self.asm.emit(a64::mrs_fpcr(14));
+-        self.asm.emit(a64::mrs_fpsr(15));
++        if !reuse {
++            self.asm.emit(a64::mrs_fpcr(14));
++            self.asm.emit(a64::mrs_fpsr(15));
++        }
+         // For y = bits << 1 the sign is gone. max(y) bounds the largest magnitude,
+         // max(-y mod 2^32) bounds the smallest nonzero one. Both signed zeros give
+         // zero in both reductions. Integer comparisons leave host FPSR and NZCV intact.
+@@ -12628,9 +12630,12 @@
+         self.fp_set_rounding();
+         self.asm.emit(a64::fmla4s(0, 1, 6));
+         self.asm.emit(a64::fmla4s(dreg, freg, sreg));
+-        self.fp_finish256(dst, false);
++        // As in fp_finish256 the high half is committed only on success.
++        // Preserve x14 as well as x15 for the next packed operation.
++        self.fp_finish_impl(dst, false, false, true, None, true);
+         self.asm.bind(done);
+         self.vex_store_hi(0, dst);
++        self.fp_env_next = Some((self.k + 1, self.next_rip));
+     }
+
+     /// TURBO_NEON_DIRECT N2: the 256-bit FMA3 template (packed only), mirroring
+@@ -19179,7 +19184,6 @@
+         len,
+         fp_env_next: None,
+         vex_checked: false,
+-        fma_admitted_next: None,
+         deferred_fpsr_may_be_live: true,
+         defined: Defined::IDENTITY,
+         block_page: rip >> 12,

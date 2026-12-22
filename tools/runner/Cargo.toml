@@ -22,7 +22,8 @@ serde = { version = "=1.0.229", features = ["derive"] }
 libc = { version = "=0.2.190", default-features = false }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-od-host = { path = "../../crates/od-host" }
+# Let the runner select the Turbo profile even when built with --no-default-features.
+od-host = { path = "../../crates/od-host", default-features = false }
 # `windows-install prepare` converts the ISO with the storage crate and hashes it.
 od-storage = { path = "../../crates/od-storage" }
 sha2 = { version = "=0.11.1", default-features = false }
@@ -31,8 +32,8 @@ sha2 = { version = "=0.11.1", default-features = false }
 workspace = true
 
 [features]
+default = ["turbo-frame-pointer"]
 s8-20-nvme-fixture = ["od-machine/s8-20-nvme-fixture"]
 lock-wait-metrics = ["od-machine/lock-wait-metrics"]
-# Diagnostic profiling build: generated Turbo code leaves x29 as the frame pointer (see the feature
-# of the same name in `crates/od-machine/Cargo.toml`).
+# Keep x29 available to stack walkers. Use --no-default-features to pin guest R9 to x29.
 turbo-frame-pointer = ["od-machine/turbo-frame-pointer"]

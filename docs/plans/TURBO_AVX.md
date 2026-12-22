@@ -206,7 +206,7 @@ AVX, L=1 — AVX2. Выровненный m128/m256 выполняет чтен�
   поэтому до/после на целевом сценарии не мерялось и ускорение на реальных гостях
   не заявляется.
 - Turbo-покрытие после FP (moves/int/shift-imm/VPABS, отдельными семействами
-  `sse_vexmove`/`sse_vexshift`/`sse_vexpabs`/`sse_vexint`): VEX moves идут
+  `sse_vexmove`/`sse_vexshift`/`sse_vexpabs`/`sse_vexint`): в исходной A6 VEX moves шли
   array-путём legacy Move128 (+`ctx.ymm_hi` половина, unaligned-256 с
   page-crossing уходит в общий шаг), scalar-merge — scratch-коммитом v0,
   SSE2-int — NEON `vec3` по лейнам; PACK-256 остаётся на общем шаге без Turbo-шаблона,
@@ -217,6 +217,13 @@ AVX, L=1 — AVX2. Выровненный m128/m256 выполняет чтен�
   VEX cross-permute, остальные broadcast-формы (кроме VPBROADCASTQ — см.
   коррекцию A6 выше и замер ниже), insert/extract/pmovmskb, PACK-256 и VEX
   logic/permute (ANDPS/SHUFPS/FP UNPCKPS/PD).
+- Обновление [BG162 от 22 декабря](../reports/GEEKBENCH_BACKGROUND_BG162_2026-12-22.md).
+  Проверки OSXSAVE и XCR0.SSE/YMM выполняются при первой VEX-операции в
+  каждом линейном блоке. Загрузки VEX.256 передают младшую половину прямо
+  в регистр хоста. При входе в загрузку с более чем тремя занятыми XMM
+  генератор сохраняет изменения в контексте, ограничивая размер кода для
+  промахов TLB. Записи, верхние половины и обработка пересечения страницы
+  сохраняют прежний порядок доступа. Набор поддерживаемых форм не менялся.
 - Замер VPBROADCASTQ (та же методика, что у A6; Apple M3 Max, dev-профиль,
   без sudo — `nice −5` недоступен, числа preliminary): синтетический плотный
   цикл `vpbroadcastq ymm0, xmm2` + `dec rcx` + `jnz` (300 000 итераций × 3

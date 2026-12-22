@@ -16,6 +16,19 @@ cargo run --offline -p od-runner -- --hex-file tests/fixtures/x86/s0_09_sub_jnz_
 
 Specify exactly one code source, `--hex` or `--hex-file`. The command prints interpreter and JIT state and exits with an error if they differ. The runner does not boot a guest OS or provide a VMHost/Swift supervisor.
 
+## Turbo frame pointer
+
+The Cargo feature `turbo-frame-pointer` is on by default in `od-runner` and
+`od-host`. This covers the runner bundled with OpenDesktop and the library
+linked into VMHost. No launch argument or UI setting is required. On ARM64
+the Turbo JIT preserves x29 for stack walkers and keeps guest R9 in memory.
+This can cost performance on code that frequently accesses R9.
+
+To reproduce measurements with R9 pinned to x29, build with
+`cargo build --release --offline -p od-runner --no-default-features`.
+For a direct VMHost build, use the same option with `-p od-host` and relink
+VMHost. A prebuilt runner supplied to the app packager retains its own settings.
+
 ## Stage 4 freestanding probe
 
 Run a fixed raw image produced by the Stage 4 probe build:
