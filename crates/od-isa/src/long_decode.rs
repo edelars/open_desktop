@@ -3934,6 +3934,12 @@ pub enum Operation {
         source: Sse41Operand,
         immediate: u8,
     },
+    /// VEX.128 VPEXTRD: extract one XMM dword to r32/m32; reserved vvvv.
+    VexPextrd {
+        source_xmm: u8,
+        destination: Sse41Operand,
+        immediate: u8,
+    },
     /// TURBO_AVX (remaining forms): a VEX shift by imm8 (`VPSLLW xmm1, xmm2, imm8`
     /// and the like): `destination` is VEX.vvvv, count in `immediate`; lane-wise
     /// (byte shifts shift within each 128-bit lane).
@@ -15475,6 +15481,60 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 },
             });
         }
+        // VEX.128.66.0F3A.W0 16 /r ib: VPEXTRD. vvvv is reserved and
+        // ModRM.reg names the XMM source; ModRM.r/m names an r32 or m32 output.
+        if vex.map == 3 && opcode_byte == 0x16 {
+            if vex.pp != 1 || vex.l {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            if vex.src1 != 0 {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            // W=1 is the distinct VPEXTRQ encoding; leave it fail-closed.
+            if vex.w {
+                return Err(DecodeError::Unsupported {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            let modrm = self.byte()?;
+            let rex = vex.legacy_prefixes().rex.unwrap_or(0);
+            let source_xmm = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+            let destination = if modrm >> 6 == 3 {
+                Sse41Operand::Gpr((modrm & 7) | ((rex & 1) << 3))
+            } else {
+                let Operand::Memory(memory) =
+                    self.rm_operand(modrm, prefixes, OperandSize::Dword)?
+                else {
+                    unreachable!("memory ModRM decodes a memory operand")
+                };
+                Sse41Operand::Memory(memory)
+            };
+            let immediate = self.byte()?;
+            return Ok(Instruction {
+                vex: Some(vex),
+                length: self.length,
+                opcode,
+                prefixes,
+                operand_size: OperandSize::Dword,
+                address_size: if prefixes.address_override {
+                    OperandSize::Dword
+                } else {
+                    OperandSize::Qword
+                },
+                operation: Operation::VexPextrd {
+                    source_xmm,
+                    destination,
+                    immediate,
+                },
+            });
+        }
         let unsupported = |length: u8| DecodeError::Unsupported { opcode, length };
         let invalid = |length: u8| DecodeError::Invalid { opcode, length };
         // Maps 2 (0F38) and 3 (0F3A) carry only the cross-lane forms of A4b; the
@@ -20268,6 +20328,11 @@ impl Operation {
             }
             Self::VexPinsrd { source, .. } => {
                 if let Sse41Operand::Memory(memory) = source {
+                    visit(memory);
+                }
+            }
+            Self::VexPextrd { destination, .. } => {
+                if let Sse41Operand::Memory(memory) = destination {
                     visit(memory);
                 }
             }

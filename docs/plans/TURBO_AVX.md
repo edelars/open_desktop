@@ -930,6 +930,17 @@ SDM rev. 090 Vol. 2B `PSRLD` and `PSRAD` entries in the
 [official combined SDM](https://cdrdv2-public.intel.com/874240/325462-090-sdm-vol-1-2abcd-3abcd-4.pdf).
 CPUID and Turbo templates remain unchanged.
 
+### ISSUE-898 VPEXTRD AVX-base interpreter closure (2026-12-22)
+
+The captured `VEX.128.66.0F3A.W0 16 /r ib` form now decodes and executes as
+`VexPextrd` / `step_vex_pextrd`. The direct test covers lane selectors 0–3,
+zero-extension to a GPR, extended XMM/GPR encodings, exact unaligned m32
+stores, write-fault no-commit, invalid pp/L/vvvv, and the XCR0-before-write
+gate. W=1 remains the separate unsupported VPEXTRQ sibling. This closes only
+the observed VPEXTRD opcode failure; it is not a Windows boot verification or
+full AVX-base certification. See the [A7 ownership row](../reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#b14-7-extr-scalar)
+and [ISSUE-898](../KNOWN_ISSUES.md#issue-898). CPUID/Turbo dispatch is unchanged.
+
 ### A7.2e fallback reachability diagnostic
 
 The full VNNI-gated GEMM static path is unreachable while AVX2 and AVX-VNNI

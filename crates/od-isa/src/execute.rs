@@ -40404,6 +40404,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::VexCross { .. }
                                 | Operation::VexAvx2 { .. }
                                 | Operation::VexShiftImm { .. }
+                                | Operation::VexPextrd { .. }
                                 | Operation::Xsave { .. }
                                 | Operation::Xrstor { .. }
                                 | Operation::Xgetbv
@@ -51306,6 +51307,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
         | Operation::VexPinsrd { .. }
+        | Operation::VexPextrd { .. }
         | Operation::VexShiftImm { .. }
         | Operation::Fma { .. }
         | Operation::Pclmulqdq { .. }
@@ -52042,6 +52044,20 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             memory,
             context,
             (destination, src1, source, immediate),
+            next_rip,
+        );
+    }
+    if let Operation::VexPextrd {
+        source_xmm,
+        destination,
+        immediate,
+    } = instruction.operation
+    {
+        return step_vex_pextrd(
+            state,
+            memory,
+            context,
+            (source_xmm, destination, immediate),
             next_rip,
         );
     }
@@ -66488,6 +66504,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::VexCross { .. }
         | Operation::VexAvx2 { .. }
         | Operation::VexPinsrd { .. }
+        | Operation::VexPextrd { .. }
         | Operation::VexShiftImm { .. } => {
             unreachable!("VEX operations commit in the VEX steps")
         }
@@ -77235,6 +77252,59 @@ fn step_vex_pinsrd(
     result[lane * 4..lane * 4 + 4].copy_from_slice(&inserted.to_le_bytes());
     sse.xmm[usize::from(destination)] = result;
     sse.ymm_hi[usize::from(destination)] = [0; 16];
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// VEX.128 VPEXTRD: extract one dword and commit it to r32 or m32.
+fn step_vex_pextrd(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (source_xmm, destination, immediate): (u8, crate::long_decode::Sse41Operand, u8),
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    use crate::long_decode::Sse41Operand as Operand;
+
+    if let Some(outcome) = vex_osxsave_gate(state) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = vex_xcr0_gate(state, 128) {
+        return Ok(outcome);
+    }
+    if let Some(outcome) = sse_fp_gate(state) {
+        return Ok(outcome);
+    }
+
+    let lane = usize::from(immediate & 3);
+    let source = state.sse.as_ref().expect("VEX state was gated").xmm[usize::from(source_xmm)]
+        [lane * 4..lane * 4 + 4]
+        .try_into()
+        .expect("four-byte lane");
+    let value = u32::from_le_bytes(source);
+
+    match destination {
+        Operand::Gpr(encoding) => {
+            state.gpr[Register::from_encoding(encoding).expect("valid GPR encoding") as usize] =
+                u64::from(value);
+        }
+        Operand::Memory(operand) => {
+            let address = match operand.linear_address_48(state, next_rip) {
+                Ok(address) => address,
+                Err(fault) => return Ok(StepOutcome::Fault(fault)),
+            };
+            if let Err(error) = operand.access_range_address_48(state, next_rip, 4) {
+                return report_memory_error(error);
+            }
+            if let Some(fault) = alignment_check_fault(state, context, address, 4) {
+                return Ok(StepOutcome::Fault(fault));
+            }
+            if let Err(error) = memory.write(address, context, &value.to_le_bytes()) {
+                return report_memory_error(error);
+            }
+        }
+        Operand::Xmm(_) => unreachable!("VPEXTRD r/m destination cannot be XMM"),
+    }
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
 }

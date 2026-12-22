@@ -13,13 +13,13 @@
 ## Записи
 
 <a id="issue-898"></a>
-### ISSUE-898 — Открыта: Windows guest остановлен на неподдержанной VEX-форме `VPEXTRD`
+### ISSUE-898 — Исправлена в interpreter: Windows guest остановлен на VEX-форме `VPEXTRD`
 
 - **Дата и компонент.** 2026-12-22, Windows 11 manual install VM, unified firmware runner; VEX decoder/interpreter `od-isa`.
 - **Наблюдение.** Свежие файлы `~/Documents/Open Desktop/Windows 11.odvm/logs/` от 09:05:56 UTC−03 показывают `runner-report.json` с `exit=run_error`: vCPU 0, CPL3, `Unsupported opcode 22` (`0x16`) по RIP `0x00007ff9f348c82f`. `stop.json` сохраняет байты `c4 e3 79 16 d8 01 f3 0f b8 c8 83 e1 01 f7 d9 81`; `phase.jsonl` фиксирует 46 502 847 535 retired instructions за ~174 с. Последняя полная COM1 строка — `OD-FW S7-32 image authorized by db`.
 - **Расшифровка.** `C4 E3 79 16 D8 01` — legal VEX.128.66.0F3A opcode 16 `VPEXTRD`: ModRM.reg выбирает XMM3, ModRM.r/m — EAX, `imm8=1` выбирает dword lane 1. Это согласуется с [Intel SDM, VPEXTRD/PEXTRD](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-vol-2b-manual.pdf#page=276). Отдельная запись `msr_gp` для индекса `0x3FA` обработана runner как #GP; terminal error указан как неподдержанный opcode, не MSR.
-- **Последствия.** Runner прекратил исполнение гостя на VEX форме, которую текущий VEX decoder не принимает; это не Windows stop code/BSOD diagnosis. `install/state.json` остаётся `manual/installing`, restart 0; установка до завершения не подтверждена.
-- **Статус и следующий шаг.** Открытый дефект совместимости CPU. Добавить точную VEX.128 `VPEXTRD` форму с проверкой L=0, W=0, pp=66, reserved `vvvv=1111`, AVX/XCR0 gate, register zero-extension и m32 store fault semantics. Не менять CPUID и не считать Windows boot исправленным до свежего bounded запуска с новым runner; следующие гостевые инструкции могут выявить дополнительные пробелы.
+- **Результат исправления.** Добавлена точная VEX.128 `VPEXTRD` форма: L=0, W=0, pp=66, reserved `vvvv=1111`, AVX/XCR0 gate перед обращением, zero-extension результата в r32 и m32-only store. `cargo test -p od-isa --test turbo_avx vpextrd --offline` проверяет захваченные байты, все четыре dword-селектора, расширенные регистры, точную невыравненную запись, #PF без коммита, неверные поля и gate до записи. Реализация описана в [A7 contract report](reports/AVX_PROFILE_CONTRACT_A7_2026-12-20.md#b14-7-extr-scalar).
+- **Статус и следующий шаг.** Дефект декодирования/исполнения `VPEXTRD` закрыт unit-тестами; Windows boot после изменения ещё не запускался и не подтверждён. CPUID не менялся. Следующий шаг — отдельный bounded повтор ручной установки с новым runner; последующие неподдержанные инструкции, если встретятся, оформлять отдельно.
 
 <a id="issue-897"></a>
 ### ISSUE-897 — Открыта: Multi-Core профили не собраны из-за остановленного диагностического прогона

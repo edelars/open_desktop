@@ -738,6 +738,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::FsubrpStSt0 { .. }
         | Operation::X87 { .. }
         | Operation::X87Image { .. }
+        | Operation::VexPextrd { .. }
         | Operation::FnsaveMemory { .. } => Cpl3Class::Neutral,
     }
 }
