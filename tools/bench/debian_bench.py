@@ -54,17 +54,34 @@ ACPI = ROOT / "tests" / "fixtures" / "guest" / "stage6" / "smp-init"
 # NVMe blobs (docs/testing/SMP.md, S6-21).
 ACPI_MANIFEST_HASH = "94ddada367e48ff19c2b79879797829214b533fa97e4ba20a8128c222e6c615a"
 SECTION_WINDOW_MODE = "geekbench-section-window"
-SECTION_WINDOW_GUEST_MODE = "geekbench-rip-hit"
+SECTION_WINDOW_GUEST_MODE = SECTION_WINDOW_MODE
 SECTION_WINDOW_LOAD_BIAS = 0x555555400000
 SECTION_WINDOW_READER_POLL_NS = 5_000_000
+EXPECTED_GEEKBENCH_SECTIONS = (
+    "Running File Compression",
+    "Running Navigation",
+    "Running HTML5 Browser",
+    "Running PDF Renderer",
+    "Running Photo Library",
+    "Running Clang",
+    "Running Text Processing",
+    "Running Asset Compression",
+    "Running Object Detection",
+    "Running Background Blur",
+    "Running Horizon Detection",
+    "Running Object Remover",
+    "Running HDR",
+    "Running Photo Filter",
+    "Running Ray Tracer",
+    "Running Structure from Motion",
+)
 MODES = ("geekbench", "geekbench-map", "geekbench-rip-hit", SECTION_WINDOW_MODE, "disk")
 # A boot to the bench script is ~2.4e9 instructions; the tests below add their own work.
 DEFAULT_BUDGET = {"disk": 20_000_000_000, "geekbench": 150_000_000_000,
                   "geekbench-map": 20_000_000_000,
-                  # Stop at the in-guest marker; this is a safety bound well below the
-                  # previous full-suite retirement count, not a benchmark budget.
+                  # The 7e12 ceiling exceeds the historical full run (~5.82e12).
                   "geekbench-rip-hit": 1_000_000_000_000,
-                  SECTION_WINDOW_MODE: 6_000_000_000_000}
+                  SECTION_WINDOW_MODE: 7_000_000_000_000}
 # The timeout is the safety net above the budget at the measured rate (~2M guest instructions
 # per host second): 20e9 -> 4 h, 150e9 -> 48 h. The budget is the intended limit.
 DEFAULT_TIMEOUT_S = {"disk": 14_400, "geekbench": 172_800, "geekbench-map": 600,
@@ -347,13 +364,15 @@ def rip_hit_guest_bias_arg(mode: str, bias: int | None = None) -> str:
 
 
 class SectionWindowObserver:
-    """Timestamp complete COM1 lines when the continuous host reader receives them."""
+    """Timestamp marker receipts and validate the complete 16+16 Geekbench section stream."""
 
     def __init__(self) -> None:
         self.pending = bytearray()
         self.offset = 0
         self.state = 0
         self.invalid_order = False
+        self.active_section: str | None = None
+        self.sections: dict[str, list[str]] = {"Single-Core": [], "Multi-Core": []}
         self.object_detection: dict | None = None
         self.background_blur: dict | None = None
 
@@ -377,29 +396,46 @@ class SectionWindowObserver:
                 "offset_end": self.offset,
                 "receipt_monotonic_ns": receipt_monotonic_ns,
             }
-            if text == "Multi-Core":
-                self.state = 1
-                continue
-            if self.state == 1 and text == "Running Object Detection":
-                self.object_detection = event
-                self.state = 2
-                continue
-            if self.state == 2:
-                if text == "Running Background Blur":
-                    self.background_blur = event
-                    self.state = 3
-                    continue
-                if text.startswith("Running ") or text in ("Single-Core", "Multi-Core"):
+            if text == "Single-Core":
+                if self.state != 0:
                     self.invalid_order = True
+                self.state = 1
+                self.active_section = "Single-Core"
+                continue
+            if text == "Multi-Core":
+                if self.state != 1 or len(self.sections["Single-Core"]) != 16:
+                    self.invalid_order = True
+                self.state = 2
+                self.active_section = "Multi-Core"
+                continue
+            if text.startswith("Running ") and self.active_section is not None:
+                sections = self.sections[self.active_section]
+                sections.append(text)
+                if len(sections) > 16:
+                    self.invalid_order = True
+                if self.active_section == "Multi-Core" and text == "Running Object Detection":
+                    if self.object_detection is not None:
+                        self.invalid_order = True
+                    self.object_detection = event
+                elif self.active_section == "Multi-Core" and text == "Running Background Blur":
+                    if self.object_detection is None or self.background_blur is not None:
+                        self.invalid_order = True
+                    self.background_blur = event
+                continue
 
     def result(self) -> dict:
-        captured = (
-            self.state == 3
+        sections_complete = (
+            self.state == 2
             and not self.invalid_order
+            and tuple(self.sections["Single-Core"]) == EXPECTED_GEEKBENCH_SECTIONS
+            and tuple(self.sections["Multi-Core"]) == EXPECTED_GEEKBENCH_SECTIONS
+        )
+        captured = (
+            sections_complete
             and self.object_detection is not None
             and self.background_blur is not None
             and self.background_blur["receipt_monotonic_ns"]
-            > self.object_detection["receipt_monotonic_ns"]
+            >= self.object_detection["receipt_monotonic_ns"]
         )
         elapsed = None
         if captured:
@@ -409,6 +445,9 @@ class SectionWindowObserver:
             )
         return {
             "capture_status": "captured" if captured else "incomplete",
+            "sections_complete": sections_complete,
+            "section_counts": {name: len(lines) for name, lines in self.sections.items()},
+            "section_names": self.sections,
             "invalid_order": self.invalid_order,
             "object_detection": self.object_detection,
             "background_blur": self.background_blur,
@@ -507,16 +546,45 @@ def section_window_diagnostic_complete(
     bias_status: str,
     elf_map_status: str,
 ) -> bool:
+    odbench_status = section_window_end_status(console)
+    benchmark_status = section_window_benchmark_exit_status(console)
     return (
         exit_code == 0
         and exit_kind == "shutdown"
-        and sample_completed(exit_code, exit_kind, console, SECTION_WINDOW_GUEST_MODE)
-        and rip_hit_multicore_marker_seen(console)
         and observer_result.get("capture_status") == "captured"
+        and observer_result.get("sections_complete") is True
+        and section_window_console_complete(console)
+        and odbench_status == benchmark_status
+        and odbench_status is not None
         and reader_error is None
         and bias_status == "verified"
         and elf_map_status == "captured"
     )
+
+
+SECTION_WINDOW_END_LINE = re.compile(
+    r"ODBENCH-END mode=geekbench-section-window seconds=\d+ status=(\d+)"
+)
+SECTION_BENCH_EXIT_LINE = re.compile(r"SECTION_BENCH_EXIT status=(\d+)")
+
+
+def section_window_end_status(console: str) -> int | None:
+    statuses = SECTION_WINDOW_END_LINE.findall(console)
+    return int(statuses[-1]) if len(statuses) == 1 else None
+
+
+def section_window_benchmark_exit_status(console: str) -> int | None:
+    statuses = SECTION_BENCH_EXIT_LINE.findall(console)
+    return int(statuses[-1]) if len(statuses) == 1 else None
+
+
+def section_window_console_complete(console: str) -> bool:
+    observer = SectionWindowObserver()
+    timestamp = 1
+    for raw_line in console.splitlines(keepends=True):
+        observer.feed(raw_line.encode("utf-8", "replace"), timestamp)
+        timestamp += 1
+    return observer.result().get("sections_complete") is True
 
 
 def rip_hit_bias_status(args: argparse.Namespace, lines: list[str]) -> str | None:
@@ -558,7 +626,7 @@ def run_native(command: list[str], out_dir: Path, host_timeout_s: int | None) ->
 def run_native_section_window(
     command: list[str], out_dir: Path, live_com1: Path, env: dict[str, str] | None = None
 ) -> tuple[int, SectionWindowObserver, str | None]:
-    """Run until the guest's bounded stop while continuously tailing complete COM1 lines."""
+    """Wait for natural guest shutdown while continuously tailing complete COM1 lines."""
     observer = SectionWindowObserver()
     reader_error: list[str] = []
     stop_reader = threading.Event()
@@ -833,7 +901,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.budget is not None and args.budget != DEFAULT_BUDGET[SECTION_WINDOW_MODE]:
             parser.error(f"--mode {SECTION_WINDOW_MODE} requires --budget {DEFAULT_BUDGET[SECTION_WINDOW_MODE]}")
         if args.host_timeout_s is not None:
-            parser.error(f"--mode {SECTION_WINDOW_MODE} is guest-marker bounded and does not support --host-timeout-s")
+            parser.error(f"--mode {SECTION_WINDOW_MODE} is guest-budget bounded and does not support --host-timeout-s")
         if args.rip_hit_spec is not None:
             parser.error(f"--rip-hit-spec is not used by --mode {SECTION_WINDOW_MODE}")
         if args.turbo_stats or args.turbo_profile or args.page_fault_signature or args.stop_snapshot or args.no_write_cache:
@@ -948,7 +1016,9 @@ def main(argv: list[str] | None = None) -> int:
     guest_completed = result_completed(completion["completed"], args.mode, elf_map_status)
     rip_hit = rip_hit_sidecar(args)
     rip_hit_bias = rip_hit_bias_status(args, elf_map_lines)
-    rip_hit_stop_marker = rip_hit_multicore_marker_seen(console)
+    rip_hit_stop_marker = (
+        rip_hit_multicore_marker_seen(console) if args.mode == "geekbench-rip-hit" else None
+    )
     diagnostic_run_valid = (
         args.mode == "geekbench-rip-hit"
         and guest_completed
@@ -977,11 +1047,15 @@ def main(argv: list[str] | None = None) -> int:
             section_bias_status,
             elf_map_status,
         )
+        odbench_status = section_window_end_status(console)
         section_window = {
             "mode": SECTION_WINDOW_MODE,
             "capture_status": "captured" if section_complete else "incomplete",
             "diagnostic_only": True,
             "benchmark_completed": False,
+            "full_sections_observed": observer_result.get("sections_complete") is True,
+            "odbench_end_status": odbench_status,
+            "geekbench_process_exit_status": section_window_benchmark_exit_status(console),
             "markers": observer_result,
             "reader": {
                 "clock": "host time.monotonic_ns receipt time",
@@ -989,7 +1063,6 @@ def main(argv: list[str] | None = None) -> int:
                 "error": args.section_window_reader_error,
             },
             "guest": {
-                "rip_hit_stop_marker_reached": rip_hit_stop_marker,
                 "elf_map_capture_status": elf_map_status,
                 "elf_map_load_bias_status": section_bias_status,
                 "runner_stop_exit_kind": exit_kind,

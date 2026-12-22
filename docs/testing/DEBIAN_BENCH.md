@@ -215,7 +215,7 @@ sudo -n nice -n -5 su senya -c "cd '$(pwd)' && python3 tools/bench/debian_bench.
 
 ### Чистое окно Object Detection → Background Blur
 
-`geekbench-section-window` измеряет только интервал между первыми полученными
+`geekbench-section-window` измеряет интервал между первыми полученными
 host reader полными COM1-строками `Running Object Detection` и
 `Running Background Blur` после заголовка `Multi-Core`. Reader читает только
 новые байты `com1-live.txt` непрерывным tail-loop; каждая полная LF/CRLF-строка
@@ -225,18 +225,29 @@ host reader полными COM1-строками `Running Object Detection` и
 точное время генерации гостем; сравнивать только одинаковые A/A/A прогоны и
 проверять разброс до выводов о нагрузке.
 
-Режим повторно использует guest-side bounded marker stop из
-`geekbench-rip-hit`, но не передаёт `--rip-hit-spec` и не собирает RIP counters,
-Turbo stats/profile, #PF signatures или stop snapshot. Он сохраняет 4 vCPU,
-quantum 65536, budget `6e12`, no-ASLR проверку с bias `0x555555400000` и
-`unshare --net` вокруг Geekbench. Guest network namespace запрещает upload;
-после Multi-Core marker guest сам завершает процесс и делает clean Shutdown.
-Host не отправляет SIGTERM. Capture успешен только при точной последовательности
-Multi-Core → Object Detection → Background Blur в live reader и COM1 console,
-verified load bias, `RIP_HIT_STOP ... status=marker`, успешном
-`ODBENCH-END mode=geekbench-rip-hit`, и runner `Shutdown`. Иначе
-`section-window.json` остаётся `capture_status=incomplete`; budget stop не
-считается измеренным окном.
+Режим запускает полный лицензированный `./geekbench6 --cpu` внутри
+`unshare --net`, с no-ASLR проверкой bias `0x555555400000`, 4 vCPU и quantum
+65536. Network namespace не допускает upload. Geekbench работает до собственного
+завершения; **остановка на Background Blur запрещена**. Host не посылает TERM.
+Finite budget `7e12` ограничивает весь запуск и превышает прежний полный счётчик
+около `5.82e12`. Режим не передаёт `--rip-hit-spec` и не собирает RIP counters,
+Turbo stats/profile, #PF signatures или stop snapshot.
+
+Capture считается полным только если live reader и финальная COM1 console
+содержат в обоих режимах ровно такую последовательность:
+File Compression → Navigation → HTML5 Browser → PDF Renderer → Photo Library →
+Clang → Text Processing → Asset Compression → Object Detection → Background Blur
+→ Horizon Detection → Object Remover → HDR → Photo Filter → Ray Tracer →
+Structure from Motion ([full 4-vCPU section trace](../reports/GEEKBENCH_SMP_FINAL_2026-12-16.md)).
+Должны присутствовать обе упорядоченные группы после
+`Single-Core` и `Multi-Core`, граничные строки Object Detection → Background Blur,
+`SECTION_BENCH_EXIT`, `ODBENCH-END mode=geekbench-section-window`, проверенную
+ELF mapping и чистый runner `Shutdown`. Runner budget stop или пропущенная секция
+даёт `capture_status=incomplete`. `benchmark_completed` всегда false: это
+diagnostic timing capture, не score. Отдельные поля сохраняют Geekbench exit
+status и ODBENCH end status; если все секции завершились, а затем upload/DNS
+завершился ошибкой, receipt timing может остаться captured, но ошибка не
+переименовывается в успешный benchmark.
 
 Пример команды (требует отдельного артефактного каталога с текущим firmware
 образом и собранного release runner):
@@ -245,7 +256,7 @@ verified load bias, `RIP_HIT_STOP ... status=marker`, успешном
 run="work/debian-bench/runs/geekbench-section-window-$(date -u +%Y%m%d-%H%M%S)"
 sudo -n nice -n -5 su "$USER" -c "cd '$(pwd)' && python3 tools/bench/debian_bench.py \
   --artifacts-dir work/debian-bench/out-geekbench-rip-hit-multicore \
-  --vcpus 4 --mode geekbench-section-window --budget 6000000000000 --out-dir '$run'"
+  --vcpus 4 --mode geekbench-section-window --budget 7000000000000 --out-dir '$run'"
 ```
 
 Это диагностическое timing capture, не Geekbench score run. Не запускать с

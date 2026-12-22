@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from debian_bench import (
+    EXPECTED_GEEKBENCH_SECTIONS,
     SECTION_WINDOW_MODE,
     SectionWindowObserver,
     elf_map_capture_status,
@@ -24,7 +26,9 @@ from debian_bench import (
     rip_hit_load_bias,
     rip_hit_multicore_marker_seen,
     section_window_bias_status,
+    section_window_benchmark_exit_status,
     section_window_diagnostic_complete,
+    section_window_end_status,
     rip_hit_sidecar,
     run_native_section_window,
     validate_rip_hit_output_path,
@@ -275,7 +279,7 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
             (["--path", "linux-direct", "--mode", SECTION_WINDOW_MODE, "--vcpus", "4"], "requires --path firmware"),
             (["--mode", SECTION_WINDOW_MODE, "--vcpus", "2"], "requires --vcpus 4"),
             (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--quantum", "4096"], "requires --quantum 65536"),
-            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--budget", "1000"], "requires --budget"),
+            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--budget", "1000"], "requires --budget 7000000000000"),
             (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--host-timeout-s", "60"], "does not support --host-timeout-s"),
             (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--turbo-stats"], "does not allow extra diagnostics"),
             (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--stop-snapshot"], "does not allow extra diagnostics"),
@@ -295,7 +299,7 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
         )
         command = firmware_runner_command(
             args, Path("run"), Path("working.raw"), Path("seed.nv"),
-            Path("com1.bin"), 6_000_000_000_000, None,
+            Path("com1.bin"), 7_000_000_000_000, None,
         )
         self.assertEqual(command[command.index("--com1-live") + 1], str(Path("run") / "com1-live.txt"))
         self.assertNotIn("--rip-hit-spec", command)
@@ -304,41 +308,74 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
         self.assertNotIn("--page-fault-signature", command)
         self.assertNotIn("--stop-snapshot", command)
         self.assertNotIn("--stop-on-sigterm", command)
-        self.assertEqual(command[command.index("--budget") + 1], "6000000000000")
+        self.assertEqual(command[command.index("--budget") + 1], "7000000000000")
 
-    def test_section_window_observer_times_complete_ordered_multicore_lines(self) -> None:
+    def _full_section_lines(self) -> list[str]:
+        return ["Single-Core", *EXPECTED_GEEKBENCH_SECTIONS,
+                "Multi-Core", *EXPECTED_GEEKBENCH_SECTIONS]
+
+    def _feed_section_lines(self, observer: SectionWindowObserver, lines: list[str]) -> None:
+        for timestamp, line in enumerate(lines, start=10):
+            observer.feed((line + "\r\n").encode(), timestamp)
+
+    def test_section_window_observer_times_boundary_and_requires_all_32_sections(self) -> None:
         observer = SectionWindowObserver()
-        observer.feed(b"Single-Core\r\nRunning Object Detection\n", 10)
-        observer.feed(b"Multi-Core\r\n  Running Object Detection\r", 20)
-        observer.feed(b"\nprogress\n", 30)
-        observer.feed(b"  Running Background Blur\r\n", 40)
+        lines = self._full_section_lines()
+        self._feed_section_lines(observer, lines)
         result = observer.result()
         self.assertEqual(result["capture_status"], "captured")
-        self.assertEqual(result["object_detection"]["receipt_monotonic_ns"], 30)
-        self.assertEqual(result["background_blur"]["receipt_monotonic_ns"], 40)
-        self.assertEqual(result["elapsed_ns"], 10)
-        self.assertEqual(result["object_detection"]["offset_start"], len(b"Single-Core\r\nRunning Object Detection\nMulti-Core\r\n"))
+        section_count = len(EXPECTED_GEEKBENCH_SECTIONS)
+        self.assertEqual(result["section_counts"], {"Single-Core": section_count, "Multi-Core": section_count})
+        self.assertEqual(result["object_detection"]["receipt_monotonic_ns"], 10 + 1 + section_count + 1 + 8)
+        self.assertEqual(result["background_blur"]["receipt_monotonic_ns"], 10 + 1 + section_count + 1 + 9)
+        self.assertEqual(result["elapsed_ns"], 1)
+        self.assertEqual(
+            result["object_detection"]["offset_start"],
+            sum(len((line + "\r\n").encode()) for line in lines[: 1 + section_count + 1 + 8]),
+        )
         self.assertEqual(result["background_blur"]["line"], "Running Background Blur")
 
-    def test_section_window_rejects_out_of_order_or_coalesced_receipts(self) -> None:
+    def test_section_window_rejects_out_of_order_and_incomplete_suite(self) -> None:
         out_of_order = SectionWindowObserver()
         out_of_order.feed(b"Multi-Core\nRunning Background Blur\nRunning Object Detection\n", 1)
         self.assertEqual(out_of_order.result()["capture_status"], "incomplete")
-        coalesced = SectionWindowObserver()
-        coalesced.feed(b"Multi-Core\nRunning Object Detection\n", 10)
-        coalesced.feed(b"Running Background Blur\n", 10)
-        self.assertEqual(coalesced.result()["capture_status"], "incomplete")
+        incomplete = SectionWindowObserver()
+        self._feed_section_lines(incomplete, self._full_section_lines()[:-1])
+        section_count = len(EXPECTED_GEEKBENCH_SECTIONS)
+        self.assertEqual(incomplete.result()["section_counts"], {"Single-Core": section_count, "Multi-Core": section_count - 1})
+        self.assertEqual(incomplete.result()["capture_status"], "incomplete")
+        duplicate = SectionWindowObserver()
+        duplicate_lines = self._full_section_lines()
+        duplicate_lines[2] = duplicate_lines[1]
+        self._feed_section_lines(duplicate, duplicate_lines)
+        self.assertEqual(duplicate.result()["section_counts"], {"Single-Core": section_count, "Multi-Core": section_count})
+        self.assertEqual(duplicate.result()["capture_status"], "incomplete")
+        reordered = SectionWindowObserver()
+        reordered_lines = self._full_section_lines()
+        multicore_start = 1 + section_count + 1
+        reordered_lines[multicore_start + 1], reordered_lines[multicore_start + 2] = (
+            reordered_lines[multicore_start + 2], reordered_lines[multicore_start + 1]
+        )
+        self._feed_section_lines(reordered, reordered_lines)
+        self.assertEqual(reordered.result()["capture_status"], "incomplete")
+        substituted = SectionWindowObserver()
+        substituted_lines = self._full_section_lines()
+        substituted_lines[3] = "Running Unknown Workload"
+        self._feed_section_lines(substituted, substituted_lines)
+        self.assertEqual(substituted.result()["capture_status"], "incomplete")
 
-    def test_section_window_reader_tails_incremental_file_without_read_text(self) -> None:
+    def test_section_window_reader_tails_full_run_incrementally_without_stopping(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)
             live = out / "com1-live.txt"
+            lines = ["Single-Core", *EXPECTED_GEEKBENCH_SECTIONS,
+                     "Multi-Core", *EXPECTED_GEEKBENCH_SECTIONS]
             script = (
                 "import os,pathlib,sys,time; print(os.environ['OD_WINDOWS_2P_QUANTUM'], flush=True); "
-                "p=pathlib.Path(sys.argv[1]); "
-                "f=p.open('wb'); f.write(b'Multi-Core\\nRunning Object Detection\\n'); f.flush(); "
-                "time.sleep(0.05); f.write(b'Running Background Blur\\r\\n'); f.flush(); "
-                "time.sleep(0.05); f.close()"
+                f"lines={lines!r}; f=pathlib.Path(sys.argv[1]).open('wb'); "
+                "[(f.write((line+'\\r\\n').encode()), f.flush(), "
+                "time.sleep(0.03) if line in ('Running Object Detection','Running Background Blur') else None) "
+                "for line in lines]; f.write(b'SECTION_BENCH_EXIT status=7\\n'); f.close()"
             )
             exit_code, observer, reader_error = run_native_section_window(
                 [sys.executable, "-c", script, str(live)], out, live,
@@ -348,10 +385,12 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
             self.assertIsNone(reader_error)
             result = observer.result()
             self.assertEqual(result["capture_status"], "captured")
-            self.assertGreater(result["background_blur"]["receipt_monotonic_ns"], result["object_detection"]["receipt_monotonic_ns"])
+            section_count = len(EXPECTED_GEEKBENCH_SECTIONS)
+            self.assertEqual(result["section_counts"], {"Single-Core": section_count, "Multi-Core": section_count})
+            self.assertGreaterEqual(result["background_blur"]["receipt_monotonic_ns"], result["object_detection"]["receipt_monotonic_ns"])
             self.assertIn("65536", (out / "stdout.txt").read_text())
 
-    def test_section_window_requires_guest_marker_bias_and_clean_shutdown(self) -> None:
+    def test_section_window_requires_full_run_and_clean_guest_end_but_preserves_upload_failure(self) -> None:
         map_line = (
             "ELF_MAP status=captured pid=19 start=555555400000 end=555555500000 perms=r-xp "
             "offset=00000000 personality=00040000 launch=setarch-addr-no-randomize "
@@ -360,24 +399,33 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
         self.assertEqual(section_window_bias_status([map_line]), "verified")
         self.assertEqual(section_window_bias_status([map_line.replace("555555400000", "555555300000", 1)]), "bias-mismatch")
         self.assertEqual(section_window_bias_status([]), "not-captured")
-        console = "\n".join((
-            map_line,
-            "Multi-Core", "Running Object Detection", "Running Background Blur",
-            "RIP_HIT_STOP mode=geekbench-rip-hit status=marker section=Multi-Core "
-            "sequence=Running Object Detection>Running Background Blur",
-            "ODBENCH-END mode=geekbench-rip-hit seconds=42 status=0",
-        ))
+        lines = [map_line, *self._full_section_lines(), "SECTION_BENCH_EXIT status=28",
+                 "ODBENCH-END mode=geekbench-section-window seconds=42 status=28"]
+        console = "\n".join(lines)
         observer = SectionWindowObserver()
-        observer.feed(b"Multi-Core\nRunning Object Detection\n", 10)
-        observer.feed(b"Running Background Blur\n", 20)
+        self._feed_section_lines(observer, self._full_section_lines())
         self.assertTrue(section_window_diagnostic_complete(
             0, "shutdown", console, observer.result(), None, "verified", "captured"
+        ))
+        self.assertEqual(section_window_end_status(console), 28)
+        self.assertEqual(section_window_benchmark_exit_status(console), 28)
+        self.assertFalse(section_window_diagnostic_complete(
+            0, "shutdown", console.replace(
+                "ODBENCH-END mode=geekbench-section-window seconds=42 status=28",
+                "ODBENCH-END mode=geekbench-section-window seconds=42 status=0",
+            ),
+            observer.result(), None, "verified", "captured"
         ))
         self.assertFalse(section_window_diagnostic_complete(
             0, "budget_exhausted", console, observer.result(), None, "verified", "captured"
         ))
         self.assertFalse(section_window_diagnostic_complete(
             0, "shutdown", console, observer.result(), "reader failed", "verified", "captured"
+        ))
+        incomplete_console = "\n".join([map_line, *self._full_section_lines()[:-1],
+            "SECTION_BENCH_EXIT status=1", "ODBENCH-END mode=geekbench-section-window seconds=42 status=1"])
+        self.assertFalse(section_window_diagnostic_complete(
+            0, "shutdown", incomplete_console, observer.result(), None, "verified", "captured"
         ))
 
 
@@ -635,6 +683,24 @@ class FirmwareDiskBuilderTests(unittest.TestCase):
         self.assertIn('start=$expected_bias ', recipe)
         self.assertIn("status=load-bias-unverified", recipe)
         self.assertIn("status=launch-failed reason=target-not-found-or-network-isolation-unavailable", recipe)
+
+    def test_section_window_guest_recipe_runs_full_cpu_suite_without_marker_stop(self) -> None:
+        recipe = make_debian_bench.CONTAINER_BUILD
+        section_start = recipe.index("    geekbench-section-window)")
+        section_end = recipe.index("    geekbench-rip-hit)", section_start)
+        branch = recipe[section_start:section_end]
+        self.assertIn("unshare --net -- stdbuf -oL -eL setarch --addr-no-randomize ./geekbench6 --cpu", branch)
+        self.assertIn("| tee \"$log\" &", branch)
+        self.assertIn('wait "$logger"', branch)
+        self.assertIn("SECTION_BENCH_EXIT status=$benchmark_status", branch)
+        self.assertIn("Do not terminate Geekbench at either receipt marker", branch)
+        self.assertNotIn("RIP_HIT_STOP", branch)
+        self.assertNotIn("stop_process", branch)
+        self.assertNotIn('kill -TERM "$target"', branch)
+        self.assertNotIn("--multi-core", branch)
+        run_script = recipe.split("cat > /rootfs/bench/run.sh <<'RUN'\n", 1)[1].split("\nRUN\nchmod", 1)[0]
+        syntax = subprocess.run(["/bin/sh", "-n"], input=run_script, text=True, capture_output=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
     def test_rip_hit_host_accepts_only_multicore_post_detection_stop(self) -> None:
         single_core = "\n".join((

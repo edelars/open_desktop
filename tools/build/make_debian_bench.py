@@ -172,6 +172,73 @@ case "$MODE" in
         fi
         wait "$launcher" 2>/dev/null || true
         ;;
+    geekbench-section-window)
+        cd /opt/geekbench
+        log=/tmp/geekbench-section-window.log
+        : > "$log"
+        # Keep the full licensed CPU run isolated from uploads. Tee each line to
+        # COM1 as it arrives; this mode observes timing markers but never stops it.
+        (
+            unshare --net -- stdbuf -oL -eL setarch --addr-no-randomize ./geekbench6 --cpu
+            benchmark_status=$?
+            echo "SECTION_BENCH_EXIT status=$benchmark_status"
+            exit 0
+        ) 2>&1 | tee "$log" &
+        logger=$!
+        target=
+        attempt=0
+        map_status=not-captured
+        while kill -0 "$logger" 2>/dev/null && [ "$attempt" -lt 100 ]; do
+            for proc in /proc/[0-9]*; do
+                [ -r "$proc/exe" ] || continue
+                executable=$(readlink "$proc/exe" 2>/dev/null) || continue
+                if [ "$executable" = "/opt/geekbench/geekbench_x86_64" ]; then
+                    target=${proc#/proc/}
+                    break
+                fi
+            done
+            [ -n "$target" ] && break
+            attempt=$((attempt + 1))
+            sleep 0.1
+        done
+        if [ -n "$target" ]; then
+            personality=$(cat "/proc/$target/personality" 2>/dev/null || true)
+            if [ -n "$personality" ] && [ $((0x$personality & 262144)) -ne 0 ]; then
+                mapping=$(awk -v pid="$target" -v personality="$personality" '$2 ~ /x/ && $3 == "00000000" && $6 == "/opt/geekbench/geekbench_x86_64" { \
+                    split($1, range, "-"); \
+                    printf "ELF_MAP status=captured pid=%s start=%s end=%s perms=%s offset=%s personality=%s launch=setarch-addr-no-randomize path=%s\n", pid, range[1], range[2], $2, $3, personality, $6; exit \
+                }' \
+                    "/proc/$target/maps")
+                if [ -n "$mapping" ]; then
+                    echo "$mapping"
+                    expected_bias=${RIP_HIT_EXPECTED_BIAS#0x}
+                    case "$mapping" in
+                        *"start=$expected_bias "*) map_status=verified ;;
+                        *) map_status=bias-mismatch ;;
+                    esac
+                else
+                    echo "ELF_MAP status=offset-zero-map-not-found pid=$target path=/opt/geekbench/geekbench_x86_64"
+                fi
+            else
+                echo "ELF_MAP status=addr-no-randomize-not-set pid=$target personality=${personality:-unavailable} launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64"
+                map_status=addr-no-randomize-not-set
+            fi
+        else
+            echo "ELF_MAP status=not-found path=/opt/geekbench/geekbench_x86_64"
+        fi
+        # Do not terminate Geekbench at either receipt marker. The guest budget is
+        # the outer bound; wait for its full Single-Core + Multi-Core CPU run.
+        wait "$logger"
+        benchmark_status=$(sed -n 's/^SECTION_BENCH_EXIT status=//p' "$log" | tail -n 1)
+        case "$benchmark_status" in
+            ''|*[!0-9]*) benchmark_status=2 ;;
+        esac
+        STATUS=$benchmark_status
+        if [ "$map_status" != verified ]; then
+            STATUS=2
+        fi
+        echo "SECTION_WINDOW_END mode=$MODE map_status=$map_status benchmark_status=$benchmark_status"
+        ;;
     geekbench-rip-hit)
         cd /opt/geekbench
         log=/tmp/geekbench-rip-hit.log
@@ -296,7 +363,7 @@ case "$MODE" in
         done
         ;;
     *)
-        echo "no mode: boot with od.nonce=bench-geekbench, bench-disk, bench-geekbench-map, or bench-geekbench-rip-hit"
+        echo "no mode: boot with od.nonce=bench-geekbench, bench-disk, bench-geekbench-map, bench-geekbench-rip-hit, or bench-geekbench-section-window"
         ;;
 esac
 echo "ODBENCH-END mode=$MODE seconds=$(( $(date +%s) - START )) status=$STATUS"

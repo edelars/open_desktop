@@ -5257,11 +5257,22 @@ Single-Core File Compression в Debian с четырьмя vCPU.
 
 ### Diagnostic-only Multi-Core section receipt window
 
-Подготовлен bounded режим `geekbench-section-window` для host receipt-time
-интервала Multi-Core Object Detection → Background Blur. Он повторно
-использует гостевой no-ASLR/network-isolated marker supervisor и его bounded
-clean shutdown, но не включает RIP-hit spec или counters и не считается score
-run. Host reader timestamps complete LF/CRLF COM1 lines as they arrive; artifact
-records offsets, monotonic receipt times, polling interval and raw COM1 hash.
-Точные guest emission times не известны, поэтому следующая проверка требует
-повторных A/A/A captures и оценки разброса; VM run не запускался в этой задаче.
+`geekbench-section-window` фиксирует host receipt time для Multi-Core Object
+Detection → Background Blur, одновременно выполняя полный лицензированный
+`./geekbench6 --cpu` внутри `unshare --net`. **Останавливать Geekbench на этих
+маркерных строках запрещено.** Сохраняются 4 vCPU, quantum 65536, no-ASLR
+проверка load bias и конечный бюджет `7e12` инструкций (прежний полный запуск:
+около `5.82e12`). Непрерывный COM1 reader назначает полным LF/CRLF-строкам
+monotonic receipt time и сохраняет byte offsets, polling interval и SHA-256
+сырого COM1. Capture требует в обоих режимах точную последовательность 16
+секций: File Compression, Navigation, HTML5 Browser, PDF Renderer, Photo
+Library, Clang, Text Processing, Asset Compression, Object Detection, Background
+Blur, Horizon Detection, Object Remover, HDR, Photo Filter, Ray Tracer, Structure
+from Motion. Нужны обе группы после `Single-Core` и `Multi-Core`, обе граничные
+строки, end/status records, проверенная mapping и чистый runner shutdown. Канон
+сверен с [полной 4-vCPU трассой](../reports/GEEKBENCH_SMP_FINAL_2026-12-16.md).
+Это не Geekbench score:
+`benchmark_completed` остаётся false, а upload/DNS ошибка после нагрузки
+сохраняется отдельно от полного timing capture. Точное время генерации строки
+гостем неизвестно; нужны повторные A/A/A captures и оценка разброса. В этой
+редакции VM не запускалась.
