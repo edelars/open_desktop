@@ -273,6 +273,18 @@ sudo -n nice -n -5 su "$USER" -c "cd '$(pwd)' && python3 tools/bench/debian_benc
 одиночные интервалы как ускорение: сначала получить одинаковые A/A/A capture и
 проверить разброс host-receipt длительности.
 
+Проверка окружения 2026-12-22 подтвердила, что passwordless `sudo nice` доступен
+для запуска от обычного пользователя:
+
+```sh
+sudo -n nice -n -5 su "$USER" -c \
+  'python3 -c "import os; print(os.geteuid(), os.getpriority(os.PRIO_PROCESS, 0))"'
+# euid= 501 nice= -5
+```
+
+Это проверяет способ запуска, но не заменяет проверку nice у фактического runner
+после старта.
+
 Для расследования неожиданного terminal stop можно отдельно добавить к команде
 `--stop-snapshot`. Это opt-in диагностический артефакт: runner получает путь
 `$run/stop-snapshot.json` и пишет его только при terminal stop, кроме чистого
