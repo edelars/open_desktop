@@ -229,8 +229,12 @@ host reader полными COM1-строками `Running Object Detection` и
 `unshare --net`, с no-ASLR проверкой bias `0x555555400000`, 4 vCPU и quantum
 65536. Network namespace не допускает upload. Geekbench работает до собственного
 завершения; **остановка на Background Blur запрещена**. Host не посылает TERM.
-Finite budget `7e12` ограничивает весь запуск и превышает прежний полный счётчик
-около `5.82e12`. Режим не передаёт `--rip-hit-spec` и не собирает RIP counters,
+Finite budget `7e12` ограничивает весь запуск. Две прежние полные трассы
+зафиксировали `5,819,844,485,725` инструкций за `8,629.871` с и
+`6,112,110,486,714` за `12,738.060` с соответственно; обе закончились после
+всех CPU секций ошибкой финальной upload попытки и не дали принятого score.
+Budget оставляет около 14.5% запаса к большему счётчику. Режим не передаёт
+`--rip-hit-spec` и не собирает RIP counters,
 Turbo stats/profile, #PF signatures или stop snapshot.
 
 Capture считается полным только если live reader и финальная COM1 console

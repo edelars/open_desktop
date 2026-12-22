@@ -5261,8 +5261,10 @@ Single-Core File Compression в Debian с четырьмя vCPU.
 Detection → Background Blur, одновременно выполняя полный лицензированный
 `./geekbench6 --cpu` внутри `unshare --net`. **Останавливать Geekbench на этих
 маркерных строках запрещено.** Сохраняются 4 vCPU, quantum 65536, no-ASLR
-проверка load bias и конечный бюджет `7e12` инструкций (прежний полный запуск:
-около `5.82e12`). Непрерывный COM1 reader назначает полным LF/CRLF-строкам
+проверка load bias и конечный бюджет `7e12` инструкций. Две прежние полные
+трассы retired `5.819844T` за `8,629.871` с и `6.112110T` за `12,738.060` с;
+обе дошли до upload error после всех секций. Budget оставляет ~14.5% к большей
+инструкционной трассе. Непрерывный COM1 reader назначает полным LF/CRLF-строкам
 monotonic receipt time и сохраняет byte offsets, polling interval и SHA-256
 сырого COM1. Capture требует в обоих режимах точную последовательность 16
 секций: File Compression, Navigation, HTML5 Browser, PDF Renderer, Photo
