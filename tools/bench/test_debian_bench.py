@@ -16,6 +16,7 @@ from unittest import mock
 from debian_bench import (
     EXPECTED_GEEKBENCH_SECTIONS,
     SECTION_WINDOW_MODE,
+    SectionWindowHostSampler,
     SectionWindowObserver,
     elf_map_capture_status,
     firmware_runner_command,
@@ -289,12 +290,13 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 2)
             self.assertIn(expected, stderr.getvalue())
 
-    def test_section_window_stop_snapshot_is_explicit_opt_in_and_forwarded(self) -> None:
+    def test_section_window_sampling_and_snapshot_are_explicit_opt_ins_and_forwarded(self) -> None:
         captured_command: list[str] = []
 
         def fake_run_firmware(args, out_dir, working, budget, timeout_s, host_timeout_s):
             args.section_window_observer = SectionWindowObserver()
             args.section_window_reader_error = None
+            args.section_window_observer.host_samples = []
             captured_command.extend(firmware_runner_command(
                 args, out_dir, working, out_dir / "seed.nv", out_dir / "com1.bin", budget, host_timeout_s
             ))
@@ -329,7 +331,9 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
             ):
                 result = main([
                     "--mode", SECTION_WINDOW_MODE, "--path", "firmware", "--vcpus", "4",
-                    "--stop-snapshot", "--artifacts-dir", str(artifacts), "--out-dir", str(out_dir),
+                    "--stop-snapshot", "--sample-multicore-section", "Clang",
+                    "--sample-multicore-section", "HDR", "--sample-seconds", "2",
+                    "--artifacts-dir", str(artifacts), "--out-dir", str(out_dir),
                 ])
             self.assertEqual(result, 1)
             snapshot_index = captured_command.index("--stop-snapshot")
@@ -341,6 +345,12 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
             )
             self.assertTrue(summary["section_window"]["stop_snapshot_requested"])
             self.assertEqual(summary["section_window"]["capture_status"], "incomplete")
+            self.assertTrue(summary["host_sampling"]["requested"])
+            self.assertEqual(summary["host_sampling"]["selected_multicore_sections"], ["Clang", "HDR"])
+            self.assertEqual(summary["host_sampling"]["sample_seconds"], 2)
+            self.assertEqual(summary["host_sampling"]["sample_interval_ms"], 1)
+            self.assertTrue((out_dir / "host-samples.json").is_file())
+            self.assertNotIn("--sample-multicore-section", captured_command)
 
     def test_section_window_runner_forces_live_com1_without_rip_or_turbo_instrumentation(self) -> None:
         args = SimpleNamespace(
@@ -429,10 +439,12 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
                 "time.sleep(0.03) if line in ('Running Object Detection','Running Background Blur') else None) "
                 "for line in lines]; f.write(b'SECTION_BENCH_EXIT status=7\\n'); f.close()"
             )
-            exit_code, observer, reader_error = run_native_section_window(
-                [sys.executable, "-c", script, str(live)], out, live,
-                {**os.environ, "OD_WINDOWS_2P_QUANTUM": "65536"},
-            )
+            with mock.patch("debian_bench.SectionWindowHostSampler") as sampler_factory:
+                exit_code, observer, reader_error = run_native_section_window(
+                    [sys.executable, "-c", script, str(live)], out, live,
+                    {**os.environ, "OD_WINDOWS_2P_QUANTUM": "65536"},
+                )
+            sampler_factory.assert_not_called()
             self.assertEqual(exit_code, 0)
             self.assertIsNone(reader_error)
             result = observer.result()
@@ -441,6 +453,112 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
             self.assertEqual(result["section_counts"], {"Single-Core": section_count, "Multi-Core": section_count})
             self.assertGreaterEqual(result["background_blur"]["receipt_monotonic_ns"], result["object_detection"]["receipt_monotonic_ns"])
             self.assertIn("65536", (out / "stdout.txt").read_text())
+
+    def test_section_window_host_sampling_is_opt_in_multicore_only_and_keeps_completion_rules(self) -> None:
+        class FinishedSample:
+            pid = 900
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            commands: list[list[str]] = []
+
+            def spawn(command, stdout, stderr):
+                commands.append(command)
+                sample_path = Path(command[command.index("-file") + 1])
+                sample_path.write_text("stack sample fixture\n")
+                return FinishedSample()
+
+            sampler = SectionWindowHostSampler(out, ["Clang", "Background Blur"], 2)
+            sampler.runner_pid = 321
+            observer = SectionWindowObserver(sampler.on_multicore_section)
+            lines = ["Single-Core", *EXPECTED_GEEKBENCH_SECTIONS,
+                     "Multi-Core", *EXPECTED_GEEKBENCH_SECTIONS]
+            with mock.patch("debian_bench.subprocess.Popen", side_effect=spawn):
+                for receipt, line in enumerate(lines, start=100):
+                    observer.feed((line + "\r\n").encode(), receipt)
+                observer.host_samples = sampler.finish()
+
+            result = observer.result()
+            self.assertEqual(result["capture_status"], "captured")
+            profiles = result["host_samples"]
+            self.assertEqual([profile["section"] for profile in profiles], ["Clang", "Background Blur"])
+            self.assertEqual([profile["status"] for profile in profiles], ["captured", "captured"])
+            self.assertEqual([profile["marker"]["line"] for profile in profiles],
+                             ["Running Clang", "Running Background Blur"])
+            self.assertTrue(all(profile["runner_pid"] == 321 for profile in profiles))
+            self.assertTrue(all(profile["sample_process_pid"] == 900 for profile in profiles))
+            self.assertTrue(all(profile["sample_interval_ms"] == 1 for profile in profiles))
+            self.assertGreater(profiles[0]["marker"]["receipt_monotonic_ns"], 100)
+            multicore_start = 1 + len(EXPECTED_GEEKBENCH_SECTIONS) + 1
+            expected_marker_offsets = [
+                sum(len((line + "\r\n").encode()) for line in lines[:multicore_start + EXPECTED_GEEKBENCH_SECTIONS.index(
+                    "Running " + section
+                )])
+                for section in ("Clang", "Background Blur")
+            ]
+            self.assertEqual(
+                [profile["marker"]["offset_start"] for profile in profiles],
+                expected_marker_offsets,
+            )
+            self.assertTrue(all(profile["sample_path"].startswith(str(out)) for profile in profiles))
+            self.assertTrue(all(command[0] == "/usr/bin/sample" and command[1] == "321" for command in commands))
+            self.assertTrue(all(command[2:5] == ["2", "1", "-mayDie"] for command in commands))
+
+            map_line = (
+                "ELF_MAP status=captured pid=19 start=555555400000 end=555555500000 perms=r-xp "
+                "offset=00000000 personality=00040000 launch=setarch-addr-no-randomize "
+                "path=/opt/geekbench/geekbench_x86_64"
+            )
+            console = "\n".join([
+                map_line, "Single-Core", *EXPECTED_GEEKBENCH_SECTIONS,
+                "Multi-Core", *EXPECTED_GEEKBENCH_SECTIONS,
+                "SECTION_BENCH_EXIT status=28",
+                "ODBENCH-END mode=geekbench-section-window seconds=42 status=28",
+            ])
+            self.assertTrue(section_window_diagnostic_complete(
+                0, "shutdown", console, result, None, "verified", "captured"
+            ))
+
+            failed_sampler = SectionWindowHostSampler(out, ["Clang"], 1)
+            failed_sampler.runner_pid = 321
+            failed_observer = SectionWindowObserver(failed_sampler.on_multicore_section)
+            with mock.patch("debian_bench.subprocess.Popen", side_effect=OSError("sample unavailable")):
+                for receipt, line in enumerate(lines, start=200):
+                    failed_observer.feed((line + "\r\n").encode(), receipt)
+                failed_observer.host_samples = failed_sampler.finish()
+            failed_result = failed_observer.result()
+            self.assertEqual(failed_result["capture_status"], "captured")
+            self.assertEqual(failed_result["host_samples"][0]["status"], "launch-failed")
+            self.assertTrue(section_window_diagnostic_complete(
+                0, "shutdown", console, failed_result, None, "verified", "captured"
+            ))
+
+    def test_section_window_sampling_options_are_restricted_and_bounded(self) -> None:
+        for argv, expected in (
+            (["--mode", "disk", "--sample-multicore-section", "Clang"], "require --mode geekbench-section-window"),
+            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--sample-seconds", "2"],
+             "requires at least one --sample-multicore-section"),
+            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--sample-multicore-section", "Clang"],
+             "select two or three"),
+            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--sample-multicore-section", "Clang",
+              "--sample-multicore-section", "HDR", "--sample-seconds", "0"], "between 1 and 30"),
+            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--sample-multicore-section", "Clang",
+              "--sample-multicore-section", "Clang"], "values must be unique"),
+            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--sample-multicore-section", "Clang",
+              "--sample-multicore-section", "Navigation", "--sample-multicore-section", "HDR",
+              "--sample-multicore-section", "Ray Tracer"], "two or three"),
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                main(argv)
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn(expected, stderr.getvalue())
 
     def test_section_window_requires_full_run_and_clean_guest_end_but_preserves_upload_failure(self) -> None:
         map_line = (

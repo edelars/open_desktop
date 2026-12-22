@@ -57,6 +57,10 @@ SECTION_WINDOW_MODE = "geekbench-section-window"
 SECTION_WINDOW_GUEST_MODE = SECTION_WINDOW_MODE
 SECTION_WINDOW_LOAD_BIAS = 0x555555400000
 SECTION_WINDOW_READER_POLL_NS = 5_000_000
+SECTION_WINDOW_SAMPLE_DEFAULT_SECONDS = 3
+SECTION_WINDOW_SAMPLE_MAX_SECONDS = 30
+SECTION_WINDOW_SAMPLE_INTERVAL_MS = 1
+SAMPLE_TOOL = Path("/usr/bin/sample")
 EXPECTED_GEEKBENCH_SECTIONS = (
     "Running File Compression",
     "Running Navigation",
@@ -75,6 +79,7 @@ EXPECTED_GEEKBENCH_SECTIONS = (
     "Running Ray Tracer",
     "Running Structure from Motion",
 )
+SECTION_WINDOW_SAMPLE_CHOICES = tuple(section.removeprefix("Running ") for section in EXPECTED_GEEKBENCH_SECTIONS)
 MODES = ("geekbench", "geekbench-map", "geekbench-rip-hit", SECTION_WINDOW_MODE, "disk")
 # A boot to the bench script is ~2.4e9 instructions; the tests below add their own work.
 DEFAULT_BUDGET = {"disk": 20_000_000_000, "geekbench": 150_000_000_000,
@@ -366,7 +371,7 @@ def rip_hit_guest_bias_arg(mode: str, bias: int | None = None) -> str:
 class SectionWindowObserver:
     """Timestamp marker receipts and validate the complete 16+16 Geekbench section stream."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_multicore_section=None) -> None:
         self.pending = bytearray()
         self.offset = 0
         self.state = 0
@@ -375,6 +380,8 @@ class SectionWindowObserver:
         self.sections: dict[str, list[str]] = {"Single-Core": [], "Multi-Core": []}
         self.object_detection: dict | None = None
         self.background_blur: dict | None = None
+        self.on_multicore_section = on_multicore_section
+        self.host_samples: list[dict] | None = None
 
     def feed(self, chunk: bytes, receipt_monotonic_ns: int) -> None:
         self.pending.extend(chunk)
@@ -413,6 +420,8 @@ class SectionWindowObserver:
                 sections.append(text)
                 if len(sections) > 16:
                     self.invalid_order = True
+                if self.active_section == "Multi-Core" and self.on_multicore_section is not None:
+                    self.on_multicore_section(text.removeprefix("Running "), event)
                 if self.active_section == "Multi-Core" and text == "Running Object Detection":
                     if self.object_detection is not None:
                         self.invalid_order = True
@@ -443,7 +452,7 @@ class SectionWindowObserver:
                 self.background_blur["receipt_monotonic_ns"]
                 - self.object_detection["receipt_monotonic_ns"]
             )
-        return {
+        result = {
             "capture_status": "captured" if captured else "incomplete",
             "sections_complete": sections_complete,
             "section_counts": {name: len(lines) for name, lines in self.sections.items()},
@@ -454,6 +463,143 @@ class SectionWindowObserver:
             "elapsed_ns": elapsed,
             "line_byte_offset": self.offset,
         }
+        if self.host_samples is not None:
+            result["host_samples"] = self.host_samples
+        return result
+
+
+class SectionWindowHostSampler:
+    """Attach bounded macOS stack samples to selected Multi-Core section starts."""
+
+    def __init__(self, out_dir: Path, sections: list[str], seconds: int) -> None:
+        self.out_dir = out_dir
+        self.sections = tuple(sections)
+        self._selected = frozenset(sections)
+        self.seconds = seconds
+        self.runner_pid: int | None = None
+        self.records: list[dict] = []
+        self.pending: list[tuple[dict, subprocess.Popen, object]] = []
+
+    def on_multicore_section(self, section: str, marker: dict) -> None:
+        if section not in self._selected:
+            return
+        if any(record.get("section") == section for record in self.records):
+            self.records.append({
+                "section": section,
+                "marker": marker,
+                "status": "skipped-duplicate-marker",
+                "sample_seconds": self.seconds,
+                "sample_interval_ms": SECTION_WINDOW_SAMPLE_INTERVAL_MS,
+                "sample_path": None,
+            })
+            return
+        for pending in list(self.pending):
+            if pending[1].poll() is not None:
+                self._finish(pending, timeout=0)
+        if self.runner_pid is None:
+            self.records.append({
+                "section": section,
+                "marker": marker,
+                "status": "failed-runner-pid-unavailable",
+                "sample_seconds": self.seconds,
+                "sample_interval_ms": SECTION_WINDOW_SAMPLE_INTERVAL_MS,
+                "sample_path": None,
+            })
+            return
+        if any(process.poll() is None for _, process, _ in self.pending):
+            self.records.append({
+                "section": section,
+                "marker": marker,
+                "status": "skipped-overlap",
+                "sample_seconds": self.seconds,
+                "sample_interval_ms": SECTION_WINDOW_SAMPLE_INTERVAL_MS,
+                "sample_path": None,
+            })
+            return
+        slug = section.lower().replace(" ", "-")
+        sample_path = self.out_dir / f"host-sample-multicore-{slug}.txt"
+        stderr_path = self.out_dir / f"host-sample-multicore-{slug}.stderr.txt"
+        command = [
+            str(SAMPLE_TOOL), str(self.runner_pid), str(self.seconds),
+            str(SECTION_WINDOW_SAMPLE_INTERVAL_MS), "-mayDie", "-file", str(sample_path),
+        ]
+        record = {
+            "section": section,
+            "marker": marker,
+            "runner_pid": self.runner_pid,
+            "sample_seconds": self.seconds,
+            "sample_interval_ms": SECTION_WINDOW_SAMPLE_INTERVAL_MS,
+            "sample_command": command,
+            "sample_path": str(sample_path),
+            "stderr_path": str(stderr_path),
+            "launch_wall_ns": time.time_ns(),
+            "launch_monotonic_ns": time.monotonic_ns(),
+            "status": "starting",
+        }
+        try:
+            stderr_file = stderr_path.open("wb")
+            process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=stderr_file)
+        except OSError as error:
+            if "stderr_file" in locals() and not stderr_file.closed:
+                stderr_file.close()
+            record["status"] = "launch-failed"
+            record["error"] = str(error)
+            self.records.append(record)
+            return
+        record["sample_process_pid"] = process.pid
+        record["status"] = "running"
+        pending = (record, process, stderr_file)
+        self.records.append(record)
+        self.pending.append(pending)
+
+    def _finish(self, pending: tuple[dict, subprocess.Popen, object], timeout: int) -> None:
+        record, process, stderr_file = pending
+        if pending in self.pending:
+            self.pending.remove(pending)
+        forced_kill = False
+        try:
+            try:
+                exit_code = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    exit_code = process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    exit_code = process.wait()
+                    forced_kill = True
+        finally:
+            stderr_file.close()
+        sample_path = Path(record["sample_path"])
+        record["exit_code"] = exit_code
+        record["end_wall_ns"] = time.time_ns()
+        record["end_monotonic_ns"] = time.monotonic_ns()
+        has_sample = sample_path.is_file() and sample_path.stat().st_size > 0
+        if has_sample:
+            record["sample_sha256"] = sha256_file(sample_path)
+        if exit_code == 0 and has_sample:
+            record["status"] = "captured"
+        else:
+            record["status"] = "failed"
+            record["forced_kill"] = forced_kill
+            if not has_sample:
+                record["error"] = "sample output missing or empty"
+
+    def finish(self) -> list[dict]:
+        for pending in list(self.pending):
+            self._finish(pending, timeout=self.seconds + 15)
+        started = {record["section"] for record in self.records}
+        for section in self.sections:
+            if section in started:
+                continue
+            self.records.append({
+                "section": section,
+                "status": "not-reached",
+                "sample_seconds": self.seconds,
+                "sample_interval_ms": SECTION_WINDOW_SAMPLE_INTERVAL_MS,
+                "sample_path": None,
+            })
+        return self.records
 
 
 def validate_rip_hit_output_path(spec_path: Path, out_dir: Path) -> str | None:
@@ -624,10 +770,16 @@ def run_native(command: list[str], out_dir: Path, host_timeout_s: int | None) ->
 
 
 def run_native_section_window(
-    command: list[str], out_dir: Path, live_com1: Path, env: dict[str, str] | None = None
+    command: list[str],
+    out_dir: Path,
+    live_com1: Path,
+    env: dict[str, str] | None = None,
+    sample_sections: list[str] | None = None,
+    sample_seconds: int = SECTION_WINDOW_SAMPLE_DEFAULT_SECONDS,
 ) -> tuple[int, SectionWindowObserver, str | None]:
     """Wait for natural guest shutdown while continuously tailing complete COM1 lines."""
-    observer = SectionWindowObserver()
+    sampler = SectionWindowHostSampler(out_dir, sample_sections, sample_seconds) if sample_sections else None
+    observer = SectionWindowObserver(sampler.on_multicore_section if sampler is not None else None)
     reader_error: list[str] = []
     stop_reader = threading.Event()
 
@@ -658,6 +810,8 @@ def run_native_section_window(
 
     with (out_dir / "stdout.txt").open("wb") as stdout, (out_dir / "stderr.txt").open("wb") as stderr:
         process = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env)
+        if sampler is not None:
+            sampler.runner_pid = process.pid
         reader = threading.Thread(target=read_com1, name="com1-section-window", daemon=True)
         reader.start()
         try:
@@ -667,6 +821,8 @@ def run_native_section_window(
             reader.join(timeout=1.0)
             if reader.is_alive():
                 reader_error.append("COM1 reader did not stop after runner exit")
+    if sampler is not None:
+        observer.host_samples = sampler.finish()
     return exit_code, observer, reader_error[0] if reader_error else None
 
 
@@ -747,6 +903,8 @@ def run_firmware(args: argparse.Namespace, out_dir: Path, working: Path, budget:
         exit_code, observer, reader_error = run_native_section_window(
             command, out_dir, out_dir / "com1-live.txt",
             {**os.environ, "OD_WINDOWS_2P_QUANTUM": "65536"},
+            getattr(args, "sample_multicore_section", None),
+            getattr(args, "sample_seconds", SECTION_WINDOW_SAMPLE_DEFAULT_SECONDS),
         )
         args.section_window_observer = observer
         args.section_window_reader_error = reader_error
@@ -881,6 +1039,19 @@ def main(argv: list[str] | None = None) -> int:
         help="firmware diagnostic: write a read-only machine snapshot at terminal stops except clean shutdown",
     )
     parser.add_argument(
+        "--sample-multicore-section",
+        action="append",
+        choices=SECTION_WINDOW_SAMPLE_CHOICES,
+        default=[],
+        help="section-window diagnostic only: attach a host stack sample at this Multi-Core section (repeatable)",
+    )
+    parser.add_argument(
+        "--sample-seconds",
+        type=int,
+        default=None,
+        help=f"section-window host sample duration in seconds (1–{SECTION_WINDOW_SAMPLE_MAX_SECONDS}; default 3)",
+    )
+    parser.add_argument(
         "--com1-live",
         action="store_true",
         help="firmware path: stream COM1 into com1-live.txt while the guest runs (watch progress)",
@@ -891,6 +1062,8 @@ def main(argv: list[str] | None = None) -> int:
         help="linux-direct only: run the general interpreter step only (the reference, much slower)",
     )
     args = parser.parse_args(argv)
+    if args.mode != SECTION_WINDOW_MODE and (args.sample_multicore_section or args.sample_seconds is not None):
+        parser.error("--sample-multicore-section and --sample-seconds require --mode " + SECTION_WINDOW_MODE)
     if args.mode == SECTION_WINDOW_MODE:
         if args.path != "firmware":
             parser.error(f"--mode {SECTION_WINDOW_MODE} requires --path firmware")
@@ -904,6 +1077,21 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"--mode {SECTION_WINDOW_MODE} is guest-budget bounded and does not support --host-timeout-s")
         if args.rip_hit_spec is not None:
             parser.error(f"--rip-hit-spec is not used by --mode {SECTION_WINDOW_MODE}")
+        if len(set(args.sample_multicore_section)) != len(args.sample_multicore_section):
+            parser.error("--sample-multicore-section values must be unique")
+        if args.sample_multicore_section and not 2 <= len(args.sample_multicore_section) <= 3:
+            parser.error("select two or three --sample-multicore-section values")
+        if args.sample_multicore_section:
+            if args.sample_seconds is None:
+                args.sample_seconds = SECTION_WINDOW_SAMPLE_DEFAULT_SECONDS
+            if not 1 <= args.sample_seconds <= SECTION_WINDOW_SAMPLE_MAX_SECONDS:
+                parser.error(
+                    f"--sample-seconds must be between 1 and {SECTION_WINDOW_SAMPLE_MAX_SECONDS}"
+                )
+            if sys.platform != "darwin" or not SAMPLE_TOOL.is_file():
+                parser.error("host section sampling requires macOS /usr/bin/sample")
+        elif args.sample_seconds is not None:
+            parser.error("--sample-seconds requires at least one --sample-multicore-section")
         if args.turbo_stats or args.turbo_profile or args.page_fault_signature or args.no_write_cache:
             parser.error(
                 f"--mode {SECTION_WINDOW_MODE} allows only --stop-snapshot as an optional diagnostic; "
@@ -978,9 +1166,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == SECTION_WINDOW_MODE:
         stale_names = (
             "com1-live.txt", "section-window.json", "stdout.txt", "stderr.txt", "console.txt", "summary.json",
-            "stop-snapshot.json",
+            "stop-snapshot.json", "host-samples.json",
         )
         stale = [out_dir / name for name in stale_names if (out_dir / name).exists()]
+        stale.extend(out_dir.glob("host-sample-multicore-*.txt"))
         if stale:
             print(f"section-window output directory contains stale artifacts: {stale[0]}", file=sys.stderr)
             return 2
@@ -1053,12 +1242,26 @@ def main(argv: list[str] | None = None) -> int:
             elf_map_status,
         )
         odbench_status = section_window_end_status(console)
+        sample_records = observer_result.get("host_samples", [])
+        host_sampling = {
+            "requested": bool(args.sample_multicore_section),
+            "tool": str(SAMPLE_TOOL) if args.sample_multicore_section else None,
+            "selected_multicore_sections": args.sample_multicore_section,
+            "sample_seconds": args.sample_seconds,
+            "sample_interval_ms": SECTION_WINDOW_SAMPLE_INTERVAL_MS if args.sample_multicore_section else None,
+            "artifact_manifest": str(out_dir / "host-samples.json") if args.sample_multicore_section else None,
+            "profiles": sample_records,
+            "interpretation": "hypothesis-ranking-only; profiling may perturb host timing",
+        }
+        if args.sample_multicore_section:
+            (out_dir / "host-samples.json").write_text(json.dumps(host_sampling, indent=2) + "\n")
         section_window = {
             "mode": SECTION_WINDOW_MODE,
             "capture_status": "captured" if section_complete else "incomplete",
             "diagnostic_only": True,
             "benchmark_completed": False,
             "stop_snapshot_requested": bool(args.stop_snapshot),
+            "host_sampling": host_sampling,
             "full_sections_observed": observer_result.get("sections_complete") is True,
             "odbench_end_status": odbench_status,
             "geekbench_process_exit_status": section_window_benchmark_exit_status(console),
@@ -1090,6 +1293,16 @@ def main(argv: list[str] | None = None) -> int:
         "stop_snapshot": {
             "requested": bool(args.stop_snapshot),
             "diagnostic_opt_in": args.mode == SECTION_WINDOW_MODE and bool(args.stop_snapshot),
+        },
+        "host_sampling": section_window.get("host_sampling") if section_window is not None else {
+            "requested": False,
+            "tool": None,
+            "selected_multicore_sections": [],
+            "sample_seconds": None,
+            "sample_interval_ms": None,
+            "artifact_manifest": None,
+            "profiles": [],
+            "interpretation": "hypothesis-ranking-only; profiling may perturb host timing",
         },
         "elf_map_capture_status": elf_map_status,
         "elf_map_lines": elf_map_lines,

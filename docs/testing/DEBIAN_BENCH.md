@@ -283,6 +283,29 @@ sudo -n nice -n -5 su "$USER" -c "cd '$(pwd)' && python3 tools/bench/debian_benc
 проверенный ELF mapping и clean `Shutdown`. Для обычных A/A/A timing capture
 оставлять опцию выключенной.
 
+### Host stack samples выбранных Multi-Core секций
+
+Для ранжирования гипотез о host-side затратах можно выбрать две или три секции,
+повторив опцию `--sample-multicore-section NAME` с точными именами, например
+`--sample-multicore-section Clang --sample-multicore-section HDR`, и задать
+`--sample-seconds` от 1 до 30 (по умолчанию 3). Sampling по умолчанию выключен.
+При receipt полной COM1-строки выбранной секции запускается macOS
+`/usr/bin/sample` для PID host `od-runner`; в госте и runner не включаются
+Turbo counters, RIP hooks или иная instrumentation. Sample использует интервал
+1 ms и ограничен коротким окном у начала секции. Если предыдущий
+`/usr/bin/sample` ещё работает при следующем выбранном маркере, второй sample пропускается и получает статус
+`skipped-overlap`; не достигнутые и неудачные выборки также записываются явно.
+
+Каждая запись хранит полную marker line, COM1 byte offsets и host receipt time,
+время запуска sample, длительность, PID runner, команду, статус и путь к profile.
+Артефакты именуются `host-sample-multicore-<section>.txt`; manifest
+`host-samples.json` и поле `host_sampling` в summary перечисляют выборки. Это
+host stack sampling, который может менять выполнение и timing. Использовать
+его только для ранжирования гипотез; профилированный запуск не включать в A/A/A
+timing серию и не трактовать как Geekbench score. Sample success или failure
+не меняет capture completion: те же 32 секции и clean shutdown остаются
+обязательными.
+
 Что делает скрипт:
 
 1. Один раз распаковывает ISO в `work/debian-bench/iso-tree/` (`bsdtar`).
