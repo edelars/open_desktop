@@ -904,8 +904,11 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"--mode {SECTION_WINDOW_MODE} is guest-budget bounded and does not support --host-timeout-s")
         if args.rip_hit_spec is not None:
             parser.error(f"--rip-hit-spec is not used by --mode {SECTION_WINDOW_MODE}")
-        if args.turbo_stats or args.turbo_profile or args.page_fault_signature or args.stop_snapshot or args.no_write_cache:
-            parser.error(f"--mode {SECTION_WINDOW_MODE} does not allow extra diagnostics or --no-write-cache")
+        if args.turbo_stats or args.turbo_profile or args.page_fault_signature or args.no_write_cache:
+            parser.error(
+                f"--mode {SECTION_WINDOW_MODE} allows only --stop-snapshot as an optional diagnostic; "
+                "other diagnostics and --no-write-cache are not allowed"
+            )
     if args.mode == "geekbench-map" and args.path != "firmware":
         parser.error("--mode geekbench-map requires --path firmware")
     if args.mode == "geekbench-map" and args.vcpus != 4:
@@ -973,9 +976,11 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.out_dir or ROOT / "work" / "debian-bench" / "runs" / f"{stamp}-{args.path}-{args.mode}-{args.vcpus}vcpu"
     out_dir.mkdir(parents=True, exist_ok=True)
     if args.mode == SECTION_WINDOW_MODE:
-        stale = [out_dir / name for name in (
+        stale_names = (
             "com1-live.txt", "section-window.json", "stdout.txt", "stderr.txt", "console.txt", "summary.json",
-        ) if (out_dir / name).exists()]
+            "stop-snapshot.json",
+        )
+        stale = [out_dir / name for name in stale_names if (out_dir / name).exists()]
         if stale:
             print(f"section-window output directory contains stale artifacts: {stale[0]}", file=sys.stderr)
             return 2
@@ -1053,6 +1058,7 @@ def main(argv: list[str] | None = None) -> int:
             "capture_status": "captured" if section_complete else "incomplete",
             "diagnostic_only": True,
             "benchmark_completed": False,
+            "stop_snapshot_requested": bool(args.stop_snapshot),
             "full_sections_observed": observer_result.get("sections_complete") is True,
             "odbench_end_status": odbench_status,
             "geekbench_process_exit_status": section_window_benchmark_exit_status(console),
@@ -1081,6 +1087,10 @@ def main(argv: list[str] | None = None) -> int:
         "mode": args.mode,
         "artifacts_dir": str(artifacts),
         "diagnostic_only": args.mode in ("geekbench-map", "geekbench-rip-hit", SECTION_WINDOW_MODE),
+        "stop_snapshot": {
+            "requested": bool(args.stop_snapshot),
+            "diagnostic_opt_in": args.mode == SECTION_WINDOW_MODE and bool(args.stop_snapshot),
+        },
         "elf_map_capture_status": elf_map_status,
         "elf_map_lines": elf_map_lines,
         "rip_hit_spec": str(args.rip_hit_spec) if args.rip_hit_spec is not None else None,

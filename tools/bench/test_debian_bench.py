@@ -281,14 +281,66 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
             (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--quantum", "4096"], "requires --quantum 65536"),
             (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--budget", "1000"], "requires --budget 7000000000000"),
             (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--host-timeout-s", "60"], "does not support --host-timeout-s"),
-            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--turbo-stats"], "does not allow extra diagnostics"),
-            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--stop-snapshot"], "does not allow extra diagnostics"),
+            (["--mode", SECTION_WINDOW_MODE, "--vcpus", "4", "--turbo-stats"], "other diagnostics and --no-write-cache"),
         ):
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
                 main(argv)
             self.assertEqual(caught.exception.code, 2)
             self.assertIn(expected, stderr.getvalue())
+
+    def test_section_window_stop_snapshot_is_explicit_opt_in_and_forwarded(self) -> None:
+        captured_command: list[str] = []
+
+        def fake_run_firmware(args, out_dir, working, budget, timeout_s, host_timeout_s):
+            args.section_window_observer = SectionWindowObserver()
+            args.section_window_reader_error = None
+            captured_command.extend(firmware_runner_command(
+                args, out_dir, working, out_dir / "seed.nv", out_dir / "com1.bin", budget, host_timeout_s
+            ))
+            return 5, "", "unsupported", "synthetic test stop", {}, False, False
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            out_dir = root / "run"
+            artifacts = root / "artifacts"
+            stale_dir = root / "stale-run"
+            stale_dir.mkdir()
+            (stale_dir / "stop-snapshot.json").write_text("old snapshot")
+            stale_stderr = io.StringIO()
+            with (
+                mock.patch.object(Path, "is_file", return_value=True),
+                mock.patch("debian_bench.working_copy"),
+                mock.patch("debian_bench.run_firmware") as run_firmware,
+                contextlib.redirect_stderr(stale_stderr),
+            ):
+                stale_result = main([
+                    "--mode", SECTION_WINDOW_MODE, "--path", "firmware", "--vcpus", "4",
+                    "--artifacts-dir", str(artifacts), "--out-dir", str(stale_dir),
+                ])
+            self.assertEqual(stale_result, 2)
+            run_firmware.assert_not_called()
+            self.assertIn("stop-snapshot.json", stale_stderr.getvalue())
+            with (
+                mock.patch.object(Path, "is_file", return_value=True),
+                mock.patch("debian_bench.working_copy"),
+                mock.patch("debian_bench.sha256_file", return_value="test-hash"),
+                mock.patch("debian_bench.run_firmware", side_effect=fake_run_firmware),
+            ):
+                result = main([
+                    "--mode", SECTION_WINDOW_MODE, "--path", "firmware", "--vcpus", "4",
+                    "--stop-snapshot", "--artifacts-dir", str(artifacts), "--out-dir", str(out_dir),
+                ])
+            self.assertEqual(result, 1)
+            snapshot_index = captured_command.index("--stop-snapshot")
+            self.assertEqual(captured_command[snapshot_index + 1], str(out_dir / "stop-snapshot.json"))
+            summary = json.loads((out_dir / "summary.json").read_text())
+            self.assertEqual(
+                summary["stop_snapshot"],
+                {"requested": True, "diagnostic_opt_in": True},
+            )
+            self.assertTrue(summary["section_window"]["stop_snapshot_requested"])
+            self.assertEqual(summary["section_window"]["capture_status"], "incomplete")
 
     def test_section_window_runner_forces_live_com1_without_rip_or_turbo_instrumentation(self) -> None:
         args = SimpleNamespace(

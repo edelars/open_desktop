@@ -235,7 +235,8 @@ Finite budget `7e12` ограничивает весь запуск. Две пр
 всех CPU секций ошибкой финальной upload попытки и не дали принятого score.
 Budget оставляет около 14.5% запаса к большему счётчику. Режим не передаёт
 `--rip-hit-spec` и не собирает RIP counters,
-Turbo stats/profile, #PF signatures или stop snapshot.
+Turbo stats/profile или #PF signatures. По умолчанию terminal stop snapshot
+также выключен.
 
 Capture считается полным только если live reader и финальная COM1 console
 содержат в обоих режимах ровно такую последовательность:
@@ -265,12 +266,22 @@ sudo -n nice -n -5 su "$USER" -c "cd '$(pwd)' && python3 tools/bench/debian_benc
 
 Это диагностическое timing capture, не Geekbench score run. Не запускать с
 `--host-timeout-s`, `--rip-hit-spec`, `--turbo-stats`, `--turbo-profile`,
-`--page-fault-signature`, `--stop-snapshot` или `--no-write-cache`.
+`--page-fault-signature` или `--no-write-cache`.
 Успешный результат лежит в `$run/section-window.json`; `summary.json` оставляет
 `benchmark_completed=false` и `completed=false`.
 После старта отдельно подтвердить `nice=-5` для процесса runner. Не сравнивать
 одиночные интервалы как ускорение: сначала получить одинаковые A/A/A capture и
 проверить разброс host-receipt длительности.
+
+Для расследования неожиданного terminal stop можно отдельно добавить к команде
+`--stop-snapshot`. Это opt-in диагностический артефакт: runner получает путь
+`$run/stop-snapshot.json` и пишет его только при terminal stop, кроме чистого
+`Shutdown`. В `summary.json` записывается
+`stop_snapshot.requested=true`, а в `section-window.json` —
+`stop_snapshot_requested=true`. Флаг не меняет критерий полноты capture: snapshot
+не заменяет все 32 упорядоченные секции, `SECTION_BENCH_EXIT`, `ODBENCH-END`,
+проверенный ELF mapping и clean `Shutdown`. Для обычных A/A/A timing capture
+оставлять опцию выключенной.
 
 Что делает скрипт:
 
