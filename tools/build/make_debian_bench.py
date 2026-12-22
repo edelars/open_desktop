@@ -113,6 +113,27 @@ done
 echo "ODBENCH-BEGIN mode=$MODE cpus=$(nproc) kernel=$(uname -r) date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 START=$(date +%s)
 STATUS=0
+read_section_bench_status() {
+    status_file=$1
+    value=
+    extra=
+    if [ ! -r "$status_file" ] || ! exec 3< "$status_file"; then
+        return 1
+    fi
+    if ! IFS= read -r value <&3; then
+        exec 3<&-
+        return 1
+    fi
+    if IFS= read -r extra <&3 || [ -n "$extra" ]; then
+        exec 3<&-
+        return 1
+    fi
+    exec 3<&-
+    case "$value" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    printf '%s\n' "$value"
+}
 case "$MODE" in
     geekbench)
         cd /opt/geekbench
@@ -175,12 +196,15 @@ case "$MODE" in
     geekbench-section-window)
         cd /opt/geekbench
         log=/tmp/geekbench-section-window.log
+        status_file=/tmp/geekbench-section-window.status
         : > "$log"
+        rm -f "$status_file"
         # Keep the full licensed CPU run isolated from uploads. Tee each line to
         # COM1 as it arrives; this mode observes timing markers but never stops it.
         (
             unshare --net -- stdbuf -oL -eL setarch --addr-no-randomize ./geekbench6 --cpu
             benchmark_status=$?
+            printf '%s\n' "$benchmark_status" > "$status_file"
             echo "SECTION_BENCH_EXIT status=$benchmark_status"
             exit 0
         ) 2>&1 | tee "$log" &
@@ -229,10 +253,11 @@ case "$MODE" in
         # Do not terminate Geekbench at either receipt marker. The guest budget is
         # the outer bound; wait for its full Single-Core + Multi-Core CPU run.
         wait "$logger"
-        benchmark_status=$(sed -n 's/^SECTION_BENCH_EXIT status=//p' "$log" | tail -n 1)
-        case "$benchmark_status" in
-            ''|*[!0-9]*) benchmark_status=2 ;;
-        esac
+        if benchmark_status=$(read_section_bench_status "$status_file"); then
+            :
+        else
+            benchmark_status=2
+        fi
         STATUS=$benchmark_status
         if [ "$map_status" != verified ]; then
             STATUS=2

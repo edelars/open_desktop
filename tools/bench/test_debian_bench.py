@@ -693,6 +693,17 @@ class FirmwareDiskBuilderTests(unittest.TestCase):
         self.assertIn("| tee \"$log\" &", branch)
         self.assertIn('wait "$logger"', branch)
         self.assertIn("SECTION_BENCH_EXIT status=$benchmark_status", branch)
+        self.assertIn('status_file=/tmp/geekbench-section-window.status', branch)
+        self.assertIn('rm -f "$status_file"', branch)
+        self.assertIn('printf \'%s\\n\' "$benchmark_status" > "$status_file"', branch)
+        self.assertIn('benchmark_status=$(read_section_bench_status "$status_file")', branch)
+        self.assertLess(
+            branch.index('printf \'%s\\n\' "$benchmark_status" > "$status_file"'),
+            branch.index('echo "SECTION_BENCH_EXIT status=$benchmark_status"'),
+        )
+        after_wait = branch.split('wait "$logger"', 1)[1]
+        self.assertNotIn("sed ", after_wait)
+        self.assertNotIn("tail ", after_wait)
         self.assertIn("Do not terminate Geekbench at either receipt marker", branch)
         self.assertNotIn("RIP_HIT_STOP", branch)
         self.assertNotIn("stop_process", branch)
@@ -701,6 +712,44 @@ class FirmwareDiskBuilderTests(unittest.TestCase):
         run_script = recipe.split("cat > /rootfs/bench/run.sh <<'RUN'\n", 1)[1].split("\nRUN\nchmod", 1)[0]
         syntax = subprocess.run(["/bin/sh", "-n"], input=run_script, text=True, capture_output=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+    def test_section_window_status_file_preserves_exit_codes_without_external_parser(self) -> None:
+        recipe = make_debian_bench.CONTAINER_BUILD
+        run_script = recipe.split("cat > /rootfs/bench/run.sh <<'RUN'\n", 1)[1].split("\nRUN\nchmod", 1)[0]
+        function_start = run_script.index("read_section_bench_status() {")
+        function_end = run_script.index("\n}\n", function_start) + len("\n}")
+        status_reader = run_script[function_start:function_end]
+        shell = (
+            status_reader
+            + '\nbenchmark_status=$(read_section_bench_status "$1") || benchmark_status=2\n'
+            + 'STATUS=$benchmark_status\nprintf "%s\\n" "$STATUS"\n'
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            status_file = Path(temp) / "status"
+            for source, expected in (
+                ("0\n", "0\n"),
+                ("255\n", "255\n"),
+                ("bad\n", "2\n"),
+                ("255\nextra\n", "2\n"),
+            ):
+                status_file.write_text(source)
+                result = subprocess.run(
+                    ["/bin/sh", "-c", shell, "section-status-test", str(status_file)],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+            status_file.unlink()
+            result = subprocess.run(
+                ["/bin/sh", "-c", shell, "section-status-test", str(status_file)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "2\n")
 
     def test_rip_hit_host_accepts_only_multicore_post_detection_stop(self) -> None:
         single_core = "\n".join((
