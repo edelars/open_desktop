@@ -12,6 +12,14 @@
 
 ## Записи
 
+<a id="issue-897"></a>
+### ISSUE-897 — Открыта: Multi-Core профили не собраны из-за остановленного диагностического прогона
+
+- **Дата и компонент.** 2026-12-22, Debian Geekbench, firmware path, `tools/bench/debian_bench.py` и `od-runner`; наблюдение гостевого прогресса.
+- **Условия и наблюдение.** Запуск `work/debian-bench/runs/geekbench-mc-profile-20261222-corrected/` использовал прежний рабочий artifact directory `work/debian-bench/out-geekbench-rip-hit-multicore-fullcpu2-20261222`, 4 vCPU, budget `7e12`, nice `-5`, host watchdog 3 часа и host-sampling выбор `Object Detection`, `Object Remover`, `HDR` по 3 с. Последний наблюдённый COM1 marker — Single-Core `Running Background Blur` (08:33:50 UTC−03). `working.raw` записывался в 08:36:33; около 13 минут после маркера оператор остановил process group 98364 по SIGTERM после более 10 минут без дальнейших видимых обновлений. Watchdog wrapper записал `exit_code=-15`, `host_elapsed_seconds=1707.403`, `forced_kill=false`.
+- **Контекст и последствия.** Предыдущий полный замер зафиксировал Single-Core Background Blur длительностью 2 407,261 с (~40 мин) ([отчёт](reports/GEEKBENCH_SMP_FINAL_2026-12-16.md)). Текущий run остановлен существенно раньше этого исторического времени; тишина COM1 и неизменившийся образ в течение короткого отрезка не доказывают stall. Прогон не достиг выбранных Multi-Core секций; `host-samples.json`, `section-window.json`, `summary.json` и runner stop snapshot отсутствуют. Retired count и terminal stop гостя неизвестны; профиль и Geekbench score не получены.
+- **Статус и следующий шаг.** Открыта задача получения Multi-Core host profiles, подтверждённого guest-дефекта нет. Повторить полный section-window запуск с теми же входами, дать длительной Single-Core секции пройти исторический интервал и собрать три выбранных Multi-Core samples; сохранить внешний wall-clock limit как отдельное ограничение. Не считать тишину COM1 или неизменность диска доказательством зависания без guest counters или snapshot. Если потребуется прервать до естественного завершения, сначала обеспечить поддержанный graceful stop, который сохраняет runner report и per-vCPU stop snapshot.
+
 <a id="issue-896"></a>
 ### ISSUE-896 — Открыта: семь legacy RCP/RSQRT тестов отвергают поддержанные VEX-формы
 
