@@ -4,7 +4,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -15,6 +17,9 @@ args = sys.argv[1:]
 if args.count('--turbo-profile') != 1 or any(a.split('=', 1)[0] in {'--turbo-stats', '--op-histogram-out', '--sample-rip', '--mark-rip'} for a in args):
     sys.exit('one turbo profile and no other diagnostic arguments required')
 com = Path(args[args.index('--com1-live') + 1]); out = com.parent
+sample_via_sudo = os.environ.get('OD_SAMPLE_VIA_SUDO_NICE')
+if sample_via_sudo not in (None, '1'): sys.exit('invalid OD_SAMPLE_VIA_SUDO_NICE')
+if sample_via_sudo == '1' and shutil.which('sudo') is None: sys.exit('sudo is required for privileged sample capture')
 runner = Path(os.environ['OD_SECTION_RUNNER'])
 source = Path(os.environ['OD_PC_SNAPSHOT_SOURCE_MANIFEST'])
 detail_target = os.environ.get('OD_BACKGROUND_PC_DETAIL_TARGET')
@@ -127,7 +132,10 @@ try:
             bounds = {'pid': p.pid, 'runner_sha256': runner_sha, 'source_sha256': source_sha,
                       'runner_launch_wall_ns': launch_wall, 'anchor_wall_ns': anchor_wall,
                       'anchor_mono_ns': anchor_mono, 'start_wall_ns': time.time_ns(), 'start_mono_ns': time.monotonic_ns()}
-            sample = subprocess.Popen(['/usr/bin/sample', str(p.pid), '4', '-file', str(sample_path)], stdout=log, stderr=log)
+            sample_cmd = (['sudo', '-n', 'nice', '-n', '0', '/usr/bin/sample', str(p.pid), '4', '-file', str(sample_path)]
+                          if sample_via_sudo == '1' else ['/usr/bin/sample', str(p.pid), '4', '-file', str(sample_path)])
+            print(f'sample_argv={json.dumps(sample_cmd)}', file=log)
+            sample = subprocess.Popen(sample_cmd, stdout=log, stderr=log)
             if wall_offset in (60, 180, 450) and trigger is None:
                 bounds['sample_spawn_end_mono_ns'] = time.monotonic_ns()
                 if bounds['sample_spawn_end_mono_ns'] > target_seen_ns + (wall_offset + 2) * 1_000_000_000:
@@ -136,8 +144,16 @@ try:
         if (trigger == 'retired' or (wall_offset in (60, 180, 450) and trigger is None)) and sample is not None and not sample_done and sample.poll() is None and time.monotonic_ns() - bounds['start_mono_ns'] > 8_000_000_000:
             reason = 'sample_timeout'; print(f'stop_reason={reason}', file=log); break
         if sample is not None and not sample_done and sample.poll() is not None:
+            print(f'sample_exit={sample.returncode}', file=log)
             bounds['end_wall_ns'] = time.time_ns(); bounds['end_mono_ns'] = time.monotonic_ns()
             _, fresh = markers()
+            sample_stat = sample_path.stat() if sample_path.exists() else None
+            sample_readable = sample_stat is not None and os.access(sample_path, os.R_OK)
+            sample_mode = format(stat.S_IMODE(sample_stat.st_mode), '04o') if sample_stat is not None else 'missing'
+            sample_uid = sample_stat.st_uid if sample_stat is not None else 'missing'
+            print(f'sample_file_mode={sample_mode} sample_file_uid={sample_uid} sample_file_readable={str(sample_readable).lower()}', file=log)
+            if sample.returncode == 0 and not sample_readable:
+                reason = 'sample_unreadable'; print(f'stop_reason={reason}', file=log); break
             if (sample.returncode != 0 or not sample_path.exists() or p.poll() is not None or
                 not valid_order(fresh) or not fresh or fresh[-1] != target_name or
                 not 3_500_000_000 <= bounds['end_mono_ns'] - bounds['start_mono_ns'] <= 8_000_000_000):

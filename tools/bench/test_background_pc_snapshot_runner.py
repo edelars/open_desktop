@@ -34,11 +34,12 @@ class FakeSocket:
     def shutdown(self, how): pass
     def close(self): self.closed = True
 
-def case(marker, expected, ready=None, advance=1, interrupted=False, failure=None, hung=False, real=False, detail=False, retired=False, wall180=False, wall450=False, fault=None, skew=False, horizon=False, remover=False):
+def case(marker, expected, ready=None, advance=1, interrupted=False, failure=None, hung=False, real=False, detail=False, retired=False, wall180=False, wall450=False, fault=None, skew=False, horizon=False, remover=False, sample_mode=None, sample_exit=0, unreadable=False):
     with tempfile.TemporaryDirectory() as d:
         root=Path(d); runner=root/'runner'; runner.write_bytes(b'runner'); source=root/'source'; source.write_bytes(b'source'); com=root/'com1-live.txt'; com.write_bytes(b'')
         rs=hashlib.sha256(b'runner').hexdigest(); ss=hashlib.sha256(b'source').hexdigest()
-        state={'time':0, 'step':0, 'sample':None}; process=Process(); process.hung=hung
+        state={'time':0, 'step':0, 'sample':None, 'spawned':[], 'sample_read':0}; process=Process(); process.hung=hung
+        sample_path = root/'background-pc-sample.txt'
         wall = 60 if horizon or remover else 450 if wall450 else 180 if wall180 else None
         target_line = b'Running Object Remover' if remover else b'Running Horizon Detection' if horizon else b'Running Background Blur'
         parent_socket, child_socket = FakeSocket(), FakeSocket()
@@ -50,7 +51,7 @@ def case(marker, expected, ready=None, advance=1, interrupted=False, failure=Non
             state['time']+=advance; state['step']+=1
             if fault == 'miss_sample' and state['time'] == wall: state['time'] = wall + 4
             if state['step']==1: com.write_bytes(marker)
-            if state['sample'] and not interrupted and fault != 'hung_sample' and state['time'] >= (14 if retired else wall + 5 if wall else 320): state['sample'].returncode=0
+            if state['sample'] and not sample_exit and not interrupted and fault != 'hung_sample' and state['time'] >= (14 if retired else wall + 5 if wall else 320): state['sample'].returncode=0
             if interrupted and state['time'] >= (wall + 3 if horizon else 317): com.write_bytes(NEXT + b'  Running Object Remover\r\n' if horizon else NEXT)
             if marker == (REMOVER if remover else NEXT if horizon else BG) and fault != 'no_pre' and state['time'] >= (10 if retired else wall - 4 if wall else 311) and not (root/'background-pc.pre').exists():
                 data=com.read_bytes(); offset=data.index(target_line)+len(target_line+b'\r\n')-1
@@ -92,9 +93,11 @@ def case(marker, expected, ready=None, advance=1, interrupted=False, failure=Non
                       f'source_sha256={src} map_sha256={hashlib.sha256(m).hexdigest()}{detail_fields}{trigger_fields}\n')
                 (root/'background-pc.ready').write_text(text)
         def spawn(cmd, **kwargs):
-            if cmd[0]!='/usr/bin/sample': return process
-            assert cmd[2] == '4', cmd
+            state['spawned'].append(list(cmd))
+            if '/usr/bin/sample' not in cmd: return process
+            assert cmd[-4:-2] == ['4', '-file'] or cmd[-3:] == ['4', '-file', cmd[-1]], cmd
             child=Process(); state['sample']=child
+            child.returncode = sample_exit if sample_exit else None
             state['sample_start'] = state['time']
             if real:
                 def stamp(seconds):
@@ -105,22 +108,25 @@ def case(marker, expected, ready=None, advance=1, interrupted=False, failure=Non
                       '    3 Thread_2\n      3 other\nSort by top of stack, same collapsed (when >= 5):\n')
                 Path(cmd[-1]).write_text(text)
             else: Path(cmd[-1]).write_bytes(b'sample')
+            if unreadable: Path(cmd[-1]).chmod(0o600)
             return child
         actual_validate = turbo_pc_map.validate_sample
         actual_main = turbo_pc_map.main_thread_pcs
         actual_correlate = turbo_pc_map.correlate_causal
         original_read = Path.read_bytes
         def read_bytes(path):
+            if path == sample_path: state['sample_read'] += 1
             data=original_read(path)
             if ready == 'mutate' and path == root/'background-pc.map' and not state.get('mutated'):
                 state['mutated']=True; path.write_bytes(b'mutated')
             if ready == 'mutate_detail' and path == root/'background-pc.detail' and not state.get('mutated'):
                 state['mutated']=True; path.write_bytes(b'mutated')
             return data
-        with patch.dict(os.environ, {'OD_SECTION_RUNNER':str(runner), 'OD_PC_SNAPSHOT_SOURCE_MANIFEST':str(source), **({'OD_BACKGROUND_PC_DETAIL_TARGET':'0x4000'} if detail else {}), **({'OD_BACKGROUND_PC_TRIGGER':'retired'} if retired else {}), **({'OD_BACKGROUND_PC_WALL_OFFSET':str(wall)} if wall else {}), **({'OD_BACKGROUND_PC_SECTION':'object_remover' if remover else 'horizon'} if horizon or remover else {})}), \
+        with patch.dict(os.environ, {'OD_SECTION_RUNNER':str(runner), 'OD_PC_SNAPSHOT_SOURCE_MANIFEST':str(source), **({'OD_SAMPLE_VIA_SUDO_NICE': sample_mode} if sample_mode is not None else {}), **({'OD_BACKGROUND_PC_DETAIL_TARGET':'0x4000'} if detail else {}), **({'OD_BACKGROUND_PC_TRIGGER':'retired'} if retired else {}), **({'OD_BACKGROUND_PC_WALL_OFFSET':str(wall)} if wall else {}), **({'OD_BACKGROUND_PC_SECTION':'object_remover' if remover else 'horizon'} if horizon or remover else {})}), \
              patch('sys.argv',[str(SCRIPT),'--com1-live',str(com),'--turbo-profile']), \
              patch('os.getuid',return_value=501), patch('os.geteuid',return_value=501), \
-             patch('os.getpriority',return_value=-5), patch('subprocess.Popen',side_effect=spawn), \
+             patch('os.getpriority',return_value=-5), patch('shutil.which',return_value='/usr/bin/sudo'), patch('subprocess.Popen',side_effect=spawn), \
+             patch('os.access',return_value=not unreadable), \
              patch('socket.socketpair',return_value=(parent_socket, child_socket)), \
              patch('time.monotonic',side_effect=clock), patch('time.monotonic_ns',side_effect=mono_ns), \
              patch('time.time_ns',side_effect=wall_ns), patch('time.sleep',side_effect=sleep), \
@@ -131,6 +137,21 @@ def case(marker, expected, ready=None, advance=1, interrupted=False, failure=Non
             try: runpy.run_path(str(SCRIPT),run_name='__main__')
             except (SystemExit, OSError, KeyboardInterrupt): pass
         log=(root/'section-observation.txt').read_text()
+        assert state['spawned'][0][0] == str(runner), state['spawned']
+        assert 'sudo' not in state['spawned'][0], state['spawned']
+        sample_argv = state['spawned'][1] if len(state['spawned']) > 1 else None
+        if sample_argv is not None:
+            expected_prefix = ['sudo', '-n', 'nice', '-n', '0', '/usr/bin/sample'] if sample_mode == '1' else ['/usr/bin/sample']
+            assert sample_argv[:len(expected_prefix)] == expected_prefix, sample_argv
+            assert sample_argv[-4] == str(process.pid), sample_argv
+            assert f'sample_argv={json.dumps(sample_argv)}' in log, log
+        if sample_exit:
+            assert f'sample_exit={sample_exit}' in log, log
+        if unreadable:
+            assert expected == 'sample_unreadable' and 'sample_file_mode=0600' in log and 'sample_file_readable=false' in log, log
+            assert state['sample_read'] == 0, state
+        if expected in ('snapshot_ready', 'invalid_sample', 'sample_unreadable'):
+            assert f'sample_exit={sample_exit}' in log, log
         if expected: assert f'stop_reason={"snapshot_pending_seal" if ready in ("mutate", "mutate_detail") else expected}' in log, log
         assert process.returncode == (-9 if hung else -15)
         if interrupted and horizon:
@@ -164,6 +185,18 @@ def case(marker, expected, ready=None, advance=1, interrupted=False, failure=Non
         print(expected or 'cleanup', 'OK')
 
 case(BG,'snapshot_ready',ready='good')
+case(BG,'snapshot_ready',ready='good',sample_mode='1')
+case(BG,'invalid_sample',sample_mode='1',sample_exit=255)
+case(BG,'sample_unreadable',sample_mode='1',unreadable=True)
+
+for sample_mode, sudo_path in (('true', '/usr/bin/sudo'), ('1', None)):
+    with patch.dict(os.environ, {'OD_SECTION_RUNNER':'/tmp/runner', 'OD_PC_SNAPSHOT_SOURCE_MANIFEST':'/tmp/source', 'OD_SAMPLE_VIA_SUDO_NICE':sample_mode}, clear=True), \
+         patch('sys.argv',[str(SCRIPT),'--com1-live','/tmp/com1','--turbo-profile']), \
+         patch('shutil.which',return_value=sudo_path), patch('subprocess.Popen') as spawn:
+        try: runpy.run_path(str(SCRIPT),run_name='__main__')
+        except SystemExit: pass
+        else: raise AssertionError('invalid or unavailable sudo sampling accepted')
+        spawn.assert_not_called()
 case(BG,'invalid_snapshot',ready='bad_pid')
 case(BG,'invalid_snapshot',ready='bad_source')
 case(BG,'invalid_snapshot',ready='bad_offset')
