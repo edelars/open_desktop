@@ -1,0 +1,581 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5937,6 +5937,11 @@
+     mmio: Option<Label>,
+     home_valid: u16,
+     home_dirty: u16,
++    /// A returning memory helper must refresh x14/x15 if the next
++    /// packed operation expects the host FP snapshot to still be live.
++    refresh_fp: bool,
++    /// Unaligned MOVUPS-style transfer and its continuation after a split.
++    cross128: Option<(u8, Label)>,
+ }
+
+ /// S7-32: the rest of a plain load or store after its access ([`Ctx::load_end`]): in the main
+@@ -5973,7 +5978,8 @@
+         .fold(0u16, |mask, (i, d)| if *d { mask | (1 << i) } else { mask })
+ }
+
+-/// Only the immediately following packed instruction can reuse this state.
++/// Only the immediately following instruction can consume this state.
++/// A legacy move can forward admission and the snapshot, but ends any carry.
+ #[derive(Clone, Copy)]
+ struct PackedFpNext {
+     index: usize,
+@@ -5984,6 +5990,8 @@
+     /// For a preserved SSE register source, v6/v0 hold y and -y even after
+     /// a full path. Only an adjacent register instruction can reuse them.
+     sse_source: Option<u32>,
++    /// x16 holds the exact RAM address for the next m128 load. Never the value.
++    reuse_m128: bool,
+ }
+
+ struct Ctx<'e> {
+@@ -6023,8 +6031,8 @@
+     next_rip: u64,
+     k: usize,
+     len: usize,
+-    /// Adjacent ADDPS, SUBPS, MULPS and register VFMADD231PS YMM reuse
+-    /// MXCSR admission and, without a memory helper, x14/x15 (FPCR/FPSR).
++    /// Packed arithmetic can forward MXCSR admission and x14/x15 (FPCR/FPSR)
++    /// across legacy 128-bit moves. A helper must refresh the host snapshot.
+     fp_env_next: Option<PackedFpNext>,
+     /// Next instruction index and the YMM multiplicands summarized in v4/v5.
+     fma_range_next: Option<(usize, u16)>,
+@@ -6075,7 +6083,12 @@
+ /// [`PIN`]; x16, the intra-procedure scratch, is free at every exit).
+ pub(crate) const EXIT_RIP: u32 = 16;
+
+-/// The words of [`pin_words`] into `asm`.
++/// Capture the host FP state shared by the packed arithmetic templates.
++fn emit_fp_snapshot(asm: &mut Asm) {
++    asm.emit(a64::mrs_fpcr(14));
++    asm.emit(a64::mrs_fpsr(15));
++}
++
+ /// Restore a deferred thread FPSR before crossing into host code or another FP template.
+ /// x13 is caller-saved at host calls and scratch at template boundaries; NZCV is unchanged.
+ pub(crate) fn emit_restore_deferred_fpsr(asm: &mut Asm) {
+@@ -6088,6 +6101,7 @@
+     asm.bind(clean);
+ }
+
++/// The words of [`pin_words`] into `asm`.
+ pub(crate) fn emit_pins(asm: &mut Asm, gpr: u32, load: bool) {
+     // Every helper call of every block emits the two sequences: built once (the offset of the
+     // registers in the state is one value for the process; another one is built as before).
+@@ -6745,6 +6759,10 @@
+     /// TLB lookup of an access of `size` bytes at ADDR; on a hit x14 holds the addend. Branches to
+     /// a slow stub on a miss.
+     fn tlb_check(&mut self, size: u32, write: bool, slow: Label) {
++        self.tlb_check_regs(size, write, slow, 14, 15);
++    }
++
++    fn tlb_check_regs(&mut self, size: u32, write: bool, slow: Label, addend: u32, tag: u32) {
+         let asm = &mut self.asm;
+         if size > 1 {
+             asm.emit(a64::add_imm(true, 13, ADDR, size - 1, false));
+@@ -6752,18 +6770,18 @@
+         } else {
+             asm.emit(a64::lsr_imm(true, 13, ADDR, 12));
+         }
+-        asm.emit(a64::ubfx(true, 14, ADDR, 12, TLB_BITS));
++        asm.emit(a64::ubfx(true, addend, ADDR, 12, TLB_BITS));
+         asm.emit(a64::add_reg(
+             true,
+-            14,
++            addend,
+             if write { 23 } else { 22 },
+-            14,
++            addend,
+             LSL,
+             5,
+         ));
+-        asm.emit(a64::ldp(15, 14, 14, 0));
+-        asm.emit(a64::eor_reg(true, 15, 15, 13));
+-        asm.cbnz_to(true, 15, slow);
++        asm.emit(a64::ldp(tag, addend, addend, 0));
++        asm.emit(a64::eor_reg(true, tag, tag, 13));
++        asm.cbnz_to(true, tag, slow);
+     }
+
+     /// Load `size` bytes at ADDR into `dst` (zero-extended). `save`: temps live across the access.
+@@ -6797,6 +6815,8 @@
+         let exit = self.exit_before();
+         let tail = mmio.map(|rest| self.mmio_tail(rest));
+         self.slow.push(SlowStub {
++            refresh_fp: false,
++            cross128: None,
+             entry: slow,
+             resume,
+             exit,
+@@ -6829,6 +6849,8 @@
+         let exit = self.exit_before();
+         let tail = mmio.then(|| self.mmio_tail(MmioRest::Store));
+         self.slow.push(SlowStub {
++            refresh_fp: false,
++            cross128: None,
+             entry: slow,
+             resume,
+             exit,
+@@ -7600,6 +7622,8 @@
+         }
+         let exit = self.exit_before();
+         self.slow.push(SlowStub {
++            refresh_fp: false,
++            cross128: None,
+             entry: slow,
+             resume: restart,
+             exit,
+@@ -8306,10 +8330,19 @@
+     /// before the check runs again; an access the helper does not take (a crossing, not RAM, a
+     /// fault, a watched page) leaves before the instruction. x16 is clobbered.
+     fn host128(&mut self, write: bool) {
+-        self.host128_with_homes(write, false);
++        self.host128_access(write, false, false, None);
+     }
+
+-    fn host128_with_homes(&mut self, write: bool, preserve: bool) {
++    /// Keep the resident XMM file and the host FP snapshot independently.
++    /// A hit must not overwrite live x14/x15. A miss can run a helper, which
++    /// restores any deferred FPSR and may change the host FP state.
++    fn host128_access(
++        &mut self,
++        write: bool,
++        preserve: bool,
++        refresh_fp: bool,
++        cross128: Option<(u8, Label)>,
++    ) {
+         let (home_valid, home_dirty) = if preserve {
+             (xmm_home_mask(&self.home_valid), self.home_dirty_mask())
+         } else {
+@@ -8319,9 +8352,12 @@
+         let restart = self.asm.label();
+         let slow = self.asm.label();
+         self.asm.bind(restart);
+-        self.tlb_check(16, write, slow);
++        let (addend, tag) = if refresh_fp { (10, 11) } else { (14, 15) };
++        self.tlb_check_regs(16, write, slow, addend, tag);
+         let exit = self.exit_before();
+         self.slow.push(SlowStub {
++            refresh_fp,
++            cross128,
+             entry: slow,
+             resume: restart,
+             exit,
+@@ -8334,15 +8370,15 @@
+             home_valid,
+             home_dirty,
+         });
+-        self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
++        self.asm.emit(a64::add_reg(true, 13, ADDR, addend, LSL, 0));
+     }
+
+     /// `#GP(0)` of a 16-byte operand at ADDR that is not 16-byte aligned: the general step raises
+     /// it (no flag is touched here).
+     fn aligned128(&mut self) {
+         let exit = self.exit_before();
+-        self.asm.emit(a64::and_imm(true, 15, ADDR, 0xf).unwrap());
+-        self.asm.cbnz_to(true, 15, exit);
++        self.asm.emit(a64::and_imm(true, 13, ADDR, 0xf).unwrap());
++        self.asm.cbnz_to(true, 13, exit);
+     }
+
+     /// The 16 bytes of a `Move128` at the host address in x13 (the whole access on one page):
+@@ -8376,7 +8412,7 @@
+             // Each live home adds a reload on a miss and each dirty one adds
+             // two stores (miss and exit). Limit this cost in wide load sequences.
+             let preserve = xmm_home_mask(&self.home_valid).count_ones() <= 3;
+-            self.host128_with_homes(false, preserve);
++            self.host128_access(false, preserve, false, None);
+             self.asm.emit(a64::ldr_q(Self::xmm_home(xmm), 13, 0));
+             if self.memory_order == super::MemoryOrder::Tso {
+                 self.asm.emit(0xD503_39BF); // DMB ISHLD
+@@ -8401,13 +8437,23 @@
+         }
+     }
+
++    /// The TLB probe indexes by the first byte but compares the tag of
++    /// the last byte. Adjacent pages cannot occupy the same slot, so every
++    /// split misses. Classify it only on that edge, before the fill helper.
++    fn unaligned_move128(&mut self, store: bool, xmm: u8, keep_fp: bool) {
++        const { assert!(TLB_BITS > 0) };
++        let done = self.asm.label();
++        self.host128_access(store, false, keep_fp, Some((xmm, done)));
++        self.move128(store, xmm);
++        self.asm.bind(done);
++    }
++
+     /// REG-PIN stage 7: the 16 bytes of a `Move128` that crosses a page boundary, through
+     /// `cross128_helper`: the helper makes the whole access (the general step's walk of both
+     /// pages, the accessed and dirty bits, the bytes) and fills both TLB entries; status 0 means
+     /// the instruction retired, 1 that the general step runs it. The instruction changes no flag:
+     /// the entry NZCV goes through the context across the call, as for `pcmpistri_helper`.
+-    fn cross128(&mut self, store: bool, xmm: u8) {
+-        let exit = self.exit_before();
++    fn cross128(&mut self, store: bool, xmm: u8, exit: Label) {
+         {
+             let asm = &mut self.asm;
+             asm.emit(a64::mrs_nzcv(16));
+@@ -9163,23 +9209,7 @@
+                         self.vex_zero_upper(xmm);
+                     }
+                 } else if bits == 128 {
+-                    // The legacy unaligned structure (single page or cross128).
+-                    let single = self.asm.label();
+-                    let cross = self.asm.label();
+-                    let done = self.asm.label();
+-                    {
+-                        let asm = &mut self.asm;
+-                        asm.emit(a64::and_imm(true, 15, ADDR, 0xfff).unwrap());
+-                        asm.emit(a64::add_imm(true, 15, 15, 15, false));
+-                        asm.tbnz_to(15, 12, cross);
+-                    }
+-                    self.asm.bind(single);
+-                    self.host128(store);
+-                    self.move128(store, xmm);
+-                    self.asm.b_to(done);
+-                    self.asm.bind(cross);
+-                    self.cross128(store, xmm);
+-                    self.asm.bind(done);
++                    self.unaligned_move128(store, xmm, false);
+                     if !store {
+                         self.vex_zero_upper(xmm);
+                     }
+@@ -9400,36 +9430,21 @@
+                 xmm,
+                 mem,
+             } => {
++                let keep_fp = self.packed_fp_entry().is_some();
+                 self.address(&mem, false);
+                 if aligned {
+                     // 16-byte aligned: the access stays on the page (the #GP of a misaligned
+                     // operand comes first).
+                     self.aligned128();
+-                    self.host128(store);
++                    self.host128_access(store, false, keep_fp, None);
+                     self.move128(store, xmm);
+                 } else {
+-                    // REG-PIN stage 7: any 16-byte offset of the page, so the access may cross
+-                    // into the next one (offsets 0xff1..=0xfff): the two spans of a crossing are
+-                    // made in generated code ([`Self::cross128`]) rather than leaving to the
+-                    // general step. `tbnz` and `add_imm` leave the flags of the guest alone.
+-                    let single = self.asm.label();
+-                    let cross = self.asm.label();
+-                    let done = self.asm.label();
+-                    {
+-                        let asm = &mut self.asm;
+-                        // Bit 12 of `(ADDR & 0xfff) + 15`: the low 12 bits of ADDR are at
+-                        // least 0xff1, so the 16 bytes end on the next page.
+-                        asm.emit(a64::and_imm(true, 15, ADDR, 0xfff).unwrap());
+-                        asm.emit(a64::add_imm(true, 15, 15, 15, false));
+-                        asm.tbnz_to(15, 12, cross);
+-                    }
+-                    self.asm.bind(single);
+-                    self.host128(store);
+-                    self.move128(store, xmm);
+-                    self.asm.b_to(done);
+-                    self.asm.bind(cross);
+-                    self.cross128(store, xmm);
+-                    self.asm.bind(done);
++                    self.unaligned_move128(store, xmm, keep_fp);
++                }
++                if keep_fp {
++                    // The move can fault. The preceding arithmetic has completed
++                    // its PE update. No operand or address survives the move.
++                    self.fp_env_next = Some(self.fp_snapshot_next());
+                 }
+             }
+             SseForm::Copy { dst, src } => {
+@@ -9437,6 +9452,9 @@
+                 let home = Self::xmm_home(src);
+                 self.asm.emit(a64::vorr(Self::xmm_home(dst), home, home));
+                 self.xmm_mark_dirty(dst);
++                if self.packed_fp_entry().is_some() {
++                    self.fp_env_next = Some(self.fp_snapshot_next());
++                }
+             }
+             SseForm::FromInteger { dst, src } => {
+                 match src {
+@@ -11538,16 +11556,6 @@
+     /// 16-byte path into v1, a scalar one in element 0). The destination is ensured
+     /// after any memory helper call.
+     fn fp_load_binary(&mut self, shape: SseFpShape, dst: u8, src: Sse3Source) -> (u32, u32) {
+-        self.fp_load_binary_with_homes(shape, dst, src, false)
+-    }
+-
+-    fn fp_load_binary_with_homes(
+-        &mut self,
+-        shape: SseFpShape,
+-        dst: u8,
+-        src: Sse3Source,
+-        preserve: bool,
+-    ) -> (u32, u32) {
+         let dreg = Self::xmm_home(dst);
+         match src {
+             Sse3Source::Register(src) => {
+@@ -11557,7 +11565,9 @@
+             }
+             Sse3Source::Memory(mem) => {
+                 if shape.is_packed() {
+-                    self.m128_source_with_homes(&mem, preserve);
++                    self.address(&mem, false);
++                    self.aligned128();
++                    self.host128(false);
+                     self.asm.emit(a64::ldr_q(1, 13, 0));
+                     if self.memory_order == super::MemoryOrder::Tso {
+                         self.asm.emit(0xD503_39BF); // DMB ISHLD
+@@ -11574,7 +11584,6 @@
+                 }
+                 // The memory access may have called a helper, which clobbers the SIMD
+                 // registers (caller-saved): the destination is ensured after it.
+-                self.xmm_reload();
+                 self.xmm_ensure(dst);
+                 (dreg, 1)
+             }
+@@ -12100,44 +12109,60 @@
+         if carry { self.asm.label() } else { slow }
+     }
+
+-    // The block budget covers the entire prefix. A resident XMM home proves
+-    // XMM access, but a memory source or the first VEX gate can still exit.
+-    // Register loads and integer range checks preserve x9/w12 and x14/x15.
+-    fn fp_register_follows(&self) -> bool {
+-        let Some((rip, insn, plan)) = self.insns.get(self.k + 1) else {
+-            return false;
++    fn fp_snapshot_next(&self) -> PackedFpNext {
++        PackedFpNext {
++            index: self.k + 1,
++            rip: self.next_rip,
++            carry: false,
++            sse_source: None,
++            reuse_m128: false,
++        }
++    }
++
++    // The budget covers the entire prefix. Only a successor with no
++    // intervening exit or helper may inherit a pending IXC and x9/w12.
++    // source is present only for an SSE operand not written by this operation.
++    fn packed_fp_successor(&self, source: Option<Sse3Source>) -> PackedFpNext {
++        let mut next = self.fp_snapshot_next();
++        let Some((rip, insn, plan)) = self.insns.get(next.index) else {
++            return next;
+         };
+-        if *rip != self.next_rip || plan.role != Role::Straight {
+-            return false;
++        if *rip != next.rip || plan.role != Role::Straight {
++            return next;
+         }
+         let Some(form) = sse_form(insn) else {
+-            return false;
++            return next;
+         };
+-        if let SseForm::FpArith {
+-            src: Sse3Source::Register(_),
+-            ..
+-        } = form
+-        {
+-            return Self::bounded_sse(form);
++        match form {
++            SseForm::FpArith {
++                src: Sse3Source::Register(_),
++                ..
++            } if Self::bounded_sse(form) => {
++                next.carry = true;
++                if let Some(Sse3Source::Register(reg)) = source {
++                    next.sse_source = Some(Self::xmm_home(reg));
++                }
++            }
++            SseForm::FpArith {
++                src: Sse3Source::Memory(mem),
++                ..
++            } if Self::bounded_sse(form) => {
++                // Both reads are adjacent, aligned and wholly on one RAM page.
++                // No GPR write, poll, helper or TLB invalidation intervenes.
++                // Identical RIP-relative operands still address different bytes.
++                if mem.base != AddressBase::NextRip && source == Some(Sse3Source::Memory(mem)) {
++                    next.reuse_m128 = true;
++                    next.carry = true;
++                }
++            }
++            _ => next.carry = self.vex_checked && Self::bounded_fma(form).is_some(),
+         }
+-        self.vex_checked && Self::bounded_fma(form).is_some()
++        next
+     }
+
+-    fn finish_bounded_fp(
+-        &mut self,
+-        outside: Label,
+-        slow: Label,
+-        done: Label,
+-        sse_source: Option<u32>,
+-    ) {
+-        let carry = self.fp_register_follows();
+-        self.fp_env_next = Some(PackedFpNext {
+-            index: self.k + 1,
+-            rip: self.next_rip,
+-            carry,
+-            sse_source: if carry { sse_source } else { None },
+-        });
+-        if carry {
++    fn finish_bounded_fp(&mut self, outside: Label, slow: Label, done: Label, next: PackedFpNext) {
++        self.fp_env_next = Some(next);
++        if next.carry {
+             // Bounded operations can only set IXC. Let it accumulate in FPSR.
+             self.asm.b_to(done);
+         } else {
+@@ -12186,6 +12211,34 @@
+         self.asm.b_to(done);
+     }
+
++    /// Legacy packed arithmetic uses v1 for the memory operand. A repeated
++    /// address still needs a new load and TSO barrier, even on the fast path.
++    fn packed_fp_load(
++        &mut self,
++        dst: u8,
++        mem: &MemoryOperand,
++        previous: Option<PackedFpNext>,
++        next: PackedFpNext,
++    ) {
++        if previous.is_some_and(|prior| prior.reuse_m128) {
++            self.asm.emit(a64::mov_reg(true, 13, 16));
++        } else {
++            self.address(mem, false);
++            self.aligned128();
++            self.host128_access(false, true, previous.is_some(), None);
++        }
++        self.asm.emit(a64::ldr_q(1, 13, 0));
++        if self.memory_order == super::MemoryOrder::Tso {
++            self.asm.emit(0xD503_39BF); // DMB ISHLD
++        }
++        // Ensure dst after any fill. This may clobber x16, so save the
++        // address last. Both arithmetic paths leave x16 alone on success.
++        self.xmm_ensure(dst);
++        if next.reuse_m128 {
++            self.asm.emit(a64::mov_reg(true, 16, 13));
++        }
++    }
++
+     /// Per-lane unsigned maxima of y = bits << 1 (v4) and wrapping -y
+     /// (v5) over both operands. Either sign of zero contributes zero.
+     /// Keep both vectors live through the integer guards for the DE check.
+@@ -12313,37 +12366,41 @@
+             );
+         let previous = self.packed_fp_entry();
+         let reuse_admission = bounded_packed && previous.is_some();
+-        // A memory helper can change the host FP environment even after guest admission.
+-        let reuse_host = reuse_admission && matches!(src, Sse3Source::Register(_));
+         self.fp_env_next = None;
+         if !reuse_admission {
+             self.fp_mxcsr_gate_impl(exit, scalar_ftz);
+         }
+-        // Keep the pre-instruction exit's dirty snapshot valid across a memory miss.
+-        let preserve = bounded_packed && matches!(src, Sse3Source::Memory(_));
+-        let (dreg, sreg) = self.fp_load_binary_with_homes(shape, dst, src, preserve);
++        let next = bounded_packed.then(|| {
++            let preserved = !matches!(src, Sse3Source::Register(reg) if reg == dst);
++            self.packed_fp_successor(preserved.then_some(src))
++        });
++        let (dreg, sreg) = match (src, next) {
++            (Sse3Source::Memory(mem), Some(next)) => {
++                self.packed_fp_load(dst, &mem, previous, next);
++                (Self::xmm_home(dst), 1)
++            }
++            _ => self.fp_load_binary(shape, dst, src),
++        };
+         if kind == SseFpArithKind::Div {
+             self.fp_div_normal_gate(shape, dreg, sreg, exit);
+         }
+         if !bounded_packed {
+             self.fp_preserve_home(dst);
+         }
+-        // Adjacent register operations retain the pre-chain host snapshot.
+-        if !reuse_host {
+-            self.asm.emit(a64::mrs_fpcr(14));
+-            self.asm.emit(a64::mrs_fpsr(15));
++        // Memory hits keep x14/x15. Returning helpers refresh both registers.
++        if !reuse_admission {
++            emit_fp_snapshot(&mut self.asm);
+         }
+-        let bounded_done = if bounded_packed {
++        let bounded_done = if let Some(next) = next {
+             let slow = self.asm.label();
+             let done = self.asm.label();
+-            let reuse = reuse_host && previous.is_some_and(|next| next.sse_source == Some(sreg));
++            let reuse = previous.is_some_and(|prior| prior.sse_source == Some(sreg));
+             self.packed_fp_bounds(dreg, sreg, reuse);
+             let outside = self.bounded_fp_env(slow, previous.is_some_and(|next| next.carry));
+             self.packed_fp_range_gate(kind, outside);
+             self.asm
+                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
+-            let saved = (dreg != sreg && matches!(src, Sse3Source::Register(_))).then_some(sreg);
+-            self.finish_bounded_fp(outside, slow, done, saved);
++            self.finish_bounded_fp(outside, slow, done, next);
+             self.fp_preserve_home(dst);
+             self.packed_fp_slow_env();
+             Some(done)
+@@ -12804,8 +12861,7 @@
+         self.asm.emit(a64::ldr_q(1, 16, 16 * u32::from(src1)));
+         self.asm.emit(a64::ldr_q(6, 16, 16 * u32::from(r)));
+         if !reuse {
+-            self.asm.emit(a64::mrs_fpcr(14));
+-            self.asm.emit(a64::mrs_fpsr(15));
++            emit_fp_snapshot(&mut self.asm);
+         }
+         self.fma_input_bounds(dst, src1, r);
+         let slow = self.asm.label();
+@@ -12824,7 +12880,7 @@
+         // 2^65, so cancellation cannot underflow. Only inexact may be raised.
+         self.asm.emit(a64::fmla4s(0, 1, 6));
+         self.asm.emit(a64::fmla4s(dreg, freg, sreg));
+-        self.finish_bounded_fp(outside, slow, done, None);
++        self.finish_bounded_fp(outside, slow, done, self.packed_fp_successor(None));
+         // NaNs must exit before changing the destination or MXCSR. Infinity is exactly
+         // the threshold; any larger doubled magnitude has a nonzero NaN payload.
+         self.asm.emit(a64::movz(false, 11, 0xff00, 1));
+@@ -14823,13 +14879,9 @@
+     /// for an unaligned one and every access the memory helper does not take leave before the
+     /// instruction), and the XMM base into x16 again.
+     fn m128_source(&mut self, mem: &MemoryOperand) {
+-        self.m128_source_with_homes(mem, false);
+-    }
+-
+-    fn m128_source_with_homes(&mut self, mem: &MemoryOperand, preserve: bool) {
+         self.address(mem, false);
+         self.aligned128();
+-        self.host128_with_homes(false, preserve);
++        self.host128(false);
+         self.xmm_reload();
+     }
+
+@@ -19521,6 +19573,19 @@
+     let slow = std::mem::take(&mut ctx.slow);
+     for stub in slow {
+         ctx.asm.bind(stub.entry);
++        if let Some((xmm, done)) = stub.cross128 {
++            debug_assert_eq!(stub.home_valid | stub.home_dirty, 0);
++            let fill = ctx.asm.label();
++            ctx.asm.emit(a64::and_imm(true, 13, ADDR, 0xfff).unwrap());
++            ctx.asm.emit(a64::add_imm(true, 13, 13, 15, false));
++            ctx.asm.tbz_to(13, 12, fill);
++            ctx.cross128(stub.op & OP_WRITE != 0, xmm, stub.exit);
++            if stub.refresh_fp {
++                emit_fp_snapshot(&mut ctx.asm);
++            }
++            ctx.asm.b_to(done);
++            ctx.asm.bind(fill);
++        }
+         ctx.xmm_flush_mask(stub.home_dirty);
+         let asm = &mut ctx.asm;
+         // NZCV through the context across the call (x16 is the stub's own scratch).
+@@ -19606,6 +19671,9 @@
+                 asm.emit(a64::mov_reg(true, dst, 0));
+             }
+         }
++        if stub.refresh_fp {
++            emit_fp_snapshot(asm);
++        }
+         asm.b_to(stub.resume);
+         if let Some((label, tail)) = via_device {
+             asm.bind(label);

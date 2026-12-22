@@ -45,6 +45,8 @@ fn switch_space(asm: &mut Asm, root: u64) {
 /// The branches of the engine's generated code that go straight to the entry of a translated
 /// block: the link sites patched by `patch_link` (the code of a block reaches another block
 /// otherwise only through the lookup stub or the inline probe's indirect branch).
+/// Use a fresh arena for both code scans. A pooled arena can retain branch words
+/// in the unwritten alignment gaps between the current blocks after reset.
 fn linked_branches(engine: &TurboEngine) -> usize {
     let entries: HashSet<usize> = engine.blocks.values().map(|info| info.code).collect();
     let start = engine.arena.base + engine.stubs_end;
@@ -124,7 +126,7 @@ fn linked_blocks_of_one_page_match_the_general_step_with_every_budget() {
     };
     let mut machine = Machine::new(1);
     prepare(&mut machine);
-    let mut engine = Engine::take(&machine);
+    let mut engine = Engine::fresh(&machine, super::super::MemoryOrder::Relaxed);
     let report = run_turbo(&mut machine, engine.get(), 10_000);
     assert_eq!(format!("{:?}", report.exit), "Run(Halted)");
     assert!(
@@ -162,7 +164,7 @@ fn rip_hit_diagnostic_disables_direct_and_inline_block_links() {
     for (address, bytes) in &blocks {
         machine.code(*address, bytes);
     }
-    let mut engine = Engine::take(&machine);
+    let mut engine = Engine::fresh(&machine, super::super::MemoryOrder::Relaxed);
     assert!(engine.get().enable_guest_rip_hits(crate::GuestRipHitSpec {
         elf_sha256: "c7".repeat(32),
         load_bias: CODE,
@@ -300,7 +302,7 @@ fn a_remap_of_the_code_page_inside_a_linked_run_reaches_the_new_frame() {
     };
     let mut machine = Machine::new(1);
     prepare(&mut machine);
-    let mut engine = Engine::take(&machine);
+    let mut engine = Engine::fresh(&machine, super::super::MemoryOrder::Relaxed);
     run_turbo(&mut machine, engine.get(), 1_000);
     assert!(linked_branches(engine.get()) >= 1, "the jump was linked");
     let (relaxed, tso) = Case::new("remap inside a linked run", 1, &prepare)

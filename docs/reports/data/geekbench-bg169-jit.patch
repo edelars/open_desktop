@@ -1,0 +1,152 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5981,6 +5981,9 @@
+     /// The successor has no intervening exit or helper. Its fast entry can
+     /// inherit x9/w12 and an IXC that has not yet been reflected in guest PE.
+     carry: bool,
++    /// For a preserved SSE register source, v6/v0 hold y and -y even after
++    /// a full path. Only an adjacent register instruction can reuse them.
++    sse_source: Option<u32>,
+ }
+
+ struct Ctx<'e> {
+@@ -12120,12 +12123,19 @@
+         self.vex_checked && Self::bounded_fma(form).is_some()
+     }
+
+-    fn finish_bounded_fp(&mut self, outside: Label, slow: Label, done: Label) {
++    fn finish_bounded_fp(
++        &mut self,
++        outside: Label,
++        slow: Label,
++        done: Label,
++        sse_source: Option<u32>,
++    ) {
+         let carry = self.fp_register_follows();
+         self.fp_env_next = Some(PackedFpNext {
+             index: self.k + 1,
+             rip: self.next_rip,
+             carry,
++            sse_source: if carry { sse_source } else { None },
+         });
+         if carry {
+             // Bounded operations can only set IXC. Let it accumulate in FPSR.
+@@ -12176,18 +12186,63 @@
+         self.asm.b_to(done);
+     }
+
+-    /// Full path for legacy ADDPS, SUBPS and MULPS. v0/v6 still hold the
+-    /// signless inputs from the range check and w12 still holds MXCSR.
++    /// Per-lane unsigned maxima of y = bits << 1 (v4) and wrapping -y
++    /// (v5) over both operands. Either sign of zero contributes zero.
++    /// Keep both vectors live through the integer guards for the DE check.
++    /// MOVI avoids a dependency on the preceding instruction's v5.
++    fn packed_fp_bounds(&mut self, dreg: u32, sreg: u32, reuse: bool) {
++        let asm = &mut self.asm;
++        if dreg == sreg {
++            asm.emit(a64::shl4s(4, dreg, 1));
++            asm.emit(a64::movi16b(5, 0));
++            asm.emit(a64::vec3(a64::VecOp::Sub, 2, 5, 5, 4));
++        } else {
++            asm.emit(a64::shl4s(2, dreg, 1));
++            asm.emit(a64::movi16b(5, 0));
++            if !reuse {
++                asm.emit(a64::shl4s(6, sreg, 1));
++                asm.emit(a64::vec3(a64::VecOp::Sub, 2, 0, 5, 6));
++            }
++            asm.emit(a64::vec3(a64::VecOp::Umax, 2, 4, 2, 6));
++            asm.emit(a64::vec3(a64::VecOp::Sub, 2, 3, 5, 2));
++            asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 3, 0));
++        }
++    }
++
++    /// Use the bounds in v4/v5 without destroying them or changing NZCV.
++    /// For any admitted pair, the only possible new FP exception is inexact.
++    fn packed_fp_range_gate(&mut self, kind: SseFpArithKind, outside: Label) {
++        if kind == SseFpArithKind::Mul {
++            // For nonzero lanes, y < 0xbf000000 and -y <= 0xc0000000
++            // give biased exponents 64..=190. A nonzero product stays normal.
++            self.asm.emit(a64::umaxv4s(2, 4));
++            self.asm.emit(a64::umaxv4s(3, 5));
++            self.asm.emit(a64::fmov_w_s(13, 2));
++            self.asm.emit(a64::fmov_w_s(11, 3));
++            self.asm.emit(a64::movz(false, 10, 0xbf00, 1));
++            self.asm.emit(a64::sub_reg(true, 13, 13, 10, LSL, 0));
++            self.asm.tbz_to(13, 63, outside);
++            self.asm.emit(a64::movz(false, 10, 0xc000, 1));
++            self.asm.emit(a64::sub_reg(true, 11, 10, 11, LSL, 0));
++            self.asm.tbnz_to(11, 63, outside);
++        } else {
++            // For ADD/SUB, max(y, -y) <= 0xe8000000 admits zero and
++            // magnitudes from 2^-103 to 2^105 inclusive. Every input is
++            // a multiple of 2^-126, so cancellation cannot underflow.
++            self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 2, 4, 5));
++            self.asm.emit(a64::umaxv4s(2, 2));
++            self.asm.emit(a64::fmov_w_s(13, 2));
++            self.asm.emit(a64::movz(false, 11, 0xe800, 1));
++            self.asm.emit(a64::sub_reg(true, 13, 11, 13, LSL, 0));
++            self.asm.tbnz_to(13, 63, outside);
++        }
++    }
++
++    /// Full path for legacy ADDPS, SUBPS and MULPS. w12 still holds MXCSR.
++    /// y > 0xff000000 means NaN and -y above that threshold means
++    /// subnormal. A NaN suppresses DE only in its own lane.
+     fn packed_fp_slow_env(&mut self) {
+-        // For y = bits << 1, y > 0xff000000 means NaN and wrapping -y
+-        // above that threshold means subnormal. Both signs of zero map
+-        // to zero. A NaN suppresses DE only in its own lane.
+         let asm = &mut self.asm;
+-        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 4, 0, 6));
+-        asm.emit(a64::veor(5, 5, 5));
+-        asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, 5, 0));
+-        asm.emit(a64::vec3(a64::VecOp::Sub, 2, 3, 5, 6));
+-        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 2, 3));
+         // Keep max(-y) only where max(y) is at most infinity.
+         asm.emit(a64::movi16b(3, 0xff));
+         asm.emit(a64::shl4s(3, 3, 24));
+@@ -12281,30 +12336,14 @@
+         let bounded_done = if bounded_packed {
+             let slow = self.asm.label();
+             let done = self.asm.label();
+-            // Range and slow-path DE checks share these shifted inputs.
+-            self.asm.emit(a64::shl4s(0, dreg, 1));
+-            self.asm.emit(a64::shl4s(6, sreg, 1));
++            let reuse = reuse_host && previous.is_some_and(|next| next.sse_source == Some(sreg));
++            self.packed_fp_bounds(dreg, sreg, reuse);
+             let outside = self.bounded_fp_env(slow, previous.is_some_and(|next| next.carry));
+-            // Both signs of zero are exempt. For other lanes, unsigned wrapping
+-            // subtraction accepts biased exponents 64..=190 exactly when the result is
+-            // less than 0x7f000000. Reduce across both operands without changing NZCV.
+-            self.asm.emit(a64::movz(false, 13, 0x4000, 1));
+-            self.asm.emit(a64::fmov_s_w(4, 13));
+-            self.asm.emit(a64::dup4s(4, 4));
+-            for (vector, out) in [(0, 5), (6, 2)] {
+-                self.asm.emit(a64::cmeq_zero4s(3, vector));
+-                self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, vector, 4));
+-                self.asm.emit(a64::vbic(out, 2, 3));
+-            }
+-            self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 5, 2));
+-            self.asm.emit(a64::umaxv4s(5, 5));
+-            self.asm.emit(a64::fmov_w_s(13, 5));
+-            self.asm.emit(a64::movz(false, 11, 0x7f00, 1));
+-            self.asm.emit(a64::sub_reg(true, 13, 13, 11, LSL, 0));
+-            self.asm.tbz_to(13, 63, outside);
++            self.packed_fp_range_gate(kind, outside);
+             self.asm
+                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
+-            self.finish_bounded_fp(outside, slow, done);
++            let saved = (dreg != sreg && matches!(src, Sse3Source::Register(_))).then_some(sreg);
++            self.finish_bounded_fp(outside, slow, done, saved);
+             self.fp_preserve_home(dst);
+             self.packed_fp_slow_env();
+             Some(done)
+@@ -12785,7 +12824,7 @@
+         // 2^65, so cancellation cannot underflow. Only inexact may be raised.
+         self.asm.emit(a64::fmla4s(0, 1, 6));
+         self.asm.emit(a64::fmla4s(dreg, freg, sreg));
+-        self.finish_bounded_fp(outside, slow, done);
++        self.finish_bounded_fp(outside, slow, done, None);
+         // NaNs must exit before changing the destination or MXCSR. Infinity is exactly
+         // the threshold; any larger doubled magnitude has a nonzero NaN payload.
+         self.asm.emit(a64::movz(false, 11, 0xff00, 1));

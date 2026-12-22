@@ -1,0 +1,489 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5924,6 +5924,14 @@
+     }
+ }
+ 
++/// State kept across a narrow load on a TLB hit and refreshed on a fill.
++#[derive(Clone, Copy)]
++enum LoadPreserve {
++    None,
++    XmmHomes,
++    ScalarFpSnapshot,
++}
++
+ struct SlowStub {
+     entry: Label,
+     resume: Label,
+@@ -6062,6 +6070,8 @@
+     /// Packed arithmetic can forward MXCSR admission and x14/x15 (FPCR/FPSR)
+     /// across legacy 128-bit moves. A helper must refresh the host snapshot.
+     fp_env_next: Option<PackedFpNext>,
++    /// Adjacent scalar ADD/SUB/MUL preserves MXCSR controls and x14/x15.
++    scalar_fp_next: Option<(usize, u64)>,
+     /// Next instruction index and the YMM multiplicands summarized in v4/v5.
+     fma_range_next: Option<(usize, u16)>,
+     /// The first VEX gate dominates subsequent VEX instructions in this block.
+@@ -6111,7 +6121,7 @@
+ /// [`PIN`]; x16, the intra-procedure scratch, is free at every exit).
+ pub(crate) const EXIT_RIP: u32 = 16;
+ 
+-/// Capture the host FP state shared by the packed arithmetic templates.
++/// Capture the host FP state shared by adjacent arithmetic templates.
+ fn emit_fp_snapshot(asm: &mut Asm) {
+     asm.emit(a64::mrs_fpcr(14));
+     asm.emit(a64::mrs_fpsr(15));
+@@ -6818,18 +6828,18 @@
+     }
+ 
+     fn load_mem_with(&mut self, size: u32, dst: u32, save: &[u32], mmio: Option<MmioRest>) {
+-        self.load_mem_with_homes(size, dst, save, mmio, false);
+-    }
+-
+-    fn load_mem_with_homes(
++        self.load_mem_preserving(size, dst, save, mmio, LoadPreserve::None);
++    }
++
++    fn load_mem_preserving(
+         &mut self,
+         size: u32,
+         dst: u32,
+         save: &[u32],
+         mmio: Option<MmioRest>,
+-        preserve: bool,
++        preserve: LoadPreserve,
+     ) {
+-        let (home_valid, home_dirty) = if preserve {
++        let (home_valid, home_dirty) = if matches!(preserve, LoadPreserve::XmmHomes) {
+             (xmm_home_mask(&self.home_valid), self.home_dirty_mask())
+         } else {
+             self.xmm_flush_invalidate();
+@@ -6837,13 +6847,20 @@
+         };
+         let slow = self.asm.label();
+         let resume = self.asm.label();
+-        self.tlb_check(size, false, slow);
+-        self.load_mem_hit(size, dst);
++        // Only scalar SSE loads have x10/x11 free instead of x14/x15.
++        let (addend, tag, fp_on_miss) = if matches!(preserve, LoadPreserve::ScalarFpSnapshot) {
++            debug_assert!(dst == T0 && save.is_empty() && mmio.is_none());
++            (10, 11, FpOnMiss::Snapshot)
++        } else {
++            (14, 15, FpOnMiss::None)
++        };
++        self.tlb_check_regs(size, false, slow, addend, tag);
++        self.load_mem_hit(size, dst, addend, tag);
+         self.asm.bind(resume);
+         let exit = self.exit_before();
+         let tail = mmio.map(|rest| self.mmio_tail(rest));
+         self.slow.push(SlowStub {
+-            fp_on_miss: FpOnMiss::None,
++            fp_on_miss,
+             cross128: None,
+             entry: slow,
+             resume,
+@@ -6908,24 +6925,25 @@
+ 
+     /// Emit the TLB-hit load. The RCpc load requires a single base register, so TSO materializes
+     /// the host address in x13; unaligned 2/4/8-byte loads use an ordinary host LDR followed by
+-    /// ISHLD, preserving x86's permitted split-access behavior. x15 is a non-flag-setting
+-    /// alignment scratch because NZCV contains guest flags.
+-    fn load_mem_hit(&mut self, size: u32, dst: u32) {
++    /// ISHLD, preserving x86's permitted split-access behavior. The tag register is free for
++    /// the alignment check, which must preserve the guest flags in NZCV.
++    fn load_mem_hit(&mut self, size: u32, dst: u32, addend: u32, tag: u32) {
+         #[cfg(feature = "turbo-weak-order")]
+         {
+             // Sensitivity profile only: make ordinary TSO loads Relaxed on the host. Explicit
+             // guest fence instructions are emitted by their own instruction handlers.
+-            self.asm.emit(a64::ldr_reg(size, dst, ADDR, 14));
++            let _ = tag;
++            self.asm.emit(a64::ldr_reg(size, dst, ADDR, addend));
+             return;
+         }
+         #[cfg(not(feature = "turbo-weak-order"))]
+         {
+             if self.memory_order == super::MemoryOrder::Relaxed {
+-                self.asm.emit(a64::ldr_reg(size, dst, ADDR, 14));
++                self.asm.emit(a64::ldr_reg(size, dst, ADDR, addend));
+                 return;
+             }
+ 
+-            self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
++            self.asm.emit(a64::add_reg(true, 13, ADDR, addend, LSL, 0));
+             if size == 1 {
+                 self.emit_tso_aligned_load(size, dst);
+                 return;
+@@ -6933,12 +6951,12 @@
+             let unaligned = self.asm.label();
+             let done = self.asm.label();
+             self.asm
+-                .emit(a64::and_imm(true, 15, 13, u64::from(size - 1)).unwrap());
+-            self.asm.cbnz_to(true, 15, unaligned);
++                .emit(a64::and_imm(true, tag, 13, u64::from(size - 1)).unwrap());
++            self.asm.cbnz_to(true, tag, unaligned);
+             self.emit_tso_aligned_load(size, dst);
+             self.asm.b_to(done);
+             self.asm.bind(unaligned);
+-            self.asm.emit(a64::ldr_reg(size, dst, ADDR, 14));
++            self.asm.emit(a64::ldr_reg(size, dst, ADDR, addend));
+             self.asm.emit(0xD503_39BF); // DMB ISHLD
+             self.asm.bind(done);
+         }
+@@ -8562,6 +8580,14 @@
+         }
+     }
+ 
++    fn scalar_add_mul_sub(kind: SseFpArithKind, shape: SseFpShape) -> bool {
++        matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64)
++            && matches!(
++                kind,
++                SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
++            )
++    }
++
+     fn bounded_sse(form: SseForm) -> bool {
+         matches!(
+             form,
+@@ -8603,6 +8629,7 @@
+                 | SseForm::Punpcklqdq { .. }
+                 | SseForm::VexMove128 { bits: 256, .. }
+         ) || bounded_packed
++            || matches!(form, SseForm::FpArith { kind, shape, .. } if Self::scalar_add_mul_sub(kind,shape))
+             || matches!(form, SseForm::FromInteger { src: Operand::Memory(mem), .. } if mem.size == OperandSize::Dword);
+         let can_reuse_gate = can_reuse_gate && self.home_valid.iter().any(|&valid| valid);
+         // Pending chains prove the run-wide XMM gate even with no resident
+@@ -9543,7 +9570,7 @@
+                     Operand::Memory(mem) => {
+                         self.address(&mem, false);
+                         if mem.size == OperandSize::Dword {
+-                            self.load_mem_with_homes(4, T0, &[], None, true);
++                            self.load_mem_preserving(4, T0, &[], None, LoadPreserve::XmmHomes);
+                         } else {
+                             self.load_mem(size_bytes(mem.size), T0, &[]);
+                             self.xmm_reload();
+@@ -11637,6 +11664,16 @@
+     /// 16-byte path into v1, a scalar one in element 0). The destination is ensured
+     /// after any memory helper call.
+     fn fp_load_binary(&mut self, shape: SseFpShape, dst: u8, src: Sse3Source) -> (u32, u32) {
++        self.fp_load_binary_impl(shape, dst, src, LoadPreserve::None)
++    }
++
++    fn fp_load_binary_impl(
++        &mut self,
++        shape: SseFpShape,
++        dst: u8,
++        src: Sse3Source,
++        preserve: LoadPreserve,
++    ) -> (u32, u32) {
+         let dreg = Self::xmm_home(dst);
+         match src {
+             Sse3Source::Register(src) => {
+@@ -11655,7 +11692,7 @@
+                     }
+                 } else {
+                     self.address(&mem, false);
+-                    self.load_mem(shape.memory_bytes() as u32, T0, &[]);
++                    self.load_mem_preserving(shape.memory_bytes() as u32, T0, &[], None, preserve);
+                     let asm = &mut self.asm;
+                     if shape.is_double() {
+                         asm.emit(a64::fmov_d_x(1, T0));
+@@ -11754,7 +11791,7 @@
+     /// the low quadword of v0 into the home and zeroes its high quadword (CVTPD2PS).
+     /// The exit label is the current epoch's (see `xmm_flush_invalidate`).
+     fn fp_finish(&mut self, dst: u8, nan_bail: bool, zero_high: bool, in_place: bool) {
+-        self.fp_finish_impl(dst, nan_bail, zero_high, in_place, None, false);
++        self.fp_finish_impl(dst, nan_bail, zero_high, in_place, false);
+     }
+ 
+     fn fp_finish_impl(
+@@ -11763,10 +11800,9 @@
+         nan_bail: bool,
+         zero_high: bool,
+         in_place: bool,
+-        scalar_ftz: Option<SseFpShape>,
+         bounded_packed: bool,
+     ) {
+-        debug_assert!(!bounded_packed || (in_place && !nan_bail && scalar_ftz.is_none()));
++        debug_assert!(!bounded_packed || (in_place && !nan_bail));
+         let exit = self.exit_before();
+         let home = Self::xmm_home(dst);
+         let asm = &mut self.asm;
+@@ -11778,29 +11814,6 @@
+         // tininess, invalid): the general step decides it. IOC covers signaling NaNs; IDC
+         // indicates an input denormal. Both are checked below.
+         let bad = if in_place { asm.label() } else { exit };
+-        debug_assert!(scalar_ftz.is_none() || in_place);
+-        if let Some(shape) = scalar_ftz {
+-            let safe = asm.label();
+-            asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+-            asm.emit(a64::ldr_imm(4, 14, 14, 0));
+-            asm.tbz_to(14, 15, safe);
+-            // x17 excludes denormals suppressed by a NaN; x10 therefore also checks
+-            // NaN operands so either source cannot escape the conservative replay.
+-            asm.cbnz_to(false, 17, bad);
+-            asm.cbnz_to(true, 10, bad);
+-            // Reject exponent 0 and 1: FTZ can change zeros, subnormals and results
+-            // at the minimum-normal boundary under x86 tininess semantics.
+-            if shape.is_double() {
+-                asm.emit(a64::fmov_x_d(12, home));
+-                asm.emit(a64::ubfx(true, 12, 12, 53, 10));
+-                asm.cbz_to(true, 12, bad);
+-            } else {
+-                asm.emit(a64::fmov_w_s(12, home));
+-                asm.emit(a64::ubfx(false, 12, 12, 24, 7));
+-                asm.cbz_to(false, 12, bad);
+-            }
+-            asm.bind(safe);
+-        }
+         // The packed slow path still needs w12 (guest MXCSR).
+         let bad_flags = if bounded_packed { 11 } else { 12 };
+         asm.emit(a64::and_imm(false, bad_flags, 13, 0xf).unwrap());
+@@ -11821,19 +11834,11 @@
+         }
+         // MXCSR gets the flags the general step would set: PE for an inexact result and DE for a
+         // denormal operand (x17; the host raised no exception for it).
+-        asm.emit(a64::and_imm(false, 13, 13, 0x10).unwrap());
+-        let unchanged = asm.label();
+         if bounded_packed {
+-            // x17's sign bit is the borrow from the subnormal check. Combine
+-            // it with IXC in bits 0 and 4, then shift both to MXCSR.DE and PE.
+-            // x9/w12 still hold the checked pointer and value, including any
+-            // inexact result committed on entry to this path.
+-            asm.emit(a64::orr_reg_shift(true, 13, 13, 17, a64::LSR, 63));
+-            asm.emit(a64::orr_reg_shift(false, 13, 12, 13, LSL, 1));
+-            asm.emit(a64::eor_reg(false, 11, 13, 12));
+-            asm.cbz_to(false, 11, unchanged);
+-            asm.emit(a64::str_imm(4, 13, 9, 0));
++            Self::commit_fp_sticky(asm);
+         } else {
++            let unchanged = asm.label();
++            asm.emit(a64::and_imm(false, 13, 13, 0x10).unwrap());
+             asm.emit(a64::lsl_imm(false, 13, 13, 1));
+             asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
+             asm.emit(a64::orr_reg(false, 13, 13, 17));
+@@ -11842,8 +11847,8 @@
+             asm.emit(a64::ldr_imm(4, 17, 14, 0));
+             asm.emit(a64::orr_reg(false, 17, 17, 13));
+             asm.emit(a64::str_imm(4, 17, 14, 0));
+-        }
+-        asm.bind(unchanged);
++            asm.bind(unchanged);
++        }
+         if !in_place {
+             if zero_high {
+                 // The low quadword of v0 into the home; FMOV D clears the high quadword.
+@@ -12462,12 +12467,151 @@
+         self.asm.cbz_to(true, 11, ready);
+         self.asm.bind(reset);
+         self.asm.emit(a64::msr_fpsr(31));
+-        // Reversing just MXCSR bits 13/14 puts them at 18/17. Shift to
+-        // FPCR bits 23/22 to swap round-down and round-up.
+-        self.asm.emit(a64::rbit(false, 13, 13));
+-        self.asm.emit(a64::lsl_imm(false, 13, 13, 5));
+-        self.asm.emit(a64::msr_fpcr(13));
++        Self::emit_masked_rounding(&mut self.asm);
+         self.asm.bind(ready);
++    }
++
++    /// w13 contains only MXCSR bits 13/14. Reverse them into bits 18/17,
++    /// then shift to FPCR bits 23/22 to swap round-down and round-up.
++    fn emit_masked_rounding(asm: &mut Asm) {
++        asm.emit(a64::rbit(false, 13, 13));
++        asm.emit(a64::lsl_imm(false, 13, 13, 5));
++        asm.emit(a64::msr_fpcr(13));
++    }
++
++    /// Merge the subnormal indication (x17 bit 63) and FPSR.IXC (x13 bit 4)
++    /// into MXCSR.DE/PE. x9/w12 hold the current guest pointer and value.
++    fn commit_fp_sticky(asm: &mut Asm) {
++        let unchanged = asm.label();
++        asm.emit(a64::and_imm(false, 13, 13, 0x10).unwrap());
++        asm.emit(a64::orr_reg_shift(true, 13, 13, 17, a64::LSR, 63));
++        asm.emit(a64::orr_reg_shift(false, 13, 12, 13, LSL, 1));
++        asm.emit(a64::eor_reg(false, 11, 13, 12));
++        asm.cbz_to(false, 11, unchanged);
++        asm.emit(a64::str_imm(4, 13, 9, 0));
++        asm.bind(unchanged);
++    }
++
++    /// Only the active lane contributes to scalar SSE exceptions. Report
++    /// DE in x17 bit 63 and NaN in the sign bit of w10 (SS) or x10 (SD).
++    fn scalar_operand_flags(&mut self, shape: SseFpShape, dreg: u32, sreg: u32) {
++        let wide = shape.is_double();
++        let (sign, shift, min, inf) = if wide {
++            (63, 3, 0x10, 0x7ff0)
++        } else {
++            (31, 1, 0x80, 0x7f80)
++        };
++        let asm = &mut self.asm;
++        for (rd, src) in [(9, dreg), (10, sreg)] {
++            asm.emit(if wide {
++                a64::fmov_x_d(rd, src)
++            } else {
++                a64::fmov_w_s(rd, src)
++            });
++            asm.emit(a64::and_imm(wide, rd, rd, (1u64 << sign) - 1).unwrap());
++        }
++        // With the sign removed, -a and a - MIN_NORMAL are both negative
++        // precisely for a nonzero subnormal. INF - a is negative only for NaN.
++        asm.emit(a64::movz(wide, 11, min, shift));
++        asm.emit(a64::movz(wide, 12, inf, shift));
++        asm.emit(a64::sub_reg(wide, 13, 9, 11, LSL, 0));
++        asm.emit(a64::sub_reg(wide, 16, 10, 11, LSL, 0));
++        asm.emit(a64::sub_reg(wide, 17, 31, 9, LSL, 0));
++        asm.emit(a64::and_reg(wide, 13, 13, 17));
++        asm.emit(a64::sub_reg(wide, 17, 31, 10, LSL, 0));
++        asm.emit(a64::and_reg(wide, 16, 16, 17));
++        asm.emit(a64::orr_reg(wide, 17, 13, 16));
++        asm.emit(a64::sub_reg(wide, 13, 12, 9, LSL, 0));
++        asm.emit(a64::sub_reg(wide, 10, 12, 10, LSL, 0));
++        asm.emit(a64::orr_reg(wide, 10, 10, 13));
++        asm.emit(a64::bic_reg(wide, 17, 17, 10));
++        if !wide {
++            asm.emit(a64::lsl_imm(true, 17, 17, 32));
++        }
++    }
++
++    /// Legacy ADD/SUB/MUL SS/SD. Leave the home untouched until all replay
++    /// checks have passed, even when the source aliases the destination.
++    fn scalar_fp_arith(
++        &mut self,
++        kind: SseFpArithKind,
++        shape: SseFpShape,
++        dst: u8,
++        src: Sse3Source,
++    ) {
++        // Only an immediately preceding scalar success proves the guest
++        // controls. A memory operand keeps x14/x15 on a hit and refreshes
++        // them after a returning helper. The guest flags are always reloaded.
++        let adjacent = self.scalar_fp_next == Some((self.k, self.rip));
++        let preserve = if adjacent {
++            LoadPreserve::ScalarFpSnapshot
++        } else {
++            let exit = self.exit_before();
++            self.fp_mxcsr_gate_impl(exit, true);
++            LoadPreserve::None
++        };
++        let (dreg, sreg) = self.fp_load_binary_impl(shape, dst, src, preserve);
++        if !adjacent {
++            emit_fp_snapshot(&mut self.asm);
++        }
++        let exit = self.exit_before();
++        let wide = shape.is_double();
++        self.scalar_operand_flags(shape, dreg, sreg);
++        // x14/x15 are the host snapshot. Keep x11 as the FPCR restore
++        // predicate. QC does not affect scalar arithmetic or guest flags.
++        let asm = &mut self.asm;
++        let status_ready = asm.label();
++        let control_ready = asm.label();
++        asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
++        asm.emit(a64::ldr_imm(4, 12, 9, 0));
++        asm.emit(a64::and_imm(false, 13, 12, 0x6000).unwrap());
++        asm.emit(a64::orr_reg(true, 11, 13, 14));
++        asm.cbz_to(true, 11, control_ready);
++        Self::emit_masked_rounding(asm);
++        asm.bind(control_ready);
++        asm.emit(a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap());
++        asm.cbz_to(true, 13, status_ready);
++        asm.emit(a64::msr_fpsr(31));
++        asm.bind(status_ready);
++        asm.emit(Self::fp_arith_word(kind, shape, 2, dreg, sreg));
++        asm.emit(a64::mrs_fpsr(13));
++        let control_done = asm.label();
++        let status_done = asm.label();
++        asm.cbz_to(true, 11, control_done);
++        asm.emit(a64::msr_fpcr(14));
++        asm.bind(control_done);
++        asm.emit(a64::eor_reg(true, 11, 13, 15));
++        asm.cbz_to(true, 11, status_done);
++        asm.emit(a64::msr_fpsr(15));
++        asm.bind(status_done);
++
++        // Replay any host exception except IXC before publishing either result.
++        asm.emit(a64::and_imm(false, 11, 13, 0xf).unwrap());
++        asm.cbnz_to(false, 11, exit);
++        asm.tbnz_to(13, 7, exit);
++        let safe = asm.label();
++        asm.tbz_to(12, 15, safe);
++        // With DAZ and FTZ enabled reject denormals, NaNs (which suppress
++        // DE), and exponents 0/1 at the x86 tininess boundary.
++        asm.tbnz_to(17, 63, exit);
++        asm.tbnz_to(10, if wide { 63 } else { 31 }, exit);
++        if wide {
++            asm.emit(a64::fmov_x_d(11, 2));
++            asm.emit(a64::ubfx(true, 11, 11, 53, 10));
++        } else {
++            asm.emit(a64::fmov_w_s(11, 2));
++            asm.emit(a64::ubfx(false, 11, 11, 24, 7));
++        }
++        asm.cbz_to(false, 11, exit);
++        asm.bind(safe);
++        Self::commit_fp_sticky(asm);
++        asm.emit(if wide {
++            a64::ins_d0(dreg, 2)
++        } else {
++            a64::ins_s0(dreg, 2)
++        });
++        self.xmm_mark_dirty(dst);
++        self.scalar_fp_next = Some((self.k + 1, self.next_rip));
+     }
+ 
+     /// [`SseForm::FpArith`] of ADD/SUB/MUL/DIV/MIN/MAX (SQRT goes through [`Self::fp_sqrt`]): the
+@@ -12491,17 +12635,17 @@
+         bounded_packed: bool,
+     ) {
+         // emit_sse has already checked XMM access or proved it via a resident home.
++        if Self::scalar_add_mul_sub(kind, shape) {
++            self.fp_env_next = None;
++            self.scalar_fp_arith(kind, shape, dst, src);
++            return;
++        }
+         let exit = self.exit_before();
+-        let scalar_ftz = matches!(shape, SseFpShape::Scalar32 | SseFpShape::Scalar64)
+-            && matches!(
+-                kind,
+-                SseFpArithKind::Add | SseFpArithKind::Mul | SseFpArithKind::Sub
+-            );
+         let previous = self.packed_fp_entry();
+         let reuse_admission = bounded_packed && previous.is_some();
+         self.fp_env_next = None;
+         if !reuse_admission {
+-            self.fp_mxcsr_gate_impl(exit, scalar_ftz);
++            self.fp_mxcsr_gate(exit);
+         }
+         let next = bounded_packed.then(|| {
+             let preserved = !matches!(src, Sse3Source::Register(reg) if reg == dst);
+@@ -12609,14 +12753,7 @@
+             kind,
+             SseFpArithKind::Min | SseFpArithKind::Max | SseFpArithKind::Div
+         );
+-        self.fp_finish_impl(
+-            dst,
+-            nan_bail,
+-            false,
+-            true,
+-            scalar_ftz.then_some(shape),
+-            bounded_packed,
+-        );
++        self.fp_finish_impl(dst, nan_bail, false, true, bounded_packed);
+         if let Some(done) = bounded_done {
+             self.finish_packed_slow(done);
+         }
+@@ -13038,7 +13175,7 @@
+         self.asm.emit(a64::fmla4s(dreg, freg, sreg));
+         // As in fp_finish256 the high half is committed only on success.
+         // Preserve x14 as well as x15 for the next packed operation.
+-        self.fp_finish_impl(dst, false, false, true, None, true);
++        self.fp_finish_impl(dst, false, false, true, true);
+         self.finish_packed_slow(done);
+         // Neither successful path clobbers the YMM base in x16. All three
+         // XMM homes are already resident before fp_preserve_home runs.
+@@ -19587,6 +19724,7 @@
+         k: 0,
+         len,
+         fp_env_next: None,
++        scalar_fp_next: None,
+         fma_range_next: None,
+         vex_checked: false,
+         deferred_fpsr_may_be_live: true,

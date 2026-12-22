@@ -1,0 +1,323 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5941,7 +5941,27 @@
+     /// packed operation expects the host FP snapshot to still be live.
+     refresh_fp: bool,
+     /// Unaligned MOVUPS-style transfer and its continuation after a split.
+-    cross128: Option<(u8, Label)>,
++    cross128: Option<Cross128>,
++}
++
++#[derive(Clone, Copy)]
++struct Cross128 {
++    xmm: u8,
++    done: Label,
++    /// x9/w17 hold the admitted MXCSR pointer/value until the first miss.
++    pending: bool,
++}
++
++impl SlowStub {
++    fn refresh_fp_after_helper(&self, asm: &mut Asm) {
++        if self.refresh_fp {
++            emit_fp_snapshot(asm);
++            if self.cross128.is_some_and(|access| access.pending) {
++                // The next bounded operation must reload MXCSR.
++                asm.emit(a64::mov_reg(true, 9, 31));
++            }
++        }
++    }
+ }
+ 
+ /// S7-32: the rest of a plain load or store after its access ([`Ctx::load_end`]): in the main
+@@ -5979,13 +5999,13 @@
+ }
+ 
+ /// Only the immediately following instruction can consume this state.
+-/// A legacy move can forward admission and the snapshot, but ends any carry.
++/// A legacy move forwards the snapshot, but invalidates both operand proofs.
+ #[derive(Clone, Copy)]
+ struct PackedFpNext {
+     index: usize,
+     rip: u64,
+-    /// The successor has no intervening exit or helper. Its fast entry can
+-    /// inherit x9/w12 and an IXC that has not yet been reflected in guest PE.
++    /// On a hit, x9/w12 and a pending IXC are live through the next operation.
++    /// Full arithmetic and returning memory helpers invalidate x9.
+     carry: bool,
+     /// For a preserved SSE register source, v6/v0 hold y and -y even after
+     /// a full path. Only an adjacent register instruction can reuse them.
+@@ -8341,7 +8361,7 @@
+         write: bool,
+         preserve: bool,
+         refresh_fp: bool,
+-        cross128: Option<(u8, Label)>,
++        cross128: Option<Cross128>,
+     ) {
+         let (home_valid, home_dirty) = if preserve {
+             (xmm_home_mask(&self.home_valid), self.home_dirty_mask())
+@@ -8385,19 +8405,25 @@
+     /// the XMM register of the context and the host memory, in the memory order of the run.
+     fn move128(&mut self, store: bool, xmm: u8) {
+         let at = |xmm: u8| 16 * i32::from(xmm);
++        // Preserve x9, the MXCSR pointer or the full-path sentinel.
++        let (lo, hi) = if self.packed_fp_entry().is_some_and(|p| p.carry) {
++            (T1, T2)
++        } else {
++            (T0, T1)
++        };
+         self.xmm_reload();
+         if store {
+-            self.asm.emit(a64::ldp(T0, T1, 16, at(xmm)));
++            self.asm.emit(a64::ldp(lo, hi, 16, at(xmm)));
+             if self.memory_order == super::MemoryOrder::Tso {
+                 self.asm.emit(0xD503_3ABF); // DMB ISHST
+             }
+-            self.asm.emit(a64::stp(T0, T1, 13, 0));
++            self.asm.emit(a64::stp(lo, hi, 13, 0));
+         } else {
+-            self.asm.emit(a64::ldp(T0, T1, 13, 0));
++            self.asm.emit(a64::ldp(lo, hi, 13, 0));
+             if self.memory_order == super::MemoryOrder::Tso {
+                 self.asm.emit(0xD503_39BF); // DMB ISHLD
+             }
+-            self.asm.emit(a64::stp(T0, T1, 16, at(xmm)));
++            self.asm.emit(a64::stp(lo, hi, 16, at(xmm)));
+         }
+     }
+ 
+@@ -8440,11 +8466,27 @@
+     /// The TLB probe indexes by the first byte but compares the tag of
+     /// the last byte. Adjacent pages cannot occupy the same slot, so every
+     /// split misses. Classify it only on that edge, before the fill helper.
+-    fn unaligned_move128(&mut self, store: bool, xmm: u8, keep_fp: bool) {
++    fn unaligned_move128(&mut self, store: bool, xmm: u8, previous: Option<PackedFpNext>) {
+         const { assert!(TLB_BITS > 0) };
+         let done = self.asm.label();
+-        self.host128_access(store, false, keep_fp, Some((xmm, done)));
+-        self.move128(store, xmm);
++        let pending = previous.is_some_and(|p| p.carry);
++        self.host128_access(
++            store,
++            false,
++            previous.is_some(),
++            Some(Cross128 { xmm, done, pending }),
++        );
++        if pending && !store {
++            // Keep just the new operand resident for the following arithmetic.
++            // A split reaches done with the same home reloaded from the context.
++            self.asm.emit(a64::ldr_q(Self::xmm_home(xmm), 13, 0));
++            if self.memory_order == super::MemoryOrder::Tso {
++                self.asm.emit(0xD503_39BF); // DMB ISHLD
++            }
++            self.xmm_mark_dirty(xmm);
++        } else {
++            self.move128(store, xmm);
++        }
+         self.asm.bind(done);
+     }
+ 
+@@ -8531,7 +8573,9 @@
+         ) || bounded_packed
+             || matches!(form, SseForm::FromInteger { src: Operand::Memory(mem), .. } if mem.size == OperandSize::Dword);
+         let can_reuse_gate = can_reuse_gate && self.home_valid.iter().any(|&valid| valid);
+-        if !can_reuse_gate {
++        // Pending chains prove the run-wide XMM gate even with no resident
++        // home. Their templates all reload x16 when they need the base.
++        if !can_reuse_gate && !self.packed_fp_entry().is_some_and(|p| p.carry) {
+             self.xmm_gate();
+         }
+         // TURBO_SSE S3: the homed forms keep their XMM operands in the per-block file;
+@@ -9209,7 +9253,7 @@
+                         self.vex_zero_upper(xmm);
+                     }
+                 } else if bits == 128 {
+-                    self.unaligned_move128(store, xmm, false);
++                    self.unaligned_move128(store, xmm, None);
+                     if !store {
+                         self.vex_zero_upper(xmm);
+                     }
+@@ -9430,31 +9474,35 @@
+                 xmm,
+                 mem,
+             } => {
+-                let keep_fp = self.packed_fp_entry().is_some();
++                let prev = self.packed_fp_entry();
++                let pending = prev.is_some_and(|p| p.carry);
++                if pending {
++                    debug_assert!(!aligned);
++                    // ADDR aliases w12. Keep the admitted MXCSR in w17 across
++                    // the TLB hit. A returning helper will invalidate x9.
++                    self.asm.emit(a64::mov_reg(false, 17, 12));
++                }
+                 self.address(&mem, false);
+                 if aligned {
+                     // 16-byte aligned: the access stays on the page (the #GP of a misaligned
+                     // operand comes first).
+                     self.aligned128();
+-                    self.host128_access(store, false, keep_fp, None);
++                    self.host128_access(store, false, prev.is_some(), None);
+                     self.move128(store, xmm);
+                 } else {
+-                    self.unaligned_move128(store, xmm, keep_fp);
++                    self.unaligned_move128(store, xmm, prev);
+                 }
+-                if keep_fp {
+-                    // The move can fault. The preceding arithmetic has completed
+-                    // its PE update. No operand or address survives the move.
+-                    self.fp_env_next = Some(self.fp_snapshot_next());
++                if pending {
++                    self.asm.emit(a64::mov_reg(false, 12, 17));
+                 }
++                self.forward_fp_move();
+             }
+             SseForm::Copy { dst, src } => {
+                 self.xmm_ensure(src);
+                 let home = Self::xmm_home(src);
+                 self.asm.emit(a64::vorr(Self::xmm_home(dst), home, home));
+                 self.xmm_mark_dirty(dst);
+-                if self.packed_fp_entry().is_some() {
+-                    self.fp_env_next = Some(self.fp_snapshot_next());
+-                }
++                self.forward_fp_move();
+             }
+             SseForm::FromInteger { dst, src } => {
+                 match src {
+@@ -12119,43 +12167,60 @@
+         }
+     }
+ 
+-    // The budget covers the entire prefix. Only a successor with no
+-    // intervening exit or helper may inherit a pending IXC and x9/w12.
+-    // source is present only for an SSE operand not written by this operation.
++    fn forward_fp_move(&mut self) {
++        self.fp_env_next = self.packed_fp_entry().map(|prev| PackedFpNext {
++            carry: prev.carry,
++            ..self.fp_snapshot_next()
++        });
++    }
++
++    // The budget covers the whole decoded prefix. Carry IXC through moves
++    // only if a bounded register operation will consume it. Aligned moves
++    // can exit on #GP without visiting the memory stub, so they end a chain.
+     fn packed_fp_successor(&self, source: Option<Sse3Source>) -> PackedFpNext {
+         let mut next = self.fp_snapshot_next();
+-        let Some((rip, insn, plan)) = self.insns.get(next.index) else {
+-            return next;
+-        };
+-        if *rip != next.rip || plan.role != Role::Straight {
+-            return next;
+-        }
+-        let Some(form) = sse_form(insn) else {
+-            return next;
+-        };
+-        match form {
+-            SseForm::FpArith {
+-                src: Sse3Source::Register(_),
+-                ..
+-            } if Self::bounded_sse(form) => {
+-                next.carry = true;
+-                if let Some(Sse3Source::Register(reg)) = source {
+-                    next.sse_source = Some(Self::xmm_home(reg));
+-                }
++        let mut rip = next.rip;
++        for (distance, (ip, insn, plan)) in self.insns[next.index..].iter().enumerate() {
++            if *ip != rip || plan.role != Role::Straight {
++                break;
+             }
+-            SseForm::FpArith {
+-                src: Sse3Source::Memory(mem),
+-                ..
+-            } if Self::bounded_sse(form) => {
+-                // Both reads are adjacent, aligned and wholly on one RAM page.
+-                // No GPR write, poll, helper or TLB invalidation intervenes.
+-                // Identical RIP-relative operands still address different bytes.
+-                if mem.base != AddressBase::NextRip && source == Some(Sse3Source::Memory(mem)) {
+-                    next.reuse_m128 = true;
++            let Some(form) = sse_form(insn) else {
++                break;
++            };
++            match form {
++                SseForm::Copy { .. } | SseForm::Move128 { aligned: false, .. } => {
++                    rip = rip.wrapping_add(u64::from(insn.length));
++                    continue;
++                }
++                SseForm::FpArith {
++                    src: Sse3Source::Register(_),
++                    ..
++                } if Self::bounded_sse(form) => {
+                     next.carry = true;
++                    if distance == 0
++                        && let Some(Sse3Source::Register(reg)) = source
++                    {
++                        next.sse_source = Some(Self::xmm_home(reg));
++                    }
++                }
++                SseForm::FpArith {
++                    src: Sse3Source::Memory(mem),
++                    ..
++                } if distance == 0 && Self::bounded_sse(form) => {
++                    // Adjacent aligned reads of one RAM address. No GPR write,
++                    // poll, helper or TLB invalidation intervenes. Identical
++                    // RIP-relative operands still address different bytes.
++                    if mem.base != AddressBase::NextRip && source == Some(Sse3Source::Memory(mem)) {
++                        next.reuse_m128 = true;
++                        next.carry = true;
++                    }
++                }
++                _ => {
++                    next.carry =
++                        distance == 0 && self.vex_checked && Self::bounded_fma(form).is_some()
+                 }
+             }
+-            _ => next.carry = self.vex_checked && Self::bounded_fma(form).is_some(),
++            break;
+         }
+         next
+     }
+@@ -19573,15 +19638,32 @@
+     let slow = std::mem::take(&mut ctx.slow);
+     for stub in slow {
+         ctx.asm.bind(stub.entry);
+-        if let Some((xmm, done)) = stub.cross128 {
++        if let Some(Cross128 { xmm, done, pending }) = stub.cross128 {
++            if pending {
++                // Before either helper can fault, make guest PE precise and
++                // restore the saved host FPSR. x9 == 0 means neither is owed.
++                // If entry IXC was set, guest PE was already sticky.
++                let asm = &mut ctx.asm;
++                let clean = asm.label();
++                asm.cbz_to(true, 9, clean);
++                asm.emit(a64::mrs_fpsr(13));
++                asm.emit(a64::and_imm(false, 13, 13, 0x10).unwrap());
++                asm.emit(a64::orr_reg_shift(false, 17, 17, 13, LSL, 1));
++                asm.emit(a64::str_imm(4, 17, 9, 0));
++                asm.emit(a64::msr_fpsr(15));
++                asm.bind(clean);
++            }
+             debug_assert_eq!(stub.home_valid | stub.home_dirty, 0);
+             let fill = ctx.asm.label();
+             ctx.asm.emit(a64::and_imm(true, 13, ADDR, 0xfff).unwrap());
+             ctx.asm.emit(a64::add_imm(true, 13, 13, 15, false));
+             ctx.asm.tbz_to(13, 12, fill);
+             ctx.cross128(stub.op & OP_WRITE != 0, xmm, stub.exit);
+-            if stub.refresh_fp {
+-                emit_fp_snapshot(&mut ctx.asm);
++            stub.refresh_fp_after_helper(&mut ctx.asm);
++            if pending && stub.op & OP_WRITE == 0 {
++                ctx.xmm_reload();
++                ctx.asm
++                    .emit(a64::ldr_q(Ctx::xmm_home(xmm), 16, 16 * u32::from(xmm)));
+             }
+             ctx.asm.b_to(done);
+             ctx.asm.bind(fill);
+@@ -19671,9 +19753,7 @@
+                 asm.emit(a64::mov_reg(true, dst, 0));
+             }
+         }
+-        if stub.refresh_fp {
+-            emit_fp_snapshot(asm);
+-        }
++        stub.refresh_fp_after_helper(asm);
+         asm.b_to(stub.resume);
+         if let Some((label, tail)) = via_device {
+             asm.bind(label);

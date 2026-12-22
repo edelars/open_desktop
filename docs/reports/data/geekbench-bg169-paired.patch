@@ -1,0 +1,207 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -12241,6 +12241,29 @@
+     /// Full path for legacy ADDPS, SUBPS and MULPS. w12 still holds MXCSR.
+     /// y > 0xff000000 means NaN and -y above that threshold means
+     /// subnormal. A NaN suppresses DE only in its own lane.
++    fn bg169_slow(&mut self) {
++        // For y = bits << 1, y > 0xff000000 means NaN and wrapping -y
++        // above that threshold means subnormal. Both signs of zero map
++        // to zero. A NaN suppresses DE only in its own lane.
++        let asm = &mut self.asm;
++        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 4, 0, 6));
++        asm.emit(a64::veor(5, 5, 5));
++        asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, 5, 0));
++        asm.emit(a64::vec3(a64::VecOp::Sub, 2, 3, 5, 6));
++        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 2, 3));
++        // Keep max(-y) only where max(y) is at most infinity.
++        asm.emit(a64::movi16b(3, 0xff));
++        asm.emit(a64::shl4s(3, 3, 24));
++        asm.emit(a64::vec3(a64::VecOp::Umax, 2, 2, 4, 3));
++        asm.emit(a64::vec3(a64::VecOp::Cmeq, 2, 2, 2, 3));
++        asm.emit(a64::vand(5, 5, 2));
++        asm.emit(a64::umaxv4s(5, 5));
++        asm.emit(a64::fmov_w_s(17, 5));
++        asm.emit(a64::movz(false, 11, 0xff00, 1));
++        asm.emit(a64::sub_reg(true, 17, 11, 17, LSL, 0));
++        self.packed_fp_status();
++    }
++
+     fn packed_fp_slow_env(&mut self) {
+         let asm = &mut self.asm;
+         // Keep max(-y) only where max(y) is at most infinity.
+@@ -12333,7 +12356,37 @@
+             self.asm.emit(a64::mrs_fpcr(14));
+             self.asm.emit(a64::mrs_fpsr(15));
+         }
+-        let bounded_done = if bounded_packed {
++        let bounded_done = if bounded_packed && super::tests::BG169_A.load(std::sync::atomic::Ordering::Relaxed) {
++            let slow = self.asm.label();
++            let done = self.asm.label();
++            // Range and slow-path DE checks share these shifted inputs.
++            self.asm.emit(a64::shl4s(0, dreg, 1));
++            self.asm.emit(a64::shl4s(6, sreg, 1));
++            let outside = self.bounded_fp_env(slow, previous.is_some_and(|next| next.carry));
++            // Both signs of zero are exempt. For other lanes, unsigned wrapping
++            // subtraction accepts biased exponents 64..=190 exactly when the result is
++            // less than 0x7f000000. Reduce across both operands without changing NZCV.
++            self.asm.emit(a64::movz(false, 13, 0x4000, 1));
++            self.asm.emit(a64::fmov_s_w(4, 13));
++            self.asm.emit(a64::dup4s(4, 4));
++            for (vector, out) in [(0, 5), (6, 2)] {
++                self.asm.emit(a64::cmeq_zero4s(3, vector));
++                self.asm.emit(a64::vec3(a64::VecOp::Sub, 2, 2, vector, 4));
++                self.asm.emit(a64::vbic(out, 2, 3));
++            }
++            self.asm.emit(a64::vec3(a64::VecOp::Umax, 2, 5, 5, 2));
++            self.asm.emit(a64::umaxv4s(5, 5));
++            self.asm.emit(a64::fmov_w_s(13, 5));
++            self.asm.emit(a64::movz(false, 11, 0x7f00, 1));
++            self.asm.emit(a64::sub_reg(true, 13, 13, 11, LSL, 0));
++            self.asm.tbz_to(13, 63, outside);
++            self.asm
++                .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
++            self.finish_bounded_fp(outside, slow, done, None);
++            self.fp_preserve_home(dst);
++            self.bg169_slow();
++            Some(done)
++        } else if bounded_packed {
+             let slow = self.asm.label();
+             let done = self.asm.label();
+             let reuse = reuse_host && previous.is_some_and(|next| next.sse_source == Some(sreg));
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -26603,3 +26603,133 @@
+         }
+     }
+ }
++
++// BG166. Append to turbo/tests.rs of each comparison build.
++fn bg166_sequence(form: &str, length: usize, iters: Option<u64>) -> Vec<u8> {
++    let mut asm = Asm::new(CODE);
++    if let Some(count) = iters {
++        asm.mov_imm(RCX, count);
++    }
++    let start = asm.bytes.len();
++    for i in 0..length {
++        match (form, i % 4) {
++            ("sub", _) => asm.raw(&[0x0f, 0x5c, 0xc1]),
++            ("mem", _) => asm.raw(&[0x0f, 0x5c, 0x03]),
++            ("ssd", 0) => asm.raw(&[0x0f, 0x10, 0x03]),
++            ("ssd", 1) => asm.raw(&[0x0f, 0x5c, 0xc1]),
++            ("ssd", 2) => asm.raw(&[0x0f, 0x59, 0xc0]),
++            ("ssd", 3) => asm.raw(&[0x0f, 0x58, 0xd0]),
++            ("mixed" | "sse", 0) => asm.raw(&[0x0f, 0x10, 0x03]), // MOVUPS xmm0,[rbx]
++            ("mixed" | "sse", 1) => asm.raw(&[0x0f, 0x59, 0xc1]), // MULPS xmm0,xmm1
++            ("mixed" | "sse", 2) | ("sse", 3) => asm.raw(&[0x0f, 0x58, 0xc1]),
++            _ => {
++                let reg = if form == "mixed" { i / 4 } else { i };
++                asm.enc_vex3wl(
++                    2,
++                    1,
++                    false,
++                    true,
++                    0xb8,
++                    2 + (reg % 4) as u8,
++                    8,
++                    Rm::R(9),
++                    &[],
++                );
++            }
++        }
++    }
++    if iters.is_some() {
++        asm.raw(&[0x48, 0xff, 0xc9]);
++        let disp = start as i32 - (asm.bytes.len() as i32 + 6);
++        asm.raw(&[0x0f, 0x85]);
++        asm.raw(&disp.to_le_bytes());
++    }
++    asm.hlt();
++    assert!(asm.bytes.len() < CODE_PAGES as usize * 4096);
++    asm.bytes
++}
++
++fn bg166_machine(code: &[u8], mode: &str, form: &str) -> Machine {
++    let mut m = Machine::new(0xb161);
++    m.code(CODE, code);
++    m.sse(29);
++    m.state.xcr0 = Some(7);
++    m.fp_sse_declared = true;
++    m.state.gpr[RBX as usize] = DATA;
++    let value = if form == "ssd" { 2.0f32 } else { 1.0f32 };
++    put(&m.bus, DATA, &value.to_le_bytes().repeat(4));
++    let (a, b, csr) = match mode {
++        "exact" => (1f32.to_bits(), 1f32.to_bits(), 0x1f80),
++        "wide" => (95 << 23, 159 << 23, 0x1fa0),
++        "denorm" => (1 << 22, 253 << 23, 0x1fa0),
++        "bounded" => (1f32.to_bits(), 1f32.to_bits(), 0x1fa0),
++        _ => panic!("invalid mode"),
++    };
++    m.fp.as_mut().unwrap().sse.mxcsr = csr;
++    for (reg, bits) in [
++        (0, 0),
++        (1, if form == "sub" { a } else { 1f32.to_bits() }),
++        (2, 0),
++        (3, 0),
++        (4, 0),
++        (5, 0),
++        (8, a),
++        (9, b),
++    ] {
++        let fp = m.fp.as_mut().unwrap();
++        let data: [u8; 16] = bits.to_le_bytes().repeat(4).try_into().unwrap();
++        fp.sse.xmm[reg] = data;
++        fp.sse.ymm_hi[reg] = data;
++    }
++    m
++}
++
++
++pub(super) static BG169_A: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++#[test]
++#[ignore]
++fn bg169_paired() {
++    use std::time::Instant;
++    const ITERS: u64 = 100_000;
++    let order = super::MemoryOrder::Tso;
++    let form = "sub";
++    let code = bg166_sequence(form, 64, Some(ITERS));
++    for mode in ["bounded", "exact"] {
++        for pad in (0..128).step_by(16) {
++            let schedule = if pad % 32 == 0 { "AKKA" } else { "KAAK" };
++            for variant in schedule.chars() {
++                BG169_A.store(variant == 'A', std::sync::atomic::Ordering::Relaxed);
++                let mut m = bg166_machine(&code, mode, form);
++                let (state, fp, defined) = (m.state.clone(), m.fp.clone(), m.defined);
++                let mut engine = Engine::fresh(&m, order);
++                let e = engine.get();
++                assert_eq!(e.arena.used, e.stubs_end);
++                e.arena.used += pad;
++                let start = e.arena.used;
++                let offset = (e.arena.base + start) % 4096;
++                let mut ns = [0; 2];
++                for (i, t) in ns.iter_mut().enumerate() {
++                    m.state = state.clone();
++                    m.fp = fp.clone();
++                    m.defined = defined;
++                    engine.get().stats = super::TurboStats::default();
++                    let begin = Instant::now();
++                    let out = run_turbo(&mut m, engine.get(), ITERS * 66 + 100);
++                    *t = begin.elapsed().as_nanos();
++                    assert_eq!(out.exit, PagedCpl0SetExit::Run(RunExit::Halted));
++                    let stats = &engine.get().stats;
++                    assert_eq!(stats.retired, ITERS * 66 + 1);
++                    assert_eq!((stats.general_steps, stats.code_drops_nospace), (1, 0));
++                    assert_eq!(stats.compiled_blocks != 0, i == 0);
++                    let result = &m.fp.as_ref().unwrap().sse;
++                    assert_eq!(result.mxcsr, if mode == "exact" { 0x1f80 } else { 0x1fa0 });
++                    let expected = -((ITERS * 64) as f32);
++                    assert_eq!(result.xmm[0].as_slice(), expected.to_le_bytes().repeat(4));
++                }
++                let words = (engine.get().arena.used - start) / 4;
++                println!("PAIRED variant={variant} mode={mode} pad={pad} offset={offset} words={words} cold_ns={} warm_ns={}", ns[0], ns[1]);
++            }
++        }
++    }
++}

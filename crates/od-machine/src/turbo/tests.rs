@@ -1253,6 +1253,11 @@ fn relaxed_turbo_words_match_two_way_baselines() {
     // before each helper BLR; arena commits round each generated region to 16 bytes.
     // count_features and xcr0_evex moved TurboCtx.deferred_fpsr from 552 to 568.
     // Only the LDR/STR immediates in the shared stubs changed in these four cases.
+    // BG170 moves the MOVDQU split check and helper to the miss edge.
+    // The CMPXCHG16B alignment check now uses x13 to leave x15 available
+    // for the shared FP snapshot. Neither sequence changes length.
+    // BG172 restores deferred FPSR once before choosing split vs. fill
+    // for each MOVDQU. Block alignment rounds the two five-word savings.
     let cases: [(&str, &[u8], bool, (usize, u64), (usize, u64)); 4] = [
         (
             "scalar",
@@ -1276,8 +1281,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             true,
-            (312, 0x5113_1b2f_d9d3_b538),
-            (300, 0x4baa_ed2c_11e1_e1e4),
+            (304, 0x1dc8_4880_a353_73be),
+            (292, 0x9d8b_2b0d_d15e_7eee),
         ),
         (
             "locked",
@@ -1289,8 +1294,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            (244, 0x2030_6584_55bb_2e7e),
-            (236, 0xf9f4_0bbf_45eb_ada5),
+            (244, 0x15ab_5c2e_a45c_34d2),
+            (236, 0xe7a5_f6a7_d025_8df1),
         ),
         (
             "branch",
@@ -10056,15 +10061,18 @@ fn sse_fp_arithmetic_matches_the_general_step() {
 }
 
 #[test]
-fn legacy_fp_arith_clear_scope_is_packed32_add_mul_sub_only() {
+fn legacy_fp_arith_clear_count_matches_integer_operand_classification() {
     for (prefix, opcode, expected) in [
         (&[][..], 0x58, 1),
         (&[][..], 0x59, 1),
         (&[][..], 0x5c, 1),
         (&[0x66][..], 0x58, 2),
-        (&[0xf3][..], 0x58, 2),
-        (&[0xf3][..], 0x59, 2),
-        (&[0xf3][..], 0x5c, 2),
+        (&[0xf3][..], 0x58, 1),
+        (&[0xf2][..], 0x58, 1),
+        (&[0xf3][..], 0x59, 1),
+        (&[0xf2][..], 0x59, 1),
+        (&[0xf3][..], 0x5c, 1),
+        (&[0xf2][..], 0x5c, 1),
         (&[0xf3][..], 0x5e, 2),
         (&[][..], 0x5d, 2),
     ] {
@@ -10102,6 +10110,133 @@ fn legacy_fp_arith_clear_scope_is_packed32_add_mul_sub_only() {
             assert_eq!(
                 count, expected,
                 "prefix={prefix:?} opcode={opcode:#x} memory={memory}"
+            );
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn legacy_scalar_chain_keeps_precision_across_memory_and_replay() {
+    let _restore = PackedHostFpRestore::capture();
+    for (prefix, bytes, one, half_ulp, three, snan) in [
+        (
+            0xf3,
+            4usize,
+            0x3f80_0000u64,
+            0x3380_0000u64,
+            0x4040_0000u64,
+            0x7f80_0001u64,
+        ),
+        (
+            0xf2,
+            8,
+            0x3ff0_0000_0000_0000,
+            0x3ca0_0000_0000_0000,
+            0x4008_0000_0000_0000,
+            0x7ff0_0000_0000_0001,
+        ),
+    ] {
+        let code = [
+            prefix, 0x0f, 0x58, 0xc1, // inexact 1 + half ULP
+            prefix, 0x0f, 0x58, 0xc0, // alias, double the rounded value
+            prefix, 0x0f, 0x58, 0x03, // add [rbx], cold fill or fault
+            prefix, 0x0f, 0x5c, 0x43, 8, // subtract [rbx+8], zero replays under FTZ
+            0xf4,
+        ];
+        for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+            for (address, mxcsr, native) in [
+                (DATA_PTR, 0x1f80, 4),
+                (DATA_PTR, 0x3f80, 4),
+                (DATA_PTR, 0x5f80, 4),
+                (DATA_PTR, 0x7f80, 4),
+                (DATA_PTR + 1, 0x9fc0, 3),
+                (UNMAPPED, 0x1f80, 2),
+            ] {
+                for (fpcr, fpsr) in [(0, 0), (0, 1 << 27), (0, 0x9f), (1 << 22, 0x10)] {
+                    let prepare = |m: &mut Machine| {
+                        m.code(CODE, &code);
+                        m.sse(29);
+                        m.fp_sse_declared = true;
+                        m.idt();
+                        m.state.gpr[RBX as usize] = address;
+                        m.state.rflags |= CF | ZF;
+                        let sse = &mut m.fp.as_mut().unwrap().sse;
+                        sse.mxcsr = mxcsr;
+                        for (reg, value) in [one, half_ulp].into_iter().enumerate() {
+                            for lane in sse.xmm[reg].chunks_exact_mut(bytes) {
+                                lane.copy_from_slice(&snan.to_le_bytes()[..bytes]);
+                            }
+                            sse.xmm[reg][..bytes].copy_from_slice(&value.to_le_bytes()[..bytes]);
+                            sse.ymm_hi[reg] = [0x96; 16];
+                        }
+                        if address != UNMAPPED {
+                            put(&m.bus, address, &one.to_le_bytes()[..bytes]);
+                            put(&m.bus, address + 8, &three.to_le_bytes()[..bytes]);
+                        }
+                    };
+                    let mut reference = Machine::new(0x173);
+                    let mut turbo = Machine::new(0x173);
+                    prepare(&mut reference);
+                    prepare(&mut turbo);
+                    let mut engine = Engine::fresh(&turbo, order);
+                    engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+                    let left = run_reference(&mut reference, 4);
+                    check_host_fp_state(fpcr, fpsr, true);
+                    let right = run_turbo(&mut turbo, engine.get(), 4);
+                    check_host_fp_state(fpcr, fpsr, false);
+                    assert_eq!(
+                        difference(&reference, &turbo, &view(&left), &view(&right)),
+                        None,
+                        "{bytes} {order:?} {mxcsr:#x} {address:#x} {fpsr:#x}"
+                    );
+                    assert_eq!(engine.get().stats.retired, native);
+                    assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr, mxcsr | 0x20);
+                    if address == UNMAPPED {
+                        assert_eq!(right.delivered_page_faults, 1);
+                    } else {
+                        assert_eq!(engine.get().stats.helper_reads, 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_scalar_denormal_flag_ignores_zeros_and_nan_pairs() {
+    for (prefix, bytes, sign, min_normal, qnan) in [
+        (0xf3, 4usize, 1u64 << 31, 1u64 << 23, 0x7fc0_0123u64),
+        (0xf2, 8, 1 << 63, 1 << 52, 0x7ff8_0000_0000_0123),
+    ] {
+        let code = [prefix, 0x0f, 0x58, 0xc1];
+        for (a, b, de) in [
+            (sign, 0, false),
+            (sign | 1, 0, true),
+            (min_normal - 1, 0, true),
+            (min_normal, 0, false),
+            (1, qnan, false),
+            (qnan, sign | 1, false),
+        ] {
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.sse(29);
+                m.fp_sse_declared = true;
+                let sse = &mut m.fp.as_mut().unwrap().sse;
+                sse.mxcsr = 0x1f80;
+                sse.xmm[0][..bytes].copy_from_slice(&a.to_le_bytes()[..bytes]);
+                sse.xmm[1][..bytes].copy_from_slice(&b.to_le_bytes()[..bytes]);
+            };
+            let out = Case::new("scalar DE", 29, &prepare)
+                .program(&code)
+                .budget(1)
+                .calls(1)
+                .fresh()
+                .check();
+            assert_eq!(out.stats.retired, 1);
+            assert_eq!(
+                out.turbo.fp.as_ref().unwrap().sse.mxcsr,
+                if de { 0x1f82 } else { 0x1f80 }
             );
         }
     }
@@ -12476,6 +12611,29 @@ fn packed32_fast_fp_environment_matches_general_and_restores_host() {
         cases.push((name, 0, (1 << 27) | 0x10, 0x1fa0, lhs, rhs, true));
     }
     for opcode in [0x58, 0x59, 0x5c] {
+        let mut cases = cases.clone();
+        if opcode == 0x59 {
+            // Squaring just outside either bound must replay with the guest flags.
+            for (name, x) in [
+                ("below product bound", 0x1fff_ffff),
+                ("above product bound", 0x5f80_0000),
+            ] {
+                cases.push((name, 0, 0, 0x1f80, x, x, false));
+            }
+        } else {
+            // Adjacent floats at the lower bound differ by the minimum normal.
+            // Its predecessor is only half as far away.
+            let sign = if opcode == 0x58 { 1 << 31 } else { 0 };
+            for (name, x, y) in [
+                ("lower cancellation", 0x0c00_0000, 0x0c00_0000),
+                ("minimum normal difference", 0x0c00_0001, 0x0c00_0000),
+                ("subnormal difference", 0x0c00_0000, 0x0bff_ffff),
+                ("upper endpoint", 0x7400_0000, 0x0c00_0000),
+                ("above upper endpoint", 0x7400_0001, 0x0c00_0000),
+            ] {
+                cases.push((name, 0, 0, 0x1f80, x, y | sign, true));
+            }
+        }
         for memory in [false, true] {
             for &(name, host_fpcr, host_fpsr, mxcsr, lhs, rhs, native) in &cases {
                 let code = [0x0f, opcode, if memory { 0x03 } else { 0xc1 }];
@@ -12560,8 +12718,9 @@ fn packed32_fast_fp_environment_matches_general_and_restores_host() {
                     }
                     assert_ne!(fp.mxcsr & 0x20, 0, "inexact subtraction must set PE");
                 }
-                let mask = od_jit::arm64::a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap();
-                let guard = od_jit::arm64::a64::eor_imm(true, 13, 13, 0x10).unwrap();
+                let mask = od_jit::arm64::a64::and_imm(true, 11, 15, !(1u64 << 27)).unwrap();
+                let guard =
+                    od_jit::arm64::a64::eor_reg_shift(true, 11, 11, 10, od_jit::arm64::a64::LSR, 1);
                 assert!(
                     engine.generated_words_for_test().contains(&mask),
                     "packed FP QC mask missing"
@@ -12577,10 +12736,15 @@ fn packed32_fast_fp_environment_matches_general_and_restores_host() {
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 fn packed_pair_host_state(fpsr: u64, seed: bool) -> (u64, u64) {
+    check_host_fp_state(0, fpsr, seed)
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn check_host_fp_state(expected_fpcr: u64, fpsr: u64, seed: bool) -> (u64, u64) {
     if seed {
         // SAFETY: trap enables are clear, and the caller restores the saved thread state.
         unsafe {
-            std::arch::asm!("msr fpcr, xzr", "msr fpsr, {0}", in(reg) fpsr, options(nostack));
+            std::arch::asm!("msr fpcr, {0}", "msr fpsr, {1}", in(reg) expected_fpcr, in(reg) fpsr, options(nostack));
         }
     }
     let (fpcr, actual): (u64, u64);
@@ -12590,8 +12754,8 @@ fn packed_pair_host_state(fpsr: u64, seed: bool) -> (u64, u64) {
     }
     assert_eq!(
         (fpcr, actual),
-        (0, fpsr),
-        "host FPSR seed/readback mismatch"
+        (expected_fpcr, fpsr),
+        "host FP state seed/readback mismatch"
     );
     (fpcr, actual)
 }
@@ -14475,20 +14639,31 @@ fn packed_fp_chain_commits_inexact_before_budget_replay_and_fault() {
     let _restore = PackedHostFpRestore::capture();
     let mut vex = Asm::new(CODE);
     vex.enc_vex3wl(2, 1, false, true, 0xb8, 3, 8, Rm::R(9), &[]);
-    for (name, last) in [
-        ("invalid product", &[0x0f, 0x59, 0xdc][..]), // mulps xmm3,xmm4
-        ("unmapped source", &[0x0f, 0x59, 0x1b]),     // mulps xmm3,[rbx]
-        ("first VEX with YMM disabled", &vex.bytes[..]),
+    let split = DATA + DATA_PAGES * 0x1000 - 8;
+    let load = &[0x0f, 0x10, 0x1b, 0x0f, 0x28, 0xeb, 0x0f, 0x5c, 0xc2][..];
+    let store = &[0x0f, 0x11, 0x03, 0x0f, 0x28, 0xeb, 0x0f, 0x5c, 0xc2][..];
+    for (name, last, address, length) in [
+        ("invalid product", &[0x0f, 0x59, 0xdc][..], UNMAPPED, 3), // mulps xmm3,xmm4
+        ("unmapped source", &[0x0f, 0x59, 0x1b], UNMAPPED, 3),     // mulps xmm3,[rbx]
+        ("first VEX with YMM disabled", &vex.bytes[..], UNMAPPED, 3),
+        // The trailing MOVAPS and SUBPS make a carry possible across
+        // MOVUPS. Both the fill and the split can fault before it retires.
+        ("unmapped MOVUPS load", load, UNMAPPED, 5),
+        ("unmapped MOVUPS store", store, UNMAPPED, 5),
+        ("split MOVUPS load", load, split, 5),
+        ("split MOVUPS store", store, split, 5),
     ] {
         // Inexact ADDPS followed by an exact MULPS. The third operation
         // must exit without losing the first result or the sticky PE.
         let mut code = vec![0x0f, 0x58, 0xc1, 0x0f, 0x59, 0xc2];
         code.extend_from_slice(last);
+        code.push(0xf4); // End decoding at the intended chain, even with a short budget.
         let prepare = |m: &mut Machine| {
             prepare_fma256(m, &code, 0x1f80);
             m.idt();
             m.state.xcr0 = Some(3);
-            m.state.gpr[RBX as usize] = UNMAPPED;
+            m.state.gpr[RBX as usize] = address;
+            m.state.rflags |= CF | ZF;
             for (reg, bits) in [0x3f80_0000, 0x3440_0000, 0x3f80_0000, 0x7f80_0000, 0]
                 .into_iter()
                 .enumerate()
@@ -14497,7 +14672,7 @@ fn packed_fp_chain_commits_inexact_before_budget_replay_and_fault() {
             }
         };
         for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
-            for budget in 1..=3 {
+            for budget in 1..=length {
                 let mut reference = Machine::new(0xb168);
                 let mut turbo = Machine::new(0xb168);
                 prepare(&mut reference);
@@ -14513,6 +14688,9 @@ fn packed_fp_chain_commits_inexact_before_budget_replay_and_fault() {
                     "{name} {order:?} budget={budget}"
                 );
                 assert_eq!(engine.get().stats.retired, budget.min(2), "{name}");
+                if length == 5 && budget >= 3 {
+                    assert_eq!(right.delivered_page_faults, 1, "{name}");
+                }
                 let sse = &turbo.fp.as_ref().unwrap().sse;
                 assert_ne!(sse.mxcsr & 0x20, 0);
                 assert_eq!(&sse.xmm[0][..4], &0x3f80_0002u32.to_le_bytes());
@@ -14567,6 +14745,80 @@ fn packed_fp_sse_fma_chain_preserves_host_snapshot_after_slow_commit() {
                     turbo.fp.as_ref().unwrap().sse.mxcsr,
                     if inexact { 0x1fa2 } else { 0x1f82 }
                 );
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn fma256_range_miss_preserves_prior_flags_and_restores_host() {
+    let _restore = PackedHostFpRestore::capture();
+    let mut code = Asm::new(CODE);
+    for (dst, lhs, rhs) in [(0, 8, 9), (3, 10, 11), (1, 12, 13)] {
+        code.enc_vex3wl(2, 1, false, true, 0xb8, dst, lhs, Rm::R(rhs), &[]);
+    }
+    for (mxcsr, first_inexact, overflow) in [
+        (0x1f80, false, false),
+        (0x1f80, true, false),
+        (0x1fa2, false, false),
+        (0x1f80, true, true),
+        (0x3f80, true, false),
+        (0x5f80, true, false),
+        (0x7f80, true, false),
+    ] {
+        let prepare = |m: &mut Machine| {
+            prepare_fma256(m, &code.bytes, mxcsr);
+            for reg in [0, 1, 3, 8, 9, 10, 11, 12, 13] {
+                set_fma256_operand(m, reg, 1.0f32.to_bits());
+            }
+            if first_inexact {
+                // Halfway sums of both signs distinguish directed rounding.
+                set_fma256_lane(m, 9, 7, 0x3380_0000);
+                set_fma256_lane(m, 0, 6, 0xbf80_0000);
+                set_fma256_lane(m, 9, 6, 0xb380_0000);
+            }
+            if overflow {
+                set_fma256_lane(m, 10, 5, f32::MAX.to_bits());
+                set_fma256_lane(m, 11, 5, 2.0f32.to_bits());
+            } else {
+                // The full path adds DE with an exact 1 + 2^-127 * 2^126.
+                set_fma256_lane(m, 10, 5, 0x0040_0000);
+                set_fma256_lane(m, 11, 5, 0x7e80_0000);
+            }
+        };
+        for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+            for (fpcr, fpsr) in [
+                (0u64, 0u64),
+                (0, 1 << 27),
+                (0, (1 << 27) | 0x10),
+                (0, 0x8f),
+                (1 << 22, 0x10),
+            ] {
+                let mut reference = Machine::new(0xb168);
+                let mut turbo = Machine::new(0xb168);
+                prepare(&mut reference);
+                prepare(&mut turbo);
+                let mut engine = Engine::fresh(&turbo, order);
+                let left = run_reference(&mut reference, 3);
+                // SAFETY: traps are disabled and _restore saves this thread's FP environment.
+                unsafe {
+                    std::arch::asm!("msr fpcr, {0}", "msr fpsr, {1}", in(reg) fpcr, in(reg) fpsr, options(nostack));
+                }
+                let right = run_turbo(&mut turbo, engine.get(), 3);
+                let current = PackedHostFpRestore::capture();
+                assert_eq!((current.0, current.1), (fpcr, fpsr));
+                assert_eq!(
+                    difference(&reference, &turbo, &view(&left), &view(&right)),
+                    None,
+                    "{order:?} mxcsr={mxcsr:#x} fpcr={fpcr:#x} fpsr={fpsr:#x} overflow={overflow} first_inexact={first_inexact}"
+                );
+                assert_eq!(engine.get().stats.general_steps, u64::from(overflow));
+                assert_eq!(engine.get().stats.retired, 3 - u64::from(overflow));
+                if !overflow {
+                    let expected = mxcsr | 2 | if first_inexact { 0x20 } else { 0 };
+                    assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr, expected);
+                }
             }
         }
     }
@@ -25839,7 +26091,7 @@ fn resident_loop_legacy_vector_alias_and_fallback_match_reference() {
 }
 
 #[test]
-fn packed_fp_memory_reuses_only_adjacent_admission_and_keeps_host_reads() {
+fn packed_fp_memory_shares_admission_and_refreshes_the_snapshot_on_miss() {
     use od_jit::arm64::a64;
     let mut mixed = Asm::new(CODE);
     mixed.raw(&[0x0f, 0x58, 0xc1]); // addps xmm0,xmm1
@@ -25849,7 +26101,8 @@ fn packed_fp_memory_reuses_only_adjacent_admission_and_keeps_host_reads() {
     let mut memory = mixed.bytes.clone();
     mixed.raw(&[0x0f, 0x59, 0xc3]); // mulps xmm0,xmm3
     memory.extend_from_slice(&[0x0f, 0x59, 0x03]); // mulps xmm0,[rbx]
-    // One XMM gate per block. A first VEX gate or memory source ends a chain.
+    // One XMM gate per block. Only moves with a committing miss path can carry IXC.
+    // Returning memory helpers need a fresh snapshot, but hits do not.
     // Columns after the length count chain tails, MXCSR gates and host snapshots.
     let cases: &[(&str, &[u8], u64, usize, usize, usize)] = &[
         ("SSE and FMA registers", &mixed.bytes, 4, 2, 1, 1),
@@ -25888,12 +26141,31 @@ fn packed_fp_memory_reuses_only_adjacent_admission_and_keeps_host_reads() {
             1,
         ),
         (
-            "copy breaks admission",
+            "copy carries admission only",
             &[0x0f, 0x58, 0xc1, 0x0f, 0x28, 0xe5, 0x0f, 0x59, 0x13],
             3,
             2,
+            1,
             2,
-            2,
+        ),
+        (
+            "carry across MOVUPS, copy and MOVUPS store",
+            &[
+                0x0f, 0x58, 0xc1, 0x0f, 0x10, 0x13, 0x0f, 0x28, 0xda, 0x0f, 0x11, 0x1b, 0x0f, 0x5c,
+                0xc3,
+            ],
+            5,
+            1,
+            1,
+            5,
+        ),
+        (
+            "same RAM address",
+            &[0x0f, 0x58, 0x03, 0x0f, 0x5c, 0x13, 0x0f, 0x59, 0x1b],
+            3,
+            1,
+            1,
+            1,
         ),
     ];
     for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
@@ -25919,6 +26191,19 @@ fn packed_fp_memory_reuses_only_adjacent_admission_and_keeps_host_reads() {
             assert_eq!(engine.get().stats.general_steps, 1, "{name}");
             assert_eq!(engine.get().stats.compiled_blocks, 1, "{name}");
             let words = engine.get().generated_words_for_test();
+            if name == "same RAM address" {
+                // Sharing a translation must not eliminate a guest load or a TSO fence.
+                let count = |word| words.iter().filter(|&&w| w == word).count();
+                assert_eq!(count(a64::ldr_q(1, 13, 0)), 3);
+                assert_eq!(
+                    count(0xD503_39BF),
+                    if order == super::MemoryOrder::Tso {
+                        3
+                    } else {
+                        0
+                    }
+                );
+            }
             let gate = a64::ldr_imm(8, 16, 21, super::CTX_XMM);
             let xmm = words
                 .windows(2)
@@ -25948,6 +26233,62 @@ fn packed_fp_memory_reuses_only_adjacent_admission_and_keeps_host_reads() {
                 ),
                 "{name} {order:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn packed32_shared_source_survives_slow_path_and_expires_on_write() {
+    for (name, lhs, rhs, second, count, replays, flags) in [
+        // A NaN masks DE only on the first use of the subnormal source.
+        (
+            "masked then visible DE",
+            0x7fc0_1234u32,
+            1u32,
+            1,
+            2,
+            0,
+            0x02,
+        ),
+        // Changing to xmm4 introduces a subnormal operand.
+        ("different source", 0, 0x3f80_0000, 4, 2, 0, 0x02),
+        // The square is the minimum normal. The final product is tiny and inexact.
+        ("source squared", 0, 0x2000_0000, 1, 4, 1, 0x30),
+    ] {
+        let code = [
+            0x0f,
+            0x58,
+            0xc1, // ADDPS xmm0,xmm1
+            0x0f,
+            0x5c,
+            0xd0 | second, // SUBPS xmm2,xmm1 or xmm4
+            0x0f,
+            0x59,
+            0xc9, // MULPS xmm1,xmm1, overwrites the source
+            0x0f,
+            0x59,
+            0xd9, // MULPS xmm3,xmm1, must classify the new value
+        ];
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(29);
+            m.fp_sse_declared = true;
+            let fp = &mut m.fp.as_mut().unwrap().sse;
+            fp.mxcsr = 0x1f80;
+            for (reg, value) in [lhs, rhs, 0, 0x3eaa_aaab, 1].into_iter().enumerate() {
+                fp.xmm[reg] = value.to_le_bytes().repeat(4).try_into().unwrap();
+            }
+        };
+        let (relaxed, tso) = Case::new(name, 0xb169, &prepare)
+            .program(&code)
+            .budget(count)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [relaxed, tso] {
+            assert_eq!(out.turbo.fp.as_ref().unwrap().sse.mxcsr, 0x1f80 | flags);
+            assert_eq!(out.stats.retired, count - replays);
+            assert_eq!(out.stats.general_steps, replays);
         }
     }
 }
@@ -26006,7 +26347,7 @@ fn packed_fp_adjacent_memory_gates_and_breaks_match_reference() {
     for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
         for code in [
             &[0x0f, 0x58, 0xc1, 0x0f, 0x59, 0x03][..], // adjacent, dst aliases prior
-            &[0x0f, 0x58, 0xc1, 0x0f, 0x28, 0xe5, 0x0f, 0x59, 0x13][..], // copy breaks proof
+            &[0x0f, 0x58, 0xc1, 0x0f, 0x28, 0xe5, 0x0f, 0x59, 0x13][..], // copy ends the IXC chain
             &[0x0f, 0x58, 0xc1, 0x0f, 0xae, 0x53, 0x20, 0x0f, 0x59, 0x13][..], // LDMXCSR
         ] {
             for (mxcsr, new_mxcsr) in [(0x1f80u32, 0x1fa0u32), (0x1fa0, 0x3fa0), (0x9f80, 0x1f80)] {
@@ -26038,6 +26379,303 @@ fn packed_fp_adjacent_memory_gates_and_breaks_match_reference() {
                     .memory_order(order)
                     .check();
                 assert_eq!(out.report.instructions_executed, count);
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_fp_repeated_memory_requires_identical_effective_addresses() {
+    // Equal RIP-relative displacements differ by the instruction length.
+    // The first load is aligned, the second must fault after the inexact ADDPS.
+    let mut rip = vec![0x0f, 0x58, 0x05];
+    rip.extend_from_slice(&((DATA - CODE - 7) as i32).to_le_bytes());
+    let relative = rip.repeat(2);
+    for (name, code, count, retired) in [
+        ("RIP changes", relative.as_slice(), 2, 1),
+        (
+            "displacement changes",
+            &[0x0f, 0x58, 0x03, 0x0f, 0x5c, 0x53, 0x10],
+            2,
+            2,
+        ),
+        ("base changes", &[0x0f, 0x58, 0x03, 0x0f, 0x5c, 0x12], 2, 2),
+        // The first operation records IXC. The second takes the full path
+        // and the last must reuse the address with a newly resident destination.
+        (
+            "slow then fast",
+            &[0x0f, 0x58, 0x03, 0x0f, 0x5c, 0x13, 0x0f, 0x59, 0x1b],
+            3,
+            3,
+        ),
+        (
+            "store between loads",
+            &[0x0f, 0x58, 0x03, 0x0f, 0x11, 0x1b, 0x0f, 0x5c, 0x13],
+            3,
+            3,
+        ),
+    ] {
+        let mut program = code.to_vec();
+        program.push(0xf4);
+        let prepare = |m: &mut Machine| {
+            prepare_fma256(m, &program, 0x1f80);
+            m.idt();
+            m.state.gpr[RBX as usize] = DATA;
+            m.state.gpr[RDX as usize] = DATA + 16;
+            set_fma256_operand(m, 0, 0x3f80_0000);
+            set_fma256_operand(m, 2, 1);
+            set_fma256_operand(m, 3, 0x4000_0000);
+            put(&m.bus, DATA, &0x3380_0000u32.to_le_bytes().repeat(4));
+            put(&m.bus, DATA + 16, &0x3f80_0000u32.to_le_bytes().repeat(4));
+        };
+        let (relaxed, tso) = Case::new(name, 0xb170, &prepare)
+            .program(&program)
+            .budget(count)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [relaxed, tso] {
+            assert_eq!(out.stats.retired, retired, "{name}");
+            assert_ne!(out.turbo.fp.as_ref().unwrap().sse.mxcsr & 0x20, 0, "{name}");
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn packed_fp_shifted_memory_chain_rechecks_alignment_and_translation() {
+    let _restore = PackedHostFpRestore::capture();
+    let last = DATA + DATA_PAGES * 0x1000 - 16;
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for (base, disp, page_fault, gp, wrap) in [
+            (DATA + 0xff0, 16, 0, 0, false),    // cold fill on the next page
+            (last, 16, 1, 0, false),            // next page is absent
+            (last, 8, 0, 1, false),             // misalignment takes priority over #PF
+            (DATA + 0x1000, 0xf0, 0, 0, false), // signed disp8 of -16
+            (DATA + 0xff0, 16, 0, 0, true),
+        ] {
+            let code = if wrap {
+                // [ebx+eax+disp8] wraps to base+disp8. The subnormal input
+                // takes the first operation through the full FP path.
+                &[
+                    0x67, 0x0f, 0x58, 0x04, 0x03, 0x67, 0x0f, 0x5c, 0x44, 0x03, disp, 0x67, 0x0f,
+                    0x59, 0x54, 0x03, 0x20, 0xf4,
+                ][..]
+            } else {
+                &[
+                    0x0f, 0x58, 0x03, // addps xmm0,[rbx] (inexact)
+                    0x0f, 0x5c, 0x43, disp, // subps xmm0,[rbx+disp8]
+                    0x0f, 0x59, 0x53, 0x20, // mulps xmm2,[rbx+32]
+                    0xf4,
+                ][..]
+            };
+            let mut reference = Machine::new(0xb172);
+            let mut turbo = Machine::new(0xb172);
+            for m in [&mut reference, &mut turbo] {
+                prepare_fma256(m, code, 0x1f80);
+                m.idt();
+                if wrap {
+                    m.state.gpr[RBX as usize] = 0xffff_fff0;
+                    m.state.gpr[RAX as usize] = base + 16;
+                } else {
+                    m.state.gpr[RBX as usize] = base;
+                }
+                m.state.rflags |= CF | ZF;
+                set_fma256_operand(m, 0, if wrap { 1 } else { 0x3f80_0000 });
+                set_fma256_operand(m, 2, 0x4000_0000);
+                put(&m.bus, base, &0x3380_0000u32.to_le_bytes().repeat(4));
+                if page_fault == 0 && gp == 0 {
+                    let second = base.wrapping_add_signed(i64::from(disp as i8));
+                    put(&m.bus, second, &0x3f00_0001u32.to_le_bytes().repeat(4));
+                    put(&m.bus, base + 32, &0x4000_0001u32.to_le_bytes().repeat(4));
+                }
+            }
+            let mut engine = Engine::fresh(&turbo, order);
+            engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+            let left = run_reference(&mut reference, 3);
+            let host_before = packed_pair_host_state(1 << 27, true);
+            let right = run_turbo(&mut turbo, engine.get(), 3);
+            let host_after = packed_pair_host_state(1 << 27, false);
+            assert_eq!(host_before, host_after, "{base:#x} {disp:#x} {order:?}");
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None,
+                "{base:#x} {disp:#x} {order:?}"
+            );
+            assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr & 0x20, 0x20);
+            if wrap {
+                assert_ne!(turbo.fp.as_ref().unwrap().sse.mxcsr & 2, 0);
+            }
+            assert_eq!(right.delivered_page_faults, page_fault);
+            assert_eq!(right.delivered_general_protection_faults, gp);
+            let stats = &engine.get().stats;
+            if page_fault == 0 && gp == 0 {
+                assert_eq!(stats.compiled_blocks, 1);
+                assert_eq!(stats.retired, 3);
+                assert!(stats.tlb_fills >= 2);
+            } else {
+                assert_eq!(stats.retired, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_fp_first_movups_feeds_either_register_across_a_split() {
+    for address in [DATA, DATA + 0xff8] {
+        for modrm in [0xc1, 0xc8] {
+            // movups xmm0,[rbx], then subps xmm0,xmm1 or subps xmm1,xmm0.
+            let code = [0x0f, 0x10, 0x03, 0x0f, 0x5c, modrm, 0xf4];
+            let prepare = |m: &mut Machine| {
+                prepare_fma256(m, &code, 0x1f80);
+                m.state.gpr[RBX as usize] = address;
+                set_fma256_operand(m, 1, 1f32.to_bits());
+                put(&m.bus, address, &3f32.to_le_bytes().repeat(4));
+            };
+            let (relaxed, tso) = Case::new("packed input", 0xb172, &prepare)
+                .program(&code)
+                .budget(2)
+                .calls(1)
+                .fresh()
+                .check_both_orders();
+            for out in [relaxed, tso] {
+                assert_eq!(out.stats.compiled_blocks, 1);
+                assert_eq!(out.stats.retired, 2);
+                assert_eq!(
+                    out.stats.sse_cross_page_accesses,
+                    u64::from(address != DATA)
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn packed_fp_moves_preserve_host_and_sticky_precision_across_page_splits() {
+    let _restore = PackedHostFpRestore::capture();
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for store in [false, true] {
+            for address in [DATA, DATA + 0xff8] {
+                // ADDPS xmm0,xmm1 (inexact), MOVUPS xmm2,[rbx] / [rbx],xmm2,
+                // then register SUBPS and MULPS. PE must remain sticky throughout.
+                let mov = if store { 0x11 } else { 0x10 };
+                let code = [
+                    0x0f, 0x58, 0xc1, 0x0f, mov, 0x13, 0x0f, 0x5c, 0xc1, 0x0f, 0x59, 0xc1, 0xf4,
+                ];
+                let prepare = |m: &mut Machine| {
+                    prepare_fma256(m, &code, 0x1f80);
+                    m.state.gpr[RBX as usize] = address;
+                    set_fma256_operand(m, 0, 0x3f80_0000);
+                    set_fma256_operand(m, 1, 0x3380_0000);
+                    set_fma256_operand(m, 2, 0x5a5a_5a5a);
+                    put(&m.bus, address, &[0xa5; 16]);
+                };
+                let mut reference = Machine::new(0x170);
+                let mut turbo = Machine::new(0x170);
+                prepare(&mut reference);
+                prepare(&mut turbo);
+                let initial_state = turbo.state.clone();
+                let initial_fp = turbo.fp.clone();
+                let initial_defined = turbo.defined;
+                let mut engine = Engine::fresh(&turbo, order);
+                engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+                for pass in 0..2 {
+                    reference.state = initial_state.clone();
+                    reference.fp = initial_fp.clone();
+                    reference.defined = initial_defined;
+                    turbo.state = initial_state.clone();
+                    turbo.fp = initial_fp.clone();
+                    turbo.defined = initial_defined;
+                    let crosses = engine.get().stats.sse_cross_page_accesses;
+                    let left = run_reference(&mut reference, 4);
+                    let before = packed_pair_host_state(1 << 27, true);
+                    let right = run_turbo(&mut turbo, engine.get(), 4);
+                    let after = packed_pair_host_state(1 << 27, false);
+                    assert_eq!(before, after);
+                    assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr & 0x20, 0x20);
+                    assert_eq!(
+                        difference(&reference, &turbo, &view(&left), &view(&right)),
+                        None,
+                        "order={order:?} store={store} address={address:#x} pass={pass}"
+                    );
+                    assert_eq!(
+                        engine.get().stats.sse_cross_page_accesses - crosses,
+                        u64::from(address == DATA + 0xff8)
+                    );
+                    assert_eq!(engine.get().stats.general_steps, 0);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn packed_fp_moves_reload_after_full_path_fill_and_split() {
+    let _restore = PackedHostFpRestore::capture();
+    let code = [
+        0x0f, 0x58, 0xc1, // addps xmm0,xmm1
+        0x0f, 0x10, 0x13, // movups xmm2,[rbx]
+        0x0f, 0x28, 0xda, // movaps xmm3,xmm2
+        0x0f, 0x11, 0x1f, // movups [rdi],xmm3
+        0x0f, 0x10, 0x27, // movups xmm4,[rdi]
+        0x0f, 0x5c, 0xe3, // subps xmm4,xmm3
+        0xf4, // keep all six instructions in one block at budget 6
+    ];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for (src, dst) in [
+            (DATA, DATA + 32),
+            (DATA + 0xff8, DATA),
+            (DATA, DATA + 0xff8),
+        ] {
+            let mut reference = Machine::new(0xb171);
+            let mut turbo = Machine::new(0xb171);
+            for m in [&mut reference, &mut turbo] {
+                prepare_fma256(m, &code, 0x1f80);
+                m.state.rflags |= CF | ZF;
+                m.state.gpr[RBX as usize] = src;
+                m.state.gpr[RDI as usize] = dst;
+                put(&m.bus, src, &0x3f00_0000u32.to_le_bytes().repeat(4));
+            }
+            let initial_fp = turbo.fp.clone();
+            let mut engine = Engine::fresh(&turbo, order);
+            engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+            let mut first_fills = None;
+            // A cold fill, a warm hit, a full path (DE only), then host IXC
+            // already set. A helper or full path must kill the old MXCSR value.
+            for (lhs, rhs, fpsr, flags) in [
+                (0x3f80_0000, 0x3440_0000, 0, 0x20),
+                (0x3f80_0000, 0x3440_0000, 1 << 27, 0x20),
+                (1, 0, 1 << 27, 2),
+                (0x3f80_0000, 0x3f80_0000, 0x10, 0),
+            ] {
+                for m in [&mut reference, &mut turbo] {
+                    m.fp = initial_fp.clone();
+                    m.state.rip = CODE;
+                    set_fma256_operand(m, 0, lhs);
+                    set_fma256_operand(m, 1, rhs);
+                    put(&m.bus, dst, &[0xa5; 16]);
+                }
+                let left = run_reference(&mut reference, 6);
+                packed_pair_host_state(fpsr, true);
+                let right = run_turbo(&mut turbo, engine.get(), 6);
+                packed_pair_host_state(fpsr, false);
+                assert_eq!(
+                    difference(&reference, &turbo, &view(&left), &view(&right)),
+                    None,
+                    "{order:?} src={src:#x} dst={dst:#x} lhs={lhs:#x} fpsr={fpsr:#x}"
+                );
+                let sse = &turbo.fp.as_ref().unwrap().sse;
+                assert_eq!(sse.mxcsr, 0x1f80 | flags);
+                assert_eq!(sse.xmm[4], [0; 16]);
+                let stats = &engine.get().stats;
+                assert_eq!(stats.general_steps, 0);
+                assert_eq!(stats.compiled_blocks, 1);
+                if dst == DATA + 32 {
+                    assert!(stats.tlb_fills > 0);
+                    assert_eq!(stats.tlb_fills, *first_fills.get_or_insert(stats.tlb_fills));
+                }
             }
         }
     }

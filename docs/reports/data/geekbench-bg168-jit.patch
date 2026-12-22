@@ -1,0 +1,162 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -11377,12 +11377,7 @@
+         let asm = &mut self.asm;
+         asm.emit(a64::ldr_imm(8, 13, 21, super::CTX_MXCSR));
+         asm.emit(a64::ldr_imm(4, 13, 13, 0));
+-        self.fp_set_rounding_from(13);
+-    }
+-
+-    fn fp_set_rounding_from(&mut self, mxcsr: u32) {
+-        let asm = &mut self.asm;
+-        asm.emit(a64::ubfx(false, 13, mxcsr, 13, 2));
++        asm.emit(a64::ubfx(false, 13, 13, 13, 2));
+         asm.emit(a64::rbit(false, 13, 13));
+         asm.emit(a64::lsr_imm(false, 13, 13, 30));
+         asm.emit(a64::lsl_imm(false, 13, 13, 22));
+@@ -11676,9 +11671,9 @@
+         zero_high: bool,
+         in_place: bool,
+         scalar_ftz: Option<SseFpShape>,
+-        preserve_fpcr: bool,
++        bounded_packed: bool,
+     ) {
+-        debug_assert!(!preserve_fpcr || scalar_ftz.is_none());
++        debug_assert!(!bounded_packed || (in_place && !nan_bail && scalar_ftz.is_none()));
+         let exit = self.exit_before();
+         let home = Self::xmm_home(dst);
+         let asm = &mut self.asm;
+@@ -11713,8 +11708,10 @@
+             }
+             asm.bind(safe);
+         }
+-        asm.emit(a64::and_imm(false, 12, 13, 0xf).unwrap());
+-        asm.cbnz_to(false, 12, bad);
++        // The packed slow path still needs w12 (guest MXCSR).
++        let bad_flags = if bounded_packed { 11 } else { 12 };
++        asm.emit(a64::and_imm(false, bad_flags, 13, 0xf).unwrap());
++        asm.cbnz_to(false, bad_flags, bad);
+         if nan_bail {
+             asm.cbnz_to(true, 10, bad);
+         }
+@@ -11732,19 +11729,28 @@
+         // MXCSR gets the flags the general step would set: PE for an inexact result and DE for a
+         // denormal operand (x17; the host raised no exception for it).
+         asm.emit(a64::and_imm(false, 13, 13, 0x10).unwrap());
+-        asm.emit(a64::lsl_imm(false, 13, 13, 1));
+-        asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
+-        asm.emit(a64::orr_reg(false, 13, 13, 17));
+-        let no_pe = asm.label();
+-        asm.cbz_to(false, 13, no_pe);
+-        // x12 is dead after the exception checks. A bounded operation must keep
+-        // x14 intact even when this slow path commits DE or PE to MXCSR.
+-        let mxcsr_ptr = if preserve_fpcr { 12 } else { 14 };
+-        asm.emit(a64::ldr_imm(8, mxcsr_ptr, 21, super::CTX_MXCSR));
+-        asm.emit(a64::ldr_imm(4, 17, mxcsr_ptr, 0));
+-        asm.emit(a64::orr_reg(false, 17, 17, 13));
+-        asm.emit(a64::str_imm(4, 17, mxcsr_ptr, 0));
+-        asm.bind(no_pe);
++        let unchanged = asm.label();
++        if bounded_packed {
++            // x17's sign bit is the borrow from the subnormal check. Combine
++            // it with IXC in bits 0 and 4, then shift both to MXCSR.DE and PE.
++            // x9/w12 still hold the checked pointer and value, including any
++            // inexact result committed on entry to this path.
++            asm.emit(a64::orr_reg_shift(true, 13, 13, 17, a64::LSR, 63));
++            asm.emit(a64::orr_reg_shift(false, 13, 12, 13, LSL, 1));
++            asm.emit(a64::eor_reg(false, 11, 13, 12));
++            asm.cbz_to(false, 11, unchanged);
++            asm.emit(a64::str_imm(4, 13, 9, 0));
++        } else {
++            asm.emit(a64::lsl_imm(false, 13, 13, 1));
++            asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
++            asm.emit(a64::orr_reg(false, 13, 13, 17));
++            asm.cbz_to(false, 13, unchanged);
++            asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
++            asm.emit(a64::ldr_imm(4, 17, 14, 0));
++            asm.emit(a64::orr_reg(false, 17, 17, 13));
++            asm.emit(a64::str_imm(4, 17, 14, 0));
++        }
++        asm.bind(unchanged);
+         if !in_place {
+             if zero_high {
+                 // The low quadword of v0 into the home; FMOV D clears the high quadword.
+@@ -12192,26 +12198,34 @@
+         asm.emit(a64::fmov_w_s(17, 5));
+         asm.emit(a64::movz(false, 11, 0xff00, 1));
+         asm.emit(a64::sub_reg(true, 17, 11, 17, LSL, 0));
+-        asm.emit(a64::lsr_imm(true, 17, 17, 62));
+-        // Bit 1 of the shifted borrow is DE. fp_finish_impl masks it.
+-        // Integer classification leaves host FPSR untouched. Skip the
+-        // reset with default rounding and no exceptions except a masked
+-        // IXC when PE is already sticky. QC is independent of FP.
+-        let slow = self.asm.label();
++        self.packed_fp_status();
++    }
++
++    /// Prepare the full arithmetic path after integer classification. x14/x15
++    /// hold the host snapshot. Preserve x9/w12 for the guest status update.
++    fn packed_fp_status(&mut self) {
+         let ready = self.asm.label();
+-        self.asm.cbnz_to(true, 14, slow);
+-        self.asm.tbnz_to(12, 13, slow);
+-        self.asm.tbnz_to(12, 14, slow);
++        let reset = self.asm.label();
++        self.asm.emit(a64::and_imm(false, 13, 12, 0x6000).unwrap());
++        self.asm.emit(a64::orr_reg(true, 11, 13, 14));
++        self.asm.cbnz_to(true, 11, reset);
++        // With default rounding, ignore QC. The only other reusable flag is
++        // IXC, and only when guest PE is already sticky. A pending IXC from
++        // this chain has already been reflected in w12 on the range miss.
+         self.asm
+-            .emit(a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap());
+-        self.asm.cbz_to(true, 13, ready);
+-        self.asm.emit(a64::eor_imm(true, 13, 13, 0x10).unwrap());
+-        self.asm.cbnz_to(true, 13, slow);
+-        self.asm.tbz_to(12, 5, slow);
+-        self.asm.b_to(ready);
+-        self.asm.bind(slow);
++            .emit(a64::and_imm(true, 11, 15, !(1u64 << 27)).unwrap());
++        self.asm.cbz_to(true, 11, ready);
++        self.asm.emit(a64::and_imm(false, 10, 12, 0x20).unwrap());
++        self.asm
++            .emit(a64::eor_reg_shift(true, 11, 11, 10, a64::LSR, 1));
++        self.asm.cbz_to(true, 11, ready);
++        self.asm.bind(reset);
+         self.asm.emit(a64::msr_fpsr(31));
+-        self.fp_set_rounding_from(12);
++        // Reversing just MXCSR bits 13/14 puts them at 18/17. Shift to
++        // FPCR bits 23/22 to swap round-down and round-up.
++        self.asm.emit(a64::rbit(false, 13, 13));
++        self.asm.emit(a64::lsl_imm(false, 13, 13, 5));
++        self.asm.emit(a64::msr_fpcr(13));
+         self.asm.bind(ready);
+     }
+
+@@ -12774,8 +12788,8 @@
+         self.finish_bounded_fp(outside, slow, done);
+         // NaNs must exit before changing the destination or MXCSR. Infinity is exactly
+         // the threshold; any larger doubled magnitude has a nonzero NaN payload.
+-        self.asm.emit(a64::movz(false, 12, 0xff00, 1));
+-        self.asm.emit(a64::sub_reg(true, 13, 12, 10, LSL, 0));
++        self.asm.emit(a64::movz(false, 11, 0xff00, 1));
++        self.asm.emit(a64::sub_reg(true, 13, 11, 10, LSL, 0));
+         if carry {
+             // NaN replay bypasses fp_finish_impl. Earlier bounded operations
+             // may have changed FPSR without opening the deferred restore slot.
+@@ -12788,12 +12802,10 @@
+             self.asm.tbnz_to(13, 63, exit);
+         }
+         // For non-NaNs, x17 above the same threshold means a subnormal operand.
+-        // Shift the borrow into bit 1. fp_finish256 masks that bit for MXCSR.DE.
+-        self.asm.emit(a64::sub_reg(true, 17, 12, 17, LSL, 0));
+-        self.asm.emit(a64::lsr_imm(true, 17, 17, 62));
++        // fp_finish_impl folds the borrow into MXCSR.DE.
++        self.asm.emit(a64::sub_reg(true, 17, 11, 17, LSL, 0));
+         self.fp_preserve_home(dst);
+-        self.asm.emit(a64::msr_fpsr(31));
+-        self.fp_set_rounding();
++        self.packed_fp_status();
+         self.asm.emit(a64::fmla4s(0, 1, 6));
+         self.asm.emit(a64::fmla4s(dreg, freg, sreg));
+         // As in fp_finish256 the high half is committed only on success.
