@@ -8,7 +8,7 @@
   (`no-template`, `refused:*`, `no-code`), CPL, число и долю хост-времени после выхода.
 - **Доказательства прогонов:** `docs/reports/data/geekbench-turbo-profile-20261209/`
   (stderr с профилями бюджетов 50·10⁹ и 150·10⁹, summary и консоль полного прогона).
-- [Оптимизации BG160–BG179 и восстановление версий JIT](#bg160-167)
+- [Оптимизации BG160–BG180 и восстановление версий JIT](#bg160-167)
 - **Статус:** выполнены T2–T8. ISSUE-852/853/854 закрыты коммитом `dd6d09e`,
   ISSUE-855/856 (побочные эффекты и арифметика защитного обхода T6) — коммитом
   `340e467`. T1 отложен с анализом блокера ниже; контрольный замер после срезов —
@@ -5311,7 +5311,7 @@ Only single-vCPU runs are supported because multi-vCPU worker JIT PCs are not
 attributed by this sample path. Implementation checks do not launch a VM.
 
 <a id="bg160-167"></a>
-## BG160–BG179. Ускорение существующих операций Turbo JIT
+## BG160–BG180. Ускорение существующих операций Turbo JIT
 
 К 22 декабря 2026 года оптимизированы проверки VEX, загрузки YMM,
 классификация операндов и обновление MXCSR у соседних SSE и FMA.
@@ -5338,12 +5338,13 @@ attributed by this sample path. Implementation checks do not launch a VM.
 сложения и вычитания. В BG177 скалярные цепочки сохраняют XMM
 в регистрах при попадании в TLB. В BG178 расширен диапазон ADDPS
 и SUBPS при отключённых DAZ и FTZ. В BG179 режим округления переносится
-между операциями SSE и FMA. Эффект BG172–BG179 измерен на хосте.
+между операциями SSE и FMA. В BG180 упрощены повторное чтение m128
+и проверка малых операндов. Эффект BG172–BG180 измерен на хосте.
 
 ### Восстановление генератора для измерений
 
 В разделах воспроизведения «рабочая копия» означает состояние на момент
-конкретного опыта. В отдельной копии дерева BG179 начните с итогового
+конкретного опыта. В отдельной копии дерева BG180 начните с итогового
 `crates/od-machine/src/turbo/jit.rs`. В таблице строки идут в порядке
 обратного применения патчей. Остановитесь на требуемом варианте,
 затем следуйте инструкции соответствующего отчёта. Для A и выбранного
@@ -5351,6 +5352,7 @@ attributed by this sample path. Implementation checks do not launch a VM.
 
 | Отчёт | До обратного применения | Патч генератора | После обратного применения |
 |---|---|---|---|
+| [BG180](../reports/GEEKBENCH_BACKGROUND_BG180_2026-12-22.md) | BG180 K | [bg180-jit.patch](../reports/data/geekbench-bg180-jit.patch) | BG180 A = BG179 S |
 | [BG179](../reports/GEEKBENCH_BACKGROUND_BG179_2026-12-22.md) | BG179 S | [bg179-jit.patch](../reports/data/geekbench-bg179-jit.patch) | BG179 A = BG178 S |
 | [BG178](../reports/GEEKBENCH_BACKGROUND_BG178_2026-12-22.md) | BG178 S | [bg178-jit.patch](../reports/data/geekbench-bg178-jit.patch) | BG178 A = BG177 L |
 | [BG177](../reports/GEEKBENCH_BACKGROUND_BG177_2026-12-22.md) | BG177 L | [bg177-jit.patch](../reports/data/geekbench-bg177-jit.patch) | BG177 A = BG176 L |
@@ -5371,9 +5373,10 @@ attributed by this sample path. Implementation checks do not launch a VM.
 | [BG162](../reports/GEEKBENCH_BACKGROUND_BG162_2026-12-22.md) | BG162 E | [bg162-jit.patch](../reports/data/geekbench-bg162-jit.patch) | BG162 A = BG161 D |
 
 Например, для получения итогового варианта BG165 из корня отдельной
-копии BG179 выполните четырнадцать команд.
+копии BG180 выполните пятнадцать команд.
 
 ```sh
+git apply -R docs/reports/data/geekbench-bg180-jit.patch
 git apply -R docs/reports/data/geekbench-bg179-jit.patch
 git apply -R docs/reports/data/geekbench-bg178-jit.patch
 git apply -R docs/reports/data/geekbench-bg177-jit.patch
@@ -5765,3 +5768,23 @@ ADDPS и SUBPS допускают минимальное нормальное ч
 В обоих вариантах указателя кадра прошли по 615 тестов Turbo,
 по 17 пропущены. Независимое ревью и повторная проверка прошли
 без замечаний. Балл Geekbench в Debian не измерялся.
+
+### BG180. Повторные чтения m128 и малые операнды ADDPS и SUBPS
+
+[Измерения и воспроизведение](../reports/GEEKBENCH_BACKGROUND_BG180_2026-12-22.md).
+Turbo загружает m128 напрямую по сохранённому адресу RAM, сохраняя
+каждое чтение и каждый барьер TSO. В ADDPS и SUBPS повторная настройка
+окружения перенесена за быстрый путь. Проверка нижней границы использует
+результат первой редукции. Новых инструкций CPU нет.
+
+На 64 регистровых SUBPS с субнормальными входами прогретое время
+уменьшилось на 23,22% в TSO и на 22,73% в Relaxed. В обоих случаях
+выиграны 16 пар из 16. Для 48 SUBPS с одним m128 и одним накопителем
+при PE=0 в TSO получено −3,30% в новой пробе и −0,87% в пробе BG179.
+В 163 последовательностях из 204 размер кода уменьшился, в 41 остался
+прежним. Число сбросов в 24 проверках арен прежнее. Зависимость
+от длины цепочки и потери на отдельных входах отмечены в
+[ISSUE-877](../KNOWN_ISSUES.md#issue-877). В обеих конфигурациях
+указателя кадра прошли по 615 тестов Turbo, по 17 пропущены.
+Независимое ревью и повторная проверка теста прошли без замечаний.
+Балл Geekbench в Debian не измерялся.

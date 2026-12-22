@@ -26617,7 +26617,10 @@ fn packed_fp_memory_shares_admission_and_refreshes_the_snapshot_on_miss() {
             if name == "same RAM address" {
                 // Sharing a translation must not eliminate a guest load or a TSO fence.
                 let count = |word| words.iter().filter(|&&w| w == word).count();
-                assert_eq!(count(a64::ldr_q(1, 13, 0)), 3);
+                // Only the first load uses the translation result in x13.
+                // Both subsequent loads use the cached RAM pointer in x16.
+                assert_eq!(count(a64::ldr_q(1, 13, 0)), 1);
+                assert_eq!(count(a64::ldr_q(1, 16, 0)), 2);
                 assert_eq!(
                     count(0xD503_39BF),
                     if order == super::MemoryOrder::Tso {
@@ -26889,13 +26892,20 @@ fn packed_fp_repeated_memory_requires_identical_effective_addresses() {
             2,
         ),
         ("base changes", &[0x0f, 0x58, 0x03, 0x0f, 0x5c, 0x12], 2, 2),
-        // The first operation records IXC. The second takes the full path
-        // and the last must reuse the address with a newly resident destination.
+        // First record IXC, then take the full path on the largest
+        // subnormal. Loading the new homes for xmm2, xmm3 and xmm4 must
+        // preserve the RAM pointer all the way to the final SUBPS.
         (
-            "slow then fast",
-            &[0x0f, 0x58, 0x03, 0x0f, 0x5c, 0x13, 0x0f, 0x59, 0x1b],
-            3,
-            3,
+            "new destinations across repeated reads",
+            &[
+                0x0f, 0x58, 0x03, // addps xmm0,[rbx]
+                0x0f, 0x5c, 0x13, // subps xmm2,[rbx]
+                0x0f, 0x59, 0x1b, // mulps xmm3,[rbx]
+                0x0f, 0x58, 0x23, // addps xmm4,[rbx]
+                0x0f, 0x5c, 0x1b, // subps xmm3,[rbx]
+            ],
+            5,
+            5,
         ),
         (
             "store between loads",
@@ -26912,8 +26922,9 @@ fn packed_fp_repeated_memory_requires_identical_effective_addresses() {
             m.state.gpr[RBX as usize] = DATA;
             m.state.gpr[RDX as usize] = DATA + 16;
             set_fma256_operand(m, 0, 0x3f80_0000);
-            set_fma256_operand(m, 2, 1);
+            set_fma256_operand(m, 2, 0x007f_ffff);
             set_fma256_operand(m, 3, 0x4000_0000);
+            set_fma256_operand(m, 4, 0x3f00_0000);
             put(&m.bus, DATA, &0x3380_0000u32.to_le_bytes().repeat(4));
             put(&m.bus, DATA + 16, &0x3f80_0000u32.to_le_bytes().repeat(4));
         };

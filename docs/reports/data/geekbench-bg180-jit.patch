@@ -1,0 +1,182 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -8405,10 +8405,14 @@
+     /// first: a memory slow stub on the way here clobbers x16 (it returns the status
+     /// there), so the caller's x16 is not trusted.
+     fn xmm_ensure(&mut self, xmm: u8) {
++        self.xmm_ensure_with_scratch(xmm, 16);
++    }
++
++    fn xmm_ensure_with_scratch(&mut self, xmm: u8, base: u32) {
+         if !self.home_valid[usize::from(xmm)] {
+             let asm = &mut self.asm;
+-            asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_XMM));
+-            asm.emit(a64::ldr_q(Self::xmm_home(xmm), 16, 16 * u32::from(xmm)));
++            asm.emit(a64::ldr_imm(8, base, 21, super::CTX_XMM));
++            asm.emit(a64::ldr_q(Self::xmm_home(xmm), base, 16 * u32::from(xmm)));
+             self.home_valid[usize::from(xmm)] = true;
+         }
+     }
+@@ -12313,31 +12317,32 @@
+     }
+
+     fn bounded_fp_env(&mut self, slow: Label, carry: bool, allow_sticky_de: bool) -> Label {
++        // ADD/SUB with a predecessor use the out-of-line entry below.
++        debug_assert!(!carry || !allow_sticky_de);
+         let ready = self.asm.label();
+         if carry {
+-            // A nonzero x9 is the checked MXCSR pointer, w12 its value.
+-            // Guest rounding is already active. Helpers and the full path
+-            // restore the host environment and invalidate x9.
+             self.asm.cbnz_to(true, 9, ready);
+         }
+-        if carry && allow_sticky_de {
+-            // Only the ADD/SUB re-entry needs the extra upper-bound test.
+-            // Keep x16 (the next m128 address) intact by saving R8 in x0.
+-            block_call(&mut self.asm, 0, &mut self.packed_add_sub_env, |asm| {
+-                let reject = asm.label();
+-                Self::admit_packed(asm, carry, allow_sticky_de, reject);
+-                // Exception masks make an admitted MXCSR nonzero.
+-                asm.emit(a64::mov_reg(false, 13, 12));
+-                asm.emit(a64::ret());
+-                asm.bind(reject);
+-                asm.emit(a64::mov_reg(false, 13, 31));
+-            });
+-            self.asm.cbz_to(false, 13, slow);
+-        } else {
+-            Self::admit_packed(&mut self.asm, carry, allow_sticky_de, slow);
+-        }
++        Self::admit_packed(&mut self.asm, carry, allow_sticky_de, slow);
+         self.asm.bind(ready);
+         if carry { self.asm.label() } else { slow }
++    }
++
++    fn readmit_packed_add_sub(&mut self, fresh: Label, ready: Label, slow: Label) {
++        self.asm.bind(fresh);
++        // Only the ADD/SUB re-entry needs the extra upper-bound test.
++        // Keep x16 (the next m128 address) intact by saving R8 in x0.
++        block_call(&mut self.asm, 0, &mut self.packed_add_sub_env, |asm| {
++            let reject = asm.label();
++            Self::admit_packed(asm, true, true, reject);
++            // Exception masks make an admitted MXCSR nonzero.
++            asm.emit(a64::mov_reg(false, 13, 12));
++            asm.emit(a64::ret());
++            asm.bind(reject);
++            asm.emit(a64::mov_reg(false, 13, 31));
++        });
++        self.asm.cbnz_to(false, 13, ready);
++        self.asm.b_to(slow);
+     }
+
+     fn admit_packed(asm: &mut Asm, carry: bool, allow_sticky_de: bool, slow: Label) {
+@@ -12358,7 +12363,7 @@
+             // discover this on every consecutive range miss with PE clear.
+             asm.emit(a64::movz(false, 11, 0xfe00, 1));
+             Self::packed_add_sub_upper_bound(asm);
+-            asm.tbz_to(13, 63, slow);
++            asm.tbz_to(10, 63, slow);
+         }
+         asm.tbnz_to(15, 4, slow);
+         asm.bind(admitted);
+@@ -12561,9 +12566,8 @@
+         previous: Option<PackedFpNext>,
+         next: PackedFpNext,
+     ) {
+-        if previous.is_some_and(|prior| prior.reuse_m128) {
+-            self.asm.emit(a64::mov_reg(true, 13, 16));
+-        } else {
++        let repeated = previous.is_some_and(|prior| prior.reuse_m128);
++        if !repeated {
+             let aligned = previous.is_some_and(|p| p.carry);
+             if aligned {
+                 // As for MOVUPS, w17 survives the address calculation and TLB hit.
+@@ -12578,14 +12582,15 @@
+                 self.asm.emit(a64::mov_reg(false, 12, 17));
+             }
+         }
+-        self.asm.emit(a64::ldr_q(1, 13, 0));
++        self.asm
++            .emit(a64::ldr_q(1, if repeated { 16 } else { 13 }, 0));
+         if self.memory_order == super::MemoryOrder::Tso {
+             self.asm.emit(0xD503_39BF); // DMB ISHLD
+         }
+-        // Ensure dst after any fill. This may clobber x16, so save the
+-        // address last. Both arithmetic paths leave x16 alone on success.
+-        self.xmm_ensure(dst);
+-        if next.reuse_m128 {
++        // A new XMM home needs a scratch base. Keep the RAM pointer
++        // in x16 across repeated loads, even when the destination changes.
++        self.xmm_ensure_with_scratch(dst, if repeated { 13 } else { 16 });
++        if next.reuse_m128 && !repeated {
+             self.asm.emit(a64::mov_reg(true, 16, 13));
+         }
+     }
+@@ -12613,11 +12618,12 @@
+         }
+     }
+
+-    /// With w11 = 0xfe000000, x13 is negative iff every exponent in v4 is <= 253.
++    /// With w11 = 0xfe000000, x10 is negative iff every exponent in v4 is <= 253.
++    /// Preserve x13 for the lower-bound check on a range miss.
+     fn packed_add_sub_upper_bound(asm: &mut Asm) {
+         asm.emit(a64::umaxv4s(2, 4));
+-        asm.emit(a64::fmov_w_s(13, 2));
+-        asm.emit(a64::sub_reg(true, 13, 13, 11, LSL, 0));
++        asm.emit(a64::fmov_w_s(10, 2));
++        asm.emit(a64::sub_reg(true, 10, 10, 11, LSL, 0));
+     }
+
+     /// Use the bounds in v4/v5 without destroying them or changing NZCV.
+@@ -13065,29 +13071,39 @@
+             let done = self.asm.label();
+             let reuse = previous.is_some_and(|prior| prior.sse_source == Some(sreg));
+             self.packed_fp_bounds(dreg, sreg, reuse);
+-            let outside = self.bounded_fp_env(
+-                slow,
+-                previous.is_some_and(|next| next.carry),
+-                kind != SseFpArithKind::Mul,
+-            );
++            let carry = previous.is_some_and(|prior| prior.carry);
++            let add_sub = kind != SseFpArithKind::Mul;
++            let (outside, reenter) = if carry && add_sub {
++                // A checked MXCSR pointer in x9 means w12 and guest rounding
++                // are live. Fall through to the range gate. Only helpers and
++                // the full path clear x9 and need to repeat admission.
++                let fresh = self.asm.label();
++                let ready = self.asm.label();
++                self.asm.cbz_to(true, 9, fresh);
++                self.asm.bind(ready);
++                (self.asm.label(), Some((fresh, ready)))
++            } else {
++                (self.bounded_fp_env(slow, carry, add_sub), None)
++            };
+             let retry = self.packed_fp_range_gate(kind, outside);
+             self.asm
+                 .emit(Self::fp_arith_word(kind, shape, dreg, dreg, sreg));
+             self.finish_bounded_fp(done, next);
++            if let Some((fresh, ready)) = reenter {
++                self.readmit_packed_add_sub(fresh, ready, slow);
++            }
+             if let Some((check, ready)) = retry {
+                 // Sticky DE removes the lower bound. The upper bound still
+                 // applies to every lane, including when MXCSR was forwarded.
+                 self.asm.bind(check);
+-                // The range gate branched here with the cutoff still in w11.
++                // w11 still holds 0xfe000000, x13 the excess over that cutoff.
+                 Self::packed_add_sub_upper_bound(&mut self.asm);
+-                self.asm.tbz_to(13, 63, outside);
++                self.asm.tbz_to(10, 63, outside);
+                 self.asm.tbnz_to(12, 1, ready);
+-                // After ruling out high exponents, only nonzero subnormal
+-                // operands have wrapping -y > 0xff000000. The minimum
+-                // normal is exact at the boundary and needs no DE update.
+-                self.asm.emit(a64::umaxv4s(2, 5));
+-                self.asm.emit(a64::fmov_w_s(13, 2));
+-                self.asm.emit(a64::movz(false, 11, 0xff00, 1));
++                // max(y) is below the cutoff, so the excess came from -y.
++                // Only a nonzero subnormal has -y > 0xff000000, i.e.
++                // excess > 0x01000000. The minimum normal needs no DE.
++                self.asm.emit(a64::movz(false, 11, 0x0100, 1));
+                 self.asm.emit(a64::sub_reg(true, 13, 11, 13, LSL, 0));
+                 self.asm.tbz_to(13, 63, ready);
+             }
