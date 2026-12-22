@@ -6,7 +6,7 @@ kernel, fio and initramfs-tools from the Debian mirror. A Docker builder (Debian
 linux/amd64) makes the ext4 rootfs, kernel and initramfs; the host-side image tool then
 combines the FAT32 ESP and ext4 rootfs into one GPT firmware disk. The initramfs mounts
 that rootfs and runs `bench/run.sh`; the mode comes from the kernel command line (`od.nonce=bench-...`),
-so one image serves every test mode, including the short mapping diagnostic. The payload and versions are recorded in
+so one image serves every test mode, including the ELF map and same-process PC snapshot diagnostics. The payload and versions are recorded in
 `work/debian-bench/out/manifest.json`; the procedure and the run commands are in
 `docs/testing/DEBIAN_BENCH.md`.
 
@@ -192,6 +192,68 @@ case "$MODE" in
             kill -KILL "$target" 2>/dev/null || true
         fi
         wait "$launcher" 2>/dev/null || true
+        ;;
+    geekbench-pc-snapshot)
+        cd /opt/geekbench
+        log=/tmp/geekbench-pc-snapshot.log
+        status_file=/tmp/geekbench-pc-snapshot.status
+        : > "$log"
+        rm -f "$status_file"
+        # The host snapshot wrapper waits for this same process to enter Background Blur.
+        # Keep the licensed run alive after publishing its verified executable mapping.
+        (
+            unshare --net -- stdbuf -oL -eL setarch --addr-no-randomize ./geekbench6 --cpu
+            benchmark_status=$?
+            printf '%s\n' "$benchmark_status" > "$status_file"
+            echo "PC_SNAPSHOT_BENCH_EXIT status=$benchmark_status"
+            exit 0
+        ) 2>&1 | tee "$log" &
+        logger=$!
+        target=
+        attempt=0
+        while kill -0 "$logger" 2>/dev/null && [ "$attempt" -lt 100 ]; do
+            for proc in /proc/[0-9]*; do
+                [ -r "$proc/exe" ] || continue
+                executable=$(readlink "$proc/exe" 2>/dev/null) || continue
+                if [ "$executable" = "/opt/geekbench/geekbench_x86_64" ]; then
+                    target=${proc#/proc/}
+                    break
+                fi
+            done
+            [ -n "$target" ] && break
+            attempt=$((attempt + 1))
+            sleep 0.1
+        done
+        map_status=not-captured
+        if [ -n "$target" ] && kill -0 "$target" 2>/dev/null; then
+            personality=$(cat "/proc/$target/personality" 2>/dev/null || true)
+            executable=$(readlink "/proc/$target/exe" 2>/dev/null || true)
+            elf_sha=$(sha256sum "/proc/$target/exe" 2>/dev/null | awk '{print $1}')
+            if [ "$executable" = "/opt/geekbench/geekbench_x86_64" ] \
+                && [ -n "$personality" ] && [ $((0x$personality & 262144)) -ne 0 ] \
+                && [ "${#elf_sha}" -eq 64 ]; then
+                mapping=$(awk -v pid="$target" -v personality="$personality" -v sha="$elf_sha" \
+                    '$2 == "r-xp" && $3 == "00000000" && $6 == "/opt/geekbench/geekbench_x86_64" { \
+                        split($1, range, "-"); \
+                        printf "ELF_MAP status=captured pid=%s start=%s end=%s perms=%s offset=%s personality=%s launch=setarch-addr-no-randomize path=%s sha256=%s\n", pid, range[1], range[2], $2, $3, personality, $6, sha; exit \
+                    }' "/proc/$target/maps")
+                if [ -n "$mapping" ]; then
+                    printf '%s\n' "$mapping"
+                    map_status=captured
+                fi
+            fi
+        fi
+        if [ "$map_status" != captured ]; then
+            echo "ELF_MAP status=not-captured pid=${target:-0} path=/opt/geekbench/geekbench_x86_64"
+            STATUS=2
+        fi
+        wait "$logger" || true
+        if benchmark_status=$(read_section_bench_status "$status_file"); then
+            STATUS=$benchmark_status
+        else
+            STATUS=2
+        fi
+        echo "PC_SNAPSHOT_END mode=$MODE map_status=$map_status"
         ;;
     geekbench-section-window)
         cd /opt/geekbench
@@ -388,7 +450,7 @@ case "$MODE" in
         done
         ;;
     *)
-        echo "no mode: boot with od.nonce=bench-geekbench, bench-disk, bench-geekbench-map, bench-geekbench-rip-hit, or bench-geekbench-section-window"
+        echo "no mode: boot with od.nonce=bench-geekbench, bench-disk, bench-geekbench-map, bench-geekbench-rip-hit, bench-geekbench-section-window, or bench-geekbench-pc-snapshot"
         ;;
 esac
 echo "ODBENCH-END mode=$MODE seconds=$(( $(date +%s) - START )) status=$STATUS"

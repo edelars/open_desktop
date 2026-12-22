@@ -5294,3 +5294,17 @@ selected sections for analysis. Use `--sample-seconds` for a bounded 1–30 seco
 and each sample's artifact metadata. Sampling does not change section-window completion, but its
 run must not be used as an A/A/A timing sample or a performance claim. Default is
 off; no VM was launched for this tooling change.
+
+### Diagnostic-only single-vCPU Background Blur PC snapshot
+
+`geekbench-pc-snapshot` reuses `background_pc_snapshot_runner.py` for one
+Single-Core Background Blur host sample at +315 seconds and its same-process
+Turbo publication map. Its firmware recipe launches the exact Geekbench ELF
+inside `unshare --net` and `setarch --addr-no-randomize`, publishes a live-PID
+`ELF_MAP` record with executable offset-zero mapping and ELF SHA-256, then keeps
+the guest workload running for the helper. Host acceptance checks the guest ELF
+hash against the image manifest and requires the sealed sample/map/pre/ready
+hashes plus runner/source-manifest provenance. A valid capture is not a score,
+benchmark completion, guest-instruction retirement proof, or performance result.
+Only single-vCPU runs are supported because multi-vCPU worker JIT PCs are not
+attributed by this sample path. Implementation checks do not launch a VM.

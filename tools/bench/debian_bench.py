@@ -4,8 +4,8 @@
 The image is built by `tools/build/make_debian_bench.py` (see docs/testing/DEBIAN_BENCH.md):
 one GPT disk with a FAT32 ESP and an ext4 Debian partition containing Geekbench 6 and fio. The image is the same for every
 run; the mode is a key on the kernel command line (`od.nonce=bench-geekbench`,
-`od.nonce=bench-geekbench-map`, `od.nonce=bench-geekbench-rip-hit`, or
-`od.nonce=bench-disk`).
+`od.nonce=bench-geekbench-map`, `od.nonce=bench-geekbench-rip-hit`,
+`od.nonce=bench-geekbench-pc-snapshot`, or `od.nonce=bench-disk`).
 
     python3 tools/bench/debian_bench.py --vcpus 1 --mode disk
     python3 tools/bench/debian_bench.py --vcpus 4 --mode geekbench
@@ -55,6 +55,9 @@ ACPI = ROOT / "tests" / "fixtures" / "guest" / "stage6" / "smp-init"
 ACPI_MANIFEST_HASH = "94ddada367e48ff19c2b79879797829214b533fa97e4ba20a8128c222e6c615a"
 SECTION_WINDOW_MODE = "geekbench-section-window"
 SECTION_WINDOW_GUEST_MODE = SECTION_WINDOW_MODE
+PC_SNAPSHOT_MODE = "geekbench-pc-snapshot"
+PC_SNAPSHOT_BUDGET = 3_000_000_000_000
+PC_SNAPSHOT_RUNNER_NAME = "background_pc_snapshot_runner.py"
 SECTION_WINDOW_LOAD_BIAS = 0x555555400000
 SECTION_WINDOW_READER_POLL_NS = 5_000_000
 SECTION_WINDOW_SAMPLE_DEFAULT_SECONDS = 3
@@ -80,17 +83,20 @@ EXPECTED_GEEKBENCH_SECTIONS = (
     "Running Structure from Motion",
 )
 SECTION_WINDOW_SAMPLE_CHOICES = tuple(section.removeprefix("Running ") for section in EXPECTED_GEEKBENCH_SECTIONS)
-MODES = ("geekbench", "geekbench-map", "geekbench-rip-hit", SECTION_WINDOW_MODE, "disk")
+MODES = ("geekbench", "geekbench-map", "geekbench-rip-hit", SECTION_WINDOW_MODE,
+         PC_SNAPSHOT_MODE, "disk")
 # A boot to the bench script is ~2.4e9 instructions; the tests below add their own work.
 DEFAULT_BUDGET = {"disk": 20_000_000_000, "geekbench": 150_000_000_000,
                   "geekbench-map": 20_000_000_000,
                   # The 7e12 ceiling exceeds the historical full run (~5.82e12).
                   "geekbench-rip-hit": 1_000_000_000_000,
-                  SECTION_WINDOW_MODE: 7_000_000_000_000}
+                  SECTION_WINDOW_MODE: 7_000_000_000_000,
+                  PC_SNAPSHOT_MODE: PC_SNAPSHOT_BUDGET}
 # The timeout is the safety net above the budget at the measured rate (~2M guest instructions
 # per host second): 20e9 -> 4 h, 150e9 -> 48 h. The budget is the intended limit.
 DEFAULT_TIMEOUT_S = {"disk": 14_400, "geekbench": 172_800, "geekbench-map": 600,
-                     "geekbench-rip-hit": 3_600, SECTION_WINDOW_MODE: 3_600}
+                     "geekbench-rip-hit": 3_600, SECTION_WINDOW_MODE: 3_600,
+                     PC_SNAPSHOT_MODE: 3_600}
 # A separate wall-clock cap for firmware runs. Unlike the instruction budget, it starts only
 # after image preparation, immediately before the native runner is spawned.
 HOST_TIMEOUT_GRACE_S = 30
@@ -101,6 +107,12 @@ ELF_MAP_LINE = re.compile(
     r"ELF_MAP status=captured pid=\d+ start=([0-9a-fA-F]+) end=([0-9a-fA-F]+) "
     r"perms=r-xp offset=00000000 personality=([0-9a-fA-F]{8}) "
     r"launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64"
+)
+PC_SNAPSHOT_ELF_MAP_LINE = re.compile(
+    r"ELF_MAP status=captured pid=(\d+) start=([0-9a-fA-F]+) end=([0-9a-fA-F]+) "
+    r"perms=r-xp offset=00000000 personality=([0-9a-fA-F]{8}) "
+    r"launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64 "
+    r"sha256=([0-9a-fA-F]{64})"
 )
 ADDR_NO_RANDOMIZE = 0x00040000
 
@@ -670,6 +682,85 @@ def elf_map_capture_status(mode: str, lines: list[str]) -> str | None:
     return "not-captured"
 
 
+def pc_snapshot_elf_map_status(lines: list[str], expected_sha256: str) -> tuple[str, dict | None]:
+    """Validate the same-PID, no-ASLR, executable offset-zero Geekbench mapping."""
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
+        return "invalid-expected-hash", None
+    for line in lines:
+        match = PC_SNAPSHOT_ELF_MAP_LINE.fullmatch(line)
+        if not match:
+            continue
+        pid, start, end, personality, elf_sha = match.groups()
+        mapping = {
+            "pid": int(pid), "start": int(start, 16), "end": int(end, 16),
+            "personality": int(personality, 16), "elf_sha256": elf_sha.lower(),
+        }
+        if mapping["pid"] <= 0 or mapping["end"] <= mapping["start"]:
+            return "invalid-map-range", mapping
+        if not mapping["personality"] & ADDR_NO_RANDOMIZE:
+            return "addr-no-randomize-not-set", mapping
+        if mapping["elf_sha256"] != expected_sha256.lower():
+            return "elf-hash-mismatch", mapping
+        return "captured", mapping
+    return "not-captured", None
+
+
+def pc_snapshot_sidecar_status(
+    out_dir: Path, expected_runner_sha256: str | None = None, expected_source_sha256: str | None = None,
+) -> tuple[str, dict | None]:
+    """Require the sampler's sealed sample/map/pre/ready artifacts before use."""
+    observation_path = out_dir / "section-observation.txt"
+    bounds_path = out_dir / "background-pc-bounds.json"
+    try:
+        observation = observation_path.read_text(errors="strict")
+        bounds = json.loads(bounds_path.read_text())
+    except FileNotFoundError:
+        return "sidecar-missing", None
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return "sidecar-invalid", None
+    stop_lines = [line.strip() for line in observation.splitlines() if line.strip().startswith("stop_reason=")]
+    pending_seal = (
+        re.fullmatch(r"stop_reason=snapshot_pending_seal stop_time=[0-9]+(?:\.[0-9]+)?", stop_lines[0])
+        if stop_lines else None
+    )
+    if len(stop_lines) != 2 or pending_seal is None or stop_lines[1] != "stop_reason=snapshot_ready":
+        return "snapshot-not-ready", bounds if isinstance(bounds, dict) else None
+    if not isinstance(bounds, dict):
+        return "sidecar-invalid", None
+    required = ("pid", "runner_sha256", "source_sha256", "start_mono_ns", "end_mono_ns",
+                "sample_sha256", "map_sha256", "ready_sha256", "pre_sha256")
+    if any(key not in bounds for key in required):
+        return "sidecar-invalid", bounds
+    if (not isinstance(bounds["pid"], int) or bounds["pid"] <= 0
+            or any(not isinstance(bounds[key], int) or bounds[key] <= 0
+                   for key in ("start_mono_ns", "end_mono_ns"))
+            or bounds["end_mono_ns"] <= bounds["start_mono_ns"]
+            or not 3_500_000_000 <= bounds["end_mono_ns"] - bounds["start_mono_ns"] <= 8_000_000_000
+            or any(not isinstance(bounds[key], str) or not re.fullmatch(r"[0-9a-f]{64}", bounds[key])
+                   for key in ("runner_sha256", "source_sha256", "sample_sha256", "map_sha256",
+                               "ready_sha256", "pre_sha256"))):
+        return "sidecar-invalid", bounds
+    if expected_runner_sha256 is not None and bounds["runner_sha256"] != expected_runner_sha256:
+        return "sidecar-provenance-mismatch", bounds
+    if expected_source_sha256 is not None and bounds["source_sha256"] != expected_source_sha256:
+        return "sidecar-provenance-mismatch", bounds
+    artifacts = {
+        "sample_sha256": out_dir / "background-pc-sample.txt",
+        "map_sha256": out_dir / "background-pc.map",
+        "ready_sha256": out_dir / "background-pc.ready",
+        "pre_sha256": out_dir / "background-pc.pre",
+    }
+    for key, path in artifacts.items():
+        try:
+            if path.stat().st_size == 0:
+                return "sidecar-invalid", bounds
+            if sha256_file(path) != bounds[key]:
+                return "sidecar-hash-mismatch", bounds
+        except OSError:
+            return "sidecar-missing", bounds
+    return "captured", bounds
+
+
 def section_window_bias_status(lines: list[str]) -> str:
     for line in lines:
         match = ELF_MAP_LINE.fullmatch(line)
@@ -747,6 +838,27 @@ def rip_hit_bias_status(args: argparse.Namespace, lines: list[str]) -> str | Non
                 return "addr-no-randomize-not-set"
             return "verified" if int(match.group(1), 16) == expected_bias else "bias-mismatch"
     return "not-captured"
+
+
+def expected_geekbench_elf_sha256(artifacts_dir: Path) -> str:
+    manifest = json.loads((artifacts_dir / "manifest.json").read_text())
+    digest = manifest["geekbench"]["x86_64_sha256"]
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        raise ValueError("manifest has no valid geekbench.x86_64_sha256")
+    return digest.lower()
+
+
+def pc_snapshot_host_preflight() -> str | None:
+    """Refuse before boot if the privileged macOS sample path cannot succeed."""
+    if sys.platform != "darwin":
+        return "--mode geekbench-pc-snapshot requires macOS"
+    if not SAMPLE_TOOL.is_file():
+        return "--mode geekbench-pc-snapshot requires /usr/bin/sample"
+    if os.environ.get("OD_SAMPLE_VIA_SUDO_NICE") != "1":
+        return "--mode geekbench-pc-snapshot requires OD_SAMPLE_VIA_SUDO_NICE=1"
+    if shutil.which("sudo") is None:
+        return "--mode geekbench-pc-snapshot requires sudo for /usr/bin/sample"
+    return None
 
 
 def run_native(command: list[str], out_dir: Path, host_timeout_s: int | None) -> tuple[int, bool, bool]:
@@ -843,7 +955,7 @@ def firmware_runner_command(
         "--nvme-pci",
         "--nvram-in", str(seed), "--nvram-out", str(out_dir / "nvram.out"),
         "--com1-out", str(com1),
-        *(["--com1-live", str(out_dir / "com1-live.txt")] if args.com1_live or args.mode == SECTION_WINDOW_MODE else []),
+        *(["--com1-live", str(out_dir / "com1-live.txt")] if args.com1_live or args.mode in (SECTION_WINDOW_MODE, PC_SNAPSHOT_MODE) else []),
         "--budget", str(budget), "--ram-mib", str(args.ram_mib),
         "--cpu-loop", "unified", "--guest", "windows", "--msr-unknown", "gp",
         *(
@@ -1095,6 +1207,43 @@ def main(argv: list[str] | None = None) -> int:
                 f"--mode {SECTION_WINDOW_MODE} allows only --stop-snapshot as an optional diagnostic; "
                 "other diagnostics and --no-write-cache are not allowed"
             )
+    if args.mode == PC_SNAPSHOT_MODE:
+        if args.path != "firmware":
+            parser.error(f"--mode {PC_SNAPSHOT_MODE} requires --path firmware")
+        if args.vcpus != 1:
+            parser.error(f"--mode {PC_SNAPSHOT_MODE} requires --vcpus 1")
+        if args.quantum != 65_536:
+            parser.error(f"--mode {PC_SNAPSHOT_MODE} requires --quantum 65536")
+        if args.budget is not None and args.budget != PC_SNAPSHOT_BUDGET:
+            parser.error(f"--mode {PC_SNAPSHOT_MODE} requires --budget {PC_SNAPSHOT_BUDGET}")
+        if args.host_timeout_s is not None:
+            parser.error(f"--mode {PC_SNAPSHOT_MODE} does not support --host-timeout-s")
+        if args.runner.resolve() != (ROOT / "tools" / "bench" / PC_SNAPSHOT_RUNNER_NAME).resolve():
+            parser.error(f"--mode {PC_SNAPSHOT_MODE} requires --runner tools/bench/{PC_SNAPSHOT_RUNNER_NAME}")
+        native_runner = os.environ.get("OD_SECTION_RUNNER")
+        source_manifest = os.environ.get("OD_PC_SNAPSHOT_SOURCE_MANIFEST")
+        if not native_runner or not Path(native_runner).is_file() or not os.access(native_runner, os.X_OK):
+            parser.error(f"--mode {PC_SNAPSHOT_MODE} requires executable OD_SECTION_RUNNER")
+        if not source_manifest or not Path(source_manifest).is_file():
+            parser.error(f"--mode {PC_SNAPSHOT_MODE} requires existing OD_PC_SNAPSHOT_SOURCE_MANIFEST")
+        args.pc_snapshot_native_runner = Path(native_runner).resolve()
+        args.pc_snapshot_source_manifest = Path(source_manifest).resolve()
+        try:
+            args.pc_snapshot_native_runner_sha256 = sha256_file(args.pc_snapshot_native_runner)
+            args.pc_snapshot_source_manifest_sha256 = sha256_file(args.pc_snapshot_source_manifest)
+        except OSError as error:
+            parser.error(f"--mode {PC_SNAPSHOT_MODE} could not hash sampler inputs: {error}")
+        if not args.turbo_profile:
+            parser.error(f"--mode {PC_SNAPSHOT_MODE} requires --turbo-profile for the existing PC snapshot helper")
+        preflight_error = pc_snapshot_host_preflight()
+        if preflight_error is not None:
+            parser.error(preflight_error)
+        if args.turbo_stats or args.stop_snapshot or args.page_fault_signature or args.no_write_cache:
+            parser.error(f"--mode {PC_SNAPSHOT_MODE} allows only the required --turbo-profile diagnostic")
+        try:
+            args.pc_snapshot_elf_sha256 = expected_geekbench_elf_sha256(args.artifacts_dir)
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+            parser.error(f"--mode {PC_SNAPSHOT_MODE} requires a valid Geekbench ELF hash in manifest.json: {error}")
     if args.mode == "geekbench-map" and args.path != "firmware":
         parser.error("--mode geekbench-map requires --path firmware")
     if args.mode == "geekbench-map" and args.vcpus != 4:
@@ -1171,6 +1320,19 @@ def main(argv: list[str] | None = None) -> int:
         if stale:
             print(f"section-window output directory contains stale artifacts: {stale[0]}", file=sys.stderr)
             return 2
+    if args.mode == PC_SNAPSHOT_MODE:
+        stale_names = (
+            "com1-live.txt", "background-pc.map", "background-pc.ready", "background-pc.pre",
+            "background-pc.detail", "background-pc-sample.txt", "background-pc-bounds.json",
+            "background-pc-sample-clock.json", "background-pc-map-clock.json",
+            "background-pc-sample-clock.json.partial", "background-pc-map-clock.json.partial",
+            "section-observation.txt", "publication-log", "stdout.txt", "stderr.txt", "console.txt",
+            "summary.json", "boot.json", "nvram.out", "seed.nv", "com1.bin", "working.raw",
+        )
+        stale = [out_dir / name for name in stale_names if (out_dir / name).exists()]
+        if stale:
+            print(f"pc-snapshot output directory contains stale artifacts: {stale[0]}", file=sys.stderr)
+            return 2
     if args.mode == "geekbench-rip-hit":
         error = validate_rip_hit_output_path(args.rip_hit_spec, out_dir)
         if error is not None:
@@ -1205,6 +1367,20 @@ def main(argv: list[str] | None = None) -> int:
     geekbench = [line for line in console.splitlines() if "Geekbench" in line or "score" in line.lower()]
     elf_map_lines = [line for line in console.splitlines() if line.startswith("ELF_MAP ")]
     elf_map_status = elf_map_capture_status(args.mode, elf_map_lines)
+    pc_snapshot_map_status, pc_snapshot_map = (
+        pc_snapshot_elf_map_status(elf_map_lines, args.pc_snapshot_elf_sha256)
+        if args.mode == PC_SNAPSHOT_MODE else (None, None)
+    )
+    pc_snapshot_sidecar, pc_snapshot_bounds = (
+        pc_snapshot_sidecar_status(
+            out_dir, args.pc_snapshot_native_runner_sha256, args.pc_snapshot_source_manifest_sha256
+        ) if args.mode == PC_SNAPSHOT_MODE else (None, None)
+    )
+    pc_snapshot_usable = (
+        args.mode == PC_SNAPSHOT_MODE
+        and pc_snapshot_map_status == "captured"
+        and pc_snapshot_sidecar == "captured"
+    )
     guest_completed = result_completed(completion["completed"], args.mode, elf_map_status)
     rip_hit = rip_hit_sidecar(args)
     rip_hit_bias = rip_hit_bias_status(args, elf_map_lines)
@@ -1287,7 +1463,7 @@ def main(argv: list[str] | None = None) -> int:
         "path": args.path,
         "mode": args.mode,
         "artifacts_dir": str(artifacts),
-        "diagnostic_only": args.mode in ("geekbench-map", "geekbench-rip-hit", SECTION_WINDOW_MODE),
+        "diagnostic_only": args.mode in ("geekbench-map", "geekbench-rip-hit", SECTION_WINDOW_MODE, PC_SNAPSHOT_MODE),
         "stop_snapshot": {
             "requested": bool(args.stop_snapshot),
             "diagnostic_opt_in": args.mode == SECTION_WINDOW_MODE and bool(args.stop_snapshot),
@@ -1345,6 +1521,23 @@ def main(argv: list[str] | None = None) -> int:
     }
     if section_window is not None:
         summary["section_window"] = section_window
+    if args.mode == PC_SNAPSHOT_MODE:
+        summary.update({
+            "diagnostic_complete": pc_snapshot_usable,
+            "diagnostic_capture_conclusion": "snapshot-captured" if pc_snapshot_usable else "incomplete",
+            "pc_snapshot_capture_status": "captured" if pc_snapshot_usable else "incomplete",
+            "pc_snapshot_usable": pc_snapshot_usable,
+            "pc_snapshot_elf_map_status": pc_snapshot_map_status,
+            "pc_snapshot_elf_map": pc_snapshot_map,
+            "pc_snapshot_expected_elf_sha256": args.pc_snapshot_elf_sha256,
+            "pc_snapshot_native_runner": str(args.pc_snapshot_native_runner),
+            "pc_snapshot_native_runner_sha256": args.pc_snapshot_native_runner_sha256,
+            "pc_snapshot_source_manifest": str(args.pc_snapshot_source_manifest),
+            "pc_snapshot_source_manifest_sha256": args.pc_snapshot_source_manifest_sha256,
+            "pc_snapshot_sidecar_status": pc_snapshot_sidecar,
+            "pc_snapshot_bounds": pc_snapshot_bounds,
+            "pc_snapshot_sample_is_performance_data": False,
+        })
     if args.page_fault_signature is not None:
         summary["page_fault_signature"] = args.page_fault_signature.lower()
     if args.path == "linux-direct":
@@ -1354,6 +1547,8 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(summary, indent=2))
     if args.mode == SECTION_WINDOW_MODE:
         return 0 if section_window and section_window["capture_status"] == "captured" else 1
+    if args.mode == PC_SNAPSHOT_MODE:
+        return 0 if pc_snapshot_usable else 1
     return 0 if (diagnostic_complete if args.mode == "geekbench-rip-hit" else completed) else 1
 
 

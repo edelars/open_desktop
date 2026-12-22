@@ -213,6 +213,61 @@ sudo -n nice -n -5 su senya -c "cd '$(pwd)' && python3 tools/bench/debian_bench.
 Итоговый nice процесса после запуска надо подтвердить отдельно. Не трактовать
 количество hits как время или ускорение.
 
+### Single-vCPU same-process Background Blur PC snapshot
+
+`geekbench-pc-snapshot` — отдельный диагностический режим для одного
+Single-Core Background Blur sample и карты публикаций Turbo в том же запуске.
+Он требует firmware/unified, ровно один vCPU, quantum `65536`, budget
+`3e12`, `--turbo-profile`, `--runner tools/bench/background_pc_snapshot_runner.py`,
+`OD_SECTION_RUNNER` с фактическим native runner и
+`OD_PC_SNAPSHOT_SOURCE_MANIFEST` с его исходными hash inputs. Host wrapper
+до boot также требует macOS `/usr/bin/sample`, доступный `sudo` и
+`OD_SAMPLE_VIA_SUDO_NICE=1`. Это включает проверенный путь запуска `sample`
+через `sudo -n nice -n 0`; отсутствующие prerequisites завершают preflight без VM.
+
+В госте Geekbench 6.3.0 запускается как `unshare --net -- stdbuf -oL -eL
+setarch --addr-no-randomize ./geekbench6 --cpu`. Режим сканирует `/proc` на
+точный executable `/opt/geekbench/geekbench_x86_64`, пока найденный PID жив,
+проверяет его `personality`, executable offset-zero mapping и SHA-256
+`/proc/PID/exe`, затем передаёт один `ELF_MAP` в COM1. После этого гостевой
+процесс продолжает работу: существующий host helper ожидает Background Blur и
+создаёт sample и causal publication map примерно на 315-й секунде этой секции.
+Запуск не прекращается на маркере и не пытается загрузить score через сеть.
+
+Host считает PC snapshot пригодным только при совпадении ELF SHA с
+`manifest.json`, валидном no-ASLR mapping и проверенном
+`background-pc-bounds.json`: observation должен завершиться
+`stop_reason=snapshot_ready`, а sample/map/ready/pre файлы должны совпасть с
+записанными SHA-256 и runner/source provenance. Это не benchmark completion и
+не результат производительности. Сэмпл является host stack profile
+`/usr/bin/sample`, а Turbo publication map связывает опубликованные host PCs с
+JIT блоками в этом же процессе. Он не доказывает выполнение конкретной
+инструкции гостем и не даёт оснований переносить старую гипотезу о `sgemm_avx_common`.
+
+```sh
+L="$(pwd)"
+python3 tools/build/make_debian_bench.py --out work/debian-bench/out-geekbench-pc-snapshot
+run="work/debian-bench/runs/geekbench-pc-snapshot-$(date -u +%Y%m%d-%H%M%S)"
+source_manifest="$L/work/debian-bench/pc-snapshot-sources.sha256"
+shasum -a 256 "$L/target/release/od-runner" \
+  "$L/tools/bench/background_pc_snapshot_runner.py" "$L/tools/bench/turbo_pc_map.py" \
+  > "$source_manifest"
+sudo -n nice -n -5 su "$USER" -c "cd '$L' && \
+  OD_SECTION_RUNNER='$L/target/release/od-runner' \
+  OD_PC_SNAPSHOT_SOURCE_MANIFEST='$source_manifest' \
+  OD_SAMPLE_VIA_SUDO_NICE=1 \
+  python3 tools/bench/debian_bench.py \
+    --artifacts-dir work/debian-bench/out-geekbench-pc-snapshot \
+    --runner tools/bench/background_pc_snapshot_runner.py \
+    --vcpus 1 --mode geekbench-pc-snapshot --budget 3000000000000 \
+    --turbo-profile --out-dir '$run'"
+```
+
+The command is for a later bounded diagnostic run; the source manifest must be
+prepared from the exact runner and `turbo_pc_map.py` inputs. Summary field
+`pc_snapshot_usable=true` is the only acceptance signal. No VM or Geekbench run
+is part of this implementation check.
+
 ### Чистое окно Object Detection → Background Blur
 
 `geekbench-section-window` измеряет интервал между первыми полученными

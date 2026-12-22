@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -15,10 +16,15 @@ from unittest import mock
 
 from debian_bench import (
     EXPECTED_GEEKBENCH_SECTIONS,
+    PC_SNAPSHOT_MODE,
     SECTION_WINDOW_MODE,
     SectionWindowHostSampler,
     SectionWindowObserver,
     elf_map_capture_status,
+    expected_geekbench_elf_sha256,
+    pc_snapshot_elf_map_status,
+    pc_snapshot_host_preflight,
+    pc_snapshot_sidecar_status,
     firmware_runner_command,
     main,
     rip_hit_bias_status,
@@ -79,6 +85,92 @@ class SampleCompletedTests(unittest.TestCase):
 
 
 class HostTimeoutTests(unittest.TestCase):
+    def test_pc_snapshot_preflight_requires_sample_privilege_path_before_boot(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            sample = Path(temp) / "sample"
+            sample.write_text("sample tool")
+            with (
+                mock.patch("debian_bench.sys.platform", "linux"),
+                mock.patch("debian_bench.SAMPLE_TOOL", sample),
+                mock.patch("debian_bench.shutil.which", return_value="/usr/bin/sudo"),
+                mock.patch.dict(os.environ, {"OD_SAMPLE_VIA_SUDO_NICE": "1"}),
+            ):
+                self.assertIn("requires macOS", pc_snapshot_host_preflight())
+            with (
+                mock.patch("debian_bench.sys.platform", "darwin"),
+                mock.patch("debian_bench.SAMPLE_TOOL", sample),
+                mock.patch("debian_bench.shutil.which", return_value="/usr/bin/sudo"),
+                mock.patch.dict(os.environ, {}, clear=True),
+            ):
+                self.assertIn("OD_SAMPLE_VIA_SUDO_NICE=1", pc_snapshot_host_preflight())
+            absent_sample = Path(temp) / "absent-sample"
+            with (
+                mock.patch("debian_bench.sys.platform", "darwin"),
+                mock.patch("debian_bench.SAMPLE_TOOL", absent_sample),
+                mock.patch("debian_bench.shutil.which", return_value="/usr/bin/sudo"),
+                mock.patch.dict(os.environ, {"OD_SAMPLE_VIA_SUDO_NICE": "1"}),
+            ):
+                self.assertIn("requires /usr/bin/sample", pc_snapshot_host_preflight())
+            with (
+                mock.patch("debian_bench.sys.platform", "darwin"),
+                mock.patch("debian_bench.SAMPLE_TOOL", sample),
+                mock.patch("debian_bench.shutil.which", return_value=None),
+                mock.patch.dict(os.environ, {"OD_SAMPLE_VIA_SUDO_NICE": "1"}),
+            ):
+                self.assertIn("requires sudo", pc_snapshot_host_preflight())
+            with (
+                mock.patch("debian_bench.sys.platform", "darwin"),
+                mock.patch("debian_bench.SAMPLE_TOOL", sample),
+                mock.patch("debian_bench.shutil.which", return_value="/usr/bin/sudo"),
+                mock.patch.dict(os.environ, {"OD_SAMPLE_VIA_SUDO_NICE": "1"}),
+            ):
+                self.assertIsNone(pc_snapshot_host_preflight())
+
+    def test_pc_snapshot_requires_firmware_and_single_vcpu(self) -> None:
+        for argv, expected in (
+            (["--path", "linux-direct", "--mode", PC_SNAPSHOT_MODE], "requires --path firmware"),
+            (["--mode", PC_SNAPSHOT_MODE, "--vcpus", "4"], "requires --vcpus 1"),
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                main(argv)
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn(expected, stderr.getvalue())
+
+    def test_pc_snapshot_requires_native_runner_manifest_and_profile_wrapper_contract(self) -> None:
+        wrapper = Path(__file__).resolve().parent / "background_pc_snapshot_runner.py"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            native = root / "od-runner"
+            source = root / "sources.sha256"
+            native.write_bytes(b"native runner")
+            native.chmod(0o755)
+            source.write_text("source inputs\n")
+            env = {
+                **os.environ,
+                "OD_SECTION_RUNNER": str(native),
+                "OD_PC_SNAPSHOT_SOURCE_MANIFEST": str(source),
+            }
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                main(["--mode", PC_SNAPSHOT_MODE, "--runner", str(wrapper)])
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn("requires --turbo-profile", stderr.getvalue())
+
+    def test_pc_snapshot_rejects_missing_source_manifest_before_runner_start(self) -> None:
+        wrapper = Path(__file__).resolve().parent / "background_pc_snapshot_runner.py"
+        with tempfile.TemporaryDirectory() as temp:
+            native = Path(temp) / "od-runner"
+            native.write_bytes(b"native runner")
+            native.chmod(0o755)
+            stderr = io.StringIO()
+            env = {**os.environ, "OD_SECTION_RUNNER": str(native)}
+            env.pop("OD_PC_SNAPSHOT_SOURCE_MANIFEST", None)
+            with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+                main(["--mode", PC_SNAPSHOT_MODE, "--runner", str(wrapper), "--turbo-profile"])
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn("requires existing OD_PC_SNAPSHOT_SOURCE_MANIFEST", stderr.getvalue())
+
     def test_geekbench_map_is_firmware_only(self) -> None:
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
@@ -171,6 +263,24 @@ class HostTimeoutTests(unittest.TestCase):
 
 
 class GeekbenchMapRecipeTests(unittest.TestCase):
+    def test_pc_snapshot_runner_forces_live_com1_and_profile_without_parallel_vcpus(self) -> None:
+        args = SimpleNamespace(
+            runner=Path("tools/bench/background_pc_snapshot_runner.py"), mode=PC_SNAPSHOT_MODE,
+            no_write_cache=False, com1_live=False, ram_mib=4096, page_fault_signature=None,
+            turbo_stats=False, turbo_profile=True, stop_snapshot=False, vcpus=1,
+            rip_hit_spec=None,
+        )
+        command = firmware_runner_command(
+            args, Path("run"), Path("working.raw"), Path("seed.nv"), Path("com1.bin"),
+            3_000_000_000_000, None,
+        )
+        self.assertIn("--turbo-profile", command)
+        self.assertIn("--com1-live", command)
+        self.assertEqual(command[command.index("--com1-live") + 1], "run/com1-live.txt")
+        self.assertNotIn("--parallel", command)
+        self.assertNotIn("--vcpus", command)
+        self.assertNotIn("--stop-on-sigterm", command)
+
     def test_map_runner_uses_msr_gp_without_host_signal_hook(self) -> None:
         args = SimpleNamespace(
             runner=Path("target/release/od-runner"),
@@ -612,6 +722,52 @@ class GeekbenchSectionWindowTests(unittest.TestCase):
 
 
 class FirmwareDiskBuilderTests(unittest.TestCase):
+    def test_pc_snapshot_refuses_stale_clock_artifacts_before_copy_or_runner_start(self) -> None:
+        wrapper = Path(__file__).resolve().parent / "background_pc_snapshot_runner.py"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            artifacts = root / "artifacts"
+            artifacts.mkdir()
+            (artifacts / "manifest.json").write_text(
+                json.dumps({"geekbench": {"x86_64_sha256": "a" * 64}})
+            )
+            native = root / "od-runner"
+            native.write_bytes(b"runner")
+            native.chmod(0o755)
+            sources = root / "sources.sha256"
+            sources.write_text("source hashes\n")
+            env = {
+                **os.environ,
+                "OD_SECTION_RUNNER": str(native),
+                "OD_PC_SNAPSHOT_SOURCE_MANIFEST": str(sources),
+                "OD_SAMPLE_VIA_SUDO_NICE": "1",
+            }
+            for stale_name in (
+                "background-pc-sample-clock.json", "background-pc-map-clock.json",
+                "background-pc-sample-clock.json.partial", "background-pc-map-clock.json.partial",
+            ):
+                out_dir = root / stale_name
+                out_dir.mkdir()
+                (out_dir / stale_name).write_text("stale")
+                stderr = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, env),
+                    mock.patch.object(Path, "is_file", return_value=True),
+                    mock.patch("debian_bench.sys.platform", "darwin"),
+                    mock.patch("debian_bench.SAMPLE_TOOL", Path("/usr/bin/sample")),
+                    mock.patch("debian_bench.shutil.which", return_value="/usr/bin/sudo"),
+                    mock.patch("debian_bench.working_copy") as working_copy,
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    result = main([
+                        "--mode", PC_SNAPSHOT_MODE, "--runner", str(wrapper),
+                        "--artifacts-dir", str(artifacts), "--out-dir", str(out_dir),
+                        "--turbo-profile",
+                    ])
+                self.assertEqual(result, 2)
+                self.assertIn(stale_name, stderr.getvalue())
+                working_copy.assert_not_called()
+
     def test_builder_invokes_combined_disk_generator_with_layout_manifest(self) -> None:
         with mock.patch.object(make_debian_bench, "run") as run:
             make_debian_bench.build_firmware_disk(Path("out"))
@@ -819,6 +975,68 @@ class FirmwareDiskBuilderTests(unittest.TestCase):
             self.assertEqual(elf_map_capture_status("geekbench-map", [invalid]), "not-captured")
         self.assertIsNone(elf_map_capture_status("geekbench", ["ELF_MAP pid=19 ..."]))
 
+    def test_pc_snapshot_mapping_requires_personality_range_and_exact_elf_hash(self) -> None:
+        digest = "a" * 64
+        line = (
+            "ELF_MAP status=captured pid=37 start=555555400000 end=555555500000 "
+            f"perms=r-xp offset=00000000 personality=00040000 "
+            f"launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64 sha256={digest}"
+        )
+        status, mapping = pc_snapshot_elf_map_status([line], digest)
+        self.assertEqual(status, "captured")
+        self.assertEqual(mapping["pid"], 37)
+        self.assertEqual(mapping["start"], 0x555555400000)
+        self.assertEqual(pc_snapshot_elf_map_status([line.replace(digest, "b" * 64)], digest)[0], "elf-hash-mismatch")
+        self.assertEqual(
+            pc_snapshot_elf_map_status([line.replace("personality=00040000", "personality=00000000")], digest)[0],
+            "addr-no-randomize-not-set",
+        )
+        self.assertEqual(pc_snapshot_elf_map_status([], digest), ("not-captured", None))
+
+    def test_pc_snapshot_expected_elf_hash_comes_from_build_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            artifacts = Path(temp)
+            expected = "a" * 64
+            (artifacts / "manifest.json").write_text(json.dumps({"geekbench": {"x86_64_sha256": expected}}))
+            self.assertEqual(expected_geekbench_elf_sha256(artifacts), expected)
+            (artifacts / "manifest.json").write_text(json.dumps({"geekbench": {"x86_64_sha256": "bad"}}))
+            with self.assertRaises(ValueError):
+                expected_geekbench_elf_sha256(artifacts)
+
+    def test_pc_snapshot_requires_sealed_sample_and_all_matching_sidecar_hashes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            payloads = {
+                "background-pc-sample.txt": b"sample", "background-pc.map": b"map",
+                "background-pc.ready": b"ready", "background-pc.pre": b"pre",
+            }
+            for name, content in payloads.items():
+                (out / name).write_bytes(content)
+            digest = lambda name: hashlib.sha256(payloads[name]).hexdigest()
+            bounds = {
+                "pid": 200, "runner_sha256": "1" * 64, "source_sha256": "2" * 64,
+                "start_mono_ns": 1_000_000_000, "end_mono_ns": 6_000_000_000,
+                "sample_sha256": digest("background-pc-sample.txt"),
+                "map_sha256": digest("background-pc.map"),
+                "ready_sha256": digest("background-pc.ready"),
+                "pre_sha256": digest("background-pc.pre"),
+            }
+            (out / "section-observation.txt").write_text(
+                "stop_reason=snapshot_pending_seal stop_time=3.1\nstop_reason=snapshot_ready\n"
+            )
+            (out / "background-pc-bounds.json").write_text(json.dumps(bounds))
+            self.assertEqual(pc_snapshot_sidecar_status(out), ("captured", bounds))
+            self.assertEqual(pc_snapshot_sidecar_status(out, "9" * 64, "2" * 64)[0], "sidecar-provenance-mismatch")
+            self.assertEqual(pc_snapshot_sidecar_status(out, "1" * 64, "9" * 64)[0], "sidecar-provenance-mismatch")
+            (out / "background-pc-sample.txt").write_bytes(b"changed")
+            self.assertEqual(pc_snapshot_sidecar_status(out)[0], "sidecar-hash-mismatch")
+            (out / "section-observation.txt").write_text("stop_reason=global_cap stop_time=3.1\n")
+            self.assertEqual(pc_snapshot_sidecar_status(out)[0], "snapshot-not-ready")
+            (out / "section-observation.txt").write_text(
+                "stop_reason=snapshot_ready\nstop_reason=global_cap\n"
+            )
+            self.assertEqual(pc_snapshot_sidecar_status(out)[0], "snapshot-not-ready")
+
     def test_map_result_requires_validated_personality_mapping(self) -> None:
         self.assertTrue(result_completed(True, "geekbench", None))
         self.assertTrue(result_completed(True, "geekbench-map", "captured"))
@@ -838,6 +1056,27 @@ class FirmwareDiskBuilderTests(unittest.TestCase):
         self.assertIn('ELF_MAP status=captured pid=%s', recipe)
         self.assertIn('kill -TERM "$target"', recipe)
         self.assertIn('kill -TERM "$launcher"', recipe)
+
+    def test_pc_snapshot_guest_recipe_keeps_exact_elf_alive_after_mapping(self) -> None:
+        recipe = make_debian_bench.CONTAINER_BUILD
+        start = recipe.index("    geekbench-pc-snapshot)")
+        end = recipe.index("    geekbench-section-window)", start)
+        branch = recipe[start:end]
+        self.assertIn("unshare --net -- stdbuf -oL -eL setarch --addr-no-randomize ./geekbench6 --cpu", branch)
+        self.assertIn('if [ "$executable" = "/opt/geekbench/geekbench_x86_64" ]; then', branch)
+        self.assertIn('sha256sum "/proc/$target/exe"', branch)
+        self.assertIn('cat "/proc/$target/personality"', branch)
+        self.assertIn('$2 == "r-xp" && $3 == "00000000"', branch)
+        self.assertIn('sha256=%s\\n', branch)
+        self.assertIn('path=/opt/geekbench/geekbench_x86_64', branch)
+        self.assertIn('status_file=/tmp/geekbench-pc-snapshot.status', branch)
+        self.assertIn('read_section_bench_status "$status_file"', branch)
+        self.assertIn('wait "$logger"', branch)
+        self.assertNotIn('kill -TERM "$target"', branch)
+        self.assertNotIn('stop_process', branch)
+        run_script = recipe.split("cat > /rootfs/bench/run.sh <<'RUN'\n", 1)[1].split("\nRUN\nchmod", 1)[0]
+        syntax = subprocess.run(["/bin/sh", "-n"], input=run_script, text=True, capture_output=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
     def test_rip_hit_guest_recipe_targets_multicore_and_stops_after_detection(self) -> None:
         recipe = make_debian_bench.CONTAINER_BUILD
