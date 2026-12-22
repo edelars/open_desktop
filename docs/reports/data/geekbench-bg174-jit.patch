@@ -1,0 +1,225 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5929,7 +5929,7 @@
+ enum LoadPreserve {
+     None,
+     XmmHomes,
+-    ScalarFpSnapshot,
++    ScalarFpChain,
+ }
+ 
+ struct SlowStub {
+@@ -5963,6 +5963,9 @@
+     None,
+     /// A returning helper must refresh x14/x15.
+     Snapshot,
++    /// Restore x14/x15 to FPCR/FPSR before calling out. Re-enter the
++    /// scalar environment after a successful fill.
++    ScalarChain,
+     /// Commit pending IXC using x9/w17 before the call, then refresh the snapshot.
+     Commit,
+ }
+@@ -5971,7 +5974,15 @@
+     fn refresh_fp_after_helper(&self, asm: &mut Asm) {
+         if self.fp_on_miss != FpOnMiss::None {
+             emit_fp_snapshot(asm);
+-            if self.fp_on_miss == FpOnMiss::Commit {
++            if self.fp_on_miss == FpOnMiss::ScalarChain {
++                // The load result is already in x9. Rebuild the rounding
++                // mode in x13 and start with no pending exceptions.
++                asm.emit(a64::ldr_imm(8, 13, 21, super::CTX_MXCSR));
++                asm.emit(a64::ldr_imm(4, 13, 13, 0));
++                asm.emit(a64::and_imm(false, 13, 13, 0x6000).unwrap());
++                Ctx::emit_masked_rounding(asm);
++                asm.emit(a64::msr_fpsr(31));
++            } else if self.fp_on_miss == FpOnMiss::Commit {
+                 // The next bounded operation must reload MXCSR.
+                 asm.emit(a64::mov_reg(true, 9, 31));
+             }
+@@ -6070,7 +6081,8 @@
+     /// Packed arithmetic can forward MXCSR admission and x14/x15 (FPCR/FPSR)
+     /// across legacy 128-bit moves. A helper must refresh the host snapshot.
+     fp_env_next: Option<PackedFpNext>,
+-    /// Adjacent scalar ADD/SUB/MUL preserves MXCSR controls and x14/x15.
++    /// The next scalar operation inherits guest rounding and cumulative
++    /// IXC. x14/x15 hold the host environment to restore on every exit.
+     scalar_fp_next: Option<(usize, u64)>,
+     /// Next instruction index and the YMM multiplicands summarized in v4/v5.
+     fma_range_next: Option<(usize, u16)>,
+@@ -6125,6 +6137,11 @@
+ fn emit_fp_snapshot(asm: &mut Asm) {
+     asm.emit(a64::mrs_fpcr(14));
+     asm.emit(a64::mrs_fpsr(15));
++}
++
++fn emit_fp_restore(asm: &mut Asm) {
++    asm.emit(a64::msr_fpcr(14));
++    asm.emit(a64::msr_fpsr(15));
+ }
+ 
+ /// Restore a deferred thread FPSR before crossing into host code or another FP template.
+@@ -6848,9 +6865,9 @@
+         let slow = self.asm.label();
+         let resume = self.asm.label();
+         // Only scalar SSE loads have x10/x11 free instead of x14/x15.
+-        let (addend, tag, fp_on_miss) = if matches!(preserve, LoadPreserve::ScalarFpSnapshot) {
++        let (addend, tag, fp_on_miss) = if matches!(preserve, LoadPreserve::ScalarFpChain) {
+             debug_assert!(dst == T0 && save.is_empty() && mmio.is_none());
+-            (10, 11, FpOnMiss::Snapshot)
++            (10, 11, FpOnMiss::ScalarChain)
+         } else {
+             (14, 15, FpOnMiss::None)
+         };
+@@ -12530,6 +12547,21 @@
+         }
+     }
+ 
++    // Only the next instruction of this budgeted linear prefix can
++    // inherit FPCR/FPSR. It also inherits a resident home proving XMM
++    // access, so the only call before arithmetic can be a load miss.
++    fn scalar_fp_successor(&self) -> bool {
++        let Some((ip, insn, plan)) = self.insns.get(self.k + 1) else {
++            return false;
++        };
++        *ip == self.next_rip
++            && plan.role == Role::Straight
++            && matches!(
++                sse_form(insn),
++                Some(SseForm::FpArith { kind, shape, .. }) if Self::scalar_add_mul_sub(kind, shape)
++            )
++    }
++
+     /// Legacy ADD/SUB/MUL SS/SD. Leave the home untouched until all replay
+     /// checks have passed, even when the source aliases the destination.
+     fn scalar_fp_arith(
+@@ -12543,8 +12575,9 @@
+         // controls. A memory operand keeps x14/x15 on a hit and refreshes
+         // them after a returning helper. The guest flags are always reloaded.
+         let adjacent = self.scalar_fp_next == Some((self.k, self.rip));
++        let forward = self.scalar_fp_successor();
+         let preserve = if adjacent {
+-            LoadPreserve::ScalarFpSnapshot
++            LoadPreserve::ScalarFpChain
+         } else {
+             let exit = self.exit_before();
+             self.fp_mxcsr_gate_impl(exit, true);
+@@ -12557,44 +12590,52 @@
+         let exit = self.exit_before();
+         let wide = shape.is_double();
+         self.scalar_operand_flags(shape, dreg, sreg);
+-        // x14/x15 are the host snapshot. Keep x11 as the FPCR restore
+-        // predicate. QC does not affect scalar arithmetic or guest flags.
++        // Every success commits DE/PE. Keeping IXC set in the chain
++        // therefore cannot add a spurious PE. QC is irrelevant to SSE.
+         let asm = &mut self.asm;
+-        let status_ready = asm.label();
+-        let control_ready = asm.label();
+         asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
+         asm.emit(a64::ldr_imm(4, 12, 9, 0));
+-        asm.emit(a64::and_imm(false, 13, 12, 0x6000).unwrap());
+-        asm.emit(a64::orr_reg(true, 11, 13, 14));
+-        asm.cbz_to(true, 11, control_ready);
+-        Self::emit_masked_rounding(asm);
+-        asm.bind(control_ready);
+-        asm.emit(a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap());
+-        asm.cbz_to(true, 13, status_ready);
+-        asm.emit(a64::msr_fpsr(31));
+-        asm.bind(status_ready);
++        if !adjacent {
++            let status_ready = asm.label();
++            let control_ready = asm.label();
++            asm.emit(a64::and_imm(false, 13, 12, 0x6000).unwrap());
++            asm.emit(a64::orr_reg(true, 11, 13, 14));
++            asm.cbz_to(true, 11, control_ready);
++            Self::emit_masked_rounding(asm);
++            asm.bind(control_ready);
++            asm.emit(a64::and_imm(true, 13, 15, !(1u64 << 27)).unwrap());
++            asm.cbz_to(true, 13, status_ready);
++            asm.emit(a64::msr_fpsr(31));
++            asm.bind(status_ready);
++        }
+         asm.emit(Self::fp_arith_word(kind, shape, 2, dreg, sreg));
+         asm.emit(a64::mrs_fpsr(13));
+-        let control_done = asm.label();
+-        let status_done = asm.label();
+-        asm.cbz_to(true, 11, control_done);
+-        asm.emit(a64::msr_fpcr(14));
+-        asm.bind(control_done);
+-        asm.emit(a64::eor_reg(true, 11, 13, 15));
+-        asm.cbz_to(true, 11, status_done);
+-        asm.emit(a64::msr_fpsr(15));
+-        asm.bind(status_done);
+-
++        if !forward {
++            if adjacent {
++                // A standalone operation still has this predicate in x11.
++                asm.emit(a64::and_imm(false, 11, 12, 0x6000).unwrap());
++                asm.emit(a64::orr_reg(true, 11, 11, 14));
++            }
++            let control_done = asm.label();
++            let status_done = asm.label();
++            asm.cbz_to(true, 11, control_done);
++            asm.emit(a64::msr_fpcr(14));
++            asm.bind(control_done);
++            asm.emit(a64::eor_reg(true, 11, 13, 15));
++            asm.cbz_to(true, 11, status_done);
++            asm.emit(a64::msr_fpsr(15));
++            asm.bind(status_done);
++        }
++        let bad = if forward { asm.label() } else { exit };
+         // Replay any host exception except IXC before publishing either result.
+         asm.emit(a64::and_imm(false, 11, 13, 0xf).unwrap());
+-        asm.cbnz_to(false, 11, exit);
+-        asm.tbnz_to(13, 7, exit);
++        asm.cbnz_to(false, 11, bad);
+         let safe = asm.label();
+         asm.tbz_to(12, 15, safe);
+         // With DAZ and FTZ enabled reject denormals, NaNs (which suppress
+         // DE), and exponents 0/1 at the x86 tininess boundary.
+-        asm.tbnz_to(17, 63, exit);
+-        asm.tbnz_to(10, if wide { 63 } else { 31 }, exit);
++        asm.tbnz_to(17, 63, bad);
++        asm.tbnz_to(10, if wide { 63 } else { 31 }, bad);
+         if wide {
+             asm.emit(a64::fmov_x_d(11, 2));
+             asm.emit(a64::ubfx(true, 11, 11, 53, 10));
+@@ -12602,8 +12643,18 @@
+             asm.emit(a64::fmov_w_s(11, 2));
+             asm.emit(a64::ubfx(false, 11, 11, 24, 7));
+         }
+-        asm.cbz_to(false, 11, exit);
++        asm.cbz_to(false, 11, bad);
+         asm.bind(safe);
++        if forward {
++            let commit = asm.label();
++            asm.tbz_to(13, 7, commit);
++            asm.bind(bad);
++            emit_fp_restore(asm);
++            asm.b_to(exit);
++            asm.bind(commit);
++        } else {
++            asm.tbnz_to(13, 7, exit);
++        }
+         Self::commit_fp_sticky(asm);
+         asm.emit(if wide {
+             a64::ins_d0(dreg, 2)
+@@ -12611,7 +12662,7 @@
+             a64::ins_s0(dreg, 2)
+         });
+         self.xmm_mark_dirty(dst);
+-        self.scalar_fp_next = Some((self.k + 1, self.next_rip));
++        self.scalar_fp_next = forward.then_some((self.k + 1, self.next_rip));
+     }
+ 
+     /// [`SseForm::FpArith`] of ADD/SUB/MUL/DIV/MIN/MAX (SQRT goes through [`Self::fp_sqrt`]): the
+@@ -19844,6 +19895,10 @@
+     let slow = std::mem::take(&mut ctx.slow);
+     for stub in slow {
+         ctx.asm.bind(stub.entry);
++        if stub.fp_on_miss == FpOnMiss::ScalarChain {
++            // Scalar PE is already committed, including on a faulting load.
++            emit_fp_restore(&mut ctx.asm);
++        }
+         let pending = stub.fp_on_miss == FpOnMiss::Commit;
+         if pending {
+             // Before either helper can fault, make guest PE precise and

@@ -10203,6 +10203,269 @@ fn legacy_scalar_chain_keeps_precision_across_memory_and_replay() {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn legacy_scalar_chain_restores_host_on_middle_replay_and_short_budget() {
+    let _restore = PackedHostFpRestore::capture();
+    // Invalid MULSD replays after ADDSS has set PE. The final SUBSS
+    // reads the first result and makes MULSD a nonterminal chain member.
+    let code = [
+        0xf3, 0x0f, 0x58, 0xc1, // addss xmm0,xmm1 (1 + half ULP)
+        0xf2, 0x0f, 0x59, 0xd3, // mulsd xmm2,xmm3 (0 * infinity)
+        0xf3, 0x0f, 0x5c, 0xe0, // subss xmm4,xmm0
+        0xf4,
+    ];
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(29);
+        m.fp_sse_declared = true;
+        let sse = &mut m.fp.as_mut().unwrap().sse;
+        sse.mxcsr = 0x1f80;
+        sse.xmm[0][..4].copy_from_slice(&1f32.to_le_bytes());
+        sse.xmm[1][..4].copy_from_slice(&0x3380_0000u32.to_le_bytes());
+        sse.xmm[2][..8].fill(0);
+        sse.xmm[3][..8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+        sse.xmm[4][..4].copy_from_slice(&3f32.to_le_bytes());
+    };
+    for budget in 1..=3 {
+        let mut reference = Machine::new(0xb174);
+        let mut turbo = Machine::new(0xb174);
+        prepare(&mut reference);
+        prepare(&mut turbo);
+        let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
+        let left = run_reference(&mut reference, budget);
+        check_host_fp_state(1 << 22, 0x8f, true);
+        let right = run_turbo(&mut turbo, engine.get(), budget);
+        check_host_fp_state(1 << 22, 0x8f, false);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None,
+            "budget={budget}"
+        );
+        let replay = u64::from(budget >= 2);
+        assert_eq!(engine.get().stats.retired, budget - replay);
+        assert_eq!(engine.get().stats.general_steps, replay);
+        assert_eq!(
+            turbo.fp.as_ref().unwrap().sse.mxcsr,
+            if budget == 1 { 0x1fa0 } else { 0x1fa1 }
+        );
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn legacy_scalar_chain_uses_guest_rounding_after_fill_and_stops_at_ldmxcsr() {
+    let _restore = PackedHostFpRestore::capture();
+    let code = [
+        0xf3, 0x0f, 0x58, 0xc0, // addss xmm0,xmm0 (0.5 + 0.5)
+        0xf3, 0x0f, 0x58, 0x03, // addss xmm0,[rbx] (half ULP, round up)
+        0x0f, 0xae, 0x53, 4, // ldmxcsr [rbx+4] (clear PE)
+        0xf3, 0x0f, 0x58, 0xc0, // addss xmm0,xmm0 (exact)
+        0xf4,
+    ];
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(29);
+        m.fp_sse_declared = true;
+        m.state.gpr[RBX as usize] = DATA_PTR;
+        put(&m.bus, DATA_PTR, &0x3380_0000u32.to_le_bytes());
+        put(&m.bus, DATA_PTR + 4, &0x1f80u32.to_le_bytes());
+        let sse = &mut m.fp.as_mut().unwrap().sse;
+        sse.mxcsr = 0x5f80;
+        sse.xmm[0][..4].copy_from_slice(&0.5f32.to_le_bytes());
+    };
+    let mut reference = Machine::new(0xb175);
+    let mut turbo = Machine::new(0xb175);
+    prepare(&mut reference);
+    prepare(&mut turbo);
+    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
+    engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+    let left = run_reference(&mut reference, 4);
+    check_host_fp_state(1 << 23, 0x9f, true);
+    let right = run_turbo(&mut turbo, engine.get(), 4);
+    check_host_fp_state(1 << 23, 0x9f, false);
+    assert_eq!(
+        difference(&reference, &turbo, &view(&left), &view(&right)),
+        None
+    );
+    assert_eq!(engine.get().stats.retired, 4);
+    assert_eq!(engine.get().stats.helper_reads, 1);
+    let sse = &turbo.fp.as_ref().unwrap().sse;
+    assert_eq!(sse.mxcsr, 0x1f80);
+    assert_eq!(&sse.xmm[0][..4], &0x4000_0001u32.to_le_bytes());
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn legacy_scalar_pending_precision_at_helper_and_replay() {
+    let _restore = PackedHostFpRestore::capture();
+    for (prefix, bytes, one, half_ulp, infinity) in [
+        (0xf3, 4usize, 0x3f80_0000u64, 0x3380_0000u64, 0x7f80_0000u64),
+        (
+            0xf2,
+            8,
+            0x3ff0_0000_0000_0000,
+            0x3ca0_0000_0000_0000,
+            0x7ff0_0000_0000_0000,
+        ),
+    ] {
+        for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+            for (addend, address, invalid, expected) in [
+                (half_ulp, UNMAPPED, false, 0x1fa0),
+                (one, UNMAPPED, false, 0x1f80),
+                (half_ulp, DATA_PTR, false, 0x1fa0),
+                (half_ulp, DATA_PTR, true, 0x1fa1),
+                (one, DATA_PTR, true, 0x1f81),
+            ] {
+                let (opcode, operands) = if invalid {
+                    (0x59, 0xe5) // mul xmm4,xmm5 (zero times infinity)
+                } else {
+                    (0x58, 0x03) // add xmm0,[rbx] (cold fill or fault)
+                };
+                let code = [
+                    prefix, 0x0f, 0x58, 0xc0, // exact first result
+                    prefix, 0x0f, 0x58, 0xca, // xmm1 += xmm2, may set IXC
+                    prefix, 0x0f, opcode, operands, prefix, 0x0f, 0x58,
+                    0xc0, // consume the result after the helper
+                    0xf4,
+                ];
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(29);
+                    m.fp_sse_declared = true;
+                    m.idt();
+                    m.state.gpr[RBX as usize] = address;
+                    m.state.gpr[8] = 0xfeed_4321_abcd_9876;
+                    m.state.rflags |= CF | ZF;
+                    put(&m.bus, DATA_PTR, &0u64.to_le_bytes());
+                    let sse = &mut m.fp.as_mut().unwrap().sse;
+                    sse.mxcsr = 0x1f80;
+                    for (reg, value) in [(0, one), (1, one), (2, addend), (4, 0), (5, infinity)] {
+                        sse.xmm[reg][..bytes].copy_from_slice(&value.to_le_bytes()[..bytes]);
+                    }
+                };
+                let mut reference = Machine::new(0xb175);
+                let mut turbo = Machine::new(0xb175);
+                prepare(&mut reference);
+                prepare(&mut turbo);
+                let mut engine = Engine::fresh(&turbo, order);
+                engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+                let budget = if address == UNMAPPED { 3 } else { 4 };
+                let left = run_reference(&mut reference, budget);
+                check_host_fp_state(1 << 22, 0x9f, true);
+                let right = run_turbo(&mut turbo, engine.get(), budget);
+                check_host_fp_state(1 << 22, 0x9f, false);
+                assert_eq!(
+                    difference(&reference, &turbo, &view(&left), &view(&right)),
+                    None,
+                    "{bytes} {order:?} {address:#x} {expected:#x}"
+                );
+                assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr, expected);
+                let faults = u64::from(address == UNMAPPED);
+                assert_eq!(right.delivered_page_faults, faults);
+                assert_eq!(
+                    engine.get().stats.retired,
+                    budget - faults - u64::from(invalid)
+                );
+                if !invalid && faults == 0 {
+                    assert_eq!(engine.get().stats.helper_reads, 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_scalar_interior_ranges_and_cancellation() {
+    for (prefix, bytes, one) in [
+        (0xf3, 4usize, 0x3f80_0000u64),
+        (0xf2, 8, 0x3ff0_0000_0000_0000),
+    ] {
+        let shift = bytes * 8 - 16;
+        let (lo, hi, sign) = (0x3000u64 << shift, 0x5000u64 << shift, 0x8000u64 << shift);
+        for (opcode, a, b, mxcsr, native) in [
+            (0x59, lo, lo, 0x9fc0, 3),
+            (0x59, sign | lo, lo, 0x9fc0, 3),
+            (0x59, hi - 1, sign | (hi - 1), 0x9fc0, 3),
+            (0x59, lo - 1, hi, 0x1f80, 3),
+            (0x5c, lo + 1, lo, 0x9fc0, 3),
+            (0x5c, lo, lo, 0x9fc0, 2),
+            (0x58, one, sign | one, 0x9fc0, 2),
+            (0x58, one, 0, 0x9fc0, 3),
+            (0x5c, one, sign, 0x1f80, 3),
+            (0x58, 1, 1, 0x1f82, 3),
+            (0x5c, 1, sign | 1, 0x9fc2, 2),
+            (0x58, one, 1, 0x1f80, 3),
+        ] {
+            let code = [
+                prefix, 0x0f, 0x58, 0xd2, prefix, 0x0f, opcode, 0xc1, prefix, 0x0f, 0x58, 0xd2,
+                0xf4,
+            ];
+            for rounding in [0, 0x2000, 0x4000, 0x6000] {
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(29);
+                    m.fp_sse_declared = true;
+                    let sse = &mut m.fp.as_mut().unwrap().sse;
+                    sse.mxcsr = mxcsr | rounding;
+                    for (reg, value) in [a, b, one].into_iter().enumerate() {
+                        sse.xmm[reg][..bytes].copy_from_slice(&value.to_le_bytes()[..bytes]);
+                    }
+                };
+                let out = Case::new("scalar range", 29, &prepare)
+                    .program(&code)
+                    .budget(3)
+                    .calls(1)
+                    .fresh()
+                    .check();
+                assert_eq!(
+                    out.stats.retired, native,
+                    "{prefix:#x} {a:#x} {b:#x} {rounding:#x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_scalar_reuses_full_checks_across_mixed_chains() {
+    // Each chain has two out-of-range interior operations of each width.
+    // The two chains share code but must start with independent FP state.
+    let chain = [
+        0xf3, 0x0f, 0x58, 0xc0, // addss xmm0,xmm0
+        0xf2, 0x0f, 0x58, 0xd3, // addsd xmm2,xmm3
+        0xf3, 0x0f, 0x58, 0xc1, // addss xmm0,xmm1
+        0xf2, 0x0f, 0x5c, 0xd3, // subsd xmm2,xmm3
+        0xf3, 0x0f, 0x5c, 0xc1, // subss xmm0,xmm1
+        0xf2, 0x0f, 0x58, 0xd2, // addsd xmm2,xmm2
+    ];
+    let mut code = chain.to_vec();
+    code.extend_from_slice(&[0x49, 0xff, 0xc1]); // inc r9
+    code.extend_from_slice(&chain);
+    code.push(0xf4);
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(29);
+        m.fp_sse_declared = true;
+        m.state.gpr[8] = 0x1122_3344_5566_7788;
+        let sse = &mut m.fp.as_mut().unwrap().sse;
+        sse.mxcsr = 0x5f80;
+        sse.xmm[0][..4].copy_from_slice(&0x6000_0000u32.to_le_bytes());
+        sse.xmm[1][..4].copy_from_slice(&1f32.to_le_bytes());
+        sse.xmm[2][..8].copy_from_slice(&0x6000_0000_0000_0000u64.to_le_bytes());
+        sse.xmm[3][..8].copy_from_slice(&1f64.to_le_bytes());
+    };
+    let out = Case::new("scalar mixed", 29, &prepare)
+        .program(&code)
+        .budget(13)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.stats.retired, 13);
+    assert_eq!(out.stats.compiled_blocks, 1);
+    assert_eq!(out.turbo.fp.as_ref().unwrap().sse.mxcsr, 0x5fa0);
+}
+
 #[test]
 fn legacy_scalar_denormal_flag_ignores_zeros_and_nan_pairs() {
     for (prefix, bytes, sign, min_normal, qnan) in [
