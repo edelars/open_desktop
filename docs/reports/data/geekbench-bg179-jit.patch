@@ -1,0 +1,351 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -6185,6 +6185,10 @@
+     scalar_results: [Option<usize>; 2],
+     /// Shared DE classification and FP status setup for legacy packed SSE.
+     packed_inputs: Option<usize>,
++    /// Shared full-path result check for packed SSE and FMA.
++    packed_result: Option<usize>,
++    /// Shared ADD/SUB re-entry after a helper or full path.
++    packed_add_sub_env: Option<usize>,
+     /// Next instruction index and the YMM multiplicands summarized in v4/v5.
+     fma_range_next: Option<(usize, u16)>,
+     /// The first VEX gate dominates subsequent VEX instructions in this block.
+@@ -11948,33 +11952,18 @@
+     /// the low quadword of v0 into the home and zeroes its high quadword (CVTPD2PS).
+     /// The exit label is the current epoch's (see `xmm_flush_invalidate`).
+     fn fp_finish(&mut self, dst: u8, nan_bail: bool, zero_high: bool, in_place: bool) {
+-        self.fp_finish_impl(dst, nan_bail, zero_high, in_place, false);
+-    }
+-
+-    fn fp_finish_impl(
+-        &mut self,
+-        dst: u8,
+-        nan_bail: bool,
+-        zero_high: bool,
+-        in_place: bool,
+-        bounded_packed: bool,
+-    ) {
+-        debug_assert!(!bounded_packed || (in_place && !nan_bail));
+         let exit = self.exit_before();
+         let home = Self::xmm_home(dst);
+         let asm = &mut self.asm;
+         asm.emit(a64::mrs_fpsr(13));
+-        asm.emit(a64::msr_fpcr(14));
+-        asm.emit(a64::msr_fpsr(15));
++        emit_fp_restore(asm);
+         // The exceptions the host detected: only inexact is committed (as MXCSR.PE). Any other
+         // one has an x86 response the host does not reproduce (unmasked delivery, underflow
+         // tininess, invalid): the general step decides it. IOC covers signaling NaNs; IDC
+         // indicates an input denormal. Both are checked below.
+         let bad = if in_place { asm.label() } else { exit };
+-        // The packed slow path still needs w12 (guest MXCSR).
+-        let bad_flags = if bounded_packed { 11 } else { 12 };
+-        asm.emit(a64::and_imm(false, bad_flags, 13, 0xf).unwrap());
+-        asm.cbnz_to(false, bad_flags, bad);
++        asm.emit(a64::and_imm(false, 12, 13, 0xf).unwrap());
++        asm.cbnz_to(false, 12, bad);
+         if nan_bail {
+             asm.cbnz_to(true, 10, bad);
+         }
+@@ -11991,21 +11980,17 @@
+         }
+         // MXCSR gets the flags the general step would set: PE for an inexact result and DE for a
+         // denormal operand (x17; the host raised no exception for it).
+-        if bounded_packed {
+-            Self::commit_fp_sticky(asm);
+-        } else {
+-            let unchanged = asm.label();
+-            asm.emit(a64::and_imm(false, 13, 13, 0x10).unwrap());
+-            asm.emit(a64::lsl_imm(false, 13, 13, 1));
+-            asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
+-            asm.emit(a64::orr_reg(false, 13, 13, 17));
+-            asm.cbz_to(false, 13, unchanged);
+-            asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+-            asm.emit(a64::ldr_imm(4, 17, 14, 0));
+-            asm.emit(a64::orr_reg(false, 17, 17, 13));
+-            asm.emit(a64::str_imm(4, 17, 14, 0));
+-            asm.bind(unchanged);
+-        }
++        let unchanged = asm.label();
++        asm.emit(a64::and_imm(false, 13, 13, 0x10).unwrap());
++        asm.emit(a64::lsl_imm(false, 13, 13, 1));
++        asm.emit(a64::and_imm(false, 17, 17, 0x2).unwrap());
++        asm.emit(a64::orr_reg(false, 13, 13, 17));
++        asm.cbz_to(false, 13, unchanged);
++        asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
++        asm.emit(a64::ldr_imm(4, 17, 14, 0));
++        asm.emit(a64::orr_reg(false, 17, 17, 13));
++        asm.emit(a64::str_imm(4, 17, 14, 0));
++        asm.bind(unchanged);
+         if !in_place {
+             if zero_high {
+                 // The low quadword of v0 into the home; FMOV D clears the high quadword.
+@@ -12330,35 +12315,59 @@
+     fn bounded_fp_env(&mut self, slow: Label, carry: bool, allow_sticky_de: bool) -> Label {
+         let ready = self.asm.label();
+         if carry {
+-            // A nonzero x9 is the already checked MXCSR pointer. w12 still
+-            // contains its value. The preceding full path invalidates x9.
++            // A nonzero x9 is the checked MXCSR pointer, w12 its value.
++            // Guest rounding is already active. Helpers and the full path
++            // restore the host environment and invalidate x9.
+             self.asm.cbnz_to(true, 9, ready);
+         }
+-        // Only IXC can change. If PE is clear, an existing host IXC would hide a
++        if carry && allow_sticky_de {
++            // Only the ADD/SUB re-entry needs the extra upper-bound test.
++            // Keep x16 (the next m128 address) intact by saving R8 in x0.
++            block_call(&mut self.asm, 0, &mut self.packed_add_sub_env, |asm| {
++                let reject = asm.label();
++                Self::admit_packed(asm, carry, allow_sticky_de, reject);
++                // Exception masks make an admitted MXCSR nonzero.
++                asm.emit(a64::mov_reg(false, 13, 12));
++                asm.emit(a64::ret());
++                asm.bind(reject);
++                asm.emit(a64::mov_reg(false, 13, 31));
++            });
++            self.asm.cbz_to(false, 13, slow);
++        } else {
++            Self::admit_packed(&mut self.asm, carry, allow_sticky_de, slow);
++        }
++        self.asm.bind(ready);
++        if carry { self.asm.label() } else { slow }
++    }
++
++    fn admit_packed(asm: &mut Asm, carry: bool, allow_sticky_de: bool, slow: Label) {
++        // Only IXC can change in FPSR. With PE clear, host IXC would hide a
+         // new inexact result. Use the full save/clear/restore path in that case.
+         // Keep the MXCSR pointer and value in x9/w12 through defer_fp_inexact.
+-        self.asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
+-        self.asm.emit(a64::ldr_imm(4, 12, 9, 0));
+-        let admitted = self.asm.label();
+-        self.asm.tbnz_to(12, 5, admitted);
++        asm.emit(a64::ldr_imm(8, 9, 21, super::CTX_MXCSR));
++        asm.emit(a64::ldr_imm(4, 12, 9, 0));
++        let admitted = asm.label();
++        asm.tbnz_to(12, 5, admitted);
+         // With PE clear, skip speculation on likely denormal streams for
+         // MUL and FMA. ADD/SUB can admit them when DE is already set.
+         if !allow_sticky_de {
+-            self.asm.tbnz_to(12, 1, slow);
++            asm.tbnz_to(12, 1, slow);
+         } else if carry {
+             // A fresh MXCSR read means there is no pending IXC. Reject
+             // large ADD/SUB operands here to avoid reading FPSR just to
+             // discover this on every consecutive range miss with PE clear.
+-            self.packed_add_sub_upper_bound();
+-            self.asm.tbz_to(13, 63, slow);
+-        }
+-        self.asm.tbnz_to(15, 4, slow);
+-        self.asm.bind(admitted);
+-        self.asm.cbnz_to(true, 14, slow);
+-        self.asm.tbnz_to(12, 13, slow);
+-        self.asm.tbnz_to(12, 14, slow);
+-        self.asm.bind(ready);
+-        if carry { self.asm.label() } else { slow }
++            asm.emit(a64::movz(false, 11, 0xfe00, 1));
++            Self::packed_add_sub_upper_bound(asm);
++            asm.tbz_to(13, 63, slow);
++        }
++        asm.tbnz_to(15, 4, slow);
++        asm.bind(admitted);
++        asm.cbnz_to(true, 14, slow);
++        asm.emit(a64::and_imm(false, 13, 12, 0x6000).unwrap());
++        let configured = asm.label();
++        asm.cbz_to(false, 13, configured);
++        Self::emit_masked_rounding(asm);
++        asm.bind(configured);
+     }
+
+     fn fp_snapshot_next(&self) -> PackedFpNext {
+@@ -12457,9 +12466,15 @@
+     fn finish_bounded_fp(&mut self, done: Label, next: PackedFpNext) {
+         self.fp_env_next = Some(next);
+         if next.carry {
+-            // Bounded operations can only set IXC. Let it accumulate in FPSR.
++            // Forward guest rounding and let IXC accumulate in FPSR.
+             self.asm.b_to(done);
+         } else {
++            // Only FPSR may be deferred beyond a packed chain.
++            let normal = self.asm.label();
++            self.asm.emit(a64::and_imm(false, 13, 12, 0x6000).unwrap());
++            self.asm.cbz_to(false, 13, normal);
++            self.asm.emit(a64::msr_fpcr(14));
++            self.asm.bind(normal);
+             self.defer_fp_inexact(done);
+         }
+     }
+@@ -12475,11 +12490,40 @@
+         self.asm.bind(slow);
+     }
+
+-    fn finish_packed_slow(&mut self, done: Label) {
+-        if self.fp_env_next.is_some_and(|next| next.carry) {
+-            // The full path restored FPSR and may have updated guest flags.
+-            self.asm.emit(a64::mov_reg(true, 9, 31));
+-        }
++    /// The full SSE/FMA path has saved the old XMM home in v7. Keep the
++    /// replay target local to this instruction, sharing only the status work.
++    fn finish_packed_slow(&mut self, dst: u8, done: Label) {
++        let exit = self.exit_before();
++        let home = Self::xmm_home(dst);
++        let asm = &mut self.asm;
++        // x11 is zero only if packed_fp_status reused the host environment.
++        // In that case a matching FPSR means there is nothing to restore.
++        block_call(asm, 0, &mut self.packed_result, |asm| {
++            asm.emit(a64::mrs_fpsr(13));
++            let same = asm.label();
++            asm.emit(a64::eor_reg(true, 10, 13, 15));
++            asm.emit(a64::orr_reg(true, 11, 11, 10));
++            asm.cbz_to(true, 11, same);
++            emit_fp_restore(asm);
++            asm.bind(same);
++            // Keep the non-null MXCSR pointer in x9 on replay. On success
++            // invalidate it here so the next operation reloads guest flags
++            // and sets up rounding again, even when no flags changed.
++            let bad = asm.label();
++            asm.emit(a64::and_imm(false, 11, 13, 0xf).unwrap());
++            asm.cbnz_to(false, 11, bad);
++            asm.tbnz_to(13, 7, bad);
++            Self::commit_fp_sticky(asm);
++            asm.emit(a64::mov_reg(true, 9, 31));
++            asm.bind(bad);
++        });
++        let next = asm.label();
++        asm.cbz_to(true, 9, next);
++        asm.emit(a64::vorr(home, 7, 7));
++        asm.b_to(exit);
++        asm.bind(next);
++        self.xmm_mark_dirty(dst);
++
+         self.asm.bind(done);
+     }
+
+@@ -12569,12 +12613,11 @@
+         }
+     }
+
+-    /// x13 is negative iff all magnitudes in v4 have exponent <= 253.
+-    fn packed_add_sub_upper_bound(&mut self) {
+-        self.asm.emit(a64::umaxv4s(2, 4));
+-        self.asm.emit(a64::fmov_w_s(13, 2));
+-        self.asm.emit(a64::movz(false, 11, 0xfe00, 1));
+-        self.asm.emit(a64::sub_reg(true, 13, 13, 11, LSL, 0));
++    /// With w11 = 0xfe000000, x13 is negative iff every exponent in v4 is <= 253.
++    fn packed_add_sub_upper_bound(asm: &mut Asm) {
++        asm.emit(a64::umaxv4s(2, 4));
++        asm.emit(a64::fmov_w_s(13, 2));
++        asm.emit(a64::sub_reg(true, 13, 13, 11, LSL, 0));
+     }
+
+     /// Use the bounds in v4/v5 without destroying them or changing NZCV.
+@@ -12642,6 +12685,8 @@
+
+     /// Prepare the full arithmetic path after integer classification. x14/x15
+     /// hold the host snapshot. Preserve x9/w12 for the guest status update.
++    /// x11 stays live until finish_packed_slow. Every path to reset has
++    /// x11 != 0, and every path skipping reset has x11 == 0.
+     fn packed_fp_status(asm: &mut Asm) {
+         let ready = asm.label();
+         let reset = asm.label();
+@@ -13033,9 +13078,18 @@
+                 // Sticky DE removes the lower bound. The upper bound still
+                 // applies to every lane, including when MXCSR was forwarded.
+                 self.asm.bind(check);
+-                self.asm.tbz_to(12, 1, outside);
+-                self.packed_add_sub_upper_bound();
+-                self.asm.tbnz_to(13, 63, ready);
++                // The range gate branched here with the cutoff still in w11.
++                Self::packed_add_sub_upper_bound(&mut self.asm);
++                self.asm.tbz_to(13, 63, outside);
++                self.asm.tbnz_to(12, 1, ready);
++                // After ruling out high exponents, only nonzero subnormal
++                // operands have wrapping -y > 0xff000000. The minimum
++                // normal is exact at the boundary and needs no DE update.
++                self.asm.emit(a64::umaxv4s(2, 5));
++                self.asm.emit(a64::fmov_w_s(13, 2));
++                self.asm.emit(a64::movz(false, 11, 0xff00, 1));
++                self.asm.emit(a64::sub_reg(true, 13, 11, 13, LSL, 0));
++                self.asm.tbz_to(13, 63, ready);
+             }
+             self.enter_full_fp(outside, slow);
+             self.fp_preserve_home(dst);
+@@ -13113,9 +13167,10 @@
+             kind,
+             SseFpArithKind::Min | SseFpArithKind::Max | SseFpArithKind::Div
+         );
+-        self.fp_finish_impl(dst, nan_bail, false, true, bounded_packed);
+         if let Some(done) = bounded_done {
+-            self.finish_packed_slow(done);
++            self.finish_packed_slow(dst, done);
++        } else {
++            self.fp_finish(dst, nan_bail, false, true);
+         }
+     }
+
+@@ -13516,19 +13571,15 @@
+         // the threshold; any larger doubled magnitude has a nonzero NaN payload.
+         self.asm.emit(a64::movz(false, 11, 0xff00, 1));
+         self.asm.emit(a64::sub_reg(true, 13, 11, 10, LSL, 0));
+-        if carry {
+-            // NaN replay bypasses fp_finish_impl. Earlier bounded operations
+-            // may have changed FPSR without opening the deferred restore slot.
+-            let ok = self.asm.label();
+-            self.asm.tbz_to(13, 63, ok);
+-            self.asm.emit(a64::msr_fpsr(15));
+-            self.asm.b_to(exit);
+-            self.asm.bind(ok);
+-        } else {
+-            self.asm.tbnz_to(13, 63, exit);
+-        }
++        // NaN replay bypasses finish_packed_slow. Even the first FMA may
++        // have changed FPCR. A predecessor may also have changed FPSR.
++        let ok = self.asm.label();
++        self.asm.tbz_to(13, 63, ok);
++        emit_fp_restore(&mut self.asm);
++        self.asm.b_to(exit);
++        self.asm.bind(ok);
+         // For non-NaNs, x17 above the same threshold means a subnormal operand.
+-        // fp_finish_impl folds the borrow into MXCSR.DE.
++        // finish_packed_slow folds the borrow into MXCSR.DE.
+         self.asm.emit(a64::sub_reg(true, 17, 11, 17, LSL, 0));
+         self.fp_preserve_home(dst);
+         Self::packed_fp_status(&mut self.asm);
+@@ -13536,8 +13587,7 @@
+         self.asm.emit(a64::fmla4s(dreg, freg, sreg));
+         // As in fp_finish256 the high half is committed only on success.
+         // Preserve x14 as well as x15 for the next packed operation.
+-        self.fp_finish_impl(dst, false, false, true, true);
+-        self.finish_packed_slow(done);
++        self.finish_packed_slow(dst, done);
+         // Neither successful path clobbers the YMM base in x16. All three
+         // XMM homes are already resident before fp_preserve_home runs.
+         self.asm.emit(a64::str_q(0, 16, 16 * u32::from(dst)));
+@@ -20089,6 +20139,8 @@
+         scalar_inputs: [None; 2],
+         scalar_results: [None; 2],
+         packed_inputs: None,
++        packed_result: None,
++        packed_add_sub_env: None,
+         fma_range_next: None,
+         vex_checked: false,
+         deferred_fpsr_may_be_live: true,
+@@ -20216,7 +20268,7 @@
+         let pending = stub.fp_on_miss == FpOnMiss::Commit;
+         if pending {
+             // Before either helper can fault, make guest PE precise and
+-            // restore the saved host FPSR. x9 == 0 means neither is owed.
++            // restore the host FP state. x9 == 0 means neither is owed.
+             // If entry IXC was set, guest PE was already sticky.
+             let asm = &mut ctx.asm;
+             let clean = asm.label();
+@@ -20225,7 +20277,7 @@
+             asm.emit(a64::and_imm(false, 13, 13, 0x10).unwrap());
+             asm.emit(a64::orr_reg_shift(false, 17, 17, 13, LSL, 1));
+             asm.emit(a64::str_imm(4, 17, 9, 0));
+-            asm.emit(a64::msr_fpsr(15));
++            emit_fp_restore(asm);
+             asm.bind(clean);
+         }
+         if let Some(Cross128 {

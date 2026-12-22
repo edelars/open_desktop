@@ -1,0 +1,64 @@
+#[test]
+#[ignore]
+fn bg179_rounding() {
+    use std::time::Instant;
+    const ITERS: u64 = 12_500;
+    let order = super::MemoryOrder::Tso;
+    for form in ["sub", "mem", "ssd", "sse", "mixed", "fma"] {
+        let code = bg166_sequence(form, 48, Some(ITERS));
+        for (rc, mode) in [(0, "nearest"), (1, "down"), (2, "up"), (3, "zero")] {
+            let mut m = bg166_machine(&code, "exact", form);
+            let mxcsr = 0x1f80 | (rc << 13);
+            m.fp.as_mut().unwrap().sse.mxcsr = mxcsr;
+            let initial = (m.state.clone(), m.fp.clone(), m.defined);
+            let mut engine = Engine::fresh(&m, order);
+            let mut ns = [0; 2];
+            let mut words = 0;
+            for (pass, elapsed) in ns.iter_mut().enumerate() {
+                m.state = initial.0.clone();
+                m.fp = initial.1.clone();
+                m.defined = initial.2;
+                let e = engine.get();
+                e.stats = super::TurboStats::default();
+                let begin = Instant::now();
+                let out = run_turbo(&mut m, e, ITERS * 50 + 10);
+                *elapsed = begin.elapsed().as_nanos();
+                assert_eq!(out.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+                assert_eq!(e.stats.retired, ITERS * 50 + 1);
+                assert_eq!((e.stats.general_steps, e.stats.code_drops_nospace), (1, 0));
+                if pass == 0 {
+                    words = e.generated_words_for_test().len();
+                } else {
+                    assert_eq!(e.stats.compiled_blocks, 0);
+                }
+                let sse = &m.fp.as_ref().unwrap().sse;
+                assert_eq!(sse.mxcsr, mxcsr, "{form} {mode}");
+                let expected = match form {
+                    "sub" | "mem" => -((ITERS * 48) as f32),
+                    "ssd" | "fma" => (ITERS * 12) as f32,
+                    "mixed" => (ITERS * 3) as f32,
+                    _ => 3.0,
+                };
+                let regs = match form {
+                    "ssd" => 2..3,
+                    "fma" | "mixed" => 2..6,
+                    _ => 0..1,
+                };
+                for r in regs {
+                    assert_eq!(
+                        sse.xmm[r].as_slice(),
+                        expected.to_le_bytes().repeat(4),
+                        "{form} {mode} xmm{r}"
+                    );
+                    if matches!(form, "fma" | "mixed") {
+                        assert_eq!(sse.ymm_hi[r], sse.xmm[r]);
+                    }
+                }
+            }
+            println!(
+                "RC order={order:?} form={form} mode={mode} words={words} cold_ns={} warm_ns={}",
+                ns[0], ns[1]
+            );
+        }
+    }
+}

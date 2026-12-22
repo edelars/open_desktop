@@ -1,0 +1,109 @@
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -14957,7 +14957,14 @@
+     }
+     let code = asm.bytes;
+
+-    for (initial, inexact) in [(0x1f80, false), (0x1f80, true), (0x1fa0, true)] {
++    for (initial, inexact) in [
++        (0x1f80, false),
++        (0x1f80, true),
++        (0x1fa0, true),
++        (0x3f80, true),
++        (0x5f80, true),
++        (0x7fa0, true),
++    ] {
+         let prepare = |m: &mut Machine| {
+             prepare_fma256(m, &code, initial);
+             for reg in [0, 3, 8, 9, 10, 11] {
+@@ -14993,8 +15000,57 @@
+                 assert_eq!(turbo.state.rip, CODE + code.len() as u64);
+                 assert_eq!(
+                     turbo.fp.as_ref().unwrap().sse.mxcsr,
+-                    if inexact { 0x1fa0 } else { initial }
++                    initial | if inexact { 0x20 } else { 0 }
+                 );
++            }
++        }
++    }
++}
++
++#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
++#[test]
++fn packed_directed_rounding_restores_host_before_replay_and_fault() {
++    let _restore = PackedHostFpRestore::capture();
++    let mut fma = Asm::new(CODE);
++    fma.enc_vex3wl(2, 1, false, true, 0xb8, 0, 8, Rm::R(9), &[]);
++    // The first FMA has no predecessor. A NaN can bypass its normal tail.
++    // MOVUPS must also restore the environment before a faulting helper,
++    // even though the trailing MULPS would otherwise inherit it.
++    let fault = [0x0f, 0x58, 0xc1, 0x0f, 0x10, 0x13, 0x0f, 0x59, 0xc1];
++    for (code, budget) in [(&fma.bytes[..], 1), (&fault[..], 3)] {
++        for rc in 1..=3 {
++            let prepare = |m: &mut Machine| {
++                prepare_fma256(m, code, 0x1f80 | (rc << 13));
++                m.idt();
++                m.state.gpr[RBX as usize] = UNMAPPED;
++                set_fma256_operand(m, 0, 0x3f80_0000);
++                set_fma256_operand(m, 1, 0x3380_0000);
++                set_fma256_operand(m, 8, 0x7fc0_1234);
++                set_fma256_operand(m, 9, 0x3f80_0000);
++            };
++            let mut reference = Machine::new(0xb179);
++            let mut turbo = Machine::new(0xb179);
++            prepare(&mut reference);
++            prepare(&mut turbo);
++            let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
++            let left = run_reference(&mut reference, budget);
++            packed_pair_host_state(1 << 27, true);
++            let right = run_turbo(&mut turbo, engine.get(), budget);
++            packed_pair_host_state(1 << 27, false);
++            assert_eq!(
++                difference(&reference, &turbo, &view(&left), &view(&right)),
++                None,
++                "rc={rc} budget={budget}"
++            );
++            if budget == 1 {
++                assert_eq!(engine.get().stats.general_steps, 1);
++            } else {
++                assert_eq!(right.delivered_page_faults, 1);
++                assert_eq!(engine.get().stats.retired, 1);
++                let sse = &turbo.fp.as_ref().unwrap().sse;
++                assert_ne!(sse.mxcsr & 0x20, 0);
++                let rounded = 0x3f80_0000u32 + u32::from(rc == 2);
++                assert_eq!(&sse.xmm[0][..4], &rounded.to_le_bytes());
+             }
+         }
+     }
+@@ -26989,7 +27045,12 @@
+     let _restore = PackedHostFpRestore::capture();
+     for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+         for store in [false, true] {
+-            for address in [DATA, DATA + 0xff8] {
++            for (address, mxcsr) in [
++                (DATA, 0x1f80),
++                (DATA + 0xff8, 0x1f80),
++                (DATA, 0x5f80),
++                (DATA + 0xff8, 0x3f80),
++            ] {
+                 // ADDPS xmm0,xmm1 (inexact), MOVUPS xmm2,[rbx] / [rbx],xmm2,
+                 // then register SUBPS and MULPS. PE must remain sticky throughout.
+                 let mov = if store { 0x11 } else { 0x10 };
+@@ -26997,7 +27058,7 @@
+                     0x0f, 0x58, 0xc1, 0x0f, mov, 0x13, 0x0f, 0x5c, 0xc1, 0x0f, 0x59, 0xc1, 0xf4,
+                 ];
+                 let prepare = |m: &mut Machine| {
+-                    prepare_fma256(m, &code, 0x1f80);
++                    prepare_fma256(m, &code, mxcsr);
+                     m.state.gpr[RBX as usize] = address;
+                     set_fma256_operand(m, 0, 0x3f80_0000);
+                     set_fma256_operand(m, 1, 0x3380_0000);
+@@ -27030,7 +27091,7 @@
+                     assert_eq!(
+                         difference(&reference, &turbo, &view(&left), &view(&right)),
+                         None,
+-                        "order={order:?} store={store} address={address:#x} pass={pass}"
++                        "order={order:?} store={store} address={address:#x} mxcsr={mxcsr:#x} pass={pass}"
+                     );
+                     assert_eq!(
+                         engine.get().stats.sse_cross_page_accesses - crosses,
