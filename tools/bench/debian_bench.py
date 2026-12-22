@@ -682,6 +682,17 @@ def elf_map_capture_status(mode: str, lines: list[str]) -> str | None:
     return "not-captured"
 
 
+def map_lines_for_validation(mode: str, console: str, live_com1: Path) -> list[str]:
+    """PC snapshot stops before the runner's final report preserves console text."""
+    source = console
+    if mode == PC_SNAPSHOT_MODE:
+        try:
+            source = live_com1.read_text(errors="replace")
+        except OSError:
+            source = ""
+    return [line for line in source.splitlines() if line.startswith("ELF_MAP ")]
+
+
 def pc_snapshot_elf_map_status(lines: list[str], expected_sha256: str) -> tuple[str, dict | None]:
     """Validate the same-PID, no-ASLR, executable offset-zero Geekbench mapping."""
     if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256):
@@ -1365,7 +1376,7 @@ def main(argv: list[str] | None = None) -> int:
     (out_dir / "console.txt").write_text(console)
     completion = run_completion_fields(exit_code, exit_kind, console, args.mode, host_timed_out)
     geekbench = [line for line in console.splitlines() if "Geekbench" in line or "score" in line.lower()]
-    elf_map_lines = [line for line in console.splitlines() if line.startswith("ELF_MAP ")]
+    elf_map_lines = map_lines_for_validation(args.mode, console, out_dir / "com1-live.txt")
     elf_map_status = elf_map_capture_status(args.mode, elf_map_lines)
     pc_snapshot_map_status, pc_snapshot_map = (
         pc_snapshot_elf_map_status(elf_map_lines, args.pc_snapshot_elf_sha256)

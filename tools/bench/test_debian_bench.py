@@ -27,6 +27,7 @@ from debian_bench import (
     pc_snapshot_sidecar_status,
     firmware_runner_command,
     main,
+    map_lines_for_validation,
     rip_hit_bias_status,
     rip_hit_diagnostic_complete,
     rip_hit_guest_bias_arg,
@@ -992,6 +993,21 @@ class FirmwareDiskBuilderTests(unittest.TestCase):
             "addr-no-randomize-not-set",
         )
         self.assertEqual(pc_snapshot_elf_map_status([], digest), ("not-captured", None))
+
+    def test_pc_snapshot_uses_live_com1_map_when_final_console_is_empty(self) -> None:
+        map_line = (
+            "ELF_MAP status=captured pid=37 start=555555400000 end=555555500000 "
+            "perms=r-xp offset=00000000 personality=00040000 "
+            "launch=setarch-addr-no-randomize path=/opt/geekbench/geekbench_x86_64 "
+            f"sha256={'a' * 64}"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            live = Path(temp) / "com1-live.txt"
+            live.write_text("boot output\n" + map_line + "\n")
+            self.assertEqual(map_lines_for_validation(PC_SNAPSHOT_MODE, "", live), [map_line])
+            # Other modes keep using the final console and do not inherit PC snapshot behavior.
+            self.assertEqual(map_lines_for_validation("geekbench-map", "", live), [])
+            self.assertEqual(map_lines_for_validation("geekbench-map", map_line + "\n", live), [map_line])
 
     def test_pc_snapshot_expected_elf_hash_comes_from_build_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
