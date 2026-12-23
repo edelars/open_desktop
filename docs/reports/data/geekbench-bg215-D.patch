@@ -1,0 +1,23 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -1468,8 +1468,18 @@
+
+     /// Materialize a 64-bit constant into `rd` (X register).
+     pub fn mov_imm64(&mut self, rd: u32, value: u64) {
+-        if value == 0 {
+-            self.emit(movz(true, rd, 0, 0));
++        // At least two zero halves guarantee the MOVZ base, including ties.
++        if value <= u64::from(u32::MAX) {
++            let low = value as u32 & 0xffff;
++            let high = (value >> 16) as u32;
++            if low == 0 && high != 0 {
++                self.emit(movz(true, rd, high, 1));
++            } else {
++                self.emit(movz(true, rd, low, 0));
++                if high != 0 {
++                    self.emit(movk(true, rd, high, 1));
++                }
++            }
+             return;
+         }
+         let halves = [

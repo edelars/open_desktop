@@ -1,0 +1,44 @@
+use instr::Asm;
+use std::hint::black_box;
+use std::time::Instant;
+
+fn main() {
+    let path = std::env::args().nth(1).unwrap();
+    let input = std::fs::read_to_string(path).unwrap();
+    let values: Vec<(u32, u64)> = input
+        .lines()
+        .map(|line| {
+            let mut fields = line.split_whitespace();
+            assert_eq!(fields.next(), Some("BG215"));
+            let rd = fields.next().unwrap().parse().unwrap();
+            let v = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+            (rd, v)
+        })
+        .collect();
+    let mut asm = Asm::new();
+    let mut checksum = 0xcbf29ce484222325u64;
+    let mut words = 0usize;
+    for chunk in values.chunks(64) {
+        asm.clear();
+        for &(rd, value) in chunk {
+            asm.mov_imm64(rd, value);
+        }
+        words += asm.words.len();
+        for &word in &asm.words {
+            checksum = (checksum ^ u64::from(word)).wrapping_mul(0x100000001b3);
+        }
+    }
+    let repeat = 1_000_000usize.div_ceil(values.len());
+    let start = Instant::now();
+    for _ in 0..repeat {
+        for chunk in black_box(&values).chunks(64) {
+            asm.clear();
+            for &(rd, value) in chunk {
+                asm.mov_imm64(rd, value);
+            }
+            black_box(&asm.words);
+        }
+    }
+    let ns = start.elapsed().as_nanos();
+    println!("{} {words} {checksum:016x} {repeat} {ns}", values.len());
+}

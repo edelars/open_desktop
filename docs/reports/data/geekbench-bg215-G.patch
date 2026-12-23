@@ -1,0 +1,72 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -1469,6 +1469,16 @@
+     /// Materialize a 64-bit constant into `rd` (X register).
+     pub fn mov_imm64(&mut self, rd: u32, value: u64) {
+-        if value == 0 {
+-            self.emit(movz(true, rd, 0, 0));
++        // At least two zero halves guarantee the MOVZ base, including ties.
++        if value <= u64::from(u32::MAX) {
++            let low = value as u32 & 0xffff;
++            let high = (value >> 16) as u32;
++            if high == 0 {
++                self.emit(movz(true, rd, low, 0));
++            } else if low == 0 {
++                self.emit(movz(true, rd, high, 1));
++            } else {
++                self.emit(movz(true, rd, low, 0));
++                self.emit(movk(true, rd, high, 1));
++            }
+             return;
+         }
+@@ -1481,32 +1491,23 @@
+         let zeros = halves.iter().filter(|&&h| h == 0).count();
+         let ones = halves.iter().filter(|&&h| h == 0xffff).count();
+-        if ones > zeros {
+-            // MOVN base, then MOVK the halves that are not 0xffff.
+-            let mut first = true;
+-            for (i, &h) in halves.iter().enumerate() {
+-                if h != 0xffff {
+-                    if first {
+-                        self.emit(movn(true, rd, !h & 0xffff, i as u32));
+-                        first = false;
+-                    } else {
+-                        self.emit(movk(true, rd, h, i as u32));
+-                    }
+-                }
++        let inverted = ones > zeros;
++        let skip = if inverted { 0xffff } else { 0 };
++        let mut base = true;
++        for (i, &half) in halves.iter().enumerate() {
++            if half == skip {
++                continue;
+             }
+-            if first {
+-                self.emit(movn(true, rd, 0, 0));
+-            }
+-        } else {
+-            let mut first = true;
+-            for (i, &h) in halves.iter().enumerate() {
+-                if h != 0 {
+-                    if first {
+-                        self.emit(movz(true, rd, h, i as u32));
+-                        first = false;
+-                    } else {
+-                        self.emit(movk(true, rd, h, i as u32));
+-                    }
+-                }
+-            }
++            let word = if !base {
++                movk(true, rd, half, i as u32)
++            } else if inverted {
++                movn(true, rd, !half & 0xffff, i as u32)
++            } else {
++                movz(true, rd, half, i as u32)
++            };
++            self.emit(word);
++            base = false;
++        }
++        if base {
++            self.emit(movn(true, rd, 0, 0));
+         }
+     }

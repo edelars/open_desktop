@@ -1,0 +1,18 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -1478,9 +1478,12 @@
+             ((value >> 32) & 0xffff) as u32,
+             ((value >> 48) & 0xffff) as u32,
+         ];
+-        let zeros = halves.iter().filter(|&&h| h == 0).count();
+-        let ones = halves.iter().filter(|&&h| h == 0xffff).count();
+-        if ones > zeros {
++        // Two leading zero halves already guarantee a MOVZ base, including ties.
++        if value > u64::from(u32::MAX) && {
++            let zeros = halves.iter().filter(|&&h| h == 0).count();
++            let ones = halves.iter().filter(|&&h| h == 0xffff).count();
++            ones > zeros
++        } {
+             // MOVN base, then MOVK the halves that are not 0xffff.
+             let mut first = true;
+             for (i, &h) in halves.iter().enumerate() {

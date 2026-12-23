@@ -1,0 +1,60 @@
+"""Replay Turbo mov_imm64 inputs against each separately built assembly buffer."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+d = Path(__file__).resolve().parent
+assert os.getuid() == os.geteuid() != 0 and os.getpriority(os.PRIO_PROCESS, 0) == -5
+names = {
+    "mov": "moves_and_extensions_match_the_general_step",
+    "control": "stack_and_control_transfers_match_the_general_step",
+    "random": "random_sequences_of_translated_templates_match_the_general_step",
+    "fp": "sse_fp_arithmetic_matches_the_general_step",
+    "high": "shared_memory_call_passes_each_address_width_value_and_high_rip",
+    "user": "user",
+    "wide": "wide",
+}
+for key in ("user", "wide"):
+    with (d / (key + ".trace")).open("w") as f:
+        for i in range(4096):
+            value = (0x5555_8000_0000 + 7*i if key == "user"
+                     else 0x9e37_79b9_7f4a_7c15 * (i+1) & ((1 << 64) - 1))
+            f.write(f"BG215 {i % 31} {value:016x}\n")
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+run, = sys.argv[1:]
+if run == "screen":
+    arms = "ABCD"
+    order = "ABCD" "BADC" "CDAB" "DCBA" "DCBA" "CDAB" "BADC" "ABCD" "ABCD" "BADC" "CDAB" "DCBA"
+elif run == "second":
+    arms = "AEFGH"
+    order = "".join(arms[i:] + arms[:i] + (arms[i:] + arms[:i])[::-1] for i in range(len(arms)))
+else:
+    raise SystemExit("expected screen or second")
+data = dict(order=order, uid=os.getuid(), nice=-5,
+            binaries={v:sha(d/f"emit-{v}") for v in arms},
+            sources={v:sha(d/f"a64-{v}.rs") for v in arms},
+            driver=sha(d/"emit.rs"), cases={})
+for key, name in names.items():
+    trace = d / (name + ".trace")
+    ns, pids, signatures = [], [], set()
+    for v in order:
+        p = subprocess.Popen(["/bin/sh", "-c", 'ps -p $$ -o pid=,uid=,nice=; exec "$@"',
+                              "sh", d / f"emit-{v}", trace], stdout=subprocess.PIPE)
+        info, output = p.communicate()[0].decode().splitlines()
+        assert not p.returncode and list(map(int, info.split())) == [p.pid, os.getuid(), -5]
+        count, words, checksum, repeat, elapsed = output.split()
+        signatures.add((int(count), int(words), checksum, int(repeat)))
+        ns.append(int(elapsed))
+        pids.append(p.pid)
+    assert len(signatures) == 1
+    count, words, checksum, repeat = signatures.pop()
+    data["cases"][key] = dict(name=name, sha256=sha(trace), count=count, words=words,
+                              checksum=checksum, repeat=repeat, pids=pids, ns=ns)
+    print(key, count, words, checksum, flush=True)
+(d/(run+".json")).write_text(json.dumps(data, indent=2)+"\n")

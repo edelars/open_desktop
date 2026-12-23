@@ -1468,8 +1468,18 @@ impl Asm {
 
     /// Materialize a 64-bit constant into `rd` (X register).
     pub fn mov_imm64(&mut self, rd: u32, value: u64) {
-        if value == 0 {
-            self.emit(movz(true, rd, 0, 0));
+        // At least two zero halves guarantee the MOVZ base, including ties.
+        if value <= u64::from(u32::MAX) {
+            let low = value as u32 & 0xffff;
+            let high = (value >> 16) as u32;
+            if high == 0 {
+                self.emit(movz(true, rd, low, 0));
+            } else if low == 0 {
+                self.emit(movz(true, rd, high, 1));
+            } else {
+                self.emit(movz(true, rd, low, 0));
+                self.emit(movk(true, rd, high, 1));
+            }
             return;
         }
         let halves = [
@@ -1478,6 +1488,21 @@ impl Asm {
             ((value >> 32) & 0xffff) as u32,
             ((value >> 48) & 0xffff) as u32,
         ];
+        // All three low halves must be written. Only the top half can
+        // favor MOVN, or require a fourth instruction.
+        if halves[..3].iter().all(|&h| h != 0 && h != 0xffff) {
+            if halves[3] == 0xffff {
+                self.emit(movn(true, rd, !halves[0] & 0xffff, 0));
+            } else {
+                self.emit(movz(true, rd, halves[0], 0));
+            }
+            self.emit(movk(true, rd, halves[1], 1));
+            self.emit(movk(true, rd, halves[2], 2));
+            if halves[3] != 0 && halves[3] != 0xffff {
+                self.emit(movk(true, rd, halves[3], 3));
+            }
+            return;
+        }
         let zeros = halves.iter().filter(|&&h| h == 0).count();
         let ones = halves.iter().filter(|&&h| h == 0xffff).count();
         if ones > zeros {
@@ -3748,6 +3773,53 @@ mod tests {
             assert_eq!(c.invert().invert(), c);
         }
         assert_eq!(Cond::Al.invert(), Cond::Al);
+    }
+
+    #[test]
+    fn asm_mov64_halfword_classes_preserve_width_base_and_lane_order() {
+        let mut asm = Asm::new();
+        // Each half is all zeros, all ones, or distinct data. Include ties
+        // such as 0x0000_0000_ffff_ffff, where X-form MOVZ must still win.
+        for mut pattern in 0..81 {
+            let mut value = 0u64;
+            let mut zeros = 0;
+            let mut ones = 0;
+            for lane in 0..4 {
+                let half = [0, 0xffff, 0x1234 + lane][pattern % 3];
+                pattern /= 3;
+                value |= half << (16 * lane);
+                zeros += usize::from(half == 0);
+                ones += usize::from(half == 0xffff);
+            }
+            for rd in [0, 13, 30] {
+                asm.clear();
+                asm.mov_imm64(rd, value);
+                let words = &asm.words;
+                assert_eq!(words.len(), (4 - zeros.max(ones)).max(1));
+                let mut actual = if ones > zeros { u64::MAX } else { 0 };
+                let mut next_lane = 0;
+                for (index, &word) in words.iter().enumerate() {
+                    let opcode = if index > 0 {
+                        0xf280_0000 // MOVK X
+                    } else if ones > zeros {
+                        0x9280_0000 // MOVN X
+                    } else {
+                        0xd280_0000 // MOVZ X
+                    };
+                    assert_eq!(word & 0xff80_001f, opcode | rd);
+                    let lane = (word >> 21) & 3;
+                    assert!(lane >= next_lane);
+                    next_lane = lane + 1;
+                    let mut imm = (word >> 5) as u16;
+                    if index == 0 && ones > zeros {
+                        imm = !imm;
+                    }
+                    let shift = lane * 16;
+                    actual = (actual & !(0xffffu64 << shift)) | (u64::from(imm) << shift);
+                }
+                assert_eq!(actual, value, "x{rd} {words:x?}");
+            }
+        }
     }
 
     #[test]

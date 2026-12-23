@@ -1,0 +1,46 @@
+#![allow(dead_code)]
+#[path = "a64-A.rs"]
+mod baseline;
+#[path = "a64-F.rs"]
+mod candidate;
+
+fn main() {
+    let mut a = baseline::Asm::new();
+    let mut b = candidate::Asm::new();
+    let mut n = 0;
+    let mut check = |rd, value| {
+        a.clear();
+        b.clear();
+        a.mov_imm64(rd, value);
+        b.mov_imm64(rd, value);
+        assert_eq!(a.words, b.words, "rd={rd}, value={value:#x}");
+        n += 1;
+    };
+    for path in std::env::args().skip(1) {
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let mut fields = line.split_whitespace();
+            assert_eq!(fields.next(), Some("BG215"));
+            let rd = fields.next().unwrap().parse().unwrap();
+            let v = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+            check(rd, v);
+        }
+    }
+    for lane in 0..4 {
+        let shift = 16 * lane;
+        for base in [
+            0u64,
+            u64::MAX,
+            0x0000_5555_8000_1234,
+            0xffff_ff80_0001_0538,
+            0x1234_5678_9abc_def0,
+        ] {
+            for half in 0..=65535u64 {
+                check(
+                    (half % 31) as u32,
+                    (base & !(0xffffu64 << shift)) | (half << shift),
+                );
+            }
+        }
+    }
+    println!("{n} exact sequences matched");
+}
