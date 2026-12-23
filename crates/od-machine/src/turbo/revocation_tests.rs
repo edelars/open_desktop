@@ -244,7 +244,7 @@ fn own_code_hit_during_the_wait_reasserts_the_registration() {
     let (memory, paging) = mapped_memory();
     let mut engine = TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).unwrap();
     let physical = GuestPhysicalAddress::new(0x8000);
-    engine.mark_code(8, &[(0, 1)]);
+    engine.mark_code(8, 0, 1);
     engine.code_pages.entry(8).or_default();
     memory.set_code_watch_for(0, physical, true);
     memory.store_u8(physical, 0x90, |_| {}).unwrap();
@@ -603,7 +603,7 @@ fn registering_second_crossing_page_rechecks_the_first_page_watch() {
     let mut engine = TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).unwrap();
     let first = GuestPhysicalAddress::new(0x8000);
     let second = GuestPhysicalAddress::new(0x9000);
-    engine.mark_code(8, &[(0, 1)]);
+    engine.mark_code(8, 0, 1);
     engine.code_pages.entry(8).or_default();
     memory.set_code_watch_for(0, first, true);
     let mut env = run_env(&memory, paging);

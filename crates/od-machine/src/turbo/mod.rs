@@ -3093,33 +3093,53 @@ impl TurboEngine {
         }
     }
 
-    /// Keep the decodes of the last translation (their bytes count as code of the page).
-    fn keep_decodes(&mut self, page: u64) {
-        let decodes = std::mem::take(&mut self.pending_decodes);
-        let mut ranges = Vec::with_capacity(decodes.len());
-        for (rip, instruction) in &decodes {
-            if (rip & 0xfff) + u64::from(instruction.length) <= 0x1000 {
-                if self.slow_insns.insert((*rip, page), *instruction).is_none() {
-                    self.page_extras.entry(page).or_default().push(*rip);
+    /// The emitted prefix and the saved decodes both start at the requested RIP.
+    /// Compatibility mode saves no decodes. In long mode the decoder can go beyond
+    /// the emitted prefix (a rejected instruction or a retry with a shorter prefix).
+    /// Every saved instruction must be covered by the code watch as well.
+    fn keep_decodes(&mut self, page: u64, start_rip: u64, compiled: &jit::Compiled) {
+        let start = start_rip & 0xfff;
+        let mut end = match compiled {
+            jit::Compiled::Block(_, _, len) => start + len,
+            _ => start,
+        };
+        for &(rip, instruction) in &self.pending_decodes {
+            let next = (rip & 0xfff) + u64::from(instruction.length);
+            if next <= 0x1000 {
+                if self.slow_insns.insert((rip, page), instruction).is_none() {
+                    self.page_extras.entry(page).or_default().push(rip);
                 }
-                ranges.push(((rip & 0xfff) as u16, instruction.length));
+                end = end.max(next);
             }
         }
-        self.mark_code(page, &ranges);
-        self.code_pages.entry(page).or_default();
-        self.pending_decodes = decodes;
         self.pending_decodes.clear();
+        self.mark_code(page, start, end - start);
+        self.code_pages.entry(page).or_default();
     }
 
-    fn mark_code(&mut self, page: u64, ranges: &[(u16, u8)]) {
+    /// Masks for the nonempty parts of a byte range within one physical code page.
+    fn code_masks(offset: u64, len: u64) -> impl Iterator<Item = (usize, u64)> {
+        let end = (offset + len).min(4096);
+        let mut byte = offset;
+        std::iter::from_fn(move || {
+            if byte >= end {
+                return None;
+            }
+            let word = (byte / 64) as usize;
+            let bit = byte % 64;
+            let take = (64 - bit).min(end - byte);
+            byte += take;
+            Some((word, (u64::MAX >> (64 - take)) << bit))
+        })
+    }
+
+    fn mark_code(&mut self, page: u64, offset: u64, len: u64) {
         let map = self
             .code_bytes
             .entry(page)
             .or_insert_with(|| Box::new([0; 64]));
-        for &(offset, length) in ranges {
-            for byte in offset as usize..(offset as usize + length as usize).min(4096) {
-                map[byte / 64] |= 1 << (byte % 64);
-            }
+        for (word, mask) in Self::code_masks(offset, len) {
+            map[word] |= mask;
         }
     }
 
@@ -3128,23 +3148,7 @@ impl TurboEngine {
         let Some(map) = self.code_bytes.get(&page) else {
             return false;
         };
-        let end = (offset + len).min(4096);
-        let mut byte = offset;
-        while byte < end {
-            let word = (byte / 64) as usize;
-            let bit = byte % 64;
-            let take = (64 - bit).min(end - byte);
-            let mask = if take == 64 {
-                u64::MAX
-            } else {
-                ((1u64 << take) - 1) << bit
-            };
-            if map[word] & mask != 0 {
-                return true;
-            }
-            byte += take;
-        }
-        false
+        Self::code_masks(offset, len).any(|(word, mask)| map[word] & mask != 0)
     }
 
     /// A write of `[address, address + len)` (guest physical): drop the blocks it changes.
@@ -3608,12 +3612,11 @@ impl TurboEngine {
             }
             _ => None,
         };
-        self.keep_decodes(page);
+        self.keep_decodes(page, rip, &compiled);
         let mut block_len = 0;
         let code = match compiled {
-            jit::Compiled::Block(code, instructions, ranges) => {
+            jit::Compiled::Block(code, instructions, _) => {
                 block_len = instructions as u8;
-                self.mark_code(page, &ranges);
                 self.stats.compiled_blocks += 1;
                 self.stats.compiled_instructions += instructions as u64;
                 self.blocks.insert(
@@ -3708,10 +3711,9 @@ impl TurboEngine {
             jit::Compiled::Block(_, _, _) => self.compiled_rip_candidates(host_page, 1),
             _ => None,
         };
-        self.keep_decodes(page);
+        self.keep_decodes(page, rip, &compiled);
         match compiled {
-            jit::Compiled::Block(code, _, ranges) => {
-                self.mark_code(page, &ranges);
+            jit::Compiled::Block(code, _, _) => {
                 self.singles.insert(
                     key,
                     BlockInfo {
@@ -3852,9 +3854,9 @@ impl TurboEngine {
             _ => return None,
         };
         // Both pages hold its bytes: the tail of the first, the head of the second.
-        let offset = (rip & 0xfff) as u16;
-        self.mark_code(page, &[(offset, (0x1000 - u32::from(offset)) as u8)]);
-        self.mark_code(next_page, &[(0, 16)]);
+        let offset = rip & 0xfff;
+        self.mark_code(page, offset, 0x1000 - offset);
+        self.mark_code(next_page, 0, 16);
         for (p, phys) in [(page, physical), (next_page, next_physical)] {
             let keys = self.code_pages.entry(p).or_default();
             if !keys.contains(&key) {

@@ -25268,6 +25268,131 @@ fn the_x87_operations_are_admitted_as_privileged_templates() {
 }
 
 #[test]
+fn compiled_code_marks_exact_bytes_across_bitmap_word_and_keeps_slow_tail() {
+    let start = CODE + 0x3d; // the translated ADD covers byte bits 61..64
+    let page = CODE >> 12;
+    let mut m = Machine::new(0xb201);
+    m.code(start, &[0x48, 0x83, 0xc0, 1, 0xf4]); // add rax,1; HLT is a saved general-step tail
+    m.state.rip = start;
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    // Stop before HLT can get its own lookup and hide a missing tail mark.
+    let first = run_turbo(&mut m, e, 1);
+    assert_eq!((first.instructions_executed, e.stats.general_steps), (1, 0));
+    assert_eq!(e.stats.compiled_instructions, 1);
+    for offset in 61..66 {
+        assert!(e.overlaps_code(page, offset, 1), "code byte {offset}");
+    }
+    assert!(e.overlaps_code(page, 63, 2));
+    assert!(!e.overlaps_code(page, 60, 1));
+    assert!(!e.overlaps_code(page, 66, 1));
+    assert!(e.slow_insns.contains_key(&(start + 4, page)));
+
+    let blocks = e.stats.compiled_blocks;
+    m.bus
+        .physical_memory()
+        .store_bytes(at(start + 9), &[0x90], |_| {})
+        .unwrap();
+    m.state.rip = start;
+    m.state.gpr[RAX as usize] = 0;
+    m.state.activity = Some(CpuActivity::Running);
+    let outside = run_turbo(&mut m, e, 8);
+    assert_eq!(
+        (outside.instructions_executed, m.state.gpr[RAX as usize]),
+        (2, 1)
+    );
+    assert_eq!(e.stats.compiled_blocks, blocks);
+
+    m.bus
+        .physical_memory()
+        .store_bytes(at(start + 3), &[2], |_| {})
+        .unwrap();
+    m.state.rip = start;
+    m.state.gpr[RAX as usize] = 0;
+    m.state.activity = Some(CpuActivity::Running);
+    let inside = run_turbo(&mut m, e, 8);
+    assert_eq!(
+        (inside.instructions_executed, m.state.gpr[RAX as usize]),
+        (2, 2)
+    );
+    assert_eq!(e.stats.compiled_blocks, blocks + 1);
+}
+
+#[test]
+fn compatibility32_compilation_marks_ranges_without_pending_decodes() {
+    let start = CODE + 0x3d;
+    let page = CODE >> 12;
+    let mut m = Machine::new(0xb202);
+    m.code(start, &[0x83, 0xe8, 1, 0xeb, 0xfe]); // sub eax,1; loop on the short jump
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    let (mut quantum, mut budget) = (0, 8);
+    let mut env = scalar_helper_env(&m, &mut quantum, &mut budget);
+    env.mode = super::CodeMode::Compatibility32;
+    env.context.mode = InstructionMode::Compatibility32;
+    e.code_for(&mut env, start).expect("compatibility block");
+    assert!(e.pending_decodes.is_empty());
+    assert_eq!(e.stats.compiled_instructions, 2);
+    assert!(e.slow_insns.is_empty());
+    for offset in 61..66 {
+        assert!(
+            e.overlaps_code(page, offset, 1),
+            "compat code byte {offset}"
+        );
+    }
+    assert!(!e.overlaps_code(page, 60, 1));
+    assert!(!e.overlaps_code(page, 66, 1));
+    let ram = m.bus.physical_memory();
+    ram.store_bytes(at(start + 4), &[0], |_| {}).unwrap();
+    e.drain_code_watch(ram);
+    assert!(e.lookup_index(start).is_none());
+    assert!(!e.code_bytes.contains_key(&page));
+}
+
+#[test]
+fn code_watch_includes_long_saved_tail_after_prefix_retry() {
+    use super::jit::{Compiled, compile_limited};
+    // End exactly at the 64-bit wrap. The last ten bitmap words are code.
+    let rip = u64::MAX - 639;
+    let page = CODE >> 12;
+    let mut bytes = [0u8; 4096];
+    for insn in bytes[4096 - 640..].chunks_exact_mut(10) {
+        insn[..2].copy_from_slice(&[0x48, 0xb8]); // mov rax, imm64
+    }
+    let m = Machine::new(0xb203);
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    let compile = |e: &mut TurboEngine, limit| {
+        compile_limited(
+            e,
+            rip,
+            page,
+            bytes.as_ptr(),
+            context(),
+            super::CodeMode::Supervisor,
+            limit,
+            None,
+        )
+    };
+    let prefix = compile(e, 2);
+    assert!(matches!(prefix, Compiled::Block(_, 2, 20)));
+    e.pending_decodes.clear();
+    assert!(matches!(compile(e, 64), Compiled::Block(_, 64, 640)));
+    // Model a fixup retry: only the prefix is published, but the original
+    // decoded suffix is kept for the general path and must remain watched.
+    e.keep_decodes(page, rip, &prefix);
+    let mut expected = [0u64; 64];
+    expected[54..].fill(u64::MAX);
+    assert_eq!(*e.code_bytes[&page], expected);
+    assert!(e.slow_insns.contains_key(&(u64::MAX - 9, page)));
+    assert!(!e.overlaps_code(page, 3456, 0));
+    assert!(!e.overlaps_code(page, 0, 3456));
+    assert!(e.overlaps_code(page, 0, 3457));
+    assert!(e.overlaps_code(page, 4095, 2));
+    assert!(!e.overlaps_code(page, 4096, 1));
+}
+
+#[test]
 fn compatibility_mode_translates_only_the_register_forms() {
     let compat = AccessContext {
         mode: InstructionMode::Compatibility32,

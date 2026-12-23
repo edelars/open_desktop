@@ -19,9 +19,8 @@ use od_isa::state::{OperandSize, RegisterView, X87State};
 use od_jit::arm64::a64::{self, Asm, Cond, LSL, Label, XZR};
 
 pub(crate) enum Compiled {
-    /// Code address, instruction count, guest byte ranges (page offset, length) of the
-    /// instructions.
-    Block(usize, usize, Vec<(u16, u8)>),
+    /// Code address, instruction count and contiguous guest byte length of the emitted prefix.
+    Block(usize, usize, u64),
     /// The first instruction is not translated (its decode, when it decoded on the page).
     Slow,
     Rdtsc,
@@ -20840,9 +20839,5 @@ fn emit_decoded_prefix(
             .into_iter()
             .map(|(word, target)| (base + word * 4, target)),
     );
-    let ranges = insns
-        .iter()
-        .map(|(insn_rip, insn, _)| ((insn_rip & 0xfff) as u16, insn.length))
-        .collect();
-    Ok(Compiled::Block(base, len, ranges))
+    Ok(Compiled::Block(base, len, end_rip.wrapping_sub(rip)))
 }
