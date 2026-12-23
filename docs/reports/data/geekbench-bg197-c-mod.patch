@@ -1,0 +1,220 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -358,9 +358,12 @@
+ /// An entry filled through a leaf table frame (the arrays never move).
+ #[derive(Clone, Copy)]
+ enum LeafRef {
+     Tlb(*mut TlbEntry),
+-    Lookup(*mut LookupEntry, *mut u64),
++    // The array address identifies the context even after a slot swap.
++    // It is only compared, never dereferenced. Resolve the index afresh
++    // because the same way can be overwritten many times between scans.
++    Lookup(usize, usize),
+ }
+
+ /// The shortest list of the leaf reverse index that is compacted.
+ const MIN_COMPACTION: usize = 256;
+@@ -369,64 +372,56 @@
+ /// of a lookup entry's leaf; frames are far below it). Set and cleared within one compaction.
+ const SEEN: u64 = 1 << 62;
+
+ impl LeafRef {
+-    fn holds(self, frame: u64) -> bool {
+-        // SAFETY: pointers into the engine's TLB and lookup arrays, alive while the engine is.
+-        unsafe {
+-            match self {
+-                LeafRef::Tlb(entry) => (*entry).leaf == frame,
+-                LeafRef::Lookup(_, leaf) => *leaf & !SEEN == frame,
+-            }
+-        }
+-    }
+-
+-    fn clear(self) {
+-        // SAFETY: as above.
+-        unsafe {
+-            match self {
+-                LeafRef::Tlb(entry) => *entry = EMPTY_TLB,
+-                LeafRef::Lookup(entry, _) => *entry = EMPTY_LOOKUP,
+-            }
+-        }
+-    }
+-
+-    /// Mark the entry seen; whether it was marked already (a second reference to it).
+-    fn mark(self) -> bool {
+-        // SAFETY: as above.
+-        unsafe {
+-            match self {
+-                LeafRef::Tlb(entry) => {
+-                    let seen = (*entry).frame & SEEN != 0;
+-                    (*entry).frame |= SEEN;
+-                    seen
++    fn clear_if_held(self, engine: &mut TurboEngine, frame: u64) {
++        match self {
++            // SAFETY: the engine owns the fixed TLB arrays for the lifetime of its lists.
++            LeafRef::Tlb(entry) => unsafe {
++                if (*entry).leaf == frame {
++                    *entry = EMPTY_TLB;
+                 }
+-                LeafRef::Lookup(_, leaf) => {
+-                    let seen = *leaf & SEEN != 0;
+-                    *leaf |= SEEN;
+-                    seen
++            },
++            LeafRef::Lookup(array, index) => {
++                let (entry, leaf) = engine.lookup_reference(array, index);
++                if *leaf == frame {
++                    *entry = EMPTY_LOOKUP;
+                 }
+             }
+         }
+     }
+
+-    fn unmark(self) {
+-        // SAFETY: as above.
+-        unsafe {
+-            match self {
+-                LeafRef::Tlb(entry) => (*entry).frame &= !SEEN,
+-                LeafRef::Lookup(_, leaf) => *leaf &= !SEEN,
+-            }
+-        }
+-    }
+-}
+-
+-/// Keep the references of `refs` whose entry still holds `frame`, each entry once (a slot refilled
+-/// through the same leaf is noted again on every fill); one pass, no sort.
+-fn compact_refs(refs: &mut Vec<LeafRef>, frame: u64) {
+-    refs.retain(|reference| reference.holds(frame) && !reference.mark());
+-    for reference in refs.iter() {
+-        reference.unmark();
++    /// Keep only the first reference to each slot still owned by this leaf.
++    fn mark_first(self, engine: &mut TurboEngine, frame: u64) -> bool {
++        match self {
++            // SAFETY: as in clear_if_held. Compaction runs outside native execution.
++            LeafRef::Tlb(entry) => unsafe {
++                if (*entry).leaf != frame || (*entry).frame & SEEN != 0 {
++                    return false;
++                }
++                (*entry).frame |= SEEN;
++            },
++            LeafRef::Lookup(array, index) => {
++                let (_, leaf) = engine.lookup_reference(array, index);
++                // A previously marked leaf no longer compares equal.
++                if *leaf != frame {
++                    return false;
++                }
++                *leaf |= SEEN;
++            }
++        }
++        true
++    }
++
++    fn unmark(self, engine: &mut TurboEngine) {
++        match self {
++            // SAFETY: same fixed storage as in mark_first.
++            LeafRef::Tlb(entry) => unsafe { (*entry).frame &= !SEEN },
++            LeafRef::Lookup(array, index) => {
++                let (_, leaf) = engine.lookup_reference(array, index);
++                *leaf &= !SEEN;
++            }
++        }
+     }
+ }
+
+ /// Cached translation contexts besides the active one.
+@@ -2588,11 +2583,9 @@
+                 self.stats.leaf_drops += 1;
+                 let refs = self.take_leaf_refs(frame);
+                 let had_refs = !refs.is_empty();
+                 for reference in refs {
+-                    if reference.holds(frame) {
+-                        reference.clear();
+-                    }
++                    reference.clear_if_held(self, frame);
+                 }
+                 if ram.execution_mode() == crate::ExecutionMode::Parallel && had_refs {
+                     if let Some(old) = self.retained_leaf_watch.replace(frame)
+                         && old != frame
+@@ -2667,8 +2660,30 @@
+             values[index] = value;
+         }
+         shadow[first..=last].copy_from_slice(&values[first..=last]);
+         true
++    }
++
++    fn lookup_reference(&mut self, array: usize, index: usize) -> (&mut LookupEntry, &mut u64) {
++        if self.lookup_leaf.as_ptr() as usize == array {
++            return (&mut self.lookup[index], &mut self.lookup_leaf[index]);
++        }
++        let slot = self
++            .slots
++            .iter_mut()
++            .find(|slot| slot.lookup_leaf.as_ptr() as usize == array)
++            .expect("lookup arrays live as long as their reverse index");
++        (&mut slot.lookup[index], &mut slot.lookup_leaf[index])
++    }
++
++    fn compact_refs(&mut self, index: usize, frame: u64) {
++        let mut refs = std::mem::take(&mut self.ref_lists[index]);
++        refs.retain(|reference| reference.mark_first(self, frame));
++        for reference in &refs {
++            reference.unmark(self);
++        }
++        self.ref_compact_at[index] = MIN_COMPACTION.max(2 * refs.len());
++        self.ref_lists[index] = refs;
+     }
+
+     fn note_leaf_ref(&mut self, frame: u64, reference: LeafRef) {
+         if frame == u64::MAX {
+@@ -2695,19 +2710,14 @@
+             };
+             self.last_ref = (frame, index);
+             index
+         };
+-        let refs = &mut self.ref_lists[index as usize];
+-        let compact_at = &mut self.ref_compact_at[index as usize];
+-        if refs.len() >= *compact_at {
+-            // Compact: the entries that still hold the frame, each once (a slot refilled through
+-            // the same leaf is noted again on every fill). The list then stays within the number
+-            // of TLB and lookup entries of all contexts; the next compaction waits for as many
+-            // new references as survived (amortized constant work per reference).
+-            compact_refs(refs, frame);
+-            *compact_at = MIN_COMPACTION.max(2 * refs.len());
+-        }
+-        refs.push(reference);
++        let index = index as usize;
++        if self.ref_lists[index].len() >= self.ref_compact_at[index] {
++            // Wait for as many new references as survived the last compaction.
++            self.compact_refs(index, frame);
++        }
++        self.ref_lists[index].push(reference);
+     }
+
+     /// The entries filled through leaf table `frame` (the list is emptied).
+     fn take_leaf_refs(&mut self, frame: u64) -> Vec<LeafRef> {
+@@ -3270,17 +3280,22 @@
+                 self.lookup_victim[set] ^= 1;
+                 victim
+             });
+         let index = base + way;
++        // Each live entry has a reverse reference to this slot, independent
++        // of RIP. An empty slot may still contain a stale leaf after a flush.
++        let indexed =
++            self.lookup[index].rip != EMPTY_LOOKUP_RIP && self.lookup_leaf[index] == self.last_leaf;
+         self.lookup[index] = LookupEntry {
+             rip,
+             code: code as u64,
+         };
+         self.lookup_page[index] = LookupPage::new(page, block_len);
+-        self.lookup_leaf[index] = self.last_leaf;
+-        let reference = LeafRef::Lookup(&mut self.lookup[index], &mut self.lookup_leaf[index]);
+-        let leaf = self.last_leaf;
+-        self.note_leaf_ref(leaf, reference);
++        if !indexed {
++            self.lookup_leaf[index] = self.last_leaf;
++            let reference = LeafRef::Lookup(self.lookup_leaf.as_ptr() as usize, index);
++            self.note_leaf_ref(self.last_leaf, reference);
++        }
+         if code == self.rdtsc_stub {
+             self.page_extras.entry(page).or_default().push(rip);
+         }
+     }

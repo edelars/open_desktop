@@ -1,0 +1,295 @@
+// BG197. Append after a newline to turbo/tests.rs from 64569fd.
+// Three blocks, two lookup ways. Every mapping covers the same low RAM.
+// Arrange offsets so each page maps to the same set or three different sets.
+#[test]
+#[ignore]
+fn bg197_ring() {
+    use std::time::Instant;
+    for (layout, bases) in [
+        ("pt", [0, 0, 0]),
+        ("pd", [BIG, BIG, BIG]),
+        ("two", [0, 0, BIG]),
+        ("three", [0, BIG, 2 * BIG]),
+    ] {
+        for conflict in [true, false] {
+            let pcs: [u64; 3] = std::array::from_fn(|i| {
+                let off = bases[i] + (i as u64) * 0x2000;
+                CODE + off + if conflict { off >> 12 } else { 0 }
+            });
+            for width in [1_u64, 19] {
+                let make = |execution| {
+                    let mut m = Machine::new(0xb195);
+                    if layout == "three" {
+                        put_qword(&m.bus, PD_A + 16, PT_B | P | RW);
+                    }
+                    m.bus.set_execution_mode(execution);
+                    for (i, &pc) in pcs.iter().enumerate() {
+                        let mut asm = Asm::new(pc);
+                        for _ in 1..width {
+                            asm.raw(&[0x48, 0x83, 0xc0, 1]); // add rax,1
+                        }
+                        let target = pcs[(i + 1) % pcs.len()];
+                        let rel = target as i64 - (asm.pc() + 5) as i64;
+                        asm.raw(&[0xe9]);
+                        asm.raw(&(rel as i32).to_le_bytes());
+                        m.code(pc % BIG, &asm.bytes);
+                    }
+                    m.state.rip = pcs[0];
+                    m
+                };
+                let budget = width * 3 * 128;
+                let mut r = make(crate::ExecutionMode::Interleaved);
+                let expected = run_reference(&mut r, budget);
+                assert_eq!(expected.instructions_executed, budget);
+                assert_eq!(r.state.rip, pcs[0]);
+                for (mode, execution, order, policy) in [
+                    (
+                        "parallel",
+                        crate::ExecutionMode::Parallel,
+                        "tso",
+                        super::MemoryOrder::Tso,
+                    ),
+                    (
+                        "serial",
+                        crate::ExecutionMode::Interleaved,
+                        "relaxed",
+                        super::MemoryOrder::Relaxed,
+                    ),
+                ] {
+                    let mut m = make(execution);
+                    let initial = m.state.clone();
+                    let mut engine = Engine::fresh(&m, policy);
+                    let e = engine.get();
+                    let start = Instant::now();
+                    let cold = run_turbo(&mut m, e, budget);
+                    let cold_ns = start.elapsed().as_nanos();
+                    assert_eq!(difference(&r, &m, &view(&expected), &view(&cold)), None);
+                    let first = e.stats;
+                    let bytes = e.arena.used;
+                    assert_eq!((first.compiled_blocks, first.general_steps), (3, 0));
+                    e.stats = super::TurboStats::default();
+                    let repeat = if cfg!(debug_assertions) {
+                        2
+                    } else if conflict {
+                        48
+                    } else {
+                        512
+                    };
+                    let start = Instant::now();
+                    let mut last = None;
+                    for _ in 0..repeat {
+                        m.state = initial.clone();
+                        let report = run_turbo(&mut m, e, budget);
+                        assert_eq!(report.instructions_executed, budget);
+                        last = Some(report);
+                    }
+                    let warm_ns = start.elapsed().as_nanos();
+                    assert_eq!(
+                        difference(&r, &m, &view(&expected), &view(&last.unwrap())),
+                        None
+                    );
+                    let w = e.stats;
+                    assert_eq!((w.retired, w.general_steps), (budget * repeat, 0));
+                    assert_eq!((w.compiled_blocks, e.arena.used), (0, bytes));
+                    assert_eq!(w.lookups, w.block_reinstalls);
+                    assert_eq!(w.lookups > 0, conflict);
+                    let lookups = e
+                        .ref_lists
+                        .iter()
+                        .flatten()
+                        .filter(|r| matches!(r, super::LeafRef::Lookup(..)))
+                        .count();
+                    let capacity: usize = e.ref_lists.iter().map(Vec::capacity).sum();
+                    println!(
+                        "RING refs={lookups} form=ring mode={mode} order={order} layout={layout} capacity={capacity} conflict={conflict} width={width} budget={budget} repeat={repeat} cold_ns={cold_ns} warm_ns={warm_ns} bytes={bytes} blocks={} cold_reinstalls={} warm_lookups={} warm_reinstalls={} warm_singles={}",
+                        first.compiled_blocks,
+                        first.block_reinstalls,
+                        w.lookups,
+                        w.block_reinstalls,
+                        w.singles,
+                    );
+                }
+            }
+        }
+    }
+}
+
+// BG196 link and cold compilation control.
+#[test]
+#[ignore]
+fn bg196_links() {
+    use std::sync::atomic::AtomicU8;
+    use std::time::Instant;
+    let mode = std::env::var("BG196_MODE").unwrap();
+    let (execution, order, with_stop) = match mode.as_str() {
+        "parallel" => (
+            crate::ExecutionMode::Parallel,
+            super::MemoryOrder::Tso,
+            true,
+        ),
+        "null" => (
+            crate::ExecutionMode::Interleaved,
+            super::MemoryOrder::Tso,
+            false,
+        ),
+        "relaxed" => (
+            crate::ExecutionMode::Interleaved,
+            super::MemoryOrder::Relaxed,
+            false,
+        ),
+        _ => unreachable!(),
+    };
+    let stop = AtomicU8::new(0);
+    for high in [false, true] {
+        let base = CODE + if high { HIGH } else { 0 };
+        for mixed in [false, true] {
+            for n in [16_u64, 128, 512, 1024] {
+                let stride = if mixed { 32 } else { 8 };
+                let make = || {
+                    let mut m = Machine::new(0xb196);
+                    for i in 0..n {
+                        let pc = CODE + i * stride;
+                        let target = CODE + ((i + 1) % n) * stride;
+                        let mut a = Asm::new(pc);
+                        if mixed {
+                            a.raw(&[0x48, 0x83, 0xc0, 1]); // add rax,1
+                            a.raw(&[0xa8, 1]); // test al,1
+                            a.raw(&[0x0f, 0x85]); // jnz target
+                            let rel = target as i64 - (a.pc() + 4) as i64;
+                            a.raw(&(rel as i32).to_le_bytes());
+                        }
+                        a.raw(&[0xe9]); // jmp target
+                        let rel = target as i64 - (a.pc() + 4) as i64;
+                        a.raw(&(rel as i32).to_le_bytes());
+                        m.code(pc, &a.bytes);
+                    }
+                    m.state.rip = base;
+                    m.state.gpr[RAX as usize] = 0;
+                    m
+                };
+                let budget = if mixed { 7 * n / 2 } else { n };
+                let mut r = make();
+                let expected = run_reference(&mut r, budget);
+                assert_eq!(
+                    (r.state.rip, expected.instructions_executed),
+                    (base, budget)
+                );
+                let mut m = make();
+                m.bus.set_execution_mode(execution);
+                let initial = m.state.clone();
+                let mut engine = Engine::fresh(&m, order);
+                let e = engine.get();
+                let stop = with_stop.then_some(&stop);
+                let start = Instant::now();
+                let cold = run_turbo_with_stop(&mut m, e, budget, stop);
+                let cold_ns = start.elapsed().as_nanos();
+                assert_eq!(difference(&r, &m, &view(&expected), &view(&cold)), None);
+                let first = e.stats;
+                let bytes = e.arena.used;
+                assert_eq!(first.general_steps, 0);
+                assert_eq!(first.compiled_blocks, if mixed { n * 3 / 2 } else { n });
+                let repeat = 32;
+                let laps = 16384 / n;
+                e.stats = super::TurboStats::default();
+                let start = Instant::now();
+                for _ in 0..repeat {
+                    m.state = initial.clone();
+                    let report = run_turbo_with_stop(&mut m, e, laps * budget, stop);
+                    assert_eq!(report.instructions_executed, laps * budget);
+                    assert_eq!(m.state.rip, base);
+                    assert_eq!(m.state.gpr[RAX as usize], if mixed { n * laps } else { 0 });
+                }
+                let warm_ns = start.elapsed().as_nanos();
+                let w = e.stats;
+                assert_eq!(
+                    (w.compiled_blocks, w.general_steps, e.arena.used),
+                    (0, 0, bytes)
+                );
+                assert_eq!(w.retired, repeat * laps * budget);
+                println!(
+                    "LINK mode={mode} high={high} mixed={mixed} n={n} repeat={repeat} laps={laps} budget={budget} cold_ns={cold_ns} warm_ns={warm_ns} bytes={bytes} blocks={} warm_lookups={} warm_singles={}",
+                    first.compiled_blocks, w.lookups, w.singles
+                );
+            }
+        }
+    }
+}
+
+// BG197 supplemental check. Time each full refill and the final
+// invalidation separately. Writes and CR3 selection are outside the timers.
+#[test]
+#[ignore]
+fn bg197_invalidate() {
+    use std::time::Instant;
+    for inactive in [false, true] {
+        for n in [16_u64, 512, 2048] {
+            let mut m = Machine::new(0xb197);
+            m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+            // Cross a page on every branch so same-page direct links
+            // cannot bypass lookup when the leaf is refilled.
+            let address = |i: u64| CODE + (i % 4) * 4096 + (i / 4) * 8;
+            for i in 0..n {
+                let pc = address(i);
+                let target = address((i + 1) % n);
+                let mut asm = Asm::new(pc);
+                asm.raw(&[0xe9]);
+                asm.raw(&((target as i64 - pc as i64 - 5) as i32).to_le_bytes());
+                m.code(pc, &asm.bytes);
+            }
+            let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+            let e = engine.get();
+            let repeat = if cfg!(debug_assertions) { 3 } else { 65536 / n };
+            let mut cold = 0;
+            let mut warm = 0;
+            let mut drain = 0;
+            let paging_b =
+                crate::page_walk::Long64ProbeConfig::new(CR0, PML4_B, CR4, m.efer).unwrap();
+            let paging_a =
+                crate::page_walk::Long64ProbeConfig::new(CR0, PML4_A, CR4, m.efer).unwrap();
+            let mut bytes = 0;
+            for pass in 0..=repeat {
+                let start = Instant::now();
+                let report = run_turbo(&mut m, e, n);
+                let ns = start.elapsed().as_nanos();
+                assert_eq!((report.instructions_executed, m.state.rip), (n, CODE));
+                assert_eq!(e.stats.compiled_blocks, n);
+                assert_eq!(e.stats.general_steps, 0);
+                if pass == 0 {
+                    cold = ns;
+                    bytes = e.arena.used;
+                } else {
+                    warm += ns;
+                    assert_eq!(bytes, e.arena.used);
+                }
+                let frame = PT_A >> 12;
+                assert_eq!(e.ref_lists[e.leaf_refs[&frame] as usize].len(), n as usize);
+                if inactive {
+                    e.check_paging(&m.state, &paging_b, super::CodeMode::Supervisor);
+                }
+                // Change an unused mapping within the same watched leaf.
+                put_qword(
+                    &m.bus,
+                    PT_A + (DATA >> 12) * 8,
+                    (if pass % 2 == 0 { ALT } else { DATA }) | P | RW | NX,
+                );
+                let start = Instant::now();
+                e.drain_code_watch(m.bus.physical_memory());
+                let ns = start.elapsed().as_nanos();
+                if pass > 0 {
+                    drain += ns;
+                }
+                if inactive {
+                    e.check_paging(&m.state, &paging_a, super::CodeMode::Supervisor);
+                }
+                assert!(!e.leaf_refs.contains_key(&frame));
+                assert!((0..n).all(|i| e.lookup_index(address(i)).is_none()));
+            }
+            assert_eq!(e.stats.block_reinstalls, n * repeat);
+            println!(
+                "DROP inactive={inactive} n={n} repeat={repeat} cold_ns={cold} warm_ns={warm} drain_ns={drain} bytes={bytes} ref_size={} drops={}",
+                std::mem::size_of::<super::LeafRef>(),
+                e.stats.leaf_drops
+            );
+        }
+    }
+}

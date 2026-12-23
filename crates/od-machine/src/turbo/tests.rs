@@ -23512,6 +23512,160 @@ fn two_way_lookup_dispatch_eviction_and_dma() {
     }
 }
 
+/// A live way can be reused through the same leaf, but an emptied way
+/// needs a new reverse reference even if its previous leaf still matches.
+#[test]
+fn two_way_lookup_reuses_only_live_leaf_refs() {
+    let pcs = [CODE, CODE + 0x2002, CODE + 0x4004];
+    let inst = |n: u8| [0xb8, n, 0, 0, 0, 0xeb, 0xf9]; // mov eax, imm32; jmp back
+    let refs = |e: &TurboEngine| {
+        e.ref_lists
+            .iter()
+            .flatten()
+            .filter(|r| matches!(r, super::LeafRef::Lookup(..)))
+            .count()
+    };
+    for (execution, order) in [
+        (
+            crate::ExecutionMode::Interleaved,
+            super::MemoryOrder::Relaxed,
+        ),
+        (crate::ExecutionMode::Parallel, super::MemoryOrder::Tso),
+    ] {
+        let mut m = Machine::new(75);
+        m.bus.set_execution_mode(execution);
+        for (i, pc) in pcs.into_iter().enumerate() {
+            m.code(pc, &inst(i as u8 + 1));
+        }
+        let mut engine = Engine::fresh(&m, order);
+        let e = engine.get();
+        let run = |m: &mut Machine, e: &mut TurboEngine, pc, value| {
+            m.state.rip = pc;
+            m.state.activity = Some(CpuActivity::Running);
+            let report = run_turbo(m, e, 2);
+            assert_eq!((report.instructions_executed, m.state.rip), (2, pc));
+            assert_eq!(m.state.gpr[RAX as usize], value);
+        };
+        for _ in 0..4 {
+            for (i, pc) in pcs.into_iter().enumerate() {
+                run(&mut m, e, pc, i as u64 + 1);
+            }
+        }
+        assert_eq!(refs(e), 2);
+        assert!(e.lookup_index(pcs[2]).is_some());
+        let pte = PT_A + (pcs[2] >> 12) * 8;
+        for (index, value) in [7, 9, 11].into_iter().enumerate() {
+            if index == 2 {
+                e.flush_translations(m.bus.physical_memory());
+                run(&mut m, e, pcs[2], 9);
+            }
+            let page = ALT + index as u64 * 0x1000;
+            put(&m.bus, page + (pcs[2] & 0xfff), &inst(value));
+            put_qword(&m.bus, pte, page | P | RW);
+            run(&mut m, e, pcs[2], value as u64);
+            assert_eq!(refs(e), 1);
+        }
+    }
+}
+
+/// The incoming block aliases a way through a different PT. Clearing
+/// the old table must leave it live, and clearing the new one must evict it.
+#[test]
+fn two_way_lookup_registers_a_replacement_from_another_leaf() {
+    let mut m = Machine::new(76);
+    m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+    put_qword(&m.bus, PD_A + 16, PT_B | P | RW);
+    let other = 2 * BIG + CODE + 0x4404;
+    let pcs = [CODE, CODE + 0x2002, other];
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    for pc in pcs {
+        m.code(pc % BIG, &[0x83, 0xc0, 1, 0xeb, 0xfb]);
+        m.state.rip = pc;
+        m.state.activity = Some(CpuActivity::Running);
+        let report = run_turbo(&mut m, e, 2);
+        assert_eq!((report.instructions_executed, m.state.rip), (2, pc));
+    }
+    assert!(e.lookup_index(CODE).is_none());
+    assert!(e.lookup_index(pcs[1]).is_some());
+    let index = e.lookup_index(other).unwrap();
+    assert_eq!(e.lookup_leaf[index], PT_B >> 12);
+    let ram = m.bus.physical_memory();
+    let first = e.leaf_refs[&(PT_A >> 12)] as usize;
+    let second = e.leaf_refs[&(PT_B >> 12)] as usize;
+    let second_capacity = e.ref_lists[second].capacity();
+    put_qword(&m.bus, PT_A + (CODE >> 12) * 8, 0);
+    e.drain_code_watch(ram);
+    assert!(e.lookup_index(pcs[1]).is_none());
+    assert_eq!(e.lookup_index(other), Some(index));
+    assert!(e.ref_lists[first].is_empty());
+    assert!(e.ref_lists[first].capacity() > 0);
+    put_qword(&m.bus, PT_B + ((other % BIG) >> 12) * 8, 0);
+    e.drain_code_watch(ram);
+    assert!(e.lookup_index(other).is_none());
+    assert_eq!(e.ref_lists[first].capacity(), 0);
+    assert!(e.ref_lists[second].is_empty());
+    assert_eq!(e.ref_lists[second].capacity(), second_capacity);
+
+    // The next leaf to refill inherits only the storage, not its contents.
+    m.state.rip = pcs[1];
+    assert_eq!(run_turbo(&mut m, e, 2).instructions_executed, 2);
+    assert_eq!(e.leaf_refs[&(PT_A >> 12)] as usize, second);
+    assert_eq!(e.ref_lists[second].len(), 1);
+    assert_eq!(e.ref_lists[second].capacity(), second_capacity);
+}
+
+/// Compaction must find both code and data entries in a parked context.
+#[test]
+fn compacted_leaf_refs_follow_the_inactive_lookup_after_a_cr3_switch() {
+    let mut m = Machine::new(77);
+    m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+    let load = [0x48, 0x8b, 0x03, 0xeb, 0xfb]; // mov rax,[rbx]; jmp back
+    for offset in [0, 0x80, 0x100] {
+        m.code(CODE + offset, &load);
+    }
+    // B reaches A's PT through another directory entry.
+    put_qword(&m.bus, PD_B + 16, PT_A | P | RW);
+    put_qword(&m.bus, DATA, 7);
+    put_qword(&m.bus, ALT, 9);
+    m.state.gpr[RBX as usize] = DATA;
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    let run = |m: &mut Machine, e: &mut TurboEngine, root, offset, value| {
+        m.cr3 = root;
+        m.state.cr3 = Some(root);
+        m.state.rip = CODE + offset;
+        m.state.activity = Some(CpuActivity::Running);
+        let report = run_turbo(m, e, 2);
+        assert_eq!(
+            (report.instructions_executed, m.state.rip),
+            (2, CODE + offset)
+        );
+        assert_eq!(m.state.gpr[RAX as usize], value);
+    };
+    run(&mut m, e, PML4_A, 0, 7);
+    let i = e.lookup_index(CODE).unwrap();
+    // Interleave code and TLB references, including a duplicate created
+    // by reinstalling after code-only eviction.
+    run(&mut m, e, PML4_B, 2 * BIG, 9);
+    run(&mut m, e, PML4_A, 0x80, 7);
+    run(&mut m, e, PML4_A, 0x100, 7);
+    e.drop_lookup_of(CODE, CODE >> 12);
+    run(&mut m, e, PML4_A, 0, 7);
+    run(&mut m, e, PML4_B, 0, 9);
+    let frame = PT_A >> 12;
+    let list = e.leaf_refs[&frame] as usize;
+    assert!(e.ref_lists[list].len() >= 6);
+    e.compact_refs(list, frame);
+    assert_eq!(e.ref_lists[list].len(), 5); // four blocks and one data translation
+    put_qword(&m.bus, PT_A + (DATA >> 12) * 8, ALT | P | RW | NX);
+    e.drain_code_watch(m.bus.physical_memory());
+    assert_eq!(e.lookup_index(CODE), Some(i));
+    assert!(e.lookup_index(2 * BIG + CODE).is_none());
+    assert!(e.slots.iter().all(|s| s.lookup[i].rip != CODE));
+    run(&mut m, e, PML4_A, 0, 9);
+}
+
 /// A resident second way follows both a leaf remap and a different CR3 context.
 #[test]
 fn two_way_lookup_leaf_remap_and_cr3() {
