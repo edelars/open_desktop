@@ -1,0 +1,61 @@
+// BG220. Extra correctness test for the release candidate, appended to turbo/tests.rs.
+#[test]
+fn bg220_sweep() {
+    use od_isa::binary_float::Binary32;
+    let mut m = Machine::new(220);
+    m.sse(23);
+    m.code(CODE, &[0x0f, 0x53, 0xc1, 0x0f, 0x52, 0xd1]); // RCPPS xmm0,xmm1, RSQRTPS xmm2,xmm1
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    let mut count = 0u64;
+    for prefix in 0..512u32 {
+        for group in 0..64u32 {
+            let mut src = [0u8; 16];
+            for (lane, chunk) in src.chunks_exact_mut(4).enumerate() {
+                let offset = 4 * group + lane as u32;
+                let fraction = match offset {
+                    0..=2 => offset,
+                    3..=5 => 0x3f_ffff + offset - 3,
+                    6..=8 => 0x7f_ffff - (offset - 6),
+                    _ => offset.wrapping_mul(0x9e37_79b9) & 0x7f_ffff,
+                };
+                let bits = (prefix << 23) | fraction;
+                chunk.copy_from_slice(&bits.to_le_bytes());
+            }
+            m.state.rip = CODE;
+            let sse = &mut m.fp.as_mut().unwrap().sse;
+            sse.xmm[1] = src;
+            sse.mxcsr = 0x1f80 | ((prefix & 3) << 13) | (group & 63);
+            let old_mxcsr = sse.mxcsr;
+            let old_flags = m.state.rflags;
+            let report = run_turbo(&mut m, e, 2);
+            assert_eq!((report.instructions_executed, m.state.rip), (2, CODE + 6));
+            let sse = &m.fp.as_ref().unwrap().sse;
+            assert_eq!(
+                (sse.xmm[1], sse.mxcsr, m.state.rflags),
+                (src, old_mxcsr, old_flags)
+            );
+            for (lane, chunk) in src.chunks_exact(4).enumerate() {
+                let bits = u32::from_le_bytes(chunk.try_into().unwrap());
+                let x = Binary32::from_bits(bits);
+                for (reg, want) in [
+                    (0, x.reciprocal_sse_raw()),
+                    (2, x.reciprocal_sqrt_sse_raw()),
+                ] {
+                    let got = u32::from_le_bytes(
+                        sse.xmm[reg][lane * 4..lane * 4 + 4].try_into().unwrap(),
+                    );
+                    assert_eq!(
+                        got,
+                        want.to_bits(),
+                        "xmm{reg}, lane={lane}, input={bits:#010x}"
+                    );
+                    count += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(count, 262144);
+    assert_eq!((e.stats.general_steps, e.stats.retired), (0, 65536));
+    println!("BG220 {count} results, {} blocks", e.stats.compiled_blocks);
+}

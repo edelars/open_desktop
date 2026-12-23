@@ -1,0 +1,195 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -15841,124 +15841,85 @@
+         self.fp_finish_cvt();
+         self.store_reg(T0, dst, true);
+     }
+
+-    /// TURBO_SSE S2b: [`SseForm::FpApprox`] RCP/RSQRT, lane by lane in scalar registers:
+-    /// the class fixups of `reciprocal_sse_raw` / `reciprocal_sqrt_sse_raw` (zero and
+-    /// subnormal to same-sign infinity, infinity to same-sign zero resp. the indefinite
+-    /// QNaN resp. zero, a NaN preserved resp. quieted, a magnitude at or above 2^126 to
+-    /// same-sign zero for RCP, a negative normal to the indefinite QNaN for RSQRT), and
+-    /// the exact IEEE `1/x` (resp. `1/sqrt(x)`, the reference composition) for a normal
+-    /// operand, under a nearest FPCR. No FDIV/FSQRT here can raise: each runs only on a
+-    /// positive normal (RSQRT) or a nonzero normal below the threshold (RCP) whose
+-    /// reciprocal is a normal. No MXCSR flag exists for these forms.
++    /// RCP/RSQRT follow the binary32 reference. Lanes needing a bitwise fixup
++    /// compute on 1.0 and select the special result afterwards. Nothing here
++    /// changes NZCV or guest MXCSR.
+     fn fp_approx(&mut self, rsqrt: bool, scalar: bool, dst: u8, src: Sse3Source) {
+-        self.xmm_gate();
++        use a64::VecOp::Cmgt;
++
+         let exit = self.exit_before();
+         self.fp_mxcsr_gate(exit);
+         let sreg = self.fp_load_source(src, if scalar { 4 } else { 16 });
+         let dreg = Self::xmm_home(dst);
+         if scalar {
+-            // The destination above element 0 is kept: ensure it after the source load.
++            // A memory helper can invalidate the destination's upper lanes.
+             self.xmm_ensure(dst);
+         }
+-        // The packed form overwrites all four lanes below, so the home needs no load.
+-        self.asm.emit(a64::mrs_fpcr(14));
+-        self.asm.emit(a64::mrs_fpsr(15));
+-        self.asm.emit(a64::msr_fpsr(31));
+-        self.asm.emit(a64::movz(true, 13, 0, 0));
+-        self.asm.emit(a64::msr_fpcr(13));
+-        // s3 := 1.0f, the FDIV numerator of every lane.
+-        self.asm.mov_imm32(13, 0x3f80_0000);
+-        self.asm.emit(a64::fmov_s_w(3, 13));
+-        // The lane classification compares with flag-setting instructions: the guest
+-        // NZCV (in the host register) is saved in x16 and restored at the end (the XMM
+-        // base in x16 is dead by then and reloaded for the store).
+-        self.asm.emit(a64::mrs_nzcv(16));
+-        let count = if scalar { 1 } else { 4 };
+-        for lane in 0..count {
+-            let done = self.asm.label();
+-            let inf_nan = self.asm.label();
+-            let inf_case = self.asm.label();
+-            let pos_inf_zero = self.asm.label();
+-            let zero_sub = self.asm.label();
+-            let normal = self.asm.label();
+-            let sqrt_fdiv = self.asm.label();
+-            let sign_zero = self.asm.label();
+-            let asm = &mut self.asm;
+-            asm.emit(a64::dup_elem4s(2, sreg, lane));
+-            asm.emit(a64::fmov_w_s(9, 2));
+-            asm.emit(a64::lsr_imm(false, 10, 9, 23));
+-            asm.emit(a64::and_imm(false, 10, 10, 0xff).unwrap());
+-            asm.emit(a64::subs_imm(false, XZR, 10, 255, false));
+-            asm.b_cond_to(Cond::Eq, inf_nan);
+-            asm.emit(a64::subs_imm(false, XZR, 10, 0, false));
+-            asm.b_cond_to(Cond::Eq, zero_sub);
+-            asm.b_to(normal);
+-            // Infinity (fraction zero) or NaN.
+-            asm.bind(inf_nan);
+-            asm.mov_imm32(11, 0x007f_ffff);
+-            asm.emit(a64::tst_reg(false, 9, 11));
+-            asm.b_cond_to(Cond::Eq, inf_case);
+-            // NaN: a quiet one is itself, a signaling one is quieted (payload kept).
+-            asm.tbnz_to(9, 22, done);
+-            asm.emit(a64::orr_imm(false, 9, 9, 0x0040_0000).unwrap());
+-            asm.b_to(done);
+-            // Infinity: RCP gives same-sign zero; RSQRT positive zero resp. the
+-            // indefinite QNaN.
+-            asm.bind(inf_case);
+-            if rsqrt {
+-                asm.tbz_to(9, 31, pos_inf_zero);
+-                asm.mov_imm32(9, 0xffc0_0000);
+-                asm.b_to(done);
+-                asm.bind(pos_inf_zero);
+-                asm.emit(a64::movz(true, 9, 0, 0));
+-                asm.b_to(done);
++        let asm = &mut self.asm;
++        let constant = |asm: &mut Asm, reg, bits| {
++            asm.mov_imm32(13, bits);
++            asm.emit(a64::fmov_s_w(reg, 13));
++            if !scalar {
++                asm.emit(a64::dup4s(reg, reg));
++            }
++        };
++        // v4 = magnitude, v5 = NaN mask, v6 = biased exponent, v7 = zero/subnormal mask.
++        asm.emit(a64::shl4s(4, sreg, 1));
++        asm.emit(a64::ushr4s(4, 4, 1));
++        constant(asm, 3, 0x7f80_0000);
++        asm.emit(a64::vec3(Cmgt, 2, 5, 4, 3));
++        asm.emit(a64::ushr4s(6, 4, 23));
++        asm.emit(a64::cmeq_zero4s(7, 6));
++        asm.emit(a64::veor(4, sreg, 4)); // sign
++        asm.emit(a64::vorr(3, 3, 4)); // signed infinity
++
++        // v2 selects special results. v4 starts as signed zero for RCP or
++        // indefinite NaN for RSQRT. Positive infinity can use 1/sqrt(+Inf).
++        if rsqrt {
++            asm.emit(a64::sshr4s(2, sreg, 31));
++            asm.emit(a64::vorr(2, 2, 5));
++            constant(asm, 4, 0xffc0_0000);
++        } else {
++            // All |x| >= 2^126, including infinities and NaNs.
++            asm.emit(a64::movi16b(2, 252));
++            asm.emit(a64::ushr4s(2, 2, 24));
++            asm.emit(a64::vec3(Cmgt, 2, 2, 6, 2));
++        }
++        asm.emit(a64::vorr(2, 2, 7));
++        asm.emit(a64::vbit16b(4, 3, 7)); // zero/subnormal -> signed infinity
++        constant(asm, 3, 0x0040_0000);
++        asm.emit(a64::vorr(3, 3, sreg));
++        asm.emit(a64::vbit16b(4, 3, 5)); // quiet a NaN without losing its sign or payload
++
++        constant(asm, 3, 1.0f32.to_bits());
++        asm.emit(a64::vorr(0, sreg, sreg));
++        asm.emit(a64::vbit16b(0, 3, 2));
++        emit_fp_snapshot(asm);
++        // FPCR = 0 selects nearest rounding with traps disabled. Skip redundant writes.
++        asm.emit(a64::cbz(true, 14, 2));
++        asm.emit(a64::msr_fpcr(XZR));
++        if rsqrt {
++            asm.emit(if scalar {
++                a64::fsqrt_s(0, 0)
+             } else {
+-                asm.emit(a64::lsr_imm(false, 9, 9, 31));
+-                asm.emit(a64::lsl_imm(false, 9, 9, 31));
+-                asm.b_to(done);
+-            }
+-            // Zero or subnormal: same-sign infinity.
+-            asm.bind(zero_sub);
+-            asm.emit(a64::lsr_imm(false, 11, 9, 31));
+-            asm.emit(a64::lsl_imm(false, 11, 11, 31));
+-            asm.mov_imm32(12, 0x7f80_0000);
+-            asm.emit(a64::orr_reg(false, 9, 11, 12));
+-            asm.b_to(done);
+-            // Normal:
+-            asm.bind(normal);
+-            if rsqrt {
+-                // A negative normal is the indefinite QNaN; a positive one composes
+-                // FSQRT then the exact reciprocal.
+-                asm.tbz_to(9, 31, sqrt_fdiv);
+-                asm.mov_imm32(9, 0xffc0_0000);
+-                asm.b_to(done);
+-                asm.bind(sqrt_fdiv);
+-            } else {
+-                // |x| >= 2^126: same-sign zero (the reference's measured threshold).
+-                asm.mov_imm32(11, 0x7fff_ffff);
+-                asm.emit(a64::and_reg(false, 11, 9, 11));
+-                asm.mov_imm32(12, 0x7e80_0000);
+-                asm.emit(a64::subs_reg(false, XZR, 11, 12));
+-                asm.b_cond_to(Cond::Hs, sign_zero);
+-            }
+-            if rsqrt {
+-                asm.emit(a64::fsqrt_s(2, 2));
+-            }
+-            asm.emit(a64::fdiv_s(2, 3, 2));
+-            asm.emit(a64::fmov_w_s(9, 2));
+-            asm.b_to(done);
+-            asm.bind(sign_zero);
+-            asm.emit(a64::lsr_imm(false, 9, 9, 31));
+-            asm.emit(a64::lsl_imm(false, 9, 9, 31));
+-            asm.bind(done);
+-            asm.emit(a64::fmov_s_w(2, 9));
+-            asm.emit(a64::ins_s(dreg, 2, lane));
+-        }
+-        self.asm.emit(a64::msr_fpcr(14));
+-        self.asm.emit(a64::msr_fpsr(15));
+-        self.asm.emit(a64::msr_nzcv(16));
++                a64::fsqrt4s(0, 0)
++            });
++        }
++        let result = if scalar { 0 } else { dreg };
++        asm.emit(if scalar {
++            a64::fdiv_s(result, 3, 0)
++        } else {
++            a64::fdiv4s(result, 3, 0)
++        });
++        asm.emit(a64::vbit16b(result, 4, 2));
++        if scalar {
++            asm.emit(a64::ins_s0(dreg, result));
++        }
++        asm.emit(a64::cbz(true, 14, 2));
++        asm.emit(a64::msr_fpcr(14));
++        asm.emit(a64::msr_fpsr(15));
+         self.xmm_mark_dirty(dst);
+     }
+
+     /// REG-PIN stage 4: the host address of a 16-byte aligned source operand into x13 (`#GP(0)`

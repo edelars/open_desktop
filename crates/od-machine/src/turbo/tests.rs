@@ -17556,6 +17556,68 @@ fn privileged_store_guard_is_pure_and_overflow_safe() {
     ));
 }
 
+#[test]
+fn sse_approx_edges_preserve_guest_and_host_state() {
+    let _restore = PackedHostFpRestore::capture();
+    let inputs = [
+        [0x7e7f_ffffu32, 0x7e80_0000, 0x7e80_0001, 0x0080_0000],
+        [0xfe80_0000, 0xfe7f_ffff, 0xfe80_0001, 0x8080_0000],
+        [0x8000_0001, 0x007f_ffff, 0x807f_ffff, 1],
+        [0xff80_0000, 0x7f80_0000, 0, 0x8000_0000],
+        [0xff81_2345, 0xffc5_4321, 0x7f81_2345, 0x7fc5_4321],
+        [0xbf80_0000, 0x4040_0000, 0x7f7f_ffff, 0xff7f_ffff],
+        [0x7e80_0000, 0xfe80_0000, 0x8000_0001, 0xff80_0000],
+        [0x3f80_1234, 0x4120_0000, 0x4000_0000, 0x3f40_1234],
+    ];
+    for opcode in [0x52, 0x53] {
+        for scalar in [false, true] {
+            // xmm0 <- xmm0, xmm1 or [rax]. A scalar result must keep the upper 96 bits.
+            for source in [0xc0, 0xc1, 0x00] {
+                let bytes = [0xf3, 0x0f, opcode, source];
+                let code = &bytes[usize::from(!scalar)..];
+                let set_input = |m: &mut Machine, i: usize| {
+                    let input = inputs[i];
+                    let mut data = [0; 16];
+                    for (word, bits) in data.chunks_exact_mut(4).zip(input) {
+                        word.copy_from_slice(&bits.to_le_bytes());
+                    }
+                    m.state.rip = CODE;
+                    m.state.rflags |= CF | ZF | OF;
+                    m.state.gpr[RAX as usize] = DATA;
+                    let sse = &mut m.fp.as_mut().unwrap().sse;
+                    sse.mxcsr = [0x1f80, 0x3f95, 0x5faa, 0x7fbf][i % 4];
+                    sse.xmm[0] = [0xa5; 16];
+                    match source {
+                        0xc0 => sse.xmm[0] = data,
+                        0xc1 => sse.xmm[1] = data,
+                        _ => put(&m.bus, DATA, &data),
+                    }
+                };
+                let prepare = |m: &mut Machine| {
+                    m.sse(29);
+                    m.code(CODE, code);
+                    set_input(m, 0);
+                };
+                // DN, FZ and non-nearest rounding on the host must not leak into the guest.
+                for fpsr in [1 << 27, (1 << 27) | 0x10] {
+                    for fpcr in [0, (1 << 25) | (1 << 24) | (1 << 22)] {
+                        check_host_fp_state(fpcr, fpsr, true);
+                        let out = Case::new("SSE reciprocal edge cases", 220, &prepare)
+                            .program(code)
+                            .budget(1)
+                            .calls(inputs.len())
+                            .between(&set_input)
+                            .check();
+                        check_host_fp_state(fpcr, fpsr, false);
+                        assert_eq!(out.stats.retired, inputs.len() as u64);
+                        assert_eq!(out.stats.general_steps, 0);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// TURBO_SSE S2b directed cases: COMISS/UCOMISS relations and MXCSR flags (a quiet NaN is
 /// unordered and, for COMISS, invalid; a signaling NaN is invalid for both; a denormal
 /// operand is DE), the mixed conversions (CVTPD2DQ nearest ties-even, a NaN and a
@@ -18605,6 +18667,7 @@ pub(super) fn sse_gate_closed_cases_at_order(user: bool, order: super::MemoryOrd
         "sse_shift_imm",
         "movntdqa",
         "sse_int",
+        "sse_rcp",
         "sse_int_mem",
     ];
     let mut programs: Vec<(String, Vec<u8>)> = Vec::new();
@@ -18714,6 +18777,9 @@ pub(super) fn sse_access_edge_cases_at_order(user: bool, order: super::MemoryOrd
     });
     add("andps unaligned", &|asm| {
         asm.enc(&[], false, false, &[0x0F, 0x54], 4, Rm::M(RBX, 2), &[])
+    });
+    add("rcpps unaligned", &|asm| {
+        asm.enc(&[], false, false, &[0x0F, 0x53], 4, Rm::M(RBX, 2), &[])
     });
     // REG-PIN stage 4: PCMPEQB, PADDD (the NEON forms) and PSHUFLW with an unaligned m128.
     add("pcmpeqb unaligned", &|asm| {
