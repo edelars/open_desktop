@@ -1,0 +1,49 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -1432,6 +1432,7 @@
+     pub fn pos(&self) -> usize {
+         self.words.len()
+     }
++    #[inline]
+     pub fn label(&mut self) -> Label {
+         self.labels.push(Self::UNBOUND);
+         Label(self.labels.len() - 1)
+@@ -1439,31 +1440,38 @@
+     pub fn bind(&mut self, label: Label) {
+         self.labels[label.0] = self.words.len();
+     }
++    #[inline]
+     pub fn b_to(&mut self, label: Label) {
+         self.fixups.push((self.words.len(), label, FixKind::B26));
+         self.emit(b(0));
+     }
++    #[inline]
+     pub fn b_cond_to(&mut self, cond: Cond, label: Label) {
+         self.fixups.push((self.words.len(), label, FixKind::B19));
+         self.emit(b_cond(cond, 0));
+     }
++    #[inline]
+     pub fn cbz_to(&mut self, x64: bool, rt: u32, label: Label) {
+         self.fixups.push((self.words.len(), label, FixKind::B19));
+         self.emit(cbz(x64, rt, 0));
+     }
++    #[inline]
+     pub fn cbnz_to(&mut self, x64: bool, rt: u32, label: Label) {
+         self.fixups.push((self.words.len(), label, FixKind::B19));
+         self.emit(cbnz(x64, rt, 0));
+     }
++    #[inline]
+     pub fn tbz_to(&mut self, rt: u32, bit: u32, label: Label) {
+         self.fixups.push((self.words.len(), label, FixKind::B14));
+         self.emit(tbz(rt, bit, 0));
+     }
++    #[inline]
+     pub fn tbnz_to(&mut self, rt: u32, bit: u32, label: Label) {
+         self.fixups.push((self.words.len(), label, FixKind::B14));
+         self.emit(tbnz(rt, bit, 0));
+     }
+     /// B to an absolute address (resolved at [`Asm::finish`]).
++    #[inline]
+     pub fn b_abs(&mut self, target: usize) {
+         self.externals.push((self.words.len(), target));
+         self.emit(b(0));

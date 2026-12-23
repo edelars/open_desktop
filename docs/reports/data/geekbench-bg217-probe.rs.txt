@@ -1,0 +1,105 @@
+use instr::{Asm, Cond, Label};
+use std::hint::black_box;
+use std::time::Instant;
+const BASE: usize = 0x4000_0000;
+
+struct Row {
+    words: Vec<u32>,
+    labels: usize,
+    events: Vec<(usize, u32, usize)>,
+}
+
+fn assemble(a: &mut Asm, r: &Row) {
+    a.clear();
+    let mut allocated = 0;
+    for &(pos, kind, index) in &r.events {
+        let word = r.words.get(pos).copied().unwrap_or(0);
+        a.words.extend_from_slice(&r.words[a.words.len()..pos]);
+        if kind != 1 {
+            while allocated <= index {
+                a.label();
+                allocated += 1;
+            }
+        }
+        let l = Label(index);
+        match kind {
+            0 => {
+                a.bind(l);
+                continue;
+            }
+            1 => a.b_abs(index),
+            26 => a.b_to(l),
+            19 if word & 0xff00_0000 == 0x5400_0000 => a.b_cond_to(Cond::Eq, l),
+            19 if word & (1 << 24) == 0 => a.cbz_to(true, 0, l),
+            19 => a.cbnz_to(true, 0, l),
+            14 if word & (1 << 24) == 0 => a.tbz_to(0, 0, l),
+            14 => a.tbnz_to(0, 0, l),
+            _ => unreachable!(),
+        }
+        a.words[pos] = word;
+    }
+    for _ in allocated..r.labels {
+        a.label();
+    }
+    a.words.extend_from_slice(&r.words[a.words.len()..]);
+    a.finish(BASE).unwrap();
+}
+
+fn main() {
+    let path = std::env::args().nth(1).unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    let mut input = bytes
+        .chunks_exact(4)
+        .map(|s| u32::from_le_bytes(s.try_into().unwrap()));
+    let mut rows = Vec::new();
+    let mut count = 0usize;
+    let mut words = 0;
+    let mut checksum = 0xcbf29ce484222325u64;
+    let mut a = Asm::new();
+    while let Some(n) = input.next() {
+        let [nl, nf, ne] = std::array::from_fn(|_| input.next().unwrap());
+        let raw: Vec<_> = input.by_ref().take(n as usize).collect();
+        let mut events = Vec::new();
+        for index in 0..nl {
+            let at = input.next().unwrap();
+            if at != u32::MAX {
+                events.push((at as usize, 0, index as usize));
+            }
+        }
+        for _ in 0..nf {
+            let at = input.next().unwrap() as usize;
+            let label = input.next().unwrap() as usize;
+            let kind = input.next().unwrap();
+            events.push((at, kind, label));
+        }
+        for _ in 0..ne {
+            let at = input.next().unwrap() as usize;
+            let target = (BASE as i64 + input.next().unwrap() as i32 as i64) as usize;
+            events.push((at, 1, target));
+        }
+        events.sort_unstable();
+        let r = Row {
+            words: raw,
+            labels: nl as usize,
+            events,
+        };
+        assemble(&mut a, &r);
+        assert_eq!(a.words.len(), n as usize);
+        for &word in &a.words {
+            checksum = (checksum ^ u64::from(word)).wrapping_mul(0x100000001b3);
+        }
+        count += (nf + ne) as usize;
+        words += n;
+        rows.push(r);
+    }
+    let repeat = 600_000usize.div_ceil(count);
+    let start = Instant::now();
+    for _ in 0..repeat {
+        for r in black_box(&rows) {
+            assemble(&mut a, r);
+            black_box(&a.words);
+        }
+    }
+    let ns = start.elapsed().as_nanos();
+    println!("{count} {words} {checksum:016x} {repeat} {ns}");
+}

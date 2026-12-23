@@ -1,0 +1,18 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -1432,6 +1432,7 @@
+     pub fn pos(&self) -> usize {
+         self.words.len()
+     }
++    #[inline]
+     pub fn label(&mut self) -> Label {
+         self.labels.push(Self::UNBOUND);
+         Label(self.labels.len() - 1)
+@@ -1464,6 +1465,7 @@
+         self.emit(tbnz(rt, bit, 0));
+     }
+     /// B to an absolute address (resolved at [`Asm::finish`]).
++    #[inline]
+     pub fn b_abs(&mut self, target: usize) {
+         self.externals.push((self.words.len(), target));
+         self.emit(b(0));

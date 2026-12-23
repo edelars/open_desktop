@@ -1,0 +1,23 @@
+set -eu
+lab=$1
+shift
+sed '/    let repeat =/,$d' "$lab/emit.rs" > "$lab/exact.rs"
+cat >> "$lab/exact.rs" <<'END'
+    let output = std::env::args().nth(2).unwrap();
+    let mut bytes = Vec::new();
+    for row in &rows {
+        assemble(&mut a, row);
+        bytes.extend_from_slice(&(a.words.len() as u32).to_le_bytes());
+        for w in &a.words { bytes.extend_from_slice(&w.to_le_bytes()); }
+    }
+    std::fs::write(output, bytes).unwrap();
+}
+END
+for v in A "$@"; do
+    rustc -A warnings --edition 2024 -O --extern instr="$lab/libinstr-$v.rlib" "$lab/exact.rs" -o "$lab/exact-$v"
+    for path in "$lab"/*.bin; do
+        "$lab/exact-$v" "$path" "$path.$v.words"
+        cmp "$path.reference" "$path.$v.words"
+    done
+    echo "Matched $v"
+done

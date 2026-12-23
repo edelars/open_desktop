@@ -1,0 +1,10 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -1432,6 +1432,7 @@
+     pub fn pos(&self) -> usize {
+         self.words.len()
+     }
++    #[inline]
+     pub fn label(&mut self) -> Label {
+         self.labels.push(Self::UNBOUND);
+         Label(self.labels.len() - 1)
