@@ -1,0 +1,26 @@
+from pathlib import Path
+import sys,subprocess,re,json
+f=Path(sys.argv[1])
+def cmd(*args): return subprocess.check_output([*args,f],text=True)
+text=cmd('otool','-l').split('sectname __text\n')[1].split('reloff')[0]
+base,size,offset=[int(re.search(rf'\b{name}\s+(\S+)',text)[1],0) for name in ('addr','size','offset')]
+buf=memoryview(f.read_bytes())[offset:offset+size].cast('I')
+syms=[]
+for line in cmd('nm','-n').splitlines():
+    m=re.match(r'([0-9a-f]{16}) [tT] (.*)',line)
+    if m:
+        addr=int(m[1],16)
+        if base<=addr<base+size:syms.append((addr,m[2]))
+names=dict(syms)
+out={}
+for (start,s),(end,_) in zip(syms,syms[1:]+[(base+size,'')]):
+    if 'pcmp_string' not in s and 'PcmpString' not in s and not re.search(r'pcmp(istri|strx)(_memory)?_(helper|result)$',s): continue
+    targets=[]
+    for i in range((start-base)//4,(end-base)//4):
+        w=buf[i]
+        if w & 0x7c000000 != 0x14000000:continue
+        d=w & 0x03ffffff
+        addr=base+4*(i+(d if d<0x02000000 else d-0x04000000))
+        if addr in names:targets.append(names[addr])
+    out[s]={'bytes':end-start,'targets':targets}
+print(json.dumps(out,indent=2))

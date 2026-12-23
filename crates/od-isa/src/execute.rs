@@ -77935,55 +77935,74 @@ fn pcmp_string(
     let (length_first, length_second) = lengths.unwrap_or((0, 0));
     let count_first = valid_count(length_first, &first);
     let count_second = valid_count(length_second, &second);
-    let mode = (imm8 >> 2) & 3;
-    // BoolRes[j, i] after Table 4-7: `j` indexes xmm2/m128, `i` indexes xmm1.
-    let bool_res = |j: usize, i: usize| -> bool {
-        match (i < count_first, j < count_second) {
-            (true, true) => {
-                let (b, a) = (element(&second, j), element(&first, i));
-                if mode == 1 {
-                    if i % 2 == 0 { b >= a } else { b <= a }
-                } else {
-                    b == a
-                }
-            }
-            (false, false) => mode >= 2,
-            (false, true) => mode == 3,
-            (true, false) => false,
-        }
-    };
     let all_ones: u32 = (1 << n) - 1;
     let mut int_res1: u32 = 0;
-    match mode {
-        0 => {
-            for j in 0..n {
-                if (0..n).any(|i| bool_res(j, i)) {
+    // Table 4-7: in Equal Any and Ranges an invalid element never matches.
+    // A trailing unpaired lower bound cannot satisfy a range.
+    match (imm8 >> 2) & 3 {
+        0 if count_first != 0 => {
+            // Broadcast one element of the second string across the first.
+            // Subtracting one sets the high bit of a zero lane. A borrow may
+            // mark a later lane too, but cannot enter the valid prefix from
+            // outside it. Only the existence of a match matters here.
+            let (bits, ones) = if words {
+                (16, u128::MAX / 0xffff)
+            } else {
+                (8, u128::MAX / 0xff)
+            };
+            let high = (ones << (bits - 1)) >> ((n - count_first) * bits);
+            let a = u128::from_le_bytes(first);
+            for j in 0..count_second {
+                let b = if words {
+                    u16::from_le_bytes([second[2 * j], second[2 * j + 1]])
+                } else {
+                    u16::from(second[j])
+                };
+                let diff = a ^ (u128::from(b) * ones);
+                if diff.wrapping_sub(ones) & !diff & high != 0 {
                     int_res1 |= 1 << j;
                 }
             }
         }
+        0 => {}
         1 => {
-            for j in 0..n {
-                if (0..n)
-                    .step_by(2)
-                    .any(|i| bool_res(j, i) && bool_res(j, i + 1))
+            for j in 0..count_second {
+                let b = element(&second, j);
+                if (0..count_first / 2)
+                    .any(|i| element(&first, 2 * i) <= b && b <= element(&first, 2 * i + 1))
                 {
                     int_res1 |= 1 << j;
                 }
             }
         }
         2 => {
-            for i in 0..n {
-                if bool_res(i, i) {
+            // Equal Each also matches the suffix where both operands are invalid.
+            int_res1 = all_ones & !((1 << count_first.max(count_second)) - 1);
+            for i in 0..count_first.min(count_second) {
+                if element(&first, i) == element(&second, i) {
                     int_res1 |= 1 << i;
                 }
             }
         }
+        _ if count_first == 0 => int_res1 = all_ones,
         _ => {
-            for j in 0..n {
-                if (j..n).all(|k| bool_res(k, k - j)) {
+            // Equal Ordered stops at the vector boundary. A terminator in
+            // the second string, unlike that boundary, rejects a partial match.
+            let starts = if count_second == n {
+                n
+            } else {
+                (count_second + 1).saturating_sub(count_first)
+            };
+            let bits = if words { 16 } else { 8 };
+            let mut mask = u128::MAX >> ((n - count_first) * bits);
+            let mut prefix = u128::from_le_bytes(first);
+            let b = u128::from_le_bytes(second);
+            for j in 0..starts {
+                if (prefix ^ b) & mask == 0 {
                     int_res1 |= 1 << j;
                 }
+                prefix <<= bits;
+                mask <<= bits;
             }
         }
     }
@@ -78000,17 +78019,17 @@ fn pcmp_string(
     } else {
         int_res2.trailing_zeros()
     };
-    let mut mask = [0u8; 16];
-    if imm8 & 0x40 == 0 {
-        mask[..4].copy_from_slice(&int_res2.to_le_bytes());
+    let mask = if imm8 & 0x40 == 0 {
+        u128::from(int_res2).to_le_bytes()
     } else {
-        let width = if words { 2 } else { 1 };
-        for position in 0..n {
-            if int_res2 >> position & 1 != 0 {
-                mask[width * position..width * (position + 1)].fill(0xff);
-            }
+        // Each selected byte or word expands to all ones.
+        let mut mask = [0u8; 16];
+        for (i, byte) in mask.iter_mut().enumerate() {
+            let lane = i >> (imm8 & 1);
+            *byte = 0u8.wrapping_sub(((int_res2 >> lane) & 1) as u8);
         }
-    }
+        mask
+    };
     let flags = if int_res2 != 0 { crate::CF } else { 0 }
         | if count_second < n { crate::ZF } else { 0 }
         | if count_first < n { crate::SF } else { 0 }

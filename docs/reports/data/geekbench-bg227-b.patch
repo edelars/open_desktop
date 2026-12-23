@@ -1,0 +1,84 @@
+--- a/crates/od-isa/src/execute.rs
++++ b/crates/od-isa/src/execute.rs
+@@ -77934,55 +77934,53 @@ fn pcmp_string(
+     };
+     let (length_first, length_second) = lengths.unwrap_or((0, 0));
+     let count_first = valid_count(length_first, &first);
+     let count_second = valid_count(length_second, &second);
+-    let mode = (imm8 >> 2) & 3;
+-    // BoolRes[j, i] after Table 4-7: `j` indexes xmm2/m128, `i` indexes xmm1.
+-    let bool_res = |j: usize, i: usize| -> bool {
+-        match (i < count_first, j < count_second) {
+-            (true, true) => {
+-                let (b, a) = (element(&second, j), element(&first, i));
+-                if mode == 1 {
+-                    if i % 2 == 0 { b >= a } else { b <= a }
+-                } else {
+-                    b == a
+-                }
+-            }
+-            (false, false) => mode >= 2,
+-            (false, true) => mode == 3,
+-            (true, false) => false,
+-        }
+-    };
+     let all_ones: u32 = (1 << n) - 1;
+     let mut int_res1: u32 = 0;
+-    match mode {
++    // Table 4-7: in Equal Any and Ranges an invalid element never matches.
++    // A trailing unpaired lower bound cannot satisfy a range.
++    match (imm8 >> 2) & 3 {
+         0 => {
+-            for j in 0..n {
+-                if (0..n).any(|i| bool_res(j, i)) {
++            for j in 0..count_second {
++                let b = element(&second, j);
++                if (0..count_first).any(|i| element(&first, i) == b) {
+                     int_res1 |= 1 << j;
+                 }
+             }
+         }
+         1 => {
+-            for j in 0..n {
+-                if (0..n)
+-                    .step_by(2)
+-                    .any(|i| bool_res(j, i) && bool_res(j, i + 1))
++            for j in 0..count_second {
++                let b = element(&second, j);
++                if (0..count_first / 2)
++                    .any(|i| element(&first, 2 * i) <= b && b <= element(&first, 2 * i + 1))
+                 {
+                     int_res1 |= 1 << j;
+                 }
+             }
+         }
+         2 => {
+-            for i in 0..n {
+-                if bool_res(i, i) {
++            // Equal Each also matches the suffix where both operands are invalid.
++            int_res1 = all_ones & !((1 << count_first.max(count_second)) - 1);
++            for i in 0..count_first.min(count_second) {
++                if element(&first, i) == element(&second, i) {
+                     int_res1 |= 1 << i;
+                 }
+             }
+         }
++        _ if count_first == 0 => int_res1 = all_ones,
+         _ => {
+-            for j in 0..n {
+-                if (j..n).all(|k| bool_res(k, k - j)) {
++            // Equal Ordered stops at the vector boundary. A terminator in
++            // the second string, unlike that boundary, rejects a partial match.
++            let starts = if count_second == n {
++                n
++            } else {
++                (count_second + 1).saturating_sub(count_first)
++            };
++            let width = if words { 2 } else { 1 };
++            for j in 0..starts {
++                let size = count_first.min(n - j) * width;
++                if first[..size] == second[j * width..][..size] {
+                     int_res1 |= 1 << j;
+                 }
+             }
+         }

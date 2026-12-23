@@ -1,0 +1,59 @@
+"""Build a differential check of the PCMPxSTRx result from exact snapshots of execute.rs."""
+from pathlib import Path
+import subprocess,sys
+d=Path(__file__).parent
+variants=sys.argv[1:]
+assert variants and all(s in ('B','C','D','E','F','G') for s in variants)
+def part(v):
+    s=(d/f'isa-{v}.rs').read_text()
+    return 'mod v'+v+' {\n'+s[s.index('struct PcmpString {'):s.index('/// CRC-32C accumulation',s.index('struct PcmpString {'))]+'}\n'
+s='const CF:u64=1; const ZF:u64=64; const SF:u64=128; const OF:u64=2048;\n'
+s+=''.join(part(v) for v in ['A',*variants])
+s+='''fn main() {
+    let mut seen = 0;
+    for mode in 0..=255u8 {
+        let width:usize = 1 + usize::from(mode & 1);
+        let n = 16/width;
+        for ca in 0..=n {
+            for cb in 0..=n {
+                for case in 0..8usize {
+                    let mut a = [0u8;16];
+                    let mut b = [0u8;16];
+                    for i in 0..16 {
+                        a[i] = ((37*i + 43*case+3)%255 + 1) as u8;
+                        b[i] = ((211*i + 11*case+7)%255 + 1) as u8;
+                    }
+                    match case {
+                        0 => b = a,
+                        1 => {a.fill(1); b.fill(1); b[0] = 128;},
+                        2 => {a.fill(255); b.fill(128); b[15] = 255;},
+                        3 => {b.fill(2); a.fill(3); a[ca.saturating_sub(1)*width]=2;},
+                        4 => b[16-width..].copy_from_slice(&a[..width]),
+                        5 => { a[0]=128; a[1]=255; b[0]=255; b[1]=128; },
+                        6 => {b[8..].copy_from_slice(&a[..8]);},
+                        _ => {a[3..8].copy_from_slice(&b[4..9]);}
+                    }
+                    for explicit in [true, false] {
+                        let lengths=if explicit {
+                            Some((-(ca as i64),cb as i64))
+                        } else {
+                            if ca<n {a[ca*width..(ca+1)*width].fill(0);}
+                            if cb<n {b[cb*width..(cb+1)*width].fill(0);}
+                            None
+                        };
+                        let result=vA::pcmp_string_result(a,b,mode,lengths);
+'''
+for v in variants:
+    s+='                        assert_eq!(result, v'+v+'::pcmp_string_result(a,b,mode,lengths), "'+v+' mode {mode} ca {ca} cb {cb} case {case} explicit {explicit}");\n'
+s+='''                        seen+=1;
+                    }
+                }
+            }
+        }
+    }
+    println!("{seen} cases passed");
+}
+'''
+(d/'equiv.rs').write_text(s)
+subprocess.run(['rustc','--edition','2024','-C','opt-level=2','-C','overflow-checks=yes','-A','non_snake_case',d/'equiv.rs','-o',d/'equiv'],check=True)
+subprocess.run([d/'equiv'],check=True)

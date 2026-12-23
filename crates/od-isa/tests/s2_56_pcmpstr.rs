@@ -719,6 +719,42 @@ fn known_answers_from_the_sdm_description() {
             [0; 16],
             CF | ZF | SF,
         ),
+        // A partial ordered match at the vector boundary succeeds. Moving the
+        // same prefix one byte earlier exposes a terminator and rejects it.
+        (
+            Kind::Istri,
+            0x0c,
+            text("ab"),
+            text("xxxxxxxxxxxxxxxa"),
+            0,
+            0,
+            15,
+            [0; 16],
+            CF | SF,
+        ),
+        (
+            Kind::Istri,
+            0x0c,
+            text("ab"),
+            text("xxxxxxxxxxxxxxa"),
+            0,
+            0,
+            16,
+            [0; 16],
+            ZF | SF,
+        ),
+        // Equal Any must ignore an exact word match just beyond the valid prefix.
+        (
+            Kind::Estri,
+            0x01,
+            words(&[0x1235, 0x1234]),
+            words(&[0x1234]),
+            1,
+            1,
+            8,
+            [0; 16],
+            ZF | SF,
+        ),
         // Ranges 'a'..'z' over "Hello World": a 16-bit mask 0b0111_1001_1110 in XMM0.
         (
             Kind::Istrm,

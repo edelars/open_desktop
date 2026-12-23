@@ -1,0 +1,255 @@
+// BG227. Append to turbo/tests.rs at f06a002.
+#[test]
+#[ignore]
+fn bg227_string_ring() {
+    use std::sync::atomic::AtomicU8;
+    use std::time::Instant;
+    let mode = std::env::var("BG227_MODE").unwrap();
+    let (execution, order, parallel) = match mode.as_str() {
+        "parallel" => (
+            crate::ExecutionMode::Parallel,
+            super::MemoryOrder::Tso,
+            true,
+        ),
+        "relaxed" => (
+            crate::ExecutionMode::Interleaved,
+            super::MemoryOrder::Relaxed,
+            false,
+        ),
+        _ => unreachable!(),
+    };
+    let phase = std::env::var("BG227_PHASE")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let stop = AtomicU8::new(0);
+    let stop = parallel.then_some(&stop);
+    let forms: &[(&str, &[u8])] = &[
+        (
+            "alu",
+            &[
+                0x48, 0x89, 0xd1, 0x48, 0x83, 0xc1, 1, 0x48, 0x31, 0xf1, 0x48, 0x29, 0xd1,
+            ],
+        ),
+        (
+            "load",
+            &[
+                0x48, 0x8b, 0x0b, 0x48, 0x03, 0x4b, 8, 0x48, 0x33, 0x0b, 0x48, 0x2b, 0x4b, 8,
+            ],
+        ),
+        (
+            "mixed",
+            &[
+                0x0f, 0x28, 0xc2, 0x48, 0x89, 0xd1, 0x0f, 0x59, 0xc1, 0x48, 0x31, 0xf1,
+            ],
+        ),
+        (
+            "packed",
+            &[
+                0x0f, 0x28, 0xc2, 0x0f, 0x59, 0xc1, 0x0f, 0x58, 0xc2, 0x0f, 0x5c, 0xc1,
+            ],
+        ),
+        (
+            "scalar",
+            &[
+                0x0f, 0x28, 0xc2, 0xf3, 0x0f, 0x59, 0xc1, 0xf3, 0x0f, 0x58, 0xc2, 0xf3, 0x0f, 0x5c,
+                0xc1,
+            ],
+        ),
+        (
+            "rax",
+            &[
+                0x0f, 0x28, 0xc2, 0x0f, 0x59, 0x00, 0x0f, 0x58, 0x00, 0x0f, 0x5c, 0x00,
+            ],
+        ),
+        (
+            "rbx",
+            &[
+                0x0f, 0x28, 0xc2, 0x0f, 0x59, 0x03, 0x0f, 0x58, 0x03, 0x0f, 0x5c, 0x03,
+            ],
+        ),
+        (
+            "approx",
+            &[
+                0x0f, 0x53, 0xc1, 0x0f, 0x52, 0xc2, 0xf3, 0x0f, 0x53, 0xc2, 0xf3, 0x0f, 0x52, 0xc1,
+            ],
+        ),
+        (
+            "sse2",
+            &[
+                0x66, 0x0f, 0x6f, 0xc2, 0x66, 0x0f, 0xfe, 0xc1, 0x66, 0x0f, 0xef, 0xc2, 0x66, 0x0f,
+                0xdb, 0xc1,
+            ],
+        ),
+        (
+            "vex",
+            &[
+                0xc5, 0xec, 0x59, 0xc1, 0xc5, 0xfc, 0x58, 0xc2, 0xc5, 0xfc, 0x5c, 0xc1, 0xc5, 0xfc,
+                0x57, 0xc2,
+            ],
+        ),
+        (
+            "comi",
+            &[
+                0x0f, 0x2f, 0xca, 0x0f, 0x2e, 0xd1, 0x66, 0x0f, 0x2f, 0xca, 0x66, 0x0f, 0x2e, 0xd1,
+            ],
+        ),
+        (
+            "ptest",
+            &[
+                0x66, 0x0f, 0x38, 0x17, 0xca, 0x66, 0x0f, 0x38, 0x17, 0xd1, 0x66, 0x0f, 0x38, 0x17,
+                0xc9, 0x66, 0x0f, 0x38, 0x17, 0xd2,
+            ],
+        ),
+        (
+            "pcmp",
+            &[
+                0x66, 0x0f, 0x3a, 0x63, 0xca, 0x00, 0x66, 0x0f, 0x3a, 0x63, 0x0b, 0x08, 0x66, 0x0f,
+                0x3a, 0x63, 0xd1, 0x10, 0x66, 0x0f, 0x3a, 0x63, 0xca, 0x40,
+            ],
+        ),
+    ];
+    let mut bodies: Vec<(&str, Vec<u8>)> = forms
+        .iter()
+        .map(|&(name, bytes)| (name, bytes.to_vec()))
+        .collect();
+    // opcode, immediate. Compare xmm1 with xmm2 or [rbx] in alternation.
+    for (name, opcode, imm) in [
+        ("any_empty", 0x63, 0),
+        ("any_short", 0x63, 0x10),
+        ("any_full", 0x63, 0x40),
+        ("any_words", 0x62, 0x71),
+        ("range_short", 0x63, 4),
+        ("range_full", 0x63, 0x46),
+        ("range_words", 0x60, 0x77),
+        ("each_short", 0x63, 0x18),
+        ("each_full", 0x63, 0x48),
+        ("each_words", 0x61, 0x39),
+        ("ordered_short", 0x63, 0x0c),
+        ("ordered_full", 0x63, 0x4c),
+        ("ordered_words", 0x60, 0x0d),
+        ("explicit_bytes", 0x61, 0x50),
+    ] {
+        let mut bytes = Vec::new();
+        for modrm in [0xca, 0x0b, 0xca, 0x0b] {
+            bytes.extend([0x66, 0x0f, 0x3a, opcode, modrm, imm]);
+        }
+        bodies.push((name, bytes));
+    }
+    for j in 0..bodies.len() {
+        let (form, bytes) = &bodies[(j + phase) % bodies.len()];
+        let form = *form;
+        let body = bytes.as_slice();
+        let decoded = decode_all(CODE, body).unwrap();
+        assert_eq!(decoded.len(), 4);
+        let n = 256u64;
+        let make = || {
+            let mut m = Machine::new(227);
+            m.sse(13);
+            m.fp_sse_declared = true;
+            m.state.xcr0 = Some(7);
+            m.state.gpr[RAX as usize] = DATA;
+            m.state.gpr[RBX as usize] = DATA;
+            let sse = &mut m.fp.as_mut().unwrap().sse;
+            sse.mxcsr = 0x1f80;
+            for (i, x) in [1.0f32, 4.0, 8.0].into_iter().enumerate() {
+                sse.xmm[i] = x.to_le_bytes().repeat(4).try_into().unwrap();
+                sse.ymm_hi[i] = sse.xmm[i];
+            }
+            put(&m.bus, DATA, &4.0f32.to_le_bytes().repeat(4));
+            if !forms.iter().any(|&(name, _)| name == form) {
+                let mut lhs = *b"ACEGIKMOQSUWYacf";
+                let mut rhs = *b"bdefghijklmnopqr";
+                if form.ends_with("_short") {
+                    lhs[3] = 0;
+                    rhs[..6].copy_from_slice(b"zACEz!");
+                    rhs[6] = 0;
+                } else if form.ends_with("_empty") {
+                    lhs[0] = 0;
+                    rhs[0] = 0;
+                } else if form.starts_with("ordered") {
+                    rhs = *b"ACECACEACACACACE";
+                } else if form.starts_with("range") {
+                    lhs = [
+                        0x81, 0x91, 0xa0, 0xa1, 0xb1, 0xb3, 0xc2, 0xc3, 1, 3, 5, 7, 9, 11, 13, 15,
+                    ];
+                }
+                m.state.gpr[RAX as usize] = (-5i64) as u64;
+                m.state.gpr[RDX as usize] = 14;
+                sse.xmm[1] = lhs;
+                sse.xmm[2] = rhs;
+                put(&m.bus, DATA, &rhs);
+            }
+            for i in 0..n {
+                let pc = CODE + i * 64;
+                let target = CODE + ((i + 1) % n) * 64;
+                let mut a = Asm::new(pc);
+                a.raw(body);
+                a.raw(&[0xe9]);
+                let rel = target as i64 - (a.pc() + 4) as i64;
+                a.raw(&(rel as i32).to_le_bytes());
+                m.code(pc, &a.bytes);
+            }
+            m.state.rip = CODE;
+            m
+        };
+        let budget = 5 * n;
+        let mut r = make();
+        let expected = run_reference(&mut r, budget);
+        assert_eq!(
+            (r.state.rip, expected.instructions_executed),
+            (CODE, budget),
+            "{form}"
+        );
+        let mut m = make();
+        m.bus.set_execution_mode(execution);
+        let mut engine = Engine::fresh(&m, order);
+        let e = engine.get();
+        let start = e.arena.used;
+        let t = Instant::now();
+        let cold = run_turbo_with_stop(&mut m, e, budget, stop);
+        let cold_ns = t.elapsed().as_nanos();
+        assert_eq!(
+            difference(&r, &m, &view(&expected), &view(&cold)),
+            None,
+            "{form}"
+        );
+        let first = e.stats;
+        let bytes = e.arena.used - start;
+        assert_eq!(
+            (first.compiled_blocks, first.general_steps),
+            (n, 0),
+            "{form}"
+        );
+        let ops = 16384u64;
+        let warm_budget = 5 * ops;
+        e.stats = super::TurboStats::default();
+        let t = Instant::now();
+        let warm = run_turbo_with_stop(&mut m, e, warm_budget, stop);
+        let warm_ns = t.elapsed().as_nanos();
+        assert_eq!(
+            (warm.instructions_executed, m.state.rip),
+            (warm_budget, CODE),
+            "{form}"
+        );
+        assert_eq!(
+            (
+                e.stats.retired,
+                e.stats.general_steps,
+                e.stats.compiled_blocks,
+                e.arena.used - start
+            ),
+            (warm_budget, 0, 0, bytes),
+            "{form}"
+        );
+        assert_eq!(
+            difference(&r, &m, &view(&expected), &view(&cold)),
+            None,
+            "{form}"
+        );
+        println!(
+            "STRING mode={mode} form={form} n={n} cold_ns={cold_ns} warm_ns={warm_ns} ops={ops} bytes={bytes} blocks={} general_warm={}",
+            first.compiled_blocks, e.stats.general_steps
+        );
+    }
+}
