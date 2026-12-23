@@ -1,0 +1,964 @@
+// BG242. Append to turbo/tests.rs at 246ff9b.
+#[test]
+#[ignore]
+fn bg242_mask_ring() {
+    use std::sync::atomic::AtomicU8;
+    use std::time::Instant;
+    let mode = std::env::var("BG242_MODE").unwrap();
+    let (execution, order, parallel) = match mode.as_str() {
+        "parallel" => (
+            crate::ExecutionMode::Parallel,
+            super::MemoryOrder::Tso,
+            true,
+        ),
+        "relaxed" => (
+            crate::ExecutionMode::Interleaved,
+            super::MemoryOrder::Relaxed,
+            false,
+        ),
+        _ => unreachable!(),
+    };
+    let phase = std::env::var("BG242_PHASE")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let stop = AtomicU8::new(0);
+    let stop = parallel.then_some(&stop);
+    let forms: &[(&str, &[u8])] = &[
+        (
+            "alu",
+            &[
+                0x48, 0x89, 0xd1, 0x48, 0x83, 0xc1, 1, 0x48, 0x31, 0xf1, 0x48, 0x29, 0xd1,
+            ],
+        ),
+        (
+            "load",
+            &[
+                0x48, 0x8b, 0x0b, 0x48, 0x03, 0x4b, 8, 0x48, 0x33, 0x0b, 0x48, 0x2b, 0x4b, 8,
+            ],
+        ),
+        (
+            "mixed",
+            &[
+                0x0f, 0x28, 0xc2, 0x48, 0x89, 0xd1, 0x0f, 0x59, 0xc1, 0x48, 0x31, 0xf1,
+            ],
+        ),
+        (
+            "packed",
+            &[
+                0x0f, 0x28, 0xc2, 0x0f, 0x59, 0xc1, 0x0f, 0x58, 0xc2, 0x0f, 0x5c, 0xc1,
+            ],
+        ),
+        (
+            "scalar",
+            &[
+                0x0f, 0x28, 0xc2, 0xf3, 0x0f, 0x59, 0xc1, 0xf3, 0x0f, 0x58, 0xc2, 0xf3, 0x0f, 0x5c,
+                0xc1,
+            ],
+        ),
+        (
+            "rax",
+            &[
+                0x0f, 0x28, 0xc2, 0x0f, 0x59, 0x00, 0x0f, 0x58, 0x00, 0x0f, 0x5c, 0x00,
+            ],
+        ),
+        (
+            "rbx",
+            &[
+                0x0f, 0x28, 0xc2, 0x0f, 0x59, 0x03, 0x0f, 0x58, 0x03, 0x0f, 0x5c, 0x03,
+            ],
+        ),
+        (
+            "approx",
+            &[
+                0x0f, 0x53, 0xc1, 0x0f, 0x52, 0xc2, 0xf3, 0x0f, 0x53, 0xc2, 0xf3, 0x0f, 0x52, 0xc1,
+            ],
+        ),
+        (
+            "sse2",
+            &[
+                0x66, 0x0f, 0x6f, 0xc2, 0x66, 0x0f, 0xfe, 0xc1, 0x66, 0x0f, 0xef, 0xc2, 0x66, 0x0f,
+                0xdb, 0xc1,
+            ],
+        ),
+        (
+            "vex",
+            &[
+                0xc5, 0xec, 0x59, 0xc1, 0xc5, 0xfc, 0x58, 0xc2, 0xc5, 0xfc, 0x5c, 0xc1, 0xc5, 0xfc,
+                0x57, 0xc2,
+            ],
+        ),
+        (
+            "comi",
+            &[
+                0x0f, 0x2f, 0xca, 0x0f, 0x2e, 0xd1, 0x66, 0x0f, 0x2f, 0xca, 0x66, 0x0f, 0x2e, 0xd1,
+            ],
+        ),
+        (
+            "ptest",
+            &[
+                0x66, 0x0f, 0x38, 0x17, 0xca, 0x66, 0x0f, 0x38, 0x17, 0xd1, 0x66, 0x0f, 0x38, 0x17,
+                0xc9, 0x66, 0x0f, 0x38, 0x17, 0xd2,
+            ],
+        ),
+        (
+            "pcmp",
+            &[
+                0x66, 0x0f, 0x3a, 0x63, 0xca, 0x00, 0x66, 0x0f, 0x3a, 0x63, 0x0b, 0x08, 0x66, 0x0f,
+                0x3a, 0x63, 0xd1, 0x10, 0x66, 0x0f, 0x3a, 0x63, 0xca, 0x40,
+            ],
+        ),
+    ];
+    let mut bodies: Vec<(&str, Vec<u8>)> = forms
+        .iter()
+        .map(|&(name, bytes)| (name, bytes.to_vec()))
+        .collect();
+    // opcode, immediate. Compare xmm1 with xmm2 or [rbx] in alternation.
+    for (name, opcode, imm) in [
+        ("any_empty", 0x63, 0),
+        ("any_short", 0x63, 0x10),
+        ("any_full", 0x63, 0x40),
+        ("any_words", 0x62, 0x71),
+        ("range_short", 0x63, 4),
+        ("range_full", 0x63, 0x46),
+        ("range_words", 0x60, 0x77),
+        ("each_short", 0x63, 0x18),
+        ("each_full", 0x63, 0x48),
+        ("each_words", 0x61, 0x39),
+        ("ordered_short", 0x63, 0x0c),
+        ("ordered_full", 0x63, 0x4c),
+        ("ordered_words", 0x60, 0x0d),
+        ("explicit_bytes", 0x61, 0x50),
+    ] {
+        let mut bytes = Vec::new();
+        for modrm in [0xca, 0x0b, 0xca, 0x0b] {
+            bytes.extend([0x66, 0x0f, 0x3a, opcode, modrm, imm]);
+        }
+        bodies.push((name, bytes));
+    }
+    let mut products = Vec::new();
+    for (op, prefix) in [
+        (0xf5, "madd"),
+        (0xe5, "mulhi"),
+        (0xe4, "mulhu"),
+        (0xf4, "muludq"),
+    ] {
+        for (suffix, rm) in [("reg", 0xc1), ("mem", 3)] {
+            let mut body = vec![0x66, 0x0f, 0x6f, 0xc2];
+            for _ in 0..3 {
+                body.extend([0x66, 0x0f, op, rm]);
+            }
+            products.push((format!("{prefix}_{suffix}"), body));
+            for (vex, width) in [(0xe9, 128), (0xed, 256)] {
+                products.push((
+                    format!("{prefix}_v{width}{suffix}"),
+                    [0xc5, vex, op, rm].repeat(4),
+                ));
+            }
+        }
+    }
+    for (op, name) in [(0xf5, "mmadd"), (0xe5, "mmulhi")] {
+        // MOVQ mm0,[rbx]; MOVQ mm1,[rbx+8]; two dependent products.
+        for (suffix, rm) in [("reg", 0xc1), ("mem", 3)] {
+            products.push((
+                format!("{name}_{suffix}"),
+                vec![
+                    0x0f, 0x6f, 3, 0x0f, 0x6f, 0x4b, 8, 0x0f, op, rm, 0x0f, op, rm,
+                ],
+            ));
+        }
+    }
+    products.push((
+        "sad_v256reg".to_string(),
+        [0xc5, 0xed, 0xf6, 0xc1].repeat(4),
+    ));
+    products.push((
+        "mpsad_reg".to_string(),
+        vec![
+            0x66, 0x0f, 0x6f, 0xc2, 0x66, 0x0f, 0x3a, 0x42, 0xc1, 0, 0x66, 0x0f, 0x3a, 0x42, 0xc1,
+            3, 0x66, 0x0f, 0x3a, 0x42, 0xc1, 7,
+        ],
+    ));
+    bodies.extend(
+        products
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.clone())),
+    );
+    bodies.push(("movups", [15, 16, 3].repeat(4)));
+    bodies.push(("movdqa", [102, 15, 111, 3].repeat(4)));
+    bodies.push(("pshufd", [102, 15, 112, 193, 27].repeat(4)));
+    bodies.push(("vmovdqu", [197, 254, 111, 3].repeat(4)));
+    bodies.push(("pcmpeqb", [102, 15, 116, 3].repeat(4)));
+    bodies.push(("psrlw", [102, 15, 209, 193].repeat(4)));
+    bodies.push(("pmovmskb", [102, 15, 215, 193].repeat(4)));
+    bodies.push(("movd", [102, 15, 126, 193].repeat(4)));
+    let first_new = bodies.len();
+    let mut more = Vec::new();
+    for (name, op) in [("addq", 0xd4), ("zipld", 0x62), ("ziplq", 0x6c)] {
+        for (suffix, rm) in [("reg", 0xc1), ("alias", 0xc0)] {
+            let mut code = vec![0x66, 0x0f, 0x6f, 0xc2];
+            code.extend([0x66, 0x0f, op, rm].repeat(3));
+            more.push((format!("{name}_{suffix}"), code));
+        }
+    }
+    more.push((
+        "mix_unpack".to_owned(),
+        vec![
+            0x66, 0x0f, 0x6f, 0xc2, 0x66, 0x0f, 0x62, 0xc1, 0x66, 0x0f, 0x6c, 0xc2, 0x66, 0x0f,
+            0xd4, 0xc1,
+        ],
+    ));
+    for (kind, mask) in [
+        ("splat", [0x00, 0x55, 0xaa, 0xff]),
+        ("rotate", [0xe4, 0x39, 0x4e, 0x93]),
+        ("pairs", [0x44, 0xee, 0xb1, 0x1b]),
+        ("general", [0xd8, 0x72, 0x36, 0xbd]),
+    ] {
+        for (form, prefix, rm) in [
+            ("legacy", 0, 0xc0),
+            ("v128", 0xf9, 0xc1),
+            ("v256", 0xfd, 0xc1),
+            ("m128", 0xf9, 3),
+            ("m256", 0xfd, 3),
+        ] {
+            let mut code = Vec::new();
+            for (i, imm) in mask.into_iter().enumerate() {
+                if prefix == 0 {
+                    code.extend([0x66, 0x0f, 0x70, if i == 0 { 0xc1 } else { rm }, imm]);
+                } else {
+                    code.extend([0xc5, prefix, 0x70, rm, imm]);
+                }
+            }
+            more.push((format!("shuf_{kind}_{form}"), code));
+        }
+    }
+    let mut shifts = Vec::new();
+    for (name, op) in [
+        ("llw", 0xf1u8),
+        ("lld", 0xf2),
+        ("llq", 0xf3),
+        ("rlw", 0xd1),
+        ("rld", 0xd2),
+        ("rlq", 0xd3),
+        ("raw", 0xe1),
+        ("rad", 0xe2),
+    ] {
+        for (suffix, rm) in [("reg", 0xc1), ("mem", 3)] {
+            let mut code = vec![0x66, 0x0f, 0x6f, 0xc2];
+            code.extend([0x66, 0x0f, op, rm].repeat(3));
+            shifts.push((format!("sc_{name}_{suffix}"), code, 3u64));
+            for (vex, width) in [(0xe9, 128), (0xed, 256)] {
+                shifts.push((
+                    format!("sc_{name}_v{width}{suffix}"),
+                    [0xc5, vex, op, rm].repeat(4),
+                    3,
+                ));
+            }
+            let mut mm = vec![0x0f, 0x6f, 0x43, 16, 0x0f, 0x6f, 0x0b];
+            mm.extend([0x0f, op, rm].repeat(2));
+            shifts.push((format!("sc_{name}_mm{suffix}"), mm, 3));
+        }
+        if name.ends_with('w') {
+            for (case, n) in [
+                ("zero", 0),
+                ("width", 16),
+                ("bit32", 1 << 32),
+                ("max", u64::MAX),
+            ] {
+                let mut code = vec![0x66, 0x0f, 0x6f, 0xc2];
+                code.extend([0x66, 0x0f, op, 0xc1].repeat(3));
+                shifts.push((format!("sc_{name}_{case}"), code, n));
+            }
+        }
+    }
+    shifts.retain(|(name, _, _)| {
+        matches!(
+            name.as_str(),
+            "sc_llw_reg"
+                | "sc_rlq_mem"
+                | "sc_raw_v128reg"
+                | "sc_rld_v128mem"
+                | "sc_rad_v256reg"
+                | "sc_llq_v256mem"
+                | "sc_rlw_mmreg"
+                | "sc_rad_mmmem"
+        )
+    });
+    for (group, mask) in [
+        ("splat", [0x00, 0x55, 0xaa, 0xff]),
+        ("rotate", [0xe4, 0x39, 0x4e, 0x93]),
+        ("pairs", [0x44, 0xee, 0xb1, 0x1b]),
+        ("general", [0xd8, 0x72, 0x36, 0xbd]),
+    ] {
+        for (half, legacy, pp) in [("lo", 0xf2, 3), ("hi", 0xf3, 2)] {
+            for (width, lead, prefix) in [
+                ("x", legacy, 0x0f),
+                ("v128", 0xc5, 0xf8 | pp),
+                ("v256", 0xc5, 0xfc | pp),
+            ] {
+                for suffix in ["reg", "mem"] {
+                    let mut code = Vec::new();
+                    for (i, imm) in mask.into_iter().enumerate() {
+                        let rm = if suffix == "mem" {
+                            3
+                        } else if i == 0 {
+                            0xc1
+                        } else {
+                            0xc0
+                        };
+                        code.extend([lead, prefix, 0x70, rm, imm]);
+                    }
+                    more.push((format!("sw_{half}_{width}_{suffix}_{group}"), code));
+                }
+            }
+        }
+        for (suffix, rm) in [("reg", 0xc1), ("mem", 3)] {
+            let mut code = vec![0x0f, 0x6f, 0x0b];
+            for &imm in &mask[1..] {
+                code.extend([0x0f, 0x70, rm, imm]);
+            }
+            more.push((format!("sw_mm_{suffix}_{group}"), code));
+        }
+    }
+    for (name, lead, op) in [
+        ("movddup", 0xf2, 0x12),
+        ("movsldup", 0xf3, 0x12),
+        ("movshdup", 0xf3, 0x16),
+    ] {
+        for suffix in ["reg", "alias", "mem"] {
+            let mut code = Vec::new();
+            for i in 0..4 {
+                let rm = if suffix == "mem" {
+                    3
+                } else if i == 0 || suffix == "reg" {
+                    0xc1
+                } else {
+                    0xc0
+                };
+                code.extend([lead, 0x0f, op, rm]);
+            }
+            more.push((format!("{name}_{suffix}"), code));
+        }
+    }
+    more.push(("lddqu_mem".to_owned(), [0xf2, 0x0f, 0xf0, 3].repeat(4)));
+    more.retain(|(name, _)| {
+        !["sw_", "movddup_", "movshdup_", "movsldup_", "lddqu_"]
+            .iter()
+            .any(|p| name.starts_with(*p))
+            || matches!(
+                name.as_str(),
+                "sw_lo_x_reg_pairs"
+                    | "sw_hi_x_mem_splat"
+                    | "sw_lo_v128_mem_rotate"
+                    | "sw_hi_v256_reg_general"
+                    | "sw_mm_mem_pairs"
+                    | "sw_mm_reg_splat"
+                    | "movddup_alias"
+                    | "movsldup_mem"
+                    | "movshdup_reg"
+                    | "lddqu_mem"
+            )
+    });
+    for (op, opcode, masks) in [
+        ("ps_splat", 0xc6, [0, 0x55, 0xaa, 0xff]),
+        ("ps_rotate", 0xc6, [0xe4, 0x39, 0x4e, 0x93]),
+        ("ps_pairs", 0xc6, [0x44, 0xee, 0xb1, 0x1b]),
+        ("ps_general", 0xc6, [0xd8, 0x72, 0x36, 0xbd]),
+        ("pd_same", 0xc6, [0x00, 0x05, 0x0a, 0x0f]),
+        ("pd_mixed", 0xc6, [0xe4, 0x39, 0x4e, 0x93]),
+        ("ps_low", 0x14, [0; 4]),
+        ("ps_high", 0x15, [0; 4]),
+        ("pd_low", 0x14, [0; 4]),
+        ("pd_high", 0x15, [0; 4]),
+    ] {
+        let pp = u8::from(op.starts_with("pd"));
+        for (width, prefix) in [("x", 0), ("v128", 0xf0), ("v256", 0xf4)] {
+            for (source, rm) in [("reg", 0xc2), ("mem", 3), ("alias", 0xc0)] {
+                if prefix == 0 && source == "alias" {
+                    continue;
+                }
+                let mut code = Vec::new();
+                for imm in masks {
+                    if prefix == 0 {
+                        if pp == 1 {
+                            code.push(0x66);
+                        }
+                        code.push(0x0f);
+                    } else {
+                        code.extend([0xc5, prefix | pp]);
+                    }
+                    code.extend([opcode, rm]);
+                    if opcode == 0xc6 {
+                        code.push(imm);
+                    }
+                }
+                more.push((format!("fp_{op}_{width}_{source}"), code));
+            }
+        }
+    }
+    bodies.extend(
+        more.iter()
+            .map(|(name, code)| (name.as_str(), code.clone())),
+    );
+    let mut added = Vec::new();
+    let load = [0xc5, 0xfe, 0x6f, 3]; // vmovdqu ymm0,[rbx]
+    let copy = [0x66, 0x0f, 0x6f, 0xc2]; // movdqa xmm0,xmm2
+    let add = [0x66, 0x0f, 0xfe, 0xc1]; // paddd xmm0,xmm1
+    let read = [0x66, 0x0f, 0x6f, 0xd8]; // movdqa xmm3,xmm0
+    let nop = [0x90];
+    for (name, prefix) in [("upper", 0xf8), ("all", 0xfc)] {
+        let zero = [0xc5, prefix, 0x77];
+        let sequences: [(&str, [&[u8]; 4]); 6] = [
+            ("alone", [&zero, &nop, &nop, &nop]),
+            ("repeat", [&zero, &zero, &zero, &zero]),
+            ("before", [&zero, &load, &add, &read]),
+            ("after", [&load, &add, &read, &zero]),
+            ("dirty", [&copy, &add, &zero, &read]),
+            ("reload", [&load, &zero, &load, &zero]),
+        ];
+        for (case, steps) in sequences {
+            added.push((format!("vz_{name}_{case}"), steps.concat()));
+        }
+    }
+    for (name, pp, op) in [
+        ("add", 1, 0xfe),
+        ("sub", 1, 0xf9),
+        ("zip", 1, 0x62),
+        ("mul", 1, 0xd5),
+        ("cmp", 1, 0x74),
+        ("sat", 1, 0xdc),
+        ("xor", 0, 0x57),
+        ("andn", 0, 0x55),
+    ] {
+        for (width, prefix) in [(128, 0xf0), (256, 0xf4)] {
+            for (source, rm) in [("reg", 0xc2), ("mem", 3), ("alias", 0xc0), ("four", 0xc2)] {
+                let mut code = Vec::new();
+                for step in 0..4 {
+                    let reg = if source == "four" {
+                        [0, 3, 4, 5][step]
+                    } else {
+                        0
+                    };
+                    let operand = if source == "alias" && step == 0 {
+                        0xc2
+                    } else {
+                        rm
+                    };
+                    code.extend([0xc5, prefix | pp, op, operand | (reg << 3)]);
+                }
+                added.push((format!("vv_{name}_v{width}_{source}"), code));
+            }
+        }
+    }
+    for (name, pp) in [("ss", 2), ("sd", 3)] {
+        let reg = [0xc5, 0xf0 | pp, 0x10, 0xc2];
+        let load = [0xc5, 0xf8 | pp, 0x10, 3];
+        let store = [0xc5, 0xf8 | pp, 0x11, 0x0b];
+        for (form, insn) in [
+            ("reg", reg),
+            ("dst1", [0xc5, 0xf8 | pp, 0x10, 0xc2]),
+            ("dst2", [0xc5, 0xf0 | pp, 0x10, 0xc0]),
+            ("same", [0xc5, 0xf0 | pp, 0x10, 0xc1]),
+            ("self", [0xc5, 0xf8 | pp, 0x10, 0xc0]),
+            ("reverse", [0xc5, 0xf0 | pp, 0x11, 0xd0]),
+            ("mem", load),
+            ("store", store),
+        ] {
+            added.push((format!("mv_{name}_{form}"), insn.repeat(4)));
+        }
+        for (form, insn) in [("four", reg), ("loads", load)] {
+            let mut code = Vec::new();
+            for dst in [0, 3, 4, 5] {
+                let mut bytes = insn;
+                bytes[3] |= dst << 3;
+                code.extend(bytes);
+            }
+            added.push((format!("mv_{name}_{form}"), code));
+        }
+        added.push((format!("mv_{name}_mix"), [copy, load, add, read].concat()));
+        added.push((format!("mv_{name}_round"), [store, load, store, load].concat()));
+    }
+    for (name, w) in [("d", 0x79), ("q", 0xf9)] {
+        let from = [0xc4, 0xe1, w, 0x6e, 0xc1];
+        let to = [0xc4, 0xe1, w, 0x7e, 0xca];
+        let load = [0xc4, 0xe1, w, 0x6e, 3];
+        let store = [0xc4, 0xe1, w, 0x7e, 0x0b];
+        for (form, insn) in [("from", from), ("to", to), ("mem", load), ("store", store)] {
+            added.push((format!("mv_{name}_{form}"), insn.repeat(4)));
+        }
+        for (form, insn) in [("four", from), ("loads", load)] {
+            let mut code = Vec::new();
+            for dst in [0, 3, 4, 5] {
+                let mut bytes = insn;
+                bytes[4] |= dst << 3;
+                code.extend(bytes);
+            }
+            added.push((format!("mv_{name}_{form}"), code));
+        }
+        let mix: [&[u8]; 4] = [&copy, &load, &add, &read];
+        added.push((format!("mv_{name}_mix"), mix.concat()));
+        added.push((format!("mv_{name}_round"), [store, load, store, load].concat()));
+    }
+    let low = [0xc5, 0xfa, 0x7e, 3];
+    for (form, insn) in [
+        ("reg", [0xc5, 0xfa, 0x7e, 0xc1]),
+        ("self", [0xc5, 0xfa, 0x7e, 0xc0]),
+        ("mem", low),
+    ] {
+        added.push((format!("mv_low_{form}"), insn.repeat(4)));
+    }
+    added.push(("mv_low_mix".to_string(), [copy, low, add, read].concat()));
+    for (width, pp) in [(128, 0xf9), (256, 0xfd)] {
+        let reg = [0xc5, pp, 0x6f, 0xc1];
+        let same = [0xc5, pp, 0x6f, 0xc0];
+        let rev = [0xc5, pp, 0x7f, 0xc8];
+        for (form, insn) in [("reg", reg), ("self", same), ("reverse", rev)] {
+            added.push((format!("mv_v{width}_{form}"), insn.repeat(4)));
+        }
+        let mut four = Vec::new();
+        for dst in [0, 3, 4, 5] {
+            four.extend([0xc5, pp, 0x6f, 0xc1 | (dst << 3)]);
+        }
+        added.push((format!("mv_v{width}_four"), four));
+        added.push((format!("mv_v{width}_dirty"), [copy, same, add, read].concat()));
+    }
+    for (name, op) in [("sswb", 0x63), ("uswb", 0x67), ("ssdw", 0x6b), ("usdw", 0x2b)] {
+        for (form, rm) in [("reg", 0xc1), ("self", 0xc0), ("mem", 3)] {
+            let mut insn = vec![0x66, 0x0f];
+            if name == "usdw" {
+                insn.push(0x38);
+            }
+            insn.extend([op, rm]);
+            let mut code = copy.to_vec();
+            code.extend(insn.repeat(3));
+            added.push((format!("pk_{name}_x_{form}"), code));
+            if name != "usdw" {
+                added.push((
+                    format!("pk_{name}_mm_{form}"),
+                    vec![0x0f, 0x6f, 3, 0x0f, 0x6f, 0x4b, 8, 0x0f, op, rm, 0x0f, op, rm],
+                ));
+            }
+        }
+        if name != "usdw" {
+            for (form, prefix, rm) in [
+                ("reg", 0xf1, 0xc2), ("dst1", 0xf9, 0xc1), ("dst2", 0xf1, 0xc0),
+                ("same", 0xf1, 0xc1), ("mem", 0xf1, 3), ("four", 0xf1, 0xc2),
+            ] {
+                let mut code = Vec::new();
+                for i in 0..4 {
+                    if i == 0 && matches!(form, "dst1" | "dst2") {
+                        code.extend(copy);
+                    } else {
+                        let dst = if form == "four" { [0, 3, 4, 5][i] } else { 0 };
+                        code.extend([0xc5, prefix, op, rm | (dst << 3)]);
+                    }
+                }
+                added.push((format!("pk_{name}_v_{form}"), code));
+            }
+        }
+    }
+    for (size, op) in [(1, 0x20), (2, 0xc4), (4, 0x22), (8, 0x22)] {
+        for (form, rm) in [
+            ("low", 0xc1), ("high", 0xc1), ("mem", 3), ("memhi", 3),
+            ("mixed", 0xc1), ("unpin", 0xc4),
+        ] {
+            let mut code = Vec::new();
+            for i in 0..4 {
+                code.push(0x66);
+                let rex = if size == 8 { 0x48 } else { 0x40 } | u8::from(form == "unpin");
+                if rex != 0x40 {
+                    code.push(rex);
+                }
+                code.push(0x0f);
+                if size != 2 {
+                    code.push(0x3a);
+                }
+                let imm = match form {
+                    "low" | "mem" => 0,
+                    "high" | "memhi" => 0xff,
+                    _ => [0, 8 / size, 7 / size, 15 / size][i],
+                };
+                code.extend([op, rm, imm]);
+            }
+            added.push((format!("pi_{size}_{form}"), code));
+        }
+    }
+    for (form, rm) in [("reg", 0xc1), ("self", 0xc0), ("mem", 3)] {
+        let mut code = copy.to_vec();
+        code.extend([0x66, 0x0f, 0x38, 0x00, rm].repeat(3));
+        added.push((format!("xb_x_{form}"), code));
+        let mut code = vec![0x0f, 0x6f, 0x43, 16, 0x0f, 0x6f, 0x0b];
+        code.extend([0x0f, 0x38, 0, rm].repeat(2));
+        added.push((format!("xb_mm_{form}"), code));
+    }
+    for (kind, size, op) in [
+        ("b", 1, 0x14), ("w", 2, 0x15), ("d", 4, 0x16),
+        ("q", 8, 0x16), ("ps", 4, 0x17), ("w2", 2, 0xc5),
+    ] {
+        for form in ["low", "high", "mixed", "dirty", "unpin", "store", "dirty_store"] {
+            let stores = form.ends_with("store");
+            if kind == "w2" && stores {
+                continue;
+            }
+            let mut code = Vec::new();
+            for i in 0..4 {
+                let dirty = form.starts_with("dirty");
+                if dirty && (i == 0 || (i == 2 && stores)) {
+                    code.extend(copy);
+                    continue;
+                }
+                let xmm = if dirty { 0 } else { 1 };
+                let rex = if size == 8 { 0x48 } else { 0x40 }
+                    | if form == "unpin" { if kind == "w2" { 4 } else { 1 } } else { 0 };
+                code.push(0x66);
+                if rex != 0x40 {
+                    code.push(rex);
+                }
+                code.push(0x0f);
+                let reg = if form == "unpin" { 4 } else { 1 };
+                if kind == "w2" {
+                    code.extend([op, 0xc0 | reg << 3 | xmm]);
+                } else {
+                    let rm = if stores { 3 } else { 0xc0 | reg };
+                    code.extend([0x3a, op, xmm << 3 | rm]);
+                }
+                code.push(match form {
+                    "low" => 0,
+                    "high" => 0xff,
+                    _ => [0, 8 / size, 7 / size, 15 / size][i],
+                });
+            }
+            added.push((format!("xe_{kind}_{form}"), code));
+        }
+    }
+    for (kind, prefix, op) in [
+        ("ss", 0xf3, 0x10), ("sd", 0xf2, 0x10), ("q", 0xf3, 0x7e),
+        ("lh", 0, 0x16), ("hl", 0, 0x12),
+    ] {
+        for form in ["reg", "self", "chain"] {
+            let mut code = copy.to_vec();
+            for i in 0..3 {
+                if prefix != 0 {
+                    code.push(prefix);
+                }
+                let rm = match form {
+                    "reg" => 0xc1,
+                    "self" => 0xc0,
+                    _ => [0xd8, 0xe3, 0xc4][i],
+                };
+                code.extend([0x0f, op, rm]);
+            }
+            added.push((format!("xl_{kind}_{form}"), code));
+        }
+    }
+    for (kind, lp, lo, sp, so) in [
+        ("ss", 0xf3, 0x10, 0xf3, 0x11), ("sd", 0xf2, 0x10, 0xf2, 0x11),
+        ("q", 0xf3, 0x7e, 0x66, 0xd6), ("l", 0, 0x12, 0, 0x13),
+        ("h", 0, 0x16, 0, 0x17), ("d", 0, 0, 0x66, 0x7e),
+    ] {
+        for form in ["load", "load_dirty", "store", "store_dirty"] {
+            let store = form.starts_with("store");
+            if kind == "d" && !store {
+                continue;
+            }
+            let mut code = Vec::new();
+            for i in 0..4 {
+                if form.ends_with("dirty") && i % 2 == 0 {
+                    code.extend(copy);
+                    continue;
+                }
+                let (prefix, op) = if store { (sp, so) } else { (lp, lo) };
+                if prefix != 0 {
+                    code.push(prefix);
+                }
+                code.extend([0x0f, op, if form == "store" { 0x0b } else { 3 }]);
+            }
+            added.push((format!("xl_{kind}_{form}"), code));
+        }
+    }
+    let lane = |kind: &str, dst: u8, src: u8| {
+        let rm = 0xc0 | dst << 3 | src;
+        match kind {
+            "ss" => vec![0xf3, 0x0f, 0x10, rm],
+            "sd" => vec![0xf2, 0x0f, 0x10, rm],
+            "lh" => vec![0x0f, 0x16, rm],
+            "hl" => vec![0x0f, 0x12, rm],
+            _ => unreachable!(),
+        }
+    };
+    for kind in ["ss", "sd", "lh", "hl"] {
+        let m = |dst, src| lane(kind, dst, src);
+        let pad = || vec![0x90];
+        for (key, seq) in [
+            ("one", [m(3, 2), pad(), pad(), pad()]),
+            ("two", [m(3, 2), m(4, 3), pad(), pad()]),
+            ("three", [m(3, 2), m(4, 3), m(5, 4), pad()]),
+            ("four", [m(3, 2), m(4, 3), m(5, 4), m(6, 5)]),
+            ("repeat", [m(3, 2), m(3, 1), m(3, 2), m(3, 1)]),
+            ("fan", [m(3, 2), m(4, 2), m(5, 2), m(6, 2)]),
+            ("apart", [m(3, 2), m(4, 1), m(5, 0), m(6, 7)]),
+            ("cross", [m(3, 2), m(4, 3), m(3, 4), m(4, 3)]),
+            ("read", [m(3, 2), vec![0x66, 0x0f, 0x6f, 0xe3], m(5, 4), vec![0x66, 0x0f, 0x6f, 0xf5]]),
+            ("logic", [m(3, 2), vec![0x66, 0x0f, 0xdb, 0xd9], m(4, 3), vec![0x66, 0x0f, 0xdb, 0xe1]]),
+            ("out", [m(3, 2), vec![0x66, 0x0f, 0x7f, 0x1b], m(4, 3), vec![0x66, 0x0f, 0x7f, 0x63, 16]]),
+            ("loaded", [vec![0x66, 0x0f, 0x6f, 0xd9], m(3, 2), vec![0x66, 0x0f, 0x6f, 0xe1], m(4, 3)]),
+        ] {
+            added.push((format!("tx_{kind}_{key}"), seq.concat()));
+        }
+    }
+    for (key, kinds) in [
+        ("narrow", ["sd", "ss", "sd", "ss"]),
+        ("wide", ["ss", "sd", "ss", "sd"]),
+        ("halves", ["lh", "hl", "lh", "hl"]),
+        ("all", ["hl", "ss", "lh", "sd"]),
+    ] {
+        let mut code = Vec::new();
+        for (i, kind) in kinds.into_iter().enumerate() {
+            code.extend(lane(kind, 3 + i as u8, 2 + i as u8));
+        }
+        added.push((format!("tx_mix_{key}"), code));
+    }
+    let mask = |kind: &str, dst: u8, src: u8| {
+        let mut op = Vec::new();
+        if matches!(kind, "x" | "pd") {
+            op.push(0x66);
+        }
+        let rex = 0x40 | (dst >> 3) << 2 | (src >> 3);
+        if rex != 0x40 {
+            op.push(rex);
+        }
+        let opcode = if matches!(kind, "x" | "mm") { 0xd7 } else { 0x50 };
+        op.extend([0x0f, opcode, 0xc0 | (dst & 7) << 3 | (src & 7)]);
+        op
+    };
+    let nop = || vec![0x90];
+    for kind in ["x", "ps", "pd", "mm"] {
+        let m = |dst, src| mask(kind, dst, src);
+        let mm = kind == "mm";
+        let high = if mm { 7 } else { 15 };
+        let op = |byte, rm| if mm { vec![0x0f, byte, rm] } else { vec![0x66, 0x0f, byte, rm] };
+        let load = || op(0x6f, 0x03);
+        let copy = || op(0x6f, 0xc1);
+        let compare = || op(0x74, 0xc2);
+        let scan = || vec![0x0f, 0xbc, 0xc8]; // bsf ecx,eax
+        for (key, seq) in [
+            ("single", [m(0, 1), nop(), nop(), nop()]),
+            ("high", [m(12, high), nop(), nop(), nop()]),
+            ("repeat", [m(0, 1), m(0, 1), m(0, 1), m(0, 1)]),
+            ("fan", [m(0, high), m(12, high), m(1, high), m(9, high)]),
+            ("apart", [m(0, 1), m(12, 2), m(1, 3), m(9, high)]),
+            ("copy", [copy(), m(0, 0), nop(), nop()]),
+            ("dirty", [copy(), m(0, 0), m(12, 0), m(1, 0)]),
+            ("reload", [m(0, 0), copy(), m(12, 0), m(1, 0)]),
+            ("load", [load(), m(0, 0), nop(), nop()]),
+            ("scan", [copy(), compare(), m(0, 0), scan()]),
+            ("memory", [load(), compare(), m(0, 0), scan()]),
+            ("change", [copy(), m(0, 0), compare(), m(12, 0)]),
+        ] {
+            added.push((format!("ms_{kind}_{key}"), seq.concat()));
+        }
+    }
+    for (name, kinds) in [
+        ("same", ["ps", "pd", "x", "ps"]),
+        ("other", ["x", "ps", "pd", "x"]),
+        ("x87", ["mm", "x", "mm", "x"]),
+        ("both", ["x", "mm", "ps", "pd"]),
+    ] {
+        let mut code = Vec::new();
+        for (i, kind) in kinds.into_iter().enumerate() {
+            code.extend(mask(kind, [0, 12, 1, 9][i], if name == "other" { (1 + i) as u8 } else { 1 }));
+        }
+        added.push((format!("ms_mix_{name}"), code));
+    }
+    bodies.extend(
+        added
+            .iter()
+            .map(|(name, code)| (name.as_str(), code.clone())),
+    );
+    let shift_start = bodies.len();
+    bodies.extend(
+        shifts
+            .iter()
+            .map(|(name, code, _)| (name.as_str(), code.clone())),
+    );
+    let mut runs = Vec::new();
+    for (index, (form, _)) in bodies.iter().enumerate() {
+        runs.push((index, 256u64));
+        if matches!(*form, "vmovdqu" | "sc_rld_v128mem") {
+            for size in [8, 16, 32, 64, 128, 256, 512] {
+                if size != 256 {
+                    runs.push((index, size));
+                }
+            }
+        }
+    }
+    if std::env::var_os("BG242_FOCUS").is_some() {
+        runs.retain(|&(i, _)| bodies[i].0.starts_with("ms_") || bodies[i].0 == "pmovmskb");
+    }
+    let len = runs.len();
+    runs.rotate_left(phase % len);
+    for (index, n) in runs {
+        let (form, bytes) = &bodies[index];
+        let form = *form;
+        let name = if n == 256 {
+            form.to_string()
+        } else {
+            format!("{form}_n{n}")
+        };
+        let body = bytes.as_slice();
+        assert_eq!(decode_all(CODE, body).unwrap().len(), 4);
+        let base = DATA;
+        let make = || {
+            let mut m = Machine::new(238);
+            m.sse(13);
+            m.fp_sse_declared = true;
+            m.state.xcr0 = Some(7);
+            m.state.gpr[RAX as usize] = base;
+            m.state.gpr[RBX as usize] = base;
+            if form.starts_with("mv_") {
+                m.state.gpr[RCX as usize] = 0x89ab_cdef_0123_4567;
+            }
+            if form.starts_with("pi_") {
+                m.state.gpr[RCX as usize] = 0x89ab_cdef_0123_4567;
+                m.state.gpr[12] = 0x7654_3210_fedc_ba98;
+            }
+            let sse = &mut m.fp.as_mut().unwrap().sse;
+            sse.mxcsr = 0x1f80;
+            for (i, x) in [1.0f32, 4.0, 8.0].into_iter().enumerate() {
+                sse.xmm[i] = x.to_le_bytes().repeat(4).try_into().unwrap();
+                sse.ymm_hi[i] = sse.xmm[i];
+            }
+            put(&m.bus, base, &4.0f32.to_le_bytes().repeat(4));
+            if index >= first_new || products.iter().any(|(name, _)| name == form) {
+                let words = |a: [u16; 8]| -> [u8; 16] {
+                    std::array::from_fn(|i| a[i / 2].to_le_bytes()[i % 2])
+                };
+                let lhs = words([0x8000, 0x8000, 1, 0xffff, 0x7fff, 0x4000, 0x9531, 17]);
+                let rhs = words([0x8000, 0x8000, 0xfffe, 0x7000, 0x7fff, 0xffff, 0xc123, 5000]);
+                sse.xmm[1] = rhs;
+                sse.xmm[2] = lhs;
+                sse.ymm_hi[1] = lhs;
+                sse.ymm_hi[2] = [0xff; 16];
+                put(&m.bus, base, &rhs);
+                put(&m.bus, base + 16, &lhs);
+                if index >= shift_start {
+                    let amount = shifts[index - shift_start].2.to_le_bytes();
+                    sse.xmm[1][..8].copy_from_slice(&amount);
+                    sse.ymm_hi[2] = rhs;
+                    put(&m.bus, base, &amount);
+                }
+            } else if form.contains('_') && !forms.iter().any(|&(name, _)| name == form) {
+                let mut lhs = *b"ACEGIKMOQSUWYacf";
+                let mut rhs = *b"bdefghijklmnopqr";
+                if form.ends_with("_short") {
+                    lhs[3] = 0;
+                    rhs[..6].copy_from_slice(b"zACEz!");
+                    rhs[6] = 0;
+                } else if form.ends_with("_empty") {
+                    lhs[0] = 0;
+                    rhs[0] = 0;
+                } else if form.starts_with("ordered") {
+                    rhs = *b"ACECACEACACACACE";
+                } else if form.starts_with("range") {
+                    lhs = [
+                        0x81, 0x91, 0xa0, 0xa1, 0xb1, 0xb3, 0xc2, 0xc3, 1, 3, 5, 7, 9, 11, 13, 15,
+                    ];
+                }
+                m.state.gpr[RAX as usize] = (-5i64) as u64;
+                m.state.gpr[RDX as usize] = 14;
+                sse.xmm[1] = lhs;
+                sse.xmm[2] = rhs;
+                put(&m.bus, base, &rhs);
+            }
+            if form.starts_with("tx_") {
+                for reg in 0..8 {
+                    sse.xmm[reg] = std::array::from_fn(|i| (16 * reg + i + 1) as u8);
+                    sse.ymm_hi[reg] = [0x90 + reg as u8; 16];
+                }
+            }
+            if form.starts_with("ms_") {
+                m.state.gpr[12] = u64::MAX;
+                for reg in 0..16 {
+                    sse.xmm[reg] = std::array::from_fn(|i| (reg * 61 + i * 43 + 73) as u8);
+                }
+                sse.xmm[2][3] = sse.xmm[1][3];
+                sse.xmm[2][7] = sse.xmm[1][7];
+                put(&m.bus, base, &sse.xmm[1]);
+                let fp = m.fp.as_mut().unwrap();
+                for i in 0..8 {
+                    fp.x87.registers[i][..8].copy_from_slice(&fp.sse.xmm[i][..8]);
+                }
+            }
+            for i in 0..n {
+                let pc = CODE + i * 64;
+                let target = CODE + ((i + 1) % n) * 64;
+                let mut a = Asm::new(pc);
+                a.raw(body);
+                a.raw(&[0xe9]);
+                let rel = target as i64 - (a.pc() + 4) as i64;
+                a.raw(&(rel as i32).to_le_bytes());
+                m.code(pc, &a.bytes);
+            }
+            m.state.rip = CODE;
+            m
+        };
+        let budget = 5 * n;
+        let mut r = make();
+        let expected = run_reference(&mut r, budget);
+        assert_eq!(
+            (r.state.rip, expected.instructions_executed),
+            (CODE, budget),
+            "{form}"
+        );
+        let mut m = make();
+        m.bus.set_execution_mode(execution);
+        let mut engine = Engine::fresh(&m, order);
+        let e = engine.get();
+        let start = e.arena.used;
+        let t = Instant::now();
+        let cold = run_turbo_with_stop(&mut m, e, budget, stop);
+        let cold_ns = t.elapsed().as_nanos();
+        assert_eq!(
+            difference(&r, &m, &view(&expected), &view(&cold)),
+            None,
+            "{form}"
+        );
+        let first = e.stats;
+        let bytes = e.arena.used - start;
+        assert_eq!(
+            (first.compiled_blocks, first.general_steps),
+            (n, 0),
+            "{form}"
+        );
+        let ops = 16384u64;
+        let warm_budget = 5 * ops;
+        e.stats = super::TurboStats::default();
+        let t = Instant::now();
+        let warm = run_turbo_with_stop(&mut m, e, warm_budget, stop);
+        let warm_ns = t.elapsed().as_nanos();
+        assert_eq!(
+            (warm.instructions_executed, m.state.rip),
+            (warm_budget, CODE),
+            "{form}"
+        );
+        assert_eq!(
+            (
+                e.stats.retired,
+                e.stats.general_steps,
+                e.stats.compiled_blocks,
+                e.arena.used - start
+            ),
+            (warm_budget, 0, 0, bytes),
+            "{form}"
+        );
+        assert_eq!(
+            difference(&r, &m, &view(&expected), &view(&cold)),
+            None,
+            "{form}"
+        );
+        println!(
+            "PRODUCT mode={mode} form={name} n={n} cold_ns={cold_ns} warm_ns={warm_ns} ops={ops} bytes={bytes} blocks={} general_warm={}",
+            first.compiled_blocks, e.stats.general_steps
+        );
+    }
+}

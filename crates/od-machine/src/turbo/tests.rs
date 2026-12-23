@@ -20817,11 +20817,161 @@ fn sse_register_moves_with_rex_w_or_rex_x_are_compiled_and_match_the_general_ste
     }
 }
 
-/// The sequence that stopped the Windows installation ("Installing 42 %"): `PMOVMSKB rax, xmm1`
-/// with REX.W followed by `BSF rax, rax` (the strlen/memchr idiom). PMOVMSKB runs on the general
-/// step and BSF in the compiled block (or on the general step too); the registers and the flags
-/// (ZF, and the rest as the general step leaves them) end as in a run of the general step alone,
-/// on seeds that give a mask with bits set and on seeds that give none.
+/// Explicit sign masks cover a dirty SSE source, an untouched high XMM, and a
+/// later source mutation; repeated extracts target pinned/unpinned GPR widths.
+#[test]
+fn sse_movmsk_and_pmovmskb_sign_masks_match_general_step() {
+    let mut asm = Asm::new(CODE);
+    asm.enc(&[0x66], false, false, &[0x0f, 0xef], 7, Rm::R(1), &[]); // pxor xmm7,xmm1
+    asm.enc(&[0x66], true, false, &[0x0f, 0xd7], RAX, Rm::R(7), &[]); // pmovmskb rax,xmm7
+    asm.enc(&[0x66], false, false, &[0x0f, 0xd7], 12, Rm::R(15), &[]); // pmovmskb r12d,xmm15
+    asm.enc(&[], false, false, &[0x0f, 0x50], 8, Rm::R(15), &[]); // movmskps r8d,xmm15
+    asm.enc(&[0x66], true, false, &[0x0f, 0x50], 9, Rm::R(15), &[]); // movmskpd r9,xmm15
+    asm.enc(&[0x66], false, false, &[0x0f, 0xef], 15, Rm::R(1), &[]); // pxor xmm15,xmm1
+    asm.enc(&[], false, false, &[0x0f, 0x50], 11, Rm::R(15), &[]); // movmskps r11d,xmm15
+    asm.enc(&[0x66], false, false, &[0x0f, 0xd7], 13, Rm::R(15), &[]); // pmovmskb r13d,xmm15
+    asm.enc(&[0x66], true, false, &[0x0f, 0x50], 14, Rm::R(15), &[]); // movmskpd r14,xmm15
+    let code = asm.bytes;
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(0x242);
+        m.fp_sse_declared = true;
+        m.state.xcr0 = Some(7);
+        for r in [RAX, 8, 9, 11, 12, 13, 14] {
+            m.state.gpr[r as usize] = u64::MAX;
+        }
+        let s = &mut m.fp.as_mut().unwrap().sse;
+        s.xmm[7] = [
+            0x80, 0x00, 0xff, 0x7f, 0x01, 0x81, 0x00, 0xfe, 0x80, 0x7f, 0x00, 0xff, 0x55, 0xaa,
+            0x00, 0x80,
+        ];
+        s.xmm[1] = [0x80; 16];
+        s.xmm[15] = [0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+    };
+    let (relaxed, tso) = Case::new("SSE sign-mask extraction", 0x242, &prepare)
+        .program(&code)
+        .budget(9)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!((out.stats.retired, out.stats.general_steps), (9, 0));
+        assert_eq!(out.turbo.state.gpr[RAX as usize], 0x565a);
+        assert_eq!(out.turbo.state.gpr[12], 0x80);
+        assert_eq!(out.turbo.state.gpr[8], 2);
+        assert_eq!(out.turbo.state.gpr[9], 1);
+        assert_eq!(out.turbo.state.gpr[11], 13);
+        assert_eq!(out.turbo.state.gpr[13], 0xff7f);
+        assert_eq!(out.turbo.state.gpr[14], 2);
+    }
+}
+
+/// PMOVMSKB must still enter MMX on its own, including when it follows the
+/// XMM form with dirty vector state or a masked pending x87 condition.
+#[test]
+fn mmx_pmovmskb_sign_masks_and_x87_state_match_general_step() {
+    let code = [
+        0x66, 0x0f, 0xef, 0xc1, // pxor xmm0,xmm1
+        0x66, 0x0f, 0xd7, 0xc8, // pmovmskb ecx,xmm0
+        0x44, 0x0f, 0xd7, 0xe0, // pmovmskb r12d,mm0
+        0x66, 0x0f, 0xd7, 0xd0, // pmovmskb edx,xmm0
+        0x0f, 0xd7, 0xf0, // pmovmskb esi,mm0
+        0x0f, 0xd7, 0xf9, // pmovmskb edi,mm1
+        0x0f, 0xef, 0xc1, // pxor mm0,mm1
+        0x0f, 0xd7, 0xc0, // pmovmskb eax,mm0
+    ];
+    // Stop at the first MMX mask as well. A later MMX operation
+    // would otherwise hide a missing TOP/tag update.
+    for (program, budget) in [(&code[..12], 3), (&code[..], 8)] {
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, program);
+            m.sse(0x243);
+            m.state.gpr[12] = u64::MAX;
+            let fp = m.fp.as_mut().unwrap();
+            fp.sse.xmm[0] = [0x80; 16];
+            fp.sse.xmm[1] = [0; 16];
+            fp.sse.xmm[1][3] = 0x80;
+            fp.x87.status_word = 0x3881;
+            fp.x87.control_word |= 1;
+            fp.x87.tag_word = 0xffff;
+            fp.x87.registers[0][..8].copy_from_slice(&[0x80, 0, 0xff, 0x7f, 1, 0x81, 0, 0xfe]);
+            fp.x87.registers[1][..8].fill(0x80);
+        };
+        let (relaxed, tso) = Case::new("MMX byte sign masks", 0x243, &prepare)
+            .program(program)
+            .budget(budget)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [&relaxed, &tso] {
+            assert_eq!((out.stats.retired, out.stats.general_steps), (budget, 0));
+            let gpr = &out.turbo.state.gpr;
+            assert_eq!(gpr[1], 0xfff7);
+            assert_eq!(gpr[12], 0xa5);
+            if budget == 8 {
+                assert_eq!(gpr[2], 0xfff7);
+                assert_eq!(gpr[6], 0xa5);
+                assert_eq!(gpr[7], 0xff);
+                assert_eq!(gpr[0], 0x5a);
+            }
+            let x87 = &out.turbo.fp.as_ref().unwrap().x87;
+            assert_eq!(x87.status_word & 0x3800, 0);
+            assert_eq!(x87.tag_word, 0);
+        }
+    }
+}
+
+/// Reuse a mask from a spilled GPR and then a pinned GPR. Neither
+/// switching widths nor mutating the source may reuse the previous mask.
+#[test]
+fn sse_repeated_sign_masks_preserve_gpr_results_and_flags() {
+    let code = [
+        0x66, 0x44, 0x0f, 0xd7, 0xe2, // pmovmskb r12d,xmm2
+        0x66, 0x0f, 0xd7, 0xc2, // pmovmskb eax,xmm2
+        0x66, 0x0f, 0xd7, 0xc2, // pmovmskb eax,xmm2
+        0x0f, 0x50, 0xca, // movmskps ecx,xmm2
+        0x44, 0x0f, 0x50, 0xea, // movmskps r13d,xmm2
+        0x66, 0x0f, 0x50, 0xd2, // movmskpd edx,xmm2
+        0x66, 0x0f, 0x50, 0xda, // movmskpd ebx,xmm2
+        0x66, 0x0f, 0xef, 0xd2, // pxor xmm2,xmm2
+        0x66, 0x0f, 0x50, 0xf2, // movmskpd esi,xmm2
+        0x44, 0x0f, 0xd7, 0xf2, // pmovmskb r14d,mm2
+        0x0f, 0xd7, 0xfa, // pmovmskb edi,mm2
+        0x66, 0x44, 0x0f, 0xd7, 0xfa, // pmovmskb r15d,xmm2
+    ];
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(0x244);
+        m.state.rflags |= ARITHMETIC_FLAGS;
+        for r in [0, 1, 2, 3, 6, 7, 12, 13, 14, 15] {
+            m.state.gpr[r] = u64::MAX;
+        }
+        let fp = m.fp.as_mut().unwrap();
+        fp.sse.xmm[2] = [0x7f; 16];
+        for i in [0, 3, 9, 15] {
+            fp.sse.xmm[2][i] = 0x80;
+        }
+        fp.x87.registers[2][..8].fill(0x80);
+    };
+    let (relaxed, tso) = Case::new("adjacent sign masks", 0x244, &prepare)
+        .program(&code)
+        .budget(12)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!((out.stats.retired, out.stats.general_steps), (12, 0));
+        let state = &out.turbo.state;
+        assert_eq!(state.rflags & ARITHMETIC_FLAGS, ARITHMETIC_FLAGS);
+        assert_eq!(&state.gpr[..4], &[0x8209, 9, 2, 2]);
+        assert_eq!(&state.gpr[6..8], &[0, 0xff]);
+        assert_eq!(&state.gpr[12..16], &[0x8209, 9, 0xff, 0]);
+    }
+}
+
+/// PMOVMSKB with REX.W followed by BSF (the strlen/memchr idiom seen in the
+/// Windows installer). Compare both the resulting GPRs and the defined flags
+/// with the interpreter, including zero and nonzero masks.
 #[test]
 fn pmovmskb_with_rex_w_followed_by_bsf_matches_the_general_step() {
     let mut program = vec![0x66, 0x48, 0x0f, 0xd7, 0xc1]; // pmovmskb rax, xmm1

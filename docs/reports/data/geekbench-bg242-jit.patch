@@ -1,0 +1,160 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -7927,11 +7927,10 @@ impl<'e> Ctx<'e> {
+             }
+         }
+     }
+
+-    /// TURBO_AVX (SSE2-int): the quadwords of host vector register `vreg` into the
+-    /// GP pair (`lo`, `hi`) (the `xmm_pair_gpr` shape from an arbitrary register).
+-    fn vex_pair_from_reg(&mut self, lo: u32, hi: u32, vreg: u32) {
++    /// Copy the halves of a host vector to two GPRs, using v2 as scratch.
++    fn vector_pair_gpr(&mut self, lo: u32, hi: u32, vreg: u32) {
+         let asm = &mut self.asm;
+         asm.emit(a64::fmov_x_d(lo, vreg));
+         asm.emit(a64::dup_d(2, vreg, 1));
+         asm.emit(a64::fmov_x_d(hi, 2));
+@@ -8006,17 +8005,30 @@ impl<'e> Ctx<'e> {
+             self.home_valid[usize::from(xmm)] = true;
+         }
+     }
+
+-    /// TURBO_SSE S3: the two quadwords of a resident home into a GPR pair (the low one
+-    /// straight, the high one through v2, dead at the call sites). The caller ensured
+-    /// the home.
+-    fn xmm_pair_gpr(&mut self, lo: u32, hi: u32, xmm: u8) {
+-        let home = Self::xmm_home(xmm);
+-        let asm = &mut self.asm;
+-        asm.emit(a64::fmov_x_d(lo, home));
+-        asm.emit(a64::dup_d(2, home, 1));
+-        asm.emit(a64::fmov_x_d(hi, 2));
++    // Two consecutive extractions of the same sign bits have no
++    // intervening source write. The first GPR still holds the result.
++    fn repeat_sign_mask(&mut self, form: SseForm, dst: Register, src: u8) -> bool {
++        let prev = self.insns[..self.k]
++            .last()
++            .and_then(|(_, _, plan)| plan.sse);
++        let (from, reg) = match (prev, form) {
++            (Some(SseForm::MoveMask { dst, src }), SseForm::MoveMask { .. }) => (dst, src),
++            (
++                Some(SseForm::MovmskFp { dst, src, double }),
++                SseForm::MovmskFp { double: next, .. },
++            ) if double == next => (dst, src),
++            _ => return false,
++        };
++        if reg != src {
++            return false;
++        }
++        if from != dst {
++            let value = self.gpr_in(from, T0);
++            self.store_gpr64(value, dst);
++        }
++        true
+     }
+
+     /// TURBO_SSE S3: a GPR pair into the home of `xmm` (both quadwords overwritten),
+     /// marking it dirty. The GPR pair's high half travels through v2.
+@@ -8892,8 +8904,9 @@ impl<'e> Ctx<'e> {
+                 }
+                 | SseForm::ShuffleFp { .. }
+                 | SseForm::ShuffleInt { .. }
+                 | SseForm::MoveMask { .. }
++                | SseForm::MovmskFp { .. }
+                 | SseForm::Copy { .. }
+                 | SseForm::PackedInt { .. }
+                 | SseForm::Pmuludq {
+                     src: Sse3Source::Memory(_),
+@@ -8908,9 +8921,10 @@ impl<'e> Ctx<'e> {
+                 | SseForm::VexMove128 { bits: 256, .. }
+         ) || bounded_packed
+             || defer_approx
+             || matches!(form, SseForm::FpArith { kind, shape, .. } if Self::scalar_add_mul_sub(kind,shape));
+-        if !self.xmm_checked {
++        let first_xmm = !self.xmm_checked;
++        if first_xmm {
+             self.xmm_gate();
+             self.xmm_checked = true;
+         } else if !loads_own_base && !self.packed_fp_entry().is_some_and(|p| p.carry) {
+             self.xmm_reload();
+@@ -9645,43 +9659,50 @@ impl<'e> Ctx<'e> {
+                 self.xmm_ensure(dst);
+                 self.asm.emit(op.encode(dreg, dreg, sreg));
+                 self.xmm_mark_dirty(dst);
+             }
+-            SseForm::MoveMask { dst, src } => {
+-                // Per quadword: the sign bits of its bytes (bits 8i + 7) times 0x0002040810204081
+-                // land in bits 56..63 in order (no two partial products meet), then down to bit 0.
+-                self.xmm_ensure(src);
+-                self.xmm_pair_gpr(14, 15, src);
+-                let asm = &mut self.asm;
+-                asm.mov_imm64(T1, 0x0002_0408_1020_4081);
+-                for r in [14, 15] {
+-                    asm.emit(a64::and_imm(true, r, r, 0x8080_8080_8080_8080).unwrap());
+-                    asm.emit(a64::mul(true, r, r, T1));
+-                    asm.emit(a64::lsr_imm(true, r, r, 56));
++            SseForm::MoveMask { dst, src } | SseForm::MovmskFp { dst, src, .. } => {
++                if self.repeat_sign_mask(form, dst, src) {
++                    return true;
+                 }
+-                asm.emit(a64::orr_reg_shift(true, T0, 14, 15, LSL, 8));
+-                self.store_gpr64(T0, dst);
+-            }
+-            SseForm::MovmskFp { double, dst, src } => {
+-                self.xmm_ensure(src);
+-                self.xmm_pair_gpr(14, 15, src);
++                if self.home_valid[usize::from(src)] {
++                    self.vector_pair_gpr(14, 15, Self::xmm_home(src));
++                } else {
++                    // The first gate already loaded x16. A later mask can
++                    // follow a helper or a resident loop's back edge.
++                    if !first_xmm {
++                        self.xmm_reload();
++                    }
++                    self.asm.emit(a64::ldp(14, 15, 16, at(src)));
++                }
++                let out = pin(dst).unwrap_or(T0);
+                 let asm = &mut self.asm;
+-                if double {
+-                    // Bit 0 = sign of qword 0, bit 1 = sign of qword 1.
+-                    asm.emit(a64::lsr_imm(true, T0, 14, 63));
+-                    asm.emit(a64::lsr_imm(true, 13, 15, 63));
+-                    asm.emit(a64::orr_reg_shift(true, T0, T0, 13, LSL, 1));
++                if let SseForm::MovmskFp { double, .. } = form {
++                    if double {
++                        asm.emit(a64::lsr_imm(true, 15, 15, 63));
++                        asm.emit(a64::extr(true, out, 15, 14, 63));
++                    } else {
++                        // Keep bit 63 at bit 1, replace bit 0 with bit 31.
++                        for (r, tmp) in [(14, T0), (15, T1)] {
++                            asm.emit(a64::lsr_imm(true, tmp, r, 62));
++                            asm.emit(a64::bfxil(true, tmp, r, 31, 1));
++                        }
++                        asm.emit(a64::orr_reg_shift(true, out, T0, T1, LSL, 2));
++                    }
+                 } else {
+-                    // Bits 0..3 = signs of dwords 0..3.
+-                    asm.emit(a64::ubfx(true, T0, 14, 31, 1));
+-                    asm.emit(a64::ubfx(true, 13, 14, 63, 1));
+-                    asm.emit(a64::orr_reg_shift(true, T0, T0, 13, LSL, 1));
+-                    asm.emit(a64::ubfx(true, 13, 15, 31, 1));
+-                    asm.emit(a64::orr_reg_shift(true, T0, T0, 13, LSL, 2));
+-                    asm.emit(a64::ubfx(true, 13, 15, 63, 1));
+-                    asm.emit(a64::orr_reg_shift(true, T0, T0, 13, LSL, 3));
++                    // Per quadword, byte signs times the multiplier land in
++                    // bits 56..63 in order. No two partial products meet.
++                    asm.mov_imm64(T1, 0x0002_0408_1020_4081);
++                    for r in [14, 15] {
++                        asm.emit(a64::and_imm(true, r, r, 0x8080_8080_8080_8080).unwrap());
++                        asm.emit(a64::mul(true, r, r, T1));
++                        asm.emit(a64::lsr_imm(true, r, r, 56));
++                    }
++                    asm.emit(a64::orr_reg_shift(true, out, 14, 15, LSL, 8));
++                }
++                if out == T0 {
++                    self.store_gpr64(out, dst);
+                 }
+-                self.store_gpr64(T0, dst);
+             }
+             SseForm::Permute128 { kind, dst, src } => {
+                 use Sse3PermuteKind::*;
+                 let out = Self::xmm_home(dst);
