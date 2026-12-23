@@ -1436,8 +1436,9 @@ enum SseForm {
     Copy { dst: u8, src: u8 },
     /// MOVD/MOVQ xmm, r/m32/r/m64: the value zero-extended to 128 bits.
     FromInteger { dst: u8, src: Operand },
-    /// PSHUFD selects four dwords independently within each 128-bit lane.
-    Pshufd {
+    /// PSHUFD/PSHUFLW/PSHUFHW select four elements per 128-bit lane.
+    ShuffleInt {
+        kind: IntShuffle,
         dst: u8,
         src: Sse3Source,
         control: u8,
@@ -1528,16 +1529,6 @@ enum SseForm {
         src1: u8,
         src: Sse3Source,
         immediate: u8,
-    },
-    /// REG-PIN stage 4: PSHUFLW (`high` false) and PSHUFHW (`high` true) xmm, xmm/m128, imm8
-    /// (SDM Vol. 2B "PSHUFLW", "PSHUFHW"): word `i` of the shuffled quadword := word
-    /// `(control >> 2i) & 3` of the same quadword of SRC, the other quadword copied from SRC; a
-    /// memory source is 16-byte aligned.
-    ShuffleWords {
-        dst: u8,
-        src: Sse3Source,
-        control: u8,
-        high: bool,
     },
     /// REG-PIN stage 4: PEXTRW r32, xmm, imm8 (SDM Vol. 2B "PEXTRW"): word `lane` of XMM `src`
     /// zero-extended into the 64-bit register. Generalized by the SSE4.1 slice below to
@@ -1787,15 +1778,6 @@ enum SseForm {
         src1: u8,
         src: Sse3Source,
     },
-    /// TURBO_AVX (SSE2-int): VPSHUFLW/PSHUFHW (`high`): one quadword of `src`
-    /// word-shuffled, the other copied.
-    VexShuffleWords {
-        dst: u8,
-        src: Sse3Source,
-        control: u8,
-        high: bool,
-        bits: u32,
-    },
     /// CMPPS/CMPPD/CMPSS/CMPSD: XMM `dst` := the all-ones/zero mask of `predicate` (imm8 bits
     /// 2:0) on XMM `dst` and the source, under the same MXCSR admission as [`Self::FpArith`].
     FpCmp {
@@ -2036,6 +2018,15 @@ enum SseForm {
     MmxMoveXmm { to_xmm: bool, xmm: u8, mm: u8 },
     /// TURBO_SSE S4: EMMS (TOP becomes 0, every tag empty).
     Emms,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntShuffle {
+    Dwords,
+    /// Shuffle one qword and copy the other from the same source.
+    Words {
+        high: bool,
+    },
 }
 
 /// The integer operations of [`SseForm::PackedInt`].
@@ -2428,7 +2419,7 @@ fn sse_form_homed(form: &SseForm) -> bool {
         form,
         SseForm::Copy { .. }
             | SseForm::FromInteger { .. }
-            | SseForm::Pshufd { .. }
+            | SseForm::ShuffleInt { .. }
             | SseForm::Half { .. }
             | SseForm::ToGpr { .. }
             | SseForm::LoadPart { .. }
@@ -2444,7 +2435,6 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::MovmskFp { .. }
             | SseForm::Permute128 { .. }
             | SseForm::ShuffleFp { .. }
-            | SseForm::ShuffleWords { .. }
             | SseForm::ExtractLane { .. }
             | SseForm::Pshufb { .. }
             | SseForm::PackedInt { .. }
@@ -2483,7 +2473,6 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::VexVector { .. }
             | SseForm::ShiftCount { .. }
             | SseForm::VexPack { .. }
-            | SseForm::VexShuffleWords { .. }
             | SseForm::FpCmp { .. }
             | SseForm::FpCvt { .. }
             | SseForm::FpComi { .. }
@@ -2938,11 +2927,12 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             destination,
             source,
             control,
-        } => Some(SseForm::ShuffleWords {
+        } => Some(SseForm::ShuffleInt {
             dst: destination,
             src: Sse3Source::Register(source),
             control,
-            high: false,
+            kind: IntShuffle::Words { high: false },
+            vex_bits: None,
         }),
         Operation::PaddqRegister {
             destination,
@@ -2960,7 +2950,8 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             destination,
             source,
             control,
-        } => Some(SseForm::Pshufd {
+        } => Some(SseForm::ShuffleInt {
+            kind: IntShuffle::Dwords,
             dst: destination,
             src: Sse3Source::Register(source),
             control,
@@ -3456,18 +3447,21 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                         src: source,
                     })
                 }
-                Sse2IntKind::Pshufd => Some(SseForm::Pshufd {
+                Sse2IntKind::Pshufd => Some(SseForm::ShuffleInt {
+                    kind: IntShuffle::Dwords,
                     dst: destination,
                     src: source,
                     control: immediate,
                     vex_bits: Some(bits),
                 }),
-                Sse2IntKind::Pshuflw | Sse2IntKind::Pshufhw => Some(SseForm::VexShuffleWords {
+                Sse2IntKind::Pshuflw | Sse2IntKind::Pshufhw => Some(SseForm::ShuffleInt {
                     dst: destination,
                     src: source,
                     control: immediate,
-                    high: kind == Sse2IntKind::Pshufhw,
-                    bits,
+                    kind: IntShuffle::Words {
+                        high: kind == Sse2IntKind::Pshufhw,
+                    },
+                    vex_bits: Some(bits),
                 }),
                 _ => match sse2_shift_dir_elem(kind) {
                     Some((dir, elem)) => Some(SseForm::ShiftCount {
@@ -4272,25 +4266,17 @@ fn sse2_int_form(
         }),
         // REG-PIN stage 4: PSHUFLW/PSHUFHW (register or aligned m128 source), PSHUFD of a register
         // and PEXTRW (register source only, the only form the decoder gives).
-        (Sse2IntKind::Pshuflw | Sse2IntKind::Pshufhw, Sse41Operand::Xmm(src)) => {
-            Some(SseForm::ShuffleWords {
-                dst: xmm,
-                src: Sse3Source::Register(src),
-                control: immediate,
+        (Sse2IntKind::Pshuflw | Sse2IntKind::Pshufhw, operand) => Some(SseForm::ShuffleInt {
+            dst: xmm,
+            src: source41(operand)?,
+            control: immediate,
+            kind: IntShuffle::Words {
                 high: kind == Sse2IntKind::Pshufhw,
-            })
-        }
-        (Sse2IntKind::Pshuflw | Sse2IntKind::Pshufhw, Sse41Operand::Memory(mem))
-            if mem_ok(&mem) =>
-        {
-            Some(SseForm::ShuffleWords {
-                dst: xmm,
-                src: Sse3Source::Memory(mem),
-                control: immediate,
-                high: kind == Sse2IntKind::Pshufhw,
-            })
-        }
-        (Sse2IntKind::Pshufd, Sse41Operand::Xmm(src)) => Some(SseForm::Pshufd {
+            },
+            vex_bits: None,
+        }),
+        (Sse2IntKind::Pshufd, Sse41Operand::Xmm(src)) => Some(SseForm::ShuffleInt {
+            kind: IntShuffle::Dwords,
             dst: xmm,
             src: Sse3Source::Register(src),
             control: immediate,
@@ -8445,6 +8431,30 @@ impl<'e> Ctx<'e> {
         }
     }
 
+    // TBL indices for the eight bytes of a shuffled qword in v2.
+    // Each selector names two consecutive bytes of the same source word.
+    fn word_indices(asm: &mut Asm, control: u8, high: bool) {
+        let mut indices = 0u64;
+        for i in 0..4 {
+            let word = u64::from((control >> (2 * i)) & 3) + 4 * u64::from(high);
+            indices |= (0x0100 + word * 0x0202) << (16 * i);
+        }
+        asm.mov_imm64(T0, indices);
+        asm.emit(a64::fmov_d_x(2, T0));
+    }
+
+    fn shuffle_words(asm: &mut Asm, dst: u32, src: u32, high: bool) {
+        asm.emit(a64::tbl16b(3, src, 2));
+        if high {
+            asm.emit(a64::vec3(a64::VecOp::Zip1, 3, dst, src, 3));
+        } else {
+            if dst != src {
+                asm.emit(a64::vorr(dst, src, src));
+            }
+            asm.emit(a64::ins_d(dst, 3, 0));
+        }
+    }
+
     // One 128-bit PSHUFD lane. v1/v6 may still hold the other VEX lane.
     // Don't write dst until the last read of src (in-place shuffles).
     fn shuffle_dwords(asm: &mut Asm, dst: u32, src: u32, control: u8) {
@@ -8677,7 +8687,15 @@ impl<'e> Ctx<'e> {
                 | SseForm::PcmpistriMemory { .. }
                 | SseForm::PcmpStrx { .. }
                 | SseForm::FromInteger { .. }
-                | SseForm::Pshufd { .. }
+                | SseForm::Permute128 {
+                    src: Sse3Source::Register(_),
+                    ..
+                }
+                | SseForm::Permute128 {
+                    kind: Sse3PermuteKind::Movsldup | Sse3PermuteKind::Movshdup,
+                    ..
+                }
+                | SseForm::ShuffleInt { .. }
                 | SseForm::MoveMask { .. }
                 | SseForm::Copy { .. }
                 | SseForm::PackedInt { .. }
@@ -9042,48 +9060,6 @@ impl<'e> Ctx<'e> {
                 self.xmm_store_pair_home(dst, 14, 15);
                 self.vex_zero_upper(dst);
             }
-            SseForm::VexShuffleWords {
-                dst,
-                src,
-                control,
-                high,
-                bits,
-            } => {
-                self.vex_gate();
-                let (lo, hi) = self.vex_unary_src(bits, src);
-                for (lane_reg, is_hi) in [(lo, false), (hi, true)] {
-                    if bits == 128 && is_hi {
-                        break;
-                    }
-                    self.vex_pair_from_reg(14, 15, lane_reg);
-                    let quadword = if high { 15 } else { 14 };
-                    let asm = &mut self.asm;
-                    for word in 0..4u32 {
-                        let select = u32::from(control >> (2 * word)) & 3;
-                        if word == 0 {
-                            asm.emit(a64::ubfx(true, T0, quadword, 16 * select, 16));
-                        } else {
-                            asm.emit(a64::ubfx(true, 13, quadword, 16 * select, 16));
-                            asm.emit(a64::bfi(true, T0, 13, 16 * word, 16));
-                        }
-                    }
-                    if is_hi {
-                        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
-                        if high {
-                            asm.emit(a64::stp(14, T0, 16, i32::from(dst) * 16));
-                        } else {
-                            asm.emit(a64::stp(T0, 15, 16, i32::from(dst) * 16));
-                        }
-                    } else if high {
-                        self.xmm_store_pair_home(dst, 14, T0);
-                    } else {
-                        self.xmm_store_pair_home(dst, T0, 15);
-                    }
-                }
-                if bits == 128 {
-                    self.vex_zero_upper(dst);
-                }
-            }
             SseForm::VexMove128 {
                 bits,
                 store,
@@ -9376,7 +9352,8 @@ impl<'e> Ctx<'e> {
                 self.asm.emit(a64::fmov_d_x(Self::xmm_home(dst), T0));
                 self.xmm_mark_dirty(dst);
             }
-            SseForm::Pshufd {
+            SseForm::ShuffleInt {
+                kind,
                 dst,
                 src,
                 control,
@@ -9386,11 +9363,26 @@ impl<'e> Ctx<'e> {
                     self.vex_gate();
                 }
                 let (lo, hi) = self.vex_unary_src(vex_bits.unwrap_or(128), src);
-                Self::shuffle_dwords(&mut self.asm, Self::xmm_home(dst), lo, control);
+                let out = Self::xmm_home(dst);
+                let wide = vex_bits == Some(256);
+                match kind {
+                    IntShuffle::Dwords => {
+                        Self::shuffle_dwords(&mut self.asm, out, lo, control);
+                        if wide {
+                            Self::shuffle_dwords(&mut self.asm, hi, hi, control);
+                        }
+                    }
+                    IntShuffle::Words { high } => {
+                        Self::word_indices(&mut self.asm, control, high);
+                        Self::shuffle_words(&mut self.asm, out, lo, high);
+                        if wide {
+                            Self::shuffle_words(&mut self.asm, hi, hi, high);
+                        }
+                    }
+                }
                 self.xmm_mark_dirty(dst);
-                if vex_bits == Some(256) {
-                    Self::shuffle_dwords(&mut self.asm, 0, hi, control);
-                    self.vex_store_hi(0, dst);
+                if wide {
+                    self.vex_store_hi(hi, dst);
                 } else if vex_bits.is_some() {
                     self.vex_zero_upper(dst);
                 }
@@ -9592,58 +9584,45 @@ impl<'e> Ctx<'e> {
                 self.store_gpr64(T0, dst);
             }
             SseForm::Permute128 { kind, dst, src } => {
-                match src {
-                    Sse3Source::Register(src) => {
-                        self.xmm_ensure(src);
-                        self.xmm_pair_gpr(14, 15, src);
-                    }
-                    Sse3Source::Memory(mem) => {
-                        if kind == Sse3PermuteKind::Movddup {
-                            self.address(&mem, false);
-                            self.load_mem(8, 14, &[]);
-                        } else if kind == Sse3PermuteKind::Lddqu {
-                            // Two scalar spans of the unaligned 16-byte load; the scalar
-                            // load stubs split a page crossing like the general step's
-                            // tracked read does. The first span rides in T0: the second
-                            // load's TLB check overwrites x13..x15.
-                            self.address(&mem, false);
-                            self.load_mem(8, T0, &[]);
-                            self.asm.emit(a64::add_imm(true, ADDR, ADDR, 8, false));
-                            // The first span (T0) must survive the second load's miss stub.
-                            self.load_mem(8, 14, &[T0]);
-                        } else {
-                            self.m128_source(&mem);
-                            self.asm.emit(a64::ldp(14, 15, 13, 0));
-                            if self.memory_order == super::MemoryOrder::Tso {
-                                self.asm.emit(0xD503_39BF); // DMB ISHLD
-                            }
-                        }
-                    }
-                }
+                use Sse3PermuteKind::*;
+                let out = Self::xmm_home(dst);
                 match kind {
-                    Sse3PermuteKind::Movddup => {
-                        self.xmm_store_pair_home(dst, 14, 14);
-                    }
-                    Sse3PermuteKind::Lddqu => {
+                    Lddqu => {
+                        let Sse3Source::Memory(mem) = src else {
+                            return false;
+                        };
+                        // The two spans can cross a page. Keep the first live across the second miss.
+                        self.address(&mem, false);
+                        self.load_mem(8, T0, &[]);
+                        self.asm.emit(a64::add_imm(true, ADDR, ADDR, 8, false));
+                        self.load_mem(8, 14, &[T0]);
                         self.xmm_store_pair_home(dst, T0, 14);
                     }
-                    Sse3PermuteKind::Movshdup | Sse3PermuteKind::Movsldup => {
-                        // Each result quadword broadcasts one source dword over its lanes:
-                        // MOVSHDUP takes the high dword of each quadword (SRC[63:32] and
-                        // SRC[127:96]), MOVSLDUP the low dword of each quadword (SRC[31:0]
-                        // and SRC[95:64]).
-                        let (lo_reg, lo_bit, hi_reg, hi_bit) = if kind == Sse3PermuteKind::Movshdup
-                        {
-                            (14, 32, 15, 32)
-                        } else {
-                            (14, 0, 15, 0)
-                        };
+                    Movddup => match src {
+                        Sse3Source::Register(r) => {
+                            self.xmm_ensure(r);
+                            self.asm.emit(a64::dup2d(out, Self::xmm_home(r)));
+                            self.xmm_mark_dirty(dst);
+                        }
+                        Sse3Source::Memory(mem) => {
+                            self.address(&mem, false);
+                            self.load_mem(8, 14, &[]);
+                            self.xmm_store_pair_home(dst, 14, 14);
+                        }
+                    },
+                    Movshdup | Movsldup => {
+                        let (input, _) = self.vex_unary_src(128, src);
+                        // Duplicate the selected low or high dword of each qword.
                         let asm = &mut self.asm;
-                        asm.emit(a64::ubfx(true, T0, lo_reg, lo_bit, 32));
-                        asm.emit(a64::orr_reg_shift(true, T0, T0, T0, LSL, 32));
-                        asm.emit(a64::ubfx(true, T1, hi_reg, hi_bit, 32));
-                        asm.emit(a64::orr_reg_shift(true, T1, T1, T1, LSL, 32));
-                        self.xmm_store_pair_home(dst, T0, T1);
+                        asm.emit(a64::vec3(a64::VecOp::Zip1, 2, 2, input, input));
+                        asm.emit(a64::vec3(a64::VecOp::Zip2, 2, 3, input, input));
+                        let zip = if kind == Movshdup {
+                            a64::VecOp::Zip2
+                        } else {
+                            a64::VecOp::Zip1
+                        };
+                        asm.emit(a64::vec3(zip, 3, out, 2, 3));
+                        self.xmm_mark_dirty(dst);
                     }
                 }
             }
@@ -9772,43 +9751,6 @@ impl<'e> Ctx<'e> {
                 }
                 if vex && bits == 128 {
                     self.vex_zero_upper(dst);
-                }
-            }
-            SseForm::ShuffleWords {
-                dst,
-                src,
-                control,
-                high,
-            } => {
-                // The source quadwords in x14 (low) and x15 (high).
-                match src {
-                    Sse3Source::Register(src) => {
-                        self.xmm_ensure(src);
-                        self.xmm_pair_gpr(14, 15, src);
-                    }
-                    Sse3Source::Memory(mem) => {
-                        self.m128_source(&mem);
-                        self.asm.emit(a64::ldp(14, 15, 13, 0));
-                        if self.memory_order == super::MemoryOrder::Tso {
-                            self.asm.emit(0xD503_39BF); // DMB ISHLD
-                        }
-                    }
-                }
-                let quadword = if high { 15 } else { 14 };
-                let asm = &mut self.asm;
-                for word in 0..4u32 {
-                    let select = u32::from(control >> (2 * word)) & 3;
-                    if word == 0 {
-                        asm.emit(a64::ubfx(true, T0, quadword, 16 * select, 16));
-                    } else {
-                        asm.emit(a64::ubfx(true, 13, quadword, 16 * select, 16));
-                        asm.emit(a64::bfi(true, T0, 13, 16 * word, 16));
-                    }
-                }
-                if high {
-                    self.xmm_store_pair_home(dst, 14, T0);
-                } else {
-                    self.xmm_store_pair_home(dst, T0, 15);
                 }
             }
             SseForm::ExtractLane {
@@ -10653,11 +10595,20 @@ impl<'e> Ctx<'e> {
                 self.mmx_gate();
                 self.mmx_load_src(src, 15);
                 let asm = &mut self.asm;
-                asm.emit(a64::movz(true, T0, 0, 0));
-                for i in 0..4u32 {
-                    let select = u32::from(control >> (2 * i)) & 3;
-                    asm.emit(a64::ubfx(true, 12, 15, select * 16, 16));
-                    asm.emit(a64::bfi(true, T0, 12, i * 16, 16));
+                // TBL pays off for memory sources. Keep register shuffles
+                // in GPRs to avoid two moves across register files.
+                if matches!(src, MmxSource::Mem(_)) {
+                    Self::word_indices(asm, control, false);
+                    asm.emit(a64::fmov_d_x(1, 15));
+                    asm.emit(a64::tbl16b(3, 1, 2));
+                    asm.emit(a64::fmov_x_d(T0, 3));
+                } else {
+                    asm.emit(a64::movz(true, T0, 0, 0));
+                    for i in 0..4u32 {
+                        let select = u32::from(control >> (2 * i)) & 3;
+                        asm.emit(a64::ubfx(true, 12, 15, select * 16, 16));
+                        asm.emit(a64::bfi(true, T0, 12, i * 16, 16));
+                    }
                 }
                 self.mmx_enter();
                 self.mmx_write(dst, T0);

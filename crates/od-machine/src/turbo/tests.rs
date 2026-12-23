@@ -19283,86 +19283,155 @@ fn mpsadbw_all_windows_with_dirty_destination() {
 }
 
 #[test]
-fn pshufd_and_vpshufd_cover_all_immediates() {
+fn pshufd_pshuflw_pshufhw_and_vex_forms_cover_all_immediates() {
     let lane = |reg: usize, half: usize| {
         std::array::from_fn(|i| (reg * 29 + half * 67 + i * 11 + 3) as u8)
     };
-    let shuffle = |input: [u8; 16], imm: u8| {
-        std::array::from_fn(|i| {
-            let dword = i / 4;
-            let selected = usize::from((imm >> (2 * dword)) & 3);
-            input[selected * 4 + i % 4]
-        })
-    };
-
-    for (form, vex) in [
-        ("PSHUFD", None),
-        ("VPSHUFD.128", Some(false)),
-        ("VPSHUFD.256", Some(true)),
+    for (op, prefix, pp, base, width) in [
+        ("PSHUFD", 0x66, 1, 0, 4usize),
+        ("PSHUFLW", 0xf2, 3, 0, 2),
+        ("PSHUFHW", 0xf3, 2, 8, 2),
     ] {
-        for first in (0u16..=240).step_by(16) {
-            let mut asm = Asm::new(CODE);
-            for reg in 0..16u8 {
-                let imm = (first + u16::from(reg)) as u8;
-                match vex {
-                    None => asm.enc(
-                        &[0x66],
-                        false,
-                        false,
-                        &[0x0f, 0x70],
-                        reg,
-                        Rm::R(reg),
-                        &[imm],
-                    ),
-                    Some(wide) if reg < 8 => {
-                        asm.enc_vex(&[0x66], wide, 0x70, reg, 0, Rm::R(reg), &[imm]);
-                    }
-                    // High source registers require the VEX.B extension.
-                    Some(wide) => {
-                        asm.enc_vex3wl(1, 1, false, wide, 0x70, reg, 0, Rm::R(reg), &[imm]);
-                    }
-                }
+        let shuffle = |input: [u8; 16], imm: u8| {
+            let mut out = input;
+            for i in 0..4 {
+                let src = base + width * usize::from((imm >> (2 * i)) & 3);
+                let dst = base + width * i;
+                out[dst..dst + width].copy_from_slice(&input[src..src + width]);
             }
-            let code = asm.bytes;
-            let prepare = |m: &mut Machine| {
-                m.code(CODE, &code);
-                m.sse(232);
-                m.fp_sse_declared = true;
-                m.state.xcr0 = Some(7);
-                let sse = &mut m.fp.as_mut().unwrap().sse;
-                for reg in 0..16 {
-                    sse.xmm[reg] = lane(reg, 0);
-                    sse.ymm_hi[reg] = lane(reg, 1);
+            out
+        };
+        for (form, vex) in [
+            ("legacy", None),
+            ("VEX.128", Some(false)),
+            ("VEX.256", Some(true)),
+        ] {
+            for first in (0u16..=240).step_by(16) {
+                let mut asm = Asm::new(CODE);
+                for reg in 0..16u8 {
+                    let imm = (first + u16::from(reg)) as u8;
+                    match vex {
+                        None => asm.enc(
+                            &[prefix],
+                            false,
+                            false,
+                            &[0x0f, 0x70],
+                            reg,
+                            Rm::R(reg),
+                            &[imm],
+                        ),
+                        Some(wide) if reg < 8 => {
+                            asm.enc_vex(&[prefix], wide, 0x70, reg, 0, Rm::R(reg), &[imm]);
+                        }
+                        // High source registers require the VEX.B extension.
+                        Some(wide) => {
+                            asm.enc_vex3wl(1, pp, false, wide, 0x70, reg, 0, Rm::R(reg), &[imm]);
+                        }
+                    }
                 }
-            };
-            let label = format!("{form}, immediates {first:#04x}..={:#04x}", first + 15);
-            let (relaxed, tso) = Case::new(&label, 232, &prepare)
-                .program(&code)
-                .budget(16)
-                .calls(1)
-                .fresh()
-                .check_both_orders();
-            for out in [relaxed, tso] {
-                assert_eq!(out.stats.retired, 16, "{label}");
-                assert_eq!(out.stats.general_steps, 0, "{label}");
-                let sse = &out.turbo.fp.as_ref().unwrap().sse;
-                for reg in 0..16 {
-                    let imm = (first + reg as u16) as u8;
-                    assert_eq!(
-                        sse.xmm[reg],
-                        shuffle(lane(reg, 0), imm),
-                        "{label}, xmm{reg}"
-                    );
-                    let upper = match vex {
-                        None => lane(reg, 1),
-                        Some(false) => [0; 16],
-                        Some(true) => shuffle(lane(reg, 1), imm),
-                    };
-                    assert_eq!(sse.ymm_hi[reg], upper, "{label}, ymm{reg} upper");
+                let code = asm.bytes;
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(232);
+                    m.fp_sse_declared = true;
+                    m.state.xcr0 = Some(7);
+                    let sse = &mut m.fp.as_mut().unwrap().sse;
+                    for reg in 0..16 {
+                        sse.xmm[reg] = lane(reg, 0);
+                        sse.ymm_hi[reg] = lane(reg, 1);
+                    }
+                };
+                let label = format!("{op} {form}, immediates {first:#04x}..={:#04x}", first + 15);
+                let (relaxed, tso) = Case::new(&label, 232, &prepare)
+                    .program(&code)
+                    .budget(16)
+                    .calls(1)
+                    .fresh()
+                    .check_both_orders();
+                for out in [relaxed, tso] {
+                    assert_eq!(out.stats.retired, 16, "{label}");
+                    assert_eq!(out.stats.general_steps, 0, "{label}");
+                    let sse = &out.turbo.fp.as_ref().unwrap().sse;
+                    for reg in 0..16 {
+                        let imm = (first + reg as u16) as u8;
+                        assert_eq!(
+                            sse.xmm[reg],
+                            shuffle(lane(reg, 0), imm),
+                            "{label}, xmm{reg}"
+                        );
+                        let upper = match vex {
+                            None => lane(reg, 1),
+                            Some(false) => [0; 16],
+                            Some(true) => shuffle(lane(reg, 1), imm),
+                        };
+                        assert_eq!(sse.ymm_hi[reg], upper, "{label}, ymm{reg} upper");
+                    }
                 }
             }
         }
     }
+}
+
+#[test]
+fn mmx_pshufw_covers_all_immediates() {
+    let input = 0xfeed_beef_1234_5678u64.to_le_bytes();
+    for memory in [false, true] {
+        let budget = if memory { 9 } else { 17 };
+        for first in (0u8..=248).step_by(8) {
+            let mut code = Vec::new();
+            for reg in 0..8 {
+                let source = if memory {
+                    0x03 // [rbx]
+                } else {
+                    code.extend_from_slice(&[0x0f, 0x6f, 0x03 | (reg << 3)]); // MOVQ mm,[rbx]
+                    0xc0 | reg
+                };
+                code.extend_from_slice(&[0x0f, 0x70, source | (reg << 3), first + reg]);
+            }
+            code.extend_from_slice(&[0x0f, 0x77]); // EMMS
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.sse(234);
+                m.state.gpr[RBX as usize] = DATA_PTR;
+                put(&m.bus, DATA_PTR, &input);
+            };
+            let (relaxed, tso) = Case::new("MMX PSHUFW", 234, &prepare)
+                .program(&code)
+                .budget(budget)
+                .calls(1)
+                .fresh()
+                .check_both_orders();
+            for out in [relaxed, tso] {
+                assert_eq!(out.stats.retired, budget);
+                assert_eq!(out.stats.general_steps, 0);
+                let regs = &out.turbo.fp.as_ref().unwrap().x87.registers;
+                for (reg, bytes) in regs.iter().enumerate() {
+                    let imm = first + reg as u8;
+                    let expected: [u8; 8] = std::array::from_fn(|i| {
+                        let word = usize::from((imm >> (2 * (i / 2))) & 3);
+                        input[2 * word + i % 2]
+                    });
+                    assert_eq!(
+                        bytes[..8],
+                        expected,
+                        "memory={memory}, mm{reg}, imm={imm:#04x}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pshufw_variants_recheck_vex_gate_before_memory_on_cached_entry() {
+    check_cached_vex_gate(&[
+        0x48, 0xff, 0xc0, // inc rax
+        0xf2, 0x0f, 0x70, 0xee, 0x1b, // pshuflw xmm5,xmm6,0x1b
+        0xc5, 0xfe, 0x70, 0x03, 0xe4, // vpshufhw ymm0,[rbx],0xe4
+        0xc5, 0xfb, 0x70, 0xc8, 0x72, // vpshuflw xmm1,xmm0,0x72
+        0xc5, 0xff, 0x70, 0x13, 0xbd, // vpshuflw ymm2,[rbx],0xbd
+        0xf4,
+    ]);
 }
 
 #[test]
