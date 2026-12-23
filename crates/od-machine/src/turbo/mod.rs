@@ -1942,6 +1942,16 @@ impl TurboStats {
     }
 }
 
+/// Only a fill immediately following stabilization can rely on the engine's local table
+/// watches in Parallel mode. Another walk can wait for peers and drain this engine's log.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastFill {
+    Deferred,
+    Immediate,
+    /// A 16-byte write may also service a clean peer revocation before publication.
+    Immediate128,
+}
+
 /// S7-32 J1-0: why the write TLBs of every context are emptied (the counters of [`TurboStats`]).
 /// Registering a local table or code watch only evicts the affected frame.
 #[derive(Clone, Copy)]
@@ -4794,15 +4804,16 @@ impl TurboEngine {
         walk: &FastWalk,
         write: bool,
     ) -> bool {
-        self.fill_fast_impl::<false>(env, address, walk, write)
+        self.fill_fast_impl(env, address, walk, write, FastFill::Deferred)
     }
 
-    fn fill_fast_impl<const CLEAN_WRITE128: bool>(
+    fn fill_fast_impl(
         &mut self,
         env: &mut RunEnv<'_>,
         address: u64,
         walk: &FastWalk,
         write: bool,
+        source: FastFill,
     ) -> bool {
         let ram = env.ram;
         if write {
@@ -4818,7 +4829,7 @@ impl TurboEngine {
             // A journal hit can mean the walk's accessed/dirty bits were cleared after the
             // walk. Only a serviced revocation with no pending journal or later revocation may
             // retain the walk; all other cases drain and require a new walk before publication.
-            let clean_revocation = CLEAN_WRITE128
+            let clean_revocation = source == FastFill::Immediate128
                 && write
                 && self.drain_code_watch_revocation(ram)
                 && !ram.watch_pending_for(self.engine_index);
@@ -4830,22 +4841,17 @@ impl TurboEngine {
             // accessed/dirty bits remain valid. The normal watch checks still gate publication.
         }
         let page = walk.physical >> 12;
+        // A peer can queue a write but cannot remove this engine's watches. A local drain
+        // above has already stopped the fill unless it only flushed write translations.
+        let stable_tables_already_registered = source != FastFill::Deferred
+            || ram.execution_mode() == crate::ExecutionMode::Interleaved;
         #[cfg(test)]
-        let stable_tables_already_registered = ram.execution_mode()
-            == crate::ExecutionMode::Interleaved
-            && !self.test_force_duplicate_fast_fill_watch_pass;
-        #[cfg(not(test))]
         let stable_tables_already_registered =
-            ram.execution_mode() == crate::ExecutionMode::Interleaved;
+            stable_tables_already_registered && !self.test_force_duplicate_fast_fill_watch_pass;
         let (leaf, sequence) = if stable_tables_already_registered {
             let leaf = walk
-                .tables
-                .iter()
-                .flatten()
-                .last()
-                .expect("successful fast walk includes its leaf table")
-                .get()
-                >> 12;
+                .leaf_frame()
+                .expect("successful fast walk includes its leaf table");
             (leaf, 0)
         } else {
             let (_, leaf, sequence) = self.watch_tables(ram, &walk.tables);
@@ -5049,7 +5055,8 @@ impl TurboEngine {
         address: u64,
         walk: &FastWalk,
     ) -> bool {
-        !self.fill_fast(env, address, walk, true) && !self.fill_fast(env, address, walk, false)
+        !self.fill_fast_impl(env, address, walk, true, FastFill::Immediate)
+            && !self.fill_fast_impl(env, address, walk, false, FastFill::Immediate)
     }
 }
 
@@ -5589,7 +5596,7 @@ unsafe extern "C" fn mem_helper(
             }
             env.ram
                 .note_turbo_write(GuestPhysicalAddress::new(walk.physical), size);
-            engine.fill_fast(env, address, &walk, true);
+            engine.fill_fast_impl(env, address, &walk, true, FastFill::Immediate);
             return HelperResult {
                 value: 0,
                 status: 0,
@@ -5624,7 +5631,7 @@ unsafe extern "C" fn mem_helper(
         if engine.memory_order == MemoryOrder::Tso {
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
         }
-        engine.fill_fast(env, address, &walk, false);
+        engine.fill_fast_impl(env, address, &walk, false, FastFill::Immediate);
         return HelperResult { value, status: 0 };
     }
     if engine.revocation_wait_error.is_some() {
@@ -6157,7 +6164,7 @@ fn fill128(
         engine.refuse(Refusal::Walk, address);
         return fallback;
     }
-    engine.fill_fast_impl::<true>(env, address, &walk, write);
+    engine.fill_fast_impl(env, address, &walk, write, FastFill::Immediate128);
     let linear_page = address >> 12;
     let tlb = if write { &engine.wtlb } else { &engine.rtlb };
     if tlb[(linear_page as usize) & (TLB_SIZE - 1)].tag == linear_page {

@@ -1,0 +1,187 @@
+// BG198. Enter the production miss helper directly, even for a populated slot.
+#[test]
+#[ignore]
+fn bg198_helper() {
+    use super::{OP_ATOMIC, OP_FILL128, OP_WRITE};
+    use std::hint::black_box;
+    use std::time::Instant;
+    for (mode, execution, order) in [
+        (
+            "parallel",
+            crate::ExecutionMode::Parallel,
+            super::MemoryOrder::Tso,
+        ),
+        (
+            "serial",
+            crate::ExecutionMode::Interleaved,
+            super::MemoryOrder::Relaxed,
+        ),
+    ] {
+        for (leaf, address, levels) in [("pt", DATA, 4), ("pd", BIG_PTR, 3)] {
+            for (op_name, op, fills) in [
+                ("read", 8, 1),
+                ("write", 8 | OP_WRITE, 1),
+                ("atomic", 8 | OP_WRITE | OP_ATOMIC, 2),
+                ("read128", OP_FILL128, 1),
+                ("write128", OP_WRITE | OP_FILL128, 1),
+            ] {
+                let mut m = Machine::new(0xb198);
+                m.bus.set_execution_mode(execution);
+                let mut engine = Engine::fresh(&m, order);
+                let e = engine.get();
+                let mut base = 0;
+                let mut budget = 1;
+                let mut env = scalar_helper_env(&m, &mut base, &mut budget);
+                let mut call = |e: &mut TurboEngine, value: u64| {
+                    env.engine = e as *mut _;
+                    e.ctx.env = (&mut env as *mut super::RunEnv<'_>).cast();
+                    // SAFETY: this engine owns the context and the environment outlives the call.
+                    let result = unsafe {
+                        super::mem_helper(
+                            &mut *e.ctx,
+                            black_box(address),
+                            black_box(op),
+                            value,
+                            CODE,
+                        )
+                    };
+                    assert_eq!(result.status, 0);
+                    black_box(result.value);
+                };
+                let start = Instant::now();
+                call(e, 0);
+                let cold_ns = start.elapsed().as_nanos();
+                assert_eq!(e.stats.tlb_fills, fills);
+                let hits = e.table_watch_memo.hits;
+                let repeat = 32768_u64;
+                let start = Instant::now();
+                for i in 1..=repeat {
+                    call(e, black_box(i));
+                }
+                let warm_ns = start.elapsed().as_nanos();
+                let watches = e.table_watch_memo.hits - hits;
+                assert_eq!(e.stats.tlb_fills, fills * (repeat + 1));
+                assert_eq!(e.stats.tlb_fallbacks, 0);
+                assert!(watches >= levels * repeat as usize);
+                let frame = if leaf == "pt" { PT_A } else { PD_A };
+                assert!(m.bus.physical_memory().code_watch_any(at(frame)));
+                if op_name == "write" {
+                    assert_eq!(
+                        m.bus.physical_memory().load_u64(at(address % BIG)).unwrap(),
+                        repeat
+                    );
+                }
+                eprintln!(
+                    "mode={mode} leaf={leaf} op={op_name} repeat={repeat} cold_ns={cold_ns} warm_ns={warm_ns} fills={fills} watches={watches}"
+                );
+            }
+        }
+    }
+}
+
+// Add this ignored probe to crates/od-machine/src/turbo/tests.rs.
+#[test]
+#[ignore]
+fn scalar_alias_tlb_conflicts() {
+    use super::MemoryOrder::{Relaxed, Tso};
+    use crate::ExecutionMode::{Interleaved, Parallel};
+    use std::time::Instant;
+
+    const LOOPS: u64 = 64;
+    const FULL_BUDGET: u64 = LOOPS * 4;
+    const STRIDE: u64 = (super::TLB_SIZE as u64) << 12;
+
+    for (page_size, huge) in [("4k", false), ("2m", true)] {
+        for conflict in [true, false] {
+            let repeat = if conflict { 64 } else { 512 };
+            let accesses = LOOPS * repeat * 3;
+            let base = if huge { BIG + DATA } else { DATA };
+            let stride = if conflict { STRIDE } else { 0x1000 };
+            let addresses: [u64; 3] = std::array::from_fn(|i| base + i as u64 * stride);
+            for write in [false, true] {
+                // Three scalar MOVs and a jump to the start of the block.
+                let mut code = Vec::new();
+                for (i, address) in addresses.iter().copied().enumerate() {
+                    let reg = if write { 0 } else { [0u8, 3, 2][i] };
+                    code.extend_from_slice(&[
+                        0x48,
+                        if write { 0x89 } else { 0x8b },
+                        (reg << 3) | 4,
+                        0x25,
+                    ]);
+                    code.extend_from_slice(&(address as u32).to_le_bytes());
+                }
+                code.push(0xeb);
+                code.push((-(code.len() as i8 + 1)) as u8);
+
+                for (execution, order, mode) in [
+                    (Parallel, Tso, "parallel_tso"),
+                    (Interleaved, Relaxed, "interleaved_relaxed"),
+                ] {
+                    let mut reference = Machine::new(0xb198);
+                    let mut m = Machine::new(0xb198);
+                    for machine in [&mut reference, &mut m] {
+                        machine.bus.set_execution_mode(execution);
+                        for (i, address) in addresses.iter().copied().enumerate() {
+                            let pde = (address >> 21) & 0x1ff;
+                            let entry = if huge { P | RW | PS } else { PT_A | P | RW };
+                            put_qword(&machine.bus, PD_A + pde * 8, entry);
+                            if !huge {
+                                let pte = (address >> 12) & 0x1ff;
+                                let frame = if conflict {
+                                    DATA
+                                } else {
+                                    DATA + i as u64 * 0x1000
+                                };
+                                put_qword(&machine.bus, PT_A + pte * 8, frame | P | RW | NX);
+                            }
+                        }
+                        machine.code(CODE, &code);
+                        machine.state.rip = CODE;
+                        machine.state.gpr[RAX as usize] = 0x1234_5678_9abc_def0;
+                    }
+                    let initial = m.state.clone();
+                    let left = run_reference(&mut reference, FULL_BUDGET);
+                    let mut engine = Engine::fresh(&m, order);
+                    let e = engine.get();
+                    let start = Instant::now();
+                    let cold = run_turbo(&mut m, e, FULL_BUDGET);
+                    let cold_ns = start.elapsed().as_nanos();
+                    assert_eq!(difference(&reference, &m, &view(&left), &view(&cold)), None);
+                    assert_eq!(
+                        (cold.instructions_executed, e.stats.retired),
+                        (FULL_BUDGET, FULL_BUDGET)
+                    );
+                    assert_eq!(e.stats.general_steps, 0);
+                    assert_eq!(e.stats.tlb_fills, if conflict { LOOPS * 3 } else { 3 });
+                    let cold_fills = e.stats.tlb_fills;
+                    let bytes = e.arena.used;
+
+                    e.stats = super::TurboStats::default();
+                    let mut last = cold;
+                    let start = Instant::now();
+                    for _ in 0..repeat {
+                        m.state = initial.clone();
+                        last = run_turbo(&mut m, e, FULL_BUDGET);
+                        assert_eq!(last.instructions_executed, FULL_BUDGET);
+                        assert_eq!(m.state.rip, CODE);
+                    }
+                    let warm_ns = start.elapsed().as_nanos();
+                    assert_eq!(difference(&reference, &m, &view(&left), &view(&last)), None);
+                    let warm = e.stats;
+                    assert_eq!(warm.general_steps, 0);
+                    assert_eq!(warm.retired, FULL_BUDGET * repeat);
+                    assert_eq!(warm.tlb_fills, if conflict { accesses } else { 0 });
+                    assert_eq!(e.arena.used, bytes);
+                    eprintln!(
+                        "SCALAR_ALIAS page={page_size} access={} mode={mode} conflict={conflict} aliases=3 accesses={accesses} repeat={repeat} cold_fills={cold_fills} warm_fills={} general_steps={} retired={} cold_ns={cold_ns} warm_ns={warm_ns} bytes={bytes}",
+                        if write { "write" } else { "read" },
+                        warm.tlb_fills,
+                        warm.general_steps,
+                        warm.retired,
+                    );
+                }
+            }
+        }
+    }
+}

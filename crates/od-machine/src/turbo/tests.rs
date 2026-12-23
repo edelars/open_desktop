@@ -22054,6 +22054,127 @@ fn warm_lookup_budget_matches_the_native_block_prefix() {
 }
 
 #[test]
+fn parallel_immediate_fills_use_the_stabilized_leaf() {
+    use super::{OP_ATOMIC, OP_FILL128, OP_WRITE, TLB_SIZE};
+    for (address, leaf, levels) in [(DATA, PT_A, 4), (BIG_PTR, PD_A, 3)] {
+        let mut m = Machine::new(0xb198);
+        m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+        let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+        let e = engine.get();
+        let (mut base, mut budget) = (0, 1);
+        let mut env = scalar_helper_env(&m, &mut base, &mut budget);
+        let page = address >> 12;
+        let index = page as usize & (TLB_SIZE - 1);
+        let expected = get_qword(&m.bus, address % BIG);
+        assert_eq!(
+            call_scalar_mem_helper(e, &mut env, address, false, 0),
+            (expected, 0)
+        );
+        for op in [
+            8,
+            8 | OP_WRITE,
+            OP_FILL128,
+            OP_FILL128 | OP_WRITE,
+            8 | OP_WRITE | OP_ATOMIC,
+        ] {
+            let hits = e.table_watch_memo.hits;
+            let fills = e.stats.tlb_fills;
+            env.engine = e as *mut _;
+            e.ctx.env = (&mut env as *mut super::RunEnv<'_>).cast();
+            // SAFETY: the engine and environment stay live for the synchronous helper call.
+            let result = unsafe { super::mem_helper(&mut *e.ctx, address, op, 17, CODE) };
+            assert_eq!(result.status, 0);
+            if op == 8 {
+                assert_eq!(result.value, expected);
+            } else {
+                assert_eq!(get_qword(&m.bus, address % BIG), 17);
+            }
+            assert_eq!(e.table_watch_memo.hits - hits, levels);
+            assert_eq!(
+                e.stats.tlb_fills - fills,
+                if op & OP_ATOMIC == 0 { 1 } else { 2 }
+            );
+            let entry = if op & OP_WRITE == 0 {
+                &e.rtlb[index]
+            } else {
+                &e.wtlb[index]
+            };
+            assert_eq!((entry.tag, entry.leaf), (page, leaf >> 12));
+        }
+        assert!(env.ram.code_watch_any(at(leaf)));
+        let offset = if leaf == PT_A { page * 8 } else { 8 };
+        let pte = get_qword(&m.bus, leaf + offset);
+        assert_eq!(pte & 0x60, 0x60);
+        put_qword(&m.bus, leaf + offset, pte & !P);
+        e.drain_code_watch(env.ram);
+        assert_ne!(e.rtlb[index].tag, page);
+        assert_ne!(e.wtlb[index].tag, page);
+    }
+}
+
+#[test]
+fn parallel_immediate_fill_drains_lost_ad_and_deferred_fill_rechecks_watches() {
+    use super::{FastFill, WalkKind, apply_ad};
+    for source in [FastFill::Immediate, FastFill::Immediate128] {
+        for write in [false, true] {
+            let mut m = Machine::new(0xb199);
+            m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+            put_qword(&m.bus, PD_A + 16, PT_B | P | RW);
+            let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+            let e = engine.get();
+            let (mut base, mut budget) = (0, 1);
+            let mut env = scalar_helper_env(&m, &mut base, &mut budget);
+            let kind = if write {
+                WalkKind::Write
+            } else {
+                WalkKind::Read
+            };
+            let pte = PT_A + (DATA >> 12) * 8;
+            let walk = e.stabilize_walk(&mut env, DATA, kind).unwrap();
+            assert!(apply_ad(&walk, write));
+            put_qword(&m.bus, pte, get_qword(&m.bus, pte) & !0x60);
+            assert!(env.ram.watch_pending_for(0));
+            assert!(e.fill_fast_impl(&mut env, DATA, &walk, write, source));
+            assert!(!env.ram.watch_pending_for(0));
+            assert_eq!(e.stats.tlb_fills, 0);
+            assert_eq!(get_qword(&m.bus, pte) & 0x60, 0);
+
+            let walk = e.stabilize_walk(&mut env, DATA, kind).unwrap();
+            assert!(apply_ad(&walk, write));
+            assert!(!e.fill_fast_impl(&mut env, DATA, &walk, write, source));
+            assert_eq!(e.stats.tlb_fills, 1);
+            assert_eq!(
+                get_qword(&m.bus, pte) & 0x60,
+                if write { 0x60 } else { 0x20 }
+            );
+
+            if write && source == FastFill::Immediate {
+                put_qword(&m.bus, pte, get_qword(&m.bus, pte) & !0x60);
+                assert!(!e.fill_atomic_pair_fast(&mut env, DATA, &walk));
+                assert_eq!(e.stats.tlb_fills, 1);
+                assert!(!env.ram.watch_pending_for(0));
+                assert_eq!(get_qword(&m.bus, pte) & 0x60, 0);
+            }
+            let walk = e.stabilize_walk(&mut env, DATA, kind).unwrap();
+            assert!(apply_ad(&walk, write));
+
+            // Registering a different leaf waits for peers and drains the queued PDE write.
+            // This drops the first walk's watches even though its own mapping did not change.
+            let flushes = e.stats.flushes_upper;
+            put_qword(&m.bus, PD_A + 8, 0);
+            assert!(env.ram.watch_pending_for(0));
+            e.stabilize_walk(&mut env, 2 * BIG + DATA, kind).unwrap();
+            assert_eq!(e.stats.flushes_upper, flushes + 1);
+            assert!(!env.ram.watch_pending_for(0));
+            assert!(!env.ram.code_watch_any(at(PT_A)));
+            assert!(e.fill_fast(&mut env, DATA, &walk, write));
+            assert!(env.ram.code_watch_any(at(PT_A)));
+            assert_eq!(e.pt_frames.get(&(PT_A >> 12)), Some(&1));
+        }
+    }
+}
+
+#[test]
 fn interleaved_scalar_fill_drains_pending_watch_and_registers_remapped_table() {
     const NEW_PT: u64 = 0xA000;
     let mut machine = Machine::new(0x61);
