@@ -3425,12 +3425,7 @@ impl TurboEngine {
                 let physical = GuestPhysicalAddress::new(walk.physical);
                 let page = walk.physical >> 12;
                 let key = self.code_key(rip, page, env.mode);
-                self.last_leaf = walk
-                    .tables
-                    .iter()
-                    .flatten()
-                    .last()
-                    .map_or(u64::MAX, |table| table.get() >> 12);
+                self.last_leaf = walk.leaf_frame()?;
                 if let Some(info) = self.blocks.get(&key) {
                     let (code, block_len) = (info.code, info.block_len);
                     #[cfg(test)]
@@ -3449,46 +3444,13 @@ impl TurboEngine {
                 }
                 return self.compile_for_physical(env, rip, physical, walk.host_page, key);
             }
-            return self.code_for_physical(
-                env,
-                rip,
-                GuestPhysicalAddress::new(walk.physical),
-                walk.tables,
-                walk.host_page,
-            );
+            return self.code_for_stable_fetch(env, rip, &walk);
         }
-        // The fetch walk of the general path (accessed bits) for the first byte of the page.
-        let request = TrackedAccessRequest {
-            instruction_rip: rip,
-            address: GuestLinearAddress::new(rip),
-            context: env.context,
-            operation: RamAccessOperation::Fetch,
-        };
-        let mut wrote = false;
-        let report = crate::page_walk::access_long64_2m_ram(env.ram, &env.paging, request, |_| {
-            wrote = true;
-        });
-        report.outcome.ok()?;
-        let (physical, tables) = crate::page_walk::data_translation_of_walk_trace(
-            &report.trace,
-            GuestLinearAddress::new(rip),
-        )?;
+        // Only the tracked fallback lacks a stabilized translation.
+        let (physical, tables) = Self::tracked_fetch(env, rip)?;
         env.ram
             .ram_frame(GuestPhysicalAddress::new(physical.get() & !0xfff))?;
-        let host_page = env.ram.ram_only_page_host_ptr(physical)?;
-        self.code_for_physical(env, rip, physical, tables, host_page)
-    }
-
-    fn code_for_physical(
-        &mut self,
-        env: &mut RunEnv<'_>,
-        rip: u64,
-        physical: GuestPhysicalAddress,
-        tables: [Option<GuestPhysicalAddress>; 4],
-        host_page: *mut u8,
-    ) -> Option<usize> {
-        let (_, leaf, sequence) = self.watch_tables(env.ram, &tables);
-        self.last_leaf = leaf;
+        let (_, _, sequence) = self.watch_tables(env.ram, &tables);
         if sequence != 0 {
             self.kick_pending_peers(env.ram, env.kick_peer);
             if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
@@ -3501,24 +3463,72 @@ impl TurboEngine {
         if stable.physical >> 12 != physical.get() >> 12 || stable.tables != tables {
             return self.code_for(env, rip);
         }
-        if !self.register_code_pages(env, &[physical]) {
+        self.code_for_stable_fetch(env, rip, &stable)
+    }
+
+    fn tracked_fetch(
+        env: &RunEnv<'_>,
+        rip: u64,
+    ) -> Option<(GuestPhysicalAddress, [Option<GuestPhysicalAddress>; 4])> {
+        let request = TrackedAccessRequest {
+            instruction_rip: rip,
+            address: GuestLinearAddress::new(rip),
+            context: env.context,
+            operation: RamAccessOperation::Fetch,
+        };
+        let report = crate::page_walk::access_long64_2m_ram(env.ram, &env.paging, request, |_| {});
+        report.outcome.ok()?;
+        crate::page_walk::data_translation_of_walk_trace(
+            &report.trace,
+            GuestLinearAddress::new(rip),
+        )
+    }
+
+    /// The fetch already watched its tables and waited for any resulting
+    /// revocation. Registering the code page may wait again and drain the
+    /// journal, so always recheck the translation and ownership afterwards.
+    /// Some(false) means the caller must restart from a fresh fetch.
+    fn confirm_code_fetch(
+        &mut self,
+        env: &mut RunEnv<'_>,
+        rip: u64,
+        walk: &FastWalk,
+    ) -> Option<bool> {
+        let physical = GuestPhysicalAddress::new(walk.physical);
+        let owned = env.ram.code_watch_for(self.engine_index, physical);
+        if !owned && !self.register_code_page(env, physical) {
             return None;
         }
         let final_walk = fast_translate(env.ram, &env.paging, rip, WalkKind::Fetch, env.user())?;
-        let (_, _, sequence) = self.watch_tables(env.ram, &final_walk.tables);
-        if sequence != 0 {
-            self.kick_pending_peers(env.ram, env.kick_peer);
-            if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
-                return None;
+        if final_walk.physical != walk.physical || final_walk.tables != walk.tables {
+            return Some(false);
+        }
+        // Only this engine can drop its table watches. With an existing
+        // code watch we did not drain or wait, and the table path is identical.
+        if !owned {
+            let (_, _, sequence) = self.watch_tables(env.ram, &final_walk.tables);
+            if sequence != 0 {
+                self.kick_pending_peers(env.ram, env.kick_peer);
+                if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
+                    return None;
+                }
+                return Some(false);
             }
+        }
+        Some(env.ram.code_watch_for(self.engine_index, physical))
+    }
+
+    fn code_for_stable_fetch(
+        &mut self,
+        env: &mut RunEnv<'_>,
+        rip: u64,
+        walk: &FastWalk,
+    ) -> Option<usize> {
+        if !self.confirm_code_fetch(env, rip, walk)? {
             return self.code_for(env, rip);
         }
-        if final_walk.physical >> 12 != physical.get() >> 12
-            || final_walk.tables != tables
-            || !env.ram.code_watch_for(self.engine_index, physical)
-        {
-            return self.code_for(env, rip);
-        }
+        self.last_leaf = walk.leaf_frame()?;
+        let physical = GuestPhysicalAddress::new(walk.physical);
         let page = physical.get() >> 12;
         let mode = env.mode;
         let key = self.code_key(rip, page, mode);
@@ -3529,7 +3539,7 @@ impl TurboEngine {
             self.install(rip, code, page, block_len);
             return Some(code);
         }
-        self.compile_for_physical(env, rip, physical, host_page, key)
+        self.compile_for_physical(env, rip, physical, walk.host_page, key)
     }
 
     fn compile_for_physical(
@@ -3608,58 +3618,33 @@ impl TurboEngine {
 
     /// A block of the one instruction at `rip` (for a budget smaller than the block there).
     fn single_for(&mut self, env: &mut RunEnv<'_>, rip: u64) -> Option<usize> {
-        self.stats.singles += 1;
-        self.stabilize_walk(env, rip, WalkKind::Fetch)?;
-        let request = TrackedAccessRequest {
-            instruction_rip: rip,
-            address: GuestLinearAddress::new(rip),
-            context: env.context,
-            operation: RamAccessOperation::Fetch,
+        let (walk, physical) = loop {
+            self.stats.singles += 1;
+            let walk = self.stabilize_walk(env, rip, WalkKind::Fetch)?;
+            // Preserve the tracked fetch and its Accessed writes. If a peer
+            // remapped the instruction in between, watch the new path first.
+            let (physical, tables) = Self::tracked_fetch(env, rip)?;
+            if walk.physical >> 12 == physical.get() >> 12
+                && walk.tables == tables
+                && self.confirm_code_fetch(env, rip, &walk)?
+            {
+                break (walk, physical);
+            }
+            // A peer racing the fetch must not keep a kicked vCPU retrying.
+            if env
+                .native_stop
+                .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+            {
+                return None;
+            }
         };
-        let report = crate::page_walk::access_long64_2m_ram(env.ram, &env.paging, request, |_| {});
-        report.outcome.ok()?;
-        let (physical, tables) = crate::page_walk::data_translation_of_walk_trace(
-            &report.trace,
-            GuestLinearAddress::new(rip),
-        )?;
-        let (_, _, sequence) = self.watch_tables(env.ram, &tables);
-        if sequence != 0 {
-            self.kick_pending_peers(env.ram, env.kick_peer);
-            if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
-                return None;
-            }
-            // A different walk may have selected a different code page after the wait.
-            return self.single_for(env, rip);
-        }
-        let stable = self.stabilize_walk(env, rip, WalkKind::Fetch)?;
-        if stable.physical >> 12 != physical.get() >> 12 || stable.tables != tables {
-            return self.single_for(env, rip);
-        }
-        if !self.register_code_pages(env, &[physical]) {
-            return None;
-        }
-        let final_walk = fast_translate(env.ram, &env.paging, rip, WalkKind::Fetch, env.user())?;
-        let (_, _, sequence) = self.watch_tables(env.ram, &final_walk.tables);
-        if sequence != 0 {
-            self.kick_pending_peers(env.ram, env.kick_peer);
-            if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
-                return None;
-            }
-            return self.single_for(env, rip);
-        }
-        if final_walk.physical >> 12 != physical.get() >> 12
-            || final_walk.tables != tables
-            || !env.ram.code_watch_for(self.engine_index, physical)
-        {
-            return self.single_for(env, rip);
-        }
-        let page = physical.get() >> 12;
+        let page = walk.physical >> 12;
         let mode = env.mode;
         let key = self.code_key(rip, page, mode);
         if let Some(info) = self.singles.get(&key) {
             return Some(info.code);
         }
-        let host_page = env.ram.ram_page_host_ptr(physical)?;
+        let host_page = walk.host_page;
         self.pending_decodes.clear();
         let compiled = jit::compile_limited(
             self,
@@ -9446,6 +9431,11 @@ pub(crate) fn fast_translate(
 }
 
 impl FastWalk {
+    /// A successful walk ends at the PD (2 MiB) or the PT (4 KiB).
+    fn leaf_frame(&self) -> Option<u64> {
+        Some(self.tables[self.count - 1]?.get() >> 12)
+    }
+
     fn needs_ad(&self, write: bool) -> bool {
         (0..self.count).any(|level| {
             let leaf = level + 1 == self.count;

@@ -21730,6 +21730,130 @@ fn interleaved_code_table_alias_keeps_watch_until_cache_reset() {
 }
 
 #[test]
+fn parallel_reinstall_confirms_the_watch_after_code_registration() {
+    use super::MemoryOrder::Tso;
+    for (base, leaf, levels) in [(CODE, PT_A, 4), (BIG + CODE, PD_A, 3)] {
+        let rip = base + 0x80;
+        let mut m = Machine::new(0xb195);
+        m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+        let mut asm = Asm::new(rip);
+        asm.mov_imm(RAX, 7);
+        asm.mov_imm(RCX, 9);
+        asm.hlt();
+        m.code(CODE + 0x80, &asm.bytes);
+        let mut engine = Engine::fresh(&m, Tso);
+        let e = engine.get();
+        let (mut quantum, mut budget) = (0, 2);
+        let mut env = scalar_helper_env(&m, &mut quantum, &mut budget);
+        let code = e.code_for(&mut env, rip).unwrap();
+        assert_eq!(e.stats.compiled_blocks, 1);
+        e.drop_lookup_of(rip, CODE >> 12);
+        // A watched page keeps its table path through the final check.
+        // Only the initial stabilized walk needs the table-watch memo.
+        let hits = e.table_watch_memo.hits;
+        assert_eq!(e.code_for(&mut env, rip), Some(code));
+        assert_eq!(e.stats.block_reinstalls, 1);
+        assert_eq!(e.table_watch_memo.hits - hits, levels);
+        let index = e.lookup_index(rip).unwrap();
+        assert_eq!(e.lookup_leaf[index], leaf >> 12);
+        assert_eq!(e.lookup_page[index].page(), CODE >> 12);
+        assert!(env.ram.code_watch_for(0, at(CODE)));
+        let hits = e.table_watch_memo.hits;
+        assert!(e.single_for(&mut env, rip).is_some());
+        assert_eq!(e.table_watch_memo.hits - hits, levels);
+    }
+}
+
+#[test]
+fn parallel_code_fetch_rejects_a_changed_path_before_installing_a_block() {
+    use super::WalkKind::Fetch;
+    let mut m = Machine::new(0xb196);
+    m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    let (mut quantum, mut budget) = (0, 1);
+    let mut env = scalar_helper_env(&m, &mut quantum, &mut budget);
+    let rip = CODE + 0x80;
+    let first = e.stabilize_walk(&mut env, rip, Fetch).unwrap();
+    // Another leaf table maps the same code. A physical-page match alone
+    // would install a lookup entry that tracks the wrong leaf.
+    put_qword(&m.bus, PD_A, PT_B | P | RW);
+    assert_eq!(e.confirm_code_fetch(&mut env, rip, &first), Some(false));
+    let second = e.stabilize_walk(&mut env, rip, Fetch).unwrap();
+    assert_eq!(first.physical, second.physical);
+    assert_ne!(first.tables, second.tables);
+    let pte = PT_B + (rip >> 12) * 8;
+    put_qword(&m.bus, pte, ALT | P | RW);
+    assert_eq!(e.confirm_code_fetch(&mut env, rip, &second), Some(false));
+    let third = e.stabilize_walk(&mut env, rip, Fetch).unwrap();
+    assert_eq!(third.physical, ALT + 0x80);
+    put_qword(&m.bus, pte, ALT | P | RW | NX);
+    assert_eq!(e.confirm_code_fetch(&mut env, rip, &third), None);
+    assert!(e.lookup_index(rip).is_none());
+}
+
+#[test]
+fn single_fetch_remapped_during_code_registration_retries_unless_kicked() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    for (kicked, accessed) in [(false, true), (false, false), (true, false)] {
+        let mut m = Machine::new(0xb197);
+        m.bus.set_execution_mode(crate::ExecutionMode::Parallel);
+        let rip = CODE + 0x80;
+        let mut asm = Asm::new(rip);
+        asm.mov_imm(RAX, 7);
+        m.code(ALT + 0x80, &asm.bytes);
+        let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+        let e = engine.get();
+        let (mut quantum, mut budget) = (0, 1);
+        let mut env = scalar_helper_env(&m, &mut quantum, &mut budget);
+        e.stabilize_walk(&mut env, rip, super::WalkKind::Fetch)
+            .unwrap();
+
+        // Hold a peer quantum through registration. Remap while the engine
+        // waits for the peer, after its tracked fetch and before confirmation.
+        let ram = m.bus.physical_memory();
+        let peer = std::sync::Mutex::new(Some(ram.begin_code_watch_quantum(1)));
+        let stop = AtomicU8::new(0);
+        let remap = |index| {
+            assert_eq!(index, 1);
+            assert!(ram.code_watch_for(0, at(CODE)));
+            let pte = at(PT_A + (rip >> 12) * 8);
+            let entry = ALT | P | RW | if accessed { super::PTE_ACCESSED } else { 0 };
+            ram.store_bytes(pte, &entry.to_le_bytes(), |_| {}).unwrap();
+            if kicked {
+                stop.store(1, Ordering::SeqCst);
+            }
+            drop(peer.lock().unwrap().take().unwrap());
+        };
+        env.kick_peer = Some(&remap);
+        env.native_stop = Some(&stop);
+        let result = e.single_for(&mut env, rip);
+        assert!(peer.lock().unwrap().is_none());
+        assert!(
+            !e.singles
+                .contains_key(&e.code_key(rip, CODE >> 12, env.mode))
+        );
+        if kicked {
+            assert_eq!(result, None);
+            assert_eq!(e.stats.singles, 1);
+        } else {
+            let key = e.code_key(rip, ALT >> 12, env.mode);
+            assert_eq!(result, Some(e.singles[&key].code));
+            // With A initially clear the tracked fetch writes the new PTE.
+            // Draining it while registering ALT drops the leaf watch, so
+            // re-registering the table requires one more retry.
+            assert_eq!(e.stats.singles, if accessed { 2 } else { 3 });
+            assert_eq!(e.pt_frames.get(&(PT_A >> 12)), Some(&1));
+            assert!(ram.code_watch_for(0, at(ALT)));
+            assert_ne!(
+                get_qword(&m.bus, PT_A + (rip >> 12) * 8) & super::PTE_ACCESSED,
+                0
+            );
+        }
+    }
+}
+
+#[test]
 fn parallel_code_write_after_cached_compilation_is_seen() {
     let program = {
         let mut asm = Asm::new(CODE);
