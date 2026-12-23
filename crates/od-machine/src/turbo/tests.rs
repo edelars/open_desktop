@@ -68,6 +68,8 @@ const CODE_PAGES: u64 = 8;
 /// Data: 8 pages, linear = physical in space A; in space B the same linear pages map `ALT`.
 const DATA: u64 = 0x20000;
 const DATA_PAGES: u64 = 8;
+/// The first unmapped byte after the data pages. UNMAPPED has no mapped predecessor.
+const DATA_END: u64 = DATA + DATA_PAGES * 0x1000;
 /// The data pointer of the programs (RBX): data pages on both sides of it.
 const DATA_PTR: u64 = DATA + 0x2000;
 /// The GS base: inside the data pages.
@@ -13163,7 +13165,7 @@ fn vex_scalar_load_preserves_dirty_destination_on_fault() {
             ([0xc5, 0xf9, 0x6f, 0xc1], 0x0f, 0),    // vmovdqa xmm0,xmm1
         ] {
             let code = [first.as_slice(), &[0xc5, prefix, opcode, 3, 0xf4]].concat();
-            for address in [DATA, UNMAPPED - 2, UNMAPPED] {
+            for address in [DATA, DATA_END - 2, UNMAPPED] {
                 let prepare = |m: &mut Machine| {
                     m.code(CODE, &code);
                     m.sse(0x239);
@@ -13192,8 +13194,12 @@ fn vex_scalar_load_preserves_dirty_destination_on_fault() {
                         assert_eq!(sse.xmm[0][bytes..], [0; 16][bytes..]);
                         assert_eq!(sse.ymm_hi[0], [0; 16]);
                     } else {
-                        let rsp = out.state.gpr[Register::Rsp as usize];
-                        assert_eq!(get_qword(&out.turbo.bus, rsp + 8), CODE + 4);
+                        let fault = if address == UNMAPPED {
+                            UNMAPPED
+                        } else {
+                            DATA_END
+                        };
+                        assert_eq!(delivered_page_fault(out), (0, CODE + 4, Some(fault)));
                         assert_eq!(out.stats.retired, 1);
                         assert_eq!(sse.xmm[0], [low; 16]);
                         assert_eq!(sse.ymm_hi[0], [high; 16]);
@@ -13286,6 +13292,112 @@ fn vex_move_upper_clears_and_stores_follow_register_writes() {
         assert_eq!(out.stats.retired, 9);
         assert_eq!(out.stats.general_steps, 0);
         assert_eq!(out.turbo.fp.as_ref().unwrap().sse.ymm_hi[0], [0; 16]);
+    }
+}
+
+#[test]
+fn packed_narrow_rechecks_vex_gate_before_memory_on_cached_entry() {
+    check_cached_vex_gate(&[
+        0x48, 0xff, 0xc0, // inc rax
+        0x66, 0x0f, 0x63, 0xee, // packsswb xmm5,xmm6
+        0xc5, 0xd1, 0x67, 0x03, // vpackuswb xmm0,xmm5,[rbx]
+        0xc5, 0xf9, 0x6b, 0xc0, // vpackssdw xmm0,xmm0,xmm0
+        0xc5, 0xd1, 0x63, 0xc0, // vpacksswb xmm0,xmm5,xmm0
+        0xf4,
+    ]);
+}
+
+#[test]
+fn pinsr_memory_preserves_dirty_homes_on_hit_miss_and_fault() {
+    for (bytes, opcode) in [
+        (1, &[0x0f, 0x3a, 0x20][..]),
+        (2, &[0x0f, 0xc4][..]),
+        (4, &[0x0f, 0x3a, 0x22][..]),
+        (8, &[0x0f, 0x3a, 0x22][..]),
+    ] {
+        for src in [6, 1] {
+            // three or four live homes
+            let mut asm = Asm::new(CODE);
+            asm.raw(&[0x66, 0x0f, 0xef, 0xee]); // pxor xmm5,xmm6
+            asm.raw(&[0x66, 0x0f, 0xef, 0xc0 | src]); // pxor xmm0,src
+            asm.enc(
+                &[0x66],
+                bytes == 8,
+                false,
+                opcode,
+                0,
+                Rm::M(RBX, 0),
+                &[0xff],
+            );
+            let second = asm.pc();
+            asm.enc(&[0x66], bytes == 8, false, opcode, 0, Rm::M(RCX, 0), &[0]);
+            asm.raw(&[0x66, 0x0f, 0xef, 0xe8, 0xf4]); // pxor xmm5,xmm0; hlt
+            for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+                for fault in [false, true] {
+                    let mut reference = Machine::new(239);
+                    let mut turbo = Machine::new(239);
+                    for m in [&mut reference, &mut turbo] {
+                        m.code(CODE, &asm.bytes);
+                        m.sse(29);
+                        m.idt();
+                        m.fp_sse_declared = true;
+                        m.state.rflags |= 1 | (1 << 6);
+                        m.state.gpr[RBX as usize] = DATA_END - bytes;
+                        m.state.gpr[RCX as usize] = DATA_END - bytes + u64::from(fault);
+                        put_qword(&m.bus, DATA_END - 8, 0x8877_6655_4433_2211);
+                        m.fp.as_mut().unwrap().sse.ymm_hi[0] = [0x77; 16];
+                    }
+                    let mut engine = Engine::fresh(&turbo, order);
+                    engine.get().test_clobber_xmm_homes_on_mem_helper = true;
+                    let left = run_reference(&mut reference, 100);
+                    let right = run_turbo(&mut turbo, engine.get(), 100);
+                    assert_eq!(
+                        difference(&reference, &turbo, &view(&left), &view(&right)),
+                        None,
+                        "{order:?} bytes={bytes} src={src} fault={fault}"
+                    );
+                    if fault {
+                        assert_eq!(engine.get().stats.retired, 3);
+                        assert_eq!(right.delivered_page_faults, 1);
+                        assert_eq!(turbo.state.cr2, Some(DATA_END));
+                        let rsp = turbo.state.gpr[Register::Rsp as usize];
+                        assert_eq!(get_qword(&turbo.bus, rsp + 8), second);
+                    } else {
+                        assert_eq!(engine.get().stats.retired, 5);
+                        assert_eq!(engine.get().stats.helper_reads, 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pinsrb_and_pinsrw_ignore_source_bits_outside_the_selected_lane() {
+    for (bytes, op) in [(1, &[0x0f, 0x3a, 0x20][..]), (2, &[0x0f, 0xc4][..])] {
+        for lane in 0..16 / bytes {
+            let mut asm = Asm::new(CODE);
+            for (dst, src) in [(0, RCX), (15, 12)] {
+                asm.enc(&[0x66], false, false, op, dst, Rm::R(src), &[0xf0 | lane]);
+            }
+            let code = asm.bytes;
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.sse(239);
+                m.state.gpr[RCX as usize] = 0xace0_1234_ffff_7856;
+                m.state.gpr[12] = 0x7654_3210_ffff_4321;
+            };
+            let (relaxed, tso) = Case::new("PINSR masks", 239, &prepare)
+                .program(&code)
+                .budget(2)
+                .calls(1)
+                .fresh()
+                .check_both_orders();
+            for out in [relaxed, tso] {
+                assert_eq!(out.stats.retired, 2);
+                assert_eq!(out.stats.general_steps, 0);
+            }
+        }
     }
 }
 
@@ -13408,8 +13520,8 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
             ([0xc5, 0xfc], 0x28, DATA + 1, 1),
             ([0xc5, 0xfc], 0x10, UNMAPPED, 6),
             ([0xc5, 0xfc], 0x10, UNMAPPED, 1),
-            ([0xc5, 0xfc], 0x10, UNMAPPED - 16, 6),
-            ([0xc5, 0xfc], 0x10, UNMAPPED - 16, 1),
+            ([0xc5, 0xfc], 0x10, DATA_END - 16, 6),
+            ([0xc5, 0xfc], 0x10, DATA_END - 16, 1),
             // PSRLW and VPSRLW with a memory count and dirty data operands.
             ([0x66, 0x0f], 0xd1, DATA, 6),
             ([0x66, 0x0f], 0xd1, DATA, 1),
@@ -13424,6 +13536,15 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
             ([0xc5, 0xfd], 0x15, DATA, 1),
             ([0xc5, 0xfc], 0x14, UNMAPPED, 6),
             ([0xc5, 0xfd], 0x15, UNMAPPED, 1),
+            // The same PACK input must survive the helper in both encodings.
+            ([0x66, 0x0f], 0x63, DATA, 6),
+            ([0x66, 0x0f], 0x63, DATA, 1),
+            ([0x66, 0x0f], 0x63, UNMAPPED, 6),
+            ([0x66, 0x0f], 0x63, DATA + 1, 1),
+            ([0xc5, 0xf9], 0x67, DATA, 6),
+            ([0xc5, 0xf9], 0x67, DATA, 1),
+            ([0xc5, 0xf9], 0x67, UNMAPPED, 6),
+            ([0xc5, 0xf9], 0x67, UNMAPPED, 1),
             // VPADDD with the destination as its first source.
             ([0xc5, 0xfd], 0xfe, DATA, 6),
             ([0xc5, 0xfd], 0xfe, DATA, 1),
@@ -13485,6 +13606,10 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
                     "{order:?} address={address:x} pass={pass}"
                 );
                 if address != DATA && address != DATA + 3 {
+                    if address == DATA_END - 16 {
+                        assert_eq!(right.delivered_page_faults, 1);
+                        assert_eq!(m.state.cr2, Some(DATA_END));
+                    }
                     assert_eq!(engine.get().stats.retired, 2);
                     break;
                 }
@@ -13496,7 +13621,7 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
                             .windows(2)
                             .any(|w| w == [a64::ldr_imm(8, 13, 13, 0), 0xD503_39BF]);
                         assert_eq!(fenced, order == super::MemoryOrder::Tso);
-                    } else if matches!(opcode, 0x14 | 0x15 | 0xe5 | 0xf5 | 0xfe) {
+                    } else if matches!(opcode, 0x14 | 0x15 | 0x63 | 0x67 | 0xe5 | 0xf5 | 0xfe) {
                         let wide = prefix == [0xc5, 0xfd];
                         for (reg, offset) in [(1, 0), (6, 16)] {
                             let load = a64::ldr_q(reg, 13, offset);
@@ -19437,6 +19562,104 @@ fn crc32_matches_the_general_step() {
             .check();
         assert_eq!(out.retired, 1, "{name}: {:?}", out.report);
         assert_eq!(out.stats.retired, 1, "{name}: {:?}", out.stats);
+    }
+}
+
+/// Directed VEX PACK aliases, legacy PACKUSDW, and PINSR lane edges.
+#[test]
+fn vex_pack_and_sse_pack_pinsr_register_edges_match_general_step() {
+    let mut asm = Asm::new(CODE);
+    asm.enc_vex3wl(1, 1, false, false, 0x63, 0, 1, Rm::R(2), &[]); // vpacksswb xmm0,xmm1,xmm2
+    asm.enc_vex3wl(1, 1, false, false, 0x67, 3, 4, Rm::R(4), &[]); // vpackuswb xmm3,xmm4,xmm4
+    asm.enc_vex3wl(1, 1, false, false, 0x6b, 5, 6, Rm::R(5), &[]); // vpackssdw xmm5,xmm6,xmm5
+    asm.enc(
+        &[0x66],
+        false,
+        false,
+        &[0x0f, 0x38, 0x2b],
+        14,
+        Rm::R(15),
+        &[],
+    ); // packusdw xmm14,xmm15
+    for (wide, op, dst, rm, last) in [
+        (false, &[0x0f, 0x3a, 0x20][..], 10, RAX, 15), // pinsrb
+        (false, &[0x0f, 0xc4][..], 11, RAX, 7),        // pinsrw
+        (false, &[0x0f, 0x3a, 0x22][..], 12, RAX, 3),  // pinsrd
+        (true, &[0x0f, 0x3a, 0x22][..], 13, RDX, 1),   // pinsrq
+    ] {
+        for lane in [0, last] {
+            asm.enc(&[0x66], wide, false, op, dst, Rm::R(rm), &[lane]);
+        }
+    }
+    let code = asm.bytes;
+    let words = |v: [i16; 8]| v.map(i16::to_le_bytes).concat().try_into().unwrap();
+    let dwords = |v: [i32; 4]| v.map(i32::to_le_bytes).concat().try_into().unwrap();
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(0x239);
+        m.fp_sse_declared = true;
+        m.state.xcr0 = Some(7);
+        m.state.gpr[RAX as usize] = 0x8877_6655_4433_2211;
+        m.state.gpr[RDX as usize] = 0xffee_ddcc_bbaa_9988;
+        let s = &mut m.fp.as_mut().unwrap().sse;
+        s.ymm_hi.fill([0xa7; 16]);
+        s.xmm[1] = words([300, -300, 127, -128, 128, -129, i16::MIN, i16::MAX]);
+        s.xmm[2] = words([-1, 0, 255, 256, 1000, -1000, 12, 13]);
+        s.xmm[4] = words([-1, 0, 255, 256, 1000, -1000, 12, 13]);
+        s.xmm[5] = dwords([i32::MIN, -32769, 32768, i32::MAX]);
+        s.xmm[6] = dwords([65535, 65536, -1, 1]);
+        s.xmm[14] = dwords([-1, 0, 65535, 65536]);
+        s.xmm[15] = dwords([i32::MAX, i32::MIN, 1, 2]);
+    };
+    let (relaxed, tso) = Case::new("VEX PACK and legacy PACK/PINSR edges", 0x239, &prepare)
+        .program(&code)
+        .budget(12)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.stats.retired, 12, "{:?}", out.stats);
+        assert_eq!(out.stats.general_steps, 0, "{:?}", out.stats);
+    }
+}
+
+/// MMX PACK variants narrow the signed edge values in the x87-backed MM registers.
+#[test]
+fn mmx_pack_register_forms_match_general_step() {
+    let mut asm = Asm::new(CODE);
+    for (mm, disp) in [(0, 0), (1, 8), (2, 16), (3, 24), (4, 32), (5, 40)] {
+        asm.enc(&[], false, false, &[0x0f, 0x6f], mm, Rm::M(RBX, disp), &[]); // movq mm,[rbx+disp]
+    }
+    asm.raw(&[
+        0x0f, 0x63, 0xc1, 0x0f, 0x67, 0xd3, 0x0f, 0x6b, 0xec, 0x0f, 0x77,
+    ]);
+    let code = asm.bytes;
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(0x23a);
+        m.state.gpr[RBX as usize] = DATA;
+        put(
+            &m.bus,
+            DATA,
+            &[
+                0x2c, 0x01, 0xd4, 0xfe, 0x7f, 0x00, 0x80, 0xff, // mm0 words
+                0x00, 0x80, 0xff, 0x7f, 0x01, 0x00, 0x00, 0x80, // mm1 words
+                0xff, 0xff, 0x00, 0x00, 0xff, 0x00, 0x00, 0x01, // mm2 words
+                0xe8, 0x03, 0x18, 0xfc, 0x0c, 0x00, 0xf4, 0xff, // mm3 words
+                0x70, 0x11, 0x01, 0x00, 0x90, 0xee, 0xfe, 0xff, // mm4 dwords
+                0xff, 0x7f, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, // mm5 dwords
+            ],
+        );
+    };
+    let (relaxed, tso) = Case::new("MMX PACK registers", 0x23a, &prepare)
+        .program(&code)
+        .budget(10)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.stats.retired, 10, "{:?}", out.stats);
+        assert_eq!(out.stats.general_steps, 0, "{:?}", out.stats);
     }
 }
 
@@ -29616,7 +29839,7 @@ fn movd_cross_page_and_fault_preserve_dirty_homes() {
     for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
         for (address, fault) in [
             (DATA + 0xffe, false),
-            (UNMAPPED - 2, true),
+            (DATA_END - 2, true),
             (UNMAPPED, true),
         ] {
             let mut asm = Asm::new(CODE);
@@ -29662,6 +29885,12 @@ fn movd_cross_page_and_fault_preserve_dirty_homes() {
                 "slow/faulting read uses helper"
             );
             if fault {
+                let fault_address = if address == UNMAPPED {
+                    UNMAPPED
+                } else {
+                    DATA_END
+                };
+                assert_eq!(turbo.state.cr2, Some(fault_address));
                 assert_eq!(right.delivered_page_faults, 1);
                 assert_eq!(
                     turbo.fp.as_ref().unwrap().sse.xmm[0],
@@ -29800,7 +30029,7 @@ fn resident_loop_budgets_fallthrough_and_aliases_match_reference() {
 fn resident_loop_misses_and_faults_preserve_dirty_xmm() {
     let code = resident_sse_loop_program(false, true);
     for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
-        for address in [DATA, DATA + 0xffe, UNMAPPED - 2, UNMAPPED] {
+        for address in [DATA, DATA + 0xffe, DATA_END - 2, UNMAPPED] {
             let mut reference = Machine::new(0xb139);
             let mut turbo = Machine::new(0xb139);
             for m in [&mut reference, &mut turbo] {
@@ -29829,7 +30058,13 @@ fn resident_loop_misses_and_faults_preserve_dirty_xmm() {
                 "address={address:#x} order={order:?}"
             );
             assert!(engine.stats.helper_reads > 0);
-            if address >= UNMAPPED - 2 {
+            if address == DATA_END - 2 || address == UNMAPPED {
+                let fault_address = if address == UNMAPPED {
+                    UNMAPPED
+                } else {
+                    DATA_END
+                };
+                assert_eq!(turbo.state.cr2, Some(fault_address));
                 assert_eq!(right.delivered_page_faults, 1);
             }
         }

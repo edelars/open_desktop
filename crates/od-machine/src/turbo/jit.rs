@@ -1543,8 +1543,8 @@ enum SseForm {
     /// PSHUFB XMM `dst`, source: byte `i` of `dst` becomes byte `src[i] & 0x0F` of the old
     /// `dst`, or zero where `src[i]` has its high bit set (one `TBL` after the index transform).
     Pshufb { dst: u8, src: Sse3Source },
-    /// PACKSSWB/PACKUSWB/PACKSSDW XMM `dst`, source: the elements of `dst` then of the source,
-    /// saturating-narrowed (signed to signed/unsigned) into the low half of `dst`.
+    /// PACKSSWB/USWB/SSDW/USDW: narrow the old destination and source
+    /// with saturation to the low and high halves of the result.
     Pack {
         kind: PackKind,
         dst: u8,
@@ -2083,6 +2083,17 @@ enum PackKind {
     Ssdw,
     /// PACKUSDW (SSE4.1): signed dwords clamped to unsigned words.
     Usdw,
+}
+
+impl PackKind {
+    fn narrow(self, dst: u32, src: u32) -> u32 {
+        match self {
+            Self::Sswb => a64::sqxtn8b(dst, src),
+            Self::Uswb => a64::sqxtun8b(dst, src),
+            Self::Ssdw => a64::sqxtn4h(dst, src),
+            Self::Usdw => a64::sqxtun4h(dst, src),
+        }
+    }
 }
 
 /// REG-PIN stage 4: the operation of [`SseForm::Vector`].
@@ -8741,6 +8752,9 @@ impl<'e> Ctx<'e> {
                 | SseForm::MmxMoveXmm { to_xmm: true, .. }
                 | SseForm::Emms
                 | SseForm::VexVector { .. }
+                | SseForm::VexPack { .. }
+                | SseForm::Pack { .. }
+                | SseForm::Pinsrw { .. }
                 | SseForm::VexZeroUpper { .. }
                 | SseForm::VexMoveScalar { .. }
                 | SseForm::VexMoveReg { .. }
@@ -9074,52 +9088,35 @@ impl<'e> Ctx<'e> {
                     self.vex_zero_upper(dst);
                 }
             }
-            SseForm::VexPack {
-                kind,
-                dst,
-                src1,
-                src,
-            } => {
-                self.vex_gate();
-                let sreg = match src {
-                    Sse3Source::Register(r) => {
-                        self.xmm_ensure(r);
-                        Self::xmm_home(r)
-                    }
-                    Sse3Source::Memory(mem) => {
-                        self.m128_source(&mem);
-                        self.asm.emit(a64::ldr_q(1, 13, 0));
-                        if self.memory_order == super::MemoryOrder::Tso {
-                            self.asm.emit(0xD503_39BF); // DMB ISHLD
-                        }
-                        1
-                    }
+            SseForm::VexPack { kind, dst, src, .. } | SseForm::Pack { kind, dst, src } => {
+                let first = if let SseForm::VexPack { src1, .. } = form {
+                    self.vex_gate();
+                    src1
+                } else {
+                    dst
                 };
-                self.xmm_ensure(src1);
-                let freg = Self::xmm_home(src1);
-                let asm = &mut self.asm;
-                match kind {
-                    PackKind::Sswb => {
-                        asm.emit(a64::sqxtn8b(2, freg));
-                        asm.emit(a64::sqxtn8b(3, sreg));
-                    }
-                    PackKind::Uswb => {
-                        asm.emit(a64::sqxtun8b(2, freg));
-                        asm.emit(a64::sqxtun8b(3, sreg));
-                    }
-                    PackKind::Ssdw => {
-                        asm.emit(a64::sqxtn4h(2, freg));
-                        asm.emit(a64::sqxtn4h(3, sreg));
-                    }
-                    PackKind::Usdw => {
-                        asm.emit(a64::sqxtun4h(2, freg));
-                        asm.emit(a64::sqxtun4h(3, sreg));
-                    }
+                let ((lo, hi), _) = self.vex_bin_lanes(128, first, src, true);
+                let out = Self::xmm_home(dst);
+                if lo == hi {
+                    self.asm.emit(kind.narrow(out, lo));
+                    self.asm.emit(a64::dup2d(out, out));
+                } else {
+                    // Capture the second operand before writing an aliasing destination.
+                    self.asm.emit(kind.narrow(2, hi));
+                    self.asm.emit(kind.narrow(out, lo));
+                    self.asm.emit(a64::ins_d(out, 2, 1));
                 }
-                asm.emit(a64::fmov_x_d(14, 2));
-                asm.emit(a64::fmov_x_d(15, 3));
-                self.xmm_store_pair_home(dst, 14, 15);
-                self.vex_zero_upper(dst);
+                self.xmm_mark_dirty(dst);
+                if matches!(form, SseForm::VexPack { .. })
+                    && !matches!(
+                        self.insns[..self.k].last().and_then(|(_, _, plan)| plan.sse),
+                        Some(SseForm::VexPack { dst: prev, .. }) if prev == dst
+                    )
+                {
+                    // VexPack is always 128-bit. A preceding pack to this
+                    // destination already cleared its upper half.
+                    self.vex_zero_upper(dst);
+                }
             }
             SseForm::VexMove128 {
                 bits,
@@ -9761,69 +9758,51 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::tbl16b(dreg, 3, 2));
                 self.xmm_mark_dirty(dst);
             }
-            SseForm::Pack { kind, dst, src } => {
-                // TURBO_SSE S3: the narrowed halves (v2/v3, low quadword each) come from
-                // the homes (the source in v1 for a memory operand) and are stored back
-                // as the two quadwords of the destination home.
-                let dreg = Self::xmm_home(dst);
-                let sreg = match src {
-                    Sse3Source::Register(src) => {
-                        self.xmm_ensure(src);
-                        Self::xmm_home(src)
-                    }
-                    Sse3Source::Memory(mem) => {
-                        self.m128_source(&mem);
-                        self.asm.emit(a64::ldr_q(1, 13, 0));
-                        if self.memory_order == super::MemoryOrder::Tso {
-                            self.asm.emit(0xD503_39BF); // DMB ISHLD
-                        }
-                        1
-                    }
-                };
-                self.xmm_ensure(dst);
-                let asm = &mut self.asm;
-                match kind {
-                    PackKind::Sswb => {
-                        asm.emit(a64::sqxtn8b(2, dreg));
-                        asm.emit(a64::sqxtn8b(3, sreg));
-                    }
-                    PackKind::Uswb => {
-                        asm.emit(a64::sqxtun8b(2, dreg));
-                        asm.emit(a64::sqxtun8b(3, sreg));
-                    }
-                    PackKind::Ssdw => {
-                        asm.emit(a64::sqxtn4h(2, dreg));
-                        asm.emit(a64::sqxtn4h(3, sreg));
-                    }
-                    PackKind::Usdw => {
-                        asm.emit(a64::sqxtun4h(2, dreg));
-                        asm.emit(a64::sqxtun4h(3, sreg));
-                    }
-                }
-                asm.emit(a64::fmov_x_d(14, 2));
-                asm.emit(a64::fmov_x_d(15, 3));
-                self.xmm_store_pair_home(dst, 14, 15);
-            }
             SseForm::Pinsrw {
                 dst,
                 src,
                 lane,
                 bytes,
             } => {
-                // The source lane first (a memory helper may clobber the SIMD registers and
-                // x16), then the destination quadwords in x14/x15 with the lane inserted.
-                self.source_value(src, T0, lane_size(bytes), &[]);
+                // Finish the potentially faulting read before modifying the home.
+                let value = match src {
+                    Operand::Register(view) => self.low_in(view, T0),
+                    Operand::Memory(mem) if self.can_preserve_load_homes() => {
+                        self.segmented_address(&mem, mem.segment);
+                        self.load_mem_preserving(bytes, T0, &[], None, LoadPreserve::XmmHomes);
+                        T0
+                    }
+                    _ => {
+                        self.source_value(src, T0, lane_size(bytes), &[]);
+                        T0
+                    }
+                };
                 self.xmm_ensure(dst);
-                self.xmm_pair_gpr(14, 15, dst);
+                let home = Self::xmm_home(dst);
                 let asm = &mut self.asm;
-                let bytepos = bytes * u32::from(lane);
-                let quad = if bytepos < 8 { 14 } else { 15 };
+                let lane = u32::from(lane);
                 if bytes == 8 {
-                    asm.emit(a64::mov_reg(true, quad, T0));
+                    asm.emit(a64::fmov_d_x(0, value));
+                    asm.emit(a64::ins_d(home, 0, lane));
+                } else if bytes == 4 {
+                    asm.emit(a64::fmov_s_w(0, value));
+                    asm.emit(a64::ins_s(home, 0, lane));
                 } else {
-                    asm.emit(a64::bfi(true, quad, T0, (bytepos % 8) * 8, bytes * 8));
+                    // Rotate the low byte/word and its mask into place. BIT
+                    // ignores the remaining bits of a pinned source and reads
+                    // the old destination only at the final merge.
+                    let offset = lane * bytes;
+                    let mask = if bytes == 1 { 0xff } else { 0xffff };
+                    asm.emit(a64::movz(false, T1, mask, 0));
+                    asm.emit(a64::fmov_s_w(1, T1));
+                    asm.emit(a64::fmov_s_w(0, value));
+                    if offset != 0 {
+                        asm.emit(a64::ext16b(1, 1, 1, 16 - offset));
+                        asm.emit(a64::ext16b(0, 0, 0, 16 - offset));
+                    }
+                    asm.emit(a64::vbit16b(home, 0, 1));
                 }
-                self.xmm_store_pair_home(dst, 14, 15);
+                self.xmm_mark_dirty(dst);
             }
             SseForm::FpArith {
                 kind,
@@ -10437,30 +10416,14 @@ impl<'e> Ctx<'e> {
                 self.mmx_gate();
                 self.mmx_load_src(src, 15);
                 self.mmx_load(dst, 14);
-                {
-                    let asm = &mut self.asm;
-                    asm.emit(a64::fmov_d_x(0, 14));
-                    asm.emit(a64::fmov_d_x(1, 15));
-                    match kind {
-                        PackKind::Sswb => {
-                            asm.emit(a64::sqxtn8b(2, 0));
-                            asm.emit(a64::sqxtn8b(3, 1));
-                        }
-                        PackKind::Uswb => {
-                            asm.emit(a64::sqxtun8b(2, 0));
-                            asm.emit(a64::sqxtun8b(3, 1));
-                        }
-                        PackKind::Ssdw => {
-                            asm.emit(a64::sqxtn4h(2, 0));
-                            asm.emit(a64::sqxtn4h(3, 1));
-                        }
-                        PackKind::Usdw => unreachable!("PACKUSDW has no MMX form"),
-                    }
-                    asm.emit(a64::fmov_x_d(14, 2));
-                    asm.emit(a64::fmov_x_d(15, 3));
-                    asm.emit(a64::ubfx(true, 15, 15, 0, 32));
-                    asm.emit(a64::orr_reg_shift(true, 14, 14, 15, LSL, 32));
-                }
+                // Each operand occupies just 64 bits. Narrow the concatenated
+                // inputs once, preserving the order of their elements.
+                let asm = &mut self.asm;
+                asm.emit(a64::fmov_d_x(0, 14));
+                asm.emit(a64::fmov_d_x(1, 15));
+                asm.emit(a64::ins_d(0, 1, 1));
+                asm.emit(kind.narrow(0, 0));
+                asm.emit(a64::fmov_x_d(14, 0));
                 self.mmx_enter();
                 self.mmx_write(dst, 14);
             }
