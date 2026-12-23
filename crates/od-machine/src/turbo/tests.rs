@@ -25540,6 +25540,47 @@ fn assembly_buffer_is_reused_only_after_publication() {
 }
 
 #[test]
+fn alternating_memory_and_plain_blocks_republish_only_current_words_and_links() {
+    use super::CodeMode::Supervisor;
+    use super::jit::{Compiled, compile_limited};
+
+    let mut memory = [0x90; 4096];
+    for chunk in memory[..18].chunks_exact_mut(3) {
+        chunk.copy_from_slice(&[0x48, 0x89, 0x07]); // mov [rdi], rax
+    }
+    memory[18..20].copy_from_slice(&[0xeb, 0xfe]); // jmp $
+    let mut plain = [0x90; 4096];
+    plain[..5].copy_from_slice(&[0x48, 0xff, 0xc0, 0xeb, 0xfe]); // inc rax; jmp $
+
+    let m = Machine::new(0xb207);
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    let mut compile = |page: &[u8; 4096], expected, bytes| {
+        e.reset(m.bus.physical_memory());
+        let block = compile_limited(
+            e,
+            CODE,
+            CODE >> 12,
+            page.as_ptr(),
+            context(),
+            Supervisor,
+            super::MAX_BLOCK,
+            None,
+        );
+        assert!(matches!(block, Compiled::Block(_, len, size) if (len, size) == (expected, bytes)));
+        assert_eq!(e.chain_sites.len(), 1);
+        assert_eq!(e.chain_sites[0].1, CODE + bytes - 2);
+        (e.generated_words_for_test(), e.chain_sites.clone())
+    };
+
+    let stores = compile(&memory, 7, 20);
+    let register = compile(&plain, 2, 5);
+    assert_ne!(stores.0, register.0);
+    assert_eq!(compile(&memory, 7, 20), stores);
+    assert_eq!(compile(&plain, 2, 5), register);
+}
+
+#[test]
 fn assembly_retry_publishes_only_the_shorter_prefix_and_its_links() {
     use super::CodeMode::Compatibility32;
     use super::jit::{Compiled, compile_limited};

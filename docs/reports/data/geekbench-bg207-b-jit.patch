@@ -1,0 +1,162 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5952,6 +5952,15 @@
+     ScalarFpChain,
+ }
+
++/// Temporary exits and memory stubs. A published block retains only the empty vectors.
++#[derive(Default)]
++pub(super) struct ExitBuffers {
++    slow: Vec<SlowStub>,
++    exits: Vec<(Label, u64, usize, Defined, u16)>,
++    /// S7-32: the ends of plain loads and stores whose access went to a device.
++    mmio_tails: Vec<MmioTail>,
++}
++
+ struct SlowStub {
+     entry: Label,
+     resume: Label,
+@@ -6340,15 +6349,12 @@
+     gpr: u32,
+     fs_base: u32,
+     gs_base: u32,
+-    slow: Vec<SlowStub>,
+-    exits: Vec<(Label, u64, usize, Defined, u16)>,
++    buffers: ExitBuffers,
+     /// Exits after an instruction that retired and changed code or tables: (label, next RIP,
+     /// index, definedness).
+     leaves: Vec<(Label, u64, usize, Defined, u16)>,
+     /// Exits of a partial REP (the instruction did not retire).
+     partials: Vec<(Label, u64, usize, Defined, u16)>,
+-    /// S7-32: the ends of plain loads and stores whose access went to a device.
+-    mmio_tails: Vec<MmioTail>,
+     /// After an RDTSC: (boundary exit, short-budget exit, next RIP, index, definedness so far).
+     boundaries: Vec<(Label, Label, u64, usize, Defined, u16)>,
+     /// S7-32 J1c: the loop's boundary after a CR8 write that made a vector deliverable (its
+@@ -6570,7 +6576,7 @@
+             return label;
+         }
+         let label = self.asm.label();
+-        self.exits.push((
++        self.buffers.exits.push((
+             label,
+             self.rip,
+             self.k,
+@@ -7223,7 +7229,7 @@
+         self.asm.bind(resume);
+         let exit = self.exit_before();
+         let tail = mmio.map(|rest| self.mmio_tail(rest));
+-        self.slow.push(SlowStub {
++        self.buffers.slow.push(SlowStub {
+             fp_on_miss,
+             cross128: None,
+             entry: slow,
+@@ -7257,7 +7263,7 @@
+         self.asm.bind(resume);
+         let exit = self.exit_before();
+         let tail = mmio.then(|| self.mmio_tail(MmioRest::Store));
+-        self.slow.push(SlowStub {
++        self.buffers.slow.push(SlowStub {
+             fp_on_miss: FpOnMiss::None,
+             cross128: None,
+             entry: slow,
+@@ -7387,7 +7393,7 @@
+     /// S7-32: the out-of-line end of the current instruction after an access through a device.
+     fn mmio_tail(&mut self, rest: MmioRest) -> Label {
+         let label = self.asm.label();
+-        self.mmio_tails.push(MmioTail {
++        self.buffers.mmio_tails.push(MmioTail {
+             label,
+             rest,
+             next: self.next_rip,
+@@ -8039,7 +8045,7 @@
+             self.asm.cbnz_to(true, 15, exit);
+         }
+         let exit = self.exit_before();
+-        self.slow.push(SlowStub {
++        self.buffers.slow.push(SlowStub {
+             fp_on_miss: FpOnMiss::None,
+             cross128: None,
+             entry: slow,
+@@ -8788,7 +8794,7 @@
+         };
+         self.tlb_check_regs(span, write, slow, addend, tag);
+         let exit = self.exit_before();
+-        self.slow.push(SlowStub {
++        self.buffers.slow.push(SlowStub {
+             fp_on_miss: match previous {
+                 None => FpOnMiss::None,
+                 Some(prev) if prev.carry => FpOnMiss::Commit,
+@@ -20487,6 +20493,7 @@
+     let mut detail_regions = Vec::new();
+     let offsets = engine.offsets;
+     let links = std::mem::take(&mut engine.chain_sites);
++    let buffers = std::mem::take(&mut engine.exit_buffers);
+     let mut ctx = Ctx {
+         asm: engine.assembly.take().unwrap_or_else(Asm::new),
+         engine: &*engine,
+@@ -20496,11 +20503,9 @@
+         gpr: offsets.gpr,
+         fs_base: offsets.fs_base,
+         gs_base: offsets.gs_base,
+-        slow: Vec::new(),
+-        exits: Vec::new(),
++        buffers,
+         leaves: Vec::new(),
+         partials: Vec::new(),
+-        mmio_tails: Vec::new(),
+         boundaries: Vec::new(),
+         boundaries_after: Vec::new(),
+         boundaries_before: Vec::new(),
+@@ -20634,7 +20639,7 @@
+     let exit_common = ctx.engine.exit_common;
+     ctx.asm.b_abs(exit_common);
+     // Slow stubs.
+-    let slow = std::mem::take(&mut ctx.slow);
++    let mut slow = std::mem::take(&mut ctx.buffers.slow);
+     let mut scalar_miss = MemoryCall::default();
+     // MOVUPS shares the prologue even for one site (fill or split).
+     // A single aligned fill needs no local call at all.
+@@ -20647,7 +20652,7 @@
+     let mut miss128 = [MemoryCall::default(); 2];
+     let share_plain = slow.len() > 1 && slow.iter().filter(|s| s.plain_memory()).nth(1).is_some();
+     let mut plain_miss = MemoryCall::default();
+-    for mut stub in slow {
++    for mut stub in slow.drain(..) {
+         ctx.asm.bind(stub.entry);
+         if stub.fp_on_miss == FpOnMiss::ScalarChain {
+             stub.scalar_load_miss(&mut ctx, &mut scalar_miss);
+@@ -20741,8 +20746,8 @@
+     }
+     // S7-32: the ends of the loads and stores that went to a device: the rest of the instruction,
+     // then the boundary after it belongs to the loop (it asks the interrupt source again).
+-    let tails = std::mem::take(&mut ctx.mmio_tails);
+-    for tail in tails {
++    let mut tails = std::mem::take(&mut ctx.buffers.mmio_tails);
++    for tail in tails.drain(..) {
+         ctx.asm.bind(tail.label);
+         ctx.xmm_flush_mask(tail.homes);
+         ctx.load_end(tail.rest);
+@@ -20755,8 +20760,8 @@
+         ctx.asm.b_abs(exit_common);
+     }
+     // Exits before an instruction.
+-    let exits = std::mem::take(&mut ctx.exits);
+-    for (label, exit_rip, k, defined, homes) in exits {
++    let mut exits = std::mem::take(&mut ctx.buffers.exits);
++    for (label, exit_rip, k, defined, homes) in exits.drain(..) {
+         ctx.asm.bind(label);
+         ctx.xmm_flush_mask(homes);
+         ctx.emit_defined(defined);
+@@ -20866,6 +20871,11 @@
+     }
+     asm.clear();
+     engine.assembly = Some(asm);
++    engine.exit_buffers = ExitBuffers {
++        slow,
++        exits,
++        mmio_tails: tails,
++    };
+     // PC detail uses word indices. Publish absolute patch sites only after it has copied them.
+     for (word, _) in &mut links {
+         *word = base + *word * 4;

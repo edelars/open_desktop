@@ -1,0 +1,18 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -1768,6 +1768,7 @@
+     slow_insns: HashMap<(u64, u64), od_isa::long_decode::Instruction>,
+     /// Empty assembler retained after publishing a block. Failed attempts drop their scratch.
+     assembly: Option<od_jit::arm64::a64::Asm>,
++    exit_buffers: jit::ExitBuffers,
+     /// Decodes made by the last translation (filled by `jit::compile_limited`).
+     pending_decodes: Vec<(u64, od_isa::long_decode::Instruction, jit::Plan)>,
+     /// The decode of the instruction at which the last run stopped.
+@@ -2345,6 +2346,7 @@
+             slow_insns: HashMap::default(),
+             slow_decode: None,
+             assembly: None,
++            exit_buffers: jit::ExitBuffers::default(),
+             pending_decodes: Vec::new(),
+             last_page: u64::MAX,
+             last_leaf: u64::MAX,

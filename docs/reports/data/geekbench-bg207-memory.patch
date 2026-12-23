@@ -1,0 +1,43 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5961,6 +5961,15 @@
+     mmio_tails: Vec<MmioTail>,
+ }
+
++impl ExitBuffers {
++    pub(super) fn reserved_bytes(&self) -> [usize; 3] {
++        fn bytes<T>(v: &Vec<T>) -> usize {
++            v.capacity() * std::mem::size_of::<T>()
++        }
++        [bytes(&self.slow), bytes(&self.exits), bytes(&self.mmio_tails)]
++    }
++}
++
+ struct SlowStub {
+     entry: Label,
+     resume: Label,
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -29162,6 +29162,7 @@
+                 if i == 0 {
+                     cold_ns = elapsed;
+                     bytes = e.arena.used;
++                    eprintln!("MEM {form} {mode} {} {:?}", std::mem::size_of_val(&e.exit_buffers), e.exit_buffers.reserved_bytes());
+                     assert_eq!(difference(&r, &m, &view(&expected), &view(&out)), None);
+                 } else {
+                     rebuild_ns += elapsed;
+@@ -29207,4 +29208,13 @@
+             );
+         }
+     }
+-}
++    let m = Machine::new(0xb206);
++    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
++    let e = engine.get();
++    let page = [0x61; 4096];
++    if let super::jit::Compiled::Block(_, len, _) = super::jit::compile_limited(
++        e, CODE, CODE >> 12, page.as_ptr(), context(), super::CodeMode::Compatibility32, super::MAX_BLOCK, None,
++    ) {
++        eprintln!("MEM popad len={len} {} {:?}", std::mem::size_of_val(&e.exit_buffers), e.exit_buffers.reserved_bytes());
++    }
++}
