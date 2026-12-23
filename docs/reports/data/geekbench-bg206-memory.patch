@@ -1,0 +1,41 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -1412,6 +1412,13 @@
+             fixups: Vec::new(),
+             externals: Vec::new(),
+         }
++    }
++
++    pub fn reserved_bytes(&self) -> [usize; 4] {
++        fn bytes<T>(v: &Vec<T>) -> usize {
++            v.capacity() * std::mem::size_of::<T>()
++        }
++        [bytes(&self.words), bytes(&self.labels), bytes(&self.fixups), bytes(&self.externals)]
+     }
+
+     /// Start an independent assembly, retaining storage. All previous labels are invalid.
+--- a/crates/od-machine/src/turbo/tests.rs
++++ b/crates/od-machine/src/turbo/tests.rs
+@@ -29162,6 +29162,7 @@
+                 if i == 0 {
+                     cold_ns = elapsed;
+                     bytes = e.arena.used;
++                    eprintln!("MEM {form} {mode} {} {:?}", std::mem::size_of_val(&e.assembly), e.assembly.as_ref().unwrap().reserved_bytes());
+                     assert_eq!(difference(&r, &m, &view(&expected), &view(&out)), None);
+                 } else {
+                     rebuild_ns += elapsed;
+@@ -29207,4 +29208,13 @@
+             );
+         }
+     }
+-}
++    let m = Machine::new(0xb206);
++    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
++    let e = engine.get();
++    let page = [0x61; 4096];
++    if let super::jit::Compiled::Block(_, len, _) = super::jit::compile_limited(
++        e, CODE, CODE >> 12, page.as_ptr(), context(), super::CodeMode::Compatibility32, super::MAX_BLOCK, None,
++    ) {
++        eprintln!("MEM popad len={len} {} {:?}", std::mem::size_of_val(&e.assembly), e.assembly.as_ref().unwrap().reserved_bytes());
++    }
++}

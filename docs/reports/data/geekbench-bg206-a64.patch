@@ -1,0 +1,18 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -1413,6 +1413,15 @@
+             externals: Vec::new(),
+         }
+     }
++
++    /// Start an independent assembly, retaining storage. All previous labels are invalid.
++    pub fn clear(&mut self) {
++        self.words.clear();
++        self.labels.clear();
++        self.fixups.clear();
++        self.externals.clear();
++    }
++
+     #[inline]
+     pub fn emit(&mut self, word: u32) {
+         self.words.push(word);

@@ -20486,8 +20486,9 @@ fn emit_decoded_prefix(
         detail_fetches.and_then(|fetches| detail_fetch_bytes(fetches, rip, end_rip));
     let mut detail_regions = Vec::new();
     let offsets = engine.offsets;
+    let links = std::mem::take(&mut engine.chain_sites);
     let mut ctx = Ctx {
-        asm: Asm::new(),
+        asm: engine.assembly.take().unwrap_or_else(Asm::new),
         engine: &*engine,
         insns: &insns,
         memory_order: engine.memory_order,
@@ -20524,7 +20525,7 @@ fn emit_decoded_prefix(
         block_page: rip >> 12,
         // A crossing instruction depends on the translation of the next page as well.
         chain,
-        links: Vec::new(),
+        links,
         home_valid: [false; 16],
         home_dirty: [false; 16],
     };
@@ -20847,26 +20848,28 @@ fn emit_decoded_prefix(
         Err("b14 out of range") => return Err(()),
         Err(_) => return Ok(Compiled::Slow),
     }
-    let code = std::mem::take(&mut ctx.asm.words);
-    let links = std::mem::take(&mut ctx.links);
-    engine.arena.commit(base, &code);
+    let mut asm = ctx.asm;
+    let mut links = ctx.links;
+    engine.arena.commit(base, &asm.words);
     if let Some(map) = engine.pc_map.as_deref_mut() {
         map.block(base, words, rip, end_rip, page, mode, engine.memory_order);
         if capture_detail {
             map.detail(
                 base,
                 rip,
-                &code,
+                &asm.words,
                 detail_regions,
                 links.iter().map(|(word, _)| *word).collect(),
                 detail_guest_bytes,
             );
         }
     }
-    engine.chain_sites.extend(
-        links
-            .into_iter()
-            .map(|(word, target)| (base + word * 4, target)),
-    );
+    asm.clear();
+    engine.assembly = Some(asm);
+    // PC detail uses word indices. Publish absolute patch sites only after it has copied them.
+    for (word, _) in &mut links {
+        *word = base + *word * 4;
+    }
+    engine.chain_sites = links;
     Ok(Compiled::Block(base, len, end_rip.wrapping_sub(rip)))
 }

@@ -1413,6 +1413,15 @@ impl Asm {
             externals: Vec::new(),
         }
     }
+
+    /// Start an independent assembly, retaining storage. All previous labels are invalid.
+    pub fn clear(&mut self) {
+        self.words.clear();
+        self.labels.clear();
+        self.fixups.clear();
+        self.externals.clear();
+    }
+
     #[inline]
     pub fn emit(&mut self, word: u32) {
         self.words.push(word);
@@ -4075,6 +4084,51 @@ mod tests {
                 (0x8b090041, "add x1, x2, x9"),
             ],
         );
+    }
+
+    #[test]
+    fn asm_clear_reuses_capacity_without_reusing_old_fixups() {
+        let mut a = Asm::new();
+        let start = a.label();
+        let end = a.label();
+        a.bind(start);
+        a.b_to(end);
+        a.b_abs(0x10_0020);
+        a.emit(nop());
+        a.bind(end);
+        a.b_to(start);
+        a.finish(0x10_0000).unwrap();
+        assert_eq!(a.words, [b(3), b(7), nop(), b(-3)]);
+
+        let capacities = |a: &Asm| {
+            (
+                a.words.capacity(),
+                a.labels.capacity(),
+                a.fixups.capacity(),
+                a.externals.capacity(),
+            )
+        };
+        let before = capacities(&a);
+        a.clear();
+        assert!(
+            a.words.is_empty()
+                && a.labels.is_empty()
+                && a.fixups.is_empty()
+                && a.externals.is_empty()
+        );
+        assert_eq!(capacities(&a), before);
+
+        let start = a.label();
+        let end = a.label();
+        a.bind(start);
+        a.b_cond_to(Cond::Eq, end);
+        a.emit(nop());
+        a.bind(end);
+        a.b_to(start);
+        a.b_abs(0x20_0020);
+        a.finish(0x20_0000).unwrap();
+        assert_eq!(a.words, [b_cond(Cond::Eq, 2), nop(), b(-2), b(5)]);
+        assert_eq!(capacities(&a), before);
     }
 
     #[test]

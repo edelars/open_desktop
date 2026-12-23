@@ -11224,12 +11224,18 @@ fn tso_kick_skips_the_patch_word_and_keeps_the_full_target() {
 fn pc_detail_marks_mutable_direct_links_without_changing_ranges() {
     let mut machine = Machine::new(322);
     machine.code(CODE, &[0xeb, 0xfe]); // jmp to itself; published link is patched afterwards.
+    machine.code(CODE + 0x20, &[0x83, 0xc0, 1, 0xeb, 0xfe]); // add eax,1; jmp $
     let mut engine = TurboEngine::new(super::test_arena().expect("test arena")).unwrap();
     engine.pc_map = Some(Box::new(super::pc_map::PcMap::new("unused".into())));
     engine.pc_map.as_mut().unwrap().enable_detail_for_test(CODE);
     let report = run_turbo(&mut machine, &mut engine, 2);
     assert_eq!(report.instructions_executed, 2);
     let details = engine.pc_map.as_ref().unwrap().details_for_test();
+    // Reuse the emitter for a different block before inspecting the first recording.
+    machine.state.rip = CODE + 0x20;
+    let report = run_turbo(&mut machine, &mut engine, 2);
+    assert_eq!(report.instructions_executed, 2);
+    assert_eq!(engine.pc_map.as_ref().unwrap().details_for_test(), details);
     let (_, _, base, _, words, regions, links) = &details[0];
     assert!(!links.is_empty());
     assert!(
@@ -25485,6 +25491,96 @@ fn compile_limited_reuses_decodes_without_leaking_a_previous_prefix_or_tail() {
     assert!(matches!(compile(e, 4095, Supervisor), Compiled::Crossing));
     assert!(e.pending_decodes.is_empty());
     assert_eq!(e.pending_decodes.as_ptr(), buffer);
+}
+
+#[test]
+fn assembly_buffer_is_reused_only_after_publication() {
+    use super::CodeMode::Supervisor;
+    use super::jit::{Compiled, compile_limited};
+
+    let mut page = [0x90; 4096];
+    page[..2].copy_from_slice(&[0xeb, 0xfe]); // jmp $
+    let m = Machine::new(0xb206);
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    let compile = |e: &mut TurboEngine| {
+        compile_limited(
+            e,
+            CODE,
+            CODE >> 12,
+            page.as_ptr(),
+            context(),
+            Supervisor,
+            1,
+            None,
+        )
+    };
+    let scratch = |e: &TurboEngine| {
+        let asm = e.assembly.as_ref().unwrap();
+        assert!(asm.words.is_empty() && asm.externals.is_empty());
+        asm.words.as_ptr()
+    };
+
+    assert!(matches!(compile(e), Compiled::Block(_, 1, 2)));
+    let buffer = scratch(e);
+    assert!(matches!(compile(e), Compiled::Block(_, 1, 2)));
+    assert_eq!(scratch(e), buffer);
+
+    // A failed reservation leaves neither a published block nor a partially filled assembler.
+    let used = e.arena.used;
+    let size = e.arena.size;
+    e.arena.size = used;
+    assert!(matches!(compile(e), Compiled::NoSpace));
+    assert_eq!(e.arena.used, used);
+    assert!(e.assembly.is_none());
+    e.arena.size = size;
+    assert!(matches!(compile(e), Compiled::Block(_, 1, 2)));
+    assert!(e.arena.used > used);
+    scratch(e);
+}
+
+#[test]
+fn assembly_retry_publishes_only_the_shorter_prefix_and_its_links() {
+    use super::CodeMode::Compatibility32;
+    use super::jit::{Compiled, compile_limited};
+
+    // Each POPAD emits two passes over eight stack slots. At MAX_BLOCK
+    // the prologue's TBNZ cannot reach the budget exit.
+    let page = [0x61; 4096];
+    let m = Machine::new(0xb206);
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    let compile = |e: &mut TurboEngine, limit| {
+        compile_limited(
+            e,
+            CODE,
+            CODE >> 12,
+            page.as_ptr(),
+            context(),
+            Compatibility32,
+            limit,
+            None,
+        )
+    };
+    let Compiled::Block(base, len, bytes) = compile(e, super::MAX_BLOCK) else {
+        panic!("POPAD must compile after a shorter retry");
+    };
+    assert!((1..super::MAX_BLOCK).contains(&len));
+    assert_eq!(bytes, len as u64);
+    let words = e.generated_words_for_test();
+    let sites = e.chain_sites.clone();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].1, CODE + bytes);
+    assert!((base..base + words.len() * 4).contains(&sites[0].0));
+
+    // Compile exactly the accepted prefix at the same address after reset.
+    e.reset(m.bus.physical_memory());
+    assert!(matches!(
+        compile(e, len),
+        Compiled::Block(at, count, size) if (at, count, size) == (base, len, bytes)
+    ));
+    assert_eq!(e.generated_words_for_test(), words);
+    assert_eq!(e.chain_sites, sites);
 }
 
 #[test]

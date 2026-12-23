@@ -1766,6 +1766,8 @@ pub(crate) struct TurboEngine {
     /// Decodes of instructions the generated code stops before, by (RIP, physical page); without
     /// the code mode: the decoder does not depend on the CPL.
     slow_insns: HashMap<(u64, u64), od_isa::long_decode::Instruction>,
+    /// Empty assembler retained after publishing a block. Failed attempts drop their scratch.
+    assembly: Option<od_jit::arm64::a64::Asm>,
     /// Decodes made by the last translation (filled by `jit::compile_limited`).
     pending_decodes: Vec<(u64, od_isa::long_decode::Instruction, jit::Plan)>,
     /// The decode of the instruction at which the last run stopped.
@@ -2342,6 +2344,7 @@ impl TurboEngine {
             last_ref: (u64::MAX, 0),
             slow_insns: HashMap::default(),
             slow_decode: None,
+            assembly: None,
             pending_decodes: Vec::new(),
             last_page: u64::MAX,
             last_leaf: u64::MAX,
