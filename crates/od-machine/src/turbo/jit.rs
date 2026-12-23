@@ -2099,10 +2099,22 @@ enum VecKind {
     /// A NEON three-register operation on elements of `1 << size` bytes.
     Op(a64::VecOp, u32),
     And,
-    /// (NOT DEST) AND SRC.
+    /// (NOT first operand) AND second operand.
     Andn,
     Or,
     Xor,
+}
+
+impl VecKind {
+    fn encode(self, dst: u32, first: u32, second: u32) -> u32 {
+        match self {
+            Self::Op(op, size) => a64::vec3(op, size, dst, first, second),
+            Self::And => a64::vand(dst, first, second),
+            Self::Andn => a64::vbic(dst, second, first),
+            Self::Or => a64::vorr(dst, first, second),
+            Self::Xor => a64::veor(dst, first, second),
+        }
+    }
 }
 
 fn vec_logic(kind: SseLogicPermuteKind) -> Option<VecKind> {
@@ -8218,9 +8230,12 @@ impl<'e> Ctx<'e> {
     // A miss must see the old destination and all other dirty homes.
     // Each live home adds a reload on a miss and each dirty one adds
     // two stores (miss and exit). Bound this cost for wide sequences.
+    fn can_preserve_load_homes(&self) -> bool {
+        xmm_home_mask(&self.home_valid).count_ones() <= 3
+    }
+
     fn host128_load_preserving_homes(&mut self) {
-        let preserve = xmm_home_mask(&self.home_valid).count_ones() <= 3;
-        self.host128_access(false, preserve, None, None);
+        self.host128_access(false, self.can_preserve_load_homes(), None, None);
     }
 
     /// Both halves use one translation after the alignment or crossing check.
@@ -8740,6 +8755,8 @@ impl<'e> Ctx<'e> {
                 | SseForm::MmxCopy { .. }
                 | SseForm::MmxMoveXmm { to_xmm: true, .. }
                 | SseForm::Emms
+                | SseForm::VexVector { .. }
+                | SseForm::VexZeroUpper { .. }
                 | SseForm::ShiftCount { .. }
                 | SseForm::ToGpr { .. }
                 | SseForm::Pcmpistri { .. }
@@ -8996,28 +9013,20 @@ impl<'e> Ctx<'e> {
                 src,
             } => {
                 self.vex_gate();
-                let ((flo, slo), (fhi, shi)) = self.vex_bin_lanes(bits, src1, src, false);
-                self.xmm_ensure(dst);
-                for (f, s, is_hi) in [(flo, slo, false), (fhi, shi, true)] {
-                    if bits == 128 && is_hi {
-                        break;
-                    }
-                    self.asm.emit(match op {
-                        VecKind::Op(op, size) => a64::vec3(op, size, 0, f, s),
-                        VecKind::And => a64::vand(0, f, s),
-                        VecKind::Andn => a64::vbic(0, s, f),
-                        VecKind::Or => a64::vorr(0, f, s),
-                        VecKind::Xor => a64::veor(0, f, s),
-                    });
-                    if is_hi {
-                        self.vex_store_hi(0, dst);
-                    } else {
-                        let asm = &mut self.asm;
-                        asm.emit(a64::vorr(Self::xmm_home(dst), 0, 0));
-                        self.xmm_mark_dirty(dst);
-                    }
-                }
-                if bits == 128 {
+                let ((flo, slo), (fhi, shi)) = self.vex_bin_lanes(bits, src1, src, bits == 256);
+                // Both input lanes are available before the first write, even
+                // when the destination aliases a source.
+                self.asm.emit(op.encode(Self::xmm_home(dst), flo, slo));
+                self.xmm_mark_dirty(dst);
+                if bits == 256 {
+                    self.asm.emit(op.encode(0, fhi, shi));
+                    self.vex_store_hi(0, dst);
+                } else if !matches!(
+                    self.insns[..self.k].last().and_then(|(_, _, plan)| plan.sse),
+                    Some(SseForm::VexVector { bits: 128, dst: prev, .. }) if prev == dst
+                ) {
+                    // An adjacent 128-bit vector write to this destination
+                    // already cleared the upper half on every continuing path.
                     self.vex_zero_upper(dst);
                 }
             }
@@ -9128,6 +9137,12 @@ impl<'e> Ctx<'e> {
                 mem,
             } => {
                 self.vex_gate();
+                // A wide load with too many live homes will flush them at
+                // translation anyway. Do it before the alignment or crossing
+                // check so its exit need not emit a second copy of the spill.
+                if bits == 256 && !store && !self.can_preserve_load_homes() {
+                    self.xmm_flush_invalidate();
+                }
                 self.address(&mem, false);
                 if aligned && bits == 256 {
                     // 32-byte aligned: one page, one translation, both lanes.
@@ -9292,16 +9307,15 @@ impl<'e> Ctx<'e> {
             }
             SseForm::VexZeroUpper { all } => {
                 self.vex_gate();
+                // VZEROUPPER leaves both the low halves and their residency
+                // unchanged. Only VZEROALL defines new low halves.
+                self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
                 for i in 0..16u8 {
+                    self.asm.emit(a64::stp(XZR, XZR, 16, at(i)));
                     if all {
                         self.asm.emit(a64::fmov_d_x(Self::xmm_home(i), XZR));
-                    } else {
-                        // VZEROUPPER preserves bits 127:0. Load the guest's
-                        // low lane before marking this cached register dirty.
-                        self.xmm_ensure(i);
+                        self.xmm_mark_dirty(i);
                     }
-                    self.vex_zero_upper(i);
-                    self.xmm_mark_dirty(i);
                 }
             }
             SseForm::VexToGpr { src, dst, dword } => {
@@ -9598,13 +9612,7 @@ impl<'e> Ctx<'e> {
                     }
                 };
                 self.xmm_ensure(dst);
-                self.asm.emit(match op {
-                    VecKind::Op(op, size) => a64::vec3(op, size, dreg, dreg, sreg),
-                    VecKind::And => a64::vand(dreg, dreg, sreg),
-                    VecKind::Andn => a64::vbic(dreg, sreg, dreg),
-                    VecKind::Or => a64::vorr(dreg, dreg, sreg),
-                    VecKind::Xor => a64::veor(dreg, dreg, sreg),
-                });
+                self.asm.emit(op.encode(dreg, dreg, sreg));
                 self.xmm_mark_dirty(dst);
             }
             SseForm::MoveMask { dst, src } => {

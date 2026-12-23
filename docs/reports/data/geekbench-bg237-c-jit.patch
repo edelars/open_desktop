@@ -1,0 +1,170 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -2098,14 +2098,26 @@ enum PackKind {
+ enum VecKind {
+     /// A NEON three-register operation on elements of `1 << size` bytes.
+     Op(a64::VecOp, u32),
+     And,
+-    /// (NOT DEST) AND SRC.
++    /// (NOT first operand) AND second operand.
+     Andn,
+     Or,
+     Xor,
+ }
+
++impl VecKind {
++    fn encode(self, dst: u32, first: u32, second: u32) -> u32 {
++        match self {
++            Self::Op(op, size) => a64::vec3(op, size, dst, first, second),
++            Self::And => a64::vand(dst, first, second),
++            Self::Andn => a64::vbic(dst, second, first),
++            Self::Or => a64::vorr(dst, first, second),
++            Self::Xor => a64::veor(dst, first, second),
++        }
++    }
++}
++
+ fn vec_logic(kind: SseLogicPermuteKind) -> Option<VecKind> {
+     match kind {
+         SseLogicPermuteKind::And => Some(VecKind::And),
+         SseLogicPermuteKind::Andn => Some(VecKind::Andn),
+@@ -5695,8 +5707,10 @@ struct Ctx<'e> {
+     /// The XMM gate is fixed for a run, even across helpers and XMM spills.
+     xmm_checked: bool,
+     /// The first VEX gate dominates subsequent VEX instructions in this block.
+     vex_checked: bool,
++    /// The immediately following instruction may reuse this committed zero.
++    zero_upper_next: Option<(usize, u8)>,
+     /// Instruction index immediately following a committed MMX entry.
+     mmx_entered_next: Option<usize>,
+     /// Conservative per-block state: a predecessor may have left a deferred FPSR.
+     /// Conditional helper calls cannot clear this compile-time flag; exits do not rejoin.
+@@ -8739,8 +8753,10 @@ impl<'e> Ctx<'e> {
+                 | SseForm::MmxMove { .. }
+                 | SseForm::MmxCopy { .. }
+                 | SseForm::MmxMoveXmm { to_xmm: true, .. }
+                 | SseForm::Emms
++                | SseForm::VexVector { .. }
++                | SseForm::VexZeroUpper { .. }
+                 | SseForm::ShiftCount { .. }
+                 | SseForm::ToGpr { .. }
+                 | SseForm::Pcmpistri { .. }
+                 | SseForm::PcmpistriMemory { .. }
+@@ -8995,30 +9011,17 @@ impl<'e> Ctx<'e> {
+                 src1,
+                 src,
+             } => {
+                 self.vex_gate();
+-                let ((flo, slo), (fhi, shi)) = self.vex_bin_lanes(bits, src1, src, false);
+-                self.xmm_ensure(dst);
+-                for (f, s, is_hi) in [(flo, slo, false), (fhi, shi, true)] {
+-                    if bits == 128 && is_hi {
+-                        break;
+-                    }
+-                    self.asm.emit(match op {
+-                        VecKind::Op(op, size) => a64::vec3(op, size, 0, f, s),
+-                        VecKind::And => a64::vand(0, f, s),
+-                        VecKind::Andn => a64::vbic(0, s, f),
+-                        VecKind::Or => a64::vorr(0, f, s),
+-                        VecKind::Xor => a64::veor(0, f, s),
+-                    });
+-                    if is_hi {
+-                        self.vex_store_hi(0, dst);
+-                    } else {
+-                        let asm = &mut self.asm;
+-                        asm.emit(a64::vorr(Self::xmm_home(dst), 0, 0));
+-                        self.xmm_mark_dirty(dst);
+-                    }
+-                }
+-                if bits == 128 {
++                let ((flo, slo), (fhi, shi)) = self.vex_bin_lanes(bits, src1, src, bits == 256);
++                // Both input lanes are available before the first write, even
++                // when the destination aliases a source.
++                self.asm.emit(op.encode(Self::xmm_home(dst), flo, slo));
++                self.xmm_mark_dirty(dst);
++                if bits == 256 {
++                    self.asm.emit(op.encode(0, fhi, shi));
++                    self.vex_store_hi(0, dst);
++                } else {
+                     self.vex_zero_upper(dst);
+                 }
+             }
+             SseForm::ShiftCount {
+@@ -9291,18 +9294,25 @@ impl<'e> Ctx<'e> {
+                 self.cvt_to_int(double, truncate, dst, src);
+             }
+             SseForm::VexZeroUpper { all } => {
+                 self.vex_gate();
+-                for i in 0..16u8 {
+-                    if all {
+-                        self.asm.emit(a64::fmov_d_x(Self::xmm_home(i), XZR));
+-                    } else {
+-                        // VZEROUPPER preserves bits 127:0. Load the guest's
+-                        // low lane before marking this cached register dirty.
+-                        self.xmm_ensure(i);
++                // Clear whole banks after both gates. VZEROUPPER does not
++                // touch the low halves, including resident dirty values.
++                self.asm.emit(a64::fmov_d_x(0, XZR));
++                for bank in [super::CTX_YMM_HI, super::CTX_XMM] {
++                    self.asm.emit(a64::ldr_imm(8, 16, 21, bank));
++                    for i in 0..16 {
++                        self.asm.emit(a64::str_q(0, 16, i * 16));
++                    }
++                    if !all {
++                        break;
+                     }
+-                    self.vex_zero_upper(i);
+-                    self.xmm_mark_dirty(i);
++                }
++                if all {
++                    // VZEROALL supersedes every low half. Earlier side exits
++                    // still flush the homes in their own snapshots.
++                    self.home_valid = [false; 16];
++                    self.home_dirty = [false; 16];
+                 }
+             }
+             SseForm::VexToGpr { src, dst, dword } => {
+                 self.vex_gate();
+@@ -9597,15 +9607,9 @@ impl<'e> Ctx<'e> {
+                         1
+                     }
+                 };
+                 self.xmm_ensure(dst);
+-                self.asm.emit(match op {
+-                    VecKind::Op(op, size) => a64::vec3(op, size, dreg, dreg, sreg),
+-                    VecKind::And => a64::vand(dreg, dreg, sreg),
+-                    VecKind::Andn => a64::vbic(dreg, sreg, dreg),
+-                    VecKind::Or => a64::vorr(dreg, dreg, sreg),
+-                    VecKind::Xor => a64::veor(dreg, dreg, sreg),
+-                });
++                self.asm.emit(op.encode(dreg, dreg, sreg));
+                 self.xmm_mark_dirty(dst);
+             }
+             SseForm::MoveMask { dst, src } => {
+                 // Per quadword: the sign bits of its bytes (bits 8i + 7) times 0x0002040810204081
+@@ -11071,8 +11075,15 @@ impl<'e> Ctx<'e> {
+     }
+
+     /// TURBO_AVX A6: zero the upper half of guest register `dst` in ctx.ymm_hi.
+     fn vex_zero_upper(&mut self, dst: u8) {
++        // The previous instruction cleared this lane on every path reaching
++        // its successor. Any intervening instruction breaks the chain.
++        let known_zero = self.zero_upper_next == Some((self.k, dst));
++        self.zero_upper_next = Some((self.k + 1, dst));
++        if known_zero {
++            return;
++        }
+         let asm = &mut self.asm;
+         asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+         asm.emit(a64::stp(XZR, XZR, 16, i32::from(dst) * 16));
+     }
+@@ -19576,8 +19587,9 @@ fn emit_decoded_prefix(
+         packed_env: [None; 2],
+         fma_range_next: None,
+         xmm_checked: false,
+         vex_checked: false,
++        zero_upper_next: None,
+         mmx_entered_next: None,
+         deferred_fpsr_may_be_live: true,
+         defined: Defined::IDENTITY,
+         block_page: rip >> 12,

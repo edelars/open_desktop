@@ -12974,6 +12974,143 @@ fn sse_cvt_conversions_match_the_general_step() {
 }
 
 #[test]
+fn vex_zero_upper_all_preserve_and_clear_vector_state() {
+    let mut asm = Asm::new(CODE);
+    asm.raw(&[0x66, 0x0f, 0xef, 0xc1]); // pxor xmm0,xmm1 (dirty low XMM)
+    asm.raw(&[0xc5, 0xf8, 0x77]); // vzeroupper
+    asm.enc_vex3wl(1, 1, false, false, 0xef, 14, 15, Rm::R(0), &[]); // vpxor xmm14,xmm15,xmm0
+    asm.enc_vex3wl(1, 1, false, true, 0xfe, 15, 14, Rm::R(15), &[]); // vpaddd ymm15,ymm14,ymm15
+    asm.enc_vex3wl(1, 2, false, true, 0x7f, 15, 0, Rm::M(RBX, 0), &[]); // vmovdqu [rbx],ymm15
+    asm.raw(&[0xc5, 0xfc, 0x77]); // vzeroall
+    asm.enc_vex3wl(1, 1, false, false, 0xfe, 8, 8, Rm::R(9), &[]); // vpaddd xmm8,xmm8,xmm9
+    asm.enc_vex3wl(1, 1, false, true, 0xef, 14, 14, Rm::R(15), &[]); // vpxor ymm14,ymm14,ymm15
+    asm.enc_vex3wl(1, 2, false, true, 0x7f, 14, 0, Rm::M(RBX, 32), &[]); // vmovdqu [rbx+32],ymm14
+    let program = asm.bytes;
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &program);
+        m.sse(0x237);
+        m.fp_sse_declared = true;
+        m.state.xcr0 = Some(7);
+        let sse = &mut m.fp.as_mut().unwrap().sse;
+        sse.xmm[0].fill(0x44);
+        sse.xmm[1].fill(0x22);
+        sse.xmm[15].fill(0x11);
+        sse.ymm_hi.fill([0x95; 16]);
+        m.state.gpr[RBX as usize] = DATA;
+        put(&m.bus, DATA, &[0xa5; 64]);
+    };
+    let (relaxed, tso) = Case::new("VZEROUPPER/VZEROALL vector state", 0x237, &prepare)
+        .program(&program)
+        .budget(9)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!((out.stats.retired, out.stats.general_steps), (9, 0));
+        // (0x44 ^ 0x22 ^ 0x11) + 0x11 in each byte, with no carry.
+        for offset in (0..64).step_by(8) {
+            let expected = if offset < 16 {
+                0x8888_8888_8888_8888
+            } else {
+                0
+            };
+            assert_eq!(get_qword(&out.turbo.bus, DATA + offset), expected);
+        }
+        let sse = &out.turbo.fp.as_ref().unwrap().sse;
+        assert_eq!(sse.xmm, [[0; 16]; 16]);
+        assert_eq!(sse.ymm_hi, [[0; 16]; 16]);
+    }
+}
+
+#[test]
+fn vex_zero_rechecks_gate_before_touching_dirty_homes() {
+    for prefix in [0xf8, 0xfc] {
+        check_cached_vex_gate(&[
+            0x48, 0xff, 0xc0, // inc rax
+            0x66, 0x0f, 0xef, 0xee, // pxor xmm5,xmm6
+            0xc5, prefix, 0x77, // vzeroupper or vzeroall
+            0xc5, 0xd1, 0xdf, 0x2b, // vpandn xmm5,xmm5,[rbx]
+            0xc5, 0xd5, 0xfe, 0xed, // vpaddd ymm5,ymm5,ymm5
+            0xf4,
+        ]);
+    }
+}
+
+#[test]
+fn vex_zero_upper_reuse_stops_at_a_wide_write() {
+    use od_jit::arm64::a64;
+    let code = [
+        0xc5, 0xf1, 0xfe, 0xc2, // vpaddd xmm0,xmm1,xmm2
+        0xc5, 0xf1, 0xef, 0xc0, // vpxor xmm0,xmm1,xmm0
+        0xc5, 0xf1, 0xdf, 0xc0, // vpandn xmm0,xmm1,xmm0
+        0xc5, 0xf5, 0xfe, 0xc2, // vpaddd ymm0,ymm1,ymm2
+        0xc5, 0xf1, 0xfe, 0xc2, // vpaddd xmm0,xmm1,xmm2
+        0xc5, 0xf1, 0xfe, 0xda, // vpaddd xmm3,xmm1,xmm2
+        0xf4,
+    ];
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let mut m = Machine::new(237);
+        m.sse(237);
+        m.state.xcr0 = Some(7);
+        m.code(CODE, &code);
+        let mut engine = Engine::fresh(&m, order);
+        for byte in [0x11, 0x22] {
+            m.state.rip = CODE;
+            m.fp.as_mut().unwrap().sse.ymm_hi.fill([byte; 16]);
+            engine.get().stats = super::TurboStats::default();
+            let run = run_turbo(&mut m, engine.get(), 6);
+            assert_eq!((run.instructions_executed, m.state.rip), (6, CODE + 24));
+            assert_eq!(engine.get().stats.retired, 6);
+            assert_eq!(engine.get().stats.general_steps, 0);
+            let hi = &m.fp.as_ref().unwrap().sse.ymm_hi;
+            assert_eq!(hi[0], [0; 16]);
+            assert_eq!(hi[3], [0; 16]);
+            if byte == 0x22 {
+                assert_eq!(engine.get().stats.compiled_blocks, 0);
+            }
+        }
+        let words = engine.get().generated_words_for_test();
+        let zero = a64::stp(31, 31, 16, 0);
+        assert_eq!(words.iter().filter(|&&w| w == zero).count(), 2);
+    }
+}
+
+#[test]
+fn vex_zero_upper_survives_neighboring_loads_and_a_fault() {
+    let code = [
+        0xc5, 0xf1, 0xfe, 0xc2, // vpaddd xmm0,xmm1,xmm2
+        0xc5, 0xf9, 0xdf, 0x03, // vpandn xmm0,xmm0,[rbx]
+        0xc5, 0xf9, 0xfe, 0x03, // vpaddd xmm0,xmm0,[rbx]
+        0xc5, 0xf9, 0xfe, 0x01, // vpaddd xmm0,xmm0,[rcx]
+    ];
+    for address in [DATA, UNMAPPED] {
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(237);
+            m.idt();
+            m.state.xcr0 = Some(7);
+            m.state.gpr[RBX as usize] = DATA;
+            m.state.gpr[RCX as usize] = address;
+            put(&m.bus, DATA, &[0x71; 16]);
+            m.fp.as_mut().unwrap().sse.ymm_hi[0].fill(0xff);
+        };
+        let (relaxed, tso) = Case::new("adjacent VEX upper clears", 237, &prepare)
+            .program(&code)
+            .budget(4)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [relaxed, tso] {
+            assert_eq!(out.stats.retired, if address == DATA { 4 } else { 3 });
+            if address == DATA {
+                assert_eq!(out.stats.helper_reads, 1);
+            }
+            assert_eq!(out.turbo.fp.as_ref().unwrap().sse.ymm_hi[0], [0; 16]);
+        }
+    }
+}
+
+#[test]
 fn vex_gate_is_shared_in_a_block_and_rechecked_on_cached_entry() {
     let code = [
         0x48, 0xff, 0xc0, // inc rax
@@ -13011,13 +13148,14 @@ fn packed_shift_rechecks_vex_gate_before_memory_on_cached_entry() {
 }
 
 // INC and a legacy XMM operation precede three VEX operations and HLT.
-// The first VEX operation reads [rbx] only after the gate succeeds.
+// A VEX operation reads [rbx] only after the gate succeeds.
 fn check_cached_vex_gate(code: &[u8]) {
     use od_jit::arm64::a64;
     for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
         let prepare = |m: &mut Machine| {
             m.code(CODE, code);
             m.sse(29);
+            m.fp.as_mut().unwrap().sse.ymm_hi.fill([0x93; 16]);
             m.state.xcr0 = Some(7);
             m.state.gpr[RAX as usize] = 41;
             m.state.gpr[RBX as usize] = DATA;
@@ -13088,9 +13226,11 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
             ([0xc5, 0xfc], 0x10, DATA + 3, 6),
             ([0xc5, 0xfc], 0x10, DATA + 3, 1),
             ([0xc5, 0xfc], 0x28, DATA + 1, 6),
+            ([0xc5, 0xfc], 0x28, DATA + 1, 1),
             ([0xc5, 0xfc], 0x10, UNMAPPED, 6),
             ([0xc5, 0xfc], 0x10, UNMAPPED, 1),
             ([0xc5, 0xfc], 0x10, UNMAPPED - 16, 6),
+            ([0xc5, 0xfc], 0x10, UNMAPPED - 16, 1),
             // PSRLW and VPSRLW with a memory count and dirty data operands.
             ([0x66, 0x0f], 0xd1, DATA, 6),
             ([0x66, 0x0f], 0xd1, DATA, 1),
@@ -13105,6 +13245,11 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
             ([0xc5, 0xfd], 0x15, DATA, 1),
             ([0xc5, 0xfc], 0x14, UNMAPPED, 6),
             ([0xc5, 0xfd], 0x15, UNMAPPED, 1),
+            // VPADDD with the destination as its first source.
+            ([0xc5, 0xfd], 0xfe, DATA, 6),
+            ([0xc5, 0xfd], 0xfe, DATA, 1),
+            ([0xc5, 0xfd], 0xfe, UNMAPPED, 6),
+            ([0xc5, 0xfd], 0xfe, UNMAPPED, 1),
             // VPMULHW and PMADDWD share the same memory operand loader.
             ([0xc5, 0xfd], 0xe5, DATA, 6),
             ([0xc5, 0xfd], 0xe5, DATA, 1),
@@ -13172,7 +13317,7 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
                             .windows(2)
                             .any(|w| w == [a64::ldr_imm(8, 13, 13, 0), 0xD503_39BF]);
                         assert_eq!(fenced, order == super::MemoryOrder::Tso);
-                    } else if matches!(opcode, 0x14 | 0x15 | 0xe5 | 0xf5) {
+                    } else if matches!(opcode, 0x14 | 0x15 | 0xe5 | 0xf5 | 0xfe) {
                         let wide = prefix == [0xc5, 0xfd];
                         for (reg, offset) in [(1, 0), (6, 16)] {
                             let load = a64::ldr_q(reg, 13, offset);
