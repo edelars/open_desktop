@@ -1,0 +1,139 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -5707,6 +5707,26 @@
+     write: bool,
+     value: u64,
+ ) -> Option<HelperResult> {
++    let mut bytes = if write { value.to_le_bytes() } else { [0; 8] };
++    split_ram_bytes::<false>(engine, env, address, write, &mut bytes[..size as usize])?;
++    engine.stats.cross_page_accesses += 1;
++    Some(HelperResult {
++        value: if write { 0 } else { u64::from_le_bytes(bytes) },
++        status: 0,
++    })
++}
++
++/// Copy a split operand in an interleaved turn. A vector may only take this path on
++/// two hits: on a miss its own walker must set accessed bits in span order, and
++/// dirty bits before checking generation headroom. A failed read can touch the
++/// caller's scratch bytes, so the caller publishes them only on success.
++fn split_ram_bytes<const CACHED_ONLY: bool>(
++    engine: &mut TurboEngine,
++    env: &mut RunEnv<'_>,
++    address: u64,
++    write: bool,
++    bytes: &mut [u8],
++) -> Option<()> {
+     // Two separate RAM writes are only equivalent to the general step while the engine owns the
+     // interleaved memory turn. In particular, never split a parallel-mode write into fragments.
+     if env.ram.execution_mode() != crate::ExecutionMode::Interleaved {
+@@ -5723,7 +5743,8 @@
+     // second span onto linear page 0.
+     let second = (address | 0xfff).checked_add(1)?;
+     let first_len = second - address;
+-    debug_assert!(first_len < size && size <= 8);
++    let size = bytes.len() as u64;
++    debug_assert!(first_len < size && size <= 16);
+     // A matching entry already has the access rights and A/D bits for this operation.
+     // Use the pair only within the current interleaved turn, with no outstanding invalidation.
+     // On a partial miss walk both pages: stabilizing one can invalidate the other entry.
+@@ -5739,6 +5760,9 @@
+     {
+         ((first.frame << 12) | (address & 0xfff), last.frame << 12)
+     } else {
++        if CACHED_ONLY {
++            return None;
++        }
+         let pair = [
+             engine.stabilize_walk(env, address, kind)?,
+             engine.stabilize_walk(env, second, kind)?,
+@@ -5754,20 +5778,14 @@
+         // physical page, in which case both fragment lengths count against the same generation.
+         // Reject before apply_ad or the operand store so the general step handles near-exhaustion
+         // cases with its byte-granular commit behavior.
+-        for &(physical, _) in &parts {
+-            let page = physical >> 12;
+-            let bytes_to_page = parts
+-                .iter()
+-                .filter(|(other, _)| other >> 12 == page)
+-                .map(|(_, len)| *len)
+-                .sum::<u64>();
++        let alias = head >> 12 == tail >> 12;
++        for &(physical, len) in &parts {
++            let bytes_to_page = if alias { size } else { len };
+             let generation = env
+                 .ram
+                 .code_page_generation(GuestPhysicalAddress::new(physical))
+                 .ok()?;
+-            if generation.checked_add(bytes_to_page).is_none() {
+-                return None;
+-            }
++            generation.checked_add(bytes_to_page)?;
+         }
+         for &(physical, len) in &parts {
+             let page = physical >> 12;
+@@ -5782,12 +5800,14 @@
+                     .flat_map(|walk| walk.tables.iter().flatten())
+                     .any(|table| table.get() >> 12 == page)
+             {
+-                engine.refuse(Refusal::Watched, address);
++                if !CACHED_ONLY {
++                    engine.refuse(Refusal::Watched, address);
++                }
+                 return None;
+             }
+         }
+     } else {
+-        // A fast translation can also return a framebuffer leaf. The general cross-page scalar
++        // A fast translation can also return a framebuffer leaf. The general cross-page
+         // path is the fallback for those regions.
+         for &(physical, len) in &parts {
+             if env
+@@ -5804,7 +5824,6 @@
+     {
+         return None;
+     }
+-    let mut bytes = value.to_le_bytes();
+     let mut at = 0usize;
+     if write {
+         #[cfg(not(feature = "turbo-weak-order"))]
+@@ -5819,7 +5838,6 @@
+             at += len as usize;
+         }
+     } else {
+-        bytes = [0; 8];
+         for &(physical, len) in &parts {
+             let range = at..at + len as usize;
+             env.ram
+@@ -5832,15 +5850,11 @@
+             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+         }
+     }
+-    engine.stats.cross_page_accesses += 1;
+     if let Some(pair) = &walks {
+         engine.fill_fast(env, address, &pair[0], write);
+         engine.fill_fast(env, second, &pair[1], write);
+     }
+-    Some(HelperResult {
+-        value: if write { 0 } else { u64::from_le_bytes(bytes) },
+-        status: 0,
+-    })
++    Some(())
+ }
+
+ /// S7-32: an `OP_MMIO` access of `size` bytes at `address` that is not RAM, made as the general
+@@ -6129,6 +6143,14 @@
+         engine.stats.tlb_fallbacks += 1;
+         engine.refuse(Refusal::CrossPage, address);
+         return false;
++    }
++    // Keep the architectural register untouched until both halves have been read.
++    let mut bytes = *operand;
++    if split_ram_bytes::<true>(engine, env, address, write, &mut bytes).is_some() {
++        if !write {
++            *operand = bytes;
++        }
++        return true;
+     }
+     if !write {
+         // REG-PIN stage 9: the read direction is `read128` itself (the PCMPISTRI memory form

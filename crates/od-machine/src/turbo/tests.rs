@@ -18570,8 +18570,8 @@ pub(super) fn sse_access_edge_cases_at_order(user: bool, order: super::MemoryOrd
 /// split of the access (the last 1 to 15 bytes of the page), both ways, through 4 KiB pages of the
 /// data and inside the 2 MiB page: generated code makes both spans (`cross128`: the walk of each
 /// page and the bytes of the two, with the accessed and dirty bits the general step sets), with no
-/// general step but the final HLT. Every program makes the access twice (the TLB entries of the
-/// first one serve nothing: the template asks the helper for each crossing access).
+/// general step but the final HLT. Every program makes the access twice; with a stable pair of
+/// page tags and no pending journal, the second access reuses both entries of that direction.
 #[test]
 fn sse_accesses_across_a_ram_page_boundary_match_the_general_step() {
     for (base, name) in [
@@ -18610,6 +18610,9 @@ fn sse_accesses_across_a_ram_page_boundary_match_the_general_step() {
                 );
                 let prepare = |machine: &mut Machine| {
                     machine.code(CODE, &program);
+                    machine
+                        .bus
+                        .set_execution_mode(crate::ExecutionMode::Interleaved);
                     randomize(machine, &mut Rng::new(0x5742));
                     machine.sse(0x5743);
                 };
@@ -18628,9 +18631,64 @@ fn sse_accesses_across_a_ram_page_boundary_match_the_general_step() {
                         "{case}: {:?}",
                         outcome.stats
                     );
+                    assert_eq!(outcome.stats.tlb_fills, 2, "{case}: one pair per direction");
                 }
             }
         }
+    }
+}
+
+/// After warming both writable pages with one split store, make the second page read-only and
+/// change the XMM source. The next store must fault on that page without committing its first
+/// span or partially replacing the second one.
+#[test]
+fn sse_split_store_rechecks_second_page_permissions_without_partial_write() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, DATA + 0x2ff8);
+    let fault_rip = asm.pc();
+    asm.enc(&[], false, false, &[0x0F, 0x11], 6, Rm::M(RDI, 0), &[]);
+    asm.hlt();
+    let program = asm.bytes;
+    let second_pte = PT_A + ((DATA + 0x3000) >> 12) * 8;
+    let between = move |m: &mut Machine, call: usize| {
+        if call == 1 {
+            put_qword(&m.bus, second_pte, (DATA + 0x3000) | P);
+            m.fp.as_mut().unwrap().sse.xmm[6] = [0x77; 16];
+            m.state.rip = CODE;
+            m.state.activity = Some(CpuActivity::Running);
+        }
+    };
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &program);
+        m.bus.set_execution_mode(crate::ExecutionMode::Interleaved);
+        m.idt();
+        m.sse(0xb186);
+        m.fp.as_mut().unwrap().sse.xmm[6] = [0x11; 16];
+    };
+    let (relaxed, tso) = Case::new("BG186 split store permission fault", 0xb186, &prepare)
+        .program(&program)
+        .calls(2)
+        .between(&between)
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.report.exit, "Run(Halted)");
+        assert_eq!(
+            out.stats.sse_cross_page_accesses, 1,
+            "only the first store commits"
+        );
+        assert_eq!(out.report.delivered.1, 1);
+        assert_eq!(
+            delivered_page_fault(out),
+            (3, fault_rip, Some(DATA + 0x3000))
+        );
+        assert_eq!(
+            get_qword(&out.turbo.bus, DATA + 0x2ff8),
+            0x1111_1111_1111_1111
+        );
+        assert_eq!(
+            get_qword(&out.turbo.bus, DATA + 0x3000),
+            0x1111_1111_1111_1111
+        );
     }
 }
 
