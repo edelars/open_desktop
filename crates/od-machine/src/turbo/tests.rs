@@ -10226,6 +10226,104 @@ fn sse_fp_arithmetic_matches_the_general_step() {
     );
 }
 
+/// The profile decoder gives xmm0,[rax] dedicated operations. Exercise those
+/// exact bytes, including fallback when only FTZ is set. DIV stays general.
+#[test]
+fn sse_fp_arithmetic_rax_memory_matches_the_general_step() {
+    for (shape, prefix) in [
+        ("ps", &[][..]),
+        ("pd", &[0x66][..]),
+        ("ss", &[0xf3][..]),
+        ("sd", &[0xf2][..]),
+    ] {
+        let lanes = |x: f32, y: f32| -> [u8; 16] {
+            if shape.ends_with('d') {
+                [(x as f64).to_le_bytes(), (y as f64).to_le_bytes()]
+                    .concat()
+                    .try_into()
+                    .unwrap()
+            } else {
+                [x.to_le_bytes(), y.to_le_bytes()]
+                    .concat()
+                    .repeat(2)
+                    .try_into()
+                    .unwrap()
+            }
+        };
+        for opcode in [0x58, 0x5c, 0x59, 0x5d, 0x5f, 0x51, 0x5e] {
+            let mut code = prefix.to_vec();
+            code.extend_from_slice(&[0x0f, opcode, 0x00]);
+            for mxcsr in [0x1f80, 0x9f80] {
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(29);
+                    m.fp_sse_declared = true;
+                    m.state.gpr[RAX as usize] = DATA_PTR;
+                    m.state.rflags |= 1 | (1 << 6);
+                    let sse = &mut m.fp.as_mut().unwrap().sse;
+                    sse.mxcsr = mxcsr;
+                    sse.xmm[0] = lanes(8.0, -1.5);
+                    put(&m.bus, DATA_PTR, &lanes(4.0, 0.25));
+                };
+                let case = format!("{shape} opcode={opcode:#x} xmm0,[rax] mxcsr={mxcsr:#x}");
+                let (relaxed, tso) = Case::new(&case, 222, &prepare)
+                    .program(&code)
+                    .budget(1)
+                    .calls(1)
+                    .fresh()
+                    .check_both_orders();
+                let native = u64::from(mxcsr == 0x1f80 && opcode != 0x5e);
+                for out in [relaxed, tso] {
+                    assert_eq!(out.retired, 1, "{case}");
+                    assert_eq!(
+                        (out.stats.retired, out.stats.general_steps),
+                        (native, 1 - native),
+                        "{case}"
+                    );
+                    assert_eq!(out.state.rflags & (1 | (1 << 6)), 1 | (1 << 6), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn packed_mulps_rax_preserves_memory_faults() {
+    let code = [0x0f, 0x59, 0x00, 0xf4];
+    for (address, faults) in [(DATA_PTR + 1, (1, 0, 1)), (UNMAPPED, (1, 1, 0))] {
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(29);
+            m.fp_sse_declared = true;
+            m.idt();
+            m.state.gpr[RAX as usize] = address;
+            m.fp.as_mut().unwrap().sse.mxcsr = 0x1f80;
+        };
+        let (relaxed, tso) = Case::new("mulps xmm0,[rax]", 222, &prepare)
+            .program(&code)
+            .fresh()
+            .check_both_orders();
+        for out in [relaxed, tso] {
+            assert_eq!(out.stats.retired, 0, "{address:#x}");
+            assert_eq!(out.report.delivered, faults, "{address:#x}");
+        }
+    }
+}
+
+#[test]
+fn sse_fp_arithmetic_keeps_unsupported_forms_out_of_the_emitter() {
+    // ADDSUB, HADD, HSUB and packed/scalar double DIV have no legacy template.
+    for prefix in [0xf2, 0x66] {
+        for opcode in [0xd0, 0x7c, 0x7d, 0x5e] {
+            for modrm in [0xc1, 0x00] {
+                let bytes = [prefix, 0x0f, opcode, modrm];
+                let insn = decode_all(CODE, &bytes).unwrap()[0];
+                assert!(!super::jit::sse_form_of(&insn), "{bytes:02x?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn legacy_fp_arith_clear_count_matches_integer_operand_classification() {
     for (prefix, opcode, expected) in [

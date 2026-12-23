@@ -2352,118 +2352,45 @@ enum XmmShift {
     RightBytes,
 }
 
-/// S7-32: the SSE floating-point register forms of the narrow profile decoder
-/// (`AddpsRegister` and the like): the same arithmetic as [`Operation::SseFpArith`], which the
-/// profile decoder's fallback produces for the other operand forms.
-fn narrow_sse_fp(operation: &Operation) -> Option<(SseFpArithKind, SseFpShape, u8, u8)> {
+/// Share the interpreter's canonical register and [rax] decoding. Turbo has
+/// templates for division only for the original DIVPS/DIVSS register forms.
+fn sse_fp_form(operation: &Operation) -> Option<SseForm> {
     use SseFpArithKind::{Add, Div, Max, Min, Mul, Sqrt, Sub};
-    use SseFpShape::{Packed32, Packed64, Scalar32, Scalar64};
-    Some(match operation {
-        Operation::AddpsRegister {
-            destination,
-            source,
-        } => (Add, Packed32, *destination, *source),
-        Operation::AddpdRegister {
-            destination,
-            source,
-        } => (Add, Packed64, *destination, *source),
-        Operation::AddssRegister {
-            destination,
-            source,
-        } => (Add, Scalar32, *destination, *source),
-        Operation::AddsdRegister {
-            destination,
-            source,
-        } => (Add, Scalar64, *destination, *source),
-        Operation::MulpsRegister {
-            destination,
-            source,
-        } => (Mul, Packed32, *destination, *source),
-        Operation::MulpdRegister {
-            destination,
-            source,
-        } => (Mul, Packed64, *destination, *source),
-        Operation::MulssRegister {
-            destination,
-            source,
-        } => (Mul, Scalar32, *destination, *source),
-        Operation::MulsdRegister {
-            destination,
-            source,
-        } => (Mul, Scalar64, *destination, *source),
-        Operation::DivpsRegister {
-            destination,
-            source,
-        } => (Div, Packed32, *destination, *source),
-        Operation::DivssRegister {
-            destination,
-            source,
-        } => (Div, Scalar32, *destination, *source),
-        Operation::SubpsRegister {
-            destination,
-            source,
-        } => (Sub, Packed32, *destination, *source),
-        Operation::SubpdRegister {
-            destination,
-            source,
-        } => (Sub, Packed64, *destination, *source),
-        Operation::SubssRegister {
-            destination,
-            source,
-        } => (Sub, Scalar32, *destination, *source),
-        Operation::SubsdRegister {
-            destination,
-            source,
-        } => (Sub, Scalar64, *destination, *source),
-        Operation::MinpsRegisterMasked {
-            destination,
-            source,
-        } => (Min, Packed32, *destination, *source),
-        Operation::MinpdRegisterMasked {
-            destination,
-            source,
-        } => (Min, Packed64, *destination, *source),
-        Operation::MinssRegisterMasked {
-            destination,
-            source,
-        } => (Min, Scalar32, *destination, *source),
-        Operation::MinsdRegisterMasked {
-            destination,
-            source,
-        } => (Min, Scalar64, *destination, *source),
-        Operation::MaxpsRegisterMasked {
-            destination,
-            source,
-        } => (Max, Packed32, *destination, *source),
-        Operation::MaxpdRegisterMasked {
-            destination,
-            source,
-        } => (Max, Packed64, *destination, *source),
-        Operation::MaxssRegisterMasked {
-            destination,
-            source,
-        } => (Max, Scalar32, *destination, *source),
-        Operation::MaxsdRegisterMasked {
-            destination,
-            source,
-        } => (Max, Scalar64, *destination, *source),
-        Operation::SqrtpsRegister {
-            destination,
-            source,
-        } => (Sqrt, Packed32, *destination, *source),
-        Operation::SqrtpdRegister {
-            destination,
-            source,
-        } => (Sqrt, Packed64, *destination, *source),
-        Operation::SqrtssRegister {
-            destination,
-            source,
-        } => (Sqrt, Scalar32, *destination, *source),
-        Operation::SqrtsdRegister {
-            destination,
-            source,
-        } => (Sqrt, Scalar64, *destination, *source),
+    let canonical;
+    let normalized = match operation {
+        Operation::SseFpArith { .. } => operation,
+        _ => {
+            canonical = od_isa::execute::sse_fp_arith_from_narrow(operation)?;
+            &canonical
+        }
+    };
+    let Operation::SseFpArith {
+        kind,
+        shape,
+        destination,
+        source,
+    } = *normalized
+    else {
+        return None;
+    };
+    match kind {
+        Add | Sub | Mul | Sqrt | Min | Max => {}
+        Div if matches!(
+            operation,
+            Operation::DivpsRegister { .. } | Operation::DivssRegister { .. }
+        ) => {}
         _ => return None,
+    }
+    if let Sse3Source::Memory(mem) = source
+        && !mem_ok(&mem)
+    {
+        return None;
+    }
+    Some(SseForm::FpArith {
+        kind,
+        shape,
+        dst: destination,
+        src: source,
     })
 }
 
@@ -2899,14 +2826,6 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             src: Sse3Source::Memory(mem),
         })
     };
-    if let Some((kind, shape, dst, src)) = narrow_sse_fp(&insn.operation) {
-        return Some(SseForm::FpArith {
-            kind,
-            shape,
-            dst,
-            src: Sse3Source::Register(src),
-        });
-    }
     if let Some((shape, predicate, dst, src)) = narrow_sse_cmp(&insn.operation)
         && predicate < 8
     {
@@ -3929,45 +3848,6 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                 },
             }
         }
-        // The SSE floating-point ADD/SUB/MUL/DIV/MIN/MAX/SQRT: one NEON instruction when MXCSR is
-        // admitted and the operands and result cannot raise an exception whose x86 response
-        // differs from the host's (the emitter's checks). Other DIV and SSE3 forms stay general.
-        Operation::MulsdMemory {
-            destination,
-            source,
-        } if mem_ok(&source) => Some(SseForm::FpArith {
-            kind: SseFpArithKind::Mul,
-            shape: SseFpShape::Scalar64,
-            dst: destination,
-            src: Sse3Source::Memory(source),
-        }),
-        Operation::SseFpArith {
-            kind,
-            shape,
-            destination,
-            source,
-        } if matches!(
-            kind,
-            SseFpArithKind::Add
-                | SseFpArithKind::Sub
-                | SseFpArithKind::Mul
-                | SseFpArithKind::Min
-                | SseFpArithKind::Max
-                | SseFpArithKind::Sqrt
-        ) =>
-        {
-            if let Sse3Source::Memory(mem) = source
-                && !mem_ok(&mem)
-            {
-                return None;
-            }
-            Some(SseForm::FpArith {
-                kind,
-                shape,
-                dst: destination,
-                src: source,
-            })
-        }
         // TURBO_NEON_DIRECT N6: PCLMULQDQ (legacy, 128-bit).
         Operation::Pclmulqdq {
             dst,
@@ -4625,7 +4505,7 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             mmx,
             other: mmx_source41(other)?,
         }),
-        _ => None,
+        _ => sse_fp_form(&insn.operation),
     }
 }
 

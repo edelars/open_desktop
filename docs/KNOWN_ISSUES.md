@@ -292,6 +292,8 @@
 
 - **BG221, 2026-12-23.** [Восстановление FPSR](reports/GEEKBENCH_BACKGROUND_BG221_2026-12-23.md#ограничения). На `rsqrtss M8 normal` в TSO время после прогрева сократилось с 26,222 до 3,244 нс на операцию. Наблюдение BG220 на этом входе закрыто. У смешанных пар с ADD и MUL объём арены не изменился, но в первом проходе `rcpss R1 add` в TSO время выросло на 3,85%, `rcpps M4 add` в Relaxed на 4,02%. Рост повторился в трёх сериях. Причина открыта. Для проверки отдельно измерить трансляцию этих двух блоков и стоимость классификации следующей инструкции при неизменной раскладке хостового кода.
 
+- **BG222, 2026-12-23.** [Арифметика с памятью](reports/GEEKBENCH_BACKGROUND_BG222_2026-12-23.md#ограничения). В контрольных циклах с `[rbx]` при неизменном размере кода у SUBPD в TSO после прогрева время выросло на 1,26% (12 побед из 32 пар), у MINPS в Relaxed в первом проходе на 3,44% (12 из 24). Знак повторился в трёх сериях, причина открыта. Для `[rax]` общий шаг устранён на входах стенда, объём кода 32 блоков достиг 27 136 байт вместо 6 624 в TSO и 26 112 вместо 4 592 в Relaxed. Проверить разброс на фиксированных адресах и влияние вытеснения при совместной работе с другими блоками в ограниченной арене.
+
 <a id="issue-876"></a>
 ### ISSUE-876 — Снижение относительной эффективности на неточной петле SSE после ускорения ядра (2026-12-16)
 
@@ -10748,6 +10750,7 @@ Host-only эксперимент с count 1025 вернул machine error вме
 - **Статус.** Решена 2026-12-11: golden перегенерирован писателем, шапки обоих файлов данных дополнены причинами запечённых расхождений (как при ISSUE-851); прежняя запись сохранена в `work/s7-32/c2a/corpus/backup-20261211/`. Проверка: `cargo test -p od-isa --offline --test c2a_cpl3_legacy_forms` — 3 passed; `cargo test -p od-machine --lib --offline` и `cargo test -p od-isa --lib --offline` — без падений.
 
 
+<a id="issue-887-geekbench"></a>
 <a id="issue-887"></a>
 ### ISSUE-887 — Полный Geekbench CPU run: runner сообщает Unsupported opcode 0xFF до guest end marker
 
@@ -10755,3 +10758,4 @@ Host-only эксперимент с count 1025 вернул machine error вме
 - **Воспроизведение.** Полный `geekbench6 --cpu` при 4 vCPU, quantum 65536 и budget `7e12` прошёл все 16 Single-Core и 16 Multi-Core секций. После ожидаемой DNS ошибки upload Geekbench вывел `SECTION_BENCH_EXIT status=255`; runner завершился с `VcpuQuantum { cpu: 3, detail: "Run(Unsupported { opcode: 255 })" }` и exit 5 до `SECTION_WINDOW_END`, `ODBENCH-END` и clean Shutdown. Артефакты: `work/debian-bench/runs/geekbench-full-cpu-A1-20261222-053909/`.
 - **Суть и последствия.** Полный CPU workload и интервал Object Detection → Background Blur наблюдались, но завершение прогона не прошло контракт clean shutdown; интервал 310.004 с сохранён только как exploratory/censored и исключён из A/A/A и performance claims. Точная инструкция и причина Unsupported не установлены.
 - **Статус и следующий шаг.** Открыто, причина не установлена. В `tools/build/make_debian_bench.py` post-run `sed | tail` заменён reviewed shell-builtin status-file path; подтверждающий VM rerun ещё не выполнен. Повторить полный run; если Unsupported повторится, включить stop snapshot для диагностики RIP/vCPU/инструкции. Сравнить с [полным run 16 декабря](reports/GEEKBENCH_SMP_FINAL_2026-12-16.md) и сохранённым полным run 20 декабря (`work/debian-bench/runs/20261220-024804-firmware-geekbench-4vcpu/`).
+- **Наблюдение 2026-12-23.** В [запуске Debian на базе BG222 A](reports/GEEKBENCH_BACKGROUND_BG222_2026-12-23.md#debian-4vcpu) после 16 + 16 секций и ошибки DNS получены `ODBENCH-END mode=geekbench seconds=6015 status=255` и штатное выключение. Ошибки Unsupported не было. Путь запуска и бюджет отличаются от исходных, поэтому вопрос о причине сбоя остаётся открытым.

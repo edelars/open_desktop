@@ -1,0 +1,191 @@
+{
+  "vcpus": 4,
+  "host": {
+    "model": "Apple M3 Max",
+    "os": "macOS-26.7.4-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "hw_memsize": "38654705664"
+  },
+  "budget": 12000000000000,
+  "path": "firmware",
+  "mode": "geekbench",
+  "artifacts_dir": "work/debian-bench/out-geekbench-pc-snapshot",
+  "kernel_sha256": "14159c607ad9762133db41e479dafecde1d6a5fe715a8d65d292a3262e4b6bed",
+  "initrd_sha256": "768119d86b741725de3881230a3e7088bbd68fd97d22ccb34f4d3604aaa1ded5",
+  "rootfs_write_cache": true,
+  "host_timeout": false,
+  "host_wall_seconds": 5448.141,
+  "retired": 5809091687956,
+  "stop_exit_kind": "shutdown",
+  "completed": false,
+  "benchmark_completed": false,
+  "console_sha256": "e606304af6bc395ea4bfef4afcc4af51e04b19834c05cf35f6fd3b4c4464ad08",
+  "commit": "d97a693d8dc3af2cdf302d34a0e45f851bd4ea72",
+  "quantum": 65536,
+  "started_utc": "2026-12-23T11:52:40.224+00:00",
+  "runner_sha256": "dfd0a2e0afb350f63ece62948be1207c8e84c36c76c3797a01f5fa07a0b7e568",
+  "pid": 4817,
+  "uid": 501,
+  "nice": -5,
+  "run": "20261223-114812-bg221-firmware-geekbench-4vcpu",
+  "runner_profile": "release",
+  "runner_exit": 0,
+  "wrapper_exit": 1,
+  "finished_utc": "2026-12-23T13:23:28.941+00:00",
+  "ram_mib": 4096,
+  "upload_error": "unable to resolve host browser.geekbench.com",
+  "markers": [
+    [
+      11.296,
+      "ODBENCH-BEGIN mode=geekbench cpus=4 kernel=6.12.117+deb13-amd64 date=2024-01-01T00:00:06Z"
+    ],
+    [
+      11.797,
+      "Geekbench 6.3.0 : https://www.geekbench.com/"
+    ],
+    [
+      12.308,
+      "Single-Core"
+    ],
+    [
+      12.308,
+      "Running File Compression"
+    ],
+    [
+      115.19,
+      "Running Navigation"
+    ],
+    [
+      151.138,
+      "Running HTML5 Browser"
+    ],
+    [
+      160.238,
+      "Running PDF Renderer"
+    ],
+    [
+      188.612,
+      "Running Photo Library"
+    ],
+    [
+      272.792,
+      "Running Clang"
+    ],
+    [
+      305.559,
+      "Running Text Processing"
+    ],
+    [
+      346.84,
+      "Running Asset Compression"
+    ],
+    [
+      695.301,
+      "Running Object Detection"
+    ],
+    [
+      830.61,
+      "Running Background Blur"
+    ],
+    [
+      1050.18,
+      "Running Horizon Detection"
+    ],
+    [
+      1267.126,
+      "Running Object Remover"
+    ],
+    [
+      1786.178,
+      "Running HDR"
+    ],
+    [
+      2360.663,
+      "Running Photo Filter"
+    ],
+    [
+      2768.728,
+      "Running Ray Tracer"
+    ],
+    [
+      2996.461,
+      "Running Structure from Motion"
+    ],
+    [
+      3600.495,
+      "Multi-Core"
+    ],
+    [
+      3600.495,
+      "Running File Compression"
+    ],
+    [
+      3666.883,
+      "Running Navigation"
+    ],
+    [
+      3680.45,
+      "Running HTML5 Browser"
+    ],
+    [
+      3697.013,
+      "Running PDF Renderer"
+    ],
+    [
+      3747.248,
+      "Running Photo Library"
+    ],
+    [
+      3863.767,
+      "Running Clang"
+    ],
+    [
+      4004.992,
+      "Running Text Processing"
+    ],
+    [
+      4041.205,
+      "Running Asset Compression"
+    ],
+    [
+      4139.697,
+      "Running Object Detection"
+    ],
+    [
+      4418.359,
+      "Running Background Blur"
+    ],
+    [
+      4485.204,
+      "Running Horizon Detection"
+    ],
+    [
+      4557.193,
+      "Running Object Remover"
+    ],
+    [
+      4849.849,
+      "Running HDR"
+    ],
+    [
+      5019.384,
+      "Running Photo Filter"
+    ],
+    [
+      5158.121,
+      "Running Ray Tracer"
+    ],
+    [
+      5269.925,
+      "Running Structure from Motion"
+    ],
+    [
+      5447.967,
+      "Uploading results to the Geekbench Browser. This could take a minute or two"
+    ],
+    [
+      5447.967,
+      "ODBENCH-END mode=geekbench seconds=6015 status=255"
+    ]
+  ]
+}

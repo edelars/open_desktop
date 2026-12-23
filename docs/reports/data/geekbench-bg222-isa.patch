@@ -1,0 +1,38 @@
+--- a/crates/od-isa/src/execute.rs
++++ b/crates/od-isa/src/execute.rs
+@@ -40155,9 +40155,9 @@
+         | Operation::SseCvtFromInt { .. }
+         | Operation::SseCvtToInt { .. } => narrow_fp_misc_profile,
+         _ => narrow_fp_arith_profile,
+     };
+-    let general_from_narrow = sse_fp_arith_from_narrow(instruction.operation).or_else(|| {
++    let general_from_narrow = sse_fp_arith_from_narrow(&instruction.operation).or_else(|| {
+         sse_fp_misc_from_narrow(instruction.operation, instruction.prefixes.operand_override)
+     });
+     let instruction = match general_from_narrow {
+         Some(general) if !general_fp_closed(general) && (control_policy.is_none() || sse_set) => {
+@@ -73162,9 +73162,12 @@
+ /// S2-37: the general operation equal to one of the narrow profile operations of the sixteen arithmetic
+ /// forms, so that a canonical register or `[rax]` encoding takes the same path as every other one. The
+ /// `[rax]` forms read through a 64-bit `[rax]` operand and use XMM0 as the destination, as their decoder
+ /// fixes; `MulsdMemory` already carries its operand.
+-fn sse_fp_arith_from_narrow(operation: Operation) -> Option<Operation> {
++/// This is a decoding equivalence only. Callers still enforce the active profile,
++/// SSE availability and operand restrictions.
++#[inline]
++pub fn sse_fp_arith_from_narrow(operation: &Operation) -> Option<Operation> {
+     use SseFpArithKind::{Add, Div, Max, Min, Mul, Sqrt, Sub};
+     use SseFpShape::{Packed32, Packed64, Scalar32, Scalar64};
+     let register = |kind, shape, destination, source| Operation::SseFpArith {
+         kind,
+@@ -73189,9 +73192,9 @@
+                 OperandSize::Qword
+             },
+         }),
+     };
+-    Some(match operation {
++    Some(match *operation {
+         Operation::AddpsRegister {
+             destination,
+             source,
+         } => register(Add, Packed32, destination, source),

@@ -1,0 +1,126 @@
+// BG222. Append to turbo/tests.rs at d97a693.
+#[test]
+#[ignore]
+fn bg222_sse_rax_ring() {
+    use std::sync::atomic::AtomicU8;
+    use std::time::Instant;
+
+    let mode = std::env::var("BG222_MODE").unwrap();
+    let (execution, order, parallel) = match mode.as_str() {
+        "parallel" => (
+            crate::ExecutionMode::Parallel,
+            super::MemoryOrder::Tso,
+            true,
+        ),
+        "relaxed" => (
+            crate::ExecutionMode::Interleaved,
+            super::MemoryOrder::Relaxed,
+            false,
+        ),
+        _ => unreachable!(),
+    };
+    let phase = std::env::var("BG222_PHASE")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let stop = AtomicU8::new(0);
+    let stop = parallel.then_some(&stop);
+    let forms = [
+        ("add", 0x58u8),
+        ("sub", 0x5c),
+        ("mul", 0x59),
+        ("sqrt", 0x51),
+        ("min", 0x5d),
+        ("max", 0x5f),
+    ];
+    for i in 0..forms.len() {
+        let (op, opcode) = forms[(i + phase) % forms.len()];
+        for (shape, prefix) in [("ps", 0), ("ss", 0xf3), ("pd", 0x66), ("sd", 0xf2)] {
+            for j in 0..2 {
+                let rax = (j + phase) % 2 == 0;
+                let base = if rax { "rax" } else { "rbx" };
+                let n = 32u64;
+                let make = || {
+                    let mut m = Machine::new(222);
+                    m.sse(29);
+                    m.fp_sse_declared = true;
+                    m.state.gpr[RAX as usize] = DATA;
+                    m.state.gpr[RBX as usize] = DATA;
+                    let sse = &mut m.fp.as_mut().unwrap().sse;
+                    sse.mxcsr = 0x1f80;
+                    let lanes = |x: f32| -> [u8; 16] {
+                        if shape.ends_with('d') {
+                            (x as f64).to_le_bytes().repeat(2).try_into().unwrap()
+                        } else {
+                            x.to_le_bytes().repeat(4).try_into().unwrap()
+                        }
+                    };
+                    sse.xmm[2] = lanes(8.0);
+                    put(&m.bus, DATA, &lanes(4.0));
+                    for b in 0..n {
+                        let pc = CODE + b * 64;
+                        let target = CODE + ((b + 1) % n) * 64;
+                        let mut a = Asm::new(pc);
+                        a.raw(&[0x0f, 0x28, 0xc2]); // movaps xmm0,xmm2
+                        if prefix != 0 {
+                            a.raw(&[prefix]);
+                        }
+                        a.raw(&[0x0f, opcode, if rax { 0 } else { 3 }]);
+                        a.raw(&[0xe9]);
+                        let rel = target as i64 - (a.pc() + 4) as i64;
+                        a.raw(&(rel as i32).to_le_bytes());
+                        assert!(a.pc() <= pc + 64);
+                        m.code(pc, &a.bytes);
+                    }
+                    m.state.rip = CODE;
+                    m
+                };
+                let budget = n * 3;
+                let mut r = make();
+                let wanted = run_reference(&mut r, budget);
+                assert_eq!((r.state.rip, wanted.instructions_executed), (CODE, budget));
+                let mut m = make();
+                m.bus.set_execution_mode(execution);
+                let mut engine = Engine::fresh(&m, order);
+                let e = engine.get();
+                let used = e.arena.used;
+                let t = Instant::now();
+                let cold = run_turbo_with_stop(&mut m, e, budget, stop);
+                let cold_ns = t.elapsed().as_nanos();
+                assert_eq!(
+                    difference(&r, &m, &view(&wanted), &view(&cold)),
+                    None,
+                    "{op}{shape} {base}"
+                );
+                let first = e.stats;
+                let bytes = e.arena.used - used;
+                let ops = 4096u64;
+                let warm_budget = 3 * ops;
+                let warmup = run_turbo_with_stop(&mut m, e, 4 * budget, stop);
+                assert_eq!(warmup.instructions_executed, 4 * budget);
+                e.stats = super::TurboStats::default();
+                let t = Instant::now();
+                let warm = run_turbo_with_stop(&mut m, e, warm_budget, stop);
+                let warm_ns = t.elapsed().as_nanos();
+                assert_eq!(
+                    (warm.instructions_executed, m.state.rip),
+                    (warm_budget, CODE)
+                );
+                let a = &m.fp.as_ref().unwrap().sse;
+                let b = &r.fp.as_ref().unwrap().sse;
+                assert_eq!((a.xmm, a.mxcsr), (b.xmm, b.mxcsr));
+                assert_eq!(e.stats.compiled_blocks, 0);
+                assert_eq!(e.arena.used - used, bytes);
+                assert_eq!(e.stats.retired + e.stats.general_steps, warm_budget);
+                assert_eq!(e.ctx.deferred_fpsr, 0);
+                println!(
+                    "ARITH mode={mode} form={op}{shape} base={base} blocks={} bytes={bytes} ops={ops} warm_budget={warm_budget} general_cold={} general_warm={} retired={} cold_ns={cold_ns} warm_ns={warm_ns}",
+                    first.compiled_blocks,
+                    first.general_steps,
+                    e.stats.general_steps,
+                    e.stats.retired
+                );
+            }
+        }
+    }
+}

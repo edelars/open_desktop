@@ -40156,7 +40156,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::SseCvtToInt { .. } => narrow_fp_misc_profile,
         _ => narrow_fp_arith_profile,
     };
-    let general_from_narrow = sse_fp_arith_from_narrow(instruction.operation).or_else(|| {
+    let general_from_narrow = sse_fp_arith_from_narrow(&instruction.operation).or_else(|| {
         sse_fp_misc_from_narrow(instruction.operation, instruction.prefixes.operand_override)
     });
     let instruction = match general_from_narrow {
@@ -73163,7 +73163,10 @@ fn step_sse41(
 /// forms, so that a canonical register or `[rax]` encoding takes the same path as every other one. The
 /// `[rax]` forms read through a 64-bit `[rax]` operand and use XMM0 as the destination, as their decoder
 /// fixes; `MulsdMemory` already carries its operand.
-fn sse_fp_arith_from_narrow(operation: Operation) -> Option<Operation> {
+/// This is a decoding equivalence only. Callers still enforce the active profile,
+/// SSE availability and operand restrictions.
+#[inline]
+pub fn sse_fp_arith_from_narrow(operation: &Operation) -> Option<Operation> {
     use SseFpArithKind::{Add, Div, Max, Min, Mul, Sqrt, Sub};
     use SseFpShape::{Packed32, Packed64, Scalar32, Scalar64};
     let register = |kind, shape, destination, source| Operation::SseFpArith {
@@ -73190,7 +73193,7 @@ fn sse_fp_arith_from_narrow(operation: Operation) -> Option<Operation> {
             },
         }),
     };
-    Some(match operation {
+    Some(match *operation {
         Operation::AddpsRegister {
             destination,
             source,

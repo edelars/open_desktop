@@ -23,6 +23,13 @@ XMM-регистры при этом живут в ячейке FP-члена н
 CVTTPS2DQ — регистр и память, включая narrow-регистровые варианты декодера
 (`MinpsRegisterMasked`, `CmppsRegister`, `Cvtps2pdRegister` и прочие).
 
+С [BG222](../reports/GEEKBENCH_BACKGROUND_BG222_2026-12-23.md)
+Turbo и интерпретатор используют `sse_fp_arith_from_narrow` для
+преобразования специальных форм декодера. Для `xmm0,[rax]` в общие
+шаблоны попадают ADD, SUB, MUL, MIN, MAX и SQRT в формах PS, SS, PD
+и SD. DIV по-прежнему допускается только для `DivpsRegister`
+и `DivssRegister`. ADDSUB, HADD и HSUB остаются в общем шаге.
+
 ## Решения
 
 1. **XMM остаётся memory-backed в S1.** Постоянный регистровый файл XMM (v0–v15 на блок,
