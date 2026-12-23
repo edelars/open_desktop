@@ -1436,14 +1436,13 @@ enum SseForm {
     Copy { dst: u8, src: u8 },
     /// MOVD/MOVQ xmm, r/m32/r/m64: the value zero-extended to 128 bits.
     FromInteger { dst: u8, src: Operand },
-    /// PADDQ, qword-wise wrapping addition.
-    Paddq { dst: u8, src: u8 },
-    /// PUNPCKLDQ: DEST := DEST[31:0], SRC[31:0], DEST[63:32], SRC[63:32] (dwords, low first).
-    Punpckldq { dst: u8, src: u8 },
-    /// PUNPCKLQDQ: DEST[127:64] := SRC[63:0].
-    Punpcklqdq { dst: u8, src: u8 },
-    /// PSHUFD: dword `i` of DEST := dword `(control >> 2i) & 3` of SRC.
-    Pshufd { dst: u8, src: u8, control: u8 },
+    /// PSHUFD selects four dwords independently within each 128-bit lane.
+    Pshufd {
+        dst: u8,
+        src: Sse3Source,
+        control: u8,
+        vex_bits: Option<u32>,
+    },
     /// S7-32 J1a: one quadword of XMM `src` (the high one with `src_high`) into one quadword of
     /// XMM `dst`, the other quadword kept: MOVLHPS (SDM Vol. 2B "MOVLHPS": DEST[127:64] :=
     /// SRC[63:0]) and MOVHLPS ("MOVHLPS": DEST[63:0] := SRC[127:64]).
@@ -1797,13 +1796,6 @@ enum SseForm {
         dst: u8,
         src1: u8,
         src: Sse3Source,
-    },
-    /// TURBO_AVX (SSE2-int): VPSHUFD (unary shuffle of `src` by `control`).
-    VexPshufd {
-        dst: u8,
-        src: Sse3Source,
-        control: u8,
-        bits: u32,
     },
     /// TURBO_AVX (SSE2-int): VPSHUFLW/PSHUFHW (`high`): one quadword of `src`
     /// word-shuffled, the other copied.
@@ -2444,9 +2436,6 @@ fn sse_form_homed(form: &SseForm) -> bool {
         form,
         SseForm::Copy { .. }
             | SseForm::FromInteger { .. }
-            | SseForm::Paddq { .. }
-            | SseForm::Punpckldq { .. }
-            | SseForm::Punpcklqdq { .. }
             | SseForm::Pshufd { .. }
             | SseForm::Half { .. }
             | SseForm::ToGpr { .. }
@@ -2502,7 +2491,6 @@ fn sse_form_homed(form: &SseForm) -> bool {
             | SseForm::VexVector { .. }
             | SseForm::VexShiftCount { .. }
             | SseForm::VexPack { .. }
-            | SseForm::VexPshufd { .. }
             | SseForm::VexShuffleWords { .. }
             | SseForm::FpCmp { .. }
             | SseForm::FpCvt { .. }
@@ -2967,32 +2955,24 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
         Operation::PaddqRegister {
             destination,
             source,
-        } => Some(SseForm::Paddq {
-            dst: destination,
-            src: source,
-        }),
+        } => vector(K::Paddq, destination, source),
         Operation::PunpckldqRegister {
             destination,
             source,
-        } => Some(SseForm::Punpckldq {
-            dst: destination,
-            src: source,
-        }),
+        } => vector(K::Punpckldq, destination, source),
         Operation::PunpcklqdqRegister {
             destination,
             source,
-        } => Some(SseForm::Punpcklqdq {
-            dst: destination,
-            src: source,
-        }),
+        } => vector(K::Punpcklqdq, destination, source),
         Operation::PshufdRegister {
             destination,
             source,
             control,
         } => Some(SseForm::Pshufd {
             dst: destination,
-            src: source,
+            src: Sse3Source::Register(source),
             control,
+            vex_bits: None,
         }),
         // S7-32 J1a: the moves of halves, scalars and general registers. Each form is executed by
         // the general step behind the same gate as the forms above (the FP member, then `#UD` for
@@ -3484,11 +3464,11 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
                         src: source,
                     })
                 }
-                Sse2IntKind::Pshufd => Some(SseForm::VexPshufd {
+                Sse2IntKind::Pshufd => Some(SseForm::Pshufd {
                     dst: destination,
                     src: source,
                     control: immediate,
-                    bits,
+                    vex_bits: Some(bits),
                 }),
                 Sse2IntKind::Pshuflw | Sse2IntKind::Pshufhw => Some(SseForm::VexShuffleWords {
                     dst: destination,
@@ -4321,8 +4301,9 @@ fn sse2_int_form(
         }
         (Sse2IntKind::Pshufd, Sse41Operand::Xmm(src)) => Some(SseForm::Pshufd {
             dst: xmm,
-            src,
+            src: Sse3Source::Register(src),
             control: immediate,
+            vex_bits: None,
         }),
         (Sse2IntKind::Pextrw, Sse41Operand::Gpr(encoding)) => Some(SseForm::ExtractLane {
             bytes: 2,
@@ -8346,6 +8327,44 @@ impl<'e> Ctx<'e> {
         ]);
     }
 
+    // One 128-bit PSHUFD lane. v1/v6 may still hold the other VEX lane.
+    // Don't write dst until the last read of src (in-place shuffles).
+    fn shuffle_dwords(asm: &mut Asm, dst: u32, src: u32, control: u8) {
+        use a64::VecOp::Zip1;
+        let lane = u32::from(control & 3);
+        if control == (lane as u8) * 0x55 {
+            asm.emit(a64::dup_elem4s(dst, src, lane));
+        } else if control == 0xe4u8.rotate_right(2 * lane) {
+            asm.emit(a64::ext16b(dst, src, src, 4 * lane));
+        } else {
+            // Form two dwords in the low half, then combine the halves.
+            let mut pair = |mask: u8, tmp: u32| {
+                let a = u32::from(mask & 3);
+                let b = u32::from((mask >> 2) & 3);
+                if a == b {
+                    asm.emit(a64::dup_elem4s(tmp, src, a));
+                } else if b == (a + 1) & 3 {
+                    if a == 0 {
+                        return src;
+                    }
+                    asm.emit(a64::ext16b(tmp, src, src, 4 * a));
+                } else {
+                    asm.emit(a64::dup_elem4s(tmp, src, a));
+                    asm.emit(a64::dup_elem4s(4, src, b));
+                    asm.emit(a64::vec3(Zip1, 2, tmp, tmp, 4));
+                }
+                tmp
+            };
+            let lo = pair(control, 2);
+            let hi = if control & 15 == control >> 4 {
+                lo
+            } else {
+                pair(control >> 4, 3)
+            };
+            asm.emit(a64::vec3(Zip1, 3, dst, lo, hi));
+        }
+    }
+
     // One 128-bit lane. The first write to the destination follows all
     // reads of both operands, which can alias it. v1, v2 and v6 can hold
     // the other VEX.256 lane, so only v3/v4/v5/v7 are scratch.
@@ -8539,9 +8558,6 @@ impl<'e> Ctx<'e> {
                     kind: XmmShift::Arith { bits: 16 | 32 },
                     ..
                 }
-                | SseForm::Paddq { .. }
-                | SseForm::Punpckldq { .. }
-                | SseForm::Punpcklqdq { .. }
                 | SseForm::VexMove128 { bits: 256, .. }
         ) || bounded_packed
             || defer_approx
@@ -8944,42 +8960,6 @@ impl<'e> Ctx<'e> {
                 self.xmm_store_pair_home(dst, 14, 15);
                 self.vex_zero_upper(dst);
             }
-            SseForm::VexPshufd {
-                dst,
-                src,
-                control,
-                bits,
-            } => {
-                self.vex_gate();
-                let (lo, hi) = self.vex_unary_src(bits, src);
-                for (lane_reg, is_hi) in [(lo, false), (hi, true)] {
-                    if bits == 128 && is_hi {
-                        break;
-                    }
-                    self.vex_pair_from_reg(14, 15, lane_reg);
-                    let asm = &mut self.asm;
-                    let lane = |i: u8| {
-                        let select = (control >> (2 * i)) & 3;
-                        (if select < 2 { 14 } else { 15 }, 32 * u32::from(select & 1))
-                    };
-                    for (rd, low, high) in [(T0, 0u8, 1u8), (T1, 2, 3)] {
-                        let (lo_reg, lo_shift) = lane(low);
-                        let (hi_reg, hi_shift) = lane(high);
-                        asm.emit(a64::ubfx(true, rd, lo_reg, lo_shift, 32));
-                        asm.emit(a64::ubfx(true, 13, hi_reg, hi_shift, 32));
-                        asm.emit(a64::orr_reg_shift(true, rd, rd, 13, LSL, 32));
-                    }
-                    if is_hi {
-                        asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
-                        asm.emit(a64::stp(T0, T1, 16, i32::from(dst) * 16));
-                    } else {
-                        self.xmm_store_pair_home(dst, T0, T1);
-                    }
-                }
-                if bits == 128 {
-                    self.vex_zero_upper(dst);
-                }
-            }
             SseForm::VexShuffleWords {
                 dst,
                 src,
@@ -9314,56 +9294,24 @@ impl<'e> Ctx<'e> {
                 self.asm.emit(a64::fmov_d_x(Self::xmm_home(dst), T0));
                 self.xmm_mark_dirty(dst);
             }
-            SseForm::Paddq { dst, src } => {
-                self.xmm_ensure(dst);
-                self.xmm_pair_gpr(T0, T1, dst);
-                self.xmm_ensure(src);
-                self.xmm_pair_gpr(14, 15, src);
-                self.asm.emit(a64::add_reg(true, T0, T0, 14, LSL, 0));
-                self.asm.emit(a64::add_reg(true, T1, T1, 15, LSL, 0));
-                self.xmm_store_pair_home(dst, T0, T1);
-            }
-            SseForm::Punpckldq { dst, src } => {
-                // Only the low quadwords take part: d1:d0 in x9, s1:s0 in x14.
-                self.xmm_ensure(dst);
-                self.xmm_ensure(src);
-                let asm = &mut self.asm;
-                asm.emit(a64::fmov_x_d(T0, Self::xmm_home(dst)));
-                asm.emit(a64::fmov_x_d(14, Self::xmm_home(src)));
-                asm.emit(a64::lsr_imm(true, T1, T0, 32));
-                asm.emit(a64::lsr_imm(true, 15, 14, 32));
-                asm.emit(a64::uxtw(T0, T0));
-                asm.emit(a64::orr_reg_shift(true, T0, T0, 14, LSL, 32));
-                asm.emit(a64::orr_reg_shift(true, T1, T1, 15, LSL, 32));
-                self.xmm_store_pair_home(dst, T0, T1);
-            }
-            SseForm::Punpcklqdq { dst, src } => {
-                self.xmm_ensure(src);
-                self.xmm_ensure(dst);
-                let asm = &mut self.asm;
-                asm.emit(a64::fmov_x_d(T0, Self::xmm_home(src)));
-                asm.emit(a64::fmov_d_x(2, T0));
-                asm.emit(a64::ins_d(Self::xmm_home(dst), 2, 1));
-                self.xmm_mark_dirty(dst);
-            }
-            SseForm::Pshufd { dst, src, control } => {
-                // The source quadwords x14 (dwords 0, 1) and x15 (2, 3); each result dword picks
-                // one of them.
-                self.xmm_ensure(src);
-                self.xmm_pair_gpr(14, 15, src);
-                let asm = &mut self.asm;
-                let lane = |i: u8| {
-                    let select = (control >> (2 * i)) & 3;
-                    (if select < 2 { 14 } else { 15 }, 32 * u32::from(select & 1))
-                };
-                for (rd, low, high) in [(T0, 0u8, 1u8), (T1, 2, 3)] {
-                    let (lo_reg, lo_shift) = lane(low);
-                    let (hi_reg, hi_shift) = lane(high);
-                    asm.emit(a64::ubfx(true, rd, lo_reg, lo_shift, 32));
-                    asm.emit(a64::ubfx(true, 13, hi_reg, hi_shift, 32));
-                    asm.emit(a64::orr_reg_shift(true, rd, rd, 13, LSL, 32));
+            SseForm::Pshufd {
+                dst,
+                src,
+                control,
+                vex_bits,
+            } => {
+                if vex_bits.is_some() {
+                    self.vex_gate();
                 }
-                self.xmm_store_pair_home(dst, T0, T1);
+                let (lo, hi) = self.vex_unary_src(vex_bits.unwrap_or(128), src);
+                Self::shuffle_dwords(&mut self.asm, Self::xmm_home(dst), lo, control);
+                self.xmm_mark_dirty(dst);
+                if vex_bits == Some(256) {
+                    Self::shuffle_dwords(&mut self.asm, 0, hi, control);
+                    self.vex_store_hi(0, dst);
+                } else if vex_bits.is_some() {
+                    self.vex_zero_upper(dst);
+                }
             }
             SseForm::Half {
                 dst,
