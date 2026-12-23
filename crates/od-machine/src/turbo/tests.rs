@@ -26583,6 +26583,14 @@ fn packed_fp_memory_shares_admission_and_refreshes_the_snapshot_on_miss() {
             5,
         ),
         (
+            "same RAM address and destination",
+            &[0x0f, 0x58, 0x03, 0x0f, 0x5c, 0x03, 0x0f, 0x58, 0x03],
+            3,
+            1,
+            1,
+            1,
+        ),
+        (
             "same RAM address",
             &[0x0f, 0x58, 0x03, 0x0f, 0x5c, 0x13, 0x0f, 0x59, 0x1b],
             3,
@@ -26614,7 +26622,7 @@ fn packed_fp_memory_shares_admission_and_refreshes_the_snapshot_on_miss() {
             assert_eq!(engine.get().stats.general_steps, 1, "{name}");
             assert_eq!(engine.get().stats.compiled_blocks, 1, "{name}");
             let words = engine.get().generated_words_for_test();
-            if name == "same RAM address" {
+            if name.starts_with("same RAM address") {
                 // Sharing a translation must not eliminate a guest load or a TSO fence.
                 let count = |word| words.iter().filter(|&&w| w == word).count();
                 // Only the first load uses the translation result in x13.
@@ -26789,8 +26797,19 @@ fn packed_add_sub_extreme_lanes_preserve_de_pe_and_host_status() {
 #[test]
 fn packed_add_sub_runs_recheck_changed_pairs_and_extreme_results() {
     let _restore = PackedHostFpRestore::capture();
-    let add = [0x0f, 0x58, 0xc1]; // addps xmm0,xmm1
-    let sub = [0x0f, 0x5c, 0xc1]; // subps xmm0,xmm1
+    for (operand, order) in [
+        (0xc1, super::MemoryOrder::Tso), // xmm1
+        (0x03, super::MemoryOrder::Tso), // [rbx]
+        (0x03, super::MemoryOrder::Relaxed),
+    ] {
+        check_packed_add_sub_run(operand, order);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn check_packed_add_sub_run(operand: u8, order: super::MemoryOrder) {
+    let add = [0x0f, 0x58, operand];
+    let sub = [0x0f, 0x5c, operand];
     let one = 0x3f80_0000u32;
     // Both edges of max(y, -y) < 0xde400000, and the adjacent
     // representable values. Accumulate monotonically for a full block.
@@ -26802,16 +26821,25 @@ fn packed_add_sub_runs_recheck_changed_pairs_and_extreme_results() {
         ("upper tie", 0x6f20_0000, 0),
         ("above upper", 0x6f20_0001, 0x20),
     ]
-    .map(|(name, input, flags)| (name, vec![add; 64], input, input, flags, 0));
-    for (name, code, lhs, rhs, flags, replays) in [
+    .map(|(name, input, flags)| (name, vec![add; 64], input, input, 0, flags, 0));
+    for (name, code, lhs, rhs, sticky, flags, replays) in [
         // Inexact from the first operation, including a change of opcode.
-        ("rounding", [add, sub].repeat(32), one, 0x3300_0000, 0x20, 0),
+        (
+            "rounding",
+            [add, sub].repeat(32),
+            one,
+            0x3300_0000,
+            0,
+            0x20,
+            0,
+        ),
         // An exact subnormal result becomes a denormal operand on the next step.
         (
             "cancellation",
             vec![sub, add],
             0x0080_0001,
             0x0080_0000,
+            0,
             2,
             0,
         ),
@@ -26821,26 +26849,40 @@ fn packed_add_sub_runs_recheck_changed_pairs_and_extreme_results() {
             vec![add, add],
             0x7eff_ffff,
             0x7eff_ffff,
+            0,
             0x28,
             1,
         ),
         // The first operation commits DE and PE on the full path. The next
         // must restore directed rounding even when the same pair is used.
-        ("reentry", vec![add, add, sub], 1, one, 0x22, 0),
+        ("reentry", vec![add, add, sub], 1, one, 0, 0x22, 0),
+        // Sticky DE allows subnormal inputs, never a possible overflow.
+        ("sticky DE", vec![add, sub, add], one, 1, 2, 0x20, 0),
+        (
+            "sticky overflow",
+            vec![add, add],
+            0x7eff_ffff,
+            0x7eff_ffff,
+            2,
+            0x28,
+            1,
+        ),
         // xmm2 holds a subnormal. Neither change may reuse the original proof.
         (
             "new source",
             vec![add, sub, [0x0f, 0x58, 0xc2]],
             one,
             one,
+            0,
             0x22,
             0,
         ),
         (
             "new destination",
-            vec![add, sub, [0x0f, 0x58, 0xd1]],
+            vec![add, sub, [0x0f, 0x58, operand | 0x10]],
             one,
             one,
+            0,
             0x22,
             0,
         ),
@@ -26851,16 +26893,18 @@ fn packed_add_sub_runs_recheck_changed_pairs_and_extreme_results() {
         let count = code.len() as u64;
         let code = code.concat();
         for rc in 0..4 {
-            let mxcsr = 0x1f80 | (rc << 13);
+            let mxcsr = 0x1f80 | sticky | (rc << 13);
             let mut reference = Machine::new(0xb181);
             let mut turbo = Machine::new(0xb181);
             for m in [&mut reference, &mut turbo] {
                 prepare_fma256(m, &code, mxcsr);
+                m.state.gpr[RBX as usize] = DATA;
+                put(&m.bus, DATA, &rhs.to_le_bytes().repeat(4));
                 for (reg, value) in [(0, lhs), (1, rhs), (2, 1)] {
                     set_fma256_operand(m, reg, value);
                 }
             }
-            let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
+            let mut engine = Engine::fresh(&turbo, order);
             let left = run_reference(&mut reference, count);
             packed_pair_host_state(1 << 27, true);
             let right = run_turbo(&mut turbo, engine.get(), count);
@@ -26868,13 +26912,17 @@ fn packed_add_sub_runs_recheck_changed_pairs_and_extreme_results() {
             assert_eq!(
                 difference(&reference, &turbo, &view(&left), &view(&right)),
                 None,
-                "{name} rc={rc}"
+                "{name} operand={operand:#x} {order:?} rc={rc}"
             );
-            assert_eq!(engine.get().stats.general_steps, replays, "{name} rc={rc}");
+            assert_eq!(
+                engine.get().stats.general_steps,
+                replays,
+                "{name} operand={operand:#x} {order:?} rc={rc}"
+            );
             assert_eq!(
                 turbo.fp.as_ref().unwrap().sse.mxcsr,
                 mxcsr | flags,
-                "{name} rc={rc}"
+                "{name} operand={operand:#x} {order:?} rc={rc}"
             );
         }
     }

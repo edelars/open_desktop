@@ -8,7 +8,7 @@
   (`no-template`, `refused:*`, `no-code`), CPL, число и долю хост-времени после выхода.
 - **Доказательства прогонов:** `docs/reports/data/geekbench-turbo-profile-20261209/`
   (stderr с профилями бюджетов 50·10⁹ и 150·10⁹, summary и консоль полного прогона).
-- [Оптимизации BG160–BG181 и восстановление версий JIT](#bg160-167)
+- [Оптимизации BG160–BG182 и восстановление версий JIT](#bg160-167)
 - **Статус:** выполнены T2–T8. ISSUE-852/853/854 закрыты коммитом `dd6d09e`,
   ISSUE-855/856 (побочные эффекты и арифметика защитного обхода T6) — коммитом
   `340e467`. T1 отложен с анализом блокера ниже; контрольный замер после срезов —
@@ -5311,7 +5311,7 @@ Only single-vCPU runs are supported because multi-vCPU worker JIT PCs are not
 attributed by this sample path. Implementation checks do not launch a VM.
 
 <a id="bg160-167"></a>
-## BG160–BG181. Ускорение существующих операций Turbo JIT
+## BG160–BG182. Ускорение существующих операций Turbo JIT
 
 К 22 декабря 2026 года оптимизированы проверки VEX, загрузки YMM,
 классификация операндов и обновление MXCSR у соседних SSE и FMA.
@@ -5340,13 +5340,14 @@ attributed by this sample path. Implementation checks do not launch a VM.
 и SUBPS при отключённых DAZ и FTZ. В BG179 режим округления переносится
 между операциями SSE и FMA. В BG180 упрощены повторное чтение m128
 и проверка малых операндов. В BG181 проверка диапазона охватывает
-цепочки ADDPS и SUBPS с одной парой XMM. Эффект BG172–BG181 измерен
-на хосте.
+цепочки ADDPS и SUBPS с одной парой XMM. В BG182 для пары из XMM и m128
+пропуск проверки требует сравнения всех свежих величин.
+Эффект BG172–BG182 измерен на хосте.
 
 ### Восстановление генератора для измерений
 
 В разделах воспроизведения «рабочая копия» означает состояние на момент
-конкретного опыта. В отдельной копии дерева BG181 начните с итогового
+конкретного опыта. В отдельной копии дерева BG182 начните с итогового
 `crates/od-machine/src/turbo/jit.rs`. В таблице строки идут в порядке
 обратного применения патчей. Остановитесь на требуемом варианте,
 затем следуйте инструкции соответствующего отчёта. Для A и выбранного
@@ -5354,6 +5355,7 @@ attributed by this sample path. Implementation checks do not launch a VM.
 
 | Отчёт | До обратного применения | Патч генератора | После обратного применения |
 |---|---|---|---|
+| [BG182](../reports/GEEKBENCH_BACKGROUND_BG182_2026-12-22.md) | BG182 P | [bg182-jit.patch](../reports/data/geekbench-bg182-jit.patch) | BG182 A = BG181 L |
 | [BG181](../reports/GEEKBENCH_BACKGROUND_BG181_2026-12-22.md) | BG181 L | [bg181-jit.patch](../reports/data/geekbench-bg181-jit.patch) | BG181 A = BG180 K |
 | [BG180](../reports/GEEKBENCH_BACKGROUND_BG180_2026-12-22.md) | BG180 K | [bg180-jit.patch](../reports/data/geekbench-bg180-jit.patch) | BG180 A = BG179 S |
 | [BG179](../reports/GEEKBENCH_BACKGROUND_BG179_2026-12-22.md) | BG179 S | [bg179-jit.patch](../reports/data/geekbench-bg179-jit.patch) | BG179 A = BG178 S |
@@ -5376,9 +5378,10 @@ attributed by this sample path. Implementation checks do not launch a VM.
 | [BG162](../reports/GEEKBENCH_BACKGROUND_BG162_2026-12-22.md) | BG162 E | [bg162-jit.patch](../reports/data/geekbench-bg162-jit.patch) | BG162 A = BG161 D |
 
 Например, для получения итогового варианта BG165 из корня отдельной
-копии BG181 выполните шестнадцать команд.
+копии BG182 выполните семнадцать команд.
 
 ```sh
+git apply -R docs/reports/data/geekbench-bg182-jit.patch
 git apply -R docs/reports/data/geekbench-bg181-jit.patch
 git apply -R docs/reports/data/geekbench-bg180-jit.patch
 git apply -R docs/reports/data/geekbench-bg179-jit.patch
@@ -5812,3 +5815,22 @@ Turbo загружает m128 напрямую по сохранённому а�
 17 пропущены. По замечанию независимого ревью проверены шесть
 граничных значений в монотонной цепочке из 64 ADDPS. Повторное
 ревью прошло без замечаний. Балл Geekbench в Debian не измерялся.
+
+### BG182. Проверка свежих данных в цепочках ADDPS и SUBPS с m128
+
+[Измерения и воспроизведение](../reports/GEEKBENCH_BACKGROUND_BG182_2026-12-22.md).
+При одинаковых адресе и назначении проверка диапазона может действовать
+до конца цепочки. Каждый шаг сохраняет загрузку и барьер в TSO.
+Для пропуска проверки должны совпасть модули всех четырёх элементов.
+В арифметике используются свежие значения. Новых инструкций CPU нет.
+
+На 64 SUBPS с одним адресом при PE=1 время уменьшилось на 21,39%
+в TSO и на 22,11% в Relaxed, при смене адреса после каждой пары
+на 9,05% и 13,42% соответственно. Код вырос в 32 из 204 проб,
+в 24 проверках арен число сбросов не изменилось. Увеличение времени
+на двух крайних входах на 12,53% и 13,75% и оставшийся запас арены
+записаны в [ISSUE-877](../KNOWN_ISSUES.md#issue-877).
+
+Проверены оба порядка памяти, четыре режима округления и воспроизведение
+смены данных между чтениями в отдельной сборке. Независимое ревью
+прошло без замечаний. Балл Geekbench в Debian не измерялся.

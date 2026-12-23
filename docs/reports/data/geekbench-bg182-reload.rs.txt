@@ -1,0 +1,60 @@
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn bg182_reloaded_lanes() {
+    use od_jit::arm64::a64;
+    let _restore = PackedHostFpRestore::capture();
+    // For this probe only the JIT treats [rbx+16] as a fresh value at the
+    // preceding address. The interpreter reads the same data normally.
+    let code = [
+        0x0f, 0x58, 0x43, 0x00, // addps xmm0,[rbx]
+        0x0f, 0x58, 0x43, 0x10, // addps xmm0,[rbx+16]
+        0xf4, // hlt
+    ];
+    let one = 0x3f80_0000u32;
+    for (name, changed) in [
+        ("sign only", one | (1 << 31)),
+        ("subnormal", 1),
+        ("overflow threshold", 0x7f00_0000),
+        ("signaling NaN", 0x7f80_0001),
+    ] {
+        for lane in 0..4 {
+            for rc in 0..4 {
+                let prepare = |m: &mut Machine| {
+                    prepare_fma256(m, &code, 0x1f80 | (rc << 13));
+                    m.state.gpr[RBX as usize] = DATA;
+                    set_fma256_operand(m, 0, 0x3300_0000);
+                    let mut values = [one; 8];
+                    values[4 + lane] = changed;
+                    put(&m.bus, DATA, &values.map(u32::to_le_bytes).concat());
+                };
+                for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+                    let mut reference = Machine::new(0xb182);
+                    let mut turbo = Machine::new(0xb182);
+                    prepare(&mut reference);
+                    prepare(&mut turbo);
+                    let mut engine = Engine::fresh(&turbo, order);
+                    let left = run_reference(&mut reference, 10);
+                    packed_pair_host_state(1 << 27, true);
+                    let right = run_turbo(&mut turbo, engine.get(), 10);
+                    packed_pair_host_state(1 << 27, false);
+                    assert_eq!(
+                        difference(&reference, &turbo, &view(&left), &view(&right)),
+                        None,
+                        "{name} lane={lane} {order:?} rc={rc}"
+                    );
+                    assert_eq!(engine.get().stats.compiled_blocks, 1);
+                    assert_eq!(
+                        engine.get().stats.retired,
+                        if changed == 0x7f80_0001 { 1 } else { 2 }
+                    );
+                    let words = engine.get().generated_words_for_test();
+                    assert!(words.contains(&a64::veor(2, 2, 6)));
+                    assert!(words.contains(&a64::ldr_q(1, 16, 16)));
+                    if changed == 1 {
+                        assert_ne!(turbo.fp.as_ref().unwrap().sse.mxcsr & 2, 0);
+                    }
+                }
+            }
+        }
+    }
+}

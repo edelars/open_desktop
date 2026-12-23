@@ -6136,8 +6136,10 @@ struct PackedFpNext {
     reuse_m128: bool,
     /// An adjacent ADD/SUB can reuse the range cutoff in w11 on a hit.
     /// For a repeated register pair, x13 also carries the range check.
-    /// Memory operands always require fresh data and classification.
     reuse_add_sub: bool,
+    /// Same destination and same m128 address. A negative x13 allows
+    /// reuse only after comparing the newly loaded magnitudes with v6.
+    m128_add_sub_pair: bool,
 }
 
 struct Ctx<'e> {
@@ -12390,6 +12392,7 @@ impl<'e> Ctx<'e> {
             sse_source: None,
             reuse_m128: false,
             reuse_add_sub: false,
+            m128_add_sub_pair: false,
         }
     }
 
@@ -12454,6 +12457,7 @@ impl<'e> Ctx<'e> {
                     }
                 }
                 SseForm::FpArith {
+                    dst,
                     kind,
                     src: Sse3Source::Memory(mem),
                     ..
@@ -12474,6 +12478,7 @@ impl<'e> Ctx<'e> {
                             next.reuse_add_sub = kind != SseFpArithKind::Mul
                                 && add_sub_dst.is_some()
                                 && next.reuse_m128;
+                            next.m128_add_sub_pair = next.reuse_add_sub && add_sub_dst == Some(dst);
                             next.carry = true;
                         }
                     }
@@ -12539,7 +12544,7 @@ impl<'e> Ctx<'e> {
             asm.cbnz_to(false, 11, bad);
             asm.tbnz_to(13, 7, bad);
             // commit_fp_sticky leaves a zero-extended MXCSR in x13, so
-            // this path cannot forward a successful register range check.
+            // this path cannot forward a successful ADD/SUB range check.
             Self::commit_fp_sticky(asm);
             asm.emit(a64::mov_reg(true, 9, 31));
             asm.bind(bad);
@@ -12646,6 +12651,59 @@ impl<'e> Ctx<'e> {
         asm.emit(a64::umaxv4s(2, 4));
         asm.emit(a64::fmov_w_s(10, 2));
         asm.emit(a64::sub_reg(true, 10, 10, 11, LSL, 0));
+    }
+
+    /// Adding one eighth of the cutoff to max(y) - 0xfe000000 tests
+    /// max(y) < 0xde400000. Apply the same bound to -y unless DE is sticky.
+    /// Then nonzero inputs have biased exponents 33..=222, are multiples
+    /// of 2^-117 and have magnitude below 2^96. With the same source
+    /// magnitudes, at most 64 rounded sums stay below 2^104 and on that
+    /// grid. With sticky DE only the upper bound matters: tiny results
+    /// are exact, and subnormal operands cannot change DE again.
+    fn packed_run_bound(asm: &mut Asm, excess: u32) {
+        asm.emit(a64::add_reg(true, 13, excess, 11, a64::LSR, 3));
+    }
+
+    /// The preceding instruction left y in v6. Check all four lanes of
+    /// the fresh v1, ignoring only signs. A hit preserves x13 and v6 and
+    /// uses the new signed operand for arithmetic. A miss rebuilds both.
+    fn packed_m128_hit(asm: &mut Asm, hit: Label) {
+        let check = asm.label();
+        asm.tbz_to(13, 63, check);
+        asm.emit(a64::shl4s(2, 1, 1));
+        asm.emit(a64::veor(2, 2, 6));
+        asm.emit(a64::umaxv4s(2, 2));
+        asm.emit(a64::fmov_w_s(10, 2));
+        asm.cbz_to(false, 10, hit);
+        asm.bind(check);
+    }
+
+    /// Check the two bounds separately for a run with a memory source.
+    /// For the current operation require y < 0xfe000000 and, with DE
+    /// clear, -y <= 0xff000000. Only the tighter bounds may set bit 63
+    /// in x13 for the next operation. Neither check consumes v4/v5.
+    fn packed_m128_range_gate(asm: &mut Asm, outside: Label, reuse_cutoff: bool, forward: bool) {
+        let ready = asm.label();
+        if !reuse_cutoff {
+            asm.emit(a64::movz(false, 11, 0xfe00, 1));
+        }
+        Self::packed_add_sub_upper_bound(asm);
+        asm.tbz_to(10, 63, outside);
+        if forward {
+            Self::packed_run_bound(asm, 10);
+        }
+        asm.tbnz_to(12, 1, ready);
+        asm.emit(a64::umaxv4s(3, 5));
+        asm.emit(a64::fmov_w_s(17, 3));
+        asm.emit(a64::movz(false, 10, 0xff00, 1));
+        asm.emit(a64::sub_reg(true, 10, 10, 17, LSL, 0));
+        asm.tbnz_to(10, 63, outside);
+        if forward {
+            asm.emit(a64::movz(false, 10, 0xde40, 1));
+            asm.emit(a64::sub_reg(true, 10, 17, 10, LSL, 0));
+            asm.emit(a64::and_reg(true, 13, 13, 10));
+        }
+        asm.bind(ready);
     }
 
     /// Use the bounds in v4/v5 without destroying them or changing NZCV.
@@ -13099,11 +13157,14 @@ impl<'e> Ctx<'e> {
             let done = self.asm.label();
             let reuse = previous.is_some_and(|prior| prior.sse_source == Some(sreg));
             let reuse_cutoff = previous.is_some_and(|prior| prior.reuse_add_sub);
-            // Only a strictly bounded register run may skip admission and
-            // classification. Its source, x9/w12 and v6/v0 are unchanged.
-            let hit = (reuse && reuse_cutoff).then(|| self.asm.label());
+            let memory_pair = previous.is_some_and(|prior| prior.m128_add_sub_pair);
+            let hit = (memory_pair || (reuse && reuse_cutoff)).then(|| self.asm.label());
             if let Some(hit) = hit {
-                self.asm.tbnz_to(13, 63, hit);
+                if memory_pair {
+                    Self::packed_m128_hit(&mut self.asm, hit);
+                } else {
+                    self.asm.tbnz_to(13, 63, hit);
+                }
             }
             self.packed_fp_bounds(dreg, sreg, reuse);
             let carry = previous.is_some_and(|prior| prior.carry);
@@ -13120,17 +13181,21 @@ impl<'e> Ctx<'e> {
             } else {
                 (self.bounded_fp_env(slow, carry, add_sub), None)
             };
-            let retry = self.packed_fp_range_gate(kind, outside, reuse_cutoff);
+            let retry = if memory_pair || next.m128_add_sub_pair {
+                Self::packed_m128_range_gate(
+                    &mut self.asm,
+                    outside,
+                    reuse_cutoff,
+                    next.m128_add_sub_pair,
+                );
+                None
+            } else {
+                self.packed_fp_range_gate(kind, outside, reuse_cutoff)
+            };
             if next.reuse_add_sub && next.sse_source.is_some() {
                 // The common gate leaves x13 = max(y, -y) - 0xfe000000.
-                // Adding one eighth of the cutoff makes the sign bit test
-                // max(y, -y) < 0xde400000. Both inputs are then zero or
-                // have biased exponents 33..=222: multiples of 2^-117
-                // below 2^96 in magnitude. With an unchanged source, at
-                // most 64 rounded additions/subtractions stay below 2^104
-                // and on that grid, so only IXC can change. A successful
-                // retry leaves x13 nonnegative. A hit keeps the original proof.
-                self.asm.emit(a64::add_reg(true, 13, 13, 11, a64::LSR, 3));
+                // A successful retry leaves x13 nonnegative.
+                Self::packed_run_bound(&mut self.asm, 13);
             }
             if let Some(hit) = hit {
                 self.asm.bind(hit);

@@ -1,0 +1,20 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -12474,7 +12474,7 @@
+                             ..mem
+                         };
+                         if same_offset == prev {
+-                            next.reuse_m128 = mem.displacement == prev.displacement;
++                            next.reuse_m128 = true;
+                             next.reuse_add_sub = kind != SseFpArithKind::Mul
+                                 && add_sub_dst.is_some()
+                                 && next.reuse_m128;
+@@ -12610,7 +12610,7 @@
+             }
+         }
+         self.asm
+-            .emit(a64::ldr_q(1, if repeated { 16 } else { 13 }, 0));
++            .emit(a64::ldr_q(1, if repeated { 16 } else { 13 }, if repeated { 16 } else { 0 }));
+         if self.memory_order == super::MemoryOrder::Tso {
+             self.asm.emit(0xD503_39BF); // DMB ISHLD
+         }
