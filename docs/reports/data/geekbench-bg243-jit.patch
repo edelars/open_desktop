@@ -1,0 +1,226 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -8905,8 +8905,10 @@ impl<'e> Ctx<'e> {
+                 | SseForm::ShuffleFp { .. }
+                 | SseForm::ShuffleInt { .. }
+                 | SseForm::MoveMask { .. }
+                 | SseForm::MovmskFp { .. }
++                | SseForm::FpComi { .. }
++                | SseForm::VexFpComi { .. }
+                 | SseForm::Copy { .. }
+                 | SseForm::PackedInt { .. }
+                 | SseForm::Pmuludq {
+                     src: Sse3Source::Memory(_),
+@@ -14658,121 +14660,103 @@ impl<'e> Ctx<'e> {
+         asm.emit(a64::str_imm(4, 13, 14, 0));
+         asm.bind(skip);
+     }
+
+-    /// TURBO_SSE S2b: `[`SseForm::FpComi`]` COMISS/UCOMISS/COMISD/UCOMISD. The MXCSR gate
+-    /// admits only the all-masked configuration, so the IE/DE the general step would
+-    /// commit cannot fault it: DE comes from [`Self::fp_operand_flags`] (a denormal
+-    /// operand with no NaN, as `compare_lane` reports), IE is a signaling NaN in either
+-    /// operand and, for the ordered COMI, any NaN. The relation is the host FCMP's NZCV
+-    /// (less: N; equal: Z; unordered: V; greater: none of them), remapped into the guest
+-    /// flags (SF/OF/AF cleared, PF set exactly when unordered).
++    /// Compare the low lanes as signed magnitudes. All exceptions must be
++    /// masked and DAZ/FTZ clear. Neither host FPCR nor FPSR participates.
+     fn fp_comi(&mut self, ordered: bool, double: bool, dst: u8, src: Sse3Source) {
+-        let shape = if double {
+-            SseFpShape::Scalar64
++        // A preceding scalar comparison can only set sticky MXCSR flags.
++        // VEX admission and memory accesses still belong to each instruction.
++        if !matches!(
++            self.insns[..self.k]
++                .last()
++                .and_then(|(_, _, plan)| plan.sse),
++            Some(SseForm::FpComi { .. } | SseForm::VexFpComi { .. })
++        ) {
++            let exit = self.exit_before();
++            self.fp_mxcsr_gate(exit);
++        }
++        let bytes = if double { 8 } else { 4 };
++        match src {
++            Sse3Source::Register(src) => self.xmm_extract(T1, src, bytes, 0, false),
++            Sse3Source::Memory(mem) => {
++                self.address(&mem, false);
++                self.load_mem(bytes, T1, &[]);
++            }
++        }
++        // A memory helper may have evicted the left operand. No flags
++        // change until both the gates and the faulting load have succeeded.
++        self.xmm_extract(T0, dst, bytes, 0, false);
++
++        let asm = &mut self.asm;
++        let unordered = asm.label();
++        let finish = asm.label();
++        let clean = asm.label();
++        let sign = bytes * 8 - 1;
++        let fraction = if double { 52 } else { 23 };
++        let magnitude = (1u64 << sign) - 1;
++        let infinity = if double { 0x7ff0 } else { 0x7f80 };
++        asm.emit(a64::movz(double, 13, infinity, sign / 16));
++        for (raw, mag) in [(T0, 11), (T1, 12)] {
++            asm.emit(a64::and_imm(double, mag, raw, magnitude).unwrap());
++        }
++        for mag in [11, 12] {
++            asm.emit(a64::subs_reg(double, XZR, mag, 13));
++            asm.b_cond_to(Cond::Hi, unordered);
++        }
++
++        // A subnormal has 0 < magnitude < 2^fraction. Unsigned
++        // subtraction excludes both signed zeroes by wrapping at zero.
++        asm.emit(a64::orr_imm(double, 13, XZR, (1u64 << fraction) - 1).unwrap());
++        for (mag, flag) in [(11, 14), (12, 15)] {
++            asm.emit(a64::sub_imm(double, flag, mag, 1, false));
++            asm.emit(a64::subs_reg(double, XZR, flag, 13));
++            asm.emit(a64::cset(false, flag, Cond::Lo));
++        }
++        asm.emit(a64::orr_reg(false, 17, 14, 15));
++        asm.emit(a64::lsl_imm(false, 17, 17, 1)); // MXCSR.DE
++
++        // For a negative operand negate its magnitude using the sign
++        // mask. The keys are signed integers, with a single key for ±0.
++        for (raw, key) in [(T0, 11), (T1, 12)] {
++            asm.emit(a64::eor_reg_shift(double, key, key, raw, a64::ASR, sign));
++            asm.emit(a64::sub_reg(double, key, key, raw, a64::ASR, sign));
++        }
++        asm.emit(a64::subs_reg(double, XZR, 11, 12));
++        asm.emit(a64::cset(false, 14, Cond::Eq)); // ZF
++        asm.emit(a64::cset(false, 15, Cond::Ge)); // !CF
++        asm.emit(a64::orr_reg_shift(false, 13, 15, 14, LSL, 1));
++        asm.emit(a64::movz(false, 26, 1, 0)); // odd parity
++        asm.b_to(finish);
++
++        // A NaN suppresses DE even when the other input is subnormal.
++        // UCOMI signals invalid only for an actual NaN with quiet bit
++        // clear. Check both operands even if the first is a quiet NaN.
++        asm.bind(unordered);
++        if ordered {
++            asm.emit(a64::movz(false, 17, 1, 0));
+         } else {
+-            SseFpShape::Scalar32
+-        };
+-        self.xmm_gate();
+-        let exit = self.exit_before();
+-        self.fp_mxcsr_gate(exit);
+-        let (dreg, sreg) = self.fp_load_binary(shape, dst, src);
+-        self.asm.emit(a64::mrs_fpcr(14));
+-        self.asm.emit(a64::mrs_fpsr(15));
+-        self.asm.emit(a64::msr_fpsr(31));
+-        self.fp_operand_flags(shape, dreg, true);
+-        self.fp_operand_flags(shape, sreg, false);
+-        self.fp_reduce_flags(shape);
+-        self.asm.emit(a64::msr_fpsr(31));
+-        {
+-            let asm = &mut self.asm;
+-            // x16 := the NaN mask (the XMM base is dead: both operands are in v0/v1 and
+-            // no helper call follows until the commit), x17 the DE bit. (x18 is the macOS
+-            // platform register and is never touched.)
+-            asm.emit(a64::mov_reg(true, 16, 10));
+-            if double {
+-                asm.emit(a64::fmov_x_d(9, dreg));
+-                asm.emit(a64::fmov_x_d(10, sreg));
+-            } else {
+-                asm.emit(a64::fmov_w_s(9, dreg));
+-                asm.emit(a64::fmov_w_s(10, sreg));
+-            }
+-            // x13 := any signaling NaN (magnitude past the infinity encoding, quiet bit clear).
+-            asm.emit(a64::movz(true, 13, 0, 0));
+-            let (mag_mask, inf, quiet): (u64, u64, u64) = if double {
+-                (
+-                    0x7fff_ffff_ffff_ffff,
+-                    0x7ff0_0000_0000_0000,
+-                    0x0008_0000_0000_0000,
+-                )
+-            } else {
+-                (0x7fff_ffff, 0x7f80_0000, 0x0040_0000)
+-            };
+-            for bits in [9u32, 10] {
+-                asm.mov_imm64(11, mag_mask);
+-                asm.emit(a64::and_reg(true, 11, bits, 11));
+-                asm.mov_imm64(12, inf);
+-                asm.emit(a64::subs_reg(true, XZR, 11, 12));
+-                asm.emit(a64::cset(true, 11, Cond::Gt));
+-                asm.mov_imm64(12, quiet);
+-                asm.emit(a64::tst_reg(true, bits, 12));
+-                asm.emit(a64::cset(true, 12, Cond::Eq));
+-                asm.emit(a64::and_reg(true, 11, 11, 12));
+-                asm.emit(a64::orr_reg(true, 13, 13, 11));
+-            }
+-            // x11 := the IE bit: any NaN for COMI, a signaling one for UCOMI.
+-            if ordered {
+-                asm.emit(a64::tst_reg(true, 16, 16));
+-            } else {
+-                asm.emit(a64::tst_reg(true, 13, 13));
++            for (mag, flag) in [(11, 14), (12, 15)] {
++                asm.emit(a64::subs_reg(double, XZR, mag, 13));
++                asm.emit(a64::cset(false, flag, Cond::Hi));
++                asm.emit(a64::ubfx(double, mag, mag, fraction - 1, 1));
++                asm.emit(a64::bic_reg(false, flag, flag, mag));
+             }
+-            asm.emit(a64::cset(true, 11, Cond::Ne));
+-            // x17 := MXCSR flags (DE | IE); the saved FPCR/FPSR go back.
+-            asm.emit(a64::orr_reg(false, 17, 17, 11));
+-            asm.emit(a64::msr_fpcr(14));
+-            asm.emit(a64::msr_fpsr(15));
+-            // The compare runs under a zeroed FPCR, not the restored one: FZ would flush
+-            // denormal inputs and corrupt the relation (verified on the host), and
+-            // FCMP ignores rounding, so zero is exact here. The restore above is
+-            // repeated after the compare for its FPSR side effects.
+-            asm.emit(a64::movz(true, 13, 0, 0));
+-            asm.emit(a64::msr_fpcr(13));
+-            asm.emit(if double {
+-                a64::fcmp_d(dreg, sreg)
+-            } else {
+-                a64::fcmp_s(dreg, sreg)
+-            });
+-            asm.emit(a64::mrs_nzcv(13));
+-            // x11 := unordered (V), x12 := ZF, x9 := CF, from the FCMP NZCV.
+-            asm.emit(a64::ubfx(false, 11, 13, 28, 1));
+-            asm.emit(a64::ubfx(false, 12, 13, 30, 1));
+-            asm.emit(a64::orr_reg(false, 12, 12, 11));
+-            asm.emit(a64::ubfx(false, 9, 13, 31, 1));
+-            asm.emit(a64::ubfx(false, 10, 13, 30, 1));
+-            asm.emit(a64::bic_reg(false, 9, 9, 10));
+-            asm.emit(a64::bic_reg(false, 9, 9, 11));
+-            asm.emit(a64::orr_reg(false, 9, 9, 11));
+-            // The FCMP's own host status (a signaling NaN sets IDC) does not leak.
+-            asm.emit(a64::msr_fpcr(14));
+-            asm.emit(a64::msr_fpsr(15));
+-            // Commit the MXCSR flags when there are any.
+-            let skip = asm.label();
+-            asm.cbz_to(false, 17, skip);
+-            asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
+-            asm.emit(a64::ldr_imm(4, 13, 14, 0));
+-            asm.emit(a64::orr_reg(false, 13, 13, 17));
+-            asm.emit(a64::str_imm(4, 13, 14, 0));
+-            asm.bind(skip);
+-            // The guest NZCV: ZF in Z, !CF in C, SF and OF clear.
+-            asm.emit(a64::movz(true, 13, 0, 0));
+-            asm.emit(a64::orr_reg_shift(true, 13, 13, 12, LSL, 30));
+-            asm.emit(a64::eor_imm(false, 10, 9, 1).unwrap());
+-            asm.emit(a64::orr_reg_shift(true, 13, 13, 10, LSL, 29));
+-            asm.emit(a64::msr_nzcv(13));
+-            // PF set exactly when unordered (even parity of x26's low byte), AF clear.
+-            asm.emit(a64::eor_imm(false, 26, 11, 1).unwrap());
+-            asm.emit(a64::movz(true, 27, 0, 0));
++            asm.emit(a64::orr_reg(false, 17, 14, 15)); // MXCSR.IE
+         }
++        asm.emit(a64::movz(false, 13, 2, 0)); // ZF = CF = 1
++        asm.emit(a64::movz(false, 26, 0, 0)); // even parity
++
++        asm.bind(finish);
++        asm.cbz_to(false, 17, clean);
++        asm.emit(a64::ldr_imm(8, 14, 21, super::CTX_MXCSR));
++        asm.emit(a64::ldr_imm(4, 15, 14, 0));
++        asm.emit(a64::orr_reg(false, 15, 15, 17));
++        asm.emit(a64::str_imm(4, 15, 14, 0));
++        asm.bind(clean);
++        asm.emit(a64::lsl_imm(false, 13, 13, 29));
++        asm.emit(a64::msr_nzcv(13));
++        asm.emit(a64::movz(true, 27, 0, 0)); // AF clear
+         self.emit_defined(Defined {
+             keep: 0,
+             set: od_isa::ARITHMETIC_FLAGS,
+         });

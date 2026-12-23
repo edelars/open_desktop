@@ -18863,6 +18863,192 @@ fn deferred_fpsr_approx_does_not_set_packed_precision() {
     }
 }
 
+const COMI_FORMS: [(&str, &[u8], bool, bool); 8] = [
+    ("comiss", &[0x0f, 0x2f, 0xc1], false, true),
+    ("ucomiss", &[0x0f, 0x2e, 0xc1], false, false),
+    ("comisd", &[0x66, 0x0f, 0x2f, 0xc1], true, true),
+    ("ucomisd", &[0x66, 0x0f, 0x2e, 0xc1], true, false),
+    ("vcomiss", &[0xc5, 0xf8, 0x2f, 0xc1], false, true),
+    ("vucomiss", &[0xc5, 0xf8, 0x2e, 0xc1], false, false),
+    ("vcomisd", &[0xc5, 0xf9, 0x2f, 0xc1], true, true),
+    ("vucomisd", &[0xc5, 0xf9, 0x2e, 0xc1], true, false),
+];
+
+/// COMI/UCOMI pairs cover both widths and encodings, unordered operand classes,
+/// denormals on either side, signed zero, infinities, and preexisting sticky bits.
+#[test]
+fn sse_comi_formats_classes_and_sticky_mxcsr_match_general_step() {
+    let mut seed = 0x243u64;
+    for (op, code, wide, ordered) in COMI_FORMS {
+        let size = if wide { 8 } else { 4 };
+        let (sign, inf, one, min_normal): (u64, u64, u64, u64) = if wide {
+            (1 << 63, f64::INFINITY.to_bits(), 1f64.to_bits(), 1 << 52)
+        } else {
+            (
+                1 << 31,
+                u64::from(f32::INFINITY.to_bits()),
+                u64::from(1f32.to_bits()),
+                1 << 23,
+            )
+        };
+        let quiet = inf | (min_normal >> 1);
+        let signaling = inf | 5;
+        let max_sub = min_normal - 1;
+        let q_ie = u32::from(ordered);
+        for (label, left, right, extra) in [
+            ("negative", sign | one, sign | (one + 1), 0),
+            ("zeros", sign, 0, 0),
+            ("-inf", sign | inf, inf, 0),
+            ("+inf", inf, sign | inf, 0),
+            ("sub/normal", max_sub, min_normal, 2),
+            ("normal/sub", min_normal, max_sub, 2),
+            ("min normal", min_normal, 0, 0),
+            ("qnan", quiet, one, q_ie),
+            ("snan", signaling, one, 1),
+            ("q/s", quiet, signaling, 1),
+            ("s/q", signaling, quiet, 1),
+            ("q/sub", quiet, 1, q_ie),
+            ("sub/q", 1, quiet, q_ie),
+            ("s/sub", signaling, 1, 1),
+            ("sub/s", 1, signaling, 1),
+        ] {
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, code);
+                m.sse(seed);
+                m.fp_sse_declared = true;
+                m.state.xcr0 = Some(7);
+                let s = &mut m.fp.as_mut().unwrap().sse;
+                s.mxcsr = 0x1fa4;
+                s.xmm[0] = [0xa5; 16];
+                s.xmm[1] = [0x5a; 16];
+                s.xmm[0][..size].copy_from_slice(&left.to_le_bytes()[..size]);
+                s.xmm[1][..size].copy_from_slice(&right.to_le_bytes()[..size]);
+            };
+            let (relaxed, tso) = Case::new(format!("{op} {label}"), seed, &prepare)
+                .program(code)
+                .budget(1)
+                .calls(1)
+                .fresh()
+                .check_both_orders();
+            for out in [&relaxed, &tso] {
+                assert_eq!(
+                    (out.stats.retired, out.stats.general_steps),
+                    (1, 0),
+                    "{op} {label}"
+                );
+                assert_eq!(
+                    out.turbo.fp.as_ref().unwrap().sse.mxcsr,
+                    0x1fa4 | extra,
+                    "{op} {label}"
+                );
+            }
+            seed += 1;
+        }
+    }
+}
+
+/// A successful memory UCOMI sets flags before the next memory COMI faults.
+#[test]
+fn sse_comi_memory_flags_survive_the_next_fault() {
+    for (name, reg, wide, _) in COMI_FORMS {
+        let first = [0x0f, 0x2e, 0x03]; // ucomiss xmm0,[rbx]
+        let mut code = [first.as_slice(), reg].concat();
+        *code.last_mut().unwrap() = 0x01; // xmm0,[rcx]
+        code.push(0xf4); // stop the compiled block before trailing zeroes
+        let fault_rip = CODE + first.len() as u64;
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(243);
+            m.fp_sse_declared = true;
+            m.state.xcr0 = Some(7);
+            m.idt();
+            m.state.gpr[RBX as usize] = DATA;
+            m.state.gpr[RCX as usize] = UNMAPPED;
+            let s = &mut m.fp.as_mut().unwrap().sse;
+            s.mxcsr = 0x1fa4;
+            s.xmm[0][..4].copy_from_slice(&1f32.to_le_bytes());
+            if wide {
+                s.xmm[0][4..8].copy_from_slice(&0x7ff0_0000u32.to_le_bytes()); // sNaN
+            }
+            put(&m.bus, DATA, &2f32.to_le_bytes());
+        };
+        let (relaxed, tso) = Case::new(format!("{name} memory then fault"), 243, &prepare)
+            .program(&code)
+            .budget(100)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [&relaxed, &tso] {
+            assert_eq!(out.stats.retired, 1, "{name}: {:?}", out.stats);
+            // Both loads reach the JIT memory helper. The fault and the
+            // handler's HLT each take a general step.
+            assert_eq!(out.stats.helper_reads, 2, "{name}");
+            assert!(out.stats.general_steps <= 2, "{name}: {:?}", out.stats);
+            assert_eq!(
+                delivered_page_fault(out),
+                (0, fault_rip, Some(UNMAPPED)),
+                "{name}"
+            );
+            let rsp = out.state.gpr[Register::Rsp as usize];
+            let saved_flags = get_qword(&out.turbo.bus, rsp + 24);
+            assert_eq!(saved_flags & ARITHMETIC_FLAGS, 1, "{name}");
+            assert_eq!(out.turbo.fp.as_ref().unwrap().sse.mxcsr, 0x1fa4, "{name}");
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn sse_comi_chain_keeps_host_mode_and_guest_sticky_flags_separate() {
+    let _restore = PackedHostFpRestore::capture();
+    let code = [
+        0x0f, 0x2e, 0xc1, // ucomiss xmm0,xmm1 (-subnormal < 0, DE)
+        0xc5, 0xf9, 0x2f, 0xd3, // vcomisd xmm2,xmm3 (+inf > -inf)
+        0xc5, 0xf8, 0x2e, 0xe0, // vucomiss xmm4,xmm0 (QNaN, no IE)
+        0x0f, 0x2f, 0xe1, // comiss xmm4,xmm1 (QNaN, IE)
+    ];
+    for (budget, end, flags, mxcsr) in [
+        (1, 3, 1, 0x1fa2),
+        (2, 7, 0, 0x1fa2),
+        (3, 11, 0x45, 0x1fa2),
+        (4, 14, 0x45, 0x1fa3),
+    ] {
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &[&code[..end], &[0xf4]].concat());
+            m.sse(243);
+            m.fp_sse_declared = true;
+            m.state.xcr0 = Some(7);
+            let s = &mut m.fp.as_mut().unwrap().sse;
+            s.mxcsr = 0x1fa0;
+            s.xmm[0][..4].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+            s.xmm[1][..4].fill(0);
+            s.xmm[2][..8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+            s.xmm[3][..8].copy_from_slice(&f64::NEG_INFINITY.to_le_bytes());
+            s.xmm[4][..4].copy_from_slice(&0x7fc0_0000u32.to_le_bytes());
+        };
+        for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+            let mut reference = Machine::new(243);
+            let mut turbo = Machine::new(243);
+            prepare(&mut reference);
+            prepare(&mut turbo);
+            let mut engine = Engine::fresh(&turbo, order);
+            let left = run_reference(&mut reference, budget);
+            let host = (1 << 24) | (1 << 22); // flush-to-zero and round up
+            check_host_fp_state(host, 0x14, true);
+            let right = run_turbo(&mut turbo, engine.get(), budget);
+            check_host_fp_state(host, 0x14, false);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None
+            );
+            assert_eq!(engine.get().stats.retired, budget);
+            assert_eq!(engine.get().stats.general_steps, 0);
+            assert_eq!(turbo.state.rflags & ARITHMETIC_FLAGS, flags);
+            assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr, mxcsr);
+        }
+    }
+}
+
 /// TURBO_SSE S2b directed cases: COMISS/UCOMISS relations and MXCSR flags (a quiet NaN is
 /// unordered and, for COMISS, invalid; a signaling NaN is invalid for both; a denormal
 /// operand is DE), the mixed conversions (CVTPD2DQ nearest ties-even, a NaN and a
