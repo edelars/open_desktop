@@ -1,0 +1,747 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -2311,356 +2311,116 @@
+     /// PSRLDQ: the whole register right by `count` bytes.
+     RightBytes,
+ }
+
+-/// Share the interpreter's canonical register and [rax] decoding. Turbo has
+-/// templates for division only for the original DIVPS/DIVSS register forms.
+-fn sse_fp_form(operation: &Operation) -> Option<SseForm> {
++/// Share the interpreter's register and `[rax]` decoding. Normalization also
++/// covers operations without a Turbo template, so keep admission explicit.
++fn sse_fp_form(insn: &Instruction) -> Option<SseForm> {
+     use SseFpArithKind::{Add, Div, Max, Min, Mul, Sqrt, Sub};
++    use SseFpMiscKind::*;
++    use od_isa::execute::{sse_fp_arith_from_narrow, sse_fp_misc_from_narrow};
+     let canonical;
+-    let normalized = match operation {
+-        Operation::SseFpArith { .. } => operation,
+-        _ => {
+-            canonical = od_isa::execute::sse_fp_arith_from_narrow(operation)?;
++    let operation = match &insn.operation {
++        op @ (Operation::SseFpArith { .. }
++        | Operation::SseFpMisc { .. }
++        | Operation::SseCvtFromInt { .. }
++        | Operation::SseCvtToInt { .. }) => op,
++        op => {
++            canonical = sse_fp_arith_from_narrow(op)
++                .or_else(|| sse_fp_misc_from_narrow(op, insn.prefixes.operand_override))?;
+             &canonical
+         }
+     };
+-    let Operation::SseFpArith {
+-        kind,
+-        shape,
+-        destination,
+-        source,
+-    } = *normalized
+-    else {
+-        return None;
++    let checked = |source| match source {
++        Sse3Source::Memory(mem) if !mem_ok(&mem) => None,
++        _ => Some(source),
+     };
+-    match kind {
+-        Add | Sub | Mul | Sqrt | Min | Max => {}
+-        Div if matches!(
+-            operation,
+-            Operation::DivpsRegister { .. } | Operation::DivssRegister { .. }
+-        ) => {}
+-        _ => return None,
+-    }
+-    if let Sse3Source::Memory(mem) = source
+-        && !mem_ok(&mem)
+-    {
+-        return None;
+-    }
+-    Some(SseForm::FpArith {
+-        kind,
+-        shape,
+-        dst: destination,
+-        src: source,
+-    })
+-}
+-
+-/// S2: the compares of the narrow profile decoder (`CmppsRegister` and the like, rewritten by
+-/// the executor into [`Operation::SseFpMisc`] with kind Cmp): the shape, the predicate byte
+-/// and the register pair.
+-fn narrow_sse_cmp(operation: &Operation) -> Option<(SseFpShape, u8, u8, u8)> {
+-    use SseFpShape::{Packed32, Packed64, Scalar32, Scalar64};
+-    Some(match operation {
+-        Operation::CmppsRegister {
+-            predicate,
+-            destination,
++    Some(match *operation {
++        Operation::SseFpArith {
++            kind,
++            shape,
++            destination: dst,
+             source,
+-        } => (Packed32, *predicate, *destination, *source),
+-        Operation::CmppdRegister {
+-            predicate,
+-            destination,
++        } => {
++            match kind {
++                Add | Sub | Mul | Sqrt | Min | Max => {}
++                // Only these two original register forms have division templates.
++                Div if matches!(
++                    insn.operation,
++                    Operation::DivpsRegister { .. } | Operation::DivssRegister { .. }
++                ) => {}
++                _ => return None,
++            }
++            SseForm::FpArith {
++                kind,
++                shape,
++                dst,
++                src: checked(source)?,
++            }
++        }
++        Operation::SseFpMisc {
++            kind,
++            shape,
++            destination: dst,
+             source,
+-        } => (Packed64, *predicate, *destination, *source),
+-        Operation::CmpssRegister {
+-            predicate,
+-            destination,
+-            source,
+-        } => (Scalar32, *predicate, *destination, *source),
+-        Operation::CmpsdRegister {
+-            predicate,
+-            destination,
+-            source,
+-        } => (Scalar64, *predicate, *destination, *source),
+-        _ => return None,
+-    })
+-}
+-
+-/// S2: the XMM conversions of the narrow profile decoder (`Cvtps2pdRegister` and the like,
+-/// rewritten by the executor into [`Operation::SseFpMisc`]): the kind and the register pair.
+-fn narrow_sse_cvt(operation: &Operation) -> Option<(SseFpMiscKind, u8, u8)> {
+-    use SseFpMiscKind::*;
+-    Some(match operation {
+-        Operation::Cvtps2pdRegister {
+-            destination,
+-            source,
+-        } => (Cvtps2pd, *destination, *source),
+-        Operation::Cvtpd2psRegister {
+-            destination,
+-            source,
+-        } => (Cvtpd2ps, *destination, *source),
+-        Operation::Cvtss2sdRegister {
+-            destination,
+-            source,
+-        } => (Cvtss2sd, *destination, *source),
+-        Operation::Cvtsd2ssRegister {
+-            destination,
+-            source,
+-        } => (Cvtsd2ss, *destination, *source),
+-        Operation::Cvtdq2psRegister {
+-            destination,
+-            source,
+-        } => (Cvtdq2ps, *destination, *source),
+-        Operation::Cvtps2dqRegister {
+-            destination,
+-            source,
+-        } => (Cvtps2dq, *destination, *source),
+-        Operation::Cvttps2dqRegister {
+-            destination,
+-            source,
+-        } => (Cvttps2dq, *destination, *source),
+-        // TURBO_SSE S2b: the rest of the mixed conversions (`Cvtpd2ps` above is S2).
+-        Operation::Cvtdq2pdRegister {
+-            destination,
+-            source,
+-        } => (Cvtdq2pd, *destination, *source),
+-        Operation::Cvtpd2dqRegister {
+-            destination,
+-            source,
+-        } => (Cvtpd2dq, *destination, *source),
+-        Operation::Cvttpd2dqRegister {
+-            destination,
+-            source,
+-        } => (Cvttpd2dq, *destination, *source),
+-        _ => return None,
+-    })
+-}
+-
+-/// TURBO_SSE S2b: the RCP/RSQRT register forms of the narrow profile decoder
+-/// (`RcppsRegister` and the like, rewritten by the executor into [`Operation::SseFpMisc`]
+-/// with kind Rcp/Rsqrt): (`rsqrt`, `scalar`, destination, source).
+-fn narrow_sse_approx(operation: &Operation) -> Option<(bool, bool, u8, u8)> {
+-    Some(match operation {
+-        Operation::RcppsRegister {
+-            destination,
+-            source,
+-        } => (false, false, *destination, *source),
+-        Operation::RcpssRegister {
+-            destination,
+-            source,
+-        } => (false, true, *destination, *source),
+-        Operation::RsqrtpsRegister {
+-            destination,
+-            source,
+-        } => (true, false, *destination, *source),
+-        Operation::RsqrtssRegister {
+-            destination,
+-            source,
+-        } => (true, true, *destination, *source),
+-        _ => return None,
+-    })
+-}
+-
+-/// TURBO_SSE S2b: the implicit `[rax]` memory operand of the narrow profile forms, as
+-/// `sse_fp_misc_from_narrow` builds it in the executor (a flat Qword-addressed operand of
+-/// the element `size`).
+-fn rax_memory(size: OperandSize) -> MemoryOperand {
+-    MemoryOperand {
+-        segment: long_decode::MemorySegment::Flat,
+-        base: AddressBase::Register(Register::Rax),
+-        index: None,
+-        scale: 1,
+-        displacement: 0,
+-        address_size: OperandSize::Qword,
+-        size,
+-    }
+-}
+-
+-/// TURBO_SSE S2b: the general-register view of a GP-conversion operand, as the executor's
+-/// `gpr` helper builds it.
+-fn gpr_view(index: u8, size: OperandSize) -> RegisterView {
+-    RegisterView::low(
+-        Register::from_encoding(index).expect("the decoder gives a general register"),
+-        size,
+-    )
+-}
+-
+-/// TURBO_SSE S2b: the narrow GP conversions (`Cvtsi2ssR32Register` and the like, rewritten
+-/// by the executor into [`Operation::SseCvtFromInt`]/[`Operation::SseCvtToInt`]) as a
+-/// template form. A memory operand is admitted exactly as the general forms are.
+-fn narrow_sse_int_cvt(operation: &Operation) -> Option<SseForm> {
+-    use OperandSize::{Dword, Qword};
+-    Some(match operation {
+-        Operation::Cvtsi2ssR32Register {
+-            destination,
+-            source,
+-        } => SseForm::CvtFromInt {
+-            double: false,
+-            dst: *destination,
+-            src: Operand::Register(gpr_view(*source, Dword)),
+-        },
+-        Operation::Cvtsi2ssR64Register {
+-            destination,
+-            source,
+-        } => SseForm::CvtFromInt {
+-            double: false,
+-            dst: *destination,
+-            src: Operand::Register(gpr_view(*source, Qword)),
+-        },
+-        Operation::Cvtsi2sdR32Register {
+-            destination,
+-            source,
+-        } => SseForm::CvtFromInt {
+-            double: true,
+-            dst: *destination,
+-            src: Operand::Register(gpr_view(*source, Dword)),
+-        },
+-        Operation::Cvtsi2sdR64Register {
+-            destination,
+-            source,
+-        } => SseForm::CvtFromInt {
+-            double: true,
+-            dst: *destination,
+-            src: Operand::Register(gpr_view(*source, Qword)),
+-        },
+-        Operation::Cvtsi2ssR32MemoryRax => SseForm::CvtFromInt {
+-            double: false,
+-            dst: 0,
+-            src: Operand::Memory(rax_memory(Dword)),
+-        },
+-        Operation::Cvtsi2ssR64MemoryRax => SseForm::CvtFromInt {
+-            double: false,
+-            dst: 0,
+-            src: Operand::Memory(rax_memory(Qword)),
+-        },
+-        Operation::Cvtsi2sdR32MemoryRax => SseForm::CvtFromInt {
+-            double: true,
+-            dst: 0,
+-            src: Operand::Memory(rax_memory(Dword)),
+-        },
+-        Operation::Cvtsi2sdR64MemoryRax => SseForm::CvtFromInt {
+-            double: true,
+-            dst: 0,
+-            src: Operand::Memory(rax_memory(Qword)),
+-        },
+-        Operation::Cvtss2siR32Register {
+-            destination,
++            immediate,
++        } => {
++            let src = checked(source)?;
++            match kind {
++                // The general step owns reserved predicate bits and MMX conversions.
++                Cmp if immediate < 8 => SseForm::FpCmp {
++                    shape,
++                    predicate: immediate,
++                    dst,
++                    src,
++                },
++                Cvtps2pd | Cvtpd2ps | Cvtss2sd | Cvtsd2ss | Cvtdq2ps | Cvtps2dq | Cvttps2dq
++                | Cvtdq2pd | Cvtpd2dq | Cvttpd2dq => SseForm::FpCvt { kind, dst, src },
++                Comi | Ucomi => SseForm::FpComi {
++                    ordered: kind == Comi,
++                    double: match shape {
++                        SseFpShape::Scalar32 => false,
++                        SseFpShape::Scalar64 => true,
++                        _ => return None,
++                    },
++                    dst,
++                    src,
++                },
++                Rcp | Rsqrt => SseForm::FpApprox {
++                    rsqrt: kind == Rsqrt,
++                    scalar: match shape {
++                        SseFpShape::Packed32 => false,
++                        SseFpShape::Scalar32 => true,
++                        _ => return None,
++                    },
++                    dst,
++                    src,
++                },
++                _ => return None,
++            }
++        }
++        Operation::SseCvtFromInt {
++            double,
++            destination: dst,
++            source: src,
++        } => {
++            if let Operand::Memory(mem) = src
++                && !mem_ok(&mem)
++            {
++                return None;
++            }
++            SseForm::CvtFromInt { double, dst, src }
++        }
++        Operation::SseCvtToInt {
++            double,
++            truncate,
++            dst,
+             source,
+         } => SseForm::CvtToInt {
+-            double: false,
+-            truncate: false,
+-            dst: gpr_view(*destination, Dword),
+-            src: Sse3Source::Register(*source),
+-        },
+-        Operation::Cvtss2siR64Register {
+-            destination,
+-            source,
+-        } => SseForm::CvtToInt {
+-            double: false,
+-            truncate: false,
+-            dst: gpr_view(*destination, Qword),
+-            src: Sse3Source::Register(*source),
+-        },
+-        Operation::Cvttss2siR32Register {
+-            destination,
+-            source,
+-        } => SseForm::CvtToInt {
+-            double: false,
+-            truncate: true,
+-            dst: gpr_view(*destination, Dword),
+-            src: Sse3Source::Register(*source),
+-        },
+-        Operation::Cvttss2siR64Register {
+-            destination,
+-            source,
+-        } => SseForm::CvtToInt {
+-            double: false,
+-            truncate: true,
+-            dst: gpr_view(*destination, Qword),
+-            src: Sse3Source::Register(*source),
+-        },
+-        Operation::Cvtsd2siR32Register {
+-            destination,
+-            source,
+-        } => SseForm::CvtToInt {
+-            double: true,
+-            truncate: false,
+-            dst: gpr_view(*destination, Dword),
+-            src: Sse3Source::Register(*source),
+-        },
+-        Operation::Cvtsd2siR64Register {
+-            destination,
+-            source,
+-        } => SseForm::CvtToInt {
+-            double: true,
+-            truncate: false,
+-            dst: gpr_view(*destination, Qword),
+-            src: Sse3Source::Register(*source),
+-        },
+-        Operation::Cvttsd2siR32Register {
+-            destination,
+-            source,
+-        } => SseForm::CvtToInt {
+-            double: true,
+-            truncate: true,
+-            dst: gpr_view(*destination, Dword),
+-            src: Sse3Source::Register(*source),
+-        },
+-        Operation::Cvttsd2siR64Register {
+-            destination,
+-            source,
+-        } => SseForm::CvtToInt {
+-            double: true,
+-            truncate: true,
+-            dst: gpr_view(*destination, Qword),
+-            src: Sse3Source::Register(*source),
+-        },
+-        Operation::Cvtss2siR32MemoryRax => SseForm::CvtToInt {
+-            double: false,
+-            truncate: false,
+-            dst: gpr_view(0, Dword),
+-            src: Sse3Source::Memory(rax_memory(Dword)),
+-        },
+-        Operation::Cvtss2siR64MemoryRax => SseForm::CvtToInt {
+-            double: false,
+-            truncate: false,
+-            dst: gpr_view(0, Qword),
+-            src: Sse3Source::Memory(rax_memory(Dword)),
+-        },
+-        Operation::Cvttss2siR32MemoryRax => SseForm::CvtToInt {
+-            double: false,
+-            truncate: true,
+-            dst: gpr_view(0, Dword),
+-            src: Sse3Source::Memory(rax_memory(Dword)),
+-        },
+-        Operation::Cvttss2siR64MemoryRax => SseForm::CvtToInt {
+-            double: false,
+-            truncate: true,
+-            dst: gpr_view(0, Qword),
+-            src: Sse3Source::Memory(rax_memory(Dword)),
+-        },
+-        Operation::Cvtsd2siR32MemoryRax => SseForm::CvtToInt {
+-            double: true,
+-            truncate: false,
+-            dst: gpr_view(0, Dword),
+-            src: Sse3Source::Memory(rax_memory(Qword)),
+-        },
+-        Operation::Cvtsd2siR64MemoryRax => SseForm::CvtToInt {
+-            double: true,
+-            truncate: false,
+-            dst: gpr_view(0, Qword),
+-            src: Sse3Source::Memory(rax_memory(Qword)),
+-        },
+-        Operation::Cvttsd2siR32MemoryRax => SseForm::CvtToInt {
+-            double: true,
+-            truncate: true,
+-            dst: gpr_view(0, Dword),
+-            src: Sse3Source::Memory(rax_memory(Qword)),
+-        },
+-        Operation::Cvttsd2siR64MemoryRax => SseForm::CvtToInt {
+-            double: true,
+-            truncate: true,
+-            dst: gpr_view(0, Qword),
+-            src: Sse3Source::Memory(rax_memory(Qword)),
++            double,
++            truncate,
++            dst,
++            src: checked(source)?,
+         },
+         _ => return None,
+     })
+ }
+@@ -2785,52 +2545,8 @@
+             dst,
+             src: Sse3Source::Memory(mem),
+         })
+     };
+-    if let Some((shape, predicate, dst, src)) = narrow_sse_cmp(&insn.operation)
+-        && predicate < 8
+-    {
+-        return Some(SseForm::FpCmp {
+-            shape,
+-            predicate,
+-            dst,
+-            src: Sse3Source::Register(src),
+-        });
+-    }
+-    if let Some((kind, dst, src)) = narrow_sse_cvt(&insn.operation) {
+-        return Some(SseForm::FpCvt {
+-            kind,
+-            dst,
+-            src: Sse3Source::Register(src),
+-        });
+-    }
+-    // TURBO_SSE S2b: the narrow RCP/RSQRT register forms, the narrow GP conversions, and
+-    // the narrow COMISS/UCOMISS register form (the `66` prefix its decoder does not record
+-    // selects the double shape, as in the executor's rewrite).
+-    if let Some((rsqrt, scalar, dst, src)) = narrow_sse_approx(&insn.operation) {
+-        return Some(SseForm::FpApprox {
+-            rsqrt,
+-            scalar,
+-            dst,
+-            src: Sse3Source::Register(src),
+-        });
+-    }
+-    if let Some(form) = narrow_sse_int_cvt(&insn.operation) {
+-        return Some(form);
+-    }
+-    if let Operation::ComissUcomissRegister {
+-        unordered_quiet,
+-        destination,
+-        source,
+-    } = insn.operation
+-    {
+-        return Some(SseForm::FpComi {
+-            ordered: !unordered_quiet,
+-            double: insn.prefixes.operand_override,
+-            dst: destination,
+-            src: Sse3Source::Register(source),
+-        });
+-    }
+     match insn.operation {
+         Operation::Sse128MemoryMove {
+             kind,
+             store,
+@@ -3941,225 +3657,8 @@
+                 src: source,
+                 immediate,
+             })
+         }
+-        // CMPPS/CMPPD/CMPSS/CMPSD (the reserved imm8 bits 7:3 stay general: the executor
+-        // refuses them) and the XMM conversions of S2: the same NEON admission as FpArith.
+-        Operation::SseFpMisc {
+-            kind: SseFpMiscKind::Cmp,
+-            shape,
+-            destination,
+-            source,
+-            immediate,
+-        } if immediate < 8 => {
+-            if let Sse3Source::Memory(mem) = source
+-                && !mem_ok(&mem)
+-            {
+-                return None;
+-            }
+-            Some(SseForm::FpCmp {
+-                shape,
+-                predicate: immediate,
+-                dst: destination,
+-                src: source,
+-            })
+-        }
+-        Operation::SseFpMisc {
+-            kind,
+-            destination,
+-            source,
+-            ..
+-        } if matches!(
+-            kind,
+-            SseFpMiscKind::Cvtps2pd
+-                | SseFpMiscKind::Cvtpd2ps
+-                | SseFpMiscKind::Cvtss2sd
+-                | SseFpMiscKind::Cvtsd2ss
+-                | SseFpMiscKind::Cvtdq2ps
+-                | SseFpMiscKind::Cvtps2dq
+-                | SseFpMiscKind::Cvttps2dq
+-                // TURBO_SSE S2b: the mixed conversions.
+-                | SseFpMiscKind::Cvtdq2pd
+-                | SseFpMiscKind::Cvtpd2dq
+-                | SseFpMiscKind::Cvttpd2dq
+-        ) =>
+-        {
+-            if let Sse3Source::Memory(mem) = source
+-                && !mem_ok(&mem)
+-            {
+-                return None;
+-            }
+-            Some(SseForm::FpCvt {
+-                kind,
+-                dst: destination,
+-                src: source,
+-            })
+-        }
+-        // TURBO_SSE S2b: COMISS/COMISD/UCOMISS/UCOMISD (the general decoder's forms; the
+-        // narrow register form is admitted above, the narrow `[rax]` forms here).
+-        Operation::SseFpMisc {
+-            kind: SseFpMiscKind::Comi,
+-            shape,
+-            destination,
+-            source,
+-            ..
+-        }
+-        | Operation::SseFpMisc {
+-            kind: SseFpMiscKind::Ucomi,
+-            shape,
+-            destination,
+-            source,
+-            ..
+-        } => {
+-            let double = match shape {
+-                SseFpShape::Scalar32 => false,
+-                SseFpShape::Scalar64 => true,
+-                _ => return None,
+-            };
+-            if let Sse3Source::Memory(mem) = source
+-                && !mem_ok(&mem)
+-            {
+-                return None;
+-            }
+-            Some(SseForm::FpComi {
+-                ordered: matches!(
+-                    insn.operation,
+-                    Operation::SseFpMisc {
+-                        kind: SseFpMiscKind::Comi,
+-                        ..
+-                    }
+-                ),
+-                double,
+-                dst: destination,
+-                src: source,
+-            })
+-        }
+-        Operation::ComissMemoryRax => Some(SseForm::FpComi {
+-            ordered: true,
+-            double: false,
+-            dst: 0,
+-            src: Sse3Source::Memory(rax_memory(OperandSize::Dword)),
+-        }),
+-        Operation::UcomissMemoryRax => Some(SseForm::FpComi {
+-            ordered: false,
+-            double: false,
+-            dst: 0,
+-            src: Sse3Source::Memory(rax_memory(OperandSize::Dword)),
+-        }),
+-        Operation::ComisdMemoryRax => Some(SseForm::FpComi {
+-            ordered: true,
+-            double: true,
+-            dst: 0,
+-            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+-        }),
+-        Operation::UcomisdMemoryRax => Some(SseForm::FpComi {
+-            ordered: false,
+-            double: true,
+-            dst: 0,
+-            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+-        }),
+-        // TURBO_SSE S2b: RCPPS/RCPSS/RSQRTPS/RSQRTSS (general forms and the narrow `[rax]`).
+-        Operation::SseFpMisc {
+-            kind,
+-            shape,
+-            destination,
+-            source,
+-            ..
+-        } if matches!(kind, SseFpMiscKind::Rcp | SseFpMiscKind::Rsqrt) => {
+-            let scalar = match shape {
+-                SseFpShape::Packed32 => false,
+-                SseFpShape::Scalar32 => true,
+-                _ => return None,
+-            };
+-            if let Sse3Source::Memory(mem) = source
+-                && !mem_ok(&mem)
+-            {
+-                return None;
+-            }
+-            Some(SseForm::FpApprox {
+-                rsqrt: kind == SseFpMiscKind::Rsqrt,
+-                scalar,
+-                dst: destination,
+-                src: source,
+-            })
+-        }
+-        Operation::RcppsMemoryRax => Some(SseForm::FpApprox {
+-            rsqrt: false,
+-            scalar: false,
+-            dst: 0,
+-            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+-        }),
+-        Operation::RcpssMemoryRax => Some(SseForm::FpApprox {
+-            rsqrt: false,
+-            scalar: true,
+-            dst: 0,
+-            src: Sse3Source::Memory(rax_memory(OperandSize::Dword)),
+-        }),
+-        Operation::RsqrtpsMemoryRax => Some(SseForm::FpApprox {
+-            rsqrt: true,
+-            scalar: false,
+-            dst: 0,
+-            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+-        }),
+-        Operation::RsqrtssMemoryRax => Some(SseForm::FpApprox {
+-            rsqrt: true,
+-            scalar: true,
+-            dst: 0,
+-            src: Sse3Source::Memory(rax_memory(OperandSize::Dword)),
+-        }),
+-        // TURBO_SSE S2b: the narrow mixed conversions with an `[rax]` source (the register
+-        // forms ride `narrow_sse_cvt`, the general ones the `FpCvt` arm above).
+-        Operation::Cvtdq2pdMemoryRax => Some(SseForm::FpCvt {
+-            kind: SseFpMiscKind::Cvtdq2pd,
+-            dst: 0,
+-            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+-        }),
+-        Operation::Cvtpd2dqMemoryRax => Some(SseForm::FpCvt {
+-            kind: SseFpMiscKind::Cvtpd2dq,
+-            dst: 0,
+-            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+-        }),
+-        Operation::Cvttpd2dqMemoryRax => Some(SseForm::FpCvt {
+-            kind: SseFpMiscKind::Cvttpd2dq,
+-            dst: 0,
+-            src: Sse3Source::Memory(rax_memory(OperandSize::Qword)),
+-        }),
+-        // TURBO_SSE S2b: the general GP conversions (the narrow ones ride
+-        // `narrow_sse_int_cvt` above).
+-        Operation::SseCvtFromInt {
+-            double,
+-            destination,
+-            source,
+-        } => {
+-            if let Operand::Memory(mem) = source
+-                && !mem_ok(&mem)
+-            {
+-                return None;
+-            }
+-            Some(SseForm::CvtFromInt {
+-                double,
+-                dst: destination,
+-                src: source,
+-            })
+-        }
+-        Operation::SseCvtToInt {
+-            double,
+-            truncate,
+-            dst,
+-            source,
+-        } => {
+-            if let Sse3Source::Memory(mem) = source
+-                && !mem_ok(&mem)
+-            {
+-                return None;
+-            }
+-            Some(SseForm::CvtToInt {
+-                double,
+-                truncate,
+-                dst,
+-                src: source,
+-            })
+-        }
+         // PHADDD XMM register pairs are wrapping adjacent dword sums, destination first.
+         Operation::Ssse3Int {
+             kind: Ssse3IntKind::Phaddd,
+             destination,
+@@ -4464,9 +3963,9 @@
+             to_mmx,
+             mmx,
+             other: mmx_source41(other)?,
+         }),
+-        _ => sse_fp_form(&insn.operation),
++        _ => sse_fp_form(insn),
+     }
+ }
+
+ /// TURBO_SSE S4: the MMX source of a form, as the templates load it (an MM register's low

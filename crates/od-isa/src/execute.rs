@@ -40157,7 +40157,10 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         _ => narrow_fp_arith_profile,
     };
     let general_from_narrow = sse_fp_arith_from_narrow(&instruction.operation).or_else(|| {
-        sse_fp_misc_from_narrow(instruction.operation, instruction.prefixes.operand_override)
+        sse_fp_misc_from_narrow(
+            &instruction.operation,
+            instruction.prefixes.operand_override,
+        )
     });
     let instruction = match general_from_narrow {
         Some(general) if !general_fp_closed(general) && (control_policy.is_none() || sse_set) => {
@@ -73359,7 +73362,9 @@ enum FpForm {
 /// S2-38: the general operation equal to one of the narrow profile operations of the compares, COMISS/UCOMISS
 /// and the integer conversions. `double` is the 66 prefix, which the narrow COMISx/UCOMISx register operation
 /// does not record. The `[rax]` forms use XMM0 as the destination, as their decoder fixes.
-fn sse_fp_misc_from_narrow(operation: Operation, double: bool) -> Option<Operation> {
+/// As with [`sse_fp_arith_from_narrow`], this does not grant profile or template admission.
+#[inline]
+pub fn sse_fp_misc_from_narrow(operation: &Operation, double: bool) -> Option<Operation> {
     use SseFpMiscKind::{
         Cmp, Comi, Cvtdq2pd, Cvtdq2ps, Cvtpd2dq, Cvtpd2pi, Cvtpd2ps, Cvtpi2pd, Cvtpi2ps, Cvtps2dq,
         Cvtps2pd, Cvtps2pi, Cvtsd2ss, Cvtss2sd, Cvttpd2dq, Cvttpd2pi, Cvttps2dq, Cvttps2pi, Rcp,
@@ -73412,7 +73417,7 @@ fn sse_fp_misc_from_narrow(operation: Operation, double: bool) -> Option<Operati
         dst: gpr(index, size),
         source,
     };
-    Some(match operation {
+    Some(match *operation {
         Operation::Cvtdq2psRegister {
             destination,
             source,

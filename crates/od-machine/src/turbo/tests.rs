@@ -10324,6 +10324,178 @@ fn sse_fp_arithmetic_keeps_unsupported_forms_out_of_the_emitter() {
     }
 }
 
+/// Exercise the dedicated `xmm0,[rax]` decoder variants with distinct lanes.
+/// The same operands take the general step when FTZ alone is set.
+#[test]
+fn sse_fp_misc_rax_memory_templates_match_the_general_step() {
+    let check = |code: &[u8], lhs: [u8; 16], rhs: [u8; 16], mxcsr: u32, native: bool| {
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, code);
+            m.sse(29);
+            m.fp_sse_declared = true;
+            m.state.gpr[RAX as usize] = DATA;
+            m.state.rflags |= 1 | (1 << 6);
+            let sse = &mut m.fp.as_mut().unwrap().sse;
+            sse.mxcsr = mxcsr;
+            sse.xmm[0] = lhs;
+            sse.ymm_hi[0] = [0xa5; 16];
+            put(&m.bus, DATA, &rhs);
+        };
+        let name = format!("{code:02x?} mxcsr={mxcsr:#x}");
+        let (relaxed, tso) = Case::new(&name, 224, &prepare)
+            .program(code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [relaxed, tso] {
+            assert_eq!(
+                (out.stats.retired, out.stats.general_steps),
+                (u64::from(native), u64::from(!native)),
+                "{name}"
+            );
+        }
+    };
+    let singles = |values: [f32; 4]| -> [u8; 16] {
+        values.map(f32::to_le_bytes).concat().try_into().unwrap()
+    };
+    let doubles = |values: [f64; 2]| -> [u8; 16] {
+        values.map(f64::to_le_bytes).concat().try_into().unwrap()
+    };
+    let single = singles([2.5, -1.5, 4.0, -0.0]);
+    let double = doubles([2.5, -1.5]);
+    for (prefix, lhs, rhs) in [
+        (&[][..], single, singles([2.5, 1.0, 3.0, 0.0])),
+        (&[0x66], double, doubles([1.0, -1.5])),
+        (&[0xf3], single, singles([4.0, 0.0, 0.0, 0.0])),
+        (&[0xf2], double, doubles([2.5, 0.0])),
+    ] {
+        for predicate in 0..8 {
+            let code = [prefix, &[0x0f, 0xc2, 0x00, predicate]].concat();
+            check(&code, lhs, rhs, 0x1f80, true);
+        }
+        let code = [prefix, &[0x0f, 0xc2, 0x00, 0]].concat();
+        check(&code, lhs, rhs, 0x9f80, false);
+        let reserved = [prefix, &[0x0f, 0xc2, 0x00, 8]].concat();
+        let insn = decode_all(CODE, &reserved).unwrap()[0];
+        assert!(!super::jit::sse_form_of(&insn));
+    }
+    let ints = [1i32, -8, i32::MAX, 0]
+        .map(i32::to_le_bytes)
+        .concat()
+        .try_into()
+        .unwrap();
+    for (code, rhs) in [
+        (&[0x0f, 0x5a, 0x00][..], single),
+        (&[0x66, 0x0f, 0x5a, 0x00], double),
+        (&[0xf3, 0x0f, 0x5a, 0x00], single),
+        (&[0xf2, 0x0f, 0x5a, 0x00], double),
+        (&[0x0f, 0x5b, 0x00], ints),
+        (&[0x66, 0x0f, 0x5b, 0x00], single),
+        (&[0xf3, 0x0f, 0x5b, 0x00], single),
+    ] {
+        check(code, [0x5a; 16], rhs, 0x1f80, true);
+        check(code, [0x5a; 16], rhs, 0x9f80, false);
+    }
+    // CVTPS2DQ requires nearest, CVTTPS2DQ always truncates.
+    check(&[0x66, 0x0f, 0x5b, 0x00], double, single, 0x3f80, false);
+    check(&[0xf3, 0x0f, 0x5b, 0x00], double, single, 0x3f80, true);
+    let nan = singles([f32::from_bits(0x7f80_0001), 0.0, 1.0, 2.0]);
+    check(&[0x66, 0x0f, 0x5b, 0x00], double, nan, 0x1f80, false);
+    check(&[0x0f, 0xc2, 0x00, 0], single, nan, 0x1f80, false);
+}
+
+#[test]
+fn narrow_sse_misc_rax_forms_report_exact_page_boundary_faults_in_both_orders() {
+    let boundary = DATA + DATA_PAGES * 0x1000;
+    let forms: &[(&str, &[u8], u64)] = &[
+        ("cmpps", &[0x0f, 0xc2, 0x00, 0x00], 16),
+        ("cmppd", &[0x66, 0x0f, 0xc2, 0x00, 0x00], 16),
+        ("cmpss", &[0xf3, 0x0f, 0xc2, 0x00, 0x00], 4),
+        ("cmpsd", &[0xf2, 0x0f, 0xc2, 0x00, 0x00], 8),
+        ("cvtps2pd", &[0x0f, 0x5a, 0x00], 8),
+        ("cvtpd2ps", &[0x66, 0x0f, 0x5a, 0x00], 16),
+        ("cvtss2sd", &[0xf3, 0x0f, 0x5a, 0x00], 4),
+        ("cvtsd2ss", &[0xf2, 0x0f, 0x5a, 0x00], 8),
+        ("cvtdq2ps", &[0x0f, 0x5b, 0x00], 16),
+        ("cvtps2dq", &[0x66, 0x0f, 0x5b, 0x00], 16),
+        ("cvttps2dq", &[0xf3, 0x0f, 0x5b, 0x00], 16),
+    ];
+    for &(name, instruction, bytes) in forms {
+        let mut code = instruction.to_vec();
+        code.push(0xf4);
+        // A 16-byte packed operand crossing the page is necessarily misaligned.
+        // The alignment fault must precede the page fault on its last byte.
+        let crossing = if bytes == 16 { (1, 0, 1) } else { (1, 1, 0) };
+        for (address, faults) in [
+            (boundary - bytes, (0, 0, 0)),
+            (boundary - bytes + 1, crossing),
+            (boundary, (1, 1, 0)),
+        ] {
+            let prepare = |m: &mut Machine| {
+                m.code(CODE, &code);
+                m.sse(224);
+                m.fp_sse_declared = true;
+                m.idt();
+                m.state.gpr[RAX as usize] = address;
+                let sse = &mut m.fp.as_mut().unwrap().sse;
+                sse.mxcsr = 0x1f80;
+                sse.xmm[0] = [0; 16];
+                put(&m.bus, boundary - 16, &[0; 16]);
+            };
+            let label = format!("{name} at {address:#x}");
+            let (relaxed, tso) = Case::new(&label, 224, &prepare)
+                .program(&code)
+                .fresh()
+                .check_both_orders();
+            for out in [&relaxed, &tso] {
+                assert_eq!(out.report.delivered, faults, "{label}");
+                assert_eq!(out.stats.retired, u64::from(faults.0 == 0), "{label}");
+                if faults.2 == 1 {
+                    let rsp = out.state.gpr[Register::Rsp as usize];
+                    assert_eq!(get_qword(&out.turbo.bus, rsp), 0, "{label}: #GP error code");
+                    assert_eq!(get_qword(&out.turbo.bus, rsp + 8), CODE, "{label}: #GP RIP");
+                } else if faults.1 == 1 {
+                    assert_eq!(
+                        delivered_page_fault(out),
+                        (0, CODE, Some(boundary)),
+                        "{label}"
+                    );
+                }
+            }
+        }
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(224);
+            m.fp_sse_declared = true;
+            m.idt();
+            m.state.gpr[RAX as usize] = boundary;
+            m.state.cr0 = m.state.cr0.map(|cr0| cr0 | 1 << 3);
+        };
+        let (relaxed, tso) = Case::new(format!("{name} CR0.TS"), 224, &prepare)
+            .program(&code)
+            .fresh()
+            .check_both_orders();
+        for out in [relaxed, tso] {
+            assert_eq!(out.stats.retired, 0, "{name}");
+            assert_eq!(out.report.delivered.1, 0, "{name}: #NM before #PF");
+        }
+    }
+}
+
+#[test]
+fn narrow_sse_misc_mmx_conversions_stay_on_the_general_step() {
+    for prefix in [&[][..], &[0x66]] {
+        for opcode in [0x2a, 0x2c, 0x2d] {
+            for modrm in [0x00, 0xc1] {
+                let bytes = [prefix, &[0x0f, opcode, modrm]].concat();
+                let insn = decode_all(CODE, &bytes).unwrap()[0];
+                assert!(!super::jit::sse_form_of(&insn), "{bytes:02x?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn legacy_fp_arith_clear_count_matches_integer_operand_classification() {
     for (prefix, opcode, expected) in [
