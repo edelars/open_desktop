@@ -1,0 +1,44 @@
+"""Count direct B/BL sites to out-of-line Asm methods in a local arm64 release test."""
+from collections import Counter
+from pathlib import Path
+import json,re,subprocess,sys
+binary=Path(sys.argv[1])
+def output(*args):
+    return subprocess.check_output([*args,binary],text=True)
+text=output('otool','-l').split('sectname __text\n')[1].split('reloff')[0]
+base,size,offset=[int(re.search(rf'\b{name}\s+(\S+)',text)[1],0) for name in ('addr','size','offset')]
+buf=memoryview(binary.read_bytes())[offset:offset+size].cast('I')
+sym=[]
+targets={}
+for line in output('nm','-n').splitlines():
+    match=re.match(r'([0-9a-f]{16}) [tT] (.*)',line)
+    if not match:continue
+    addr,symbol=match.groups()
+    addr=int(addr,16)
+    if not base<=addr<base+size:continue
+    sym.append((addr,symbol))
+    suffix=re.search(r'od_jit5arm643a64Nt\w+_3Asm\d+(\w+)$',symbol)
+    if suffix:targets[addr]=suffix[1]
+    mask=re.search(r'od_jit5arm643a64\d+(encode_bitmask|and_imm|ands_imm|eor_imm|orr_imm)$',symbol)
+    if mask:targets[addr]=mask[1]
+assert targets
+data={'text':size,'mask_ranges':{}}
+for (addr,s),(end,_) in zip(sym,sym[1:]+[(base+size,'')]):
+    if targets.get(addr) in ('encode_bitmask','and_imm','ands_imm','orr_imm','eor_imm'):
+        data['mask_ranges'][targets[addr]]=end-addr
+for name,cond in [('jit',lambda s:'od_machine5turbo3jit' in s),('compiler',lambda s:'od_machine5turbo3jit15compile_limited' in s)]:
+    sites=Counter()
+    bytes_=0
+    count=0
+    for (start,s),(end,_) in zip(sym,sym[1:]+[(base+size,'')]):
+        if not cond(s):continue
+        count+=1
+        bytes_+=end-start
+        for i in range((start-base)//4,(end-base)//4):
+            w=buf[i]
+            if w & 0x7c000000 != 0x14000000:continue
+            d=(w & 0x03ffffff)
+            addr=base+4*(i+(d if d<0x02000000 else d-0x04000000))
+            if addr in targets:sites[targets[addr]]+=1
+    data[name]={'symbols':count,'bytes':bytes_,'direct':dict(sites.most_common())}
+print(json.dumps(data,indent=2))

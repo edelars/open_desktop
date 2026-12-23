@@ -1,0 +1,50 @@
+#![allow(dead_code)]
+#[path = "a64-D.rs"]
+mod new;
+#[path = "a64-A.rs"]
+mod old;
+
+fn main() {
+    let mut n = 0u64;
+    let mut accepted = 0u64;
+    let mut check = |value, wide| {
+        let fields = old::encode_bitmask(value, wide);
+        assert_eq!(
+            new::encode_bitmask(value, wide),
+            fields,
+            "wide={wide} value={value:#018x}"
+        );
+        n += 1;
+        accepted += u64::from(fields.is_some());
+    };
+    for path in std::env::args().skip(1) {
+        for line in std::fs::read_to_string(&path).unwrap().lines() {
+            let mut fields = line.split_whitespace();
+            assert_eq!(fields.next(), Some("BG218"));
+            let wide = fields.next().unwrap().parse().unwrap();
+            let value = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+            check(value, wide);
+            if path.ends_with("/valid.trace") {
+                for bit in 0..64 {
+                    check(value ^ (1 << bit), wide);
+                }
+            }
+        }
+    }
+    for wide in [false, true] {
+        for base in [0u64, u64::MAX, 0x5555_5555_5555_5555, 0x00ff_00ff_00ff_00ff] {
+            for shift in [0, 16, 32, 48] {
+                for part in 0..=65535u64 {
+                    check((base & !(65535u64 << shift)) | (part << shift), wide);
+                }
+            }
+        }
+        for i in 0u64..262144 {
+            check(i.wrapping_mul(0x9e37_79b9_7f4a_7c15), wide);
+        }
+    }
+    println!(
+        "{n} comparisons, {accepted} accepted, {} rejected",
+        n - accepted
+    );
+}

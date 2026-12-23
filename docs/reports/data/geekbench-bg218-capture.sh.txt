@@ -1,0 +1,11 @@
+set -eu
+src=crates/od-jit/src/arm64/a64.rs
+cmp "$src" "$lab/a64-A.rs"
+sed '/pub fn encode_bitmask(value: u64, x64: bool).* {/a\
+        eprintln!("BG218 {x64} {value:016x}");
+' "$lab/a64-A.rs" > "$lab/a64-trace.rs"
+cp "$lab/a64-trace.rs" "$src"
+trap 'cmp "$lab/a64-trace.rs" "$src" && cp "$lab/a64-A.rs" "$src"' EXIT
+CARGO_PROFILE_TEST_DEBUG=0 cargo test --offline --locked -p od-machine --features turbo-frame-pointer --lib --no-run > "$lab/capture-build.log" 2>&1 || { tail -22 "$lab/capture-build.log"; exit 1; }
+cp "$(sed -n 's/.*Executable unittests .* (\(.*\))/\1/p' "$lab/capture-build.log")" "$lab/capture"
+tail -2 "$lab/capture-build.log"

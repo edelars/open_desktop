@@ -1,0 +1,150 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -147,6 +147,7 @@
+ }
+
+ /// Logical immediates (AND/ORR/EOR/ANDS): `None` when `value` is not a bitmask immediate.
++#[inline]
+ pub fn encode_bitmask(value: u64, x64: bool) -> Option<(u32, u32, u32)> {
+     let value = if x64 {
+         value
+@@ -154,76 +155,44 @@
+         let low = value & 0xffff_ffff;
+         low | (low << 32)
+     };
+-    if value == 0 || value == u64::MAX {
++    // Each one immediately above a zero starts a run in the circular word.
++    let starts = value & !value.rotate_left(1);
++    if starts == 0 {
+         return None;
+     }
+-    // Find the smallest element size that repeats.
+-    let mut size = 64u32;
+-    while size > 2 {
+-        let half = size / 2;
+-        let mask = (1u64 << half) - 1;
+-        if (value & mask) != ((value >> half) & mask) {
+-            break;
+-        }
+-        size = half;
+-    }
+-    let mask = if size == 64 {
+-        u64::MAX
+-    } else {
+-        (1u64 << size) - 1
+-    };
+-    let element = value & mask;
+-    // Rotate so that the element is a run of ones starting at bit 0.
+-    let ones = element.count_ones();
+-    if ones == 0 || ones == size {
++    let start = starts.trailing_zeros();
++    let aligned = value.rotate_right(start);
++    // An element now consists of low ones followed by high zeros. Its
++    // length must divide 64, and rotating by it must reproduce the word.
++    let ones = aligned.trailing_ones();
++    let size = ones + aligned.leading_zeros();
++    if !size.is_power_of_two() || value.rotate_right(size) != value {
+         return None;
+     }
+-    // Find rotation r such that rotr(element, r) == (1<<ones)-1 within `size` bits.
+-    let target = (1u64 << ones) - 1;
+-    let mut rotation = None;
+-    for r in 0..size {
+-        let rotated = if r == 0 {
+-            element
+-        } else {
+-            ((element >> r) | (element << (size - r))) & mask
+-        };
+-        if rotated == target {
+-            rotation = Some(r);
+-            break;
+-        }
+-    }
+-    let r = rotation?;
+-    // immr is the right-rotate amount that maps the run back: element = rotr(target, immr).
+-    let immr = (size - r) % size;
+-    let n = (size == 64) as u32;
+-    let imms = match size {
+-        64 => ones - 1,
+-        32 => ones - 1,
+-        16 => 0b10_0000 | (ones - 1),
+-        8 => 0b11_0000 | (ones - 1),
+-        4 => 0b11_1000 | (ones - 1),
+-        2 => 0b11_1100 | (ones - 1),
+-        _ => return None,
+-    };
+-    if !x64 && n == 1 {
+-        return None;
+-    }
+-    Some((n, immr, imms))
+-}
+-
++    let immr = start.wrapping_neg() & (size - 1);
++    // The six low bits of -2*size form the length prefix of imms.
++    let imms = ((size.wrapping_neg() << 1) & 63) | (ones - 1);
++    Some(((size == 64) as u32, immr, imms))
++}
++
++#[inline]
+ fn logical_imm(base: u32, x64: bool, rd: u32, rn: u32, value: u64) -> Option<u32> {
+     let (n, immr, imms) = encode_bitmask(value, x64)?;
+     Some(base | sf(x64) | (n << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd)
+ }
++#[inline]
+ pub fn and_imm(x64: bool, rd: u32, rn: u32, value: u64) -> Option<u32> {
+     logical_imm(0x1200_0000, x64, rd, rn, value)
+ }
++#[inline]
+ pub fn orr_imm(x64: bool, rd: u32, rn: u32, value: u64) -> Option<u32> {
+     logical_imm(0x3200_0000, x64, rd, rn, value)
+ }
++#[inline]
+ pub fn eor_imm(x64: bool, rd: u32, rn: u32, value: u64) -> Option<u32> {
+     logical_imm(0x5200_0000, x64, rd, rn, value)
+ }
++#[inline]
+ pub fn ands_imm(x64: bool, rd: u32, rn: u32, value: u64) -> Option<u32> {
+     logical_imm(0x7200_0000, x64, rd, rn, value)
+ }
+@@ -3703,6 +3672,41 @@
+                 "{value:#x} (x64={x64}): n={n} immr={immr} imms={imms}"
+             );
+         }
++    }
++
++    #[test]
++    fn encode_bitmask_preserves_all_canonical_fields() {
++        for (x64, width, expected_count) in [(false, 32u32, 1_302), (true, 64, 5_334)] {
++            let mut checked = 0;
++            for (size, prefix) in [(2, 60), (4, 56), (8, 48), (16, 32), (32, 0), (64, 0)] {
++                if size > width {
++                    break;
++                }
++                for ones in 1..size {
++                    for rotation in 0..size {
++                        // Place each bit of the run, then repeat the element to fill the operand.
++                        let mut element = 0u64;
++                        for bit in 0..ones {
++                            element |= 1u64 << ((bit + size - rotation) % size);
++                        }
++                        let mut value = 0u64;
++                        for start in (0..width).step_by(size as usize) {
++                            value |= element << start;
++                        }
++                        checked += 1;
++                        assert_eq!(
++                            encode_bitmask(value, x64),
++                            Some((u32::from(size == 64), rotation, prefix | (ones - 1))),
++                            "{value:#018x}, width={width}, element={size}, ones={ones}, rotation={rotation}"
++                        );
++                    }
++                }
++            }
++            assert_eq!(checked, expected_count);
++        }
++        // Valid power-of-two candidate lengths, but the elements do not repeat.
++        assert_eq!(encode_bitmask(0x0001_0005, false), None);
++        assert_eq!(encode_bitmask(0x0000_0001_0000_0005, true), None);
+     }
+
+     #[test]

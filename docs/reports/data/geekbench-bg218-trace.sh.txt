@@ -1,0 +1,11 @@
+set -eu
+ps -p $$ -o pid=,uid=,nice=
+test "$(ps -p $$ -o nice= | tr -d " ")" = -5
+test "$(id -u)" != 0
+lab=$1
+for name in moves_and_extensions_match_the_general_step stack_and_control_transfers_match_the_general_step random_sequences_of_translated_templates_match_the_general_step sse_fp_arithmetic_matches_the_general_step shared_memory_call_passes_each_address_width_value_and_high_rip; do
+    "$lab/capture" --exact "turbo::tests::$name" --test-threads=1 --nocapture > "$lab/$name.out" 2> "$lab/$name.err"
+    grep -q 'test result: ok. 1 passed;' "$lab/$name.out"
+    grep '^BG218 ' "$lab/$name.err" > "$lab/$name.trace"
+    wc -l "$lab/$name.trace"
+done

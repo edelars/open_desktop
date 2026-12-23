@@ -1,0 +1,78 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -154,61 +154,24 @@
+         let low = value & 0xffff_ffff;
+         low | (low << 32)
+     };
+-    if value == 0 || value == u64::MAX {
++    // Each one immediately above a zero starts a run in the circular word.
++    let starts = value & !value.rotate_left(1);
++    if starts == 0 {
+         return None;
+     }
+-    // Find the smallest element size that repeats.
+-    let mut size = 64u32;
+-    while size > 2 {
+-        let half = size / 2;
+-        let mask = (1u64 << half) - 1;
+-        if (value & mask) != ((value >> half) & mask) {
+-            break;
+-        }
+-        size = half;
+-    }
+-    let mask = if size == 64 {
+-        u64::MAX
+-    } else {
+-        (1u64 << size) - 1
+-    };
+-    let element = value & mask;
+-    // Rotate so that the element is a run of ones starting at bit 0.
+-    let ones = element.count_ones();
+-    if ones == 0 || ones == size {
++    let start = starts.trailing_zeros();
++    let aligned = value.rotate_right(start);
++    // An element now consists of low ones followed by high zeros. Its
++    // length must divide 64, and rotating by it must reproduce the word.
++    let ones = aligned.trailing_ones();
++    let size = ones + aligned.leading_zeros();
++    if !size.is_power_of_two() || value.rotate_right(size) != value {
+         return None;
+     }
+-    // Find rotation r such that rotr(element, r) == (1<<ones)-1 within `size` bits.
+-    let target = (1u64 << ones) - 1;
+-    let mut rotation = None;
+-    for r in 0..size {
+-        let rotated = if r == 0 {
+-            element
+-        } else {
+-            ((element >> r) | (element << (size - r))) & mask
+-        };
+-        if rotated == target {
+-            rotation = Some(r);
+-            break;
+-        }
+-    }
+-    let r = rotation?;
+-    // immr is the right-rotate amount that maps the run back: element = rotr(target, immr).
+-    let immr = (size - r) % size;
+-    let n = (size == 64) as u32;
+-    let imms = match size {
+-        64 => ones - 1,
+-        32 => ones - 1,
+-        16 => 0b10_0000 | (ones - 1),
+-        8 => 0b11_0000 | (ones - 1),
+-        4 => 0b11_1000 | (ones - 1),
+-        2 => 0b11_1100 | (ones - 1),
+-        _ => return None,
+-    };
+-    if !x64 && n == 1 {
+-        return None;
+-    }
+-    Some((n, immr, imms))
++    let immr = start.wrapping_neg() & (size - 1);
++    // The six low bits of -2*size form the length prefix of imms.
++    let imms = ((size.wrapping_neg() << 1) & 63) | (ones - 1);
++    Some(((size == 64) as u32, immr, imms))
+ }
+
+ fn logical_imm(base: u32, x64: bool, rd: u32, rn: u32, value: u64) -> Option<u32> {

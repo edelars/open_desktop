@@ -1,0 +1,31 @@
+--- a/crates/od-jit/src/arm64/a64.rs
++++ b/crates/od-jit/src/arm64/a64.rs
+@@ -178,23 +178,11 @@
+     if ones == 0 || ones == size {
+         return None;
+     }
+-    // Find rotation r such that rotr(element, r) == (1<<ones)-1 within `size` bits.
+-    let target = (1u64 << ones) - 1;
+-    let mut rotation = None;
+-    for r in 0..size {
+-        let rotated = if r == 0 {
+-            element
+-        } else {
+-            ((element >> r) | (element << (size - r))) & mask
+-        };
+-        if rotated == target {
+-            rotation = Some(r);
+-            break;
+-        }
+-    }
+-    let r = rotation?;
+-    // immr is the right-rotate amount that maps the run back: element = rotr(target, immr).
+-    let immr = (size - r) % size;
++    let start = (value & !value.rotate_left(1)).trailing_zeros();
++    if value.rotate_right(start) & mask != (1u64 << ones) - 1 {
++        return None;
++    }
++    let immr = start.wrapping_neg() & (size - 1);
+     let n = (size == 64) as u32;
+     let imms = match size {
+         64 => ones - 1,
