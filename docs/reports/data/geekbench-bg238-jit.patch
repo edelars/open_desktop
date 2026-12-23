@@ -1,0 +1,448 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -1683,40 +1683,32 @@ enum SseForm {
+         aligned: bool,
+         xmm: u8,
+         mem: MemoryOperand,
+     },
+-    /// TURBO_AVX (moves): VMOVSS/VMOVSD merge (`double`): element 0 of `src`
+-    /// (register or memory) into element 0 of `dst` := `src1`, the rest from
+-    /// `src1`; at 128 bits the top half is zeroed, at 256 the upper lane is
+-    /// copied from `src1`.
++    /// Register VMOVSS/VMOVSD with distinct merge and low-element sources.
+     VexMoveScalar {
+         double: bool,
+-        bits: u32,
+         dst: u8,
+         src1: u8,
+-        src: Sse3Source,
+-    },
+-    /// TURBO_AVX: VMOVSS/VMOVSD store: the low `bytes` of `src` stored to `mem`.
+-    VexMoveScalarStore {
+         src: u8,
+-        mem: MemoryOperand,
+-        bytes: u32,
+     },
+-    /// TURBO_AVX: VMOVD/VMOVQ to a general register (`66 0F 7E`): the low dword
+-    /// (`dword`) or quadword of `src` into `dst` (zero-extended for a dword).
++    /// VMOVD/VMOVQ to a general register (dword writes zero-extend).
+     VexToGpr { src: u8, dst: Register, dword: bool },
+-    /// TURBO_AVX: VMOVD/VMOVQ to memory (`66 0F 7E`): the low `bytes` of `xmm` stored.
++    /// VMOVSS/VMOVSD and VMOVD/VMOVQ transfer the same low bytes in memory.
+     VexStorePart {
+         xmm: u8,
+         mem: MemoryOperand,
+         bytes: u32,
+     },
+-    /// TURBO_AVX: VMOVQ xmm, xmm/m64 (`F3 0F 7E`): the low quadword of `src` into
+-    /// `dst`, the rest of the destination and its upper half cleared.
+-    VexMovqLoad { dst: u8, src: Sse3Source },
+-    /// TURBO_AVX: VMOVD/VMOVQ xmm, r/m (`66 0F 6E`): the low `bytes` of `src`
+-    /// zero-extended into `dst`, the rest and the upper half cleared.
+-    VexFromGpr { dst: u8, src: Operand, bytes: u32 },
++    VexLoadPart {
++        dst: u8,
++        mem: MemoryOperand,
++        bytes: u32,
++    },
++    /// VMOVQ xmm, xmm (F3 0F 7E): all bits above the low quadword are cleared.
++    VexMovqReg { dst: u8, src: u8 },
++    /// VMOVD/VMOVQ xmm, r32/r64 (66 0F 6E).
++    VexFromGpr { dst: u8, src: RegisterView },
+     /// TURBO_AVX: a VEX packed-move register copy: `src` copied to `dst`; at
+     /// 128 bits the destination's upper half is zeroed.
+     VexMoveReg { bits: u32, dst: u8, src: u8 },
+     /// TURBO_AVX: VCVTSI2SS/VCVTSI2SD: `src` converted and merged into element 0
+@@ -2468,16 +2460,16 @@ fn sse_form_homed(form: &SseForm) -> bool {
+                 store: false,
+                 ..
+             }
+             | SseForm::VexMoveScalar { .. }
+-            | SseForm::VexMoveScalarStore { .. }
+             | SseForm::VexMoveReg { .. }
+             | SseForm::VexCvtFromInt { .. }
+             | SseForm::VexCvtToInt { .. }
+             | SseForm::VexZeroUpper { .. }
+             | SseForm::VexToGpr { .. }
+             | SseForm::VexStorePart { .. }
+-            | SseForm::VexMovqLoad { .. }
++            | SseForm::VexLoadPart { .. }
++            | SseForm::VexMovqReg { .. }
+             | SseForm::VexFromGpr { .. }
+             | SseForm::VexShiftImm { .. }
+             | SseForm::VexPabs { .. }
+             | SseForm::VexBroadcastq { .. }
+@@ -3125,32 +3117,34 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
+             })
+         }
+         Operation::VexMoveScalar {
+             double,
+-            bits,
+-            destination,
++            bits: 128,
++            destination: dst,
+             src1,
+             source,
+-        } => {
+-            if let Sse3Source::Memory(mem) = source
+-                && !mem_ok(&mem)
+-            {
+-                return None;
+-            }
+-            Some(SseForm::VexMoveScalar {
++        } => match source {
++            // Equal sources copy the whole XMM, including for a self move.
++            Sse3Source::Register(src) if src == src1 => Some(SseForm::VexMoveReg {
++                bits: 128,
++                dst,
++                src,
++            }),
++            Sse3Source::Register(src) => Some(SseForm::VexMoveScalar {
+                 double,
+-                bits,
+-                dst: destination,
++                dst,
+                 src1,
+-                src: source,
+-            })
+-        }
+-        Operation::VexMoveScalarStore { double, src, mem } => {
+-            if !mem_ok(&mem) {
+-                return None;
+-            }
+-            Some(SseForm::VexMoveScalarStore {
+                 src,
++            }),
++            Sse3Source::Memory(mem) => mem_ok(&mem).then_some(SseForm::VexLoadPart {
++                dst,
++                mem,
++                bytes: if double { 8 } else { 4 },
++            }),
++        },
++        Operation::VexMoveScalarStore { double, src, mem } => {
++            mem_ok(&mem).then_some(SseForm::VexStorePart {
++                xmm: src,
+                 mem,
+                 bytes: if double { 8 } else { 4 },
+             })
+         }
+@@ -3407,41 +3401,32 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
+                             bytes: if dword { 4 } else { 8 },
+                         }),
+                     }
+                 }
+-                Sse2IntKind::MovqLoad => {
+-                    if bits == 256 {
+-                        return None;
+-                    }
+-                    Some(SseForm::VexMovqLoad {
+-                        dst: destination,
+-                        src: source,
+-                    })
+-                }
+-                Sse2IntKind::MovdLoad | Sse2IntKind::MovqFromGeneral => {
++                Sse2IntKind::MovqLoad | Sse2IntKind::MovdLoad | Sse2IntKind::MovqFromGeneral => {
+                     if bits == 256 {
+                         return None;
+                     }
++                    let dst = destination;
+                     let size = if kind == Sse2IntKind::MovdLoad {
+                         OperandSize::Dword
+                     } else {
+                         OperandSize::Qword
+                     };
+-                    let src = match source {
+-                        Sse3Source::Register(encoding) => Operand::Register(RegisterView::low(
+-                            Register::from_encoding(encoding)?,
+-                            size,
+-                        )),
+-                        Sse3Source::Memory(mut mem) => {
+-                            mem.size = size;
+-                            Operand::Memory(mem)
++                    match source {
++                        Sse3Source::Memory(mem) => Some(SseForm::VexLoadPart {
++                            dst,
++                            mem,
++                            bytes: size.bytes() as u32,
++                        }),
++                        Sse3Source::Register(src) if kind == Sse2IntKind::MovqLoad => {
++                            Some(SseForm::VexMovqReg { dst, src })
+                         }
+-                    };
+-                    Some(SseForm::VexFromGpr {
+-                        dst: destination,
+-                        src,
+-                        bytes: size.bytes() as u32,
+-                    })
++                        Sse3Source::Register(src) => Some(SseForm::VexFromGpr {
++                            dst,
++                            src: RegisterView::low(Register::from_encoding(src)?, size),
++                        }),
++                    }
+                 }
+                 Sse2IntKind::Packsswb | Sse2IntKind::Packuswb | Sse2IntKind::Packssdw => {
+                     // The 256-bit PACK layout is cross-lane (stays general).
+                     if bits == 256 {
+@@ -8756,8 +8741,15 @@ impl<'e> Ctx<'e> {
+                 | SseForm::MmxMoveXmm { to_xmm: true, .. }
+                 | SseForm::Emms
+                 | SseForm::VexVector { .. }
+                 | SseForm::VexZeroUpper { .. }
++                | SseForm::VexMoveScalar { .. }
++                | SseForm::VexMoveReg { .. }
++                | SseForm::VexFromGpr { .. }
++                | SseForm::VexToGpr { .. }
++                | SseForm::VexMovqReg { .. }
++                | SseForm::VexLoadPart { .. }
++                | SseForm::VexStorePart { .. }
+                 | SseForm::ShiftCount { .. }
+                 | SseForm::ToGpr { .. }
+                 | SseForm::Pcmpistri { .. }
+                 | SseForm::PcmpistriMemory { .. }
+@@ -9176,76 +9168,56 @@ impl<'e> Ctx<'e> {
+                 }
+             }
+             SseForm::VexMoveScalar {
+                 double,
+-                bits,
+                 dst,
+                 src1,
+                 src,
+             } => {
+                 self.vex_gate();
+-                let bytes = if double { 8 } else { 4 };
+-                match src {
+-                    Sse3Source::Register(src) => {
+-                        let s1 = Self::xmm_home(src1);
+-                        let sreg = Self::xmm_home(src);
+-                        self.xmm_ensure(src1);
+-                        self.xmm_ensure(src);
+-                        let asm = &mut self.asm;
+-                        asm.emit(a64::vorr(0, s1, s1));
+-                        if double {
+-                            asm.emit(a64::ins_d0(0, sreg));
+-                        } else {
+-                            asm.emit(a64::ins_s0(0, sreg));
+-                        }
++                self.xmm_ensure(src1);
++                self.xmm_ensure(src);
++                let base = Self::xmm_home(src1);
++                let low = Self::xmm_home(src);
++                let out = Self::xmm_home(dst);
++                if double && dst == src {
++                    // Keep the low half in place and replace only the high one.
++                    self.asm.emit(a64::dup_d(0, base, 1));
++                    self.asm.emit(a64::ins_d(out, 0, 1));
++                } else {
++                    // Copying the merge source must not overwrite the low element.
++                    let tmp = if dst == src { 0 } else { out };
++                    if tmp != base {
++                        self.asm.emit(a64::vorr(tmp, base, base));
+                     }
+-                    Sse3Source::Memory(mem) => {
+-                        self.address(&mem, false);
+-                        self.load_mem(bytes, T0, &[]);
+-                        self.xmm_reload();
+-                        let asm = &mut self.asm;
+-                        asm.emit(a64::veor(0, 0, 0));
+-                        if double {
+-                            asm.emit(a64::fmov_d_x(1, T0));
+-                            asm.emit(a64::ins_d0(0, 1));
+-                        } else {
+-                            asm.emit(a64::fmov_s_w(1, T0));
+-                            asm.emit(a64::ins_s0(0, 1));
+-                        }
++                    self.asm.emit(if double {
++                        a64::ins_d0(tmp, low)
++                    } else {
++                        a64::ins_s0(tmp, low)
++                    });
++                    if tmp != out {
++                        self.asm.emit(a64::vorr(out, tmp, tmp));
+                     }
+                 }
+-                self.asm.emit(a64::vorr(Self::xmm_home(dst), 0, 0));
+                 self.xmm_mark_dirty(dst);
+-                if bits == 256 {
+-                    self.vex_load_hi(0, src1);
+-                    self.vex_store_hi(0, dst);
+-                } else {
+-                    self.vex_zero_upper(dst);
+-                }
+-            }
+-            SseForm::VexMoveScalarStore { src, mem, bytes } => {
+-                self.vex_gate();
+-                self.xmm_ensure(src);
+-                let home = Self::xmm_home(src);
+-                if bytes == 4 {
+-                    self.asm.emit(a64::fmov_w_s(T0, home));
+-                } else {
+-                    self.asm.emit(a64::fmov_x_d(T0, home));
+-                }
+-                self.address(&mem, false);
+-                self.store_mem(bytes, T0, &[]);
++                self.vex_move_zero_upper(dst);
+             }
+             SseForm::VexMoveReg { bits, dst, src } => {
+                 self.vex_gate();
+-                self.xmm_ensure(src);
+-                let home = Self::xmm_home(src);
+-                self.asm.emit(a64::vorr(Self::xmm_home(dst), home, home));
+-                self.xmm_mark_dirty(dst);
+-                if bits == 256 {
+-                    self.vex_load_hi(0, src);
+-                    self.vex_store_hi(0, dst);
+-                } else {
+-                    self.vex_zero_upper(dst);
++                if dst != src {
++                    self.xmm_ensure(src);
++                    let home = Self::xmm_home(src);
++                    self.asm.emit(a64::vorr(Self::xmm_home(dst), home, home));
++                    self.xmm_mark_dirty(dst);
++                    if bits == 256 {
++                        self.asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
++                        self.asm.emit(a64::ldr_q(0, 16, 16 * u32::from(src)));
++                        self.asm.emit(a64::str_q(0, 16, 16 * u32::from(dst)));
++                    }
++                }
++                // A 128-bit self move still clears the upper half.
++                if bits == 128 {
++                    self.vex_move_zero_upper(dst);
+                 }
+             }
+             SseForm::VexCvtFromInt {
+                 double,
+@@ -9317,61 +9289,55 @@ impl<'e> Ctx<'e> {
+                         self.xmm_mark_dirty(i);
+                     }
+                 }
+             }
+-            SseForm::VexToGpr { src, dst, dword } => {
+-                self.vex_gate();
+-                self.xmm_ensure(src);
+-                if dword {
+-                    self.asm.emit(a64::fmov_w_s(T0, Self::xmm_home(src)));
+-                } else {
+-                    self.asm.emit(a64::fmov_x_d(T0, Self::xmm_home(src)));
+-                }
+-                self.store_gpr64(T0, dst);
+-            }
+             SseForm::VexStorePart { xmm, mem, bytes } => {
+                 self.vex_gate();
+-                self.xmm_ensure(xmm);
+-                let home = Self::xmm_home(xmm);
+-                if bytes == 4 {
+-                    self.asm.emit(a64::fmov_w_s(T0, home));
++                // A store invalidates the homes. If the source isn't resident,
++                // read just the low element from the canonical XMM array.
++                if self.home_valid[usize::from(xmm)] {
++                    let home = Self::xmm_home(xmm);
++                    self.asm.emit(if bytes == 4 {
++                        a64::fmov_w_s(T0, home)
++                    } else {
++                        a64::fmov_x_d(T0, home)
++                    });
+                 } else {
+-                    self.asm.emit(a64::fmov_x_d(T0, home));
++                    self.xmm_reload();
++                    self.asm
++                        .emit(a64::ldr_imm(bytes, T0, 16, 16 * u32::from(xmm)));
+                 }
+                 self.address(&mem, false);
+                 self.store_mem(bytes, T0, &[]);
+             }
+-            SseForm::VexMovqLoad { dst, src } => {
++            SseForm::VexMovqReg { dst, src } => {
+                 self.vex_gate();
+-                match src {
+-                    Sse3Source::Register(src) => {
+-                        self.xmm_ensure(src);
+-                        self.asm.emit(a64::fmov_x_d(T0, Self::xmm_home(src)));
+-                    }
+-                    Sse3Source::Memory(mem) => {
+-                        self.address(&mem, false);
+-                        self.load_mem(8, T0, &[]);
+-                        self.xmm_reload();
+-                    }
+-                }
+-                self.asm.emit(a64::fmov_d_x(Self::xmm_home(dst), T0));
++                self.xmm_ensure(src);
++                self.asm
++                    .emit(a64::dup_d(Self::xmm_home(dst), Self::xmm_home(src), 0));
+                 self.xmm_mark_dirty(dst);
+-                self.vex_zero_upper(dst);
++                self.vex_move_zero_upper(dst);
+             }
+-            SseForm::VexFromGpr { dst, src, bytes } => {
++            SseForm::VexLoadPart { dst, mem, bytes } => {
+                 self.vex_gate();
+-                match src {
+-                    Operand::Register(view) => self.load_reg(T0, view),
+-                    Operand::Memory(mem) => {
+-                        self.address(&mem, false);
+-                        self.load_mem(bytes, T0, &[]);
+-                        self.xmm_reload();
+-                    }
+-                    Operand::Immediate(_) => return false,
+-                }
++                self.address(&mem, false);
++                self.load_mem(bytes, T0, &[]);
++                // load_mem zero-extends a dword. FMOV clears the rest of the XMM.
+                 self.asm.emit(a64::fmov_d_x(Self::xmm_home(dst), T0));
+                 self.xmm_mark_dirty(dst);
+-                self.vex_zero_upper(dst);
++                self.vex_move_zero_upper(dst);
++            }
++            SseForm::VexFromGpr { dst, src } => {
++                self.vex_gate();
++                let reg = self.operand_in(src, T0);
++                let out = Self::xmm_home(dst);
++                self.asm.emit(if src.size() == OperandSize::Dword {
++                    a64::fmov_s_w(out, reg)
++                } else {
++                    a64::fmov_d_x(out, reg)
++                });
++                self.xmm_mark_dirty(dst);
++                self.vex_move_zero_upper(dst);
+             }
+             SseForm::Move128 {
+                 store,
+                 aligned,
+@@ -9483,9 +9449,12 @@ impl<'e> Ctx<'e> {
+                     asm.emit(a64::ins_d0(Self::xmm_home(dst), 2));
+                 }
+                 self.xmm_mark_dirty(dst);
+             }
+-            SseForm::ToGpr { src, dst, dword } => {
++            SseForm::ToGpr { src, dst, dword } | SseForm::VexToGpr { src, dst, dword } => {
++                if matches!(form, SseForm::VexToGpr { .. }) {
++                    self.vex_gate();
++                }
+                 // A 32-bit move zero-extends: MOVD r32, xmm clears bits 63:32 of the register.
+                 self.xmm_ensure(src);
+                 let rd = pin(dst).unwrap_or(T0);
+                 self.asm.emit(if dword {
+@@ -11077,8 +11046,23 @@ impl<'e> Ctx<'e> {
+         asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));
+         asm.emit(a64::str_q(v, 16, 16 * u32::from(r)));
+     }
+
++    /// A preceding 128-bit move to the same register cleared the high half
++    /// on every path that could reach this move, including a load miss.
++    fn vex_move_zero_upper(&mut self, dst: u8) {
++        if !matches!(
++            self.insns[..self.k].last().and_then(|(_, _, plan)| plan.sse),
++            Some(SseForm::VexMoveScalar { dst: prev, .. }
++                | SseForm::VexMoveReg { bits: 128, dst: prev, .. }
++                | SseForm::VexFromGpr { dst: prev, .. }
++                | SseForm::VexMovqReg { dst: prev, .. }
++                | SseForm::VexLoadPart { dst: prev, .. }) if prev == dst
++        ) {
++            self.vex_zero_upper(dst);
++        }
++    }
++
+     /// TURBO_AVX A6: zero the upper half of guest register `dst` in ctx.ymm_hi.
+     fn vex_zero_upper(&mut self, dst: u8) {
+         let asm = &mut self.asm;
+         asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_YMM_HI));

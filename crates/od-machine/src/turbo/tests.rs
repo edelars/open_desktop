@@ -13110,6 +13110,185 @@ fn vex_zero_upper_survives_neighboring_loads_and_a_fault() {
     }
 }
 
+/// Scalar VEX moves preserve the selected merge source for every register alias
+/// shape; packed self-copies keep the source bits and apply 128/256-bit semantics.
+#[test]
+fn vex_scalar_move_aliases_and_packed_self_copies_match_general_step() {
+    let mut asm = Asm::new(CODE);
+    for (pp, dst, src1, src) in [
+        (0xf3, 0, 1, 0), // vmovss xmm0,xmm1,xmm0
+        (0xf3, 2, 3, 3), // vmovss xmm2,xmm3,xmm3
+        (0xf3, 4, 4, 4), // vmovss xmm4,xmm4,xmm4
+        (0xf2, 5, 5, 6), // vmovsd xmm5,xmm5,xmm6
+        (0xf2, 6, 7, 7), // vmovsd xmm6,xmm7,xmm7
+        (0xf2, 7, 7, 7), // vmovsd xmm7,xmm7,xmm7
+    ] {
+        asm.enc_vex(&[pp], false, 0x10, dst, src1, Rm::R(src), &[]);
+    }
+    // VMOVDQA/DQU register self-copies: 128-bit forms clear the YMM upper lane,
+    // while 256-bit forms retain the full source value.
+    for (pp, wide, reg) in [(1, false, 10), (2, false, 11), (1, true, 12), (2, true, 13)] {
+        asm.enc_vex3wl(1, pp, false, wide, 0x6f, reg, 0, Rm::R(reg), &[]);
+    }
+    let program = asm.bytes;
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &program);
+        m.sse(0x238);
+        m.fp.as_mut().unwrap().sse.ymm_hi.fill([0x73; 16]);
+        m.fp_sse_declared = true;
+        m.state.xcr0 = Some(7);
+    };
+    let (relaxed, tso) = Case::new("VEX move aliases and self-copies", 0x238, &prepare)
+        .program(&program)
+        .budget(10)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.stats.retired, 10, "{:?}", out.stats);
+        assert_eq!(out.stats.general_steps, 0, "{:?}", out.stats);
+    }
+}
+
+#[test]
+fn vex_scalar_load_preserves_dirty_destination_on_fault() {
+    for (prefix, opcode, bytes) in [
+        (0xfa, 0x10, 4), // vmovss
+        (0xfb, 0x10, 8), // vmovsd
+        (0xfa, 0x7e, 8), // vmovq
+        (0xf9, 0x6e, 4), // vmovd
+    ] {
+        for (first, low, high) in [
+            ([0x66, 0x0f, 0xef, 0xc1], 0xaa, 0xcc), // pxor xmm0,xmm1
+            ([0xc5, 0xf9, 0x6f, 0xc1], 0x0f, 0),    // vmovdqa xmm0,xmm1
+        ] {
+            let code = [first.as_slice(), &[0xc5, prefix, opcode, 3, 0xf4]].concat();
+            for address in [DATA, UNMAPPED - 2, UNMAPPED] {
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(0x239);
+                    m.idt();
+                    m.fp_sse_declared = true;
+                    m.state.xcr0 = Some(7);
+                    m.state.gpr[RBX as usize] = address;
+                    let sse = &mut m.fp.as_mut().unwrap().sse;
+                    sse.xmm[0] = [0xa5; 16];
+                    sse.xmm[1] = [0x0f; 16];
+                    sse.ymm_hi[0] = [0xcc; 16];
+                    put(&m.bus, DATA, &[0x71; 16]);
+                };
+                let (relaxed, tso) =
+                    Case::new("VEX scalar load after dirty write", 0x239, &prepare)
+                        .program(&code)
+                        .budget(100)
+                        .calls(1)
+                        .fresh()
+                        .check_both_orders();
+                for out in [&relaxed, &tso] {
+                    let sse = &out.turbo.fp.as_ref().unwrap().sse;
+                    if address == DATA {
+                        assert_eq!(out.stats.retired, 2);
+                        assert_eq!(sse.xmm[0][..bytes], [0x71; 8][..bytes]);
+                        assert_eq!(sse.xmm[0][bytes..], [0; 16][bytes..]);
+                        assert_eq!(sse.ymm_hi[0], [0; 16]);
+                    } else {
+                        let rsp = out.state.gpr[Register::Rsp as usize];
+                        assert_eq!(get_qword(&out.turbo.bus, rsp + 8), CODE + 4);
+                        assert_eq!(out.stats.retired, 1);
+                        assert_eq!(sse.xmm[0], [low; 16]);
+                        assert_eq!(sse.ymm_hi[0], [high; 16]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vex_gpr_moves_cover_pinned_and_unpinned_registers() {
+    let mut asm = Asm::new(CODE);
+    for (xmm, wide, src, dst) in [
+        (0, false, RCX, RDX),
+        (1, true, RCX, RAX),
+        (2, false, 12, 13),
+        (3, true, 12, 14),
+        (5, false, 8, 9),
+        (6, true, 9, 8),
+    ] {
+        asm.enc_vex3wl(1, 1, wide, false, 0x6e, xmm, 0, Rm::R(src), &[]);
+        asm.enc_vex3wl(1, 1, wide, false, 0x7e, xmm, 0, Rm::R(dst), &[]);
+    }
+    // The self move must clear XMM4[127:64] even when there is no register copy.
+    asm.enc_vex(&[0xf3], false, 0x7e, 4, 0, Rm::R(4), &[]);
+    let code = asm.bytes;
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(0x23a);
+        m.state.xcr0 = Some(7);
+        m.state.gpr[RCX as usize] = 0xfedc_ba98_7654_3210;
+        m.state.gpr[8] = 0x0123_4567_89ab_cdef;
+        m.state.gpr[12] = 0x8877_6655_4433_2211;
+        m.fp.as_mut().unwrap().sse.ymm_hi.fill([0x61; 16]);
+    };
+    let (relaxed, tso) = Case::new("VEX GPR round trips", 0x23a, &prepare)
+        .program(&code)
+        .budget(13)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.stats.retired, 13);
+        assert_eq!(out.stats.general_steps, 0);
+    }
+}
+
+#[test]
+fn vex_moves_recheck_admission_on_cached_entry() {
+    check_cached_vex_gate(&[
+        0x48, 0xff, 0xc0, // inc rax
+        0x66, 0x0f, 0xef, 0xc1, // pxor xmm0,xmm1
+        0xc5, 0xfd, 0x6f, 0xc0, // vmovdqa ymm0,ymm0
+        0xc5, 0xfb, 0x10, 0x03, // vmovsd xmm0,[rbx]
+        0xc5, 0xf9, 0x7e, 0xc2, // vmovd edx,xmm0
+        0xf4,
+    ]);
+}
+
+#[test]
+fn vex_move_upper_clears_and_stores_follow_register_writes() {
+    let code = [
+        0xc5, 0xf9, 0x6e, 0xc1, // vmovd xmm0,ecx
+        0xc5, 0xf2, 0x10, 0xc0, // vmovss xmm0,xmm1,xmm0
+        0xc5, 0xfa, 0x7e, 0xc0, // vmovq xmm0,xmm0
+        0xc5, 0xfb, 0x10, 0x03, // vmovsd xmm0,[rbx]
+        0xc5, 0xf9, 0x6f, 0xc0, // vmovdqa xmm0,xmm0
+        0xc5, 0xfd, 0x6f, 0xc2, // vmovdqa ymm0,ymm2
+        0xc5, 0xfa, 0x10, 0xc1, // vmovss xmm0,xmm0,xmm1
+        0xc5, 0xfb, 0x11, 0x03, // vmovsd [rbx],xmm0 (dirty)
+        0xc5, 0xfb, 0x11, 0x10, // vmovsd [rax],xmm2 (not resident)
+    ];
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(0x23b);
+        m.state.xcr0 = Some(7);
+        m.state.gpr[RBX as usize] = DATA;
+        m.state.gpr[RAX as usize] = DATA + 8;
+        m.fp.as_mut().unwrap().sse.ymm_hi.fill([0x81; 16]);
+        put(&m.bus, DATA, &[0x45; 16]);
+    };
+    let (relaxed, tso) = Case::new("VEX moves and stores", 0x23b, &prepare)
+        .program(&code)
+        .budget(9)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [&relaxed, &tso] {
+        assert_eq!(out.stats.retired, 9);
+        assert_eq!(out.stats.general_steps, 0);
+        assert_eq!(out.turbo.fp.as_ref().unwrap().sse.ymm_hi[0], [0; 16]);
+    }
+}
+
 #[test]
 fn vex_gate_is_shared_in_a_block_and_rechecked_on_cached_entry() {
     let code = [
