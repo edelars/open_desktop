@@ -8,7 +8,7 @@
   (`no-template`, `refused:*`, `no-code`), CPL, число и долю хост-времени после выхода.
 - **Доказательства прогонов:** `docs/reports/data/geekbench-turbo-profile-20261209/`
   (stderr с профилями бюджетов 50·10⁹ и 150·10⁹, summary и консоль полного прогона).
-- [Оптимизации BG160–BG234 и восстановление версий JIT](#bg160-167)
+- [Оптимизации BG160–BG235 и восстановление версий JIT](#bg160-167)
 - **Статус:** выполнены T2–T8. ISSUE-852/853/854 закрыты коммитом `dd6d09e`,
   ISSUE-855/856 (побочные эффекты и арифметика защитного обхода T6) — коммитом
   `340e467`. T1 отложен с анализом блокера ниже; контрольный замер после срезов —
@@ -154,7 +154,7 @@ REP STOSB/STOSQ на CPL3 (T1, выполнен ниже) и системные 
   объявляют чтение CF для liveness — регрессия `add→rcl→adc` в тесте) и SHLD/SHRD памяти по CL.
 - SSE: MOVMSKPS/PD, SSE3-permute (MOVSHDUP/MOVSLDUP/MOVDDUP/LDDQU; LDDQU — два скалярных
   span'а с сохранением первого в save-list второй загрузки), VEX AND/ANDN/OR/XOR через
-  `VexVector`, SHUFPS/SHUFPD/UNPCK* (legacy и VEX 128/256, GP-пики по лейнам).
+  `VexVector`, SHUFPS/SHUFPD/UNPCK* (legacy и VEX 128/256, векторная генерация с [BG235](../reports/GEEKBENCH_BACKGROUND_BG235_2026-12-23.md)).
 - CarryFlag (STC/CLC/CMC через `rmif` C-бита) и семейство LOOP (терминатор по образцу Branch;
   адрес-32 декремент с wrap в ECX), одиночный LODS (DF из состояния, адресация 32 бита).
 
@@ -5311,7 +5311,7 @@ Only single-vCPU runs are supported because multi-vCPU worker JIT PCs are not
 attributed by this sample path. Implementation checks do not launch a VM.
 
 <a id="bg160-167"></a>
-## BG160–BG234. Ускорение существующих операций Turbo JIT
+## BG160–BG235. Ускорение существующих операций Turbo JIT
 
 К 23 декабря 2026 года оптимизированы проверки VEX, загрузки YMM,
 классификация операндов и обновление MXCSR у соседних SSE и FMA.
@@ -5458,10 +5458,17 @@ ARM64. В PMULUDQ для VEX.256 с памятью обе половины за�
 регистровый MOVDDUP использует DUP. В MMX табличная перестановка
 применяется только к PSHUFW с источником в памяти.
 
+В BG235 SHUFPS и SHUFPD выбирают элементы в векторных регистрах,
+UNPCKLPS/PD и UNPCKHPS/PD выполняются через ZIP. Обе половины
+256-битного операнда загружаются с одной проверкой адреса.
+
 ### Восстановление генератора для измерений
 
 В разделах воспроизведения «рабочая копия» означает состояние на момент
-конкретного опыта. В отдельной копии BG234 для возврата к BG233
+конкретного опыта. В отдельной копии BG235 для возврата к BG234
+отмените [патч генератора](../reports/data/geekbench-bg235-jit.patch).
+Для точной сборки базы BG235 A, включая тесты, возьмите `ba94496`.
+В отдельной копии BG234 для возврата к BG233
 отмените [патч генератора](../reports/data/geekbench-bg234-jit.patch).
 Для точной сборки базы BG234 A, включая тесты, возьмите `b38e15e`.
 В отдельной копии BG233 для возврата к BG232
@@ -5623,9 +5630,10 @@ BG204 возьмите `tests.rs` из `dbfb894`.
 | [BG162](../reports/GEEKBENCH_BACKGROUND_BG162_2026-12-22.md) | BG162 E | [bg162-jit.patch](../reports/data/geekbench-bg162-jit.patch) | BG162 A = BG161 D |
 
 Например, для получения итогового варианта BG165 из корня отдельной
-копии BG234 выполните следующие команды.
+копии BG235 выполните следующие команды.
 
 ```sh
+git apply -R docs/reports/data/geekbench-bg235-jit.patch
 git apply -R docs/reports/data/geekbench-bg234-jit.patch
 git apply -R docs/reports/data/geekbench-bg233-jit.patch
 git apply -R docs/reports/data/geekbench-bg232-jit.patch
@@ -7023,3 +7031,15 @@ TSO и −0,84% в Interleaved Relaxed. После прогрева получе
 кольцах медиана изменения времени после прогрева близка к нулю
 в TSO и равна +0,06% в Relaxed. Влияние на время Debian и баллы
 Geekbench не измерялось.
+
+### BG235. Перестановка и чередование элементов PS и PD в Turbo JIT
+
+[Отчёт и воспроизведение](../reports/GEEKBENCH_BACKGROUND_BG235_2026-12-23.md).
+Принят вариант D. В 80 кольцах с SHUFPS, SHUFPD и UNPCK
+медиана изменения времени первого прохода составила −6,88% в Parallel
+TSO и −7,07% в Interleaved Relaxed. После прогрева получены −60,72%
+и −60,35%. В каждом режиме выиграны все 2 560 пар. Сумма размеров
+сгенерированного кода этих колец уменьшилась на 37,87% и 40,46%.
+На 110 смежных нагрузках прогретое время по медиане почти не изменилось.
+В Relaxed обнаружены потери на VMOVDQU и VPSRLD с операндом из памяти.
+Влияние на Debian и баллы Geekbench не измерялось.

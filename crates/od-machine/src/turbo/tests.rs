@@ -9471,6 +9471,128 @@ fn vex_shuffle_unpack_forms_match_the_general_step() {
     }
 }
 
+#[test]
+fn shufps_shufpd_and_unpack_cover_immediates_and_aliases() {
+    let lane = |reg: u8, half: usize| -> [u8; 16] {
+        std::array::from_fn(|i| (usize::from(reg) * 31 + half * 67 + i * 11 + 5) as u8)
+    };
+    for (op, opcode, double) in [
+        ("SHUFPS", 0xc6, false),
+        ("SHUFPD", 0xc6, true),
+        ("UNPCKLPS", 0x14, false),
+        ("UNPCKHPS", 0x15, false),
+        ("UNPCKLPD", 0x14, true),
+        ("UNPCKHPD", 0x15, true),
+    ] {
+        let shuffle = opcode == 0xc6;
+        for (form, vex) in [
+            ("legacy", None),
+            ("VEX.128", Some(false)),
+            ("VEX.256", Some(true)),
+        ] {
+            // Only write registers 8..15. The other inputs remain unchanged
+            // throughout the block, including when dst aliases the right source.
+            let count = if shuffle { 256u16 } else { 8 };
+            for first in (0..count).step_by(8) {
+                let inputs = |dst: u8| match (vex, (dst + (first / 8) as u8) % 4) {
+                    (_, 0) => (dst, dst),
+                    (None, _) | (_, 1) => (dst, 2),
+                    (_, 2) => (1, dst),
+                    _ => (1, 2),
+                };
+                let mut asm = Asm::new(CODE);
+                for dst in 8..16u8 {
+                    let (a, b) = inputs(dst);
+                    let ctrl = [first as u8 + (dst - 8)];
+                    let imm = if shuffle { &ctrl[..] } else { &[][..] };
+                    if let Some(wide) = vex {
+                        asm.enc_vex3wl(
+                            1,
+                            u8::from(double),
+                            false,
+                            wide,
+                            opcode,
+                            dst,
+                            a,
+                            Rm::R(b),
+                            imm,
+                        );
+                    } else {
+                        let prefix: &[u8] = if double { &[0x66] } else { &[] };
+                        asm.enc(prefix, false, false, &[0x0f, opcode], dst, Rm::R(b), imm);
+                    }
+                }
+                let code = asm.bytes;
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(235);
+                    m.fp_sse_declared = true;
+                    m.state.xcr0 = Some(7);
+                    let sse = &mut m.fp.as_mut().unwrap().sse;
+                    for reg in 0..16 {
+                        sse.xmm[reg] = lane(reg as u8, 0);
+                        sse.ymm_hi[reg] = lane(reg as u8, 1);
+                    }
+                };
+                let label = format!("{op} {form}, first mask {first:#04x}");
+                let (relaxed, tso) = Case::new(&label, 235, &prepare)
+                    .program(&code)
+                    .budget(8)
+                    .calls(1)
+                    .fresh()
+                    .check_both_orders();
+                for out in [relaxed, tso] {
+                    assert_eq!(out.stats.retired, 8, "{label}");
+                    assert_eq!(out.stats.general_steps, 0, "{label}");
+                    let sse = &out.turbo.fp.as_ref().unwrap().sse;
+                    for dst in 8..16u8 {
+                        let (a, b) = inputs(dst);
+                        let imm = first as u8 + (dst - 8);
+                        let expected = |half: usize| -> [u8; 16] {
+                            let width = if double { 8 } else { 4 };
+                            std::array::from_fn(|byte| {
+                                let i = byte / width;
+                                let (source, index) = if !shuffle {
+                                    let base = if opcode == 0x15 { 8 / width } else { 0 };
+                                    ([a, b][i % 2], base + i / 2)
+                                } else if double {
+                                    ([a, b][i], usize::from((imm >> (half * 2 + i)) & 1))
+                                } else {
+                                    ([a, b][i / 2], usize::from((imm >> (i * 2)) & 3))
+                                };
+                                lane(source, half)[index * width + byte % width]
+                            })
+                        };
+                        assert_eq!(sse.xmm[usize::from(dst)], expected(0), "{label}, xmm{dst}");
+                        let upper = match vex {
+                            None => lane(dst, 1),
+                            Some(false) => [0; 16],
+                            Some(true) => expected(1),
+                        };
+                        assert_eq!(
+                            sse.ymm_hi[usize::from(dst)],
+                            upper,
+                            "{label}, ymm{dst} upper"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shuffle_fp_rechecks_vex_gate_before_memory_on_cached_entry() {
+    check_cached_vex_gate(&[
+        0x48, 0xff, 0xc0, // inc rax
+        0x0f, 0x14, 0xee, // unpcklps xmm5,xmm6
+        0xc5, 0xf5, 0xc6, 0x03, 0x39, // vshufpd ymm0,ymm1,[rbx],0x39
+        0xc5, 0xf0, 0xc6, 0xc8, 0x72, // vshufps xmm1,xmm1,xmm0,0x72
+        0xc5, 0xf4, 0x15, 0x13, // vunpckhps ymm2,ymm1,[rbx]
+        0xf4,
+    ]);
+}
+
 /// Oracle for the VEX SHUFPD lane immediates (Intel SDM Vol. 2B "VSHUFPD"): the low lane
 /// selects by imm8[1:0], the upper lane by imm8[3:2]. The differential compare alone cannot
 /// catch a shared misreading, so the expected qwords are asserted directly.
@@ -12976,6 +13098,20 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
             ([0xc5, 0xfd], 0xd1, DATA, 6),
             ([0xc5, 0xfd], 0xd1, DATA, 1),
             ([0xc5, 0xfd], 0xd1, UNMAPPED, 6),
+            // Binary FP permutations read the dirty destination and both
+            // halves of the memory source before committing either lane.
+            ([0xc5, 0xf8], 0x14, DATA, 6),
+            ([0xc5, 0xfd], 0x15, DATA, 6),
+            ([0xc5, 0xfd], 0x15, DATA, 1),
+            ([0xc5, 0xfc], 0x14, UNMAPPED, 6),
+            ([0xc5, 0xfd], 0x15, UNMAPPED, 1),
+            // VPMULHW and PMADDWD share the same memory operand loader.
+            ([0xc5, 0xfd], 0xe5, DATA, 6),
+            ([0xc5, 0xfd], 0xe5, DATA, 1),
+            ([0xc5, 0xfd], 0xe5, UNMAPPED, 6),
+            ([0x66, 0x0f], 0xf5, DATA, 6),
+            ([0x66, 0x0f], 0xf5, DATA, 1),
+            ([0x66, 0x0f], 0xf5, UNMAPPED, 6),
         ] {
             let code = [
                 0x66,
@@ -12989,7 +13125,7 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
                 prefix[0],
                 prefix[1],
                 opcode,
-                0x03, // load or shift using [rbx]
+                0x03, // memory source [rbx]
                 0x66,
                 0x0f,
                 0xef,
@@ -13036,6 +13172,19 @@ fn vex256_load_preserves_dirty_homes_on_hit_miss_and_fault() {
                             .windows(2)
                             .any(|w| w == [a64::ldr_imm(8, 13, 13, 0), 0xD503_39BF]);
                         assert_eq!(fenced, order == super::MemoryOrder::Tso);
+                    } else if matches!(opcode, 0x14 | 0x15 | 0xe5 | 0xf5) {
+                        let wide = prefix == [0xc5, 0xfd];
+                        for (reg, offset) in [(1, 0), (6, 16)] {
+                            let load = a64::ldr_q(reg, 13, offset);
+                            let access = words.windows(2).find(|w| w[0] == load);
+                            assert_eq!(access.is_some(), offset == 0 || wide);
+                            if let Some(pair) = access {
+                                assert_eq!(
+                                    pair[1] == 0xD503_39BF,
+                                    order == super::MemoryOrder::Tso
+                                );
+                            }
+                        }
                     }
                     let tlb = words
                         .iter()

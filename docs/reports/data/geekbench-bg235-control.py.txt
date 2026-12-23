@@ -1,0 +1,67 @@
+"""BG235. Run from the workspace root under nice -5."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+LAB = Path(__file__).resolve().parent
+ENV = dict(os.environ, OD_HDR_SCALAR_MODE="dual", OD_HDR_EXPECT_NATIVE="1",
+           OD_FPSR_MICRO_ITERS="100000", OD_CVTSI_MICRO_ITERS="100000")
+tests = {
+    "parallel": ["bg235_shuffle_ring"],
+    "relaxed": ["bg235_shuffle_ring"],
+    "controls": ["legacy_sse_background_row_microbench","legacy_sse_background_row_subnormal_microbench",
+                 "vex256_background_26_instruction_microbench","cvtsi_lerp_normal_microbench",
+                 "cvtsi_lerp_fallback_range_microbench","hdr_scalar_daz_ftz_microbench",
+                 "object_remover_sse_fpsr_microbench"],
+}
+
+def launch(binary, names, dest):
+    args = [binary, "--ignored", "--nocapture", "--test-threads=1", "--exact"]
+    with dest.open("xb") as f:
+        proc = subprocess.Popen(args + ["turbo::tests::" + n for n in names], stdout=f,
+                                stderr=subprocess.STDOUT, env=ENV)
+        info = [int(v) for v in subprocess.check_output(
+            ["ps", "-p", str(proc.pid), "-o", "pid=,uid=,nice="]).split()]
+        assert info == [proc.pid,os.getuid(),-5], info
+        code = proc.wait()
+    data = dest.read_text()
+    if code or f"test result: ok. {len(names)} passed;" not in data:
+        raise ValueError(data[-1600:])
+    return info, data
+
+def rows(output):
+    name = ""
+    for raw in output.splitlines():
+        if raw.startswith("test turbo::tests::"):
+            name, _, raw = raw[19:].partition(" ... ")
+        if not ("cold_ns=" in raw or raw.startswith(("SIZE ", "ARENA "))):
+            continue
+        vals = {k: int(v) if v.isdigit() else v for k,v in re.findall(r"(\w+)=([\w.]+)",raw)}
+        yield dict(test=name, **vals)
+
+if __name__ == "__main__":
+    scenario, order, prefix = sys.argv[1:]
+    ENV["BG235_MODE"] = scenario
+    assert os.getuid() == os.geteuid() != 0 and os.getpriority(os.PRIO_PROCESS,0) == -5
+    assert set(order) <= set("ABCDEFG") and order
+    digests = {}
+    for arm in set(order):
+        digests[arm] = hashlib.sha256((LAB/f"test-{arm}").read_bytes()).hexdigest()
+    for i, arm in enumerate(order):
+        base = LAB / f"{prefix}-{i}{arm}"
+        phase = i // 2 % 190
+        ENV["BG235_PHASE"] = str(phase)
+        meta, raw = launch(LAB / f"test-{arm}",tests[scenario],base.with_suffix(".log"))
+        samples = list(rows(raw))
+        assert len(samples) == (7 if scenario == "controls" else 190), samples[:2]
+        if scenario != "controls":
+            forms = "alu load mixed packed scalar rax rbx approx sse2 vex comi ptest pcmp any_empty any_short any_full any_words range_short range_full range_words each_short each_full each_words ordered_short ordered_full ordered_words explicit_bytes madd_reg madd_v128reg madd_v256reg madd_mem madd_v128mem madd_v256mem mulhi_reg mulhi_v128reg mulhi_v256reg mulhi_mem mulhi_v128mem mulhi_v256mem mulhu_reg mulhu_v128reg mulhu_v256reg mulhu_mem mulhu_v128mem mulhu_v256mem muludq_reg muludq_v128reg muludq_v256reg muludq_mem muludq_v128mem muludq_v256mem mmadd_reg mmadd_mem mmulhi_reg mmulhi_mem sad_v256reg mpsad_reg movups movdqa pshufd vmovdqu pcmpeqb psrlw pmovmskb movd addq_reg addq_alias zipld_reg zipld_alias ziplq_reg ziplq_alias mix_unpack shuf_splat_legacy shuf_splat_v128 shuf_splat_v256 shuf_splat_m128 shuf_splat_m256 shuf_rotate_legacy shuf_rotate_v128 shuf_rotate_v256 shuf_rotate_m128 shuf_rotate_m256 shuf_pairs_legacy shuf_pairs_v128 shuf_pairs_v256 shuf_pairs_m128 shuf_pairs_m256 shuf_general_legacy shuf_general_v128 shuf_general_v256 shuf_general_m128 shuf_general_m256 sw_hi_x_mem_splat sw_mm_reg_splat sw_lo_v128_mem_rotate sw_lo_x_reg_pairs sw_mm_mem_pairs sw_hi_v256_reg_general movddup_alias movsldup_mem movshdup_reg lddqu_mem fp_ps_splat_x_reg fp_ps_splat_x_mem fp_ps_splat_v128_reg fp_ps_splat_v128_mem fp_ps_splat_v128_alias fp_ps_splat_v256_reg fp_ps_splat_v256_mem fp_ps_splat_v256_alias fp_ps_rotate_x_reg fp_ps_rotate_x_mem fp_ps_rotate_v128_reg fp_ps_rotate_v128_mem fp_ps_rotate_v128_alias fp_ps_rotate_v256_reg fp_ps_rotate_v256_mem fp_ps_rotate_v256_alias fp_ps_pairs_x_reg fp_ps_pairs_x_mem fp_ps_pairs_v128_reg fp_ps_pairs_v128_mem fp_ps_pairs_v128_alias fp_ps_pairs_v256_reg fp_ps_pairs_v256_mem fp_ps_pairs_v256_alias fp_ps_general_x_reg fp_ps_general_x_mem fp_ps_general_v128_reg fp_ps_general_v128_mem fp_ps_general_v128_alias fp_ps_general_v256_reg fp_ps_general_v256_mem fp_ps_general_v256_alias fp_pd_same_x_reg fp_pd_same_x_mem fp_pd_same_v128_reg fp_pd_same_v128_mem fp_pd_same_v128_alias fp_pd_same_v256_reg fp_pd_same_v256_mem fp_pd_same_v256_alias fp_pd_mixed_x_reg fp_pd_mixed_x_mem fp_pd_mixed_v128_reg fp_pd_mixed_v128_mem fp_pd_mixed_v128_alias fp_pd_mixed_v256_reg fp_pd_mixed_v256_mem fp_pd_mixed_v256_alias fp_ps_low_x_reg fp_ps_low_x_mem fp_ps_low_v128_reg fp_ps_low_v128_mem fp_ps_low_v128_alias fp_ps_low_v256_reg fp_ps_low_v256_mem fp_ps_low_v256_alias fp_ps_high_x_reg fp_ps_high_x_mem fp_ps_high_v128_reg fp_ps_high_v128_mem fp_ps_high_v128_alias fp_ps_high_v256_reg fp_ps_high_v256_mem fp_ps_high_v256_alias fp_pd_low_x_reg fp_pd_low_x_mem fp_pd_low_v128_reg fp_pd_low_v128_mem fp_pd_low_v128_alias fp_pd_low_v256_reg fp_pd_low_v256_mem fp_pd_low_v256_alias fp_pd_high_x_reg fp_pd_high_x_mem fp_pd_high_v128_reg fp_pd_high_v128_mem fp_pd_high_v128_alias fp_pd_high_v256_reg fp_pd_high_v256_mem fp_pd_high_v256_alias sc_llw_reg sc_llq_v256mem sc_rlw_mmreg sc_rld_v128mem sc_rlq_mem sc_raw_v128reg sc_rad_v256reg sc_rad_mmmem".split()
+            assert [r["form"] for r in samples] == forms[phase:]+forms[:phase]
+            samples.sort(key=lambda row: row["form"])
+        base.with_suffix(".json").write_text(json.dumps(dict(variant=arm,phase=phase,sha256=digests[arm],
+            pid_uid_nice=meta,samples=samples),ensure_ascii=False,indent=2))
+        print(base.name, len(samples), meta, flush=True)
