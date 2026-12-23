@@ -15058,6 +15058,52 @@ fn packed_directed_rounding_restores_host_before_replay_and_fault() {
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
+fn packed_fp_slow_path_distinguishes_pending_and_host_inexact() {
+    let _restore = PackedHostFpRestore::capture();
+
+    // The first ADDPS rounds 1 + 2^-25 upward. The exact second
+    // instruction sets DE and resets FPSR for directed rounding. A
+    // lower-bound miss must commit the pending PE before that reset.
+    // With host IXC preset, both operations are exact and the guest
+    // must never inherit the host flag, even after fresh admission.
+    for opcode in [0x58, 0x5c, 0x59] {
+        // ADDPS, SUBPS, MULPS
+        let code = [
+            0x0f, 0x58, 0xc1, // addps xmm0,xmm1
+            0x0f, opcode, 0xd3, // xmm2,xmm3
+            0xf4,
+        ];
+        for (rhs, fpsr, expected) in [
+            (0x3300_0000, 1 << 27, 0x5fa2),
+            (0x3f80_0000, (1 << 27) | 0x10, 0x5f82),
+        ] {
+            let mut reference = Machine::new(0xb183);
+            let mut turbo = Machine::new(0xb183);
+            for m in [&mut reference, &mut turbo] {
+                prepare_fma256(m, &code, 0x5f80);
+                for (reg, bits) in [0x3f80_0000, rhs, 1, 0].into_iter().enumerate() {
+                    set_fma256_operand(m, reg, bits);
+                }
+            }
+            let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Tso);
+            let left = run_reference(&mut reference, 2);
+            packed_pair_host_state(fpsr, true);
+            let right = run_turbo(&mut turbo, engine.get(), 2);
+            packed_pair_host_state(fpsr, false);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None,
+                "opcode={opcode:#x} fpsr={fpsr:#x}"
+            );
+            assert_eq!(engine.get().stats.retired, 2);
+            assert_eq!(engine.get().stats.general_steps, 0);
+            assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr, expected);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
 fn packed_fp_chain_commits_inexact_before_budget_replay_and_fault() {
     let _restore = PackedHostFpRestore::capture();
     let mut vex = Asm::new(CODE);

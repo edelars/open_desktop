@@ -8,7 +8,7 @@
   (`no-template`, `refused:*`, `no-code`), CPL, число и долю хост-времени после выхода.
 - **Доказательства прогонов:** `docs/reports/data/geekbench-turbo-profile-20261209/`
   (stderr с профилями бюджетов 50·10⁹ и 150·10⁹, summary и консоль полного прогона).
-- [Оптимизации BG160–BG182 и восстановление версий JIT](#bg160-167)
+- [Оптимизации BG160–BG183 и восстановление версий JIT](#bg160-167)
 - **Статус:** выполнены T2–T8. ISSUE-852/853/854 закрыты коммитом `dd6d09e`,
   ISSUE-855/856 (побочные эффекты и арифметика защитного обхода T6) — коммитом
   `340e467`. T1 отложен с анализом блокера ниже; контрольный замер после срезов —
@@ -5311,7 +5311,7 @@ Only single-vCPU runs are supported because multi-vCPU worker JIT PCs are not
 attributed by this sample path. Implementation checks do not launch a VM.
 
 <a id="bg160-167"></a>
-## BG160–BG182. Ускорение существующих операций Turbo JIT
+## BG160–BG183. Ускорение существующих операций Turbo JIT
 
 К 22 декабря 2026 года оптимизированы проверки VEX, загрузки YMM,
 классификация операндов и обновление MXCSR у соседних SSE и FMA.
@@ -5342,12 +5342,13 @@ attributed by this sample path. Implementation checks do not launch a VM.
 и проверка малых операндов. В BG181 проверка диапазона охватывает
 цепочки ADDPS и SUBPS с одной парой XMM. В BG182 для пары из XMM и m128
 пропуск проверки требует сравнения всех свежих величин.
-Эффект BG172–BG182 измерен на хосте.
+В BG183 уменьшено дублирование кода проверок SSE и FMA внутри блока.
+Эффект BG172–BG183 измерен на хосте.
 
 ### Восстановление генератора для измерений
 
 В разделах воспроизведения «рабочая копия» означает состояние на момент
-конкретного опыта. В отдельной копии дерева BG182 начните с итогового
+конкретного опыта. В отдельной копии дерева BG183 начните с итогового
 `crates/od-machine/src/turbo/jit.rs`. В таблице строки идут в порядке
 обратного применения патчей. Остановитесь на требуемом варианте,
 затем следуйте инструкции соответствующего отчёта. Для A и выбранного
@@ -5355,6 +5356,7 @@ attributed by this sample path. Implementation checks do not launch a VM.
 
 | Отчёт | До обратного применения | Патч генератора | После обратного применения |
 |---|---|---|---|
+| [BG183](../reports/GEEKBENCH_BACKGROUND_BG183_2026-12-22.md) | BG183 T | [bg183-jit.patch](../reports/data/geekbench-bg183-jit.patch) | BG183 A = BG182 P |
 | [BG182](../reports/GEEKBENCH_BACKGROUND_BG182_2026-12-22.md) | BG182 P | [bg182-jit.patch](../reports/data/geekbench-bg182-jit.patch) | BG182 A = BG181 L |
 | [BG181](../reports/GEEKBENCH_BACKGROUND_BG181_2026-12-22.md) | BG181 L | [bg181-jit.patch](../reports/data/geekbench-bg181-jit.patch) | BG181 A = BG180 K |
 | [BG180](../reports/GEEKBENCH_BACKGROUND_BG180_2026-12-22.md) | BG180 K | [bg180-jit.patch](../reports/data/geekbench-bg180-jit.patch) | BG180 A = BG179 S |
@@ -5378,9 +5380,10 @@ attributed by this sample path. Implementation checks do not launch a VM.
 | [BG162](../reports/GEEKBENCH_BACKGROUND_BG162_2026-12-22.md) | BG162 E | [bg162-jit.patch](../reports/data/geekbench-bg162-jit.patch) | BG162 A = BG161 D |
 
 Например, для получения итогового варианта BG165 из корня отдельной
-копии BG182 выполните семнадцать команд.
+копии BG183 выполните восемнадцать команд.
 
 ```sh
+git apply -R docs/reports/data/geekbench-bg183-jit.patch
 git apply -R docs/reports/data/geekbench-bg182-jit.patch
 git apply -R docs/reports/data/geekbench-bg181-jit.patch
 git apply -R docs/reports/data/geekbench-bg180-jit.patch
@@ -5834,3 +5837,23 @@ Turbo загружает m128 напрямую по сохранённому а�
 Проверены оба порядка памяти, четыре режима округления и воспроизведение
 смены данных между чтениями в отдельной сборке. Независимое ревью
 прошло без замечаний. Балл Geekbench в Debian не измерялся.
+
+### BG183. Общие процедуры SSE и FMA внутри блока
+
+[Измерения и воспроизведение](../reports/GEEKBENCH_BACKGROUND_BG183_2026-12-22.md).
+Повторный вход после полного пути, перенос ожидающей неточности
+в MXCSR и обработка исключительных операндов VFMADD231PS занимают
+меньше места в длинных блоках. До настройки округления FMA проверяет
+диапазон операндов. Новых инструкций CPU нет.
+
+В TSO 4096 последовательных VFMADD231PS с YMM занимают 987 728 байт
+вместо 1 382 048. В тестовой арене 16 МиБ время первого прохода
+уменьшилось на 29,03%, второго на 30,50%. Для 3584 и 4096 FMA
+в арене 1 МиБ исчезла повторная компиляция. Код уменьшился в 187
+из 204 проб и вырос в девяти коротких последовательностях.
+Ограничения отмечены в [ISSUE-877](../KNOWN_ISSUES.md#issue-877).
+
+В обеих конфигурациях указателя кадра прошли 617 тестов Turbo,
+17 пропущены. Новый тест выявил потерю PE в отброшенном варианте F.
+Независимое и повторное ревью завершены без замечаний.
+Замеров общего балла Geekbench в Debian не проводилось.

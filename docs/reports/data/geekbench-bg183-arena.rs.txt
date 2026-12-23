@@ -1,0 +1,52 @@
+#[test]
+#[ignore]
+fn bg183_arena() {
+    use std::time::Instant;
+    for (form, length) in [
+        ("fma", 3072),
+        ("fma", 3584),
+        ("fma", 4096),
+        ("fma", 4608),
+        ("mixed", 4096),
+        ("sse", 4096),
+        ("ssd", 4096),
+        ("mem", 4096),
+    ] {
+        let code = bg166_sequence(form, length, None);
+        let mut reference = bg166_machine(&code, "bounded", form);
+        let left = run_reference(&mut reference, 5000);
+        assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+        for mib in [1, 16] {
+            let mut m = bg166_machine(&code, "bounded", form);
+            let initial = (m.state.clone(), m.fp.clone(), m.defined);
+            let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+            assert!(engine.get().arena.size >= mib << 20);
+            engine.get().arena.size = mib << 20;
+            let mut elapsed = [0; 2];
+            let mut compiled = [0; 2];
+            let mut drops = [0; 2];
+            for pass in 0..2 {
+                m.state = initial.0.clone();
+                m.fp = initial.1.clone();
+                m.defined = initial.2;
+                let e = engine.get();
+                e.stats = super::TurboStats::default();
+                let start = Instant::now();
+                let right = run_turbo(&mut m, e, 5000);
+                elapsed[pass] = start.elapsed().as_nanos();
+                assert_eq!(
+                    difference(&reference, &m, &view(&left), &view(&right)),
+                    None
+                );
+                assert_eq!(e.stats.retired + e.stats.general_steps, length as u64 + 1);
+                assert!(e.stats.general_steps <= 1 + code.len() as u64 / 4096);
+                compiled[pass] = e.stats.compiled_blocks;
+                drops[pass] = e.stats.code_drops_nospace;
+            }
+            println!(
+                "PRESSURE form={form}{length} mode=mib{mib} cold_blocks={} warm_blocks={} cold_drops={} warm_drops={} cold_ns={} warm_ns={}",
+                compiled[0], compiled[1], drops[0], drops[1], elapsed[0], elapsed[1]
+            );
+        }
+    }
+}
