@@ -1,0 +1,69 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -3097,7 +3097,13 @@
+     /// Compatibility mode saves no decodes. In long mode the decoder can go beyond
+     /// the emitted prefix (a rejected instruction or a retry with a shorter prefix).
+     /// Every saved instruction must be covered by the code watch as well.
+-    fn keep_decodes(&mut self, page: u64, start_rip: u64, compiled: &jit::Compiled) {
++    /// Return the page's block list so the caller can register a block without a second lookup.
++    fn keep_decodes(
++        &mut self,
++        page: u64,
++        start_rip: u64,
++        compiled: &jit::Compiled,
++    ) -> &mut Vec<CodeKey> {
+         let start = start_rip & 0xfff;
+         let mut end = match compiled {
+             jit::Compiled::Block(_, _, len) => start + len,
+@@ -3114,7 +3120,7 @@
+         }
+         self.pending_decodes.clear();
+         self.mark_code(page, start, end - start);
+-        self.code_pages.entry(page).or_default();
++        self.code_pages.entry(page).or_default()
+     }
+
+     /// Masks for the nonempty parts of a byte range within one physical code page.
+@@ -3611,10 +3617,11 @@
+             }
+             _ => None,
+         };
+-        self.keep_decodes(page, rip, &compiled);
++        let page_keys = self.keep_decodes(page, rip, &compiled);
+         let mut block_len = 0;
+         let code = match compiled {
+             jit::Compiled::Block(code, instructions, _) => {
++                page_keys.push(key);
+                 block_len = instructions as u8;
+                 self.stats.compiled_blocks += 1;
+                 self.stats.compiled_instructions += instructions as u64;
+@@ -3627,12 +3634,12 @@
+                         rip_candidates,
+                     },
+                 );
+-                self.code_pages.entry(page).or_default().push(key);
+                 self.link_sites(page, mode);
+                 self.resolve_links(rip, page, mode, code);
+                 code
+             }
+             jit::Compiled::Slow => {
++                page_keys.push(key);
+                 // Remembered like a block, so that a flush of the lookup table does not
+                 // translate it again. Sites that wait for it keep their lookup path.
+                 if let Some(pending) = self.chain_pending.get_mut(&page) {
+@@ -3647,7 +3654,6 @@
+                         rip_candidates: None,
+                     },
+                 );
+-                self.code_pages.entry(page).or_default().push(key);
+                 self.slow_stub
+             }
+             jit::Compiled::Rdtsc => self.rdtsc_stub,
+@@ -3722,7 +3728,6 @@
+                     },
+                 );
+                 self.page_extras.entry(page).or_default().push(rip);
+-                self.code_pages.entry(page).or_default();
+                 self.link_sites(page, mode);
+                 Some(code)
+             }

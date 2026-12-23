@@ -25488,6 +25488,48 @@ fn compile_limited_reuses_decodes_without_leaking_a_previous_prefix_or_tail() {
 }
 
 #[test]
+fn overlapping_blocks_and_a_slow_tail_are_revoked_with_their_page() {
+    let mut m = Machine::new(0xb205);
+    let mut code = [0x90; 33];
+    code[32] = 0xf4; // HLT is decoded but left to the general step.
+    m.code(CODE, &code);
+    let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+    let e = engine.get();
+    let (mut quantum, mut budget) = (0, 1);
+    let mut env = scalar_helper_env(&m, &mut quantum, &mut budget);
+    let page = CODE >> 12;
+
+    // The second block adds only its first decode. The HLT also gets its own slow block.
+    assert!(e.code_for(&mut env, CODE + 1).is_some());
+    assert!(e.code_for(&mut env, CODE).is_some());
+    assert_eq!(e.code_for(&mut env, CODE + 32), Some(e.slow_stub));
+    let mut rips = e.page_extras[&page].clone();
+    rips.sort_unstable();
+    assert_eq!(rips, (CODE..=CODE + 32).collect::<Vec<_>>());
+    assert_eq!(e.slow_insns.len(), 33);
+    assert_eq!(e.code_pages[&page].len(), 3);
+
+    // Singles have a separate reverse index and must not add a regular block key.
+    assert!(e.single_for(&mut env, CODE + 2).is_some());
+    assert_eq!(e.singles.len(), 1);
+    assert_eq!(e.code_pages[&page].len(), 3);
+
+    let ram = m.bus.physical_memory();
+    ram.store_bytes(at(CODE + 32), &[0x90], |_| {}).unwrap();
+    e.drain_code_watch(ram);
+    assert_eq!(e.stats.code_invalidations, 1);
+    assert!(!e.code_pages.contains_key(&page));
+    assert!(!e.page_extras.contains_key(&page));
+    assert!(!e.code_bytes.contains_key(&page));
+    assert!(e.blocks.is_empty());
+    assert!(e.singles.is_empty());
+    assert!(e.slow_insns.is_empty());
+    for rip in [CODE, CODE + 1, CODE + 32] {
+        assert!(e.lookup_index(rip).is_none());
+    }
+}
+
+#[test]
 fn compatibility_mode_translates_only_the_register_forms() {
     let compat = AccessContext {
         mode: InstructionMode::Compatibility32,

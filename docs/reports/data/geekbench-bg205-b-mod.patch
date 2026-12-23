@@ -1,0 +1,31 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -3103,16 +3103,19 @@
+             jit::Compiled::Block(_, _, len) => start + len,
+             _ => start,
+         };
+-        for &(rip, instruction, _) in &self.pending_decodes {
+-            let next = (rip & 0xfff) + u64::from(instruction.length);
+-            if next <= 0x1000 {
+-                if self.slow_insns.insert((rip, page), instruction).is_none() {
+-                    self.page_extras.entry(page).or_default().push(rip);
++        if !self.pending_decodes.is_empty() {
++            let rips = self.page_extras.entry(page).or_default();
++            for &(rip, instruction, _) in &self.pending_decodes {
++                let next = (rip & 0xfff) + u64::from(instruction.length);
++                if next <= 0x1000 {
++                    if self.slow_insns.insert((rip, page), instruction).is_none() {
++                        rips.push(rip);
++                    }
++                    end = end.max(next);
+                 }
+-                end = end.max(next);
+-            }
+-        }
+-        self.pending_decodes.clear();
++            }
++            self.pending_decodes.clear();
++        }
+         self.mark_code(page, start, end - start);
+         self.code_pages.entry(page).or_default();
+     }
