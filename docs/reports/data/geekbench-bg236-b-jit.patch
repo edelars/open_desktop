@@ -1,0 +1,28 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -19895,16 +19895,24 @@ fn emit_decoded_prefix(
+         Err(_) => return Ok(Compiled::Slow),
+     }
+     let mut asm = ctx.asm;
+     let mut links = ctx.links;
++    // Avoid a repeated 256-byte stride in chains of similarly sized blocks.
++    // Add the gap after the executable body, in the same publication, and
++    // only when it fits. The PC map and all link sites describe the body.
++    let rounded = (words * 4 + 15) & !15;
++    if rounded >= 512 && rounded % 256 == 0 && rounded + 16 <= engine.arena.size - engine.arena.used
++    {
++        asm.words.resize((rounded + 16) / 4, a64::nop());
++    }
+     engine.arena.commit(base, &asm.words);
+     if let Some(map) = engine.pc_map.as_deref_mut() {
+         map.block(base, words, rip, end_rip, page, mode, engine.memory_order);
+         if capture_detail {
+             map.detail(
+                 base,
+                 rip,
+-                &asm.words,
++                &asm.words[..words],
+                 detail_regions,
+                 links.iter().map(|(word, _)| *word).collect(),
+                 detail_guest_bytes,
+             );

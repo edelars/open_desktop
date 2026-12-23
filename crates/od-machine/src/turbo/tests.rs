@@ -19600,17 +19600,27 @@ fn packed_shifts_use_the_full_count_and_preserve_flags() {
         64,
         65,
         1 << 32,
+        1 << 63,
         u64::MAX,
     ] {
-        for (form, instructions) in [("MMX", 17), ("SSE2", 8), ("VEX.128", 8), ("VEX.256", 9)] {
+        let memory = Rm::M(RBX, 0);
+        for (form, source, instructions) in [
+            ("MMX", memory, 17),
+            ("SSE2", Rm::R(15), 8),
+            ("SSE2", memory, 8),
+            ("VEX.128", Rm::R(15), 8),
+            ("VEX.128", memory, 8),
+            ("VEX.256", Rm::R(15), 9),
+            ("VEX.256", memory, 9),
+        ] {
             let mut asm = Asm::new(CODE);
             for (reg, op) in (0u8..).zip(ops) {
                 match form {
                     "MMX" => {
                         asm.raw(&[0x0f, 0x6f, 0x43 | reg << 3, 8]); // movq mm,[rbx+8]
-                        asm.raw(&[0x0f, op, 0x03 | reg << 3]); // shift mm,[rbx]
+                        asm.enc(&[], false, false, &[0x0f, op], reg, source, &[]);
                     }
-                    "SSE2" => asm.enc(&[0x66], false, false, &[0x0f, op], reg, Rm::R(15), &[]),
+                    "SSE2" => asm.enc(&[0x66], false, false, &[0x0f, op], reg, source, &[]),
                     _ => asm.enc_vex3wl(
                         1,
                         1,
@@ -19619,7 +19629,7 @@ fn packed_shifts_use_the_full_count_and_preserve_flags() {
                         op,
                         reg,
                         8 + reg,
-                        Rm::R(15),
+                        source,
                         &[],
                     ),
                 }
@@ -19651,7 +19661,7 @@ fn packed_shifts_use_the_full_count_and_preserve_flags() {
                 sse.xmm[15][..8].copy_from_slice(&count.to_le_bytes());
                 sse.xmm[15][8..].copy_from_slice(&(!count).to_le_bytes());
             };
-            let label = format!("{form}, count={count:#x}");
+            let label = format!("{form}, {source:?}, count={count:#x}");
             let (relaxed, tso) = Case::new(&label, 233, &prepare)
                 .program(&code)
                 .budget(instructions)

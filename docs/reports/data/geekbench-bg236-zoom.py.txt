@@ -1,0 +1,45 @@
+import hashlib, json, os, sys
+from pathlib import Path
+from control import ENV, launch, tests, rows
+d=Path(__file__).parent
+assert os.getuid()==os.geteuid()!=0 and os.getpriority(os.PRIO_PROCESS,0)==-5
+action=sys.argv[1]
+check=lambda file:hashlib.sha256(file.read_bytes()).hexdigest()
+def run(arm,mode,phase,prefix,offset,dump=False):
+    exe=d/('test-'+arm)
+    ENV.update(BG236_MODE=mode,BG236_PHASE=str(phase),BG236_ZOOM="1",BG236_OFFSET=str(offset))
+    ENV.pop('BG236_DUMP',None)
+    if dump:
+        folder=d/prefix
+        folder.mkdir()
+        ENV['BG236_DUMP']=str(folder)
+    uid,raw=launch(exe,tests[mode],d/(prefix+'.log'))
+    r=sorted(rows(raw),key=lambda x:x['form'])
+    assert len(r)==14 and sorted(row['n'] for row in r)==sorted([8,16,32,64,128,256,512]*2)
+    rec=dict(arm=arm,offset=offset,phase=phase,pid_uid_nice=uid,mode=mode,samples=r)
+    if dump:
+        for row in r:
+            name=row['form']
+            code=folder/(name+'.bin')
+            sizes=json.loads((folder/(name+'.json')).read_bytes())
+            assert len(sizes)==row['n'] and code.stat().st_size==row['bytes']
+            from collections import Counter
+            row['strides']=dict(Counter(b-a for a,b in zip(sizes,sizes[1:])))
+            row['starts_sha256']=check(folder/(name+'.json'))
+            row['code_sha256']=check(code)
+    return rec
+for key in sys.argv[2:]:
+    path=d/(action+'-'+key+'.json')
+    assert not path.exists()
+    cfg=[(key,0)] if action=="dump" else ([("A",0),("A",int(key))] if action=="offset" else [("A",0),(key,0)])
+    order='0' if action=='dump' else '01101001100101101001011001101001'
+    if action=='pair':order*=2
+    out=dict(config=cfg,order=order,test_sha256={v:check(d/f'test-{v}') for v,n in cfg})
+    for mode in ['parallel','relaxed']:
+        calls=[]
+        for i,z in enumerate(order):
+            arm,offset=cfg[int(z)]
+            calls.append(run(arm,mode,(i//2)%14,f'{action}-{key}-{mode}-{i}',offset,action=='dump'))
+        out[mode]=calls
+        print(action,key,mode,len(calls),flush=True)
+    path.write_text(json.dumps(out,separators=(',',':'))+'\n')

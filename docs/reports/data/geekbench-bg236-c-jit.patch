@@ -1,0 +1,27 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -8357,15 +8357,21 @@ impl<'e> Ctx<'e> {
+         }
+         // For narrower elements x12 is either the multiplier for a left
+         // shift or the mask of the low (width - count) bits.
+         if multiplier {
+-            asm.emit(a64::movz(false, 12, 1, 0));
++            // x11 is 0 or -1. Start with 1 or 0 before the masked shift.
++            asm.emit(a64::add_imm(true, 12, 11, 1, false));
+             asm.emit(a64::lslv(true, 12, 12, 13));
++        } else if elem == 4 {
++            // MVN W produces exactly 32 low ones for a valid count and
++            // zero otherwise, including counts with only high bits set.
++            asm.emit(a64::mvn(false, 12, 11));
++            asm.emit(a64::lsrv(false, 12, 12, 13));
+         } else {
+-            asm.mov_imm64(12, (1u64 << width) - 1);
++            asm.emit(a64::movz(false, 12, 0xffff, 0));
+             asm.emit(a64::lsrv(true, 12, 12, 13));
++            asm.emit(a64::bic_reg(true, 12, 12, 11));
+         }
+-        asm.emit(a64::bic_reg(true, 12, 12, 11));
+     }
+
+     // MMX operands already live in general registers. Mask before a left
+     // shift or after a right shift so bits never cross element boundaries.

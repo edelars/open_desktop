@@ -1,0 +1,59 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -8340,9 +8340,9 @@ impl<'e> Ctx<'e> {
+
+     // x13 contains the full unsigned count. -(count >> log2(width))
+     // has its sign bit set exactly for out-of-range counts, even for
+     // u64::MAX. This preserves NZCV and catches counts masked by LSLV/LSRV.
+-    fn packed_shift_count(asm: &mut Asm, elem: u32, multiplier: bool) {
++    fn packed_shift_count(asm: &mut Asm, elem: u32, vector: Option<ShiftDir>) {
+         let width = elem * 8;
+         asm.emit(a64::sub_reg(
+             true,
+             11,
+@@ -8356,22 +8356,30 @@ impl<'e> Ctx<'e> {
+             return;
+         }
+         // For narrower elements x12 is either the multiplier for a left
+         // shift or the mask of the low (width - count) bits.
+-        if multiplier {
+-            asm.emit(a64::movz(false, 12, 1, 0));
++        // None denotes MMX. Keep its scalar mask independent of x11
++        // until BIC, since the next operation replicates it in a GPR.
++        if vector == Some(ShiftDir::Left) {
++            // x11 is 0 or -1. Start with 1 or 0 before the masked shift.
++            asm.emit(a64::add_imm(true, 12, 11, 1, false));
+             asm.emit(a64::lslv(true, 12, 12, 13));
++        } else if elem == 4 && vector.is_some() {
++            // MVN W produces exactly 32 low ones for a valid count and
++            // zero otherwise, including counts with only high bits set.
++            asm.emit(a64::mvn(false, 12, 11));
++            asm.emit(a64::lsrv(false, 12, 12, 13));
+         } else {
+             asm.mov_imm64(12, (1u64 << width) - 1);
+             asm.emit(a64::lsrv(true, 12, 12, 13));
++            asm.emit(a64::bic_reg(true, 12, 12, 11));
+         }
+-        asm.emit(a64::bic_reg(true, 12, 12, 11));
+     }
+
+     // MMX operands already live in general registers. Mask before a left
+     // shift or after a right shift so bits never cross element boundaries.
+     fn mmx_shift_count(asm: &mut Asm, dir: ShiftDir, elem: u32) {
+-        Self::packed_shift_count(asm, elem, false);
++        Self::packed_shift_count(asm, elem, None);
+         if elem == 8 {
+             let shift = if dir == ShiftDir::Left {
+                 a64::lslv
+             } else {
+@@ -9041,9 +9049,9 @@ impl<'e> Ctx<'e> {
+                 }
+                 let (data, bits) = vex.unwrap_or((dst, 128));
+                 self.xmm_ensure(data);
+                 let asm = &mut self.asm;
+-                Self::packed_shift_count(asm, elem, dir == ShiftDir::Left);
++                Self::packed_shift_count(asm, elem, Some(dir));
+                 if elem == 2 {
+                     asm.emit(a64::dup8h(2, 12));
+                 } else if elem == 4 {
+                     asm.emit(a64::fmov_s_w(2, 12));
