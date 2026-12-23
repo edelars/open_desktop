@@ -1,0 +1,19 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -12344,12 +12344,14 @@ impl<'e> Ctx<'e> {
+             self.asm.emit(a64::fmov_w_s(13, 2));
+             self.asm.emit(a64::fmov_w_s(11, 3));
+             self.asm.emit(a64::movz(false, 10, 0xbf00, 1));
+             self.asm.emit(a64::sub_reg(true, 13, 13, 10, LSL, 0));
+-            self.asm.tbz_to(13, 63, outside);
+             self.asm.emit(a64::movz(false, 10, 0xc000, 1));
+             self.asm.emit(a64::sub_reg(true, 11, 10, 11, LSL, 0));
+-            self.asm.tbnz_to(11, 63, outside);
++            // Both differences fit in i64. Reject a negative lower-bound
++            // margin (x11) or a nonnegative upper-bound excess (x13).
++            self.asm.emit(a64::orn_reg(true, 13, 11, 13));
++            self.asm.tbnz_to(13, 63, outside);
+             None
+         } else {
+             // max(y, -y) < 0xfe000000 admits zero and normal operands with
+             // biased exponents at most 253. Two such magnitudes sum to at

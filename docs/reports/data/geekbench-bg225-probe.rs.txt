@@ -1,0 +1,176 @@
+// BG225. Append to turbo/tests.rs at 8d08767.
+#[test]
+#[ignore]
+fn bg225_mul_ring() {
+    use std::sync::atomic::AtomicU8;
+    use std::time::Instant;
+    let mode = std::env::var("BG225_MODE").unwrap();
+    let (execution, order, parallel) = match mode.as_str() {
+        "parallel" => (
+            crate::ExecutionMode::Parallel,
+            super::MemoryOrder::Tso,
+            true,
+        ),
+        "relaxed" => (
+            crate::ExecutionMode::Interleaved,
+            super::MemoryOrder::Relaxed,
+            false,
+        ),
+        _ => unreachable!(),
+    };
+    let stop = AtomicU8::new(0);
+    let stop = parallel.then_some(&stop);
+    let phase = std::env::var("BG225_PHASE")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let inputs = [
+        ("exact", [0x4000_0000u32, 0xbf00_0000, 0, 0x4040_0000]),
+        (
+            "rounded",
+            [0xbf81_3210, 0x4050_0320, 0x3eaa_aaab, 0x3f80_0001],
+        ),
+        (
+            "sticky",
+            [0xbf81_3210, 0x4050_0320, 0x3eaa_aaab, 0x3f80_0001],
+        ),
+        ("zero", [0, 0x8000_0000, 0, 0x8000_0000]),
+        (
+            "lower",
+            [0x2000_0000, 0xa07f_ffff, 0x2080_0000, 0xa080_0001],
+        ),
+        (
+            "upper",
+            [0x5f7f_ffff, 0xdf00_0000, 0x5e80_0001, 0xdf7f_ffff],
+        ),
+        (
+            "outside",
+            [0x1fff_ffff, 0x8000_0000, 0x3f00_0000, 0x3f80_0000],
+        ),
+        (
+            "small",
+            [0x0000_0001, 0x807f_ffff, 0x3f80_0000, 0x3f80_0000],
+        ),
+    ];
+    for form in ["square", "pair", "memory", "ssd"] {
+        for unroll in [1u64, 8] {
+            let memory = matches!(form, "memory" | "ssd");
+            for part in 0..inputs.len() {
+                let (class, lanes) = inputs[(phase + part) % inputs.len()];
+                let mut input = [0u8; 16];
+                for (chunk, word) in input.chunks_exact_mut(4).zip(lanes) {
+                    chunk.copy_from_slice(&word.to_le_bytes());
+                }
+                let n = 32u64;
+                let make = || {
+                    let mut m = Machine::new(225);
+                    m.sse(23);
+                    let fp = m.fp.as_mut().unwrap();
+                    fp.sse.mxcsr = if class == "sticky" { 0x1fa0 } else { 0x1f80 };
+                    fp.sse.xmm[0] = [0xa5; 16];
+                    fp.sse.xmm[1] = input;
+                    fp.sse.xmm[2] = [0x3f80_0000u32.to_le_bytes(); 4]
+                        .concat()
+                        .try_into()
+                        .unwrap();
+                    fp.sse.xmm[3] = [0; 16];
+                    m.state.gpr[RAX as usize] = DATA;
+                    put(&m.bus, DATA, &input);
+                    put(&m.bus, DATA + 16, &[0; 16]);
+                    for i in 0..n {
+                        let pc = CODE + i * 256;
+                        let target = CODE + ((i + 1) % n) * 256;
+                        let mut a = Asm::new(pc);
+                        if form == "ssd" {
+                            a.raw(&[0x0f, 0x28, 0xe3]); // reset accumulator once per block
+                        }
+                        for _ in 0..unroll {
+                            if form == "ssd" {
+                                a.raw(&[0x0f, 0x10, 0x00, 0x0f, 0x10, 0x48, 16]);
+                                a.raw(&[0x0f, 0x5c, 0xc1, 0x0f, 0x59, 0xc0, 0x0f, 0x58, 0xe0]);
+                            } else {
+                                a.raw(&[0x0f, 0x28, if memory { 0xc2 } else { 0xc1 }]);
+                                a.raw(&[
+                                    0x0f,
+                                    0x59,
+                                    match form {
+                                        "square" => 0xc0,
+                                        "pair" => 0xc2,
+                                        "memory" => 0x00,
+                                        _ => unreachable!(),
+                                    },
+                                ]);
+                            }
+                        }
+                        a.raw(&[0xe9]);
+                        let rel = target as i64 - (a.pc() + 4) as i64;
+                        a.raw(&(rel as i32).to_le_bytes());
+                        assert!(a.pc() <= pc + 256);
+                        m.code(pc, &a.bytes);
+                    }
+                    m.state.rip = CODE;
+                    m
+                };
+                let budget = n * if form == "ssd" {
+                    5 * unroll + 2
+                } else {
+                    2 * unroll + 1
+                };
+                if matches!(form, "ssd" | "square") && matches!(class, "outside" | "small") {
+                    continue; // the square would underflow and can require guest replay
+                }
+                if form == "ssd" && class == "upper" && unroll != 1 {
+                    continue; // summing eight near-maximum squares would overflow
+                }
+                let mut r = make();
+                let wanted = run_reference(&mut r, budget);
+                assert_eq!((r.state.rip, wanted.instructions_executed), (CODE, budget));
+                let mut m = make();
+                m.bus.set_execution_mode(execution);
+                let mut engine = Engine::fresh(&m, order);
+                let e = engine.get();
+                let start_used = e.arena.used;
+                let t = Instant::now();
+                let cold = run_turbo_with_stop(&mut m, e, budget, stop);
+                let cold_ns = t.elapsed().as_nanos();
+                assert_eq!(
+                    difference(&r, &m, &view(&wanted), &view(&cold)),
+                    None,
+                    "{form} {class} {memory}"
+                );
+                let first = e.stats;
+                assert_eq!(first.general_steps, 0, "{form} {class} {memory}");
+                assert_eq!(first.compiled_blocks, n);
+                let bytes = e.arena.used - start_used;
+                let ops = 32768u64;
+                let warm_budget = budget * (ops / (n * unroll));
+                let warmup = run_turbo_with_stop(&mut m, e, 4 * budget, stop);
+                assert_eq!(warmup.instructions_executed, 4 * budget);
+                e.stats = super::TurboStats::default();
+                let t = Instant::now();
+                let warm = run_turbo_with_stop(&mut m, e, warm_budget, stop);
+                let warm_ns = t.elapsed().as_nanos();
+                assert_eq!(
+                    (warm.instructions_executed, m.state.rip),
+                    (warm_budget, CODE)
+                );
+                let a = &m.fp.as_ref().unwrap().sse;
+                let b = &r.fp.as_ref().unwrap().sse;
+                assert_eq!((a.xmm, a.mxcsr), (b.xmm, b.mxcsr));
+                assert_eq!(e.ctx.deferred_fpsr, 0);
+                assert_eq!(
+                    (
+                        e.stats.general_steps,
+                        e.stats.compiled_blocks,
+                        e.arena.used - start_used
+                    ),
+                    (0, 0, bytes)
+                );
+                assert_eq!(e.stats.retired, warm_budget);
+                println!(
+                    "MUL mode={mode} form={form} mem={memory} unroll={unroll} class={class} blocks={n} bytes={bytes} ops={ops} warm_budget={warm_budget} cold_ns={cold_ns} warm_ns={warm_ns}"
+                );
+            }
+        }
+    }
+}

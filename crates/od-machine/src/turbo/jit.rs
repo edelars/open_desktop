@@ -5665,7 +5665,8 @@ fn xmm_home_mask(dirty: &[bool; 16]) -> u16 {
 }
 
 /// Only the immediately following instruction can consume this state.
-/// A legacy move forwards the snapshot, but invalidates both operand proofs.
+/// Moves may forward the snapshot. Only register copies can also retain
+/// the source classification, and only while the source stays unchanged.
 #[derive(Clone, Copy)]
 struct PackedFpNext {
     index: usize,
@@ -5675,7 +5676,7 @@ struct PackedFpNext {
     /// Full arithmetic and returning memory helpers invalidate x9.
     carry: bool,
     /// For a preserved SSE register source, v6/v0 hold y and -y even after
-    /// a full path. Only an adjacent register instruction can reuse them.
+    /// a full path. They survive copies to other XMM registers.
     sse_source: Option<u32>,
     /// x16 holds the exact RAM address for the next m128 load. Never the value.
     reuse_m128: bool,
@@ -9305,14 +9306,14 @@ impl<'e> Ctx<'e> {
                 if pending {
                     self.asm.emit(a64::mov_reg(false, 12, 17));
                 }
-                self.forward_fp_move();
+                self.forward_fp_move(None);
             }
             SseForm::Copy { dst, src } => {
                 self.xmm_ensure(src);
                 let home = Self::xmm_home(src);
                 self.asm.emit(a64::vorr(Self::xmm_home(dst), home, home));
                 self.xmm_mark_dirty(dst);
-                self.forward_fp_move();
+                self.forward_fp_move(Some(dst));
             }
             SseForm::FromInteger { dst, src } => {
                 match src {
@@ -12000,9 +12001,14 @@ impl<'e> Ctx<'e> {
         }
     }
 
-    fn forward_fp_move(&mut self) {
+    fn forward_fp_move(&mut self, copy_dst: Option<u8>) {
         self.fp_env_next = self.packed_fp_entry().map(|prev| PackedFpNext {
             carry: prev.carry,
+            // Copies touch only XMM homes (v16..v31). A memory helper
+            // can clobber v6/v0 even when the guest source is unchanged.
+            sse_source: prev
+                .sse_source
+                .filter(|&home| copy_dst.is_some_and(|dst| Self::xmm_home(dst) != home)),
             ..self.fp_snapshot_next()
         });
     }
@@ -12052,12 +12058,13 @@ impl<'e> Ctx<'e> {
                     ..
                 } if Self::bounded_sse(form) => {
                     next.carry = true;
-                    if distance == 0
-                        && let Some(Sse3Source::Register(reg)) = source
+                    if let Some(Sse3Source::Register(reg)) = source
+                        && src == reg
                     {
                         next.sse_source = Some(Self::xmm_home(reg));
-                        next.reuse_add_sub =
-                            kind != SseFpArithKind::Mul && add_sub_dst == Some(dst) && src == reg;
+                        next.reuse_add_sub = distance == 0
+                            && kind != SseFpArithKind::Mul
+                            && add_sub_dst == Some(dst);
                     }
                 }
                 SseForm::FpArith {
@@ -12333,6 +12340,7 @@ impl<'e> Ctx<'e> {
     fn packed_fp_range_gate(
         &mut self,
         kind: SseFpArithKind,
+        square: bool,
         outside: Label,
         reuse_cutoff: bool,
     ) -> Option<(Label, Label)> {
@@ -12345,9 +12353,18 @@ impl<'e> Ctx<'e> {
             self.asm.emit(a64::fmov_w_s(11, 3));
             self.asm.emit(a64::movz(false, 10, 0xbf00, 1));
             self.asm.emit(a64::sub_reg(true, 13, 13, 10, LSL, 0));
-            self.asm.tbz_to(13, 63, outside);
+            // A square has a shorter dependency chain for its upper
+            // bound. Test it directly without waiting for the lower one.
+            if square {
+                self.asm.tbz_to(13, 63, outside);
+            }
             self.asm.emit(a64::movz(false, 10, 0xc000, 1));
             self.asm.emit(a64::sub_reg(true, 11, 10, 11, LSL, 0));
+            if !square {
+                // Both differences fit in i64. Reject a negative lower-bound
+                // margin (x11) or a nonnegative upper-bound excess (x13).
+                self.asm.emit(a64::orn_reg(true, 11, 11, 13));
+            }
             self.asm.tbnz_to(11, 63, outside);
             None
         } else {
@@ -12802,7 +12819,7 @@ impl<'e> Ctx<'e> {
                 );
                 None
             } else {
-                self.packed_fp_range_gate(kind, outside, reuse_cutoff)
+                self.packed_fp_range_gate(kind, dreg == sreg, outside, reuse_cutoff)
             };
             if next.reuse_add_sub && next.sse_source.is_some() {
                 // The common gate leaves x13 = max(y, -y) - 0xfe000000.

@@ -15514,6 +15514,108 @@ fn set_fma256_lane(m: &mut Machine, reg: usize, lane: usize, bits: u32) {
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn check_packed_mulps_chain(
+    name: &str,
+    prepare: impl Fn(&mut Machine),
+    count: u64,
+    replays: u64,
+    mxcsr: u32,
+) {
+    let _restore = PackedHostFpRestore::capture();
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let mut reference = Machine::new(225);
+        let mut turbo = Machine::new(225);
+        prepare(&mut reference);
+        prepare(&mut turbo);
+        let mut engine = Engine::fresh(&turbo, order);
+        let left = run_reference(&mut reference, count);
+        packed_pair_host_state(0, true);
+        let right = run_turbo(&mut turbo, engine.get(), count);
+        packed_pair_host_state(0, false);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None,
+            "{name} {order:?}"
+        );
+        let stats = engine.get().stats;
+        assert_eq!(
+            (stats.retired, stats.general_steps),
+            (count - replays, replays),
+            "{name}"
+        );
+        assert_eq!(turbo.fp.as_ref().unwrap().sse.mxcsr, mxcsr, "{name}");
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn packed_source_across_copies_expires_on_overwrite_and_memory_access() {
+    for (name, second, flags) in [
+        ("movaps xmm6,xmm1", [0x0f, 0x28, 0xf1], 0x20),
+        ("movaps xmm1,xmm5", [0x0f, 0x28, 0xcd], 0x22),
+        ("movups xmm1,[rbx]", [0x0f, 0x10, 0x0b], 0x22),
+    ] {
+        let code = [
+            [0x0f, 0x58, 0xc1], // addps xmm0,xmm1 sets PE
+            [0x0f, 0x28, 0xe1], // movaps xmm4,xmm1
+            second,
+            [0x0f, 0x59, 0xd1], // mulps xmm2,xmm1 sets DE only after replacement
+        ]
+        .concat();
+        // The maximum finite addend takes the full arithmetic path.
+        for addend in [1.0f32, f32::MAX] {
+            let prepare = |m: &mut Machine| {
+                prepare_fma256(m, &code, 0x1f80);
+                set_fma256_operand(m, 0, addend.to_bits());
+                set_fma256_operand(m, 1, 0x3380_0000); // 2^-24
+                set_fma256_operand(m, 2, 2.0f32.to_bits());
+                set_fma256_operand(m, 5, 1); // least positive subnormal
+                m.state.gpr[RBX as usize] = DATA;
+                put(&m.bus, DATA, &m.fp.as_ref().unwrap().sse.xmm[5]);
+            };
+            check_packed_mulps_chain(&format!("{name} {addend:e}"), prepare, 4, 0, 0x1f80 | flags);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn packed_mulps_bounds_preserve_pending_precision_on_range_miss() {
+    let code = [
+        0x0f, 0x59, 0xd3, // mulps xmm2,xmm3 sets PE
+        0x0f, 0x59, 0xc1, // mulps xmm0,xmm1
+    ];
+    let low = 0x2000_0000u32;
+    let high = 0x5f80_0000u32;
+    for (first, last, flags) in [
+        (low, high - 1, 0),
+        (low - 1, high - 1, 0x10),
+        (low, high, 0x08),
+        (low - 1, high, 0x18),
+    ] {
+        let prepare = |m: &mut Machine| {
+            prepare_fma256(m, &code, 0x1f80);
+            set_fma256_operand(m, 2, 0x3f80_0001);
+            set_fma256_operand(m, 3, 0x3f80_0001);
+            for (lane, bits) in [first, 0, 0x8000_0000, last | 0x8000_0000]
+                .into_iter()
+                .enumerate()
+            {
+                set_fma256_lane(m, 0, lane, bits);
+                set_fma256_lane(m, 1, lane, bits);
+            }
+        };
+        check_packed_mulps_chain(
+            &format!("{first:x} {last:x}"),
+            prepare,
+            2,
+            u64::from(flags != 0),
+            0x1fa0 | flags,
+        );
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 #[test]
 fn bounded_packed_first_inexact_preserves_guest_and_host_status() {
     let _restore = PackedHostFpRestore::capture();

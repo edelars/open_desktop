@@ -1,0 +1,41 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -12336,20 +12336,26 @@ impl<'e> Ctx<'e> {
+         outside: Label,
+         reuse_cutoff: bool,
+     ) -> Option<(Label, Label)> {
+         if kind == SseFpArithKind::Mul {
+-            // For nonzero lanes, y < 0xbf000000 and -y <= 0xc0000000
+-            // give biased exponents 64..=190. A nonzero product stays normal.
+-            self.asm.emit(a64::umaxv4s(2, 4));
+-            self.asm.emit(a64::umaxv4s(3, 5));
+-            self.asm.emit(a64::fmov_w_s(13, 2));
+-            self.asm.emit(a64::fmov_w_s(11, 3));
+-            self.asm.emit(a64::movz(false, 10, 0xbf00, 1));
+-            self.asm.emit(a64::sub_reg(true, 13, 13, 10, LSL, 0));
+-            self.asm.tbz_to(13, 63, outside);
+-            self.asm.emit(a64::movz(false, 10, 0xc000, 1));
+-            self.asm.emit(a64::sub_reg(true, 11, 10, 11, LSL, 0));
+-            self.asm.tbnz_to(11, 63, outside);
++            // Most lanes pass both bounds with one reduction. For a maximum
++            // in [0xbf000000, 0xc0000000], check the positive side separately.
++            let asm = &mut self.asm;
++            asm.emit(a64::vec3(a64::VecOp::Umax, 2, 2, 4, 5));
++            asm.emit(a64::umaxv4s(2, 2));
++            asm.emit(a64::fmov_w_s(13, 2));
++            asm.emit(a64::movz(false, 10, 0xbf00, 1));
++            asm.emit(a64::sub_reg(true, 13, 13, 10, LSL, 0));
++            let ready = asm.label();
++            asm.tbnz_to(13, 63, ready);
++            asm.emit(a64::umaxv4s(2, 4));
++            asm.emit(a64::movz(false, 11, 0x0100, 1));
++            asm.emit(a64::sub_reg(true, 13, 11, 13, LSL, 0));
++            asm.tbnz_to(13, 63, outside);
++            asm.emit(a64::fmov_w_s(11, 2));
++            asm.emit(a64::sub_reg(true, 11, 11, 10, LSL, 0));
++            asm.tbz_to(11, 63, outside);
++            asm.bind(ready);
+             None
+         } else {
+             // max(y, -y) < 0xfe000000 admits zero and normal operands with
+             // biased exponents at most 253. Two such magnitudes sum to at

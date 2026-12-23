@@ -1,0 +1,82 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -5664,9 +5664,10 @@ fn xmm_home_mask(dirty: &[bool; 16]) -> u16 {
+         .fold(0u16, |mask, (i, d)| if *d { mask | (1 << i) } else { mask })
+ }
+
+ /// Only the immediately following instruction can consume this state.
+-/// A legacy move forwards the snapshot, but invalidates both operand proofs.
++/// Moves may forward the snapshot. Only register copies can also retain
++/// the source classification, and only while the source stays unchanged.
+ #[derive(Clone, Copy)]
+ struct PackedFpNext {
+     index: usize,
+     rip: u64,
+@@ -5674,9 +5675,9 @@ struct PackedFpNext {
+     /// For a packed m128 arithmetic successor this also proves 16-byte alignment.
+     /// Full arithmetic and returning memory helpers invalidate x9.
+     carry: bool,
+     /// For a preserved SSE register source, v6/v0 hold y and -y even after
+-    /// a full path. Only an adjacent register instruction can reuse them.
++    /// a full path. They survive copies to other XMM registers.
+     sse_source: Option<u32>,
+     /// x16 holds the exact RAM address for the next m128 load. Never the value.
+     reuse_m128: bool,
+     /// An adjacent ADD/SUB can reuse the range cutoff in w11 on a hit.
+@@ -9304,16 +9305,16 @@ impl<'e> Ctx<'e> {
+                 }
+                 if pending {
+                     self.asm.emit(a64::mov_reg(false, 12, 17));
+                 }
+-                self.forward_fp_move();
++                self.forward_fp_move(None);
+             }
+             SseForm::Copy { dst, src } => {
+                 self.xmm_ensure(src);
+                 let home = Self::xmm_home(src);
+                 self.asm.emit(a64::vorr(Self::xmm_home(dst), home, home));
+                 self.xmm_mark_dirty(dst);
+-                self.forward_fp_move();
++                self.forward_fp_move(Some(dst));
+             }
+             SseForm::FromInteger { dst, src } => {
+                 match src {
+                     Operand::Register(view) => self.load_reg(T0, view),
+@@ -11999,11 +12000,16 @@ impl<'e> Ctx<'e> {
+             m128_add_sub_pair: false,
+         }
+     }
+
+-    fn forward_fp_move(&mut self) {
++    fn forward_fp_move(&mut self, copy_dst: Option<u8>) {
+         self.fp_env_next = self.packed_fp_entry().map(|prev| PackedFpNext {
+             carry: prev.carry,
++            // Copies touch only XMM homes (v16..v31). A memory helper
++            // can clobber v6/v0 even when the guest source is unchanged.
++            sse_source: prev
++                .sse_source
++                .filter(|&home| copy_dst.is_some_and(|dst| Self::xmm_home(dst) != home)),
+             ..self.fp_snapshot_next()
+         });
+     }
+
+@@ -12051,14 +12057,15 @@ impl<'e> Ctx<'e> {
+                     src: Sse3Source::Register(src),
+                     ..
+                 } if Self::bounded_sse(form) => {
+                     next.carry = true;
+-                    if distance == 0
+-                        && let Some(Sse3Source::Register(reg)) = source
++                    if let Some(Sse3Source::Register(reg)) = source
++                        && src == reg
+                     {
+                         next.sse_source = Some(Self::xmm_home(reg));
+-                        next.reuse_add_sub =
+-                            kind != SseFpArithKind::Mul && add_sub_dst == Some(dst) && src == reg;
++                        next.reuse_add_sub = distance == 0
++                            && kind != SseFpArithKind::Mul
++                            && add_sub_dst == Some(dst);
+                     }
+                 }
+                 SseForm::FpArith {
+                     dst,
