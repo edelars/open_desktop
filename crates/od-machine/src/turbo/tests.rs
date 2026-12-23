@@ -18659,6 +18659,57 @@ fn sse4_forms_match_the_general_step() {
     );
 }
 
+/// The preceding CMP supplies ZF through a flag-neutral template. A flag
+/// writer must replace it before the branch regardless of the old value.
+#[test]
+fn sse_plan_preserves_or_replaces_flags_before_a_branch() {
+    for (op, preserves) in [
+        (&[0x0f, 0x58, 0xc1][..], true),             // ADDPS
+        (&[0x0f, 0x2e, 0xc1], false),                // UCOMISS
+        (&[0x66, 0x0f, 0x38, 0x17, 0xc1], false),    // PTEST
+        (&[0x66, 0x0f, 0x3a, 0x63, 0xc1, 0], false), // PCMPISTRI
+        (&[0x66, 0x0f, 0x3a, 0x63, 0x03, 0], false), // PCMPISTRI m128
+        (&[0x66, 0x0f, 0x3a, 0x62, 0xc1, 0], false), // PCMPISTRM
+    ] {
+        for user in [false, true] {
+            let mut ends = [0; 2];
+            for (esi, end) in ends.iter_mut().enumerate() {
+                let mut code = vec![0x83, 0xfe, 0x01]; // cmp esi,1
+                code.extend_from_slice(op);
+                code.extend_from_slice(&[0x74, 0x01, 0x90, 0x90]); // jz +1
+                let prepare = |m: &mut Machine| {
+                    m.code(CODE, &code);
+                    m.sse(29);
+                    m.fp_sse_declared = true;
+                    m.state.gpr[RSI as usize] = esi as u64;
+                    m.state.gpr[RBX as usize] = DATA;
+                    let sse = &mut m.fp.as_mut().unwrap().sse;
+                    sse.mxcsr = 0x1f80;
+                    sse.xmm[0] = 1.0f32.to_le_bytes().repeat(4).try_into().unwrap();
+                    sse.xmm[1] = 2.0f32.to_le_bytes().repeat(4).try_into().unwrap();
+                    put(&m.bus, DATA, &sse.xmm[1]);
+                };
+                let case = Case::new(format!("branch after {op:02x?} user={user}"), 223, &prepare)
+                    .program(&code)
+                    .budget(3)
+                    .calls(1)
+                    .fresh();
+                let case = if user { case.user() } else { case };
+                let (relaxed, tso) = case.check_both_orders();
+                for out in [&relaxed, &tso] {
+                    assert_eq!(
+                        (out.stats.retired, out.stats.general_steps),
+                        (3, 0),
+                        "{op:02x?} user={user}"
+                    );
+                }
+                *end = relaxed.state.rip;
+            }
+            assert_eq!(ends[0] != ends[1], preserves, "{op:02x?} user={user}");
+        }
+    }
+}
+
 /// TURBO_SSE S5: PTEST with the AND intersecting only in the high quadword (ZF must be 0;
 /// the low-only computation once set it wrongly), and the disjoint case (ZF = 1, CF = 0).
 #[test]

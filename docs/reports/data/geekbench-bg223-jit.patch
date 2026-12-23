@@ -1,0 +1,114 @@
+--- a/crates/od-machine/src/turbo/jit.rs
++++ b/crates/od-machine/src/turbo/jit.rs
+@@ -273,15 +273,18 @@
+     plan(insn).is_some()
+ }
+
+ fn plan(insn: &Instruction) -> Option<Plan> {
++    let p = |role, reads, writes, can_exit| {
++        Some(Plan {
++            role,
++            reads,
++            writes,
++            can_exit,
++        })
++    };
+     if mxcsr_form(insn).is_some() {
+-        return Some(Plan {
+-            role: Role::Straight,
+-            reads: 0,
+-            writes: 0,
+-            can_exit: true,
+-        });
++        return p(Role::Straight, 0, 0, true);
+     }
+     // S7-32 W3: an operand stamped with the FS/GS segment needs a base the templates do not add.
+     // Only an FS/GS prefix can stamp one, so the walk of the operation runs for those alone.
+     if !matches!(insn.operation, Operation::Mov { dst: Operand::Register(_), src: Operand::Memory(m) } if m.size == OperandSize::Byte)
+@@ -347,56 +350,21 @@
+         )
+     {
+         return None;
+     }
+-    // REG-PIN stage 6: PCMPISTRI with both operands in XMM registers through `pcmpistri_helper`:
+-    // ECX and the six flags (PF and AF cleared) change, and the FP member's gate can end the run.
+-    // REG-PIN stage 9: the memory form through `pcmpistri_memory_helper` (the same flags; the
+-    // 16-byte operand is read with the general step's checks). The plan admits exactly the forms
+-    // `sse_form` has, so an operand the emitter leaves (an FS/GS-stamped memory operand) ends
+-    // the block before the instruction instead of dropping the whole block as `Compiled::Slow`.
+-    if matches!(
+-        sse_form(insn),
+-        Some(
+-            SseForm::Pcmpistri { .. } | SseForm::PcmpistriMemory { .. } | SseForm::PcmpStrx { .. }
+-        )
+-    ) {
+-        return Some(Plan {
+-            role: Role::Straight,
+-            reads: 0,
+-            writes: F_ALL,
+-            can_exit: true,
+-        });
+-    }
+-    // TURBO_SSE S2b: COMISS/UCOMISS write ZF, PF and CF and clear OF, SF and AF, so the plan
+-    // is PTEST's (every arithmetic flag written).
+-    if matches!(sse_form(insn), Some(SseForm::FpComi { .. })) {
+-        return Some(Plan {
+-            role: Role::Straight,
+-            reads: 0,
+-            writes: F_ALL,
+-            can_exit: true,
+-        });
+-    }
+-    // TURBO_SSE S5: PTEST writes ZF and CF and clears AF, OF, PF and SF (SDM Vol. 2B "PTEST"),
+-    // so its plan writes every arithmetic flag, unlike the other SSE forms below.
+-    if matches!(sse_form(insn), Some(SseForm::Ptest { .. })) {
+-        return Some(Plan {
+-            role: Role::Straight,
+-            reads: 0,
+-            writes: F_ALL,
+-            can_exit: true,
+-        });
+-    }
+-    // S7-32: the SSE forms of the FP member leave when the member's gate is closed (any of them
+-    // can exit) and change no flag.
+-    if sse_form(insn).is_some() {
+-        return Some(Plan {
+-            role: Role::Straight,
+-            reads: 0,
+-            writes: 0,
+-            can_exit: true,
+-        });
++    // Use the emitter's exact admission check once. Every SSE template can
++    // exit through the FP gate. String compares, COMI and PTEST overwrite
++    // all six arithmetic flags (including the ones they clear).
++    if let Some(form) = sse_form(insn) {
++        let writes = match form {
++            SseForm::Pcmpistri { .. }
++            | SseForm::PcmpistriMemory { .. }
++            | SseForm::PcmpStrx { .. }
++            | SseForm::FpComi { .. }
++            | SseForm::Ptest { .. } => F_ALL,
++            _ => 0,
++        };
++        return p(Role::Straight, 0, writes, true);
+     }
+     // The former fast-path class, extended to the generic segmented GP families: an FS/GS
+     // prefix refuses the class in `fast_handler`, but their templates add the stamped base,
+     // so the same no-group1 condition admits them here.
+@@ -412,16 +380,8 @@
+                     | Operation::Extend { .. }
+                     | Operation::Imul { .. }
+             ));
+     let size = insn.operand_size;
+-    let p = |role, reads, writes, can_exit| {
+-        Some(Plan {
+-            role,
+-            reads,
+-            writes,
+-            can_exit,
+-        })
+-    };
+     match insn.operation {
+         Operation::Arithmetic { kind, dst, src } if fast => {
+             let mem = matches!(dst, Operand::Memory(_)) || matches!(src, Operand::Memory(_));
+             if let Operand::Memory(m) = dst {
