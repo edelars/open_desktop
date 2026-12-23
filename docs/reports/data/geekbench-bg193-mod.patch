@@ -1,0 +1,30 @@
+--- a/crates/od-machine/src/turbo/mod.rs
++++ b/crates/od-machine/src/turbo/mod.rs
+@@ -1835,9 +1835,9 @@
+     /// caller already had one instruction left, this is branch incidence rather than clipping.
+     pub irq_observation_unknown_budget_one: u64,
+     /// The same branch incidence whose guest RFLAGS.IF was clear at entry.
+     pub irq_observation_unknown_budget_one_if_clear: u64,
+-    /// Budget-one entries that reused a live cached single without rebuilding it.
++    /// Dispatches that reused a cached single from the live lookup after a budget refusal.
+     pub single_budget_reuses: u64,
+     /// S7-32 J1-0 (diagnostics of `--turbo-stats` only, none of them changes what the engine
+     /// does): walks that went through a table frame the engine did not watch yet (`watch_tables`:
+     /// the write translations of the frame are dropped in every context).
+@@ -4406,13 +4406,12 @@
+                     // that RIP is then as current as the block itself, and so is the single of
+                     // that page (the tail of every quantum runs here, one instruction at a time).
+                     let refused_rip = state.rip;
+                     let cached_single = if self.memory_order == MemoryOrder::Tso
+-                        && env.ram.execution_mode() == crate::ExecutionMode::Parallel
++                        || env.ram.execution_mode() == crate::ExecutionMode::Interleaved
+                     {
+-                        // A peer may have written code while the larger block refused this
+-                        // one-instruction budget. Drain that write before resolving the single,
+-                        // and honor a scheduler kick before entering generated code again.
++                        // Resolve the single from the live translation after draining writes.
++                        // In particular a remap can leave the old physical single cached.
+                         self.drain_code_watch(env.ram);
+                         if env
+                             .native_stop
+                             .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)

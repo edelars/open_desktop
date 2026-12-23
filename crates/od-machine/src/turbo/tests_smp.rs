@@ -1220,13 +1220,13 @@ mod turbo_litmus {
         let changed = run(&mut engine);
         assert_eq!(changed.gpr[Register::Rbx as usize], 2 * 5 + 2);
         assert_eq!(changed.gpr[Register::Rdx as usize], 2 + 1);
-        // Outside the parallel mode no single is reused.
+        // Reset drops the old image. The second Interleaved run reuses its own three singles.
         let mut interleaved = self::memory();
         interleaved.set_execution_mode(ExecutionMode::Interleaved);
         segment_loop(&interleaved);
         engine.reset(&interleaved);
         let reuses = engine.stats.single_budget_reuses;
-        for _ in 0..2 {
+        for expected_reuses in [0, 3] {
             let mut state = segment_loop_state();
             let outcome = run_generated(
                 &mut engine,
@@ -1236,8 +1236,10 @@ mod turbo_litmus {
                 None,
             );
             assert_eq!(outcome.retired, 2 * LOOP_BLOCK + 3);
+            assert_eq!(state.gpr, first.gpr);
+            assert_eq!(state.rip, first.rip);
+            assert_eq!(engine.stats.single_budget_reuses - reuses, expected_reuses);
         }
-        assert_eq!(engine.stats.single_budget_reuses, reuses);
     }
 
     fn store_eax_abs(address: u64) -> Vec<u8> {

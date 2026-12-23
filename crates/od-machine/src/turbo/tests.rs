@@ -21767,66 +21767,70 @@ fn parallel_code_write_after_cached_compilation_is_seen() {
 }
 
 #[test]
-fn parallel_tso_budget_one_reuses_a_live_single_and_invalidates_it_on_code_write() {
+fn budget_singles_follow_the_live_code_page_after_writes_and_remaps() {
+    use super::MemoryOrder::{Relaxed, Tso};
+    use crate::ExecutionMode::{Interleaved, Parallel};
+    let start = CODE + 0x80;
     let code = |value| {
-        let mut asm = Asm::new(CODE);
+        let mut asm = Asm::new(start);
         asm.mov_imm(RAX, value);
         asm.mov_imm(RCX, 7);
+        asm.mov_imm(RDX, 9);
         asm.hlt();
         asm.bytes
     };
-    let original = code(1);
-    let replacement = code(2);
-    let mut machine = Machine::new(0x759);
-    machine
-        .bus
-        .set_execution_mode(crate::ExecutionMode::Parallel);
-    machine.code(CODE, &original);
-    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Tso);
+    for (execution, order, reuse) in [
+        (Interleaved, Relaxed, 1),
+        (Interleaved, Tso, 1),
+        (Parallel, Tso, 1),
+        (Parallel, Relaxed, 0),
+    ] {
+        let mut m = Machine::new(0x759);
+        m.bus.set_execution_mode(execution);
+        m.code(start, &code(1));
+        let mut engine = Engine::fresh(&m, order);
+        let e = engine.get();
+        let run = |m: &mut Machine, e: &mut TurboEngine, budget, value, singles, hits| {
+            m.state.rip = start;
+            m.state.activity = Some(CpuActivity::Running);
+            m.state.gpr[RAX as usize] = 0;
+            m.state.gpr[RCX as usize] = 0;
+            m.state.gpr[RDX as usize] = 0;
+            let report = run_turbo(m, e, budget);
+            assert_eq!(report.instructions_executed, budget);
+            assert_eq!(m.state.gpr[RAX as usize], value);
+            assert_eq!(m.state.gpr[RCX as usize], if budget == 1 { 0 } else { 7 });
+            assert_eq!(m.state.gpr[RDX as usize], 0);
+            assert_eq!(e.stats.singles, singles, "{execution:?} {order:?}");
+            assert_eq!(
+                e.stats.single_budget_reuses, hits,
+                "{execution:?} {order:?}"
+            );
+        };
 
-    let first = run_turbo(&mut machine, engine.get(), 1);
-    assert_eq!(first.instructions_executed, 1);
-    assert_eq!(machine.state.gpr[RAX as usize], 1);
-    assert_eq!(engine.get().stats.single_budget_reuses, 0);
-    assert_eq!(engine.get().stats.singles, 1);
+        run(&mut m, e, 1, 1, 1, 0);
+        // Reinstall the full block. Its single still belongs to this physical page.
+        e.flush_lookup();
+        run(&mut m, e, 1, 1, 2, reuse);
 
-    // Clear only active and saved lookup entries. The compiled block and its warmed single stay
-    // live, so the next budget-one dispatch reinstalls the block before consulting that single.
-    engine.get().flush_lookup();
-    machine.state.rip = CODE;
-    machine.state.activity = Some(CpuActivity::Running);
-    machine.state.gpr[RAX as usize] = 0;
-    let warm = run_turbo(&mut machine, engine.get(), 1);
-    assert_eq!(warm.instructions_executed, 1);
-    assert_eq!(machine.state.gpr[RAX as usize], 1);
-    assert_eq!(engine.get().stats.single_budget_reuses, 1);
-    assert_eq!(engine.get().stats.singles, 2);
+        // Clearing Accessed requires a fresh fetch before either single can run.
+        let pte = PT_A + (CODE >> 12) * 8;
+        let entry = get_qword(&m.bus, pte);
+        assert_ne!(entry & super::PTE_ACCESSED, 0);
+        put_qword(&m.bus, pte, entry & !super::PTE_ACCESSED);
+        run(&mut m, e, 2, 1, 4, 2 * reuse);
+        assert_eq!(get_qword(&m.bus, pte), entry);
+        run(&mut m, e, 2, 1, 6, 4 * reuse);
 
-    // A watched code write must discard both cached forms before the next dispatch.
-    put(&machine.bus, CODE, &replacement);
-    machine.state.rip = CODE;
-    machine.state.activity = Some(CpuActivity::Running);
-    machine.state.gpr[RAX as usize] = 0;
-    let updated = run_turbo(&mut machine, engine.get(), 1);
-    assert_eq!(updated.instructions_executed, 1);
-    assert_eq!(machine.state.gpr[RAX as usize], 2);
-    assert_eq!(engine.get().stats.single_budget_reuses, 1);
-    assert_eq!(engine.get().stats.singles, 3);
-    assert!(engine.get().stats.code_invalidations > 0);
-
-    // A leaf remap must select by the page in the freshly installed live lookup, not reuse the
-    // old physical page's still-cached single for the same RIP and mode.
-    let remapped = code(3);
-    machine.code(ALT, &remapped);
-    put_qword(&machine.bus, PT_A + (CODE >> 12) * 8, ALT | P | RW);
-    machine.state.rip = CODE;
-    machine.state.activity = Some(CpuActivity::Running);
-    machine.state.gpr[RAX as usize] = 0;
-    let new_page = run_turbo(&mut machine, engine.get(), 1);
-    assert_eq!(new_page.instructions_executed, 1);
-    assert_eq!(machine.state.gpr[RAX as usize], 3);
-    assert_eq!(engine.get().stats.single_budget_reuses, 1);
-    assert_eq!(engine.get().stats.singles, 4);
+        // A write invalidates both forms. A remap must then select by physical page.
+        put(&m.bus, start, &code(2));
+        run(&mut m, e, 1, 2, 7, 4 * reuse);
+        assert!(e.stats.code_invalidations > 0);
+        m.code(ALT + 0x80, &code(3));
+        put_qword(&m.bus, pte, ALT | P | RW);
+        run(&mut m, e, 1, 3, 8, 4 * reuse);
+        assert_ne!(get_qword(&m.bus, pte) & super::PTE_ACCESSED, 0);
+    }
 }
 
 #[test]

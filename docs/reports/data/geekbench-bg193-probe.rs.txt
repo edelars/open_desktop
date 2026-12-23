@@ -1,0 +1,180 @@
+// BG193. Add after a newline to turbo/tests.rs from 09bd2c9.
+fn bg193_machine(execution: crate::ExecutionMode, store: bool) -> Machine {
+    let mut m = Machine::new(0xb193);
+    m.bus.set_execution_mode(execution);
+    m.state.gpr[RDI as usize] = DATA;
+    m.state.gpr[RAX as usize] = 0x1234;
+    let mut asm = Asm::new(CODE);
+    for i in 0..18 {
+        if store && i % 3 == 0 {
+            asm.raw(&[0x48, 0x89, 0x07]); // mov [rdi],rax
+        } else {
+            asm.raw(&[0x48, 0x83, 0xc0, 1]); // add rax,1
+        }
+    }
+    let rel = CODE as i64 - (asm.pc() + 5) as i64;
+    asm.raw(&[0xe9]);
+    asm.raw(&(rel as i32).to_le_bytes());
+    m.code(CODE, &asm.bytes);
+    m
+}
+
+#[test]
+#[ignore]
+fn bg193_tail() {
+    use std::time::Instant;
+    let suite = std::env::var("BG193_SUITE").unwrap();
+    let (budgets, store): (&[u64], _) = match suite.as_str() {
+        "tail" => (&[1, 7, 19, 64], false),
+        "write" => (&[1, 7, 19, 64], true),
+        "long" => (&[4096, 65536], false),
+        _ => unreachable!(),
+    };
+    for &budget in budgets {
+        let mut r = bg193_machine(crate::ExecutionMode::Interleaved, store);
+        let left = run_reference(&mut r, budget);
+        assert_eq!(left.instructions_executed, budget);
+        for (mode, execution) in [
+            ("serial", crate::ExecutionMode::Interleaved),
+            ("parallel", crate::ExecutionMode::Parallel),
+        ] {
+            for (order, policy) in [
+                ("tso", super::MemoryOrder::Tso),
+                ("relaxed", super::MemoryOrder::Relaxed),
+            ] {
+                let mut m = bg193_machine(execution, store);
+                let mut engine = Engine::fresh(&m, policy);
+                let e = engine.get();
+                let initial = m.state.clone();
+                let start = Instant::now();
+                let right = run_turbo(&mut m, e, budget);
+                let cold = start.elapsed().as_nanos();
+                assert_eq!(difference(&r, &m, &view(&left), &view(&right)), None);
+                let first = e.stats;
+                let bytes = e.arena.used;
+                let repeat = match budget {
+                    1 | 19 => 8192,
+                    7 | 64 => 2048,
+                    4096 => 256,
+                    _ => 32,
+                };
+                e.stats = super::TurboStats::default();
+                let start = Instant::now();
+                let mut last = None;
+                for _ in 0..repeat {
+                    m.state = initial.clone();
+                    let report = run_turbo(&mut m, e, budget);
+                    assert_eq!(report.instructions_executed, budget);
+                    last = Some(report);
+                }
+                let warm = start.elapsed().as_nanos();
+                assert_eq!(
+                    difference(&r, &m, &view(&left), &view(&last.unwrap())),
+                    None
+                );
+                let w = e.stats;
+                assert_eq!((first.retired, first.general_steps), (budget, 0));
+                assert_eq!((w.retired, w.general_steps), (budget * repeat, 0));
+                assert_eq!(w.compiled_blocks, 0);
+                assert_eq!(e.arena.used, bytes);
+                println!(
+                    "TAIL form={suite} mode={mode} order={order} budget={budget} repeat={repeat} cold_ns={cold} warm_ns={warm} bytes={bytes} blocks={} runs={} singles={} reuses={} warm_singles={} warm_reuses={} warm_lookups={} warm_runs={}",
+                    first.compiled_blocks,
+                    first.runs,
+                    first.singles,
+                    first.single_budget_reuses,
+                    w.singles,
+                    w.single_budget_reuses,
+                    w.lookups,
+                    w.runs
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn bg193_short() {
+    use std::time::Instant;
+    for budget in [1_u64, 7, 4096, 65536] {
+        let retired = if budget > 19 {
+            budget - budget % 19
+        } else {
+            budget
+        };
+        let rolling = budget == 1;
+        let repeat = match budget {
+            1 => 19 * 1024,
+            7 => 4096,
+            4096 => 256,
+            _ => 32,
+        };
+        let mut r = bg193_machine(crate::ExecutionMode::Interleaved, false);
+        let count = if rolling { 19 + repeat } else { retired };
+        let report = run_reference(&mut r, count);
+        assert_eq!(report.instructions_executed, count);
+        for (mode, execution) in [
+            ("serial", crate::ExecutionMode::Interleaved),
+            ("parallel", crate::ExecutionMode::Parallel),
+        ] {
+            let m = bg193_machine(execution, false);
+            let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+            let e = engine.get();
+            e.short_quantum = true;
+            let mut base = 0;
+            let mut limit = budget;
+            let mut env = scalar_helper_env(&m, &mut base, &mut limit);
+            let mut state = m.state.clone();
+            let mut flags = m.defined;
+            let warmup = if rolling { 19 } else { 1 };
+            let mut cold = 0;
+            let mut first = super::TurboStats::default();
+            let mut bytes = 0;
+            for steps in [warmup, repeat] {
+                let start = Instant::now();
+                for _ in 0..steps {
+                    if !rolling {
+                        state = m.state.clone();
+                        flags = m.defined;
+                    }
+                    let outcome = e.run(&mut env, &mut state, &mut flags, budget, false);
+                    assert_eq!(outcome.retired, retired);
+                    assert_eq!(
+                        outcome.exit,
+                        if budget == retired {
+                            super::TurboExit::Budget
+                        } else {
+                            super::TurboExit::Kick
+                        }
+                    );
+                }
+                let elapsed = start.elapsed().as_nanos();
+                if steps == warmup {
+                    cold = elapsed;
+                    first = e.stats;
+                    bytes = e.arena.used;
+                    e.stats = super::TurboStats::default();
+                } else {
+                    let w = e.stats;
+                    assert_eq!(w.retired, retired * repeat);
+                    assert_eq!(w.compiled_blocks, 0);
+                    assert_eq!(bytes, e.arena.used);
+                    assert_eq!(masked_state(&state, flags), masked_state(&r.state, flags));
+                    assert_eq!(m.ram(), r.ram());
+                    println!(
+                        "SHORT form=short mode={mode} order=tso budget={budget} repeat={repeat} warmup={warmup} retired={retired} cold_ns={cold} warm_ns={elapsed} bytes={bytes} blocks={} runs={} singles={} reuses={} warm_singles={} warm_reuses={} warm_lookups={} warm_runs={}",
+                        first.compiled_blocks,
+                        first.runs,
+                        first.singles,
+                        first.single_budget_reuses,
+                        w.singles,
+                        w.single_budget_reuses,
+                        w.lookups,
+                        w.runs
+                    );
+                }
+            }
+        }
+    }
+}
