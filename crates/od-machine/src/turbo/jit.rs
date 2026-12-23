@@ -5702,6 +5702,9 @@ struct Ctx<'e> {
     packed_env: [Option<usize>; 2],
     /// Next instruction index and the YMM multiplicands summarized in v4/v5.
     fma_range_next: Option<(usize, u16)>,
+    /// After a direct partial XMM write, x16 still addresses the array and
+    /// T0 holds the written bytes. Next index, XMM, byte offset and width.
+    partial_xmm_next: Option<(usize, u8, u32, u32)>,
     /// The XMM gate is fixed for a run, even across helpers and XMM spills.
     xmm_checked: bool,
     /// The first VEX gate dominates subsequent VEX instructions in this block.
@@ -8489,6 +8492,51 @@ impl<'e> Ctx<'e> {
         asm.emit(a64::tbl16b(table, table, 2));
     }
 
+    // MOVSS/SD and MOVLHPS/HLPS preserve the rest of dst. For a cold
+    // destination, update only those bytes in the canonical array. No
+    // guest memory access or exit can intervene after the SSE gate.
+    fn copy_xmm_part(&mut self, dst: u8, src: u8, bytes: u32, from: u32, to: u32) {
+        let prev = self.partial_xmm_next.filter(|p| p.0 == self.k);
+        let forwarded =
+            prev.is_some_and(|(_, reg, off, len)| reg == src && off == from && len >= bytes);
+        if !self.home_valid[usize::from(dst)] {
+            if prev.is_none() {
+                self.xmm_reload();
+            }
+            if !forwarded {
+                if self.home_valid[usize::from(src)] {
+                    self.xmm_extract(T0, src, bytes, from / bytes, false);
+                } else {
+                    self.asm
+                        .emit(a64::ldr_imm(bytes, T0, 16, 16 * u32::from(src) + from));
+                }
+            }
+            self.asm
+                .emit(a64::str_imm(bytes, T0, 16, 16 * u32::from(dst) + to));
+            self.partial_xmm_next = Some((self.k + 1, dst, to, bytes));
+            return;
+        }
+        let d = Self::xmm_home(dst);
+        if forwarded {
+            self.asm.emit(a64::fmov_d_x(2, T0));
+            self.asm.emit(if bytes == 4 {
+                a64::ins_s0(d, 2)
+            } else {
+                a64::ins_d(d, 2, to / 8)
+            });
+        } else {
+            self.xmm_ensure(src);
+            let s = Self::xmm_home(src);
+            self.asm.emit(match (from, to, bytes) {
+                (0, 8, _) => a64::vec3(a64::VecOp::Zip1, 3, d, d, s),
+                (8, 0, _) => a64::vec3(a64::VecOp::Zip2, 3, d, s, d),
+                (_, _, 8) => a64::ins_d0(d, s),
+                _ => a64::ins_s0(d, s),
+            });
+        }
+        self.xmm_mark_dirty(dst);
+    }
+
     fn store_xmm_lane(
         &mut self,
         xmm: u8,
@@ -9477,16 +9525,8 @@ impl<'e> Ctx<'e> {
                 }
             }
             SseForm::Half { dst, dst_high, src } => {
-                self.xmm_ensure(src);
-                self.xmm_ensure(dst);
-                let d = Self::xmm_home(dst);
-                let s = Self::xmm_home(src);
-                self.asm.emit(if dst_high {
-                    a64::vec3(a64::VecOp::Zip1, 3, d, d, s)
-                } else {
-                    a64::vec3(a64::VecOp::Zip2, 3, d, s, d)
-                });
-                self.xmm_mark_dirty(dst);
+                let to = 8 * u32::from(dst_high);
+                self.copy_xmm_part(dst, src, 8, 8 - to, to);
             }
             SseForm::ToGpr { src, dst, dword } | SseForm::VexToGpr { src, dst, dword } => {
                 if matches!(form, SseForm::VexToGpr { .. }) {
@@ -9551,22 +9591,14 @@ impl<'e> Ctx<'e> {
             } => {
                 // A MOVQ self-copy still clears the upper half. MOVSS/SD
                 // preserve it and leave the entire register intact on alias.
-                if zero_rest || dst != src {
+                if zero_rest {
+                    debug_assert_eq!(bytes, 8);
                     self.xmm_ensure(src);
-                    let d = Self::xmm_home(dst);
-                    let s = Self::xmm_home(src);
-                    if zero_rest {
-                        debug_assert_eq!(bytes, 8);
-                        self.asm.emit(a64::dup_d(d, s, 0));
-                    } else {
-                        self.xmm_ensure(dst);
-                        self.asm.emit(if bytes == 8 {
-                            a64::ins_d0(d, s)
-                        } else {
-                            a64::ins_s0(d, s)
-                        });
-                    }
+                    self.asm
+                        .emit(a64::dup_d(Self::xmm_home(dst), Self::xmm_home(src), 0));
                     self.xmm_mark_dirty(dst);
+                } else if dst != src {
+                    self.copy_xmm_part(dst, src, bytes, 0, 0);
                 }
             }
             SseForm::ShiftImm {
@@ -19517,6 +19549,7 @@ fn emit_decoded_prefix(
         packed_result: None,
         packed_env: [None; 2],
         fma_range_next: None,
+        partial_xmm_next: None,
         xmm_checked: false,
         vex_checked: false,
         mmx_entered_next: None,

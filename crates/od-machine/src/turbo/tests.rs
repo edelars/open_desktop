@@ -19480,6 +19480,114 @@ fn sse_scalar_self_moves_and_half_copies_preserve_unselected_bits() {
     }
 }
 
+/// Low/half copies write into initially untouched XMM homes, then feed another
+/// copy of a different width; a later memory fault must preserve those writes.
+#[test]
+fn sse_low_half_copy_chains_preserve_state_across_fault() {
+    let mut asm = Asm::new(CODE);
+    asm.raw(&[0x66, 0x0f, 0xef, 0xc1]); // pxor xmm0,xmm1 (change source)
+    asm.enc(&[0xf3], false, false, &[0x0f, 0x10], 8, Rm::R(0), &[]); // movss xmm8,xmm0
+    asm.enc(&[0xf2], false, false, &[0x0f, 0x10], 9, Rm::R(8), &[]); // movsd xmm9,xmm8
+    asm.enc(&[], false, false, &[0x0f, 0x16], 9, Rm::R(9), &[]); // movlhps xmm9,xmm9
+    asm.enc(&[], false, false, &[0x0f, 0x12], 10, Rm::R(9), &[]); // movhlps xmm10,xmm9
+    asm.enc(&[0xf3], false, false, &[0x0f, 0x10], 10, Rm::R(10), &[]); // movss xmm10,xmm10
+    asm.enc(&[0xf2], false, false, &[0x0f, 0x10], 12, Rm::R(12), &[]); // movsd xmm12,xmm12
+    asm.enc(&[], false, false, &[0x0f, 0x28], 13, Rm::R(10), &[]); // movaps xmm13,xmm10
+    let fault_rip = asm.pc();
+    asm.enc(&[], false, false, &[0x0f, 0x28], 11, Rm::M(RBX, 0), &[]); // movaps xmm11,[rbx]
+    let code = asm.bytes;
+    for address in [DATA, UNMAPPED] {
+        let prepare = |m: &mut Machine| {
+            m.code(CODE, &code);
+            m.sse(0x241);
+            m.fp_sse_declared = true;
+            m.state.xcr0 = Some(7);
+            m.idt();
+            m.state.gpr[RBX as usize] = address;
+            let s = &mut m.fp.as_mut().unwrap().sse;
+            s.ymm_hi.fill([0x7b; 16]);
+            s.xmm[0] = core::array::from_fn(|i| 0x10 + i as u8);
+            s.xmm[1] = [1; 16];
+            s.xmm[8] = [0x88; 16];
+            s.xmm[9] = [0x99; 16];
+            s.xmm[10] = [0xaa; 16];
+            s.xmm[12] = [0xcc; 16];
+            put(&m.bus, DATA, &[0x55; 16]);
+        };
+        let (relaxed, tso) = Case::new("legacy low/half copy chain", 0x241, &prepare)
+            .program(&code)
+            .budget(9)
+            .calls(1)
+            .fresh()
+            .check_both_orders();
+        for out in [&relaxed, &tso] {
+            let s = &out.turbo.fp.as_ref().unwrap().sse;
+            assert_eq!(s.ymm_hi, [[0x7b; 16]; 16]);
+            let low = [0x11, 0x10, 0x13, 0x12, 0x88, 0x88, 0x88, 0x88];
+            assert_eq!(s.xmm[8][..8], low);
+            assert_eq!(s.xmm[8][4..], [0x88; 12]);
+            assert_eq!(s.xmm[9][..8], low);
+            assert_eq!(s.xmm[9][8..], low);
+            assert_eq!(s.xmm[10][..8], low);
+            assert_eq!(s.xmm[10][8..], [0xaa; 8]);
+            assert_eq!(s.xmm[13], s.xmm[10]);
+            assert_eq!(s.xmm[12], [0xcc; 16]);
+            if address == DATA {
+                assert_eq!((out.stats.retired, out.stats.general_steps), (9, 0));
+                assert_eq!(s.xmm[11], [0x55; 16]);
+            } else {
+                assert_eq!(out.stats.retired, 8);
+                assert_eq!(delivered_page_fault(out), (0, fault_rip, Some(UNMAPPED)));
+            }
+        }
+    }
+}
+
+#[test]
+fn sse_partial_copy_forwarding_stops_at_other_lanes_and_intervening_instructions() {
+    let code = [
+        0x66, 0x0f, 0x6f, 0xc2, // movdqa xmm0,xmm2
+        0xf2, 0x0f, 0x10, 0xd9, // movsd xmm3,xmm1
+        0xf3, 0x0f, 0x10, 0xe3, // movss xmm4,xmm3 (narrow)
+        0xf3, 0x0f, 0x10, 0xc4, // movss xmm0,xmm4 (resident destination)
+        0x0f, 0x16, 0xeb, // movlhps xmm5,xmm3
+        0x0f, 0x16, 0xf5, // movlhps xmm6,xmm5 (read the other half)
+        0x0f, 0x12, 0xee, // movhlps xmm5,xmm6 (read the new half)
+        0x66, 0x45, 0x0f, 0x6e, 0xc4, // movd xmm8,r12d (clobbers T0)
+        0xf2, 0x0f, 0x10, 0xfd, // movsd xmm7,xmm5
+        0xf2, 0x0f, 0x10, 0xd7, // movsd xmm2,xmm7 (resident destination)
+    ];
+    let prepare = |m: &mut Machine| {
+        m.code(CODE, &code);
+        m.sse(241);
+        m.state.rflags |= 1 | (1 << 6);
+        m.state.gpr[12] = 0xaabb_ccdd;
+        let sse = &mut m.fp.as_mut().unwrap().sse;
+        for (reg, xmm) in sse.xmm.iter_mut().enumerate() {
+            *xmm = core::array::from_fn(|i| (16 * reg + i) as u8);
+        }
+    };
+    let (relaxed, tso) = Case::new("partial XMM copies", 241, &prepare)
+        .program(&code)
+        .budget(10)
+        .calls(1)
+        .fresh()
+        .check_both_orders();
+    for out in [relaxed, tso] {
+        assert_eq!((out.stats.retired, out.stats.general_steps), (10, 0));
+        let regs = &out.turbo.fp.as_ref().unwrap().sse.xmm;
+        assert_eq!(regs[0][..4], regs[1][..4]);
+        assert_eq!(regs[0][4..8], [0x24, 0x25, 0x26, 0x27]);
+        assert_eq!(
+            regs[6][8..],
+            [0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57]
+        );
+        assert_eq!(regs[8][..4], [0xdd, 0xcc, 0xbb, 0xaa]);
+        assert_eq!(regs[7][..8], regs[6][8..]);
+        assert_eq!(regs[2][..8], regs[6][8..]);
+    }
+}
+
 /// Extract lanes from an untouched XMM home and from one changed in the block;
 /// exercise pinned and state-resident GPR destinations with nonzero old upper bits.
 #[test]
