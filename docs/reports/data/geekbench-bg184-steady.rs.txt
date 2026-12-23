@@ -1,0 +1,49 @@
+
+#[test]
+#[ignore]
+fn bg184_steady() {
+    use std::time::Instant;
+    const PASSES: usize = 128;
+    for form in ["mem", "mixed", "sse", "ssd", "fma", "sub"] {
+        let code = bg166_sequence(form, 4096, None);
+        let mut reference = bg166_machine(&code, "bounded", form);
+        let left = run_reference(&mut reference, 5000);
+        assert_eq!(left.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+        let mut m = bg166_machine(&code, "bounded", form);
+        let initial = (m.state.clone(), m.fp.clone(), m.defined);
+        let mut engine = Engine::fresh(&m, super::MemoryOrder::Tso);
+        let e = engine.get();
+        assert!(e.arena.size >= 16 << 20);
+        e.arena.size = 16 << 20;
+        let mut cold = 0;
+        let mut warm = 0;
+        for pass in 0..=PASSES {
+            m.state = initial.0.clone();
+            m.fp = initial.1.clone();
+            m.defined = initial.2;
+            e.stats = super::TurboStats::default();
+            let start = Instant::now();
+            let right = run_turbo(&mut m, e, 5000);
+            let elapsed = start.elapsed().as_nanos();
+            assert_eq!(e.stats.retired + e.stats.general_steps, 4097);
+            assert_eq!(e.stats.general_steps, 1);
+            assert_eq!(e.stats.code_drops_nospace, 0);
+            if pass == 0 {
+                cold = elapsed;
+            } else {
+                assert_eq!(e.stats.compiled_blocks, 0);
+                warm += elapsed;
+            }
+            if pass == 0 || pass == PASSES {
+                assert_eq!(
+                    difference(&reference, &m, &view(&left), &view(&right)),
+                    None
+                );
+            }
+        }
+        println!(
+            "STEADY form={form} mode=steady order=Tso passes={PASSES} bytes={} cold_ns={cold} warm_ns={warm}",
+            e.arena.used
+        );
+    }
+}

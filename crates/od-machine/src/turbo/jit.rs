@@ -5972,6 +5972,92 @@ enum FpOnMiss {
 }
 
 impl SlowStub {
+    /// Save the block-local link and ADDR across a nested host call.
+    /// x16 carries guest R8 on both sides of block_call.
+    fn begin_shared_helper(asm: &mut Asm, gpr: u32) {
+        asm.emit(a64::stp_pre(30, ADDR, a64::SP, -16));
+        asm.emit(a64::mov_reg(true, 30, 16));
+        asm.emit(a64::mrs_nzcv(16));
+        asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+        emit_pins(asm, gpr, false);
+    }
+
+    fn end_shared_helper(asm: &mut Asm, gpr: u32) {
+        emit_pins(asm, gpr, true);
+        asm.emit(a64::ldr_imm(8, 17, 21, super::CTX_NZCV));
+        asm.emit(a64::msr_nzcv(17));
+        asm.emit(a64::mov_reg(true, 16, 30));
+        asm.emit(a64::ldp_post(30, ADDR, a64::SP, 16));
+    }
+
+    /// Each site supplies the operation (x11), RIP (x17) and, for
+    /// MOVUPS, the XMM index (x10). A split transfer retires in Rust.
+    /// An ordinary fill returns to the TLB check with ADDR intact.
+    fn miss128(&self, ctx: &mut Ctx<'_>, slot: &mut Option<usize>) {
+        debug_assert!(self.value.is_none() && self.mmio.is_none() && self.dst.is_none());
+        debug_assert!(self.save.is_empty());
+        ctx.xmm_flush_mask(self.home_dirty);
+        let asm = &mut ctx.asm;
+        // Aligned and split-capable sites use separate slots.
+        let split_capable = self.cross128.is_some();
+        if let Some(cross) = self.cross128 {
+            debug_assert_eq!(self.home_valid | self.home_dirty, 0);
+            asm.mov_imm64(T1, u64::from(cross.xmm));
+        }
+        asm.mov_imm64(T2, self.op);
+        asm.mov_imm64(17, self.rip);
+        block_call(asm, 16, slot, |asm| {
+            Self::begin_shared_helper(asm, ctx.gpr);
+            // T2 returns status. For MOVUPS, w10 also distinguishes a
+            // completed split transfer from a fill that needs a retry.
+            let returned = asm.label();
+            if split_capable {
+                emit_restore_deferred_fpsr(asm);
+                let fill = asm.label();
+                asm.emit(a64::and_imm(true, 13, ADDR, 0xfff).unwrap());
+                asm.emit(a64::add_imm(true, 13, 13, 15, false));
+                asm.tbz_to(13, 12, fill);
+                asm.emit(a64::mov_reg(true, 0, 21));
+                asm.emit(a64::mov_reg(true, 1, T1));
+                asm.emit(a64::ubfx(true, 2, T2, OP_WRITE.trailing_zeros(), 1));
+                asm.emit(a64::mov_reg(true, 3, ADDR));
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CROSS128_HELPER));
+                asm.emit(a64::blr(16));
+                asm.emit(a64::mov_reg(true, T2, 0));
+                asm.emit(a64::movz(false, T1, 1, 0));
+                asm.b_to(returned);
+                asm.bind(fill);
+            }
+            asm.emit(a64::movz(true, 3, 0, 0));
+            self.call_helper(asm, ctx.engine, true);
+            asm.emit(a64::mov_reg(true, T2, 1));
+            if split_capable {
+                asm.emit(a64::mov_reg(false, T1, 31));
+            }
+            asm.bind(returned);
+            Self::end_shared_helper(asm, ctx.gpr);
+        });
+        self.reload_homes(asm);
+        asm.cbnz_to(true, T2, self.exit);
+        self.refresh_fp_after_helper(asm);
+        if let Some(Cross128 {
+            xmm,
+            done,
+            load_home,
+        }) = self.cross128
+        {
+            asm.cbz_to(false, T1, self.resume);
+            if load_home {
+                ctx.xmm_reload();
+                ctx.asm
+                    .emit(a64::ldr_q(Ctx::xmm_home(xmm), 16, 16 * u32::from(xmm)));
+            }
+            ctx.asm.b_to(done);
+        } else {
+            asm.b_to(self.resume);
+        }
+    }
+
     /// Share the scalar read ABI across the block. The size (x11) and
     /// guest RIP (x17) are dynamic. The home masks and continuations
     /// belong to the individual instruction, outside the shared body.
@@ -5983,7 +6069,7 @@ impl SlowStub {
         debug_assert!(matches!(self.op, 4 | 8));
         ctx.xmm_flush_mask(self.home_dirty);
         let asm = &mut ctx.asm;
-        asm.mov_imm64(11, self.op);
+        asm.mov_imm64(T2, self.op);
         asm.mov_imm64(17, self.rip);
         block_call(asm, 16, slot, |asm| {
             let clean = asm.label();
@@ -5997,21 +6083,11 @@ impl SlowStub {
             asm.emit(a64::str_imm(4, 10, 9, 0));
             asm.bind(clean);
             emit_fp_restore(asm);
-            // Save the local return address, put guest R8 back into
-            // the pinned file and enter the same Rust ABI as other reads.
-            asm.emit(a64::stp_pre(30, ADDR, a64::SP, -16));
-            asm.emit(a64::mov_reg(true, 30, 16));
-            asm.emit(a64::mrs_nzcv(16));
-            asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
-            emit_pins(asm, ctx.gpr, false);
+            Self::begin_shared_helper(asm, ctx.gpr);
             asm.emit(a64::movz(true, 3, 0, 0));
-            self.call_helper(asm, ctx.engine);
+            self.call_helper(asm, ctx.engine, true);
             asm.emit(a64::mov_reg(true, T2, 1));
-            emit_pins(asm, ctx.gpr, true);
-            asm.emit(a64::ldr_imm(8, 17, 21, super::CTX_NZCV));
-            asm.emit(a64::msr_nzcv(17));
-            asm.emit(a64::mov_reg(true, 16, 30));
-            asm.emit(a64::ldp_post(30, ADDR, a64::SP, 16));
+            Self::end_shared_helper(asm, ctx.gpr);
             // On failure leave the host FP state intact. T2 carries
             // status across the return and the site-specific reload.
             let failed = asm.label();
@@ -6025,19 +6101,20 @@ impl SlowStub {
         asm.b_to(self.resume);
     }
 
-    /// x3 already holds the store value (zero for reads). Only the shared
-    /// scalar stub receives the size and RIP from its caller.
-    fn call_helper(&self, asm: &mut Asm, _engine: &TurboEngine) {
+    /// x3 already holds the store value (zero for reads). Shared entries
+    /// receive the operation and RIP in x11 and x17 from each caller.
+    fn call_helper(&self, asm: &mut Asm, _engine: &TurboEngine, shared: bool) {
         asm.emit(a64::mov_reg(true, 0, 21));
         asm.emit(a64::mov_reg(true, 1, ADDR));
-        if self.fp_on_miss == FpOnMiss::ScalarChain {
-            asm.emit(a64::mov_reg(true, 2, 11));
+        if shared {
+            asm.emit(a64::mov_reg(true, 2, T2));
             asm.emit(a64::mov_reg(true, 4, 17));
         } else {
             asm.mov_imm64(2, self.op);
             asm.mov_imm64(4, self.rip);
         }
         asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_MEM_HELPER));
+        // MOVUPS already restored FPSR before the split check.
         if self.cross128.is_none() {
             emit_restore_deferred_fpsr(asm);
         }
@@ -8699,30 +8776,6 @@ impl<'e> Ctx<'e> {
             self.move128(store, xmm);
         }
         self.asm.bind(done);
-    }
-
-    /// REG-PIN stage 7: the 16 bytes of a `Move128` that crosses a page boundary, through
-    /// `cross128_helper`: the helper makes the whole access (the general step's walk of both
-    /// pages, the accessed and dirty bits, the bytes) and fills both TLB entries; status 0 means
-    /// the instruction retired, 1 that the general step runs it. The instruction changes no flag:
-    /// the entry NZCV goes through the context across the call, as for `pcmpistri_helper`.
-    fn cross128(&mut self, store: bool, xmm: u8, exit: Label) {
-        {
-            let asm = &mut self.asm;
-            asm.emit(a64::mrs_nzcv(16));
-            asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
-            emit_pins(asm, self.gpr, false);
-            asm.emit(a64::mov_reg(true, 0, 21));
-            asm.mov_imm64(1, u64::from(xmm));
-            asm.mov_imm64(2, u64::from(store));
-            asm.emit(a64::mov_reg(true, 3, ADDR));
-            asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CROSS128_HELPER));
-            asm.emit(a64::blr(16));
-            emit_pins(asm, self.gpr, true);
-            asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
-            asm.emit(a64::msr_nzcv(16));
-        }
-        self.asm.cbnz_to(true, 0, exit);
     }
 
     fn bounded_fma(form: SseForm) -> Option<(u8, u8, u8)> {
@@ -20426,6 +20479,15 @@ fn emit_decoded_prefix(
     // Slow stubs.
     let slow = std::mem::take(&mut ctx.slow);
     let mut scalar_miss = None;
+    // MOVUPS shares the prologue even for one site (fill or split).
+    // A single aligned fill needs no local call at all.
+    let share_aligned = slow.len() > 1
+        && slow
+            .iter()
+            .filter(|s| s.op & OP_FILL128 != 0 && s.cross128.is_none())
+            .nth(1)
+            .is_some();
+    let mut miss128 = [None; 2];
     for stub in slow {
         ctx.asm.bind(stub.entry);
         if stub.fp_on_miss == FpOnMiss::ScalarChain {
@@ -20447,29 +20509,9 @@ fn emit_decoded_prefix(
             emit_fp_restore(asm);
             asm.bind(clean);
         }
-        if let Some(Cross128 {
-            xmm,
-            done,
-            load_home,
-        }) = stub.cross128
-        {
-            debug_assert_eq!(stub.home_valid | stub.home_dirty, 0);
-            // x13 is scratch here. Both the split and fill call need the
-            // original host status, and neither path changes it before BLR.
-            emit_restore_deferred_fpsr(&mut ctx.asm);
-            let fill = ctx.asm.label();
-            ctx.asm.emit(a64::and_imm(true, 13, ADDR, 0xfff).unwrap());
-            ctx.asm.emit(a64::add_imm(true, 13, 13, 15, false));
-            ctx.asm.tbz_to(13, 12, fill);
-            ctx.cross128(stub.op & OP_WRITE != 0, xmm, stub.exit);
-            stub.refresh_fp_after_helper(&mut ctx.asm);
-            if load_home {
-                ctx.xmm_reload();
-                ctx.asm
-                    .emit(a64::ldr_q(Ctx::xmm_home(xmm), 16, 16 * u32::from(xmm)));
-            }
-            ctx.asm.b_to(done);
-            ctx.asm.bind(fill);
+        if stub.op & OP_FILL128 != 0 && (stub.cross128.is_some() || share_aligned) {
+            stub.miss128(&mut ctx, &mut miss128[usize::from(stub.cross128.is_some())]);
+            continue;
         }
         ctx.xmm_flush_mask(stub.home_dirty);
         let asm = &mut ctx.asm;
@@ -20504,7 +20546,7 @@ fn emit_decoded_prefix(
             }
             None => asm.emit(a64::movz(true, 3, 0, 0)),
         }
-        stub.call_helper(asm, ctx.engine);
+        stub.call_helper(asm, ctx.engine, false);
         stub.reload_homes(asm);
         // The status out of x1 (a pinned register) before the pinned registers come back; x16
         // held the helper's address and is free.

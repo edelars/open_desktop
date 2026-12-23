@@ -1258,6 +1258,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
     // for the shared FP snapshot. Neither sequence changes length.
     // BG172 restores deferred FPSR once before choosing split vs. fill
     // for each MOVDQU. Block alignment rounds the two five-word savings.
+    // BG184 shares the fill and split paths across both MOVDQU directions.
+    // Only the SSE signature changes, including the local call and return.
     let cases: [(&str, &[u8], bool, (usize, u64), (usize, u64)); 4] = [
         (
             "scalar",
@@ -1281,8 +1283,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             true,
-            (304, 0x1dc8_4880_a353_73be),
-            (292, 0x9d8b_2b0d_d15e_7eee),
+            (212, 0x2885_7eb8_cd16_83bf),
+            (208, 0x08a1_bfc3_b74d_2736),
         ),
         (
             "locked",
@@ -26626,7 +26628,7 @@ fn packed_fp_memory_shares_admission_and_refreshes_the_snapshot_on_miss() {
             5,
             1,
             1,
-            5,
+            3, // entry and one snapshot per MOVUPS, shared by split and fill
         ),
         (
             "same RAM address and destination",
@@ -26668,6 +26670,13 @@ fn packed_fp_memory_shares_admission_and_refreshes_the_snapshot_on_miss() {
             assert_eq!(engine.get().stats.general_steps, 1, "{name}");
             assert_eq!(engine.get().stats.compiled_blocks, 1, "{name}");
             let words = engine.get().generated_words_for_test();
+            if name.starts_with("carry across MOVUPS") {
+                // The two directions use the same fill and split call sites.
+                for offset in [super::CTX_MEM_HELPER, super::CTX_CROSS128_HELPER] {
+                    let load = a64::ldr_imm(8, 16, 21, offset);
+                    assert_eq!(words.iter().filter(|&&w| w == load).count(), 1, "{order:?}");
+                }
+            }
             if name.starts_with("same RAM address") {
                 // Sharing a translation must not eliminate a guest load or a TSO fence.
                 let count = |word| words.iter().filter(|&&w| w == word).count();
@@ -27600,6 +27609,57 @@ fn packed_fp_memory_helper_and_replay_restore_host_fp_state() {
             }
         }
     }
+}
+
+#[test]
+fn packed_fp_shared_128_helpers_keep_pinned_r8_across_misses_and_split_fault() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(R8, DATA + 0xff3);
+    asm.mov_imm(R9, 0x1234_5678);
+    // An on-page miss, then two split transfers with different destinations and offsets.
+    asm.enc(&[], false, false, &[0x0f, 0x10], 0, Rm::M(R8, 0x20), &[]);
+    asm.enc(&[], false, false, &[0x0f, 0x11], 1, Rm::M(R8, 0), &[]);
+    asm.enc(&[], false, false, &[0x0f, 0x10], 2, Rm::M(R8, 0x1ffe), &[]);
+    asm.enc(&[], false, false, &[0x0f, 0x11], 2, Rm::M(R8, 0x2030), &[]);
+    let fault_rip = asm.pc();
+    asm.enc(&[], false, false, &[0x0f, 0x10], 3, Rm::M(R8, 0x7005), &[]);
+    asm.hlt();
+    let program = asm.bytes;
+    let pinned_r8 = DATA + 0xff3;
+    let fault_address = DATA + DATA_PAGES * 0x1000;
+    let prepare = |m: &mut Machine| {
+        prepare_fma256(m, &program, 0x1f80);
+        m.idt();
+        m.state.rflags |= CF | ZF;
+        set_fma256_operand(m, 1, 0xa1a1_a1a1);
+        set_fma256_operand(m, 3, 0xb3b3_b3b3);
+        put(&m.bus, pinned_r8 + 0x20, &[0x31; 16]);
+        put(&m.bus, pinned_r8 + 0x1ffe, &[0x72; 16]);
+    };
+
+    let (relaxed, tso) = Case::new("shared 128-bit helpers", 0xb184, &prepare)
+        .program(&program)
+        .budget(16)
+        .fresh()
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.report.exit, "Run(Halted)");
+        assert_eq!(outcome.report.delivered.0, 1, "one split-page #PF");
+        assert_eq!(
+            delivered_page_fault(outcome),
+            (0, fault_rip, Some(fault_address))
+        );
+        assert_eq!(outcome.state.gpr[R8 as usize], pinned_r8);
+        assert_eq!(outcome.state.gpr[R9 as usize], 0x1234_5678);
+        assert_eq!(outcome.state.rflags & (CF | ZF), CF | ZF);
+        assert_eq!(outcome.turbo.fp.as_ref().unwrap().sse.xmm[0], [0x31; 16]);
+        assert_eq!(outcome.turbo.fp.as_ref().unwrap().sse.xmm[2], [0x72; 16]);
+        assert_eq!(outcome.turbo.fp.as_ref().unwrap().sse.xmm[3], [0xb3; 16]);
+        assert!(outcome.stats.helper_reads > 0, "regular 128-bit fill");
+        assert_eq!(outcome.stats.sse_cross_page_accesses, 2);
+    }
+    assert_eq!(tso.state, relaxed.state);
+    assert_eq!(tso.turbo.fp, relaxed.turbo.fp);
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
